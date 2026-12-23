@@ -6,7 +6,7 @@ import unittest
 from types import SimpleNamespace
 
 from torch.testing._internal.common_utils import IS_CI, IS_WINDOWS
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, requires_gpu
+from torch.utils._triton import has_triton
 
 
 if IS_WINDOWS and IS_CI:
@@ -24,8 +24,9 @@ from torch._inductor import config
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_cpp_code
 from torch.export import Dim
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
+    HardwareClassification,
     IS_LINUX,
     parametrize,
     TEST_WITH_ROCM,
@@ -34,14 +35,17 @@ from torch.testing._internal.common_utils import (
 
 
 try:
-    from .test_aot_inductor import AOTIRunnerUtil
+    from .test_aot_inductor import AOTIRunnerUtil, INT64_LITERAL_SUFFIX
 except ImportError:
     from test_aot_inductor import (  # @manual=fbcode//caffe2/test/inductor:test_aot_inductor-library
         AOTIRunnerUtil,
+        INT64_LITERAL_SUFFIX,
     )
 
 
 class TestMemoryPlanningOutputGroups(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     class FakeBuffer:
         def __init__(self, name):
             self._name = name
@@ -105,14 +109,48 @@ class TestMemoryPlanningOutputGroups(TestCase):
         self.assertTrue(group.is_output)
 
 
-@requires_gpu()
-@config.patch(memory_planning=True)
-@instantiate_parametrized_tests
-class TestMemoryPlanning(TestCase):
-    device = GPU_TYPE
+class TestAllocFromPool(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
+    @parametrize(
+        "scalar_type,size,stride",
+        [
+            (torch.float32, (4, 8), (8, 1)),
+            (torch.float16, (3, 5), (1, 3)),
+            (torch.int64, (), ()),
+        ],
+        # Each test uses a unique dtype, so override test name to only include that.
+        name_fn=lambda scalar_type, *_: str(scalar_type).removeprefix("torch."),
+    )
+    def test_views_pool_bytes(self, device, scalar_type, size, stride):
+        pool = torch.randint(256, (1024,), dtype=torch.uint8, device=device)
+        offset_bytes = 64
+        elem_offset = offset_bytes // scalar_type.itemsize
+        expected = pool.view(scalar_type).as_strided(size, stride, elem_offset)
+
+        actual = torch._C._dynamo.guards._alloc_from_pool(
+            pool, offset_bytes, scalar_type, size, stride
+        )
+
+        self.assertEqual(actual, expected, exact_device=True, exact_stride=True)
+        self.assertEqual(actual.data_ptr(), expected.data_ptr())
+
+    def test_rejects_pool_with_storage_offset(self, device):
+        pool = torch.empty(1024, dtype=torch.uint8, device=device)[8:]
+        with self.assertRaisesRegex(RuntimeError, "storage_offset"):
+            torch._C._dynamo.guards._alloc_from_pool(pool, 0, torch.float32, (4,), (1,))
+
+
+instantiate_device_type_tests(TestAllocFromPool, globals(), allow_xpu=True)
+
+
+class TestMemoryPlanning(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @unittest.skipUnless(has_triton(), "Triton not available")
+    @config.patch(memory_planning=True)
     @parametrize("memory_pool", ("none", "intermediates", "outputs", "combined"))
-    def test_branched_concat_projection_subgraph(self, memory_pool):
+    def test_branched_concat_projection_subgraph(self, device, memory_pool):
         """
         Two branches over one input, concatenated and projected. The outputs mix a
         graph input, a derived tensor, and a slice of that derived tensor, which is
@@ -132,11 +170,11 @@ class TestMemoryPlanning(TestCase):
 
         model = BranchedConcatProjection()
         args = (
-            torch.randn((6, 40), device=self.device),
-            torch.randn((6, 8), device=self.device),
-            torch.randn((40, 12), device=self.device),
-            torch.randn((40, 10), device=self.device),
-            torch.randn((30, 20), device=self.device),
+            torch.randn((6, 40), device=device),
+            torch.randn((6, 8), device=device),
+            torch.randn((40, 12), device=device),
+            torch.randn((40, 10), device=device),
+            torch.randn((30, 20), device=device),
         )
         expected = model(*args)
 
@@ -147,8 +185,10 @@ class TestMemoryPlanning(TestCase):
         self.assertTrue(same(expected, result))
         FileCheck().check("alloc_from_pool(pool").run(code)
 
+    @unittest.skipUnless(has_triton(), "Triton not available")
+    @config.patch(memory_planning=True)
     @parametrize("memory_pool", ("none", "intermediates", "outputs", "combined"))
-    def test_sliced_update_softmax_subgraph(self, memory_pool):
+    def test_sliced_update_softmax_subgraph(self, device, memory_pool):
         """
         Repeated split-update-concat over the tail columns of a tensor, then a softmax
         reduction. Each concat produces a short-lived buffer whose slices alias the
@@ -173,10 +213,10 @@ class TestMemoryPlanning(TestCase):
         # eager-vs-compiled comparison flip on a 1e-7 difference. eps is large enough
         # to stay representable in fp32 so the clamp is identical on both sides.
         args = (
-            torch.randn((6, 128), device=self.device),
-            torch.randn((6, 5), device=self.device),
-            torch.randn((10, 128), device=self.device) * 0.1,
-            torch.randn((10,), device=self.device),
+            torch.randn((6, 128), device=device),
+            torch.randn((6, 5), device=device),
+            torch.randn((10, 128), device=device) * 0.1,
+            torch.randn((10,), device=device),
         )
         expected = model(*args)
 
@@ -187,8 +227,10 @@ class TestMemoryPlanning(TestCase):
         self.assertTrue(same(expected, result))
         FileCheck().check("alloc_from_pool(pool").run(code)
 
+    @unittest.skipUnless(has_triton(), "Triton not available")
+    @config.patch(memory_planning=True)
     @parametrize("memory_pool", ("none", "intermediates", "outputs", "combined"))
-    def test_broadcast_gated_slice_subgraph(self, memory_pool):
+    def test_broadcast_gated_slice_subgraph(self, device, memory_pool):
         """
         A [B, 1] gate broadcast-multiplied into the tail columns, then re-concatenated.
         The gated intermediate is both consumed by the concat and returned as an
@@ -210,11 +252,11 @@ class TestMemoryPlanning(TestCase):
 
         model = BroadcastGatedSlice()
         args = (
-            torch.randn((6, 128), device=self.device),
-            torch.randn((6, 7), device=self.device),
-            torch.randn((6, 5), device=self.device),
-            torch.randn((128, 10), device=self.device),
-            torch.randn((13, 1), device=self.device),
+            torch.randn((6, 128), device=device),
+            torch.randn((6, 7), device=device),
+            torch.randn((6, 5), device=device),
+            torch.randn((128, 10), device=device),
+            torch.randn((13, 1), device=device),
         )
         expected = model(*args)
 
@@ -225,8 +267,10 @@ class TestMemoryPlanning(TestCase):
         self.assertTrue(same(expected, result))
         FileCheck().check("alloc_from_pool(pool").run(code)
 
+    @unittest.skipUnless(has_triton(), "Triton not available")
+    @config.patch(memory_planning=True)
     @parametrize("memory_pool", ("none", "intermediates", "outputs", "combined"))
-    def test_cloned_inplace_slice_subgraph(self, memory_pool):
+    def test_cloned_inplace_slice_subgraph(self, device, memory_pool):
         """
         An in-place slice update applied to a clone while the original is still live as
         an output. The clone is distinct storage that the planner must not alias onto
@@ -247,9 +291,9 @@ class TestMemoryPlanning(TestCase):
         # See test_sliced_update_softmax_subgraph: the weight is scaled down to keep the
         # softmax unsaturated so torch.logit stays finite.
         args = (
-            torch.randn((6, 128), device=self.device),
-            torch.randn((10, 128), device=self.device) * 0.1,
-            torch.randn((10,), device=self.device),
+            torch.randn((6, 128), device=device),
+            torch.randn((10, 128), device=device) * 0.1,
+            torch.randn((10,), device=device),
         )
         expected = model(*args)
 
@@ -278,22 +322,27 @@ class TestMemoryPlanning(TestCase):
         z = torch.randn((2, 3), device=device)
         return (Foo(), (x, y, z))
 
-    def test_python_wrapper(self):
-        f, args = self._generate(device=GPU_TYPE)
+    @unittest.skipUnless(has_triton(), "Triton not available")
+    @config.patch(memory_planning=True)
+    def test_python_wrapper(self, device):
+        f, args = self._generate(device=device)
         compiled = torch.compile(f, dynamic=True)
         result, code = run_and_get_cpp_code(compiled, *args)
 
+        device_type = torch.device(device).type
         FileCheck().check(
             "pool1 = empty_strided_"
-            + GPU_TYPE
+            + device_type
             + "((4*s27*s77 + align(4*s77*s77), ), (1, )"
         ).check_next(
             "buf0 = alloc_from_pool(pool1, 0, torch.float32, (s77, s77), (s77, 1))"
         ).check("buf1 = alloc_from_pool(pool1, align(4*s77*s77),").run(code)
         self.assertTrue(same(f(*args), result))
 
-    def test_cpp_wrapper(self):
-        f, args = self._generate(device=GPU_TYPE)
+    @unittest.skipUnless(has_triton(), "Triton not available")
+    @config.patch(memory_planning=True)
+    def test_cpp_wrapper(self, device):
+        f, args = self._generate(device=device)
         compiled = torch.compile(f, dynamic=True)
         with config.patch({"cpp_wrapper": True}):
             result, code = run_and_get_cpp_code(compiled, *args)
@@ -305,37 +354,97 @@ class TestMemoryPlanning(TestCase):
         ).run(code)
         self.assertTrue(same(f(*args), result))
 
-    def test_aoti(self):
-        f, args = self._generate(device=GPU_TYPE)
+    @unittest.skipUnless(has_triton(), "Triton not available")
+    @config.patch(memory_planning=True)
+    def test_aoti(self, device):
+        f, args = self._generate(device=device)
         dim0_x = Dim("dim0_x", min=1, max=2048)
         dynamic_shapes = ({0: dim0_x}, None, None)
         result, code = run_and_get_cpp_code(
             lambda: AOTIRunnerUtil.run(f, args, dynamic_shapes=dynamic_shapes)
         )
 
+        sfx = INT64_LITERAL_SUFFIX
         FileCheck().check(
-            "int64_t int_array_0[] = {24L + align(12L*s6), };"
-        ).check_next("int64_t int_array_1[] = {1L, };").check_next(
+            f"int64_t int_array_0[] = {{24{sfx} + align(12{sfx}*s6), }};"
+        ).check_next(f"int64_t int_array_1[] = {{1{sfx}, }};").check_next(
             "AtenTensorHandle pool1_handle;"
         ).check_next(
             "aoti_torch_empty_strided(1, int_array_0, int_array_1,"
         ).check_next("RAIIAtenTensorHandle pool1(pool1_handle);").check_next(
-            "int64_t int_array_2[] = {s6, 3L};"
-        ).check_next("int64_t int_array_3[] = {3L, 1L};").check_next(
+            f"int64_t int_array_2[] = {{s6, 3{sfx}}};"
+        ).check_next(f"int64_t int_array_3[] = {{3{sfx}, 1{sfx}}};").check_next(
             "AtenTensorHandle tmp_tensor_handle_0;"
         ).check_next("aoti_torch__alloc_from_pool(pool1, 0").run(code)
         self.assertTrue(same(f(*args), result))
+
+    @unittest.skipUnless(has_triton(), "Triton not available")
+    @config.patch(memory_planning=True)
+    @config.patch(memory_pool="intermediates")
+    def test_unbacked_input_dim_pools(self, device):
+        """
+        Buffers sized by an unbacked input dim plan like buffers sized by a backed
+        dim: the dim is defined before any of them is allocated.
+        """
+
+        def f(x, w):
+            for _ in range(4):
+                x = torch.relu(x @ w)
+            return x
+
+        w = torch.randn(64, 64, device=device)
+        pool_counts = []
+        for mark in (
+            torch._dynamo.decorators.mark_dynamic,
+            torch._dynamo.decorators.mark_unbacked,
+        ):
+            torch._dynamo.reset()
+            x = torch.randn(37, 64, device=device)
+            mark(x, 0)
+            result, code = run_and_get_cpp_code(torch.compile(f, fullgraph=True), x, w)
+            self.assertTrue(same(f(x, w), result))
+            pool_counts.append(len(re.findall(r"^\s*pool\d+ = ", code, re.MULTILINE)))
+        self.assertEqual(pool_counts[0], pool_counts[1])
+
+    @unittest.skipUnless(has_triton(), "Triton not available")
+    @config.patch(memory_planning=True)
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+    def test_data_dependent_size_pools(self, device):
+        """
+        Buffers sized by a data-dependent size only go to pools created after
+        that size is computed.
+        """
+
+        def f(x, w):
+            h = torch.relu(x @ w)
+            selected = h[x[:, 0] > 0]
+            return torch.relu(torch.relu(selected @ w) @ w).sum(0) + h.sum(0)
+
+        x = torch.randn(37, 64, device=device)
+        w = torch.randn(64, 64, device=device)
+        result, code = run_and_get_cpp_code(torch.compile(f, fullgraph=True), x, w)
+        self.assertTrue(same(f(x, w), result))
+
+        defined = set()
+        pools_with_unbacked_size = 0
+        for line in code.splitlines():
+            if match := re.match(r"\s*(u\d+) = ", line):
+                defined.add(match.group(1))
+            elif re.match(r"\s*pool\d+ = ", line):
+                symbols = set(re.findall(r"\bu\d+\b", line))
+                self.assertLessEqual(symbols, defined, line)
+                pools_with_unbacked_size += bool(symbols)
+        self.assertGreater(pools_with_unbacked_size, 0)
 
     @unittest.skipIf(
         IS_LINUX or TEST_WITH_ROCM or TEST_WITH_SLOW,
         "https://github.com/pytorch/pytorch/issues/168171",
     )
-    @config.patch({"triton.autotune_at_compile_time": False})
-    def test_unbacked_symint(self):
+    @unittest.skipUnless(has_triton(), "Triton not available")
+    @config.patch({"memory_planning": True, "triton.autotune_at_compile_time": False})
+    def test_unbacked_symint(self, device):
         # when allocation's size has unbacked symints
         # the unbacked symints are only available after computed
-        if self.device != GPU_TYPE:
-            raise unittest.SkipTest("requires GPU")
 
         class Repro(torch.nn.Module):
             def forward(self, x, y):
@@ -350,10 +459,10 @@ class TestMemoryPlanning(TestCase):
                 return sevens * 3
 
         example_inputs = (
-            torch.scalar_tensor(2, dtype=torch.int, device=self.device),
-            torch.ones(8, device=self.device),
+            torch.scalar_tensor(2, dtype=torch.int, device=device),
+            torch.ones(8, device=device),
         )
-        model = Repro().to(self.device)
+        model = Repro().to(device)
         result, code = run_and_get_cpp_code(
             lambda: AOTIRunnerUtil.run(model, example_inputs)
         )
@@ -424,6 +533,11 @@ class TestMemoryPlanning(TestCase):
         )
 
 
+instantiate_device_type_tests(
+    TestMemoryPlanning, globals(), except_for="cpu", allow_xpu=True
+)
+
+
 if __name__ == "__main__":
-    if HAS_GPU:
+    if has_triton():
         run_tests()

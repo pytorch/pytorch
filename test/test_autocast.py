@@ -9,7 +9,7 @@ from torch.testing._internal.autocast_test_lists import (
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
-    onlyMPS,
+    skipCPUIf,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -156,27 +156,6 @@ class TestAutocastCPU(TestAutocast):
                 op, args2, torch.float32, device="cpu", amp_dtype=torch.float16
             )
 
-    def test_autocast_rnn(self):
-        if (
-            torch.backends.mkldnn.is_available()
-            and torch.ops.mkldnn._is_mkldnn_bf16_supported()
-        ):
-            x = torch.randn(1, 2, 1)
-            hx = torch.randn(2, 2, 1)
-            cx = torch.randn(2, 2, 1)
-
-            m = torch.nn.LSTM(1, 1, 2).to(torch.bfloat16)
-
-            # Raise ValueError when autocast is not enabled
-            with self.assertRaisesRegex(
-                ValueError, r"RNN input dtype .* does not match weight dtype"
-            ):
-                m(x, (hx, cx))
-
-            # Should be able to run the below case with autocast
-            with torch.amp.autocast(device_type="cpu"):
-                m(x, (hx, cx))
-
     def test_autocast_disabled_with_fp32_dtype(self):
         with torch.autocast(device_type="cpu", dtype=torch.float32, enabled=False):
             _ = torch.ones(10)
@@ -309,7 +288,32 @@ class TestAutocastDevice(TestCase):
             loss = res.mean()
             loss.backward()
 
-    @onlyMPS
+    @skipCPUIf(
+        not torch.backends.mkldnn.is_available()
+        or not torch.ops.mkldnn._is_mkldnn_bf16_supported(),
+        "need MKLDNN with bfloat16 support",
+    )
+    def test_autocast_rnn(self, device):
+        x = torch.randn(1, 2, 1, device=device)
+        hx = torch.randn(2, 2, 1, device=device)
+        cx = torch.randn(2, 2, 1, device=device)
+
+        m = torch.nn.LSTM(1, 1, 2, device=device).to(torch.bfloat16)
+
+        # Raise ValueError when autocast is not enabled
+        with self.assertRaisesRegex(
+            ValueError, r"RNN input dtype .* does not match weight dtype"
+        ):
+            m(x, (hx, cx))
+
+        # Should be able to run the below case with autocast
+        with torch.amp.autocast(device_type=device):
+            m(x, (hx, cx))
+
+
+class TestAutocastMPS(TestCase):
+    hw_classification = HardwareClassification.MPS
+
     def test_mps_autocast_error_message(self, device):
         with self.assertWarnsRegex(
             UserWarning,
@@ -318,7 +322,6 @@ class TestAutocastDevice(TestCase):
             with torch.autocast(device_type="mps", dtype=torch.float32):
                 _ = torch.ones(10)
 
-    @onlyMPS
     def test_mps_autocast_bfloat16_supported(self, device):
         with torch.amp.autocast(device_type="mps", dtype=torch.bfloat16):
             x = torch.randn(2, 3, device=device)
@@ -476,6 +479,9 @@ class TestTorchAutocastDevice(TestCase):
 
 instantiate_device_type_tests(
     TestAutocastDevice, globals(), allow_mps=True, allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestAutocastMPS, globals(), only_for="mps", allow_mps=True
 )
 instantiate_device_type_tests(TestTorchAutocastDevice, globals(), allow_xpu=True)
 

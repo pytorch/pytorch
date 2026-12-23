@@ -46,6 +46,7 @@ jobs:
     with:
       runner_prefix: "mt-"
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       build-environment: linux-noble-rocm-py3.11-mi350
       docker-image-name: ci-image:pytorch-linux-noble-rocm-n-py3.11
       rocm-arch-list: gfx950
@@ -58,7 +59,7 @@ jobs:
 
   linux-noble-rocm-py3_11-inductor-test:
     name: linux-noble-rocm-py3.11-mi350
-    uses: ./.github/workflows/_rocm-test-no-dind.yml
+    uses: ./.github/workflows/_rocm-test.yml
     needs: linux-noble-rocm-py3_11-inductor-build
     with:
       build-environment: ${{ needs.linux-noble-rocm-py3_11-inductor-build.outputs.build-environment }}

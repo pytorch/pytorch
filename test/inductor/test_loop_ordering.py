@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from torch._dynamo.testing import rand_strided
-from torch._dynamo.utils import same
+from torch._dynamo.utils import counters, same
 from torch._inductor import config as inductor_config, ir, metrics
 from torch._inductor.codegen.simd import MemoryCoalescing, SIMDScheduling
 from torch._inductor.codegen.triton import TritonScheduling
@@ -32,7 +32,7 @@ from torch._inductor.test_operators import realize
 from torch._inductor.utils import is_big_gpu, run_and_get_code, sympy_index_symbol
 from torch._inductor.virtualized import ops, V
 from torch.testing import FileCheck
-from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FP8, SM90OrLater
+from torch.testing._internal.common_cuda import IS_SM89, PLATFORM_SUPPORTS_FP8
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -751,7 +751,7 @@ class LoopOrderingTest(TestCase):
 
         To make loop reordering work, we don't merge loops when creating
         SchedulerNode. Thus we need explicitly normalize MemoryDep when
-        we check if two MemeoryDep matches.
+        we check if two MemoryDep matches.
         """
 
         def f(x):
@@ -1241,7 +1241,9 @@ class LoopOrderingTest(TestCase):
         torch._dynamo.reset()
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, "FP8 requires H100+ and MI300+")
-    @unittest.skipIf(not SM90OrLater, "sm89 errors out on this test")
+    @unittest.skipIf(
+        not torch.cuda.is_available() or IS_SM89, "sm89 errors out on this test"
+    )
     def test_fp8_cast_and_t(self):
         """
         This test repros the not able to fuses issue in
@@ -1454,16 +1456,11 @@ class LoopOrderingTest(TestCase):
 
         FileCheck().check("def call(").run(code[0])
         # Prologue fused with mm: 1 kernel. Unfused: 2 kernels (expand+add + mm).
-        # With benchmark_kernel, add 1 for the benchmarking code path.
-        base_expected = 1 + int(inductor_config.benchmark_kernel)
+        # Under benchmark_kernel the harness stays in the per-kernel modules.
         run_count = code[0].count(".run(")
-        self.assertGreaterEqual(
-            run_count, base_expected, "Expected at least one kernel launch"
-        )
+        self.assertGreaterEqual(run_count, 1, "Expected at least one kernel launch")
         self.assertLessEqual(
-            run_count,
-            base_expected + 1,
-            "Prologue fusion produces 1 kernel; unfused produces 2",
+            run_count, 2, "Prologue fusion produces 1 kernel; unfused produces 2"
         )
 
     @inductor_config.patch(
@@ -1621,6 +1618,13 @@ class MemoryCoalescingTest(MockSchedulerTest):
     def setUp(self):
         super().setUp()
         metrics.reset()
+
+    def tearDown(self):
+        # Analysis failures fall back to default tiling silently; surface them here.
+        try:
+            self.assertEqual(counters["inductor"]["coalesce_analysis_failed"], 0)
+        finally:
+            super().tearDown()
 
     def _check_memory_metrics(self, node, expected_tiling):
         analysis = node.get_coalesce_analysis()
@@ -2137,6 +2141,35 @@ class MemoryCoalescingTest(MockSchedulerTest):
             self.assertTrue(code)
             FileCheck().check("YBLOCK").check("XBLOCK").run(code[0])
 
+    def test_min_tiling_block_is_inclusive(self):
+        suggested = []
+
+        def fn(nodes):
+            self.assertTrue(len(nodes) == 1)
+            split = nodes[0].get_coalesce_analysis().suggested_split
+            suggested.append(None if split is None else split.tiling_factor)
+            return nodes
+
+        def forward(permute):
+            clone = torch.ops.aten.clone.default(
+                permute, memory_format=torch.contiguous_format
+            )
+            view = torch.ops.aten.view.default(clone, [-1, 32])
+            return torch.ops.aten.amax.default(view, [1])
+
+        arg0 = torch.randn([256, 4096], device=GPU_TYPE, dtype=torch.bfloat16)
+        permute = torch.ops.aten.permute.default(arg0, [1, 0])
+
+        patches = {
+            "_post_fusion_custom_pass": fn,
+            "triton.coalesce_tiling_analysis": True,
+        }
+        with inductor_config.patch(patches), torch.no_grad():
+            out = torch.compile(forward)(permute)
+
+        self.assertEqual(out, forward(permute))
+        self.assertEqual(suggested, [8])
+
 
 layouts = ("cont", "NHWC", "T")
 
@@ -2150,6 +2183,13 @@ layouts = ("cont", "NHWC", "T")
 )
 @instantiate_parametrized_tests
 class TestTiling(TestCase):
+    def tearDown(self):
+        # Analysis failures fall back to default tiling silently; surface them here.
+        try:
+            self.assertEqual(counters["inductor"]["coalesce_analysis_failed"], 0)
+        finally:
+            super().tearDown()
+
     def T(self, layout: str):
         SIZE_A = 128
         SIZE_B = 256
@@ -2216,7 +2256,7 @@ class TestTiling(TestCase):
         f_c = torch.compile(f, dynamic=dynamic)
         out, code = run_and_get_code(f_c, *inps)
 
-        FileCheck().check_dag("znumel").check_dag("ynumel").check_dag("xnumel").run(
+        FileCheck().check_dag("z0_numel").check_dag("ynumel").check_dag("xnumel").run(
             code[0]
         )
         self.assertEqual(out, f(*inps))
@@ -2417,6 +2457,19 @@ class TestTiling(TestCase):
         # so this tests per-expression filtering within a single variable.
         FileCheck().check("ynumel").run(code[0])
         self.assertEqual(out, f(x, y, z))
+
+    def test_analysis_failure_falls_back(self):
+        def foo(x, y):
+            return x + y
+
+        x, y = self.T("cont"), self.T("T")
+        with mock.patch(
+            "torch._inductor.tiling_utils._analyze_memory_coalescing_impl",
+            side_effect=RuntimeError("injected"),
+        ):
+            res = torch.compile(foo)(x, y)
+        self.assertEqual(res, foo(x, y))
+        self.assertGreater(counters["inductor"].pop("coalesce_analysis_failed"), 0)
 
 
 class TestSplitIterationRanges(MockSchedulerTest):

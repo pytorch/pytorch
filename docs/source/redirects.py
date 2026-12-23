@@ -67,96 +67,96 @@ redirects = {
     ),
     # Redirects for export documents moved from source/ to source/user_guide/torch_compiler/
     "export": "user_guide/torch_compiler/export.html",
-    "export/api_reference": "user_guide/torch_compiler/export/api_reference.html",
-    "export/draft_export": "user_guide/torch_compiler/export/draft_export.html",
-    "export/ir_spec": "user_guide/torch_compiler/export/ir_spec.html",
+    "export/api_reference": "../user_guide/torch_compiler/export/api_reference.html",
+    "export/draft_export": "../user_guide/torch_compiler/export/draft_export.html",
+    "export/ir_spec": "../user_guide/torch_compiler/export/ir_spec.html",
     "export/joint_with_descriptors": (
-        "user_guide/torch_compiler/export/joint_with_descriptors.html"
+        "../user_guide/torch_compiler/export/joint_with_descriptors.html"
     ),
     "export/programming_model": (
-        "user_guide/torch_compiler/export/programming_model.html"
+        "../user_guide/torch_compiler/export/programming_model.html"
     ),
-    "export/pt2_archive": "user_guide/torch_compiler/export/pt2_archive.html",
+    "export/pt2_archive": "../user_guide/torch_compiler/export/pt2_archive.html",
     "cond": "higher_order_ops/cond.html",
     # Redirects for compile documents moved from source/compile/ to
     # source/user_guide/torch_compiler/compile/
     "compile/dynamic_shapes_advanced_control_options": (
-        "user_guide/torch_compiler/compile/dynamic_shapes_advanced_control_options.html"
+        "../user_guide/torch_compiler/compile/dynamic_shapes_advanced_control_options.html"
     ),
     "compile/dynamic_shapes_backed_unbacked": (
-        "user_guide/torch_compiler/compile/dynamic_shapes_backed_unbacked.html"
+        "../user_guide/torch_compiler/compile/dynamic_shapes_backed_unbacked.html"
     ),
     "compile/dynamic_shapes_beyond_the_basics": (
-        "user_guide/torch_compiler/compile/dynamic_shapes_beyond_the_basics.html"
+        "../user_guide/torch_compiler/compile/dynamic_shapes_beyond_the_basics.html"
     ),
     "compile/dynamic_shapes_core_concepts": (
-        "user_guide/torch_compiler/compile/dynamic_shapes_core_concepts.html"
+        "../user_guide/torch_compiler/compile/dynamic_shapes_core_concepts.html"
     ),
     "compile/dynamic_shapes_debugging_tlparse_torch_logs": (
-        "user_guide/torch_compiler/compile/"
+        "../user_guide/torch_compiler/compile/"
         "dynamic_shapes_debugging_tlparse_torch_logs.html"
     ),
     "compile/dynamic_shapes_troubleshooting": (
-        "user_guide/torch_compiler/compile/dynamic_shapes_troubleshooting.html"
+        "../user_guide/torch_compiler/compile/dynamic_shapes_troubleshooting.html"
     ),
     "compile/dynamic_shapes_troubleshooting_guardon_errors": (
-        "user_guide/torch_compiler/compile/"
+        "../user_guide/torch_compiler/compile/"
         "dynamic_shapes_troubleshooting_guardon_errors.html"
     ),
     "compile/dynamic_shapes_zero_one_specialization": (
-        "user_guide/torch_compiler/compile/dynamic_shapes_zero_one_specialization.html"
+        "../user_guide/torch_compiler/compile/dynamic_shapes_zero_one_specialization.html"
     ),
     "compile/programming_model": (
-        "user_guide/torch_compiler/compile/programming_model.html"
+        "../user_guide/torch_compiler/compile/programming_model.html"
     ),
     "compile/programming_model.common_graph_breaks": (
-        "user_guide/torch_compiler/compile/programming_model.common_graph_breaks.html"
+        "../user_guide/torch_compiler/compile/programming_model.common_graph_breaks.html"
     ),
     "compile/programming_model.compiler_disable": (
-        "user_guide/torch_compiler/compile/programming_model.compiler_disable.html"
+        "../user_guide/torch_compiler/compile/programming_model.compiler_disable.html"
     ),
     "compile/programming_model.custom_ops": (
-        "user_guide/torch_compiler/compile/programming_model.custom_ops.html"
+        "../user_guide/torch_compiler/compile/programming_model.custom_ops.html"
     ),
     "compile/programming_model.dynamo_core_concepts": (
-        "user_guide/torch_compiler/compile/programming_model.dynamo_core_concepts.html"
+        "../user_guide/torch_compiler/compile/programming_model.dynamo_core_concepts.html"
     ),
     "compile/programming_model.dynamo_nonstrict_trace": (
-        "user_guide/torch_compiler/compile/programming_model.dynamo_nonstrict_trace.html"
+        "../user_guide/torch_compiler/compile/programming_model.dynamo_nonstrict_trace.html"
     ),
     "compile/programming_model.error_on_graph_break": (
-        "user_guide/torch_compiler/compile/programming_model.error_on_graph_break.html"
+        "../user_guide/torch_compiler/compile/programming_model.error_on_graph_break.html"
     ),
     "compile/programming_model.fullgraph_false": (
-        "user_guide/torch_compiler/compile/programming_model.fullgraph_false.html"
+        "../user_guide/torch_compiler/compile/programming_model.fullgraph_false.html"
     ),
     "compile/programming_model.fullgraph_true": (
-        "user_guide/torch_compiler/compile/programming_model.fullgraph_true.html"
+        "../user_guide/torch_compiler/compile/programming_model.fullgraph_true.html"
     ),
     "compile/programming_model.graph_breaks_index": (
-        "user_guide/torch_compiler/compile/programming_model.graph_breaks_index.html"
+        "../user_guide/torch_compiler/compile/programming_model.graph_breaks_index.html"
     ),
     "compile/programming_model.nested_graph_breaks": (
-        "user_guide/torch_compiler/compile/programming_model.nested_graph_breaks.html"
+        "../user_guide/torch_compiler/compile/programming_model.nested_graph_breaks.html"
     ),
     "compile/programming_model.non_strict_tracing_model": (
-        "user_guide/torch_compiler/compile/"
+        "../user_guide/torch_compiler/compile/"
         "programming_model.non_strict_tracing_model.html"
     ),
     "compile/programming_model.observability": (
-        "user_guide/torch_compiler/compile/programming_model.observability.html"
+        "../user_guide/torch_compiler/compile/programming_model.observability.html"
     ),
     "compile/programming_model.recompilation": (
-        "user_guide/torch_compiler/compile/programming_model.recompilation.html"
+        "../user_guide/torch_compiler/compile/programming_model.recompilation.html"
     ),
     "compile/programming_model.reporting_issues": (
-        "user_guide/torch_compiler/compile/programming_model.reporting_issues.html"
+        "../user_guide/torch_compiler/compile/programming_model.reporting_issues.html"
     ),
     "compile/programming_model.skipped_functions": (
-        "user_guide/torch_compiler/compile/programming_model.skipped_functions.html"
+        "../user_guide/torch_compiler/compile/programming_model.skipped_functions.html"
     ),
     "compile/programming_model.where_to_apply_compile": (
-        "user_guide/torch_compiler/compile/"
+        "../user_guide/torch_compiler/compile/"
         "programming_model.where_to_apply_compile.html"
     ),
     # Redirect for removed experimental torch.distributed._dist2 API
@@ -191,13 +191,36 @@ redirects = {
     "elastic/subprocess_handler": "../distributed/elastic/subprocess_handler.html",
     "elastic/timer": "../distributed/elastic/timer.html",
     "elastic/train_script": "../distributed/elastic/train_script.html",
-    "elastic/generated/torch.distributed.run.config_from_args": "../../distributed/elastic/generated/torch.distributed.run.config_from_args.html",
-    "elastic/generated/torch.distributed.run.determine_local_world_size": "../../distributed/elastic/generated/torch.distributed.run.determine_local_world_size.html",
-    "elastic/generated/torch.distributed.run.main": "../../distributed/elastic/generated/torch.distributed.run.main.html",
-    "elastic/generated/torch.distributed.run.parse_args": "../../distributed/elastic/generated/torch.distributed.run.parse_args.html",
-    "elastic/generated/torch.distributed.run.parse_min_max_nnodes": "../../distributed/elastic/generated/torch.distributed.run.parse_min_max_nnodes.html",
-    "elastic/generated/torch.distributed.run.run": "../../distributed/elastic/generated/torch.distributed.run.run.html",
-    "elastic/generated/torch.distributed.run.run_script_path": "../../distributed/elastic/generated/torch.distributed.run.run_script_path.html",
+    "elastic/generated/torch.distributed.run.config_from_args": "../../generated/torch.distributed.run.config_from_args.html",
+    "elastic/generated/torch.distributed.run.determine_local_world_size": "../../generated/torch.distributed.run.determine_local_world_size.html",
+    "elastic/generated/torch.distributed.run.main": "../../generated/torch.distributed.run.main.html",
+    "elastic/generated/torch.distributed.run.parse_args": "../../generated/torch.distributed.run.parse_args.html",
+    "elastic/generated/torch.distributed.run.parse_min_max_nnodes": "../../generated/torch.distributed.run.parse_min_max_nnodes.html",
+    "elastic/generated/torch.distributed.run.run": "../../generated/torch.distributed.run.run.html",
+    "elastic/generated/torch.distributed.run.run_script_path": "../../generated/torch.distributed.run.run_script_path.html",
     "rpc/distributed_autograd": "../distributed/rpc/distributed_autograd.html",
     "rpc/rref": "../distributed/rpc/rref.html",
+    # Redirects for documents moved from source/ to source/mtia/
+    "mtia.memory": "mtia/memory.html",
+    "mtia.mtia_graph": "mtia/mtia_graph.html",
+    # Redirects for documents moved from source/ to source/utils/
+    "benchmark_utils": "utils/benchmark.html",
+    "checkpoint": "utils/checkpoint.html",
+    "cpp_extension": "utils/cpp_extension.html",
+    "data": "utils/data.html",
+    "deterministic": "utils/deterministic.html",
+    "jit_utils": "utils/jit.html",
+    "dlpack": "utils/dlpack.html",
+    "mobile_optimizer": "utils/mobile_optimizer.html",
+    "model_zoo": "utils/model_zoo.html",
+    "tensorboard": "utils/tensorboard.html",
+    "module_tracker": "utils/module_tracker.html",
+    # Redirects for autosummary pages moved from distributed/elastic/generated/ to generated/
+    "distributed/elastic/generated/torch.distributed.run.config_from_args": "../../../generated/torch.distributed.run.config_from_args.html",
+    "distributed/elastic/generated/torch.distributed.run.determine_local_world_size": "../../../generated/torch.distributed.run.determine_local_world_size.html",
+    "distributed/elastic/generated/torch.distributed.run.main": "../../../generated/torch.distributed.run.main.html",
+    "distributed/elastic/generated/torch.distributed.run.parse_args": "../../../generated/torch.distributed.run.parse_args.html",
+    "distributed/elastic/generated/torch.distributed.run.parse_min_max_nnodes": "../../../generated/torch.distributed.run.parse_min_max_nnodes.html",
+    "distributed/elastic/generated/torch.distributed.run.run": "../../../generated/torch.distributed.run.run.html",
+    "distributed/elastic/generated/torch.distributed.run.run_script_path": "../../../generated/torch.distributed.run.run_script_path.html",
 }
