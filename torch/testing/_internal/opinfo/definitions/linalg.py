@@ -32,6 +32,7 @@ from torch.testing._internal.common_dtype import (
     floating_types,
 )
 from torch.testing._internal.common_utils import (
+    getRocmVersion,
     GRADCHECK_NONDET_TOL,
     IS_ARM64,
     IS_LINUX,
@@ -2337,14 +2338,14 @@ op_db: list[OpInfo] = [
         supports_fwgrad_bwgrad=True,
         skips=(
             skipCPUIfNoLapack,
-            # ROCm returns incorrect complex results for the 64 x 64 batched samples.
+            # rocBLAS before ROCm 10.4 returns incorrect complex results for the 64 x 64 batched samples.
             DecorateInfo(
                 unittest.expectedFailure,
                 "TestCommon",
                 "test_noncontiguous_samples",
                 device_type="cuda",
                 dtypes=[torch.complex64],
-                active_if=TEST_WITH_ROCM,
+                active_if=TEST_WITH_ROCM and getRocmVersion() < (10, 4),
             ),
             DecorateInfo(
                 unittest.expectedFailure,
@@ -2352,7 +2353,7 @@ op_db: list[OpInfo] = [
                 "test_conj_view",
                 device_type="cuda",
                 dtypes=[torch.complex64],
-                active_if=TEST_WITH_ROCM,
+                active_if=TEST_WITH_ROCM and getRocmVersion() < (10, 4),
             ),
             DecorateInfo(
                 unittest.expectedFailure,
@@ -2360,7 +2361,7 @@ op_db: list[OpInfo] = [
                 "test_fn_grad",
                 device_type="cuda",
                 dtypes=[torch.complex128],
-                active_if=TEST_WITH_ROCM,
+                active_if=TEST_WITH_ROCM and getRocmVersion() < (10, 4),
             ),
             DecorateInfo(
                 unittest.expectedFailure,
@@ -2368,7 +2369,7 @@ op_db: list[OpInfo] = [
                 "test_fn_gradgrad",
                 device_type="cuda",
                 dtypes=[torch.complex128],
-                active_if=TEST_WITH_ROCM,
+                active_if=TEST_WITH_ROCM and getRocmVersion() < (10, 4),
             ),
             DecorateInfo(
                 unittest.expectedFailure,
@@ -2376,7 +2377,7 @@ op_db: list[OpInfo] = [
                 "test_fn_fwgrad_bwgrad",
                 device_type="cuda",
                 dtypes=[torch.complex128],
-                active_if=TEST_WITH_ROCM,
+                active_if=TEST_WITH_ROCM and getRocmVersion() < (10, 4),
             ),
         ),
         # linalg.solve_triangular cannot be batched over because of a call to out.copy_(result);

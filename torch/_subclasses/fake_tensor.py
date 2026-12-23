@@ -37,12 +37,16 @@ from torch._C._functorch import is_functorch_wrapped_tensor, is_legacy_batchedte
 from torch._custom_class_base import CustomClassBase
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._logging import dtrace_structured
-from torch._prims_common import make_contiguous_strides_for, suggest_memory_format
+from torch._prims_common import (
+    are_strides_like_channels_last_or_false,
+    make_contiguous_strides_for,
+)
 from torch._subclasses.meta_utils import (
     assert_eq,
     assert_metadata_eq,
     is_sparse_any,
     is_sparse_compressed,
+    is_sparse_compressed_layout,
     MetaConverter,
 )
 from torch._utils import _is_privateuse1_backend_available, render_call
@@ -134,6 +138,14 @@ _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS = frozenset(
 )
 
 
+# What SymNumberMemoDescriptor stores for all memos of a tensor when they are None.
+_EMPTY_MEMO_STATE = {
+    f"_{memo}_memo{suffix}": None
+    for memo in ("nonzero", "item", "unique", "unique_consecutive", "nested_int")
+    for suffix in ("", "_vc", "_epoch")
+}
+
+
 # Check if device type supports device index
 @functools.cache
 def _is_indexed_device_type(device_type: str) -> bool:
@@ -182,6 +194,9 @@ class IncrementRecursionCount:
 @dataclass
 class UnsupportedFakeTensorException(RuntimeError):
     reason: str
+    quantized_input: bool = dataclasses.field(
+        default=False, kw_only=True, repr=False, compare=False
+    )
 
 
 class FakeTensorDeviceMismatchError(RuntimeError):
@@ -1441,7 +1456,9 @@ class FakeTensorConverter:
             return maybe_memo
         # not yet supported in metatensors
         if t.is_quantized:
-            raise UnsupportedFakeTensorException("quantized nyi in meta tensors")
+            raise UnsupportedFakeTensorException(
+                "quantized nyi in meta tensors", quantized_input=True
+            )
         if type(t) is torch.nn.Parameter:
             if make_constant:
                 raise AssertionError("make_constant must be False for nn.Parameter")
@@ -2109,15 +2126,16 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
         _is_param: bool = False,
         **state: Unpack[_FakeTensorConstructorIgnoredState],
     ) -> Self:
-        state_dict = cast(dict[str, object], state)
-        for attr_name in _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS:
-            state_dict.pop(attr_name, None)
-        if state_dict:
-            unexpected = next(iter(state_dict))
-            raise TypeError(
-                "FakeTensor.__new__() got an unexpected keyword argument "
-                f"{unexpected!r}"
-            )
+        if state:
+            state_dict = cast(dict[str, object], state)
+            for attr_name in _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS:
+                state_dict.pop(attr_name, None)
+            if state_dict:
+                unexpected = next(iter(state_dict))
+                raise TypeError(
+                    "FakeTensor.__new__() got an unexpected keyword argument "
+                    f"{unexpected!r}"
+                )
 
         if isinstance(fake_mode_or_elem, FakeTensorMode):
             if fake_mode is not None and fake_mode is not fake_mode_or_elem:
@@ -2146,29 +2164,37 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
         if elem is None:
             raise TypeError("FakeTensor.__new__() missing required argument: 'elem'")
 
-        specified_devices = [
-            (name, FakeTensor._normalize_fake_device(torch.device(value)))
-            for name, value in (
-                ("device", device),
-                ("fake_device", fake_device),
-                ("_fake_device", _fake_device),
-            )
-            if value is not None
-        ]
-        if specified_devices:
-            first_name, resolved_device = specified_devices[0]
-            for name, candidate_device in specified_devices[1:]:
-                if resolved_device != candidate_device:
-                    raise ValueError(
-                        "FakeTensor.__new__() got conflicting device values: "
-                        f"{first_name}={resolved_device}, {name}={candidate_device}"
-                    )
-            device = resolved_device
+        if (
+            fake_device is None
+            and _fake_device is None
+            and type(device) is torch.device
+        ):
+            # No need to compare the three arguments if only this one is given.
+            device = FakeTensor._normalize_fake_device(device)
         else:
-            raise TypeError(
-                "FakeTensor.__new__() missing required argument: "
-                "'device' (or 'fake_device')"
-            )
+            specified_devices = [
+                (name, FakeTensor._normalize_fake_device(torch.device(value)))
+                for name, value in (
+                    ("device", device),
+                    ("fake_device", fake_device),
+                    ("_fake_device", _fake_device),
+                )
+                if value is not None
+            ]
+            if specified_devices:
+                first_name, resolved_device = specified_devices[0]
+                for name, candidate_device in specified_devices[1:]:
+                    if resolved_device != candidate_device:
+                        raise ValueError(
+                            "FakeTensor.__new__() got conflicting device values: "
+                            f"{first_name}={resolved_device}, {name}={candidate_device}"
+                        )
+                device = resolved_device
+            else:
+                raise TypeError(
+                    "FakeTensor.__new__() missing required argument: "
+                    "'device' (or 'fake_device')"
+                )
 
         if isinstance(fake_mode, CppFakeTensorMode):
             # Legacy FakeTensor(mode, ...) under a C++ mode: return a C++ fake.
@@ -2212,7 +2238,7 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
                 raise AssertionError(
                     "device.type must not be 'meta' when allow_meta is False"
                 )
-        self.fake_device = device
+        self._fake_device = device
         self.fake_mode = fake_mode
         self.constant = constant
         self.pytype = pytype
@@ -2220,11 +2246,8 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
         if is_python_fake_tensor(real_tensor):
             raise AssertionError("real_tensor must not be a FakeTensor")
         self.real_tensor = real_tensor
-        self.nonzero_memo = None
-        self.item_memo = None
-        self.unique_memo = None
-        self.unique_consecutive_memo = None
-        self.nested_int_memo = None
+        # The same as setting every memo to None, but much cheaper.
+        self.__dict__.update(_EMPTY_MEMO_STATE)
 
         if _is_param:
             self._is_param = _is_param
@@ -2555,9 +2578,14 @@ def extract_tensor_metadata(t: Tensor) -> TensorMetadata:
     """
     Extract the TensorMetadata of a tensor.
     """
-    # Read layout/sparseness once (hot-path Python properties on FakeTensor).
+    # This runs for every tensor argument of every cached FakeTensorMode op,
+    # and each property read costs a few hundred ns on a FakeTensor, so read
+    # each one once.
     layout = t.layout
-    _is_sparse_any: bool = is_sparse_any(t)
+    _is_sparse_any = layout is torch.sparse_coo or is_sparse_compressed_layout(layout)
+    is_sparse = t.is_sparse
+    shape = t.shape
+    stride = t.stride() if layout == torch.strided else ()
     # Don't call is_contiguous() on a Tensor which has symbolic sizes or things
     # will go badly (guards will be messed up?). suggest_memory_format walks
     # sizes and strides, which is symbolic arithmetic for such a tensor, so
@@ -2566,20 +2594,25 @@ def extract_tensor_metadata(t: Tensor) -> TensorMetadata:
     if t._has_symbolic_sizes_strides or _is_sparse_any:
         memory_format = None
     else:
-        memory_format = suggest_memory_format(t)
+        # suggest_memory_format(t), from the values already read.
+        memory_format = torch.contiguous_format
+        if layout == torch.strided and are_strides_like_channels_last_or_false(
+            shape, stride
+        ):
+            memory_format = (
+                torch.channels_last if len(shape) == 4 else torch.channels_last_3d
+            )
         if not t.is_contiguous(memory_format=memory_format):
             memory_format = None
 
-    storage_offset = t.storage_offset()
-
     return TensorMetadata(
         t.dtype,
-        t.shape,
-        t.stride() if layout == torch.strided else (),
+        shape,
+        stride,
         t.device,
         layout,
         memory_format,
-        storage_offset,
+        t.storage_offset(),
         # Only set storage_bytes for tensors that have storage (not sparse)
         t.untyped_storage().nbytes() if not _is_sparse_any else None,
         t.requires_grad,
@@ -2587,8 +2620,8 @@ def extract_tensor_metadata(t: Tensor) -> TensorMetadata:
         t.is_conj(),
         t.is_neg(),
         t.is_inference(),
-        t.is_sparse,
-        t.is_coalesced() if t.is_sparse else None,
+        is_sparse,
+        t.is_coalesced() if is_sparse else None,
         t.dense_dim() if _is_sparse_any else None,
         t.sparse_dim() if _is_sparse_any else None,
     )
@@ -3224,8 +3257,9 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
                     raise _BypassDispatchCache("not our fake")
                 if arg.constant is not None:
                     raise _BypassDispatchCache("constant attribute")
-                if is_sparse_any(arg):
-                    raise _BypassDispatchCache(f"{arg.layout} tensor")
+                layout = arg.layout
+                if layout is torch.sparse_coo or is_sparse_compressed_layout(layout):
+                    raise _BypassDispatchCache(f"{layout} tensor")
                 if arg.is_mkldnn:
                     raise _BypassDispatchCache("mkldnn tensor")
                 metadata = extract_tensor_metadata(arg)
@@ -3736,13 +3770,15 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
         kwargs: Mapping[str, object] = immutable_dict(),
     ) -> object:
         kwargs = kwargs or {}
-        with no_dispatch():
-            log.debug("%s %s %s", func, args, kwargs)
+        debug_logging = log.isEnabledFor(logging.DEBUG)
+        if debug_logging:
+            with no_dispatch():
+                log.debug("%s %s %s", func, args, kwargs)
 
         if func in _DISPATCH_META_HANDLERS:
             return _DISPATCH_META_HANDLERS[func](args)
 
-        if log.getEffectiveLevel() <= logging.DEBUG:
+        if debug_logging:
             log.debug(
                 "%sFakeTensorMode.__torch_dispatch__: %s", " " * RECURSION_COUNT, func
             )

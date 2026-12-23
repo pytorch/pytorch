@@ -79,6 +79,25 @@ log = logging.getLogger(__name__)
 static_input_logger = getArtifactLogger("torch._dynamo", "cudagraph_static_inputs")
 
 
+def _is_result_of_custom_autograd_fn(o: Tensor, grad_fn: Any) -> bool:
+    # Need to check for both custom cpp (CppFunction) and python (BackwardCFunction)
+    # autograd fns
+    if type(grad_fn).__name__ == "CppFunction" or isinstance(
+        grad_fn, torch.autograd.function.BackwardCFunction
+    ):
+        return True
+    # A view of a single-output custom Function's output, e.g.
+    # `Fn.apply(x).unsqueeze(0)`, has an ordinary view grad_fn, but autograd tags it
+    # IN_CUSTOM_FUNCTION. Honor the custom backward instead of regenerating it from
+    # the input as a plain alias. Outputs of a multi-output Function are tagged
+    # MULTI_OUTPUT_NODE and are not covered.
+    return (
+        o._is_view()
+        and torch._C._autograd._get_creation_meta(o)
+        == torch._C._autograd.CreationMeta.IN_CUSTOM_FUNCTION
+    )
+
+
 # Note [Tangents memory format]
 # We assume tangents memory format to be similar to corresponding output's memory_format.
 # The idea is that we are technically making a guess about the strides of our tangents,
@@ -517,21 +536,13 @@ def run_functionalized_fw_and_collect_metadata(
                 with FunctionalTensorMode():
                     grad_fn = o.grad_fn
 
-            is_result_of_custom_autograd_fn = False
-            # Need to check for both custom cpp (CppFunction) and python (BackwardCFunction)
-            # autograd fns
-            if type(grad_fn).__name__ == "CppFunction":
-                is_result_of_custom_autograd_fn = True
-            if isinstance(grad_fn, torch.autograd.function.BackwardCFunction):
-                is_result_of_custom_autograd_fn = True
-
             if not isinstance(o, Tensor):
                 output_type = OutputType.non_alias
                 base_idx = None
             elif (
                 curr_storage in inp_storage_refs
                 and grad_fn is not None
-                and is_result_of_custom_autograd_fn
+                and _is_result_of_custom_autograd_fn(o, grad_fn)
             ):
                 output_type = OutputType.custom_function_view
                 base_idx = None
@@ -764,6 +775,17 @@ from a multi-output view call"
                 # its base but has no grad_fn and does not participate in
                 # differentiation.
                 requires_grad_for_backward=requires_grad_for_backward,
+                # An in-place view on a fresh intermediate (e.g. t_()) is a
+                # non-view in eager. Functionalization turns it into a view.
+                # Only restore that metadata for a standalone output.
+                detach_in_forward=(
+                    output_type is OutputType.non_alias
+                    and isinstance(o, FunctionalTensor)
+                    and o._base is None
+                    and not functional_tensor_storage_changed
+                    and out_tensor_alias_counts[curr_storage] == 1
+                    and torch._functionalize_has_metadata_mutation(o.elem)
+                ),
                 replay_under_no_grad=(
                     output_type
                     in (
