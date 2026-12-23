@@ -19,7 +19,16 @@ _ONNX_DOMAIN = ""
 logger = logging.getLogger(__name__)
 
 
-def rename_inputs(model: ir.Model, new_names: Sequence[str]) -> None:
+def validate_names(new_names: Sequence[str], kind: str) -> None:
+    empty_indices = []
+    for i, name in enumerate(new_names):
+        if not name:
+            empty_indices.append(i)
+    if empty_indices:
+        raise ValueError(
+            f"{kind} names cannot be empty. Found empty names at indices: {empty_indices}"
+        )
+
     unique_names = frozenset(new_names)
     if len(unique_names) != len(new_names):
         seen = set()
@@ -28,24 +37,18 @@ def rename_inputs(model: ir.Model, new_names: Sequence[str]) -> None:
             if name in seen:
                 duplicates.append(name)
             seen.add(name)
-        raise ValueError(f"Input names cannot be duplicated: {duplicates}")
+        raise ValueError(f"{kind} names cannot be duplicated: {duplicates}")
 
+
+def rename_inputs(model: ir.Model, new_names: Sequence[str]) -> None:
+    validate_names(new_names, "Input")
     for input, new_name in zip(model.graph.inputs, new_names):
         input.metadata_props["pkg.torch.onnx.original_node_name"] = str(input.name)
         input.name = new_name
 
 
 def rename_outputs(model: ir.Model, new_names: Sequence[str]) -> None:
-    unique_names = frozenset(new_names)
-    if len(unique_names) != len(new_names):
-        seen = set()
-        duplicates = []
-        for name in new_names:
-            if name in seen:
-                duplicates.append(name)
-            seen.add(name)
-        raise ValueError(f"Output names cannot be duplicated: {duplicates}")
-
+    validate_names(new_names, "Output")
     for output, new_name in zip(model.graph.outputs, new_names):
         output.metadata_props["pkg.torch.onnx.original_node_name"] = str(output.name)
         output.name = new_name

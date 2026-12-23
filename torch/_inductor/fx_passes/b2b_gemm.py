@@ -97,16 +97,16 @@ b2b_gemm_left_template = TritonTemplate(
     for _ in range(num_o_block):
         c_mask = (offs_o[:, None] < O) & (offs_p[None, :] < P)
         c_ptrs = C + (offs_o[:, None] * stride_co + offs_p[None, :] * stride_cp)
-        c = tl.load(c_ptrs, mask=c_mask, other=0.0).to(tl.float32)  # BLOCK_SIZE_O * BLOCK_SIZE_P
+        c = tl.load(c_ptrs, mask=c_mask, other=0.0)  # BLOCK_SIZE_O * BLOCK_SIZE_P
         acc_ab = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_O), dtype=tl.float32)
         offs_n = tl.arange(0, BLOCK_SIZE_N)
         for __ in range(num_n_block):
             a_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
             a_ptrs = A + (offs_m[:, None] * stride_am + offs_n[None, :] * stride_an)
-            a = tl.load(a_ptrs, mask=a_mask, other=0.0).to(tl.float32)  # BLOCK_SIZE_M * BLOCK_SIZE_N
+            a = tl.load(a_ptrs, mask=a_mask, other=0.0)  # BLOCK_SIZE_M * BLOCK_SIZE_N
             b_mask = (offs_n[:, None] < N) & (offs_o[None, :] < O)
             b_ptrs = B + (offs_n[:, None] * stride_bn + offs_o[None, :] * stride_bo)
-            b = tl.load(b_ptrs, mask=b_mask, other=0.0).to(tl.float32)  # BLOCK_SIZE_N * BLOCK_SIZE_O
+            b = tl.load(b_ptrs, mask=b_mask, other=0.0)  # BLOCK_SIZE_N * BLOCK_SIZE_O
             acc_ab += tl.dot(a, b, out_dtype=tl.float32, input_precision=None if ALLOW_TF32_INNER else "ieee")
             offs_n += BLOCK_SIZE_N
         # apply the subgraph
@@ -115,7 +115,7 @@ b2b_gemm_left_template = TritonTemplate(
             output_name="post_subgraph_acc_ab",
             inner_mm="acc_ab"
         ) | indent_except_first(2) }}
-        acc += tl.dot(post_subgraph_acc_ab, c, out_dtype=tl.float32, input_precision=None if ALLOW_TF32_OUTER else "ieee")
+        acc += tl.dot(post_subgraph_acc_ab.to(C.dtype.element_ty), c, out_dtype=tl.float32, input_precision=None if ALLOW_TF32_OUTER else "ieee")
         offs_o += BLOCK_SIZE_O
 
     # store preparation
@@ -176,16 +176,16 @@ b2b_gemm_right_template = TritonTemplate(
     for _ in range(num_n_block):
         a_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
         a_ptrs = A + (offs_m[:, None] * stride_am + offs_n[None, :] * stride_an)
-        a = tl.load(a_ptrs, mask=a_mask, other=0.0).to(tl.float32)  # BLOCK_SIZE_M * BLOCK_SIZE_N
+        a = tl.load(a_ptrs, mask=a_mask, other=0.0)  # BLOCK_SIZE_M * BLOCK_SIZE_N
         acc_bc = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_P), dtype=tl.float32)
         offs_o = tl.arange(0, BLOCK_SIZE_O)
         for __ in range(num_o_block):
             b_mask = (offs_n[:, None] < N) & (offs_o[None, :] < O)
             b_ptrs = B + (offs_n[:, None] * stride_bn + offs_o[None, :] * stride_bo)
-            b = tl.load(b_ptrs, mask=b_mask, other=0.0).to(tl.float32)  # BLOCK_SIZE_N * BLOCK_SIZE_O
+            b = tl.load(b_ptrs, mask=b_mask, other=0.0)  # BLOCK_SIZE_N * BLOCK_SIZE_O
             c_mask = (offs_o[:, None] < O) & (offs_p[None, :] < P)
             c_ptrs = C + (offs_o[:, None] * stride_co + offs_p[None, :] * stride_cp)
-            c = tl.load(c_ptrs, mask=c_mask, other=0.0).to(tl.float32)  # BLOCK_SIZE_O * BLOCK_SIZE_P
+            c = tl.load(c_ptrs, mask=c_mask, other=0.0)  # BLOCK_SIZE_O * BLOCK_SIZE_P
             acc_bc += tl.dot(b, c, out_dtype=tl.float32, input_precision=None if ALLOW_TF32_INNER else "ieee")
             offs_o += BLOCK_SIZE_O
         # apply the subgraph
@@ -194,7 +194,7 @@ b2b_gemm_right_template = TritonTemplate(
             output_name="post_subgraph_acc_bc",
             inner_mm="acc_bc"
         ) | indent_except_first(2) }}
-        acc += tl.dot(a, post_subgraph_acc_bc, out_dtype=tl.float32, input_precision=None if ALLOW_TF32_OUTER else "ieee")
+        acc += tl.dot(a, post_subgraph_acc_bc.to(A.dtype.element_ty), out_dtype=tl.float32, input_precision=None if ALLOW_TF32_OUTER else "ieee")
         offs_n += BLOCK_SIZE_N
 
     # store preparation
@@ -382,7 +382,7 @@ def is_b2b_gemm_good_on(
     A, B, C = fake_tensors
     if any(is_bf16x9_matmul(t.device.type, t.dtype) for t in fake_tensors):
         return False
-    # The templates load operands as fp32 and accumulate in fp32.
+    # The templates accumulate in fp32 and accept only 16-bit or fp32 inputs.
     if any(t.dtype not in _B2B_GEMM_DTYPES for t in fake_tensors):
         return False
 

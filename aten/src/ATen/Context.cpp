@@ -609,11 +609,16 @@ at::LinalgBackend Context::linalgPreferredBackend() const {
 }
 
 void Context::setLinalgPreferredBackend(at::LinalgBackend b) {
-  linalg_preferred_backend = b;
   TORCH_CHECK((b != at::LinalgBackend::Cusolver) || hasCuSOLVER(),
       "Cannot set preferred backend to cuSOLVER if PyTorch has not been compiled with cuSOLVER.");
+#ifdef USE_ROCM
   TORCH_CHECK((b != at::LinalgBackend::Magma) || hasMAGMA(),
       "Cannot set preferred backend to MAGMA if PyTorch has not been compiled with MAGMA.");
+#endif
+  // CUDA builds don't link MAGMA: their linalg ops use cuSOLVER and custom kernels
+  // whatever the preferred backend, so MAGMA stays accepted (with the deprecation
+  // warning below) for code that still sets it.
+  linalg_preferred_backend = b;
   if (b != at::LinalgBackend::Default) {
     TORCH_WARN_ONCE(
       "torch.backends.cuda.preferred_linalg_library is an experimental feature. "

@@ -37,6 +37,7 @@ from torch.testing._internal.common_device_type import instantiate_device_type_t
 from torch.testing._internal.common_distributed import (
     MultiProcContinuousTest,
     MultiProcessTestCase,
+    requires_gloo,
     requires_nccl,
     requires_nccl_version,
     skip_if_lt_x_gpu,
@@ -56,6 +57,8 @@ from torch.testing._internal.common_utils import (
 )
 
 
+# NCCLCollConfig is a plain dataclass that loads no NCCL or CUDA library, so it
+# also works with RCCL on ROCm, from either NVIDIA's or RCCL's nccl4py.
 try:
     from nccl.core import NCCLCollConfig
 
@@ -63,16 +66,15 @@ try:
 except ImportError:
     HAS_NCCL_COLL_CONFIG = False
 
-TEST_NCCL4PY = HAS_NCCL_COLL_CONFIG and not torch.version.hip
-requires_nccl4py = unittest.skipUnless(TEST_NCCL4PY, "requires nccl4py 0.5+ and CUDA")
+requires_nccl4py = unittest.skipUnless(HAS_NCCL_COLL_CONFIG, "requires nccl4py 0.5+")
 requires_nccl4py_on_cuda = unittest.skipUnless(
     HAS_NCCL_COLL_CONFIG or torch.version.hip, "requires nccl4py 0.5+ on CUDA"
 )
 
 
 def coll_config(**kwargs):
-    """NCCLCollConfig on CUDA; the equivalent dict on ROCm, which has no nccl4py."""
-    return NCCLCollConfig(**kwargs) if TEST_NCCL4PY else kwargs
+    """NCCLCollConfig if nccl4py is installed, else the equivalent dict."""
+    return NCCLCollConfig(**kwargs) if HAS_NCCL_COLL_CONFIG else kwargs
 
 
 @instantiate_parametrized_tests
@@ -771,6 +773,28 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
             torch.cuda.synchronize(self.device)
             self.assertTrue(work.is_completed())
 
+    @requires_nccl()
+    @requires_gloo()
+    @skip_if_lt_x_gpu(2)
+    def test_cpu_only_subgroup(self) -> None:
+        self.assertIsNotNone(dist.group.WORLD.bound_device_id)
+        pg = dist.new_group(backend="cpu:gloo")
+        self.assertIsNone(pg.bound_device_id)
+        t = torch.ones(4)
+        dist.all_reduce(t, group=pg)
+        dist.barrier(group=pg)
+        self.assertEqual(t, torch.full((4,), float(self.world_size)))
+        dist.destroy_process_group(pg)
+
+    @requires_nccl()
+    @requires_gloo()
+    @skip_if_lt_x_gpu(2)
+    def test_cpu_only_subgroup_explicit_device_id(self) -> None:
+        with self.assertRaisesRegex(
+            RuntimeError, "No backend type associated with device type cuda"
+        ):
+            dist.new_group(backend="cpu:gloo", device_id=self.device)
+
 
 @instantiate_parametrized_tests
 class ProcessGroupNCCL2WorkLifetimeTest(MultiProcessTestCase):
@@ -936,7 +960,6 @@ def _key_accepted() -> Iterator[None]:
         raise
 
 
-@unittest.skipIf(TEST_WITH_ROCM, "ncclSetEncryption is not supported on ROCm")
 @requires_nccl_version((2, 32, 3), "Need NCCL 2.32.3+ for ncclSetEncryption")
 class ProcessGroupNCCL2EncryptionTest(MultiProcessTestCase):
     """The key is process-global, so each test needs fresh workers."""
@@ -2760,10 +2783,6 @@ class ProcessGroupNCCL2MemPoolNoWindowTest(MultiProcContinuousTest):
         super()._init_pg(rank, world_size, rdvz_file)
 
     @requires_nccl_version((2, 28), "Need NCCL 2.28+ for NCCL_WIN_ENABLE")
-    @unittest.skipIf(
-        torch.version.hip is not None,
-        "RCCL window registration succeeds with NCCL_WIN_ENABLE=0",
-    )
     @skip_if_lt_x_gpu(2)
     def test_register_mem_pool_symmetric_later_allocation_raises(self) -> None:
         dist.all_reduce(torch.zeros(1, device=self.device))

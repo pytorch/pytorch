@@ -585,7 +585,8 @@ def should_pad(
 def get_do_bench(device_type: str) -> Callable[[Callable[[], Any]], float]:
     # A device *type*, not the operand's torch.device: benchmarking's
     # _normalize_gpu_device_type collapses any torch.device to its type. The
-    # Inductor/TorchProfiler benchmarkers honor it (L2 flush buffer and events);
+    # Inductor/TorchProfiler benchmarkers honor it (flush buffer, and timing events
+    # or profiler activities);
     # TritonBenchmarker ignores device_type (not in its triton_do_bench
     # signature), so Triton timings are taken on the process's active device:
     # per-index benchmarking stays a caller-side concern here too.
