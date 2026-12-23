@@ -50,8 +50,8 @@ from torch._native.utils.capability import _arch_ok as _cutedsl_arch_ok
 from torch.testing._internal.common_nn import NNTestCase, NewModuleTest, CriterionTest, \
     module_tests, criterion_tests, loss_reference_fns, _create_basic_net, \
     ctcloss_reference, get_new_module_tests, single_batch_reference_fn, _test_bfloat16_ops, _test_module_empty_input
-from torch.testing._internal.common_device_type import dtypesIfMPS, instantiate_device_type_tests, dtypes, \
-    dtypesIfCUDA, precisionOverride, onlyCUDA, onlyCPU, onlyAccelerator, \
+from torch.testing._internal.common_device_type import dtypesIfMPS, dtypesIfXPU, instantiate_device_type_tests, dtypes, \
+    dtypesIfCUDA, precisionOverride, onlyCUDA, onlyCPU, onlyAccelerator, onlyOn, \
     skipCUDAIf, skipCUDAIfMiopen, skipCUDAIfNoCudnn, skipCUDAIfNotRocm, largeMPSBufferTest, skipMPS, \
     onlyNativeDeviceTypes, deviceCountAtLeast, largeTensorTest, expectedFailureMeta, \
     expectedFailureMPS, skipMeta, get_all_device_types, skipCUDAIfNoSparseGeneric, toleranceOverride, tol
@@ -7834,7 +7834,12 @@ class TestNNDeviceType(NNTestCase):
             Y_cpu = layer_norm(X.cpu())
             self.assertEqual(Y_cpu, Y, rtol=0, atol=1e-5)
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
+    # https://github.com/intel/torch-xpu-ops/issues/5535
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda p: 'xpu' in p['device'] and p['dtype'] == torch.float32 and p['width'] == 244,
+    )
     @dtypes(torch.float32, torch.bfloat16, torch.float16)
     @parametrize_test("width", [11, 12, 16, 24, 244, 384, 1536])
     def test_LayerNorm_constant_input_is_exactly_zero(self, device, dtype, width):
@@ -11496,6 +11501,7 @@ class TestNNDeviceType(NNTestCase):
     @onlyAccelerator
     @dtypes(torch.half)
     @dtypesIfCUDA(torch.half, torch.bfloat16)
+    @dtypesIfXPU(torch.half, torch.bfloat16)
     def test_softmax_half_to_float_matches_half(self, device, dtype):
         input = torch.randn((4, 1025), generator=torch.Generator().manual_seed(10), dtype=torch.float32)
         input = (input * 4).to(device=device, dtype=dtype)
@@ -11838,7 +11844,81 @@ class TestNNDeviceType(NNTestCase):
         helper((32, 64, 16, 16), (32, 8, 8, 2), False)
         helper((32, 64, 16, 16, 16), (32, 8, 8, 8, 3), False)
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
+    @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
+    def test_softmax_forward_vectorized_rows(self, device, dtype):
+        # Row widths around the gfx1250 vectorized register path: rows that take
+        # 8-byte vectors (row bytes a multiple of 8 but not 16) or none, and the
+        # largest rows it holds for softmax (2048 vectors) and log_softmax (4096
+        # vectors) with 8- and 16-byte vectors, and one vector past them, on
+        # 16-byte aligned, 8-byte aligned and misaligned base pointers (for
+        # float64 the last two are the same layout, and only 16-byte vectors
+        # apply). The reference is computed on the CPU in float64. log_softmax
+        # takes the path with more than 2 rows per CU.
+        props = torch.get_device_module(device).get_device_properties(device)
+        # XPU reports its compute units as xe_core_count
+        rows = 2 * getattr(props, "multi_processor_count", getattr(props, "xe_core_count", 0)) + 1
+        offset_8b = 8 // torch.empty(0, dtype=dtype).element_size()
+        for cols in (3000, 3002, 3004, 4096, 4098, 8188, 8192, 8194, 8196, 8200, 16380, 16384, 16388, 16392, 32768, 32776):
+            x = torch.randn(rows * cols + offset_8b, device=device, dtype=dtype)
+            for name, inp in (
+                ("aligned", x[: rows * cols].view(rows, cols)),
+                ("misaligned", x[1 : 1 + rows * cols].view(rows, cols)),
+                ("8-byte aligned", x[offset_8b : offset_8b + rows * cols].view(rows, cols)),
+            ):
+                for fn in (torch.softmax, torch.log_softmax):
+                    expected = fn(inp.cpu().double(), -1).to(dtype)
+                    self.assertEqual(fn(inp, -1).cpu(), expected, msg=f"{fn.__name__} {name} {cols}")
+
+    @onlyOn(["cuda", "xpu"])
+    @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
+    def test_softmax_forward_vectorized_rows_sum(self, device, dtype):
+        # Each row of softmax, and the exponentials of each row of log_softmax,
+        # sums to 1. A vector of k elements left out of a row's sum-exp scales
+        # the row by about 1 + k / cols, which the elementwise check cannot
+        # resolve in fp16 and bf16, so the row sums are compared with those of
+        # the float64 reference rounded to dtype (1 up to the rounding of each
+        # element), averaged over the rows: within half the mean element. In
+        # fp16 and bf16 the rounding of a whole row can tip one way, so a single
+        # row can be off by a few mean elements; the average over the rows is
+        # not. Inputs uniform in [0, 1) give every element at least 0.58 of the
+        # mean and every vector at least 2 (fp32, fp64) or 4 (fp16, bf16)
+        # elements. Widths: just past the persistent softmax limits
+        # (2048 elements, 8192 bytes), and the vector and size edges of the
+        # path, with more than 2 rows per CU (log_softmax). Rows 0-4: all -inf,
+        # one NaN, one +inf, first half -inf, all -inf but the last element.
+        props = torch.get_device_module(device).get_device_properties(device)
+        # XPU reports its compute units as xe_core_count
+        rows = 2 * getattr(props, "multi_processor_count", getattr(props, "xe_core_count", 0)) + 1
+        elem_size = torch.empty(0, dtype=dtype).element_size()
+        for cols in (1025, 1026, 1028, 2049, 2050, 2052, 2056, 3000, 3004, 4098, 8192, 8194, 16388, 32768):
+            x = torch.rand(rows, cols).to(dtype)
+            x[0] = -math.inf
+            x[1, -1] = math.nan
+            x[2, 0] = math.inf
+            x[3, : cols // 2] = -math.inf
+            x[4, :-1] = -math.inf
+            for offset in sorted({0, 1, 8 // elem_size}):
+                inp = torch.empty(rows * cols + offset, device=device, dtype=dtype)[offset:].view(rows, cols)
+                inp.copy_(x)
+                for fn in (torch.softmax, torch.log_softmax):
+                    msg = f"{fn.__name__} offset {offset} {cols}"
+                    out = fn(inp, -1).cpu()
+                    expected = fn(x.double(), -1).to(dtype)
+                    self.assertEqual(out, expected, msg=msg)
+                    out, expected = out.double(), expected.double()
+                    if fn is torch.log_softmax:
+                        out, expected = out.exp(), expected.exp()
+                    finite = expected.sum(-1).isfinite()
+                    err = (out.sum(-1) - expected.sum(-1))[finite].mean().item() * cols
+                    self.assertLessEqual(abs(err), 0.5, msg=msg)
+
+    @onlyOn(["cuda", "xpu"])
+    # https://github.com/intel/torch-xpu-ops/issues/6162
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda p: torch.device(p['device']).type == 'xpu' and p['dtype'] in (torch.half, torch.bfloat16),
+    )
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("mode", [0, 2])
     @parametrize_test("input_requires_grad", [False, True])
@@ -11864,7 +11944,12 @@ class TestNNDeviceType(NNTestCase):
             else:
                 self.assertIsNone(grad_input)
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
+    # https://github.com/intel/torch-xpu-ops/issues/6162
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda p: torch.device(p['device']).type == 'xpu' and p['dtype'] in (torch.half, torch.bfloat16),
+    )
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("case,padding_mode", [
         ("cancel_overflow", 0), ("scale_before_round", 0), ("clipped", 1),
@@ -11918,7 +12003,12 @@ class TestNNDeviceType(NNTestCase):
             else:
                 self.assertIsNone(grad_input)
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
+    # https://github.com/intel/torch-xpu-ops/issues/6162
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda p: 'xpu' in p['device'] and p['dtype'] in (torch.half, torch.bfloat16),
+    )
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("input_requires_grad", [False, True])
     @parametrize_test("axis", [0, 1])
@@ -11943,7 +12033,22 @@ class TestNNDeviceType(NNTestCase):
             else:
                 self.assertIsNone(grad_input)
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
+    # https://github.com/intel/torch-xpu-ops/issues/6162
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda p: torch.device(p['device']).type == 'xpu' and p['dtype'] == torch.bfloat16 and p['mode'] == 2,
+    )
+    # https://github.com/intel/torch-xpu-ops/issues/6162
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda p: 'xpu' in p['device'] and p['dtype'] == torch.bfloat16 and (p['mode'], p['padding_mode']) == (0, 0),
+    )
+    # https://github.com/intel/torch-xpu-ops/issues/6162
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda p: 'xpu' in p['device'] and p['dtype'] == torch.half and (p['mode'], p['padding_mode']) == (2, 0),
+    )
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("mode", [0, 1, 2])
     @parametrize_test("padding_mode", [0, 1, 2])
@@ -13083,7 +13188,7 @@ class TestNNDeviceType(NNTestCase):
                 self.assertTrue(bool(d_input.isfinite().all()))
                 self.assertEqual(d_input, reference[0])
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
     @dtypes(torch.float, torch.double)
     def test_grid_sample_expanded_axis_beyond_int_range(self, device, dtype):
         # A size-1 input expanded along one spatial axis to 2**31 + 1 elements
@@ -13119,9 +13224,9 @@ class TestNNDeviceType(NNTestCase):
                     actual_grid = bw(grad_output_cpu.to(device), inp, grid_cpu.to(device), *tail)[1]
                     self.assertEqual(actual_grid.cpu(), expected_grid)
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
     @largeTensorTest(lambda self, device, mode, input_requires_grad:
-                     (20 if input_requires_grad else 10) * 1024**3, device="cuda")
+                     (20 if input_requires_grad else 10) * 1024**3)
     # Nearest grid-gradient-only calls are left out: their grid gradient is
     # zero and the kernel reads no input, so no large offset is exercised.
     @parametrize_test("mode,input_requires_grad", [(0, False), (0, True), (1, True)])
@@ -13166,9 +13271,9 @@ class TestNNDeviceType(NNTestCase):
         expected[1][..., 2] *= (depth - 1) / 4
         self.assertEqual(actual[1].cpu(), expected[1])
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
     @largeTensorTest(lambda self, device, mode, input_requires_grad:
-                     (20 if input_requires_grad else 10) * 1024**3, device="cuda")
+                     (20 if input_requires_grad else 10) * 1024**3)
     # Nearest grid-gradient-only calls are left out: their grid gradient is
     # zero and the kernel reads no input, so no large offset is exercised.
     @parametrize_test("mode,input_requires_grad",
@@ -14129,7 +14234,6 @@ class TestNNDeviceType(NNTestCase):
                 F.nll_loss(x, t, weight=weight)
 
     @onlyAccelerator
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/5565")
     def test_nll_loss_1d_input_backward(self, device):
         # For 1D (no batch dim) input aten.nll_loss_backward uses only target[0].
         # The MPS Metal kernel used to dispatch target.numel() threads, reading
@@ -14568,7 +14672,7 @@ class TestNNDeviceType(NNTestCase):
         if reduction != "none":
             self.assertTrue(torch.allclose(logits.grad.cpu(), logits_cpu.grad, rtol=rtol, atol=atol))
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
     @dtypes(torch.half, torch.bfloat16)
     def test_cross_entropy_autocast_computes_in_float(self, device, dtype):
         x = (torch.randn(64, 1000, device=device) * 4).to(dtype).requires_grad_()
@@ -15290,7 +15394,7 @@ class TestNNDeviceType(NNTestCase):
 
         atol = 1e-5
         rtol = 1e-7
-        if torch.device(device).type == "cuda":
+        if torch.device(device).type in ("cuda", "xpu"):
             atol = 1e-3
             rtol = 1e-2
 
@@ -15411,7 +15515,7 @@ class TestNNDeviceType(NNTestCase):
             # NestedTensor is only supported for the fast path
             # currently, which won't be used if training.
             if (batch_first and not training and
-                    ('cuda' in str(device) or 'cpu' in str(device)) and not TEST_WITH_CROSSREF):
+                    torch.device(device).type in ("cuda", "xpu", "cpu") and not TEST_WITH_CROSSREF):
                 @skipIfCppFakeTensor("no nested tensor support")
                 def _test_nested():
                     encoder_input[0][-1] = torch.zeros_like(encoder_input[0][1])
@@ -15447,7 +15551,7 @@ class TestNNDeviceType(NNTestCase):
                         result[0][-1], device=device, dtype=dtype
                     )
                     self.assertEqual(tuple(result.shape), tuple(ref_output.shape))
-                    if 'cuda' in device:
+                    if torch.device(device).type in ("cuda", "xpu"):
                         if dtype == torch.float:
                             atol = 2e-4
                             rtol = 4e-3
@@ -17890,7 +17994,8 @@ class TestNNDeviceType(NNTestCase):
         res_cpu = torch.nn.functional.ctc_loss(inp.cpu(), target, input_lengths, target_lengths, reduction='none')
         self.assertEqual(res_cpu, res_gpu, atol=1e-3, rtol=0)
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6259")
     @dtypes(torch.float, torch.double)
     @parametrize_test("case", [
         subtest(((40, 5, 4), [5, 8, 16, 12, 12], [40] * 5, False, False, False), name="small_path"),
@@ -18012,7 +18117,6 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(m(inp)[0].cpu(), out_expected[0], atol=1e-4, rtol=5e-3)
 
     @skipMPS
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/5509")
     def test_RNN_input_size_zero(self, device):
         for module in (nn.RNN, nn.LSTM, nn.GRU):
             input = torch.zeros((5, 0, 3), device=device)
@@ -19537,69 +19641,6 @@ class TestNNCUDA(NNTestCase):
             opts._adjust(128, 4096, 50000, torch.float16, torch.device(device)).acc_dtype,
             torch.float32 if major >= 7 else torch.float16,
         )
-
-    @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
-    def test_softmax_forward_vectorized_rows(self, device, dtype):
-        # Row widths around the gfx1250 vectorized register path: rows that take
-        # 8-byte vectors (row bytes a multiple of 8 but not 16) or none, and the
-        # largest rows it holds for softmax (2048 vectors) and log_softmax (4096
-        # vectors) with 8- and 16-byte vectors, and one vector past them, on
-        # 16-byte aligned, 8-byte aligned and misaligned base pointers (for
-        # float64 the last two are the same layout, and only 16-byte vectors
-        # apply). The reference is computed on the CPU in float64. log_softmax
-        # takes the path with more than 2 rows per CU.
-        rows = 2 * torch.cuda.get_device_properties(device).multi_processor_count + 1
-        offset_8b = 8 // torch.empty(0, dtype=dtype).element_size()
-        for cols in (3000, 3002, 3004, 4096, 4098, 8188, 8192, 8194, 8196, 8200, 16380, 16384, 16388, 16392, 32768, 32776):
-            x = torch.randn(rows * cols + offset_8b, device=device, dtype=dtype)
-            for name, inp in (
-                ("aligned", x[: rows * cols].view(rows, cols)),
-                ("misaligned", x[1 : 1 + rows * cols].view(rows, cols)),
-                ("8-byte aligned", x[offset_8b : offset_8b + rows * cols].view(rows, cols)),
-            ):
-                for fn in (torch.softmax, torch.log_softmax):
-                    expected = fn(inp.cpu().double(), -1).to(dtype)
-                    self.assertEqual(fn(inp, -1).cpu(), expected, msg=f"{fn.__name__} {name} {cols}")
-
-    @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
-    def test_softmax_forward_vectorized_rows_sum(self, device, dtype):
-        # Each row of softmax, and the exponentials of each row of log_softmax,
-        # sums to 1. A vector of k elements left out of a row's sum-exp scales
-        # the row by about 1 + k / cols, which the elementwise check cannot
-        # resolve in fp16 and bf16, so the row sums are compared with those of
-        # the float64 reference rounded to dtype (1 up to the rounding of each
-        # element), averaged over the rows: within half the mean element. In
-        # fp16 and bf16 the rounding of a whole row can tip one way, so a single
-        # row can be off by a few mean elements; the average over the rows is
-        # not. Inputs uniform in [0, 1) give every element at least 0.58 of the
-        # mean and every vector at least 2 (fp32, fp64) or 4 (fp16, bf16)
-        # elements. Widths: just past the persistent softmax limits
-        # (2048 elements, 8192 bytes), and the vector and size edges of the
-        # path, with more than 2 rows per CU (log_softmax). Rows 0-4: all -inf,
-        # one NaN, one +inf, first half -inf, all -inf but the last element.
-        rows = 2 * torch.cuda.get_device_properties(device).multi_processor_count + 1
-        elem_size = torch.empty(0, dtype=dtype).element_size()
-        for cols in (1025, 1026, 1028, 2049, 2050, 2052, 2056, 3000, 3004, 4098, 8192, 8194, 16388, 32768):
-            x = torch.rand(rows, cols).to(dtype)
-            x[0] = -math.inf
-            x[1, -1] = math.nan
-            x[2, 0] = math.inf
-            x[3, : cols // 2] = -math.inf
-            x[4, :-1] = -math.inf
-            for offset in sorted({0, 1, 8 // elem_size}):
-                inp = torch.empty(rows * cols + offset, device=device, dtype=dtype)[offset:].view(rows, cols)
-                inp.copy_(x)
-                for fn in (torch.softmax, torch.log_softmax):
-                    msg = f"{fn.__name__} offset {offset} {cols}"
-                    out = fn(inp, -1).cpu()
-                    expected = fn(x.double(), -1).to(dtype)
-                    self.assertEqual(out, expected, msg=msg)
-                    out, expected = out.double(), expected.double()
-                    if fn is torch.log_softmax:
-                        out, expected = out.exp(), expected.exp()
-                    finite = expected.sum(-1).isfinite()
-                    err = (out.sum(-1) - expected.sum(-1))[finite].mean().item() * cols
-                    self.assertLessEqual(abs(err), 0.5, msg=msg)
 
     def test_batch_norm_gather_stats_invalid_shapes(self, device):
         # Regression test for https://github.com/pytorch/pytorch/issues/189828.
