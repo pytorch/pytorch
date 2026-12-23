@@ -46,6 +46,7 @@ except ImportError:
 from torch._inductor import config
 from torch._inductor.heuristics.triton_codegen.reduction import (
     _match_target_block_product,
+    ReductionHeuristic,
     ROCmReductionHeuristic,
     XPUReductionHeuristic,
 )
@@ -1047,6 +1048,559 @@ class TestTritonHeuristics(TestCase):
 
         self.assertEqual(configs("*bf16"), configs("*fp32"))
 
+    def test_prepare_reduction_autotune_hook_and_strict_options(self):
+        from torch._inductor.runtime import triton_heuristics
+        from torch.utils._triton import has_triton_reduction_ordering
+
+        if not has_triton_reduction_ordering():
+            self.skipTest("Triton does not expose ReductionOrdering")
+
+        fake_dev = DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=132,
+            cc=90,
+            major=9,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=2048,
+            max_threads_per_block=1024,
+            warp_size=32,
+        )
+        seen = []
+        extra_cfg = triton.Config(
+            {"XBLOCK": 4, "R0_BLOCK": 64}, num_warps=4, num_stages=1
+        )
+
+        class FakePlugin(triton_heuristics.CachingAutotunerPlugin):
+            @classmethod
+            def prepare_reduction_autotune(
+                cls,
+                fn,
+                *,
+                size_hints,
+                configs,
+                inductor_meta,
+                triton_meta,
+                heuristic_type,
+            ):
+                seen.append(
+                    (
+                        fn.__name__,
+                        heuristic_type,
+                        len(configs),
+                        inductor_meta.get("has_welford"),
+                    )
+                )
+                return [*configs, extra_cfg], {
+                    **inductor_meta,
+                    "reduction_order_strict": True,
+                }
+
+        @triton.jit
+        def dummy_red(x_ptr, XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr):
+            pass
+
+        self.addCleanup(dummy_red.fn.__globals__.pop, "REDUCTION_ORDER", None)
+        dummy_red.fn.__globals__["REDUCTION_ORDER"] = tl.constexpr(None)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_filename = f"{tmpdir}/dummy_red.py"
+            with patch.object(
+                triton_heuristics,
+                "incremental_autotune_plugin",
+                return_value=FakePlugin,
+            ):
+                dec = triton_heuristics.reduction(
+                    size_hints={"x": 1024, "r0_": 64},
+                    reduction_hint=ReductionHint.INNER,
+                    triton_meta={"device": fake_dev, "signature": {"x_ptr": "*fp32"}},
+                    filename=tmp_filename,
+                    inductor_meta={
+                        "per_kernel_reduction_order": True,
+                        "has_welford": False,
+                    },
+                )
+                tuner = dec(dummy_red)
+                self.assertEqual(
+                    seen, [("dummy_red", HeuristicType.REDUCTION, 1, False)]
+                )
+                self.assertTrue(tuner.inductor_meta.get("reduction_order_strict"))
+                self.assertIn(extra_cfg, tuner.configs)
+                opts = tuner._create_compile_options(
+                    extra_cfg, {"num_warps": 4, "num_stages": 1, "debug": False}
+                )
+                self.assertFalse(opts["enable_fp_fusion"])
+
+            # Mix-order (RSPLIT_SIZE) skips the hook.
+            seen.clear()
+            with patch.object(
+                triton_heuristics,
+                "incremental_autotune_plugin",
+                return_value=FakePlugin,
+            ):
+                dec = triton_heuristics.reduction(
+                    size_hints={"x": 1024, "r0_": 64},
+                    reduction_hint=ReductionHint.INNER,
+                    triton_meta={"device": fake_dev, "signature": {"x_ptr": "*fp32"}},
+                    filename=tmp_filename,
+                    inductor_meta={
+                        "per_kernel_reduction_order": True,
+                        "RSPLIT_SIZE": 4,
+                    },
+                )
+                tuner = dec(dummy_red)
+                self.assertEqual(seen, [])
+                self.assertNotIn("reduction_order_strict", tuner.inductor_meta)
+
+            # In-tree determinism filter still reduces hook output to 1 config.
+            seen.clear()
+            with patch.object(
+                triton_heuristics,
+                "incremental_autotune_plugin",
+                return_value=FakePlugin,
+            ):
+                dec = triton_heuristics.reduction(
+                    size_hints={"x": 1024, "r0_": 64},
+                    reduction_hint=ReductionHint.INNER,
+                    triton_meta={"device": fake_dev, "signature": {"x_ptr": "*fp32"}},
+                    filename=tmp_filename,
+                    inductor_meta={
+                        "per_kernel_reduction_order": True,
+                        "deterministic": True,
+                    },
+                )
+                tuner = dec(dummy_red)
+                self.assertEqual(len(seen), 1)
+                self.assertEqual(len(tuner.configs), 1)
+
+            # strict_reduction_rblock assertion still rejects a mismatched R0_BLOCK.
+            class BadRBlockPlugin(triton_heuristics.CachingAutotunerPlugin):
+                @classmethod
+                def prepare_reduction_autotune(
+                    cls, fn, *, configs, inductor_meta, **kw
+                ):
+                    bad = triton.Config(
+                        {"XBLOCK": 4, "R0_BLOCK": 32}, num_warps=4, num_stages=1
+                    )
+                    return [*configs, bad], inductor_meta
+
+            dummy_red.fn.__globals__["REDUCTION_ORDER"] = tl.constexpr(None)
+            with patch.object(
+                triton_heuristics,
+                "incremental_autotune_plugin",
+                return_value=BadRBlockPlugin,
+            ):
+                dec = triton_heuristics.reduction(
+                    size_hints={"x": 1024, "r0_": 64},
+                    reduction_hint=ReductionHint.INNER,
+                    triton_meta={"device": fake_dev, "signature": {"x_ptr": "*fp32"}},
+                    filename=tmp_filename,
+                    inductor_meta={
+                        "per_kernel_reduction_order": True,
+                        "strict_reduction_rblock": 64,
+                    },
+                )
+                with self.assertRaisesRegex(
+                    AssertionError, "strict reduction requires its planned R0_BLOCK"
+                ):
+                    dec(dummy_red)
+
+            dummy_red.fn.__globals__["REDUCTION_ORDER"] = tl.constexpr(None)
+
+            # Combo kernels (combo_grid_meta / size_hints=None) skip the hook
+            # cleanly even with deterministic=True and XBLOCK_0-keyed configs.
+            seen.clear()
+            combo_cfgs = [
+                triton.Config({"XBLOCK_0": 16, "R0_BLOCK_0": 64}, num_warps=4),
+                triton.Config({"XBLOCK_0": 32, "R0_BLOCK_0": 64}, num_warps=4),
+            ]
+            with patch.object(
+                triton_heuristics,
+                "incremental_autotune_plugin",
+                return_value=FakePlugin,
+            ):
+                dec = cached_autotune(
+                    None,
+                    combo_cfgs,
+                    triton_meta={"device": fake_dev, "signature": {"x_ptr": "*fp32"}},
+                    heuristic_type=HeuristicType.REDUCTION,
+                    filename=tmp_filename,
+                    inductor_meta={
+                        "per_kernel_reduction_order": True,
+                        "combo_grid_meta": {"num_subkernels": 1},
+                        "deterministic": True,
+                    },
+                )
+                tuner = dec(dummy_red)
+                self.assertEqual(seen, [])
+                self.assertNotIn("reduction_order_strict", tuner.inductor_meta)
+                # Also verify combo_grid_meta guard when size_hints is non-None.
+                dec_shared = cached_autotune(
+                    {"x": 64, "r0_": 4096},
+                    [triton.Config({"XBLOCK": 16, "R0_BLOCK": 64}, num_warps=4)],
+                    triton_meta={"device": fake_dev, "signature": {"x_ptr": "*fp32"}},
+                    heuristic_type=HeuristicType.REDUCTION,
+                    filename=tmp_filename,
+                    inductor_meta={
+                        "per_kernel_reduction_order": True,
+                        "combo_grid_meta": {"num_subkernels": 1},
+                    },
+                )
+                tuner_shared = dec_shared(dummy_red)
+                self.assertEqual(seen, [])
+                self.assertNotIn("reduction_order_strict", tuner_shared.inductor_meta)
+
+            # Core keeps input InductorMeta keys intact and blocks unauthorized
+            # declared InductorMeta injections while allowing writable/private keys.
+            class MaliciousMetaPlugin(CachingAutotunerPlugin):
+                @classmethod
+                def prepare_reduction_autotune(
+                    cls,
+                    fn,
+                    *,
+                    size_hints,
+                    configs,
+                    inductor_meta,
+                    triton_meta,
+                    heuristic_type,
+                ):
+                    return configs, {
+                        **inductor_meta,
+                        "persistent_reduction": True,
+                        "RSPLIT_SIZE": 4,
+                        "combo_grid_meta": {"num_subkernels": 2},
+                        "dynamic_scale_rblock": False,
+                        "reduction_order_strict": True,
+                        "plugin_custom_tag": "ok",
+                    }
+
+            dummy_meta_fn = types.SimpleNamespace(
+                __name__="dummy_meta_fn",
+                __globals__={"REDUCTION_ORDER": tl.constexpr(None)},
+            )
+            _, guarded_meta = triton_heuristics._apply_reduction_autotune_hook(
+                MaliciousMetaPlugin,
+                dummy_meta_fn,
+                size_hints={"x": 64, "r0_": 4096},
+                configs=[triton.Config({"XBLOCK": 16, "R0_BLOCK": 64}, num_warps=4)],
+                inductor_meta={
+                    "per_kernel_reduction_order": True,
+                    "persistent_reduction": False,
+                    "dynamic_scale_rblock": True,
+                },
+                triton_meta={"device": fake_dev, "signature": {"x_ptr": "*fp32"}},
+                heuristic_type=HeuristicType.REDUCTION,
+            )
+            self.assertFalse(guarded_meta["persistent_reduction"])
+            self.assertNotIn("RSPLIT_SIZE", guarded_meta)
+            self.assertNotIn("combo_grid_meta", guarded_meta)
+            self.assertFalse(guarded_meta["dynamic_scale_rblock"])
+            self.assertTrue(guarded_meta["reduction_order_strict"])
+            self.assertEqual(guarded_meta["plugin_custom_tag"], "ok")
+
+            # Core sets a renamed REDUCTION_ORDER_<kernel> global when
+            # reduction_order_strict=True, and rejects setting it without the tag.
+            fake_fn = types.SimpleNamespace(
+                __name__="k0",
+                src="tl.sum(x, 0, reduction_ordering=REDUCTION_ORDER_k0)",
+                __globals__={"REDUCTION_ORDER_k0": tl.constexpr(None)},
+                fn=types.SimpleNamespace(__globals__={}),
+            )
+            triton_heuristics._sync_strict_reduction_order_global(fake_fn, True)
+            self.assertEqual(
+                fake_fn.__globals__["REDUCTION_ORDER_k0"].value,
+                tl.ReductionOrdering.INNER_TREE,
+            )
+            with self.assertRaisesRegex(
+                AssertionError, "without reduction_order_strict=True"
+            ):
+                triton_heuristics._sync_strict_reduction_order_global(fake_fn, False)
+            missing_fn = types.SimpleNamespace(__name__="k1", __globals__={})
+            with self.assertRaisesRegex(AssertionError, "requires REDUCTION_ORDER"):
+                triton_heuristics._sync_strict_reduction_order_global(missing_fn, True)
+
+    def test_per_kernel_reduction_order_codegen(self):
+        from torch._inductor.codegen import triton as tcg
+        from torch._inductor.runtime import triton_helpers
+        from torch._inductor.utils import IndentedBuffer
+
+        code = IndentedBuffer()
+        with config.patch({"triton.per_kernel_reduction_order": False}):
+            self.assertEqual(
+                tcg.ordered_reduction_call("triton_helpers.max2", ["tmp0"], 1),
+                "triton_helpers.max2(tmp0, 1)",
+            )
+            self.assertEqual(tcg.reduction_order_twin(), ("", ""))
+            tcg.reduction_order_module_default(code)
+            self.assertEqual(code.getvalue(), "")
+        order = "reduction_ordering=REDUCTION_ORDER"
+        cases = [
+            ("tl.sum", ["tmp0"], f"tl.sum(tmp0, 1, {order})"),
+            (
+                "triton_helpers.max_with_index",
+                ["v", "i"],
+                f"tl.reduce((v, i), 1, triton_helpers.maximum_with_index, {order})",
+            ),
+            (
+                "triton_helpers.welford",
+                ["m", "m2", "w"],
+                f"tl.reduce((m, m2, w), 1, triton_helpers.welford_combine, {order})",
+            ),
+            (
+                "triton_helpers.min_with_first_index",
+                ["v", "i"],
+                "triton_helpers.min_with_first_index_ordered(v, i, 1, REDUCTION_ORDER)",
+            ),
+            ("tl.xor_sum", ["tmp0"], "tl.xor_sum(tmp0, 1)"),
+        ]
+        with (
+            config.patch({"triton.per_kernel_reduction_order": True}),
+            patch.object(tcg, "has_triton_reduction_ordering", return_value=True),
+        ):
+            for fn, args, expected in cases:
+                self.assertEqual(tcg.ordered_reduction_call(fn, args, 1), expected)
+            tcg.reduction_order_module_default(code)
+            self.assertEqual(
+                code.getvalue().strip(), "REDUCTION_ORDER = tl.constexpr(None)"
+            )
+        for name in [
+            *tcg._ORDERED_COMBINE.values(),
+            *(f"{n}_ordered" for n in tcg._ORDERED_TWINS),
+            "triton_helpers.online_softmax_reduce_ordered",
+            "triton_helpers.online_softmax_reduce_scalar_combine_ordered",
+        ]:
+            self.assertTrue(hasattr(triton_helpers, name.split(".", 1)[1]), name)
+
+    def test_per_kernel_reduction_order_covers_float_reductions(self):
+        from torch._inductor.codegen import triton as tcg
+        from torch._inductor.codegen.triton import get_triton_reduction_function
+
+        for strict_signed_zero in (False, True):
+            with config.patch(strict_signed_zero=strict_signed_zero):
+                for rtype in ("sum", "prod", "max", "min", "fmax", "any"):
+                    fn = get_triton_reduction_function(rtype)
+                    self.assertTrue(fn == "tl.sum" or fn in tcg._ORDERED_COMBINE, fn)
+        self.assertEqual(get_triton_reduction_function("xor_sum"), "tl.xor_sum")
+        for helper in ("max_with_index", "min_with_index", "welford"):
+            self.assertIn(f"triton_helpers.{helper}", tcg._ORDERED_COMBINE)
+
+    def test_reduction_order_reaches_triton(self):
+        import runpy
+        import textwrap
+
+        from torch._inductor.codecache import PyCodeCache
+        from torch.utils._triton import has_triton_reduction_ordering
+
+        if not has_triton_reduction_ordering():
+            self.skipTest("Triton does not expose ReductionOrdering")
+        src = textwrap.dedent(
+            """
+            import triton
+            import triton.language as tl
+            from torch._inductor.runtime import triton_helpers
+            REDUCTION_ORDER = tl.constexpr(None)
+
+
+            @triton.jit
+            def triton_red_fused_9(in_ptr0, out_ptr0, R0_BLOCK: tl.constexpr):
+                i = tl.arange(0, R0_BLOCK)
+                x = tl.load(in_ptr0 + i)
+                s = tl.sum(x, 0, reduction_ordering=REDUCTION_ORDER)
+                m = tl.reduce(x, 0, triton_helpers.maximum, reduction_ordering=REDUCTION_ORDER)
+                w0, w1, w2 = tl.reduce(
+                    (x, x, x), 0, triton_helpers.welford_combine,
+                    reduction_ordering=REDUCTION_ORDER)
+                v, j = triton_helpers.max_with_first_index_ordered(x, i, 0, REDUCTION_ORDER)
+                a, b = triton_helpers.online_softmax_reduce_ordered(
+                    x, x, 0, False, False, REDUCTION_ORDER)
+                c, d = triton_helpers.online_softmax_reduce_scalar_combine_ordered(
+                    a, b, x, i < R0_BLOCK, 0, False, True, REDUCTION_ORDER)
+                tl.store(out_ptr0, s + m + w0 + v + j.to(tl.float32) + c + d)
+            """
+        )
+        mod = PyCodeCache.load(src)
+        default = mod.triton_red_fused_9
+        strict = runpy.run_path(mod.__file__)["triton_red_fused_9"]
+        strict.__globals__["REDUCTION_ORDER"] = tl.constexpr(
+            tl.ReductionOrdering.INNER_TREE
+        )
+        # Identical source and filename: only REDUCTION_ORDER differs in cache_key.
+        self.assertNotEqual(default.cache_key, strict.cache_key)
+        try:
+            from triton._C.libtriton import ir
+            from triton.backends.compiler import GPUTarget
+            from triton.compiler.compiler import ASTSource, make_backend
+
+            target = GPUTarget("cuda", 100, 32)
+            backend = make_backend(target)
+            options = backend.parse_options({})
+        except (ImportError, RuntimeError) as e:
+            self.skipTest(f"no Triton CUDA backend: {e}")
+
+        sig = {"in_ptr0": "*fp32", "out_ptr0": "*fp32", "R0_BLOCK": "constexpr"}
+        irs = []
+        for fn in (strict, default):
+            ctx = ir.context()
+            ir.load_dialects(ctx)
+            backend.load_dialects(ctx)
+            irs.append(
+                str(
+                    ASTSource(fn, sig, {"R0_BLOCK": 128}).make_ir(
+                        target,
+                        options,
+                        backend.get_codegen_implementation(options),
+                        backend.get_module_map(),
+                        ctx,
+                    )
+                )
+            )
+
+        # Structural check: every float (f32) tt.reduce in strict IR carries
+        # inner_tree (>= 6 unique ops regardless of helper deduplication);
+        # integer index reductions stay unordered, and default IR has 0.
+        import re
+
+        float_reduces = [
+            m.group(0)
+            for m in re.finditer(
+                r'"tt\.reduce"[^\n]*\n(?:[^\n]*\n)*?[^\n]*tt\.reduce\.return[^\n]*',
+                irs[0],
+            )
+            if "f32" in m.group(0).splitlines()[-1]
+        ]
+        self.assertGreaterEqual(len(float_reduces), 6, irs[0])
+        self.assertTrue(
+            all('"inner_tree"' in block.splitlines()[0] for block in float_reduces),
+            irs[0],
+        )
+        self.assertNotIn("inner_tree", irs[1])
+
+    @skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
+    def test_per_kernel_reduction_order_compile_matches_eager(self):
+        from torch._inductor.runtime import triton_heuristics
+        from torch._inductor.runtime.triton_heuristics import CachingAutotunerPlugin
+        from torch._inductor.utils import run_and_get_code
+        from torch.utils._triton import has_triton_reduction_ordering
+
+        if not has_triton_reduction_ordering():
+            self.skipTest("Triton does not expose ReductionOrdering")
+
+        def float_reductions(x, p_in):
+            s = x.sum(dim=-1)
+            p = p_in.prod(dim=-1)
+            mx = x.max(dim=-1).values
+            mn = x.min(dim=-1).values
+            var, mean = torch.var_mean(x, dim=-1)
+            return s, p, mx, mn, var, mean
+
+        # Separate from Welford so R=8192 hits the scalar-accumulator path
+        # (online_softmax_reduce_scalar_combine_ordered and scalar argreduce).
+        def softmax_and_argreduce(x):
+            return torch.softmax(x, dim=-1), x.argmax(dim=-1), x.argmin(dim=-1)
+
+        def any_reduction(b):
+            return b.any(dim=-1)
+
+        torch.manual_seed(0)
+        all_code = []
+        r8192_sm_code = ""
+        for r in (64, 4096, 8192):
+            x = torch.randn(32, r, device=GPU_TYPE, dtype=torch.float32)
+            # Keep product magnitudes O(1) even at R=8192 so prod check is non-trivial.
+            p_in = 1.0 + (torch.rand(32, r, device=GPU_TYPE) - 0.5) * (2.0 / r)
+            b = torch.zeros(32, r, device=GPU_TYPE, dtype=torch.bool)
+            b[::2, r // 2] = True
+
+            expected = float_reductions(x, p_in)
+            expected_sm = softmax_and_argreduce(x)
+            expected_any = any_reduction(b)
+            torch._dynamo.reset()
+            with config.patch(
+                {
+                    "triton.per_kernel_reduction_order": True,
+                    "force_disable_caches": True,
+                }
+            ):
+                actual, code = run_and_get_code(
+                    torch.compile(float_reductions), x, p_in
+                )
+                actual_sm, sm_code = run_and_get_code(
+                    torch.compile(softmax_and_argreduce), x
+                )
+                actual_any, any_code = run_and_get_code(torch.compile(any_reduction), b)
+            self.assertEqual(actual, expected, atol=1e-4, rtol=1e-4)
+            self.assertEqual(actual_sm, expected_sm)
+            self.assertEqual(actual_any, expected_any)
+            if r == 8192:
+                r8192_sm_code = "\n".join(sm_code)
+            all_code.extend(code + sm_code + any_code)
+
+        joined = "\n".join(all_code)
+        self.assertRegex(joined, r"REDUCTION_ORDER\w* = tl\.constexpr\(None\)")
+        self.assertIn("_prod_accumulate, reduction_ordering=REDUCTION_ORDER", joined)
+        self.assertIn("welford_combine, reduction_ordering=REDUCTION_ORDER", joined)
+        self.assertIn("online_softmax_reduce_ordered(", joined)
+        if (
+            GPU_TYPE == "cuda"
+            and torch.version.hip is None
+            and config.triton.scalar_accumulators
+        ):
+            self.assertIn(
+                "online_softmax_reduce_scalar_combine_ordered(", r8192_sm_code
+            )
+            self.assertIn("max_with_first_index_ordered(", r8192_sm_code)
+            self.assertIn("min_with_first_index_ordered(", r8192_sm_code)
+
+        # Also compile and execute in strict INNER_TREE mode via the plugin hook
+        # (compile_threads=1 so the patch applies in-process during compilation).
+        strict_calls = []
+
+        class StrictCompilePlugin(CachingAutotunerPlugin):
+            @classmethod
+            def prepare_reduction_autotune(
+                cls,
+                fn,
+                *,
+                size_hints,
+                configs,
+                inductor_meta,
+                triton_meta,
+                heuristic_type,
+            ):
+                strict_calls.append(fn.__name__)
+                return configs, {**inductor_meta, "reduction_order_strict": True}
+
+        for r in (64, 8192):
+            x = torch.randn(32, r, device=GPU_TYPE, dtype=torch.float32)
+            p_in = 1.0 + (torch.rand(32, r, device=GPU_TYPE) - 0.5) * (2.0 / r)
+            b = torch.zeros(32, r, device=GPU_TYPE, dtype=torch.bool)
+            b[::2, r // 2] = True
+            expected = float_reductions(x, p_in)
+            expected_sm = softmax_and_argreduce(x)
+            expected_any = any_reduction(b)
+            torch._dynamo.reset()
+            with (
+                config.patch(
+                    {
+                        "triton.per_kernel_reduction_order": True,
+                        "force_disable_caches": True,
+                        "compile_threads": 1,
+                    }
+                ),
+                patch.object(
+                    triton_heuristics,
+                    "incremental_autotune_plugin",
+                    return_value=StrictCompilePlugin,
+                ),
+            ):
+                actual = torch.compile(float_reductions)(x, p_in)
+                actual_sm = torch.compile(softmax_and_argreduce)(x)
+                actual_any = torch.compile(any_reduction)(b)
+            self.assertEqual(actual, expected, atol=1e-4, rtol=1e-4)
+            self.assertEqual(actual_sm, expected_sm)
+            self.assertEqual(actual_any, expected_any)
+        self.assertGreater(len(strict_calls), 0)
+
     def test_reduction_min_block_preserves_tile_product(self):
         cfg = _enforce_reduction_config_block_minimums(
             [triton.Config({"XBLOCK": 64, "R0_BLOCK": 1024})],
@@ -1373,6 +1927,407 @@ class TestTritonHeuristics(TestCase):
         self.assertNotIn((4, 8), config_values(13, 2, 1, max_autotune=False))
         self.assertNotIn((8, 4), config_values(2, 2, 2, max_autotune=False))
         self.assertNotIn((4, 8), config_values(14, 3, 4))
+
+    def test_persistent_reduction_deterministic_config_selection(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/207862:
+        # Under deterministic mode, non-INNER persistent reductions on non-HIP
+        # devices order XBLOCK before num_warps so clamped num_warps buckets
+        # neither collapse to XBLOCK=1 nor select suboptimal narrow tiles.
+        cuda_dev = self._fake_cuda_device_properties()
+        cuda_triton_meta = {"device": cuda_dev}
+
+        # Behavioral invariant: across non-INNER hints, rnumel values, and
+        # max_autotune settings, CUDA persistent reductions select the
+        # second-largest distinct XBLOCK (never XBLOCK=1 when >=2 XBLOCK>1
+        # candidates exist) and clean up the temporary persistent_reduction key.
+        for det_key in ("deterministic", "are_deterministic_algorithms_enabled"):
+            for hint in (
+                ReductionHint.DEFAULT,
+                ReductionHint.OUTER,
+                ReductionHint.OUTER_TINY,
+            ):
+                for max_autotune in (False, True):
+                    for rnumel in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024):
+                        with self.subTest(
+                            det_key=det_key,
+                            hint=hint,
+                            max_autotune=max_autotune,
+                            rnumel=rnumel,
+                        ):
+                            size_hints = {"x": 4194304, "r0_": rnumel}
+                            base_meta = {
+                                "num_load": 1,
+                                "num_store": 1,
+                                "num_reduction": 1,
+                                "max_autotune": max_autotune,
+                                "has_loadstore_with_contiguous_rdim": True,
+                                det_key: True,
+                            }
+                            raw_configs = _persistent_reduction_configs(
+                                size_hints=size_hints,
+                                reduction_hint=hint,
+                                inductor_meta=dict(base_meta),
+                                triton_meta=cuda_triton_meta,
+                            )
+                            meta = dict(base_meta)
+                            filtered = triton_heuristics.persistent_reduction(
+                                size_hints=size_hints,
+                                reduction_hint=hint,
+                                triton_meta=cuda_triton_meta,
+                                inductor_meta=meta,
+                                return_configs=True,
+                            )
+                            self.assertEqual(len(filtered), 1)
+                            self.assertNotIn("persistent_reduction", meta)
+                            distinct_x = sorted(
+                                {c.kwargs["XBLOCK"] for c in raw_configs}
+                            )
+                            expected_x = (
+                                distinct_x[-2]
+                                if len(distinct_x) >= 2
+                                else distinct_x[0]
+                            )
+                            self.assertEqual(filtered[0].kwargs["XBLOCK"], expected_x)
+                            if sum(1 for x in distinct_x if x > 1) >= 2:
+                                self.assertGreater(filtered[0].kwargs["XBLOCK"], 1)
+
+        # Spot-check key CUDA DEFAULT shapes from #207862 (r=8/32/128 improve;
+        # {1, 8} two-element list at r=256 keeps second-largest XBLOCK=1).
+        for rnumel, expected_xblock, expected_warps in [
+            (8, 32, 2),
+            (32, 32, 8),
+            (128, 8, 8),
+            (256, 1, 2),
+        ]:
+            with self.subTest(spot_check="cuda_default", rnumel=rnumel):
+                configs = triton_heuristics.persistent_reduction(
+                    size_hints={"x": 4194304, "r0_": rnumel},
+                    reduction_hint=ReductionHint.DEFAULT,
+                    triton_meta=cuda_triton_meta,
+                    inductor_meta={
+                        "num_load": 1,
+                        "num_store": 1,
+                        "num_reduction": 1,
+                        "has_loadstore_with_contiguous_rdim": True,
+                        "deterministic": True,
+                    },
+                    return_configs=True,
+                )
+                self.assertEqual(len(configs), 1)
+                self.assertEqual(configs[0].kwargs["XBLOCK"], expected_xblock)
+                self.assertEqual(configs[0].num_warps, expected_warps)
+
+        # INNER persistent reductions keep the existing num_warps-first order.
+        for rnumel in (32, 128, 256):
+            with self.subTest(hint="INNER", rnumel=rnumel):
+                size_hints = {"x": 4194304, "r0_": rnumel}
+                base_meta = {
+                    "reduction_hint": ReductionHint.INNER,
+                    "num_load": 1,
+                    "num_store": 1,
+                    "num_reduction": 1,
+                    "has_loadstore_with_contiguous_rdim": True,
+                    "deterministic": True,
+                }
+                raw = _persistent_reduction_configs(
+                    size_hints=size_hints,
+                    reduction_hint=ReductionHint.INNER,
+                    inductor_meta=dict(base_meta),
+                    triton_meta=cuda_triton_meta,
+                )
+                filtered = triton_heuristics.persistent_reduction(
+                    size_hints=size_hints,
+                    reduction_hint=ReductionHint.INNER,
+                    triton_meta=cuda_triton_meta,
+                    inductor_meta=dict(base_meta),
+                    return_configs=True,
+                )
+                baseline = triton_heuristics.filter_reduction_configs_for_determinism(
+                    {**base_meta, "persistent_reduction": False},
+                    raw,
+                    device_props=cuda_dev,
+                )
+                self.assertEqual(filtered[0].kwargs, baseline[0].kwargs)
+                self.assertEqual(filtered[0].num_warps, baseline[0].num_warps)
+
+        # ROCm/HIP persistent reductions keep the existing num_warps-first order
+        # across DEFAULT and INNER many-load shapes.
+        rocm_dev = self._fake_rocm_device_properties()
+        rocm_triton_meta = {"device": rocm_dev}
+        rocm_heuristic = ROCmReductionHeuristic()
+        for hint, num_load, rnumels in [
+            (ReductionHint.DEFAULT, 1, (1, 4, 8, 16, 32, 64, 128, 256, 512, 1024)),
+            (ReductionHint.INNER, 8, (256, 512)),
+        ]:
+            for rnumel in rnumels:
+                with self.subTest(
+                    backend="rocm", hint=hint, num_load=num_load, rnumel=rnumel
+                ):
+                    base_meta = {
+                        "reduction_hint": hint,
+                        "num_load": num_load,
+                        "has_loadstore_with_contiguous_rdim": True,
+                        "deterministic": True,
+                    }
+                    raw = rocm_heuristic.get_persistent_configs(
+                        size_hints={"x": 4194304, "r0_": rnumel},
+                        reduction_hint=hint,
+                        inductor_meta=base_meta,
+                        triton_meta=rocm_triton_meta,
+                    )
+                    filtered = (
+                        triton_heuristics.filter_reduction_configs_for_determinism(
+                            {**base_meta, "persistent_reduction": True},
+                            raw,
+                            device_props=rocm_dev,
+                        )
+                    )
+                    baseline = (
+                        triton_heuristics.filter_reduction_configs_for_determinism(
+                            {**base_meta, "persistent_reduction": False},
+                            raw,
+                            device_props=rocm_dev,
+                        )
+                    )
+                    self.assertEqual(len(filtered), 1)
+                    self.assertEqual(filtered[0].kwargs, baseline[0].kwargs)
+                    self.assertEqual(filtered[0].num_warps, baseline[0].num_warps)
+
+        # Persistent cooperative_reduction with RSPLIT avoids XBLOCK=1 on CUDA
+        # while keeping num_warps-first on ROCm.
+        cuda_coop_dev = cuda_dev._replace(multi_processor_count=256)
+        cuda_coop_meta = {
+            "reduction_hint": ReductionHint.DEFAULT,
+            "persistent_reduction": True,
+            "has_loadstore_with_contiguous_rdim": True,
+            "deterministic": True,
+        }
+        cuda_coop_raw = ReductionHeuristic().get_cooperative_configs(
+            size_hints={"x": 64, "r0_": 128},
+            reduction_hint=ReductionHint.DEFAULT,
+            inductor_meta=cuda_coop_meta,
+            triton_meta={"device": cuda_coop_dev},
+        )
+        cuda_coop_picked = triton_heuristics.filter_reduction_configs_for_determinism(
+            cuda_coop_meta, cuda_coop_raw, device_props=cuda_coop_dev
+        )
+        self.assertEqual(len(cuda_coop_picked), 1)
+        self.assertEqual(cuda_coop_picked[0].kwargs["RSPLIT"], 4)
+        self.assertEqual(cuda_coop_picked[0].kwargs["XBLOCK"], 8)
+        self.assertEqual(cuda_coop_picked[0].num_warps, 2)
+
+        rocm_coop_dev = rocm_dev._replace(multi_processor_count=108)
+        rocm_coop_meta = dict(cuda_coop_meta)
+        rocm_coop_raw = rocm_heuristic.get_cooperative_configs(
+            size_hints={"x": 16, "r0_": 512},
+            reduction_hint=ReductionHint.DEFAULT,
+            inductor_meta=rocm_coop_meta,
+            triton_meta={"device": rocm_coop_dev},
+        )
+        rocm_coop_picked = triton_heuristics.filter_reduction_configs_for_determinism(
+            rocm_coop_meta, rocm_coop_raw, device_props=rocm_coop_dev
+        )
+        rocm_coop_baseline = triton_heuristics.filter_reduction_configs_for_determinism(
+            {**rocm_coop_meta, "persistent_reduction": False},
+            rocm_coop_raw,
+            device_props=rocm_coop_dev,
+        )
+        self.assertEqual(rocm_coop_picked[0].kwargs, rocm_coop_baseline[0].kwargs)
+        self.assertEqual(rocm_coop_picked[0].num_warps, rocm_coop_baseline[0].num_warps)
+
+    @skipIfRocm
+    def test_blackwell_huge_x_inner_deterministic_selection(self):
+        # Blackwell huge_x_inner (ReductionHint.INNER) preserves intentional (1, 1).
+        bw_dev = self._fake_cuda_device_properties()._replace(major=10, cc=100)
+        configs = triton_heuristics.persistent_reduction(
+            size_hints={"x": 1048576, "r0_": 128},
+            reduction_hint=ReductionHint.INNER,
+            triton_meta={"device": bw_dev},
+            inductor_meta={
+                "max_autotune": True,
+                "num_load": 18,
+                "num_store": 22,
+                "num_reduction": 11,
+                "has_loadstore_with_contiguous_rdim": True,
+                "deterministic": True,
+            },
+            return_configs=True,
+        )
+        self.assertEqual(len(configs), 1)
+        self.assertEqual(configs[0].kwargs["XBLOCK"], 1)
+        self.assertEqual(configs[0].num_warps, 1)
+
+    def test_filter_reduction_configs_for_determinism_tie_breaking(self):
+        cuda_dev = self._fake_cuda_device_properties()
+        rocm_dev = self._fake_rocm_device_properties()
+        xpu_dev = cuda_dev._replace(type="xpu")
+
+        persistent_meta = {
+            "deterministic": True,
+            "persistent_reduction": True,
+            "reduction_hint": ReductionHint.DEFAULT,
+            "has_loadstore_with_contiguous_rdim": True,
+        }
+
+        # Candidate lists where XBLOCK-first and num_warps-first disagree:
+        # - r32_like: num_warps-first collapses to (1, 2); XBLOCK-first picks (32, 8).
+        # - r8_like:  num_warps-first picks (8, 2);        XBLOCK-first picks (32, 2).
+        # - tied_x:   XBLOCK-first picks X=8, then 2nd-largest num_warps=2 -> (8, 2).
+        r32_like = [
+            triton.Config({"XBLOCK": 1}, num_warps=2),
+            triton.Config({"XBLOCK": 8}, num_warps=2),
+            triton.Config({"XBLOCK": 32}, num_warps=8),
+            triton.Config({"XBLOCK": 128}, num_warps=8),
+        ]
+        r8_like = [
+            triton.Config({"XBLOCK": 1}, num_warps=2),
+            triton.Config({"XBLOCK": 8}, num_warps=2),
+            triton.Config({"XBLOCK": 32}, num_warps=2),
+            triton.Config({"XBLOCK": 128}, num_warps=8),
+        ]
+        tied_x_cfgs = [
+            triton.Config({"XBLOCK": 1}, num_warps=2),
+            triton.Config({"XBLOCK": 8}, num_warps=2),
+            triton.Config({"XBLOCK": 8}, num_warps=8),
+            triton.Config({"XBLOCK": 32}, num_warps=8),
+        ]
+
+        # Non-INNER persistent reductions on non-HIP devices (CUDA, XPU) order
+        # XBLOCK before num_warps.
+        for dev in (cuda_dev, xpu_dev):
+            for cfgs, exp_x, exp_w in [
+                (r32_like, 32, 8),
+                (r8_like, 32, 2),
+                (tied_x_cfgs, 8, 2),
+            ]:
+                (picked,) = triton_heuristics.filter_reduction_configs_for_determinism(
+                    persistent_meta, cfgs, device_props=dev
+                )
+                self.assertEqual(
+                    (picked.kwargs["XBLOCK"], picked.num_warps), (exp_x, exp_w)
+                )
+
+        # Two-element {1, k} list keeps second-largest XBLOCK=1.
+        two_elem = [
+            triton.Config({"XBLOCK": 1}, num_warps=2),
+            triton.Config({"XBLOCK": 8}, num_warps=8),
+        ]
+        (picked_two,) = triton_heuristics.filter_reduction_configs_for_determinism(
+            persistent_meta, two_elem, device_props=cuda_dev
+        )
+        self.assertEqual((picked_two.kwargs["XBLOCK"], picked_two.num_warps), (1, 2))
+
+        # INNER hint keeps num_warps before XBLOCK.
+        inner_meta = {**persistent_meta, "reduction_hint": ReductionHint.INNER}
+        for cfgs, exp_x, exp_w in [
+            (r32_like, 1, 2),
+            (r8_like, 8, 2),
+            (
+                [
+                    triton.Config({"XBLOCK": 1}, num_warps=2),
+                    triton.Config({"XBLOCK": 8}, num_warps=2),
+                    triton.Config({"XBLOCK": 32}, num_warps=2),
+                    triton.Config({"XBLOCK": 1}, num_warps=1),
+                ],
+                1,
+                1,
+            ),
+        ]:
+            (picked_inner,) = (
+                triton_heuristics.filter_reduction_configs_for_determinism(
+                    inner_meta, cfgs, device_props=cuda_dev
+                )
+            )
+            self.assertEqual(
+                (picked_inner.kwargs["XBLOCK"], picked_inner.num_warps), (exp_x, exp_w)
+            )
+
+        # Non-persistent reductions keep num_warps before XBLOCK even if
+        # configs omit R0_BLOCK (persistence must be explicit via inductor_meta).
+        for non_persistent_meta in (
+            {
+                "deterministic": True,
+                "reduction_hint": ReductionHint.DEFAULT,
+                "has_loadstore_with_contiguous_rdim": True,
+            },
+            {**persistent_meta, "persistent_reduction": False},
+        ):
+            (p_r32,) = triton_heuristics.filter_reduction_configs_for_determinism(
+                non_persistent_meta, r32_like, device_props=cuda_dev
+            )
+            (p_r8,) = triton_heuristics.filter_reduction_configs_for_determinism(
+                non_persistent_meta, r8_like, device_props=cuda_dev
+            )
+            self.assertEqual((p_r32.kwargs["XBLOCK"], p_r32.num_warps), (1, 2))
+            self.assertEqual((p_r8.kwargs["XBLOCK"], p_r8.num_warps), (8, 2))
+
+        # HIP/ROCm keeps num_warps before XBLOCK across all HIP detection paths:
+        # device_props.type == "hip", inductor_meta["is_hip"], and torch.version.hip.
+        for label, meta, dev, hip_patch in [
+            ("device_props_hip", persistent_meta, rocm_dev, None),
+            ("inductor_meta_is_hip", {**persistent_meta, "is_hip": True}, None, None),
+            (
+                "inductor_meta_is_hip_with_props",
+                {**persistent_meta, "is_hip": True},
+                cuda_dev,
+                None,
+            ),
+            ("torch_version_hip", persistent_meta, None, "6.0.0"),
+        ]:
+            with self.subTest(hip_case=label):
+                ctx = (
+                    patch.object(torch.version, "hip", hip_patch)
+                    if hip_patch is not None
+                    else contextlib.nullcontext()
+                )
+                with ctx:
+                    (p_r32,) = (
+                        triton_heuristics.filter_reduction_configs_for_determinism(
+                            meta, r32_like, device_props=dev
+                        )
+                    )
+                    (p_r8,) = (
+                        triton_heuristics.filter_reduction_configs_for_determinism(
+                            meta, r8_like, device_props=dev
+                        )
+                    )
+                    self.assertEqual((p_r32.kwargs["XBLOCK"], p_r32.num_warps), (1, 2))
+                    self.assertEqual((p_r8.kwargs["XBLOCK"], p_r8.num_warps), (8, 2))
+
+        # Non-persistent configs with R0_BLOCK keep R0_BLOCK -> num_warps -> XBLOCK,
+        # and non-contiguous rdim still filters out XBLOCK=1 before tie-breaking.
+        non_persistent_cfgs = [
+            triton.Config({"XBLOCK": 64, "R0_BLOCK": 4}, num_warps=8),
+            triton.Config({"XBLOCK": 1, "R0_BLOCK": 64}, num_warps=2),
+            triton.Config({"XBLOCK": 8, "R0_BLOCK": 64}, num_warps=2),
+            triton.Config({"XBLOCK": 32, "R0_BLOCK": 64}, num_warps=8),
+            triton.Config({"XBLOCK": 64, "R0_BLOCK": 128}, num_warps=8),
+        ]
+        non_persistent_meta = {
+            "deterministic": True,
+            "reduction_hint": ReductionHint.DEFAULT,
+            "has_loadstore_with_contiguous_rdim": True,
+        }
+        (picked_non_persistent,) = (
+            triton_heuristics.filter_reduction_configs_for_determinism(
+                non_persistent_meta, non_persistent_cfgs, device_props=cuda_dev
+            )
+        )
+        self.assertEqual(picked_non_persistent.kwargs["R0_BLOCK"], 64)
+        self.assertEqual(picked_non_persistent.num_warps, 2)
+        self.assertEqual(picked_non_persistent.kwargs["XBLOCK"], 1)
+
+        non_contig_meta = {
+            **non_persistent_meta,
+            "has_loadstore_with_contiguous_rdim": False,
+        }
+        (picked_non_contig,) = (
+            triton_heuristics.filter_reduction_configs_for_determinism(
+                non_contig_meta, non_persistent_cfgs, device_props=cuda_dev
+            )
+        )
+        self.assertEqual(picked_non_contig.kwargs["R0_BLOCK"], 64)
+        self.assertEqual(picked_non_contig.kwargs["XBLOCK"], 8)
 
     def test_cached_autotune_enforces_reduction_min_block(self):
         def triton_fn(XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr):
