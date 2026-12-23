@@ -575,6 +575,38 @@ for op in monotonic_binary_ops:
     _register_single_dim_pointwise(op, _MONOTONE_BINARY_BASE_RULES)
 
 
+def _register_masked_fill_zero() -> None:
+    op = aten.masked_fill_.Scalar
+    _specially_registered_ops.add(op)
+    default_strategy = _common_pointwise_single_dim_strategy()
+    zero_strategy = _common_pointwise_single_dim_strategy(
+        partial_extra_rules=[[Partial("sum"), Partial("sum"), Replicate()]]
+    )
+
+    def masked_fill_strategy(
+        op: OpOverload,
+        args: ArgsType,
+        kwargs: KwargsType,
+    ) -> list[list[Placement | _ShardingPlaceholder]]:
+        value = args[2] if len(args) > 2 else kwargs.get("value")
+        # With a replicated mask, filling with zero commutes with summation.
+        # A nonzero fill would be added once per rank in a partial sum.
+        if isinstance(value, (bool, int, float, complex)) and value == 0:
+            return zero_strategy(op, args, kwargs)
+        return default_strategy(op, args, kwargs)
+
+    register_single_dim_strategy(
+        op,
+        schema_info=RuntimeSchemaInfo(static_argnum=2, static_kwargkey=["value"]),
+        allow_uneven_sharding=True,
+        allow_uneven_peer_layouts=True,
+        allow_unbacked_sharding=True,
+    )(masked_fill_strategy)
+
+
+_register_masked_fill_zero()
+
+
 # Ops that are pointwise for DTensor purposes but lack torch.Tag.pointwise.
 # TODO(pianpwk): add torch.Tag.pointwise to these ops in native_functions.yaml
 # so this list can be removed.
@@ -592,7 +624,6 @@ _extra_pointwise_ops: list[OpOverload] = [
     aten.float_power.Tensor_Scalar_out,
     aten.float_power.Tensor_Tensor,
     aten.float_power.Tensor_Tensor_out,
-    aten.masked_fill_.Scalar,
     aten.native_dropout_backward.out,
     aten.polygamma_.default,
     aten.rrelu_with_noise.default,

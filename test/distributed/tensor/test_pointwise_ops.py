@@ -510,6 +510,32 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(input_tensor3, dt_input3.full_tensor())
 
     @with_comms
+    def test_masked_fill_scalar_partial_sum(self):
+        mesh = self.build_device_mesh()
+        local = map_local_for_rank(
+            self.rank,
+            lambda rank: torch.tensor([1.0, 2.0, 3.0], device=self.device_type)
+            * (rank + 1),
+        )
+        partial = DTensor.from_local(local, mesh, [Partial("sum")])
+        mask = torch.tensor([True, False, True], device=self.device_type)
+        dist_mask = distribute_tensor(mask, mesh, [Replicate()])
+        expected = partial.full_tensor().masked_fill(mask, 0.0)
+
+        with CommDebugMode() as comm_mode:
+            partial.masked_fill_(dist_mask, 0.0)
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        self.assertEqual(partial.placements, (Partial("sum"),))
+        self.assertEqual(partial.full_tensor(), expected)
+
+        # A different fill value must not reuse the zero-fill sharding strategy.
+        with self.assertRaisesRegex(
+            RuntimeError, "in-place operations that require placement changes"
+        ):
+            partial.masked_fill_(dist_mask, 2.0)
+        self.assertEqual(partial.full_tensor(), expected)
+
+    @with_comms
     def test_inplace_op_partial_to_replicate(self):
         # test that in-place operations that require redistribution raise an error
         # to preserve aliasing semantics (issue #163374)
