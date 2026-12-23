@@ -235,19 +235,17 @@ def sync_cache_decision_cross_ranks(local_hit: bool) -> bool:
 def _validated_user_cache_hash(node: Node) -> str | None:
     """Return the user_cache_hash that authorizes caching this wrapped node.
 
-    Admission (check_node_safe) and key collection
-    (_collect_wrapped_user_cache_hashes) must apply the same rule: a missing
-    or empty hash returns None so the node falls through to the ordinary
-    cacheability checks. A non-string hash is a producer bug rather than an
-    uncacheable graph, since it has no stable reduction in the cache key (e.g.
-    tensors reduce to metadata only), so it raises instead of bypassing.
+    Admission (check_node_safe) and key collection share this rule: a missing,
+    None or empty hash returns None, so admission falls through to the ordinary
+    checks and collection skips the node. Any other non-string hash is a
+    producer bug (a tensor, for one, would silently key its metadata), so it
+    raises AssertionError; an ordinary compile records that as a hard-exception
+    bypass and strict mode re-raises it.
     """
-    if not node.meta or not node.meta.get("is_wrapped", False):
+    if not node.meta.get("is_wrapped", False):
         return None
     cache_hash = node.meta.get("user_cache_hash")
-    if cache_hash is None:
-        return None
-    if not isinstance(cache_hash, str):
+    if cache_hash is not None and not isinstance(cache_hash, str):
         raise AssertionError(
             f"user_cache_hash on {node.name} must be a str, got {type(cache_hash).__name__}"
         )
@@ -355,12 +353,11 @@ def check_node_safe(node: Node) -> None:
 
     # I'd love to use a match statement here, but it wasn't introduced until py3.10
     if node.op == "call_function":
-        if node.meta and node.meta.get("is_wrapped", False):
-            # This is fx.wrap function
-            # By default we BypassAOTAutogradCache for unknown functions,
-            # But if user explicitly specified cache hash - allow caching it.
-            if _validated_user_cache_hash(node) is not None:
-                return
+        # This is fx.wrap function
+        # By default we BypassAOTAutogradCache for unknown functions,
+        # But if user explicitly specified cache hash - allow caching it.
+        if _validated_user_cache_hash(node) is not None:
+            return
         if isinstance(node.target, str):
             raise AssertionError(
                 f"expected node.target to not be a string, got {node.target}"
@@ -405,19 +402,10 @@ def check_node_safe(node: Node) -> None:
         # that dynamo assumes are safe to trace. If dynamo assumes they are safely to blindly trace, then
         # they should be safe to cache as well.
         # (2) in the steady-state (some time in H2?) we shouldn't see these anymore, once inline builtin nn modules by default
-        # (3) Dynamo does not allow user-made nn modules in the graph today.
-        # Registered GraphModule children are validated separately below.
+        # (3) We do not allow user made nn modules in the graph today, only function calls.
         pass
     else:
         raise BypassAOTAutogradCache(f"Unsupported node op {node.op}")
-
-
-def _iter_named_graph_modules(
-    gm: torch.fx.GraphModule,
-) -> Generator[tuple[str, torch.fx.GraphModule], None, None]:
-    for name, module in gm.named_modules():
-        if isinstance(module, torch.fx.GraphModule):
-            yield name, module
 
 
 def check_cacheable(gm: torch.fx.GraphModule) -> None:
@@ -437,9 +425,8 @@ def check_cacheable(gm: torch.fx.GraphModule) -> None:
         raise BypassAOTAutogradCache(
             "Won't cache a graph with fakify_first_call enabled"
         )
-    # Nested GraphModules (HOP bodies, saved tensors hooks attached without graph
-    # nodes) are hashed as code, but what they call (e.g. an allow_in_graph
-    # function) is not, so check every registered one.
+    # Nested GraphModules (HOP bodies, saved tensors hooks) are hashed as code, but
+    # what they call (e.g. an allow_in_graph function) is not, so check them too.
     for module_name, module in _iter_named_graph_modules(gm):
         try:
             for node in module.graph.nodes:
@@ -478,6 +465,14 @@ def _get_context_fn_cache_hash(context_fn: Callable[..., Any]) -> str | None:
         return context_fn.cache_hash
 
     return None
+
+
+def _iter_named_graph_modules(
+    gm: torch.fx.GraphModule,
+) -> Generator[tuple[str, torch.fx.GraphModule], None, None]:
+    for name, module in gm.named_modules():
+        if isinstance(module, torch.fx.GraphModule):
+            yield name, module
 
 
 def _get_constant_annotations(node: Node) -> tuple[tuple[str, Any], ...]:
@@ -519,17 +514,15 @@ def _collect_context_fn_hashes(gm: torch.fx.GraphModule) -> list[str]:
 
 def _collect_wrapped_user_cache_hashes(
     gm: torch.fx.GraphModule,
-) -> list[tuple[str, list[str]]]:
-    hashes_by_module = []
-    for module_name, module in _iter_named_graph_modules(gm):
-        hashes: list[str] = []
-        for node in module.graph.nodes:
-            cache_hash = _validated_user_cache_hash(node)
-            if cache_hash is not None:
-                hashes.append(cache_hash)
-        if hashes:
-            hashes_by_module.append((module_name, hashes))
-    return hashes_by_module
+) -> tuple[tuple[str, int, str], ...]:
+    # Key each hash by its node's position: wrapped nodes without a hash would
+    # otherwise let the remaining hashes shift between nodes.
+    return tuple(
+        (module_name, node_index, cache_hash)
+        for module_name, module in _iter_named_graph_modules(gm)
+        for node_index, node in enumerate(module.graph.nodes)
+        if (cache_hash := _validated_user_cache_hash(node)) is not None
+    )
 
 
 def _get_custom_estimator_solver_uuids(
@@ -694,8 +687,7 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
         # a frame per annotation value, producing graphs that differ only here.
         self.constant_annotations = tuple(
             (module_name, node_index, annotations)
-            for module_name, module in gm.named_modules()
-            if isinstance(module, torch.fx.GraphModule)
+            for module_name, module in _iter_named_graph_modules(gm)
             for node_index, node in enumerate(module.graph.nodes)
             if (annotations := _get_constant_annotations(node))
         )

@@ -99,11 +99,8 @@ device_type = (
 )
 
 
-# Keep this flat-named and module-level: FX codegen emits a wrap("<name>")
-# preamble for is_wrapped nodes, and a dotted name like "torch.sin" registers
-# in the process-global torch.fx._symbolic_trace._wrapped_fns_to_patch against
-# a globals dict that cannot resolve it, killing every later symbolic_trace.
-def _module_scoped_hash_target(x):
+# Module-level so the cache key can round-trip this callable by import path.
+def _wrapped_hash_target(x):
     return x + 1
 
 
@@ -113,13 +110,8 @@ _OPAQUE_SCALE = [2.0]
 # Module-level so the cache key can round-trip this callable by import path.
 # A local function's "<locals>" qualname would fail before the stale-hit path.
 @torch._dynamo.allow_in_graph
-def _opaque_scaled(x):
+def _opaque_global_scale(x):
     return x * _OPAQUE_SCALE[0]
-
-
-@torch._dynamo.allow_in_graph
-def _opaque_unsupported_function(grad):
-    return grad * 2
 
 
 @torch._dynamo.allow_in_graph
@@ -4522,9 +4514,7 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
     def test_wrapped_user_cache_hash_in_key(self):
         def make_graph(cache_hash, nested):
             example = torch.ones(3)
-            inner = self._make_wrapped_gm(
-                _opaque_unsupported_function, cache_hash, example
-            )
+            inner = self._make_wrapped_gm(_opaque_scale, cache_hash, example)
             if not nested:
                 return inner, [example]
 
@@ -4557,7 +4547,7 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
                 message = str(cm.exception)
                 self.assertRegex(
                     message,
-                    r"Unsupported call_function target .*_opaque_unsupported_function",
+                    r"Unsupported call_function target .*_opaque_scale",
                 )
                 if nested:
                     self.assertRegex(message, r"\nSubgraph: body\Z")
@@ -4569,7 +4559,7 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
         # message that str() renders verbatim gains the Subgraph line.
         example = torch.ones(3)
         root = torch.nn.Module()
-        root.body = self._make_wrapped_gm(_opaque_unsupported_function, None, example)
+        root.body = self._make_wrapped_gm(_opaque_scale, None, example)
         graph = torch.fx.Graph()
         graph.output(graph.call_module("body", (graph.placeholder("x"),)))
         gm = GraphModule(root, graph)
@@ -4595,12 +4585,12 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
 
     def test_wrapped_user_cache_hash_must_be_str(self):
         # A non-string hash is a producer bug, not key material: tensors reduce
-        # to metadata only, silently under-keying. The multi-element tensor also
-        # pins type-checking before truthiness, where bool() would raise.
+        # to metadata only, silently under-keying. The type check must come
+        # before any truthiness test: 0 is falsy and bool() of the tensor raises.
         example = torch.ones(3)
-        target = _opaque_unsupported_function
-        for bad_hash in (123, torch.ones(2)):
-            with self.subTest(bad_hash=type(bad_hash).__name__):
+        target = _opaque_scale
+        for bad_hash in (123, 0, torch.ones(2)):
+            with self.subTest(bad_hash=bad_hash):
                 gm = self._make_wrapped_gm(target, bad_hash, example)
                 (node,) = gm.graph.find_nodes(op="call_function", target=target)
                 with self.assertRaisesRegex(
@@ -4613,14 +4603,12 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
 
         with self.assertRaisesRegex(
             BypassAOTAutogradCache,
-            r"Unsupported call_function target .*_opaque_unsupported_function",
+            r"Unsupported call_function target .*_opaque_scale",
         ):
-            check_cacheable(
-                self._make_wrapped_gm(_opaque_unsupported_function, "", example)
-            )
+            check_cacheable(self._make_wrapped_gm(_opaque_scale, "", example))
 
         # Empty/absent hashes fall through, so the target must be cacheable.
-        target = _module_scoped_hash_target
+        target = _wrapped_hash_target
         marked_cacheable = {f"{target.__module__}.{target.__name__}": "v1"}
         config = self.default_config()
         with inductor_config.patch(
@@ -4643,8 +4631,8 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
         self.assertNotEqual(hashed_key, absent_key)
 
     def test_wrapped_user_cache_hash_is_module_scoped(self):
-        # Node meta is not serialized, so a collector that dropped the module
-        # path would return ["shared_hash"] for both graphs and collide here.
+        # Node meta is not serialized, so a key without the module path would
+        # see the same hash at the same node index in both graphs.
         #
         # Both children must be is_wrapped: FX emits a wrap() preamble per
         # is_wrapped node into the generated code, so marking only the hashed
@@ -4652,7 +4640,7 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
         #
         # Marking the target cacheable lets the unhashed child pass
         # check_node_safe.
-        target = _module_scoped_hash_target
+        target = _wrapped_hash_target
         marked_cacheable = {f"{target.__module__}.{target.__name__}": "v1"}
 
         def make_graph(hashed_child):
@@ -4680,41 +4668,34 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
             key_b, _ = self._gen_cache_key_from_gm(*make_graph("body_b"), config)
         self.assertNotEqual(key_a, key_b)
 
-    def test_checkpoint_wrapped_user_cache_hash_in_key(self):
-        def body(x):
-            return _opaque_unsupported_function(x)
-
-        def fn(x):
-            return checkpoint(body, x, use_reentrant=False)
-
-        _, gm, inputs = self._get_dynamo_output(fn, torch.ones(3, requires_grad=True))
-        target_nodes = [
-            (module_name, node)
-            for module_name, module in gm.named_modules()
-            if isinstance(module, GraphModule)
-            for node in module.graph.nodes
-            if node.target is _opaque_unsupported_function
-        ]
-        self.assertEqual(len(target_nodes), 1)
-        module_name, target_node = target_nodes[0]
-        self.assertNotEqual(module_name, "")
-
-        # Supply the user cache metadata after Dynamo attaches the real HOP body.
-        target_node.meta["is_wrapped"] = True
-        target_node.meta["user_cache_hash"] = "hash_a"
+    def test_wrapped_user_cache_hash_is_node_scoped(self):
+        # Only the middle call needs its hash; the outer two are marked
+        # cacheable. ("v1", "v2", "") and ("", "v1", "v2") list the same
+        # non-empty hashes in node order, so only node positions tell them apart.
+        target = _wrapped_hash_target
+        marked_cacheable = {f"{target.__module__}.{target.__name__}": "v1"}
+        example = torch.ones(3)
+        graph = torch.fx.Graph()
+        node = graph.placeholder("x")
+        node.meta["example_value"] = example
+        wrapped = []
+        for fn in (target, _opaque_scale, target):
+            node = graph.call_function(fn, (node,))
+            node.meta.update(example_value=example, is_wrapped=True)
+            wrapped.append(node)
+        graph.output(node)
+        gm = GraphModule(torch.nn.Module(), graph)
         config = self.default_config()
-        key_a, _ = self._gen_cache_key_from_gm(gm, inputs, config)
 
-        target_node.meta["user_cache_hash"] = "hash_b"
-        key_b, _ = self._gen_cache_key_from_gm(gm, inputs, config)
-        self.assertNotEqual(key_a, key_b)
+        def key(hashes):
+            for wrapped_node, cache_hash in zip(wrapped, hashes, strict=True):
+                wrapped_node.meta["user_cache_hash"] = cache_hash
+            return self._gen_cache_key_from_gm(gm, [example], config)[0]
 
-        target_node.meta.pop("user_cache_hash")
-        with self.assertRaisesRegex(
-            BypassAOTAutogradCache,
-            r"Unsupported call_function target .*_opaque_unsupported_function",
+        with inductor_config.patch(
+            "unsafe_marked_cacheable_functions", marked_cacheable
         ):
-            self._gen_cache_key_from_gm(gm, inputs, config)
+            self.assertNotEqual(key(("v1", "v2", "")), key(("", "v1", "v2")))
 
     def test_incompatible_function(self):
         @torch._dynamo.allow_in_graph
@@ -4731,58 +4712,6 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
         self.assertRaises(
             BypassAOTAutogradCache, lambda: self.gen_cache_key(fn, config)
         )
-
-    def test_incompatible_nested_graph_module(self):
-        example = torch.ones(3)
-
-        inner_graph = torch.fx.Graph()
-        inner_x = inner_graph.placeholder("x")
-        inner_x.meta["example_value"] = example
-        inner_result = inner_graph.call_function(
-            _opaque_unsupported_function, (inner_x,)
-        )
-        inner_result.meta["example_value"] = example
-        inner_graph.output(inner_result)
-        inner = GraphModule(torch.nn.Module(), inner_graph)
-
-        root = torch.nn.Module()
-        root.body = inner
-        outer_graph = torch.fx.Graph()
-        outer_x = outer_graph.placeholder("x")
-        outer_x.meta["example_value"] = example
-        outer_result = outer_graph.call_module("body", (outer_x,))
-        outer_result.meta["example_value"] = example
-        outer_graph.output(outer_result)
-        outer = GraphModule(root, outer_graph)
-
-        with self.assertRaisesRegex(
-            BypassAOTAutogradCache,
-            r"(?s)Unsupported call_function target .*_opaque_unsupported_function.*"
-            r"Subgraph: body",
-        ):
-            check_cacheable(outer)
-
-    @functorch_config.patch({"autograd_cache_allow_custom_autograd_functions": True})
-    def test_custom_autograd_function_with_incompatible_nested_function(self):
-        class MyAutogradFunction(torch.autograd.Function):
-            @staticmethod
-            def forward(ctx, x):
-                return x.clone()
-
-            @staticmethod
-            def backward(ctx, grad_output):
-                return _opaque_unsupported_function(grad_output)
-
-        def fn(x):
-            return MyAutogradFunction.apply(x)
-
-        config = self.default_config()
-        with self.assertRaisesRegex(
-            BypassAOTAutogradCache,
-            r"(?s)Unsupported call_function target .*_opaque_unsupported_function.*"
-            r"Subgraph: bwd_body_\d+",
-        ):
-            self.gen_cache_key(fn, config, inputs=[torch.ones(3, requires_grad=True)])
 
     def test_private_namespace(self):
         # TODO: anyone who monkeypatches a **public** function into torch namespace with @allow_in_graph
@@ -4843,7 +4772,7 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
         inputs = [torch.ones(3, requires_grad=True)]
         self.assertRaisesRegex(
             BypassAOTAutogradCache,
-            "_opaque_scale",
+            r"(?s)_opaque_scale.*\nSubgraph: bwd_body_\d+\Z",
             lambda: self.gen_cache_key(fn, config, inputs),
         )
 
@@ -6136,15 +6065,15 @@ class HOPCacheTests(CacheKeyEquivalenceMixin, torch._dynamo.test_case.TestCase):
             self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
             self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
 
-    # NB: no strict_autograd_cache here. The fix makes the first call bypass,
-    # and strict mode turns a bypass into a hard error.
+    # NB: no strict_autograd_cache here. The nested-body check bypasses the
+    # cache, and strict mode turns a bypass into a hard error.
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
     def test_checkpoint_body_opaque_callable_not_stale(self):
         """A cached checkpoint body must not outlive behavior its key cannot see.
 
-        Dynamo leaves _opaque_scaled opaque, while AOT traces through it. The
+        Dynamo leaves _opaque_global_scale opaque, while AOT traces through it. The
         cache key records its stable import path, not its body or referenced
         state; changing _OPAQUE_SCALE models a deployment changing behavior at
         that path. Assert the gradient and cache participation, not a particular
@@ -6155,7 +6084,7 @@ class HOPCacheTests(CacheKeyEquivalenceMixin, torch._dynamo.test_case.TestCase):
             torch._dynamo.reset()
             x = torch.ones(4, requires_grad=True)
             compiled = torch.compile(
-                lambda x: checkpoint(_opaque_scaled, x, use_reentrant=False),
+                lambda x: checkpoint(_opaque_global_scale, x, use_reentrant=False),
                 backend="inductor",
                 fullgraph=True,
             )
