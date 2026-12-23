@@ -22,7 +22,6 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     largeTensorTest,
     onlyAccelerator,
-    onlyCUDA,
     ops,
     precisionOverride,
 )
@@ -693,7 +692,7 @@ class TestUnaryUfuncs(TestCase):
         )
         self.compare_with_numpy(torch.digamma, scipy.special.digamma, tensor)
 
-    @onlyCUDA
+    @onlyAccelerator
     @dtypes(torch.float)
     def test_digamma_near_negative_integers(self, device, dtype):
         # The reflection term -pi / tan(pi * r) is ill-conditioned next to a pole, so
