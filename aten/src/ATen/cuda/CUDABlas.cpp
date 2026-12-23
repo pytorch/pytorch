@@ -2467,6 +2467,8 @@ void scaled_gemm(
 }
 
 #ifdef USE_ROCM
+// Unlike the hipBLASLt path, this ignores _SMCarveout_EXPERIMENTAL(), as the
+// other rocBLAS GEMMs do (CUBLAS_SM_CARVEOUT_GUARD is a no-op on ROCm).
 static void int8_gemm_rocblas(
     bool transpose_mat1,
     bool transpose_mat2,
