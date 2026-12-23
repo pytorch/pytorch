@@ -2246,7 +2246,7 @@ class TestCutlassBackend(TestCase):
             padded = torch.bmm(a.cos(), b.sin()).relu().sum(-1)
             return padded, torch.bmm(a.sin(), b.cos())
 
-        a, b = torch.randn(2, 4, 100, 100, device=GPU_TYPE, dtype=torch.bfloat16)
+        a, b = torch.randn(2, 4, 104, 104, device=GPU_TYPE, dtype=torch.bfloat16)
         with config.patch(
             {
                 "max_autotune": True,
