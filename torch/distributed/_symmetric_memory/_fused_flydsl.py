@@ -298,6 +298,10 @@ def _scaled_meta(a, b, sa, sb, world, *, ag):
     ):
         return False
     if ag:
+        # Stock can skip scale communication for tensor-wise FP8 and wins
+        # above the draft's width limit. Mixed scales still need the fused path.
+        if n > AG_MAX_N and sa.numel() == sb.numel() == 1:
+            return False
         return (
             rows * world <= 262144
             and n * world in (12288, 32768, 90112)

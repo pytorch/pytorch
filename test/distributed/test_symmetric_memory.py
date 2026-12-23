@@ -3128,7 +3128,12 @@ class FlyDSLAsyncTPPredicateTest(TestCase):
                     a, b = meta(m, k, dtype=fp8), meta(n, k, dtype=fp8).t()
                     sa, sb = meta(m, 1), meta(1, n)
                     self.assertTrue(ok(a, b, sa, sb, tp, ag=ag))
-                    self.assertTrue(ok(a, b, meta(1), meta(1), tp, ag=ag))
+                    self.assertTrue(ok(a, b, sa, meta(1), tp, ag=ag))
+                    self.assertTrue(ok(a, b, meta(1), sb, tp, ag=ag))
+                    self.assertEqual(
+                        ok(a, b, meta(1), meta(1), tp, ag=ag),
+                        not (ag and tp == 4 and width == 90112),
+                    )
                     for args in (
                         (a, b, sa, sb, 2),
                         (a, b.contiguous(), sa, sb, tp),
