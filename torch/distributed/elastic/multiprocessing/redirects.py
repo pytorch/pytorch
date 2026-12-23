@@ -14,7 +14,7 @@ import errno
 import logging
 import os
 import sys
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager
 from functools import partial
 
 
@@ -110,10 +110,9 @@ if IS_WINDOWS:  # libc is None on macOS; all of the below is Windows-only
                   (e.g. at ``import torch`` time), set up the redirect *before*
                   importing torch/ROCm to capture all output.
 
-        .. warning:: On Windows the temporary Python stream uses the
-                     destination file descriptor, which closes on exit.
-                     Reconfigure logging handlers and ``faulthandler`` that
-                     captured this stream or descriptor before reusing them.
+        .. warning:: On Windows the log file closes when the block ends.
+                     Reconfigure any logging handlers or ``faulthandler``
+                     that still use that file before writing again.
 
         Directory of ``to_file`` is assumed to exist. The destination file is
         overwritten if it already exists.
@@ -177,55 +176,56 @@ if IS_WINDOWS:  # libc is None on macOS; all of the below is Windows-only
                 _kernel32.SetStdHandle(win32_handle_id, orig_win32_handle)
 
 else:
+    import contextlib
+    import fcntl as _fcntl
 
     @contextmanager
     def _redirect_fd(std_fd: int, to_file: str):
-        """Redirect a standard descriptor, preserving its inheritance flag."""
-        with ExitStack() as stack:
+        """Redirect stdout or stderr and restore its file descriptor on exit."""
+        with contextlib.ExitStack() as cleanup:
             try:
-                saved_fd = os.dup(std_fd)
+                was_inheritable = os.get_inheritable(std_fd)
             except OSError as exc:
                 if exc.errno != errno.EBADF:
                     raise
-                # Reserve std_fd so cached writes cannot reach a new file.
-                restore_fd = partial(_redirect_to_devnull, std_fd)
-            else:
-                stack.callback(os.close, saved_fd)
-                restore_fd = partial(
-                    os.dup2, saved_fd, std_fd, inheritable=os.get_inheritable(std_fd)
-                )
+                # Open /dev/null now in case the worker runs out of descriptors.
+                was_inheritable = None
+                devnull_fd = os.open(os.devnull, os.O_WRONLY)
+                if devnull_fd != std_fd:
+                    try:
+                        os.dup2(devnull_fd, std_fd, inheritable=False)
+                    finally:
+                        os.close(devnull_fd)
 
-            # Opening the destination can itself allocate std_fd.
-            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-            destination_fd = os.open(to_file, flags, 0o666)
-            if destination_fd == std_fd:
-                os.set_inheritable(std_fd, True)
-            else:
-                try:
-                    os.dup2(destination_fd, std_fd)
-                finally:
-                    os.close(destination_fd)
-            stack.callback(restore_fd)
+            try:
+                # Save a copy above fd 2 so nested redirects can use stdout and stderr.
+                saved_fd = _fcntl.fcntl(std_fd, _fcntl.F_DUPFD_CLOEXEC, 3)
+                cleanup.callback(os.close, saved_fd)
+                with open(to_file, "w+b") as log_file:
+                    os.dup2(log_file.fileno(), std_fd)
+            except BaseException:
+                if was_inheritable is None:
+                    os.close(std_fd)
+                raise
+            cleanup.callback(
+                os.dup2, saved_fd, std_fd, inheritable=bool(was_inheritable)
+            )
             yield
-
-    def _redirect_to_devnull(std_fd: int) -> None:
-        with open(os.devnull, "wb") as sink:
-            os.dup2(sink.fileno(), std_fd, inheritable=False)
 
     @contextmanager
     def redirect(std: str, to_file: str):
         """Temporarily redirect stdout or stderr to ``to_file``.
 
-        Set ``std`` to ``"stdout"`` (fd 1) or ``"stderr"`` (fd 2). Redirecting
-        the descriptor also captures C stdio and child process output.
-        If the Python stream is missing, has no descriptor, or uses a
-        different descriptor, temporarily install a stream on the standard
-        descriptor. Existing references to a separate Python stream keep
-        writing to their original destination.
+        Set ``std`` to ``"stdout"`` (fd 1) or ``"stderr"`` (fd 2). This also
+        captures output from C and child processes.
 
-        On exit, restore the original Python stream and descriptor. If the
-        descriptor was closed on entry, leave it pointing to /dev/null so
-        retained handlers cannot write into a file that reuses its number.
+        If the Python stream is missing or doesn't use that descriptor,
+        install a temporary stream. Writes through existing references to
+        a separate stream still go to its original destination.
+
+        On exit, restore the descriptor and any stream we replaced. If the
+        descriptor was closed on entry, point it at ``/dev/null`` so later
+        writes cannot reach an unrelated file.
 
         The destination directory must exist. Any existing file is overwritten.
 
@@ -254,8 +254,7 @@ else:
         try:
             should_replace_stream = original_stream.fileno() != std_fd
         except (AttributeError, OSError):
-            # Some streams lack fileno(). Others, such as io.StringIO, raise
-            # io.UnsupportedOperation, a subclass of OSError.
+            # Some streams lack fileno(). StringIO raises UnsupportedOperation.
             should_replace_stream = True
 
         libc.fflush(c_stream)
@@ -264,8 +263,7 @@ else:
         with _redirect_fd(std_fd, to_file):
             active_stream = original_stream
             if should_replace_stream:
-                # Wrap the standard fd directly so logging handlers and
-                # faulthandler remain usable after the redirect exits.
+                # Logging handlers and faulthandler may keep using this fd.
                 active_stream = os.fdopen(
                     std_fd,
                     "w",
@@ -281,7 +279,14 @@ else:
                 if should_replace_stream:
                     setattr(sys, std, original_stream)
                 libc.fflush(c_stream)
-                active_stream.flush()
+                try:
+                    active_stream.flush()
+                except OSError:
+                    if should_replace_stream:
+                        # A later close could write buffered text to the wrong file.
+                        with contextlib.suppress(OSError):
+                            active_stream.close()
+                    raise
 
 
 redirect_stdout = partial(redirect, "stdout")

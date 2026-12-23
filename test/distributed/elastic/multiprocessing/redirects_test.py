@@ -12,7 +12,6 @@ import errno
 import io
 import logging
 import os
-import shutil
 import sys
 import tempfile
 import unittest
@@ -44,46 +43,70 @@ class RedirectsTest(TestCase):
 
     def setUp(self):
         super().setUp()
-        self.test_dir = tempfile.mkdtemp(prefix=f"{self.__class__.__name__}_")
-        self.addCleanup(shutil.rmtree, self.test_dir)
+        self.test_dir = self.enterContext(tempfile.TemporaryDirectory())
 
-        # Keep failure reports visible even if redirect() fails to restore
-        # stdout or stderr. Cleanups run in reverse registration order.
-        for fd in (1, 2):
-            saved_fd = os.dup(fd)
+        # Restore stdout and stderr before deleting the logs so failures stay visible.
+        for std_fd in (1, 2):
+            saved_fd = os.dup(std_fd)
+            was_inheritable = os.get_inheritable(std_fd)
             self.addCleanup(os.close, saved_fd)
-            self.addCleanup(os.dup2, saved_fd, fd, inheritable=os.get_inheritable(fd))
+            self.addCleanup(os.dup2, saved_fd, std_fd, inheritable=was_inheritable)
+
+    def _assert_log_contents(self, log_path, expected):
+        with open(log_path, encoding="utf-8") as log_file:
+            self.assertEqual(log_file.read(), expected)
 
     def test_redirect_invalid_std(self):
         with self.assertRaises(ValueError):
             with redirect("stdfoo", os.path.join(self.test_dir, "stdfoo.log")):
                 pass
 
-    @parametrize("capture_has_fd", [True, False])
-    def test_redirect_wrapped_stdout(self, capture_has_fd):
+    @parametrize("file_backed", [True, False])
+    def test_redirect_wrapped_stdout(self, file_backed):
         stdout_log = os.path.join(self.test_dir, "stdout.log")
-        # A capture stream may have a different fd from stdout, or none at all.
         with (
-            (
-                tempfile.TemporaryFile(mode="w+") if capture_has_fd else io.StringIO()
-            ) as capture,
+            tempfile.TemporaryFile("w+") if file_backed else io.StringIO() as capture,
             contextlib.redirect_stdout(capture),
         ):
             original_stdout_stat = os.fstat(1)
             with self.assertRaisesRegex(RuntimeError, "worker failed"):
                 with redirect_stdout(stdout_log):
+                    capture.write("capture only\n")
                     os.write(1, b"native\n")
-                    # No newline: cleanup must flush buffered text on exception.
+                    # Leave text buffered when the worker fails.
                     print("python", end="")
                     raise RuntimeError("worker failed")
             self.assertIs(sys.stdout, capture)
             self.assertTrue(os.path.samestat(original_stdout_stat, os.fstat(1)))
             print("restored")
             capture.seek(0)
-            self.assertEqual(capture.read(), "restored\n")
+            self.assertEqual(capture.read(), "capture only\nrestored\n")
 
-        with open(stdout_log) as f:
-            self.assertEqual(f.read(), "native\npython")
+        self._assert_log_contents(stdout_log, "native\npython")
+
+    def test_redirect_rejects_fifo(self):
+        fifo_path = os.path.join(self.test_dir, "fifo")
+        os.mkfifo(fifo_path)
+        # Without a reader, opening the pipe for writing could hang the test.
+        reader_fd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader_fd)
+        os.close(1)
+        with self.assertRaises(io.UnsupportedOperation), redirect_stdout(fifo_path):
+            pass
+        self._assert_fd_closed(1)
+
+    def test_redirect_failed_flush(self):
+        outer_log = os.path.join(self.test_dir, "outer.log")
+        with redirect_stdout(outer_log), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(OSError) as error:
+                with redirect_stdout("/dev/full"):
+                    inner_stdout = sys.stdout
+                    print("inner only", end="")
+            self.assertEqual(error.exception.errno, errno.ENOSPC)
+            # Closing the inner stream must not send its text to the outer log.
+            inner_stdout.close()
+
+        self._assert_log_contents(outer_log, "")
 
     def test_redirect_preserves_standard_stream(self):
         stdout_log = os.path.join(self.test_dir, "stdout.log")
@@ -96,8 +119,7 @@ class RedirectsTest(TestCase):
                 print("buffered", end="")
             self.assertIs(sys.stdout, stdout)
 
-        with open(stdout_log) as f:
-            self.assertEqual(f.read(), "buffered")
+        self._assert_log_contents(stdout_log, "buffered")
 
     def test_redirect_missing_python_stream(self):
         stdout_log = os.path.join(self.test_dir, "stdout.log")
@@ -106,71 +128,80 @@ class RedirectsTest(TestCase):
                 print("temporary")
             self.assertIsNone(sys.stdout)
 
-        with open(stdout_log) as f:
-            self.assertEqual(f.read(), "temporary\n")
+        self._assert_log_contents(stdout_log, "temporary\n")
 
     def test_redirect_restores_non_inheritable_stdout(self):
         stdout_log = os.path.join(self.test_dir, "stdout.log")
-        was_inheritable = os.get_inheritable(1)
-        try:
-            os.set_inheritable(1, False)
-            with redirect_stdout(stdout_log):
-                self.assertTrue(os.get_inheritable(1))
-            self.assertFalse(os.get_inheritable(1))
-        finally:
-            os.set_inheritable(1, was_inheritable)
+        os.set_inheritable(1, False)
+        with redirect_stdout(stdout_log):
+            self.assertTrue(os.get_inheritable(1))
+        self.assertFalse(os.get_inheritable(1))
 
     def test_redirect_capture_encoding(self):
         stdout_log = os.path.join(self.test_dir, "stdout.log")
         with contextlib.redirect_stdout(io.StringIO()), redirect_stdout(stdout_log):
             print("é\udcff")
-        with open(stdout_log, encoding="utf-8") as f:
-            self.assertEqual(f.read(), "é?\n")
+        self._assert_log_contents(stdout_log, "é?\n")
 
     def _assert_fd_closed(self, fd):
         with self.assertRaises(OSError) as error:
             os.fstat(fd)
         self.assertEqual(error.exception.errno, errno.EBADF)
 
+    def _assert_stderr_is_devnull(self):
+        self.assertTrue(os.path.samestat(os.fstat(2), os.stat(os.devnull)))
+        self.assertFalse(os.get_inheritable(2))
+
     @parametrize("close_stdout", [False, True])
     def test_redirect_closed_stderr(self, close_stdout):
         stderr_log = os.path.join(self.test_dir, "stderr.log")
-        unrelated_log = os.path.join(self.test_dir, "unrelated.log")
-        # With stdout closed too, open() can reuse fd 1 instead of fd 2.
-        with contextlib.ExitStack() as stack:
-            capture = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
-            closed_fds = (2, 1) if close_stdout else (2,)
-            for fd in closed_fds:
-                saved_fd = os.dup(fd)
-                stack.callback(os.close, saved_fd)
-                stack.callback(
-                    os.dup2, saved_fd, fd, inheritable=os.get_inheritable(fd)
-                )
-            for fd in closed_fds:
-                os.close(fd)
+        with contextlib.redirect_stderr(io.StringIO()) as capture:
+            os.close(2)
+            if close_stdout:
+                # The next file we open can take fd 1 instead of fd 2.
+                os.close(1)
 
             with redirect_stderr(stderr_log):
                 if close_stdout:
                     self._assert_fd_closed(1)
                 handler = logging.StreamHandler()
-                stack.callback(handler.close)
-                retained_fd = sys.stderr.fileno()
+                self.addCleanup(handler.close)
+                retained_stderr_fd = sys.stderr.fileno()
                 print("python", file=sys.stderr)
                 os.system("echo child >&2")
             self.assertIs(sys.stderr, capture)
             if close_stdout:
                 self._assert_fd_closed(1)
 
-            # Neither a retained handler nor a cached fd may write to a new file.
-            with open(unrelated_log, "w+b") as unrelated:
+            with tempfile.TemporaryFile() as unrelated_file:
                 handler.handle(logging.makeLogRecord({"msg": "after"}))
-                os.write(retained_fd, b"after\n")
-                self.assertEqual(os.fstat(unrelated.fileno()).st_size, 0)
-            self.assertTrue(os.path.samestat(os.fstat(2), os.stat(os.devnull)))
-            self.assertFalse(os.get_inheritable(2))
+                os.write(retained_stderr_fd, b"after\n")
+                self.assertEqual(os.fstat(unrelated_file.fileno()).st_size, 0)
+            self._assert_stderr_is_devnull()
 
-        with open(stderr_log) as f:
-            self.assertCountEqual(f.readlines(), ["python\n", "child\n"])
+        with open(stderr_log) as log_file:
+            self.assertCountEqual(log_file.readlines(), ["python\n", "child\n"])
+
+    def test_nested_redirect_with_closed_stderr(self):
+        stdout_log = os.path.join(self.test_dir, "stdout.log")
+        stderr_log = os.path.join(self.test_dir, "stderr.log")
+        os.close(2)
+        with redirect_stdout(stdout_log):
+            self._assert_fd_closed(2)
+            with redirect_stderr(stderr_log):
+                os.write(2, b"stderr\n")
+
+        self._assert_stderr_is_devnull()
+        self._assert_log_contents(stderr_log, "stderr\n")
+
+    def test_redirect_worker_closes_stderr(self):
+        stderr_log = os.path.join(self.test_dir, "stderr.log")
+        os.close(2)
+        with self.assertRaisesRegex(RuntimeError, "worker failed"):
+            with redirect_stderr(stderr_log):
+                os.close(2)
+                raise RuntimeError("worker failed")
+        self._assert_stderr_is_devnull()
 
     def test_redirect_retained_stderr_handler(self):
         outer_log = os.path.join(self.test_dir, "outer.log")
@@ -184,10 +215,8 @@ class RedirectsTest(TestCase):
             self.assertEqual(handler.stream.fileno(), 2)
             handler.handle(logging.makeLogRecord({"msg": "after"}))
 
-        with open(inner_log) as f:
-            self.assertEqual(f.read(), "inside\n")
-        with open(outer_log) as f:
-            self.assertEqual(f.read(), "after\n")
+        self._assert_log_contents(inner_log, "inside\n")
+        self._assert_log_contents(outer_log, "after\n")
 
     def test_redirect_stdout(self):
         stdout_log = os.path.join(self.test_dir, "stdout.log")
