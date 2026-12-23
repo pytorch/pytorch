@@ -5084,6 +5084,38 @@ class TestSerialization(TestCase, SerializationMixin):
             with self.assertRaisesRegex(RuntimeError, "size is inconsistent with indices"):
                 torch.load(bad_buf, weights_only=False)
 
+    def test_weights_only_sparse_wrapped_constructor(self):
+        class WrappedSparse:
+            def __reduce__(self):
+                args = (torch.tensor([[2]]), torch.ones(1), torch.Size([2]))
+                return torch._tensor._rebuild_from_type_v2, (
+                    torch.sparse.FloatTensor, torch.Tensor, args, {},
+                )
+
+        buf = io.BytesIO()
+        torch.save(WrappedSparse(), buf)
+        buf.seek(0)
+        with torch.sparse.check_sparse_tensor_invariants(False):
+            with self.assertRaisesRegex(RuntimeError, "size is inconsistent with indices"):
+                torch.load(buf, weights_only=True)
+
+    def test_weights_only_sparse_validation_before_next_reduce(self):
+        class Marker:
+            def __reduce__(self):
+                # If unpickling reaches this reducer, it raises TypeError.
+                return torch.Size, (None,)
+
+        bad = torch.sparse_csc_tensor(
+            torch.tensor([0, 1]), torch.tensor([1]), torch.ones(1),
+            size=(1, 1), check_invariants=False,
+        )
+        buf = io.BytesIO()
+        torch.save((bad, Marker()), buf)
+        buf.seek(0)
+        with torch.sparse.check_sparse_tensor_invariants(False):
+            with self.assertRaisesRegex(RuntimeError, "row_indices"):
+                torch.load(buf, weights_only=True)
+
     def test_weights_only_sparse_validation_is_thread_local(self):
         bad = torch.sparse_coo_tensor(
             torch.tensor([[0, 999]]),
