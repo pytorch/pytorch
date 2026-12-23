@@ -85,16 +85,20 @@ def _pregraph_marker_exit_template(cm, utils_module):
         utils_module.record_pregraph_bytecode_exit(cm)
 
 
-def _contains_unrealized_lazy_constant(
-    value: VariableTracker, side_effects: "SideEffects"
+def _contains_unrealized_lazy_variable(
+    value: VariableTracker,
+    side_effects: "SideEffects",
+    *,
+    value_from_source: bool,
 ) -> bool:
     found = False
 
     def check(vt: VariableTracker) -> None:
         nonlocal found
-        if (
-            isinstance(vt, (LazyConstantVariable, ComputedLazyConstantVariable))
-            and not vt.is_realized()
+        if not vt.is_realized() and (
+            # Preserve the existing lazy constant behavior during export.
+            value_from_source
+            or isinstance(vt, (LazyConstantVariable, ComputedLazyConstantVariable))
         ):
             found = True
 
@@ -429,8 +433,10 @@ class PyCodegen:
             # is_python_constant() would realize (and value-guard) lazy constants
             # that can be reloaded or recomputed instead
             value is not self.eager_resume_args
-            and not _contains_unrealized_lazy_constant(
-                value, self.tx.output.side_effects
+            and not _contains_unrealized_lazy_variable(
+                value,
+                self.tx.output.side_effects,
+                value_from_source=self.value_from_source,
             )
             and value.is_python_constant()
             and is_safe_constant(value.as_python_constant())

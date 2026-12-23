@@ -231,8 +231,75 @@ class LazyCacheTests(TestCase):
                 self.assertIsNone(cache.source)
 
 
+@instantiate_parametrized_tests
 class LazyConstantVariableTests(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    @parametrize(
+        "payloads",
+        (([42], [43]), ({"number": 42}, {"number": 43})),
+        name_fn=lambda payloads: type(payloads[0]).__name__,
+    )
+    @parametrize("ngb", (False, True))
+    @torch._dynamo.config.patch(specialize_int=True)
+    def test_constructed_tuple_local_does_not_recompile(self, payloads, ngb):
+        def fn(x, payload):
+            box = (payload,)
+            y = x + 1
+            torch._dynamo.graph_break()
+            return y + 1, box, box
+
+        first_payload, second_payload = payloads
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter)
+        x = torch.ones(2)
+        with torch._dynamo.config.patch(nested_graph_breaks=ngb):
+            first = compiled(x, first_payload)
+            frame_count = counter.frame_count
+            second = compiled(x, second_payload)
+        self.assertGreater(frame_count, 0)
+        self.assertEqual(counter.frame_count, frame_count)
+        self.assertEqual(first, fn(x, first_payload))
+        self.assertEqual(second, fn(x, second_payload))
+        self.assertIs(first[1][0], first_payload)
+        self.assertIs(second[1][0], second_payload)
+        self.assertIs(first[1], first[2])
+        self.assertIs(second[1], second[2])
+        self.assertIsNot(first[1], second[1])
+
+    @parametrize(
+        "payloads",
+        (([42], [43]), ({"number": 42}, {"number": 43})),
+        name_fn=lambda payloads: type(payloads[0]).__name__,
+    )
+    @parametrize("ngb", (False, True))
+    @torch._dynamo.config.patch(specialize_int=True)
+    def test_returned_closures_do_not_recompile(self, payloads, ngb):
+        def fn(x, payload):
+            def inner():
+                return payload
+
+            return x + 1, inner, inner
+
+        first_payload, second_payload = payloads
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(2)
+        with torch._dynamo.config.patch(nested_graph_breaks=ngb):
+            first = compiled(x, first_payload)
+            frame_count = counter.frame_count
+            second = compiled(x, second_payload)
+        self.assertGreater(frame_count, 0)
+        self.assertEqual(counter.frame_count, frame_count)
+        eager_first = fn(x, first_payload)
+        eager_second = fn(x, second_payload)
+        self.assertEqual((first[0], first[1]()), (eager_first[0], eager_first[1]()))
+        self.assertEqual((second[0], second[1]()), (eager_second[0], eager_second[1]()))
+        self.assertIs(first[1](), first_payload)
+        self.assertIs(second[1](), second_payload)
+        self.assertIs(first[1], first[2])
+        self.assertIs(second[1], second[2])
+        self.assertIsNot(first[1], second[1])
 
     def _assert_compile_count(self, fn, arg_sets, expected_frames):
         counter = CompileCounter()
