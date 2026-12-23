@@ -4555,6 +4555,501 @@ class TestPatternMatcherLogging(LoggingTestCase):
             self.assertIn(torch.ops._test_pm.replacement_op.default, op_targets)
 
 
+class TestNormSavedActivation(TestCase):
+    """Tests for config.norm_backward_save_output (#136733)."""
+
+    def _run_with_saved_inspection(
+        self, fn, args, *, enable: bool, dynamic: bool = False
+    ):
+        from torch._functorch.aot_autograd import aot_module_simplified
+        from torch._functorch.partitioners import min_cut_rematerialization_partition
+        from torch._inductor.decomposition import select_decomp_table
+        from torch._inductor.fx_passes.joint_graph import joint_graph_passes
+        from functorch.compile import make_boxed_func
+
+        torch._dynamo.reset()
+        counters.clear()
+        saved_targets: list[tuple[str, str]] = []
+
+        def fw(gm, ex):
+            out_node = next(reversed(gm.graph.nodes))
+            for o in out_node.args[0]:
+                if isinstance(o, torch.fx.Node):
+                    saved_targets.append((o.name, str(o.target)))
+            return make_boxed_func(gm.forward)
+
+        def bw(gm, ex):
+            return make_boxed_func(gm.forward)
+
+        def part(gm, inps, **kwargs):
+            with inductor_config.patch(
+                {
+                    "norm_backward_save_output": enable,
+                    "fx_graph_cache": False,
+                }
+            ):
+                gm = joint_graph_passes(gm)
+            return min_cut_rematerialization_partition(gm, inps, **kwargs)
+
+        cloned_args = [
+            a.detach().clone().requires_grad_(a.requires_grad)
+            if isinstance(a, torch.Tensor)
+            else a
+            for a in args
+        ]
+        f_comp = torch.compile(
+            fn,
+            dynamic=dynamic,
+            backend=lambda gm, ex: aot_module_simplified(
+                gm,
+                ex,
+                fw_compiler=fw,
+                bw_compiler=bw,
+                partition_fn=part,
+                decompositions=select_decomp_table(),
+            ),
+        )
+        out = f_comp(*cloned_args)
+        out.sum().backward()
+        rewrites = counters["inductor"]["norm_saved_activation_rewrites"]
+        grads = [
+            a.grad
+            for a in cloned_args
+            if isinstance(a, torch.Tensor) and a.requires_grad
+        ]
+        return rewrites, saved_targets, out.detach(), grads
+
+    def test_default_disabled(self):
+        self.assertFalse(inductor_config.norm_backward_save_output)
+
+    @unittest.skipIf(not HAS_GPU, "requires GPU")
+    def test_layer_norm_saved_output_fp32_fp64(self):
+        B, D = 16, 64
+        for dtype, atol, rtol in (
+            (torch.float32, 1e-4, 1e-4),
+            (torch.float64, 1e-11, 1e-11),
+        ):
+            torch.manual_seed(0)
+            x = torch.randn(B, D, device=GPU_TYPE, dtype=dtype, requires_grad=True)
+            w1 = torch.randn(D, D, device=GPU_TYPE, dtype=dtype, requires_grad=True)
+            w2 = torch.randn(D, D, device=GPU_TYPE, dtype=dtype, requires_grad=True)
+            g = torch.randn(D, device=GPU_TYPE, dtype=dtype, requires_grad=True)
+            b = torch.randn(D, device=GPU_TYPE, dtype=dtype, requires_grad=True)
+
+            def fn(x, w1, w2, g, b):
+                return F.layer_norm(x @ w1, (D,), g, b) @ w2
+
+            rw0, outs0, o0, g0 = self._run_with_saved_inspection(
+                fn, (x, w1, w2, g, b), enable=False
+            )
+            rw1, outs1, o1, g1 = self._run_with_saved_inspection(
+                fn, (x, w1, w2, g, b), enable=True
+            )
+            self.assertEqual(rw0, 0)
+            self.assertEqual(rw1, 1)
+            self.assertLess(len(outs1), len(outs0))
+            self.assertEqual(o0, o1)
+            for a, c in zip(g0, g1):
+                torch.testing.assert_close(a, c, atol=atol, rtol=rtol)
+
+    @unittest.skipIf(not HAS_GPU, "requires GPU")
+    def test_layer_norm_affine_variants(self):
+        B, D = 16, 64
+        torch.manual_seed(1)
+        x = torch.randn(B, D, device=GPU_TYPE, requires_grad=True)
+        w1 = torch.randn(D, D, device=GPU_TYPE, requires_grad=True)
+        w2 = torch.randn(D, D, device=GPU_TYPE, requires_grad=True)
+        g = torch.randn(D, device=GPU_TYPE, requires_grad=True)
+        b = torch.randn(D, device=GPU_TYPE, requires_grad=True)
+
+        # Weight only
+        rw, outs, o1, g1 = self._run_with_saved_inspection(
+            lambda x, w1, w2, g: F.layer_norm(x @ w1, (D,), g, None) @ w2,
+            (x, w1, w2, g),
+            enable=True,
+        )
+        _, outs0, o0, g0 = self._run_with_saved_inspection(
+            lambda x, w1, w2, g: F.layer_norm(x @ w1, (D,), g, None) @ w2,
+            (x, w1, w2, g),
+            enable=False,
+        )
+        self.assertEqual(rw, 1)
+        self.assertLess(len(outs), len(outs0))
+        self.assertEqual(o0, o1)
+        for a, c in zip(g0, g1):
+            torch.testing.assert_close(a, c, atol=1e-4, rtol=1e-4)
+
+        # Bias only
+        rw, outs, o1, g1 = self._run_with_saved_inspection(
+            lambda x, w1, w2, b: F.layer_norm(x @ w1, (D,), None, b) @ w2,
+            (x, w1, w2, b),
+            enable=True,
+        )
+        _, outs0, o0, g0 = self._run_with_saved_inspection(
+            lambda x, w1, w2, b: F.layer_norm(x @ w1, (D,), None, b) @ w2,
+            (x, w1, w2, b),
+            enable=False,
+        )
+        self.assertEqual(rw, 1)
+        self.assertLess(len(outs), len(outs0))
+        self.assertEqual(o0, o1)
+        for a, c in zip(g0, g1):
+            torch.testing.assert_close(a, c, atol=1e-4, rtol=1e-4)
+
+        # Neither weight nor bias: already optimal, no rewrite.
+        rw, _, _, _ = self._run_with_saved_inspection(
+            lambda x, w1, w2: F.layer_norm(x @ w1, (D,), None, None) @ w2,
+            (x, w1, w2),
+            enable=True,
+        )
+        self.assertEqual(rw, 0)
+
+    @unittest.skipIf(not HAS_GPU, "requires GPU")
+    def test_rms_norm_saved_output(self):
+        B, D = 16, 64
+        torch.manual_seed(2)
+        x = torch.randn(B, D, device=GPU_TYPE, requires_grad=True)
+        w1 = torch.randn(D, D, device=GPU_TYPE, requires_grad=True)
+        w2 = torch.randn(D, D, device=GPU_TYPE, requires_grad=True)
+        g = torch.randn(D, device=GPU_TYPE, requires_grad=True)
+
+        def fn(x, w1, w2, g):
+            return F.rms_norm(x @ w1, (D,), g) @ w2
+
+        _, outs0, o0, g0 = self._run_with_saved_inspection(
+            fn, (x, w1, w2, g), enable=False
+        )
+        rw1, outs1, o1, g1 = self._run_with_saved_inspection(
+            fn, (x, w1, w2, g), enable=True
+        )
+        self.assertEqual(rw1, 1)
+        self.assertLess(len(outs1), len(outs0))
+        self.assertEqual(o0, o1)
+        for a, c in zip(g0, g1):
+            torch.testing.assert_close(a, c, atol=1e-4, rtol=1e-4)
+
+        # No weight: already optimal, no rewrite.
+        rw_now, _, _, _ = self._run_with_saved_inspection(
+            lambda x, w1, w2: F.rms_norm(x @ w1, (D,), None) @ w2,
+            (x, w1, w2),
+            enable=True,
+        )
+        self.assertEqual(rw_now, 0)
+
+    @unittest.skipIf(not HAS_GPU, "requires GPU")
+    def test_prenorm_dynamic_chained_view_multidim(self):
+        B, D = 16, 64
+        torch.manual_seed(3)
+        x = torch.randn(B, D, device=GPU_TYPE, requires_grad=True)
+        w1 = torch.randn(D, D, device=GPU_TYPE, requires_grad=True)
+        w2 = torch.randn(D, D, device=GPU_TYPE, requires_grad=True)
+        g1 = torch.randn(D, device=GPU_TYPE, requires_grad=True)
+        b1 = torch.randn(D, device=GPU_TYPE, requires_grad=True)
+        g2 = torch.randn(D, device=GPU_TYPE, requires_grad=True)
+        b2 = torch.randn(D, device=GPU_TYPE, requires_grad=True)
+
+        # Pre-norm 2-stage LayerNorm & RMSNorm
+        rw_ln, _, _, _ = self._run_with_saved_inspection(
+            lambda x, w1, w2, g1, b1, g2, b2: (
+                (h := x + (F.layer_norm(x, (D,), g1, b1) @ w1))
+                + (F.layer_norm(h, (D,), g2, b2) @ w2)
+            ),
+            (x, w1, w2, g1, b1, g2, b2),
+            enable=True,
+        )
+        self.assertEqual(rw_ln, 2)
+
+        rw_rms, _, _, _ = self._run_with_saved_inspection(
+            lambda x, w1, w2, g1, g2: (
+                (h := x + (F.rms_norm(x, (D,), g1) @ w1))
+                + (F.rms_norm(h, (D,), g2) @ w2)
+            ),
+            (x, w1, w2, g1, g2),
+            enable=True,
+        )
+        self.assertEqual(rw_rms, 2)
+
+        # Dynamic shapes
+        rw_dyn, outs_dyn, o1, g1_l = self._run_with_saved_inspection(
+            lambda x, w1, w2, g, b: F.layer_norm(x @ w1, (D,), g, b) @ w2,
+            (x, w1, w2, g1, b1),
+            enable=True,
+            dynamic=True,
+        )
+        _, outs_dyn0, o0, g0_l = self._run_with_saved_inspection(
+            lambda x, w1, w2, g, b: F.layer_norm(x @ w1, (D,), g, b) @ w2,
+            (x, w1, w2, g1, b1),
+            enable=False,
+            dynamic=True,
+        )
+        self.assertEqual(rw_dyn, 1)
+        self.assertLess(len(outs_dyn), len(outs_dyn0))
+        self.assertEqual(o0, o1)
+        for a, c in zip(g0_l, g1_l):
+            torch.testing.assert_close(a, c, atol=1e-4, rtol=1e-4)
+
+        # Chained norms: only downstream norm rewrites (reverse topo order).
+        rw_chain, _, _, _ = self._run_with_saved_inspection(
+            lambda x, w1, w2, g1, b1, g2, b2: (
+                F.layer_norm(F.layer_norm(x @ w1, (D,), g1, b1), (D,), g2, b2) @ w2
+            ),
+            (x, w1, w2, g1, b1, g2, b2),
+            enable=True,
+        )
+        self.assertEqual(rw_chain, 1)
+
+        # View between norm and matmul
+        x3 = torch.randn(4, 4, D, device=GPU_TYPE, requires_grad=True)
+        rw_view, _, _, _ = self._run_with_saved_inspection(
+            lambda x, w1, w2, g, b: F.layer_norm(x @ w1, (D,), g, b).reshape(B, D) @ w2,
+            (x3, w1, w2, g1, b1),
+            enable=True,
+        )
+        self.assertEqual(rw_view, 1)
+
+        # Multi-dim normalized_shape
+        xm = torch.randn(4, 192, device=GPU_TYPE, requires_grad=True)
+        wm1 = torch.randn(192, 192, device=GPU_TYPE, requires_grad=True)
+        wm2 = torch.randn(192, 64, device=GPU_TYPE, requires_grad=True)
+        gm = torch.randn(3, 8, 8, device=GPU_TYPE, requires_grad=True)
+        bm = torch.randn(3, 8, 8, device=GPU_TYPE, requires_grad=True)
+        rw_md, _, _, _ = self._run_with_saved_inspection(
+            lambda x, wm1, wm2, gm, bm: (
+                F.layer_norm((x @ wm1).reshape(4, 3, 8, 8), (3, 8, 8), gm, bm).reshape(
+                    4, 192
+                )
+                @ wm2
+            ),
+            (xm, wm1, wm2, gm, bm),
+            enable=True,
+        )
+        self.assertEqual(rw_md, 1)
+
+    @unittest.skipIf(not HAS_GPU, "requires GPU")
+    def test_no_memory_regression_cases(self):
+        B, D = 16, 64
+        torch.manual_seed(4)
+        x = torch.randn(B, D, device=GPU_TYPE, requires_grad=True)
+        w1 = torch.randn(D, D, device=GPU_TYPE, requires_grad=True)
+        w2 = torch.randn(D, D, device=GPU_TYPE, requires_grad=True)
+        w3 = torch.randn(D, D, device=GPU_TYPE, requires_grad=True)
+        g = torch.randn(D, device=GPU_TYPE, requires_grad=True)
+        b = torch.randn(D, device=GPU_TYPE, requires_grad=True)
+
+        def inplace_y(x, w1, w2, g, b):
+            y = F.layer_norm(x @ w1, (D,), g, b)
+            y.add_(1.0)
+            return y @ w2
+
+        cases = [
+            (
+                lambda x, w1, w2, g, b: ((h := x @ w1) + F.layer_norm(h, (D,), g, b))
+                @ w2,
+                (x, w1, w2, g, b),
+            ),
+            (
+                lambda x, w1, w2, g: ((h := x @ w1) + F.rms_norm(h, (D,), g)) @ w2,
+                (x, w1, w2, g),
+            ),
+            (
+                lambda x, w1, w2, w3, g, b: F.layer_norm((h := x @ w1), (D,), g, b) @ w2
+                + h @ w3,
+                (x, w1, w2, w3, g, b),
+            ),
+            (
+                lambda x, w1, w2, g, b: F.layer_norm((h := x @ w1), (D,), g, b) @ w2
+                + F.gelu(h),
+                (x, w1, w2, g, b),
+            ),
+            (
+                lambda x, w1, g, b: F.layer_norm(x @ w1, (D,), g, b).sum(),
+                (x, w1, g, b),
+            ),
+            (
+                lambda x, w1, w2, g, b: F.relu(F.layer_norm(x @ w1, (D,), g, b)) @ w2,
+                (x, w1, w2, g, b),
+            ),
+            (
+                lambda x, w1, w2, w3, g, b: F.layer_norm(
+                    (base := x @ w1)[:, :D], (D,), g, b
+                )
+                @ w2
+                + base @ w3,
+                (x, w1, w2, w3, g, b),
+            ),
+            (inplace_y, (x, w1, w2, g, b)),
+        ]
+        for fn, args in cases:
+            rw, _, _, _ = self._run_with_saved_inspection(fn, args, enable=True)
+            self.assertEqual(rw, 0)
+
+    @unittest.skipIf(not HAS_GPU, "requires GPU")
+    def test_zero_weight_no_nan_propagation(self):
+        B, D = 16, 64
+        torch.manual_seed(5)
+        h = torch.randn(B, D, device=GPU_TYPE, requires_grad=True)
+        w2 = torch.randn(D, D, device=GPU_TYPE, requires_grad=True)
+        g = torch.randn(D, device=GPU_TYPE)
+        g[::4] = 0.0
+        g.requires_grad_(True)
+        b = torch.randn(D, device=GPU_TYPE, requires_grad=True)
+        mask_nz = g.detach() != 0
+
+        def fn(h, w2, g, b):
+            return F.layer_norm(h, (D,), g, b) @ w2
+
+        _, _, _, g0 = self._run_with_saved_inspection(fn, (h, w2, g, b), enable=False)
+        rw, _, _, g1 = self._run_with_saved_inspection(fn, (h, w2, g, b), enable=True)
+        self.assertEqual(rw, 1)
+        dh0, dw2_0, dg0, db0 = g0
+        dh1, dw2_1, dg1, db1 = g1
+        for t in g1:
+            self.assertTrue(torch.isfinite(t).all())
+        torch.testing.assert_close(
+            dh0[:, mask_nz], dh1[:, mask_nz], atol=1e-4, rtol=1e-4
+        )
+        torch.testing.assert_close(dw2_0, dw2_1, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(dg0[mask_nz], dg1[mask_nz], atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(db0, db1, atol=1e-4, rtol=1e-4)
+
+    @unittest.skipIf(not HAS_GPU, "requires GPU")
+    def test_autocast_bfloat16(self):
+        B, D = 16, 64
+        torch.manual_seed(6)
+        x = torch.randn(B, D, device=GPU_TYPE, requires_grad=True)
+        w1 = torch.randn(D, D, device=GPU_TYPE, requires_grad=True)
+        w2 = torch.randn(D, D, device=GPU_TYPE, requires_grad=True)
+        g = torch.ones(D, device=GPU_TYPE, requires_grad=True)
+        b = torch.zeros(D, device=GPU_TYPE, requires_grad=True)
+
+        def fn(x, w1, w2, g, b):
+            with torch.amp.autocast(GPU_TYPE, dtype=torch.bfloat16):
+                return F.layer_norm(x @ w1, (D,), g, b) @ w2
+
+        rw, outs1, o1, g1 = self._run_with_saved_inspection(
+            fn, (x, w1, w2, g, b), enable=True
+        )
+        _, outs0, o0, g0 = self._run_with_saved_inspection(
+            fn, (x, w1, w2, g, b), enable=False
+        )
+        self.assertEqual(rw, 1)
+        self.assertLess(len(outs1), len(outs0))
+        self.assertEqual(o0, o1)
+        for a, c in zip(g0, g1):
+            self.assertTrue(torch.isfinite(c).all())
+            # bf16 output rounding accumulates in sum-reduced d_weight.
+            torch.testing.assert_close(a, c, atol=1e-1, rtol=5e-2)
+
+    def test_cpu_layer_norm(self):
+        B, D = 16, 64
+        torch.manual_seed(7)
+        x = torch.randn(B, D, requires_grad=True)
+        w1 = torch.randn(D, D, requires_grad=True)
+        w2 = torch.randn(D, D, requires_grad=True)
+        g = torch.randn(D, requires_grad=True)
+        b = torch.randn(D, requires_grad=True)
+
+        def fn(x, w1, w2, g, b):
+            return F.layer_norm(x @ w1, (D,), g, b) @ w2
+
+        _, outs0, o0, g0 = self._run_with_saved_inspection(
+            fn, (x, w1, w2, g, b), enable=False
+        )
+        rw, outs1, o1, g1 = self._run_with_saved_inspection(
+            fn, (x, w1, w2, g, b), enable=True
+        )
+        self.assertEqual(rw, 1)
+        self.assertLess(len(outs1), len(outs0))
+        self.assertEqual(o0, o1)
+        for a, c in zip(g0, g1):
+            torch.testing.assert_close(a, c, atol=1e-4, rtol=1e-4)
+
+    @unittest.skipIf(not HAS_GPU, "requires GPU")
+    def test_subnormal_weight_no_nan_inf_propagation(self):
+        B, D = 16, 64
+        for dtype, subnormal, atol, rtol in (
+            (torch.float32, 1e-40, 1e-4, 1e-4),
+            (torch.float64, 1e-320, 1e-11, 1e-11),
+        ):
+            torch.manual_seed(8)
+            h = torch.randn(B, D, device=GPU_TYPE, dtype=dtype, requires_grad=True)
+            w2 = torch.randn(D, D, device=GPU_TYPE, dtype=dtype, requires_grad=True)
+            g = torch.randn(D, device=GPU_TYPE, dtype=dtype)
+            g[0] = subnormal
+            g.requires_grad_(True)
+            b = torch.randn(D, device=GPU_TYPE, dtype=dtype, requires_grad=True)
+            mask_nz = torch.arange(D, device=GPU_TYPE) != 0
+
+            # LayerNorm
+            def ln_fn(h, w2, g, b):
+                return F.layer_norm(h, (D,), g, b) @ w2
+
+            _, _, _, g0 = self._run_with_saved_inspection(
+                ln_fn, (h, w2, g, b), enable=False
+            )
+            rw, _, _, g1 = self._run_with_saved_inspection(
+                ln_fn, (h, w2, g, b), enable=True
+            )
+            self.assertEqual(rw, 1)
+            for t in g1:
+                self.assertTrue(torch.isfinite(t).all())
+            torch.testing.assert_close(
+                g0[0][:, mask_nz], g1[0][:, mask_nz], atol=atol, rtol=rtol
+            )
+            torch.testing.assert_close(g0[1], g1[1], atol=atol, rtol=rtol)
+            torch.testing.assert_close(
+                g0[2][mask_nz], g1[2][mask_nz], atol=atol, rtol=rtol
+            )
+            torch.testing.assert_close(g0[3], g1[3], atol=atol, rtol=rtol)
+
+            # RMSNorm
+            def rms_fn(h, w2, g):
+                return F.rms_norm(h, (D,), g) @ w2
+
+            _, _, _, r0 = self._run_with_saved_inspection(
+                rms_fn, (h, w2, g), enable=False
+            )
+            rw_r, _, _, r1 = self._run_with_saved_inspection(
+                rms_fn, (h, w2, g), enable=True
+            )
+            self.assertEqual(rw_r, 1)
+            for t in r1:
+                self.assertTrue(torch.isfinite(t).all())
+            torch.testing.assert_close(
+                r0[0][:, mask_nz], r1[0][:, mask_nz], atol=atol, rtol=rtol
+            )
+            torch.testing.assert_close(r0[1], r1[1], atol=atol, rtol=rtol)
+            torch.testing.assert_close(
+                r0[2][mask_nz], r1[2][mask_nz], atol=atol, rtol=rtol
+            )
+
+    @unittest.skipIf(not HAS_GPU, "requires GPU")
+    def test_lossy_fp16_bf16_cast_skipped(self):
+        B, D = 16, 64
+        torch.manual_seed(9)
+        for in_dt, out_dt, bias_val in (
+            (torch.float16, torch.bfloat16, 0.0),
+            (torch.bfloat16, torch.float16, 1e5),
+        ):
+            x = torch.randn(B, D, device=GPU_TYPE, dtype=in_dt, requires_grad=True)
+            w1 = torch.randn(D, D, device=GPU_TYPE, dtype=in_dt, requires_grad=True)
+            w2 = torch.randn(D, D, device=GPU_TYPE, dtype=out_dt, requires_grad=True)
+            g = torch.ones(D, device=GPU_TYPE, dtype=torch.float32, requires_grad=True)
+            b = torch.full(
+                (D,), bias_val, device=GPU_TYPE, dtype=torch.float32, requires_grad=True
+            )
+
+            def fn(x, w1, w2, g, b):
+                h = (x @ w1).float()
+                y = F.layer_norm(h, (D,), g, b).to(out_dt)
+                return y @ w2
+
+            rw, _, _, _ = self._run_with_saved_inspection(
+                fn, (x, w1, w2, g, b), enable=True
+            )
+            self.assertEqual(rw, 0)
+
+
 if __name__ == "__main__":
     if HAS_GPU:
         run_tests()

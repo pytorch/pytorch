@@ -856,6 +856,14 @@ def joint_graph_passes(
         # we'll instead explicitly turn off the config
         count += replace_random_passes(graph)
 
+    if config.norm_backward_save_output:
+        from .norm_saved_activation import norm_saved_activation_passes
+
+        maybe_count = GraphTransformObserver(
+            graph, "norm_saved_activation_passes"
+        ).apply_graph_pass(norm_saved_activation_passes)
+        count += maybe_count if maybe_count is not None else 0
+
     for joint_custom_post_pass in get_custom_graph_passes(
         config.joint_custom_post_pass
     ):

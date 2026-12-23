@@ -359,6 +359,16 @@ strided_mm_to_bmm = True
 # opt-in until scheduler-level dedup is implemented.
 var_std_reduction_dedup = False
 
+# Recompute normalized activations (x_hat) in LayerNorm/RMSNorm backward from
+# the norm output instead of saving the norm input when the output is already
+# live in backward (e.g., followed by a linear projection) and the input is not
+# otherwise saved. This can substantially reduce activation memory (see
+# #136733). Opt-in because recomputing x_hat via (y - bias) / weight can cause
+# small low-precision rounding differences and cannot recover x_hat (affecting
+# d_weight and d_input) for channels where weight is zero or subnormal (a 1D
+# normal-range guard prevents NaN/inf propagation to other channels).
+norm_backward_save_output = False
+
 # register custom graph optimization pass hook. so far, pre/post passes are
 # only applied before/after pattern_matcher in post_grad_passes.
 #
