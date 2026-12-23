@@ -1,4 +1,6 @@
+import itertools
 import logging
+import secrets
 import threading
 import traceback
 from collections import defaultdict
@@ -6,6 +8,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from enum import Enum
 from typing import Any, Optional, ParamSpec, TypeVar, Union
+from weakref import WeakKeyDictionary
 
 from torch._utils_internal import signpost_event
 
@@ -85,6 +88,25 @@ class NodeSourceAction(Enum):
     REPLACE = "replace"
 
 
+# id(graph) is reused once a graph is freed, so a NodeSource that outlives its
+# graph can be mistaken for one from a later graph at the same address.
+# graph_uid is never reused within a process. It starts at a random value because
+# NodeSources are serialized with exported programs and read back elsewhere: that
+# keeps separately started processes apart, though not a fork from its parent.
+_graph_uids: WeakKeyDictionary[Graph, int] = WeakKeyDictionary()
+_next_graph_uid = itertools.count(secrets.randbits(48))
+_graph_uid_lock = threading.Lock()
+
+
+def _graph_uid(graph: Graph) -> int:
+    uid = _graph_uids.get(graph)
+    if uid is None:
+        # next() on a shared itertools.count is not guaranteed atomic without the GIL.
+        with _graph_uid_lock:
+            uid = _graph_uids.setdefault(graph, next(_next_graph_uid))
+    return uid
+
+
 @compatibility(is_backward_compatible=False)
 class NodeSource:
     """
@@ -93,10 +115,13 @@ class NodeSource:
     """
 
     class NodeInfo:
-        def __init__(self, name: str, target: str, graph_id: int) -> None:
+        def __init__(
+            self, name: str, target: str, graph_id: int, graph_uid: int = -1
+        ) -> None:
             self.name = name
             self.target = target
             self.graph_id = graph_id
+            self.graph_uid = graph_uid
 
     pass_name: str
     action: list["NodeSourceAction"]
@@ -122,8 +147,9 @@ class NodeSource:
                 raise AssertionError(f"Expected NodeSourceAction, got {type(a)}")
         self.action = action
         if node:
+            graph = node.graph
             self.node_info = self.NodeInfo(
-                name=node.name, target=str(node.target), graph_id=id(node.graph)
+                node.name, str(node.target), id(graph), _graph_uid(graph)
             )
             # NodeSource records are immutable after construction, so share them
             # while copying the outer list to preserve its snapshot semantics.
@@ -147,6 +173,10 @@ class NodeSource:
     @property
     def graph_id(self) -> int:
         return self.node_info.graph_id if self.node_info else -1
+
+    @property
+    def graph_uid(self) -> int:
+        return self.node_info.graph_uid if self.node_info else -1
 
     def __repr__(self) -> str:
         return self.print_readable()
@@ -177,6 +207,7 @@ class NodeSource:
                 "name": self.name,
                 "target": self.target,
                 "graph_id": self.graph_id,
+                "graph_uid": self.graph_uid,
                 "pass_name": self.pass_name,
                 "action": action_string,
                 "from_node": [node.to_dict() for node in self.from_node],
@@ -242,7 +273,10 @@ class NodeSource:
         # Create the NodeInfo object directly
         if "name" in d and "target" in d and "graph_id" in d:
             node_info = NodeSource.NodeInfo(
-                d.get("name", ""), d.get("target", ""), d.get("graph_id", -1)
+                d.get("name", ""),
+                d.get("target", ""),
+                d.get("graph_id", -1),
+                d.get("graph_uid", -1),
             )
             node_source.node_info = node_info
         else:

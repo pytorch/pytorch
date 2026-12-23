@@ -415,7 +415,7 @@ class TestProvenanceTracingArtifact(TestCase):
 
 class TestProvenanceTracingNodeMapping(TestCase):
     def test_create_node_mapping(self):
-        pre_grad_graph_id = 140156815043952
+        pre_grad_graph_uid = 1
         post_to_pre_grad_nodes_json = {
             "add_tensor": [
                 {
@@ -425,6 +425,7 @@ class TestProvenanceTracingNodeMapping(TestCase):
                                 {
                                     "from_node": [],
                                     "graph_id": 140156815043952,
+                                    "graph_uid": 1,
                                     "name": "linear",
                                 }
                             ],
@@ -449,6 +450,7 @@ class TestProvenanceTracingNodeMapping(TestCase):
                                 {
                                     "from_node": [],
                                     "graph_id": 140156815043952,
+                                    "graph_uid": 1,
                                     "name": "linear",
                                 }
                             ],
@@ -464,6 +466,7 @@ class TestProvenanceTracingNodeMapping(TestCase):
                 {
                     "from_node": [],
                     "graph_id": 140156815043952,
+                    "graph_uid": 1,
                     "name": "linear",
                 }
             ],
@@ -471,6 +474,7 @@ class TestProvenanceTracingNodeMapping(TestCase):
                 {
                     "from_node": [],
                     "graph_id": 140156815043952,
+                    "graph_uid": 1,
                     "name": "relu",
                 }
             ],
@@ -480,7 +484,7 @@ class TestProvenanceTracingNodeMapping(TestCase):
         }
 
         result = create_mapping_pre_post_grad_nodes(
-            pre_grad_graph_id,
+            pre_grad_graph_uid,
             post_to_pre_grad_nodes_json,
         )
         result = {
@@ -513,6 +517,35 @@ class TestProvenanceTracingNodeMapping(TestCase):
                     "linear": ["add_tensor", "mm_default", "permute"],
                     "relu": ["relu"],
                 },
+            },
+        )
+
+    def test_create_node_mapping_matches_graph_uid(self):
+        pre_grad_graph_uid = 1
+
+        def node(name, graph_id, graph_uid, *from_node):
+            return {
+                "name": name,
+                "graph_id": graph_id,
+                "graph_uid": graph_uid,
+                "from_node": list(from_node),
+            }
+
+        # A node of a freed graph whose id() the pre-grad graph reused.
+        stale = node("z", 100, 0)
+        einsum = node("einsum", 100, pre_grad_graph_uid, node("z", 300, 3, stale))
+        # A pre-grad pattern replacement: "mul" was inserted from the replacement
+        # graph, whose node records the matched pre-grad node.
+        mul = node("mul", 100, pre_grad_graph_uid, node("mul", 200, 2, einsum))
+
+        result = create_mapping_pre_post_grad_nodes(
+            pre_grad_graph_uid, {"mul_tensor": [mul]}
+        )
+        self.assertEqual(
+            result,
+            {
+                "preToPost": {"mul": ["mul_tensor"], "einsum": ["mul_tensor"]},
+                "postToPre": {"mul_tensor": ["mul", "einsum"]},
             },
         )
 
