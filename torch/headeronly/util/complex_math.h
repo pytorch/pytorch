@@ -406,37 +406,57 @@ template <typename T>
 C10_HOST_DEVICE inline c10::complex<T> log1p(const c10::complex<T>& z) {
 #if defined(__APPLE__) || defined(__MACOSX) || defined(__CUDACC__) || \
     defined(__HIPCC__) || defined(__SYCL_DEVICE_ONLY__)
-  // For Mac, the new implementation yielded a high relative error. Falling back
-  // to the old version for now.
-  // See https://github.com/numpy/numpy/pull/22611#issuecomment-1667945354
-  // For CUDA we also use this one, as thrust::log(thrust::complex) takes
-  // *forever* to compile
-
-  // log1p(z) = log(1 + z)
-  // Let's define 1 + z = r * e ^ (i * a), then we have
-  // log(r * e ^ (i * a)) = log(r) + i * a
-  // With z = x + iy, the term r can be written as
-  // r = ((1 + x) ^ 2 + y ^ 2) ^ 0.5
-  //   = (1 + x ^ 2 + 2 * x + y ^ 2) ^ 0.5
-  // So, log(r) is
-  // log(r) = 0.5 * log(1 + x ^ 2 + 2 * x + y ^ 2)
-  //        = 0.5 * log1p(x * (x + 2) + y ^ 2)
-  // we need to use the expression only on certain condition to avoid overflow
-  // and underflow from `(x * (x + 2) + y ^ 2)`
-  T x = z.real();
-  T y = z.imag();
-  T zabs = std::abs(z);
-  T theta = std::atan2(y, x + T(1));
-  if (zabs < T(0.5)) {
-    T r = x * (T(2) + x) + y * y;
-    if (r == 0) { // handle underflow
-      return {x, theta};
-    }
-    return {T(0.5) * std::log1p(r), theta};
-  } else {
-    T z0 = std::hypot(x + 1, y);
-    return {std::log(z0), theta};
+  // The generic path loses precision on macOS (#107100) and compiling
+  // thrust::log(complex) is prohibitively expensive (#107559).
+  const T x = z.real();
+  const T y = z.imag();
+  if (x == T(0) && y == T(0)) {
+    return z; // Preserve signed zeros.
   }
+  const T xp1 = x + T(1);
+  const T theta = std::atan2(y, xp1);
+  // Bound the squares to avoid overflow for large inputs.
+  if (std::abs(xp1) < T(2) && std::abs(y) < T(2)) {
+    // Near the unit circle, r = |1 + z|^2 - 1 can cancel to zero.
+    // Recover square errors with FMA and addition errors with TwoSum,
+    // as in c10/metal/utils.h. The addition of 2*x is exact on cancellation.
+    // Contracting x * x or y * y into a later addition would count its
+    // rounding error twice, so keep those products rounded.
+#if defined(__clang__) && !defined(__NVCC__)
+#pragma clang fp contract(off)
+#endif
+    auto two_sum = [](T a, T b, T& error) {
+      const T sum = a + b;
+      const T bb = sum - a;
+      error = (a - (sum - bb)) + (b - bb);
+      return sum;
+    };
+#if defined(__CUDA_ARCH__)
+    // CUDA compilers may ignore the pragma but never fuse __fmul_rn/__dmul_rn.
+    auto square = [](T v) {
+      if constexpr (std::is_same_v<T, float>) {
+        return __fmul_rn(v, v);
+      } else {
+        return __dmul_rn(v, v);
+      }
+    };
+    const T xx = square(x);
+    const T yy = square(y);
+#else
+    const T xx = x * x;
+    const T yy = y * y;
+#endif
+    T e, ea, eb, ec;
+    const T s = two_sum(xx, yy, e);
+    const T a = two_sum(T(2) * x + s, e, ea);
+    const T b = two_sum(a, std::fma(x, x, -xx), eb);
+    const T c = two_sum(b, std::fma(y, y, -yy), ec);
+    const T r = c + (ea + eb + ec);
+    if (std::abs(r) < T(0.5)) {
+      return {T(0.5) * std::log1p(r), theta};
+    }
+  }
+  return {std::log(std::hypot(xp1, y)), theta};
 #else
   // CPU path
   // Based on https://github.com/numpy/numpy/pull/22611#issuecomment-1667945354

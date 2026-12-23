@@ -67,6 +67,7 @@ from .codegen.simd import DerivedIterationRangesRoot
 from .codegen.simd_kernel_features import SIMDKernelFeatures
 from .codegen.subgraph import SubgraphChoiceCaller, SubgraphCompileError
 from .codegen.triton import (
+    reduction_order_module_default,
     texpr,
     TMACompatibilityChecker,
     TritonKernel,
@@ -648,6 +649,7 @@ class TritonTemplateKernel(TritonKernel):
             features=SIMDKernelFeatures([], numel),
             hint_override=hint_override,
         )
+        self._has_reduction_epilogue = False
         if tma_tiled:
             # By default `construct_range_trees` will return the range_trees in the order
             # ["z0_", "y", "x", "r0_", "r1_", "r2_"] using runtime.tiling's
@@ -1059,7 +1061,7 @@ class TritonTemplateKernel(TritonKernel):
         if kpack is not None:
             triton_meta["kpack"] = kpack
 
-        # Forwarded CUDA options (ctas_per_cga, tlx) carry dynamic string keys
+        # Forwarded CUDA options (ctas_per_cga, maxnreg, tlx) carry dynamic string keys
         # outside the TritonMeta schema.
         triton_meta_extra = cast(dict[str, Any], triton_meta)
         for k in forwarded_cuda_compile_options():
@@ -1106,7 +1108,7 @@ class TritonTemplateKernel(TritonKernel):
             num_buffers_warp_spec={self.num_buffers_warp_spec},
         """
 
-        # Forwarded CUDA options (ctas_per_cga, tlx) carry dynamic string keys
+        # Forwarded CUDA options (ctas_per_cga, maxnreg, tlx) carry dynamic string keys
         # outside the TritonMeta schema.
         triton_meta_extra = cast(dict[str, Any], self.triton_meta)
         for k in forwarded_cuda_compile_options():
@@ -1219,6 +1221,8 @@ class TritonTemplateKernel(TritonKernel):
             arg_defs, *_ = self.args.python_argdefs()
             code = IndentedBuffer()
             code.splice(self.gen_common_triton_imports())
+            if self._has_reduction_epilogue:
+                reduction_order_module_default(code)
             code.splice(self.jit_lines())
             code.writeline(
                 f"def {self.kernel_name}({', '.join(x.full_name() for x in arg_defs)}):"
@@ -1688,7 +1692,7 @@ class TritonTemplateKernel(TritonKernel):
             if isinstance(input_node.layout, ir.FlexibleLayout):
                 # This will set a layout constraint on the template
                 self.get_stride_and_maybe_freeze_layout(input_node)
-                with patch.object(ir.FlexibleLayout, "allow_indexing", True):
+                with ir.allow_accessing_flexible_strides():
                     output_index = input_node.make_indexer()(index_symbols)
             else:
                 output_index = input_node.make_indexer()(index_symbols)
@@ -2513,6 +2517,7 @@ class TritonTemplateKernel(TritonKernel):
         persistent reduction over the output tile: x spans the tile's rows and
         r0_ its columns, so loads of the output buffer resolve to the
         in-register tile."""
+        self._has_reduction_epilogue = True
         numels = dict(zip(("x", "r0_"), self.output_node.get_size()))
         origin, (rows, cols, _) = self.output_tiles[subgraph_idx]
         with patch.object(self, "persistent_reduction", True):
