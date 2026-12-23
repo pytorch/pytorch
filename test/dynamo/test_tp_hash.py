@@ -850,23 +850,15 @@ class TpHashTests(torch._dynamo.test_case.TestCase):
         with self.assertRaises(torch._dynamo.exc.Unsupported):
             torch.compile(fn, backend="eager", fullgraph=True)(x, a, b)
 
-    # The second call makes the range bounds symbolic and RangeVariable.tp_hash_impl
-    # needs constants, so it raises an internal error instead of a graph break.
-    @unittest.expectedFailure
     def test_dunder_hash_range_second_call(self):
+        # The second call makes the range bounds symbolic; hashing specializes them.
         def fn(x, r):
-            return x.sin(), range.__hash__(r)
+            return x.sin(), range.__hash__(r), hash(r), {r: 1}[r]
 
         x = torch.tensor(0)
-        compiled = torch.compile(fn, backend="eager")
-        for r in (range(3), range(4)):
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for r in (range(3), range(4), range(1, 9, 2)):
             self.assertEqual(compiled(x, r), fn(x, r))
-
-        torch._dynamo.reset()
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "Unsupported unbound builtin __hash__ call"
-        ):
-            torch.compile(fn, backend="eager", fullgraph=True)(x, range(3))
 
     @decorateIf(
         unittest.expectedFailure, lambda params: params["receiver"] == "bytes_subclass"
