@@ -5,6 +5,21 @@ import textwrap
 import pandas as pd
 
 
+def check_complete_results(actual, expected):
+    """Require one row per expected model and at least one successful run."""
+    names = expected["name"]
+    if names.empty or names.isna().any() or names.eq("").any() or not names.is_unique:
+        raise ValueError("Expected model names must be present and unique")
+    results = actual["name"]
+    if not results.is_unique or set(results) != set(names):
+        raise ValueError(
+            f"Incomplete performance results: {results.tolist()}, expected {names.tolist()}"
+        )
+    speedups = actual["speedup"].astype(float)
+    if not ((speedups > 0) & (speedups < float("inf"))).any():
+        raise ValueError("No successful performance results")
+
+
 def check_perf_csv(filename, threshold, threshold_scale):
     """
     Basic performance checking.
@@ -68,8 +83,14 @@ def check_perf_csv(filename, threshold, threshold_scale):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--file", "-f", type=str, help="csv file name")
-    parser.add_argument(
+    parser.add_argument("--file", "-f", type=str, required=True, help="csv file name")
+    check = parser.add_mutually_exclusive_group(required=True)
+    check.add_argument(
+        "--require-complete",
+        metavar="EXPECTED_CSV",
+        help="check coverage against this model list without a speedup threshold",
+    )
+    check.add_argument(
         "--threshold", "-t", type=float, help="threshold speedup value to check against"
     )
     parser.add_argument(
@@ -80,4 +101,13 @@ if __name__ == "__main__":
         help="multiply threshold by this value to relax the check",
     )
     args = parser.parse_args()
-    check_perf_csv(args.file, args.threshold, args.threshold_scale)
+    if args.require_complete:
+        try:
+            check_complete_results(
+                pd.read_csv(args.file, dtype=str),
+                pd.read_csv(args.require_complete, dtype=str),
+            )
+        except (FileNotFoundError, KeyError, ValueError) as exc:
+            sys.exit(f"Cannot validate {args.file}: {exc}")
+    else:
+        check_perf_csv(args.file, args.threshold, args.threshold_scale)
