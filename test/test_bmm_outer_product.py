@@ -85,6 +85,14 @@ class TestBmmOuterProductDevice(TestCase):
         self.assertEqual(torch.bmm(a, b), a @ b)
 
     @onlyAccelerator
+    def test_mismatched_batch_raises(self, device):
+        a = torch.randn(2, 8, 1, device=device)
+        b = torch.randn(3, 1, 16, device=device)
+        self.assertFalse(_is_outer_product(a, b))
+        with self.assertRaises(RuntimeError):
+            torch.bmm(a, b)
+
+    @onlyAccelerator
     @largeTensorTest("6GB")
     def test_batch_offset_past_int32_max(self, device):
         # The Triton kernel computed its element offsets in int32. With

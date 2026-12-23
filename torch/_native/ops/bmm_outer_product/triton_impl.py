@@ -14,6 +14,7 @@ def _is_outer_product(a: torch.Tensor, b: torch.Tensor) -> bool:
     return (
         a.ndim == 3
         and b.ndim == 3
+        and a.shape[0] == b.shape[0]
         and a.shape[2] == 1
         and b.shape[1] == 1
         and a.numel() > 0
