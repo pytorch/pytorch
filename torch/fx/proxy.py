@@ -4,13 +4,13 @@ import dis
 import enum
 import inspect
 import logging
-import math
 import operator
 import traceback
 import types
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from dataclasses import fields, is_dataclass
+from math import ceil as _ceil, floor as _floor, trunc as _trunc
 from typing import Any, cast, Never, TypeVar
 
 import torch
@@ -709,11 +709,15 @@ class Proxy:
         args = (self,) if ndigits is None else (self, ndigits)
         return self.tracer.create_proxy("call_function", round, args, {})
 
+    # During tracing, math's module attributes may be temporary autowrap wrappers.
     def __floor__(self) -> "Proxy":
-        return self.tracer.create_proxy("call_function", math.floor, (self,), {})
+        return self.tracer.create_proxy("call_function", _floor, (self,), {})
 
     def __ceil__(self) -> "Proxy":
-        return self.tracer.create_proxy("call_function", math.ceil, (self,), {})
+        return self.tracer.create_proxy("call_function", _ceil, (self,), {})
+
+    def __trunc__(self) -> "Proxy":
+        return self.tracer.create_proxy("call_function", _trunc, (self,), {})
 
     def __bool__(self) -> bool:
         if self.tracer.trace_asserts:
