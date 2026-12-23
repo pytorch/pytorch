@@ -13467,6 +13467,16 @@ class TestAutogradDeviceType(TestCase):
             (min_val + max_val).backward()
             self.assertEqual(x.grad, torch.tensor([0.5, 0.5, 0.5, 0.5], device=device))
 
+    def test_scatter_reduce_sum_does_not_save_src(self, device):
+        src = torch.ones(3, device=device, requires_grad=True)
+        index = torch.tensor([0, 1, 0], device=device)
+        result = src.new_zeros(2).scatter_reduce(0, index, src, "sum")
+        # The sum gradient only depends on the index and incoming gradient
+        with torch.no_grad():
+            src.zero_()
+        result.backward(src.new_tensor([2.0, 3.0]))
+        self.assertEqual(src.grad, src.new_tensor([2.0, 3.0, 2.0]))
+
     def test_scatter_index_reduce_amin_amax_aminmax_backprops_to_all_values(
         self, device
     ):
