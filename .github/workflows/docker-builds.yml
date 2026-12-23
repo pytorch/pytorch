@@ -218,6 +218,7 @@ jobs:
 
       - name: Mirror image to GHCR
         if: github.event_name == 'push'
+        timeout-minutes: 60
         env:
           ECR_DOCKER_IMAGE: ${{ steps.tag.outputs.docker-image }}
           DOCKER_TAG: ${{ steps.tag.outputs.docker-tag }}
@@ -229,8 +230,9 @@ jobs:
           if [[ "${{ github.ref_type }}" == "branch" ]]; then
             tags+=(-t "ghcr.io/pytorch/${TRUSTED_PREFIX}ci-image:${{ matrix.docker-image-name }}")
           fi
-          # `buildx imagetools create` does a server-side cross-registry copy,
-          # so we don't need a local pull/push round-trip.
+          # imagetools create runs on the runner. A blob mount only works inside
+          # one registry, so this copies through the job. The GHCR tag keeps
+          # the source digest.
           docker buildx imagetools create "${tags[@]}" "${ECR_DOCKER_IMAGE}"
 
       - name: Generate output
