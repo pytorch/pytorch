@@ -527,6 +527,9 @@ def batch_reduction_partials(
     """The number of partial sums a batch reduction over tiles of shape tile
     stores, or None: the persistent loop's program count must be a multiple of
     the tiles per batch so each program sees one (row, col) tile."""
+    # The partials layout and the batch loop's masks need static sizes.
+    if not all(isinstance(s, sympy.Integer) for s in template.get_size()):
+        return None
     b, m, n = map(int, template.get_size())
     tiles_per_batch = ceildiv(m, tile[0]) * ceildiv(n, tile[1] * tile[2])
     programs = min(get_num_sms(), b * tiles_per_batch)
@@ -542,7 +545,8 @@ def reduction_output_name(node: scheduler.BaseSchedulerNode) -> str:
         node, scheduler.SchedulerNode
     ) and scheduler.MixOrderReduction.is_split_reduction(node):
         stage2 = node.get_outputs()[0].users[0].node
-        # pyrefly: ignore [missing-attribute]
+        if not isinstance(stage2, scheduler.BaseSchedulerNode):
+            raise AssertionError(f"{node.get_name()} has no second stage")
         return stage2.get_outputs()[0].node.get_name()
     return node.get_outputs()[0].node.get_name()
 
@@ -688,7 +692,7 @@ def template_reduction_axis(
         and list(pointwise) in ([rows * n], [rows, n])
         and list(reduced) == [batch]
         and finishes_from_partials(unsplit, m, n)
-        # pyrefly: ignore [missing-attribute]
+        and isinstance(unsplit.node, ir.ComputedBuffer)
         and unsplit.node.get_reduction_type() == "sum"
         and reads(unsplit, batch_major)
     ):
