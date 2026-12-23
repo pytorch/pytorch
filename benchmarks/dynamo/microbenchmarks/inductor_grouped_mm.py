@@ -1,16 +1,21 @@
 # FIXME: move this to tritonbench project.
 
 import argparse
+import contextlib
 import dataclasses
+import functools
 import gc
 import json
+import os
 import re
+import statistics
 import subprocess
 import sys
 import tempfile
 import time
 import warnings
 from pathlib import Path
+from unittest import mock
 
 from triton import runtime
 
@@ -18,24 +23,20 @@ import torch
 from torch._inductor.utils import (
     ensure_cute_available,
     ensure_nv_universal_gemm_available,
+    fresh_cache,
     run_and_get_code,
 )
 
 
 def is_blackwell():
-    if not torch.cuda.is_available():
-        return False
-    return torch.cuda.get_device_capability()[
-        0
-    ] == 10 and torch.cuda.get_device_capability()[1] in [0, 3]
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() in [
+        (10, 0),
+        (10, 3),
+    ]
 
 
 def _major_label(is_k_major, other_major):
     return "k-major" if is_k_major else f"{other_major}-major"
-
-
-def _normalize_major(value):
-    return value.replace("-", "").replace("_", "")
 
 
 def _parse_tensor_spec(value, allowed_majors, expected_str, example):
@@ -48,7 +49,7 @@ def _parse_tensor_spec(value, allowed_majors, expected_str, example):
         ) from exc
     if dim_str not in {"2d", "3d"}:
         raise argparse.ArgumentTypeError(f"Expected {expected_str} (e.g., {example}).")
-    major_norm = _normalize_major(layout_str)
+    major_norm = layout_str.replace("-", "").replace("_", "")
     if major_norm not in allowed_majors:
         raise argparse.ArgumentTypeError(f"Expected {expected_str} (e.g., {example}).")
     return (int(dim_str[0]), major_norm == "kmajor")
@@ -72,15 +73,6 @@ def _parse_b_spec(value):
     )
 
 
-def _parse_input_dtype(value):
-    value = value.lower()
-    if value != "bf16":
-        raise argparse.ArgumentTypeError(
-            "Only bf16 is supported for --input-dtype for now."
-        )
-    return value
-
-
 def _parse_gmnk(value):
     parts = value.split(",")
     if len(parts) != 4:
@@ -91,21 +83,21 @@ def _parse_gmnk(value):
         raise argparse.ArgumentTypeError(
             f"Invalid gmnk '{value}'. Expected integers."
         ) from exc
-    if any(value <= 1 for value in values):
+    if any(value < 1 for value in values):
         raise argparse.ArgumentTypeError(
-            f"Invalid gmnk '{value}'. Expected G,M,N,K > 1."
+            f"Invalid gmnk '{value}'. Expected G,M,N,K > 0."
         )
     return values
 
 
-def _generate_offsets(total, groups, device, mode="random", align=1):
-    if total <= 0:
-        return torch.zeros(groups, device=device, dtype=torch.int32)
-    if align < 1:
-        raise ValueError(f"align must be >= 1, got {align}")
-    if mode not in ("balanced", "random"):
-        raise ValueError(f"mode must be 'balanced' or 'random', got {mode}")
+def _positive_int(value):
+    value = int(value)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"Expected a positive integer, got {value}.")
+    return value
 
+
+def _generate_offsets(total, groups, device, mode="random", align=1):
     if mode == "balanced":
         if align == 1:
             base = total // groups
@@ -163,19 +155,10 @@ def _generate_offsets(total, groups, device, mode="random", align=1):
     return torch.cumsum(counts, dim=0).to(dtype=torch.int32)
 
 
-def _do_bench_cuda(fn, warmup=10, rep=100, cooldown_seconds=1.0):
-    """Benchmark `fn` with a fixed number of iterations, an L2 cache
-    clear before each measured call, and a cooldown before the first
-    measured call to avoid thermal-throttling bias.
-
-    triton.testing.do_bench's warmup/rep are milliseconds, not iteration
-    counts: for slow (large-shape) calls this collapses to very few
-    measured samples (e.g. ~1 warmup, ~9 reps at ~2ms/call with the
-    warmup=2, rep=20 previously used here), which is too noisy for
-    tracking single-digit-percent speedups. Fixed iteration counts give
-    every shape the same statistical power regardless of how long it
-    takes to run.
-    """
+def _do_bench_cuda(fn, warmup, rep, cooldown_seconds):
+    # Fixed iteration counts (triton.testing.do_bench takes milliseconds), an
+    # L2 flush before every measured call, and an idle period before warmup so
+    # every backend starts from the same thermal state.
     di = runtime.driver.active.get_device_interface()
     cache = runtime.driver.active.get_empty_cache_for_benchmark()
 
@@ -198,60 +181,58 @@ def _do_bench_cuda(fn, warmup=10, rep=100, cooldown_seconds=1.0):
         di.synchronize()
         times_ms.append(start.elapsed_time(end))
 
-    times_ms.sort()
-    mid = len(times_ms) // 2
-    median_ms = (
-        times_ms[mid] if len(times_ms) % 2 else (times_ms[mid - 1] + times_ms[mid]) / 2
-    )
     return {
-        "median_us": median_ms * 1e3,
-        "mean_us": sum(times_ms) / len(times_ms) * 1e3,
-        "min_us": times_ms[0] * 1e3,
-        "max_us": times_ms[-1] * 1e3,
+        "median_us": statistics.median(times_ms) * 1e3,
+        "min_us": min(times_ms) * 1e3,
+        "max_us": max(times_ms) * 1e3,
     }
 
 
-def _maybe_wrap_cuda_graph(fn, label, use_cuda_graphs):
-    """Capture `fn` into a CUDA graph and return a closure that just
-    replays it, isolating GPU execution time from Python/dispatcher
-    overhead (guard checks, view ops like .transpose(), etc.) that
-    would otherwise be included in every measured call.
-    """
-    if not use_cuda_graphs:
-        return fn
+def _capture_cuda_graph(fn):
+    for _ in range(5):
+        fn()
+    torch.cuda.synchronize()
 
-    keep_alive = [None]
+    graph = torch.cuda.CUDAGraph()
+    capture_stream = torch.cuda.Stream()
+    capture_stream.wait_stream(torch.cuda.current_stream())
     try:
-        for _ in range(5):
-            keep_alive[0] = fn()
-        torch.cuda.synchronize()
+        with torch.cuda.stream(capture_stream), torch.cuda.graph(graph):
+            out = fn()
+    except Exception as e:
+        cause = str(e.__context__ or e).splitlines()[0]
+        raise RuntimeError(f"CUDA graph capture failed: {cause}") from e
+    torch.cuda.current_stream().wait_stream(capture_stream)
 
-        graph = torch.cuda.CUDAGraph()
-        capture_stream = torch.cuda.Stream()
-        capture_stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(capture_stream):
-            with torch.cuda.graph(graph):
-                keep_alive[0] = fn()
-        torch.cuda.current_stream().wait_stream(capture_stream)
-
-        for _ in range(5):
-            graph.replay()
-        torch.cuda.synchronize()
-
-        def _replay():
-            graph.replay()
-
-        return _replay
-    except Exception as exc:
-        warnings.warn(
-            f"CUDA graph capture failed for backend '{label}', "
-            f"falling back to eager: {exc}",
-            stacklevel=2,
-        )
-        return fn
+    for _ in range(5):
+        graph.replay()
+    torch.cuda.synchronize()
+    return graph.replay, out
 
 
-BACKEND_CHOICES = ["aten", "triton", "cutedsl", "nvgemm", "gluon", "triton_gluon"]
+# key: (display name, torch.compile options or None for eager, prefix of the
+# template kernel the generated code must contain)
+_BACKENDS = {
+    "aten": ("ATen", None, None),
+    "triton": (
+        "Triton",
+        {"max_autotune_gemm_backends": "TRITON", "triton.gluon_mode": None},
+        "triton",
+    ),
+    "cutedsl": ("CuTeDSL", {"max_autotune_gemm_backends": "CUTEDSL"}, None),
+    "nvgemm": ("NVGEMM", {"max_autotune_gemm_backends": "NVGEMM"}, None),
+    "gluon": (
+        "Gluon",
+        {"max_autotune_gemm_backends": "TRITON", "triton.gluon_mode": "force"},
+        "gluon",
+    ),
+    "triton_gluon": (
+        "Triton+Gluon",
+        {"max_autotune_gemm_backends": "TRITON", "triton.gluon_mode": "allow"},
+        None,
+    ),
+}
+BACKEND_CHOICES = list(_BACKENDS)
 EPILOGUE_CHOICES = ["none", "relu", "scale"]
 
 
@@ -271,26 +252,38 @@ def _has_gluon():
     return True
 
 
-def _available_backends(backends):
-    missing = {
-        "cutedsl": (ensure_cute_available, "CuTeDSL (cutlass) not installed"),
-        "nvgemm": (
-            ensure_nv_universal_gemm_available,
-            "cutlass.operators not installed",
-        ),
-        "gluon": (_has_gluon, "Triton has no Gluon support"),
-        "triton_gluon": (_has_gluon, "Triton has no Gluon support"),
-    }
+def _skip_reason(backend, a_dim, a_k_major, b_dim, b_k_major):
+    if backend in ("cutedsl", "nvgemm", "gluon", "triton_gluon") and not is_blackwell():
+        return "needs SM 10.0 or 10.3"
+    if backend == "cutedsl":
+        if (a_dim, b_dim) != (2, 3):
+            return "supports 2d/3d only"
+        if not ensure_cute_available():
+            return "CuTeDSL (cutlass) not installed"
+    if backend == "nvgemm":
+        if (a_dim, b_dim) != (2, 3) or not (a_k_major and b_k_major):
+            return "supports 2d/3d with k-major A and B only"
+        if not ensure_nv_universal_gemm_available():
+            return "cutlass.operators not installed"
+    if backend in ("gluon", "triton_gluon") and not _has_gluon():
+        return "Triton has no Gluon support"
+    return None
+
+
+def _available_backends(backends, a_dim, a_k_major, b_dim, b_k_major):
     available = []
-    for b in backends:
-        if b in missing and not missing[b][0]():
-            print(f"Skipping {b}: {missing[b][1]}")
-        else:
+    for b in BACKEND_CHOICES:
+        if b not in backends:
+            continue
+        reason = _skip_reason(b, a_dim, a_k_major, b_dim, b_k_major)
+        if reason is None:
             available.append(b)
+        else:
+            print(f"Skipping {b}: {reason}")
     return available
 
 
-def _autotune_winning_config(A, B, offs):
+def _autotune_winning_config(grouped_mm_fn, A, Bt, offs):
     """Autotune the Gluon template and return the config that won.
 
     Timed without instrumentation, so the winner is the one that is
@@ -306,11 +299,11 @@ def _autotune_winning_config(A, B, offs):
         seen.extend(configs)
         return configs
 
-    gluon_heuristics.get_grouped_mm_configs = recording_get_configs
-    try:
-        torch._dynamo.reset()
+    with mock.patch.object(
+        gluon_heuristics, "get_grouped_mm_configs", recording_get_configs
+    ):
         compiled = torch.compile(
-            torch._grouped_mm,
+            grouped_mm_fn,
             options={
                 "max_autotune": True,
                 "max_autotune_gemm_backends": "TRITON",
@@ -319,9 +312,7 @@ def _autotune_winning_config(A, B, offs):
             },
             dynamic=False,
         )
-        _, code = run_and_get_code(compiled, A, B.transpose(-2, -1), offs)
-    finally:
-        gluon_heuristics.get_grouped_mm_configs = orig_get_configs
+        _, code = run_and_get_code(compiled, A, Bt, offs)
 
     src = "\n".join(code)
     matches = [c for c in seen if _config_matches_source(c, src)]
@@ -348,8 +339,9 @@ def _config_matches_source(gluon_config, src):
 
 
 def _proton_profile_gluon(
+    grouped_mm_fn,
     A,
-    B,
+    Bt,
     offs,
     proton_out,
     buffer_type,
@@ -367,7 +359,9 @@ def _proton_profile_gluon(
     """
     import triton.profiler as proton
 
-    winner = _autotune_winning_config(A, B, offs)
+    from torch._inductor.heuristics.template import gluon as gluon_heuristics
+
+    winner = _autotune_winning_config(grouped_mm_fn, A, Bt, offs)
     pinned = winner
     if buffer_type == "shared" and winner.NUM_LOAD_BUFFERS > 1:
         # Proton's shared buffer is whatever shared memory the kernel
@@ -385,7 +379,7 @@ def _proton_profile_gluon(
         # multiplies by the CTA count, at 4GB. Take the largest share
         # that fits: a dropped event is the oldest one, so the partition
         # scopes are the first thing lost.
-        num_ctas = torch.cuda.get_device_properties(0).multi_processor_count
+        num_ctas = torch.cuda.get_device_properties().multi_processor_count
         share_limit = 4 * 1024**3 // (segments * num_ctas)
         buffer_size = segments * (1 << min(23, share_limit.bit_length() - 1))
     print(f"  Proton: pinning {pinned}")
@@ -393,7 +387,6 @@ def _proton_profile_gluon(
         print(f"  Proton: {buffer_size // segments // 8} events/warp")
 
     mode_kwargs = {
-        "name": "default",
         "granularity": "warp",
         "buffer_type": buffer_type,
         "buffer_size": buffer_size,
@@ -403,14 +396,11 @@ def _proton_profile_gluon(
         mode_kwargs["sampling_strategy"] = "selective"
         mode_kwargs["sampling_options"] = sample_warps
 
-    from torch._inductor.heuristics.template import gluon as gluon_heuristics
-
-    orig_get_configs = gluon_heuristics.get_grouped_mm_configs
-    gluon_heuristics.get_grouped_mm_configs = lambda **kwargs: [pinned]
-    try:
-        torch._dynamo.reset()
+    with mock.patch.object(
+        gluon_heuristics, "get_grouped_mm_configs", lambda **kwargs: [pinned]
+    ):
         compiled = torch.compile(
-            torch._grouped_mm,
+            grouped_mm_fn,
             options={
                 "max_autotune": True,
                 "max_autotune_gemm_backends": "TRITON",
@@ -430,19 +420,20 @@ def _proton_profile_gluon(
             proton_out,
             data="trace" if output_format == "chrome_trace" else "tree",
             backend="instrumentation",
-            mode=proton.mode.InstrumentationMode(**mode_kwargs),
+            mode=proton.mode.Default(**mode_kwargs),
         )
-        compiled(A, B.transpose(-2, -1), offs)
+        _, code = run_and_get_code(compiled, A, Bt, offs)
         torch.cuda.synchronize()
         proton.finalize(session, output_format=output_format)
-    finally:
-        gluon_heuristics.get_grouped_mm_configs = orig_get_configs
+    if not _config_matches_source(pinned, "\n".join(code)):
+        raise RuntimeError(f"the profiled kernel is not the pinned config {pinned}")
 
     path = f"{proton_out}.{output_format}"
     with open(path) as f:
-        if "compute_work" not in f.read():
+        if "_partition" not in f.read():
             raise RuntimeError(
-                f"{path} has no scopes: the kernel ran without "
+                f"{path} has no partition scopes: either no sampled warp "
+                "belongs to a partition, or the kernel ran without "
                 "instrumentation. Proton instruments in-process, so check "
                 "that nothing moved the Triton compile off the main process "
                 "or served it from a cache."
@@ -487,15 +478,11 @@ def _default_gmnk(a_dim, b_dim):
     return gmnk
 
 
-def _first_call_seconds(fn, start):
-    fn()
-    torch.cuda.synchronize()
-    return time.perf_counter() - start
-
-
 def _save_progress(result_file, done, result):
     if result_file is not None:
-        Path(result_file).write_text(json.dumps({"done": done, "result": result}))
+        tmp = Path(f"{result_file}.tmp")
+        tmp.write_text(json.dumps({"done": done, "result": result}))
+        tmp.replace(result_file)
 
 
 def _print_table(columns):
@@ -515,18 +502,20 @@ def _print_results(results):
     first = results[0]
     print(
         f"A: {first['A dim']}d {first['A layout']}, B: {first['B dim']}d {first['B layout']}"
-        f", epilogue: {first.get('Epilogue', 'none')} | us = median time, x = speedup over ATen"
+        f", epilogue: {first['Epilogue']} | us = median time, x = speedup over ATen"
     )
-    names = ("ATen", "Triton", "CuTeDSL", "NVGEMM", "Gluon", "Triton+Gluon")
+    names = [name for name, _, _ in _BACKENDS.values()]
     shape = {k: [r[k] for r in results] for k in ("G", "M", "N", "K")}
     nan = float("nan")
 
     perf = dict(shape)
     for b in names:
-        if any(f"{b} (us)" in r for r in results):
-            perf[f"{b} us"] = [r.get(f"{b} (us)", nan) for r in results]
-            if b != "ATen":
-                perf[f"{b} x"] = [r.get(f"{b} speedup", nan) for r in results]
+        if not any(f"{b} (us)" in r for r in results):
+            continue
+        us = [r.get(f"{b} (us)", nan) for r in results]
+        perf[f"{b} us"] = us
+        if b != "ATen":
+            perf[f"{b} x"] = [r.get("ATen (us)", nan) / t for r, t in zip(results, us)]
     _print_table(perf)
 
     timing = dict(shape)
@@ -537,6 +526,15 @@ def _print_results(results):
         print()
         _print_table(timing)
 
+    errors = [(r, k) for r in results for k in r if k.endswith(" error")]
+    if errors:
+        print("\nNo timing reported for:")
+        for r, k in errors:
+            print(
+                f"  G={r['G']}, M={r['M']}, N={r['N']}, K={r['K']}, "
+                f"{k.removesuffix(' error')}: {r[k]}"
+            )
+
 
 def benchmark_grouped_mm(
     gmnk=None,
@@ -544,7 +542,6 @@ def benchmark_grouped_mm(
     a_k_major=True,
     b_dim=3,
     b_k_major=True,
-    dtype=None,
     seed=0,
     rtol=1e-2,
     atol=1e-2,
@@ -564,17 +561,21 @@ def benchmark_grouped_mm(
     timing_details=False,
     epilogue="none",
 ):
-    torch.manual_seed(seed)
     if timing_details:
         from torch._inductor.async_compile import AsyncCompile
 
+        # Set before the compile workers start, so they inherit it.
+        os.environ["TRITON_ALWAYS_COMPILE"] = "1"
         AsyncCompile.warm_pool()
         AsyncCompile.wait_pool_ready()
-    backends = _available_backends(backends or BACKEND_CHOICES)
+    backends = _available_backends(
+        backends or BACKEND_CHOICES, a_dim, a_k_major, b_dim, b_k_major
+    )
+    if proton_out is not None and "gluon" not in backends:
+        raise ValueError("Proton profiling needs the gluon backend")
 
     device = "cuda"
-    if dtype is None:
-        dtype = torch.bfloat16
+    dtype = torch.bfloat16
     align = 16 // dtype.itemsize
 
     if gmnk is None:
@@ -583,6 +584,7 @@ def benchmark_grouped_mm(
     results = []
 
     for G, M, N, K in gmnk:
+        torch.manual_seed(seed)
         K_align = (K + align - 1) // align * align
         M_align = (M + align - 1) // align * align
         N_align = (N + align - 1) // align * align
@@ -615,6 +617,7 @@ def benchmark_grouped_mm(
                 B = torch.randn(G, K, N_align, device=device, dtype=dtype).transpose(
                     -2, -1
                 )[:, :N, :]
+        Bt = B.transpose(-2, -1)
 
         if a_is_2d and b_is_2d:
             offs_align = 1 if (not a_k_major and not b_k_major) else align
@@ -629,7 +632,8 @@ def benchmark_grouped_mm(
 
         print(f"G={G}, M={M}, N={N}, K={K}")
 
-        flops = 2 * M * N * K
+        # For 3d/3d, M is per group; otherwise the ragged dimension is a total.
+        flops = 2 * M * N * K * (G if offs is None else 1)
         result = {
             "G": G,
             "M": M,
@@ -644,300 +648,78 @@ def benchmark_grouped_mm(
 
         scale = None
         if epilogue == "scale":
-            rows = torch._grouped_mm(A, B.transpose(-2, -1), offs).shape[:-1]
+            rows = torch._grouped_mm(A, Bt, offs).shape[:-1]
             scale = torch.rand(rows, device=device, dtype=dtype)[..., None]
         grouped_mm_fn = _grouped_mm_fn(epilogue, scale)
-        C_ref = grouped_mm_fn(A, B.transpose(-2, -1), offs)
+        C_ref = grouped_mm_fn(A, Bt, offs)
         done = []
 
-        us_aten = None
-        if "aten" in backends:
-            fn_aten = lambda: grouped_mm_fn(  # noqa: E731
-                A, B.transpose(-2, -1), offs
-            )
-            bench_aten = _do_bench_cuda(
-                _maybe_wrap_cuda_graph(fn_aten, "aten", use_cuda_graphs),
-                warmup=warmup,
-                rep=rep,
-                cooldown_seconds=cooldown_seconds,
-            )
-            us_aten = bench_aten["median_us"]
-            tflops_aten = flops * 1e-12 / (us_aten * 1e-6)
-            print(
-                f"  ATen: {us_aten:.2f} us ({tflops_aten:.2f} TFLOPS; "
-                f"min={bench_aten['min_us']:.2f}, max={bench_aten['max_us']:.2f})"
-            )
-            result["ATen (us)"] = us_aten
-            gc.collect()
-            torch.cuda.empty_cache()
-            done.append("aten")
-            _save_progress(result_file, done, result)
-
-        if "triton" in backends:
+        for key in backends:
+            name, options, kernel_prefix = _BACKENDS[key]
             try:
-                torch._dynamo.reset()
-                compile_start = time.perf_counter()
-                compiled_triton = torch.compile(
-                    grouped_mm_fn,
-                    options={
-                        "max_autotune": True,
-                        "max_autotune_gemm_backends": "TRITON",
-                        "triton.gluon_mode": None,
-                    },
-                    dynamic=False,
-                )
-                fn_triton = lambda: compiled_triton(  # noqa: E731
-                    A, B.transpose(-2, -1), offs
-                )
-                if timing_details:
-                    result["Triton compile (s)"] = _first_call_seconds(
-                        fn_triton, compile_start
-                    )
-                bench_triton = _do_bench_cuda(
-                    _maybe_wrap_cuda_graph(fn_triton, "triton", use_cuda_graphs),
-                    warmup=warmup,
-                    rep=rep,
-                    cooldown_seconds=cooldown_seconds,
-                )
-                us_triton = bench_triton["median_us"]
-                tflops_triton = flops * 1e-12 / (us_triton * 1e-6)
+                with fresh_cache() if timing_details else contextlib.nullcontext():
+                    if options is None:
+                        fn = functools.partial(grouped_mm_fn, A, Bt, offs)
+                    else:
+                        compile_start = time.perf_counter()
+                        compiled = torch.compile(
+                            grouped_mm_fn,
+                            options={"max_autotune": True, **options},
+                            dynamic=False,
+                        )
+                        fn = functools.partial(compiled, A, Bt, offs)
+                        _, code = run_and_get_code(fn)
+                        torch.cuda.synchronize()
+                        if timing_details:
+                            result[f"{name} compile (s)"] = (
+                                time.perf_counter() - compile_start
+                            )
+                        kernel = f"{kernel_prefix}_tem_fused__grouped_mm"
+                        if kernel_prefix and kernel not in "\n".join(code):
+                            raise RuntimeError(f"generated code has no {kernel}")
+                    if use_cuda_graphs:
+                        fn, out = _capture_cuda_graph(fn)
+                    else:
+                        out = fn()
+                    torch.testing.assert_close(out, C_ref, rtol=rtol, atol=atol)
+                    bench = _do_bench_cuda(fn, warmup, rep, cooldown_seconds)
+                us = bench["median_us"]
+                result[f"{name} (us)"] = us
                 print(
-                    f"  Triton: {us_triton:.2f} us ({tflops_triton:.2f} TFLOPS; "
-                    f"min={bench_triton['min_us']:.2f}, max={bench_triton['max_us']:.2f})"
+                    f"  {name}: {us:.2f} us ({flops / us * 1e-6:.2f} TFLOPS; "
+                    f"min={bench['min_us']:.2f}, max={bench['max_us']:.2f})"
                 )
-                result["Triton (us)"] = us_triton
-                if us_aten is not None:
-                    result["Triton speedup"] = us_aten / us_triton
-
-                try:
-                    C_triton = compiled_triton(A, B.transpose(-2, -1), offs)
-                    torch.testing.assert_close(C_triton, C_ref, rtol=rtol, atol=atol)
-                    print("  ✓ Triton correctness check passed")
-                except AssertionError:
-                    print("  ✗ Triton correctness check FAILED")
             except Exception as e:
-                print(f"  Triton: Failed ({e})")
+                # Raises again if the error left the CUDA context unusable.
+                torch.cuda.synchronize()
+                print(f"  {name}: Failed ({type(e).__name__}: {e})")
+                result[f"{name} error"] = (
+                    f"{type(e).__name__}: {str(e).splitlines()[0]}"
+                )
+
+            if key == "gluon" and proton_out is not None and "Gluon (us)" in result:
+                try:
+                    _proton_profile_gluon(
+                        grouped_mm_fn,
+                        A,
+                        Bt,
+                        offs,
+                        proton_out,
+                        proton_buffer_type,
+                        proton_buffer_size,
+                        proton_sample_warps,
+                        proton_format,
+                        proton_optimizations,
+                    )
+                except Exception as e:
+                    torch.cuda.synchronize()
+                    print(f"  Proton: Failed ({type(e).__name__}: {e})")
+
+            fn = out = None
             gc.collect()
             torch.cuda.empty_cache()
-            done.append("triton")
+            done.append(key)
             _save_progress(result_file, done, result)
-
-        if is_blackwell():
-            if a_dim == 2 and b_dim == 3 and "cutedsl" in backends:
-                try:
-                    torch._dynamo.reset()
-                    compile_start = time.perf_counter()
-                    compiled_cutedsl = torch.compile(
-                        grouped_mm_fn,
-                        options={
-                            "max_autotune": True,
-                            "max_autotune_gemm_backends": "CUTEDSL",
-                        },
-                        dynamic=False,
-                    )
-                    fn_cutedsl = lambda: compiled_cutedsl(  # noqa: E731
-                        A, B.transpose(-2, -1), offs
-                    )
-                    if timing_details:
-                        result["CuTeDSL compile (s)"] = _first_call_seconds(
-                            fn_cutedsl, compile_start
-                        )
-                    bench_cutedsl = _do_bench_cuda(
-                        _maybe_wrap_cuda_graph(fn_cutedsl, "cutedsl", use_cuda_graphs),
-                        warmup=warmup,
-                        rep=rep,
-                        cooldown_seconds=cooldown_seconds,
-                    )
-                    us_cutedsl = bench_cutedsl["median_us"]
-                    tflops_cutedsl = flops * 1e-12 / (us_cutedsl * 1e-6)
-                    print(
-                        f"  CuTeDSL: {us_cutedsl:.2f} us ({tflops_cutedsl:.2f} TFLOPS; "
-                        f"min={bench_cutedsl['min_us']:.2f}, "
-                        f"max={bench_cutedsl['max_us']:.2f})"
-                    )
-                    result["CuTeDSL (us)"] = us_cutedsl
-                    if us_aten is not None:
-                        result["CuTeDSL speedup"] = us_aten / us_cutedsl
-
-                    try:
-                        C_cutedsl = compiled_cutedsl(A, B.transpose(-2, -1), offs)
-                        torch.testing.assert_close(
-                            C_cutedsl, C_ref, rtol=rtol, atol=atol
-                        )
-                        print("  ✓ CuTeDSL correctness check passed")
-                    except AssertionError:
-                        print("  ✗ CuTeDSL correctness check FAILED")
-                except Exception as e:
-                    print(f"  CuTeDSL: Failed ({e})")
-                gc.collect()
-                torch.cuda.empty_cache()
-                done.append("cutedsl")
-                _save_progress(result_file, done, result)
-
-            nvgemm_layout = a_dim == 2 and b_dim == 3 and a_k_major and b_k_major
-            if nvgemm_layout and "nvgemm" in backends:
-                try:
-                    torch._dynamo.reset()
-                    compile_start = time.perf_counter()
-                    compiled_nvgemm = torch.compile(
-                        grouped_mm_fn,
-                        options={
-                            "max_autotune": True,
-                            "max_autotune_gemm_backends": "NVGEMM",
-                        },
-                        dynamic=False,
-                    )
-                    fn_nvgemm = lambda: compiled_nvgemm(  # noqa: E731
-                        A, B.transpose(-2, -1), offs
-                    )
-                    if timing_details:
-                        result["NVGEMM compile (s)"] = _first_call_seconds(
-                            fn_nvgemm, compile_start
-                        )
-                    bench_nvgemm = _do_bench_cuda(
-                        _maybe_wrap_cuda_graph(fn_nvgemm, "nvgemm", use_cuda_graphs),
-                        warmup=warmup,
-                        rep=rep,
-                        cooldown_seconds=cooldown_seconds,
-                    )
-                    us_nvgemm = bench_nvgemm["median_us"]
-                    tflops_nvgemm = flops * 1e-12 / (us_nvgemm * 1e-6)
-                    print(
-                        f"  NVGEMM: {us_nvgemm:.2f} us ({tflops_nvgemm:.2f} TFLOPS; "
-                        f"min={bench_nvgemm['min_us']:.2f}, "
-                        f"max={bench_nvgemm['max_us']:.2f})"
-                    )
-                    result["NVGEMM (us)"] = us_nvgemm
-                    if us_aten is not None:
-                        result["NVGEMM speedup"] = us_aten / us_nvgemm
-
-                    try:
-                        C_nvgemm = compiled_nvgemm(A, B.transpose(-2, -1), offs)
-                        torch.testing.assert_close(
-                            C_nvgemm, C_ref, rtol=rtol, atol=atol
-                        )
-                        print("  ✓ NVGEMM correctness check passed")
-                    except AssertionError:
-                        print("  ✗ NVGEMM correctness check FAILED")
-                except Exception as e:
-                    print(f"  NVGEMM: Failed ({e})")
-                gc.collect()
-                torch.cuda.empty_cache()
-                done.append("nvgemm")
-                _save_progress(result_file, done, result)
-
-            if "gluon" in backends:
-                try:
-                    torch._dynamo.reset()
-                    compile_start = time.perf_counter()
-                    compiled_gluon = torch.compile(
-                        grouped_mm_fn,
-                        options={
-                            "max_autotune": True,
-                            "max_autotune_gemm_backends": "TRITON",
-                            "triton.gluon_mode": "force",
-                        },
-                        dynamic=False,
-                    )
-                    fn_gluon = lambda: compiled_gluon(  # noqa: E731
-                        A, B.transpose(-2, -1), offs
-                    )
-                    if timing_details:
-                        result["Gluon compile (s)"] = _first_call_seconds(
-                            fn_gluon, compile_start
-                        )
-                    bench_gluon = _do_bench_cuda(
-                        _maybe_wrap_cuda_graph(fn_gluon, "gluon", use_cuda_graphs),
-                        warmup=warmup,
-                        rep=rep,
-                        cooldown_seconds=cooldown_seconds,
-                    )
-                    us_gluon = bench_gluon["median_us"]
-                    tflops_gluon = flops * 1e-12 / (us_gluon * 1e-6)
-                    print(
-                        f"  Gluon: {us_gluon:.2f} us ({tflops_gluon:.2f} TFLOPS; "
-                        f"min={bench_gluon['min_us']:.2f}, max={bench_gluon['max_us']:.2f})"
-                    )
-                    result["Gluon (us)"] = us_gluon
-                    if us_aten is not None:
-                        result["Gluon speedup"] = us_aten / us_gluon
-
-                    try:
-                        C_gluon = compiled_gluon(A, B.transpose(-2, -1), offs)
-                        torch.testing.assert_close(C_gluon, C_ref, rtol=rtol, atol=atol)
-                        print("  ✓ Gluon correctness check passed")
-                    except AssertionError:
-                        print("  ✗ Gluon correctness check FAILED")
-
-                    if proton_out is not None:
-                        _proton_profile_gluon(
-                            A,
-                            B,
-                            offs,
-                            proton_out,
-                            proton_buffer_type,
-                            proton_buffer_size,
-                            proton_sample_warps,
-                            proton_format,
-                            proton_optimizations,
-                        )
-                except Exception as e:
-                    print(f"  Gluon: Failed ({e})")
-                gc.collect()
-                torch.cuda.empty_cache()
-                done.append("gluon")
-                _save_progress(result_file, done, result)
-
-            if "triton_gluon" in backends:
-                try:
-                    torch._dynamo.reset()
-                    compile_start = time.perf_counter()
-                    compiled_both = torch.compile(
-                        grouped_mm_fn,
-                        options={
-                            "max_autotune": True,
-                            "max_autotune_gemm_backends": "TRITON",
-                            "triton.gluon_mode": "allow",
-                        },
-                        dynamic=False,
-                    )
-                    fn_both = lambda: compiled_both(  # noqa: E731
-                        A, B.transpose(-2, -1), offs
-                    )
-                    if timing_details:
-                        result["Triton+Gluon compile (s)"] = _first_call_seconds(
-                            fn_both, compile_start
-                        )
-                    bench_both = _do_bench_cuda(
-                        _maybe_wrap_cuda_graph(
-                            fn_both, "triton_gluon", use_cuda_graphs
-                        ),
-                        warmup=warmup,
-                        rep=rep,
-                        cooldown_seconds=cooldown_seconds,
-                    )
-                    us_both = bench_both["median_us"]
-                    tflops_both = flops * 1e-12 / (us_both * 1e-6)
-                    print(
-                        f"  Triton+Gluon: {us_both:.2f} us ({tflops_both:.2f} TFLOPS; "
-                        f"min={bench_both['min_us']:.2f}, max={bench_both['max_us']:.2f})"
-                    )
-                    result["Triton+Gluon (us)"] = us_both
-                    if us_aten is not None:
-                        result["Triton+Gluon speedup"] = us_aten / us_both
-
-                    try:
-                        C_both = compiled_both(A, B.transpose(-2, -1), offs)
-                        torch.testing.assert_close(C_both, C_ref, rtol=rtol, atol=atol)
-                        print("  ✓ Triton+Gluon correctness check passed")
-                    except AssertionError:
-                        print("  ✗ Triton+Gluon correctness check FAILED")
-                except Exception as e:
-                    print(f"  Triton+Gluon: Failed ({e})")
-                gc.collect()
-                torch.cuda.empty_cache()
-                done.append("triton_gluon")
-                _save_progress(result_file, done, result)
 
         results.append(result)
         print()
@@ -952,7 +734,7 @@ def _benchmark_isolated(gmnk, backends, child_args, layout):
     with tempfile.TemporaryDirectory() as tmp:
         result_file = Path(tmp) / "result.json"
         for shape in gmnk:
-            remaining = [b for b in BACKEND_CHOICES if b in backends]
+            remaining = list(backends)
             merged = dict(zip(("G", "M", "N", "K"), shape)) | layout
             while remaining:
                 result_file.unlink(missing_ok=True)
@@ -966,22 +748,17 @@ def _benchmark_isolated(gmnk, backends, child_args, layout):
                 cmd += ["--gmnk", ",".join(map(str, shape)), "--backends", *remaining]
                 sys.stdout.flush()
                 rc = subprocess.run(cmd).returncode
-                done = []
                 if result_file.exists():
                     progress = json.loads(result_file.read_text())
-                    done = progress["done"]
                     merged.update(progress["result"])
-                remaining = [b for b in remaining if b not in done]
-                if rc == 0:
+                    remaining = [b for b in remaining if b not in progress["done"]]
+                if rc == 0 or not remaining:
                     break
-                if remaining:
-                    print(
-                        f"  {remaining.pop(0)}: crashed the benchmark process (exit {rc}), skipped\n",
-                        flush=True,
-                    )
-            for b in ("Triton", "CuTeDSL", "NVGEMM", "Gluon", "Triton+Gluon"):
-                if "ATen (us)" in merged and f"{b} (us)" in merged:
-                    merged[f"{b} speedup"] = merged["ATen (us)"] / merged[f"{b} (us)"]
+                crashed = _BACKENDS[remaining.pop(0)][0]
+                merged[f"{crashed} error"] = (
+                    f"crashed the benchmark process (exit {rc})"
+                )
+                print(f"  {crashed}: crashed the benchmark process (exit {rc})\n")
             results.append(merged)
     _print_results(results)
     return results
@@ -989,20 +766,13 @@ def _benchmark_isolated(gmnk, backends, child_args, layout):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Benchmark grouped MM with selectable row/col-major layouts."
-    )
-    parser.add_argument(
-        "--input-dtype",
-        dest="input_dtype",
-        type=_parse_input_dtype,
-        default="bf16",
-        help="Input dtype: bf16.",
+        description="Benchmark bf16 grouped MM with selectable row/col-major layouts."
     )
     parser.add_argument(
         "--seed",
         type=int,
         default=0,
-        help="RNG seed for input and offset generation.",
+        help="RNG seed for input and offset generation, reset for every shape.",
     )
     parser.add_argument(
         "--rtol",
@@ -1020,7 +790,11 @@ if __name__ == "__main__":
         "--gmnk",
         nargs="+",
         type=_parse_gmnk,
-        help="Problem sizes as G,M,N,K (space-separated).",
+        help=(
+            "Problem sizes as G,M,N,K (space-separated). The dimension split "
+            "into groups is given as its total: M for 2d/3d, N for 3d/2d, K "
+            "for 2d/2d. For 3d/3d, M is per group."
+        ),
     )
     parser.add_argument(
         "--A",
@@ -1043,7 +817,7 @@ if __name__ == "__main__":
         help=(
             "Capture each backend's call in a CUDA graph and benchmark "
             "graph.replay(), isolating GPU execution time from Python/"
-            "dispatcher overhead."
+            "dispatcher overhead. The correctness check runs on the replay."
         ),
     )
     parser.add_argument(
@@ -1061,7 +835,7 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--iterations",
-        type=int,
+        type=_positive_int,
         default=100,
         help="Number of measured iterations per shape/backend.",
     )
@@ -1091,8 +865,8 @@ if __name__ == "__main__":
         default=None,
         help=(
             "Path prefix for a Proton instrumentation profile of the Gluon "
-            "kernel. Passing this also compiles the kernel with Proton scopes "
-            "enabled, which adds significant runtime overhead."
+            "kernel, compiled again with Proton scopes after the Gluon "
+            "backend is timed. Needs the gluon backend."
         ),
     )
     parser.add_argument(
@@ -1101,9 +875,11 @@ if __name__ == "__main__":
         type=int,
         default=0,
         help=(
-            "Proton per-CTA event buffer size in bytes (0 = 1 MB per warp). "
-            "Proton splits it across warps and wants each share to be a "
-            "power of 2. Total allocation is this times CTAs, capped at 4GB."
+            "Proton per-CTA event buffer size in bytes, split across the "
+            "profiled warps, each share a power of 2. 0 leaves the size to "
+            "Proton for the shared buffer, and for the global buffer picks "
+            "the largest share up to 8 MiB per warp that keeps the total "
+            "(this times the CTA count) under 4GB."
         ),
     )
     parser.add_argument(
@@ -1123,8 +899,10 @@ if __name__ == "__main__":
         type=str,
         default="",
         help=(
-            "Comma-separated warp indices to profile (e.g. '6,7'). Restricting "
-            "to the warps of interest leaves a larger buffer for each of them."
+            "Comma-separated warp indices to profile, e.g. '6,7' for the "
+            "load and compute warps, the last two of NUM_STORE_WARPS + 4 "
+            "(10,11 with NUM_STORE_WARPS=8). Restricting to the warps of "
+            "interest leaves a larger buffer for each of them."
         ),
     )
     parser.add_argument(
@@ -1163,7 +941,8 @@ if __name__ == "__main__":
         action="store_true",
         help=(
             "Also record each compiled backend's compile time (torch.compile "
-            "through the end of the first call, including autotuning)."
+            "through the end of the first call, including autotuning), "
+            "compiling every backend into a fresh, temporary cache."
         ),
     )
     parser.add_argument(
@@ -1173,21 +952,17 @@ if __name__ == "__main__":
         help=(
             "Pointwise op applied to the grouped MM output, to measure epilogue "
             "fusion: 'relu', or 'scale' (multiply each output row by a scalar, "
-            "like MoE router weights)."
+            "like MoE router weights). ATen runs it eagerly, unfused."
         ),
     )
     parser.add_argument("--result-file", dest="result_file", help=argparse.SUPPRESS)
     args = parser.parse_args()
     a_dim, a_k_major = args.a_spec
     b_dim, b_k_major = args.b_spec
-    dtype = torch.bfloat16 if args.input_dtype == "bf16" else torch.float16
-    gmnk = args.gmnk if args.gmnk is not None else None
     if args.isolate:
         if args.proton_out is not None:
             parser.error("--isolate does not support --proton-out")
         child_args = [
-            "--input-dtype",
-            args.input_dtype,
             "--seed",
             str(args.seed),
             "--rtol",
@@ -1218,21 +993,21 @@ if __name__ == "__main__":
             "B dim": b_dim,
             "A layout": _major_label(a_k_major, "m"),
             "B layout": _major_label(b_k_major, "n"),
+            "Epilogue": args.epilogue,
         }
         _benchmark_isolated(
-            gmnk or _default_gmnk(a_dim, b_dim),
-            _available_backends(args.backends),
+            args.gmnk or _default_gmnk(a_dim, b_dim),
+            _available_backends(args.backends, a_dim, a_k_major, b_dim, b_k_major),
             child_args,
             layout,
         )
         sys.exit(0)
     benchmark_grouped_mm(
-        gmnk=gmnk,
+        gmnk=args.gmnk,
         a_dim=a_dim,
         a_k_major=a_k_major,
         b_dim=b_dim,
         b_k_major=b_k_major,
-        dtype=dtype,
         seed=args.seed,
         rtol=args.rtol,
         atol=args.atol,

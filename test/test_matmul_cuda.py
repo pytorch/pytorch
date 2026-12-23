@@ -1445,13 +1445,7 @@ print("DONE", flush=True)
         else:
             raise AssertionError(f"Invalid op: {op}")
 
-        unsupported_dtype = "cuBLASLt grouped GEMM support"
-        try:
-            C_ref = f_ref(A, B.transpose(-2, -1), offs=offs)
-        except RuntimeError as e:
-            if unsupported_dtype not in str(e):
-                raise
-            self.skipTest(f"grouped_mm rejects {dtype_AB} on this platform: {e}")
+        C_ref = f_ref(A, B.transpose(-2, -1), offs=offs)
         if TEST_WITH_ROCM:
             # Inductor's ROCm extern layout for grouped_mm must match ATen,
             # which returns contiguous outputs on ROCm rather than CUDA's
@@ -1462,12 +1456,9 @@ print("DONE", flush=True)
             with self.assertRaisesRegex(torch._inductor.exc.InductorError, "NoValidChoicesError"):
                 C = f(A, B.transpose(-2, -1), offs=offs)
         else:
-            try:
-                C = f(A, B.transpose(-2, -1), offs=offs)
-            except Exception as e:
-                if unsupported_dtype not in str(e):
-                    raise
-                self.skipTest(f"grouped_mm rejects {dtype_AB} under compile: {e}")
+            C, code = run_and_get_code(f, A, B.transpose(-2, -1), offs=offs)
+            if template == "gluon":
+                FileCheck().check("gluon_tem_fused__grouped_mm").run("\n".join(code))
             self.assertEqual(C, C_ref)
 
     @unittest.skipIf(not SM90OrLater, "Grouped gemm with compile supported on SM90")
@@ -1548,6 +1539,47 @@ print("DONE", flush=True)
         self.assertEqual(out, F.grouped_mm(A, B, offs=offs), atol=5e-2, rtol=2e-2)
         template = "gluon" if b_k_major else "triton"
         FileCheck().check(f"{template}_tem_fused__grouped_mm").run(code[0])
+
+    @unittest.skipIf(not SM90OrLater, "Grouped gemm with compile supported on SM90")
+    @parametrize("op", ["2d/3d", "3d/2d", "3d/3d"])
+    @parametrize("two_cta", [False, True])
+    def test_grouped_gemm_gluon_empty_k(self, op, two_cta):
+        major, minor = torch.cuda.get_device_capability()
+        if not (major == 10 and minor in [0, 3]):
+            self.skipTest("Supported only on CC 10.0 and 10.3")
+        if not IS_BIG_GPU:
+            self.skipTest("max-autotune requires a big GPU")
+
+        kw = {"device": "cuda", "dtype": torch.bfloat16}
+        G, M, N = 4, 256, 256
+        offs = torch.tensor([256, 768, 768, 1024], device="cuda", dtype=torch.int32)
+        if op == "2d/3d":
+            A = torch.randn(G * M, 8, **kw)[:, :0]
+            B = torch.randn(G, 8, N, **kw)[:, :0, :]
+            out_shape = (G * M, N)
+        elif op == "3d/2d":
+            A = torch.randn(G, M, 8, **kw)[:, :, :0]
+            B = torch.randn(8, G * N, **kw)[:0, :]
+            out_shape = (M, G * N)
+        else:
+            A = torch.randn(G, M, 8, **kw)[:, :, :0]
+            B = torch.randn(G, 8, N, **kw)[:, :0, :]
+            offs = None
+            out_shape = (G, M, N)
+
+        options = {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            "triton.gluon_mode": "force",
+            "test_configs.autotune_choice_desc_regex": f"USE_TWO_CTA={two_cta}",
+        }
+        f = torch.compile(F.grouped_mm, options=options)
+        _, code = run_and_get_code(f, A, B, offs=offs)
+        FileCheck().check("gluon_tem_fused__grouped_mm").run(code[0])
+        # Leave nonzero accumulators in TMEM on every SM, so a kernel reading it back fails.
+        x = torch.randn(8192, 8192, **kw)
+        x @ x
+        self.assertEqual(f(A, B, offs=offs), torch.zeros(out_shape, **kw))
 
     @unittest.skipIf(not SM90OrLater, "Grouped gemm with compile supported on SM90")
     def test_grouped_gemm_gluon_two_cta_cpp_wrapper(self):
