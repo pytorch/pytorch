@@ -5,6 +5,7 @@ import torch
 import unittest
 import math
 from contextlib import contextmanager
+from functools import partial
 from itertools import product
 import itertools
 import doctest
@@ -12,7 +13,7 @@ import inspect
 
 from torch.testing._internal.common_utils import \
     (TestCase, run_tests, TEST_NUMPY, TEST_LIBROSA, requires_mkl, first_sample, TEST_WITH_ROCM,
-     make_tensor, skipIfTorchDynamo)
+     make_tensor, parametrize, skipIfTorchDynamo)
 from torch.testing._internal.common_device_type import \
     (instantiate_device_type_tests, ops, dtypes, dtypesIfCPU, onlyNativeDeviceTypes,
      skipCPUIfNoFFT, deviceCountAtLeast, onlyCUDA, onlyOn, OpDTypes, toleranceOverride, tol,
@@ -1357,74 +1358,22 @@ class TestFFT(TestCase):
         torch.complex128: tol(1e-11, 1e-11),
     })
     @dtypes(torch.complex64, torch.complex128)
-    def test_c2r_non_hermitian_input(self, device, dtype):
-        # C2R transforms must ignore DC and even-length Nyquist imaginary parts
-        # and match CPU projection semantics on multi-D boundary slices.
-        real_dtype = corresponding_real_dtype(dtype)
+    @parametrize("batch,n", [
+        (4096, 256), (2048, 1024), (64, 4096), (1, 8192), (4096, 255), (4, 1), (4, 2),
+    ])
+    def test_c2r_non_hermitian_1d(self, device, dtype, batch, n):
+        # 1D C2R must ignore DC and even-length Nyquist imaginary parts without mutating input.
+        x = torch.randn((batch, n // 2 + 1), device=device, dtype=dtype)
+        x_orig = x.clone()
+        out = torch.fft.irfft(x, n=n, dim=-1)
+        self.assertEqual(x, x_orig, atol=0, rtol=0)
 
-        def randc(*shape):
-            return torch.randn(shape, device=device, dtype=dtype)
-
-        def check_matches_cpu(fn, x, **kw):
-            x_orig = x.clone()
-            out = fn(x)
-            self.assertEqual(x, x_orig, atol=0, rtol=0)
-            self.assertEqual(out.cpu(), fn(x_orig.cpu()), **kw)
-
-        for batch, n in ((4096, 256), (2048, 1024), (64, 4096), (1, 8192), (4096, 255), (4, 1), (4, 2)):
-            x = randc(batch, n // 2 + 1)
-            x_orig = x.clone()
-            out = torch.fft.irfft(x, n=n, dim=-1)
-            self.assertEqual(x, x_orig, atol=0, rtol=0)
-
-            x_proj = x_orig.clone()
-            x_proj[:, 0].imag.zero_()
-            if n % 2 == 0:
-                x_proj[:, -1].imag.zero_()
-            self.assertEqual(out, torch.fft.irfft(x_proj, n=n, dim=-1))
-            self.assertEqual(out.cpu(), torch.fft.irfft(x_orig.cpu(), n=n, dim=-1))
-
-        # Real-signal Fourier truncation, strided/non-trailing dims, and multi-D paths
-        spec = torch.fft.rfft(torch.randn((4096, 512), device=device, dtype=real_dtype), dim=-1)
-        check_matches_cpu(lambda t: torch.fft.irfft(t, n=256, dim=-1), spec)
-        check_matches_cpu(lambda t: torch.fft.irfft(t, n=256, dim=-1), randc(4096, 258)[:, ::2])
-        check_matches_cpu(lambda t: torch.fft.irfft(t, n=256, dim=0), randc(129, 4096))
-        check_matches_cpu(lambda t: torch.fft.irfft(t, n=256, dim=-1), randc(2, 3, 129).transpose(0, 1))
-        check_matches_cpu(lambda t: torch.fft.irfft2(t, s=(64, 256), dim=(-2, -1)), randc(8, 64, 258)[..., ::2])
-        check_matches_cpu(lambda t: torch.fft.irfft2(t, s=(64, 256), dim=(0, 1)), randc(64, 129, 64))
-        check_matches_cpu(lambda t: torch.fft.irfft2(t, s=(256, 64), dim=(1, 0)), randc(64, 129, 64))
-        check_matches_cpu(lambda t: torch.fft.irfftn(t, s=(16, 16, 256), dim=(-3, -2, -1)), randc(4, 16, 16, 129))
-        check_matches_cpu(lambda t: torch.fft.irfftn(t, s=(8, 8, 8, 128), dim=(1, 2, 3, 4)), randc(2, 8, 8, 8, 65))
-
-        hfft_kw = {"atol": 1e-3, "rtol": 1e-4} if dtype == torch.complex64 else {"atol": 1e-10, "rtol": 1e-10}
-        check_matches_cpu(lambda t: torch.fft.hfft(t, n=256, dim=-1), randc(4096, 129), **hfft_kw)
-        check_matches_cpu(
-            lambda t: torch.fft.hfft2(t, s=(64, 256), dim=(-2, -1)),
-            randc(64, 64, 129),
-            atol=1e-2 if dtype == torch.complex64 else 1e-9,
-            rtol=1e-4 if dtype == torch.complex64 else 1e-9,
-        )
-
-        # Analytical 2D anti-Hermitian k_last=0 column (self-conjugate corners are 0) must project to 0
-        x2_analytic = torch.zeros((64, 64, 129), device=device, dtype=dtype)
-        x2_analytic[:, 1, 0] = 1j
-        x2_analytic[:, 63, 0] = 1j
-        self.assertEqual(
-            torch.fft.irfft2(x2_analytic, s=(64, 256), dim=(-2, -1)),
-            torch.zeros((64, 64, 256), device=device, dtype=real_dtype),
-        )
-
-        x2 = randc(64, 64, 129)
-        for kh, kw in ((0, 0), (32, 0), (0, 128), (32, 128)):
-            x2[:, kh, kw].imag.zero_()
-        check_matches_cpu(lambda t: torch.fft.irfft2(t, s=(64, 256), dim=(-2, -1)), x2)
-
-        x_stft = randc(16, 129, 256)
-        win = torch.hann_window(256, device=device, dtype=real_dtype)
-        self.assertEqual(
-            torch.istft(x_stft, n_fft=256, window=win, return_complex=False).cpu(),
-            torch.istft(x_stft.cpu(), n_fft=256, window=win.cpu(), return_complex=False),
-        )
+        x_proj = x_orig.clone()
+        x_proj[:, 0].imag.zero_()
+        if n % 2 == 0:
+            x_proj[:, -1].imag.zero_()
+        self.assertEqual(out, torch.fft.irfft(x_proj, n=n, dim=-1))
+        self.assertEqual(out.cpu(), torch.fft.irfft(x_orig.cpu(), n=n, dim=-1))
 
     @onlyNativeDeviceTypes
     @skipCPUIfNoFFT
@@ -1433,75 +1382,171 @@ class TestFFT(TestCase):
         torch.complex128: tol(1e-11, 1e-11),
     })
     @dtypes(torch.complex64, torch.complex128)
-    def test_c2r_non_hermitian_nan_imag(self, device, dtype):
-        for batch, n in ((1, 256), (4096, 256), (1, 300)):
-            x = torch.randn((batch, n // 2 + 1), device=device, dtype=dtype)
-            ref = x.clone()
-            ref[:, 0].imag.zero_()
-            ref[:, -1].imag.zero_()
-            x[:, 0].imag.fill_(float("nan"))
-            x[:, -1].imag.fill_(float("inf"))
-            out = torch.fft.irfft(x, n=n, dim=-1)
-            self.assertFalse(torch.isnan(out).any().item())
-            self.assertEqual(out, torch.fft.irfft(ref, n=n, dim=-1))
+    @parametrize("case", [
+        "truncation", "strided_1d", "dim0", "transposed_batch", "strided_2d",
+        "dim01_2d", "dim10_2d", "zero_corner_2d", "analytic_2d",
+        "irfftn_3d", "irfftn_4d", "hfft", "hfft2", "istft",
+    ])
+    def test_c2r_non_hermitian_layouts(self, device, dtype, case):
+        # Multi-D, strided, truncation, hfft*, and istft paths must match CPU projection semantics.
+        real_dtype = corresponding_real_dtype(dtype)
+        is_c64 = dtype == torch.complex64
+
+        def randc(*shape):
+            return torch.randn(shape, device=device, dtype=dtype)
+
+        if case == "analytic_2d":
+            # Anti-Hermitian k_last=0 column with zeroed self-conjugate corners must project to 0.
+            x = torch.zeros((64, 64, 129), device=device, dtype=dtype)
+            x[:, 1, 0] = 1j
+            x[:, 63, 0] = 1j
+            self.assertEqual(
+                torch.fft.irfft2(x, s=(64, 256), dim=(-2, -1)),
+                torch.zeros((64, 64, 256), device=device, dtype=real_dtype),
+            )
+            return
+
+        if case == "istft":
+            x = randc(16, 129, 256)
+            win = torch.hann_window(256, device=device, dtype=real_dtype)
+            self.assertEqual(
+                torch.istft(x, n_fft=256, window=win, return_complex=False).cpu(),
+                torch.istft(x.cpu(), n_fft=256, window=win.cpu(), return_complex=False),
+            )
+            return
+
+        kw = {}
+        if case == "truncation":
+            x = torch.fft.rfft(torch.randn((4096, 512), device=device, dtype=real_dtype), dim=-1)
+            fn = partial(torch.fft.irfft, n=256, dim=-1)
+        elif case == "strided_1d":
+            x = randc(4096, 258)[:, ::2]
+            fn = partial(torch.fft.irfft, n=256, dim=-1)
+        elif case == "dim0":
+            x = randc(129, 4096)
+            fn = partial(torch.fft.irfft, n=256, dim=0)
+        elif case == "transposed_batch":
+            x = randc(2, 3, 129).transpose(0, 1)
+            fn = partial(torch.fft.irfft, n=256, dim=-1)
+        elif case == "strided_2d":
+            x = randc(8, 64, 258)[..., ::2]
+            fn = partial(torch.fft.irfft2, s=(64, 256), dim=(-2, -1))
+        elif case == "dim01_2d":
+            x = randc(64, 129, 64)
+            fn = partial(torch.fft.irfft2, s=(64, 256), dim=(0, 1))
+        elif case == "dim10_2d":
+            x = randc(64, 129, 64)
+            fn = partial(torch.fft.irfft2, s=(256, 64), dim=(1, 0))
+        elif case == "zero_corner_2d":
+            x = randc(64, 64, 129)
+            for kh, kw_idx in ((0, 0), (32, 0), (0, 128), (32, 128)):
+                x[:, kh, kw_idx].imag.zero_()
+            fn = partial(torch.fft.irfft2, s=(64, 256), dim=(-2, -1))
+        elif case == "irfftn_3d":
+            x = randc(4, 16, 16, 129)
+            fn = partial(torch.fft.irfftn, s=(16, 16, 256), dim=(-3, -2, -1))
+        elif case == "irfftn_4d":
+            x = randc(2, 8, 8, 8, 65)
+            fn = partial(torch.fft.irfftn, s=(8, 8, 8, 128), dim=(1, 2, 3, 4))
+        elif case == "hfft":
+            x = randc(4096, 129)
+            fn = partial(torch.fft.hfft, n=256, dim=-1)
+            kw = {"atol": 1e-3, "rtol": 1e-4} if is_c64 else {"atol": 1e-10, "rtol": 1e-10}
+        elif case == "hfft2":
+            x = randc(64, 64, 129)
+            fn = partial(torch.fft.hfft2, s=(64, 256), dim=(-2, -1))
+            kw = {"atol": 1e-2, "rtol": 1e-4} if is_c64 else {"atol": 1e-9, "rtol": 1e-9}
+        else:
+            raise AssertionError(f"unexpected case: {case}")
+
+        x_orig = x.clone()
+        out = fn(x)
+        self.assertEqual(x, x_orig, atol=0, rtol=0)
+        self.assertEqual(out.cpu(), fn(x_orig.cpu()), **kw)
+
+    @onlyNativeDeviceTypes
+    @skipCPUIfNoFFT
+    @toleranceOverride({
+        torch.complex64: tol(1e-4, 1e-4),
+        torch.complex128: tol(1e-11, 1e-11),
+    })
+    @dtypes(torch.complex64, torch.complex128)
+    @parametrize("batch,n", [(1, 256), (4096, 256), (1, 300)])
+    def test_c2r_non_hermitian_nan_imag(self, device, dtype, batch, n):
+        x = torch.randn((batch, n // 2 + 1), device=device, dtype=dtype)
+        ref = x.clone()
+        ref[:, 0].imag.zero_()
+        ref[:, -1].imag.zero_()
+        x[:, 0].imag.fill_(float("nan"))
+        x[:, -1].imag.fill_(float("inf"))
+        out = torch.fft.irfft(x, n=n, dim=-1)
+        self.assertFalse(torch.isnan(out).any().item())
+        self.assertEqual(out, torch.fft.irfft(ref, n=n, dim=-1))
 
     @onlyNativeDeviceTypes
     @skipCPUIfNoFFT
     @dtypes(torch.complex64, torch.complex128)
-    def test_c2r_non_hermitian_autograd(self, device, dtype):
+    @parametrize("ndim", [1, 2])
+    def test_c2r_non_hermitian_autograd(self, device, dtype, ndim):
         tol_val = 1e-4 if dtype == torch.complex64 else 1e-11
         real_dtype = corresponding_real_dtype(dtype)
-        cases = (
-            (lambda t: torch.fft.irfft(t, n=256, dim=-1), (4096, 129), (256,), ((0,), (128,))),
-            (lambda t: torch.fft.irfft2(t, s=(64, 256), dim=(-2, -1)),
-             (64, 64, 129), (64, 256), ((0, 0), (5, 0), (32, 128))),
-        )
-        for fn, shape, out_shape, coords in cases:
-            x = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
-            w = torch.randn(out_shape, device=device, dtype=real_dtype)
-            (grad,) = torch.autograd.grad((fn(x)[0] * w).sum(), x)
-            for coord in coords:
-                idx = (0, *coord)
-                tangent = torch.zeros_like(x)
-                tangent[idx] = 1j
-                expected = (fn(tangent)[0] * w).sum()
-                self.assertEqual(grad[idx].imag, expected, atol=tol_val, rtol=0)
+        if ndim == 1:
+            fn = partial(torch.fft.irfft, n=256, dim=-1)
+            shape, out_shape, coords = (4096, 129), (256,), ((0,), (128,))
+        else:
+            fn = partial(torch.fft.irfft2, s=(64, 256), dim=(-2, -1))
+            shape, out_shape, coords = (64, 64, 129), (64, 256), ((0, 0), (5, 0), (32, 128))
+
+        x = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
+        w = torch.randn(out_shape, device=device, dtype=real_dtype)
+        (grad,) = torch.autograd.grad((fn(x)[0] * w).sum(), x)
+        for coord in coords:
+            idx = (0, *coord)
+            tangent = torch.zeros_like(x)
+            tangent[idx] = 1j
+            expected = (fn(tangent)[0] * w).sum()
+            self.assertEqual(grad[idx].imag, expected, atol=tol_val, rtol=0)
 
     @onlyCUDA
-    def test_c2r_non_hermitian_cuda_specific(self, device):
-        # Transposed-batch CUDA output strides must match meta_fft_c2r
-        for dtype in (torch.complex64, torch.complex128):
-            x_tb = torch.randn((2, 3, 129), device=device, dtype=dtype).transpose(0, 1)
-            out_tb = torch.fft.irfft(x_tb, n=256, dim=-1)
-            meta_tb = torch.fft.irfft(x_tb.to("meta"), n=256, dim=-1)
-            self.assertEqual(out_tb.stride(), meta_tb.stride())
+    @toleranceOverride({
+        torch.complex64: tol(1e-4, 1e-4),
+        torch.complex128: tol(1e-11, 1e-11),
+    })
+    @dtypes(torch.complex64, torch.complex128)
+    def test_c2r_non_hermitian_cuda_meta_and_2d_nan(self, device, dtype):
+        # Transposed-batch CUDA output strides must match meta_fft_c2r.
+        x_tb = torch.randn((2, 3, 129), device=device, dtype=dtype).transpose(0, 1)
+        out_tb = torch.fft.irfft(x_tb, n=256, dim=-1)
+        meta_tb = torch.fft.irfft(x_tb.to("meta"), n=256, dim=-1)
+        self.assertEqual(out_tb.stride(), meta_tb.stride())
 
-            # Optimized 2D CUDA path zeroes self-conjugate corner imag before cuFFT
-            x2 = torch.randn((4, 16, 9), device=device, dtype=dtype)
-            ref2 = x2.clone()
-            for kh in (0, 8):
-                for kw in (0, 8):
-                    ref2[:, kh, kw].imag.zero_()
-                    x2[:, kh, kw].imag.fill_(float("nan"))
-            out2 = torch.fft.irfft2(x2, s=(16, 16), dim=(-2, -1))
-            self.assertFalse(torch.isnan(out2).any().item())
-            tol_val = 1e-4 if dtype == torch.complex64 else 1e-11
-            self.assertEqual(out2, torch.fft.irfft2(ref2, s=(16, 16), dim=(-2, -1)), atol=tol_val, rtol=tol_val)
+        # Optimized 2D CUDA path zeroes self-conjugate corner imag before cuFFT.
+        x2 = torch.randn((4, 16, 9), device=device, dtype=dtype)
+        ref2 = x2.clone()
+        for kh in (0, 8):
+            for kw in (0, 8):
+                ref2[:, kh, kw].imag.zero_()
+                x2[:, kh, kw].imag.fill_(float("nan"))
+        out2 = torch.fft.irfft2(x2, s=(16, 16), dim=(-2, -1))
+        self.assertFalse(torch.isnan(out2).any().item())
+        self.assertEqual(out2, torch.fft.irfft2(ref2, s=(16, 16), dim=(-2, -1)))
 
-        # Low-precision complex32 and bcomplex32 (SM80+ NVIDIA) dispatch and projection
-        x32 = torch.randn((4096, 129), device=device, dtype=torch.complex32)
-        out32 = torch.fft.irfft(x32, n=256, dim=-1)
-        self.assertEqual(out32.float(), torch.fft.irfft(x32.to(torch.complex64), n=256, dim=-1), atol=5e-2, rtol=5e-2)
-        x32_2d = torch.randn((64, 64, 65), device=device, dtype=torch.complex32)
-        out32_2d = torch.fft.irfft2(x32_2d, s=(64, 128), dim=(-2, -1))
-        self.assertEqual(
-            out32_2d.float(),
-            torch.fft.irfft2(x32_2d.to(torch.complex64), s=(64, 128), dim=(-2, -1)),
-            atol=5e-2,
-            rtol=5e-2,
-        )
-
-        if not TEST_WITH_ROCM and torch.cuda.get_device_capability(device)[0] >= 8:
+    @onlyCUDA
+    @parametrize("case", ["complex32_1d", "complex32_2d", "bcomplex32_1d"])
+    def test_c2r_non_hermitian_cuda_low_precision(self, device, case):
+        if case == "complex32_1d":
+            x32 = torch.randn((4096, 129), device=device, dtype=torch.complex32)
+            out32 = torch.fft.irfft(x32, n=256, dim=-1)
+            ref = torch.fft.irfft(x32.to(torch.complex64), n=256, dim=-1)
+            self.assertEqual(out32.float(), ref, atol=5e-2, rtol=5e-2)
+        elif case == "complex32_2d":
+            x32 = torch.randn((64, 64, 65), device=device, dtype=torch.complex32)
+            out32 = torch.fft.irfft2(x32, s=(64, 128), dim=(-2, -1))
+            ref = torch.fft.irfft2(x32.to(torch.complex64), s=(64, 128), dim=(-2, -1))
+            self.assertEqual(out32.float(), ref, atol=5e-2, rtol=5e-2)
+        else:
+            if TEST_WITH_ROCM or torch.cuda.get_device_capability(device)[0] < 8:
+                self.skipTest("bcomplex32 cuFFT requires NVIDIA SM80+")
             xb = torch.zeros((4, 129), device=device, dtype=torch.complex64)
             xb[:, 0] = 1 + 2j
             xb[:, -1] = 3j
