@@ -667,6 +667,8 @@ class GraphLowering(torch.fx.Interpreter):
         # Layout constraints for Triton template buffers.
         # Maps buffer name -> expected FixedLayout (computed speculatively without freezing)
         self.buffer_layout_constraints: dict[str, ir.FixedLayout] = {}
+        # The subset read through TMA descriptors, whose base must stay aligned.
+        self.tma_layout_constraint_buffers: OrderedSet[str] = OrderedSet()
         # Extern autotune winners awaiting the TunableOp ladder. Per graph, not
         # global: a subgraph's _update_scheduler would otherwise drain its
         # parent's winners before the parent's finalize() had decided layouts.
