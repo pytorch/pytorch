@@ -12410,6 +12410,17 @@ graph():
         test_inp = torch.ones(8, 4)
         self.assertTrue(torch.allclose(ep.module()(test_inp), Foo().forward(test_inp)))
 
+    def test_runtime_assert_with_floor(self):
+        class M(torch.nn.Module):
+            def forward(self, x):
+                torch._check(math.floor(x.item() / 3) >= 2)
+                return x + 1
+
+        mod = export(M(), (torch.tensor(7),)).module()
+        self.assertEqual(mod(torch.tensor(6)), torch.tensor(7))
+        with self.assertRaisesRegex(RuntimeError, "Runtime assertion failed"):
+            mod(torch.tensor(5))
+
     def test_runtime_assert_with_size(self):
         class M(torch.nn.Module):
             def forward(self, x, y):
