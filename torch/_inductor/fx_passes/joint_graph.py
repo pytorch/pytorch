@@ -778,30 +778,20 @@ def canonicalize_aten_ir_passes(gm: torch.fx.GraphModule):
 
 
 def _preserve_lowp_backward_comparisons(graph: torch.fx.Graph) -> None:
+    from torch._functorch.partitioners import (
+        _get_tangents_closure,
+        _has_tag_is_backward,
+        _has_tag_is_forward,
+        _has_tag_must_be_in_backward,
+        _has_tag_must_be_in_forward,
+    )
+
     # A backward formula can use several predicates on the same operands.
     # For example, maximum splits ties with eq and masks losers with lt/gt.
     # If only eq rounds a recomputed operand, it can be both a tie and a
     # loser. Mark all tensor comparisons consistently before partitioning.
     # See Note [Low precision pointwise barriers].
-    backward_tags = ("is_backward", "must_be_in_backward")
-
-    @functools.cache
-    def tangent_users() -> OrderedSet[torch.fx.Node]:
-        # A traced autograd.Function.backward can lack tags on its body.
-        # Only infer backward use when it depends on a backward input.
-        pending = [
-            n
-            for n in graph.find_nodes(op="placeholder")
-            if n.meta.get("partitioner_tag") in backward_tags
-        ]
-        seen = OrderedSet(pending)
-        while pending:
-            for user in pending.pop().users:
-                if user not in seen:
-                    seen.add(user)
-                    pending.append(user)
-        return seen
-
+    tangents_closure = None
     comparisons = (
         aten.eq.Tensor,
         aten.ne.Tensor,
@@ -826,9 +816,31 @@ def _preserve_lowp_backward_comparisons(graph: torch.fx.Graph) -> None:
             and a.dtype == b.dtype
             and a.device == b.device
         ):
-            tag = node.meta.get("partitioner_tag")
-            if tag in backward_tags or (tag is None and node in tangent_users()):
-                node.meta["low_precision_pointwise_barrier"] = True
+            if _has_tag_is_forward(node) or _has_tag_must_be_in_forward(node):
+                # If backward needs a forward mask (e.g. where), reuse the
+                # decision actually made in forward. Retracing it alongside a
+                # backward comparison would lose that distinction. Respect
+                # explicit checkpoint policies.
+                from torch.utils.checkpoint import CheckpointPolicy
+
+                node.meta.setdefault("recompute", CheckpointPolicy.MUST_SAVE)
+                continue
+            # Compiled Autograd retraces the backward as an inference graph.
+            # The retrace can lose both the barrier and the partitioner tag.
+            if not (
+                torch._dynamo.compiled_autograd.in_compiled_autograd_region
+                or _has_tag_is_backward(node)
+                or _has_tag_must_be_in_backward(node)
+            ):
+                if node.meta.get("partitioner_tag") is not None:
+                    continue
+                # A traced autograd.Function.backward can lack tags on its
+                # body. Only compute the partitioner's closure in that case.
+                if tangents_closure is None:
+                    tangents_closure = _get_tangents_closure(graph)
+                if node not in tangents_closure:
+                    continue
+            node.meta["low_precision_pointwise_barrier"] = True
 
 
 @rank_agnostic_passes()
