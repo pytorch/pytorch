@@ -2733,11 +2733,10 @@ class TritonTemplateKernel(TritonKernel):
                 )
             )
             indexing = self.indexing(index, block_ptr=False)
+            # Mask a 2-CTA phantom row tile so it skips the next region's slot.
+            in_rows = f"({origin[0]} < {m})"
             mask = indexing.mask_str
-            if columns:
-                # Mask the 2-CTA phantom row tile so it skips the next region's slot.
-                in_rows = f"({origin[0]} < {m})"
-                mask = in_rows if mask == "None" else f"{mask} & {in_rows}"
+            mask = in_rows if mask == "None" else f"{mask} & {in_rows}"
             if not columns and subtiles > 1:
                 # A trailing subtile can start past the last column; its slot
                 # would be past this partial's region in the workspace.
