@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from .codegen.simd import MemoryCoalescing
     from .codegen.wrapper import PythonWrapperCodegen
     from .memory import FreeableInputBuffer
+    from .row_chain import RowChainMember, RowChainSchedulerNode
     from .tiling_utils import CoalesceVarAnalysis
 
 import sympy
@@ -5948,6 +5949,8 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
                 len(staged_reductions),
             )
 
+        from .row_chain import RowChainSchedulerNode
+
         filtered_nodes = [
             x
             for x in nodes
@@ -5959,6 +5962,7 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
                     GroupedSchedulerNode,
                     FusedMixOrderReductions,
                     FusedStagedReduction,
+                    RowChainSchedulerNode,
                 ),
             )
             and V.graph.has_feature(x.get_device(), BackendFeature.FOREACH)
@@ -6962,6 +6966,20 @@ class Scheduler:
                 self.name_to_fused_node,
                 OrderedSet(V.graph.graph_inputs.keys()),
                 OrderedSet(V.graph.get_output_names()),
+            )
+
+        if config.triton.row_chain_kernels and not config.no_fusion:
+            from .memory import assign_memory_planning_info_for_scheduler_buffers
+            from .row_chain import create_row_chain_nodes
+
+            with dynamo_timed(
+                "Scheduler.create_row_chain_nodes",
+                log_pt2_compile_event=True,
+                log_waitcounter=True,
+            ):
+                create_row_chain_nodes(self, self._row_chain_member)
+            assign_memory_planning_info_for_scheduler_buffers(
+                self.nodes, self.name_to_buf
             )
 
         if config.combo_kernels and not config.no_fusion:
@@ -9695,6 +9713,12 @@ class Scheduler:
             remaining.difference_update(members)
 
         return candidates
+
+    def _row_chain_member(self, node: BaseSchedulerNode) -> RowChainMember | None:
+        device = node.get_device()
+        if device is None or isinstance(node, NopKernelSchedulerNode):
+            return None
+        return self.get_backend(device).row_chain_member(node)
 
     def create_combo_kernel_nodes(self, num_ck_nodes: int | None = None) -> None:
         """Create combo kernels using the configured memory-gating policy.
@@ -13916,6 +13940,8 @@ class Scheduler:
                 )
 
     def _codegen(self, nodes: list[BaseSchedulerNode]) -> None:
+        from .row_chain import RowChainSchedulerNode
+
         if config.check_stack_no_cycles_TESTING_ONLY:
             import torch._dynamo.convert_frame
 
@@ -14159,6 +14185,9 @@ class Scheduler:
                 else:
                     raise AssertionError(f"{type(self)=}")
                 backend.codegen_combo_kernel(node)
+            elif isinstance(node, RowChainSchedulerNode):
+                # pyrefly: ignore [unbound-name]
+                self.get_backend(device).codegen_row_chain(node)
             elif isinstance(node, FusedStagedReduction):
                 # pyrefly: ignore [unbound-name]
                 self.get_backend(device).codegen_staged_reduction(node)
@@ -14636,6 +14665,14 @@ class BaseScheduling:  # noqa: docstring_linter
         raise NotImplementedError
 
     def codegen_staged_reduction(self, node: FusedStagedReduction) -> None:
+        raise NotImplementedError
+
+    def row_chain_member(self, node: BaseSchedulerNode) -> RowChainMember | None:
+        """Return ``node`` as a row chain member, or None if this backend cannot
+        run it in a row-chained kernel. See Note [Row-chained kernels]."""
+        return None
+
+    def codegen_row_chain(self, node: RowChainSchedulerNode) -> None:
         raise NotImplementedError
 
     def codegen_sync(self) -> None:

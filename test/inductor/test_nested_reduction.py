@@ -72,6 +72,9 @@ class TestBase(TestCase):
                 "split_reductions": False,
                 "triton.nested_reduction": True,
                 "loop_ordering_after_fusion": True,
+                # These tests count the kernels nested-reduction fusion leaves;
+                # a row chain would merge the kernels it declines.
+                "triton.row_chain_kernels": False,
             }
         )
         self._nested_reduction_ctx.__enter__()

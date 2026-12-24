@@ -2981,6 +2981,15 @@ class triton:
         default=True,
     )
 
+    # Run consecutive kernels that work row by row over the same rows (e.g. a
+    # [T*G, P] group top-2, a [T, G] top-k and a [T, E] masked top-k) as one
+    # kernel. See Note [Row-chained kernels] in torch/_inductor/row_chain.py.
+    # Off in fbcode until validated there, like mix_order_reduction.
+    row_chain_kernels: bool = Config(
+        env_name_force="TORCHINDUCTOR_ROW_CHAIN_KERNELS",
+        default=not is_fbcode(),
+    )
+
     # Map for storing the amount of kernel runs with dumped input tensors
     # Based on hash of Triton source code to avoid bloating the folder
     debug_dump_kernel_inputs: dict[str, int] = {}
