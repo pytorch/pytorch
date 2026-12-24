@@ -2728,11 +2728,10 @@ class TritonTemplateKernel(TritonKernel):
                 )
             )
             indexing = self.indexing(index, block_ptr=False)
+            # Mask a 2-CTA phantom row tile so it skips the next region's slot.
+            in_rows = f"({origin[0]} < {m})"
             mask = indexing.mask_str
-            if columns:
-                # Mask the 2-CTA phantom row tile so it skips the next region's slot.
-                in_rows = f"({origin[0]} < {m})"
-                mask = in_rows if mask == "None" else f"{mask} & {in_rows}"
+            mask = in_rows if mask == "None" else f"{mask} & {in_rows}"
             self.post_loop_store.writeline(
                 f"tl.store(({ws_ptr} + {offset}).to(tl.pointer_type(tl.float32)) + "
                 f"{size} * ({tile_idx}) + {indexing.index_str}, "
