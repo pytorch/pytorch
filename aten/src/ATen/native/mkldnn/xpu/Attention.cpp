@@ -1,4 +1,5 @@
 #include <ATen/Context.h>
+#include <ATen/DeviceGuard.h>
 #include <ATen/functorch/TensorWrapper.h>
 #include <ATen/native/mkldnn/xpu/detail/oneDNN.h>
 #include <ATen/native/transformers/attention.h>
@@ -309,7 +310,10 @@ sdp::SDPBackend select_sdp_backend_xpu(sdp::sdp_params const& kernel_params) {
 namespace at::native {
 
 namespace xpu::philox {
-  void unpack_onednn_wrapper(at::PhiloxXpuState arg, int64_t* seed_ptr, int64_t* offset_ptr);
+void unpack_onednn_wrapper(
+    at::PhiloxXpuState arg,
+    int64_t* seed_ptr,
+    int64_t* offset_ptr);
 }
 
 // Referenced by native_functions.yaml and REGISTER_XPU_DISPATCH below.
@@ -380,10 +384,16 @@ _scaled_dot_product_fused_attention_overrideable_xpu(
   TORCH_CHECK(
       !(attn_bias.has_value() && is_causal),
       "scaled_dot_product_fused_attention_overrideable_xpu: attn_bias cannot present with is_causal");
+  TORCH_CHECK(
+      dropout_p >= 0.0 && dropout_p <= 1.0,
+      "scaled_dot_product_fused_attention_overrideable_xpu: dropout probability has to be between 0 and 1, but got ",
+      dropout_p);
   TORCH_INTERNAL_ASSERT(
       !(at::GradMode::is_enabled() && attn_bias.has_value() &&
         attn_bias.value().requires_grad()),
       "scaled_dot_product_fused_attention_overrideable_xpu: attn_bias cannot have requires_grad=True");
+
+  const c10::DeviceGuard device_guard(query.device());
 
   const int64_t batch_size = query.size(0);
   const int64_t num_head_q = query.size(1);
@@ -402,11 +412,13 @@ _scaled_dot_product_fused_attention_overrideable_xpu(
   at::Tensor logsumexp =
       at::empty({batch_size, num_head_q, seq_len_q}, opts.dtype(at::kFloat));
 
-  at::Tensor philox_seed = at::empty({}, at::dtype(at::kLong).device(at::kXPU));
-  at::Tensor philox_offset = at::empty({}, at::dtype(at::kLong).device(at::kXPU));
-  if (dropout_p != 0.0) {
+  at::Tensor philox_seed, philox_offset;
+  if (dropout_p > 0.0) {
+    philox_seed = at::empty({}, opts.dtype(at::kLong));
+    philox_offset = at::empty({}, opts.dtype(at::kLong));
     auto gen = at::get_generator_or_default<at::XPUGeneratorImpl>(
-        std::nullopt, at::xpu::detail::getDefaultXPUGenerator());
+        std::nullopt,
+        at::xpu::detail::getDefaultXPUGenerator(query.get_device()));
     // number of times random will be generated per thread, to offset philox
     // counter in thc random state
     int64_t counter_offset = batch_size * num_head_q * seq_len_q * seq_len_kv;
@@ -414,7 +426,12 @@ _scaled_dot_product_fused_attention_overrideable_xpu(
     std::lock_guard<std::mutex> lock(gen->mutex_);
     at::PhiloxXpuState philox_state = gen->philox_xpu_state(counter_offset);
     at::native::xpu::philox::unpack_onednn_wrapper(
-        philox_state, static_cast<int64_t*>(philox_seed.data_ptr()), static_cast<int64_t*>(philox_offset.data_ptr()));
+        philox_state,
+        static_cast<int64_t*>(philox_seed.data_ptr()),
+        static_cast<int64_t*>(philox_offset.data_ptr()));
+  } else {
+    philox_seed = at::empty({}, at::dtype(at::kLong));
+    philox_offset = at::empty({}, at::dtype(at::kLong));
   }
 
   at::native::onednn::sdpa(
@@ -496,9 +513,46 @@ _scaled_dot_product_fused_attention_overrideable_backward_xpu(
           logsumexp.size(1) == query.size(1) &&
           logsumexp.size(2) == query.size(2),
       "scaled_dot_product_fused_attention_overrideable_backward_xpu: logsumexp should have the shape of {B, H, T}");
+  TORCH_CHECK(
+      dropout_p >= 0.0 && dropout_p <= 1.0,
+      "scaled_dot_product_fused_attention_overrideable_backward_xpu: dropout probability has to be between 0 and 1, but got ",
+      dropout_p);
   TORCH_CHECK_NOT_IMPLEMENTED(
       !grad_input_mask[3],
       "scaled_dot_product_fused_attention_overrideable_backward_xpu: grad for attn_bias is not supported");
+
+  const c10::DeviceGuard device_guard(query.device());
+
+  at::Tensor philox_seed_xpu = philox_seed;
+  at::Tensor philox_offset_xpu = philox_offset;
+  if (dropout_p > 0.0) {
+    TORCH_CHECK(
+        philox_seed.defined() && philox_offset.defined(),
+        "scaled_dot_product_fused_attention_overrideable_backward_xpu: philox_seed and philox_offset must be defined when dropout_p > 0");
+    TORCH_CHECK(
+        (philox_seed.is_xpu() || philox_seed.is_cpu()) &&
+            (philox_offset.is_xpu() || philox_offset.is_cpu()),
+        "scaled_dot_product_fused_attention_overrideable_backward_xpu: philox_seed and philox_offset must be on XPU or CPU, got ",
+        philox_seed.device(),
+        " and ",
+        philox_offset.device());
+    TORCH_CHECK(
+        philox_seed.scalar_type() == at::kLong &&
+            philox_offset.scalar_type() == at::kLong,
+        "scaled_dot_product_fused_attention_overrideable_backward_xpu: philox_seed and philox_offset must have dtype int64, got ",
+        philox_seed.scalar_type(),
+        " and ",
+        philox_offset.scalar_type());
+    TORCH_CHECK(
+        philox_seed.numel() == 1 && philox_offset.numel() == 1,
+        "scaled_dot_product_fused_attention_overrideable_backward_xpu: philox_seed and philox_offset must be scalar tensors");
+    if (philox_seed_xpu.device() != query.device()) {
+      philox_seed_xpu = philox_seed_xpu.to(query.device());
+    }
+    if (philox_offset_xpu.device() != query.device()) {
+      philox_offset_xpu = philox_offset_xpu.to(query.device());
+    }
+  }
 
   std::optional<Tensor> attn_bias_opt =
       attn_bias.defined() ? std::optional<Tensor>(attn_bias) : std::nullopt;
@@ -537,8 +591,8 @@ _scaled_dot_product_fused_attention_overrideable_backward_xpu(
       grad_k,
       grad_v,
       dropout_p,
-      philox_seed,
-      philox_offset);
+      philox_seed_xpu,
+      philox_offset_xpu);
   return std::make_tuple(
       std::move(grad_q),
       std::move(grad_k),

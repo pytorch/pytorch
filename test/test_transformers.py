@@ -7593,13 +7593,8 @@ class TestSDPAXpuOnly(NNTestCase):
         if dtype not in [torch.float32, torch.bfloat16, torch.float16]:
             # only MATH support FP64
             expected = SDPBackend.MATH
-        elif dropout == 0.0:
-            # OVERRIDEABLE does not support dropout
-            expected = SDPBackend.OVERRIDEABLE
-        elif dtype in [torch.bfloat16, torch.float16] and PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU:
-            expected = SDPBackend.FLASH_ATTENTION
         else:
-            expected = SDPBackend.MATH
+            expected = SDPBackend.OVERRIDEABLE
         self.assertEqual(
             torch._fused_sdp_choice(q, k, v, dropout_p=dropout),
             expected.value,

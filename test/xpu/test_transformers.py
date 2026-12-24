@@ -320,9 +320,7 @@ class TestSDPAXpuOnly(NNTestCase):
 
     @parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
     @parametrize("is_causal", [False, True])
-    def test_onednn_attention_dropout_fwd_bwd_same_mask(
-        self, device, dtype, is_causal
-    ):
+    def test_onednn_attention_dropout_fwd_bwd_same_mask(self, device, dtype, is_causal):
         """Verify that OneDNN SDPA backward replays the same dropout mask as
         forward using the saved philox seed/offset, without requiring
         debug_softmax_mask.
@@ -386,9 +384,7 @@ class TestSDPAXpuOnly(NNTestCase):
         dropout_p = 0.3
 
         torch.manual_seed(0)
-        q = torch.randn(
-            batch, num_heads_q, seq_q, head_dim, device=device, dtype=dtype
-        )
+        q = torch.randn(batch, num_heads_q, seq_q, head_dim, device=device, dtype=dtype)
         k = torch.randn(
             batch, num_heads_kv, seq_kv, head_dim, device=device, dtype=dtype
         )
