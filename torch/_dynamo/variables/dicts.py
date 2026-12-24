@@ -50,8 +50,7 @@ from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import (
     AttrSource,
     DictGetItemSource,
-    DictKeysSource,
-    GetItemSource,
+    DictSnapshotKeySource,
     is_constant_source,
     is_from_local_source,
     TypeDictSource,
@@ -752,8 +751,6 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         site_orig: str | None = None,
     ) -> HashableTracker:
         _guard_nan_key(key, site_orig=site_orig)
-        if tx.output.frozendict_members:
-            FrozenDictVariable.guard_nan_search(tx, self, key, _get_literal_key(key))
         try:
             return HashableTracker(key)
         except ObservedTypeError:
@@ -1350,6 +1347,10 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 )
             )
         else:
+            # As in update(), an equal key already in the input keeps its identity.
+            members = tx.output.frozendict_members
+            if self.source and members and (key.source or key) in members:
+                FrozenDictVariable.unsupported("dict assignment from a frozen key")
             self.install_dict_keys_match_guard(
                 recompile_hint=(
                     f"`{name}[key] = value` uses a complete key-set guard due to "
@@ -1784,14 +1785,7 @@ class FrozenDictVariable(VariableTracker):
         if not members or not _contains_nan(probe_value):
             return
         operands: list[VariableTracker] = []
-        # A dictionary hash miss can skip equality entirely. Include the
-        # stored keys in the identity check, without walking the values.
-        candidates = (
-            [key.vt for key in sequence.items]
-            if isinstance(sequence, ConstDictVariable)
-            else sequence
-        )
-        VariableTracker.visit(operands.append, (candidates, probe))
+        VariableTracker.visit(operands.append, (sequence, probe))
         if any((item.source or item) in members for item in operands):
             for item in operands:
                 _guard_nan_key(item)
@@ -1840,10 +1834,10 @@ class FrozenDictVariable(VariableTracker):
             cls.unsupported("modified dictionary")
         # Equal keys in a subsequent input can be distinct objects.
         mapping.install_dict_order_guard(tx)
-        # Share one key traversal across all the reconstructed positions.
-        keys = DictKeysSource(source)
         return {
-            HashableTracker(key.vt.clone(source=GetItemSource(keys, i))): value
+            HashableTracker(
+                key.vt.clone(source=DictSnapshotKeySource(source, i))
+            ): value
             for i, (key, value) in enumerate(mapping.items.items())
         }
 
@@ -1855,8 +1849,6 @@ class FrozenDictVariable(VariableTracker):
         kwargs: dict[str, VariableTracker],
     ) -> "FrozenDictVariable":
         check_positional(tx, "frozendict", len(args), 0, 1)
-        if tx.output.has_partial_keywords:
-            cls.unsupported("functools.partial keyword bindings")
         storage = ConstDictVariable({}, mutation_type=ValueMutationNew())
         if args:
             other = args[0].realize()
@@ -1888,7 +1880,30 @@ class FrozenDictVariable(VariableTracker):
             else:
                 cls.unsupported("frozendict iterable")
         storage.dict_update(tx, [], kwargs)
+        cls.check_key_sources(tx, storage.items)
         return cls(tx, storage.items)
+
+    @classmethod
+    def check_key_sources(
+        cls,
+        tx: "InstructionTranslatorBase",
+        items: dict[HashableTracker, VariableTracker],
+    ) -> None:
+        # Copies retain the input's key trackers but lose the dictionary source
+        # needed to reconstruct those keys. Local literal keys are safe.
+        local_keys = {key.vt for key in items if key.vt.source is None}
+        if tx.output.untracked_keyword_ids and any(
+            id(key.as_python_constant()) in tx.output.untracked_keyword_ids
+            for key in local_keys
+        ):
+            cls.unsupported("keyword names without a runtime key source")
+        if local_keys and any(
+            issubclass(type(d), ConstDictVariable)
+            and d.source
+            and not local_keys.isdisjoint(cast(ConstDictVariable, d).original_items)
+            for d in tx.output.side_effects.id_to_variable.values()
+        ):
+            cls.unsupported("copied input dictionary keys")
 
     def python_type(self) -> type:
         return cast(type, self._cpython_type)
