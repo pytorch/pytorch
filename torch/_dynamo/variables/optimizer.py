@@ -226,25 +226,6 @@ class OptimizerVariable(UserDefinedObjectVariable):
         def modified(obj: object) -> bool:
             return obj in side_effects and side_effects.is_modified(side_effects[obj])
 
-        # A graph input can write through a detached alias, and some foreach
-        # ops do not bump fake versions. Treat prior uses of tensor options
-        # conservatively when they could supply initial state.
-        def used_tensor_option(value: object) -> bool:
-            if not isinstance(value, torch.Tensor):
-                return False
-            for op in ("placeholder", "get_attr"):
-                for node in tx.output.graph.find_nodes(op=op, sort=False):
-                    if not node.users or (
-                        op == "placeholder" and "grapharg" not in node.meta
-                    ):
-                        continue
-                    example = tx.output.example_value_from_input_node(node)
-                    if isinstance(example, torch.Tensor) and torch._C._is_alias_of(
-                        value, example
-                    ):
-                        return True
-            return False
-
         groups = self.value.param_groups
         state = self.value.state
 
@@ -271,7 +252,10 @@ class OptimizerVariable(UserDefinedObjectVariable):
             # from a tensor option whose update hasn't run yet.
             return needs_init and (
                 (not self._tracked_state_in_eager_init and state in side_effects)
-                or any(used_tensor_option(v) for v in group.values())
+                or any(
+                    isinstance(v, torch.Tensor) and tx.output.may_mutate_tensor(v)
+                    for v in group.values()
+                )
             )
 
         if (
