@@ -64,17 +64,16 @@ group with peer access. Other calls use the normal operator implementations.
 
 In addition to BF16, the two scaled fused operators support TP4/TP8
 with contiguous 2D E4M3FN activations, one column-major E4M3FN weight,
-contiguous FP32 scales, and explicit BF16 output. Each operand independently
-accepts a tensor-wise scalar or a row-wise scale (`[rows, 1]` for activations,
-`[1, columns]` for weights). For all-gather, use the same activation scalar
+contiguous FP32 scales, and explicit BF16 output. Both scales must be
+tensor-wise scalars or both row-wise (`[rows, 1]` for activations,
+`[1, columns]` for weights), without swizzling; MXFP8 calls use the stock
+implementation. For all-gather, use the same activation scalar
 on every rank for compatibility with the stock path, or shard row scales
-like the activation. Use dimension zero, no bias or result scale, and no fast
+like the activation. Use dimension zero, no bias, and no fast
 accumulation. For all-gather, the output width `N` **per rank** must be a
 multiple of 256. For contraction dimension `K`, the FlyDSL width limits are
-`min(24576, 8*K)` for row-wise scales, `min(16384, 6*K)` for two scalar
-scales, and 24576 for mixed scales. Stock `_scaled_mm` does not accept mixed
-scales; outside FlyDSL coverage, expand the scalar to a contiguous row or
-column scale before calling the operator.
+`min(24576, 8*K)` for row-wise scales and `min(16384, 6*K)` for tensor-wise
+scales.
 
 Reduce-scatter requires sum without reshaping and scales
 each local product before reduction. Only complete supported tile shapes

@@ -2724,7 +2724,9 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
         device = torch.device("cuda", self.rank)
         try:
             with (
-                mock.patch.object(_fused_flydsl, "_available", return_value=self.rank != 0),
+                mock.patch.object(
+                    _fused_flydsl, "_available", return_value=self.rank != 0
+                ),
                 self.assertRaisesRegex(RuntimeError, "different states"),
             ):
                 _fused_flydsl._scaled_capable(group, device)
@@ -2756,22 +2758,40 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
         sb = ((cols // 128 % 3 + self.rank + 1).float() / 16)[None, :]
 
         def run(sa, sb):
+            kind = (
+                ScalingType.TensorWise if sa.numel() == 1 else ScalingType.RowWise
+            ).value
+            plain = SwizzleType.NO_SWIZZLE.value
             full, (up,) = torch.ops.symm_mem.fused_all_gather_scaled_matmul(
                 a[:lm],
                 [b],
                 sa[:lm] if sa.numel() != 1 else sa,
+                kind,
+                plain,
                 [sb],
+                kind,
+                plain,
                 0,
                 group,
-                [None],
                 [None],
                 [torch.bfloat16],
                 [False],
             )
             down = torch.ops.symm_mem.fused_scaled_matmul_reduce_scatter(
-                a, b[:, :1024], sa, sb[:, :1024] if sb.numel() != 1 else sb,
-                "sum", 0, 0, group,
-                [m, 1024], out_dtype=torch.bfloat16,
+                a,
+                b[:, :1024],
+                sa,
+                kind,
+                plain,
+                sb[:, :1024] if sb.numel() != 1 else sb,
+                kind,
+                plain,
+                "sum",
+                0,
+                0,
+                group,
+                [m, 1024],
+                out_dtype=torch.bfloat16,
             )
             return full, up, down
 
@@ -2845,18 +2865,17 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
         check(run(sa * 2, sb * 2), sa * 2, sb * 2)
         scalar_a = torch.tensor(0.25, device=device_type)
         scalar_b = sb[:, :1].clone()
-        for scale_a, scale_b in ((sa, scalar_b), (scalar_a, sb), (scalar_a, scalar_b)):
-            with (
-                mock.patch.object(
-                    symm_mem, "_fused_all_gather_matmul_impl", side_effect=AssertionError
-                ),
-                mock.patch.object(
-                    symm_mem,
-                    "_fused_scaled_matmul_reduce_scatter_impl",
-                    side_effect=AssertionError,
-                ),
-            ):
-                check(run(scale_a, scale_b), scale_a, scale_b)
+        with (
+            mock.patch.object(
+                symm_mem, "_fused_all_gather_matmul_impl", side_effect=AssertionError
+            ),
+            mock.patch.object(
+                symm_mem,
+                "_fused_scaled_matmul_reduce_scatter_impl",
+                side_effect=AssertionError,
+            ),
+        ):
+            check(run(scalar_a, scalar_b), scalar_a, scalar_b)
         scalar_graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(scalar_graph):
             scalar_result = run(scalar_a, scalar_b)
@@ -3127,13 +3146,19 @@ class FlyDSLAsyncTPPredicateTest(TestCase):
                     k = 8192 if ag else 40960 // tp
                     a, b = meta(m, k, dtype=fp8), meta(n, k, dtype=fp8).t()
                     sa, sb = meta(m, 1), meta(1, n)
-                    self.assertTrue(ok(a, b, sa, sb, tp, ag=ag))
-                    self.assertTrue(ok(a, b, sa, meta(1), tp, ag=ag))
-                    self.assertTrue(ok(a, b, meta(1), sb, tp, ag=ag))
+                    self.assertTrue(ok(a, b, sa, sb, tp, rowwise=True, ag=ag))
                     self.assertEqual(
-                        ok(a, b, meta(1), meta(1), tp, ag=ag),
+                        ok(a, b, meta(1), meta(1), tp, rowwise=False, ag=ag),
                         not (ag and tp == 4 and width == 90112),
                     )
+                    # Mixed or mislabelled scales are not a valid recipe.
+                    for x, y, rowwise in (
+                        (sa, meta(1), True),
+                        (meta(1), sb, False),
+                        (sa, sb, False),
+                        (meta(1, 1), meta(1, 1), True),
+                    ):
+                        self.assertFalse(ok(a, b, x, y, tp, rowwise=rowwise, ag=ag))
                     for args in (
                         (a, b, sa, sb, 2),
                         (a, b.contiguous(), sa, sb, tp),
@@ -3143,7 +3168,7 @@ class FlyDSLAsyncTPPredicateTest(TestCase):
                         (a, b, meta(2), meta(1), tp),
                         (a.bfloat16(), b, sa, sb, tp),
                     ):
-                        self.assertFalse(ok(*args, ag=ag))
+                        self.assertFalse(ok(*args, rowwise=True, ag=ag))
 
     def test_fp8_ag_local_width(self) -> None:
         fp8 = torch.float8_e4m3fn
@@ -3153,43 +3178,56 @@ class FlyDSLAsyncTPPredicateTest(TestCase):
                 rows = 32768 // tp
                 sa = torch.empty(rows, 1)
                 # Local N, independent of TP. Check both sides of each cap.
-                for k, n, row, tensor, mixed in (
-                    (8192, 7168, True, True, True),
-                    (8192, 7296, False, False, False),
-                    (8192, 16384, True, True, True),
-                    (8192, 16640, True, False, True),
-                    (8192, 24576, True, False, True),
-                    (8192, 24832, False, False, False),
-                    (2048, 12288, True, True, True),
-                    (2048, 12544, True, False, True),
-                    (2048, 16384, True, False, True),
-                    (2048, 16640, False, False, True),
+                for k, n, row, tensor in (
+                    (8192, 7168, True, True),
+                    (8192, 7296, False, False),
+                    (8192, 16384, True, True),
+                    (8192, 16640, True, False),
+                    (8192, 24576, True, False),
+                    (8192, 24832, False, False),
+                    (2048, 12288, True, True),
+                    (2048, 12544, True, False),
+                    (2048, 16384, True, False),
+                    (2048, 16640, False, False),
                 ):
                     a = torch.empty(rows, k, dtype=fp8)
                     b = torch.empty(n, k, dtype=fp8).t()
                     sb = torch.empty(1, n)
-                    for x, y, expected in (
-                        (sa, sb, row),
-                        (scalar, scalar, tensor),
-                        (sa, scalar, mixed),
-                        (scalar, sb, mixed),
+                    for x, y, rowwise, expected in (
+                        (sa, sb, True, row),
+                        (scalar, scalar, False, tensor),
                     ):
                         self.assertEqual(
-                            _fused_flydsl._scaled_meta(a, b, x, y, tp, ag=True),
+                            _fused_flydsl._scaled_meta(
+                                a, b, x, y, tp, rowwise=rowwise, ag=True
+                            ),
                             expected,
                         )
 
     def test_rowwise_fallback(self) -> None:
         t = torch.empty(2, 2)
-        ag = dict(
+        rowwise, plain = ScalingType.RowWise.value, SwizzleType.NO_SWIZZLE.value
+        recipe = dict(
+            scaling_type_a=rowwise,
+            swizzle_type_a=plain,
+            scaling_type_b=rowwise,
+            swizzle_type_b=plain,
+        )
+        tensorwise_b = dict(scaling_type_b=ScalingType.TensorWise.value)
+        mxfp8 = dict(
+            scaling_type_a=ScalingType.BlockWise1x32.value,
+            swizzle_type_a=SwizzleType.SWIZZLE_32_4_4.value,
+            scaling_type_b=ScalingType.BlockWise1x32.value,
+            swizzle_type_b=SwizzleType.SWIZZLE_32_4_4.value,
+        )
+        ag = recipe | dict(
             gather_dim=0,
             group_name="g",
             biases=[None],
-            result_scales=[None],
             out_dtypes=[torch.bfloat16],
             use_fast_accum=[False],
         )
-        rs = dict(
+        rs = recipe | dict(
             reduce_op="sum",
             orig_scatter_dim=0,
             scatter_dim_after_maybe_reshape=0,
@@ -3210,31 +3248,35 @@ class FlyDSLAsyncTPPredicateTest(TestCase):
             for change in (
                 dict(gather_dim=1),
                 dict(biases=[t]),
-                dict(result_scales=[t]),
+                tensorwise_b,
+                mxfp8,
                 dict(out_dtypes=[None]),
                 dict(use_fast_accum=[True]),
             ):
                 symm_mem._fused_all_gather_scaled_matmul(
-                    t, [t], t, [t], **(ag | change)
+                    t, [t], t, B_scales=[t], **(ag | change)
                 )
             with self.assertRaisesRegex(ValueError, "biases"):
-                symm_mem._fused_all_gather_scaled_matmul(t, [t, t], t, [t, t], **ag)
+                symm_mem._fused_all_gather_scaled_matmul(
+                    t, [t, t], t, B_scales=[t, t], **ag
+                )
             for change in (
                 dict(reduce_op="avg"),
                 dict(orig_scatter_dim=1),
                 dict(bias=t),
-                dict(result_scale=t),
+                tensorwise_b,
+                mxfp8,
                 dict(out_dtype=None),
                 dict(output_shape=[1, 2, 2]),
                 dict(scatter_dim_after_maybe_reshape=1),
                 dict(use_fast_accum=True),
             ):
                 symm_mem._fused_scaled_matmul_reduce_scatter(
-                    t, t, t, t, **(rs | change)
+                    t, t, t, B_scale=t, **(rs | change)
                 )
             gate.assert_not_called()
-            self.assertEqual(stock_ag.call_count, 5)
-            self.assertEqual(stock_rs.call_count, 8)
+            self.assertEqual(stock_ag.call_count, 6)
+            self.assertEqual(stock_rs.call_count, 9)
 
     def test_fused_flydsl_off_without_env(self) -> None:
         """Off without TORCH_SYMM_MEM_ENABLE_FLYDSL_ASYNC_TP or with TORCH_DISABLE_NATIVE_JIT=1, the predicates aside."""

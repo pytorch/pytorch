@@ -645,6 +645,18 @@ def _is_mx_compatible_scaling(
     return True
 
 
+def _is_flydsl_scaling(
+    scaling_type_a: int, swizzle_type_a: int, scaling_type_b: int, swizzle_type_b: int
+) -> bool:
+    """Both tensor-wise or both row-wise, unswizzled: the FP8 recipes FlyDSL AsyncTP takes."""
+    swizzles = (SwizzleType(swizzle_type_a), SwizzleType(swizzle_type_b))
+    return (
+        scaling_type_a == scaling_type_b
+        and ScalingType(scaling_type_a) in (ScalingType.TensorWise, ScalingType.RowWise)
+        and swizzles == (SwizzleType.NO_SWIZZLE,) * 2
+    )
+
+
 def _check_mxfp8_operand(
     A: torch.Tensor, scale: torch.Tensor, dim: int, num_chunks: int
 ) -> None:
@@ -1524,14 +1536,22 @@ def _fused_all_gather_scaled_matmul(
             and gather_dim == 0
             and len(Bs) == len(B_scales) == 1
             and biases[0] is None
-            and result_scales[0] is None
+            and _is_flydsl_scaling(
+                scaling_type_a, swizzle_type_a, scaling_type_b, swizzle_type_b
+            )
             and out_dtypes[0] == torch.bfloat16
             and not use_fast_accum[0]
         ):
             from torch.distributed._symmetric_memory import _fused_flydsl as fly
 
             if fly.scaled_supported(
-                A_shard, Bs[0], A_scale, B_scales[0], group_name, ag=True
+                A_shard,
+                Bs[0],
+                A_scale,
+                B_scales[0],
+                group_name,
+                rowwise=ScalingType(scaling_type_a) == ScalingType.RowWise,
+                ag=True,
             ):
                 gathered, out = fly._ag_2d(
                     fly._aligned(A_shard),
@@ -1795,7 +1815,9 @@ def _fused_scaled_matmul_reduce_scatter(
             and reduce_op == "sum"
             and orig_scatter_dim == scatter_dim_after_maybe_reshape == 0
             and bias is None
-            and result_scale is None
+            and _is_flydsl_scaling(
+                scaling_type_a, swizzle_type_a, scaling_type_b, swizzle_type_b
+            )
             and out_dtype == torch.bfloat16
             and not use_fast_accum
             and A.dim() == B.dim() == 2
@@ -1803,7 +1825,15 @@ def _fused_scaled_matmul_reduce_scatter(
         ):
             from torch.distributed._symmetric_memory import _fused_flydsl as fly
 
-            if fly.scaled_supported(A, B, A_scale, B_scale, group_name, ag=False):
+            if fly.scaled_supported(
+                A,
+                B,
+                A_scale,
+                B_scale,
+                group_name,
+                rowwise=ScalingType(scaling_type_a) == ScalingType.RowWise,
+                ag=False,
+            ):
                 return fly._rs_2d(
                     fly._aligned(A),
                     fly._aligned(B),

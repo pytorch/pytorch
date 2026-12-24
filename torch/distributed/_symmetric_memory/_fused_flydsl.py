@@ -276,18 +276,13 @@ def _rs_fits(m, k, n, world, itemsize=2):
     return world != 8 or world * g % 32 == 0
 
 
-def _fp8_ag_max_n(k, sa, sb):
-    # Measured on gfx950 at TP4/8. Stock wins sooner for small K and when
-    # both scales are scalar (no scale gather). N is local to this rank.
-    scalar_a, scalar_b = sa.numel() == 1, sb.numel() == 1
-    if scalar_a and scalar_b:
-        return min(16384, 6 * k)
-    # Stock _scaled_mm has no mixed-scale recipe. Keep the full dense-scale
-    # width range for mixed calls rather than dispatching them to an invalid op.
-    return 24576 if scalar_a != scalar_b else min(24576, 8 * k)
+def _fp8_ag_max_n(k, rowwise):
+    # Measured on gfx950 at TP4/8. Stock wins sooner for small K and with
+    # tensor-wise scales (no scale gather). N is local to this rank.
+    return min(24576, 8 * k) if rowwise else min(16384, 6 * k)
 
 
-def _scaled_meta(a, b, sa, sb, world, *, ag):
+def _scaled_meta(a, b, sa, sb, world, *, rowwise, ag):
     if (
         world not in (4, 8)
         or a.dim() != 2
@@ -299,9 +294,10 @@ def _scaled_meta(a, b, sa, sb, world, *, ag):
     (rows, k), n = a.shape, b.size(1)
     if not (0 < rows <= 262144 and 256 <= k <= 10240 and k % 256 == 0):
         return False
-    if sa.shape != (rows, 1) and sa.numel() != 1:
-        return False
-    if sb.shape != (1, n) and sb.numel() != 1:
+    if rowwise:
+        if sa.shape != (rows, 1) or sb.shape != (1, n):
+            return False
+    elif sa.numel() != 1 or sb.numel() != 1:
         return False
     if not all(
         s.dtype == torch.float32 and s.device == a.device and s.is_contiguous()
@@ -312,7 +308,7 @@ def _scaled_meta(a, b, sa, sb, world, *, ag):
         return (
             rows * world <= 262144
             and _ag_fits(rows, k, n, world, 1)
-            and n <= _fp8_ag_max_n(k, sa, sb)
+            and n <= _fp8_ag_max_n(k, rowwise)
         )
     return n <= 8192 and _rs_fits(rows, k, n, world, 1)
 
@@ -341,13 +337,13 @@ def _scaled_capable(group, device):
         return available
 
 
-def scaled_supported(a, b, sa, sb, group_name, *, ag):
+def scaled_supported(a, b, sa, sb, group_name, *, rowwise, ag):
     if a.device.type != "cuda":
         return False
     group = c10d._resolve_process_group(group_name)
-    return _scaled_meta(a, b, sa, sb, group.size(), ag=ag) and _scaled_capable(
-        group, a.device
-    )
+    return _scaled_meta(
+        a, b, sa, sb, group.size(), rowwise=rowwise, ag=ag
+    ) and _scaled_capable(group, a.device)
 
 
 def _scales(a, b, sa, sb):
