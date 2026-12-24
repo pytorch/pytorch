@@ -128,12 +128,13 @@ jobs:
           # hopper/setup.py and leaves the wheel with no sm_80 kernels.
           PATH="$(cygpath -u "$(python -c 'import sysconfig; print(sysconfig.get_path("scripts"))')"):${PATH}"
           export PATH
-          python -c "from torch.utils.cpp_extension import is_ninja_available; assert is_ninja_available(), 'ninja is not on PATH'"
           if [[ "${{ inputs.test }}" == "true" ]]; then
             BUILD_DATE=$(date +%Y%m%d)
             export FLASH_ATTN_LOCAL_VERSION="${BUILD_DATE}.cu${CUDA_VERSION}"
           fi
           cd third_party/flash-attention/hopper
+          # Not from the repo root, where the torch source dir shadows the wheel
+          python -c "from torch.utils.cpp_extension import is_ninja_available; assert is_ninja_available(), 'ninja is not on PATH'"
           python setup.py bdist_wheel -d "${FA_FINAL_PACKAGE_DIR}" -k --plat-name win_amd64
           echo "Wheel built:"
           ls -la "${FA_FINAL_PACKAGE_DIR}"/*.whl
