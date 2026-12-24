@@ -7424,6 +7424,9 @@ class Scheduler:
             DedupList
         )
 
+        # Strict numerics orders every read of a physical alias group after the
+        # group's last mutation.
+        track_alias_mutations = config.strict_pointwise
         last_alias_mutation = {}
 
         # handle aliasing by using python aliasing in name_to_users
@@ -7625,7 +7628,7 @@ class Scheduler:
             # update our renaming scheme for the next iteration
             for buf in node.get_outputs():
                 for alt_name in buf.get_mutations():
-                    if not buf.is_ordering_only():
+                    if track_alias_mutations and not buf.is_ordering_only():
                         users = get_users(rename(alt_name))
                         root = self.buffer_alias_roots.get(
                             buf.get_name(), buf.get_name()
@@ -7683,7 +7686,7 @@ class Scheduler:
         for node in self.nodes:
             for buf in node.get_outputs():
                 users = get_users(buf.get_name()).items
-                if buf.get_mutations():
+                if track_alias_mutations and buf.get_mutations():
                     users = [
                         user
                         for user in users
