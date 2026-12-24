@@ -9648,30 +9648,6 @@ class TestNNDeviceType(NNTestCase):
         expected = torch._C._nn.upsample_bilinear2d(x.cpu().double(), [oh, ow], align_corners, scale, scale)
         self.assertEqual(out.cpu(), expected.to(dtype))
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
-    @skipCUDAIfNotRocm
-    @runOnRocmArch(MI300_ARCH + MI350_ARCH + MI450_ARCH)
-    @largeTensorTest("8GB")
-    def test_upsamplingBilinear2d_nchw_per_element_int64(self, device):
-        # 8192 * 256 planes of 32x32 is 2^31 outputs, past 32-bit indexing, and
-        # a 32x32 plane is far below the plane-kernel cut on these archs, so the
-        # forward takes the int64 instantiation of the per-element kernel.
-        x = make_tensor((8192, 256, 8, 8), device=device, dtype=torch.half, low=-1, high=1)
-
-        def interpolate(t):
-            return F.interpolate(t, size=(32, 32), mode="bilinear", align_corners=False)
-
-        out, kernels = _run_and_list_gpu_kernels(lambda: interpolate(x))
-        upsample = [k for k in kernels if "upsample_bilinear2d" in k]
-        self.assertTrue(
-            any("upsample_bilinear2d_out_frame_per_element<c10::Half, float, long>" in k for k in upsample),
-            upsample)
-        # A single image takes a 32-bit indexed kernel, which evaluates the same
-        # expressions, so the first and last images must match it exactly.
-        for i in (0, x.size(0) - 1):
-            self.assertEqual(out[i:i + 1], interpolate(x[i:i + 1]), atol=0, rtol=0)
 
     @skipMPS
     @onlyAccelerator
@@ -9736,113 +9712,8 @@ class TestNNDeviceType(NNTestCase):
         ).to(dtype=dtype)
         self.assertEqual(gi, ref)
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
-    @skipCUDAIfNotRocm
-    @runOnRocmArch(MI300_ARCH + MI350_ARCH + MI450_ARCH)
-    @dtypes(torch.half)
-    @toleranceOverride({torch.half: tol(atol=1e-2, rtol=1e-2)})
-    @parametrize_test("align_corners", [True, False])
-    def test_upsamplingBilinear2d_backward_nhwc_gather_high_ratio(self, device, dtype, align_corners):
-        # 2x2 -> 64x64 is 4096 contributions per grad_input address. fp16 has
-        # no upper ratio cap, so on these archs channels_last takes the NHWC
-        # gather and accumulates in fp32. 4096 is the average number of
-        # contributions per address; each thread's window is smaller (49 per
-        # axis, 2401 elements, with align_corners=False).
-        # The fp16 atomic scatter used elsewhere does not meet this tolerance.
-        n, c = 2, 16
-        input_size = [n, c, 2, 2]
-        output_size = [64, 64]
-        go = make_tensor((n, c, *output_size), device=device, dtype=dtype, low=-1, high=1)
-        go = go.contiguous(memory_format=torch.channels_last)
-        gi = torch.full(input_size, float("nan"), device=device, dtype=dtype)
-        gi = gi.contiguous(memory_format=torch.channels_last)
 
-        _, ran_gather = _bilinear_backward_runs_nhwc_gather(
-            lambda: torch.ops.aten.upsample_bilinear2d_backward.grad_input(
-                go, output_size, input_size, align_corners, None, None, grad_input=gi,
-            )
-        )
 
-        self.assertTrue(ran_gather)
-        self.assertTrue(gi.is_contiguous(memory_format=torch.channels_last))
-        self.assertFalse(gi.isnan().any())
-        ref = torch.ops.aten.upsample_bilinear2d_backward(
-            go.cpu().double(), output_size, input_size, align_corners, None, None,
-        ).to(dtype=dtype)
-        self.assertEqual(gi, ref)
-
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
-    @skipCUDAIfNotRocm
-    @runOnRocmArch(MI300_ARCH + MI350_ARCH + MI450_ARCH)
-    @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
-    @toleranceOverride({
-        torch.float: tol(atol=1e-5, rtol=1e-5),
-        torch.half: tol(atol=1e-2, rtol=1e-2),
-        torch.bfloat16: tol(atol=5e-2, rtol=5e-2),
-    })
-    @parametrize_test("align_corners", [True, False])
-    def test_upsamplingBilinear2d_backward_nhwc_gather_below_cap(self, device, dtype, align_corners):
-        # 4x4 -> 32x32 is 256 contributions per grad_input address, below the
-        # 512 cap for bf16, fp32 and double and above every lower cut (gfx950 6,
-        # gfx942 4 for fp16 and 16 otherwise, gfx1250 2). All four dtypes take
-        # the NHWC gather here. The test is limited to those archs because CUDA
-        # and other ROCm archs run the atomic scatter, which this test does
-        # not target and whose fp16 error grows with the ratio.
-        n, c = 2, 16
-        input_size = [n, c, 4, 4]
-        output_size = [32, 32]
-        go = make_tensor((n, c, *output_size), device=device, dtype=dtype, low=-1, high=1)
-        go = go.contiguous(memory_format=torch.channels_last)
-        gi = torch.full(input_size, float("nan"), device=device, dtype=dtype)
-        gi = gi.contiguous(memory_format=torch.channels_last)
-
-        _, ran_gather = _bilinear_backward_runs_nhwc_gather(
-            lambda: torch.ops.aten.upsample_bilinear2d_backward.grad_input(
-                go, output_size, input_size, align_corners, None, None, grad_input=gi,
-            )
-        )
-
-        self.assertTrue(ran_gather)
-        self.assertTrue(gi.is_contiguous(memory_format=torch.channels_last))
-        self.assertFalse(gi.isnan().any())
-        ref = torch.ops.aten.upsample_bilinear2d_backward(
-            go.cpu().double(), output_size, input_size, align_corners, None, None,
-        ).to(dtype=dtype)
-        self.assertEqual(gi, ref)
-
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
-    @skipCUDAIfNotRocm
-    @runOnRocmArch(MI350_ARCH + MI450_ARCH)
-    @largeTensorTest("3GB")
-    @parametrize_test("align_corners", [True, False])
-    def test_upsamplingBilinear2d_backward_nhwc_gather_large_axis(self, device, align_corners):
-        # 16777716 -> 33555432 along one axis, 8 contributions per grad_input
-        # address, so fp32 takes the gather on gfx950 and gfx1250. gfx942 is
-        # left out: its fp32 cut is 16, so this shape would only run the
-        # scatter there. The input axis is past 2^24, where the float rounding
-        # of the inverse output range is larger than a one-output margin, and
-        # the gather used to drop contributions there (weight sum short by
-        # ~500 and ~1000).
-        # Each grad_output element spreads a total weight of 1, so with ones
-        # the sum of grad_input must equal grad_output.numel(). The float
-        # source index still loses a few contributions at this size in the
-        # scatter as well (-8 on gfx950), hence the tolerance.
-        c, w_in, w_out = 4, 16777716, 33555432
-        go = torch.ones(1, c, 1, w_out, device=device, dtype=torch.float)
-        go = go.contiguous(memory_format=torch.channels_last)
-        gi, ran_gather = _bilinear_backward_runs_nhwc_gather(
-            lambda: torch.ops.aten.upsample_bilinear2d_backward(
-                go, [1, w_out], [1, c, 1, w_in], align_corners, None, None,
-            )
-        )
-        self.assertTrue(ran_gather)
-        self.assertLess(abs(gi.sum(dtype=torch.float64).item() - go.numel()), 64)
 
     @skipMPS
     @onlyAccelerator
@@ -20036,6 +19907,127 @@ if __name__ == '__main__':
                 torch.ops.aten._fused_rms_norm(X, [8], w, 1e-5)
             with self.assertRaisesRegex(RuntimeError, msg):
                 torch.ops.aten._fused_rms_norm_backward(X, X, [8], rstd, w, [True, True])
+
+    @skipCUDAIfNotRocm
+    @runOnRocmArch(MI300_ARCH + MI350_ARCH + MI450_ARCH)
+    @largeTensorTest("8GB")
+    def test_upsamplingBilinear2d_nchw_per_element_int64(self, device):
+        # 8192 * 256 planes of 32x32 is 2^31 outputs, past 32-bit indexing, and
+        # a 32x32 plane is far below the plane-kernel cut on these archs, so the
+        # forward takes the int64 instantiation of the per-element kernel.
+        x = make_tensor((8192, 256, 8, 8), device=device, dtype=torch.half, low=-1, high=1)
+
+        def interpolate(t):
+            return F.interpolate(t, size=(32, 32), mode="bilinear", align_corners=False)
+
+        out, kernels = _run_and_list_gpu_kernels(lambda: interpolate(x))
+        upsample = [k for k in kernels if "upsample_bilinear2d" in k]
+        self.assertTrue(
+            any("upsample_bilinear2d_out_frame_per_element<c10::Half, float, long>" in k for k in upsample),
+            upsample)
+        # A single image takes a 32-bit indexed kernel, which evaluates the same
+        # expressions, so the first and last images must match it exactly.
+        for i in (0, x.size(0) - 1):
+            self.assertEqual(out[i:i + 1], interpolate(x[i:i + 1]), atol=0, rtol=0)
+
+    @skipCUDAIfNotRocm
+    @runOnRocmArch(MI300_ARCH + MI350_ARCH + MI450_ARCH)
+    @dtypes(torch.half)
+    @toleranceOverride({torch.half: tol(atol=1e-2, rtol=1e-2)})
+    @parametrize_test("align_corners", [True, False])
+    def test_upsamplingBilinear2d_backward_nhwc_gather_high_ratio(self, device, dtype, align_corners):
+        # 2x2 -> 64x64 is 4096 contributions per grad_input address. fp16 has
+        # no upper ratio cap, so on these archs channels_last takes the NHWC
+        # gather and accumulates in fp32. 4096 is the average number of
+        # contributions per address; each thread's window is smaller (49 per
+        # axis, 2401 elements, with align_corners=False).
+        # The fp16 atomic scatter used elsewhere does not meet this tolerance.
+        n, c = 2, 16
+        input_size = [n, c, 2, 2]
+        output_size = [64, 64]
+        go = make_tensor((n, c, *output_size), device=device, dtype=dtype, low=-1, high=1)
+        go = go.contiguous(memory_format=torch.channels_last)
+        gi = torch.full(input_size, float("nan"), device=device, dtype=dtype)
+        gi = gi.contiguous(memory_format=torch.channels_last)
+
+        _, ran_gather = _bilinear_backward_runs_nhwc_gather(
+            lambda: torch.ops.aten.upsample_bilinear2d_backward.grad_input(
+                go, output_size, input_size, align_corners, None, None, grad_input=gi,
+            )
+        )
+
+        self.assertTrue(ran_gather)
+        self.assertTrue(gi.is_contiguous(memory_format=torch.channels_last))
+        self.assertFalse(gi.isnan().any())
+        ref = torch.ops.aten.upsample_bilinear2d_backward(
+            go.cpu().double(), output_size, input_size, align_corners, None, None,
+        ).to(dtype=dtype)
+        self.assertEqual(gi, ref)
+
+    @skipCUDAIfNotRocm
+    @runOnRocmArch(MI300_ARCH + MI350_ARCH + MI450_ARCH)
+    @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
+    @toleranceOverride({
+        torch.float: tol(atol=1e-5, rtol=1e-5),
+        torch.half: tol(atol=1e-2, rtol=1e-2),
+        torch.bfloat16: tol(atol=5e-2, rtol=5e-2),
+    })
+    @parametrize_test("align_corners", [True, False])
+    def test_upsamplingBilinear2d_backward_nhwc_gather_below_cap(self, device, dtype, align_corners):
+        # 4x4 -> 32x32 is 256 contributions per grad_input address, below the
+        # 512 cap for bf16, fp32 and double and above every lower cut (gfx950 6,
+        # gfx942 4 for fp16 and 16 otherwise, gfx1250 2). All four dtypes take
+        # the NHWC gather here. The test is limited to those archs because CUDA
+        # and other ROCm archs run the atomic scatter, which this test does
+        # not target and whose fp16 error grows with the ratio.
+        n, c = 2, 16
+        input_size = [n, c, 4, 4]
+        output_size = [32, 32]
+        go = make_tensor((n, c, *output_size), device=device, dtype=dtype, low=-1, high=1)
+        go = go.contiguous(memory_format=torch.channels_last)
+        gi = torch.full(input_size, float("nan"), device=device, dtype=dtype)
+        gi = gi.contiguous(memory_format=torch.channels_last)
+
+        _, ran_gather = _bilinear_backward_runs_nhwc_gather(
+            lambda: torch.ops.aten.upsample_bilinear2d_backward.grad_input(
+                go, output_size, input_size, align_corners, None, None, grad_input=gi,
+            )
+        )
+
+        self.assertTrue(ran_gather)
+        self.assertTrue(gi.is_contiguous(memory_format=torch.channels_last))
+        self.assertFalse(gi.isnan().any())
+        ref = torch.ops.aten.upsample_bilinear2d_backward(
+            go.cpu().double(), output_size, input_size, align_corners, None, None,
+        ).to(dtype=dtype)
+        self.assertEqual(gi, ref)
+
+    @skipCUDAIfNotRocm
+    @runOnRocmArch(MI350_ARCH + MI450_ARCH)
+    @largeTensorTest("3GB")
+    @parametrize_test("align_corners", [True, False])
+    def test_upsamplingBilinear2d_backward_nhwc_gather_large_axis(self, device, align_corners):
+        # 16777716 -> 33555432 along one axis, 8 contributions per grad_input
+        # address, so fp32 takes the gather on gfx950 and gfx1250. gfx942 is
+        # left out: its fp32 cut is 16, so this shape would only run the
+        # scatter there. The input axis is past 2^24, where the float rounding
+        # of the inverse output range is larger than a one-output margin, and
+        # the gather used to drop contributions there (weight sum short by
+        # ~500 and ~1000).
+        # Each grad_output element spreads a total weight of 1, so with ones
+        # the sum of grad_input must equal grad_output.numel(). The float
+        # source index still loses a few contributions at this size in the
+        # scatter as well (-8 on gfx950), hence the tolerance.
+        c, w_in, w_out = 4, 16777716, 33555432
+        go = torch.ones(1, c, 1, w_out, device=device, dtype=torch.float)
+        go = go.contiguous(memory_format=torch.channels_last)
+        gi, ran_gather = _bilinear_backward_runs_nhwc_gather(
+            lambda: torch.ops.aten.upsample_bilinear2d_backward(
+                go, [1, w_out], [1, c, 1, w_in], align_corners, None, None,
+            )
+        )
+        self.assertTrue(ran_gather)
+        self.assertLess(abs(gi.sum(dtype=torch.float64).item() - go.numel()), 64)
 
 
 class TestFunctionalPickle(TestCase):
