@@ -1494,12 +1494,9 @@ debug_index_asserts = False
 is_nightly_or_source = "dev" in torch.__version__ or "git" in torch.__version__
 developer_warnings = is_fbcode() or is_nightly_or_source
 
-# This pattern matches a special usage of scatter
-# 1. It's applied to a constant tensor
-# 2. The index tensor has size 1 in the scatter dimension
-# Such pattern generates a sparse matrix when the const tensor is all-zero.
-# We can lower this pattern to a pointwise kernel for more fusion opportunities
-# and saving memory footprint.
+# Rewrite full(c) + scatter (scatter.value, plus GPU-only scatter.src and
+# scatter_add such as gather backward) with a size-1 index along dim into a
+# pointwise where kernel for better fusion and lower peak memory.
 optimize_scatter_upon_const_tensor = (
     os.environ.get("TORCHINDUCTOR_OPTIMIZE_SCATTER_UPON_CONST_TENSOR", "1") == "1"
 )
