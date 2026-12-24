@@ -1061,7 +1061,7 @@ class TritonTemplateKernel(TritonKernel):
         if kpack is not None:
             triton_meta["kpack"] = kpack
 
-        # Forwarded CUDA options (ctas_per_cga, tlx) carry dynamic string keys
+        # Forwarded CUDA options (ctas_per_cga, maxnreg, tlx) carry dynamic string keys
         # outside the TritonMeta schema.
         triton_meta_extra = cast(dict[str, Any], triton_meta)
         for k in forwarded_cuda_compile_options():
@@ -1108,7 +1108,7 @@ class TritonTemplateKernel(TritonKernel):
             num_buffers_warp_spec={self.num_buffers_warp_spec},
         """
 
-        # Forwarded CUDA options (ctas_per_cga, tlx) carry dynamic string keys
+        # Forwarded CUDA options (ctas_per_cga, maxnreg, tlx) carry dynamic string keys
         # outside the TritonMeta schema.
         triton_meta_extra = cast(dict[str, Any], self.triton_meta)
         for k in forwarded_cuda_compile_options():
@@ -1692,7 +1692,7 @@ class TritonTemplateKernel(TritonKernel):
             if isinstance(input_node.layout, ir.FlexibleLayout):
                 # This will set a layout constraint on the template
                 self.get_stride_and_maybe_freeze_layout(input_node)
-                with patch.object(ir.FlexibleLayout, "allow_indexing", True):
+                with ir.allow_accessing_flexible_strides():
                     output_index = input_node.make_indexer()(index_symbols)
             else:
                 output_index = input_node.make_indexer()(index_symbols)
@@ -2326,11 +2326,15 @@ class TritonTemplateKernel(TritonKernel):
         pass  # noqa: PIE790
 
     def kernel_benchmark_extra_args(self) -> list[str]:
-        # Grid args are only used for benchmarking, not correctness
+        # The benchmark inputs are sized for hint_override; a grid for any other
+        # size launches blocks past their bounds.
         return [
             str(x)
             for x in self.grid_fn(
-                *V.graph.sizevars.optimization_hints(self.call_sizes), self.meta
+                *V.graph.sizevars.optimization_hints_with_override(
+                    self.call_sizes, self.hint_override
+                ),
+                self.meta,
             )
         ]
 
@@ -6075,28 +6079,34 @@ class AlgorithmSelectorCache(PersistentCache):
         """
         import torch.distributed as dist
 
-        work = dist.barrier(group=process_group, async_op=True)
-        if not work.wait(timeout):
-            raise TimeoutError("Barrier timeout before benchmarking")
+        device_idx = output.device.index
 
-        torch.accelerator.synchronize()
+        # Scope synchronization and timing events to the collective tensors'
+        # device so ranks whose current device differs from their tensor device
+        # do not record or synchronize events on the wrong device's stream.
+        with torch.accelerator.device_index(device_idx):
+            work = dist.barrier(group=process_group, async_op=True)
+            if not work.wait(timeout):
+                raise TimeoutError("Barrier timeout before benchmarking")
 
-        total_time = 0.0
-
-        for i in range(nruns):
             torch.accelerator.synchronize()
 
-            start_evt = torch.Event(enable_timing=True)
-            end_evt = torch.Event(enable_timing=True)
+            total_time = 0.0
 
-            start_evt.record()
-            choice.benchmark_collective(*inputs, out=output)  # type: ignore[attr-defined]
-            end_evt.record()
-            end_evt.synchronize()
+            for i in range(nruns):
+                torch.accelerator.synchronize()
 
-            total_time += start_evt.elapsed_time(end_evt)
+                start_evt = torch.Event(enable_timing=True)
+                end_evt = torch.Event(enable_timing=True)
 
-        return total_time
+                start_evt.record()
+                choice.benchmark_collective(*inputs, out=output)  # type: ignore[attr-defined]
+                end_evt.record()
+                end_evt.synchronize()
+
+                total_time += start_evt.elapsed_time(end_evt)
+
+            return total_time
 
     @classmethod
     def benchmark_collective_choice(

@@ -6,6 +6,7 @@
 #include <ATen/cpu/vec/intrinsics.h>
 #include <ATen/cpu/vec/vec_base.h>
 #include <ATen/native/quantized/AffineQuantizerBase.h>
+#include <torch/headeronly/cpu/vec/vec256/vec256_convert.h>
 
 #include <c10/util/irange.h>
 #include <c10/util/qint32.h>
@@ -63,13 +64,6 @@ struct Vectorizedqi {
   }
 };
 
-template <typename T>
-__m256i pack_saturate_and_clamp(
-    __m256i first,
-    __m256i second,
-    T min_val,
-    T max_val);
-
 template <>
 inline __m256i pack_saturate_and_clamp<int32_t>(
     __m256i /*first*/,
@@ -78,95 +72,6 @@ inline __m256i pack_saturate_and_clamp<int32_t>(
     int32_t /*max_val*/) {
   // This function is for linkage only, will not be used
   TORCH_CHECK(false, "pack_saturate_and_clamp<int32_t> is not supported");
-}
-
-template <>
-inline __m256i pack_saturate_and_clamp<int8_t>(
-    __m256i first,
-    __m256i second,
-    int8_t min_val,
-    int8_t max_val) {
-  __m256i packed_and_sat = _mm256_packs_epi16(first, second);
-  return _mm256_max_epi8(
-      _mm256_set1_epi8(min_val),
-      _mm256_min_epi8(packed_and_sat, _mm256_set1_epi8(max_val)));
-}
-
-template <>
-inline __m256i pack_saturate_and_clamp<uint8_t>(
-    __m256i first,
-    __m256i second,
-    uint8_t min_val,
-    uint8_t max_val) {
-  __m256i packed_and_sat = _mm256_packus_epi16(first, second);
-  return _mm256_max_epu8(
-      _mm256_set1_epi8(min_val),
-      _mm256_min_epu8(packed_and_sat, _mm256_set1_epi8(max_val)));
-}
-
-template <typename T>
-typename std::enable_if_t<
-    std::is_same_v<T, uint8_t> || std::is_same_v<T, int8_t>,
-    at::vec::Vectorized<
-        float>> inline convert_int8_to_float(at::vec::Vectorized<T> src) {
-  // Note: this function only convert inputs number of elements equal to
-  // at::vec::Vectorized<float>.size() Only handle first 8*8 bits
-  __m128i input_128 = _mm256_castsi256_si128(src);
-  // Convert from 8*uint8/int8 to 8*int32
-  __m256i input_256_int32;
-  if constexpr (std::is_same_v<T, uint8_t>)
-    input_256_int32 = _mm256_cvtepu8_epi32(input_128);
-  else
-    input_256_int32 = _mm256_cvtepi8_epi32(input_128);
-  // Convert from 8*int32 to 8*float
-  return _mm256_cvtepi32_ps(input_256_int32);
-}
-
-template <typename T>
-at::vec::Vectorized<T> inline convert_float_to_int8(
-    at::vec::Vectorized<float> src);
-
-template <>
-at::vec::Vectorized<int8_t> inline convert_float_to_int8(
-    at::vec::Vectorized<float> src) {
-  // Convert from float32 to int32 with truncation
-  __m256i x_values_int32 = _mm256_cvttps_epi32(src);
-
-  // Convert from int32 to int16 using signed saturation
-  __m256i xy_packed_v = _mm256_packs_epi32(x_values_int32, x_values_int32);
-
-  constexpr auto min_val = std::numeric_limits<int8_t>::min();
-  constexpr auto max_val = std::numeric_limits<int8_t>::max();
-
-  // Convert from int16 to int8 using unsigned saturation
-  __m256i xyzw_clamped_v = pack_saturate_and_clamp<int8_t>(
-      xy_packed_v, xy_packed_v, min_val, max_val);
-  __m256i permute_mask_v =
-      _mm256_set_epi32(0x07, 0x03, 0x06, 0x02, 0x05, 0x01, 0x04, 0x00);
-  return _mm256_permutevar8x32_epi32(xyzw_clamped_v, permute_mask_v);
-}
-
-template <>
-at::vec::Vectorized<uint8_t> inline convert_float_to_int8(
-    at::vec::Vectorized<float> src) {
-  // The type of *_val should be int32_t to ensure correct clamping behavior.
-  constexpr auto min_val = std::numeric_limits<int32_t>::min();
-  constexpr auto max_val = std::numeric_limits<int32_t>::max();
-  __m256 float32_min_val = _mm256_set1_ps(float(min_val));
-  __m256 float32_max_val = _mm256_set1_ps(float(max_val));
-  __m256 float32_src = _mm256_max_ps(src, float32_min_val);
-  float32_src = _mm256_min_ps(float32_src, float32_max_val);
-  __m256i truncated_src = _mm256_cvttps_epi32(float32_src);
-
-  __m128i r1 = _mm256_castsi256_si128(truncated_src);
-  __m128i mask = _mm_setr_epi8(
-      0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-  __m128i r1_shuffled = _mm_shuffle_epi8(r1, mask);
-  __m128i r2 = _mm256_extractf128_si256(truncated_src, 1);
-  __m128i r2_shuffled = _mm_shuffle_epi8(r2, mask);
-  __m128i result = _mm_unpacklo_epi32(r1_shuffled, r2_shuffled);
-
-  return _mm256_castsi128_si256(result);
 }
 
 template <typename T>
