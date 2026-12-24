@@ -17646,6 +17646,9 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
     @requires_gpu()
     @skip_if_gpu_halide
     @skip_if_not_triton
+    # A row chain would put both kernels into one launch (bucketize still runs
+    # once per value); this test checks the fusion decision itself.
+    @config.patch({"triton.row_chain_kernels": False})
     def test_searchsorted_broadcast(self):
         def fn(sorted_sequence, values):
             return (
