@@ -795,9 +795,7 @@ class BenchmarkRequest:
                 None,
             )
         self.config_cudagraph_benchmarking = (
-            benchmark_device_type == "cuda"
-            and config.autotune_cudagraph_benchmarking
-            and config.max_autotune
+            benchmark_device_type == "cuda" and config.autotune_cudagraph_benchmarking
         )
         self.cudagraph_unroll = max(1, config.autotune_cudagraph_benchmarking_iters)
         self.cudagraph_cold_cache_input_indices: tuple[int, ...] = ()
