@@ -91,8 +91,11 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         with torch._dynamo.optimize_assert(counter, dynamic=False):
             first = fn(frozendict(x=x, unused=2))
             second = fn(frozendict(x=x, unused=3))
+            self.assertEqual(counter.frame_count, 1)
+            third = fn(frozendict(x=x.double(), unused=3))
         self.assertEqual((first, second), (x + 1, x + 1))
-        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(third, x.double() + 1)
+        self.assertEqual(counter.frame_count, 2)
 
     @torch._dynamo.config.patch(raise_on_ctx_manager_usage=False)
     def test_tensor_in_frame_skips_user_hooks(self):
@@ -159,9 +162,13 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             d = frozendict(a=x)
             self.assertEqual(compiled(x, d), fn(x, d))
 
-    def test_update_retained_key_identity(self):
+    @parametrize("assign", [False, True])
+    def test_update_retained_key_identity(self, assign):
         def fn(dst, src, probe):
-            dst.update(zip(src, [src[123456]]))
+            if assign:
+                dst[next(iter(src))] = src[123456]
+            else:
+                dst.update(zip(src, [src[123456]]))
             first = next(iter(dst))
             return dst[123456] + (first is probe), first
 
@@ -234,6 +241,15 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             subtest(lambda d, v: [v] in [[d["a"]]], name="nested_contains"),
             subtest(lambda d, v: [[d["a"]], [v]].index([v]), name="nested_index"),
             subtest(lambda d, v: [[d["a"]]].count([v]), name="nested_count"),
+            subtest(lambda d, v: d["a"] in {v}, name="set_contains"),
+            subtest(lambda d, v: len({v, d["a"]}), name="set_size"),
+            subtest(lambda d, v: len({v: 0, d["a"]: 1}), name="dict_size"),
+            subtest(lambda d, v: [{d["a"]}].count({v}), name="set_count"),
+            subtest(lambda d, v: [{d["a"]}, {v}].index({v}), name="set_index"),
+            subtest(
+                lambda d, v: frozenset([v]) in [frozenset([d["a"]])],
+                name="frozenset_contains",
+            ),
         ],
     )
     def test_nan_identity(self, check):
