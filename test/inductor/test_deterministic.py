@@ -10,6 +10,7 @@ import unittest.mock
 
 import torch
 import torch._inductor.config as inductor_config
+from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.utils import counters
 from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 from torch._inductor.test_case import run_tests, TestCase
@@ -37,10 +38,7 @@ class DeterministicTest(TestCase):
         super().setUp()
         self._exit_stack = contextlib.ExitStack()
         self._exit_stack.enter_context(fresh_cache())
-        # Start each test with deterministic mode off and restore the state
-        # afterwards, so tests that turn it on do not leak into later ones.
-        # The guard's exit sets Inductor's flag to the deterministic-algorithms
-        # state; the config patch, exited after it, then restores the flag.
+        # Start both independent settings disabled and restore them after each test.
         self._exit_stack.enter_context(inductor_config.patch(deterministic=False))
         self._exit_stack.enter_context(DeterministicGuard(False))
 
@@ -53,7 +51,7 @@ class DeterministicTest(TestCase):
         try:
             for new_val in [True, False, True]:
                 torch.use_deterministic_algorithms(new_val, warn_only=True)
-                self.assertEqual(inductor_config.deterministic, new_val)
+                self.assertEqual(inductor_config.deterministic_mode_enabled(), new_val)
         finally:
             torch.use_deterministic_algorithms(old_val, warn_only=True)
 
@@ -71,10 +69,9 @@ class DeterministicTest(TestCase):
         self.assertTrue(inductor_config.deterministic)
 
     def test_compile_does_not_leak_deterministic_mode(self):
-        # Something may turn on deterministic algorithms while compiling a
-        # frame (e.g. numeric_utils); Dynamo undoes it, Inductor's flag too.
         def backend(gm, example_inputs):
             torch.use_deterministic_algorithms(True)
+            inductor_config.deterministic = True
             return gm.forward
 
         torch.compile(lambda x: x + 1, backend=backend)(torch.randn(4))
@@ -220,6 +217,244 @@ class DeterministicTest(TestCase):
             )
             size //= 2
 
+    @contextlib.contextmanager
+    def _capture_persistent_reduction_configs(self):
+        from torch._inductor.runtime.hints import HeuristicType
+
+        launched = []
+        orig_run = CachingAutotuner.run
+
+        def spy_run(self_tuner, *args, **kwargs):
+            num_configs = len(self_tuner.configs or self_tuner.compile_results)
+            res = orig_run(self_tuner, *args, **kwargs)
+            if self_tuner.heuristic_type == HeuristicType.PERSISTENT_REDUCTION:
+                cfg = self_tuner.launchers[0].config
+                x_hint = (self_tuner.size_hints or {}).get("x", 0)
+                launched.append(
+                    (num_configs, cfg.kwargs["XBLOCK"], cfg.num_warps, x_hint)
+                )
+            return res
+
+        with unittest.mock.patch.object(CachingAutotuner, "run", spy_run):
+            yield launched
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    def test_persistent_reduction_deterministic_avoids_xblock_1(self):
+        from torch._inductor.utils import run_and_get_code
+
+        # Strided slices with contiguous reduction dim (indexing r + stride * x)
+        # produce ReductionHint.DEFAULT persistent reductions (pytorch#207862).
+        def rms_rstd_slice0(t):
+            sub = t[:, :32].float()
+            return torch.rsqrt((sub * sub).mean(dim=-1) + 1e-6)
+
+        def rms_rstd_slice32(t):
+            sub = t[:, 32:64].float()
+            return torch.rsqrt((sub * sub).mean(dim=-1) + 1e-6)
+
+        def rms_rstd_r24_nonpow2(t):
+            sub = t[:, :24].float()
+            return torch.rsqrt((sub * sub).mean(dim=-1) + 1e-6)
+
+        def rms_rstd_r8(t):
+            sub = t[:, :8].float()
+            return torch.rsqrt((sub * sub).mean(dim=-1) + 1e-6)
+
+        dtype = (
+            torch.bfloat16
+            if get_interface_for_device(GPU_TYPE).is_bf16_supported(
+                including_emulation=False
+            )
+            else torch.float16
+        )
+        cases = [
+            (
+                "r32_slice0",
+                rms_rstd_slice0,
+                lambda: (torch.randn(16384, 128, device=GPU_TYPE, dtype=dtype),),
+            ),
+            (
+                "r32_slice32",
+                rms_rstd_slice32,
+                lambda: (torch.randn(16384, 128, device=GPU_TYPE, dtype=dtype),),
+            ),
+            (
+                "r24_nonpow2",
+                rms_rstd_r24_nonpow2,
+                lambda: (torch.randn(16384, 128, device=GPU_TYPE, dtype=dtype),),
+            ),
+            (
+                "r8_slice0",
+                rms_rstd_r8,
+                lambda: (torch.randn(16384, 64, device=GPU_TYPE, dtype=dtype),),
+            ),
+        ]
+        for label, fn, make_args in cases:
+            with self.subTest(case=label):
+                torch.manual_seed(0)
+                args = make_args()
+                eager = fn(*args)
+
+                torch._dynamo.reset()
+                with (
+                    fresh_cache(),
+                    DeterministicGuard(True),
+                    self._capture_persistent_reduction_configs() as launched,
+                ):
+                    compiled = torch.compile(fn)
+                    out, (code,) = run_and_get_code(compiled, *args)
+                    self.assertIn("@triton_heuristics.persistent_reduction", code)
+                    self.assertIn("ReductionHint.DEFAULT", code)
+                    self.assertIn("'has_loadstore_with_contiguous_rdim': True", code)
+                    self.assertTrue(launched)
+                    for num_configs, xblock, num_warps, _ in launched:
+                        self.assertEqual(num_configs, 1)
+                        self.assertGreater(xblock, 1)
+                        if GPU_TYPE == "cuda" and not torch.version.hip:
+                            if label == "r8_slice0":
+                                self.assertEqual((xblock, num_warps), (32, 2))
+                            else:
+                                self.assertEqual((xblock, num_warps), (32, 8))
+                    torch.testing.assert_close(out, eager)
+                    for _ in range(5):
+                        self.assertTrue(torch.equal(out, compiled(*args)))
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    def test_strided_rms_norm_fwd_bwd_deterministic(self):
+        def fn(t, weight):
+            return torch.nn.functional.rms_norm(t[:, :32], (32,), weight)
+
+        def run_fwd_bwd(callable_fn, x_base, w_base, grad_out):
+            x_leaf = x_base.detach().requires_grad_(True)
+            w_leaf = w_base.detach().requires_grad_(True)
+            y = callable_fn(x_leaf, w_leaf)
+            y.backward(grad_out)
+            return y, x_leaf.grad, w_leaf.grad
+
+        torch.manual_seed(0)
+        dtype = (
+            torch.bfloat16
+            if get_interface_for_device(GPU_TYPE).is_bf16_supported(
+                including_emulation=False
+            )
+            else torch.float16
+        )
+        x = torch.randn(16384, 128, device=GPU_TYPE, dtype=dtype)
+        w = torch.randn(32, device=GPU_TYPE, dtype=dtype)
+        dy = torch.randn(16384, 32, device=GPU_TYPE, dtype=dtype)
+        eager_out = run_fwd_bwd(fn, x, w, dy)
+
+        torch._dynamo.reset()
+        with (
+            fresh_cache(),
+            DeterministicGuard(True),
+            self._capture_persistent_reduction_configs() as launched,
+        ):
+            compiled = torch.compile(fn)
+            out = run_fwd_bwd(compiled, x, w, dy)
+            self.assertTrue(launched)
+            for num_configs, _, _, _ in launched:
+                self.assertEqual(num_configs, 1)
+            row_kernels = [entry for entry in launched if entry[3] >= 16384]
+            self.assertTrue(row_kernels)
+            for _, xblock, _, _ in row_kernels:
+                self.assertGreater(xblock, 1)
+            for got, ref in zip(out, eager_out):
+                torch.testing.assert_close(got, ref, rtol=2e-2, atol=2e-2)
+            for _ in range(5):
+                rep = run_fwd_bwd(compiled, x, w, dy)
+                for a, b in zip(out, rep):
+                    self.assertTrue(torch.equal(a, b))
+
+        # A second fresh compile must produce bit-exact outputs and gradients.
+        torch._dynamo.reset()
+        with (
+            fresh_cache(),
+            DeterministicGuard(True),
+        ):
+            compiled2 = torch.compile(fn)
+            out2 = run_fwd_bwd(compiled2, x, w, dy)
+            for a, b in zip(out, out2):
+                self.assertTrue(torch.equal(a, b))
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True)
+    def test_persistent_reduction_small_rnumel_batch_invariance(self):
+        FULL = 1024
+
+        def strided_fn(x):
+            sub = x[:, :32].float()
+            return (sub * sub).mean(dim=-1)
+
+        def contig_rms_norm(x, w):
+            return torch.nn.functional.rms_norm(x, (32,), w)
+
+        torch.manual_seed(0)
+        dtype = (
+            torch.bfloat16
+            if get_interface_for_device(GPU_TYPE).is_bf16_supported(
+                including_emulation=False
+            )
+            else torch.float16
+        )
+        x_strided = torch.randn(FULL, 128, device=GPU_TYPE, dtype=dtype)
+        x_contig = torch.randn(FULL, 32, device=GPU_TYPE, dtype=dtype)
+        w = torch.randn(32, device=GPU_TYPE, dtype=dtype)
+
+        with self._capture_persistent_reduction_configs() as launched:
+            # 1. Strided ReductionHint.DEFAULT persistent reduction (rnumel=32).
+            # Stop at size=8 because below 8, compute_tiling_strategy scales the
+            # x tiling score by size/8 and upgrades the hint to INNER.
+            compiled_strided = torch.compile(strided_fn)
+            launched.clear()
+            torch._dynamo.reset()
+            out_full = compiled_strided(x_strided)
+            torch.testing.assert_close(out_full, strided_fn(x_strided))
+            self.assertEqual(len(launched), 1)
+            _, strided_xblock, strided_warps, _ = launched[0]
+            strided_cfg = (strided_xblock, strided_warps)
+            self.assertGreater(strided_xblock, 1)
+
+            size = FULL // 2
+            while size >= 8:
+                launched.clear()
+                torch._dynamo.reset()
+                out = compiled_strided(x_strided[:size].contiguous())
+                ref = out_full[:size].contiguous()
+                self.assertEqual(len(launched), 1)
+                self.assertEqual((launched[0][1], launched[0][2]), strided_cfg)
+                self.assertTrue(
+                    torch.equal(ref, out),
+                    f"persistent reduction diverged at size={size} (FULL={FULL})",
+                )
+                size //= 2
+
+            # 2. Contiguous RMSNorm (rnumel=32, ReductionHint.INNER non-regression
+            # guard) stays batch-invariant down to size=1.
+            compiled_contig = torch.compile(contig_rms_norm)
+            launched.clear()
+            torch._dynamo.reset()
+            out_full_c = compiled_contig(x_contig, w)
+            torch.testing.assert_close(out_full_c, contig_rms_norm(x_contig, w))
+            self.assertEqual(len(launched), 1)
+            _, contig_xblock, contig_warps, _ = launched[0]
+            contig_cfg = (contig_xblock, contig_warps)
+            self.assertGreater(contig_xblock, 1)
+
+            size = FULL // 2
+            while size >= 1:
+                launched.clear()
+                torch._dynamo.reset()
+                out = compiled_contig(x_contig[:size].contiguous(), w)
+                ref = out_full_c[:size].contiguous()
+                self.assertEqual(len(launched), 1)
+                self.assertEqual((launched[0][1], launched[0][2]), contig_cfg)
+                self.assertTrue(
+                    torch.equal(ref, out),
+                    f"contiguous rms_norm diverged at size={size} (FULL={FULL})",
+                )
+                size //= 2
+
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     def test_cumsum_deterministic(self):
         from torch._inductor.utils import run_and_get_code
@@ -232,6 +467,34 @@ class DeterministicTest(TestCase):
         result, (_,) = run_and_get_code(compiled, x)
         for _ in range(5):
             self.assertEqual(result.view(torch.int32), compiled(x).view(torch.int32))
+        self.assertEqual(result.view(torch.int32), eager.view(torch.int32))
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    def test_embedding_dense_backward_deterministic_matches_eager(self):
+        from torch._inductor.utils import run_and_get_code
+
+        def fn(grad, indices):
+            return torch.ops.aten.embedding_dense_backward(grad, indices, 8, -1, False)
+
+        # Many indices into few rows: outside deterministic mode, both eager and
+        # the decomposition accumulate with atomics here.
+        grad = torch.randn(65536, 64, device=GPU_TYPE)
+        indices = torch.randint(0, 8, (65536,), device=GPU_TYPE)
+
+        _, (code,) = run_and_get_code(torch.compile(fn), grad, indices)
+        if GPU_TYPE == "cuda":
+            self.assertNotIn("embedding_dense_backward.default(", code)
+
+        torch._dynamo.reset()
+        torch.use_deterministic_algorithms(True, warn_only=False)
+        eager = fn(grad, indices)
+        compiled = torch.compile(fn)
+        result, (code,) = run_and_get_code(compiled, grad, indices)
+        self.assertIn("embedding_dense_backward.default(", code)
+        for _ in range(5):
+            self.assertEqual(
+                result.view(torch.int32), compiled(grad, indices).view(torch.int32)
+            )
         self.assertEqual(result.view(torch.int32), eager.view(torch.int32))
 
     def test_reorder_for_locality_preserves_randint_order(self):

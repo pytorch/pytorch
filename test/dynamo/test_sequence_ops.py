@@ -81,6 +81,40 @@ class IndexLike:
         return self.value
 
 
+class LengthHintRecorder:
+    """Iterable that logs __iter__/__length_hint__/__next__ calls; hint_exc is raised by __length_hint__."""
+
+    def __init__(self, items, hint_exc=None):
+        self.items = list(items)
+        self.hint_exc = hint_exc
+        self.events = []
+
+    def __iter__(self):
+        self.events.append("iter")
+        self.it = iter(self.items)
+        return self
+
+    def __next__(self):
+        self.events.append("next")
+        return next(self.it)
+
+    def __length_hint__(self):
+        self.events.append("hint")
+        if self.hint_exc is not None:
+            raise self.hint_exc
+        return len(self.items)
+
+
+class DictIterOverride(dict):
+    def __iter__(self):
+        return iter(["z"])
+
+
+class SetIterOverride(set):
+    def __iter__(self):
+        return iter([42])
+
+
 class TestSqConcat(torch._dynamo.test_case.TestCase):
     """Tests for sq_concat (+) and sq_inplace_concat (+=) operators for sequences."""
 
@@ -137,6 +171,16 @@ class TestSqConcat(torch._dynamo.test_case.TestCase):
     @make_dynamo_test
     def test_tuple_concat_chained(self):
         self.assertEqual((1,) + (2,) + (3,), (1, 2, 3))
+
+    @make_dynamo_test
+    def test_tuple_concat_empty_identity(self):
+        # tuple_concat returns an exact tuple operand when the other one is empty.
+        a, empty = (1, 2), ()
+        self.assertIs(a + empty, a)
+        self.assertIs(empty + a, a)
+        u = UserDefinedTuple(a)
+        self.assertIsNot(u + empty, u)
+        self.assertIs(type(u + empty), tuple)
 
     # --- String concatenation (via ConstantVariable) ---
 
@@ -487,6 +531,73 @@ class TestSqConcat(torch._dynamo.test_case.TestCase):
             x.__init__(5)
         self.assertEqual(x, [])
 
+    # --- list.extend asks a generic iterable for a length hint (PyObject_LengthHint) ---
+
+    @make_dynamo_test
+    def test_list_extend_length_hint_order(self):
+        # list_extend_iter_lock_held: GetIter, then LengthHint, then iterate.
+        r = LengthHintRecorder([1, 2])
+        x = [0]
+        x.extend(r)
+        self.assertEqual(x, [0, 1, 2])
+        self.assertEqual(r.events, ["iter", "hint", "next", "next", "next"])
+
+    @make_dynamo_test
+    def test_list_extend_length_hint_error_propagates(self):
+        r = LengthHintRecorder([1, 2], hint_exc=RuntimeError("boom"))
+        x = [0]
+        with self.assertRaises(RuntimeError):
+            x.extend(r)
+        self.assertEqual(x, [0])
+        self.assertEqual(r.events, ["iter", "hint"])
+
+    @make_dynamo_test
+    def test_list_extend_length_hint_type_error_ignored(self):
+        # PyObject_LengthHint swallows a TypeError and uses the default.
+        r = LengthHintRecorder([1, 2], hint_exc=TypeError("ignored"))
+        self.assertEqual(list(r), [1, 2])
+
+    @make_dynamo_test
+    def test_deque_extend_skips_length_hint(self):
+        # deque_extend never calls PyObject_LengthHint.
+        r = LengthHintRecorder([1, 2], hint_exc=RuntimeError("boom"))
+        d = collections.deque([0])
+        d.extend(r)
+        self.assertEqual(list(d), [0, 1, 2])
+        self.assertEqual(r.events, ["iter", "next", "next", "next"])
+
+    @make_dynamo_test
+    def test_deque_extend_trims_per_item(self):
+        # deque_append_lock_held trims to maxlen after every item, so the
+        # iterable sees a deque that never grows past maxlen.
+        d = collections.deque([0, 1], maxlen=2)
+        seen = []
+
+        def gen():
+            for i in range(2, 5):
+                seen.append(len(d))
+                yield i
+
+        d.extend(gen())
+        self.assertEqual(list(d), [3, 4])
+        self.assertEqual(seen, [2, 2, 2])
+
+    @make_dynamo_test
+    def test_deque_extend_self(self):
+        d = collections.deque([1, 2])
+        d.extend(d)
+        self.assertEqual(list(d), [1, 2, 1, 2])
+        d += d
+        self.assertEqual(len(d), 8)
+
+    @make_dynamo_test
+    def test_list_extend_dict_set_subclass_uses_iter(self):
+        # Only exact dicts and sets skip __iter__ in list_extend.
+        x = [0]
+        x.extend(DictIterOverride(a=1))
+        self.assertEqual(x, [0, "z"])
+        self.assertEqual(list(SetIterOverride({1})), [42])
+
     # --- deque re-init (deque.__init__) ---
 
     @make_dynamo_test
@@ -814,6 +925,31 @@ class TestSqRepeat(torch._dynamo.test_case.TestCase):
         self.assertEqual(list(a), [1, 1, 1])
         self.assertIs(type(a), UserDefinedList)
         self.assertIs(a, b)
+
+
+class TestSubscript(torch._dynamo.test_case.TestCase):
+    """Tests for mp_subscript ([]) on lists and tuples."""
+
+    def setUp(self):
+        super().setUp()
+        self._u_prev = torch._dynamo.config.enable_trace_unittest
+        torch._dynamo.config.enable_trace_unittest = True
+
+    def tearDown(self):
+        super().tearDown()
+        torch._dynamo.config.enable_trace_unittest = self._u_prev
+
+    @make_dynamo_test
+    def test_list_index_out_of_range(self):
+        for lst in ([1, 2], UserDefinedList([1, 2])):
+            with self.assertRaisesRegex(IndexError, "^list index out of range$"):
+                lst[5]
+
+    @make_dynamo_test
+    def test_tuple_index_out_of_range(self):
+        for t in ((1, 2), UserDefinedTuple((1, 2)), torch.Size([1, 2])):
+            with self.assertRaisesRegex(IndexError, "^tuple index out of range$"):
+                t[5]
 
 
 # ---------------------------------------------------------------------------
@@ -1247,6 +1383,11 @@ class TestSqAssItem(torch._dynamo.test_case.TestCase):
         lst = [1, 2, 3, 4, 5]
         with self.assertRaisesRegex(ValueError, "slice step cannot be zero"):
             lst[::0] = [10, 20]
+
+    @make_dynamo_test
+    def test_error_range_slice_step_zero(self):
+        with self.assertRaisesRegex(ValueError, "slice step cannot be zero"):
+            range(5)[::0]
 
     @make_dynamo_test
     def test_error_extended_slice_size_mismatch(self):

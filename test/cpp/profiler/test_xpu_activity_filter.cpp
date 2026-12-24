@@ -9,11 +9,14 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <set>
 #include <string>
 #include <utility>
+#include <vector>
 
+#include <c10/util/Exception.h>
 #include <c10/util/env.h>
 #include <torch/csrc/profiler/kineto_shim.h>
 
@@ -59,37 +62,53 @@ class CapturingProfiler : public libkineto::IActivityProfiler {
   std::shared_ptr<std::set<libkineto::ActivityType>> configured_activities_;
 };
 
+class CapturingWarningHandler : public c10::WarningHandler {
+ public:
+  void process(const c10::Warning& warning) override {
+    messages_.push_back(warning.msg());
+  }
+  const std::vector<std::string>& messages() const {
+    return messages_;
+  }
+
+ private:
+  std::vector<std::string> messages_;
+};
+
+// Returns the activity types that prepareTrace hands to a child profiler.
+std::set<libkineto::ActivityType> prepareAndCapture(
+    const torch::profiler::impl::kineto::ActivitySet& activities,
+    const torch::profiler::impl::kineto::ActivityFilter& activity_filter) {
+  // Libkineto has no unregister API, so the factory lives for the process.
+  static const auto configured_activities = [] {
+    auto configured = std::make_shared<std::set<libkineto::ActivityType>>();
+    libkineto::api().registerProfilerFactory([configured]() {
+      return std::make_unique<CapturingProfiler>(configured);
+    });
+    // Register without device support so the test does not depend on the
+    // host.
+    libkineto_init(/*cpuOnly=*/true, /*logOnError=*/true);
+    // A true collectivesProfilerExists() adds COLLECTIVE_COMM to every case.
+    // Pinned so expectations do not depend on the environment; the assertions
+    // test membership rather than whole sets so they also hold under
+    // KINETO_HAS_HCCL_PROFILER.
+    c10::utils::set_env(kCollectiveProfilingEnv, "0");
+    return configured;
+  }();
+
+  configured_activities->clear();
+  torch::profiler::impl::kineto::prepareTrace(
+      activities,
+      torch::profiler::impl::ExperimentalConfig{},
+      /*trace_id=*/"",
+      activity_filter);
+  return *configured_activities;
+}
+
 } // namespace
 
 TEST(XpuActivityFilterTest, SyncSelectionFollowsDefaultsAndFilters) {
   using torch::autograd::profiler::ActivityType;
-  using torch::profiler::impl::ExperimentalConfig;
-  using torch::profiler::impl::kineto::ActivityFilter;
-  using torch::profiler::impl::kineto::ActivitySet;
-  using torch::profiler::impl::kineto::prepareTrace;
-
-  const auto configured_activities =
-      std::make_shared<std::set<libkineto::ActivityType>>();
-  // Libkineto has no unregister API, so this factory lives for the process.
-  libkineto::api().registerProfilerFactory([configured_activities]() {
-    return std::make_unique<CapturingProfiler>(configured_activities);
-  });
-  // Register without device support so the test does not depend on the host.
-  libkineto_init(/*cpuOnly=*/true, /*logOnError=*/true);
-
-  // A true collectivesProfilerExists() adds COLLECTIVE_COMM to every case
-  // below. Pinned so expectations do not depend on the environment; the
-  // assertions test membership rather than whole sets so they also hold
-  // under KINETO_HAS_HCCL_PROFILER.
-  c10::utils::set_env(kCollectiveProfilingEnv, "0");
-
-  const auto prepareAndCapture = [&](const ActivitySet& activities,
-                                     const ActivityFilter& activity_filter) {
-    configured_activities->clear();
-    prepareTrace(
-        activities, ExperimentalConfig{}, /*trace_id=*/"", activity_filter);
-    return *configured_activities;
-  };
 
   // A bare ProfilerActivity.XPU collects the group defaults, now with sync.
   const auto defaults =
@@ -131,6 +150,43 @@ TEST(XpuActivityFilterTest, SyncSelectionFollowsDefaultsAndFilters) {
   const auto typo = prepareAndCapture(
       {ActivityType::XPU}, {{ActivityType::XPU, {"XPU_SYNCH"}}});
   EXPECT_FALSE(typo.contains(libkineto::ActivityType::XPU_SYNC));
+}
+
+TEST(XpuActivityFilterTest, HostTypesComeWithTheXpuGroup) {
+  using torch::autograd::profiler::ActivityType;
+
+  const auto defaults =
+      prepareAndCapture({ActivityType::CPU, ActivityType::XPU}, {});
+  EXPECT_TRUE(defaults.contains(libkineto::ActivityType::XPU_RUNTIME));
+  EXPECT_TRUE(defaults.contains(libkineto::ActivityType::XPU_DRIVER));
+
+  // A bare CPU group does not add back what the XPU dict leaves out.
+  const auto without_driver = prepareAndCapture(
+      {ActivityType::CPU, ActivityType::XPU},
+      {{ActivityType::XPU, {"CONCURRENT_KERNEL", "XPU_RUNTIME"}}});
+  EXPECT_TRUE(without_driver.contains(libkineto::ActivityType::CPU_OP));
+  EXPECT_TRUE(without_driver.contains(libkineto::ActivityType::XPU_RUNTIME));
+  EXPECT_FALSE(without_driver.contains(libkineto::ActivityType::XPU_DRIVER));
+
+  // A CPU dict still accepts the names the CPU group used to have, with a
+  // deprecation warning.
+  CapturingWarningHandler handler;
+  c10::WarningUtils::WarningHandlerGuard handler_guard(&handler);
+  c10::WarningUtils::WarnAlways warn_always_guard(true);
+  const auto deprecated = prepareAndCapture(
+      {ActivityType::CPU, ActivityType::XPU},
+      {{ActivityType::CPU, {"CPU_OP", "XPU_DRIVER"}},
+       {ActivityType::XPU, {"CONCURRENT_KERNEL"}}});
+  EXPECT_TRUE(deprecated.contains(libkineto::ActivityType::CPU_OP));
+  EXPECT_TRUE(deprecated.contains(libkineto::ActivityType::XPU_DRIVER));
+  EXPECT_FALSE(deprecated.contains(libkineto::ActivityType::XPU_RUNTIME));
+  EXPECT_TRUE(std::any_of(
+      handler.messages().begin(),
+      handler.messages().end(),
+      [](const std::string& message) {
+        return message.find("ProfilerActivity.CPU is deprecated") !=
+            std::string::npos;
+      }));
 }
 
 #endif // USE_KINETO

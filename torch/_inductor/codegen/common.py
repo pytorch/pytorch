@@ -184,6 +184,27 @@ class WorkspaceArg(CodegenSymbol):
         return f"{prefix}{next(V.graph.workspace_id)}"
 
     @staticmethod
+    def shared_name(tag: str, device: torch.device) -> str:
+        """A stable, device-scoped name shared by every workspace of one kind.
+
+        `unique_name` gives every workspace a fresh name, which forces one
+        allocation and one zero-fill per call site.  That is required for
+        ZERO_ON_CALL, where a kernel may leave the buffer dirty, but it defeats
+        sharing for ZERO_PER_GRAPH: those kernels re-zero the buffer before
+        returning, so one buffer can serve all of them.  Because
+        `PythonWrapperCodegen.generate_workspace_allocation` merges same-named
+        ZERO_PER_GRAPH workspaces through `WorkspaceArg.maximum`, handing out a
+        stable name turns N per-call-site allocations plus N zero-fills into a
+        single allocation plus a single zero-fill per graph.  The device is part
+        of the name because the merge only happens within one device.
+        """
+        from torch.fx.experimental.proxy_tensor import _coor_enabled
+
+        # Rank-independent under compile-on-one-rank, as in `semaphores`.
+        suffix = "" if _coor_enabled() or device.index is None else f"_{device.index}"
+        return f"workspace_{tag}_{device.type}{suffix}"
+
+    @staticmethod
     def can_join(a: WorkspaceArg, b: WorkspaceArg) -> bool:
         return (
             a.inner_name == b.inner_name and a.dtype == b.dtype and a.device == b.device
@@ -375,6 +396,17 @@ class DeviceOpOverrides:
 
     def device_guard(self, device_idx: DeviceIdx) -> str:
         raise NotImplementedError
+
+    def device_exchange_functions(self) -> tuple[str, str] | None:
+        """Return the qualified names of an (exchange, restore) function pair, or
+        None.
+
+        exchange(idx) makes idx the current device and returns the previous one;
+        restore(prev_idx) switches back. The wrapper calls them in a try/finally
+        instead of entering device_guard(), which avoids a Python context
+        manager on every call. None keeps device_guard().
+        """
+        return None
 
     def current_device_idx_expr(self) -> str:
         # Runtime expression evaluating to the current device index. Used under
@@ -589,7 +621,11 @@ def get_backend_features(
         device = torch.device(device_type)
     scheduling_ctor = get_scheduling_for_device(device_type)
     if not scheduling_ctor:
-        raise AssertionError(f"no scheduling registered for device {device_type}")
+        # A device without a scheduling, such as meta, generates no kernels:
+        # its lowerings, which ask for features (every reduction asks for
+        # LOGICAL_INDEX_ARGREDUCE), get none, as from is_triton(). A kernel on
+        # it still fails in Scheduler.create_backend.
+        return OrderedSet()
     scheduling = scheduling_ctor(None)
     features = OrderedSet(scheduling.get_backend_features(device))
     if device_type == "cuda":
@@ -985,6 +1021,8 @@ def deduce_output_dtype_by_name(
         return V.graph.get_dtype(buf_name)  # type: ignore[arg-type]
     elif op_name == "to_dtype_bitcast":
         return kwargs["dtype"] if "dtype" in kwargs else args[-2]
+    elif op_name == "to_dtype_rounded":
+        return kwargs["dtype"] if "dtype" in kwargs else args[-3]
     return None
 
 
@@ -996,6 +1034,29 @@ def _is_runtime_triton_assert_target() -> bool:
     )
 
 
+# These ops emit the same code for either index width. Their int32 result on an
+# index-derived input is index-derived too; a comparison returns bool, so its result
+# never is. Any other op with an index-derived input prevents body reuse.
+# See Note [Shared body for the int32 and int64 versions] in codegen/simd.py.
+_INDEX_DTYPE_AGNOSTIC_OPS = OrderedSet(
+    [
+        "add",
+        "sub",
+        "mul",
+        "neg",
+        "minimum",
+        "maximum",
+        "where",
+        "eq",
+        "ne",
+        "lt",
+        "le",
+        "gt",
+        "ge",
+    ]
+)
+
+
 def check_dtype(
     buffer: IndentedBuffer, var: CSEVariableType, dtype: torch.dtype
 ) -> None:
@@ -1004,7 +1065,12 @@ def check_dtype(
         config.test_configs.runtime_triton_dtype_assert
         and _is_runtime_triton_assert_target()
     ):
-        buffer.writeline(f"tl.static_assert({var}.dtype == {triton_type(dtype)})")
+        written = (
+            V.kernel.index_dtype_or_placeholder
+            if var.index_dtype_derived
+            else triton_type(dtype)
+        )
+        buffer.writeline(f"tl.static_assert({var}.dtype == {written})")
     elif config.test_configs.static_cpp_dtype_assert and backend == "cpp":
         from .cpp_utils import CppCSEVariable, DTYPE_TO_CPP
 
@@ -1294,6 +1360,8 @@ def _all_in_parens(string: str) -> bool:
 
 # pyrefly: ignore [inconsistent-inheritance]
 class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
+    """Defaults shared by the code-generating backends' op overrides."""
+
     @staticmethod
     def paren(string: OpVarT) -> OpVarT:
         if (
@@ -1452,6 +1520,13 @@ class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
     def dot(self, x: OpVarT, y: OpVarT) -> OpVarT:
         raise NotImplementedError(
             f"{type(self).__name__}: dot only implemented for Triton backend"
+        )
+
+    def to_dtype_rounded(
+        self, x: OpVarT, dtype: torch.dtype, src_dtype: torch.dtype, rounding: str
+    ) -> OpVarT:
+        raise NotImplementedError(
+            f"{type(self).__name__}: to_dtype_rounded only implemented for Triton and C++ backends"
         )
 
     def inline_asm_elementwise(
@@ -1618,6 +1693,7 @@ pointwise_overrides_data: dict[str, OverridesData] = dict(
     mul_rn=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
         cpp=lambda x, y: f"({x}) * ({y})",  # C++ doesn't need special handling
+        cppvec=lambda x, y: f"{x} * {y}",
         triton=lambda x, y: f"({x}) * ({y})"
         if torch.version.hip
         else f"libdevice.mul_rn({x}, {y})",
@@ -2257,6 +2333,9 @@ class CSEVariable:
         self.use_count = 1  # track how many times this expression is used
         self.dtype = dtype
         self.shape = shape
+        # Whether this value's dtype follows the kernel's index dtype; see Note [Shared
+        # body for the int32 and int64 versions] in codegen/simd.py.
+        self.index_dtype_derived = False
 
     def __str__(self) -> str:
         return self.name
@@ -2286,7 +2365,8 @@ if TYPE_CHECKING:
 
 
 class CSE(Generic[CSEVariableType, AugmentedKeyT]):
-    """Common subexpression elimination"""
+    """Common subexpression elimination: maps each expression a kernel generates to
+    the variable that holds it, so that it is computed once."""
 
     def __init__(
         self,
@@ -2373,7 +2453,11 @@ class CSE(Generic[CSEVariableType, AugmentedKeyT]):
         assignment: bool = True,
         dtype: torch.dtype | None = None,
         shape: BlockShapeType = None,
+        index_dtype_derived: bool = False,
     ) -> CSEVariableType:
+        """Return the variable for expr, writing `var = expr` to buffer the first time
+        expr is seen. index_dtype_derived marks a new variable as
+        CSEVariable.index_dtype_derived."""
         if isinstance(expr, OpsValue):
             expr = expr.value
 
@@ -2401,6 +2485,7 @@ class CSE(Generic[CSEVariableType, AugmentedKeyT]):
             shape = ()
         if not var:
             var = self.newvar(bounds, dtype, shape)
+            var.index_dtype_derived = index_dtype_derived
             self.put(cache_key, var)
             if write:
                 if V.kernel.current_node:
@@ -2439,6 +2524,14 @@ class CSE(Generic[CSEVariableType, AugmentedKeyT]):
 
         else:
             var.bounds = var.bounds.tighten(bounds)
+            if index_dtype_derived and not var.index_dtype_derived:
+                # This code was first generated for a value that does not follow the
+                # index dtype, so its earlier uses were not checked against
+                # _INDEX_DTYPE_AGNOSTIC_OPS.
+                V.kernel.mark_body_not_reusable(
+                    "a value that follows the index dtype has the same code as one "
+                    "that does not"
+                )
             var.use_count += 1
 
         return var
@@ -2492,6 +2585,16 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
     newvar_prefix: str = ""
     suffix: str = ""
     overrides: Callable[[], OpsHandler[Any]] | None = None
+    # Only a SIMDKernel whose body is generated once for both versions of a dual kernel
+    # sets these; see SIMDKernel.__init__.
+    write_index_dtype_as_placeholder: bool = False
+    _body_not_reusable_reason: str | None = None
+
+    def mark_body_not_reusable(self, reason: str) -> None:
+        """Make the int64 version of this kernel not reuse this body: it is generated
+        from the nodes instead. The first reason given is kept, for the log."""
+        if self._body_not_reusable_reason is None:
+            self._body_not_reusable_reason = reason
 
     def __init__(
         self, args: KernelArgs | None = None, increase_kernel_count: bool = True
@@ -2530,6 +2633,44 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         # Set minimum number of elements processed per thread.
         self.min_elem_per_thread = 1
         self.kernel_name: str | None = None
+        # "i32" or "i64" when this kernel is the int32 or the int64 version of a kernel
+        # built with both (config.dual_index_dtype_kernels), else None. The Triton
+        # backend adds it to the kernel's name, so that the wrapper code, profiles and
+        # tlparse show which version ran.
+        self.dual_index_dtype_version: str | None = None
+
+    @property
+    def compile_on_first_launch(self) -> bool:
+        """Whether the Triton backend compiles this kernel on its first launch rather
+        than with the rest of the graph's kernels. True for the int64 version of a
+        dual kernel: it only runs once a size passes int32, which most graphs never
+        see, so compiling it up front would only add compile time.
+
+        Not when the output is meant to need no compilation when it runs:
+        - A compile with torch._functorch.config.bundled_autograd_cache, which marks
+          a compile saved into an artifact: for example precompile capture,
+          torch.compile's AOT compile, standalone_compile with aot, regional
+          inductor, and aot_compile_joint_with_descriptors with serializable=True.
+          The artifact ships the kernels its compile compiled, and a kernel compiled
+          on its first launch, even during the capture, is not one of them. Such
+          compiles build the int64 version with the graph, so they do not save its
+          compile time. Such a compile does not use the FX graph
+          cache, and its AOTAutograd cache key includes that config, so a cached
+          compile whose int64 version was left for its first launch is not reused
+          for an artifact. torch._dynamo.config.caching_precompile also bundles
+          compiles, but only as a cache: compiling is still allowed where it is
+          loaded, so the int64 version can compile there on its first launch.
+          Precompile capture leaves triton.autotune_at_compile_time off when
+          incremental autotuning tunes kernels at replay, so the next check does not
+          cover it.
+        - triton.autotune_at_compile_time, whose autotune block compiles every kernel
+          with the graph. Dual kernels are not built in that mode yet, so this check
+          only takes effect once they are."""
+        return (
+            self.dual_index_dtype_version == "i64"
+            and not config.triton.autotune_at_compile_time
+            and not torch._functorch.config.bundled_autograd_cache
+        )
 
     @contextlib.contextmanager
     def set_current_node(self, node: SchedulerNode) -> Iterator[None]:
@@ -3012,8 +3153,41 @@ class CSEProxy(DefaultHandler):
         self.kernel = kernel
         self.parent_handler = parent_handler
 
+    def _has_index_derived_input(self, inputs: Any) -> bool:
+        """Return whether any input follows the index dtype."""
+        return any(
+            isinstance(value, CSEVariable) and value.index_dtype_derived
+            for value in pytree.tree_leaves(inputs)
+        )
+
+    def _disable_reuse_if_unsafe_index_derived_propagation(
+        self, name: str, inputs: Any
+    ) -> bool:
+        """In a body generated for both versions, disable its reuse if op name is
+        outside _INDEX_DTYPE_AGNOSTIC_OPS and one of inputs follows the index dtype.
+
+        Returns whether the op's int32 result follows the index dtype too: True only
+        for an op in _INDEX_DTYPE_AGNOSTIC_OPS with such an input. Only _default reads
+        it, to flag that result; the other callers produce no such value.
+        """
+        # Only such a body has values that follow the index dtype, so other kernels
+        # skip walking the inputs of every op.
+        if not self.kernel.write_index_dtype_as_placeholder:
+            return False
+        if not self._has_index_derived_input(inputs):
+            return False
+        if name in _INDEX_DTYPE_AGNOSTIC_OPS:
+            return True
+        self.kernel.mark_body_not_reusable(
+            f"{name} reads a value computed from the index arithmetic"
+        )
+        return False
+
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         bounds = self._bound_variable(name, *args, **kwargs)
+        propagate_index_dtype = self._disable_reuse_if_unsafe_index_derived_propagation(
+            name, (args, kwargs)
+        )
 
         value = getattr(self.parent_handler, name)(*args, **kwargs)
         dtype_handler = DtypePropagationOpsHandler()
@@ -3074,12 +3248,15 @@ class CSEProxy(DefaultHandler):
                 if v.shape is None:
                     v.shape = var_shape
 
+            # A floating-point or already-wide result does not change dtype
+            # when an index-derived operand widens from int32 to int64.
             csevar = V.kernel.cse.generate(
                 V.kernel.compute,
                 v,
                 bounds=bounds,
                 dtype=var_dtype,
                 shape=var_shape,
+                index_dtype_derived=propagate_index_dtype and var_dtype == torch.int32,
             )
 
             csevar.update_on_args(name, args, kwargs)
@@ -3255,6 +3432,7 @@ class CSEProxy(DefaultHandler):
     def store(
         self, name: str, index: sympy.Expr, value: CSEVariable, mode: StoreMode = None
     ) -> None:
+        self._disable_reuse_if_unsafe_index_derived_propagation("store", value)
         self.kernel.store_buffer_names.add(name)
         # Update store cache when mode is None or "tma"
         if mode != "atomic_add":
@@ -3273,9 +3451,15 @@ class CSEProxy(DefaultHandler):
 
     # pyrefly: ignore [bad-override]
     def partial_accumulate(self, *args: Any) -> None:
+        self._disable_reuse_if_unsafe_index_derived_propagation(
+            "partial_accumulate", args
+        )
         self.kernel.partial_accumulate(*args)
 
     def store_reduction(self, name: str, index: sympy.Expr, value: CSEVariable) -> None:
+        self._disable_reuse_if_unsafe_index_derived_propagation(
+            "store_reduction", value
+        )
         self.kernel.store_buffer_names.add(name)
         self._update_store_cache(name, value)
 
@@ -3294,6 +3478,7 @@ class CSEProxy(DefaultHandler):
         value: CSEVariable | tuple[CSEVariable, ...],
     ) -> CSEVariable | tuple[CSEVariable, ...]:
         self.kernel.num_reduction += 1
+        self._disable_reuse_if_unsafe_index_derived_propagation("reduction", value)
         return self.kernel.reduction(dtype, src_dtype, reduction_type, value)
 
     def scan(
@@ -3305,6 +3490,7 @@ class CSEProxy(DefaultHandler):
         ],
         values: tuple[CSEVariable, ...],
     ) -> tuple[CSEVariable, ...]:
+        self._disable_reuse_if_unsafe_index_derived_propagation("scan", values)
         return self.kernel.scan(dtypes, combine_fn, values)
 
     def sort(
@@ -3314,6 +3500,7 @@ class CSEProxy(DefaultHandler):
         stable: bool,
         descending: bool,
     ) -> tuple[CSEVariable, ...]:
+        self._disable_reuse_if_unsafe_index_derived_propagation("sort", values)
         return self.kernel.sort(dtypes, values, stable, descending)
 
     def bucketize(
@@ -3386,6 +3573,9 @@ class CSEProxy(DefaultHandler):
         would re-index offsets in a non-decreasing order (e.g. the second output
         of torch.sort(offsets)).  Otherwise, the result is undefined.
         """
+        self._disable_reuse_if_unsafe_index_derived_propagation(
+            "bucketize", (values, boundary_indices, sorter_indices)
+        )
         return self.kernel.bucketize(
             values,
             boundaries,
