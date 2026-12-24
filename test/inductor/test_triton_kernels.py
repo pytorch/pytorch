@@ -5446,6 +5446,21 @@ def forward(self, arg0_1, arg1_1):
         self._assert_triton_compile_option(options, "enable_fp_fusion", False)
 
     @requires_gpu
+    @parametrize("cpp_wrapper", [False, True])
+    def test_triton_kernel_autotune_config_ignores_num_ctas(self, cpp_wrapper):
+        add_kernel = triton.autotune(
+            configs=[triton.Config({"BLOCK_SIZE": 128}, num_warps=4, num_ctas=2)],
+            key=[],
+        )(_get_backend_options_kernel(with_enable_fp_fusion=False))
+        f = _get_backend_options_fn(add_kernel)
+
+        x = torch.randn(4, device=GPU_TYPE)
+        with inductor_config.patch(cpp_wrapper=cpp_wrapper):
+            out, codes = run_and_get_code(torch.compile(f, fullgraph=True), x, x)
+        self.assertEqual(out, x + x)
+        self.assertNotIn("num_ctas", "\n".join(codes))
+
+    @requires_gpu
     def test_triton_kernel_backend_options_preserved_in_fx_wrapper_hop(self):
         add_kernel = _get_backend_options_kernel(with_enable_fp_fusion=False)
         f = _get_backend_options_fn(add_kernel, BLOCK_SIZE=128, enable_fp_fusion=False)

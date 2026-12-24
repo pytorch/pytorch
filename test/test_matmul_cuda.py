@@ -12,6 +12,7 @@ import warnings
 from collections.abc import Callable
 from functools import partial, wraps
 from itertools import product
+from unittest import mock
 
 import torch
 import torch.nn.functional as F
@@ -1505,7 +1506,9 @@ print("DONE", flush=True)
             torch._dynamo.reset()
             out, code = run_and_get_code(torch.compile(f, options=options), A, B, offs)
             for actual, expected in zip(out, f(A, B, offs), strict=True):
-                self.assertEqual(actual.float(), expected.float(), atol=2e-2, rtol=2e-2)
+                # One fp8 rounding step is up to 1/8 of the value.
+                rtol = 0.125 if actual.dtype == torch.float8_e4m3fn else 2e-2
+                self.assertEqual(actual.float(), expected.float(), atol=2e-2, rtol=rtol)
             FileCheck().check(f"{template}_tem_fused__grouped_mm").run(code[0])
             self.assertNotIn("_poi_", code[0])
             if tma_store:
@@ -1514,13 +1517,15 @@ print("DONE", flush=True)
 
     @unittest.skipIf(not SM90OrLater, "Grouped gemm with compile supported on SM90")
     @parametrize("b_k_major", [True, False])
-    def test_grouped_gemm_gluon_fp32_falls_back_to_triton(self, b_k_major):
+    @parametrize("allow_tf32", [True, False])
+    def test_grouped_gemm_gluon_fp32_falls_back_to_triton(self, b_k_major, allow_tf32):
         major, minor = torch.cuda.get_device_capability()
         if not (major == 10 and minor in [0, 3]):
             self.skipTest("Supported only on CC 10.0 and 10.3")
         if not IS_BIG_GPU:
             self.skipTest("max-autotune requires a big GPU")
 
+        torch.backends.cuda.matmul.fp32_precision = "tf32" if allow_tf32 else "ieee"
         device = "cuda"
         G, M, N, K = 4, 256, 128, 64
         A = torch.randn(M, K, device=device)
@@ -1537,8 +1542,37 @@ print("DONE", flush=True)
         }
         out, code = run_and_get_code(torch.compile(F.grouped_mm, options=options), A, B, offs=offs)
         self.assertEqual(out, F.grouped_mm(A, B, offs=offs), atol=5e-2, rtol=2e-2)
-        template = "gluon" if b_k_major else "triton"
+        template = "gluon" if b_k_major and allow_tf32 else "triton"
         FileCheck().check(f"{template}_tem_fused__grouped_mm").run(code[0])
+
+    @unittest.skipIf(not SM90OrLater, "Grouped gemm with compile supported on SM90")
+    def test_grouped_gemm_gluon_unaligned_n_offsets(self):
+        major, minor = torch.cuda.get_device_capability()
+        if not (major == 10 and minor in [0, 3]):
+            self.skipTest("Supported only on CC 10.0 and 10.3")
+        if not IS_BIG_GPU:
+            self.skipTest("max-autotune requires a big GPU")
+
+        from torch._inductor.kernel.mm_grouped import gluon_grouped_mm_template
+
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+        device = "cuda"
+        G, M, N, K = 4, 128, 256, 64
+        A = torch.randn(G, M, K, device=device)
+        B = torch.randn(N, K, device=device).t()
+        offs = torch.tensor([33, 98, 163, 256], device=device, dtype=torch.int32)
+
+        options = {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            "triton.gluon_mode": "force",
+        }
+        append_choice = gluon_grouped_mm_template.maybe_append_choice
+        with mock.patch.object(gluon_grouped_mm_template, "maybe_append_choice", wraps=append_choice) as append:
+            out, code = run_and_get_code(torch.compile(F.grouped_mm, options=options), A, B, offs=offs)
+        self.assertEqual({call.kwargs["USE_TMA_STORE"] for call in append.call_args_list}, {False})
+        self.assertEqual(out, F.grouped_mm(A, B, offs=offs), atol=5e-2, rtol=2e-2)
+        FileCheck().check("gluon_tem_fused__grouped_mm").run(code[0])
 
     @unittest.skipIf(not SM90OrLater, "Grouped gemm with compile supported on SM90")
     @parametrize("op", ["2d/3d", "3d/2d", "3d/3d"])
