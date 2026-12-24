@@ -7,7 +7,9 @@ import torch._inductor.config as inductor_config
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
 from torch.testing import FileCheck
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.inductor_utils import HAS_GPU
 
 
 _CHAIN_MARKER = "XBLOCK_1: tl.constexpr = XBLOCK *"
@@ -53,12 +55,14 @@ def _group_limited_routing(gate, bias, G, L, K):
 
 
 class RowChainTest(TestCase):
-    def test_group_limited_routing_is_one_kernel(self):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_group_limited_routing_is_one_kernel(self, device):
         # Reductions over P (group top-2), G (group top-k), E (masked top-k)
         # and K (normalizer), plus row scatters, share only the token row.
         T, E, G, L, K = 512, 64, 8, 4, 4
-        gate = torch.randn(T, E, device=GPU_TYPE)
-        bias = torch.randn(E, device=GPU_TYPE) * 0.01
+        gate = torch.randn(T, E, device=device)
+        bias = torch.randn(E, device=device) * 0.01
         args = (gate, bias, G, L, K)
         expected = _group_limited_routing(*args)
         (w, ids, m), launches, chains = _compile_and_count(
@@ -80,7 +84,7 @@ class RowChainTest(TestCase):
         dense = torch.zeros_like(gate).scatter(-1, ids, w)
         self.assertEqual(dense, torch.zeros_like(gate).scatter(-1, *expected[1::-1]))
 
-    def test_scatter_along_row_uses_coarser_rows(self):
+    def test_scatter_along_row_uses_coarser_rows(self, device):
         # gcd(T * E, T * K) = 2 * T: the scatter reaches across those rows, so
         # the chain must fall back to token rows.
         T, E, K = 256, 64, 2
@@ -89,19 +93,19 @@ class RowChainTest(TestCase):
             ids = x.topk(K, dim=-1).indices
             return torch.zeros_like(x, dtype=torch.bool).scatter_(-1, ids, True)
 
-        x = torch.randn(T, E, device=GPU_TYPE)
+        x = torch.randn(T, E, device=device)
         out, launches, chains = _compile_and_count(fn, x, row_chain=True)
         self.assertEqual(chains, 1)
         self.assertEqual(launches, 1)
         self.assertEqual(out, fn(x))
 
-    def test_barriers_and_hint(self):
+    def test_barriers_and_hint(self, device):
         # fill -> scatter into the fill -> row sum of it: each member touches
         # the storage the previous member wrote, so each needs a barrier. Only
         # a chain with a reducing member is tuned as an inner reduction.
         T, E, K = 256, 64, 4
-        x = torch.randn(T, E, device=GPU_TYPE)
-        ids = torch.rand(T, E, device=GPU_TYPE).topk(K, dim=-1).indices
+        x = torch.randn(T, E, device=device)
+        ids = torch.rand(T, E, device=device).topk(K, dim=-1).indices
 
         def row_sum(x, ids):
             m = torch.zeros_like(x, dtype=torch.bool).scatter_(-1, ids, True)
@@ -123,15 +127,15 @@ class RowChainTest(TestCase):
         FileCheck().check_count("tl.debug_barrier()", 1, exactly=True).run(code)
         self.assertEqual(out, routing_map(x, ids))
 
-    def test_input_mutation(self):
+    def test_input_mutation(self, device):
         # A graph input written in place along each row is row-local: the
         # scatter into it and the row sum that reads it back chain. Writing rows
         # chosen by an index tensor is not, so the same consumer stays separate.
         T, E, K = 256, 64, 4
-        x = torch.randn(T, E, device=GPU_TYPE)
-        ids = torch.rand(T, E, device=GPU_TYPE).topk(K, dim=-1).indices
-        v = torch.randn(T, K, device=GPU_TYPE)
-        rows = torch.randperm(T, device=GPU_TYPE)
+        x = torch.randn(T, E, device=device)
+        ids = torch.rand(T, E, device=device).topk(K, dim=-1).indices
+        v = torch.randn(T, K, device=device)
+        rows = torch.randperm(T, device=device)
 
         def along_row(x, ids, v):
             x.scatter_(-1, ids, v)
@@ -153,7 +157,7 @@ class RowChainTest(TestCase):
             self.assertEqual(out, expected, msg=fn.__name__)
             self.assertEqual(act_x, ref_x, msg=f"{fn.__name__}: mutated input")
 
-    def test_dynamic_shapes_are_not_chained(self):
+    def test_dynamic_shapes_are_not_chained(self, device):
         # Row locality is proved for static sizes only.
         T, E, K = 256, 64, 4
 
@@ -161,12 +165,12 @@ class RowChainTest(TestCase):
             ids = x.topk(K, dim=-1).indices
             return torch.zeros_like(x, dtype=torch.bool).scatter_(-1, ids, True)
 
-        x = torch.randn(T, E, device=GPU_TYPE)
+        x = torch.randn(T, E, device=device)
         out, _, chains = _compile_and_count(fn, x, row_chain=True, dynamic=True)
         self.assertEqual(chains, 0)
         self.assertEqual(out, fn(x))
 
-    def test_looped_and_tiled_kernels_are_not_members(self):
+    def test_looped_and_tiled_kernels_are_not_members(self, device):
         # A row sum over more than the persistent limit is a looped reduction
         # and a transpose copy uses a 2-D tiling; their codegen differs from a
         # chain member's flat persistent tile, so they are not members even
@@ -180,9 +184,9 @@ class RowChainTest(TestCase):
             return m, s, other.t().contiguous()
 
         args = (
-            torch.randn(T, E, device=GPU_TYPE),
-            torch.randn(T, D, device=GPU_TYPE),
-            torch.randn(2 * T, T, device=GPU_TYPE),
+            torch.randn(T, E, device=device),
+            torch.randn(T, D, device=device),
+            torch.randn(2 * T, T, device=device),
         )
         out, code = _compile(fn, *args, row_chain=True)
         sources = _kernel_sources(code)
@@ -201,7 +205,7 @@ class RowChainTest(TestCase):
         # the top-k; compare with the unchained compiled code.
         self.assertEqual(out, _compile(fn, *args, row_chain=False)[0])
 
-    def test_cross_row_gather_is_not_chained(self):
+    def test_cross_row_gather_is_not_chained(self, device):
         # The gather reads rows chosen by an index tensor, which another
         # program may own, so the producer and the gather stay separate.
         T, E = 256, 64
@@ -209,15 +213,15 @@ class RowChainTest(TestCase):
         def fn(x, rows):
             return x.sigmoid().gather(0, rows) * 2
 
-        x = torch.randn(T, E, device=GPU_TYPE)
-        rows = torch.randint(0, T, (T, E), device=GPU_TYPE)
+        x = torch.randn(T, E, device=device)
+        rows = torch.randint(0, T, (T, E), device=device)
         out, launches, chains = _compile_and_count(fn, x, rows, row_chain=True)
         _, base_launches, _ = _compile_and_count(fn, x, rows, row_chain=False)
         self.assertEqual(chains, 0)
         self.assertEqual(launches, base_launches)
         self.assertEqual(out, fn(x, rows))
 
-    def test_column_reduction_ends_chain(self):
+    def test_column_reduction_ends_chain(self, device):
         # A column sum reads every row, so it is not a chain member; the row
         # kernels before it still chain.
         T, E, K = 256, 64, 4
@@ -227,19 +231,19 @@ class RowChainTest(TestCase):
             m = torch.zeros_like(x, dtype=torch.bool).scatter_(-1, ids, True)
             return m, m.float().sum(0)
 
-        x = torch.randn(T, E, device=GPU_TYPE)
+        x = torch.randn(T, E, device=device)
         (m, counts), _, chains = _compile_and_count(fn, x, row_chain=True)
         ref_m, ref_counts = fn(x)
         self.assertEqual(chains, 1)
         self.assertEqual(m, ref_m)
         self.assertEqual(counts, ref_counts)
 
-    def test_backward_of_gather_is_chained(self):
+    def test_backward_of_gather_is_chained(self, device):
         # gather's backward is new_zeros + scatter_add along the row.
         T, E, K = 256, 64, 4
-        x = torch.randn(T, E, device=GPU_TYPE, requires_grad=True)
-        ids = torch.rand(T, E, device=GPU_TYPE).topk(K, dim=-1).indices
-        g = torch.randn(T, K, device=GPU_TYPE)
+        x = torch.randn(T, E, device=device, requires_grad=True)
+        ids = torch.rand(T, E, device=device).topk(K, dim=-1).indices
+        g = torch.randn(T, K, device=device)
 
         def fn(x):
             return x.sigmoid().gather(-1, ids)
@@ -256,6 +260,34 @@ class RowChainTest(TestCase):
         self.assertEqual(backward_code.count(".run("), 1)
         self.assertEqual(out, expected)
 
+    @inductor_config.patch({"test_configs.runtime_triton_dtype_assert": True})
+    def test_members_get_distinct_helper_names(self, device):
+        # Two members each scan, with an int64 and a float32 add. The dtype
+        # asserts make their combine helpers differ, so the chain must give
+        # them distinct names or the later definition replaces the earlier.
+        T, E, K = 256, 64, 4
+        x = torch.randn(T, E, device=device)
+        ids = torch.rand(T, E, device=device).topk(K, dim=-1).indices
+
+        def fn(x, ids):
+            m = torch.zeros_like(x, dtype=torch.bool).scatter_(-1, ids, True)
+            z = torch.zeros_like(x).scatter_(-1, ids, x.gather(-1, ids))
+            return m.cumsum(-1), z.cumsum(-1)
+
+        out, code = _compile(fn, x, ids, row_chain=True)
+        self.assertEqual(code.count(_CHAIN_MARKER), 1)
+        helpers = [
+            line.split("(")[0]
+            for line in code.splitlines()
+            if line.startswith("def _triton_helper_fn")
+        ]
+        self.assertEqual(len(helpers), 2)
+        self.assertEqual(len(set(helpers)), 2, msg=f"helper names collide: {helpers}")
+        self.assertEqual(out, fn(x, ids))
+
+
+# Row chains form only in Triton kernels on GPU devices.
+instantiate_device_type_tests(RowChainTest, globals(), allow_xpu=True, except_for="cpu")
 
 if __name__ == "__main__":
     if HAS_GPU:

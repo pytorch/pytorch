@@ -236,7 +236,9 @@ def member_kernel_inputs(
     node: BaseSchedulerNode,
     numel: sympy.Integer,
     rnumel: sympy.Integer,
-) -> tuple[list[Any], SIMDKernelFeatures, dict[str, sympy.Expr], dict[str, sympy.Expr]]:
+) -> tuple[
+    list[Any], SIMDKernelFeatures, dict[str, sympy.Expr], dict[str, sympy.Expr] | None
+]:
     """Node schedule, features and tiling of ``node``'s standalone kernel."""
     coalesce_analysis = (
         node.get_coalesce_analysis() if config.triton.coalesce_tiling_analysis else None
@@ -284,12 +286,13 @@ def row_chain_member(
             FusedMixOrderReductions,
         ):
             return None
-    snodes = node.get_nodes()
-    if not all(
-        isinstance(sn, SchedulerNode) and isinstance(sn.node, ir.ComputedBuffer)
-        for sn in snodes
-    ):
-        return None
+    snodes: list[SchedulerNode] = []
+    for sn in node.get_nodes():
+        if not (
+            isinstance(sn, SchedulerNode) and isinstance(sn.node, ir.ComputedBuffer)
+        ):
+            return None
+        snodes.append(sn)
     _, (numel, rnumel) = node.group
     numel = V.graph.sizevars.simplify(numel)
     rnumel = V.graph.sizevars.simplify(rnumel)
@@ -397,7 +400,7 @@ def plan_row_chain(
     """
     if len(members) < 2:
         return None
-    rows = functools.reduce(math.gcd, (m.numel for m in members))
+    rows = math.gcd(*(m.numel for m in members))
     while True:
         multiplicities = tuple(m.numel // rows for m in members)
         row_width = max(k * m.tile_width for k, m in zip(multiplicities, members))
