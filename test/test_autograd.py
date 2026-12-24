@@ -11502,6 +11502,22 @@ Done""",
         self.assertIs(nodes[0], c.grad_fn)
         self.assertIs(nodes[1], d.grad_fn)
 
+    def test_node_creation_hook_undefined_output(self):
+        class UndefinedNeg(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func == torch.ops.aten.neg.default:
+                    return None
+                return func(*args, **(kwargs or {}))
+
+        x = torch.randn(2, requires_grad=True).clone()
+        nodes = []
+        with UndefinedNeg(), torch.autograd.graph.node_creation_hook(nodes.append):
+            result = x.neg()
+        self.assertIsNone(result)
+        self.assertEqual([n.name() for n in nodes], ["NegBackward0"])
+        # An undefined Tensor still occupies a slot in the backward node.
+        self.assertEqual(len(nodes[0]._input_metadata), 1)
+
     def test_node_creation_hook_multi_output_fires_once(self):
         AccumulateGrad = torch._C._functions.AccumulateGrad
         nodes = []
