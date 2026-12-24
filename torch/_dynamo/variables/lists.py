@@ -21,7 +21,6 @@ import sys
 from typing import Any, NoReturn, Optional, TYPE_CHECKING
 
 import torch
-import torch.fx
 from torch._guards import ReconstructionStatus
 from torch.utils._pytree import SequenceKey
 
@@ -124,7 +123,7 @@ def _seq_tree_map_branch(
     rest: list[VariableTracker],
     tree_map_kwargs: dict[str, VariableTracker],
 ) -> VariableTracker:
-    other_lists: list[ListVariable | variables.TupleVariable] = []
+    other_lists: list[ListVariable | TupleVariable] = []
     for candidate in rest:
         if (
             not isinstance(candidate, (ListVariable, variables.TupleVariable))
@@ -165,7 +164,7 @@ def _seq_tree_map_with_path_branch(
     tree_map_kwargs: dict[str, VariableTracker],
     keypath: tuple[Any, ...],
 ) -> VariableTracker:
-    other_lists: list[ListVariable | variables.TupleVariable] = []
+    other_lists: list[ListVariable | TupleVariable] = []
     for candidate in rest:
         if (
             not isinstance(candidate, (ListVariable, variables.TupleVariable))
