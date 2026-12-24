@@ -120,6 +120,14 @@ class _Color(enum.Enum):
     RED = 1
 
 
+class _StrSubclass(str):
+    __slots__ = ()
+
+
+class _Bag:
+    pass
+
+
 def _slot_target(a, b=1, *, c=2):
     return a + b + c
 
@@ -1098,6 +1106,41 @@ class TpSetattroTests(TestCase):
             return "no error", x + 1
 
         self._check(fn, torch.ones(3))
+
+    def test_str_subclass_attribute_name(self):
+        # setattr keeps a str subclass name as the instance dict key, both for
+        # a name from outside the graph and for one created in it.
+        outer = _StrSubclass("a")
+
+        def fn(x, obj):
+            setattr(obj, outer, 1)
+            setattr(obj, _StrSubclass("b"), 2)
+            obj.a = 3
+            keys = list(obj.__dict__)
+            return x + 1, obj.a, obj.b, keys, [type(k) for k in keys]
+
+        eager_obj, compiled_obj = _Bag(), _Bag()
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(
+            compiled(torch.ones(1), compiled_obj), fn(torch.ones(1), eager_obj)
+        )
+        self.assertEqual(
+            [type(k) for k in compiled_obj.__dict__],
+            [type(k) for k in eager_obj.__dict__],
+        )
+
+        def fn_delete(x, obj):
+            delattr(obj, _StrSubclass("a"))
+            return x + 1, list(obj.__dict__)
+
+        eager_obj, compiled_obj = _Bag(), _Bag()
+        for obj in (eager_obj, compiled_obj):
+            obj.a, obj.b = 1, 2
+        compiled = torch.compile(fn_delete, backend="eager", fullgraph=True)
+        self.assertEqual(
+            compiled(torch.ones(1), compiled_obj), fn_delete(torch.ones(1), eager_obj)
+        )
+        self.assertEqual(compiled_obj.__dict__, eager_obj.__dict__)
 
 
 instantiate_parametrized_tests(TpSetattroTests)

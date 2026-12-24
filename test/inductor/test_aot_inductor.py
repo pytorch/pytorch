@@ -47,6 +47,12 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.package import package_aoti
 from torch._inductor.runtime.hints import HeuristicType
 from torch._inductor.runtime.runtime_utils import cache_dir
+from torch._inductor.runtime.static_triton_launcher import (
+    _AMDHSA_STATIC_LDS,
+    _hsaco_static_lds,
+    _uses_static_amd_lds,
+    hip_kernel_uses_static_lds,
+)
 from torch._inductor.select_algorithm import TritonTemplate
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import (
@@ -3075,7 +3081,13 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
         example_inputs = (torch.randn(10, 10, device=self.device),)
         with config.patch({"aot_inductor.use_runtime_constant_folding": True}):
-            self.check_model(Model(self.device), example_inputs)
+            _, code = run_and_get_cpp_code(
+                self.check_model, Model(self.device), example_inputs
+            )
+        if not config.selective_decompose:
+            self.assertIn("aoti_torch_cpu_wrapped_fbgemm_pack_gemm_matrix_fp16", code)
+            self.assertIn("aoti_torch_cpu_wrapped_fbgemm_linear_fp16_weight", code)
+            self.assertNotIn("aoti_torch_proxy_executor_call_function", code)
 
     @skipIfNoFBGEMM
     def test_quantized_linear_bias_none(self):
@@ -3124,7 +3136,38 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
         example_inputs = (torch.randn(10, 10, device=self.device),)
         with config.patch({"aot_inductor.use_runtime_constant_folding": True}):
-            self.check_model(Model(self.device), example_inputs)
+            _, code = run_and_get_cpp_code(
+                self.check_model, Model(self.device), example_inputs
+            )
+        if not config.selective_decompose:
+            self.assertIn("aoti_torch_cpu__wrapped_linear_prepack", code)
+            self.assertIn("aoti_torch_cpu__wrapped_quantized_linear_prepacked", code)
+            self.assertNotIn("aoti_torch_proxy_executor_call_function", code)
+
+    @skipIfNoFBGEMM
+    def test_quantized_int8_linear_lite_mode(self):
+        # Lite mode skips the decomposition of wrapped_quantized_linear, and
+        # only the ops it decomposes into have C shims.
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.weight = torch.randn(10, 10, device=device)
+                self.bias = torch.randn(10, device=device)
+                self.scale = torch.tensor(0.1)
+                self.zero_point = torch.tensor(0)
+
+            def forward(self, x):
+                s, z = self.scale, self.zero_point
+                return torch.ops._quantized.wrapped_quantized_linear(
+                    x, s, z, self.weight, s, z, self.bias, s, z, 10
+                )
+
+        example_inputs = (torch.randn(10, 10, device=self.device),)
+        with config.patch(torch._inductor.lite_mode_options):
+            _, code = run_and_get_cpp_code(
+                self.check_model, Model(self.device), example_inputs
+            )
+        self.assertIn("aoti_torch_proxy_executor_call_function", code)
 
     def test_zero_grid_with_unbacked_symbols(self):
         class Repro(torch.nn.Module):
@@ -5332,6 +5375,30 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                 self.assertEqual(actual[1], expected[1])
                 self.assertEqual(actual[1].stride(), expected[1].stride())
 
+    def test_return_view_constant_lite_mode(self):
+        # The transpose falls back to ATen, so the output aliases the constant
+        # through an ExternKernel rather than an IR view.
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.cst = torch.randn(5, 5, device=device)
+
+            def forward(self, x):
+                return (x, torch.transpose(self.cst, 0, 1))
+
+        x = torch.randn(5, device=self.device)
+        with config.patch(torch._inductor.lite_mode_options):
+            _, code = run_and_get_cpp_code(self.check_model, Model(self.device), (x,))
+        # check_model only notices a missing clone if the freed constant's
+        # memory gets overwritten. Minimal arrayref emits a dense clone in each
+        # of its two wrapper bodies; other paths preserve strides.
+        if self.use_minimal_arrayref_interface:
+            pat, expected = r"aoti_torch_clone\(buf\d+, &cached_output_\d+_tmp\)", 2
+        else:
+            pat = r"aoti_torch_clone_preserve_strides\(buf\d+, &output_handles\[1\]\)"
+            expected = 1
+        self.assertEqual(len(re.findall(pat, code)), expected)
+
     def test_profile_benchmark_harness(self):
         batch_size = 32
         seq_length = 50
@@ -5754,6 +5821,70 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                 return c
 
         self.check_model(Model(), (a, b))
+
+    # The dual-wrapper run passes launch parameters through config macros.
+    @requires_autotune_at_compile_time
+    def test_triton_kernel_static_lds_shared_mem(self):
+        # A kernel whose LDS is static is loaded and launched with no dynamic
+        # LDS; otherwise with all of metadata.shared.
+        if self.device != GPU_TYPE or not torch.version.hip:
+            raise unittest.SkipTest("requires a ROCm GPU")
+
+        @triton.jit
+        def matmul_kernel(
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            K,
+            N,
+            BLOCK_M: tl.constexpr,
+            BLOCK_N: tl.constexpr,
+            BLOCK_K: tl.constexpr,
+        ):
+            offs_m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+            offs_n = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+            offs_k = tl.arange(0, BLOCK_K)
+            a_ptrs = a_ptr + offs_m[:, None] * K + offs_k[None, :]
+            b_ptrs = b_ptr + offs_k[:, None] * N + offs_n[None, :]
+            acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            for _ in range(0, K, BLOCK_K):
+                acc += tl.dot(tl.load(a_ptrs), tl.load(b_ptrs))
+                a_ptrs += BLOCK_K
+                b_ptrs += BLOCK_K * N
+            c_ptrs = c_ptr + offs_m[:, None] * N + offs_n[None, :]
+            tl.store(c_ptrs, acc.to(tl.float16))
+
+        meta = {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 64}
+        launch = {"num_warps": 4, "num_stages": 2}
+        M = N = K = 256
+        grid = (M // 64, N // 64)
+        a = torch.randn(M, K, device=self.device, dtype=torch.float16)
+        b = torch.randn(K, N, device=self.device, dtype=torch.float16)
+        c = torch.empty(M, N, device=self.device, dtype=torch.float16)
+        compiled = matmul_kernel[grid](a, b, c, K, N, **meta, **launch)
+        shared = compiled.metadata.shared
+        self.assertGreater(shared, 0)
+        static = hip_kernel_uses_static_lds(compiled.asm, shared)
+        listing = _AMDHSA_STATIC_LDS.search(compiled.asm["amdgcn"])
+        self.assertIsNotNone(listing)
+        static_lds = int(listing[1])
+        self.assertEqual(_hsaco_static_lds(compiled.asm["hsaco"]), static_lds)
+        self.assertEqual(static, _uses_static_amd_lds() and static_lds >= shared)
+        expected = 0 if static else shared
+        matmul = triton.autotune(configs=[triton.Config(meta, **launch)], key=[])(
+            matmul_kernel
+        )
+
+        class Model(torch.nn.Module):
+            def forward(self, a, b):
+                c = torch.empty(M, N, device=a.device, dtype=torch.float16)
+                matmul[grid](a, b, c, K, N)
+                return c
+
+        _, code = run_and_get_cpp_code(self.check_model, Model(), (a, b))
+        FileCheck().check(f'"matmul_kernel", {expected}').check(
+            f", {launch['num_warps']}, {expected}, kernel_args_"
+        ).run(code)
 
     @decorateIf(
         unittest.skip("requires triton.tools.tensor_descriptor TMA support"),
@@ -13872,6 +14003,7 @@ GPU_TEST_FAILURES = {
     # quantized unsupported for GPU
     "test_quantized_linear": fail_gpu(("cuda", "xpu")),
     "test_quanatized_int8_linear": fail_gpu(("cuda", "xpu")),
+    "test_quantized_int8_linear_lite_mode": fail_gpu(("cuda", "xpu")),
     "test_quantized_linear_bias_none": fail_gpu(("cuda", "xpu")),
     # This test forces lazy dual-wrapper mode; torch.cond support for that
     # mode is covered by AOTInductorTestDualWrapper skips below.

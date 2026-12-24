@@ -4886,11 +4886,9 @@ def object_has_getattribute(value: object) -> bool:
     return class_has_getattribute(type(value))
 
 
-def object_setattr_ignore_descriptor(obj: Any, name: str, value: Any) -> None:
-    # Mirror the instance-dict update path in _PyObject_GenericSetAttrWithDict:
-    # https://github.com/python/cpython/blob/v3.13.0/Objects/object.c#L1679-L1741
+def object_get_dict(obj: Any) -> dict[str, Any]:
     try:
-        d = object.__getattribute__(obj, "__dict__")
+        return object.__getattribute__(obj, "__dict__")
     except AttributeError:
         if not isinstance(obj, threading.local):
             raise
@@ -4898,20 +4896,19 @@ def object_setattr_ignore_descriptor(obj: Any, name: str, value: Any) -> None:
         # object.__getattribute__ cannot see. CPython passes that dict directly
         # to _PyObject_GenericSetAttrWithDict:
         # https://github.com/python/cpython/blob/v3.13.0/Modules/_threadmodule.c#L1707-L1730
-        d = threading.local.__getattribute__(obj, "__dict__")
-    d[name] = value
+        return threading.local.__getattribute__(obj, "__dict__")
+
+
+def object_setattr_ignore_descriptor(obj: Any, name: str, value: Any) -> None:
+    # Mirror the instance-dict update path in _PyObject_GenericSetAttrWithDict:
+    # https://github.com/python/cpython/blob/v3.13.0/Objects/object.c#L1679-L1741
+    object_get_dict(obj)[name] = value
 
 
 def object_delattr_ignore_descriptor(obj: Any, name: str) -> None:
     # Same path as object_setattr_ignore_descriptor with a NULL value.
     # https://github.com/python/cpython/blob/v3.13.0/Objects/object.c#L1679-L1741
-    try:
-        d = object.__getattribute__(obj, "__dict__")
-    except AttributeError:
-        if not isinstance(obj, threading.local):
-            raise
-        d = threading.local.__getattribute__(obj, "__dict__")
-    del d[name]
+    del object_get_dict(obj)[name]
 
 
 def class_has_getattribute(cls: type) -> bool:

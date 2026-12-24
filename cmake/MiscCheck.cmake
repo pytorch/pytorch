@@ -50,9 +50,9 @@ else()
 endif()
 
 if(IOS AND (${IOS_ARCH} MATCHES "armv7*"))
-  add_definitions("-mfpu=neon-fp16")
-  add_definitions("-arch" ${IOS_ARCH})
-  add_definitions("-Wno-deprecated-declarations")
+  add_compile_options("-mfpu=neon-fp16")
+  add_compile_options("SHELL:-arch ${IOS_ARCH}")
+  add_compile_options("-Wno-deprecated-declarations")
 endif()
 
 # ---[ Create CAFFE2_BUILD_SHARED_LIBS for macros.h.in usage.
@@ -61,7 +61,7 @@ set(CAFFE2_BUILD_SHARED_LIBS ${BUILD_SHARED_LIBS})
 if(USE_NATIVE_ARCH AND NOT MSVC)
   check_cxx_compiler_flag("-march=native" COMPILER_SUPPORTS_MARCH_NATIVE)
   if(COMPILER_SUPPORTS_MARCH_NATIVE)
-    add_definitions("-march=native")
+    add_compile_options("-march=native")
   else()
     message(
         WARNING
