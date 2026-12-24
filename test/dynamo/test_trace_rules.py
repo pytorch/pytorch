@@ -4,6 +4,7 @@ import dataclasses
 import importlib
 import inspect
 import math
+import sys
 import types
 import unittest
 import warnings
@@ -33,6 +34,7 @@ from torch.testing._internal.common_device_type import instantiate_device_type_t
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
+    parametrize,
 )
 
 
@@ -317,6 +319,61 @@ def gen_allowed_objs_and_ids(record=False, c_binding_only=True) -> AllowedObject
 
 class TraceRuleTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("case", ["default", "kwdefault", "bound_method"])
+    def test_nested_function_keeps_unused_inputs_lazy(self, case):
+        def fn(inputs):
+            if case == "default":
+
+                def positional(d=inputs):
+                    return d["input"].sin()
+
+                return positional()
+            if case == "kwdefault":
+
+                def keyword(*, d=inputs):
+                    return d["input"].sin()
+
+                return keyword()
+
+            def method(key):
+                return inputs[key].sin()
+
+            return method.__get__("input")()
+
+        sources = set()
+
+        def backend(gm, example_inputs):
+            shape_env = torch._guards.TracingContext.get().fake_mode.shape_env
+            for group in shape_env.var_to_sources.values():
+                sources.update(source.name for source in group)
+            return gm.forward
+
+        # Converting the dict to a Python constant would realize its first item.
+        inputs = {"unused": torch.arange(11.0), "input": torch.arange(13.0)}
+        compiled = torch.compile(fn, backend=backend, dynamic=True, fullgraph=True)
+        self.assertEqual(compiled(inputs), fn(inputs))
+        self.assertIn("L['inputs']['input'].size()[0]", sources)
+        self.assertNotIn("L['inputs']['unused'].size()[0]", sources)
+
+    @unittest.skipIf(sys.version_info >= (3, 12), "PEP 709 inlines comprehensions")
+    def test_inline_listcomps_in_skipped_file(self):
+        def fn(x):
+            scale = 2
+            return [v * scale for v in (x,)], [v.sin() for v in (x,)]
+
+        # The outer frame is traced, but both comprehension code objects
+        # retain the skipped filename. Only the first one has a closure.
+        skipped = fn.__code__.co_filename.replace("\\", "/")
+        fn.__code__ = fn.__code__.replace(co_filename="traced.py")
+        counter = CompileCounter()
+        x = torch.arange(4.0)
+        with unittest.mock.patch.object(
+            torch._dynamo.trace_rules, "FORCE_SKIP_FILES", {skipped}
+        ):
+            compiled = torch.compile(fn, backend=counter, fullgraph=True)
+            self.assertEqual(compiled(x), fn(x))
+        self.assertEqual(counter.frame_count, 1)
 
     def _check_set_equality(self, generated, used, rule_map, ignored_set):
         x = generated - used
