@@ -18,6 +18,7 @@ in sets.py.
 """
 
 import collections
+import contextlib
 import functools
 import gc
 import sys
@@ -2424,6 +2425,7 @@ class DunderDictVariable(ConstDictVariable):
         # __dict__ escapes.
         self.owner = vt
         self.items = SideEffectsProxyDict(vt, tx)
+        self._skip_keys_guard = False
 
     def can_reconstruct(
         self, codegen: "PyCodegen", *, visiting: set[int]
@@ -2488,17 +2490,72 @@ class DunderDictVariable(ConstDictVariable):
             source=None,
         )
 
+    def mp_ass_subscript_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        key: VariableTracker,
+        value: VariableTracker | None,
+    ) -> VariableTracker:
+        # Writes are replayed key by key through side effects, so they do not
+        # depend on the rest of the key set.
+        with self._writing():
+            return super().mp_ass_subscript_impl(tx, key, value)
+
+    def dunder_dict_update(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        with self._writing():
+            return self.dict_update(tx, args, kwargs)
+
+    @contextlib.contextmanager
+    def _writing(self) -> Iterator[None]:
+        prev = self._skip_keys_guard
+        self._skip_keys_guard = True
+        try:
+            yield
+        finally:
+            self._skip_keys_guard = prev
+
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/dictobject.c#L5252-L5273
     tp_methods = {
         "copy": Method(dict_copy),
+        "update": Method(dunder_dict_update),
     }
 
-    # Mutations to __dict__ are tracked through side effects (SideEffectsProxyDict),
-    # so we don't need to install guards. Guard installation is overridden to no-op.
+    # Mutations made while tracing are tracked through side effects
+    # (SideEffectsProxyDict), but reads of the keys the object already had
+    # depend on the input, so they need the same guards as a plain dict.
+    def _guards_input_keys(self) -> bool:
+        if self._skip_keys_guard:
+            return False
+        if not self.source or is_constant_source(self.source):
+            return False
+        owner = self.items.item
+        # A class __dict__ is a mappingproxy whose items are guarded through
+        # TypeDictSource.
+        if issubclass(owner.python_type(), type):
+            return False
+        # After obj.__dict__ = {...}, the keys no longer come from the input.
+        if isinstance(
+            owner, variables.UserDefinedObjectVariable
+        ) and self.items.side_effects.has_pending_mutation_of_attr(
+            owner, "__dict__", AttrMutationKind.GENERIC_SETATTR
+        ):
+            return False
+        return True
+
     def install_dict_keys_match_guard(
         self, *, recompile_hint: str | None = None
     ) -> None:
-        pass
+        if not self._guards_input_keys():
+            return
+        install_guard(
+            self.make_guard(GuardBuilder.DICT_KEYS_MATCH),
+            recompile_hint=recompile_hint,
+        )
 
     def install_dict_contains_guard(
         self,
@@ -2508,4 +2565,23 @@ class DunderDictVariable(ConstDictVariable):
         key_present: bool | None = None,
         recompile_hint: str | None = None,
     ) -> None:
-        pass
+        if not self._guards_input_keys():
+            return
+        name = self.items._maybe_unwrap_key(key)
+        if not ConstantVariable.is_literal(name):
+            return
+        # A key the traced code set or deleted first does not depend on the
+        # input dict.
+        if tx.output.side_effects.has_pending_mutation_of_attr(
+            self.items.item, name, AttrMutationKind.INSTANCE_DICT
+        ):
+            return
+        guard_fn = (
+            type(self).CONTAINS_GUARD
+            if name in self.items.item_dict
+            else type(self).NOT_CONTAINS_GUARD
+        )
+        install_guard(
+            self.make_guard(functools.partial(guard_fn, key=name)),
+            recompile_hint=recompile_hint,
+        )
