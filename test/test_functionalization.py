@@ -100,6 +100,7 @@ class TestFunctionalization(TestCase):
     crossref = False
 
     def test_original_aten_mutation_metadata_sparse(self):
+        from torch._inductor import config
         from torch.fx.experimental.proxy_tensor import ORIGINAL_ATEN
         from torch.fx.traceback import preserve_node_meta
 
@@ -109,7 +110,7 @@ class TestFunctionalization(TestCase):
             return a
 
         a = torch.tensor([[1.0, 0.0], [0.0, 2.0]]).to_sparse()
-        with preserve_node_meta():
+        with config.patch(numerics="strict_pointwise"), preserve_node_meta():
             gm = make_fx(dispatch_functionalize(fn, mode=FunctionalTensorMode()))(
                 a.clone()
             )
@@ -148,7 +149,10 @@ class TestFunctionalization(TestCase):
                     a = torch.arange(8.0)
                     dst = torch.empty(capacity)[:size]
                     expected = fn(a, dst.clone())
-                    with preserve_node_meta():
+                    with (
+                        config.patch(numerics="strict_pointwise"),
+                        preserve_node_meta(),
+                    ):
                         gm = make_fx(
                             dispatch_functionalize(fn, mode=FunctionalTensorMode()),
                             tracing_mode=tracing_mode,
