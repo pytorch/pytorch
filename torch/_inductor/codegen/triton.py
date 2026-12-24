@@ -132,6 +132,7 @@ from ..wrapper_benchmark import get_kernel_category_by_source_code
 from . import ptx_cvt
 from .block_analysis import BlockPatternMatcher
 from .common import (
+    _triton_cyl_bessel_i,
     ArgName,
     BackendFeature,
     ConstexprArg,
@@ -141,6 +142,7 @@ from .common import (
     IndentedBuffer,
     InplacedBuffer,
     is_buffer_removed,
+    OpDecompositions,
     OpOverrides,
     PythonPrinter,
     RemovedArg,
@@ -2751,8 +2753,6 @@ class TritonKernelOverrides(TritonOverrides):
     def _setup_libdevice_routing(cls):
         """Set up routing to libdevice implementations for fp64 inputs."""
 
-        from torch._inductor.codegen.common import OpDecompositions
-
         for fn_name in torch._inductor.utils.op_requires_libdevice_fp64:
             if not hasattr(cls, fn_name):
                 raise AssertionError(f"missing method {fn_name} on {cls}")
@@ -2785,6 +2785,58 @@ class TritonKernelOverrides(TritonOverrides):
             )
             fn.__name__ = fn_name  # type: ignore[attr-defined]
             setattr(cls, fn_name, staticmethod(fn))
+
+    @staticmethod
+    def _cyl_bessel_i(order, x):
+        if utils.is_strict_cuda_triton() and (dtype := triton_arg_dtype(x)) in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+        ):
+            compute_dtype = torch.float64 if dtype == torch.float64 else torch.float32
+            strict = (
+                OpDecompositions._strict_i1_impl
+                if order
+                else OpDecompositions._strict_i0
+            )
+            result = strict(ops.to_dtype(x, compute_dtype), dtype=compute_dtype).value
+            if dtype != compute_dtype:
+                result = ops.to_dtype(result, cast(torch.dtype, dtype))
+            return result
+        return _triton_cyl_bessel_i(order, x)
+
+    @staticmethod
+    def i0(x):
+        return TritonKernelOverrides._cyl_bessel_i(0, x)
+
+    @staticmethod
+    def i1(x):
+        return TritonKernelOverrides._cyl_bessel_i(1, x)
+
+    @staticmethod
+    def modified_bessel_i0(x):
+        if utils.is_strict_cuda_triton() and (dtype := triton_arg_dtype(x)) in (
+            torch.float32,
+            torch.float64,
+        ):
+            # Matches the compiled jiterator kernel, which leaves the final FP64
+            # recurrence step unfused.
+            return OpDecompositions._strict_i0(
+                x, cast(torch.dtype, dtype), fuse_final=dtype != torch.float64
+            ).value
+        return _triton_cyl_bessel_i(0, x)
+
+    @staticmethod
+    def modified_bessel_i1(x):
+        if utils.is_strict_cuda_triton() and (dtype := triton_arg_dtype(x)) in (
+            torch.float32,
+            torch.float64,
+        ):
+            return OpDecompositions._strict_i1_impl(
+                x, modified_bessel=True, dtype=cast(torch.dtype, dtype)
+            ).value
+        return _triton_cyl_bessel_i(1, x)
 
     @classmethod
     def constant(cls, value, dtype):

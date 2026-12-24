@@ -658,6 +658,13 @@ def _sliced_integral_values(p):
     return [(x,), (x[1:],)]
 
 
+# Pointwise special functions and arithmetic.
+
+
+def _special_op(p, x):
+    return getattr(torch.special, p.op_name)(x)
+
+
 def _flipped(x):
     return x.flip(0), x
 
@@ -689,6 +696,45 @@ def _arithmetic_opmath(p, x, y):
 
 
 STRICT_CASES += [
+    Case(
+        "bessel_opmath",
+        _special_op,
+        lambda p: (exhaustive_16bit(p.dtype, p.device).requires_grad_(p.backward),),
+        dtypes=HALF_DTYPES,
+        grid={
+            "numerics": STRICT_MODES,
+            "op_name": ("i0", "i1"),
+            "upcast": (False, True),
+            "backward": (False, True),
+        },
+        # The dtype assert checks that half-precision results are cast back. The
+        # backward of i1 uses reciprocal, whose half-precision codegen fails it.
+        check=lambda p: {
+            "kernel": True,
+            "no_fallback": True,
+            "grad_outputs": torch.ones_like if p.backward else None,
+            "options": {"test_configs.runtime_triton_dtype_assert": not p.backward},
+        },
+    ),
+    Case(
+        "bessel_float64",
+        _special_op,
+        lambda p: (
+            torch.cat(
+                (
+                    torch.linspace(-30, 30, 65537, dtype=p.dtype),
+                    neighbors((-8, 8), p.dtype),
+                    specials(p.dtype, "cpu"),
+                )
+            ).to(p.device),
+        ),
+        dtypes=(torch.float64,),
+        grid={
+            "numerics": STRICT_MODES,
+            "op_name": ("i0", "i1", "modified_bessel_i0", "modified_bessel_i1"),
+        },
+        check={"kernel": True, "no_fallback": True},
+    ),
     Case(
         "logit_backward_bounds",
         lambda p, grad, x: torch.ops.aten.logit_backward.default(grad, x, p.eps),
@@ -2370,9 +2416,6 @@ POINTWISE_XFAIL = frozenset(
         ("float_power", "float32"),
         ("hypot", "float16"),
         ("hypot", "float32"),
-        ("i0", "bfloat16"),
-        ("i0", "float16"),
-        ("i0", "float32"),
         ("mvlgamma_mvlgamma_p_1", "bfloat16"),
         ("mvlgamma_mvlgamma_p_1", "float16"),
         ("mvlgamma_mvlgamma_p_1", "float32"),
@@ -2387,12 +2430,7 @@ POINTWISE_XFAIL = frozenset(
         ("special_bessel_y0", "float32"),
         ("special_bessel_y1", "float32"),
         ("special_erfcx", "float32"),
-        ("special_i1", "bfloat16"),
-        ("special_i1", "float16"),
-        ("special_i1", "float32"),
         ("special_log_ndtr", "float32"),
-        ("special_modified_bessel_i0", "float32"),
-        ("special_modified_bessel_i1", "float32"),
     }
 )
 
@@ -2407,9 +2445,6 @@ BACKWARD_XFAIL = frozenset(
     {
         ("hypot", "float16"),
         ("hypot", "float32"),
-        ("i0", "bfloat16"),
-        ("i0", "float16"),
-        ("i0", "float32"),
         ("mvlgamma_mvlgamma_p_1", "float32"),
         ("mvlgamma_mvlgamma_p_3", "float32"),
         ("mvlgamma_mvlgamma_p_5", "float32"),
@@ -2418,12 +2453,7 @@ BACKWARD_XFAIL = frozenset(
         ("special_bessel_y0", "float32"),
         ("special_bessel_y1", "float32"),
         ("special_erfcx", "float32"),
-        ("special_i1", "bfloat16"),
-        ("special_i1", "float16"),
-        ("special_i1", "float32"),
         ("special_log_ndtr", "float32"),
-        ("special_modified_bessel_i0", "float32"),
-        ("special_modified_bessel_i1", "float32"),
     }
 )
 
