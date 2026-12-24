@@ -4225,6 +4225,19 @@ class FunctoolsPartialVariable(VariableTracker):
                     variables.FrozenDictVariable.unsupported(
                         "partial of frozendict method"
                     )
+            if (
+                isinstance(
+                    target,
+                    (
+                        variables.MethodDescriptorVariable,
+                        variables.WrapperDescriptorVariable,
+                    ),
+                )
+                and target.descriptor.__objclass__ is torch._frozendict
+            ):
+                variables.FrozenDictVariable.unsupported(
+                    "partial of frozendict descriptor"
+                )
         if torch._has_frozendict and self.keywords:
             # Keyword names lose their runtime identity when a partial is inlined.
             tx.output.untracked_keyword_ids.update(map(id, self.keywords))
@@ -4269,6 +4282,8 @@ class FunctoolsPartialVariable(VariableTracker):
 
     def _get_keywords(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         source = self.source and AttrSource(self.source, "keywords")
+        if torch._has_frozendict and self.keywords:
+            tx.output.untracked_keyword_ids.update(map(id, self.keywords))
         items = {VariableTracker.build(tx, k): v for k, v in self.keywords.items()}
         return variables.ConstDictVariable(items, source=source)
 
