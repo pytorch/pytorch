@@ -2,8 +2,8 @@
 The compiler configuration a precompile capture runs under: ``_capture_config``
 for the calls of a multi-graph capture, the Triton pins both precompile
 tracers lower under (``_frozen_kernel_config``, ``FROZEN_KERNEL_PINS``) and the
-checks that refuse capture options overriding them, and the frame converter
-that compiles a package's frames with ``allow_empty_graphs``.
+checks that refuse capture options overriding them, and the package's frame
+converter.
 """
 
 from __future__ import annotations
@@ -23,20 +23,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
     from typing import NoReturn
 
-    from .convert_frame import ConvertFrameReturn
-    from .hooks import Hooks
     from .repro.after_dynamo import WrapBackendDebug
-    from .types import CacheEntry, DynamoFrameType
-    from .variables.builder import FrameStateSizeEntry
 
 
 log = logging.getLogger(__name__)
-
-# Built once: config.patch() allocates a class and a ContextVar each time it is
-# called, and this runs on every frame Dynamo compiles for a package.
-_ALLOW_EMPTY_GRAPHS = torch._dynamo.config._make_closure_patcher(
-    allow_empty_graphs=True
-)
 
 
 # The Triton settings _frozen_kernel_config pins. A capture's options apply
@@ -189,11 +179,13 @@ def _capture_config(
     backward in one context before either runs, so on a miss the backward
     fails opening its own. Every eager backward lowering can hit this, not only
     capture's; CompilePackage.install() turns it off for the same reason.
-    ``allow_empty_graphs`` keeps an empty graph as a compiled frame so its
-    guards reach the artifact; it also extends the lifetime of objects the frame
-    holds -- with it on, a weakref callback on a value the frame captured does
-    not fire when the caller drops its reference (test/dynamo/test_repros.py
-    ReproTests.test_weakref_callback).
+    ``allow_empty_graphs`` is left alone, so a capture decides which frames to
+    compile the way torch.compile does: with the flag off, the default, a call
+    that traces no ops makes Dynamo skip that code object for the rest of the
+    process, and the package records the frame as an eager fallback. A capture
+    that compiled such a frame's later calls would serve graphs torch.compile
+    never runs, cut at other boundaries, and what a graph saves for its
+    backward depends on where it is cut.
     ``inductor_pins`` are the Inductor settings a session reads once, when it
     is created, and holds every captured call to; ``tunes_at_replay`` is
     decided then too.
@@ -251,27 +243,19 @@ def _capture_config(
                 **(inductor_pins or {}),
             }
         ),
-        torch._dynamo.config.patch(allow_empty_graphs=True),
     ):
         yield
 
 
-class _AllowEmptyGraphsConvertFrame(ConvertFrame):
-    """The package's frame converter, compiling its frames with allow_empty_graphs.
+class _PackageConvertFrame(ConvertFrame):
+    """The package's frame converter.
 
-    An uncovered no-op branch must become a guarded variant rather than Dynamo's
-    ordinary eager-only SkipFrame: a skip applies to the code object, so one
-    fallback call permanently skips that frame and no later call can capture
-    its other variants. Applied here as well as in _capture_config so the
-    package's frames get it -- with the object-lifetime side effect noted there
-    -- whenever this converter compiles them, including recompiles of a loaded
-    artifact outside any capture-config scope. Beneath CatchErrorsWrapper
-    rather than replacing it: frames its skipfile checks reject never pay the
-    patch, and this frame stays out of the user stack dynamo_start reports.
-    A frame under DistributedDataParallel with optimize_ddp="ddp_optimizer" is
-    refused by name when a package is attached; _clone_with_backend below, the
-    hook CatchErrorsWrapper calls only for that frame, says why. Without a
-    package the DDP clone keeps this subclass, so the flag survives it.
+    It compiles a frame exactly as ConvertFrame does, so a frame that traces no
+    ops is skipped as under torch.compile. The one difference is a frame under
+    DistributedDataParallel with optimize_ddp="ddp_optimizer": it is refused by
+    name when a package is attached; _clone_with_backend below, the hook
+    CatchErrorsWrapper calls only for that frame, says why. Without a package
+    the DDP clone keeps this subclass.
     """
 
     @property
@@ -309,19 +293,3 @@ class _AllowEmptyGraphsConvertFrame(ConvertFrame):
             )
 
         return refuse
-
-    def __call__(
-        self,
-        frame: DynamoFrameType,
-        cache_entry: CacheEntry | None,
-        hooks: Hooks,
-        frame_state: dict[str, int | FrameStateSizeEntry],
-        skip: int = 0,
-    ) -> ConvertFrameReturn:
-        revert = _ALLOW_EMPTY_GRAPHS()
-        try:
-            return super().__call__(
-                frame, cache_entry, hooks, frame_state, skip=skip + 1
-            )
-        finally:
-            revert()
