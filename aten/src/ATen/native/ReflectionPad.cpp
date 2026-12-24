@@ -53,6 +53,7 @@ TORCH_META_FUNC(reflection_pad3d_backward)(
   TORCH_CHECK(input.dim() > 3);
   TORCH_CHECK(grad_output.dim() == input.dim());
 
+  at::native::padding::check_pad_within_input(input, padding, /*dim=*/3);
   at::native::padding::pad_backward_shape_check(grad_output, input, padding, /*dim=*/3);
 
   set_output_raw_strided(0, input.sizes(), {}, input.options());
