@@ -29,9 +29,7 @@ def matmul_accelerator(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> N
     torch.add(a, b, out=out)
 
 
-class TestInductorExternalCallableGeneric(TestCase):
-    hw_classification = HardwareClassification.GENERIC
-
+class TestInductorExternalCallableBase(TestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -40,6 +38,10 @@ class TestInductorExternalCallableGeneric(TestCase):
     def tearDown(self):
         super().tearDown()
         config.load_config(self._saved_config)
+
+
+class TestInductorExternalCallableGeneric(TestInductorExternalCallableBase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_matmul_cpu(self):
         # 2I + 2I == (2I)(2I)
@@ -71,17 +73,8 @@ class TestInductorExternalCallableGeneric(TestCase):
         )
 
 
-class TestInductorExternalCallableAccelerator(TestCase):
+class TestInductorExternalCallableAccelerator(TestInductorExternalCallableBase):
     hw_classification = HardwareClassification.ACCELERATOR
-
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        cls._saved_config = config.save_config()
-
-    def tearDown(self):
-        super().tearDown()
-        config.load_config(self._saved_config)
 
     @requires_triton()
     def test_matmul_accelerator(self, device):
