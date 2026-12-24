@@ -630,6 +630,11 @@ def tma_store_outputs_within_budget(
     return kept
 
 
+# Template kwargs present only when a template reads its inputs through TMA
+# descriptors (device- or host-side), which need a 16-byte aligned base.
+_TMA_TEMPLATE_KEYS = ("TMA_SIZE", "TMA_EXPERIMENTAL_API", "HOST_SIDE_TMA")
+
+
 class TritonTemplateKernel(TritonKernel):
     """
     A specialized kernel class for Triton templates that handles code generation
@@ -2489,6 +2494,8 @@ class TritonTemplateKernel(TritonKernel):
                     )
                 else:
                     V.graph.buffer_layout_constraints[node_name] = fixed_layout_copy
+                if any(k in self.meta for k in _TMA_TEMPLATE_KEYS):
+                    V.graph.tma_layout_constraint_buffers.add(node_name)
 
                 return list(fixed_layout_copy.stride)
         # Already frozen or not a FlexibleLayout, just return current strides
@@ -3012,11 +3019,10 @@ class TritonTemplateKernel(TritonKernel):
                 )
             )
             indexing = self.indexing(index, block_ptr=False)
+            # Mask a 2-CTA phantom row tile so it skips the next region's slot.
+            in_rows = f"({origin[0]} < {m})"
             mask = indexing.mask_str
-            if columns:
-                # Mask the 2-CTA phantom row tile so it skips the next region's slot.
-                in_rows = f"({origin[0]} < {m})"
-                mask = in_rows if mask == "None" else f"{mask} & {in_rows}"
+            mask = in_rows if mask == "None" else f"{mask} & {in_rows}"
             if not columns and subtiles > 1:
                 # A trailing subtile can start past the last column; its slot
                 # would be past this partial's region in the workspace.
@@ -4421,7 +4427,7 @@ class TritonTemplate(KernelTemplate):
             ),
             hint_override=hint_override,
             output_tile=result.output_tile,
-            epilogue_tma=tma_store or tma_load_for_template_epilogue,
+            epilogue_tma=tma_store,
         )
 
 
@@ -4601,7 +4607,7 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         )
         self.hint_override = hint_override
         self.output_tile = output_tile
-        # Whether the epilogue can use TMA, so with_epilogue_tma_plan matters.
+        # Whether the epilogue TMA-stores, the only case with_epilogue_tma_plan changes.
         self.epilogue_tma = epilogue_tma
 
         self.n_regs = None
