@@ -599,6 +599,12 @@ c10::intrusive_ptr<c10d::ProcessGroup> get_process_group(
   } else if (group_name.isCapsule()) {
     return c10::static_intrusive_pointer_cast<c10d::ProcessGroup>(
         group_name.toCapsule());
+  } else if (group_name.isPyObject()) {
+    // A FakeScriptObject of a ProcessGroup, which pybind hands over as is.
+    return c10::static_intrusive_pointer_cast<c10d::ProcessGroup>(
+        group_name.toPyObjectHolder()
+            ->toIValue(c10::CapsuleType::get())
+            .toCapsule());
   } else {
     TORCH_CHECK(
         false,
