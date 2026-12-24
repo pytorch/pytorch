@@ -973,6 +973,11 @@ class SubclassMeta:
     # Optional field because we don't compute for inference graphs
     grad_input_metas: list[PlainTensorMeta | SubclassCreationMeta] | None = None
 
+    # Exact unwrapped (mutated_inputs, user_outputs, intermediate_bases) counts
+    # recorded while tracing the dense inner forward/joint graph. Optional so
+    # legacy pickled SubclassMeta entries and synthetic mocks resolve to None.
+    inner_fw_raw_return_counts: tuple[int, int, int] | None = None
+
     def __init__(self) -> None:
         # The fields in this class get set after its construction.
         pass

@@ -80,6 +80,14 @@ from .input_output_analysis import (
     create_synthetic_base_metadata,
     remove_dupe_metadata,
 )
+from .layouts import (
+    bw_out_trailing_counts,
+    compiled_fw_out_layout,
+    ForwardOutputLayout,
+    FwOut,
+    raw_returns_layout,
+    runtime_fw_out_layout,
+)
 from .logging_utils import (
     describe_input,
     format_guard_bug_msg,
@@ -718,25 +726,17 @@ class _RuntimeForwardEpilogue:
         return ret_outs
 
     def _validate_compiled_output_arity(self, all_outs: list[Any]) -> None:
-        expected_outs = (
-            self.runtime_metadata.num_mutated_inp_runtime_indices
-            + self.runtime_metadata.num_outputs
-            + self.runtime_metadata.num_intermediate_bases
-        )
-        if len(all_outs) != expected_outs:
-            raise AssertionError(
-                f"expected {expected_outs} outputs, got {len(all_outs)}"
-            )
+        raw_returns_layout(self.runtime_metadata).check_len(all_outs)
 
     def _split_mutated_inputs(
         self, all_outs: list[Any]
     ) -> tuple[list[Any] | None, list[Any]]:
-        num_mutated_runtime_inps = self.runtime_metadata.num_mutated_inp_runtime_indices
-        if num_mutated_runtime_inps == 0:
+        mutated = raw_returns_layout(self.runtime_metadata).mutated_inputs()
+        if not mutated:
             return None, all_outs
         return (
-            all_outs[:num_mutated_runtime_inps],
-            all_outs[num_mutated_runtime_inps:],
+            all_outs[: mutated.stop],
+            all_outs[mutated.stop :],
         )
 
     def _apply_input_mutations(
@@ -1175,12 +1175,9 @@ def _create_runtime_wrapper(
     from .codegen import PySourceBuilder
 
     epilogue_args_idx = runtime_epilogue.epilogue_args_idx
-    num_mutated_runtime_inps = runtime_metadata.num_mutated_inp_runtime_indices
-    expected_outs = (
-        num_mutated_runtime_inps
-        + runtime_metadata.num_outputs
-        + runtime_metadata.num_intermediate_bases
-    )
+    returns_layout = raw_returns_layout(runtime_metadata)
+    num_mutated_runtime_inps = returns_layout.mutated_inputs().stop
+    expected_outs = returns_layout.total
 
     buf = PySourceBuilder(
         "_runtime_wrapper",
@@ -1273,7 +1270,7 @@ class FunctionalizedRngRuntimeWrapper(InductorWrapper):
         *,
         fw_metadata: ViewAndMutationMeta,
     ) -> None:
-        if config.functionalize_rng_ops:
+        if fw_metadata.is_rng_op_functionalized:
             # Update example inputs for the fw_compiler
             fake_mode = detect_fake_mode()
             if fake_mode is None:
@@ -1303,7 +1300,14 @@ class FunctionalizedRngRuntimeWrapper(InductorWrapper):
 
         from .codegen import PySourceBuilder
 
-        offset_index = runtime_metadata.num_forward_returns
+        if isinstance(runtime_metadata, ViewAndMutationMeta):
+            offset_index = (
+                runtime_fw_out_layout(runtime_metadata, include_saved=False)
+                .rng_offset()
+                .single_index()
+            )
+        else:
+            offset_index = runtime_metadata.num_forward_returns
         buf = PySourceBuilder(
             "_functionalized_rng_wrapper",
             args="runtime_args",
@@ -2762,12 +2766,11 @@ class _AutogradSavedState:
     # Readable reference for _codegen_save_from_forward, which replaces it on the
     # hot path. Keep the two in sync.
     def save_from_forward(self, ctx: Any, fw_outs: Sequence[Any]) -> None:
-        tensors_saved_with_vc_check = fw_outs[
-            self.metadata.tensors_saved_for_backwards_with_vc_check_slice
-        ]
-        tensors_saved_no_vc_check = fw_outs[
-            self.metadata.tensors_saved_for_backwards_no_vc_check_slice
-        ]
+        fw_layout = runtime_fw_out_layout(self.metadata, include_saved=True)
+        tensors_saved_with_vc_check = fw_layout.extract(FwOut.SAVED_TENSORS_VC, fw_outs)
+        tensors_saved_no_vc_check = fw_layout.extract(
+            FwOut.SAVED_TENSORS_NO_VC, fw_outs
+        )
         if not all(isinstance(x, torch.Tensor) for x in tensors_saved_with_vc_check):
             raise AssertionError(
                 "expected all tensors_saved_with_vc_check to be Tensors, "
@@ -2804,7 +2807,7 @@ class _AutogradSavedState:
         ctx.save_for_backward(*tensors_to_save)
         ctx._tensors_no_vc_check = tensors_no_vc_check
 
-        symint_outs = fw_outs[self.metadata.symints_saved_for_backwards_slice]
+        symint_outs = fw_layout.extract(FwOut.SAVED_SYMINTS, fw_outs)
         if not all(
             isinstance(x, (int, float, torch.SymInt, torch.SymFloat))
             for x in symint_outs
@@ -2815,9 +2818,7 @@ class _AutogradSavedState:
             )
         ctx.symints = symint_outs
 
-        opaque_object_outs = fw_outs[
-            self.metadata.opaque_objects_saved_for_backwards_slice
-        ]
+        opaque_object_outs = fw_layout.extract(FwOut.SAVED_OPAQUE, fw_outs)
         if not all(
             is_custom_class(type(obj)) or isinstance(obj, CustomClassBase)
             for obj in opaque_object_outs
@@ -2834,53 +2835,57 @@ class _AutogradForwardEpilogue:
     metadata: ViewAndMutationMeta
 
     def finalize(self, ctx: Any, fw_outs: Sequence[Any]) -> tuple[Any, ...]:
-        num_outputs = self.metadata.num_outputs
         num_outputs_aliased = self.metadata.num_outputs_aliased
-        num_mutated_runtime_inps = self.metadata.num_mutated_inp_runtime_indices
-        num_forward_returns = self.metadata.num_forward_returns
+        returns_layout = raw_returns_layout(self.metadata)
+        mutated = returns_layout.mutated_inputs()
+        user_outputs = returns_layout.user_outputs()
 
-        raw_returns = list(fw_outs[:num_forward_returns])
+        raw_returns = list(fw_outs[: returns_layout.total])
 
         # Wrap all autograd.Function.forward() outputs that are aliases
         # so that autograd.Function doesn't treat them as tensors
-        if num_mutated_runtime_inps > 0:
+        if mutated:
             for i, idx in enumerate(self.metadata.mutated_inp_runtime_indices):
                 # We could make this faster by only looping over inputs with metadata-only mutations
                 # (instead of looping over inputs with either data or metadata mutations), but there shouldn't be many.
                 info = self.metadata.input_info[idx]
                 if info.mutates_metadata and not info.mutates_data:
-                    raw_returns[i] = TensorAlias(raw_returns[i])
+                    mi = mutated.index(i)
+                    raw_returns[mi] = TensorAlias(raw_returns[mi])
 
         # detach() removes view metadata while sharing the version counter
         # with tensors saved for backward. _unsafe_view would lose that check.
         # The custom Function attaches its backward edge after forward returns.
         for idx in self.metadata.detach_in_forward_indices:
-            ri = num_mutated_runtime_inps + idx
+            ri = user_outputs.index(idx)
             raw_returns[ri] = raw_returns[ri].detach()
 
         if self.metadata.num_unsafe_view_outputs > 0:
             for idx in self.metadata.unsafe_view_out_indices:
-                raw_return_idx = num_mutated_runtime_inps + idx
+                raw_return_idx = user_outputs.index(idx)
                 o = raw_returns[raw_return_idx]
                 raw_returns[raw_return_idx] = torch.ops.aten._unsafe_view(o, o.shape)
 
         if num_outputs_aliased > 0:
             for idx in self.metadata.aliased_out_indices:
-                raw_return_idx = num_mutated_runtime_inps + idx
+                raw_return_idx = user_outputs.index(idx)
                 raw_returns[raw_return_idx] = TensorAlias(raw_returns[raw_return_idx])
 
             if config.debug_assert:
-                intermediates_raw = raw_returns[
-                    num_mutated_runtime_inps + num_outputs :
-                ]
+                intermediates_raw = returns_layout.extract(
+                    FwOut.INTERMEDIATE_BASES, raw_returns
+                )
                 if any(isinstance(x, TensorAlias) for x in intermediates_raw):
                     raise AssertionError("expected no TensorAlias in intermediates_raw")
 
         # invariant: intermediate bases always require gradients, so we don't have to
         # consider marking them as non-differentiable.
-        raw_returns_not_including_intermediate_bases = raw_returns[
-            : num_mutated_runtime_inps + num_outputs
-        ]
+        non_interm = returns_layout.contiguous_span(
+            FwOut.MUTATED_INPUTS, FwOut.USER_OUTPUTS
+        )
+        raw_returns_not_including_intermediate_bases = returns_layout.extract(
+            non_interm, raw_returns
+        )
         raw_returns_meta = [
             x
             for x in self.metadata.input_info
@@ -3133,10 +3138,10 @@ def _codegen_backward_prologue(
 ) -> Callable[..., Any]:
     from .codegen import PySourceBuilder
 
-    num_mutated_runtime_inps = fw_metadata.num_mutated_inp_runtime_indices
-    num_outputs = fw_metadata.num_outputs
-    num_intermediate_bases = fw_metadata.num_intermediate_bases
-    expected_grad_outs = num_outputs + num_mutated_runtime_inps + num_intermediate_bases
+    returns_layout = raw_returns_layout(fw_metadata)
+    mutated = returns_layout.mutated_inputs()
+    user_outputs = returns_layout.user_outputs()
+    expected_grad_outs = returns_layout.total
     deterministic = fw_metadata.deterministic
     num_backward_tokens = fw_metadata.num_backward_tokens
     is_rng_op_functionalized = fw_metadata.is_rng_op_functionalized
@@ -3149,7 +3154,7 @@ def _codegen_backward_prologue(
     inp_surviving: list[int] = []
     for i, info_idx in enumerate(fw_metadata.mutated_inp_runtime_indices):
         if input_info[info_idx].mutates_data and input_info[info_idx].requires_grad:
-            inp_surviving.append(i)
+            inp_surviving.append(mutated.index(i))
 
     out_surviving: list[int] = []
     for i, info in enumerate(fw_metadata.output_info):
@@ -3163,13 +3168,12 @@ def _codegen_backward_prologue(
             and issubclass(info.raw_type, torch.Tensor)
             and info.requires_grad_for_backward
         ):
-            out_surviving.append(num_mutated_runtime_inps + i)
+            out_surviving.append(user_outputs.index(i))
 
-    intermediate_start = num_mutated_runtime_inps + num_outputs
     all_surviving = (
         inp_surviving
         + out_surviving
-        + list(range(intermediate_start, expected_grad_outs))
+        + list(returns_layout.intermediate_bases().indices())
     )
     num_flat_bw_args_with_grads = len(all_surviving)
 
@@ -3305,7 +3309,7 @@ def _codegen_backward_epilogue(
 ) -> Callable[..., Any]:
     from .codegen import PySourceBuilder
 
-    num_bw_tokens = fw_metadata.num_backward_tokens
+    num_rng_offset, num_bw_tokens = bw_out_trailing_counts(fw_metadata)
     is_rng = fw_metadata.is_rng_op_functionalized
     has_subclass = maybe_subclass_meta is not None
 
@@ -3322,9 +3326,9 @@ def _codegen_backward_epilogue(
             buf.writeline(f"out = out[:-{num_bw_tokens}]")
 
         if is_rng:
-            if fw_metadata.num_outputs_rng_offset != 1:
+            if num_rng_offset != 1:
                 raise AssertionError(
-                    f"expected num_outputs_rng_offset == 1, got {fw_metadata.num_outputs_rng_offset}"
+                    f"expected num_outputs_rng_offset == 1, got {num_rng_offset}"
                 )
             buf.bind(_set_offset_=CUDARngStateHelper.set_new_offset)
             buf.writeline("_oi = len(out) - 1")
@@ -3402,9 +3406,11 @@ def _codegen_compiled_forward(
         # Under cudagraphs the compiled forward returns a static copy of an input
         # it reads, so save the caller's tensor for inputs the backward writes to.
         if fw_metadata.saved_tensor_inputs_mutated_in_bw:
-            start = fw_metadata.tensors_saved_for_backwards_slice.start
+            saved_tensors = runtime_fw_out_layout(
+                fw_metadata, include_saved=True
+            ).saved_tensors()
             for k, i in fw_metadata.saved_tensor_inputs_mutated_in_bw.items():
-                buf.writeline(f"fw_outs[{start + k}] = args[{i}]")
+                buf.writeline(f"fw_outs[{saved_tensors.index(k)}] = args[{i}]")
 
         buf.writeline("_save_(ctx, fw_outs)")
         buf.writeline("return _finalize_(ctx, fw_outs)")
@@ -3417,20 +3423,14 @@ def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[...
     and per-tensor detach decisions resolved at compile time."""
     from .codegen import PySourceBuilder
 
-    def slice_src(s: slice) -> str:
-        start = "" if s.start is None else s.start
-        stop = "" if s.stop is None else s.stop
-        return f"{start}:{stop}"
-
-    vc_slice = fw_metadata.tensors_saved_for_backwards_with_vc_check_slice
-    no_vc_slice = fw_metadata.tensors_saved_for_backwards_no_vc_check_slice
-    symints_slice = fw_metadata.symints_saved_for_backwards_slice
-    opaque_slice = fw_metadata.opaque_objects_saved_for_backwards_slice
+    fw_layout = runtime_fw_out_layout(fw_metadata, include_saved=True)
+    vc_slice = fw_layout.saved_tensors_vc()
+    no_vc_slice = fw_layout.saved_tensors_no_vc()
+    saved_tensors = fw_layout.saved_tensors()
+    symints_slice = fw_layout.saved_symints()
+    opaque_slice = fw_layout.saved_opaque()
     is_graph_input = fw_metadata.saved_tensor_is_graph_input
-    num_no_vc_check = fw_metadata.num_tensors_saved_with_no_vc_check
-    if num_no_vc_check is None:
-        raise AssertionError("num_tensors_saved_with_no_vc_check must not be None")
-    num_vc_check = len(is_graph_input) - num_no_vc_check
+    num_vc_check = len(vc_slice)
 
     buf = PySourceBuilder(
         "_save_from_forward",
@@ -3445,11 +3445,18 @@ def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[...
     )
 
     with buf.indent():
-        buf.writeline(f"_symints = fw_outs[{slice_src(symints_slice)}]")
-        buf.writeline(f"_opaque = fw_outs[{slice_src(opaque_slice)}]")
         if config.debug_assert:
-            buf.writeline(f"_vc = fw_outs[{slice_src(vc_slice)}]")
-            buf.writeline(f"_no_vc = fw_outs[{slice_src(no_vc_slice)}]")
+            buf.writeline(f"if len(fw_outs) != {fw_layout.total}:")
+            with buf.indent():
+                buf.writeline(
+                    f"raise AssertionError(f'ForwardOutputLayout expected sequence of "
+                    f"length {fw_layout.total}, got {{len(fw_outs)}}')"
+                )
+        buf.writeline(f"_symints = fw_outs[{symints_slice.slice_src}]")
+        buf.writeline(f"_opaque = fw_outs[{opaque_slice.slice_src}]")
+        if config.debug_assert:
+            buf.writeline(f"_vc = fw_outs[{vc_slice.slice_src}]")
+            buf.writeline(f"_no_vc = fw_outs[{no_vc_slice.slice_src}]")
             checks = (
                 ("_vc", "isinstance(x, torch.Tensor)", "tensors_saved_with_vc_check to be Tensors"),
                 ("_no_vc", "isinstance(x, torch.Tensor)", "tensors_saved_no_vc_check to be Tensors"),
@@ -3469,9 +3476,7 @@ def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[...
         for i, graph_input in enumerate(is_graph_input):
             name = f"_t{i}"
             names.append(name)
-            # Saved tensors with and without VC checks are contiguous; see
-            # ViewAndMutationMeta.tensors_saved_for_backwards_slice
-            buf.writeline(f"{name} = fw_outs[{fw_metadata.num_forward + i}]")
+            buf.writeline(f"{name} = fw_outs[{saved_tensors.index(i)}]")
             if not graph_input:
                 buf.writeline(f"if {name}._is_view():")
                 with buf.indent():
@@ -3636,8 +3641,12 @@ class _AOTDispatchAutogradFunctionFactory:
         # Codegen for CompiledFunction.forward: emit straight-line TensorAlias
         # wrapping, _unsafe_view, and non-differentiable output collection with
         # all indices resolved at compile time.
-        num_mutated_runtime_inps = fw_metadata.num_mutated_inp_runtime_indices
-        num_outputs = fw_metadata.num_outputs
+        returns_layout = raw_returns_layout(fw_metadata)
+        mutated = returns_layout.mutated_inputs()
+        user_outputs = returns_layout.user_outputs()
+        non_interm_end = returns_layout.contiguous_span(
+            FwOut.MUTATED_INPUTS, FwOut.USER_OUTPUTS
+        ).stop
         num_outputs_aliased = fw_metadata.num_outputs_aliased
 
         from .codegen import PySourceBuilder
@@ -3653,15 +3662,16 @@ class _AOTDispatchAutogradFunctionFactory:
             for i, idx in enumerate(fw_metadata.mutated_inp_runtime_indices):
                 info = fw_metadata.input_info[idx]
                 if info.mutates_metadata and not info.mutates_data:
-                    buf.writeline(f"raw_returns[{i}] = TensorAlias(raw_returns[{i}])")
+                    mi = mutated.index(i)
+                    buf.writeline(f"raw_returns[{mi}] = TensorAlias(raw_returns[{mi}])")
 
             for idx in fw_metadata.detach_in_forward_indices:
-                ri = num_mutated_runtime_inps + idx
+                ri = user_outputs.index(idx)
                 buf.writeline(f"raw_returns[{ri}] = raw_returns[{ri}].detach()")
 
             if fw_metadata.num_unsafe_view_outputs > 0:
                 for idx in fw_metadata.unsafe_view_out_indices:
-                    ri = num_mutated_runtime_inps + idx
+                    ri = user_outputs.index(idx)
                     buf.writeline(f"_o = raw_returns[{ri}]")
                     buf.writeline(
                         f"raw_returns[{ri}] = torch.ops.aten._unsafe_view(_o, _o.shape)"
@@ -3669,7 +3679,7 @@ class _AOTDispatchAutogradFunctionFactory:
 
             if num_outputs_aliased > 0:
                 for idx in fw_metadata.aliased_out_indices:
-                    ri = num_mutated_runtime_inps + idx
+                    ri = user_outputs.index(idx)
                     buf.writeline(f"raw_returns[{ri}] = TensorAlias(raw_returns[{ri}])")
 
             # Non-differentiable output collection: build a list of specific indices
@@ -3681,10 +3691,7 @@ class _AOTDispatchAutogradFunctionFactory:
                 if x.mutation_type == MutationType.MUTATED_OUT_GRAPH
             ] + list(fw_metadata.output_info)
             for i, meta in enumerate(_returns_meta):
-                if (
-                    i < num_mutated_runtime_inps + num_outputs
-                    and not meta.requires_grad
-                ):
+                if i < non_interm_end and not meta.requires_grad:
                     _non_diff_indices.append(i)
             if _non_diff_indices:
                 checks = " + ".join(
@@ -3699,7 +3706,7 @@ class _AOTDispatchAutogradFunctionFactory:
         _codegen_transform_raw_returns: Callable[..., list[Any]] = buf.build()  # type: ignore[assignment]
         # Config variable resolution is expensive; get it off the hot path.
         do_debug_assert = config.debug_assert
-        num_forward_returns = fw_metadata.num_forward_returns
+        num_forward_returns = returns_layout.total
 
         # Monkey-patch forward_epilogue.finalize to use codegen'd transform
         def _codegen_finalize(ctx: Any, fw_outs: Any) -> tuple[Any, ...]:
@@ -3707,9 +3714,9 @@ class _AOTDispatchAutogradFunctionFactory:
             fw_outs_not_requiring_grad = _codegen_transform_raw_returns(raw_returns)
             if do_debug_assert:
                 if num_outputs_aliased > 0:
-                    intermediates_raw = raw_returns[
-                        num_mutated_runtime_inps + num_outputs :
-                    ]
+                    intermediates_raw = returns_layout.extract(
+                        FwOut.INTERMEDIATE_BASES, raw_returns
+                    )
                     if any(isinstance(x, TensorAlias) for x in intermediates_raw):
                         raise AssertionError(
                             "expected no TensorAlias in intermediates_raw"
@@ -4121,6 +4128,187 @@ def post_compile(
             compiled_fn, aot_config, runtime_metadata=runtime_metadata
         )
     return compiled_fn, runtime_metadata
+
+
+def apply_fw_post_compile_wrappers(
+    compiled_fw_func: Callable[..., Any],
+    aot_config: AOTConfig,
+    *,
+    fw_metadata: ViewAndMutationMeta,
+    maybe_subclass_meta: SubclassMeta | None,
+    is_inference: bool,
+    num_fw_outs_saved_for_bw: int | None = None,
+    functionalized_rng_wrapper: FunctionalizedRngRuntimeWrapper | None = None,
+    fakified_out_wrapper: FakifiedOutWrapper | None = None,
+) -> tuple[Callable[..., Any], ForwardOutputLayout]:
+    """Apply the inner forward/inference post-compile wrapper stack shared by live
+    compilation and AOTAutogradCache loads, returning the wrapped callable and its
+    resulting ForwardOutputLayout.
+    """
+    fw_out_layout = compiled_fw_out_layout(
+        fw_metadata, maybe_subclass_meta, include_saved=not is_inference
+    )
+    if (
+        config.debug_assert
+        and not is_inference
+        and num_fw_outs_saved_for_bw is not None
+    ):
+        expected_saved = len(fw_out_layout.saved_outputs())
+        if expected_saved != num_fw_outs_saved_for_bw:
+            raise AssertionError(
+                f"num_fw_outs_saved_for_bw ({num_fw_outs_saved_for_bw}) != "
+                f"layout saved_outputs length ({expected_saved})"
+            )
+
+    # Zero-cost no-op when len(fw_metadata.tokens) == 0; also handles cached
+    # graphs saved with lifted effect tokens (unlift_effect_tokens=False).
+    compiled_fw_func = EffectTokensWrapper().post_compile(
+        compiled_fw_func,
+        aot_config,
+        runtime_metadata=fw_metadata,
+    )
+    fw_out_layout = fw_out_layout.strip_prefix(FwOut.FW_TOKENS)
+
+    # Only post_compile is invoked here (trace_joint is pre_compile-only).
+    compiled_fw_func = AOTDispatchSubclassWrapper(
+        fw_only=None,
+        trace_joint=not is_inference,
+        maybe_subclass_meta=maybe_subclass_meta,
+        num_fw_outs_saved_for_bw=num_fw_outs_saved_for_bw,
+    ).post_compile(
+        compiled_fw_func,
+        aot_config,
+        runtime_metadata=fw_metadata,
+    )
+    outer_fw_layout = runtime_fw_out_layout(fw_metadata, include_saved=not is_inference)
+    if config.debug_assert:
+        if maybe_subclass_meta is None:
+            if fw_out_layout != outer_fw_layout:
+                raise AssertionError(
+                    f"post-token layout mismatch: {fw_out_layout} != {outer_fw_layout}"
+                )
+        elif fw_metadata.subclass_fw_graph_out_meta and len(
+            fw_metadata.subclass_fw_graph_out_meta
+        ) != len(outer_fw_layout.raw_returns()):
+            raise AssertionError(
+                f"subclass_fw_graph_out_meta length "
+                f"({len(fw_metadata.subclass_fw_graph_out_meta)}) != "
+                f"raw_returns length ({len(outer_fw_layout.raw_returns())})"
+            )
+    fw_out_layout = outer_fw_layout
+
+    if functionalized_rng_wrapper is None:
+        functionalized_rng_wrapper = FunctionalizedRngRuntimeWrapper(
+            return_new_outs=is_inference
+        )
+    compiled_fw_func = functionalized_rng_wrapper.post_compile(
+        compiled_fw_func,
+        aot_config,
+        runtime_metadata=fw_metadata,
+    )
+    if functionalized_rng_wrapper.return_new_outs:
+        fw_out_layout = fw_out_layout.without(FwOut.RNG_OFFSET)
+
+    if fakified_out_wrapper is not None:
+        compiled_fw_func = fakified_out_wrapper.post_compile(
+            compiled_fw_func,
+            aot_config,
+            runtime_metadata=fw_metadata,
+        )
+
+    return compiled_fw_func, fw_out_layout
+
+
+def apply_outer_post_compile_wrappers(
+    compiled_fw_func: Callable[..., Any],
+    dispatch_wrappers: list[CompilerWrapper],
+    aot_config: AOTConfig,
+    *,
+    fw_metadata: ViewAndMutationMeta,
+    autograd_compile_spec: AOTDispatchAutogradCompileSpec | None = None,
+    indices_of_inps_to_detach: Sequence[int] | None = None,
+    disable_amp: bool | None = None,
+    serializable_entry: Any | None = None,
+    debug_assert_wrapper: DebugAssertWrapper | None = None,
+    fw_out_layout: ForwardOutputLayout | None = None,
+) -> tuple[Callable[..., Any], ViewAndMutationMeta]:
+    """Apply the outer Stage 2c post-compile wrapper stack (AOTDispatchAutograd or
+    RuntimeWrapper, optional SerializableCompiledFunction and DebugAssertWrapper,
+    then dispatch_wrappers).
+    """
+    if config.debug_assert and fw_out_layout is not None:
+        expected_layout = (
+            raw_returns_layout(fw_metadata)
+            if autograd_compile_spec is None
+            else runtime_fw_out_layout(fw_metadata, include_saved=True)
+        )
+        if fw_out_layout != expected_layout:
+            raise AssertionError(
+                f"forward output layout entering outer runtime wrapper "
+                f"({fw_out_layout}) != expected ({expected_layout})"
+            )
+
+    if autograd_compile_spec is not None:
+        if config.debug_assert:
+            mismatches = [
+                name
+                for name, got, expected in (
+                    (
+                        "compiled_fw_func",
+                        compiled_fw_func,
+                        autograd_compile_spec.compiled_fw_func,
+                    ),
+                    ("fw_metadata", fw_metadata, autograd_compile_spec.fw_metadata),
+                    ("aot_config", aot_config, autograd_compile_spec.aot_config),
+                )
+                if got is not expected
+            ]
+            if indices_of_inps_to_detach is not None and list(
+                indices_of_inps_to_detach
+            ) != list(autograd_compile_spec.indices_of_inps_to_detach):
+                mismatches.append("indices_of_inps_to_detach")
+            if (
+                disable_amp is not None
+                and disable_amp != autograd_compile_spec.disable_amp
+            ):
+                mismatches.append("disable_amp")
+            if mismatches:
+                raise AssertionError(
+                    f"arguments disagree with autograd_compile_spec: {', '.join(mismatches)}"
+                )
+        compiled_fn = AOTDispatchAutograd.post_compile(autograd_compile_spec)
+        if serializable_entry is not None:
+            compiled_fn = SerializableCompiledFunction(
+                compiled_fn, lambda: serializable_entry
+            )
+    else:
+        if serializable_entry is not None:
+            compiled_fw_func = SerializableCompiledFunction(
+                compiled_fw_func, lambda: serializable_entry
+            )
+        if disable_amp is None:
+            disable_amp = torch._C._is_any_autocast_enabled()
+        compiled_fn = RuntimeWrapper(
+            indices_of_inps_to_detach=list(indices_of_inps_to_detach or ()),
+            trace_joint=False,
+            disable_amp=disable_amp,
+        ).post_compile(
+            compiled_fw_func,
+            aot_config,
+            runtime_metadata=fw_metadata,
+        )
+
+    if debug_assert_wrapper is not None:
+        compiled_fn = debug_assert_wrapper.post_compile(
+            compiled_fn, aot_config, runtime_metadata=fw_metadata
+        )
+
+    return post_compile(
+        dispatch_wrappers,
+        compiled_fn,
+        aot_config,
+        runtime_metadata=fw_metadata,
+    )
 
 
 def make_runtime_safe(
