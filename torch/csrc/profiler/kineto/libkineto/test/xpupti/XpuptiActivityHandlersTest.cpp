@@ -29,16 +29,16 @@ static_assert(
     offsetof(pti_view_record_api, _view_kind) == 0,
     "base record must be first member");
 static_assert(
-    offsetof(pti_view_record_kernel, _view_kind) == 0,
+    offsetof(KN::pti_view_record_kernel_t, _view_kind) == 0,
     "base record must be first member");
 static_assert(
-    offsetof(pti_view_record_memory_copy, _view_kind) == 0,
+    offsetof(KN::pti_view_record_memcpy_t, _view_kind) == 0,
     "base record must be first member");
 static_assert(
-    offsetof(pti_view_record_memory_fill, _view_kind) == 0,
+    offsetof(KN::pti_view_record_memfill_t, _view_kind) == 0,
     "base record must be first member");
 static_assert(
-    offsetof(pti_view_record_memory_copy_p2p, _view_kind) == 0,
+    offsetof(KN::pti_view_record_memcpy_p2p_t, _view_kind) == 0,
     "base record must be first member");
 static_assert(
     offsetof(pti_view_record_overhead, _view_kind) == 0,
@@ -312,10 +312,6 @@ TEST_F(XpuptiActivityHandlersTest, ZeroDurationMemoryCopyOmitsBandwidth) {
 
 // --- Hardware engine metadata tests ---
 
-// Records carry the engine only from PTI 0.18 on, so the tests asserting the
-// engine metadata are built against the newer records only.
-#if PTI_VERSION_AT_LEAST(0, 18)
-
 TEST_F(XpuptiActivityHandlersTest, KernelActivityExposesEngineIds) {
   KN::pti_view_record_kernel_t kernel_record{};
   kernel_record._view_kind._view_kind = PTI_VIEW_DEVICE_GPU_KERNEL;
@@ -373,8 +369,6 @@ TEST_F(XpuptiActivityHandlersTest, MemoryCopyActivityExposesEngineIds) {
       std::optional<uint64_t>{3});
 }
 
-#endif // PTI_VERSION_AT_LEAST(0, 18)
-
 TEST_F(XpuptiActivityHandlersTest, SwimLanesStayPerSyclQueueNotPerEngine) {
   // A kernel on a compute engine and a copy on a copy engine, both submitted to
   // the SAME SYCL queue, must share one swim lane named after that queue.
@@ -388,10 +382,8 @@ TEST_F(XpuptiActivityHandlersTest, SwimLanesStayPerSyclQueueNotPerEngine) {
   kernel_record._correlation_id = 31;
   kernel_record._sycl_queue_id = 64;
   kernel_record._kernel_id = 1;
-#if PTI_VERSION_AT_LEAST(0, 18)
   kernel_record._engine_ordinal = 0;
   kernel_record._engine_index = 0;
-#endif
 
   KN::pti_view_record_memcpy_t memory_record{};
   memory_record._view_kind._view_kind = PTI_VIEW_DEVICE_GPU_MEM_COPY;
@@ -403,10 +395,8 @@ TEST_F(XpuptiActivityHandlersTest, SwimLanesStayPerSyclQueueNotPerEngine) {
   memory_record._sycl_queue_id = 64;
   memory_record._mem_op_id = 2;
   memory_record._bytes = 1024;
-#if PTI_VERSION_AT_LEAST(0, 18)
   memory_record._engine_ordinal = 1;
   memory_record._engine_index = 0;
-#endif
 
   mockApi_.records.push_back(&kernel_record._view_kind);
   mockApi_.records.push_back(&memory_record._view_kind);
@@ -416,6 +406,13 @@ TEST_F(XpuptiActivityHandlersTest, SwimLanesStayPerSyclQueueNotPerEngine) {
   ASSERT_EQ(traceBuffer->activities.size(), 2);
   EXPECT_EQ(traceBuffer->activities[0]->resourceId(), 64);
   EXPECT_EQ(traceBuffer->activities[1]->resourceId(), 64);
+  // The stream metadata is the same SYCL queue id the lane is keyed by.
+  EXPECT_EQ(
+      traceBuffer->activities[0]->getMetadataValue(XpuMetadataFields::kStream),
+      std::optional<int64_t>{64});
+  EXPECT_EQ(
+      traceBuffer->activities[1]->getMetadataValue(XpuMetadataFields::kStream),
+      std::optional<int64_t>{64});
 
   const auto resourceInfos = session->getResourceInfos();
   ASSERT_EQ(resourceInfos.size(), 1);
@@ -437,9 +434,7 @@ TEST_F(XpuptiActivityHandlersTest, SynchronizationAllTypes) {
       {PTI_VIEW_SYNCHRONIZATION_TYPE_HOST_EVENT, "HOST_EVENT"},
       {PTI_VIEW_SYNCHRONIZATION_TYPE_HOST_COMMAND_LIST, "HOST_COMMAND_LIST"},
       {PTI_VIEW_SYNCHRONIZATION_TYPE_HOST_COMMAND_QUEUE, "HOST_COMMAND_QUEUE"},
-#if PTI_VERSION_AT_LEAST(0, 18)
       {PTI_VIEW_SYNCHRONIZATION_TYPE_HOST_DEVICE, "HOST_DEVICE"},
-#endif
   };
 
   for (const auto& tc : cases) {
@@ -523,7 +518,7 @@ TEST_F(
   driver_record._api_id = 84;
   driver_record._api_group = static_cast<pti_api_group_id>(1);
 
-  pti_view_record_kernel kernel_record{};
+  KN::pti_view_record_kernel_t kernel_record{};
   kernel_record._view_kind._view_kind = PTI_VIEW_DEVICE_GPU_KERNEL;
   kernel_record._name = "gemm_kernel";
   kernel_record._start_timestamp = 200;
@@ -581,7 +576,7 @@ TEST_F(
   driver_record._api_id = 84;
   driver_record._api_group = static_cast<pti_api_group_id>(1);
 
-  pti_view_record_kernel kernel_record{};
+  KN::pti_view_record_kernel_t kernel_record{};
   kernel_record._view_kind._view_kind = PTI_VIEW_DEVICE_GPU_KERNEL;
   kernel_record._name = "gemm_kernel";
   kernel_record._start_timestamp = 200;
@@ -617,7 +612,7 @@ TEST_F(XpuptiActivityHandlersTest, MemcpyAndMemsetRecordsAreFlowDestinations) {
   constexpr uint32_t kMemcpyCorrelationId = 51;
   constexpr uint32_t kMemsetCorrelationId = 52;
 
-  pti_view_record_memory_copy memcpy_record{};
+  KN::pti_view_record_memcpy_t memcpy_record{};
   memcpy_record._view_kind._view_kind = PTI_VIEW_DEVICE_GPU_MEM_COPY;
   memcpy_record._name = "zeCommandListAppendMemoryCopy";
   memcpy_record._start_timestamp = 200;
@@ -630,7 +625,7 @@ TEST_F(XpuptiActivityHandlersTest, MemcpyAndMemsetRecordsAreFlowDestinations) {
   memcpy_record._mem_src = PTI_VIEW_MEMORY_TYPE_HOST;
   memcpy_record._mem_dst = PTI_VIEW_MEMORY_TYPE_DEVICE;
 
-  pti_view_record_memory_fill memset_record{};
+  KN::pti_view_record_memfill_t memset_record{};
   memset_record._view_kind._view_kind = PTI_VIEW_DEVICE_GPU_MEM_FILL;
   memset_record._name = "zeCommandListAppendMemoryFill";
   memset_record._start_timestamp = 300;
