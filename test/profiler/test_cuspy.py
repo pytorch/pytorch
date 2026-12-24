@@ -5387,6 +5387,154 @@ class TestCuspyPftrace(TestCase):
         with self.assertRaisesRegex(ValueError, f"{column}.*{error}"):
             self._encode_csr(column, np.array(offsets, dtype=np.int64), values)
 
+    @staticmethod
+    def _kernel_shmem_columns():
+        import numpy as np
+
+        # Kernel 0: static + dynamic (16 + 2048 = 2064)
+        # Kernel 1: static only (16 + 0 = 16)
+        # Kernel 2: zero shared memory (0 + 0 = 0, explicitly emitted on kernel launches)
+        return {
+            "start_ns": np.array([1000, 2000, 3000], dtype=np.int64),
+            "end_ns": np.array([1500, 2500, 3500], dtype=np.int64),
+            "device_id": np.zeros(3, dtype=np.int64),
+            "context_id": np.ones(3, dtype=np.int64),
+            "stream_id": np.full(3, 7, dtype=np.int64),
+            "correlation_id": np.array([1, 2, 3], dtype=np.int64),
+            "name": np.array(["k_both", "k_static", "k_zero"], dtype=object),
+            "grid_x": np.ones(3, dtype=np.int64),
+            "grid_y": np.ones(3, dtype=np.int64),
+            "grid_z": np.ones(3, dtype=np.int64),
+            "block_x": np.full(3, 128, dtype=np.int64),
+            "block_y": np.ones(3, dtype=np.int64),
+            "block_z": np.ones(3, dtype=np.int64),
+            "registers_per_thread": np.full(3, 32, dtype=np.int64),
+            "static_shared_memory": np.array([16, 16, 0], dtype=np.int64),
+            "dynamic_shared_memory": np.array([2048, 0, 0], dtype=np.int64),
+            "priority": np.zeros(3, dtype=np.int64),
+            "queued": np.zeros(3, dtype=np.int64),
+            "channel": np.zeros(3, dtype=np.int64),
+            "channel_type": np.zeros(3, dtype=np.int64),
+            "graph_id": np.zeros(3, dtype=np.int64),
+            "graph_node_id": np.zeros(3, dtype=np.int64),
+            "annotation": np.array([None, None, None], dtype=object),
+        }
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    def test_kernel_shared_memory_missing_columns(self):
+        from torch.profiler._cuspy.trace import _trace_window_entries
+
+        kernels = self._kernel_shmem_columns()
+        _, events = _trace_window_entries({"columns": {"kernel": kernels}}, base_ns=0)
+        js_kernels = [e for e in events if e.get("cat") == "kernel"]
+        self.assertEqual(
+            [e["args"]["shared memory"] for e in js_kernels], [2064, 16, 0]
+        )
+
+        # Missing either or both shared-memory columns omits shared memory in both
+        # Chrome JSON and PFTrace while keeping registers_per_thread (1) and thread_count (3).
+        for drop_keys in (
+            ("static_shared_memory", "dynamic_shared_memory"),
+            ("static_shared_memory",),
+            ("dynamic_shared_memory",),
+        ):
+            with self.subTest(drop_keys=drop_keys):
+                partial = {k: v for k, v in kernels.items() if k not in drop_keys}
+                _names, render = self._copy_render_payload({"kernel": partial})
+                launch_args = render[4][7]
+                self.assertEqual([iid for iid, _vals, _skip in launch_args], [1, 3])
+                _, partial_events = _trace_window_entries(
+                    {"columns": {"kernel": partial}}, base_ns=0
+                )
+                for e in partial_events:
+                    if e.get("cat") == "kernel":
+                        self.assertNotIn("shared memory", e["args"])
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    def test_pftrace_kernel_shared_memory(self):
+        import tempfile
+
+        import numpy as np
+
+        from torch.profiler._cuspy.trace import merge_trace_window_into_chrome_trace
+
+        kernels = self._kernel_shmem_columns()
+        copies = {
+            "start_ns": np.array([4000], dtype=np.int64),
+            "end_ns": np.array([5000], dtype=np.int64),
+            "device_id": np.zeros(1, dtype=np.int64),
+            "context_id": np.ones(1, dtype=np.int64),
+            "stream_id": np.full(1, 7, dtype=np.int64),
+            "correlation_id": np.array([4], dtype=np.int64),
+            "bytes": np.array([4096], dtype=np.int64),
+            "copy_kind": np.array([1], dtype=np.int64),
+            "src_kind": np.array([2], dtype=np.int64),
+            "dst_kind": np.array([3], dtype=np.int64),
+            "flags": np.zeros(1, dtype=np.int64),
+            "channel": np.zeros(1, dtype=np.int64),
+            "channel_type": np.zeros(1, dtype=np.int64),
+            "graph_id": np.zeros(1, dtype=np.int64),
+            "graph_node_id": np.zeros(1, dtype=np.int64),
+            "annotation": np.array([None], dtype=object),
+        }
+        window = {"columns": {"kernel": kernels, "gpu_memcpy": copies}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cpu_path = os.path.join(tmp, "cpu.json")
+            pf_path = os.path.join(tmp, "out.pftrace.gz")
+            js_path = os.path.join(tmp, "out.json")
+            with open(cpu_path, "w") as f:
+                json.dump({"baseTimeNanoseconds": 0, "traceEvents": []}, f)
+            merge_trace_window_into_chrome_trace(cpu_path, pf_path, window)
+            merge_trace_window_into_chrome_trace(cpu_path, js_path, window)
+
+            with open(js_path) as f:
+                js_events = [
+                    e
+                    for e in json.load(f)["traceEvents"]
+                    if e.get("ph") == "X" and e.get("cat") == "kernel"
+                ]
+            self.assertEqual(
+                [e["args"]["shared memory"] for e in js_events], [2064, 16, 0]
+            )
+
+            packets = _pftrace_packets(pf_path)
+            arg_names = {}
+            for p in packets:
+                for fn, _wt, interned in _pb_fields(p):
+                    if fn != 12:
+                        continue
+                    for ifn, _iwt, raw in _pb_fields(interned):
+                        if ifn == 1001:
+                            kv = {n: v for n, _, v in _pb_fields(raw)}
+                            arg_names[kv[1]] = kv[2].decode()
+            stage_launch_args = []
+            for p in packets:
+                for fn, _wt, stage in _pb_fields(p):
+                    if fn != 53:
+                        continue
+                    launches = [v for sfn, _, v in _pb_fields(stage) if sfn == 21]
+                    if not launches:
+                        stage_launch_args.append(None)
+                        continue
+                    args = {}
+                    for lfn, _, arg in _pb_fields(launches[0]):
+                        if lfn == 3:
+                            kv = {n: v for n, _, v in _pb_fields(arg)}
+                            args[arg_names[kv[1]]] = kv[4]
+                    stage_launch_args.append(args)
+
+            # 3 kernels carry shared_mem_dynamic (including 0); memcpy has no launch.
+            self.assertEqual(len(stage_launch_args), 4)
+            self.assertEqual(
+                [a["shared_mem_dynamic"] for a in stage_launch_args[:3]], [2064, 16, 0]
+            )
+            self.assertIsNone(stage_launch_args[3])
+
 
 class TestCuspyNative(TestCase):
     """Cuspy's native buffer-pool / v2-record-layout callbacks driven directly
