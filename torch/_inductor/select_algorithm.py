@@ -4647,7 +4647,12 @@ def create_benchmark_cache_key(
         or config.max_autotune_extern_gemm_preference > 1.0
         else 0
     )
-    return f"{cache_key}:pre_start_sleep_us={sleep_us}:near_tie_reps={reps}"
+    # only active policies add a suffix, so default keys keep hitting warm caches
+    if sleep_us > 0:
+        cache_key += f":pre_start_sleep_us={sleep_us}"
+    if reps > 0:
+        cache_key += f":near_tie_reps={reps}"
+    return cache_key
 
 
 def create_precompile_key(

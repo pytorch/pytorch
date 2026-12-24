@@ -1252,6 +1252,15 @@ class TestBenchmarkPreStartSleep(TestCase):
         self.assertEqual(len(self._iterations(events)[3:]), 3)
         self.assertEqual(result, 10.5)
 
+    def test_every_device_type_form_gets_the_sleep(self):
+        from torch._inductor import config
+
+        with config.patch(benchmark_pre_start_sleep_us=100.0, max_autotune_gemm=True):
+            for device_type in ("cuda", torch.device("cuda"), None):
+                self.assertEqual(
+                    InductorBenchmarker()._pre_start_sleep_ms(device_type, 0.0), 0.1
+                )
+
     def test_zero_disables_sleep(self):
         events, result = self._trace(0.0, estimate_ms=2.0, bench_ms=2.5)
         self.assertNotIn("sleep", [e if isinstance(e, str) else e[0] for e in events])

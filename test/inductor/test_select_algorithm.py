@@ -171,6 +171,30 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
         self.assertIsInstance(out, ShapeAsConstantBuffer)
         self.assertEqual(out.expr, sympy.Integer(2048))
 
+    def test_benchmark_cache_key_is_unchanged_by_default(self):
+        # inactive measurement policies add no suffix, so warm local caches still hit
+        defaults = {
+            "max_autotune": True,
+            "benchmark_pre_start_sleep_us": 0,
+            "max_autotune_extern_gemm_preference": 1.0,
+            "max_autotune_near_tie_rebenchmark_reps": 3,
+            "autotune_cudagraph_benchmarking_iters": 4,
+        }
+        with config.patch(autotune_cudagraph_benchmarking=False, **defaults):
+            self.assertEqual(
+                select_algorithm.create_benchmark_cache_key("inputs", "cuda", False),
+                "inputs:benchmark_policy=eager",
+            )
+        with config.patch(autotune_cudagraph_benchmarking=True, **defaults):
+            self.assertEqual(
+                select_algorithm.create_benchmark_cache_key("inputs", "cuda", False),
+                "inputs:benchmark_policy=cudagraph_auto:cudagraph_unroll=4",
+            )
+            self.assertEqual(
+                select_algorithm.create_benchmark_cache_key("inputs", "cuda", True),
+                "inputs:benchmark_policy=cudagraph_required:cudagraph_unroll=4",
+            )
+
     def test_benchmark_cache_key_includes_measurement_policy(self):
         inputs_key = "inputs"
         with config.patch(

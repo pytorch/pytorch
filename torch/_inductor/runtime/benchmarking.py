@@ -868,13 +868,15 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
             flush = buffer.zero_
         return flush, memory_warmup_iters
 
-    def _pre_start_sleep_ms(self: Self, device_type: str, estimated_ms: float) -> float:
+    def _pre_start_sleep_ms(
+        self: Self, device_type: str | torch.device | None, estimated_ms: float
+    ) -> float:
         """See config.benchmark_pre_start_sleep_us; CUDA only (untested on ROCm)."""
         sleep_us = inductor_config.benchmark_pre_start_sleep_us
         if (
             sleep_us <= 0
             or not (inductor_config.max_autotune or inductor_config.max_autotune_gemm)
-            or device_type != "cuda"
+            or _normalize_gpu_device_type(device_type) != "cuda"
             or _is_rocm_device(device_type)
         ):
             return 0.0
@@ -882,10 +884,11 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
 
     def _pre_start_sleep(self: Self, sleep_ms: float) -> None:
         if sleep_ms > 0:
-            from torch._utils_internal import max_clock_rate
-
-            # Peak clock, so the sleep is never shorter than asked for.
-            khz = max_clock_rate(torch.cuda.current_device()) * 1000
+            # The device's peak clock keeps the sleep from running short; fbcode's
+            # max_clock_rate is fixed at the A100 peak.
+            khz = torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).clock_rate
             torch.cuda._sleep(int(sleep_ms * khz))
 
     def get_event_pairs(
