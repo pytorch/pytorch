@@ -2631,8 +2631,9 @@ class TritonOverrides(OpOverrides):
     # pyrefly: ignore [bad-override]
     def log(x):
         if config.eager_numerics.use_pytorch_libdevice or utils.is_strict_cuda_triton():
-            # Strict numerics should use the backend math library entry point.
-            # On ROCm this maps to OCML and avoids Triton's generic log lowering.
+            # Use the backend math library entry point, as eager does. On ROCm
+            # (use_pytorch_libdevice only) this maps to OCML and avoids Triton's
+            # generic log lowering.
             return f"libdevice.log({x})"
         return f"tl_math.log({x})"
 
