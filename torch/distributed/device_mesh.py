@@ -763,9 +763,14 @@ else:
             """
             import hashlib
 
-            return hashlib.blake2b(
-                repr(self._hash_key()).encode(), digest_size=16
-            ).hexdigest()
+            key = self._hash_key()
+            if not torch.compiler.config.compile_on_one_rank and hasattr(
+                self, "_coordinate_on_dim"
+            ):
+                # Without compile_on_one_rank, AOTAutograd bakes this rank's
+                # coordinate into the graph (DeviceMesh._sym_get_coordinate).
+                key = (*key, self._coordinate_on_dim)
+            return hashlib.blake2b(repr(key).encode(), digest_size=16).hexdigest()
 
         def __getitem__(self, mesh_dim_names: str | tuple[str, ...]) -> "DeviceMesh":
             """
@@ -1854,6 +1859,8 @@ def _register_distributed_opaque_types():
             "_pg_registry": MemberType.INLINED,
             "_hash": MemberType.USE_REAL,
             "_create_flatten_mesh": MemberType.USE_REAL,
+            # Dynamo guards on _coordinate_on_dim directly (builder.py); keep
+            # USE_REAL so AttrSource resolves it on FakeScriptObject too.
             "_coordinate_on_dim": MemberType.USE_REAL,
             "_dim_group_names": MemberType.USE_REAL,
             "_flatten_mapping": MemberType.USE_REAL,

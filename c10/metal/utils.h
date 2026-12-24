@@ -99,14 +99,14 @@ min(T a, U b) {
 
 template <>
 inline bfloat min(bfloat a, bfloat b) {
-  return bfloat(
-      ::metal::isunordered(a, b) ? NAN : ::metal::min(float(b), float(a)));
+  const float fa = float(a), fb = float(b);
+  return ::metal::isunordered(fa, fb) ? bfloat(NAN) : (fb < fa ? b : a);
 }
 
 template <>
 inline bfloat max(bfloat a, bfloat b) {
-  return bfloat(
-      ::metal::isunordered(a, b) ? NAN : ::metal::max(float(b), float(a)));
+  const float fa = float(a), fb = float(b);
+  return ::metal::isunordered(fa, fb) ? bfloat(NAN) : (fb > fa ? b : a);
 }
 
 // Less-than that sorts NaNs last. Uses a != a instead of metal::isnan,
@@ -587,6 +587,9 @@ inline float2 sum_and_error(float a, float b) {
 // compensation (Ogita-Rump-Oishi Sum2). Overflow makes r NaN, which falls back
 // to log(hypot(1 + x, y))
 inline float2 log1p(float2 z) {
+  if (z.x == 0 && z.y == 0) {
+    return z; // Preserve signed zeros.
+  }
   const float x = z.x, y = z.y;
   const float xx = x * x, yy = y * y;
   const auto s = sum_and_error(xx, yy);

@@ -512,8 +512,8 @@ static Conv1dKernel conv1d_pick_kernel(const Tensor& input,
                                        int64_t dilation,
                                        int64_t groups) {
   using namespace mps;
-  // matmul2d on M1/M2 misreads operands whose row stride exceeds this many elements.
-  constexpr int64_t kPreApple9MppMaxStride = std::numeric_limits<uint16_t>::max();
+  // matmul2d on M1/M2 and on macOS 26.2 misreads operands whose row stride exceeds this many elements.
+  constexpr int64_t kMppMaxStride = std::numeric_limits<uint16_t>::max();
   const auto channels = input.size(1);
   const auto length = input.size(3);
   const auto channels_per_group = weight.size(1);
@@ -551,9 +551,14 @@ static Conv1dKernel conv1d_pick_kernel(const Tensor& input,
   // Largest operand row stride: input (NCL row or NLC position step) versus weight row.
   const auto operand_stride =
       std::max(nlc ? conv_stride * channels : length + padding, (merged ? kernel_size : 1) * channels_per_group);
-  if (!is_apple_family_or_newer(AppleGPUFamily::APPLE_9_PLUS) && operand_stride > kPreApple9MppMaxStride) {
+  if (!is_apple_family_or_newer(AppleGPUFamily::APPLE_9_PLUS) && operand_stride > kMppMaxStride) {
     return Conv1dKernel::Conv3d;
   }
+  TORCH_CHECK(operand_stride <= kMppMaxStride || is_macos_at_least(MacOSVersion::MACOS_26_3),
+              "conv1d on MPS would return incorrect results for this input on macOS 26.2 because of a bug in Apple's "
+              "Metal framework (matmul2d with a row stride of ",
+              operand_stride,
+              " > 65535 elements). Update to macOS 26.3 or newer to run this convolution on MPS.");
   return merged ? Conv1dKernel::MppNlcMerged : nlc ? Conv1dKernel::MppNlc : Conv1dKernel::MppNcl;
 }
 
@@ -805,7 +810,32 @@ static Tensor mps_convolution_2d_large_kernel(const Tensor& input_t,
       mtl_dispatch1DJob(computeEncoder, PSO, nThreads);
     }
   });
-  return output;
+  return output.contiguous(conv_backward_memory_format(input_t, weight_t));
+}
+
+static bool mpsgraph_depthwise_overflows(const Tensor& input,
+                                         const Tensor& weight,
+                                         IntArrayRef stride,
+                                         IntArrayRef dilation,
+                                         int64_t groups) {
+  const auto kernel_height = weight.size(2);
+  const auto kernel_width = weight.size(3);
+  const bool is_depthwise = weight.size(1) == 1 && (groups > 1 || weight.size(0) == 1);
+  const bool is_dilated = dilation[0] > 1 || dilation[1] > 1;
+  const bool has_large_stride = std::max(stride[0], stride[1]) > kMPSGraphDepthwiseMaxStride;
+  const bool has_many_taps = kernel_height * kernel_width * stride[0] * stride[1] > kMPSGraphDepthwiseMaxTaps;
+  const bool uses_untiled_kernel = is_packed_channels_last_2d(input) && groups >= kMPSGraphDepthwiseUntiledChannels;
+  if (!is_depthwise || is_dilated || has_large_stride || has_many_taps || kernel_height == 1 || uses_untiled_kernel) {
+    return false;
+  }
+  static const bool full_tile_overflows = !is_apple_family_or_newer(AppleGPUFamily::APPLE_9_PLUS);
+  const int64_t tile_element_size = weight.scalar_type() == kHalf ? sizeof(c10::Half) : sizeof(float);
+  return std::ranges::any_of(kMPSGraphDepthwiseTileOutputs, [&](const auto& outputs) {
+    const auto tile_width = outputs[0] * stride[1] + kernel_width - 1;
+    const auto tile_height = outputs[1] * stride[0] + kernel_height - 1;
+    const auto tile_bytes = tile_width * tile_height * outputs[2] * tile_element_size;
+    return full_tile_overflows ? tile_bytes >= kMPSGraphDepthwiseTileBytes : tile_bytes > kMPSGraphDepthwiseTileBytes;
+  });
 }
 
 static Tensor _mps_convolution_impl(const Tensor& input_t,
@@ -818,7 +848,9 @@ static Tensor _mps_convolution_impl(const Tensor& input_t,
                                     std::optional<IntArrayRef> input_shape,
                                     Tensor output_t = {}) {
   // MPSGraph 2D conv miscomputes the output once a filter spatial dim reaches 256; use a Metal kernel instead.
-  if (input_t.dim() == 4 && (weight_t.size(2) >= 256 || weight_t.size(3) >= 256)) {
+  const bool has_large_filter = weight_t.size(2) >= 256 || weight_t.size(3) >= 256;
+  const bool overflows = mpsgraph_depthwise_overflows(input_t, weight_t, stride, dilation, groups);
+  if (input_t.dim() == 4 && (has_large_filter || overflows)) {
     const auto outH = (input_t.size(2) + 2 * padding[0] - dilation[0] * (weight_t.size(2) - 1) - 1) / stride[0] + 1;
     const auto outW = (input_t.size(3) + 2 * padding[1] - dilation[1] * (weight_t.size(3) - 1) - 1) / stride[1] + 1;
     // Degenerate shapes fall through to the normal path's shape check.
@@ -845,7 +877,6 @@ static Tensor _mps_convolution_impl(const Tensor& input_t,
   CheckedFrom c = "mps_convolution";
   TensorArg input{input_t, "input", 1}, weight{weight_t, "weight", 2};
   checkAllSameType(c, {input, weight});
-  checkAllSameGPU(c, {input, weight});
 
   if (!output_t.defined()) {
     output_t = at::empty(input_shape.has_value()
@@ -1041,7 +1072,6 @@ static Tensor mps_convolution_backward_input(IntArrayRef input_size,
   CheckedFrom c = "mps_convolution_backward_input";
   TensorArg grad_output{grad_output_t, "grad_output", 1}, weight{weight_t, "weight", 2};
   checkAllSameType(c, {grad_output, weight});
-  checkAllSameGPU(c, {grad_output, weight});
   constexpr auto kChannelsLast = at::MemoryFormat::ChannelsLast;
   constexpr auto kChannelsLast3d = at::MemoryFormat::ChannelsLast3d;
   constexpr auto kContiguous = at::MemoryFormat::Contiguous;
@@ -1262,7 +1292,6 @@ static Tensor mps_convolution_backward_weights(IntArrayRef weight_size,
   TensorArg input{input_t, "input", 2};
 
   checkAllSameType(c, {grad_output, input});
-  checkAllSameGPU(c, {grad_output, input});
 
   auto grad_weight_t = at::empty(
       weight_size, grad_output_t.options(), allocate_grad_weight_cl ? std::optional(kChannelsLast) : std::nullopt);

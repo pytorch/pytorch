@@ -93,6 +93,30 @@ class TestFlopCounter(TestCase):
         with self.assertRaises(AssertionError):
             sdpa_flop_count(q_shape, k_bad, v_bad)
 
+    def test_sdpa_flop_count_batch_dims(self):
+        """Leading batch dims may be any number (or none) and broadcast."""
+        flat = sdpa_flop_count((6, 4, 32, 64), (6, 4, 16, 64), (6, 4, 16, 64))
+        self.assertEqual(
+            sdpa_flop_count((2, 3, 4, 32, 64), (2, 3, 4, 16, 64), (2, 3, 4, 16, 64)),
+            flat,
+        )
+        self.assertEqual(
+            sdpa_flop_count((2, 1, 4, 32, 64), (1, 3, 4, 16, 64), (1, 3, 4, 16, 64)),
+            flat,
+        )
+        self.assertEqual(
+            sdpa_flop_count((4, 32, 64), (4, 16, 64), (4, 16, 64)) * 6, flat
+        )
+        grad = (2, 3, 4, 32, 64)
+        self.assertEqual(
+            sdpa_backward_flop_count(
+                grad, (2, 1, 4, 32, 64), (1, 3, 4, 16, 64), (1, 3, 4, 16, 64)
+            ),
+            sdpa_backward_flop_count(
+                (6, 4, 32, 64), (6, 4, 32, 64), (6, 4, 16, 64), (6, 4, 16, 64)
+            ),
+        )
+
     def test_flop_counter_variety(self):
         mod = torch.nn.Linear(9, 10)
         with FlopCounterMode() as mode:
@@ -351,6 +375,50 @@ class TestFlopCounter(TestCase):
         self.assertEqual(
             int(get_total_flops(mode)), expected_forward + expected_backward
         )
+
+    @parametrize(
+        "batch_size", [subtest(None, name="unbatched"), subtest(2, name="batched")]
+    )
+    def test_sdpa_overrideable_flops(self, batch_size):
+        """The overrideable fused attention op takes (H, S, D) or (B, H, S, D)."""
+        H_Q, H_KV, S, D = 32, 8, 128, 64
+        batch = () if batch_size is None else (batch_size,)
+        q = torch.randn(*batch, H_Q, S, D, device="meta", dtype=torch.float16)
+        k = torch.randn(*batch, H_KV, S, D, device="meta", dtype=torch.float16)
+        v = torch.randn(*batch, H_KV, S, D, device="meta", dtype=torch.float16)
+        b = 1 if batch_size is None else batch_size
+        q_shape, kv_shape = (b, H_Q, S, D), (b, H_KV, S, D)
+
+        with FlopCounterMode() as mode:
+            fwd = torch.ops.aten._scaled_dot_product_fused_attention_overrideable(
+                q, k, v, None, 0.0, True, False
+            )
+        out, lse, cu_q, cu_k, max_q, max_k, seed, offset, _ = fwd
+        expected = sdpa_flop_count(q_shape, kv_shape, kv_shape)
+        self.assertEqual(int(get_total_flops(mode)), expected)
+
+        bias = torch.empty(0, device="meta", dtype=torch.float16)
+        with FlopCounterMode() as mode:
+            torch.ops.aten._scaled_dot_product_fused_attention_overrideable_backward(
+                torch.empty_like(out),
+                q,
+                k,
+                v,
+                bias,
+                [True, True, True, False],
+                out,
+                lse,
+                cu_q,
+                cu_k,
+                max_q,
+                max_k,
+                0.0,
+                True,
+                seed,
+                offset,
+            )
+        expected = sdpa_backward_flop_count(q_shape, q_shape, kv_shape, kv_shape)
+        self.assertEqual(int(get_total_flops(mode)), expected)
 
     def test_flash_attention_forward_flop_layout(self):
         B, S, H, D = 2, 128, 8, 64
@@ -863,7 +931,6 @@ class TestFlopCounterDevice(TestCase):
         self.assertExpectedInline(get_total_flops(mode), """860160""")
 
     @requires_capabilities(Capability.attention.flash_attention)
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5522")
     def test_sdpa_gqa(self, device):
         """Test flop counting for grouped-query attention (GQA)."""
         batch_size = 2

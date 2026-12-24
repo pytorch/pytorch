@@ -3,6 +3,7 @@
 
 import itertools
 import math
+import unittest
 from collections.abc import Sequence
 from contextlib import nullcontext
 from typing import Any
@@ -19,8 +20,13 @@ from torch.distributed._local_tensor import (
 )
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DeviceMesh, distribute_tensor, DTensor
-from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
+from torch.distributed.tensor._dtensor_spec import (
+    DTensorSpec,
+    ShardOrderEntry,
+    TensorMeta,
+)
 from torch.distributed.tensor._ops.utils import (
+    has_empty_shard,
     is_tensor_evenly_shardable,
     is_tensor_shardable,
 )
@@ -2267,6 +2273,93 @@ class TestIsTensorShardable(LocalTensorTestBase):
         spec = self._create_spec((4, 2), [_StridedShard(0, split_factor=3), Shard(0)])
         # not evenly shardable now because of the split_factor
         self.assertFalse(is_tensor_evenly_shardable([16, 8], spec))
+
+    def test_has_empty_shard(self):
+        def spec(mesh_shape, placements, shape):
+            meta = TensorMeta(torch.Size(shape), (shape[1], 1), torch.float32)
+            mesh = init_device_mesh("cpu", mesh_shape)
+            return DTensorSpec(mesh, tuple(placements), tensor_meta=meta)
+
+        # torch.chunk splits 9 rows on 4 ranks into 3, 3, 3, 0. On a (2, 4) mesh,
+        # 17 rows split into 9 and 8 on mesh dim 0, and only the first rank's 9
+        # rows leave an empty shard on mesh dim 1, so every size must be checked.
+        self.assertTrue(has_empty_shard(spec((4,), [Shard(0)], (9, 4))))
+        self.assertFalse(has_empty_shard(spec((4,), [Shard(0)], (7, 4))))
+        self.assertFalse(has_empty_shard(spec((4,), [Shard(0)], (9, 4)), [1]))
+        self.assertTrue(has_empty_shard(spec((2, 4), [Shard(0), Shard(0)], (17, 4))))
+
+        def empty_dims(dt):
+            local_shapes = [t.shape for t in dt.to_local()._local_tensors.values()]
+            return [any(shape[d] == 0 for shape in local_shapes) for d in range(2)]
+
+        def helper(dt):
+            return [has_empty_shard(dt._spec, [d]) for d in range(2)]
+
+        # Compare with the local shards DTensor creates, by distribute_tensor, by
+        # redistributing a replicated tensor, and in an explicit shard order.
+        # Dims sharded by a _StridedShard are never reported, since their local
+        # layout depends on how the DTensor was built.
+        order = (ShardOrderEntry(tensor_dim=0, mesh_dims=(1, 0)),)
+        with LocalTensorMode(frozenset(range(self.world_size))):
+            for mesh_shape, placements in [
+                ((4, 2), [Shard(0), Shard(0)]),
+                ((2, 4), [Shard(1), Shard(0)]),
+                ((4, 2), [_StridedShard(0, split_factor=2), Shard(0)]),
+                ((2, 4), [_StridedShard(0, split_factor=4), Shard(0)]),
+            ]:
+                mesh = init_device_mesh("cpu", mesh_shape)
+                strided = isinstance(placements[0], _StridedShard)
+                for rows in range(20):
+                    msg = f"{rows} rows, {placements} on {mesh_shape}"
+                    x = torch.arange(rows * 3.0).reshape(rows, 3)
+                    replicated = distribute_tensor(x, mesh, [Replicate(), Replicate()])
+                    for dt in (
+                        distribute_tensor(x, mesh, placements, src_data_rank=None),
+                        replicated.redistribute(placements=placements),
+                    ):
+                        expected = [False, False] if strided else empty_dims(dt)
+                        self.assertEqual(helper(dt), expected, msg=msg)
+                    if placements == [Shard(0), Shard(0)]:
+                        dt = _distribute_tensor(x, mesh, placements, shard_order=order)
+                        msg = f"{msg} in {order}"
+                        self.assertEqual(helper(dt), empty_dims(dt), msg=msg)
+
+    def test_max_min_on_ambiguous_strided_shard(self):
+        # Built directly, 17 rows on a (4, 2) mesh with these placements leave no
+        # rank empty, although the shard order redistribution decodes would. The
+        # reductions without identity keep reducing each shard locally there.
+        with LocalTensorMode(frozenset(range(self.world_size))):
+            mesh = init_device_mesh("cpu", (4, 2))
+            x = torch.arange(17 * 3.0).reshape(17, 3)
+            placements = [_StridedShard(0, split_factor=2), Shard(0)]
+            dt = distribute_tensor(x, mesh, placements, src_data_rank=None)
+            fns = [torch.max, torch.min, torch.amax]
+            for fn in fns:
+                with CommDebugMode() as comm_mode:
+                    out = fn(dt)
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                self.assertEqual(out.full_tensor(), fn(x))
+
+    @unittest.expectedFailure
+    def test_max_with_empty_rank_on_strided_shard(self):
+        # Known gap: these layouts leave a rank empty, but where depends on how
+        # they were built, and gathering them can lose elements: 25 elements on
+        # (4, 3) and 4 on (2, 3), whose split factor encodes no shard order. Dims
+        # sharded by a _StridedShard are not checked, so the empty rank raises
+        # (on a real backend the other ranks then hang) instead of returning max.
+        for mesh_shape, size, split_factor in [((4, 3), 25, 3), ((2, 3), 4, 2)]:
+            world_size = mesh_shape[0] * mesh_shape[1]
+            dist.destroy_process_group()
+            dist.init_process_group("fake", rank=0, world_size=world_size)
+            with LocalTensorMode(frozenset(range(world_size))):
+                mesh = init_device_mesh("cpu", mesh_shape)
+                x = torch.arange(float(size))
+                placements = [_StridedShard(0, split_factor=split_factor), Shard(0)]
+                direct = distribute_tensor(x, mesh, placements, src_data_rank=None)
+                replicated = distribute_tensor(x, mesh, [Replicate(), Replicate()])
+                for dt in (direct, replicated.redistribute(placements=placements)):
+                    for fn in (torch.max, torch.amax):
+                        self.assertEqual(fn(dt).full_tensor(), fn(x))
 
 
 UtilTestWithLocalTensor = create_local_tensor_test_class(
