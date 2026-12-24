@@ -90,8 +90,11 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         with torch._dynamo.optimize_assert(counter, dynamic=False):
             first = fn(frozendict(x=x, unused=2))
             second = fn(frozendict(x=x, unused=3))
+            self.assertEqual(counter.frame_count, 1)
+            third = fn(frozendict(x=x.double(), unused=3))
         self.assertEqual((first, second), (x + 1, x + 1))
-        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(third, x.double() + 1)
+        self.assertEqual(counter.frame_count, 2)
 
     @torch._dynamo.config.patch(raise_on_ctx_manager_usage=False)
     def test_tensor_in_frame_skips_user_hooks(self):
