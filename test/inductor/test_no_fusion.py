@@ -89,11 +89,14 @@ class NoFusionTests(TestCase):
                 _, codes = run_and_get_code(torch.compile(fn), *args)
             return sum(code.count("@triton.jit") for code in codes)
 
-        fused = num_kernels()
+        # Fuse the epilogue without a benchmark comparison, so the baseline
+        # doesn't depend on which kernel benchmarks faster.
+        with config.patch(benchmark_template_fusion=False):
+            fused = num_kernels()
         with config.patch(no_fusion=True):
             unfused = num_kernels()
         # The template kernel computes the bias add and the relu as its
-        # epilogue by default; with no_fusion they are separate kernels.
+        # epilogue without no_fusion; with no_fusion they are separate kernels.
         self.assertEqual(fused, 1)
         self.assertEqual(unfused, 3)
 
