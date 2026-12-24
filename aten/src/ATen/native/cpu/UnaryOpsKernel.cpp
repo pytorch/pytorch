@@ -389,28 +389,18 @@ static void cosh_kernel(TensorIteratorBase& iter) {
 }
 
 static void acosh_kernel(TensorIteratorBase& iter) {
-#if defined(AT_VEC_CUSTOM_MATH) && defined(FBCODE_CAFFE2)
-    // Only Vectorized<float> is backed by the custom math library; complex has
-    // no acosh() member at all, so every other dtype stays on the scalar path.
-    if (iter.dtype() == kFloat) {
-      cpu_kernel_vec(
-        iter,
-        [=](float a) -> float { return std::acosh(a); },
-        [=](Vectorized<float> self_vec){return self_vec.acosh();});
-    } else {
-      AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND2(kBFloat16, kHalf, iter.dtype(), "acosh_cpu", [&]() {
-        cpu_kernel(
-          iter,
-          [=](scalar_t a) -> scalar_t { return std::acosh(a); });
-      });
-    }
-#else
+  if (iter.dtype() == kFloat) {
+    cpu_kernel_vec(
+      iter,
+      [=](float a) -> float { return std::acosh(a); },
+      [=](Vectorized<float> self_vec) { return self_vec.acosh(); });
+  } else {
     AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND2(kBFloat16, kHalf, iter.dtype(), "acosh_cpu", [&]() {
       cpu_kernel(
         iter,
         [=](scalar_t a) -> scalar_t { return std::acosh(a); });
     });
-#endif
+  }
 }
 
 static void asinh_kernel(TensorIteratorBase& iter) {
@@ -893,8 +883,9 @@ ALSO_REGISTER_AVX512_DISPATCH(sinh_stub, &CPU_CAPABILITY::sinh_kernel)
 ALSO_REGISTER_AVX512_DISPATCH(cosh_stub, &CPU_CAPABILITY::cosh_kernel)
 ALSO_REGISTER_AVX512_DISPATCH(atanh_stub, &CPU_CAPABILITY::atanh_kernel)
 
+ALSO_REGISTER_AVX512_DISPATCH(acosh_stub, &CPU_CAPABILITY::acosh_kernel)
+
 // Might enable AVX512 dispatch after enabling explicit vectorization for them
-REGISTER_DISPATCH(acosh_stub, &CPU_CAPABILITY::acosh_kernel)
 REGISTER_DISPATCH(asinh_stub, &CPU_CAPABILITY::asinh_kernel)
 REGISTER_DISPATCH(digamma_stub, &CPU_CAPABILITY::digamma_kernel)
 REGISTER_DISPATCH(trigamma_stub, &CPU_CAPABILITY::trigamma_kernel)
