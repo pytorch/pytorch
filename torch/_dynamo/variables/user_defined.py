@@ -5793,6 +5793,7 @@ class DefaultDictVariable(ConstDictVariable):
             raise AssertionError(
                 f"Expected ConstDictVariable, got {type(left)}: {left}"
             )
+        left.mark_keys_copied()
         items = left.items
 
         new = tx.output.side_effects.track_new_user_defined_object(
