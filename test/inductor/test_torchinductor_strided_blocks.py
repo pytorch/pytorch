@@ -970,6 +970,9 @@ class CommonTemplate:
             (False, 1),  # We can't infer that the load is a power of 2.
         ],
     )
+    # Counts the kernels of one compile, and dual_index_dtype_kernels adds an int64
+    # version; test_dual_index_dtype_kernels_block_pointers covers it.
+    @config.patch(dual_index_dtype_kernels=False)
     def test_dynamic_shapes_pointwise(self, nd_tiling: bool, num_block_pointers: int):
         """
         Test a pointwise kernel with dynamic shapes.
@@ -996,6 +999,9 @@ class CommonTemplate:
             (False, 0),  # We can't infer that the load is a power of 2.
         ],
     )
+    # Counts the kernels of one compile, and dual_index_dtype_kernels adds an int64
+    # version; test_dual_index_dtype_kernels_block_pointers covers it.
+    @config.patch(dual_index_dtype_kernels=False)
     def test_dynamic_shapes_reduction(self, with_tiling: bool, num_block_pointers: int):
         """
         Test a reduction kernel with dynamic shapes.
@@ -1689,6 +1695,10 @@ class CommonTemplate:
 
     @torch._dynamo.config.patch({"capture_scalar_outputs": True})
     @parametrize("num_tile_candidates", (1, 2))
+    # Counts the kernels and block pointers of one compile. Unbacked sizes make the
+    # kernel int64, and dual_index_dtype_kernels adds an int32 version, which can
+    # use block pointers.
+    @config.patch(dual_index_dtype_kernels=False)
     def test_unbacked_size_on_non_contig_dim(self, num_tile_candidates: int):
         # NUM_REPEAT should determine # of candidate_tilings.
         NUM_REPEAT = 2 if num_tile_candidates == 2 else 8
@@ -2217,6 +2227,9 @@ class CommonTemplate:
         self.assertNotIn("tl.make_block_ptr", joined)
 
     @_grid_split_reduction_test
+    # Counts the kernels of one compile, and dual_index_dtype_kernels adds an int64
+    # version; test_dual_index_dtype_kernels_block_pointers covers it.
+    @config.patch(dual_index_dtype_kernels=False)
     def test_grid_split_reduction_dynamic_shape(self):
         x = torch.randn(8, 100003, device=self.device)
         torch._dynamo.mark_dynamic(x, 1)
@@ -2561,6 +2574,39 @@ class GridSplitFeatureTest(InductorTestCase):
 @instantiate_parametrized_tests
 class TritonBlockPointerTestGPU(BlockDescriptorTestBase):
     device = GPU_TYPE
+
+    def test_dual_index_dtype_kernels_block_pointers(self):
+        """With dual_index_dtype_kernels, a dynamic-shape kernel gets an int32 version,
+        which uses the same block pointers as the kernel generated without
+        dual_index_dtype_kernels, and an int64 version, which uses none: Inductor only
+        uses block pointers when the index dtype is int32, a workaround for
+        triton#2821."""
+        x = self._discontiguous_tensor((4, 8), self.device)
+        y = self._discontiguous_tensor((4, 8), self.device)
+
+        def compile_code(dual: bool) -> str:
+            torch._dynamo.reset()
+            with config.patch(
+                {"dual_index_dtype_kernels": dual, "triton.prefer_nd_tiling": False}
+            ):
+                compiled = torch.compile(torch.div, dynamic=True)
+                result, (code,) = run_and_get_code(compiled, x, y)
+            self.assertEqual(result, torch.div(x, y))
+            return code
+
+        flag_off = compile_code(False).count("tl.make_block_ptr")
+        self.assertGreater(flag_off, 0)
+        # Each kernel's source, from its `def` to the next top-level line.
+        kernel_sources = re.findall(
+            r"def (triton_\w+_i(?:32|64)_\d+)\((.*?)(?=\n\S|\Z)",
+            compile_code(True),
+            flags=re.DOTALL,
+        )
+        counts = sorted(
+            ("i64" if "_i64_" in name else "i32", source.count("tl.make_block_ptr"))
+            for name, source in kernel_sources
+        )
+        self.assertEqual(counts, [("i32", flag_off), ("i64", 0)])
 
     def test_as_strided_with_storage_offset(self):
         def fn(x):

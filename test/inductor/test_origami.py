@@ -1026,6 +1026,114 @@ class TestOrigami(TestCase):
                             max_autotune_runtime_ms * PERF_SLOWDOWN_TOLERANCE,
                         )
 
+    def test_origami_topk_dedups_duplicate_pool_entries(self):
+        """The pool holds several entries per (tile, occupancy) differing
+        only in fields the perf model ignores, so a raw top-K re-returned
+        identical configs (#208663). Selection must hand top-K a pool deduped
+        by (tile, occupancy), and every distinct pick must reach autotune as
+        one kernel carrying its own occupancy (waves_per_eu) -- through
+        _filter_configs and the origami_params lookup, not just out of the
+        selection call. Equal dedup keys must also score equally despite
+        other fields, so dropping duplicates is lossless."""
+        patch_config = self._origami_default_config(ORIGAMI_TOPK_VALUES[1])
+        # Capture the real functions before patching: a wrapper reading the
+        # patched attribute recurses (RecursionError is an _ORIGAMI_ERROR).
+        real_topk = origami.select_topk_configs
+        real_configs_fn = triton_heuristics._origami_configs
+        real_triton_config = triton_heuristics.BaseConfigHeuristic.triton_config
+        # Other config generators also call triton_config; only calls with
+        # exactly the yield site's kwargs are this test's subject. If the
+        # yield site changes shape, emitted goes empty and the comparisons
+        # below fail loudly.
+        origami_keys = {  # exactly the Origami yield site's kwarg set
+            "num_stages",
+            "num_warps",
+            "BLOCK_M",
+            "BLOCK_N",
+            "BLOCK_K",
+            "GROUP_M",
+            "waves_per_eu",
+        }
+        topk_calls: list = []
+        raw_pools: list = []
+        emitted: list = []
+
+        def spy_topk(*args, **kwargs):
+            out = real_topk(*args, **kwargs)
+            topk_calls.append((args[0], args[1], list(args[2]), list(out)))
+            return out
+
+        def spy_configs(selector):
+            cfgs = real_configs_fn(selector)
+            raw_pools.append(list(cfgs))
+            return cfgs
+
+        def spy_triton_config(self_, **kwargs):
+            if set(kwargs) == origami_keys:
+                emitted.append(kwargs)
+            return real_triton_config(self_, **kwargs)
+
+        fn, args = self._make_fn_and_inputs("mm", 512)
+        fn(*args)
+        torch._dynamo.reset()
+        with (
+            fresh_cache(),
+            config.patch(patch_config),
+            mock.patch("origami.select_topk_configs", side_effect=spy_topk),
+            mock.patch.object(
+                triton_heuristics, "_origami_configs", side_effect=spy_configs
+            ),
+            mock.patch.object(
+                triton_heuristics.BaseConfigHeuristic,
+                "triton_config",
+                autospec=True,
+                side_effect=spy_triton_config,
+            ),
+        ):
+            torch.compile(fn, dynamic=False)(*args)
+
+        self.assertEqual(len(topk_calls), 1, "one mm compiles one selection")
+        problem, hardware, pool, results = topk_calls[0]
+
+        # Pool deduped by (tile, occupancy). Vacuous on archs whose pool has
+        # no duplicates (non-MFMA since #208214); the checks below still run.
+        pool_keys = [(c.mt.m, c.mt.n, c.mt.k, c.occupancy) for c in pool]
+        self.assertEqual(len(pool_keys), len(set(pool_keys)))
+
+        # Every distinct (tile, occupancy) pick reached autotune as exactly
+        # one kernel carrying its own waves_per_eu, after filtering and the
+        # origami_params lookup: nothing dropped, overwritten (last-wins), or
+        # duplicated. Filters may in principle drop configs, so this pins the
+        # current in-tree filters, which only rewrite num_stages in place.
+        picks = {
+            (r.config.mt.m, r.config.mt.n, r.config.mt.k, r.config.occupancy)
+            for r in results
+        }
+        self.assertGreater(len(picks), 1, "top-K picked one variant; test vacuous")
+        kernels = {
+            (k["BLOCK_M"], k["BLOCK_N"], k["BLOCK_K"], k["waves_per_eu"])
+            for k in emitted
+        }
+        self.assertEqual(kernels, picks)
+        self.assertEqual(len(emitted), len(picks), f"repeat kernels: {emitted}")
+
+        # Dedup-losslessness pin: score the whole raw pool once and require
+        # equal latencies within every (tile, occupancy) group -- including
+        # the duplicates production drops. Equal-key divergence means the
+        # dedup key became lossy and must widen.
+        groups: dict = {}
+        for r in real_topk(problem, hardware, raw_pools[0], len(raw_pools[0])):
+            key = (r.config.mt.m, r.config.mt.n, r.config.mt.k, r.config.occupancy)
+            groups.setdefault(key, []).append(r.latency)
+        for group in groups.values():
+            top = max(group)
+            self.assertLessEqual(
+                top - min(group),
+                max(top, 1.0) * 1e-6,
+                "rocm-origami scored duplicate (tile, occupancy) entries "
+                "differently: the (tile, occupancy) dedup key is now lossy",
+            )
+
     def test_origami_topk_edge_cases(self):
         """Test edge cases for origami_topk parameter.
 
