@@ -287,6 +287,7 @@ def out_wrapper(
         sig = inspect.signature(fn)
         factory_kwargs = ("device", "dtype")
         is_factory_fn = all(p in sig.parameters for p in factory_kwargs)
+        first_param = next(iter(sig.parameters), "")
 
         @wraps(fn)
         def _fn(*args: _P.args, **kwargs: _P.kwargs):
@@ -297,9 +298,10 @@ def out_wrapper(
                     if k not in kwargs:
                         kwargs[k] = out_attr
 
-            first_arg = args[0] if args else kwargs.get(next(iter(sig.parameters), ""))
+            first_arg = args[0] if args else kwargs.get(first_param)
             defer_copy_devices = (
-                not is_factory_fn
+                out is not None
+                and not is_factory_fn
                 and isinstance(first_arg, TensorLike)
                 and is_cpu_scalar(first_arg)
                 and any(
