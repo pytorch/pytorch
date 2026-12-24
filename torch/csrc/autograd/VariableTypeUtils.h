@@ -229,7 +229,8 @@ inline at::Tensor as_view(
           std::nullopt,
           /*shared_view_info*/ true,
           creation_meta,
-          allow_tensor_metadata_change);
+          allow_tensor_metadata_change,
+          diff_view_meta);
     } else {
       return make_variable_differentiable_view(
           tensor,
@@ -284,7 +285,8 @@ inline at::Tensor as_view(
         std::move(new_fw_info),
         /*shared_view_info*/ false,
         creation_meta,
-        allow_tensor_metadata_change);
+        allow_tensor_metadata_change,
+        diff_view_meta);
   } else {
     return make_variable_non_differentiable_view(
         base, tensor, allow_tensor_metadata_change);

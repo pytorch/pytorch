@@ -61,6 +61,7 @@ from ..exc import (
     unimplemented,
     Unsupported,
 )
+from ..guards import strip_local_scope
 from ..source import AttrSource, DictGetItemSource
 from ..utils import (
     proxy_args_kwargs,
@@ -4266,7 +4267,21 @@ def _guard_flex_gemm_constant(vt: VariableTracker) -> Any:
     """Specialize static metadata and guard nested option key sets."""
     vt = vt.realize()
     if isinstance(vt, ConstDictVariable):
-        vt.install_dict_keys_match_guard()
+        name = strip_local_scope(vt.source.name) if vt.source else "dict"
+        option_role = (
+            "a nested option mapping"
+            if isinstance(vt.source, DictGetItemSource)
+            else "the FlexGEMM kernel_options mapping"
+        )
+        vt.install_dict_keys_match_guard(
+            recompile_hint=(
+                f"`{name}` ({option_role}) became static "
+                "kernel-option metadata while tracing, including option names in "
+                "nested dictionaries. A newly added option name would otherwise "
+                "be omitted from the specialization. Keep the same option keys, "
+                "including nested option keys."
+            )
+        )
         return {
             key.vt.as_python_constant(): _guard_flex_gemm_constant(value)
             for key, value in vt.items.items()
@@ -4972,6 +4987,7 @@ class FlexAttentionBackwardHighOrderVariable(TorchHigherOrderOperatorVariable):
 
         if len(args) != 14:
             return self._call_function_fallback(tx, args, kwargs)
+        grad_dtype = kwargs.get("grad_dtype", ConstantVariable.create(None))
 
         (
             query,
@@ -5036,7 +5052,9 @@ class FlexAttentionBackwardHighOrderVariable(TorchHigherOrderOperatorVariable):
             scale,
             kernel_options,
         ]
-        inp_args, _ = proxy_args_kwargs(proxied_args, {})
+        inp_args, inp_kwargs = proxy_args_kwargs(
+            proxied_args, {"grad_dtype": grad_dtype}
+        )
         proxied_score_mod_other_buffers = tuple(
             self.to_proxy(tx, arg) for arg in score_mod_other_buffers.items
         )
@@ -5081,7 +5099,7 @@ class FlexAttentionBackwardHighOrderVariable(TorchHigherOrderOperatorVariable):
                         proxied_score_mod_other_buffers + fw_graph_lifted_args,
                         proxied_mask_mod_other_buffers + mask_fn_lifted_args,
                     ),
-                    kwargs={},
+                    kwargs=inp_kwargs,
                 ),
                 example_value=None,
             )
@@ -5099,6 +5117,20 @@ class FlexAttentionBackwardHighOrderVariable(TorchHigherOrderOperatorVariable):
             p_args = tuple(self.to_proxy(tx, arg) for arg in args)
             p_kwargs = {key: self.to_proxy(tx, arg) for key, arg in kwargs.items()}
         except (NotImplementedError, Unsupported) as err:
+            joint_graph = args[8] if len(args) > 8 else kwargs.get("joint_graph")
+            # Users can't act on this warning when compiled autograd makes the call
+            if (
+                joint_graph is not None
+                and not joint_graph.is_constant_none()
+                and not torch._dynamo.compiled_autograd.in_compiled_autograd_region
+            ):
+                torch._dynamo.utils.warn_once(
+                    "torch.compile graph-breaks on flex_attention_backward with a precomputed joint_graph "
+                    "and runs it eagerly with an unfused implementation that materializes the full scores "
+                    "matrix. Pass None positionally for joint_graph, with all 14 positional arguments "
+                    "(including the trailing buffer tuples), so torch.compile can derive the joint graph "
+                    "(and, with the inductor backend, generate a fused kernel)."
+                )
             unimplemented(
                 gb_type="failed to handle argument for FlexAttentionBackward HOP",
                 context=f"args: {args}, kwargs: {kwargs}",
@@ -5238,6 +5270,8 @@ class FlexAttentionHigherOrderVariable(TorchHigherOrderOperatorVariable):
     ) -> VariableTracker:
         from .builder import wrap_fx_proxy
 
+        kwargs = dict(kwargs)
+        out_dtype = kwargs.pop("out_dtype", ConstantVariable.create(None))
         (
             query,
             key,
@@ -5274,7 +5308,7 @@ class FlexAttentionHigherOrderVariable(TorchHigherOrderOperatorVariable):
         # Store the invocation as a call
         # Norm_kwargs contains the score_function and we don't want to proxy this because
         # Proxying user defined functions is not supported.
-        inp_args, _ = proxy_args_kwargs(proxied_args, {})
+        inp_args, inp_kwargs = proxy_args_kwargs(proxied_args, {"out_dtype": out_dtype})
 
         # Compose the ordered HOO args:
         # - inp_args: [query, key, value, block_mask, scale, kernel_options]
@@ -5297,7 +5331,7 @@ class FlexAttentionHigherOrderVariable(TorchHigherOrderOperatorVariable):
                         score_mod_lifted_args,
                         mask_fn_lifted_args,
                     ),
-                    kwargs={},
+                    kwargs=inp_kwargs,
                 ),
                 example_value=None,
             )
@@ -6080,10 +6114,10 @@ class AutogradFunctionApplyVariable(VariableTracker):
         #     .....
         #     return ((a, b, out), (a,))
         # bwd_graph():
-        #     %unused_0 : [num_users=0] = placeholder[target=unused_0]
-        #     %unused_1 : [num_users=0] = placeholder[target=unused_1]
-        #     %grad_b : [num_users=2] = placeholder[target=grad_b]
-        #     %a : [num_users=1] = placeholder[target=a]
+        #     %grad_a : [num_users=0] = placeholder[target=grad_a]
+        #     %grad_b : [num_users=0] = placeholder[target=grad_b]
+        #     %grad_out : [num_users=2] = placeholder[target=grad_out]
+        #     %intermediate_a : [num_users=1] = placeholder[target=intermediate_a]
         #     .....
         #     return (mul, mul_2)
         #
@@ -6097,8 +6131,9 @@ class AutogradFunctionApplyVariable(VariableTracker):
         #   2) The backward graph input signature is rewritten to:
         #           (*grads_for_existing_outputs, *saved_tensors)
         #      This ensures the counts and ordering match the new fwd_graph
-        #      output structure. Placeholders corresponding to tensors whose
-        #      gradients are unused (e.g., `a`, `b`) appear as `%unused_*`.
+        #      output structure. Each gradient is named grad_<fwd output> and
+        #      each saved tensor intermediate_<its bwd placeholder name>, so
+        #      `%grad_a` and `%grad_b` are the (unused) gradients for `a` and `b`.
         #
         # This alignment ensures that the synthesized autograd.Function follows
         # PyTorch’s forward/backward calling convention and that all required
@@ -6151,10 +6186,11 @@ class AutogradFunctionApplyVariable(VariableTracker):
         # Once we identify these saved tensors, we must also locate their
         # corresponding forward-graph proxies so that the forward graph can return
         # these tensors as part of its output signature.
+        saved_bwd_graph_inputs: list[torch.fx.Node] = []
         extra_fwd_output_nodes = []
         for fwd_proxy, bwd_inner_proxy in bwd_freevars.items():
             # For backward, its easy, just get the node from bwd_inner_proxy
-            rewired_bwd_graph_inputs.append(bwd_inner_proxy.node)
+            saved_bwd_graph_inputs.append(bwd_inner_proxy.node)
 
             # For the fwd_proxy, it could be a proxy from the outer graph, or it
             # could be an intermediate.
@@ -6178,18 +6214,22 @@ class AutogradFunctionApplyVariable(VariableTracker):
         fwd_graph.output(new_fwd_graph_outputs)
         fwd_graph.lint()
 
-        # Now lets change the bwd graph.
+        # Now lets change the bwd graph. Gradients are named grad_<fwd output>
+        # and saved tensors intermediate_<bwd placeholder name>.
         new_graph = torch.fx.Graph()
         env = {}
 
-        count = itertools.count()
-
-        for node in rewired_bwd_graph_inputs:
-            if node is None:
-                new_node = new_graph.placeholder(f"unused_{next(count)}")
-            else:
-                new_node = new_graph.placeholder(node.name)
+        for fwd_output_node, node in zip(
+            fwd_output_nodes, rewired_bwd_graph_inputs, strict=True
+        ):
+            new_node = new_graph.placeholder(f"grad_{fwd_output_node.name}")
+            if node is not None:
                 new_node.meta = copy.copy(node.meta)
+                env[node] = new_node
+
+        for node in saved_bwd_graph_inputs:
+            new_node = new_graph.placeholder(f"intermediate_{node.name}")
+            new_node.meta = copy.copy(node.meta)
             env[node] = new_node
 
         for node in bwd_graph.nodes:
