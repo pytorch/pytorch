@@ -43,6 +43,7 @@ from torch._guards import (
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class_obj
 from torch._logging import getArtifactLogger, trace_structured
+from torch._logging._internal import trace_log
 from torch._subclasses.fake_tensor import is_fake_tensor
 from torch._subclasses.meta_utils import is_sparse_any
 from torch.fx.experimental._backward_state import BackwardState
@@ -64,6 +65,7 @@ from .. import config
 from .aot_autograd_result import GenericAOTAutogradResult, serialize_graph_module
 from .autograd_cache import (
     AOTAutogradCache,
+    check_bundled_output_code,
     should_bundle_autograd_cache,
     should_use_remote_autograd_cache,
 )
@@ -2144,6 +2146,11 @@ def maybe_inline_graph_saved_tensors_hooks(
     bw_module.recompile()
 
 
+def _needs_graph_str(aot_config: AOTConfig) -> bool:
+    """Whether a graph's code is logged now, or cached to be logged on a cache hit."""
+    return bool(trace_log.handlers) or aot_config.cache_info is not None
+
+
 def _log_joint_graph(
     fx_g: torch.fx.GraphModule,
     aot_config: AOTConfig,
@@ -2165,12 +2172,13 @@ def _log_joint_graph(
                 colored=True,
             ),
         )
-        joint_graph_str = fx_g.print_readable(
-            print_output=False,
-            include_stride=True,
-            include_device=True,
-            expanded_def=True,
-        )
+        if _needs_graph_str(aot_config):
+            joint_graph_str = fx_g.print_readable(
+                print_output=False,
+                include_stride=True,
+                include_device=True,
+                expanded_def=True,
+            )
         trace_structured(
             "aot_joint_graph",
             payload_fn=lambda: joint_graph_str,
@@ -2229,18 +2237,19 @@ def _log_fw_bw_graphs(
                 colored=True,
             ),
         )
-        fw_module_str = fw_module.print_readable(
-            print_output=False,
-            include_stride=True,
-            include_device=True,
-            expanded_def=True,
-        )
-        bw_module_str = bw_module.print_readable(
-            print_output=False,
-            include_stride=True,
-            include_device=True,
-            expanded_def=True,
-        )
+        if _needs_graph_str(aot_config):
+            fw_module_str = fw_module.print_readable(
+                print_output=False,
+                include_stride=True,
+                include_device=True,
+                expanded_def=True,
+            )
+            bw_module_str = bw_module.print_readable(
+                print_output=False,
+                include_stride=True,
+                include_device=True,
+                expanded_def=True,
+            )
 
         trace_structured(
             "artifact",
@@ -2850,6 +2859,7 @@ def _aot_stage2b_bw_compile(
             # Outside the try: a wrapper raising is a consumer bug, not a
             # backward-lowering failure, and must not be reported as one.
             if compiled_bw_func is not None:
+                check_bundled_output_code(compiled_bw_func, aot_config)
                 compiled_bw_func = maybe_wrap_compiled_graph(
                     compiled_bw_func, "backward", graph_name=graph_name
                 )
@@ -3271,6 +3281,7 @@ def _aot_stage2b_compile_forward_or_inference(
         ):
             # pyrefly: ignore[not-callable]
             compiled_fw_func = compiler(fw_module, adjusted_flat_args)
+        check_bundled_output_code(compiled_fw_func, aot_config)
         compiled_fw_func = maybe_wrap_compiled_graph(
             compiled_fw_func,
             "inference" if is_inference else "forward",

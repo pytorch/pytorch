@@ -1,4 +1,6 @@
 # Owner(s): ["module: dynamo"]
+import sys
+import types
 import unittest
 from unittest import mock
 
@@ -134,8 +136,8 @@ class ProtobufTests(TestCase):
                 self.assertEqual(compiled(x + 1, descriptor, name), x + 1 + offset)
 
     def test_native_map_unused_subscription_result(self):
-        if api_implementation.Type() != "upb":
-            self.skipTest("Requires the UPB descriptor map type")
+        if api_implementation.Type() not in ("upb", "cpp"):
+            self.skipTest("Requires a native C/UPB descriptor map type")
 
         @torch.compile(backend="eager", fullgraph=True)
         def f(x, descriptor):
@@ -156,8 +158,8 @@ class ProtobufTests(TestCase):
             self.assertEqual(f(x, present), x + 1)
 
     def test_native_map_type_guard(self):
-        if api_implementation.Type() != "upb":
-            self.skipTest("Requires the UPB descriptor map type")
+        if api_implementation.Type() not in ("upb", "cpp"):
+            self.skipTest("Requires a native C/UPB descriptor map type")
 
         @torch.compile(backend="eager", fullgraph=True)
         def f(x, mapping):
@@ -241,6 +243,34 @@ class ProtobufTests(TestCase):
         with mock.patch.object(mapping_type, "__getitem__", mapping_type.__getitem__):
             compiled = torch.compile(f, backend="eager")
             self.assertEqual(compiled(x, mapping, mapping_type), (x + 3, x + 2))
+
+    def test_cpp_backend_descriptor_map_discovery(self):
+        if api_implementation.Type() not in ("upb", "cpp"):
+            self.skipTest("Requires a native C/UPB descriptor map type")
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def f(x, descriptor):
+            try:
+                return x + descriptor.values_by_name["EGO_SPEED"].number
+            except KeyError:
+                return x - 1
+
+        fake_pyext = types.ModuleType("google.protobuf.pyext._message")
+        fake_pyext.DescriptorPool = _descriptor_pool.DescriptorPool
+        x = torch.tensor([1, 2])
+        present = _make_test_enum().DESCRIPTOR
+        missing = _make_test_enum(speed=None).DESCRIPTOR
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "google._upb._message": None,
+                "google.protobuf.pyext._message": fake_pyext,
+            },
+        ):
+            for descriptor, offset in ((present, 3), (missing, -1)):
+                self.assertEqual(f(x, descriptor), x + offset)
+                with torch._dynamo.config.patch(error_on_recompile=True):
+                    self.assertEqual(f(x + 1, descriptor), x + 1 + offset)
 
 
 if __name__ == "__main__":

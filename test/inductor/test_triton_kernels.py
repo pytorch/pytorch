@@ -9,6 +9,7 @@ import inspect
 import io
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -8683,6 +8684,22 @@ if HAS_TRITON:
 
 class KernelTestsGeneric(torch._inductor.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    @unittest.skipIf(not has_triton_package(), "requires triton")
+    def test_triton_kernel_source_imports_math(self):
+        import triton
+
+        from torch._inductor.codegen.wrapper import (
+            user_defined_triton_kernel_transitive_closure_source_code,
+        )
+
+        # This synthetic fixture is only inspected, never compiled or launched.
+        @triton.jit
+        def kernel():
+            return math.log(2)
+
+        source = user_defined_triton_kernel_transitive_closure_source_code(kernel)
+        self.assertIn("import math as math", source)
 
     def test_codegen_namedtuple_defs_for_triton_meta(self):
         # NamedTuple constexpr values stringify as TypeName(...); the generated
