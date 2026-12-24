@@ -1,6 +1,7 @@
 # mypy: allow-untyped-defs
 import copy
 import logging
+import os
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable
@@ -578,6 +579,29 @@ class profile:
             return self._function_events.export_chrome_trace(path)  # type: ignore[union-attr]
 
     export_chrome_trace.__doc__ = EventList.export_chrome_trace.__doc__
+
+    def export_perfetto_trace(self, path):
+        """
+        Exports the collected trace in Perfetto native protobuf (.pftrace) format.
+        Writes directly to ``path`` without compression.
+        """
+        if not kineto_available():
+            raise RuntimeError(
+                "export_perfetto_trace() requires PyTorch built with Kineto support"
+            )
+        kineto_results = getattr(self, "kineto_results", None)
+        if kineto_results is None:
+            raise RuntimeError(
+                "Profiler must be exited before exporting perfetto trace"
+            )
+        path = os.fspath(path)
+        if path.endswith((".gz", ".zst")):
+            raise ValueError(
+                "Compressed output (.gz/.zst) is not supported by "
+                "torch.autograd.profiler.profile.export_perfetto_trace(); "
+                "use torch.profiler.profile.export_perfetto_trace() instead"
+            )
+        kineto_results.save_perfetto(path)
 
     def export_stacks(self, path: str, metric: str = "self_cpu_time_total"):
         self._ensure_function_events()

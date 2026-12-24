@@ -52,13 +52,17 @@ from torch.testing._internal.common_distributed import (
     skip_if_lt_x_gpu,
 )
 from torch.testing._internal.common_utils import (
+    parametrize,
     skipIfTorchInductor,
     skipIfXpu,
     TEST_MULTIACCELERATOR,
     TEST_XPU,
 )
 from torch.testing._internal.inductor_utils import HAS_GPU
-from torch.testing._internal.triton_utils import requires_gpu_and_triton
+from torch.testing._internal.triton_utils import (
+    requires_cuda_and_triton,
+    requires_gpu_and_triton,
+)
 
 
 try:
@@ -477,6 +481,63 @@ class TestFakeDistributedSingleProc(torch._dynamo.test_case.TestCase):
             DDP._active_ddp_module = None
 
     @patch.object(config, "optimize_ddp", True)
+    @torch._functorch.config.patch(donated_buffer=True)
+    def test_ddp_optimizer_donated_buffer_mixed_eager_lazy(self):
+        # A backward that saves symints is compiled eagerly at forward-compile time
+        # and never joins the lazy reverse-order countdown used to select fw_metadata.
+        # A later lazy backward must still bind its OWN forward's metadata; otherwise it
+        # picks up another subgraph's bw_donated_idxs, marks parameters as donated buffers,
+        # and overwrites them in place during backward (before any optimizer step).
+        from torch._inductor.compile_fx import compile_fx
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.b0 = nn.Sequential(
+                    *[nn.Linear(64, 64, bias=False) for _ in range(3)]
+                )
+                self.lin = nn.Sequential(
+                    *[nn.Linear(64, 64, bias=False) for _ in range(2)]
+                )
+                self.P1 = nn.Parameter(torch.randn(64, 64))
+                self.P2 = nn.Parameter(torch.randn(64, 64))
+                self.P3 = nn.Parameter(torch.randn(64, 64))
+                self.b2 = nn.Linear(64, 64, bias=False)
+
+            def forward(self, x, sizes):
+                n = sizes.size(0)
+                for m in self.b0:
+                    x = m(x).relu()
+                for m in self.lin:
+                    x = m(x).relu()
+                x = x * self.P1 + self.P2
+                x = x.relu() * self.P3
+                x = x[:n]  # saves a symint: last bucket backward compiles eagerly
+                x = self.b2(x).relu()
+                return x
+
+        model = Model()
+        ddp = FakeDDP(model)
+        opt = DDPOptimizer(
+            bucket_bytes_cap=90000,
+            backend_compile_fn=compile_fx,
+            first_bucket_cap=17000,
+        )
+
+        @torch.compile(backend=opt.compile_fn)
+        def f(x, sizes):
+            return ddp(x, sizes)
+
+        x = torch.randn(64, 64)
+        sizes = torch.empty(64)
+        torch._dynamo.mark_dynamic(sizes, 0)
+        before = {n: p.detach().clone() for n, p in model.named_parameters()}
+        out = f(x, sizes)
+        out.backward(torch.ones_like(out))
+        for n, p in model.named_parameters():
+            self.assertEqual(before[n], p.detach())
+
+    @patch.object(config, "optimize_ddp", True)
     def test_ddp_optimizer_fakify_first_call_scoping(self):
         import gc
         import inspect
@@ -815,6 +876,51 @@ class TestFakeDistributedSingleProc(torch._dynamo.test_case.TestCase):
             ddp_optimizer_activated,
             "DDPOptimizer should activate for compiled regions inside nested DDP",
         )
+
+
+class TestFakeDistributedDevice(torch._inductor.test_case.TestCase):
+    @requires_cuda_and_triton
+    @parametrize("guarded", [False, True])
+    @config.patch(optimize_ddp=True)
+    @torch._inductor.config.patch(
+        {"triton.cudagraphs": True, "triton.cudagraph_trees": True}
+    )
+    def test_ddp_optimizer_static_input_alias(self, device, guarded):
+        class Momentum(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.query = nn.Linear(512, 512)
+                self.key = copy.deepcopy(self.query).requires_grad_(False)
+                for parameter in self.key.parameters():
+                    parameter.mul_(0.5)
+
+            def forward(self, x, key_weight):
+                query = self.query(x)
+                weight = key_weight.mul_(0.9).add_(self.query.weight.mul(0.1))
+                bias = self.key.bias.mul_(0.9).add_(self.query.bias.mul(0.1))
+                return query, nn.functional.linear(x, weight, bias)
+
+        eager = Momentum().to(device)
+        actual = copy.deepcopy(eager)
+        key_weight = actual.key.weight
+        if guarded:
+            key_weight = key_weight.detach()
+            torch._dynamo.mark_static_address(key_weight, guard=True)
+        counter = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+        compiled = torch.compile(FakeDDP(actual, bucket_cap_mb=1), backend=counter)
+        with torch.no_grad():
+            for _ in range(5):
+                torch.compiler.cudagraph_mark_step_begin()
+                inputs = torch.randn(4, 512, device=device)
+                self.assertEqual(
+                    compiled(inputs, key_weight), eager(inputs, eager.key.weight)
+                )
+                self.assertEqual(actual.state_dict(), eager.state_dict())
+        self.assertEqual(counter.frame_count, 2)
+        self.assertEqual(torch._dynamo.utils.counters["inductor"]["cudagraph_skips"], 0)
+
+
+instantiate_device_type_tests(TestFakeDistributedDevice, globals(), only_for="cuda")
 
 
 # These tests aren't really distributed, but need multiple GPUs to run
@@ -2931,11 +3037,13 @@ class TestNNFunctionalCompile(torch._dynamo.test_case.TestCase):
         dist.destroy_process_group()
         super().tearDown()
 
-    def _assert_not_supported(self, fn, x, name, *, suggestion=None):
+    def _assert_not_supported(self, fn, x, name, *, suggestion=None, note=None):
         expected = f"torch.distributed.nn.functional.{name} is not supported under torch.compile."
         if suggestion:
-            expected = re.escape(expected + f" Use {suggestion} instead.")
-        with self.assertRaisesRegex(RuntimeError, expected):
+            expected += f" Use {suggestion} instead."
+        if note:
+            expected += f" Note: {note}"
+        with self.assertRaisesRegex(RuntimeError, re.escape(expected)):
             fn(x)
 
     def test_nn_functional_deprecated(self):
@@ -3043,7 +3151,11 @@ class TestNNFunctionalCompile(torch._dynamo.test_case.TestCase):
             fn,
             torch.randn(4),
             "reduce",
-            suggestion="torch.distributed.functional_collectives.all_reduce",
+            suggestion="torch.distributed.functional_collectives.reduce",
+            note=(
+                "dst is a group-local rank, op is renamed to reduceOp, reduceOp and "
+                "group are required, and non-dst ranks return zeros."
+            ),
         )
 
     def test_nn_functional_gather_unsupported(self):
@@ -3057,7 +3169,11 @@ class TestNNFunctionalCompile(torch._dynamo.test_case.TestCase):
             fn,
             torch.randn(4),
             "gather",
-            suggestion="torch.distributed.functional_collectives.all_gather_single",
+            suggestion="torch.distributed.functional_collectives.gather_single",
+            note=(
+                "dst is a group-local rank, group is required, and the output is a "
+                "single tensor concatenated along dim 0."
+            ),
         )
 
     def test_nn_functional_scatter_unsupported(self):
@@ -3071,7 +3187,11 @@ class TestNNFunctionalCompile(torch._dynamo.test_case.TestCase):
             fn,
             torch.randn(4),
             "scatter",
-            suggestion="torch.distributed.functional_collectives.all_to_all_single",
+            suggestion="torch.distributed.functional_collectives.scatter_single",
+            note=(
+                "src is a group-local rank, group is required, and every rank passes "
+                "a same-shape tensor split along dim 0."
+            ),
         )
 
     def test_nn_functional_all_to_all_unsupported(self):

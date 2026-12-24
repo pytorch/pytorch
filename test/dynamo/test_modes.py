@@ -996,6 +996,37 @@ class TorchFunctionModeTests(torch._dynamo.test_case.TestCase):
         with BaseTorchFunctionMode():
             self.assertEqual(opt_fn(x), fn(x))
 
+    def test_device_constructor_dispatches_to_mode(self):
+        class MetaDeviceMode(BaseTorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                if func is torch.device:
+                    return func("meta")
+                return super().__torch_function__(func, types, args, kwargs or {})
+
+        def fn(x):
+            return x + 1, torch.device("cpu", 0)
+
+        def fn_with_mode(x):
+            with MetaDeviceMode():
+                return fn(x)
+
+        x = torch.zeros(2)
+        opt_fn_with_mode = torch.compile(fn_with_mode, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn_with_mode(x), fn_with_mode(x))
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        with MetaDeviceMode():
+            self.assertEqual(opt_fn(x), fn(x))
+
+    def test_device_constructor_under_default_device(self):
+        def fn(x):
+            return x + 1, torch.device("cpu", 0)
+
+        x = torch.zeros(2)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        with torch.device("cpu"):
+            self.assertEqual(opt_fn(x), fn(x))
+
     def test_handle_torch_function_explicit_dispatch(self):
         from torch.overrides import handle_torch_function, has_torch_function_unary
 
