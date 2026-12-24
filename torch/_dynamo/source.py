@@ -1447,6 +1447,8 @@ class ConstantSource(Source):
 
 @dataclass_with_cached_hash(frozen=True)
 class FrozenDictItemsSource(ChainedSource):
+    """Ordered input snapshot. Guard the entries, never the fresh list or pair identities."""
+
     @property
     def _name_template(self) -> str:
         return "___frozendict_items({0})"
