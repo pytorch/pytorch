@@ -704,8 +704,7 @@ def store_partition(pargs: PartitionArgs{% if HAS_EPILOGUE_FUSION %}, {{gen_argd
 
                 {{ t.var }}_buf = {{ t.var }}_smem.index(epilogue_state.index)
                 epilogue_state = epilogue_state.next()
-                {#- With several targets of different dtypes, equal ring indices don't alias the same bytes. #}
-                tma.store_wait(pendings={% if TMA_STORES | length == 1 %}EPILOGUE_STAGES - 1{% else %}0{% endif %})
+                tma.store_wait(pendings=EPILOGUE_STAGES - 1)
                 {{ t.var }}_buf.store({{ t.var }})
                 fence_async_shared()
 {%- if M_IS_VARYING %}
