@@ -213,6 +213,7 @@ class StrictNumericsTestCase(TestCase):
         graph_code: tuple[str, ...] = (),
         frames: int | None = None,
         strides: bool = False,
+        compile_options: dict[str, Any] | None = None,
     ) -> list[tuple[Any, Any]]:
         """Compile `fn` once and compare every call against eager with `assert_strict_equal`.
 
@@ -226,13 +227,21 @@ class StrictNumericsTestCase(TestCase):
         pattern. After all calls: `kernel` requires a generated kernel,
         `no_fallback` requires generated_fallback_kernel_count == 0, `fallbacks` is the
         set of ATen ops called by the generated Python wrappers, and `frames` is the
-        Dynamo frame count. Returns (actual, expected) for each call.
+        Dynamo frame count. `compile_options` is passed to `torch.compile(options=...)`
+        (`numerics` and `options` are applied with `config.patch`). Returns
+        (actual, expected) for each call.
         """
         cfg = {"numerics": numerics, "fx_graph_cache": False, **(options or {})}
         if upcast is not None:
             cfg["triton.codegen_upcast_to_fp32"] = upcast
         counter = CompileCounterWithBackend(backend) if frames is not None else backend
-        compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=dynamic)
+        compiled = torch.compile(
+            fn,
+            backend=counter,
+            fullgraph=True,
+            dynamic=dynamic,
+            options=compile_options,
+        )
 
         def run_calls():
             results = []
@@ -284,7 +293,9 @@ class StrictNumericsTestCase(TestCase):
         if no_fallback:
             self.assertEqual(metrics.generated_fallback_kernel_count, 0)
         if fallbacks is not None:
-            called = re.findall(r"torch\.ops\.aten\.(\w+\.\w+)\(", joined)
+            called = re.findall(
+                r"(?<![\w.])(?:torch\.ops\.)?aten\.(\w+(?:\.\w+)?)\(", joined
+            )
             self.assertEqual(set(called), set(fallbacks))
         if frames is not None:
             self.assertEqual(counter.frame_count, frames)
@@ -510,8 +521,12 @@ STRICT_CASES += [
         lambda p, a, b: a / b,
         _eager_division_inputs,
         dtypes=(None,),
-        grid={"numerics": STRICT_MODES},
-        check={"code": ("div_rn",)},
+        grid={"mode": STRICT_MODES},
+        check=lambda p: {
+            "numerics": "default",
+            "compile_options": {"numerics": p.mode},
+            "code": ("div_rn",),
+        },
     ),
 ]
 
@@ -635,6 +650,7 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             numerics=numerics,
             upcast=upcast,
             grad_outputs=torch.ones_like if op.supports_autograd else None,
+            graph_code=("tl.where",),
         )
 
 
@@ -737,6 +753,13 @@ class StrictHarnessTest(StrictNumericsTestCase):
         def cdist(a, b):
             return torch.cdist(a, b, p=1)
 
+        def scatter_amax(t, index, src):
+            return t.scatter_reduce(0, index, src, "amax")
+
+        scatter_call = (x, torch.tensor([1, 1, 3], device=device), x[:3])
+        self.check_strict(
+            scatter_amax, scatter_call, fallbacks=("scatter_reduce_.two",)
+        )
         self.check_strict(_affine, (x,), kernel=True, no_fallback=True, code=("call",))
         self.check_strict(lambda t: t.mul_(2), lambda: (torch.randn(4, device=device),))
         self.check_strict(
@@ -748,34 +771,59 @@ class StrictHarnessTest(StrictNumericsTestCase):
             graph_code=("def call(",),
             frames=1,
         )
+        not_equal = "Tensor-likes are not equal"
         failures = {
-            "value": (_affine, (x,), {"backend": _plus_one_backend}),
+            "value": (_affine, (x,), {"backend": _plus_one_backend}, not_equal),
             "mutation": (
                 lambda t: t.add_(1),
                 lambda: (x.clone(),),
                 {"backend": _drop_mutations_backend},
+                not_equal,
             ),
             "grads": (
                 _affine,
                 (leaf,),
                 {"grad_outputs": torch.ones_like, "backend": _detach_backend},
+                "None mismatch",
             ),
-            "strides": (torch.t, (y,), {"strides": True, "backend": _materialize}),
-            "code": (_affine, (x,), {"code": ("not a generated pattern",)}),
-            "not_code": (_affine, (x,), {"not_code": ("call",)}),
+            "strides": (
+                torch.t,
+                (y,),
+                {"strides": True, "backend": _materialize},
+                "Scalars are not equal",
+            ),
+            "code": (
+                _affine,
+                (x,),
+                {"code": ("not a generated pattern",)},
+                "not found",
+            ),
+            "not_code": (_affine, (x,), {"not_code": ("call",)}, "unexpectedly found"),
             # Only the backward wrapper takes tangents.
             "graph_code": (
                 _affine,
                 (leaf,),
                 {"grad_outputs": torch.ones_like, "graph_code": ("tangents_1",)},
+                "'tangents_1' not found",
             ),
-            "kernel": (lambda t: t[1:], (x,), {"kernel": True}),
-            "no_fallback": (cdist, (y, y), {"no_fallback": True}),
-            "fallbacks": (cdist, (y, y), {"fallbacks": ()}),
-            "frames": (_affine, (x,), {"frames": 2}),
+            "kernel": (lambda t: t[1:], (x,), {"kernel": True}, "not greater than"),
+            "no_fallback": (
+                cdist,
+                (y, y),
+                {"no_fallback": True},
+                "Scalars are not equal",
+            ),
+            "fallbacks": (cdist, (y, y), {"fallbacks": ()}, "Set comparison failed"),
+            "fallbacks_scatter": (
+                scatter_amax,
+                scatter_call,
+                {"fallbacks": ()},
+                "Set comparison failed",
+            ),
+            "frames": (_affine, (x,), {"frames": 2}, "Scalars are not equal"),
         }
-        for name, (fn, call, kwargs) in failures.items():
-            with self.subTest(name), self.assertRaises(AssertionError):
+        for name, (fn, call, kwargs, message) in failures.items():
+            with self.subTest(name), self.assertRaisesRegex(AssertionError, message):
                 self.check_strict(fn, call, **kwargs)
 
 
@@ -915,7 +963,6 @@ class StrictNumericsTest(StrictNumericsTestCase):
         (torch.float32, torch.float64),
         name_fn=lambda dtype: str(dtype).removeprefix("torch."),
     )
-    @skipIfNoCuteDSL
     def test_special_values_match_eager(self, device, input_dtype):
         x = torch.zeros(6, 300, device=device, dtype=input_dtype)
         x[0, 0] = torch.nan
@@ -928,9 +975,9 @@ class StrictNumericsTest(StrictNumericsTestCase):
         x[5] = torch.tensor(
             [1e20, 1.0, -1e20, 1.0], device=device, dtype=input_dtype
         ).repeat(75)
-        self.check_strict(
-            lambda z: z.sum(1), (x,), options=_NO_CACHES, code=(INNER_TREE_CALL,)
-        )
+        result, code = self._run(lambda z: z.sum(1), x)
+        self._assert_eager_equal(result, x.sum(1))
+        self.assertIn(INNER_TREE_CALL, code)
 
     @skipIfNoCuteDSL
     @parametrize("case", DYNAMIC_CASES, name_fn=lambda c: c[0])
@@ -973,7 +1020,6 @@ class StrictNumericsTest(StrictNumericsTestCase):
         self.assertNotIn(INNER_TREE_CALL, code)
 
     # The all -0.0 inputs compare trivially under the strict comparator; this checks R0_BLOCK.
-    @skipIfNoCuteDSL
     @parametrize("case", SIGNED_ZERO_CASES, name_fn=lambda c: c[0])
     def test_signed_zero(self, device, case):
         _, rows, n, multirow, dtype = case
@@ -985,12 +1031,9 @@ class StrictNumericsTest(StrictNumericsTestCase):
         else:
             rblock = compute_inner_tree_params(n, 1, vector_size).batch_total_elements
         cfg = {"triton.persistent_reductions": False} if multirow else {}
-        self.check_strict(
-            lambda z: torch.sum(z, 1),
-            (x,),
-            options={**_NO_CACHES, **cfg},
-            code=(f"R0_BLOCK: tl.constexpr = {rblock}",),
-        )
+        result, code = self._run(lambda z: torch.sum(z, 1), x, **cfg)
+        self._assert_eager_equal(result, torch.sum(x, 1))
+        self.assertIn(f"R0_BLOCK: tl.constexpr = {rblock}", code)
 
     def _make_fusion_case(self, kind, device):
         cfg = {}
@@ -1061,24 +1104,24 @@ class StrictNumericsTest(StrictNumericsTestCase):
         elif kind == "multi_output":
             self.assertEqual(eager[0], result[0])
 
-    @skipIfNoCuteDSL
     def test_combo_kernel_preserves_strict_reduction_blocks(self, device):
+        def fn(a, b):
+            return a.sum(1), b.sum(1)
+
         args = (
             torch.randn(8, 12000, device=device),
             torch.randn(8, 12000, device=device),
         )
-        self.check_strict(
-            lambda a, b: (a.sum(1), b.sum(1)),
-            args,
-            options={
-                **_NO_CACHES,
-                "combo_kernels": True,
-                "combo_kernels_autotune": 0,
-                "combo_kernel_peak_memory_pct_threshold": None,
-            },
-            code=(INNER_TREE_CALL,),
-            not_code=("combo_grid_meta",),
+        result, code = self._run(
+            fn,
+            *args,
+            combo_kernels=True,
+            combo_kernels_autotune=0,
+            combo_kernel_peak_memory_pct_threshold=None,
         )
+        self._assert_eager_equal(result, fn(*args))
+        self.assertIn(INNER_TREE_CALL, code)
+        self.assertNotIn("combo_grid_meta", code)
 
     @unittest.skipIf(not SM90OrLater, "requires TMA support")
     @parametrize("kind", ("multirow", "split"))
@@ -1308,8 +1351,6 @@ BACKWARD_OPS = [op for op in POINTWISE_OPS if op.supports_autograd]
 # (op_id, dtype_label) pairs that must still differ from eager.
 POINTWISE_XFAIL = frozenset(
     {
-        ("acosh", "float32"),
-        ("asinh", "float32"),
         ("div_trunc_rounding", "bfloat16"),
         ("div_trunc_rounding", "float16"),
         ("xlogy", "float32"),
@@ -1384,9 +1425,11 @@ POINTWISE_XFAIL = frozenset(
 )
 
 
-# Pairs that differ from eager with some CUDA and Triton builds and match with others.
-# The sweep does not check them in either direction.
-ENV_DEPENDENT_XFAIL = frozenset({("acosh", "float32"), ("asinh", "float32")})
+# (op_id, dtype, sweep) cases that differ from eager with some CUDA and Triton builds
+# and match with others; the sweep skips them.
+ENV_DEPENDENT_XFAIL = frozenset(
+    {("acosh", "float32", "forward"), ("asinh", "float32", "forward")}
+)
 
 BACKWARD_XFAIL = frozenset(
     {
@@ -1756,8 +1799,8 @@ class PointwiseStrictNumericsTest(TestCase):
     def _assert_ledger(self, mismatches, op, dtype, what, xfail, xfail_name):
         r"""Require listed pairs to differ and unlisted pairs to match eager."""
         key = (_op_id(op), _dtype_label(dtype))
-        if key in ENV_DEPENDENT_XFAIL:
-            return
+        if (*key, what) in ENV_DEPENDENT_XFAIL:
+            self.skipTest("differs from eager only with some CUDA and Triton builds")
         if key in xfail:
             self.assertTrue(
                 mismatches,
