@@ -74,6 +74,8 @@ class FrameVariable(VariableTracker):
     ) -> None:
         super().__init__(**kwargs)
         self.inline_tracer = inline_tracer
+        # Set by VariableBuilder, which traces a copy of an input generator.
+        self.rebuilt_from_input = False
 
     def python_type(self) -> type:
         return types.FrameType
@@ -181,6 +183,14 @@ class FrameLocalsProxyVariable(VariableTracker):
                 context=f"f_locals[{key.debug_repr()}]",
                 explanation="Writing a generator's locals inside a higher-order op "
                 "or while reconstructing a generator is not supported.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+        if self.frame.rebuilt_from_input:
+            unimplemented(
+                gb_type="Generator frame f_locals write on an input generator",
+                context=f"f_locals[{key.debug_repr()}]",
+                explanation="Dynamo traces a copy of a generator passed in as an input, "
+                "so the write would not reach the original generator.",
                 hints=[*graph_break_hints.SUPPORTABLE],
             )
         # Dynamo stores a comprehension's ".N" argument as "implicitN".

@@ -2918,6 +2918,28 @@ class TestGeneratorCoroutine(GeneratorTestsBase):
         g.gi_frame.f_locals[".0"] = [7, 8]
         self.assertEqual(list(g), [7, 8])
 
+    @unittest.skipIf(sys.version_info < (3, 13), "f_locals writes back since 3.13")
+    def test_gi_frame_f_locals_write_input_generator(self):
+        def gen(it):
+            yield from it
+
+        def write(x, g, name):
+            g.gi_frame.f_locals[name] = iter([7, 8])
+            return x + 1
+
+        x = torch.ones(2)
+        cases = {"it": lambda: gen([1, 2]), ".0": lambda: (i for i in [1, 2])}
+        for name, make in cases.items():
+            with self.subTest(name):
+                torch._dynamo.reset()
+                g = make()
+                with self.assertRaisesRegex(Unsupported, "write on an input generator"):
+                    torch.compile(write, backend="eager", fullgraph=True)(x, g, name)
+                self.assertEqual(
+                    torch.compile(write, backend="eager")(x, g, name), x + 1
+                )
+                self.assertEqual(list(g), [7, 8])
+
     def test_gi_frame_unmodeled_graph_break(self):
         def f():
             yield
