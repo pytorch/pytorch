@@ -317,5 +317,263 @@ class TestStreamTransport(TestCase):
                 process.join()
 
 
+class TestStreamOrderingConcurrency(TestCase):
+    def _make_transport(self):
+        from torch.distributed._transport._api import Transport
+
+        class _StubTransport(Transport):
+            @staticmethod
+            def supported() -> bool:
+                return True
+
+            def bind(self, *, timeout=None):
+                return b""
+
+            def connect(self, remote_url, *, timeout=None):
+                return ""
+
+            def register_memory(self, tensor, *, timeout=None):
+                raise NotImplementedError
+
+            def unregister_memory(self, memory, *, timeout=None):
+                raise NotImplementedError
+
+            def write(
+                self,
+                local_buffer,
+                remote_buffer,
+                *,
+                async_op=False,
+                timeout=None,
+                notification=None,
+            ):
+                return 0
+
+            def read(
+                self,
+                local_buffer,
+                remote_buffer,
+                *,
+                async_op=False,
+                timeout=None,
+                notification=None,
+            ):
+                return 0
+
+            def close(self, *, timeout=None):
+                self._close_cuda_streams()
+
+        return _StubTransport()
+
+    @staticmethod
+    def _make_stream(stream_id, device_type="cuda", device_index=0):
+        return SimpleNamespace(
+            device_type=1 if device_type == "cuda" else 2,
+            device_index=device_index,
+            stream_id=stream_id,
+            device=SimpleNamespace(type=device_type, index=device_index),
+        )
+
+    def test_concurrent_first_use_creates_single_ordering(self):
+        transport = self._make_transport()
+        stream = self._make_stream(1)
+        barrier = threading.Barrier(4)
+        created = []
+        created_lock = threading.Lock()
+        results = []
+        errors = []
+
+        class _FakeOrdering:
+            def __init__(self, _stream):
+                with created_lock:
+                    created.append(self)
+                self.closed = False
+
+            def retained_transfers(self):
+                return []
+
+            def close(self):
+                self.closed = True
+
+        def worker():
+            try:
+                barrier.wait(timeout=5)
+                results.append(transport._cuda_stream(stream))
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch(
+            "torch.distributed._transport._cuda_stream._CudaStreamOrdering",
+            _FakeOrdering,
+        ):
+            threads = [threading.Thread(target=worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(created), 1)
+        self.assertEqual(len(results), 4)
+        self.assertTrue(all(r is created[0] for r in results))
+        transport.close()
+        self.assertTrue(created[0].closed)
+
+    def test_cuda_stream_transfers_snapshots_under_lock(self):
+        transport = self._make_transport()
+        entered_retained = threading.Event()
+        release_retained = threading.Event()
+        inserted = threading.Event()
+        errors = []
+        transfers = []
+
+        class _FakeOrdering:
+            def __init__(self, stream):
+                self.stream_id = stream.stream_id
+                self.closed = False
+
+            def retained_transfers(self):
+                if self.stream_id == 1:
+                    entered_retained.set()
+                    release_retained.wait(timeout=5)
+                return [f"t{self.stream_id}"]
+
+            def close(self):
+                self.closed = True
+
+        with patch(
+            "torch.distributed._transport._cuda_stream._CudaStreamOrdering",
+            _FakeOrdering,
+        ):
+            transport._cuda_stream(self._make_stream(1))
+
+            def reader():
+                try:
+                    transfers.extend(transport._cuda_stream_transfers())
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def writer():
+                try:
+                    entered_retained.wait(timeout=5)
+                    transport._cuda_stream(self._make_stream(2))
+                    inserted.set()
+                    release_retained.set()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            rt = threading.Thread(target=reader)
+            wt = threading.Thread(target=writer)
+            rt.start()
+            wt.start()
+            rt.join(timeout=5)
+            wt.join(timeout=5)
+
+        self.assertEqual(errors, [])
+        self.assertTrue(inserted.is_set())
+        self.assertEqual(transfers, ["t1"])
+        transport.close()
+
+    def test_close_rejects_new_streams_while_closing(self):
+        transport = self._make_transport()
+        entered_close = threading.Event()
+        release_close = threading.Event()
+        writer_errors = []
+        closer_errors = []
+        created = []
+
+        class _FakeOrdering:
+            def __init__(self, stream):
+                self.stream_id = stream.stream_id
+                self.closed = False
+                created.append(self)
+
+            def retained_transfers(self):
+                return []
+
+            def close(self):
+                if self.stream_id == 1:
+                    entered_close.set()
+                    release_close.wait(timeout=5)
+                self.closed = True
+
+        with patch(
+            "torch.distributed._transport._cuda_stream._CudaStreamOrdering",
+            _FakeOrdering,
+        ):
+            first = transport._cuda_stream(self._make_stream(1))
+
+            def closer():
+                try:
+                    transport._close_cuda_streams()
+                except BaseException as exc:
+                    closer_errors.append(exc)
+
+            def writer():
+                try:
+                    entered_close.wait(timeout=5)
+                    transport._cuda_stream(self._make_stream(2))
+                except BaseException as exc:
+                    writer_errors.append(exc)
+                finally:
+                    release_close.set()
+
+            ct = threading.Thread(target=closer)
+            wt = threading.Thread(target=writer)
+            ct.start()
+            wt.start()
+            ct.join(timeout=5)
+            wt.join(timeout=5)
+
+        self.assertEqual(closer_errors, [])
+        self.assertEqual(len(writer_errors), 1)
+        self.assertIsInstance(writer_errors[0], RuntimeError)
+        self.assertIn("closed", str(writer_errors[0]))
+        self.assertEqual(created, [first])
+        self.assertTrue(first.closed)
+        self.assertFalse(transport._cuda_streams)
+
+    def test_close_retains_streams_until_all_orderings_close(self):
+        transport = self._make_transport()
+        fail_first = True
+        created = []
+
+        class _FakeOrdering:
+            def __init__(self, stream):
+                self.stream_id = stream.stream_id
+                self.closed = False
+                created.append(self)
+
+            def retained_transfers(self):
+                return []
+
+            def close(self):
+                nonlocal fail_first
+                if self.closed:
+                    return
+                if self.stream_id == 1 and fail_first:
+                    fail_first = False
+                    raise RuntimeError("transient close error")
+                self.closed = True
+
+        with patch(
+            "torch.distributed._transport._cuda_stream._CudaStreamOrdering",
+            _FakeOrdering,
+        ):
+            first = transport._cuda_stream(self._make_stream(1))
+            second = transport._cuda_stream(self._make_stream(2))
+            with self.assertRaisesRegex(RuntimeError, "transient close error"):
+                transport._close_cuda_streams()
+            self.assertEqual(len(transport._cuda_streams), 2)
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                transport._cuda_stream(self._make_stream(3))
+            transport._close_cuda_streams()
+
+        self.assertTrue(first.closed)
+        self.assertTrue(second.closed)
+        self.assertFalse(transport._cuda_streams)
+        self.assertEqual(created, [first, second])
+
+
 if __name__ == "__main__":
     run_tests()
