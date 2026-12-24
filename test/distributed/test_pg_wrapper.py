@@ -778,6 +778,7 @@ class ProcessGroupGlooWrapperTestCUDA(ProcessGroupGlooWrapperTestBase):
         self._test_collective_shape_mismatch(pg, use_accel=True)
 
     @skip_if_lt_x_gpu(4)
+    @unittest.skipIf(TEST_XPU, "XPU does not support gloo backend")
     @with_dist_debug_levels(levels=["OFF"])
     def test_collective_shape_mismatch_cuda(self):
         pg = self._create_wrapper_pg(with_new_group=False)
