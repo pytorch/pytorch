@@ -266,6 +266,12 @@ class CUDACombinedScheduling(BaseScheduling):
     def codegen_staged_reduction(self, node):
         return self._triton_scheduling.codegen_staged_reduction(node)
 
+    def row_chain_member(self, node):
+        return self._triton_scheduling.row_chain_member(node)
+
+    def codegen_row_chain(self, node):
+        return self._triton_scheduling.codegen_row_chain(node)
+
     def codegen_node(
         self, node: FusedSchedulerNode | SchedulerNode
     ) -> Kernel[Any] | MultiKernelBase | None:

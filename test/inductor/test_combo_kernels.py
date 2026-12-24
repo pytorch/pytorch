@@ -78,6 +78,10 @@ except (unittest.SkipTest, ImportError) as e:
     raise
 
 
+# The combo tests disable row chains (triton.row_chain_kernels): a row chain
+# would take kernels these tests expect to see combined.
+
+
 class _Features:
     def __init__(self, is_reduction=False):
         self._is_reduction = is_reduction
@@ -549,6 +553,7 @@ class ComboKernelTests(TestCase):
             torch._inductor.config.patch(
                 {
                     "combo_kernels": True,
+                    "triton.row_chain_kernels": False,
                     "benchmark_combo_kernel": False,
                     "combo_kernel_per_subkernel_blocks": self.combo_kernel_per_subkernel_blocks,
                     "combo_kernel_max_distance": -1,
@@ -1624,6 +1629,7 @@ class ComboKernelTests(TestCase):
     @torch._inductor.config.patch(
         {
             "combo_kernels": True,
+            "triton.row_chain_kernels": False,
             "combo_kernel_per_subkernel_blocks": True,
         }
     )
@@ -1812,6 +1818,7 @@ class ComboKernelBenchmarkTests(TestCase):
             torch._inductor.config.patch(
                 {
                     "combo_kernels": True,
+                    "triton.row_chain_kernels": False,
                     "benchmark_combo_kernel": True,
                     "combo_kernel_per_subkernel_blocks": self.combo_kernel_per_subkernel_blocks,
                     "combo_kernel_max_distance": -1,
@@ -2038,6 +2045,7 @@ class ComboKernelDynamicShapesTests(TestCase):
             torch._inductor.config.patch(
                 {
                     "combo_kernels": True,
+                    "triton.row_chain_kernels": False,
                     "benchmark_combo_kernel": True,
                     "combo_kernel_per_subkernel_blocks": self.combo_kernel_per_subkernel_blocks,
                     "combo_kernel_max_distance": -1,
@@ -2536,6 +2544,7 @@ class ComboKernelCompileTimeAutotuneTests(TestCase):
             torch._inductor.config.patch(
                 {
                     "combo_kernels": True,
+                    "triton.row_chain_kernels": False,
                     "benchmark_combo_kernel": False,
                     "combo_kernel_per_subkernel_blocks": True,
                     "combo_kernel_compile_time_autotune": True,
@@ -2933,6 +2942,7 @@ class ComboKernelPDLTests(TestCase):
             torch._inductor.config.patch(
                 {
                     "combo_kernels": True,
+                    "triton.row_chain_kernels": False,
                     "benchmark_combo_kernel": False,
                     "triton.enable_pdl": True,
                     "combo_kernel_max_distance": -1,
@@ -3060,6 +3070,7 @@ class ComboKernelTestsMaxAutotune(TestCase):
             torch._inductor.config.patch(
                 {
                     "combo_kernels": True,
+                    "triton.row_chain_kernels": False,
                     "benchmark_combo_kernel": False,
                     "combo_kernel_per_subkernel_blocks": True,
                     "max_autotune": True,
@@ -3454,6 +3465,7 @@ class ComboKernelMetadataTests(TestCase):
             torch._inductor.config.patch(
                 {
                     "combo_kernels": True,
+                    "triton.row_chain_kernels": False,
                     "benchmark_combo_kernel": False,
                     "combo_kernel_per_subkernel_blocks": True,
                 }
@@ -3805,6 +3817,7 @@ class ComboKernelPeakMemoryTests(InductorTestCase):
             torch._inductor.config.patch(
                 {
                     "combo_kernels": True,
+                    "triton.row_chain_kernels": False,
                     "benchmark_combo_kernel": False,
                     "combo_kernel_per_subkernel_blocks": True,
                 }
