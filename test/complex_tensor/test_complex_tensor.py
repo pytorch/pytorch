@@ -243,6 +243,23 @@ class TestComplexTensorGeneric(TestCase):
         self.assertEqual(xc.re.shape, (10,))
         self.assertEqual(xc.im.shape, (10,))
 
+    @parametrize("use_cpp_fake_tensor", [False, True])
+    def test_as_strided_inplace_beyond_wrapper_storage_compile(
+        self, use_cpp_fake_tensor
+    ):
+        from torch._subclasses.complex_tensor import ComplexTensor
+
+        def fn():
+            xc = ComplexTensor(torch.zeros(10)[:2], torch.zeros(10)[:2])
+            return xc.as_strided_((10,), (1,))
+
+        with torch._dynamo.config.patch(use_cpp_fake_tensor=use_cpp_fake_tensor):
+            result = torch.compile(fn, backend="eager", fullgraph=True)()
+
+        self.assertEqual(result.shape, (10,))
+        self.assertEqual(result.re.shape, (10,))
+        self.assertEqual(result.im.shape, (10,))
+
     def test_as_strided_inplace_error_leaves_components_untouched(self):
         from torch._subclasses.complex_tensor import ComplexTensor
 

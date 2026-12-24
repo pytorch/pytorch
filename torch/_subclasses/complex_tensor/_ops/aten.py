@@ -122,9 +122,12 @@ for simple_op in SIMPLE_OPS_LIST:
 def _set_wrapper_metadata(self: ComplexTensor, like: torch.Tensor) -> None:
     # Autograd returns `self` for in-place ops, so its sizes/strides must match `like`'s.
     # The wrapper's storage is synthetic, so use the meta `set_`, which grows it as needed.
-    python_key = torch._C.DispatchKeySet(torch._C.DispatchKey.Python)
+    # Exclude Fake too: C++ fake tensor mode would reject that synthetic real storage.
+    excluded_keys = torch._C.DispatchKeySet(torch._C.DispatchKey.Python).add(
+        torch._C.DispatchKey.Fake
+    )
     with (
-        torch._C._ExcludeDispatchKeyGuard(python_key),
+        torch._C._ExcludeDispatchKeyGuard(excluded_keys),
         torch._C._PreserveDispatchKeyGuard(),
     ):
         torch._C._set_meta_in_tls_dispatch_include(True)
