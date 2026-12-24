@@ -140,10 +140,11 @@ from .constant import (
     IntConstantVariable,
     StrConstantVariable,
 )
+from .deques import DequeVariable
 from .dicts import ConstDictVariable, OrderedDictVariable
 from .exception import ExceptionVariable
 from .hashable import HashableTracker
-from .lists import DequeVariable, ListVariable, TupleVariable
+from .lists import ListVariable
 from .object_protocol import (
     _pynumber_index,
     _resolve_descriptor_get,
@@ -162,6 +163,7 @@ from .object_protocol import (
     type_implements_sq_inplace_concat,
 )
 from .sets import FrozensetVariable, SetVariable
+from .tuples import TupleVariable
 
 
 try:
@@ -1801,8 +1803,8 @@ class UserDefinedClassVariable(UserDefinedVariable):
             if "maxlen" in bound_args.arguments:
                 maxlen = bound_args.arguments["maxlen"]
 
-            maxlen = variables.lists.DequeVariable.validate_maxlen(tx, maxlen)
-            return variables.lists.DequeVariable(
+            maxlen = variables.deques.DequeVariable.validate_maxlen(tx, maxlen)
+            return variables.deques.DequeVariable(
                 items, maxlen=maxlen, mutation_type=ValueMutationNew()
             )
         elif self.value in (
@@ -1820,7 +1822,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 deque_arg, index = deque_iterator_sig(*args, **kwargs)
             except TypeError:
                 raise_args_mismatch(tx, name)
-            if not isinstance(deque_arg, variables.lists.DequeVariable):
+            if not isinstance(deque_arg, variables.deques.DequeVariable):
                 raise_type_error(
                     tx,
                     f"{name}() argument 1 must be collections.deque, "
@@ -1829,10 +1831,10 @@ class UserDefinedClassVariable(UserDefinedVariable):
             if not isinstance(index, int):
                 index = index.as_python_constant()
             if self.value is deque_rev_iterator:
-                cls = variables.lists.DequeReverseIteratorVariable
+                cls = variables.deques.DequeReverseIteratorVariable
                 snapshot = list(reversed(deque_arg.items))
             else:
-                cls = variables.lists.DequeIteratorVariable
+                cls = variables.deques.DequeIteratorVariable
                 snapshot = list(deque_arg.items)
             return cls(
                 snapshot,
@@ -2087,7 +2089,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 )
         elif self.value is torch.Size:
             # This simulates `THPSize_pynew`, the C impl for `Size.__new__`.
-            from .lists import SizeVariable
+            from .tuples import SizeVariable
 
             tup = SourcelessBuilder.create(tx, tuple).call_function(tx, args, kwargs)
             return SizeVariable(tup.items)  # type: ignore[missing-attribute]
@@ -2108,7 +2110,8 @@ class UserDefinedClassVariable(UserDefinedVariable):
         ):
             # torch.LongTensor cannot accept a list of FakeTensors.
             # So we stack the list of FakeTensors instead.
-            from .lists import ListVariable, SizeVariable
+            from .lists import ListVariable
+            from .tuples import SizeVariable
 
             if (
                 self.value is torch.Tensor
@@ -2143,7 +2146,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 args = [stacked]
 
             if issubclass(self.value, torch.Stream):
-                from .lists import TupleVariable
+                from .tuples import TupleVariable
 
                 if _coor_enabled():
                     # As with device contexts, an explicit index names a GPU that
@@ -2242,7 +2245,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                     current_device=current_device,
                 )
             elif issubclass(self.value, torch.Event):
-                from .lists import TupleVariable
+                from .tuples import TupleVariable
 
                 # Register newly created event for reconstruction
                 var_kwargs = ConstDictVariable(

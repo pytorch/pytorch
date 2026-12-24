@@ -98,9 +98,10 @@ from .base import (
     VariableTracker,
 )
 from .constant import ConstantVariable
-from .lists import ListIteratorVariable, SizeVariable
+from .lists import ListIteratorVariable
 from .object_protocol import python_constant_repr_impl
 from .script_object import CustomClassObjectVariable
+from .tuples import SizeVariable
 from .user_defined import UserDefinedClassVariable, UserDefinedObjectVariable
 
 

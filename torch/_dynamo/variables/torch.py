@@ -126,7 +126,7 @@ from .functions import (
     NestedUserFunctionVariable,
     UserFunctionVariable,
 )
-from .lists import ListVariable, SizeVariable, TupleVariable
+from .lists import ListVariable
 from .object_protocol import (
     mro_lookup,
     pynumber_index,
@@ -140,6 +140,7 @@ from .torch_function import (
     TensorWithTFOverrideVariable,
     TorchFunctionModeStackVariable,
 )
+from .tuples import SizeVariable, TupleVariable
 
 
 try:
