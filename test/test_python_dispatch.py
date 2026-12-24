@@ -58,6 +58,7 @@ from torch.utils._python_dispatch import (
     _disable_current_modes,
     _get_current_dispatch_mode,
     _get_current_dispatch_mode_stack,
+    _push_mode,
     is_in_torch_dispatch_mode,
     is_traceable_wrapper_subclass,
     is_traceable_wrapper_subclass_type,
@@ -1968,6 +1969,20 @@ $0: f32[] = torch._ops.aten.empty.memory_format([], device=device(type='cpu'), p
         with mode1:
             with A() as mode2:
                 self.assertEqual(_get_current_dispatch_mode_stack(), [mode1, mode2])
+
+    def test_failed_push_keeps_mode_refcount(self):
+        def check(mode_key, error):
+            mode = TorchDispatchMode()
+            mode._mode_key = mode_key
+            refcount = sys.getrefcount(mode)
+            with self.assertRaisesRegex(RuntimeError, error):
+                _push_mode(mode)
+            self.assertEqual(sys.getrefcount(mode), refcount)
+
+        with FakeTensorMode():
+            check(torch._C._TorchDispatchModeKey.FAKE, "one already exists")
+        # Fails before the mode stack is touched
+        check("not a mode key", "Unable to cast")
 
     def test_all_same_mode(self):
         x = LoggingTensorMode()
