@@ -5,9 +5,11 @@ This module provides specialized variable tracking for various collection types:
 - Lists and list subclasses (including torch.nn.ModuleList, ParameterList)
 - Slices
 - bytearray
+- The iterators of lists and bytearrays
 
-Tuples and torch.Size, deques, and ranges are in tuples.py, deques.py and
-ranges.py.
+It also has the _seq_* helpers and BaseListIteratorVariable, which tuples.py and
+deques.py share. Tuples and torch.Size, deques, and ranges are in tuples.py,
+deques.py and ranges.py. Named tuples are in user_defined.py.
 
 The implementations support both mutable and immutable collections, iteration,
 and common sequence operations. Each collection type has a dedicated Variable
@@ -21,7 +23,6 @@ import sys
 from typing import Any, NoReturn, Optional, TYPE_CHECKING
 
 import torch
-import torch.fx
 from torch._guards import ReconstructionStatus
 from torch.utils._pytree import SequenceKey
 
@@ -124,7 +125,7 @@ def _seq_tree_map_branch(
     rest: list[VariableTracker],
     tree_map_kwargs: dict[str, VariableTracker],
 ) -> VariableTracker:
-    other_lists: list[ListVariable | variables.TupleVariable] = []
+    other_lists: list[ListVariable | TupleVariable] = []
     for candidate in rest:
         if (
             not isinstance(candidate, (ListVariable, variables.TupleVariable))
@@ -165,7 +166,7 @@ def _seq_tree_map_with_path_branch(
     tree_map_kwargs: dict[str, VariableTracker],
     keypath: tuple[Any, ...],
 ) -> VariableTracker:
-    other_lists: list[ListVariable | variables.TupleVariable] = []
+    other_lists: list[ListVariable | TupleVariable] = []
     for candidate in rest:
         if (
             not isinstance(candidate, (ListVariable, variables.TupleVariable))
