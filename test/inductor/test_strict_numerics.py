@@ -26,7 +26,7 @@ from torch._functorch._aot_autograd.autograd_cache import (
 from torch._higher_order_ops import foreach_map
 from torch._inductor import config, metrics
 from torch._inductor.test_case import TestCase
-from torch._inductor.utils import run_and_get_code
+from torch._inductor.utils import run_and_get_code, strict_libdevice_supported
 from torch._native.ops.reductions.inner_tree_plan import (
     compute_inner_tree_params,
     vec_size,
@@ -461,6 +461,35 @@ def _effective_numerics():
 
 @instantiate_parametrized_tests
 class StrictNumericsConfigTest(TestCase):
+    @unittest.skipUnless(HAS_CUDA_AND_TRITON, "requires CUDA Triton backend")
+    @parametrize("strict_pointwise", (False, True))
+    @parametrize("device_type", ("cuda", "hip", "xpu"))
+    def test_compile_options_request_libdevice_options_when_supported(
+        self, strict_pointwise, device_type
+    ):
+        import triton
+
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+        tuner = SimpleNamespace(device_props=SimpleNamespace(type=device_type))
+        cfg = triton.Config({})
+        meta = {
+            "num_warps": 4,
+            "num_stages": 1,
+            "debug": False,
+            "strict_pointwise": strict_pointwise,
+        }
+        options = CachingAutotuner._create_compile_options(tuner, cfg, meta)
+        expected = {}
+        if device_type == "cuda" and strict_pointwise and strict_libdevice_supported():
+            expected = {
+                "enable_precise_libdevice": True,
+                "enable_libdevice_fp64_fusion": True,
+                "libdevice_fp64_fusion_roots": ("__nv_pow",),
+            }
+        requested = {k: v for k, v in options.items() if "libdevice" in k}
+        self.assertEqual(requested, expected)
+
     @parametrize("numerics", NUMERICS_MODES)
     @config.patch({"triton.enable_pdl": False})
     def test_config_patch_enables_eager_numerics(self, numerics):
@@ -2979,9 +3008,6 @@ BACKWARD_OPS = [op for op in POINTWISE_OPS if op.supports_autograd]
 # (op_id, dtype_label) pairs that must still differ from eager.
 POINTWISE_XFAIL = frozenset(
     {
-        ("float_power", "bfloat16"),
-        ("float_power", "float16"),
-        ("float_power", "float32"),
         ("mvlgamma_mvlgamma_p_1", "bfloat16"),
         ("mvlgamma_mvlgamma_p_1", "float16"),
         ("mvlgamma_mvlgamma_p_1", "float32"),
@@ -3000,10 +3026,14 @@ POINTWISE_XFAIL = frozenset(
 )
 
 
-# (op_id, dtype, sweep) cases that differ from eager with some CUDA and Triton builds
-# and match with others; the sweep skips them.
-ENV_DEPENDENT_XFAIL = frozenset(
-    {("acosh", "float32", "forward"), ("asinh", "float32", "forward")}
+# (op_id, dtype, sweep) cases that match eager only with the libdevice options of
+# strict_libdevice_supported(); the sweep skips them when Triton lacks those options.
+LIBDEVICE_DEPENDENT = frozenset(
+    {
+        ("acosh", "float32", "forward"),
+        ("asinh", "float32", "forward"),
+        ("float_power", "float32", "forward"),
+    }
 )
 
 BACKWARD_XFAIL = frozenset(
@@ -3300,8 +3330,8 @@ class PointwiseStrictNumericsTest(TestCase):
     def _assert_ledger(self, mismatches, op, dtype, what, xfail, xfail_name):
         r"""Require listed pairs to differ and unlisted pairs to match eager."""
         key = (_op_id(op), _dtype_label(dtype))
-        if (*key, what) in ENV_DEPENDENT_XFAIL:
-            self.skipTest("differs from eager only with some CUDA and Triton builds")
+        if (*key, what) in LIBDEVICE_DEPENDENT and not strict_libdevice_supported():
+            self.skipTest("needs Triton's strict libdevice options")
         if key in xfail:
             self.assertTrue(
                 mismatches,
