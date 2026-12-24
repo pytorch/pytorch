@@ -4068,6 +4068,58 @@ instantiate_device_type_tests(
 class TestFakeTensorConverter(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    @parametrize("cls", [torch.nn.UninitializedParameter, torch.nn.UninitializedBuffer])
+    def test_from_tensor_rejects_uninitialized(self, cls):
+        with self.assertRaisesRegex(ValueError, "uninitialized"):
+            FakeTensorMode().from_tensor(cls())
+
+    def test_rejects_uninitialized_tensor_inside_wrapper(self):
+        wrapper = TwoTensor(torch.empty(0), torch.empty(0))
+        wrapper.b = torch.nn.UninitializedBuffer()
+        with self.assertRaisesRegex(ValueError, "uninitialized"):
+            FakeTensorMode().from_tensor(wrapper)
+
+    def test_rejects_read_only_grad(self):
+        from torch.utils.dlpack import ReadOnlyTensorWrapper
+
+        x = torch.nn.Parameter(torch.ones(2))
+        x.grad = ReadOnlyTensorWrapper(torch.ones_like(x))
+        with self.assertRaisesRegex(RuntimeError, "ReadOnlyTensorWrapper"):
+            FakeTensorMode().from_tensor(x)
+
+    def test_fake_copy_rejects_lazy_buffers(self):
+        module = torch.nn.LazyBatchNorm2d()
+        with torch._subclasses.fake_tensor.FakeCopyMode(FakeTensorMode()):
+            with self.assertRaisesRegex(ValueError, "uninitialized"):
+                copy.deepcopy(module)
+
+    def test_export_rejects_expanded_weight(self):
+        from torch.nn.utils._expanded_weights import ExpandedWeight
+
+        class Linear(torch.nn.Module):
+            def forward(self, x, weight):
+                return torch.nn.functional.linear(x, weight)
+
+        weight = ExpandedWeight(torch.randn(3, 2, requires_grad=True), 4, "sum")
+        with self.assertRaisesRegex(RuntimeError, "ExpandedWeight"):
+            torch.export.export(Linear(), (torch.randn(4, 2), weight), strict=False)
+
+    def test_make_fx_rejects_read_only_tensor(self):
+        from torch.utils.dlpack import ReadOnlyTensorWrapper
+
+        x = ReadOnlyTensorWrapper(torch.randn(2))
+        with self.assertRaisesRegex(RuntimeError, "ReadOnlyTensorWrapper"):
+            make_fx(lambda t: t + 1, tracing_mode="fake")(x)
+
+    @unittest.skipUnless(dist.is_available(), "requires distributed")
+    def test_from_tensor_rejects_sharded_tensor(self):
+        from torch.distributed._shard.sharded_tensor import ShardedTensor
+
+        # Conversion must reject the wrapper before accessing any shards.
+        x = torch.Tensor._make_wrapper_subclass(ShardedTensor, (2,))
+        with self.assertRaisesRegex(RuntimeError, "ShardedTensor"):
+            FakeTensorMode().from_tensor(x)
+
     @parametrize("active", [False, True])
     @parametrize(
         "layout",

@@ -9,6 +9,7 @@ import logging
 import math
 import operator
 import os
+import sys
 import threading
 import traceback
 import types
@@ -1264,6 +1265,41 @@ def tree_flatten_only(ty: type[T], tree: PyTree) -> list[T]:
     return [elem for elem in flat_vals if isinstance(elem, ty)]
 
 
+@functools.cache
+def _non_traceable_tensor_types() -> tuple[type[Tensor], ...]:
+    # Shared with Dynamo. These subclasses reject metadata reads through
+    # __torch_function__. Import lazily to avoid a cycle with torch.nn.
+    from torch.nn.utils._expanded_weights import ExpandedWeight
+
+    return (
+        torch.nn.parameter.UninitializedBuffer,
+        torch.nn.parameter.UninitializedParameter,
+        ExpandedWeight,
+    )
+
+
+def _check_fakifiable(t: Tensor) -> None:
+    if type(t) is Tensor or type(t) is torch.nn.Parameter:
+        return
+
+    from torch.utils.dlpack import ReadOnlyTensorWrapper
+
+    if torch.nn.parameter.is_lazy(t):
+        raise ValueError(
+            "Attempted to use an uninitialized parameter or buffer. "
+            "Run a forward pass to initialize the module before conversion."
+        )
+
+    # Avoid importing distributed, including on builds without it.
+    sharded = sys.modules.get("torch.distributed._shard.sharded_tensor")
+    if (
+        isinstance(t, _non_traceable_tensor_types())
+        or isinstance(t, ReadOnlyTensorWrapper)
+        or isinstance(t, getattr(sharded, "ShardedTensor", ()))
+    ):
+        raise RuntimeError(f"Cannot convert {type(t).__name__} to a fake tensor")
+
+
 def _is_plain_tensor(t: object) -> bool:
     return (
         type(t) is Tensor
@@ -1298,6 +1334,9 @@ class FakeTensorConverter:
         self, *, copy_data: bool = False, export: bool = False, cpp_fakes: bool = False
     ) -> None:
         self.meta_converter = MetaConverter(copy_data=copy_data, cpp_fakes=cpp_fakes)
+        # Wrapper attributes, gradients and view bases are described recursively
+        # without passing through from_real_tensor again.
+        self.meta_converter.describer.check_tensor = _check_fakifiable
         self.export = export
 
         # map from to storage to corresponding constant tensors
@@ -1436,6 +1475,10 @@ class FakeTensorConverter:
                         )
                     source = symbolic_context.tensor_source
 
+        # Non-strict export can bypass Dynamo. Reject unsupported subclasses
+        # before disabling the __torch_function__ checks they rely on.
+        _check_fakifiable(t)
+
         # Converting a real tensor to a fake must not run a subclass's
         # __torch_function__ (gh-205666): the conversion reads metadata such as
         # `_base` and property getters (`is_quantized`, `is_mkldnn`,
@@ -1445,7 +1488,7 @@ class FakeTensorConverter:
         # so user hooks invoked there (__tensor_flatten__ and
         # __tensor_unflatten__ of traceable wrapper subclasses) see
         # torch._C._is_torch_function_enabled() return False. TorchFunctionModes
-        # are still dispatched; only subclass dispatch is off.
+        # and __torch_dispatch__ still run.
         with torch._C.DisableTorchFunctionSubclass():
             # A memo hit preserves the existing fake, including its constant status.
             maybe_memo = self._get_memo(t)
