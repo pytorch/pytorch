@@ -3475,12 +3475,22 @@ class VariableBuilder:
             # If value is a view, add its base tensor to the tracked fakes list.
             # This is so we are able to access the correct source for its symbolic
             # shape values, in case we need them.
+            # The base may already be recorded as a graph input (e.g. `a` and
+            # `a[:1]` are both inputs of a resume frame). Recording it again
+            # replaces its context with one whose tensor_source is
+            # `<view>._base`; AOTAutograd then fakifies the graph input with that
+            # context and creates shape symbols that no graph input binds
+            # (NameError in the generated wrapper). Keep the existing entry.
+            ctx_map = self.tx.output.tracing_context.tensor_to_context
+            prev_ctx = ctx_map.get(value._base)
             wrap_to_fake_tensor_and_record(
                 value._base,
                 tx=self.tx,
                 source=AttrSource(source, "_base"),
                 is_tensor=True,
             )
+            if prev_ctx is not None:
+                ctx_map[value._base] = prev_ctx
 
         guard_type = GuardBuilder.TENSOR_MATCH
 
