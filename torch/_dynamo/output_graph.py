@@ -972,6 +972,11 @@ class OutputGraph(OutputGraphCommon):
         # list holds strong refs so the identity checks stay meaningful.
         self._pending_event_record_violations: list[tuple[list[Any], str]] = []
 
+        # At the end of compile_subgraph, even for bytecode-only frames,
+        # callbacks may install guards but must not change the side effects
+        # whose replay code has already been generated.
+        self.deferred_side_effect_guards: list[Callable[[SideEffects], None]] = []
+
         # A list of register_finalizer_fns to apply to the output graph module
         self.register_finalizer_fns: list[Callable[[fx.GraphModule], None]] = []
 
@@ -2891,6 +2896,8 @@ class OutputGraph(OutputGraphCommon):
 
         if self.reconstruction_guards:
             install_guard(*self.reconstruction_guards)
+        for install_side_effect_guards in self.deferred_side_effect_guards:
+            install_side_effect_guards(self.side_effects)
         return all_stack_locals_metas
 
     def codegen_cells(self, tx: "InstructionTranslatorBase", cg: PyCodegen) -> None:
@@ -4319,6 +4326,7 @@ class OutputGraph(OutputGraphCommon):
         self.mro_source_cache.clear()
         self.guarded_mro_absent_keys.clear()
         self.signature_cache.clear()
+        self.deferred_side_effect_guards.clear()
         self.register_finalizer_fns.clear()
         self.dynamo_flat_name_to_original_fqn.clear()
         self.tracing_context.clear()
@@ -4332,6 +4340,83 @@ class OutputGraph(OutputGraphCommon):
         self, register_finalizer: Callable[[fx.GraphModule], None]
     ) -> None:
         self.register_finalizer_fns.append(register_finalizer)
+
+    def may_mutate_tensor(self, tensor: torch.Tensor) -> bool:
+        """Can the graph so far write to this real tensor via an input alias?"""
+        from torch._decomp import _should_decompose_because_unsafe_op
+        from torch._library.utils import lookup_op
+        from torch.fx.operator_schemas import get_signature_for_torch_op
+
+        from .variables.builtin import bin_ops, IN_PLACE_DESUGARING_MAP, un_ops
+
+        pending: list[fx.Node] = []
+        for op in ("placeholder", "get_attr"):
+            for node in self.graph.find_nodes(op=op, sort=False):
+                if not node.users or (
+                    op == "placeholder" and "grapharg" not in node.meta
+                ):
+                    continue
+                example = self.example_value_from_input_node(node)
+                if isinstance(example, Tensor) and torch._C._is_alias_of(
+                    tensor, example
+                ):
+                    pending.append(node)
+
+        # Fake tensor versions miss some foreach writes. Follow possible views
+        # and require every candidate schema to agree that the input is read-only.
+        seen: set[fx.Node] = set()
+        while pending:
+            node = pending.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            for user in node.users:
+                target = user.target
+                if user.op != "call_function" or not callable(target):
+                    return True
+                # Python arithmetic has no dispatcher schema. Unary plus can
+                # return the input itself.
+                if target in bin_ops or target in un_ops:
+                    if target in IN_PLACE_DESUGARING_MAP:
+                        return True
+                    if target is operator.pos:
+                        pending.append(user)
+                    continue
+                if any(x is node for x in pytree.tree_leaves(user.kwargs)):
+                    return True
+                _, schemas = get_signature_for_torch_op(target, return_schemas=True)
+                if not schemas:
+                    return True
+                # Some operators can alias or mutate despite their schema.
+                for schema in schemas:
+                    name = schema.name
+                    if schema.overload_name:
+                        name += "." + schema.overload_name
+                    try:
+                        if _should_decompose_because_unsafe_op(lookup_op(name)):
+                            return True
+                    except AttributeError:
+                        return True
+                # Also follow aliases observed in fake execution, including
+                # views returned inside containers without alias annotations.
+                example = node.meta.get("example_value")
+                if isinstance(example, Tensor) and any(
+                    isinstance(out, Tensor) and torch._C._is_alias_of(example, out)
+                    for out in pytree.tree_leaves(user.meta.get("example_value"))
+                ):
+                    pending.append(user)
+                for i, value in enumerate(user.args):
+                    if not any(x is node for x in pytree.tree_leaves(value)):
+                        continue
+                    for schema in schemas:
+                        if i >= len(schema.arguments):
+                            return True
+                        alias = schema.arguments[i].alias_info
+                        if alias is not None:
+                            if alias.is_write:
+                                return True
+                            pending.append(user)
+        return False
 
     def example_value_from_input_node(self, node: torch.fx.Node) -> Any:
         """Extract the non-fake example tensor"""
