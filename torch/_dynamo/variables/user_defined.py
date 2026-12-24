@@ -6096,14 +6096,14 @@ class UserDefinedTupleVariable(UserDefinedObjectVariable, TupleVariable):
         self.tuple_cls = type(value)
         self._base_methods = tuple_methods
 
-    def _new_list(
+    def _new_tuple(
         self,
         items: list[VariableTracker],
         mutation_type: MutationType | None = None,
     ) -> "TupleVariable":
         # A slice of a tuple subclass (including namedtuple, structseq) is a
         # plain tuple in CPython, not the subclass. Also avoids
-        # BaseListVariable._new_list's type(self)(items), which would misfire
+        # TupleVariable._new_tuple's type(self)(items), which would misfire
         # on this class's (value, items) constructor.
         return TupleVariable(list(items), mutation_type=ValueMutationNew())
 

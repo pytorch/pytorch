@@ -121,16 +121,225 @@ def _cpython_has_simple_slice_bug() -> bool:
     return False
 
 
+# Shared by BaseListVariable and TupleVariable (which is not a BaseListVariable).
+
+
+def _seq_tree_map_branch(
+    self: "BaseListVariable | TupleVariable",
+    tx: "InstructionTranslatorBase",
+    tree_map_fn: "UserFunctionVariable",
+    map_fn: VariableTracker,
+    rest: list[VariableTracker],
+    tree_map_kwargs: dict[str, VariableTracker],
+) -> VariableTracker:
+    if not isinstance(self, (ListVariable, TupleVariable)):
+        return self._tree_map_fallback(tx, tree_map_fn, map_fn, rest, tree_map_kwargs)
+
+    other_lists: list[BaseListVariable | TupleVariable] = []
+    for candidate in rest:
+        if (
+            not isinstance(candidate, (BaseListVariable, TupleVariable))
+            or len(candidate.items) != len(self.items)
+            or self.python_type() != candidate.python_type()
+        ):
+            return self._tree_map_fallback(
+                tx, tree_map_fn, map_fn, rest, tree_map_kwargs
+            )
+        other_lists.append(candidate)
+
+    new_items: list[VariableTracker] = []
+    for idx, item in enumerate(self.items):
+        sibling_leaves = [candidate.items[idx] for candidate in other_lists]
+        new_items.append(
+            item.call_tree_map(
+                tx,
+                tree_map_fn,
+                map_fn,
+                sibling_leaves,
+                tree_map_kwargs,
+            )
+        )
+
+    return self.clone(
+        items=new_items,
+        source=None,
+        mutation_type=ValueMutationNew(),
+    )
+
+
+def _seq_tree_map_with_path_branch(
+    self: "BaseListVariable | TupleVariable",
+    tx: "InstructionTranslatorBase",
+    tree_map_fn: "UserFunctionVariable",
+    map_fn: VariableTracker,
+    rest: list[VariableTracker],
+    tree_map_kwargs: dict[str, VariableTracker],
+    keypath: tuple[Any, ...],
+) -> VariableTracker:
+    if not isinstance(self, (ListVariable, TupleVariable)):
+        return self._tree_map_with_path_fallback(
+            tx, tree_map_fn, map_fn, rest, tree_map_kwargs, keypath
+        )
+
+    other_lists: list[BaseListVariable | TupleVariable] = []
+    for candidate in rest:
+        if (
+            not isinstance(candidate, (BaseListVariable, TupleVariable))
+            or len(candidate.items) != len(self.items)
+            or self.python_type() != candidate.python_type()
+        ):
+            return self._tree_map_with_path_fallback(
+                tx, tree_map_fn, map_fn, rest, tree_map_kwargs, keypath
+            )
+        other_lists.append(candidate)
+
+    new_items: list[VariableTracker] = []
+    for idx, item in enumerate(self.items):
+        sibling_leaves = [candidate.items[idx] for candidate in other_lists]
+        child_keypath = keypath + (SequenceKey(idx),)
+        new_items.append(
+            item.call_tree_map_with_path(
+                tx,
+                tree_map_fn,
+                map_fn,
+                sibling_leaves,
+                tree_map_kwargs,
+                child_keypath,
+            )
+        )
+
+    return self.clone(
+        items=new_items,
+        source=None,
+        mutation_type=ValueMutationNew(),
+    )
+
+
+def _seq_richcompare(
+    self: "BaseListVariable | TupleVariable",
+    tx: "InstructionTranslatorBase",
+    other: VariableTracker,
+    op: str,
+    accepted_type: type,
+) -> VariableTracker:
+    """Shared list_richcompare / tuplerichcompare core.
+
+    https://github.com/python/cpython/blob/e76aa128fe/Objects/listobject.c#L3352
+    https://github.com/python/cpython/blob/e76aa128fe/Objects/tupleobject.c#L821
+    CPython operates on the internal C array directly, so we compare
+    VT items without going through a polyfill.
+    """
+    from .object_protocol import generic_richcompare
+    from .tensor import SymNodeVariable
+
+    try:
+        other_type = other.python_type()
+    except NotImplementedError:
+        return ConstantVariable.create(NotImplemented)
+    if not issubclass(other_type, accepted_type):
+        return ConstantVariable.create(NotImplemented)
+
+    left = self.items
+    # CPython uses ob_item (the C array) directly, bypassing __iter__.
+    right = other.items  # pyrefly: ignore[missing-attribute]
+
+    cmp_op = cmp_name_to_op_mapping[op]
+
+    if cmp_op is operator.eq and len(left) != len(right):
+        return ConstantVariable.create(False)
+    if cmp_op is operator.ne and len(left) != len(right):
+        return ConstantVariable.create(True)
+
+    sym_eq_acc = None
+    for a, b in zip(left, right):
+        # CPython uses PyObject_RichCompareBool per element, which has
+        # an identity shortcut before the full do_richcompare dispatch.
+        eq_result = generic_richcompare_bool(tx, a, b, "__eq__")
+        if eq_result.is_python_constant():
+            if not eq_result.as_python_constant():
+                if cmp_op in (operator.eq, operator.ne):
+                    return ConstantVariable.create(cmp_op is operator.ne)
+                return generic_richcompare(tx, a, b, op)
+        elif eq_result.is_symnode_like():
+            if cmp_op not in (operator.eq, operator.ne):
+                # Ordering requires branching on element equality, which
+                # can't be expressed as a single symbolic expression.
+                # Specialize: install a guard on the equality result and
+                # proceed with the concrete value.
+                eq_bool = guard_if_dyn(eq_result)
+                if not eq_bool:
+                    return generic_richcompare(tx, a, b, op)
+                continue
+            if sym_eq_acc is None:
+                sym_eq_acc = eq_result
+            else:
+                proxy = tx.output.create_proxy(
+                    "call_function",
+                    operator.and_,
+                    (sym_eq_acc.as_proxy(), eq_result.as_proxy()),
+                    {},
+                )
+                sym_eq_acc = SymNodeVariable.create(tx, proxy, sym_num=None)
+        else:
+            unimplemented(
+                gb_type="list_richcompare_nonconst",
+                context=f"element comparison produced {type(eq_result).__name__}",
+                explanation="Cannot determine list/tuple comparison at compile time when element comparison produces a non-constant result.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+
+    if sym_eq_acc is not None:
+        if cmp_op is operator.ne:
+            proxy = tx.output.create_proxy(
+                "call_function",
+                operator.not_,
+                (sym_eq_acc.as_proxy(),),
+                {},
+            )
+            return SymNodeVariable.create(tx, proxy, sym_num=None)
+        return sym_eq_acc
+
+    return ConstantVariable.create(cmp_op(len(left), len(right)))
+
+
+def _seq_index_or_raise(
+    self: "BaseListVariable | TupleVariable",
+    tx: "InstructionTranslatorBase",
+    args: list[VariableTracker],
+    kwargs: dict[str, VariableTracker],
+    not_found_msg: str,
+) -> VariableTracker:
+    try:
+        # Speedup trace times for constant data structures
+        items = [item.as_python_constant() for item in self.items]
+        const_args = [arg.as_python_constant() for arg in args]
+        const_kwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
+        try:
+            return VariableTracker.build(tx, items.index(*const_args, **const_kwargs))
+        except ValueError:
+            raise_observed_exception(
+                ValueError, tx, args=[not_found_msg.format(const_args[0])]
+            )
+        except TypeError as e:
+            # A non-integer start or stop; list, tuple and deque share the message.
+            raise_observed_exception(TypeError, tx, args=list(e.args))
+    except AsPythonConstantNotImplementedError:
+        return tx.inline_user_function_return(
+            VariableTracker.build(tx, polyfills.index),
+            [self] + list(args),
+            {**kwargs, "not_found_msg": ConstantVariable.create(not_found_msg)},
+        )
+
+
 class BaseListVariable(VariableTracker):
-    # CPython's ValueError text for a failed .index(); tuple (and so namedtuple
-    # and torch.Size) ignores the value while list/deque repr it.
-    _index_not_found_msg = "tuple.index(x): x not in tuple"
+    # CPython's ValueError text for a failed .index(); each subclass sets its own.
+    _index_not_found_msg = "sequence.index(x): x not in sequence"
     # CPython's ValueError text for a failed .remove(); list never reprs the
     # value, deque does before 3.14 (see DequeVariable).
     _remove_not_found_msg = "list.remove(x): x not in list"
 
     @staticmethod
-    def cls_for_instance(obj: object) -> type["BaseListVariable"]:
+    def cls_for_instance(obj: object) -> type:
         return BaseListVariable.cls_for(type(obj))
 
     @staticmethod
@@ -198,11 +407,6 @@ class BaseListVariable(VariableTracker):
     def as_proxy(self) -> Any:
         return self.python_type()(self._as_proxy())
 
-    def _seq_type_name(self) -> str:
-        # list_subscript and tuplesubscript name the C type, not a subclass
-        # (torch.Size()[5] says "tuple index out of range").
-        return "tuple" if pytuple_check(self) else "list"
-
     def getitem_const(
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
     ) -> VariableTracker:
@@ -211,15 +415,16 @@ class BaseListVariable(VariableTracker):
             try:
                 return self.items[index]
             except IndexError:
-                msg = f"{self._seq_type_name()} index out of range"
-                raise_observed_exception(IndexError, tx, args=[msg])
+                raise_observed_exception(
+                    IndexError, tx, args=["list index out of range"]
+                )
         elif pyslice_check(arg):
             index = arg.as_index_slice(tx)
             if index.step == 0:
                 raise_observed_exception(
                     ValueError, tx, args=["slice step cannot be zero"]
                 )
-            # Slicing a list/tuple gives a new local, not sourced from self.
+            # Slicing a list gives a new local, not sourced from self.
             mutation_type = ValueMutationNew() if self.mutation_type else None
             return self._new_list(self.items[index], mutation_type=mutation_type)
         else:
@@ -235,7 +440,7 @@ class BaseListVariable(VariableTracker):
         return list(self.items)
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        """Sequence length for lists, tuples, and range objects."""
+        """Sequence length for lists and range objects."""
         return VariableTracker.build(tx, len(self.items))
 
     mp_length_impl = sq_length_impl
@@ -249,96 +454,10 @@ class BaseListVariable(VariableTracker):
         # implement PyObject_RichCompare
         return iter_contains(self.items, item, tx)
 
-    def call_tree_map_branch(
-        self,
-        tx: "InstructionTranslatorBase",
-        tree_map_fn: "UserFunctionVariable",
-        map_fn: VariableTracker,
-        rest: list[VariableTracker],
-        tree_map_kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        if not isinstance(self, (ListVariable, TupleVariable)):
-            return self._tree_map_fallback(
-                tx, tree_map_fn, map_fn, rest, tree_map_kwargs
-            )
-
-        other_lists: list[BaseListVariable] = []
-        for candidate in rest:
-            if (
-                not isinstance(candidate, BaseListVariable)
-                or len(candidate.items) != len(self.items)
-                or self.python_type() != candidate.python_type()
-            ):
-                return self._tree_map_fallback(
-                    tx, tree_map_fn, map_fn, rest, tree_map_kwargs
-                )
-            other_lists.append(candidate)
-
-        new_items: list[VariableTracker] = []
-        for idx, item in enumerate(self.items):
-            sibling_leaves = [candidate.items[idx] for candidate in other_lists]
-            new_items.append(
-                item.call_tree_map(
-                    tx,
-                    tree_map_fn,
-                    map_fn,
-                    sibling_leaves,
-                    tree_map_kwargs,
-                )
-            )
-
-        return self.clone(
-            items=new_items,
-            source=None,
-            mutation_type=ValueMutationNew(),
-        )
-
-    def call_tree_map_with_path_branch(
-        self,
-        tx: "InstructionTranslatorBase",
-        tree_map_fn: "UserFunctionVariable",
-        map_fn: VariableTracker,
-        rest: list[VariableTracker],
-        tree_map_kwargs: dict[str, VariableTracker],
-        keypath: tuple[Any, ...],
-    ) -> VariableTracker:
-        if not isinstance(self, (ListVariable, TupleVariable)):
-            return self._tree_map_with_path_fallback(
-                tx, tree_map_fn, map_fn, rest, tree_map_kwargs, keypath
-            )
-
-        other_lists: list[BaseListVariable] = []
-        for candidate in rest:
-            if (
-                not isinstance(candidate, BaseListVariable)
-                or len(candidate.items) != len(self.items)
-                or self.python_type() != candidate.python_type()
-            ):
-                return self._tree_map_with_path_fallback(
-                    tx, tree_map_fn, map_fn, rest, tree_map_kwargs, keypath
-                )
-            other_lists.append(candidate)
-
-        new_items: list[VariableTracker] = []
-        for idx, item in enumerate(self.items):
-            sibling_leaves = [candidate.items[idx] for candidate in other_lists]
-            child_keypath = keypath + (SequenceKey(idx),)
-            new_items.append(
-                item.call_tree_map_with_path(
-                    tx,
-                    tree_map_fn,
-                    map_fn,
-                    sibling_leaves,
-                    tree_map_kwargs,
-                    child_keypath,
-                )
-            )
-
-        return self.clone(
-            items=new_items,
-            source=None,
-            mutation_type=ValueMutationNew(),
-        )
+    call_tree_map_branch = _seq_tree_map_branch
+    call_tree_map_with_path_branch = _seq_tree_map_with_path_branch
+    _seq_richcompare = _seq_richcompare
+    _index_or_raise = _seq_index_or_raise
 
     def mp_subscript_impl(
         self,
@@ -354,14 +473,12 @@ class BaseListVariable(VariableTracker):
         key: VariableTracker,
     ) -> VariableTracker:
         # list_item: https://github.com/python/cpython/blob/62a6e898e01/Objects/listobject.c#L335-L351
-        # tuple_item: https://github.com/python/cpython/blob/62a6e898e01/Objects/tupleobject.c#L421-L430
         # CPython's sq_item takes Py_ssize_t (already int from generic_getitem's
         # nb_index_impl).  Unlike mp_subscript, sq_item never handles slices.
         # No negative index here: PySequence_GetItem adds the length first.
         index = key.as_python_constant()
         if not 0 <= index < len(self.items):
-            msg = f"{self._seq_type_name()} index out of range"
-            raise_observed_exception(IndexError, tx, args=[msg])
+            raise_observed_exception(IndexError, tx, args=["list index out of range"])
         return self.items[index]
 
     def sq_repeat_impl(
@@ -370,8 +487,6 @@ class BaseListVariable(VariableTracker):
         count: VariableTracker,
     ) -> VariableTracker:
         n = count.as_python_constant()
-        if pytuple_checkexact(self) and (n == 1 or not self.items):
-            return self
         try:
             new_items = self.items * n
         except (MemoryError, OverflowError) as e:
@@ -381,122 +496,6 @@ class BaseListVariable(VariableTracker):
             ValueMutationNew() if issubclass(self.python_type(), list) else None
         )
         return self._new_list(new_items, mutation_type=mutation_type)
-
-    def _seq_richcompare(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        op: str,
-        accepted_type: type,
-    ) -> VariableTracker:
-        """Shared list_richcompare / tuplerichcompare core.
-
-        https://github.com/python/cpython/blob/e76aa128fe/Objects/listobject.c#L3352
-        https://github.com/python/cpython/blob/e76aa128fe/Objects/tupleobject.c#L821
-        CPython operates on the internal C array directly, so we compare
-        VT items without going through a polyfill.
-        """
-        from .object_protocol import generic_richcompare
-        from .tensor import SymNodeVariable
-
-        try:
-            other_type = other.python_type()
-        except NotImplementedError:
-            return ConstantVariable.create(NotImplemented)
-        if not issubclass(other_type, accepted_type):
-            return ConstantVariable.create(NotImplemented)
-
-        left = self.items
-        # CPython uses ob_item (the C array) directly, bypassing __iter__.
-        right = other.items  # pyrefly: ignore[missing-attribute]
-
-        cmp_op = cmp_name_to_op_mapping[op]
-
-        if cmp_op is operator.eq and len(left) != len(right):
-            return ConstantVariable.create(False)
-        if cmp_op is operator.ne and len(left) != len(right):
-            return ConstantVariable.create(True)
-
-        sym_eq_acc = None
-        for a, b in zip(left, right):
-            # CPython uses PyObject_RichCompareBool per element, which has
-            # an identity shortcut before the full do_richcompare dispatch.
-            eq_result = generic_richcompare_bool(tx, a, b, "__eq__")
-            if eq_result.is_python_constant():
-                if not eq_result.as_python_constant():
-                    if cmp_op in (operator.eq, operator.ne):
-                        return ConstantVariable.create(cmp_op is operator.ne)
-                    return generic_richcompare(tx, a, b, op)
-            elif eq_result.is_symnode_like():
-                if cmp_op not in (operator.eq, operator.ne):
-                    # Ordering requires branching on element equality, which
-                    # can't be expressed as a single symbolic expression.
-                    # Specialize: install a guard on the equality result and
-                    # proceed with the concrete value.
-                    eq_bool = guard_if_dyn(eq_result)
-                    if not eq_bool:
-                        return generic_richcompare(tx, a, b, op)
-                    continue
-                if sym_eq_acc is None:
-                    sym_eq_acc = eq_result
-                else:
-                    proxy = tx.output.create_proxy(
-                        "call_function",
-                        operator.and_,
-                        (sym_eq_acc.as_proxy(), eq_result.as_proxy()),
-                        {},
-                    )
-                    sym_eq_acc = SymNodeVariable.create(tx, proxy, sym_num=None)
-            else:
-                unimplemented(
-                    gb_type="list_richcompare_nonconst",
-                    context=f"element comparison produced {type(eq_result).__name__}",
-                    explanation="Cannot determine list/tuple comparison at compile time when element comparison produces a non-constant result.",
-                    hints=[*graph_break_hints.SUPPORTABLE],
-                )
-
-        if sym_eq_acc is not None:
-            if cmp_op is operator.ne:
-                proxy = tx.output.create_proxy(
-                    "call_function",
-                    operator.not_,
-                    (sym_eq_acc.as_proxy(),),
-                    {},
-                )
-                return SymNodeVariable.create(tx, proxy, sym_num=None)
-            return sym_eq_acc
-
-        return ConstantVariable.create(cmp_op(len(left), len(right)))
-
-    def _index_or_raise(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-        not_found_msg: str,
-    ) -> VariableTracker:
-        try:
-            # Speedup trace times for constant data structures
-            items = [item.as_python_constant() for item in self.items]
-            const_args = [arg.as_python_constant() for arg in args]
-            const_kwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
-            try:
-                return VariableTracker.build(
-                    tx, items.index(*const_args, **const_kwargs)
-                )
-            except ValueError:
-                raise_observed_exception(
-                    ValueError, tx, args=[not_found_msg.format(const_args[0])]
-                )
-            except TypeError as e:
-                # A non-integer start or stop; list, tuple and deque share the message.
-                raise_observed_exception(TypeError, tx, args=list(e.args))
-        except AsPythonConstantNotImplementedError:
-            return tx.inline_user_function_return(
-                VariableTracker.build(tx, polyfills.index),
-                [self] + list(args),
-                {**kwargs, "not_found_msg": ConstantVariable.create(not_found_msg)},
-            )
 
     def list_index(
         self,
@@ -2024,9 +2023,174 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
     }
 
 
-class TupleVariable(BaseListVariable):  # noqa: RVT001
+class TupleVariable(VariableTracker):  # noqa: RVT001
     # PyTuple_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L846
     _cpython_type = tuple
+    # CPython's ValueError text for a failed .index(): tuple (and so namedtuple
+    # and torch.Size) ignores the value, while list and deque repr it.
+    _index_not_found_msg = "tuple.index(x): x not in tuple"
+
+    _nonvar_fields = {
+        "_checking_python_constant",
+        *VariableTracker._nonvar_fields,
+    }
+
+    def __init__(
+        self,
+        items: list[VariableTracker],
+        **kwargs: Any,
+    ) -> None:
+        if "_checking_python_constant" in kwargs:
+            kwargs.pop("_checking_python_constant")
+        super().__init__(**kwargs)
+        if not isinstance(items, list):
+            raise AssertionError(f"items must be a list, got {type(items).__name__}")
+        if not all(isinstance(x, VariableTracker) for x in items):
+            raise AssertionError("all items must be VariableTracker instances")
+        self.items: list[VariableTracker] = items
+        # re-entrancy guard for is_python_constant: a tuple can hold a list
+        # that holds the tuple.
+        self._checking_python_constant = False
+
+    def _new_tuple(
+        self,
+        items: list[VariableTracker],
+        mutation_type: MutationType | None = None,
+    ) -> "TupleVariable":
+        return type(self)(items, mutation_type=mutation_type)
+
+    def debug_repr_helper(self, prefix: str, suffix: str) -> str:
+        return prefix + ", ".join(i.debug_repr() for i in self.items) + suffix
+
+    def as_python_constant(self) -> Any:
+        return self.python_type()([x.as_python_constant() for x in self.items])
+
+    def is_python_constant(self) -> bool:
+        if self._checking_python_constant:
+            return False
+        self._checking_python_constant = True
+        try:
+            return all(x.is_python_constant() for x in self.items)
+        finally:
+            self._checking_python_constant = False
+
+    def _as_proxy(self) -> list[Any]:
+        return [x.as_proxy() for x in self.items]
+
+    def as_proxy(self) -> Any:
+        return self.python_type()(self._as_proxy())
+
+    def getitem_const(
+        self, tx: "InstructionTranslatorBase", arg: VariableTracker
+    ) -> VariableTracker:
+        # tuplesubscript: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L783-L826
+        # The message names the C type, not a subclass (torch.Size()[5] says
+        # "tuple index out of range").
+        if pyindex_check(maybe_get_python_type(arg)):
+            index = pynumber_as_ssize_t(tx, arg).as_python_constant()
+            try:
+                return self.items[index]
+            except IndexError:
+                raise_observed_exception(
+                    IndexError, tx, args=["tuple index out of range"]
+                )
+        elif pyslice_check(arg):
+            index = arg.as_index_slice(tx)
+            if index.step == 0:
+                raise_observed_exception(
+                    ValueError, tx, args=["slice step cannot be zero"]
+                )
+            # Slicing a tuple gives a new local, not sourced from self.
+            mutation_type = ValueMutationNew() if self.mutation_type else None
+            return self._new_tuple(self.items[index], mutation_type=mutation_type)
+        else:
+            raise_type_error(
+                tx,
+                f"{self.python_type_name()} indices must be integers or slices, "
+                f"not {arg.python_type_name()}",
+            )
+
+    def unpack_var_sequence(
+        self, tx: "InstructionTranslatorBase"
+    ) -> list[VariableTracker]:
+        return list(self.items)
+
+    def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        return VariableTracker.build(tx, len(self.items))
+
+    mp_length_impl = sq_length_impl
+
+    def sq_contains_impl(
+        self, tx: "InstructionTranslatorBase", item: VariableTracker
+    ) -> VariableTracker:
+        # tuplecontains: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L367-L377
+        # TODO(dynamo-team): Replace iter_contains by a proper impl. once we
+        # implement PyObject_RichCompare
+        return iter_contains(self.items, item, tx)
+
+    call_tree_map_branch = _seq_tree_map_branch
+    call_tree_map_with_path_branch = _seq_tree_map_with_path_branch
+
+    def mp_subscript_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        key: VariableTracker,
+    ) -> VariableTracker:
+        return self.getitem_const(tx, key)
+
+    def sq_item_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        key: VariableTracker,
+    ) -> VariableTracker:
+        # tupleitem: https://github.com/python/cpython/blob/62a6e898e01/Objects/tupleobject.c#L421-L430
+        # No negative index here: PySequence_GetItem adds the length first.
+        index = key.as_python_constant()
+        if not 0 <= index < len(self.items):
+            raise_observed_exception(IndexError, tx, args=["tuple index out of range"])
+        return self.items[index]
+
+    def sq_repeat_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        count: VariableTracker,
+    ) -> VariableTracker:
+        # tuplerepeat: an exact tuple returns itself for n == 1 or when empty.
+        n = count.as_python_constant()
+        if pytuple_checkexact(self) and (n == 1 or not self.items):
+            return self
+        try:
+            new_items = self.items * n
+        except (MemoryError, OverflowError) as e:
+            raise_observed_exception(type(e), tx, args=list(e.args))
+        return self._new_tuple(new_items)
+
+    def tuple_index(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        check_positional(tx, "index", len(args), 1, 3)
+        return _seq_index_or_raise(self, tx, args, kwargs, self._index_not_found_msg)
+
+    def tuple_count(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return VariableTracker.build(tx, operator.countOf).call_function(
+            tx,
+            [self, args[0]],
+            kwargs,
+        )
+
+    # https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L839-L844
+    tp_methods = {
+        "index": Method(tuple_index),
+        "count": Method(tuple_count),
+    }
 
     def tp_richcompare_impl(
         self,
@@ -2034,7 +2198,7 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         other: VariableTracker,
         op: str,
     ) -> VariableTracker:
-        return self._seq_richcompare(tx, other, op, tuple)
+        return _seq_richcompare(self, tx, other, op, tuple)
 
     def python_type(self) -> type[tuple]:  # type: ignore[type-arg]
         return tuple
