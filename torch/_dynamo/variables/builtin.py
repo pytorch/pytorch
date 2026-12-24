@@ -3512,11 +3512,14 @@ class DictBuiltinVariable(TypeVariable):
         *args: VariableTracker,
         **kwargs: VariableTracker,
     ) -> VariableTracker:
-        return tx.inline_user_function_return(
+        result = tx.inline_user_function_return(
             VariableTracker.build(tx, polyfills.dict_fromkeys),
             [user_cls, *args],
             kwargs,
         )
+        if isinstance(result, variables.FrozenDictVariable):
+            variables.FrozenDictVariable.unsupported("frozen dict.fromkeys result")
+        return result
 
 
 class FrozenDictBuiltinVariable(TypeVariable):
@@ -3529,7 +3532,7 @@ class FrozenDictBuiltinVariable(TypeVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        variables.FrozenDictVariable.unsupported("construction")
+        return variables.FrozenDictVariable.construct(tx, args, kwargs)
 
     tp_methods = {
         "fromkeys": Method(
@@ -3797,15 +3800,8 @@ class ListBuiltinVariable(TypeVariable):
                     install_guard(
                         obj.source.make_guard(GuardBuilder.MAPPING_KEYS_CHECK)
                     )
-                # The ordered items snapshot already guards a frozendict's length.
                 elif (
-                    not isinstance(
-                        obj,
-                        (
-                            variables.UnspecializedNNModuleVariable,
-                            variables.FrozenDictVariable,
-                        ),
-                    )
+                    not isinstance(obj, variables.UnspecializedNNModuleVariable)
                     # len() raises on 0-d tensors.
                     and not (isinstance(obj, TensorVariable) and obj.ndim == 0)
                     and (
