@@ -78,6 +78,7 @@ class _VirtualizedSerializer:
     ops: object = None
     kernel: object = None
     current_node: object = None
+    interpreter: object = None
 
     @classmethod
     def serialize(cls) -> _VirtualizedSerializer:
@@ -219,10 +220,18 @@ class _WireProtocolInput:
     # applied in the child instead of reading the worker's own backend
     # config state
     backend_configs: dict[str, dict[str, object]]
+    # The parent's torch._functorch.config, which codegen also reads, for example
+    # bundled_autograd_cache, which says the compile is saved into an artifact; see
+    # Kernel.compile_on_first_launch. Without the settings that hold callables, which
+    # cannot be sent to the child and which it does not use.
+    functorch_config: dict[str, object]
     virtualized: _VirtualizedSerializer
     deterministic_guard_for_testing: (  # type: ignore[name-defined]  # mypy bug
         torch.testing._internal.common_utils.DeterministicGuard | None
     )
+    # The parent thread's resolved (mode, warn_only) deterministic setting,
+    # which codegen reads through torch.are_deterministic_algorithms_enabled().
+    deterministic_algorithms: tuple[bool, bool]
     logger_state: _LoggerState
     lowering: _LoweringSerializer
     fake_tensor_mode: _FakeTensorModeSerializer
@@ -592,8 +601,13 @@ class _SerializedFxCompile(FxCompile):
                     for m in custom_backend_codegen_configs.values()
                     if m is not None
                 },
+                torch._functorch.config.get_serializable_config_copy(),
                 _VirtualizedSerializer.serialize(),
                 deterministic_guard_for_testing,
+                (
+                    torch.are_deterministic_algorithms_enabled(),
+                    torch.is_deterministic_algorithms_warn_only_enabled(),
+                ),
                 logger_state,
                 lowering,
                 fake_tensor_mode,
@@ -644,9 +658,13 @@ class _SerializedFxCompile(FxCompile):
             stack.enter_context(config.patch(input.config))
             for name, values in input.backend_configs.items():
                 stack.enter_context(importlib.import_module(name).patch(values))
+            stack.enter_context(torch._functorch.config.patch(input.functorch_config))
             captured_logs = stack.enter_context(input.logger_state)
             if input.deterministic_guard_for_testing:
                 stack.enter_context(input.deterministic_guard_for_testing)
+            stack.enter_context(
+                torch._deterministic_algorithms_override(input.deterministic_algorithms)
+            )
             stack.enter_context(torch._guards.tracing(input.tracing_context))
             stack.enter_context(DebugContext())
 

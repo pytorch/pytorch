@@ -36,6 +36,16 @@ TORCH_PYTHON_API void activateGPUTrace();
 TORCH_PYTHON_API extern PyObject* THPVariableClass;
 TORCH_PYTHON_API extern PyObject* ParameterClass;
 
+// Interned by THPVariable_initModule. Hot attribute lookups use these rather
+// than C strings because the type attribute cache keys on the name object's
+// identity.
+struct THPVariableInternedStrings {
+  PyObject* torch_function;
+  PyObject* torch_dispatch;
+  PyObject* data_ptr;
+};
+TORCH_PYTHON_API extern THPVariableInternedStrings THPVariable_interned_strings;
+
 bool THPVariable_initModule(PyObject* module);
 TORCH_PYTHON_API PyObject* THPVariable_Wrap(at::TensorBase&& var);
 TORCH_PYTHON_API PyObject* THPVariable_Wrap(const at::TensorBase& var);
@@ -82,6 +92,37 @@ inline const at::Tensor& THPVariable_Unpack(PyObject* obj) {
 std::pair<py::object, py::dict> parseIValuesToPyArgsKwargs(
     const c10::OperatorHandle& op,
     const std::vector<c10::IValue>& arguments);
+
+// How the C++ Dispatcher passes an operator's arguments to a Python kernel
+// (parseIValuesToPyArgsKwargs): arguments [0, num_positional) positionally,
+// i.e. up to the last positional argument that isn't equal to its default,
+// and, as kwargs, the kwarg-only arguments (from kwarg_only_start on) that
+// aren't equal to their defaults. PyObject dispatch's top-level fast path
+// (python_dispatch.cpp) passes them the same way without converting them to
+// IValues.
+struct PythonKernelArgSplit {
+  size_t num_positional;
+  size_t kwarg_only_start;
+};
+
+// `is_default(i)` says whether argument i is equal to its default; it's called
+// for any positional argument of the schema. TODO: this could be precomputed in
+// FunctionSchema, except for is_default.
+template <typename IsDefault>
+PythonKernelArgSplit splitPythonKernelArgs(
+    const c10::FunctionSchema& schema,
+    const IsDefault& is_default) {
+  const auto& arguments = schema.arguments();
+  size_t kwarg_only_start = arguments.size();
+  while (kwarg_only_start > 0 && arguments[kwarg_only_start - 1].kwarg_only()) {
+    --kwarg_only_start;
+  }
+  size_t num_positional = kwarg_only_start;
+  while (num_positional > 0 && is_default(num_positional - 1)) {
+    --num_positional;
+  }
+  return {num_positional, kwarg_only_start};
+}
 
 void pushPyOutToStack(
     const c10::OperatorHandle& op,

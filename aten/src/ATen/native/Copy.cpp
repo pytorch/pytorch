@@ -5,12 +5,15 @@
 #include <ATen/Dispatch.h>
 #include <ATen/Dispatch_v2.h>
 #include <ATen/ExpandUtils.h>
+#include <ATen/MemoryOverlap.h>
+#include <ATen/TensorSubclassLikeUtils.h>
 #include <ATen/FunctionalTensorWrapper.h>
 #include <ATen/TensorIterator.h>
 #include <ATen/native/quantized/Copy.h>
 #include <ATen/native/mps/Copy.h>
 #include <ATen/native/vulkan/ops/Copy.h>
 #include <ATen/native/ForeachUtils.h>
+#include <ATen/native/Resize.h>
 #include <ATen/native/TensorShape.h>
 #include <ATen/quantized/Quantizer.h>
 #include <ATen/vulkan/Context.h>
@@ -29,6 +32,7 @@
 #include <ATen/ops/_propagate_xla_data_native.h>
 #include <ATen/ops/copy.h>
 #include <ATen/ops/copy_native.h>
+#include <ATen/ops/empty.h>
 #include <ATen/ops/_foreach_copy.h>
 #include <ATen/ops/_foreach_copy_native.h>
 #include <ATen/ops/empty_strided.h>
@@ -164,6 +168,18 @@ void check_shell_dtype_cast(ScalarType src, ScalarType dst) {
         "second); to encode, pack fp4 codes into torch.uint8 and "
         ".view(torch.float4_e2m1fn_x2).");
   }
+  if (dst == ScalarType::Float6_e2m3fn_x4 ||
+      src == ScalarType::Float6_e2m3fn_x4) {
+    TORCH_CHECK_NOT_IMPLEMENTED(
+        false,
+        "Casting from ", src, " to ", dst, " is not supported. "
+        "torch.float6_e2m3fn_x4 packs four fp6 values into three bytes, so "
+        "there is no elementwise conversion. To decode, use "
+        ".unsqueeze(-1).view(torch.uint8) "
+        "and unpack each 3-byte group as a little-endian 24-bit word whose "
+        "bits [6i, 6i + 6) hold value i; to encode, pack fp6 codes the same way "
+        "into torch.uint8 and .view(torch.float6_e2m3fn_x4).");
+  }
   TORCH_CHECK_NOT_IMPLEMENTED(
       false,
       "Casting from ", src, " to ", dst, " is not supported: ",
@@ -250,6 +266,20 @@ static Tensor & copy_impl(Tensor & self, const Tensor & src, bool non_blocking) 
 
   if (src.is_meta()) {
     TORCH_CHECK_NOT_IMPLEMENTED(false, "Cannot copy out of meta tensor; no data!")
+  }
+
+  if (hasNonPowerOfTwoElementSize(self.scalar_type())) {
+    // Check broadcasting here so errors report shapes without the byte dim.
+    auto shape = infer_size_symdimvector(self.sym_sizes(), src.sym_sizes());
+    TORCH_CHECK(
+        self.sym_sizes().equals(shape),
+        "output with shape ",
+        self.sym_sizes(),
+        " doesn't match the broadcast shape ",
+        shape);
+    auto self_bytes = self.unsqueeze(-1).view(kByte);
+    copy_impl(self_bytes, src.unsqueeze(-1).view(kByte), non_blocking);
+    return self;
   }
 
   // Re-dispatch copies when either src or self device not implemented here (e.g. XLA).
@@ -391,6 +421,43 @@ Tensor copy(const Tensor& self, const Tensor& src, bool non_blocking) {
   }
   r.copy_(src, non_blocking);
   return r;
+}
+
+Tensor& copy_out(const Tensor& self, const Tensor& src, bool non_blocking, Tensor& out) {
+  // Functional copy() starts from clone_preserve_strides(self), which clones
+  // all of self's storage. out= discards the result's strides and the copy
+  // overwrites every element, so only self's sizes, dtype and device matter.
+  // Quantized self keeps copy(): copy_() into an empty quantized tensor would
+  // not get self's quantizer.
+  const bool dense = !areAnyTensorSubclassLike({self, src, out}) &&
+      self.layout() == kStrided && src.layout() == kStrided && out.layout() == kStrided &&
+      !self.is_nested() && !src.is_nested() && !out.is_nested() &&
+      (self.device().is_cpu() || self.device().is_cuda()) &&
+      !self.is_quantized() && !isShellType(self.scalar_type());
+  // get_overlap_status() compares storages, not addresses. Separate storages
+  // can share memory (e.g. two from_file(shared=True) mappings of one file),
+  // but every in-tree way to create them makes the storage non-resizable, so
+  // resizable() is a conservative proxy for ruling that out.
+  if (dense &&
+      self.device() == src.device() && self.device() == out.device() &&
+      self.scalar_type() == src.scalar_type() &&
+      self.scalar_type() == out.scalar_type() &&
+      self.sizes().equals(src.sizes()) && self.sizes().equals(out.sizes()) &&
+      src.storage().resizable() && out.storage().resizable() &&
+      at::get_overlap_status(src, out) == at::MemOverlapStatus::No) {
+    return out.copy_(src, non_blocking);
+  }
+
+  auto result = dense ? at::empty(self.sizes(), self.options()).copy_(src, non_blocking)
+                      : at::copy(self, src, non_blocking);
+  // Same as resize_out_helper and copy_arg in
+  // aten/src/ATen/templates/CompositeViewCopyKernels.cpp.
+  resize_output(out, result.sizes());
+  TORCH_CHECK(result.dtype() == out.dtype(),
+      "Expected out tensor to have dtype ", result.dtype(), ", but got ", out.dtype(), " instead");
+  TORCH_CHECK(result.device() == out.device(),
+      "Expected out tensor to have device ", result.device(), ", but got ", out.device(), " instead");
+  return out.copy_(result);
 }
 
 ::std::vector<at::Tensor> _foreach_copy(at::TensorList self, at::TensorList src, bool non_blocking) {

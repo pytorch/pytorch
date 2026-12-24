@@ -28,6 +28,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.testing._internal.common_cuda import (
     IS_SM12X,
     IS_SM10X,
+    IS_SM89,
     IS_SM90,
     _get_torch_cuda_version,
     _get_torch_rocm_version,
@@ -42,8 +43,6 @@ from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_MX_GEMM,
     PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM,
     SM100OrLater,
-    SM89OrLater,
-    SM90OrLater,
     with_tf32_off,
 )
 from torch.testing._internal.common_device_type import (
@@ -55,7 +54,6 @@ from torch.testing._internal.common_device_type import (
     E4M3_MAX_POS,
     E5M2_MAX_POS,
     expectedFailureCUDA,
-    expectedFailureXPU,
     skipCUDAIf,
     skipMPS,
     skipXPU,
@@ -83,9 +81,10 @@ from torch.testing._internal.common_utils import (
     TEST_CUDA,
     HardwareClassification,
     TestCase,
+    xfailIfNoAcceleratorTriton,
 )
 from torch.testing._internal.common_quantized import (
-    _bfloat16_to_float4_e2m1fn_x2,
+    _float32_to_float4_e2m1fn_x2,
     _floatx_unpacked_to_f32,
     ceil_div, to_blocked,
     to_mx_swizzled_gfx1250,
@@ -553,25 +552,6 @@ def data_to_mx_scale(x, block_size, recipe):
     return scale_e8m0_biased.reshape(orig_shape[0], -1)
 
 
-def unpack_uint4(uint8_data) -> torch.Tensor:
-    # Take a packed uint8 tensor (i.e. nvfp4) and unpack into
-    # a tensor twice as wide. Useful for dequant operations.
-    shape = list(uint8_data.shape)
-    # 2x packed elements -> single non-packed => adjust shape
-    shape[-1] *= 2
-    out = torch.empty(
-        *shape,
-        device=uint8_data.device,
-        dtype=torch.uint8
-    ).view(-1)
-
-    uint8_data_as_uint8 = uint8_data.view(torch.uint8).view(-1)
-
-    out[1::2] = uint8_data_as_uint8[:] >> 4
-    out[::2] = uint8_data_as_uint8 & 15
-
-    return out.view(shape)
-
 def _convert_to_nvfp4_with_hp_ref(t):
     # Convert a tensor to nvfp4, returning:
     #   t_hp : reconstructed bf16 version of t_lp
@@ -582,30 +562,17 @@ def _convert_to_nvfp4_with_hp_ref(t):
         t,
         16,
     )
-    t_hp = from_blocked_format(
-        _floatx_unpacked_to_f32(
-            unpack_uint4(t_lp),
-            FP4_EBITS,
-            FP4_MBITS),
-        t_scale,
-        blocksize=16) * t_global_scale
+    t_hp = from_blocked_format(t_lp, t_scale, blocksize=16) * t_global_scale
 
     return t_hp, t_lp, t_scale, t_global_scale
 
 def _convert_to_mxfp4_with_hp_ref(t):
-    # Convert a tensor to mxfp8, returning:
+    # Convert a tensor to mxfp4, returning:
     #   t_hp : reconstructed bf16 version of t_lp
-    #   t_lp : fp8_e4m3 tensor
+    #   t_lp : fp4 tensor (2x elements packed into uint8)
     #   t_scale: fp8_e8m0 block-wise scaling factors (non-swizzled)
     t_scale, t_lp = to_mxfp(t, format="mxfp4")
-    t_hp = from_blocked_format(
-        _floatx_unpacked_to_f32(
-            unpack_uint4(t_lp),
-            FP4_EBITS,
-            FP4_MBITS),
-        t_scale,
-        blocksize=32
-    )
+    t_hp = from_blocked_format(t_lp, t_scale, blocksize=32)
 
     return t_hp, t_lp, t_scale
 
@@ -1129,12 +1096,17 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5771
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    def test_float8_scale_result(self, device) -> None:
+    @parametrize("out_dtype", [e4m3_type, e5m2_type])
+    @decorateIf(
+        unittest.skip("hipblaslt has no e4m3 x e5m2 -> e5m2 solution on some ROCm archs"),
+        lambda p: torch.version.hip and p["out_dtype"] == e5m2_type,
+    )
+    def test_float8_scale_result(self, device, out_dtype) -> None:
         torch.manual_seed(0)
         a = torch.randint(-1, 2, (32, 16), device=device).float().to(e4m3_type)
-        b = torch.randint(-1, 2, (16, 32), device=device).float().t().contiguous().t().to(e4m3_type)
+        # cuBLASLt has no e4m3 x e4m3 -> e5m2 kernel, so b takes the output dtype.
+        b = torch.randint(-1, 2, (16, 32), device=device).float().t().contiguous().t().to(out_dtype)
         scale = torch.ones((), device=device)
         scale_result = torch.full((), 0.5, device=device)
 
@@ -1144,36 +1116,50 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             scale_a=scale,
             scale_b=scale,
             scale_result=scale_result,
-            out_dtype=e4m3_type,
+            out_dtype=out_dtype,
         )
-        expected = (a.float() @ b.float()).mul(scale_result).to(e4m3_type)
+        expected = (a.float() @ b.float()).mul(scale_result).to(out_dtype)
 
         self.assertEqual(actual, expected)
 
-        high_precision = torch._scaled_mm(
+    @onlyAccelerator
+    @skipMPS
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @parametrize("out_dtype", [torch.float16, torch.bfloat16, torch.float32])
+    def test_float8_scale_result_ignored_for_non_float8_out(self, device, out_dtype) -> None:
+        torch.manual_seed(0)
+        a = torch.randint(-1, 2, (32, 16), device=device).float().to(e4m3_type)
+        b = torch.randint(-1, 2, (16, 32), device=device).float().t().contiguous().t().to(e4m3_type)
+        scale = torch.ones((), device=device)
+        scale_result = torch.full((), 0.5, device=device)
+
+        scaled = torch._scaled_mm(
             a,
             b,
             scale_a=scale,
             scale_b=scale,
             scale_result=scale_result,
-            out_dtype=torch.bfloat16,
+            out_dtype=out_dtype,
         )
         unscaled = torch._scaled_mm(
             a,
             b,
             scale_a=scale,
             scale_b=scale,
-            out_dtype=torch.bfloat16,
+            out_dtype=out_dtype,
         )
-        self.assertEqual(high_precision, unscaled)
+
+        self.assertEqual(scaled, unscaled)
 
     @onlyAccelerator
     @skipXPU  # XPU scaled grouped mm does not support 2d x 2d yet
     @unittest.skipIf(not PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM, mxfp8_grouped_mm_skip_msg)
     @parametrize("G", [1, 4, 16])
     @parametrize("M", [2048, 2049])
-    @parametrize("N", [8192])
-    @parametrize("K", [16640])
+    # Smaller on MPS: each threadgroup loops over all of K, and long-running threadgroups get the command buffer
+    # aborted by the macOS GPU watchdog on shared CI runners
+    @parametrize("N", [1024 if torch.backends.mps.is_available() else 8192])
+    @parametrize("K", [2080 if torch.backends.mps.is_available() else 16640])
     @parametrize("format", ["mxfp8"] + (["nvfp4", "mxfp4"] if torch.version.cuda else ["nvfp4"] if torch.backends.mps.is_available() else []))
     @parametrize("use_out", [False, True])
     def test_mxfp8_nvfp4_scaled_grouped_mm_2d_2d(self, G, M, N, K, format, use_out, device):
@@ -1266,9 +1252,10 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @unittest.skipIf(not PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM, mxfp8_grouped_mm_skip_msg)
     @parametrize("G", [1, 4, 16])
     # The decode-sized M, with no more rows than groups, takes the MPS few rows kernels
-    @parametrize("M", [16640, subtest(16, decorators=[onlyMPS])])
-    @parametrize("N", [8192])
-    @parametrize("K", [4096])
+    @parametrize("M", [2080 if torch.backends.mps.is_available() else 16640, subtest(16, decorators=[onlyMPS])])
+    # Smaller on MPS to stay clear of the macOS GPU watchdog, see test_mxfp8_nvfp4_scaled_grouped_mm_2d_2d
+    @parametrize("N", [1024 if torch.backends.mps.is_available() else 8192])
+    @parametrize("K", [1024 if torch.backends.mps.is_available() else 4096])
     @parametrize("format", ["mxfp8"] + (["nvfp4", "mxfp4"] if torch.version.cuda or torch.version.xpu else ["nvfp4"] if torch.backends.mps.is_available() else []))
     @parametrize("use_out", [False, True])
     def test_mxfp8_scaled_grouped_mm_2d_3d(self, G, M, N, K, format, use_out, device):
@@ -1895,6 +1882,10 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
     @parametrize("two_level", [False, True])
     @parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float32])
+    @decorateIf(
+        xfailIfNoAcceleratorTriton,
+        lambda p: p['two_level'] and p['output_dtype'] == torch.bfloat16 and 'mps' not in p['device'],
+    )
     def test_scaled_addmm_nvfp4(self, device, two_level, output_dtype):
         m = n = k = 128
         alpha, beta = 4.0, -0.5
@@ -1902,8 +1893,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         input_before = input.clone()
         mat1_ref = torch.eye(m, k, device=device, dtype=torch.bfloat16)
         mat2_ref = torch.eye(n, k, device=device, dtype=torch.bfloat16)
-        mat1 = _bfloat16_to_float4_e2m1fn_x2(mat1_ref)
-        mat2 = _bfloat16_to_float4_e2m1fn_x2(mat2_ref).t()
+        mat1 = _float32_to_float4_e2m1fn_x2(mat1_ref.float())
+        mat2 = _float32_to_float4_e2m1fn_x2(mat2_ref.float()).t()
         swizzle = mx_swizzle_for(device, mat1.dtype)
         scale_a = torch.ones(m, k // 16, device=device, dtype=torch.float8_e4m3fn)
         scale_b = torch.ones(n, k // 16, device=device, dtype=torch.float8_e4m3fn)
@@ -1975,6 +1966,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @skipMPS
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @xfailIfNoAcceleratorTriton
     def test_scaled_addmm_fullgraph(self, device):
         from torch._inductor.utils import run_and_get_code
 
@@ -2150,7 +2142,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         self.assertEqual(out_fp8, out_fp8_s)
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or (IS_WINDOWS and not torch.version.hip), f8_msg)
-    @skipCUDAIf(not SM89OrLater, "rowwise implementation is currently sm89-sm100 specific")
     @parametrize("use_fast_accum", [True, False])
     def test_float8_rowwise_scaling_sanity(self, device, use_fast_accum: bool) -> None:
 
@@ -2286,7 +2277,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 e5m2()
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or (IS_WINDOWS and not torch.version.hip), f8_msg)
-    @skipCUDAIf(not SM89OrLater, "rowwise implementation is currently sm89-sm100 specific")
     @parametrize("base_dtype", [torch.bfloat16, torch.float16, torch.float32])
     @parametrize("shapes", [
         (128, 512, 256),
@@ -2371,7 +2361,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         test()
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or (IS_WINDOWS and not torch.version.hip), f8_msg)
-    @skipCUDAIf(not SM89OrLater, "rowwise implementation is currently sm89-sm100 specific")
     @parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float32])
     @parametrize("wrap_v2", [True, False])
     @with_tf32_off
@@ -2782,6 +2771,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("which_dim_zero", [0, 1, 2])
     @parametrize("use_torch_compile", [False, True])
+    @decorateIf(xfailIfNoAcceleratorTriton, lambda p: p['use_torch_compile'] and 'mps' not in p['device'])
     def test_zero_dim_tensorwise(self, which_dim_zero, use_torch_compile, device) -> None:
         x_dtype, y_dtype = e4m3_type, e4m3_type
         out_dtype = torch.bfloat16
@@ -2960,7 +2950,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         if (recipe == "nvfp4" or recipe == "mxfp4") and fast_accum:
             raise unittest.SkipTest("fast_accum not supported in nvfp4/mxfp4 cublas gemm, skipping")
         if recipe == "mxfp4" and IS_SM12X:
-            raise unittest.SkipTest("MXFP4 on CUDA only supported on B200/B300")
+            raise unittest.SkipTest("MXFP4 on CUDA only supported on SM10x/SM11x")
         if "xpu" in device:
             if fast_accum:
                 raise unittest.SkipTest("fast_accum not supported on XPU, skipping")
@@ -3006,8 +2996,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
             else:  # nvfp4 # mxfp4
-                A = _bfloat16_to_float4_e2m1fn_x2(A_ref)
-                B = _bfloat16_to_float4_e2m1fn_x2(B_ref)
+                A = _float32_to_float4_e2m1fn_x2(A_ref.float())
+                B = _float32_to_float4_e2m1fn_x2(B_ref.float())
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
 
@@ -3021,8 +3011,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
             else:  # nvfp4 # mxfp4
-                A = _bfloat16_to_float4_e2m1fn_x2(A_ref)
-                B = _bfloat16_to_float4_e2m1fn_x2(B_ref)
+                A = _float32_to_float4_e2m1fn_x2(A_ref.float())
+                B = _float32_to_float4_e2m1fn_x2(B_ref.float())
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
 
@@ -3037,8 +3027,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
             else:  # nvfp4 # mxfp4
-                A = _bfloat16_to_float4_e2m1fn_x2(A_ref)
-                B = _bfloat16_to_float4_e2m1fn_x2(B_ref)
+                A = _float32_to_float4_e2m1fn_x2(A_ref.float())
+                B = _float32_to_float4_e2m1fn_x2(B_ref.float())
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
 
@@ -3053,8 +3043,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
             else:  # nvfp4 # mxfp4
-                A = _bfloat16_to_float4_e2m1fn_x2(A_ref)
-                B = _bfloat16_to_float4_e2m1fn_x2(B_ref)
+                A = _float32_to_float4_e2m1fn_x2(A_ref.float())
+                B = _float32_to_float4_e2m1fn_x2(B_ref.float())
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
 
@@ -3071,8 +3061,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 A[1][0:BLOCK_SIZE] = 2
                 A_scale[1][0] = 2
             else:  # nvfp4 # mxfp4
-                A = _bfloat16_to_float4_e2m1fn_x2(A_ref)
-                B = _bfloat16_to_float4_e2m1fn_x2(B_ref)
+                A = _float32_to_float4_e2m1fn_x2(A_ref.float())
+                B = _float32_to_float4_e2m1fn_x2(B_ref.float())
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
                 A_ref[1][0:BLOCK_SIZE] = 4
@@ -3092,8 +3082,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 B[1][0:BLOCK_SIZE] = 2
                 B_scale[1][0] = 2
             else:  # nvfp4 # mxfp4
-                A = _bfloat16_to_float4_e2m1fn_x2(A_ref)
-                B = _bfloat16_to_float4_e2m1fn_x2(B_ref)
+                A = _float32_to_float4_e2m1fn_x2(A_ref.float())
+                B = _float32_to_float4_e2m1fn_x2(B_ref.float())
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
                 B_ref[1][0:BLOCK_SIZE] = 4
@@ -3128,8 +3118,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                     FP4_EBITS,
                     FP4_MBITS
                 ).bfloat16()
-                A = _bfloat16_to_float4_e2m1fn_x2(A_ref)
-                B = _bfloat16_to_float4_e2m1fn_x2(B_ref)
+                A = _float32_to_float4_e2m1fn_x2(A_ref.float())
+                B = _float32_to_float4_e2m1fn_x2(B_ref.float())
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
 
@@ -3161,12 +3151,12 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 max_val = FP4_MAX_VAL
                 min_val = -1 * max_val
 
-                A = (A_ref.reshape(-1, BLOCK_SIZE) / A_scale.reshape(M * ceil_div(K, BLOCK_SIZE), 1).bfloat16()).reshape(M, K)
+                A = (A_ref.reshape(-1, BLOCK_SIZE) / A_scale.reshape(M * ceil_div(K, BLOCK_SIZE), 1).float()).reshape(M, K)
                 A = A.clamp(min=min_val, max=max_val)
-                A = _bfloat16_to_float4_e2m1fn_x2(A)
-                B = (B_ref.reshape(-1, BLOCK_SIZE) / B_scale.reshape(N * ceil_div(K, BLOCK_SIZE), 1).bfloat16()).reshape(N, K)
+                A = _float32_to_float4_e2m1fn_x2(A)
+                B = (B_ref.reshape(-1, BLOCK_SIZE) / B_scale.reshape(N * ceil_div(K, BLOCK_SIZE), 1).float()).reshape(N, K)
                 B = B.clamp(min=min_val, max=max_val)
-                B = _bfloat16_to_float4_e2m1fn_x2(B)
+                B = _float32_to_float4_e2m1fn_x2(B)
 
                 approx_match_sqnr_target = 15 if recipe == "mxfp4" else 15.8
 
@@ -3247,7 +3237,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         if recipe == "nvfp4" and torch.version.hip and not rocm_nvfp4_supported():
             raise unittest.SkipTest("nvfp4 on ROCm requires gfx1250 and ROCm 10.0, skipping")
         if recipe == "mxfp4" and IS_SM12X:
-            raise unittest.SkipTest("MXFP4 on CUDA only supported on B200/B300")
+            raise unittest.SkipTest("MXFP4 on CUDA only supported on SM10x/SM11x")
         M, K, N = (1024, 512, 2048)
         BLOCK_SIZE_K = 16 if recipe == "nvfp4" else 32
         BLOCK_SIZE_MN = 128
@@ -3261,8 +3251,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             x_lowp = x.to(e4m3_type)
             y_lowp = y.to(e4m3_type).t()
         else:  # nvfp4 #mxfp4
-            x_lowp = _bfloat16_to_float4_e2m1fn_x2(x.bfloat16())
-            y_lowp = _bfloat16_to_float4_e2m1fn_x2(y.bfloat16()).t()
+            x_lowp = _float32_to_float4_e2m1fn_x2(x)
+            y_lowp = _float32_to_float4_e2m1fn_x2(y).t()
 
         block = (
             ScalingType.BlockWise1x16
@@ -3535,6 +3525,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
+    @decorateIf(xfailIfNoAcceleratorTriton, lambda p: 'mps' not in p['device'])
     def test_blockwise_mxfp8_compile(self, device) -> None:
 
         M, K, N = 128, 128, 128
@@ -3587,11 +3578,12 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         unittest.skip('MXFP4 is not supported on MPS'),
         lambda p: 'mps' in p['device'] and p['recipe'] == 'mxfp4',
     )
+    @decorateIf(xfailIfNoAcceleratorTriton, lambda p: 'mps' not in p['device'])
     def test_blockwise_nvfp4_mxfp4_compile(self, device, recipe) -> None:
         if recipe == "nvfp4" and torch.version.hip and not rocm_nvfp4_supported():
             raise unittest.SkipTest("nvfp4 on ROCm requires gfx1250 and ROCm 10.0, skipping")
         if recipe == "mxfp4" and IS_SM12X:
-            raise unittest.SkipTest("MXFP4 on CUDA only supported on B200/B300")
+            raise unittest.SkipTest("MXFP4 on CUDA only supported on SM10x/SM11x")
         if "mps" in device and recipe == "mxfp4":
             raise unittest.SkipTest("MXFP4 is not supported on MPS")
 
@@ -3602,8 +3594,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         A_ref = torch.eye(M, device=device, dtype=torch.bfloat16)
         B_ref = torch.eye(M, device=device, dtype=torch.bfloat16)
 
-        A = _bfloat16_to_float4_e2m1fn_x2(A_ref)
-        B = _bfloat16_to_float4_e2m1fn_x2(B_ref)
+        A = _float32_to_float4_e2m1fn_x2(A_ref.float())
+        B = _float32_to_float4_e2m1fn_x2(B_ref.float())
 
         A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
         B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
@@ -3620,7 +3612,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         @torch.compile(backend="inductor")
         def quantize_and_scaled_mm(a):
             return scaled_mm_wrap(
-                _bfloat16_to_float4_e2m1fn_x2(a),
+                _float32_to_float4_e2m1fn_x2(a.float()),
                 B.t(),
                 A_scale,
                 B_scale,
@@ -3658,8 +3650,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             a_ref = torch.ones(m, k, device=device, dtype=torch.bfloat16)
             b_ref = torch.ones(n, k, device=device, dtype=torch.bfloat16)
             if fp4:
-                a = _bfloat16_to_float4_e2m1fn_x2(a_ref)
-                b = _bfloat16_to_float4_e2m1fn_x2(b_ref)
+                a = _float32_to_float4_e2m1fn_x2(a_ref.float())
+                b = _float32_to_float4_e2m1fn_x2(b_ref.float())
             else:
                 a = a_ref.to(mat_dtype)
                 b = b_ref.to(mat_dtype)
@@ -3730,8 +3722,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             if recipe == "mxfp8":
                 q = (ref.reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
                 return q.clamp(-F8E4M3_MAX_VAL, F8E4M3_MAX_VAL).to(torch.float8_e4m3fn)
-            q = (ref.reshape(-1, BLOCK_SIZE) / blocks.bfloat16()).reshape(rows, K)
-            return _bfloat16_to_float4_e2m1fn_x2(q.clamp(-FP4_MAX_VAL, FP4_MAX_VAL))
+            q = (ref.reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
+            return _float32_to_float4_e2m1fn_x2(q.clamp(-FP4_MAX_VAL, FP4_MAX_VAL))
 
         A, B = quantize(A_ref, A_scale, M), quantize(B_ref, B_scale, N)
         C_ref = A_ref @ B_ref.t()
@@ -3852,8 +3844,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             if recipe == "mxfp8":
                 q = (ref.reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
                 return q.clamp(-F8E4M3_MAX_VAL, F8E4M3_MAX_VAL).to(torch.float8_e4m3fn)
-            q = (ref.reshape(-1, BLOCK_SIZE) / blocks.bfloat16()).reshape(rows, K)
-            return _bfloat16_to_float4_e2m1fn_x2(q.clamp(-FP4_MAX_VAL, FP4_MAX_VAL))
+            q = (ref.reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
+            return _float32_to_float4_e2m1fn_x2(q.clamp(-FP4_MAX_VAL, FP4_MAX_VAL))
 
         A, B = quantize(A_ref, A_scale, M), quantize(B_ref, B_scale, N)
         C_ref = A_ref @ B_ref.t()
@@ -3882,6 +3874,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @decorateIf(xfailIfNoAcceleratorTriton, lambda p: 'mps' not in p['device'])
     def test_scaled_mm_v2_fullgraph(self, device) -> None:
         m, n, k = 15, 32, 16
         a = torch.randn(m, k, device=device, dtype=torch.bfloat16).to(e4m3_type)
@@ -3969,6 +3962,13 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
     hw_classification = HardwareClassification.CUDA
 
     @skipIfRocm
+    # The row-wise CUTLASS kernels are compiled out on Windows; only SM90 with cuBLAS >= 12.9 uses cuBLASLt instead.
+    # Keep above @parametrize: expectedFailure marks the function in place, so below it leaks into other variants.
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda p: IS_WINDOWS and p['recipe'] == ScalingType.RowWise
+        and (p['grouped'] or not (IS_SM90 and _get_torch_cuda_version() >= (12, 9))),
+    )
     @parametrize("recipe", [ScalingType.TensorWise, ScalingType.RowWise])
     @parametrize("swizzle", [None, SwizzleType.NO_SWIZZLE, SwizzleType.SWIZZLE_MN_K4,
                             [SwizzleType.NO_SWIZZLE, SwizzleType.SWIZZLE_MN_K4]])
@@ -4221,8 +4221,8 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
     @parametrize("side", ["a", "b"])
     @parametrize("trailing", [False, True])
     def test_scaled_grouped_mm_rejects_unsupported_mnk4_swizzle(self, device, recipe, side, trailing):
-        value = torch.ones(128, 128, device=device, dtype=torch.bfloat16)
-        a = _bfloat16_to_float4_e2m1fn_x2(value)
+        value = torch.ones(128, 128, device=device, dtype=torch.float32)
+        a = _float32_to_float4_e2m1fn_x2(value)
         scaling = ScalingType.BlockWise1x32 if recipe == "mxfp4" else ScalingType.BlockWise1x16
         dtype = torch.float8_e8m0fnu if recipe == "mxfp4" else torch.float8_e4m3fn
         scale = torch.ones(512 if recipe == "mxfp4" else 1024, device=device, dtype=dtype).reshape(128, -1)
@@ -5216,7 +5216,7 @@ print("tunableop_keys_ok")
 
     @unittest.skipIf(IS_WINDOWS, "Windows doesn't support row-wise scaling")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @unittest.skipIf(not SM90OrLater, "sm89 kernel isn't opted into carveout yet")
+    @unittest.skipIf(IS_SM89, "sm89 kernel isn't opted into carveout yet")
     def test_honor_sm_carveout(self, device) -> None:
         torch.manual_seed(42)
 
@@ -5422,7 +5422,6 @@ print("tunableop_keys_ok")
         )
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or IS_WINDOWS, f8_msg)
-    @skipCUDAIf(not SM89OrLater, "rowwise implementation is currently sm89-sm100 specific")
     @parametrize("wrap_v2", [True, False])
     @unittest.skipIf(torch.version.hip, 'hipblaslt rowwise _scaled_mm only supports BFloat16')
     def test_scaled_mm_row_wise_fp32_out_with_bias_errors(self, wrap_v2, device):
@@ -5573,8 +5572,8 @@ print("tunableop_keys_ok")
                 )
 
         # NVFP4 two-level: swizzle=[SWIZZLE_32_4_4, NO_SWIZZLE]
-        x = _bfloat16_to_float4_e2m1fn_x2(x.to(torch.bfloat16))
-        w = _bfloat16_to_float4_e2m1fn_x2(w.to(torch.bfloat16))
+        x = _float32_to_float4_e2m1fn_x2(x.float())
+        w = _float32_to_float4_e2m1fn_x2(w.float())
 
         x_scale = torch.full((M, K // 16), 1., dtype=torch.float8_e4m3fn, device=device)
         w_scale = torch.full((N, K // 16), 1., dtype=torch.float8_e4m3fn, device=device)
@@ -5674,8 +5673,8 @@ print("tunableop_keys_ok")
             if recipe == "mxfp8":
                 q = (ref.reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
                 return q.clamp(-F8E4M3_MAX_VAL, F8E4M3_MAX_VAL).to(torch.float8_e4m3fn)
-            q = (ref.reshape(-1, BLOCK_SIZE) / blocks.bfloat16()).reshape(rows, K)
-            return _bfloat16_to_float4_e2m1fn_x2(q.clamp(-FP4_MAX_VAL, FP4_MAX_VAL))
+            q = (ref.reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
+            return _float32_to_float4_e2m1fn_x2(q.clamp(-FP4_MAX_VAL, FP4_MAX_VAL))
 
         A, B = quantize(A_ref, A_scale, M), quantize(B_ref, B_scale, N)
         C_ref = A_ref @ B_ref.t()
