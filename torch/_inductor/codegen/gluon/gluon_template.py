@@ -129,14 +129,15 @@ from triton.experimental.gluon import language as gl
                         sizevars.statically_known_multiple_of(stride * itemsize, 16)
                         for stride in buf.get_stride()[:-1]
                     )
-                    # The staging buffer is sized for the output dtype, so wider dtypes don't fit.
+                    # Wider dtypes don't fit the staging buffer, and store coordinates that
+                    # are 16-byte aligned for the output dtype may not be for narrower ones.
                     if (
                         not buf.get_mutation_names()
                         and sizevars.statically_known_list_equals(
                             buf.get_size(), output.get_size()
                         )
                         and sizevars.statically_known_equals(buf.get_stride()[-1], 1)
-                        and itemsize <= output.get_dtype().itemsize
+                        and itemsize == output.get_dtype().itemsize
                         and aligned
                         and sizevars.statically_known_equals(buf.get_layout().offset, 0)
                         and can_use_tma(output_layout=buf.get_layout())

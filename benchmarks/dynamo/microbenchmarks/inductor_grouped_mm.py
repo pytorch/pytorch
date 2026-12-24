@@ -6,7 +6,6 @@ import dataclasses
 import functools
 import gc
 import json
-import os
 import re
 import statistics
 import subprocess
@@ -104,7 +103,7 @@ def _generate_offsets(total, groups, device, mode="random", align=1):
             remainder = total - base * groups
             if remainder != 0:
                 warnings.warn(
-                    f"grouping='balanced' with M={total}, G={groups}: "
+                    f"grouping='balanced' with total={total}, G={groups}: "
                     f"using base size {base} and placing tail "
                     f"{remainder} in the last group",
                     stacklevel=2,
@@ -124,7 +123,7 @@ def _generate_offsets(total, groups, device, mode="random", align=1):
                 counts[-extra_units:] += align
             if remainder != 0 or extra_units != 0:
                 warnings.warn(
-                    f"grouping='balanced' with M={total}, G={groups}, "
+                    f"grouping='balanced' with total={total}, G={groups}, "
                     f"align={align}: using aligned base size "
                     f"{base_units * align} and placing "
                     f"{extra_units * align + remainder} values in the "
@@ -194,15 +193,12 @@ def _capture_cuda_graph(fn):
     torch.cuda.synchronize()
 
     graph = torch.cuda.CUDAGraph()
-    capture_stream = torch.cuda.Stream()
-    capture_stream.wait_stream(torch.cuda.current_stream())
     try:
-        with torch.cuda.stream(capture_stream), torch.cuda.graph(graph):
+        with torch.cuda.graph(graph):
             out = fn()
     except Exception as e:
-        cause = str(e.__context__ or e).splitlines()[0]
+        cause = str(e.__context__ or e).partition("\n")[0]
         raise RuntimeError(f"CUDA graph capture failed: {cause}") from e
-    torch.cuda.current_stream().wait_stream(capture_stream)
 
     for _ in range(5):
         graph.replay()
@@ -539,6 +535,7 @@ def _print_results(results):
 
 
 def benchmark_grouped_mm(
+    *,
     gmnk=None,
     a_dim=2,
     a_k_major=True,
@@ -566,8 +563,6 @@ def benchmark_grouped_mm(
     if timing_details:
         from torch._inductor.async_compile import AsyncCompile
 
-        # Set before the compile workers start, so they inherit it.
-        os.environ["TRITON_ALWAYS_COMPILE"] = "1"
         AsyncCompile.warm_pool()
         AsyncCompile.wait_pool_ready()
     backends = _available_backends(
@@ -655,6 +650,9 @@ def benchmark_grouped_mm(
         grouped_mm_fn = _grouped_mm_fn(epilogue, scale)
         C_ref = grouped_mm_fn(A, Bt, offs)
         done = []
+        # Tells the --isolate parent that the setup succeeded.
+        torch.cuda.synchronize()
+        _save_progress(result_file, done, result)
 
         for key in backends:
             name, options, kernel_prefix = _BACKENDS[key]
@@ -694,10 +692,9 @@ def benchmark_grouped_mm(
             except Exception as e:
                 # Raises again if the error left the CUDA context unusable.
                 torch.cuda.synchronize()
-                print(f"  {name}: Failed ({type(e).__name__}: {e})")
-                result[f"{name} error"] = (
-                    f"{type(e).__name__}: {str(e).splitlines()[0]}"
-                )
+                error = f"{type(e).__name__}: {e}"
+                print(f"  {name}: Failed ({error})")
+                result[f"{name} error"] = error.partition("\n")[0]
 
             if key == "gluon" and proton_out is not None and "Gluon (us)" in result:
                 try:
@@ -750,10 +747,13 @@ def _benchmark_isolated(gmnk, backends, child_args, layout):
                 cmd += ["--gmnk", ",".join(map(str, shape)), "--backends", *remaining]
                 sys.stdout.flush()
                 rc = subprocess.run(cmd).returncode
-                if result_file.exists():
-                    progress = json.loads(result_file.read_text())
-                    merged.update(progress["result"])
-                    remaining = [b for b in remaining if b not in progress["done"]]
+                if not result_file.exists():
+                    merged["Setup error"] = f"failed before any backend ran (exit {rc})"
+                    print(f"  Setup: {merged['Setup error']}\n")
+                    break
+                progress = json.loads(result_file.read_text())
+                merged.update(progress["result"])
+                remaining = [b for b in remaining if b not in progress["done"]]
                 if rc == 0 or not remaining:
                     break
                 crashed = _BACKENDS[remaining.pop(0)][0]
@@ -923,9 +923,10 @@ if __name__ == "__main__":
         dest="proton_optimizations",
         default="clock32,time_shift",
         help=(
-            "Comma-separated Proton Optimize flags. 'clock32' halves the "
-            "record size and 'time_shift' subtracts Proton's own per-record "
-            "cost, which only the trace dump applies. Pass '' to disable."
+            "Comma-separated Proton Optimize flags. 'clock32' reads a 32-bit "
+            "clock instead of a 64-bit one, and 'time_shift' subtracts Proton's "
+            "own per-record cost, which only the trace dump applies. Pass '' to "
+            "disable."
         ),
     )
     parser.add_argument(

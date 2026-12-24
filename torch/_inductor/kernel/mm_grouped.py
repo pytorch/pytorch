@@ -3,8 +3,6 @@ import logging
 from dataclasses import asdict, dataclass
 from typing import Any, cast
 
-import sympy
-
 import torch
 from torch._dynamo.utils import counters
 from torch._inductor.codegen.cutedsl.cutedsl_template import CuteDSLTemplate
@@ -552,17 +550,15 @@ def can_use_gluon_kernel(
 
     # Gluon descriptor shapes are int32, and it has no pointer-load fallback.
     a_size, b_size = mat_a.get_size(), mat_b.get_size()
-    if not _descriptor_shapes_fit_in_int32([a_size, b_size], add_guards=True):
-        return False
-
-    # Ragged descriptors address at most 2**30 rows (triton/tools/ragged_tma.py).
+    shapes = [a_size, b_size]
+    # Ragged descriptors address at most 2**30 rows (triton/tools/ragged_tma.py),
+    # i.e. 2 * rows - 1 has to fit in int32 too.
     if len(a_size) == 2 and len(b_size) == 3:
-        ragged_rows = a_size[0]
+        shapes.append([2 * a_size[0] - 1])
     elif len(a_size) == 2 and not a_is_k_major and not b_is_k_major:
-        ragged_rows = a_size[1]
-    else:
-        return True
-    return bool(V.graph.sizevars.guard_or_false(sympy.Le(ragged_rows, 1 << 30)))
+        shapes.append([2 * a_size[1] - 1])
+    # AOTI does not check Inductor's guards at runtime.
+    return _descriptor_shapes_fit_in_int32(shapes, add_guards=not V.graph.aot_mode)
 
 
 def create_offsets(offs_box, m1_is_2d, m2_is_2d, m, n, k, alignment):
@@ -821,12 +817,13 @@ def _tuned_grouped_mm_common(
             "A_IS_K_MAJOR": a_is_k_major,
             "B_IS_K_MAJOR": b_is_k_major,
         }
-        # TMA needs 16-byte aligned group offsets along C's innermost dimension.
-        # Eager always requires the same only for bf16.
+        # Both stores are autotuned, regardless of triton.enable_template_tma_store.
+        # When N varies, a TMA store needs 16-byte aligned group offsets. Eager needs
+        # them only for bf16, so don't add the requirement for other dtypes.
         n_is_varying = b_is_2d and not a_is_2d
-        can_use_tma_store = can_use_tma(output_layout=layout) and (
+        can_use_tma_store = (
             not n_is_varying or mat_a.get_dtype() == torch.bfloat16
-        )
+        ) and can_use_tma(output_layout=layout, add_guards=True)
         # Lazy compile launches without a cluster.
         lazy_cpp_wrapper = (
             V.graph.cpp_wrapper

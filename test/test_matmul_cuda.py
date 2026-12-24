@@ -1492,7 +1492,7 @@ print("DONE", flush=True)
                 return y.half(), y.float(), (y * 2).to(torch.float8_e4m3fn)
             return y, y.relu() * 2
 
-        num_tma_stores = {"relu": 1, "scale": 1, "dtypes": 2, "keep_gemm": 2}[epilogue]
+        num_tma_stores = {"relu": 1, "scale": 1, "dtypes": 1, "keep_gemm": 2}[epilogue]
 
         tma_store_variants = [False, True] if template == "gluon" else [None]
         for tma_store in tma_store_variants:
@@ -1541,6 +1541,7 @@ print("DONE", flush=True)
             "triton.gluon_mode": "force",
         }
         out, code = run_and_get_code(torch.compile(F.grouped_mm, options=options), A, B, offs=offs)
+        # The Triton template always computes fp32 as TF32, hence the tolerance.
         self.assertEqual(out, F.grouped_mm(A, B, offs=offs), atol=5e-2, rtol=2e-2)
         template = "gluon" if b_k_major and allow_tf32 else "triton"
         FileCheck().check(f"{template}_tem_fused__grouped_mm").run(code[0])
@@ -1573,6 +1574,41 @@ print("DONE", flush=True)
         self.assertEqual({call.kwargs["USE_TMA_STORE"] for call in append.call_args_list}, {False})
         self.assertEqual(out, F.grouped_mm(A, B, offs=offs), atol=5e-2, rtol=2e-2)
         FileCheck().check("gluon_tem_fused__grouped_mm").run(code[0])
+
+    @unittest.skipIf(not SM90OrLater, "Grouped gemm with compile supported on SM90")
+    def test_grouped_gemm_gluon_fp8_epilogue_n_offsets(self):
+        major, minor = torch.cuda.get_device_capability()
+        if not (major == 10 and minor in [0, 3]):
+            self.skipTest("Supported only on CC 10.0 and 10.3")
+        if not IS_BIG_GPU:
+            self.skipTest("max-autotune requires a big GPU")
+
+        kw = {"device": "cuda", "dtype": torch.bfloat16}
+        G, M, N, K = 4, 128, 256, 64
+        A = torch.randn(G, M, K, **kw)
+        B = torch.randn(N, K, **kw).t()
+        # 16-byte aligned for bf16, but not for fp8.
+        offs = torch.tensor([40, 104, 168, 256], device="cuda", dtype=torch.int32)
+
+        def f(a, b, offs):
+            y = F.grouped_mm(a, b, offs=offs)
+            return y * 2, y.to(torch.float8_e4m3fn)
+
+        options = {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            "triton.gluon_mode": "force",
+            "test_configs.autotune_choice_desc_regex": "USE_TMA_STORE=True",
+        }
+        out, code = run_and_get_code(torch.compile(f, options=options), A, B, offs)
+        for actual, expected in zip(out, f(A, B, offs), strict=True):
+            # One fp8 rounding step is up to 1/8 of the value.
+            rtol = 0.125 if actual.dtype == torch.float8_e4m3fn else 2e-2
+            self.assertEqual(actual.float(), expected.float(), atol=2e-2, rtol=rtol)
+        FileCheck().check("gluon_tem_fused__grouped_mm").run(code[0])
+        self.assertNotIn("_poi_", code[0])
+        # Only the bf16 output can be stored with TMA.
+        self.assertEqual(len(re.findall(r"tma\.async_store\(\s*c\d+_desc,", code[0])), 1)
 
     @unittest.skipIf(not SM90OrLater, "Grouped gemm with compile supported on SM90")
     @parametrize("op", ["2d/3d", "3d/2d", "3d/3d"])
