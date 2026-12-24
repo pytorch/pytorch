@@ -52,6 +52,7 @@ from .user_defined import UserDefinedObjectVariable
 
 if TYPE_CHECKING:
     from torch._dynamo.codegen import PyCodegen
+    from torch._dynamo.side_effects import SideEffects
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
 
@@ -107,6 +108,7 @@ class OptimizerVariable(UserDefinedObjectVariable):
         self.grad_to_source = grad_to_source or {}
         self.tensor_to_source = tensor_to_source or {}
         self.static_tensor_names = static_tensor_names or set()
+        self._tracked_state_in_eager_init = False
 
     def _init_group(
         self,
@@ -118,9 +120,9 @@ class OptimizerVariable(UserDefinedObjectVariable):
         if not hasattr(self.value, "_init_group"):
             return None
         try:
-            self.graph_break_if_pending_mutation(tx)
-            self.move_step_if_cpu()
             py_args, py_kwargs = self.get_python_args(*args, **kwargs)
+            self.graph_break_if_pending_mutation(tx, (*py_args, *py_kwargs.values()))
+            self.move_step_if_cpu()
             # Eager _init_group is not traced; it reads the live dict to
             # place state["step"]. Temporarily set capturable=True so GPU
             # steps land on device, then restore so the flag does not leak
@@ -137,6 +139,12 @@ class OptimizerVariable(UserDefinedObjectVariable):
                 for group, orig in saved_capturables:
                     group["capturable"] = orig
             self.map_sources_and_install_guards(tx)
+            if not self._tracked_state_in_eager_init:
+                # Guard once, after all groups and any later state reads.
+                tx.output.deferred_side_effect_guards.append(
+                    self._guard_against_mutation_aliases
+                )
+                self._tracked_state_in_eager_init = True
             self.update_list_args(tx, args, kwargs, py_args, py_kwargs)
             # stash a weak_ptr to optimizer to invalidate code
             # if the optimizer object dies
@@ -176,18 +184,103 @@ class OptimizerVariable(UserDefinedObjectVariable):
         "param_groups": GetSet(_get_param_groups, readonly_setter),
     }
 
-    def graph_break_if_pending_mutation(self, tx: "InstructionTranslatorBase") -> None:
+    def _guard_against_mutation_aliases(self, side_effects: "SideEffects") -> None:
+        from .base import ValueMutationExisting
+
+        # A write through one input may be observed via another on a cache
+        # hit. A dict write (e.g. SGD momentum) cannot alias a parameter list.
+        containers = [
+            var
+            for var in side_effects.id_to_variable.values()
+            if isinstance(var.mutation_type, ValueMutationExisting)
+            and isinstance(var, (ListVariable, ConstDictVariable))
+        ]
+        written = {
+            var.python_type() for var in containers if side_effects.is_modified(var)
+        }
+        for var in containers:
+            if (
+                var.source is not None
+                and var.python_type() in written
+                and not is_constant_source(var.source)
+            ):
+                install_guard(var.source.make_guard(GuardBuilder.ID_MATCH))
+
+        # Eager initialization can add state entries without creating trackers.
+        if self.source is not None and any(issubclass(t, dict) for t in written):
+            state = AttrSource(self.source, "state")
+            if is_constant_source(state):
+                return
+            install_guard(state.make_guard(GuardBuilder.ID_MATCH))
+            for i in range(len(self.value.state)):
+                entry = DictGetItemSource(state, ConstDictKeySource(state, i))
+                install_guard(entry.make_guard(GuardBuilder.ID_MATCH))
+
+    def graph_break_if_pending_mutation(
+        self, tx: "InstructionTranslatorBase", args: tuple[Any, ...]
+    ) -> None:
+        from ..exc import unimplemented
+
+        side_effects = tx.output.side_effects
+
+        def modified(obj: object) -> bool:
+            return obj in side_effects and side_effects.is_modified(side_effects[obj])
+
+        groups = self.value.param_groups
+        state = self.value.state
+
+        # Check all groups before allocating any state. On later calls, don't
+        # mistake another group's momentum update for a write to this group.
+        state_groups = groups
+        if self._tracked_state_in_eager_init:
+            state_groups = [
+                arg for arg in args if isinstance(arg, dict) and "params" in arg
+            ] or groups
+
+        def unsafe_state(group: dict[str, Any]) -> bool:
+            needs_init = False
+            for p in group["params"]:
+                entry = state.get(p)
+                if entry is not None and modified(entry):
+                    return True
+                if p.grad is not None and not entry:
+                    if entry is not None and entry in side_effects:
+                        return True
+                    needs_init = True
+
+            # Don't populate a dictionary Dynamo has already read, or initialize
+            # from a tensor option whose update hasn't run yet.
+            return needs_init and (
+                (not self._tracked_state_in_eager_init and state in side_effects)
+                or any(
+                    isinstance(v, torch.Tensor) and tx.output.may_mutate_tensor(v)
+                    for v in group.values()
+                )
+            )
+
+        if (
+            modified(groups)
+            or modified(state)
+            or any(modified(group) or modified(group["params"]) for group in groups)
+            or any(unsafe_state(group) for group in state_groups)
+        ):
+            unimplemented(
+                gb_type="optimizer: pending mutation on parameter groups or state",
+                context=f"optimizer: {type(self.value).__name__}",
+                explanation="Eager optimizer initialization cannot safely read or update parameter groups or state tracked by the current graph.",
+                hints=[
+                    "Move the optimizer group or state access outside the compiled region, or call step() in a separate compiled function."
+                ],
+            )
+
         # If there are pending mutations on a parameter (due to using closure)
         # then we need to graph break to allow the python version of the parameter
         # to update, so that running _init_group will initialize the states with
         # the correct values
-        for g in self.value.param_groups:
+        for g in groups:
             for p in g["params"]:
-                side_effects = tx.output.side_effects
                 variable = side_effects.id_to_variable.get(id(p), None)
                 if variable and side_effects.has_pending_mutation(variable):
-                    from ..exc import unimplemented
-
                     unimplemented(
                         gb_type="optimizer: pending mutation on parameter",
                         context=f"variable: {variable}, parameter: {p}",

@@ -195,6 +195,177 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
 class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_append_to_params_in_closure(self):
+        p, q = (Parameter(torch.ones(2)) for _ in range(2))
+        p.grad = torch.ones_like(p)
+        q.grad = torch.ones_like(q)
+        opt = torch.optim.SGD([p], lr=0.25, foreach=False)
+
+        def closure():
+            opt.param_groups[0]["params"].append(q)
+            return p.sum()
+
+        @torch.compile(backend="eager")
+        def fn():
+            return opt.step(closure)
+
+        fn()
+        self.assertEqual(q, torch.full_like(q, 0.75))
+
+    @parametrize("alias_first", (False, True))
+    def test_append_to_aliased_params(self, alias_first):
+        p, q = (Parameter(torch.ones(2)) for _ in range(2))
+        p.grad = torch.ones_like(p)
+        q.grad = torch.ones_like(q)
+        opt = torch.optim.SGD([p], lr=0.25, foreach=False)
+        actual = opt.param_groups[0]["params"]
+        # Bypass the step wrapper's graph breaks to exercise _init_group.
+        step = opt.step.__wrapped__.__wrapped__
+
+        @torch.compile(backend="eager")
+        def fn(params):
+            params.append(q)
+            step(opt)
+
+        first = actual if alias_first else [p]
+        with torch.no_grad():
+            fn(first)
+            first.pop()
+            fn([p] if alias_first else actual)
+        self.assertEqual(p, torch.full_like(p, 0.5))
+        self.assertEqual(q, torch.full_like(q, 0.75))
+        self.assertEqual(len(actual), 1 if alias_first else 2)
+
+    @parametrize("alias_first", (False, True))
+    def test_append_after_step_on_cache_hit(self, alias_first):
+        p, q = (Parameter(torch.ones(2)) for _ in range(2))
+        p.grad = torch.ones_like(p)
+        opt = torch.optim.SGD([p], lr=0.25, foreach=False)
+        step = opt.step.__wrapped__.__wrapped__
+
+        counter = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=counter)
+        def fn(params):
+            step(opt)
+            params.append(q)
+            return len(opt.param_groups[0]["params"])
+
+        actual = opt.param_groups[0]["params"]
+        first, second = (actual, [p]) if alias_first else ([p], actual)
+        with torch.no_grad():
+            self.assertEqual(fn(first), 2 if alias_first else 1)
+            first.pop()
+            self.assertEqual(fn(second), 1 if alias_first else 2)
+        self.assertEqual(len(second), 2)
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_alias_after_step_without_gradients(self):
+        p, q = (Parameter(torch.ones(2)) for _ in range(2))
+        q.grad = torch.ones_like(q)
+        opt = torch.optim.SGD([p], lr=0.25, foreach=False)
+        step = opt.step.__wrapped__.__wrapped__
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(params):
+            params.append(q)
+            step(opt)
+
+        with torch.no_grad():
+            fn([p])  # Only bytecode is cached: p has no gradient.
+            with self.assertRaisesRegex(
+                torch._dynamo.exc.Unsupported,
+                "optimizer: pending mutation on parameter groups",
+            ):
+                fn(opt.param_groups[0]["params"])
+        self.assertEqual(len(opt.param_groups[0]["params"]), 1)
+
+    def test_mutate_later_group_before_first_step(self):
+        p, q = (Parameter(torch.ones(2)) for _ in range(2))
+        p.grad = torch.ones_like(p)
+        q.grad = torch.ones_like(q)
+        opt = torch.optim.Adam([{"params": [p]}, {"params": [q]}], foreach=False)
+        step = opt.step.__wrapped__.__wrapped__
+
+        def fn():
+            opt.param_groups[1]["amsgrad"] = True
+            step(opt)
+
+        with torch.no_grad():
+            with self.assertRaisesRegex(
+                torch._dynamo.exc.Unsupported,
+                "optimizer: pending mutation on parameter groups",
+            ):
+                torch.compile(fn, backend="eager", fullgraph=True)()
+            self.assertEqual(opt.state, {})
+            self.assertFalse(opt.param_groups[1]["amsgrad"])
+            torch.compile(fn, backend="eager")()
+        self.assertNotIn("max_exp_avg_sq", opt.state[p])
+        self.assertIn("max_exp_avg_sq", opt.state[q])
+        self.assertTrue(opt.param_groups[1]["amsgrad"])
+
+    def test_mutate_state_created_by_first_step(self):
+        p = Parameter(torch.ones(2))
+        p.grad = torch.ones_like(p)
+        opt = torch.optim.Adam([p], foreach=False)
+        step = opt.step.__wrapped__.__wrapped__
+        replacement = torch.full_like(p, -1)
+        counter = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=counter)
+        def fn(state):
+            state["exp_avg"] = replacement
+            step(opt)
+
+        unrelated = {
+            "step": torch.tensor(1.0),
+            "exp_avg": torch.zeros_like(p),
+            "exp_avg_sq": torch.zeros_like(p),
+        }
+        with torch.no_grad():
+            fn(unrelated)
+            fn(unrelated)
+            self.assertEqual(counter.frame_count, 1)
+            self.assertEqual(len(torch._dynamo.utils.counters["graph_break"]), 0)
+            fn(opt.state[p])
+        self.assertEqual(opt.state[p]["exp_avg"], torch.full_like(p, -0.8))
+
+    def test_read_aliased_empty_state(self):
+        p = Parameter(torch.ones(2))
+        p.grad = torch.ones_like(p)
+        opt = torch.optim.Adam([p], foreach=False)
+        entry = opt.state[p]
+        step = opt.step.__wrapped__.__wrapped__
+
+        @torch.compile(backend="eager")
+        def fn():
+            before = len(entry)
+            step(opt)
+            return before, len(entry)
+
+        with torch.no_grad():
+            self.assertEqual(fn(), (0, 3))
+
+    def test_read_state_alias_on_cache_hit(self):
+        p = Parameter(torch.ones(2))
+        p.grad = torch.ones_like(p)
+        opt = torch.optim.SGD([p], lr=0.25, momentum=0.9, foreach=False)
+        step = opt.step.__wrapped__.__wrapped__
+
+        counter = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=counter)
+        def fn(entry):
+            step(opt)
+            return "momentum_buffer" in entry
+
+        with torch.no_grad():
+            # Membership alone doesn't guard the argument's length.
+            self.assertFalse(fn({"aux": 123}))
+            opt.state[p].clear()
+            self.assertTrue(fn(opt.state[p]))
+        self.assertEqual(counter.frame_count, 2)
+
     @parametrize("preallocate", (False, True))
     def test_read_state_after_initializing_multiple_groups(self, preallocate):
         p, q = (Parameter(torch.ones(2)) for _ in range(2))
@@ -244,6 +415,97 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(run(True), run(False))
         self.assertEqual(counter.frame_count, 2)
+
+    def test_momentum_update_in_previous_group(self):
+        p, q = (Parameter(torch.ones(2)) for _ in range(2))
+        p.grad = torch.ones_like(p)
+        q.grad = torch.ones_like(q)
+        opt = torch.optim.SGD(
+            [{"params": [p]}, {"params": [q]}], lr=0.25, momentum=0.9, foreach=False
+        )
+        step = opt.step.__wrapped__.__wrapped__
+        with torch.no_grad():
+            torch.compile(step, backend="eager", fullgraph=True)(opt)
+        self.assertEqual(opt.state[p]["momentum_buffer"], p.grad)
+        self.assertEqual(opt.state[q]["momentum_buffer"], q.grad)
+
+    @parametrize("opt_cls", (torch.optim.Adam, torch.optim.SGD))
+    def test_shared_tensor_lr(self, opt_cls):
+        p, q = (Parameter(torch.ones(2)) for _ in range(2))
+        p.grad = torch.ones_like(p)
+        q.grad = torch.ones_like(q)
+        opt = opt_cls([{"params": [p]}, {"params": [q]}], lr=torch.tensor(0.01))
+        step = opt.step.__wrapped__.__wrapped__
+        with torch.no_grad():
+            torch.compile(step, backend="eager", fullgraph=True)(opt)
+
+    def test_mutate_unannotated_lr_view(self):
+        p = Parameter(torch.ones(2))
+        p.grad = torch.ones_like(p)
+        lr = torch.tensor(0.125)
+        opt = torch.optim.Rprop([p], lr=lr, foreach=False)
+        step = opt.step.__wrapped__.__wrapped__
+        counter = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=counter)
+        def fn():
+            # The schema doesn't say that this result can alias lr.
+            view = torch.ops.aten.atleast_1d.default(lr)
+            torch._foreach_mul_([view], 2.0)
+            step(opt)
+
+        with torch.no_grad():
+            fn()
+        self.assertEqual(p, torch.full_like(p, 0.75))
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("write_lr", (False, True))
+    def test_foreach_tensor_lr_alias(self, write_lr):
+        p = Parameter(torch.ones(2))
+        p.grad = torch.ones_like(p)
+        lr = torch.tensor(0.125)
+        other = torch.tensor(2.0)
+        opt = torch.optim.Rprop([p], lr=lr, foreach=False)
+        step = opt.step.__wrapped__.__wrapped__
+
+        @torch.compile(backend="eager", fullgraph=not write_lr)
+        def fn():
+            alias = torch.detach(lr)
+            if write_lr:
+                torch._foreach_mul_([alias], other)
+            else:
+                torch._foreach_mul_([other], alias)
+            step(opt)
+
+        with torch.no_grad():
+            fn()
+        self.assertEqual(p, torch.full_like(p, 0.75 if write_lr else 0.875))
+
+    @parametrize("static", (False, True))
+    @parametrize("opt_cls", (torch.optim.ASGD, torch.optim.Rprop))
+    def test_mutate_tensor_learning_rate(self, opt_cls, static):
+        p = Parameter(torch.ones(2))
+        p.grad = torch.ones_like(p)
+        lr = torch.tensor(0.125)
+        opt = opt_cls([p], lr=lr, foreach=False)
+        step = opt.step.__wrapped__.__wrapped__
+        alias = lr.detach()
+        if static:
+            torch._dynamo.mark_static_address(alias, guard=True)
+
+        @torch.compile(backend="eager")
+        def fn():
+            torch._foreach_mul_([alias], 2.0)
+            step(opt)
+
+        ref = Parameter(torch.ones_like(p))
+        ref.grad = torch.ones_like(ref)
+        ref_opt = opt_cls([ref], lr=torch.tensor(0.25), foreach=False)
+        ref_opt.step()
+        with torch.no_grad():
+            fn()
+        self.assertEqual(p, ref)
+        self.assertEqual(opt.state_dict(), ref_opt.state_dict())
 
 
 if __name__ == "__main__":
