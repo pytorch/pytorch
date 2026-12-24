@@ -997,7 +997,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         estimated_timing = self.get_event_pairs_min_timing(event_pairs)
 
         # adjust `benchmark_iters` to fit in the maximum benchmarking duration
-        if estimated_timing > 0:
+        if 0 < estimated_timing < float("inf"):
             benchmark_iters = max(
                 min(benchmark_iters, int(max_benchmark_duration // estimated_timing)), 1
             )
