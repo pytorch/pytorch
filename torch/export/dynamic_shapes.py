@@ -3,7 +3,7 @@ import dataclasses
 import inspect
 import logging
 import sys
-from collections import defaultdict
+from collections import defaultdict, deque, namedtuple
 from collections.abc import Callable
 from enum import auto, Enum
 from typing import Any, TYPE_CHECKING, Union
@@ -12,6 +12,7 @@ import torch
 from torch.utils._pytree import (
     _get_node_type,
     BUILTIN_TYPES,
+    GetAttrKey,
     KeyPath,
     keystr,
     MappingKey,
@@ -658,6 +659,10 @@ def _tree_map_with_path(
                 # derive a PyTree key given the type, context, and child # of a TreeSpec
                 if type_ in STANDARD_DICT_TYPES:
                     return MappingKey(_mapping_keys(type_, context)[i])
+                if type_ is namedtuple:
+                    return GetAttrKey(context._fields[i])
+                if type_ is deque:
+                    return SequenceKey(i)
                 if type_ in (list, tuple):
                     if context is not None:
                         raise AssertionError(
