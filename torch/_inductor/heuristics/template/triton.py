@@ -2154,16 +2154,24 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             (torch.float16, 256): ROCmFlexConfig(32, 64, 2, 4, kpack=default_kpack),
         }
 
+        # bf16/fp16 entries measured on MI300X (ROCm 7.0): the previous
+        # defaults ((64, 64, 2, 8), (64, 32, 1, 8), (32, 64, 2, 8),
+        # (32, 32, 1, 8)) ran 2.0-8.3x slower than these on dense and causal
+        # 4x16x4096 for every dtype and head_dim; each new entry is what
+        # max-autotune picked on the dense problem there. bf16 head_dim 128 keeps
+        # (128, 128, 1, 4), within ~3% of the dense pick (128, 64, 1, 4) and the
+        # pick on a 1x40x43008 Q / 84736 KV block-sparse problem (733 vs 139 ms
+        # with the old (64, 64, 2, 8)). fp32 entries were not measured.
         self.gfx942_default_flex_config = {
             (torch.float32, 64): ROCmFlexConfig(128, 32, 1, 4, kpack=default_kpack),
             (torch.float32, 128): ROCmFlexConfig(128, 32, 1, 4, kpack=default_kpack),
             (torch.float32, 256): ROCmFlexConfig(64, 16, 1, 4, kpack=default_kpack),
-            (torch.bfloat16, 64): ROCmFlexConfig(64, 64, 2, 8, kpack=default_kpack),
-            (torch.bfloat16, 128): ROCmFlexConfig(64, 64, 2, 8, kpack=default_kpack),
-            (torch.bfloat16, 256): ROCmFlexConfig(32, 64, 2, 8, kpack=default_kpack),
-            (torch.float16, 64): ROCmFlexConfig(64, 32, 1, 8, kpack=default_kpack),
-            (torch.float16, 128): ROCmFlexConfig(64, 32, 1, 8, kpack=default_kpack),
-            (torch.float16, 256): ROCmFlexConfig(32, 32, 1, 8, kpack=default_kpack),
+            (torch.bfloat16, 64): ROCmFlexConfig(128, 64, 1, 4, kpack=default_kpack),
+            (torch.bfloat16, 128): ROCmFlexConfig(128, 128, 1, 4, kpack=default_kpack),
+            (torch.bfloat16, 256): ROCmFlexConfig(128, 128, 1, 4, kpack=default_kpack),
+            (torch.float16, 64): ROCmFlexConfig(128, 64, 1, 4, kpack=default_kpack),
+            (torch.float16, 128): ROCmFlexConfig(128, 32, 1, 4, kpack=default_kpack),
+            (torch.float16, 256): ROCmFlexConfig(128, 128, 1, 4, kpack=default_kpack),
         }
 
         # Backward defaults measured on gfx950. Only the head dims covered here were
