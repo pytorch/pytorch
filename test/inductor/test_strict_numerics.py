@@ -48,6 +48,7 @@ from torch.testing._internal.common_utils import (
     LazyVal,
     parametrize,
     run_tests,
+    set_default_dtype,
     skipIfNoCuteDSL,
     subtest,
 )
@@ -126,6 +127,24 @@ def specials(dtype, device):
     return torch.cat((x, bits.view(dtype)))
 
 
+def subnormals(dtype):
+    # Construct on CPU so input generation is independent of CUDA flushing.
+    zero = torch.tensor(0.0, dtype=dtype)
+    tiny = torch.nextafter(zero, torch.tensor(float("inf"), dtype=dtype))
+    normal = torch.tensor(torch.finfo(dtype).tiny, dtype=dtype)
+    positive = torch.stack(
+        (
+            zero,
+            tiny,
+            tiny * 2,
+            torch.nextafter(normal, zero),
+            normal,
+            torch.nextafter(normal, torch.tensor(float("inf"), dtype=dtype)),
+        )
+    )
+    return torch.cat((positive, -positive))
+
+
 def neighbors(points, dtype):
     """Each finite point with its two adjacent representable values (on CPU)."""
     centers = torch.as_tensor(points, dtype=dtype)
@@ -137,6 +156,34 @@ def neighbors(points, dtype):
             torch.nextafter(centers, torch.full_like(centers, float("inf"))),
         )
     )
+
+
+def boundary_values(points, dtype, device):
+    return torch.cat(
+        (
+            neighbors(points, dtype).to(device),
+            subnormals(dtype).to(device),
+            specials(dtype, device),
+        )
+    )
+
+
+def edge_values(dtype):
+    if dtype == torch.bool:
+        return torch.tensor([False, True])
+    if dtype.is_floating_point:
+        limits = torch.finfo(dtype)
+        return torch.cat(
+            (
+                boundary_values((-2, -1, -0.5, 0, 0.5, 1, 2), dtype, "cpu"),
+                torch.tensor([limits.min, limits.max], dtype=dtype),
+            )
+        )
+    limits = torch.iinfo(dtype)
+    values = {limits.min, limits.min + 1, 0, 1, 2, limits.max - 1, limits.max}
+    if limits.min < 0:
+        values.add(-1)
+    return torch.tensor(sorted(values), dtype=dtype)
 
 
 def exhaustive_16bit(dtype, device):
@@ -486,6 +533,18 @@ def _compile_without_decompositions(gm, inputs):
 
 class StrictNumericsFallbackTest(StrictNumericsTestCase):
     @dtypes(torch.float32, torch.float64)
+    @parametrize("numerics", NUMERICS_MODES)
+    def test_log_ndtr_without_decompositions(self, device, dtype, numerics):
+        strict = device.startswith("cuda") and numerics in STRICT_MODES
+        self.check_strict(
+            torch.special.log_ndtr,
+            (edge_values(dtype).to(device),),
+            numerics=numerics,
+            backend=_compile_without_decompositions,
+            code=("triton_helpers.aten_log_ndtr",) if strict else (),
+        )
+
+    @dtypes(torch.float32, torch.float64)
     @parametrize("numerics", ("default", "strict_reduction"))
     @parametrize("decimals", (-3, 3))
     def test_round_decimals_without_decompositions(
@@ -669,6 +728,16 @@ def _flipped(x):
     return x.flip(0), x
 
 
+def _hypot_inputs(p):
+    # libdevice.hypot differs from eager on rare float16 pairs with magnitude
+    # ratios between 1 and 40, which seeded random pairs hit.
+    gen = torch.Generator(device=p.device).manual_seed(0)
+    a = torch.randn(1 << 20, device=p.device, generator=gen) * 50
+    b = a / (torch.rand(1 << 20, device=p.device, generator=gen) * 40 + 1)
+    pairs = (_flipped(exhaustive_16bit(p.dtype, p.device)), (a, b))
+    return [tuple(t.to(p.dtype).requires_grad_() for t in pair) for pair in pairs]
+
+
 def _quotient_inputs(p):
     values = specials(p.dtype, p.device)
     other = 0.7 if p.scalar else values.repeat(values.numel())
@@ -734,6 +803,18 @@ STRICT_CASES += [
             "op_name": ("i0", "i1", "modified_bessel_i0", "modified_bessel_i1"),
         },
         check={"kernel": True, "no_fallback": True},
+    ),
+    Case(
+        "hypot_opmath",
+        lambda p, x, y: torch.hypot(x, y),
+        _hypot_inputs,
+        dtypes=HALF_DTYPES,
+        grid={"numerics": STRICT_MODES, "upcast": (False, True)},
+        check={
+            "grad_outputs": torch.ones_like,
+            "no_fallback": True,
+            "code": ("triton_helpers.aten_hypot",),
+        },
     ),
     Case(
         "logit_backward_bounds",
@@ -1247,7 +1328,8 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
         [
             op
             for op in op_db
-            if op.name in ("abs", "neg", "angle", "nn.functional.hardtanh")
+            if op.name
+            in ("abs", "neg", "angle", "nn.functional.hardtanh", "special.log_ndtr")
         ],
         allowed_dtypes=(torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8),
     )
@@ -1265,7 +1347,12 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
                 return op.op(x), op.op(x, -0.7, 0.7), op.op(x, *wide)
         else:
             fn = op.op
+            if op.name == "special.log_ndtr":
+                x = edge_values(dtype).to(device)
         self.check_strict(fn, (x,), numerics=numerics)
+        if op.name == "special.log_ndtr":
+            with set_default_dtype(torch.float64):
+                self.check_strict(fn, (x,), numerics=numerics)
 
     @ops(
         [
@@ -2414,8 +2501,6 @@ POINTWISE_XFAIL = frozenset(
         ("float_power", "bfloat16"),
         ("float_power", "float16"),
         ("float_power", "float32"),
-        ("hypot", "float16"),
-        ("hypot", "float32"),
         ("mvlgamma_mvlgamma_p_1", "bfloat16"),
         ("mvlgamma_mvlgamma_p_1", "float16"),
         ("mvlgamma_mvlgamma_p_1", "float32"),
@@ -2430,7 +2515,6 @@ POINTWISE_XFAIL = frozenset(
         ("special_bessel_y0", "float32"),
         ("special_bessel_y1", "float32"),
         ("special_erfcx", "float32"),
-        ("special_log_ndtr", "float32"),
     }
 )
 
@@ -2443,8 +2527,6 @@ ENV_DEPENDENT_XFAIL = frozenset(
 
 BACKWARD_XFAIL = frozenset(
     {
-        ("hypot", "float16"),
-        ("hypot", "float32"),
         ("mvlgamma_mvlgamma_p_1", "float32"),
         ("mvlgamma_mvlgamma_p_3", "float32"),
         ("mvlgamma_mvlgamma_p_5", "float32"),
@@ -2453,7 +2535,6 @@ BACKWARD_XFAIL = frozenset(
         ("special_bessel_y0", "float32"),
         ("special_bessel_y1", "float32"),
         ("special_erfcx", "float32"),
-        ("special_log_ndtr", "float32"),
     }
 )
 
@@ -2495,7 +2576,6 @@ REFERENCE_INPUTS = frozenset(
         ("addcdiv", "float16"),
         ("addcdiv", "float32"),
         ("double", "float16"),
-        ("hypot", "float16"),
         ("nn_functional_mish", "bfloat16"),
         ("nn_functional_silu", "bfloat16"),
         ("nn_functional_silu_complex", "complex128"),
