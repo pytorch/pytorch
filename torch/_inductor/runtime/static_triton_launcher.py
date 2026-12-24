@@ -410,6 +410,9 @@ class StaticallyLaunchedTritonKernel:
         self.function = None
         self.modules = {}
         self.functions = {}
+        if not modules:
+            # Leave modules another capture deferred to its capture-end hook.
+            return
         _pending_module_unloads.extend(
             (self.C_impl._unload_kernel, mod) for mod in modules
         )

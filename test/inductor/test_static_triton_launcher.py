@@ -23,7 +23,9 @@ from torch._inductor.runtime.runtime_utils import triton_hash_to_path_key
 from torch._inductor.runtime.static_triton_launcher import (
     _hsaco_static_lds,
     _max_tmem_columns,
+    _pending_module_unloads,
     _STATIC_LAUNCHER_REGISTRY,
+    _unload_pending_modules,
     hip_kernel_uses_static_lds,
     is_registered_static_launch_device,
     register_statically_launched_kernel,
@@ -600,6 +602,38 @@ class TestStaticTritonLauncherUnit(TestCase):
         gc.collect()
         self.assertIsNone(owner_ref())
         self.assertEqual(unloaded_modules, [0xC0FFEE])
+
+    def test_close_without_modules_keeps_deferred_unloads(self):
+        # A close() with nothing to release, such as the finalizer of a closed or
+        # never-loaded kernel, can run on a thread that is not capturing; it must
+        # leave the modules a capture deferred to the capture-end hook.
+        unloaded = []
+        fake_impl = SimpleNamespace(_unload_kernel=unloaded.append)
+
+        def kernel(module):
+            return SimpleNamespace(
+                module=module, function=None, modules={}, functions={}, C_impl=fake_impl
+            )
+
+        loaded, never_loaded = kernel(0xC0FFEE), kernel(None)
+        self.addCleanup(_pending_module_unloads.clear)
+        with (
+            mock.patch("torch.cuda.is_available", return_value=True),
+            mock.patch("torch.cuda.is_current_stream_capturing", return_value=True),
+            mock.patch(
+                "torch._inductor.runtime.static_triton_launcher._register_unload_after_capture_hook"
+            ),
+        ):
+            StaticallyLaunchedCudaKernel.close(loaded)
+        with (
+            mock.patch("torch.cuda.is_available", return_value=True),
+            mock.patch("torch.cuda.is_current_stream_capturing", return_value=False),
+        ):
+            StaticallyLaunchedCudaKernel.close(loaded)
+            StaticallyLaunchedCudaKernel.close(never_loaded)
+            self.assertEqual(unloaded, [])
+            _unload_pending_modules()
+        self.assertEqual(unloaded, [0xC0FFEE])
 
     def test_resolve_load_device_cpu_stays_none(self):
         # CPU has no device index; its DeviceGuard is a no-op. Resolving its None to a
