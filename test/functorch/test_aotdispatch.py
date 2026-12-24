@@ -9921,6 +9921,66 @@ def forward(self, primals_1, tangents_1):
         code = self._assert_matches_eager(case, budget=0.0, keep=keep)
         self.assertEqual("aten.index.Tensor" in code, not mutate)
 
+    # A recompute of an RNG op in the backward draws again from the generator, so
+    # the gradient would use different noise than the forward drew.
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    @parametrize("op", ["randn", "dropout"])
+    @parametrize("mode", ["budget_0", "budget_half", "aggressive"])
+    def test_min_cut_no_recompute_rng_op(self, op, mode):
+        # dropout is a tuple producer, so the op must be pinned with its getitems.
+        draw = {
+            "randn": lambda x: torch.randn(x.shape),
+            "dropout": lambda x: F.dropout(torch.ones_like(x), 0.5),
+        }[op]
+
+        def case():
+            x = torch.linspace(0, 1, 64, requires_grad=True)
+            return (lambda x: (x.sin() * draw(x)).sum()), (x,), [x]
+
+        budget = {"budget_0": 0.0, "budget_half": 0.5, "aggressive": 1.0}[mode]
+        with functorch_config.patch(aggressive_recomputation=mode == "aggressive"):
+            self._assert_matches_eager(case, budget=budget)
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    @parametrize("drawn_in", ["forward", "backward"])
+    @parametrize("budget", [0.0, 1.0])
+    def test_min_cut_rng_op_drawn_where_eager_draws_it(self, drawn_in, budget):
+        # Only the backward reads the noise, so min-cut is free to place the draw in
+        # either graph; it must stay where eager draws it. The draw between the
+        # passes changes the state a moved draw would read.
+        class Noise(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                if drawn_in == "forward":
+                    ctx.save_for_backward(torch.randn(x.shape))
+                return x.clone()
+
+            @staticmethod
+            def backward(ctx, grad):
+                if drawn_in == "forward":
+                    (noise,) = ctx.saved_tensors
+                else:
+                    noise = torch.randn(grad.shape)
+                return grad * noise
+
+        def f(x):
+            return Noise.apply(x).sum()
+
+        def run(fn):
+            torch.manual_seed(0)
+            x = torch.ones(8, requires_grad=True)
+            out = fn(x)
+            between = torch.randn(8)
+            out.backward()
+            return x.grad, between
+
+        expected = run(f)
+        torch._dynamo.reset()
+        with functorch_config.patch(activation_memory_budget=budget):
+            actual = run(torch.compile(f, backend="aot_eager", fullgraph=True))
+        self.assertEqual(actual, expected)
+
     def _default_partition_checkpointed_buffer_read(
         self, keep, read=lambda buf: buf.view(-1) * 2, **checkpoint_kwargs
     ):

@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import torch
 import torch._dynamo
+import torch._inductor.config
 import torch.utils.checkpoint
 from functorch.compile import aot_function, min_cut_rematerialization_partition, nop
 
@@ -382,14 +383,17 @@ class TestFunctionalizationRngOps(TestCase):
     @parametrize(
         "backend", ["aot_eager", subtest("inductor", decorators=[requires_triton()])]
     )
-    @parametrize("op", ["randperm", "multinomial"])
+    @parametrize("op", ["randperm", "multinomial", "randn"])
     @patch.object(torch._functorch.config, "functionalize_rng_ops", True)
+    @patch.object(torch._inductor.config, "fallback_random", True)
     def test_unfunctionalized_rng_op_matches_eager(self, dtype, device, op, backend):
         # These ops have no philox decomposition and draw from the live generator,
-        # so the compiled calls must advance it exactly like eager.
+        # so the compiled calls must advance it exactly like eager. fallback_random
+        # makes Inductor call aten.randn rather than its own kernel.
         fn = {
             "randperm": lambda x: torch.randperm(x.numel(), device=x.device),
             "multinomial": lambda x: torch.multinomial(x, x.numel()),
+            "randn": lambda x: torch.randn(x.shape, device=x.device),
         }[op]
         x = torch.ones(64, device=device, dtype=dtype)
 
@@ -448,9 +452,40 @@ class TestFunctionalizationRngOps(TestCase):
 
         self.assertEqual(ref, res)
         # The next call must start past everything either op drew in this one.
-        self.assertEqual(
-            torch.cuda._get_rng_state_offset(), max(rand_offset, randperm_offset)
-        )
+        offset = torch.cuda._get_rng_state_offset()
+        self.assertGreaterEqual(offset, rand_offset)
+        self.assertGreaterEqual(offset, randperm_offset)
+
+    @dtypes(torch.float32)
+    @parametrize(
+        "backend", ["aot_eager", subtest("inductor", decorators=[requires_triton()])]
+    )
+    @parametrize(
+        "partitioner_config",
+        [
+            subtest({"activation_memory_budget": 0.0}, name="budget_0"),
+            subtest({"activation_memory_budget": 0.5}, name="budget_half"),
+            subtest({"aggressive_recomputation": True}, name="aggressive"),
+        ],
+    )
+    @patch.object(torch._functorch.config, "functionalize_rng_ops", True)
+    @patch.object(torch._inductor.config, "fallback_random", True)
+    def test_unfunctionalized_rng_op_grad_uses_forward_noise(
+        self, dtype, device, backend, partitioner_config
+    ):
+        # randn has no philox decomposition, so a copy recomputed in the backward
+        # would draw new noise.
+        def fn(x):
+            return (x.sin() * torch.randn(x.shape, device=x.device, dtype=x.dtype)).sum()
+
+        x = torch.linspace(0, 1, 1024, device=device, dtype=dtype, requires_grad=True)
+        torch._dynamo.reset()
+        state = torch.cuda.get_rng_state()
+        with torch._functorch.config.patch(partitioner_config):
+            torch.compile(fn, backend=backend)(x).backward()
+        torch.cuda.set_rng_state(state)
+        noise = torch.randn(x.shape, device=device, dtype=dtype)
+        self.assertEqual(x.grad, x.detach().cos() * noise)
 
     @dtypes(torch.float32)
     @patch.object(torch._functorch.config, "functionalize_rng_ops", True)

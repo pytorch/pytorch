@@ -2288,6 +2288,8 @@ class CUDARngStateHelper:
         # RNG ops left unfunctionalized (e.g. randperm, randn) advance the live
         # generator during the call; rewinding to the philox offset replays them.
         # TODO: within one call those ops still start at the philox base offset,
-        # so their draws can overlap the counters the philox ops consume.
+        # so their draws can overlap the counters the philox ops consume. And a
+        # traced set_rng_state only moves the philox offset, so restoring a state
+        # saved before a native draw does not undo that draw's advance.
         new_offset = max(int(philox_offset), torch.cuda._get_rng_state_offset())
         torch.cuda._set_rng_state_offset(new_offset)
