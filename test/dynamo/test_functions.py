@@ -2217,6 +2217,29 @@ partial_fn = functools.partial(fn, scale=2)
         self.assertEqual(fn(input, [1, 2, 3]), input + 1)
         self.assertEqual(fn(input, (1, 2, 3)), input + 1)
 
+    def test_dict_merge_invalid_operand(self):
+        class Target:
+            @property
+            def __class__(self):
+                raise AssertionError("invalid kwargs should not inspect the callee")
+
+            def __call__(self, **kwargs):
+                return kwargs
+
+        def fn(x, target):
+            try:
+                target(**[1])
+            except TypeError:
+                return x + 1
+            return x - 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        for target in (dict, int, Target()):
+            self.assertEqual(compiled(x, target), fn(x, target))
+        self.assertEqual(counter.frame_count, 1)
+
     def test_pos_only_args_with_same_name_in_star_kwargs(self):
         opt_fn = torch.compile(pos_only_fn, backend="eager", fullgraph=True)
         a = torch.randn(4)

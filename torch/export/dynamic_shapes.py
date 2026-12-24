@@ -697,10 +697,15 @@ def _tree_map_with_path(
                     treespec.type in STANDARD_DICT_TYPES
                     and other_treespec.type in STANDARD_DICT_TYPES
                 )
-                if not mapping and treespec.type != other_treespec.type:
+                # Namedtuples share a node type and store their class in the context.
+                actual, expected = (
+                    spec.context if spec.type is namedtuple else spec.type
+                    for spec in (treespec, other_treespec)
+                )
+                if not mapping and actual is not expected:
                     raise_mismatch_error(
-                        f"`{tree_name}{rendered_path}` is a {treespec.type}, "
-                        f"but `dynamic_shapes{rendered_path}` is a {other_treespec.type}"
+                        f"`{tree_name}{rendered_path}` is a {actual}, "
+                        f"but `dynamic_shapes{rendered_path}` is a {expected}"
                     )
                 if treespec.num_children != other_treespec.num_children:
                     raise_mismatch_error(
