@@ -132,6 +132,7 @@ from .utils import (
     is_affine_indexing,
     is_dynamic,
     is_gpu,
+    is_strict_cuda_triton,
     ModularIndexingUse,
     sympy_dot,
     sympy_index_symbol,
@@ -4558,9 +4559,16 @@ class View(GenericView):
                 x, new_size, FlexibleLayout.contiguous_strides(new_size)
             )
 
+        if 0 in new_size and not is_strict_cuda_triton(x.get_device()):
+
+            def fake_reindex(index: Any) -> tuple[int, ...]:
+                return tuple([0] * len(old_size))
+
+            return cls(data=x, size=list(new_size), reindex=fake_reindex)
+
         # TODO: a new class for FixedTransferLayout that output layout is constrained by input layout
-        if 0 in new_size or is_contiguous:
-            # Empty reshapes also need valid strides for subsequent dtype views.
+        elif 0 in new_size or is_contiguous:
+            # Strict CUDA empty reshapes also need valid strides for dtype views.
             return create_reinterpret_view(
                 x, new_size, FlexibleLayout.contiguous_strides(new_size)
             )
