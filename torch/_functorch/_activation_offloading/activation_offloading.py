@@ -130,6 +130,8 @@ def offload_activation_fw(graph: fx.Graph) -> None:
             )
             cpu_node.meta["val"] = node.meta["val"].to(torch.device("cpu"))
             cpu_node.meta["tensor_meta"] = extract_tensor_metadata(cpu_node.meta["val"])
+            if node.meta.get("saved_tensor_with_no_vc_check", False):
+                cpu_node.meta["saved_tensor_with_no_vc_check"] = True
 
         node_to_offload[node] = cpu_node
 
@@ -237,6 +239,8 @@ def offload_activation_fw_async(graph: fx.Graph) -> None:
             )
             wait_node.meta["val"] = offload_node.meta["val"]
             wait_node.meta["tensor_meta"] = offload_node.meta["tensor_meta"]
+            if node.meta.get("saved_tensor_with_no_vc_check", False):
+                wait_node.meta["saved_tensor_with_no_vc_check"] = True
 
         node_to_offload[node] = wait_node
 
