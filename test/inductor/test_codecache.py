@@ -7757,6 +7757,7 @@ class TestAutotuneCacheClusterShape(TestCase):
             self.assertIsNotNone(cache)
             cache.save(configs[2], time_taken_ns=1000, found_by_coordesc=True)
             result = cache.read_best(inductor_meta, configs)
+        self.assertTrue(result.found_by_coordesc)
         self.assertEqual(result.num_ctas, 2)
 
     @requires_triton()
