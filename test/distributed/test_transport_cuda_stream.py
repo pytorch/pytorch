@@ -17,20 +17,24 @@ from torch.distributed._transport.nixl._memory import NIXLRemoteBuffer
 from torch.testing._internal.common_utils import run_tests, TestCase
 
 
+_accelerator = torch.accelerator.current_accelerator()
+_DEVICE = _accelerator.type if _accelerator is not None else "cuda"
+
+
 def _worker(rank, pipe, capture=False):
     if device := rdma_device(rank):
         os.environ["UCX_NET_DEVICES"] = f"{device}:1"
-    torch.cuda.set_device(rank)
+    torch.accelerator.set_device_index(rank)
     transport = NIXLTransport()
-    stream = torch.cuda.Stream()
-    source = torch.empty(1024, device="cuda")
-    destination = torch.zeros(1024, device="cuda")
-    producer = torch.full((1024,), rank + 1.0, device="cuda")
+    stream = torch.Stream()
+    source = torch.empty(1024, device=_DEVICE)
+    destination = torch.zeros(1024, device=_DEVICE)
+    producer = torch.full((1024,), rank + 1.0, device=_DEVICE)
     consumer = torch.zeros_like(producer)
     # Prewarm kernels and memory copies before queuing host callbacks.
     source.copy_(producer)
     consumer.copy_(destination)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     source.zero_()
     local_source = transport.register_memory(source)
     local_destination = transport.register_memory(destination)
@@ -42,13 +46,13 @@ def _worker(rank, pipe, capture=False):
     remote_destination = NIXLRemoteBuffer.deserialize(pipe.recv_bytes())
     if capture:
         # Initialize native UCX CUDA resources outside graph execution.
-        with torch.cuda.stream(stream):
+        with stream:
             transport.write_stream(local_source.to_view(), remote_destination)
         stream.synchronize()
         pipe.send_bytes(b"warm")
         if pipe.recv_bytes() != b"warm":
             raise AssertionError("warmup rendezvous")
-        with torch.cuda.stream(stream):
+        with stream:
             transport.read_stream(local_destination.to_mutable_view(), remote_source)
         stream.synchronize()
         write_graph, read_graph = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
@@ -73,24 +77,24 @@ def _worker(rank, pipe, capture=False):
             producer.fill_(rank + 1.0 + 10 * iteration)
             # Replay on the default stream, not the original capture stream.
             write_graph.replay()
-            torch.cuda.synchronize()
+            torch.accelerator.synchronize()
             pipe.send_bytes(b"written")
             if not (pipe.recv_bytes() == b"written"):
                 raise AssertionError("unexpected capture result or peer message")
             read_graph.replay()
-            torch.cuda.synchronize()
+            torch.accelerator.synchronize()
             torch.testing.assert_close(
                 consumer, torch.full_like(consumer, 2 - rank + 10 * iteration)
             )
             # Eager completion/reaping and GC must not free graph callbacks.
             transport.read_stream(local_destination.to_mutable_view(), remote_source)
-            torch.cuda.synchronize()
+            torch.accelerator.synchronize()
             gc.collect()
             pipe.send_bytes(b"iteration")
             if not (pipe.recv_bytes() == b"iteration"):
                 raise AssertionError("unexpected capture result or peer message")
     else:
-        with torch.cuda.stream(stream):
+        with stream:
             source.copy_(producer, non_blocking=True)
             transport.write_stream(local_source.to_view(), remote_destination)
         stream.synchronize()
@@ -103,7 +107,7 @@ def _worker(rank, pipe, capture=False):
         transport.read_stream(
             local_destination.to_mutable_view(), remote_source, stream=stream
         )
-        with torch.cuda.stream(stream):
+        with stream:
             consumer.copy_(destination, non_blocking=True)
         stream.synchronize()  # Verify results only; no synchronization in enqueue.
         torch.testing.assert_close(consumer, torch.full_like(consumer, 2 - rank))
@@ -122,13 +126,13 @@ def _worker(rank, pipe, capture=False):
 
 
 def _callback_worker(fail, capture, failure_reached):
-    torch.cuda.set_device(0)
+    torch.accelerator.set_device_index(0)
     transport = NIXLTransport()
-    tensor = torch.zeros(8, device="cuda")
+    tensor = torch.zeros(8, device=_DEVICE)
     memory = transport.register_memory(tensor)
     remote = memory.to_remote_buffer()
     transport._peers.add(remote.agent_name)
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     if not fail:
         native_work = SimpleNamespace(wait=lambda: True)
         with (
@@ -164,7 +168,7 @@ def _callback_worker(fail, capture, failure_reached):
 
     with (
         patch.object(transport, "_transfer_async", side_effect=transfer),
-        torch.cuda.stream(stream),
+        stream,
     ):
         if capture:
             transport._cuda_stream(stream)
@@ -173,13 +177,16 @@ def _callback_worker(fail, capture, failure_reached):
                 transport.write_stream(memory.to_view(), remote)
             graph.replay()
         else:
+            # Earlier device work: events recorded after the transfers must
+            # still wait for them, not only for this kernel.
+            tensor.fill_(1)
             # The second transfer must wait for the first on the stream.
             transport.write_stream(memory.to_view(), remote)
             transport.write_stream(memory.to_view(), remote)
-        done = torch.cuda.Event()
+        done = torch.Event()
         done.record()
         if fail:
-            torch.cuda.synchronize()
+            torch.accelerator.synchronize()
             return  # The parent expects the fatal handler to exit with status 1.
         if not entered.wait(5) or done.query():
             raise AssertionError("expected pending callback after enqueue returned")
@@ -188,7 +195,7 @@ def _callback_worker(fail, capture, failure_reached):
         except RuntimeError:
             pass
         else:
-            raise AssertionError("queued CUDA memory was unregistered")
+            raise AssertionError("queued device memory was unregistered")
         release.set()
         transport.close()
         if not done.query():
@@ -196,19 +203,62 @@ def _callback_worker(fail, capture, failure_reached):
     transport.close()
 
 
+def _empty_cache_worker():
+    torch.accelerator.set_device_index(0)
+    device = getattr(torch, _DEVICE)
+    transport = NIXLTransport()
+    memory = transport.register_memory(torch.zeros(8, device=_DEVICE))
+    remote = memory.to_remote_buffer()
+    transport._peers.add(remote.agent_name)
+
+    async def transfer(*args, **kwargs):
+        await asyncio.sleep(0.2)
+
+    pool = device.MemPool()
+    with device.use_mem_pool(pool):
+        block = torch.empty(1 << 20, device=_DEVICE)
+    del block  # A cached block, so deleting the pool empties its cache.
+    stream = torch.Stream()
+    with patch.object(transport, "_transfer_async", side_effect=transfer), stream:
+        # Each waits for the pending transfer, whose host function needs the GIL.
+        transport.write_stream(memory.to_view(), remote)
+        torch.accelerator.empty_cache()
+        transport.write_stream(memory.to_view(), remote)
+        device.empty_cache()
+        transport.write_stream(memory.to_view(), remote)
+        del pool
+        stream.synchronize()
+    transport.close()
+
+
 @unittest.skipUnless(
-    os.getenv("TORCH_TEST_CUDA_TRANSPORT") == "1" and torch.cuda.device_count() >= 2,
-    "requires TORCH_TEST_CUDA_TRANSPORT=1 and two GPUs",
+    os.getenv("TORCH_TEST_CUDA_TRANSPORT") == "1"
+    and torch.accelerator.device_count() >= 2,
+    "requires TORCH_TEST_CUDA_TRANSPORT=1 and two GPUs or XPUs",
 )
-class TestCudaStreamTransport(TestCase):
+class TestStreamTransport(TestCase):
     def test_enqueue_returns_before_completion(self):
         self._check_callback_worker(False, 0)
 
     def test_callback_failure_terminates_process(self):
         self._check_callback_worker(True, 1)
 
+    @unittest.skipIf(_DEVICE != "cuda", "graph capture is CUDA-only")
     def test_graph_callback_failure_terminates_process(self):
         self._check_callback_worker(True, 1, capture=True)
+
+    def test_empty_cache_with_pending_transfer(self):
+        process = multiprocessing.get_context("spawn").Process(
+            target=_empty_cache_worker
+        )
+        process.start()
+        try:
+            process.join(30)
+            self.assertEqual(process.exitcode, 0, "empty_cache hung or failed")
+        finally:
+            if process.is_alive():
+                process.kill()
+            process.join()
 
     def _check_callback_worker(self, fail, exitcode, capture=False):
         ctx = multiprocessing.get_context("spawn")
@@ -229,9 +279,21 @@ class TestCudaStreamTransport(TestCase):
                 process.kill()
             process.join()
 
+    @unittest.skipIf(_DEVICE != "xpu", "XPU only")
+    def test_xpu_graph_capture_is_rejected(self):
+        transport = NIXLTransport()
+        self.addCleanup(transport.close)
+        memory = transport.register_memory(torch.zeros(8, device="xpu"))
+        remote = memory.to_remote_buffer()
+        transport._peers.add(remote.agent_name)
+        with self.assertRaisesRegex(RuntimeError, "cannot be captured"):
+            with torch.Stream(), torch.accelerator.Graph():
+                transport.write_stream(memory.to_view(), remote)
+
     def test_native_stream_write_and_read(self):
         self._check_native(False)
 
+    @unittest.skipIf(_DEVICE != "cuda", "graph capture is CUDA-only")
     def test_native_cuda_graph_replay(self):
         self._check_native(True)
 
