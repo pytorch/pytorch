@@ -2,11 +2,16 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/Config.h>
 #include <ATen/Dispatch.h>
+#include <ATen/Dispatch_v2.h>
+#include <ATen/OpMathType.h>
 #include <ATen/cuda/detail/KernelUtils.h>
 #include <ATen/cuda/detail/OffsetCalculator.cuh>
 #include <ATen/detail/CUDAHooksInterface.h>
 #include <ATen/native/SpectralOpsUtils.h>
+#include <ATen/native/cuda/CuFFTUtils.h>
+#include <c10/util/IntegerDivider.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -162,5 +167,116 @@ void _fft_fill_with_conjugate_symmetry_cuda_(
 }
 
 REGISTER_DISPATCH(fft_fill_with_conjugate_symmetry_stub, &_fft_fill_with_conjugate_symmetry_cuda_)
+
+namespace {
+
+constexpr int kC2RThreads = 256;
+
+// Copy/project [B, (D,) (H,) W] C2R input onto Hermitian symmetry on the DC
+// and, for even lengths, Nyquist boundaries required by cuFFT/rocFFT.
+template <typename scalar_t, typename index_t>
+C10_LAUNCH_BOUNDS_1(kC2RThreads)
+__global__ void prepare_c2r_kernel(
+    int64_t work,
+    const scalar_t* in,
+    scalar_t* out,
+    c10::IntDivider<index_t> w,
+    c10::IntDivider<index_t> h,
+    c10::IntDivider<index_t> d,
+    index_t nyq,
+    int64_t row_stride,
+    int64_t col_stride) {
+  using value_t = typename c10::scalar_value_type<scalar_t>::type;
+  using complex_t = at::opmath_type<scalar_t>;
+  constexpr typename c10::scalar_value_type<complex_t>::type half_scale = 0.5;
+
+  CUDA_KERNEL_LOOP_TYPE(t, work, index_t) {
+    // In place, grid.y selects the boundary column (0 or nyq).
+    const auto [row, k] =
+        in == out ? c10::DivMod<index_t>(t, static_cast<index_t>(blockIdx.y) * nyq) : w.divmod(t);
+
+    if (k != 0 && k != nyq) {
+      out[t] = in[t];
+      continue;
+    }
+
+    index_t mirror = row;
+    if (h.divisor > 2 || d.divisor > 2) {
+      const auto [bd, y] = h.divmod(row);
+      const auto [b, z] = d.divmod(bd);
+      const index_t my = y ? h.divisor - y : 0;
+      const index_t mz = z ? d.divisor - z : 0;
+      mirror = (b * d.divisor + mz) * h.divisor + my;
+    }
+
+    // One thread owns both members of each conjugate pair.
+    const auto i = in == out ? row * row_stride + k * col_stride : static_cast<int64_t>(t);
+    if (row == mirror) {
+      out[i] = scalar_t(in[i].real(), value_t(0));
+    } else if (row < mirror) {
+      // Multi-dimensional inputs (h > 2 || d > 2) are contiguous by contract.
+      const index_t j = mirror * w.divisor + k;
+      const auto a = static_cast<complex_t>(in[i]);
+      const auto b = static_cast<complex_t>(in[j]);
+      const auto avg = a * half_scale + std::conj(b) * half_scale;
+      out[i] = static_cast<scalar_t>(avg);
+      out[j] = static_cast<scalar_t>(std::conj(avg));
+    }
+  }
+}
+
+} // anonymous namespace
+
+void prepare_c2r_cuda(const TensorBase& x, const TensorBase& out, int64_t lastdim) {
+  if (x.numel() == 0) {
+    return;
+  }
+  const int64_t ndim = x.dim();
+  TORCH_INTERNAL_ASSERT(ndim >= 2 && ndim <= 4);
+  const auto w = x.size(-1);
+  const auto h = ndim >= 3 ? x.size(-2) : 1;
+  const auto d = ndim == 4 ? x.size(1) : 1;
+  const auto nyq = (lastdim % 2 == 0 && lastdim / 2 < w) ? (lastdim / 2) : 0;
+  const bool inplace = x.is_same(out);
+  TORCH_INTERNAL_ASSERT((inplace && ndim == 2) || (x.is_contiguous() && out.is_contiguous()));
+  TORCH_INTERNAL_ASSERT_DEBUG_ONLY(inplace || !x.is_alias_of(out));
+  const auto work = inplace ? x.numel() / w : x.numel();
+  const auto row_stride = (inplace && ndim == 2) ? x.stride(0) : w;
+  const auto col_stride = (inplace && ndim == 2) ? x.stride(-1) : 1;
+
+  // Cap grid size so blockDim.x * gridDim.x never wraps 32-bit in CUDA_KERNEL_LOOP_TYPE.
+  constexpr auto limit = std::numeric_limits<int32_t>::max();
+  const auto blocks = cuda::detail::GET_BLOCKS(std::min<int64_t>(work, limit), kC2RThreads);
+  const dim3 grid(blocks, (inplace && nyq) ? 2 : 1);
+  const auto stream = at::cuda::getCurrentCUDAStream();
+
+  AT_DISPATCH_V2(
+      x.scalar_type(),
+      "prepare_c2r",
+      AT_WRAP([&] {
+        auto launch = [&](auto index) {
+          using index_t = decltype(index);
+          prepare_c2r_kernel<scalar_t, index_t><<<grid, kC2RThreads, 0, stream>>>(
+              work,
+              x.const_data_ptr<scalar_t>(),
+              out.mutable_data_ptr<scalar_t>(),
+              static_cast<index_t>(w),
+              static_cast<index_t>(h),
+              static_cast<index_t>(d),
+              static_cast<index_t>(nyq),
+              row_stride,
+              col_stride);
+          C10_CUDA_KERNEL_LAUNCH_CHECK();
+        };
+        if (x.numel() <= limit) {
+          launch(uint32_t{});
+        } else {
+          launch(int64_t{});
+        }
+      }),
+      AT_EXPAND(AT_COMPLEX_TYPES),
+      kComplexHalf,
+      kBComplex32);
+}
 
 } // at::native

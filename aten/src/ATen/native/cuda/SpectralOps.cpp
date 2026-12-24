@@ -165,7 +165,7 @@ bool has_large_prime_factor(int64_t n) {
 
 // Execute a general fft operation (can be c2c, onesided r2c or onesided c2r)
 const Tensor& _exec_fft(Tensor& out, const Tensor& self, IntArrayRef out_sizes,
-                         IntArrayRef dim, bool forward) {
+                        IntArrayRef dim, bool forward, bool can_overwrite_input = false) {
   // cuFFT rejects zero-element batches with CUFFT_INVALID_SIZE. An empty batch
   // has nothing to transform, so skip planning/execution and return the output
   // in its expected (empty) shape.
@@ -177,8 +177,11 @@ const Tensor& _exec_fft(Tensor& out, const Tensor& self, IntArrayRef out_sizes,
   const int64_t signal_ndim = dim.size();
   const auto batch_dims = ndim - signal_ndim;
 
-  // Permute dimensions so batch dimensions come first, and in stride order
-  // This maximizes data locality when collapsing to a single batch dimension
+  const auto fft_type = GetCuFFTTransformType(self.is_complex(), out.is_complex());
+  const bool copy_c2r = fft_type == CuFFTTransformType::C2R && !can_overwrite_input;
+
+  // Preserve logical batch order of the original contiguous C2R clone.
+  // Otherwise sort by stride for locality when collapsing batch dimensions.
   DimVector dim_permute(ndim);
   std::iota(dim_permute.begin(), dim_permute.end(), int64_t{0});
 
@@ -190,7 +193,9 @@ const Tensor& _exec_fft(Tensor& out, const Tensor& self, IntArrayRef out_sizes,
                                   [&](int64_t d) {return !is_transformed_dim[d]; });
   auto self_strides = self.strides();
   std::sort(dim_permute.begin(), batch_end,
-            [&](int64_t a, int64_t b) { return self_strides[a] > self_strides[b]; });
+            [&](int64_t a, int64_t b) {
+              return copy_c2r ? a < b : self_strides[a] > self_strides[b];
+            });
   std::copy(dim.cbegin(), dim.cend(), batch_end);
   auto input = self.permute(dim_permute);
 
@@ -222,7 +227,19 @@ const Tensor& _exec_fft(Tensor& out, const Tensor& self, IntArrayRef out_sizes,
 
   // Create the transform plan (either from cache or locally)
   const auto value_type = c10::toRealValueType(input.scalar_type());
-  auto fft_type = GetCuFFTTransformType(input.is_complex(), out.is_complex());
+  if (fft_type == CuFFTTransformType::C2R) {
+    // cuFFT C2R can overwrite its input (gh-34551) and requires Hermitian
+    // symmetry on the DC and, for even lengths, Nyquist boundaries.
+    if (copy_c2r && (!input.is_contiguous() || input.is_conj() ||
+                     input.is_neg() || input._is_zerotensor())) {
+      input = input.clone(MemoryFormat::Contiguous);
+    }
+    auto dst = copy_c2r && input.is_alias_of(self)
+        ? at::empty(input.sizes(), input.options())
+        : input;
+    prepare_c2r_cuda(input, dst, out_sizes[dim.back()]);
+    input = std::move(dst);
+  }
   CuFFTParams Params(input.strides(), out.strides(), signal_size, fft_type, value_type);
   CuFFTParamsLRUCache& plan_cache = cufft_get_plan_cache(input.device().index());
   std::unique_lock<std::mutex> guard(plan_cache.mutex, std::defer_lock);
@@ -498,25 +515,16 @@ Tensor _fft_c2r_cufft(const Tensor& self, IntArrayRef dim, int64_t normalization
   auto output = at::empty(out_sizes, self.options().dtype(c10::toRealValueType(self.scalar_type())));
 
   if (use_optimized_cufft_path(dim)) {
-    Tensor temp;
-    // Complex to real FFTs may overwrite the input buffer, so must always clone (gh-34551)
-    temp = self.clone(MemoryFormat::Contiguous);
-    _exec_fft(output, temp, out_sizes, dim, /*forward=*/false);
+    _exec_fft(output, self, out_sizes, dim, /*forward=*/false);
   } else {
-    // First complete any C2C transforms
-    Tensor temp;
-    if (dim.size() > 1) {
-      temp = _fft_c2c_cufft(
-          self, dim.slice(0, dim.size() - 1),
-          static_cast<int64_t>(fft_norm_mode::none), /*forward=*/false);
-    } else {
-      // Complex to real FFTs may overwrite the input buffer, so must always clone (gh-34551)
-      temp = self.clone(MemoryFormat::Contiguous);
-    }
+    // First complete any C2C transforms (use_optimized_cufft_path is always true for 1D)
+    auto temp = _fft_c2c_cufft(
+        self, dim.slice(0, dim.size() - 1),
+        static_cast<int64_t>(fft_norm_mode::none), /*forward=*/false);
 
     // Finally, do a 1D C2R transform
     // TODO: could transform up to 2 other dims in the same cuFFT operation
-    _exec_fft(output, temp, out_sizes, dim.back(), /*forward=*/false);
+    _exec_fft(output, temp, out_sizes, dim.back(), /*forward=*/false, /*can_overwrite_input=*/true);
   }
 
   return _fft_apply_normalization(output, normalization, out_sizes, dim);
