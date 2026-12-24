@@ -6,6 +6,7 @@ import time
 import warnings
 from collections.abc import Callable
 from typing import NamedTuple
+from unittest import mock
 
 import torch
 import torch.backends.python_native as python_native
@@ -200,6 +201,18 @@ def _require_cutedsl_scaled_grouped_mm_override():
             f"nvidia-cutlass-dsl version: {version}. If this is a newer "
             "local test version, rerun with TORCH_NATIVE_SKIP_VERSION_CHECK=1."
         )
+
+
+def _require_runs_cutedsl(fn, label: str):
+    # The override can decline inputs, which would time ATen instead.
+    module = importlib.import_module(
+        "torch._native.ops.scaled_grouped_mm.scaled_grouped_mm_blockscaled"
+    )
+    name = "scaled_grouped_mm_blockscaled"
+    with mock.patch.object(module, name, wraps=getattr(module, name)) as spy:
+        fn()
+    if not spy.called:
+        raise RuntimeError(f"CuTeDSL declined {label}, so ATen would be timed")
 
 
 def _maybe_wrap_cuda_graph(fn, label: str, use_cuda_graphs: bool):
@@ -637,6 +650,8 @@ def benchmark_scaled_grouped_mm(
                     bench_fn_cpp, warmup=warmup, rep=rep, stat=stat
                 )
             us_cpp = res_cpp.value
+        if run_cute:
+            _require_runs_cutedsl(fn_cute, f"G={g}, M={m}, N={n}, K={k}")
         bench_fn_cute = (
             _maybe_wrap_cuda_graph(fn_cute, "cute", use_cuda_graphs)
             if run_cute

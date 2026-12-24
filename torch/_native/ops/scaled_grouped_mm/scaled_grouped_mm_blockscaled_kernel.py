@@ -473,7 +473,6 @@ class Sm100GroupedBlockScaledGemmKernel:
         dims_mnk: tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
         base_ptrs: _BasePtrs,
         strides: _MetadataStrides,
-        max_active_clusters: cutlass.Constexpr[int],
         stream: cuda.CUstream,
     ):
         tensor_a = initial_a
@@ -713,6 +712,11 @@ class Sm100GroupedBlockScaledGemmKernel:
 
         self.shared_storage = SharedStorage
 
+        sfa_rows = initial_sfa.shape[0]
+        if cutlass.const_expr(not self.uniform_mn_groups):
+            # Rows the storage holds at the kernel's scale width, not the tensor's.
+            sfa_rows = sf_act_rows
+
         # Descriptors are built once per group, as CLC may send a CTA to any group.
         self.init_kernel(
             tma_atom_a,
@@ -729,7 +733,7 @@ class Sm100GroupedBlockScaledGemmKernel:
             total_num_clusters,
             tensormap_cute_tensor,
             group_offsets,
-            (*initial_sfa.shape[:2], *initial_sfb.shape[:2]),
+            (sfa_rows, initial_sfa.shape[1], *initial_sfb.shape[:2]),
         ).launch(grid=(group_count, 1, 1), block=[32, 1, 1], stream=stream)
 
         self.kernel(
