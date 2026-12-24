@@ -13940,6 +13940,64 @@ metadata incorrectly.
             self.assertEqual(ref_out1.requires_grad, out1.requires_grad)
             self.assertEqual(ref_out2.requires_grad, out2.requires_grad)
 
+    def test_unwrap_subclass_outputs_uses_symints_from_meta(self):
+        from torch._functorch._aot_autograd.descriptors import (
+            PlainAOTOutput,
+            SubclassGetAttrAOTOutput,
+            SubclassSizeAOTOutput,
+            SubclassStrideAOTOutput,
+        )
+        from torch._functorch._aot_autograd.subclass_utils import (
+            create_subclass_meta,
+            unwrap_tensor_subclasses,
+        )
+
+        # FakeTensorMode with a ShapeEnv makes non-0/1 dims (4, 6) symbolic via
+        # duck sizing; unwrap a concrete TwoTensor to simulate mid-trace
+        # SymInt specialization.
+        a = torch.randn(4, 6)
+        b = torch.randn(4, 6)
+        fake_mode = FakeTensorMode(shape_env=ShapeEnv())
+        with fake_mode:
+            fake_two = TwoTensor(
+                fake_mode.from_tensor(a),
+                fake_mode.from_tensor(b),
+            )
+            subclass_metas = create_subclass_meta([fake_two])
+
+        out, descs = unwrap_tensor_subclasses(
+            [TwoTensor(a, b)],
+            [PlainAOTOutput(0)],
+            append_symints=True,
+            subclass_metas=subclass_metas,
+        )
+
+        self.assertEqual(len(out), subclass_metas[0].arg_count)
+        self.assertEqual(out, [a, 4, 6, 6, b, 4, 6, 6, 4, 6, 6])
+        self.assertIsInstance(descs[0], SubclassGetAttrAOTOutput)
+        self.assertIsInstance(descs[1], SubclassSizeAOTOutput)
+        self.assertIsInstance(descs[3], SubclassStrideAOTOutput)
+        self.assertIsInstance(descs[8], SubclassSizeAOTOutput)
+        self.assertIsInstance(descs[10], SubclassStrideAOTOutput)
+
+        with self.assertRaisesRegex(AssertionError, "subclass_metas length"):
+            unwrap_tensor_subclasses(
+                [TwoTensor(a, b)],
+                [PlainAOTOutput(0)],
+                append_symints=True,
+                subclass_metas=[],
+            )
+
+        with self.assertRaisesRegex(
+            AssertionError, "expected traceable wrapper subclass"
+        ):
+            unwrap_tensor_subclasses(
+                [a],
+                [PlainAOTOutput(0)],
+                append_symints=True,
+                subclass_metas=subclass_metas,
+            )
+
 
 class GradsNoForceContiguousContextManager(ContextDecorator):
     def __enter__(self):

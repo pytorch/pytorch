@@ -12,7 +12,7 @@ It does so by:
 
 import typing
 import warnings
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -79,7 +79,9 @@ from .schemas import (
     JointTraceFn,
     MutationType,
     OutputType,
+    PlainTensorMeta,
     PreppedForAutogradTraceFn,
+    SubclassCreationMeta,
     SubclassMeta,
     SubclassTracingInfo,
     TraceFn,
@@ -1341,7 +1343,14 @@ def aot_dispatch_subclass(
 
     # NB: doesn't take descs, this is going from the NEW flat_args to the
     # subclasses, we don't need to do bookkeeping here
-    def inner_fn(fn: Callable[..., Any], args: Any, *, use_trace_joint: bool) -> Any:
+    def inner_fn(
+        fn: Callable[..., Any],
+        args: Any,
+        *,
+        use_trace_joint: bool,
+        fw_out_subclass_metas: Sequence[PlainTensorMeta | SubclassCreationMeta]
+        | None = None,
+    ) -> Any:
         # Step 1: wrap tensor inputs into subclasses if necessary
         all_args = wrap_tensor_subclasses_maybe_joint(
             args, is_joint_structure=use_trace_joint, meta=meta
@@ -1368,6 +1377,7 @@ def aot_dispatch_subclass(
                 wrapped_outs[0],
                 wrapped_outs_descs[0],
                 append_symints=True,
+                subclass_metas=fw_out_subclass_metas,
             )
             # ignore nested ints here
             backward_outs, backward_outs_descs = unwrap_tensor_subclasses(
@@ -1382,7 +1392,10 @@ def aot_dispatch_subclass(
 
         # Step 3: Unwrap any subclass outputs back into dense tensors
         return unwrap_tensor_subclasses(
-            wrapped_outs, wrapped_outs_descs, append_symints=True
+            wrapped_outs,
+            wrapped_outs_descs,
+            append_symints=True,
+            subclass_metas=fw_out_subclass_metas,
         )
 
     def joint_fn(
@@ -1392,18 +1405,29 @@ def aot_dispatch_subclass(
     ]:
         with maybe_enable_thunkify():
             return inner_fn(
-                flat_fn_maybe_joint, (primals, tangents), use_trace_joint=True
+                flat_fn_maybe_joint,
+                (primals, tangents),
+                use_trace_joint=True,
+                fw_out_subclass_metas=meta.subclass_fw_graph_out_meta,
             )
 
     def fw_fn(*primals: FxValue) -> tuple[list[FxValue], list[AOTOutput]]:
         with maybe_enable_thunkify():
-            return inner_fn(flat_fn_maybe_joint, primals, use_trace_joint=False)
+            return inner_fn(
+                flat_fn_maybe_joint,
+                primals,
+                use_trace_joint=False,
+                fw_out_subclass_metas=meta.subclass_fw_graph_out_meta,
+            )
 
     def metadata_fn(*primals: FxValue) -> tuple[list[FxValue], list[AOTOutput]]:
         @simple_wraps(fw_only)
         def inner_fw_only(*args: Any) -> Any:
             return call_and_expect_output_descs(fw_only, args)
 
+        # Intentionally omit fw_out_subclass_metas: fw_only returns only user
+        # outputs (without mutated inputs or intermediate bases), whereas
+        # meta.subclass_fw_graph_out_meta includes all forward graph outputs.
         return inner_fn(inner_fw_only, primals, use_trace_joint=False)
 
     if is_joint_structure:

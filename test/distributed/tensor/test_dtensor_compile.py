@@ -74,7 +74,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     with_comms,
 )
 from torch.testing._internal.distributed.fake_pg import FakeStore
-from torch.testing._internal.inductor_utils import HAS_GPU
+from torch.testing._internal.inductor_utils import HAS_CPU, HAS_GPU
 from torch.testing._internal.two_tensor import TwoTensor
 from torch.utils.checkpoint import checkpoint
 
@@ -869,6 +869,77 @@ def forward(self, arg0_1, arg1_1, arg2_1):
             self.assertEqual(
                 rebuilt._spec.use_strided_shard_as_shard_order,
                 t._spec.use_strided_shard_as_shard_order,
+            )
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    @parametrize(
+        "shard_dim,local_a_shape,local_b_shape,expected_shape,expected_local_shape,expected_stride",
+        [
+            # Chosen so duck sizing shares a SymInt (size 2) between a's local
+            # dim and b's global dim along shard_dim, while the output has
+            # local size 1 on shard_dim so backward redistribution refines that
+            # shared SymInt to concrete int 2.
+            (2, (5, 3, 2), (5, 4, 1), (5, 3, 2), (5, 3, 1), (6, 2, 1)),
+            (1, (5, 1, 4), (5, 2, 3), (5, 2, 3), (5, 1, 3), (6, 3, 1)),
+        ],
+    )
+    def test_sharded_bmm_dynamic_local_dim_one(
+        self,
+        backend,
+        shard_dim,
+        local_a_shape,
+        local_b_shape,
+        expected_shape,
+        expected_local_shape,
+        expected_stride,
+    ):
+        # Regression test for https://github.com/pytorch/pytorch/issues/210543:
+        # during joint tracing, backward redistribution refines a shared SymInt
+        # to a concrete int; compile-time subclass output unwrapping must still
+        # emit every SymInt slot recorded in subclass_fw_graph_out_meta.
+        if backend == "inductor" and (
+            (self.device_type == "cpu" and not HAS_CPU)
+            or (self.device_type != "cpu" and not HAS_GPU)
+        ):
+            self.skipTest("Inductor backend not available on this device")
+
+        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        local_a = torch.randn(*local_a_shape, device=self.device_type)
+        local_b = torch.randn(*local_b_shape, device=self.device_type)
+
+        def make_inputs():
+            return (
+                DTensor.from_local(
+                    local_a.clone(), mesh, [Shard(shard_dim)], run_check=False
+                ).requires_grad_(True),
+                DTensor.from_local(
+                    local_b.clone(), mesh, [Shard(shard_dim)], run_check=False
+                ).requires_grad_(True),
+            )
+
+        def fn(x, y):
+            return torch.bmm(x, y)
+
+        a_ref, b_ref = make_inputs()
+        eager_out = fn(a_ref, b_ref)
+        eager_out.sum().backward()
+
+        a, b = make_inputs()
+        out = torch.compile(fn, dynamic=True, fullgraph=True, backend=backend)(a, b)
+        self.assertEqual(out.placements, (Shard(shard_dim),))
+        self.assertEqual(tuple(out.shape), expected_shape)
+        self.assertEqual(tuple(out.to_local().shape), expected_local_shape)
+        self.assertEqual(out.stride(), expected_stride)
+        self.assertEqual(out.placements, eager_out.placements)
+        self.assertEqual(tuple(out.shape), tuple(eager_out.shape))
+        self.assertEqual(out.stride(), eager_out.stride())
+        out.sum().backward()
+        for grad, ref_grad in ((a.grad, a_ref.grad), (b.grad, b_ref.grad)):
+            self.assertIsNotNone(grad)
+            self.assertEqual(grad.placements, ref_grad.placements)
+            self.assertEqual(tuple(grad.shape), tuple(ref_grad.shape))
+            self.assertEqual(
+                tuple(grad.to_local().shape), tuple(ref_grad.to_local().shape)
             )
 
     def test_decomp_op_symbolic_strided_shard(self):
