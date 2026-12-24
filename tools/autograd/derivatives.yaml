@@ -994,7 +994,8 @@
   self: grad / (self.conj() * M_LN2)
   result: auto_element_wise
 
-# Use sigmoid rather than 1 / (1 + exp(.)): the latter overflows and makes higher-order grads nan.
+# logaddexp and logaddexp2 use sigmoid rather than 1 / (1 + exp(.)): the latter overflows and makes
+# higher-order grads nan. For logaddexp2, 1 / (1 + 2**-x) == sigmoid(x * M_LN2).
 - name: logaddexp(Tensor self, Tensor other) -> Tensor
   self: grad * sigmoid((self - other).conj())
   other: grad * sigmoid((other - self).conj())
