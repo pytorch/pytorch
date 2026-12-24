@@ -1,6 +1,7 @@
 # Owner(s): ["module: inductor"]
 
 import copy
+import itertools
 import os
 import unittest
 from unittest import mock
@@ -290,7 +291,7 @@ class TestScatterOpt(TestCase):
             return x.gather(-1, label).sum()
 
         x = torch.randn(T, V, requires_grad=True)
-        # Multiple indices per row can repeat and accumulate, so must not match.
+        # Outside deterministic mode, Inductor's own scatter handles several indices per row.
         label = torch.randint(0, V, (T, 4))
         x_ref = x.detach().clone().requires_grad_()
 
@@ -308,6 +309,233 @@ class TestScatterOpt(TestCase):
         for rows in (6, T):
             compiled(x, label[:rows]).backward()
         self.assertEqual(counters["stats"]["unique_graphs"], 1)
+
+    def test_multi_index_scatter_deterministic(self):
+        T, E = 64, 32
+        devices = ["cpu"] + ([GPU_TYPE] if HAS_GPU else [])
+
+        def gather_bwd(x, idx):
+            weights = torch.arange(1, idx.shape[-1] + 1, device=x.device)
+            return (x.gather(-1, idx) * weights).sum()
+
+        def router_bwd(x):
+            # The top-k indices come from the graph, so k stays static with dynamic=True.
+            weights = torch.arange(1, 5, device=x.device)
+            return (x.gather(-1, x.topk(4).indices) * weights).sum()
+
+        def mask(idx):
+            return torch.zeros(T, E, device=idx.device).scatter_(-1, idx, 1.0)
+
+        for device, dtype, k in itertools.product(
+            devices, (torch.float32, torch.bfloat16), (2, 8, 9)
+        ):
+            with (
+                self.subTest(device=device, dtype=dtype, k=k),
+                fresh_cache(),
+                DeterministicGuard(True),
+            ):
+                torch._dynamo.reset()
+                metrics.reset()
+
+                idx = torch.randint(0, E, (T, k), device=device)
+                x = torch.randn(T, E, dtype=dtype, device=device, requires_grad=True)
+                x_ref = x.detach().clone().requires_grad_()
+
+                torch.compile(gather_bwd)(x, idx).backward()
+                gather_bwd(x_ref, idx).backward()
+
+                self.assertEqual(x.grad, x_ref.grad)
+                self.assertEqual(torch.compile(mask)(idx), mask(idx))
+                # GPU only, k <= 8; full + scatter.value keeps one index per row.
+                self.check_metric(int(device != "cpu" and k <= 8))
+
+        for device, dynamic in itertools.product(devices, (False, True)):
+            with (
+                self.subTest(device=device, dynamic=dynamic),
+                fresh_cache(),
+                DeterministicGuard(True),
+            ):
+                torch._dynamo.reset()
+                metrics.reset()
+
+                x = torch.randn(T, E, device=device, requires_grad=True)
+                x_ref = x.detach().clone().requires_grad_()
+
+                torch.compile(router_bwd, dynamic=dynamic)(x).backward()
+                router_bwd(x_ref).backward()
+
+                self.assertEqual(x.grad, x_ref.grad)
+                self.check_metric(int(device != "cpu"))
+
+    def test_scatter_add_signed_zero(self):
+        def scatter_add(idx, src):
+            return torch.zeros(4, 8, device=idx.device).scatter_add(1, idx, src)
+
+        cases = [("cpu", 1)] + ([(GPU_TYPE, 1), (GPU_TYPE, 2)] if HAS_GPU else [])
+        for device, k in cases:
+            with (
+                self.subTest(device=device, k=k),
+                fresh_cache(),
+                DeterministicGuard(True),
+            ):
+                torch._dynamo.reset()
+                metrics.reset()
+
+                idx = torch.tensor([[3, 3], [0, 0], [7, 7], [1, 1]], device=device)
+                idx = idx[:, :k]
+                src = torch.full((4, k), -0.0, device=device)
+
+                out = torch.compile(scatter_add)(idx, src)
+
+                self.assertEqual(
+                    torch.signbit(out), torch.signbit(scatter_add(idx, src))
+                )
+                self.check_metric(int(device != "cpu"))
+
+    @unittest.skipUnless(HAS_GPU, "k > 1 is rewritten on GPU only")
+    def test_multi_index_scatter_gpu(self):
+        def scatter_value(idx):
+            return torch.zeros(4, 8, device=idx.device).scatter(1, idx, 1.0)
+
+        def scatter_add(idx):
+            src = torch.ones(idx.shape, device=idx.device)
+            return torch.zeros(4, 8, device=idx.device).scatter_add(1, idx, src)
+
+        idx = torch.tensor([[0, 3, 3, 7]] * 4, device=GPU_TYPE)
+
+        with (
+            fresh_cache(),
+            DeterministicGuard(True),
+            config.patch(cpp_wrapper=False),
+        ):
+            torch._dynamo.reset()
+            _, code = run_and_get_code(torch.compile(scatter_add), idx)
+            self.assertIn("tl.device_assert", "\n".join(code))
+
+        modes = {
+            "deterministic": config.patch(deterministic=True),
+            "batch_invariant": config.patch(batch_invariant=True),
+            "deterministic_algorithms": DeterministicGuard(True),
+        }
+        for mode, mode_context in modes.items():
+            with (
+                self.subTest(case="mode_gating", mode=mode),
+                fresh_cache(),
+                mode_context,
+            ):
+                torch._dynamo.reset()
+                metrics.reset()
+
+                self.assertEqual(torch.compile(scatter_value)(idx), scatter_value(idx))
+                self.check_metric(0)
+                self.assertEqual(torch.compile(scatter_add)(idx), scatter_add(idx))
+                self.check_metric(1)
+
+        for dtype in (torch.int32, torch.int64, torch.bool):
+            with (
+                self.subTest(case="integer_dtype", dtype=dtype),
+                fresh_cache(),
+                DeterministicGuard(True),
+            ):
+                torch._dynamo.reset()
+                metrics.reset()
+
+                def scatter_add_int(idx):
+                    src = torch.ones(idx.shape, device=idx.device, dtype=dtype)
+                    zeros = torch.zeros(4, 8, device=idx.device, dtype=dtype)
+                    return zeros.scatter_add(1, idx, src)
+
+                self.assertEqual(
+                    torch.compile(scatter_add_int)(idx), scatter_add_int(idx)
+                )
+                self.check_metric(0)
+
+        def scatter_add_rows(idx, src, like):
+            return torch.zeros_like(like).scatter_add(1, idx, src)
+
+        for length, dynamic_length, matches in (
+            (2**15, False, 1),
+            (2**15 + 1, False, 0),
+            (2**15, True, 1),
+        ):
+            with (
+                self.subTest(
+                    case="max_compares", length=length, dynamic=dynamic_length
+                ),
+                fresh_cache(),
+                DeterministicGuard(True),
+            ):
+                torch._dynamo.reset()
+                metrics.reset()
+
+                idx_k8 = torch.randint(0, length, (4, 8), device=GPU_TYPE)
+                src = torch.randn(4, 8, device=GPU_TYPE)
+                like = torch.empty(4, length, device=GPU_TYPE)
+                if dynamic_length:
+                    torch._dynamo.mark_dynamic(like, 1)
+
+                out = torch.compile(scatter_add_rows)(idx_k8, src, like)
+
+                self.assertEqual(out, scatter_add_rows(idx_k8, src, like))
+                self.check_metric(matches)
+
+        def topk_gather_sum(x, scores):
+            return x.gather(-1, scores.topk(8).indices).sum()
+
+        with (
+            self.subTest(case="max_compares_no_guard"),
+            fresh_cache(),
+            DeterministicGuard(True),
+        ):
+            torch._dynamo.reset()
+            counters.clear()
+            metrics.reset()
+
+            x = torch.randn(16, 2**15 + 1, device=GPU_TYPE, requires_grad=True)
+            scores = torch.randn(16, 2**15 + 1, device=GPU_TYPE)
+            compiled = torch.compile(topk_gather_sum, dynamic=True)
+
+            for rows in (6, 16):
+                compiled(x, scores[:rows]).backward()
+
+            self.assertEqual(counters["stats"]["unique_graphs"], 1)
+            self.check_metric(0)
+
+        # k > 1 with -0.0 fill preserves -0.0 at unhit slots, and nonzero fill with
+        # duplicate 2**-24 sources matches eager's c + ((0 + s0) + s1) grouping.
+        with (
+            self.subTest(case="neg_zero_and_nonzero_duplicate_grouping"),
+            fresh_cache(),
+            DeterministicGuard(True),
+        ):
+            torch._dynamo.reset()
+            metrics.reset()
+
+            def scatter_add_neg_zero(idx, src):
+                return torch.full(
+                    (4, 8), -0.0, device=idx.device, dtype=torch.float32
+                ).scatter_add(1, idx, src)
+
+            dup_idx = torch.tensor([[3, 3], [0, 0], [3, 3], [1, 1]], device=GPU_TYPE)
+            neg_src = torch.full((4, 2), -0.0, device=GPU_TYPE, dtype=torch.float32)
+            out_nz = torch.compile(scatter_add_neg_zero)(dup_idx, neg_src)
+            ref_nz = scatter_add_neg_zero(dup_idx, neg_src)
+            self.assertEqual(torch.signbit(out_nz), torch.signbit(ref_nz))
+            self.check_metric(1)
+
+            torch._dynamo.reset()
+            metrics.reset()
+
+            def scatter_add_nonzero_dup(idx, src):
+                return torch.full(
+                    (4, 8), 1.0, device=idx.device, dtype=torch.float32
+                ).scatter_add(1, idx, src)
+
+            eps_src = torch.full((4, 2), 2.0**-24, device=GPU_TYPE, dtype=torch.float32)
+            out_dup = torch.compile(scatter_add_nonzero_dup)(dup_idx, eps_src)
+            ref_dup = scatter_add_nonzero_dup(dup_idx, eps_src)
+            self.assertEqual(out_dup, ref_dup, atol=0, rtol=0)
+            self.check_metric(1)
 
     @unittest.skipUnless(HAS_GPU, "tensor-src scatter rewrite runs on GPU only")
     def test_scatter_src_and_nonzero_scatter_add(self):
