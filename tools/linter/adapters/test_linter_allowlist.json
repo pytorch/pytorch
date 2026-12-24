@@ -295,7 +295,6 @@
       "test/inductor/test_device_backends.py",
       "test/inductor/test_dynamic_tunable_ops.py",
       "test/inductor/test_embedding.py",
-      "test/inductor/test_extension_backend.py",
       "test/inductor/test_flex_attention.py",
       "test/inductor/test_flex_aux_vectorization.py",
       "test/inductor/test_flex_decoding.py",
