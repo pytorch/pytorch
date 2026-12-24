@@ -18,7 +18,7 @@ from torch.utils._pytree import tree_flatten
 if TYPE_CHECKING:
     from collections.abc import Callable, Hashable
 
-    from torch._ops import OpOverloadPacket
+    from torch._ops import OpOverload, OpOverloadPacket
     from torch.utils._pytree import TreeSpec
 
 aten = torch.ops.aten
@@ -35,6 +35,15 @@ def _normalize_cse_arg(val: Any) -> Any:
     # id-based) while -0.0 == 0.0 and hashes equal. Key by bit pattern instead.
     bits = constant_bits(val)
     return _ScalarKey(type(val).__name__, bits) if bits is not None else val
+
+
+def _get_collective_wait_ops() -> tuple[OpOverload, ...]:
+    if not torch.distributed.is_available():
+        return ()
+    return (
+        torch.ops._c10d_functional.wait_tensor.default,
+        torch.ops._c10d_functional.wait_tensors.default,
+    )
 
 
 def get_aten_target(node: fx.Node) -> OpOverloadPacket | Callable[..., Any] | str:
@@ -165,14 +174,7 @@ def fx_graph_cse(
     # DCE must keep collective waits, but CSE can reuse an identical wait on
     # the same stream. Otherwise, after merging two all-gathers, the extra
     # wait can force the partitioner to save the gathered buffer (gh-209712).
-    wait_ops = (
-        (
-            torch.ops._c10d_functional.wait_tensor.default,
-            torch.ops._c10d_functional.wait_tensors.default,
-        )
-        if torch.distributed.is_available()
-        else ()
-    )
+    wait_ops = _get_collective_wait_ops()
 
     for n in fx_g.nodes:
         # The placeholder, output, and get_attr nodes are copied to the new graph without change
