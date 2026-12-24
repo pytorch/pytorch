@@ -676,11 +676,14 @@ def _tensorify_impl(
                     continue
 
                 if transform and is_foreach:
-                    # A CPU 0-d tensor works with entries on any device; a device
-                    # 0-d tensor (e.g. CUDA `.item()`) only works on its own device.
+                    # A CPU 0-d tensor works with entries on any device. A device 0-d
+                    # tensor (e.g. CUDA `.item()`) only works on its own device, and
+                    # eager rounds it to a bf16/fp16 entry's dtype: 70000 -> inf in fp16.
                     scalar_device = args[1].node.meta["val"].device
                     if scalar_device.type != "cpu" and any(
-                        v.device != scalar_device for v in out_val
+                        v.device != scalar_device
+                        or v.dtype in (torch.bfloat16, torch.float16)
+                        for v in out_val
                     ):
                         failed_tensorify_ops.add(str(node.target))
                         continue

@@ -708,15 +708,21 @@ def _is_control_deps_ordering_only_use(
 
 
 # Note [foreach in-place reads of another target]
-# An in-place foreach op in the graph runs its entries in list order, as eager
-# does on CPU: in `_foreach_add_([x, y], [y, x])`, `y` adds the new `x`. Two
-# layers keep eager semantics intact:
+# In a functionalized graph, every foreach entry reads the old values. An in-place
+# foreach op runs its entries in list order instead: in
+# `_foreach_add_([x, y], [y, x])`, `y` adds the new `x`. Three checks keep the old
+# values:
 # 1. Here (`_foreach_input_aliases_other_target`): a functional foreach whose
 #    input aliases another target or partial view (e.g. `_foreach_mul([x, y], x[0])`)
-#    stays functional so it reads the old value.
+#    stays functional.
 # 2. `register_foreach_inplace` in `torch/_inductor/lowering.py`: an input that
 #    eager computed before the op (e.g. `x[0] + 1`) is realized and marked
 #    no-fuse before any target is written.
+# 3. `ForeachKernelSchedulerNode.can_fuse` in `torch/_inductor/scheduler.py`: a
+#    producer is not fused into one entry if another entry writes what it reads,
+#    or reads what it writes.
+# So a functional foreach matches eager. An in-place one written by the user matches
+# `aot_eager`, which also reads the old values; eager on CPU reads the new ones.
 def _foreach_input_aliases_other_target(
     node: torch.fx.Node,
     mutated_args: Sequence[torch.fx.Node],

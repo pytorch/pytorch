@@ -1209,11 +1209,12 @@ class CompiledOptimizerBitwiseTests(TestCase):
                     self.assertEqual(actual, expected, atol=0, rtol=0)
 
     @parametrize(
-        "amsgrad,weight_decay,dtype",
+        "amsgrad,weight_decay,dtype,capturable",
         [
-            (False, 0.1, torch.float32),
-            (True, 0.0, torch.float32),
-            (False, 0.1, torch.bfloat16),
+            (False, 0.1, torch.float32, True),
+            (True, 0.0, torch.float32, True),
+            (False, 0.1, torch.bfloat16, True),
+            (False, 0.1, torch.float32, False),
         ],
     )
     @config.patch(
@@ -1224,8 +1225,10 @@ class CompiledOptimizerBitwiseTests(TestCase):
             "emulate_precision_casts": True,
         }
     )
-    def test_foreach_adamw_new_lr_each_step_bitwise(self, amsgrad, weight_decay, dtype):
-        """New float lr stops recompiling after step 2; fp32 is bitwise eager."""
+    def test_foreach_adamw_new_lr_each_step_bitwise(
+        self, amsgrad, weight_decay, dtype, capturable
+    ):
+        """New float lr stops recompiling after step 2; capturable fp32 is bitwise eager."""
         torch.manual_seed(0)
         torch._dynamo.reset()
         params = [torch.randn(32, 16, device=GPU_TYPE, dtype=dtype) for _ in range(3)]
@@ -1234,7 +1237,7 @@ class CompiledOptimizerBitwiseTests(TestCase):
             "weight_decay": weight_decay,
             "amsgrad": amsgrad,
             "foreach": True,
-            "capturable": True,
+            "capturable": capturable,
         }
         opt = AdamW(params, lr=1e-3, **kwargs)
         opt_ref = AdamW(params_ref, lr=1e-3, **kwargs)
@@ -1251,8 +1254,9 @@ class CompiledOptimizerBitwiseTests(TestCase):
                 compiled_step()
                 opt_ref.step()
 
-        # Compiled bf16 AdamW is not bitwise eager; bf16 checks the recompiles.
-        if dtype == torch.float32:
+        # Compiled bf16 AdamW is not bitwise eager. Neither is capturable=False, which
+        # torch.compile runs as capturable. Both cases check the recompiles.
+        if dtype == torch.float32 and capturable:
             self.assertEqual(params, params_ref, atol=0, rtol=0)
         else:
             self.assertEqual(params, params_ref)

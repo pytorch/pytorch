@@ -5720,6 +5720,7 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
             if consumer_subnode is not None:
                 # Producer joins one sub-kernel and sub-kernels run in parallel, so no
                 # other sub-node may write a buffer it reads or read a buffer it writes.
+                # See Note [foreach in-place reads of another target] in reinplace.py.
                 real_name = consumer.scheduler.mutation_real_name
 
                 def read_names(node: BaseSchedulerNode) -> OrderedSet[str]:
