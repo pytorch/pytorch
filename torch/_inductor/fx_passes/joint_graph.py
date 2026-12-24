@@ -777,10 +777,11 @@ def canonicalize_aten_ir_passes(gm: torch.fx.GraphModule):
     canonicalize_quant_mapping(gm)
 
 
-def _preserve_lowp_backward_eq(graph: torch.fx.Graph) -> None:
-    # A backward mask can compare a recomputed fp32 intermediate with its
-    # rounded forward value and miss every winner. Protect the comparison
-    # before partitioning, regardless of which op produced either operand.
+def _preserve_lowp_backward_comparisons(graph: torch.fx.Graph) -> None:
+    # A backward formula can use several predicates on the same operands.
+    # For example, maximum splits ties with eq and masks losers with lt/gt.
+    # If only eq rounds a recomputed operand, it can be both a tie and a
+    # loser. Mark all tensor comparisons consistently before partitioning.
     # See Note [Low precision pointwise barriers].
     backward_tags = ("is_backward", "must_be_in_backward")
 
@@ -801,9 +802,19 @@ def _preserve_lowp_backward_eq(graph: torch.fx.Graph) -> None:
                     pending.append(user)
         return seen
 
-    for eq in graph.find_nodes(op="call_function", target=aten.eq.Tensor):
-        lhs = get_arg_value(eq, 0, "self")
-        rhs = get_arg_value(eq, 1, "other")
+    comparisons = (
+        aten.eq.Tensor,
+        aten.ne.Tensor,
+        aten.lt.Tensor,
+        aten.le.Tensor,
+        aten.gt.Tensor,
+        aten.ge.Tensor,
+    )
+    for node in itertools.chain.from_iterable(
+        graph.find_nodes(op="call_function", target=op) for op in comparisons
+    ):
+        lhs = get_arg_value(node, 0, "self")
+        rhs = get_arg_value(node, 1, "other")
         if not isinstance(lhs, torch.fx.Node) or not isinstance(rhs, torch.fx.Node):
             continue
         a = lhs.meta.get("val")
@@ -815,9 +826,9 @@ def _preserve_lowp_backward_eq(graph: torch.fx.Graph) -> None:
             and a.dtype == b.dtype
             and a.device == b.device
         ):
-            tag = eq.meta.get("partitioner_tag")
-            if tag in backward_tags or (tag is None and eq in tangent_users()):
-                eq.meta["low_precision_pointwise_barrier"] = True
+            tag = node.meta.get("partitioner_tag")
+            if tag in backward_tags or (tag is None and node in tangent_users()):
+                node.meta["low_precision_pointwise_barrier"] = True
 
 
 @rank_agnostic_passes()
@@ -882,9 +893,9 @@ def joint_graph_passes(
         # we'll instead explicitly turn off the config
         count += replace_random_passes(graph)
 
-    GraphTransformObserver(graph, "preserve_lowp_backward_eq").apply_graph_pass(
-        _preserve_lowp_backward_eq
-    )
+    GraphTransformObserver(
+        graph, "preserve_lowp_backward_comparisons"
+    ).apply_graph_pass(_preserve_lowp_backward_comparisons)
 
     for joint_custom_post_pass in get_custom_graph_passes(
         config.joint_custom_post_pass

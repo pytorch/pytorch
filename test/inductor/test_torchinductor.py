@@ -22707,6 +22707,113 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             check_lowp=False,
         )
 
+    @parametrize("dtype", (torch.float16, torch.bfloat16))
+    @parametrize("reduce", ("max", "min", "median", "nanmedian", "amax", "amin"))
+    def test_lowp_extrema_backward(self, dtype, reduce):
+        if not self.is_dtype_supported(dtype):
+            self.skipTest(f"dtype {dtype} not supported on {self.device}")
+
+        def fn(x, delta):
+            return getattr(x * delta + x, reduce)()
+
+        # All scores round to one. With alternating exact scores a missing
+        # round trip silently routes gradients only to the even columns.
+        x = torch.ones(4, 8, dtype=dtype, device=self.device, requires_grad=True)
+        delta = torch.full_like(x, 2**-12)
+        delta[:, ::2] = 0
+        delta.requires_grad_()
+        actual = torch.compile(fn, fullgraph=True)(x, delta)
+        self.assertEqual(actual, fn(x, delta))
+        (grad,) = torch.autograd.grad(actual, delta)
+        self.assertEqual(grad, torch.full_like(delta, 1 / x.numel()), atol=0, rtol=0)
+
+    @parametrize("dtype", (torch.float16, torch.bfloat16))
+    @parametrize("op", ("scatter_reduce", "index_reduce"))
+    @parametrize("reduce", ("amin", "amax"))
+    @parametrize("include_self", (True, False))
+    def test_lowp_extrema_scatter_backward(self, dtype, op, reduce, include_self):
+        if not self.is_dtype_supported(dtype):
+            self.skipTest(f"dtype {dtype} not supported on {self.device}")
+
+        index = torch.tensor([2, 0, 2, 0], device=self.device)
+        if op == "scatter_reduce":
+            index = index.repeat(2, 1)
+
+        def fn(x, y, dx, dy):
+            base = x * dx + x
+            src = y * dy + y
+            return getattr(base, op)(-1, index, src, reduce, include_self=include_self)
+
+        def check_barriers(graph):
+            for eq in graph.find_nodes(op="call_function", target=aten.eq.Tensor):
+                barriers.append(eq.meta.get("low_precision_pointwise_barrier", False))
+
+        # Column one is untouched even when include_self=False.
+        x = torch.tensor(
+            [[1, 2, 4], [2, 1, 4]], dtype=dtype, device=self.device, requires_grad=True
+        )
+        y = torch.tensor(
+            [[4, 1, 4, 1], [4, 2, 4, 2]],
+            dtype=dtype,
+            device=self.device,
+            requires_grad=True,
+        )
+        dx = torch.full_like(x, 2**-12, requires_grad=True)
+        dy = torch.full_like(y, -(2**-13), requires_grad=True)
+        inputs = (x, y, dx, dy)
+        barriers = []
+        with config.patch(joint_custom_post_pass=check_barriers):
+            actual = torch.compile(fn, fullgraph=True)(*inputs)
+        expected = fn(*inputs)
+        self.assertTrue(barriers and all(barriers))
+        self.assertEqual(actual, expected)
+        self.assertEqual(
+            torch.autograd.grad(actual.sum(), inputs),
+            torch.autograd.grad(expected.sum(), inputs),
+        )
+
+    @parametrize("dtype", (torch.float16, torch.bfloat16))
+    def test_lowp_extrema_hardswish_backward(self, dtype):
+        if not self.is_dtype_supported(dtype):
+            self.skipTest(f"dtype {dtype} not supported on {self.device}")
+
+        def fn(x):
+            return torch.nn.functional.hardswish(x).amax(-1).sum()
+
+        x = torch.tensor(
+            [-2, -1, 0, 0.5, 1], dtype=dtype, device=self.device, requires_grad=True
+        )
+        actual = torch.compile(fn, fullgraph=True)(x)
+        expected = fn(x)
+        self.assertEqual(actual, expected)
+        self.assertEqual(
+            torch.autograd.grad(actual, x), torch.autograd.grad(expected, x)
+        )
+
+    @parametrize("dtype", (torch.float16, torch.bfloat16))
+    @parametrize("op", ("maximum", "minimum", "clamp_min", "clamp_max", "fmax", "fmin"))
+    def test_lowp_extrema_pointwise_backward(self, dtype, op):
+        if not self.is_dtype_supported(dtype):
+            self.skipTest(f"dtype {dtype} not supported on {self.device}")
+
+        def fn(x, delta, y):
+            return getattr(torch, op)(x * delta + x, y)
+
+        # Both signs round to a tie. If only equality rounds, a strict
+        # comparison can still discard one of the two half-gradients.
+        delta = torch.tensor(
+            [-(2**-12), 2**-12], device=self.device, dtype=dtype, requires_grad=True
+        )
+        x = torch.ones_like(delta)
+        y = torch.ones_like(delta, requires_grad=True)
+        actual = torch.compile(fn, fullgraph=True)(x, delta, y)
+        self.assertEqual(actual, y, atol=0, rtol=0)
+        # x is one, so the gradient of delta is the first operand's share.
+        dx, dy = torch.autograd.grad(actual.sum(), (delta, y))
+        self.assertEqual(dx + dy, torch.ones_like(y), atol=0, rtol=0)
+        half = torch.full_like(y, 0.5)
+        self.assertEqual((dx, dy), (half, half), atol=0, rtol=0)
+
     # end of class CommonTemplate - add new tests here
 
 

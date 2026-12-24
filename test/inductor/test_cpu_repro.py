@@ -166,59 +166,7 @@ class CPUReproTests(TestCase):
     common = check_model
 
     @parametrize("dtype", _lowp_fp_dtypes)
-    @parametrize("reduce", ("max", "min", "median", "nanmedian", "amax", "amin"))
-    def test_lowp_extrema_backward(self, dtype, reduce):
-        def fn(x, delta):
-            return getattr(x * delta + x, reduce)()
-
-        # All scores round to one. With alternating exact scores a missing
-        # round trip silently routes gradients only to the even columns.
-        x = torch.ones(4, 8, dtype=dtype, requires_grad=True)
-        delta = torch.full_like(x, 2**-12)
-        delta[:, ::2] = 0
-        delta.requires_grad_()
-        actual = torch.compile(fn, fullgraph=True)(x, delta)
-        self.assertEqual(actual, fn(x, delta))
-        (grad,) = torch.autograd.grad(actual, delta)
-        self.assertEqual(grad, torch.full_like(delta, 1 / x.numel()), atol=0, rtol=0)
-
-    @parametrize("dtype", _lowp_fp_dtypes)
-    @parametrize("op", ("scatter_reduce", "index_reduce"))
-    @parametrize("reduce", ("amin", "amax"))
-    @parametrize("include_self", (True, False))
-    def test_lowp_extrema_scatter_backward(self, dtype, op, reduce, include_self):
-        index = torch.tensor([2, 0, 2, 0])
-        if op == "scatter_reduce":
-            index = index.repeat(2, 1)
-
-        def fn(x, y, dx, dy):
-            base = x * dx + x
-            src = y * dy + y
-            return getattr(base, op)(-1, index, src, reduce, include_self=include_self)
-
-        def check_barriers(graph):
-            for eq in graph.find_nodes(op="call_function", target=aten.eq.Tensor):
-                barriers.append(eq.meta.get("low_precision_pointwise_barrier", False))
-
-        # Column one is untouched even when include_self=False.
-        x = torch.tensor([[1, 2, 4], [2, 1, 4]], dtype=dtype, requires_grad=True)
-        y = torch.tensor([[4, 1, 4, 1], [4, 2, 4, 2]], dtype=dtype, requires_grad=True)
-        dx = torch.full_like(x, 2**-12, requires_grad=True)
-        dy = torch.full_like(y, -(2**-13), requires_grad=True)
-        inputs = (x, y, dx, dy)
-        barriers = []
-        with config.patch(joint_custom_post_pass=check_barriers):
-            actual = torch.compile(fn, fullgraph=True)(*inputs)
-        expected = fn(*inputs)
-        self.assertTrue(barriers and all(barriers))
-        self.assertEqual(actual, expected)
-        self.assertEqual(
-            torch.autograd.grad(actual.sum(), inputs),
-            torch.autograd.grad(expected.sum(), inputs),
-        )
-
-    @parametrize("dtype", _lowp_fp_dtypes)
-    def test_lowp_extrema_shared_backward_value(self, dtype):
+    def test_lowp_shared_backward_value(self, dtype):
         class Shared(torch.autograd.Function):
             @staticmethod
             def forward(ctx, x, scale, pivot):
@@ -240,19 +188,6 @@ class CPUReproTests(TestCase):
         out = torch.compile(Shared.apply, fullgraph=True)(x, scale, pivot)
         grads = torch.autograd.grad(out, (x, scale), torch.ones_like(out))
         self.assertEqual(grads, (torch.ones_like(x), pivot))
-
-    @parametrize("dtype", _lowp_fp_dtypes)
-    def test_lowp_extrema_hardswish_backward(self, dtype):
-        def fn(x):
-            return torch.nn.functional.hardswish(x).amax(-1).sum()
-
-        x = torch.tensor([-2, -1, 0, 0.5, 1], dtype=dtype, requires_grad=True)
-        actual = torch.compile(fn, fullgraph=True)(x)
-        expected = fn(x)
-        self.assertEqual(actual, expected)
-        self.assertEqual(
-            torch.autograd.grad(actual, x), torch.autograd.grad(expected, x)
-        )
 
     @torch._dynamo.config.patch(prefer_deferred_runtime_asserts_over_guards=True)
     def test_prefer_deferred_runtime_asserts_backed_symint_compile(self):

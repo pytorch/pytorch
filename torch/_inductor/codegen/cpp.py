@@ -712,6 +712,13 @@ class CppOverrides(OpOverrides):
             This cache trick skips the lowp->fp32 round-trip rounding, so it is
             disabled under emulate_precision_casts, where that rounding must be
             preserved (e.g. an explicit fp32->fp16->fp32 user cast). See #185337.
+
+            A local comparison barrier leaves this cache enabled for unrelated
+            stores. Its explicit downcast uses use_compute_types=False, so it
+            does not register an inverse. Even if a store shares the downcast,
+            the barrier's second lowp cast gives the subsequent fp32 promotion
+            a distinct CSE input. Do not fold that cast into the store conversion.
+            See Note [Low precision pointwise barriers] in lowering.py.
             """
             V.kernel.cache_dtype_convert(x, src_dtype, csevar, dtype)
         return csevar

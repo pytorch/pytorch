@@ -855,11 +855,19 @@ def _has_saved_lowp_output_use(node: torch.fx.Node | None) -> bool:
 
 # Note [Low precision pointwise barriers]
 # Tracing marks eager pointwise boundaries under emulate_precision_casts.
-# Independently, the joint graph marks backward tensor equality on matching
-# fp16 or bf16 inputs. Its boolean output needs no rounding, but a fused
-# input may still carry extra precision. make_pointwise must round each
-# low-precision input to its declared dtype before applying the operation,
-# even when the input is recomputed rather than saved for backward.
+# Independently, the joint graph marks backward tensor comparisons on
+# matching fp16 or bf16 inputs. A fused input can carry extra precision
+# even if nothing is saved. Comparison input rounding therefore applies
+# regardless of emulate_precision_casts_on_saved_tensors.
+#
+# For a tagged op, make_pointwise rounds low-precision tensor inputs and
+# low-precision outputs to their declared dtypes. Tensor comparisons have
+# boolean outputs and only need input rounding. Other producers must also
+# account for arithmetic scalars bypassing input rounding on backends with
+# OPMATH_SCALAR_CASTING. CUDA add with alpha uses the scalar-preserving
+# FMA path for scalar inputs and otherwise rounds the low-precision FMA
+# result in _add_with_alpha_fma. emulate_lowp_output_cast skips tagged
+# nodes because the barrier already handles their output.
 def _has_lowp_pointwise_barrier(node: torch.fx.Node | None) -> bool:
     return (
         node is not None
@@ -885,8 +893,8 @@ def emulate_lowp_output_cast(x: TensorBox) -> TensorBox:
         return x
 
     if not config.emulate_precision_casts_on_saved_tensors:
-        # The gate owns the saved-vs-unsaved rounding policy; off means this
-        # rounding is elided for every op, saved or not.
+        # This gate controls saved-vs-unsaved output rounding. Explicit
+        # pointwise barriers apply independently. See the Note above.
         return x
 
     node = getattr(V.graph, "current_node", None) if V.graph is not None else None
