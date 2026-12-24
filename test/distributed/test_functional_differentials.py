@@ -1081,9 +1081,6 @@ class TestFunctionalDifferentials(MultiThreadedTestCase):
 class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    # @with_comms strips the device index before calling each test, so
-    # device=device uses the current device selected by create_pg for this rank.
-
     # ============================================================
     # torch.compile Integration Tests
     # ============================================================
@@ -1095,6 +1092,7 @@ class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
     @with_comms
     def test_all_reduce_compile(self, device):
         """Test that all_reduce backward works with torch.compile."""
+        device_type = torch.device(device).type
         shape = (3, 3)
         group_name = dist.group.WORLD.group_name
 
@@ -1110,12 +1108,12 @@ class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
                     input_tensor = torch.full(
                         shape,
                         fill_value=float(self.rank),
-                        device=device,
+                        device=device_type,
                         requires_grad=True,
                     )
                 else:
                     input_tensor = torch.randn(
-                        *shape, device=device, requires_grad=True
+                        *shape, device=device_type, requires_grad=True
                     )
 
                 loss = compiled_fn(input_tensor)
@@ -1124,14 +1122,16 @@ class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
                 self.assertIsNotNone(input_tensor.grad)
                 if reduce_op == "sum":
                     expected_grad = torch.full(
-                        shape, fill_value=float(self.world_size), device=device
+                        shape, fill_value=float(self.world_size), device=device_type
                     )
                 elif reduce_op == "avg":
-                    expected_grad = torch.full(shape, fill_value=1.0, device=device)
+                    expected_grad = torch.full(
+                        shape, fill_value=1.0, device=device_type
+                    )
                 elif reduce_op == "min":
                     grad_val = float(self.world_size) if self.rank == 0 else 0.0
                     expected_grad = torch.full(
-                        shape, fill_value=grad_val, device=device
+                        shape, fill_value=grad_val, device=device_type
                     )
                 elif reduce_op == "max":
                     grad_val = (
@@ -1140,7 +1140,7 @@ class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
                         else 0.0
                     )
                     expected_grad = torch.full(
-                        shape, fill_value=grad_val, device=device
+                        shape, fill_value=grad_val, device=device_type
                     )
                 self.assertEqual(input_tensor.grad, expected_grad)
 
@@ -1150,6 +1150,7 @@ class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
 
         Test sum/avg only and leave min/max in the dedicated coalesced test.
         """
+        device_type = torch.device(device).type
         shape = (3, 3)
         group_name = dist.group.WORLD.group_name
 
@@ -1163,13 +1164,13 @@ class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
                     )
                     return outs[0].sum() + outs[1].sum()
 
-                a = torch.randn(*shape, device=device, requires_grad=True)
-                b = torch.randn(*shape, device=device, requires_grad=True)
+                a = torch.randn(*shape, device=device_type, requires_grad=True)
+                b = torch.randn(*shape, device=device_type, requires_grad=True)
 
                 compiled_fn(a, b).backward()
 
                 fill = float(self.world_size) if reduce_op == "sum" else 1.0
-                expected_grad = torch.full(shape, fill_value=fill, device=device)
+                expected_grad = torch.full(shape, fill_value=fill, device=device_type)
                 self.assertEqual(a.grad, expected_grad)
                 self.assertEqual(b.grad, expected_grad)
 
@@ -1181,11 +1182,12 @@ class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
         count varies per element and the compiled backward must divide the
         summed grad by the per-element count, matching eager.
         """
+        device_type = torch.device(device).type
         group_name = dist.group.WORLD.group_name
         ws = self.world_size
         rank = self.rank
 
-        idx = torch.arange(ws, device=device)
+        idx = torch.arange(ws, device=device_type)
         holds = (rank + idx) < ws
         count = (ws - idx).to(torch.float32)
         expected_grad = torch.where(holds, ws / count, 0.0)
@@ -1211,11 +1213,12 @@ class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
     @with_comms
     def test_all_reduce_coalesced_min_max_ties_compile(self, device):
         """coalesced min/max backward splits grad evenly across ties under compile."""
+        device_type = torch.device(device).type
         group_name = dist.group.WORLD.group_name
         ws = self.world_size
         rank = self.rank
 
-        idx = torch.arange(ws, device=device)
+        idx = torch.arange(ws, device=device_type)
         holds = (rank + idx) < ws
         count = (ws - idx).to(torch.float32)
         expected_grad = torch.where(holds, ws / count, 0.0)
@@ -1245,6 +1248,7 @@ class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
     @with_comms
     def test_all_gather_tensor_compile(self, device):
         """Test that all_gather_tensor backward works with torch.compile."""
+        device_type = torch.device(device).type
         group_name = dist.group.WORLD.group_name
 
         @torch.compile(fullgraph=True)
@@ -1252,7 +1256,7 @@ class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
             output = fcols.all_gather_single(tensor, gather_dim=0, group=group_name)
             return output.sum()
 
-        input_tensor = torch.randn(3, 3, 3, device=device, requires_grad=True)
+        input_tensor = torch.randn(3, 3, 3, device=device_type, requires_grad=True)
 
         loss = compiled_fn(input_tensor)
         loss.backward()
@@ -1265,6 +1269,7 @@ class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
     @with_comms
     def test_reduce_scatter_tensor_compile(self, device):
         """Test that reduce_scatter_tensor backward works with torch.compile."""
+        device_type = torch.device(device).type
         group_name = dist.group.WORLD.group_name
 
         @torch.compile(fullgraph=True)
@@ -1276,7 +1281,7 @@ class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
 
         # Input should be divisible by world_size
         input_tensor = torch.randn(
-            4 * self.world_size, 3, device=device, requires_grad=True
+            4 * self.world_size, 3, device=device_type, requires_grad=True
         )
 
         loss = compiled_fn(input_tensor)
@@ -1290,6 +1295,7 @@ class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
     @with_comms
     def test_all_to_all_single_compile(self, device):
         """Test that all_to_all_single backward works with torch.compile."""
+        device_type = torch.device(device).type
         group_name = dist.group.WORLD.group_name
 
         @torch.compile(fullgraph=True)
@@ -1304,7 +1310,7 @@ class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
 
         # Input should be divisible by world_size
         input_tensor = torch.randn(
-            4 * self.world_size, 3, device=device, requires_grad=True
+            4 * self.world_size, 3, device=device_type, requires_grad=True
         )
 
         loss = compiled_fn(input_tensor)
@@ -1322,6 +1328,7 @@ class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
     @with_comms
     def test_all_gather_into_tensor_autograd_compile(self, device):
         """Test that _c10d_functional_autograd.all_gather_into_tensor works with torch.compile."""
+        device_type = torch.device(device).type
         group_name = dist.group.WORLD.group_name
 
         @torch.compile(fullgraph=True)
@@ -1332,7 +1339,7 @@ class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
             output = fcols.wait_tensor(output)
             return output.sum()
 
-        input_tensor = torch.randn(3, 3, device=device, requires_grad=True)
+        input_tensor = torch.randn(3, 3, device=device_type, requires_grad=True)
 
         loss = compiled_fn(input_tensor)
         loss.backward()
@@ -1345,6 +1352,7 @@ class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
     @with_comms
     def test_reduce_scatter_tensor_autograd_compile(self, device):
         """Test that _c10d_functional_autograd.reduce_scatter_tensor works with torch.compile."""
+        device_type = torch.device(device).type
         group_name = dist.group.WORLD.group_name
 
         @torch.compile(fullgraph=True)
@@ -1356,7 +1364,7 @@ class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
             return output.sum()
 
         input_tensor = torch.randn(
-            4 * self.world_size, 3, device=device, requires_grad=True
+            4 * self.world_size, 3, device=device_type, requires_grad=True
         )
 
         loss = compiled_fn(input_tensor)
@@ -1370,11 +1378,12 @@ class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
     @with_comms
     def test_all_to_all_single_autograd_compile(self, device):
         """Test that _c10d_functional_autograd.all_to_all_single works with torch.compile."""
+        device_type = torch.device(device).type
         group_name = dist.group.WORLD.group_name
         group_size = dist.group.WORLD.size()
 
         input_tensor = torch.randn(
-            4 * self.world_size, 3, device=device, requires_grad=True
+            4 * self.world_size, 3, device=device_type, requires_grad=True
         )
         # The raw op requires explicit split sizes (SymInt[], not optional); the
         # None default is only resolved by the all_to_all_single Python wrapper.
