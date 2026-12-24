@@ -853,6 +853,13 @@ def _has_saved_lowp_output_use(node: torch.fx.Node | None) -> bool:
     return False
 
 
+# Note [Low precision pointwise barriers]
+# Tracing marks eager pointwise boundaries under emulate_precision_casts.
+# Independently, the joint graph marks backward tensor equality on matching
+# fp16 or bf16 inputs. Its boolean output needs no rounding, but a fused
+# input may still carry extra precision. make_pointwise must round each
+# low-precision input to its declared dtype before applying the operation,
+# even when the input is recomputed rather than saved for backward.
 def _has_lowp_pointwise_barrier(node: torch.fx.Node | None) -> bool:
     return (
         node is not None
@@ -987,9 +994,7 @@ def make_pointwise(
             ):
                 raise AssertionError(f"ndim mismatch {fn} {ranges} {other.get_size()}")
 
-        # in tracing, we will annotate pointwise nodes that correspond to the output of
-        # a pointwise node that would have been run in eager. intermediary pointwise nodes
-        # during decompositions are not annotated.
+        # See Note [Low precision pointwise barriers].
         low_pr_fp = (torch.bfloat16, torch.float16)
         emulate_precision_casts = _has_lowp_pointwise_barrier(current_node)
         truncate_saved_output = (
