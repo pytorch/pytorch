@@ -2819,8 +2819,8 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             self.assertFalse(functorch_config.strict_autograd_cache)
 
     def test_package_convert_frame_skips_a_no_op_frame_as_torch_compile_does(self):
-        from torch._dynamo.convert_frame import ConvertFrame
         from torch._dynamo._capture_patches import _PackageConvertFrame
+        from torch._dynamo.convert_frame import ConvertFrame
         from torch._dynamo.testing import CompileCounter
 
         def fn(x, flag):
