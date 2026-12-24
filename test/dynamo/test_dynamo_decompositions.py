@@ -9,6 +9,7 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
     skipIfCrossRef,
+    skipIfTorchDynamo,
     TestCase,
     xfailIfNoAcceleratorTriton,
 )
@@ -808,9 +809,12 @@ class TestDynamoDecompositionsNumerics(TestCase):
         self.assertEqual(expected, actual, atol=0, rtol=0)
 
     @skipIfCrossRef
+    @skipIfTorchDynamo(
+        "dynamo_wrapped runs expected with backend='eager' where prims.fma is unfused"
+    )
     @torch._dynamo.config.patch(enable_dynamo_decompositions=True)
     def test_addcmul_value_1_fma_matches_aten(self, device):
-        """ATen addcmul_ with value=1 uses hardware fma(t1, t2, self).
+        """ATen addcmul_ with value=1 or -1 uses one hardware FMA.
 
         Our decomposition uses inductor_prims.fma for this case. Without fma,
         mul(t1, t2) + self rounds the product first, causing ~7% element
@@ -820,13 +824,13 @@ class TestDynamoDecompositionsNumerics(TestCase):
         x = torch.randn(64, 64, device=device)
         t1 = torch.randn(64, 64, device=device)
 
-        def fn(x, t1):
-            # value=1 is a constant, triggers fma path in decomposition
-            return x.addcmul_(t1, t1, value=1)
-
-        expected = fn(x.clone(), t1)
-        actual = torch.compile(fn, fullgraph=True)(x.clone(), t1)  # noqa: UNSPECIFIED_BACKEND
-        self.assertEqual(expected, actual)
+        for fn in (
+            lambda x, t1: x.addcmul_(t1, t1, value=1),
+            lambda x, t1: x.addcmul_(t1, t1, value=-1),
+        ):
+            expected = fn(x.clone(), t1)
+            actual = torch.compile(fn, fullgraph=True)(x.clone(), t1)  # noqa: UNSPECIFIED_BACKEND
+            self.assertEqual(expected, actual, atol=0, rtol=0)
 
     @skipIfCrossRef
     @torch._dynamo.config.patch(enable_dynamo_decompositions=True)

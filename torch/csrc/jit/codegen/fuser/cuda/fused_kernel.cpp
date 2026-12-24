@@ -100,13 +100,9 @@ FusedKernelCUDA::FusedKernelCUDA(
           std::move(concat_desc),
           has_random),
       device_(device) {
+  const at::cuda::CUDAGuard guard{device_};
   // Initializes driver's API context (if necessary)
   at::cuda::jit::initializeCudaContext();
-
-  // Note: hacked at::DeviceGuard since at::DeviceGuard was failing to work
-  // properly in some scenarios
-  const auto prior_device = at::cuda::current_device();
-  at::cuda::set_device(device_);
 
   // Acquires device and NVRTC properties (for compile arch and occupancy
   // calculations)
@@ -180,9 +176,6 @@ FusedKernelCUDA::FusedKernelCUDA(
   AT_CUDA_DRIVER_CHECK(nvrtc().cuOccupancyMaxActiveBlocksPerMultiprocessor(
       &maxBlocks_, function_, 128, 0));
   maxBlocks_ *= prop_->multiProcessorCount;
-
-  // Resets device (end of hacked at::DeviceGuard)
-  at::cuda::set_device(prior_device);
 }
 
 static int ceilDiv(const int a, const int b) {
@@ -193,9 +186,6 @@ void FusedKernelCUDA::launch_raw(
     const uint32_t numel,
     std::vector<void*>& arguments) const {
   at::cuda::CUDAGuard guard{device_};
-  // Hacked at::DeviceGuard (see note above)
-  const auto prior_device = at::cuda::current_device();
-  at::cuda::set_device(device_);
 
   const auto nBlocks = std::min(maxBlocks_, ceilDiv(numel, kBlockSize));
 
@@ -232,9 +222,6 @@ void FusedKernelCUDA::launch_raw(
       stream,
       arguments.data(),
       nullptr));
-
-  // Resets device (see at::DeviceGuard notes above)
-  at::cuda::set_device(prior_device);
 }
 
 FusedKernelCUDA::~FusedKernelCUDA() {

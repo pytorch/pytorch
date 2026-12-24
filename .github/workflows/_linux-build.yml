@@ -17,6 +17,11 @@ on:
         type: string
         default: ""
         description: Git tree hash of .ci/docker, used to construct docker image tags.
+      ci-docker-prefix:
+        required: false
+        type: string
+        default: ""
+        description: '"trusted/" to use pytorch/trusted/ci-image instead of pytorch/ci-image.'
       build-generates-artifacts:
         required: false
         type: boolean
@@ -162,19 +167,40 @@ on:
         description: Top-level label for what's being built/tested.
 
 jobs:
+  # An empty ci-docker-prefix selects pytorch/ci-image, which PR runs can write.
+  # Protected refs must use the trusted images, so fail if a caller didn't pass
+  # it. Skipped otherwise, so it costs no runner. Keep the refs in sync with
+  # TRUSTED_REF in _runner-determinator.yml.
+  check-ci-docker-prefix:
+    if: >-
+      github.repository_owner == 'pytorch' && inputs.ci-docker-prefix == '' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/nightly' ||
+      startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Fail on an empty ci-docker-prefix
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          echo "::error::ci-docker-prefix is empty on ${REF}, which would pull the PR-writable pytorch/ci-image. Pass the runner determinator's ci-docker-prefix output to _linux-build.yml."
+          exit 1
+
   build:
+    needs: check-ci-docker-prefix
     permissions:
       id-token: write
       contents: read
       actions: read
-    # Don't run on forked repos
-    if: github.repository_owner == 'pytorch'
+    # Don't run on forked repos. needs.*.result is 'skipped' when the prefix is
+    # fine; !cancelled() lets this job run after that skip.
+    if: ${{ !cancelled() && github.repository_owner == 'pytorch' && needs.check-ci-docker-prefix.result == 'skipped' }}
     runs-on: ${{ inputs.runner_prefix }}${{ inputs.runner }}
     container:
-      image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/${{ inputs.docker-image-name }}${{ inputs.ci-docker-hash && format('-{0}', inputs.ci-docker-hash) || '' }}
+      image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/${{ inputs.ci-docker-prefix }}${{ inputs.docker-image-name }}${{ inputs.ci-docker-hash && format('-{0}', inputs.ci-docker-hash) || '' }}
     timeout-minutes: 480
     outputs:
-      docker-image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/${{ inputs.docker-image-name }}${{ inputs.ci-docker-hash && format('-{0}', inputs.ci-docker-hash) || '' }}
+      docker-image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/${{ inputs.ci-docker-prefix }}${{ inputs.docker-image-name }}${{ inputs.ci-docker-hash && format('-{0}', inputs.ci-docker-hash) || '' }}
       test-matrix: ${{ steps.filter.outputs.test-matrix }}
       build-environment: ${{ inputs.build-environment }}
     steps:

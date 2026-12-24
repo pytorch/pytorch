@@ -1,7 +1,7 @@
 # mypy: allow-untyped-defs
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 import sympy
 
@@ -10,7 +10,7 @@ from torch.nn.attention.flex_attention import _LARGE_SPARSE_BLOCK_SIZE
 
 from ...codegen.flydsl.flydsl_template import FlyDSLTemplate
 from ...codegen.flydsl.flydsl_utils import runtime_available
-from ...ir import FixedLayout, ShapeAsConstantBuffer, Subgraph, TensorBox
+from ...ir import ExternKernel, FixedLayout, ShapeAsConstantBuffer, Subgraph, TensorBox
 from ...lowering import empty_strided
 from ...select_algorithm import autotune_select_algorithm
 from ...virtualized import V
@@ -312,6 +312,8 @@ def create_flydsl_flex_attention_backward_kernel(
     )
     if config is None:
         return None
+    # The FlyDSL kernel indexes LSE as a dense [B, H, seq_len_q] buffer.
+    logsumexp = cast(TensorBox, ExternKernel.require_contiguous(logsumexp))
     if (
         kv_num_blocks is None
         or kv_indices is None
