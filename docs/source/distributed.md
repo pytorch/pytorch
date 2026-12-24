@@ -951,6 +951,7 @@ Please refer to the [profiler documentation](https://pytorch.org/docs/main/profi
 ```{eval-rst}
 .. autofunction:: torch.distributed.distributed_c10d.record_comm
 ```
+
 ### Autograd and distributed collectives
 
 The collectives exposed by `torch.distributed` provide communication primitives between processes. They should not be assumed to automatically propagate gradients through arbitrary collective operations.
