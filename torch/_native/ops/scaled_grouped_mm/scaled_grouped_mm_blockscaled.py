@@ -271,44 +271,26 @@ def _estimate_total_clusters_for_launch(
     return grouped_tiles * ceil_div(N, cluster_tile_n)
 
 
-@functools.cache
 def _alloc_aux_tensors(
-    device_index: int, cap: int
+    ngroups: int, device: torch.device
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    # Allocated per call: a cached buffer would be overwritten by calls on other
+    # streams and by CUDA graph replays.
     from .scaled_grouped_mm_blockscaled_kernel import Sm100GroupedBlockScaledGemmKernel
 
-    device = torch.device("cuda", device_index)
-    problem_sizes = torch.empty((cap, 4), device=device, dtype=torch.int32)
+    problem_sizes = torch.empty((ngroups, 4), device=device, dtype=torch.int32)
     total_num_clusters = torch.empty((1,), device=device, dtype=torch.int32)
     tensormaps = torch.empty(
         (
-            cap,
+            ngroups,
             Sm100GroupedBlockScaledGemmKernel.num_tensormaps,
             Sm100GroupedBlockScaledGemmKernel.bytes_per_tensormap // 8,
         ),
         device=device,
         dtype=torch.int64,
     )
-    group_offsets = torch.empty((cap, 2), device=device, dtype=torch.int32)
+    group_offsets = torch.empty((ngroups, 2), device=device, dtype=torch.int32)
     return problem_sizes, total_num_clusters, tensormaps, group_offsets
-
-
-@functools.cache
-def _get_aux_tensors(
-    ngroups: int, device_index: int
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    # Re-allocated when ngroups exceeds current capacity (rounded to
-    # next power of 2).
-    cap = max(64, 1 << (ngroups - 1).bit_length())
-    problem_sizes, total_num_clusters, tensormaps, group_offsets = _alloc_aux_tensors(
-        device_index, cap
-    )
-    return (
-        problem_sizes[:ngroups],
-        total_num_clusters,
-        tensormaps[:ngroups],
-        group_offsets[:ngroups],
-    )
 
 
 def _validated_blockscaled_format(mat_a: Tensor, scale_a: list[Tensor]):
@@ -336,11 +318,6 @@ def scaled_grouped_mm_blockscaled(
     device = mat_a.device
     if any(t.device != device for t in (mat_b, offs, *scale_a, *scale_b)):
         raise ValueError("all tensors must be on the same device as mat_a")
-    if mat_a.stride(0) < mat_a.size(1) or mat_b.stride(-1) < mat_b.size(-2):
-        raise ValueError(
-            f"Invalid strides/sizes, got {mat_a.stride()} and {mat_b.stride()} for "
-            f"strides and {mat_a.size()} and {mat_b.size()} for sizes"
-        )
 
     ngroups = int(offs.numel())
     mat_a_m = int(mat_a.size(0))
@@ -370,12 +347,12 @@ def scaled_grouped_mm_blockscaled(
             )
     global_scale_ptrs = (0, 0)
     if fmt.name == "nvfp4":
-        if scale_a[1].numel() != ngroups or scale_b[1].numel() != ngroups:
+        if any(scale[1].numel() not in (1, ngroups) for scale in (scale_a, scale_b)):
             raise ValueError(
-                "NVFP4 global scales must have numel equal to offs.numel()"
+                "NVFP4 global scales must have one element or offs.numel() elements"
             )
-        global_scale_a = scale_a[1].contiguous()
-        global_scale_b = scale_b[1].contiguous()
+        global_scale_a = scale_a[1].reshape(-1).expand(ngroups).contiguous()
+        global_scale_b = scale_b[1].reshape(-1).expand(ngroups).contiguous()
         global_scale_ptrs = (
             const_data_ptr(global_scale_a),
             const_data_ptr(global_scale_b),
@@ -383,6 +360,8 @@ def scaled_grouped_mm_blockscaled(
     if out is None:
         size, stride = _output_size_stride(mat_a, mat_b, ngroups)
         out = torch.empty_strided(size, stride, device=device, dtype=torch.bfloat16)
+    if out.numel() == 0:
+        return out
     # An empty contraction leaves no K tile to accumulate, so write the zeros here.
     if logical_k_a == 0:
         return out.zero_()
@@ -421,8 +400,8 @@ def scaled_grouped_mm_blockscaled(
         fmt.scale_ab_vec_size,
     )
 
-    problem_sizes, total_num_clusters, tensormaps, group_offsets = _get_aux_tensors(
-        ngroups, device_id
+    problem_sizes, total_num_clusters, tensormaps, group_offsets = _alloc_aux_tensors(
+        ngroups, device
     )
 
     mat_a_ptr = const_data_ptr(mat_a)
@@ -561,6 +540,10 @@ def _should_use_cutedsl_scaled_grouped_mm_blockscaled(
     if not 1 <= offs.size(0) <= 1024:
         return False
     scales = (scale_a[0], scale_b[0])
+    # The kernel assumes packed layouts, and ATen's MSLK path rejects others.
+    packed = (mat_a, mat_b.transpose(-2, -1), *scales)
+    if not all(t.is_contiguous() for t in packed):
+        return False
     if any(const_data_ptr(scale) % 16 != 0 for scale in scales):
         return False
     if bias is not None:

@@ -705,6 +705,16 @@ def _zero_mxfp8_2d_3d_inputs(G, M, N, K, device):
     return xq, wq, xs, ws, offs
 
 
+def _zero_mxfp8_2d_2d_inputs(G, M, N, K, device):
+    offs = torch.arange(1, G + 1, dtype=torch.int32, device=device) * (K // G)
+    scale_cols = G * ((K // G // 32 + 3) // 4 * 4)
+    xq = torch.zeros((M, K), dtype=torch.float8_e4m3fn, device=device)
+    wq = torch.zeros((N, K), dtype=torch.float8_e4m3fn, device=device)
+    xs = torch.zeros(((M + 127) // 128 * 128, scale_cols), dtype=torch.float8_e8m0fnu, device=device)
+    ws = torch.zeros(((N + 127) // 128 * 128, scale_cols), dtype=torch.float8_e8m0fnu, device=device)
+    return xq, wq, xs, ws, offs
+
+
 def _mxfp8_scaled_grouped_mm(xq, wq, xs, ws, offs):
     recipe = [ScalingType.BlockWise1x32]
     swizzle = [SwizzleType.SWIZZLE_32_4_4]
@@ -1177,8 +1187,10 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         # non-empty tile before, so there are more tiles than SMs. The C++
         # path leaves such groups unwritten, so this targets CuTeDSL only.
         self.assertIn("_scaled_grouped_mm_v2", torch.backends.python_native.get_dsl_operations("cutedsl"))
-        offs = torch.tensor([128, 128, 256, 256, 384, 384, 512, 512], dtype=torch.int32, device=device)
-        self._run_scaled_grouped_mm_2d_2d(8, 2048, 2048, 512, format, False, device, offs)
+        # K is large enough for the non-empty groups' outputs to exceed the tolerance.
+        offs = torch.tensor([1, 1, 2, 2, 3, 3, 4, 4], dtype=torch.int32, device=device) * 2048
+        y = self._run_scaled_grouped_mm_2d_2d(8, 2048, 2048, 8192, format, False, device, offs)
+        self.assertEqual(y[1::2], torch.zeros_like(y[1::2]), atol=0, rtol=0)
 
     def _run_scaled_grouped_mm_2d_2d(self, G, M, N, K, format, use_out, device, input_group_end_offsets):
         torch.manual_seed(42)
@@ -1247,6 +1259,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
         # Assert outputs are close
         torch.testing.assert_close(y_lp, y_bf16, atol=8.0e-2, rtol=8.0e-2)
+        return y_lp
 
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM, mxfp8_grouped_mm_skip_msg)
@@ -1330,7 +1343,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         if case == "scale_a_rows":
             xs = xs[: M // 2]
         elif case == "scale_b_size":
-            ws = ws[:, : ws.shape[1] // 2]
+            ws = ws[:, : ws.shape[1] // 2].contiguous()
         elif case == "scale_b_3d":
             ws = ws.view(G, -1, 4)
         elif case == "offs_count":
@@ -4175,6 +4188,72 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
             scaled_grouped_mm_wrap(
                 a, a.transpose(-2, -1), scale, scale, ScalingType.TensorWise, ScalingType.TensorWise,
             )
+
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM, mxfp8_grouped_mm_skip_msg)
+    @parametrize("padded", ["mat_a", "mat_b", "scale_a", "scale_b"])
+    @parametrize("format", ["mxfp8", "mxfp4"])
+    def test_scaled_grouped_mm_mx_rejects_padded_rows(self, padded, format, device):
+        *inputs, offs = _zero_mxfp8_2d_2d_inputs(4, 128, 128, 512, device)
+        if format == "mxfp4":
+            inputs[:2] = [torch.empty(128, 256, dtype=torch.float4_e2m1fn_x2, device=device) for _ in range(2)]
+        idx = ["mat_a", "mat_b", "scale_a", "scale_b"].index(padded)
+        rows, cols = inputs[idx].shape
+        inputs[idx] = torch.empty(rows, cols + 16, dtype=inputs[idx].dtype, device=device)[:, :cols]
+        with self.assertRaisesRegex(RuntimeError, "must be (contiguous|row major|column major)"):
+            _mxfp8_scaled_grouped_mm(*inputs, offs)
+
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM, mxfp8_grouped_mm_skip_msg)
+    @parametrize("layout", ["2d_2d", "2d_3d"])
+    @parametrize("M,N", [(0, 256), (256, 0)])
+    @parametrize("G", [1, 4])
+    def test_scaled_grouped_mm_mx_empty_output(self, layout, M, N, G, device):
+        make_inputs = _zero_mxfp8_2d_2d_inputs if layout == "2d_2d" else _zero_mxfp8_2d_3d_inputs
+        out = _mxfp8_scaled_grouped_mm(*make_inputs(G, M, N, 512, device))
+        self.assertEqual(out.shape, (G, M, N) if layout == "2d_2d" else (M, N))
+
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM, mxfp8_grouped_mm_skip_msg)
+    @parametrize("shared", ["a", "b"])
+    def test_scaled_grouped_mm_nvfp4_shared_global_scale(self, shared, device):
+        G, M, N, K = 4, 512, 256, 512
+        offs = torch.arange(1, G + 1, dtype=torch.int32, device=device) * (M // G)
+        xq = torch.randint(256, (M, K // 2), dtype=torch.uint8, device=device).view(torch.float4_e2m1fn_x2)
+        wq = torch.randint(256, (G, N, K // 2), dtype=torch.uint8, device=device).view(torch.float4_e2m1fn_x2)
+        xs = torch.ones(M, K // 16, device=device).to(torch.float8_e4m3fn)
+        ws = torch.ones(G, N * K // 16, device=device).to(torch.float8_e4m3fn)
+        single = torch.full((1,), 0.5, device=device)
+        per_group = torch.arange(1, G + 1, dtype=torch.float32, device=device)
+
+        def run(shared_scale):
+            x_global, w_global = (shared_scale, per_group) if shared == "a" else (per_group, shared_scale)
+            kwargs = _build_scaled_grouped_mm_kwargs([xs, x_global], [ws, w_global], offs, "nvfp4")
+            return scaled_grouped_mm_wrap(xq, wq.transpose(-2, -1), **kwargs)
+
+        expected = run(single.repeat(G))
+        self.assertGreater(expected.abs().max().item(), 0)
+        self.assertEqual(run(single), expected)
+
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM, mxfp8_grouped_mm_skip_msg)
+    def test_scaled_grouped_mm_mx_concurrent_streams(self, device):
+        # Overlapping calls must not share per-call metadata such as TMA descriptors.
+        cases = []
+        for G in (4, 16):
+            xq, wq, xs, ws, offs = _zero_mxfp8_2d_3d_inputs(G, 8192, 2048, 2048, device)
+            xq = torch.randn(xq.shape, device=device).to(xq.dtype)
+            wq = torch.randn(wq.shape, device=device).to(wq.dtype)
+            xs, ws = (torch.ones(s.shape, device=device).to(s.dtype) for s in (xs, ws))
+            cases.append((xq, wq, xs, ws, offs))
+        expected = [_mxfp8_scaled_grouped_mm(*case) for case in cases]
+        torch.cuda.synchronize(device)
+
+        streams = [torch.cuda.Stream(device) for _ in cases]
+        results = []
+        for _ in range(20):
+            for i, (stream, case) in enumerate(zip(streams, cases)):
+                with torch.cuda.stream(stream):
+                    results.append((i, _mxfp8_scaled_grouped_mm(*case)))
+        torch.cuda.synchronize(device)
+        for i, result in results:
+            self.assertEqual(result, expected[i])
 
     @skipIfRocm
     @unittest.skipIf(IS_SM10X and "USE_MSLK" in torch.__config__.show(), "MSLK grouped GEMM is supported")
