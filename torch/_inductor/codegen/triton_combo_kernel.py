@@ -56,7 +56,7 @@ from .common import (
 )
 from .simd import NodeInfo, prefix_is_reduction, SIMDScheduling
 from .simd_kernel_features import SIMDKernelFeatures
-from .triton import reduction_order_module_default, TritonKernel
+from .triton import HelperFunctions, reduction_order_module_default, TritonKernel
 from .triton_utils import (
     config_of,
     equal_1_arg_indices,
@@ -642,6 +642,11 @@ class ComboKernel(Kernel):
         super().__init__()
         self.triton_kernel_cls = triton_kernel_cls
         self.sub_kernels: list[TritonKernel] = []
+        # The sub-kernels' helper functions share one module, so they share one
+        # registry: separate registries would each name their first helper
+        # ``_triton_helper_fn_<op>0``, and a later definition would replace an
+        # earlier one with a different body (e.g. an int64 and a float32 scan).
+        self.helper_functions = HelperFunctions()
         self.iter_vars_count = itertools.count()
         self.grids: list[list[int]] = []
         self.min_x_blocks_list: list[int | str] = []
@@ -687,6 +692,7 @@ class ComboKernel(Kernel):
         sub_kernel = triton_kernel
         # pyrefly: ignore [bad-assignment]
         metrics.generated_kernel_count -= 1
+        sub_kernel.helper_functions = self.helper_functions
         if not self.per_subkernel_blocks:
             sub_kernel.args = self.args
             sub_kernel.iter_vars_count = self.iter_vars_count
@@ -1719,13 +1725,9 @@ class ComboKernel(Kernel):
         if config.benchmark_combo_kernel:
             code.splice(self.imports_for_benchmark_kernel())
 
-        seen_helpers: OrderedSet[str] = OrderedSet()
-        for sub_kernel in self.sub_kernels:
-            for helper in sub_kernel.helper_functions:
-                if helper not in seen_helpers:
-                    code.writeline("")
-                    code.splice(helper)
-                    seen_helpers.add(helper)
+        for helper in self.helper_functions:
+            code.writeline("")
+            code.splice(helper)
 
         if self.per_subkernel_blocks:
             self._merge_noinline_kernel_args()

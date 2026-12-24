@@ -70,17 +70,24 @@ class RowChainKernel(ComboKernel):
         )
 
     def codegen_kernel(self, name: str | None = None) -> str:
+        """Return the Triton source of the row-chained kernel.
+
+        The module holds the members' shared helper functions and one
+        ``@triton.jit`` kernel whose program covers XBLOCK rows: the signature
+        (members' buffers plus ``xnumel``/``r0_numel``), the persistent row
+        heuristics, and the members' bodies in chain order, separated by the
+        planned ``tl.debug_barrier()`` calls.
+
+        Args:
+            name: Kernel name; the kernel-name placeholder when None.
+        """
         code = IndentedBuffer()
         code.splice(self.triton_kernel_cls.gen_common_triton_imports())
         if any(sub.inside_reduction for sub in self.sub_kernels):
             reduction_order_module_default(code)
-        seen_helpers: set[str] = set()
-        for sub_kernel in self.sub_kernels:
-            for helper in sub_kernel.helper_functions:
-                if helper not in seen_helpers:
-                    code.writeline("")
-                    code.splice(helper)
-                    seen_helpers.add(helper)
+        for helper in self.helper_functions:
+            code.writeline("")
+            code.splice(helper)
 
         # 1. Signature: the members' buffers, then the grid size (rows) and the
         #    row width, which only the launcher and autotuner read.
