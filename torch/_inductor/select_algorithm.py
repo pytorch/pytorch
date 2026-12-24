@@ -4637,9 +4637,14 @@ def create_benchmark_cache_key(
         and (config.max_autotune or config.max_autotune_gemm)
         else 0
     )
+    from .choices import InductorChoices
+
+    # an overridden preference hook may turn re-benchmarking on at any config value
+    preference_hook = type(V.choices).extern_choice_preference
     reps = (
         config.max_autotune_near_tie_rebenchmark_reps
-        if config.max_autotune_extern_gemm_preference > 1.0
+        if preference_hook is not InductorChoices.extern_choice_preference
+        or config.max_autotune_extern_gemm_preference > 1.0
         else 0
     )
     return f"{cache_key}:pre_start_sleep_us={sleep_us}:near_tie_reps={reps}"

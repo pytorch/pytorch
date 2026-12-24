@@ -231,6 +231,26 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
         self.assertNotEqual(reps_keys[1.05, 1], reps_keys[1.05, 3])
         self.assertNotEqual(reps_keys[1.0, 3], reps_keys[1.05, 3])
 
+        class PreferExtern(InductorChoices):
+            def extern_choice_preference(self, timings):
+                return 1.1
+
+        hook_keys = set()
+        with V.set_choices_handler(PreferExtern()):
+            for reps in (1, 3):
+                with config.patch(
+                    max_autotune=True,
+                    autotune_cudagraph_benchmarking=False,
+                    max_autotune_extern_gemm_preference=1.0,
+                    max_autotune_near_tie_rebenchmark_reps=reps,
+                ):
+                    hook_keys.add(
+                        select_algorithm.create_benchmark_cache_key(
+                            inputs_key, "cuda", False
+                        )
+                    )
+        self.assertEqual(len(hook_keys), 2)
+
         policies = {eager, automatic, required, differently_unrolled}
         self.assertEqual(len(policies), 4)
         # The pre-start sleep only applies on NVIDIA GPUs.
