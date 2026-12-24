@@ -1973,7 +1973,7 @@ class TestWoqInt8packCapabilityGate(TestCase):
         ):
             if is_available():
                 self.assertTrue(_supports_woq_int8pack_mm(device_type))
-        self.assertFalse(_supports_woq_int8pack_mm("meta"))
+        self.assertFalse(_supports_woq_int8pack_mm("not_a_device_type"))
 
     @parametrize("has_kernel", [True, False])
     def test_extra_check_follows_dispatcher_capability(self, has_kernel):
@@ -1986,9 +1986,8 @@ class TestWoqInt8packCapabilityGate(TestCase):
                 "scales": self._meta(torch.bfloat16, "privateuseone"),
             }
         )
-        with mock.patch.object(
-            quantization,
-            "_dispatch_has_kernel_for_dispatch_key",
+        with mock.patch(
+            "torch._C._dispatch_has_kernel_for_dispatch_key",
             return_value=has_kernel,
         ):
             self.assertEqual(
@@ -2010,9 +2009,8 @@ class TestWoqInt8packCapabilityGate(TestCase):
         )
         with (
             config.patch("cpp.enable_concat_linear", True),
-            mock.patch.object(
-                quantization,
-                "_dispatch_has_kernel_for_dispatch_key",
+            mock.patch(
+                "torch._C._dispatch_has_kernel_for_dispatch_key",
                 return_value=has_kernel,
             ),
         ):

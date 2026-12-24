@@ -235,10 +235,10 @@ class TestNcclEstimateDeviceResolution(TestCase):
 
     def test_nccl_estimate_uses_collective_tensor_device(self):
         """The NCCL time estimator queries the collective's own device, not cuda."""
-        from torch._C._distributed_c10d import Backend
         from torch._inductor.comm_analysis import (
             estimate_nccl_collective_runtime_from_fx_node,
         )
+        from torch.distributed.distributed_c10d import Backend
 
         graph = torch.fx.Graph()
         inp = graph.placeholder("inp")
@@ -257,13 +257,18 @@ class TestNcclEstimateDeviceResolution(TestCase):
         class StopBeforeCollective(Exception):
             pass
 
-        @contextlib.contextmanager
+        class FakeEstimatorContext:
+            def __enter__(self):
+                # Stop before issuing the real collective inside the context.
+                raise StopBeforeCollective
+
+            def __exit__(self, *exc_info):
+                return False
+
         def fake_time_estimator(group, device):
             self.assertEqual(group, pg)
             self.assertEqual(device, torch.device("cpu"))
-            yield SimpleNamespace(estimated_time=100.0)
-            # Stop before issuing the real collective inside the context.
-            raise StopBeforeCollective
+            return FakeEstimatorContext()
 
         with (
             mock.patch(

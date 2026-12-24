@@ -1145,7 +1145,7 @@ def _supports_woq_int8pack_mm(device_type: str) -> bool:
     except RuntimeError:
         return False
     return torch._C._dispatch_has_kernel_for_dispatch_key(
-        "aten::_weight_int8pack_mm.default", dispatch_key
+        "aten::_weight_int8pack_mm", dispatch_key
     )
 
 
