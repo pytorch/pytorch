@@ -231,20 +231,15 @@ def aten_hypot(x, y):
     lo = lo_bits.to(tl.float32, bitcast=True)
     hi = hi_bits.to(tl.float32, bitcast=True)
 
+    # Scale by 2**(126 - e), where e is hi's biased exponent rounded down to a
+    # multiple of 4, so the squared sum stays normal; scale_up undoes it exactly.
     exponent = hi_bits & tl.full([], 0xFE000000, tl.uint32)
     scale_down_bits = tl.full([], 0x7E800000, tl.uint32) - exponent
     scale_down = scale_down_bits.to(tl.float32, bitcast=True)
     scaled_lo = lo * scale_down
     scaled_hi = hi * scale_down
     lo_square = scaled_lo * scaled_lo
-    square_sum = tl.inline_asm_elementwise(
-        "fma.rn.f32 $0, $1, $2, $3;",
-        constraints="=f,f,f,f",
-        args=[scaled_hi, scaled_hi, lo_square],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
-    )
+    square_sum = tl.fma(scaled_hi, scaled_hi, lo_square)
     magnitude = tl.sqrt_rn(square_sum)
     scale_up_bits = exponent | tl.full([], 0x00800000, tl.uint32)
     scale_up = scale_up_bits.to(tl.float32, bitcast=True)
@@ -258,6 +253,8 @@ def aten_hypot(x, y):
 
 @triton.jit
 def aten_log_ndtr(x):
+    # log_ndtr_string in aten/src/ATen/native/cuda/Math.cuh; the FMA matches
+    # NVRTC's contraction of log(...) - t * t.
     sqrt_half = tl.full(x.shape, 0.707106781186547524400844362104849039, x.dtype)
     half = tl.full(x.shape, 0.5, x.dtype)
     t = x * sqrt_half
