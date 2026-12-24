@@ -614,11 +614,9 @@ def construct_dict(
     return self
 
 
-def dict_fromkeys(cls: type[C], /, iterable: Iterable[T], value: U | None = None) -> C:
-    if torch._has_frozendict and cls is torch._frozendict:
-        return cls(dict.fromkeys(iterable, value))
+def dict_fromkeys(cls: Any, /, iterable: Iterable[Any], value: Any = None) -> Any:
     # Mirrors the subclass path in CPython's _PyDict_FromKeys.
-    result: Any = cls()
+    result = cls()
     if torch._has_frozendict and issubclass(type(result), torch._frozendict):
         # Let Dynamo decline before iteration. User code can catch a traced exception.
         if torch.compiler.is_compiling():

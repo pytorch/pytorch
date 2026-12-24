@@ -13,7 +13,7 @@ import os
 import subprocess
 import sys
 import unittest
-from collections import defaultdict, OrderedDict
+from collections import defaultdict, deque, namedtuple, OrderedDict
 from collections.abc import Sequence
 from enum import Enum
 from unittest.mock import patch
@@ -3492,6 +3492,16 @@ def forward(self, x):
         test_inp = (torch.ones(1, 2, 3),)
         test_inp_v2 = (torch.ones(1, 2, 3),)
         self.assertEqual(gm(*test_inp), Foo()(*test_inp_v2))
+
+    def test_dynamic_shapes_nested_mapping_mismatch(self):
+        Batch = namedtuple("Batch", ["values"])
+        x = torch.ones(2)
+        inputs = (defaultdict(list, a=Batch(deque([[x, x]]))),)
+        shapes = (OrderedDict(a=Batch(deque([[None]]))),)
+        with self.assertRaisesRegex(
+            UserError, r"`inputs\[0\]\['a'\]\.values\[0\]` has 2 elements"
+        ):
+            torch.export.export(torch.nn.Identity(), inputs, dynamic_shapes=shapes)
 
     @unittest.skipIf(not torch._has_frozendict, "requires builtin frozendict")
     def test_frozendict_dynamic_shapes(self):

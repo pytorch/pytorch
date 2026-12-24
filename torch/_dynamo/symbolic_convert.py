@@ -3255,13 +3255,14 @@ class InstructionTranslatorBase(
             )
 
         # Map to a dictionary of str -> VariableTracker
-        # pyrefly: ignore [bad-assignment, unbound-name]
-        kwargsvars = kwargsvars.keys_as_python_constant()
-        # pyrefly: ignore [not-iterable]
-        if not all(isinstance(k, str) for k in kwargsvars):
+        kwargs = kwargsvars.keys_as_python_constant()
+        if not all(isinstance(k, str) for k in kwargs):
             exc.raise_type_error(self, "keywords must be strings")
+        if torch._has_frozendict and kwargs:
+            # Binding **kwargs creates fresh key trackers without sources.
+            self.output.untracked_keyword_ids.update(map(id, kwargs))
         # pyrefly: ignore [bad-argument-type, unbound-name]
-        self.call_function(fn, argsvars.items, kwargsvars)
+        self.call_function(fn, argsvars.items, kwargs)
 
     def LOAD_METHOD_SUPER(self, inst: Instruction) -> None:
         self.CALL_FUNCTION(dataclasses.replace(inst, argval=2))
