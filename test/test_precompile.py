@@ -5057,6 +5057,11 @@ def self_serializing_aot_backend(gm, example_inputs):
     return RecordingCallable(gm)
 
 
+def options_backend(gm, example_inputs, *, options=None):
+    BACKEND_EVENTS.append(options)
+    return output_code_backend(gm, example_inputs)
+
+
 def bare_callable_backend(gm, example_inputs):
     return gm.forward
 
@@ -5214,6 +5219,8 @@ class TestPrecompileDynamoCapture(TestCase):
             self._capture(single, tracer=make_fx, mode="reduce-overhead")
         with self.assertRaisesRegex(PrecompileError, f"{reason}.*or drop triton"):
             self._capture(single, tracer=make_fx, options={"triton.cudagraphs": True})
+        with self.assertRaisesRegex(ValueError, "backend='eager' takes neither"):
+            self._capture(single, backend="eager", tracer=make_fx, options=options)
         for key in ("freezing", "force_disable_caches", "fx_wrapper"):
             with self.assertRaisesRegex(PrecompileError, f"'{key}'.*no cache entry"):
                 self._capture(single, options={key: True})
@@ -6201,7 +6208,7 @@ class TestPrecompileDynamoCapture(TestCase):
         ):
             cap(self.model, self.x2)
         with open(self.artifact) as f:
-            recorded = _parse_artifact_metadata(f.read())["INDUCTOR_OPTIONS"]
+            recorded = _parse_artifact_metadata(f.read())["BACKEND_OPTIONS"]
         self.assertEqual(recorded, expected)
         script = (
             "import ast, sys, torch\n"
@@ -6240,7 +6247,7 @@ class TestPrecompileDynamoCapture(TestCase):
         with self._capture(self.mod.tags_compiled, options=options) as cap:
             y = cap(self.model, self.x2)
         with open(self.artifact) as f:
-            self.assertIsNone(_parse_artifact_metadata(f.read())["INDUCTOR_OPTIONS"])
+            self.assertIsNone(_parse_artifact_metadata(f.read())["BACKEND_OPTIONS"])
         with self.assertRaisesRegex(PrecompileError, "not all Python literals"):
             load(self.artifact, self.cache, allow_serve_time_compiles=True)
         # The remedy the error names: without the flag the artifact still serves.
@@ -6599,6 +6606,48 @@ class TestPrecompileDynamoCapture(TestCase):
         stdout = self._serve_in_fresh_process([((self.x2,), {}, y)], mode="installed")
         # The entry and the helper, each up to its break and after it.
         self.assertIn(f"backend events {['ran'] * 4}", stdout)
+
+    @skipIfCrossRef
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    def test_a_custom_backend_takes_options_like_torch_compile(self):
+        from torch._dynamo.backends import registry
+        from torch._precompile import _parse_artifact_metadata
+
+        name = f"options_backend_{self.module_name}"
+        registry.register_backend(self.mod.options_backend, name=name)
+        tables = (registry._BACKENDS, registry._COMPILER_FNS, registry._BACKEND_TAGS)
+        for table in tables:
+            self.addCleanup(table.pop, name)
+        options = {"acme.level": 3}
+        fn = self.mod.calls_breaking_helper
+        with self._capture(fn, backend=name, options=options) as cap:
+            cap(self.model, self.x2)
+        self.assertIn(options, self.mod.BACKEND_EVENTS)
+        with open(self.artifact) as f:
+            recorded = _parse_artifact_metadata(f.read())["BACKEND_OPTIONS"]
+        self.assertEqual(recorded, options)
+        # A covered call runs what was saved; an uncovered one compiles with the
+        # backend, which is given the capture's options again.
+        script = (
+            "import ast, sys, torch\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "mod = __import__(sys.argv[4])\n"
+            "torch._dynamo.register_backend(mod.options_backend, name=sys.argv[5])\n"
+            "f = torch.compiler.precompile.load(\n"
+            "    sys.argv[2], sys.argv[3], allow_serve_time_compiles=True\n"
+            ")\n"
+            "f(mod.Model(), torch.randn(2, 4))\n"
+            "assert mod.BACKEND_EVENTS == ['ran'] * 4, mod.BACKEND_EVENTS\n"
+            "f(mod.Model(), torch.randn(3, 4))\n"
+            "options = ast.literal_eval(sys.argv[6])\n"
+            "assert options in mod.BACKEND_EVENTS, mod.BACKEND_EVENTS\n"
+            "print('compiled with the capture options')\n"
+        )
+        argv = [self.dir, self.artifact, self.cache, self.module_name, name]
+        cmd = [sys.executable, "-c", script, *argv, repr(options)]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("compiled with the capture options", out.stdout)
 
     def test_a_custom_backend_that_cannot_be_saved_is_refused(self):
         single = self.mod.single
@@ -7424,7 +7473,7 @@ class TestPrecompileCudagraphs(TestCase):
         settings = {"triton.cudagraphs": cudagraphs, "triton.cudagraph_trees": True}
         with torch._inductor.config.patch(settings):
             _, meta = self._capture_step(fn)
-        self.assertEqual(meta["INDUCTOR_OPTIONS"], settings)
+        self.assertEqual(meta["BACKEND_OPTIONS"], settings)
         # A shape no captured variant covers, so every graph serving it is
         # compiled in the loading process, whose own flag says the opposite.
         miss = torch.randn(6, 8, device="cuda")
