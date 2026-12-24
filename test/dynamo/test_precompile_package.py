@@ -2706,12 +2706,11 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                 functorch_config.bundled_autograd_cache,
                 functorch_config.bypass_autograd_cache_key,
                 functorch_config.force_non_lazy_backward_lowering,
-                torch._dynamo.config.allow_empty_graphs,
                 inductor_config.triton.autotune_at_compile_time,
                 inductor_config.triton.multi_kernel,
             )
 
-        ambient, captured = (False,) * 5 + (1,), (True,) * 5 + (0,)
+        ambient, captured = (False,) * 4 + (1,), (True,) * 4 + (0,)
         with (
             functorch_config.patch(
                 bundled_autograd_cache=False,
@@ -2731,6 +2730,9 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             with self.assertLogs(capture_patches.log, "WARNING") as logs:
                 with _capture_config(lowers_kernels=True):
                     self.assertEqual(flags(), captured)
+                    # A capture skips a frame that traces no ops, as
+                    # torch.compile does.
+                    self.assertFalse(torch._dynamo.config.allow_empty_graphs)
                 self.assertEqual(flags(), ambient)
 
                 with self.assertRaisesRegex(RuntimeError, "boom"):
@@ -2816,9 +2818,9 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                     self.assertTrue(functorch_config.strict_autograd_cache)
             self.assertFalse(functorch_config.strict_autograd_cache)
 
-    def test_allow_empty_graphs_convert_frame_keeps_a_no_op_frame_compilable(self):
-        from torch._dynamo._capture_patches import _AllowEmptyGraphsConvertFrame
+    def test_package_convert_frame_skips_a_no_op_frame_as_torch_compile_does(self):
         from torch._dynamo.convert_frame import ConvertFrame
+        from torch._dynamo._capture_patches import _PackageConvertFrame
         from torch._dynamo.testing import CompileCounter
 
         def fn(x, flag):
@@ -2827,8 +2829,8 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             return x
 
         # Install a converter of the given class beneath the CatchErrorsWrapper
-        # torch._dynamo.optimize built, the way a capture session will, and
-        # count the variants of fn the backend compiles after a no-op call.
+        # torch._dynamo.optimize built, and count the variants of fn the backend
+        # compiles after a no-op call.
         def compiled_variants(cls):
             torch._dynamo.reset()
             counter = CompileCounter()
@@ -2845,14 +2847,70 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             optimize_ctx(fn)(x, True)
             return counter.frame_count
 
-        # The plain converter skips the code object on the empty graph, so the
-        # later sin variant is never compiled; the subclass compiles both.
+        # Both skip the code object on the empty graph, so the later sin
+        # variant is never compiled.
         self.assertEqual(compiled_variants(ConvertFrame), 0)
-        self.assertEqual(compiled_variants(_AllowEmptyGraphsConvertFrame), 2)
-        self.assertFalse(torch._dynamo.config.allow_empty_graphs)
+        self.assertEqual(compiled_variants(_PackageConvertFrame), 0)
 
-    def test_allow_empty_graphs_convert_frame_refuses_a_ddp_optimizer_frame(self):
-        from torch._dynamo._capture_patches import _AllowEmptyGraphsConvertFrame
+    def test_a_capture_skips_a_frame_that_traces_no_ops_as_torch_compile_does(self):
+        from torch._dynamo.testing import CompileCounter
+
+        def add(x):
+            return x + 1
+
+        def norm(x):
+            return x.cos()
+
+        def group(x, last):
+            # Passes its input through unless it is the last one, so its first
+            # call traces no ops.
+            if not last:
+                return x
+            return norm(add(x))
+
+        @torch._dynamo.disable(recursive=False)
+        def layers(x):
+            return group(group(x, False), True)
+
+        def step(x):
+            return layers(x.sin()) * 2
+
+        x = torch.ones(3)
+        expected = step(x)
+        # torch.compile skips group after its no-op call, so add and norm are
+        # graphs of their own, next to step and its continuation.
+        counter = CompileCounter()
+        self.assertEqual(torch._dynamo.optimize(counter)(step)(x), expected)
+        self.assertEqual((counter.frame_count, counter.op_count), (4, 4))
+
+        torch._dynamo.reset()
+        session = precompile_package.precompile_capture(step, backend="eager")
+        with session as call:
+            self.assertEqual(call(x), expected)
+            self.assertEqual(call(x), expected)
+            summary = session.summary()
+        # The capture cuts the same graphs: group is an eager fallback with no
+        # variant, not a graph holding add and norm together.
+        self.assertTrue(summary.complete, str(summary))
+        self.assertEqual(summary.backend_graphs, counter.frame_count, str(summary))
+        self.assertEqual(len(summary.eager_fallbacks), 1, str(summary))
+        self.assertTrue(summary.eager_fallbacks[0].startswith("group ("), str(summary))
+
+    def test_a_capture_refuses_an_entry_whose_first_call_traces_no_ops(self):
+        def step(x, flag):
+            return x.sin() if flag else x
+
+        x = torch.ones(3)
+        session = precompile_package.precompile_capture(step, backend="eager")
+        with session as call:
+            self.assertEqual(call(x, False), x)
+            # Dynamo skips step from here on, as under torch.compile.
+            self.assertEqual(call(x, True), x.sin())
+            with self.assertRaisesRegex(PackageError, "traces no tensor ops"):
+                session.snapshot_artifact()
+
+    def test_package_convert_frame_refuses_a_ddp_optimizer_frame(self):
+        from torch._dynamo._capture_patches import _PackageConvertFrame
         from torch._dynamo.hooks import Hooks
         from torch._dynamo.package import CompilePackage
         from torch._dynamo.testing import CompileCounter
@@ -2870,7 +2928,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             optimize_ctx = torch._dynamo.optimize(counter)
             wrapper = optimize_ctx.callback
             built = wrapper._torchdynamo_orig_backend
-            conv = _AllowEmptyGraphsConvertFrame(
+            conv = _PackageConvertFrame(
                 built._torchdynamo_orig_backend,
                 wrapper.hooks,
                 package=CompilePackage(fn),
@@ -2896,33 +2954,11 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             self.assertFalse(torch._dynamo.config.allow_empty_graphs)
         # Without a package the DDP clone keeps the subclass, hooks and limit.
         backend, hooks = CompileCounter(), Hooks()
-        plain = _AllowEmptyGraphsConvertFrame(backend, hooks, recompile_limit=3)
+        plain = _PackageConvertFrame(backend, hooks, recompile_limit=3)
         clone = plain._clone_with_backend(backend)
-        self.assertIs(type(clone), _AllowEmptyGraphsConvertFrame)
+        self.assertIs(type(clone), _PackageConvertFrame)
         self.assertIs(clone._hooks, hooks)
         self.assertEqual(clone._recompile_limit, 3)
-
-    def test_allow_empty_graphs_convert_frame_reverts_the_flag_when_the_compile_raises(
-        self,
-    ):
-        from torch._dynamo._capture_patches import _AllowEmptyGraphsConvertFrame
-        from torch._dynamo.convert_frame import ConvertFrame
-        from torch._dynamo.hooks import Hooks
-
-        seen = []
-
-        def failing_compile(self, frame, cache_entry, hooks, frame_state, skip=0):
-            seen.append((torch._dynamo.config.allow_empty_graphs, skip))
-            raise RuntimeError("compile failed")
-
-        converter = _AllowEmptyGraphsConvertFrame(lambda gm, inputs: gm, Hooks())
-        with mock.patch.object(ConvertFrame, "__call__", failing_compile):
-            with self.assertRaisesRegex(RuntimeError, "compile failed"):
-                converter(mock.Mock(), None, Hooks(), {}, skip=1)
-        # The flag was on for the compile and the converter's own frame is
-        # accounted for in the traceback skip count.
-        self.assertEqual(seen, [(True, 2)])
-        self.assertFalse(torch._dynamo.config.allow_empty_graphs)
 
 
 instantiate_parametrized_tests(TestPrecompilePackage)

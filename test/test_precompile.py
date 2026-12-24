@@ -5786,11 +5786,12 @@ class TestPrecompileDynamoCapture(TestCase):
 
     @skipIfCrossRef
     @parametrize("installed", [False, True])
-    def test_graphless_frames_that_lose_guards_are_served_eagerly(self, installed):
-        # The disabled scale() leaves its callees compiled, so the registry
-        # lookup compiles WeakKeyDictionary.__contains__ and __getitem__ as
-        # frames of their own. They hold no graph, and their guards on the
-        # registry's weakrefs cannot be serialized.
+    def test_frames_that_trace_no_ops_are_served_eagerly(self, installed):
+        # The disabled scale() leaves its callees to Dynamo, so the registry
+        # lookup reaches WeakKeyDictionary.__contains__ and __getitem__ as
+        # frames of their own. They trace no ops, so Dynamo skips them, as
+        # under torch.compile, and their guards on the registry's weakrefs,
+        # which cannot be serialized, never reach the package.
         registry = f"{self.module_name}_registry"
         callee = "CHILD" if installed else f"{registry}.scale"
         entry = f"{self.module_name}_entry"
@@ -5893,6 +5894,9 @@ class TestPrecompileDynamoCapture(TestCase):
         # The filter drops every guard on FACTOR. factor() traces no ops and
         # is not bypassed, so the drop alone empties it; mul() traces an op and
         # the entry is what the artifact serves, so both keep their variants.
+        # Dynamo skips a frame that traces no ops, under a capture as under
+        # torch.compile, unless its locals hold an nn.Module class, which is
+        # why factor() binds one.
         from torch._dynamo.precompile_package import default_guard_filter_fn
 
         def drop_factor(entries):
@@ -5903,7 +5907,9 @@ class TestPrecompileDynamoCapture(TestCase):
         with open(os.path.join(self.dir, name + ".py"), "w") as f:
             f.write(
                 "import torch\n\nFACTOR = 2\n\n"
-                "def factor(module, n):\n    return FACTOR * n\n\n"
+                "def factor(module, n):\n"
+                "    kind = torch.nn.Module\n"
+                "    return FACTOR * n\n\n"
                 "def mul(x):\n    return x * FACTOR\n\n"
                 "@torch._dynamo.disable(recursive=False)\n"
                 "def scale(x):\n    return mul(x) * factor(torch.nn.Module(), 3)\n\n"
@@ -6046,6 +6052,8 @@ class TestPrecompileDynamoCapture(TestCase):
         # lookup() holds no graph and drops G['op'], so the capture serves it as
         # plain Python. Its recompile for k=1 then graph-breaks in a loop, which
         # flags it, but a frame served as plain Python has no variant to miss.
+        # It binds an nn.Module class so that Dynamo compiles it at all: a
+        # frame that traces no ops is skipped otherwise, as under torch.compile.
         name = f"{self.module_name}_lossy_fallback"
         with open(os.path.join(self.dir, name + ".py"), "w") as f:
             f.write(
@@ -6055,6 +6063,7 @@ class TestPrecompileDynamoCapture(TestCase):
                 "@torch._dynamo.disable\n"
                 "def opaque():\n    pass\n\n"
                 "def lookup(module, n, k):\n"
+                "    kind = torch.nn.Module\n"
                 "    for _ in range(k):\n        opaque()\n"
                 "    return op(module, n)\n\n"
                 "@torch._dynamo.disable(recursive=False)\n"
@@ -6075,7 +6084,10 @@ class TestPrecompileDynamoCapture(TestCase):
             self.assertEqual(cap(x, 0), x.sin() * 6)
             self.assertEqual(cap(x, 1), x.sin() * 6)
             summary = cap.summary()
-        self.assertEqual(summary.eager_fallbacks, (), summary)
+        # lookup() is not reported. The op it calls runs as a frame of its own
+        # once lookup() has fallen back; it traces no ops, so Dynamo skips it.
+        self.assertEqual(len(summary.eager_fallbacks), 1, summary)
+        self.assertTrue(summary.eager_fallbacks[0].startswith("_double ("), summary)
         self.assertNotIn("lookup", summary.uncovered_frames, summary)
         codes = {c.python_code.co_name: c for c in built.call_args.args[0].codes}
         lookup = codes["lookup"]
