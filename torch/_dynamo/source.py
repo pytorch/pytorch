@@ -960,6 +960,14 @@ class ConstDictKeySource(ChainedSource):
 
 
 @dataclass_with_cached_hash(frozen=True)
+class DictSnapshotKeySource(ConstDictKeySource):
+    """Guard by position, but reconstruct all keys from one shared list."""
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        GetItemSource(DictKeysSource(self.base), self.index).reconstruct(codegen)
+
+
+@dataclass_with_cached_hash(frozen=True)
 class NonSerializableSetGetItemSource(ChainedSource):
     index: int
 

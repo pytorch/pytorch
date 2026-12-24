@@ -2,6 +2,7 @@
 
 import operator
 import unittest
+from collections import OrderedDict
 
 import torch
 import torch._dynamo.test_case
@@ -148,8 +149,11 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         with torch._dynamo.optimize_assert(counter, dynamic=False):
             first = fn(frozendict(x=x, unused=2))
             second = fn(frozendict(x=x, unused=3))
+            self.assertEqual(counter.frame_count, 1)
+            third = fn(frozendict(x=x.double(), unused=3))
         self.assertEqual((first, second), (x + 1, x + 1))
-        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(third, x.double() + 1)
+        self.assertEqual(counter.frame_count, 2)
 
     @torch._dynamo.config.patch(raise_on_ctx_manager_usage=False)
     def test_tensor_in_frame_skips_user_hooks(self):
@@ -171,6 +175,43 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             result = fn(d)
         self.assertEqual(result, fn(d))
         self.assertEqual(counter.frame_count, 0)
+
+    def test_guard_snapshot_key(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x, d):
+            key = next(iter(frozendict(d)))
+            return x + 1, id(key), type(key)
+
+        x = torch.ones(1)
+        for _ in range(2):
+            key = "".join(["first", "key"])
+            self.assertEqual(fn(x, {key: x}), (x + 1, id(key), str))
+
+    def test_local_mapping_keys(self):
+        def fn(x):
+            return frozendict({"a": x + 1}), frozendict(OrderedDict([("b", x)]))
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("via", ["dict", "copy", "unpack", "kwargs"])
+    def test_copied_key_identity(self, via):
+        def freeze(**kw):
+            return frozendict(kw)
+
+        @torch.compile(backend="eager")
+        def fn(x, d):
+            if via == "kwargs":
+                return x + 1, freeze(**d)
+            if via == "dict":
+                return x + 1, frozendict(dict(d))
+            return x + 1, frozendict(d.copy() if via == "copy" else {**d})
+
+        x = torch.ones(1)
+        for _ in range(2):
+            key = "".join(["first", "key"])
+            _, result = fn(x, {key: x})
+            self.assertIs(next(iter(result)), key)
 
     def test_reconstruct_dict_keys_in_one_pass(self):
         @torch.compile(backend="eager", fullgraph=True)
@@ -323,12 +364,16 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         }[target]
         self.assert_fallback(fn, torch.ones(1), make)
 
-    @parametrize("wrapped", [False, True])
-    def test_partial_keywords(self, wrapped):
+    @parametrize("wrapper", ["call", "dict", "user"])
+    def test_partial_keywords(self, wrapper):
+        class Factory:
+            def __new__(cls, **kw):
+                return frozendict(kw)
+
         def fn(x, make):
             return x + 1, next(iter(frozendict(make())))
 
-        target = frozendict.__call__ if wrapped else dict
+        target = {"call": frozendict.__call__, "dict": dict, "user": Factory}[wrapper]
         compiled = torch.compile(fn, backend="eager")
         for _ in range(2):
             key = "".join(["partial", "key"])
@@ -372,6 +417,26 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertIs(keys.mapping["a"], d["a"])
         self.assertEqual(d["a"], x + 1)
 
+    def test_member_reflected_comparison(self):
+        class Probe:
+            def __eq__(self, other):
+                return other is None
+
+        def fn(x, probe):
+            d = frozendict(a=None)
+            value = d["a"]
+            return (
+                x + 1,
+                value in (probe,),
+                [probe] == [value],
+                ("a", probe) in d.items(),
+            )
+
+        args = torch.ones(1), Probe()
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(*args), fn(*args)
+        )
+
     def test_items_contains_tensor(self):
         x = torch.ones(2)
 
@@ -387,6 +452,10 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertIs(fullgraph(d, x)[1], True)
         with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "tensor comparison"):
             fullgraph(d, x.clone())
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "tensor comparison"):
+            torch.compile(fn, backend="eager", fullgraph=True, dynamic=False)(
+                frozendict(a=1), Probe()
+            )
 
         compiled = torch.compile(fn, backend="eager")
         self.assertIs(compiled(frozendict(a=torch.ones(1)), torch.zeros(1))[1], False)
@@ -447,6 +516,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
     @parametrize(
         "entries",
         [
+            subtest(None, name="assignment"),
             subtest(lambda d: d.items(), name="items"),
             subtest(lambda d: d.keys().mapping, name="proxy"),
             subtest(lambda d: iter(d.items()), name="iterator"),
@@ -457,7 +527,10 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
     )
     def test_update_retained_key_identity(self, entries):
         def fn(dst, src, probe):
-            dst.update(entries(src))
+            if entries is None:
+                dst[next(iter(src))] = src[123456]
+            else:
+                dst.update(entries(src))
             first = next(iter(dst))
             return dst[123456] + (first is probe), first
 
@@ -532,6 +605,15 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             subtest(lambda d, v: [v] in [[d["a"]]], name="nested_contains"),
             subtest(lambda d, v: [[d["a"]], [v]].index([v]), name="nested_index"),
             subtest(lambda d, v: [[d["a"]]].count([v]), name="nested_count"),
+            subtest(lambda d, v: d["a"] in {v}, name="set_contains"),
+            subtest(lambda d, v: len({v, d["a"]}), name="set_size"),
+            subtest(lambda d, v: len({v: 0, d["a"]: 1}), name="dict_size"),
+            subtest(lambda d, v: [{d["a"]}].count({v}), name="set_count"),
+            subtest(lambda d, v: [{d["a"]}, {v}].index({v}), name="set_index"),
+            subtest(
+                lambda d, v: frozenset([v]) in [frozenset([d["a"]])],
+                name="frozenset_contains",
+            ),
             subtest(lambda d, v: ("a", v) in d.items(), name="items_contains"),
             subtest(lambda d, v: v in list(d.values()), name="values_contains"),
             subtest(lambda d, v: [*d.values(), v].index(v), name="values_index"),
