@@ -141,7 +141,6 @@ from ..source import (
     DictSubclassGetItemSource,
     DynamicScalarSource,
     FloatTensorSource,
-    FrozenDictItemsSource,
     FunctoolsPartialStateSource,
     GetItemSource,
     GlobalSource,
@@ -182,7 +181,6 @@ from ..utils import (
     dict_keys,
     enumerate_items_with_dict_position,
     find_bound_builtin_method_descriptor,
-    frozendict_items,
     get_fake_value,
     get_locals_to_steal,
     get_static_address_type,
@@ -229,7 +227,7 @@ from .base import (
     VariableTracker,
     VariableTrackerMeta,
 )
-from .builtin import BuiltinVariable, FloatBuiltinVariable
+from .builtin import BuiltinVariable, FloatBuiltinVariable, FrozenDictBuiltinVariable
 from .constant import ConstantVariable, FakeIdVariable, FakeValueKind
 from .ctx_manager import (
     AutocastModeVariable,
@@ -277,7 +275,6 @@ from .functions import (
     UserFunctionVariable,
     WrapperUserFunctionVariable,
 )
-from .hashable import HashableTracker
 from .higher_order_ops import (
     BaseHOPVariable,
     LocalMapWrappedHigherOrderVariable,
@@ -1019,8 +1016,8 @@ class VariableBuilder:
 
         if self.source != result.source:
             members = self.tx.output.frozendict_members
-            frozen_alias = type(result) is FrozenDictVariable or (
-                members and (self.source in members or result.source in members)
+            frozen_alias = members and (
+                self.source in members or result.source in members
             )
             if frozen_alias and result.source is not None:
                 # A lazy item can resolve to an earlier, unguarded local/global alias.
@@ -1150,9 +1147,6 @@ class VariableBuilder:
             (types.MappingProxyType, cls.wrap_mapping_proxy),
         ]
 
-        if torch._has_frozendict:
-            entries.append((torch._frozendict, cls.wrap_frozendict))
-
         if trace_numpy and np:
             # pyrefly: ignore [bad-argument-type]
             entries.append((np.ndarray, cls.wrap_numpy_ndarray))
@@ -1209,27 +1203,6 @@ class VariableBuilder:
             source=self.source,
             mutation_type=AttributeMutationExisting(),
         )
-
-    def wrap_frozendict(self, value: Any) -> VariableTracker:
-        self.install_guards(GuardBuilder.TYPE_MATCH)
-        snapshot = FrozenDictItemsSource(self.source)
-        constant = is_constant_source(self.source)
-        if not constant:
-            install_guard(snapshot.make_guard(GuardBuilder.SEQUENCE_LENGTH))
-        items = {}
-        for i, (key, item) in enumerate(frozendict_items(value)):
-            if type(key) is not str and type(key) is not int:
-                FrozenDictVariable.unsupported("frozendict input key")
-            pair = ListGetItemSource(snapshot, i)
-            key_source = GetItemSource(pair, 0)
-            if not constant:
-                install_guard(key_source.make_guard(GuardBuilder.EQUALS_MATCH))
-            key_vt = ConstantVariable.create(key, source=key_source)
-            items[HashableTracker(key_vt)] = LazyVariableTracker.create(
-                item, GetItemSource(pair, 1), tx=self.tx
-            )
-        result = FrozenDictVariable(self.tx, items, source=self.source)
-        return self.tx.output.side_effects.track_mutable(value, result)
 
     def wrap_mapping_proxy(self, value: Any) -> VariableTracker:
         self.install_guards(GuardBuilder.TYPE_MATCH)
@@ -1345,7 +1318,7 @@ class VariableBuilder:
             return type_dispatch(self, value)
 
         if torch._has_frozendict and issubclass(type(value), torch._frozendict):
-            FrozenDictVariable.unsupported("frozendict subclass")
+            FrozenDictVariable.unsupported("frozendict input")
         # Handle exact id() match
         id_dispatch = self._id_dispatch().get(id(value))
         if id_dispatch is not None:
@@ -1573,6 +1546,12 @@ class VariableBuilder:
         elif isinstance(value, functools.partial):
             func_src = AttrSource(self.get_source(), "func")
             func_obj = VariableBuilder(self.tx, func_src)(value.func)
+            if (
+                type(value) is not functools.partial
+                and type(func_obj) is FrozenDictBuiltinVariable
+            ):
+                # Inlining the constructor would bypass an overridden __call__.
+                FrozenDictVariable.unsupported("partial subclass wrapping frozendict")
 
             args = []
             args_source = AttrSource(self.get_source(), "args")
@@ -2663,8 +2642,6 @@ class VariableBuilder:
                 dict_source = MappingProxyMappingSource(self.source)
                 owner = gc.get_referents(value)[0]
                 dict_vt = VariableBuilder(self.tx, dict_source)(owner)
-                if isinstance(dict_vt, FrozenDictVariable):
-                    FrozenDictVariable.unsupported("input frozendict keys view")
                 if not isinstance(dict_vt, ConstDictVariable):
                     raise AssertionError(f"Expected a dict, got {dict_vt}")
                 # Same key guards as ConstDictVariable.dict_keys installs.

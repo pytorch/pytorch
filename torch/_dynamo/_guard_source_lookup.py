@@ -21,7 +21,6 @@ from .source import (
     DefaultsSource,
     DictGetItemSource,
     DictSubclassGetItemSource,
-    FrozenDictItemsSource,
     GetItemSource,
     GlobalSource,
     ListGetItemSource,
@@ -103,8 +102,6 @@ def _raise_if_unavailable_guard_source(
             )
     elif isinstance(source, (ConstDictKeySource, ListGetItemSource)):
         unavailable = isinstance(error, (LookupError, TypeError))
-    elif isinstance(source, FrozenDictItemsSource):
-        unavailable = isinstance(error, TypeError)
     elif isinstance(source, NonSerializableSetGetItemSource):
         unavailable = isinstance(error, (LookupError, TypeError)) and (
             isinstance(base_value, (frozenset, set))

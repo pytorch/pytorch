@@ -1015,6 +1015,12 @@ coordinate_descent_check_all_directions = (
 coordinate_descent_search_radius = int(
     os.environ.get("TORCHINDUCTOR_COORDINATE_DESCENT_RADIUS", "1")
 )
+# Compile the configs that coordinate descent is about to time in the compile workers, a
+# batch at a time, when their process pool is ready. Off by default: it saves compile time
+# on some kernels but not on all.
+coordinate_descent_compile_ahead = (
+    os.environ.get("TORCHINDUCTOR_COORDINATE_DESCENT_COMPILE_AHEAD") == "1"
+)
 
 # AutoHeuristic is a framework that allows one to collect data from autotuning, use the data to learn a heuristic, and
 # generate the learned heuristic to code which is shipped with the compiler
