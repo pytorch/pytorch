@@ -67,6 +67,7 @@ from torch._inductor.custom_graph_pass import (
     CustomGraphModulePass,
     CustomGraphPass,
     CustomPartitionerFn,
+    CustomSchedulerPass,
     get_hash_for_files,
 )
 from torch._inductor.graph import GraphLowering
@@ -4131,6 +4132,65 @@ class TestFxGraphCacheHashing(TestCase):
         self.assertEqual(pickler.dumps(details1), pickler.dumps(details2))
         self.assertNotEqual(pickler.dumps(details1), pickler.dumps(details3))
         self.assertNotEqual(pickler.dumps(details4), pickler.dumps(details5))
+
+    def test_custom_passes_without_uuid_bypass_cache(self):
+        """
+        Custom passes that the cache key cannot capture must bypass the cache,
+        otherwise an edited pass could reuse stale compiled code.
+        """
+
+        class SchedulerPass(CustomSchedulerPass):
+            def __init__(self, uuid):
+                self._uuid = uuid
+
+            def __call__(self, nodes):
+                return nodes
+
+            def uuid(self):
+                return self._uuid
+
+        class GraphPass(CustomGraphPass):
+            def __init__(self, uuid):
+                self._uuid = uuid
+
+            def __call__(self, graph):
+                return None
+
+            def uuid(self):
+                return self._uuid
+
+        def reorder_pass(nodes):
+            return nodes
+
+        gm = torch.fx.GraphModule({}, torch.fx.Graph())
+        validator = CacheabilityValidator(gm, require_shape_env=False)
+
+        bypass_cases = [
+            {"_pre_fusion_custom_pass": SchedulerPass(None)},
+            {"_post_fusion_custom_pass": SchedulerPass(None)},
+            {"_fuse_ddp_communication_passes": [GraphPass(None)]},
+            {"reorder_for_compute_comm_overlap_passes": [reorder_pass]},
+            {
+                "reorder_for_compute_comm_overlap_passes": [
+                    "sink_waits_iterative",
+                    reorder_pass,
+                ]
+            },
+        ]
+        for i, patch in enumerate(bypass_cases):
+            with self.subTest(bypass_case=i), config.patch(patch):
+                with self.assertRaises(BypassFxGraphCache):
+                    validator._check_custom_passes()
+
+        cacheable_cases = [
+            {"_pre_fusion_custom_pass": SchedulerPass("a")},
+            {"_post_fusion_custom_pass": SchedulerPass("a")},
+            {"_fuse_ddp_communication_passes": [GraphPass("a"), "schedule_comm_wait"]},
+            {"reorder_for_compute_comm_overlap_passes": ["sink_waits_iterative"]},
+        ]
+        for i, patch in enumerate(cacheable_cases):
+            with self.subTest(cacheable_case=i), config.patch(patch):
+                validator._check_custom_passes()
 
     def _fx_graph_cache_key(self, gm, example_inputs):
         details = FxGraphHashDetails(gm, example_inputs, cast(Any, {}), [])

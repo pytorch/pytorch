@@ -1285,15 +1285,26 @@ class CacheabilityValidator:
                 self.bypass("Unsupported joint custom pass")
         # We should find any users of _pre_fusion_custom_pass and _fuse_ddp_communication_passes
         # and ensure they are not passing us raw callables
+        # The cache key holds only their uuid(), so a pass without one would let
+        # an edited pass reuse stale compiled code.
         if config._pre_fusion_custom_pass is not None:
-            if not isinstance(config._pre_fusion_custom_pass, CustomSchedulerPass):
+            p = config._pre_fusion_custom_pass
+            if not isinstance(p, CustomSchedulerPass) or p.uuid() is None:
                 self.bypass("Unsupported _pre_fusion_custom_pass")
         if config._post_fusion_custom_pass is not None:
-            if not isinstance(config._post_fusion_custom_pass, CustomSchedulerPass):
+            p = config._post_fusion_custom_pass
+            if not isinstance(p, CustomSchedulerPass) or p.uuid() is None:
                 self.bypass("Unsupported _post_fusion_custom_pass")
         for p in config._fuse_ddp_communication_passes:
-            if callable(p) and not isinstance(p, CustomGraphPass):
+            if callable(p) and (
+                not isinstance(p, CustomGraphPass) or p.uuid() is None
+            ):
                 self.bypass("Unsupported _fuse_ddp_communication_pass")
+        # Only built-in passes, given by name, can be keyed. A user function is
+        # keyed by its name alone, so edits to it would not change the key.
+        for p in config.reorder_for_compute_comm_overlap_passes:
+            if not isinstance(p, str):
+                self.bypass("Unsupported reorder_for_compute_comm_overlap_pass")
 
     def _check_nested_region_inductor_config_patches(self) -> None:
         # Nested region config patches are hashed by pickling their raw value
