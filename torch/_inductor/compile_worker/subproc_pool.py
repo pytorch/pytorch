@@ -19,8 +19,8 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 from pathlib import Path
-from typing import Any, IO, TypeVar
-from typing_extensions import Never, ParamSpec
+from typing import Any, IO, Never, TypeVar
+from typing_extensions import ParamSpec
 
 # _thread_safe_fork is needed because the subprocesses in the pool can read
 # justknobs, e.g., in the Triton compiler. For internal, the import installs
@@ -33,9 +33,13 @@ from torch._inductor.compile_worker.timer import Timer
 from torch._inductor.compile_worker.tracked_process_pool import (
     TrackedProcessPoolExecutor,
 )
-from torch._inductor.compile_worker.utils import _async_compile_initializer
+from torch._inductor.compile_worker.utils import (
+    _async_compile_initializer,
+    popen_pass_fds,
+)
 from torch._inductor.utils import get_ld_library_path, python_subprocess_env
 from torch._logging import trace_structured
+from torch._utils import IS_WINDOWS
 from torch._utils_internal import find_compile_subproc_binary
 from torch.monitor import _WaitCounter, _WaitCounterTracker
 
@@ -95,6 +99,9 @@ _SIDECAR_HEALTH_POLL_SECONDS = 2.0
 # C/GIL section won't honor SIGTERM, and an unbounded wait for it would stall the
 # whole shutdown.
 _WORKER_TERMINATE_GRACE_SECONDS = 10.0
+# How long _start_pool waits for a quiesced pool to drain before forking anyway
+# (see SubprocMain._shutdown_pool).
+_QUIESCED_POOL_JOIN_TIMEOUT_SECONDS = 10.0
 
 _BROKEN_POOL_MAX_SUBMIT_ATTEMPTS = 3
 
@@ -130,8 +137,9 @@ class _SubprocExceptionInfo:
     use it for the message in the exception thrown in the main process.
     """
 
-    def __init__(self, details: str) -> None:
+    def __init__(self, details: str, exc: Exception | None = None) -> None:
         self.details = details
+        self.exc = exc  # the job's exception, re-raised as the parent's __cause__
 
 
 class SubprocException(Exception):
@@ -189,6 +197,8 @@ class SubprocPool:
     ) -> None:
         entry = os.path.join(os.path.dirname(__file__), "__main__.py")
         self.pickler = pickler or SubprocPickler()
+        if IS_WINDOWS and kind == SubprocKind.FORK:
+            kind = SubprocKind.SPAWN
         self.kind = kind
 
         subproc_read_fd, write_fd = os.pipe()
@@ -197,6 +207,7 @@ class SubprocPool:
         self.read_pipe = os.fdopen(read_fd, "rb")
         torch_key_str = base64.b64encode(torch_key()).decode("utf-8")
 
+        child_fds, popen_kwargs = popen_pass_fds((subproc_read_fd, subproc_write_fd))
         cmd = [
             sys.executable,
             entry,
@@ -209,8 +220,8 @@ class SubprocPool:
             f"--kind={self.kind.value}",
             f"--workers={nprocs}",
             f"--parent={os.getpid()}",
-            f"--read-fd={str(subproc_read_fd)}",
-            f"--write-fd={str(subproc_write_fd)}",
+            f"--read-fd={str(child_fds[0])}",
+            f"--write-fd={str(child_fds[1])}",
             f"--torch-key={torch_key_str}",
         ]
         cmd.extend(args)
@@ -240,9 +251,9 @@ class SubprocPool:
                 # Some internal usages need a modified LD_LIBRARY_PATH.
                 "LD_LIBRARY_PATH": get_ld_library_path(),
             },
-            pass_fds=(subproc_read_fd, subproc_write_fd),
             stdout=self.log_file,
             stderr=self.log_file,
+            **popen_kwargs,
         )
         # The sidecar inherited these via pass_fds; the parent uses its own ends
         # (write_pipe/read_pipe) and must drop its copies. Otherwise the parent
@@ -424,7 +435,9 @@ class SubprocPool:
     def _resolve_future(future: Future[Any], result: object) -> None:
         try:
             if isinstance(result, _SubprocExceptionInfo):
-                future.set_exception(SubprocException(result.details))
+                exc = SubprocException(result.details)
+                exc.__cause__ = result.exc  # None if the pool, not the job, failed
+                future.set_exception(exc)
             elif isinstance(result, Exception):
                 future.set_exception(result)
             else:
@@ -643,6 +656,9 @@ class SubprocMain:
         self.nprocs = nprocs
         self.pool: ProcessPoolExecutor | None = None
         self.pool_finalizer: Any | None = None
+        # Manager threads of quiesced pools. _start_pool joins them (at most
+        # _QUIESCED_POOL_JOIN_TIMEOUT_SECONDS in all) before it forks, then drops them.
+        self._quiesced_manager_threads: list[threading.Thread] = []
         self.running = True
         # job_id -> monotonic submit time; scanned by the watchdog thread.
         self._inflight: dict[int, float] = {}
@@ -698,12 +714,23 @@ class SubprocMain:
             # interpreter finalization wait for running compiler workers.
             _terminate_process_pool(pool)
         else:
+            # shutdown() forgets the pool's executor manager thread, so keep it
+            # for _start_pool to join before it forks. On CPython 3.10, 3.11,
+            # 3.12.0-3.12.7 and 3.13.0 (fixed by python/cpython#125451), a worker
+            # forked while that thread holds the pool's _shutdown_lock inherits
+            # the lock held and hangs on it, so its job never returns. See
+            # https://github.com/pytorch/pytorch/issues/200848. The join runs on
+            # every version: it is bounded and usually finds the thread done.
+            if (thread := getattr(pool, "_executor_manager_thread", None)) is not None:
+                self._quiesced_manager_threads.append(thread)
             pool.shutdown(wait=False)
 
     def submit(self, job_id: int, data: bytes) -> None:
         # Clock starts before _start_pool/_warm_process_pool, so the first job's
-        # reported elapsed intentionally includes cold pool creation and the fork
-        # of the workers -- that wait is real and worth surfacing.
+        # reported elapsed intentionally includes cold pool creation, the fork
+        # of the workers and, after a quiesce, the bounded wait for the old pool
+        # to drain -- that wait is real and worth surfacing. A watchdog report in
+        # that wait (fork pools only) shows the job as queued.
         with self._inflight_lock:
             self._inflight[job_id] = time.monotonic()
         for _ in range(_BROKEN_POOL_MAX_SUBMIT_ATTEMPTS):
@@ -832,6 +859,27 @@ class SubprocMain:
         if self.pool is not None:
             return
 
+        # Do not fork while a quiesced pool's manager thread runs (see
+        # _shutdown_pool). The thread exits once the old pool's last job is done
+        # and its workers have exited. If it is still alive at the timeout, fork
+        # anyway rather than stop reading commands. Either a job is still running
+        # (e.g. a wedged worker): the thread then waits for results and holds the
+        # lock only briefly. Or a drained pool's worker is slow to exit: the thread
+        # holds the lock while it joins the workers, so the new workers can hang.
+        deadline = time.monotonic() + _QUIESCED_POOL_JOIN_TIMEOUT_SECONDS
+        while self._quiesced_manager_threads:
+            thread = self._quiesced_manager_threads.pop()
+            thread.join(max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                busy = bool(getattr(thread, "pending_work_items", None))
+                log.warning(
+                    "A quiesced compile worker pool is still %s after %.0fs; "
+                    "starting the new pool anyway%s",
+                    "running jobs" if busy else "joining its workers",
+                    _QUIESCED_POOL_JOIN_TIMEOUT_SECONDS,
+                    "" if busy else " (the new workers may hang, see #200848)",
+                )
+
         # Recycle heartbeat slots before the new worker generation forks.
         watchdog.reset()
 
@@ -926,8 +974,18 @@ class SubprocMain:
             job = typing.cast(Callable[[], object], pickler.loads(data))
             try:
                 result = job()
-            except Exception:
-                result = _SubprocExceptionInfo(traceback.format_exc())
+            except Exception as e:
+                details = traceback.format_exc()
+                exc = e
+                try:
+                    pickler.loads(pickler.dumps(e))
+                except Exception:
+                    # It doesn't round-trip: send its closest builtin type instead.
+                    base = next(
+                        c for c in type(e).__mro__ if c.__module__ == "builtins"
+                    )
+                    exc = base(f"{type(e).__qualname__}: {e}")
+                result = _SubprocExceptionInfo(details, exc)
             return pickler.dumps(result)
         finally:
             watchdog.clear_current_job()

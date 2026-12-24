@@ -50,6 +50,8 @@ if(USE_ROCM)
 
 else()
   c10d_add_test(BackoffTest.cpp LINK_LIBRARIES torch_cpu gtest_main INSTALL_TEST OFF)
+  # Checked at compile time, against the rdma-core headers if they exist.
+  c10d_add_test(ibverbs/IbVerbsAbiTest.cpp LINK_LIBRARIES torch_cpu gtest_main INSTALL_TEST OFF)
   c10d_add_test(FileStoreTest.cpp LINK_LIBRARIES torch_cpu gtest_main INSTALL_TEST ${INSTALL_TEST})
   c10d_add_test(TCPStoreTest.cpp LINK_LIBRARIES torch_cpu gtest_main INSTALL_TEST ${INSTALL_TEST})
   if(NOT WIN32)
@@ -58,6 +60,12 @@ else()
 endif()
 
 if(USE_CUDA)
+  if(NOT WIN32)
+    c10d_add_test(StoreExchangeTest.cpp LINK_LIBRARIES torch_cpu gtest_main INSTALL_TEST ${INSTALL_TEST})
+    c10d_add_test(CUDASymmetricMemoryPeerSetupTest.cpp LINK_LIBRARIES torch_cpu torch_cuda gtest_main INSTALL_TEST ${INSTALL_TEST})
+    target_compile_definitions(CUDASymmetricMemoryPeerSetupTest PRIVATE
+      USE_CUDA PYTORCH_C10_DRIVER_API_SUPPORTED=1)
+  endif()
   if(USE_GLOO AND USE_C10D_GLOO)
     c10d_add_test(ProcessGroupGlooTest.cpp LINK_LIBRARIES torch_cpu c10d_cuda_test gtest_main INSTALL_TEST ${INSTALL_TEST})
     c10d_add_test(ProcessGroupGlooAsyncTest.cpp LINK_LIBRARIES torch_cpu c10d_cuda_test gtest_main INSTALL_TEST ${INSTALL_TEST})
@@ -67,14 +75,6 @@ if(USE_CUDA)
     # private headers of libtorch, which in turn include NCCL. As a hacky
     # alternative to making NCCL a public dependency of libtorch, we make it
     # a private dependency of the tests as well.
-    c10d_add_test(
-      ProcessGroupNCCLTest.cpp
-      LINK_LIBRARIES torch_cpu c10d_cuda_test gtest_main __caffe2_nccl INSTALL_TEST ${INSTALL_TEST})
-    target_compile_definitions(ProcessGroupNCCLTest PRIVATE USE_CUDA USE_NCCL)
-    c10d_add_test(
-      ProcessGroupNCCLErrorsTest.cpp
-      LINK_LIBRARIES torch_cpu c10d_cuda_test gtest_main __caffe2_nccl INSTALL_TEST ${INSTALL_TEST})
-    target_compile_definitions(ProcessGroupNCCLErrorsTest PRIVATE USE_CUDA USE_NCCL)
     c10d_add_test(
       NCCLDevCommManagerTest.cpp
       LINK_LIBRARIES torch_cpu c10d_cuda_test gtest_main __caffe2_nccl INSTALL_TEST ${INSTALL_TEST})
@@ -113,11 +113,9 @@ elseif(USE_ROCM)
   endif()
   if(USE_NCCL AND USE_C10D_NCCL)
     c10d_add_test(
-      hip/ProcessGroupNCCLTest.cpp
+      hip/NCCLDevCommManagerTest.cpp
       LINK_LIBRARIES torch_cpu c10d_hip_test gtest_main __caffe2_nccl INSTALL_TEST ${INSTALL_TEST})
-    c10d_add_test(
-      hip/ProcessGroupNCCLErrorsTest.cpp
-      LINK_LIBRARIES torch_cpu c10d_hip_test gtest_main __caffe2_nccl INSTALL_TEST ${INSTALL_TEST})
+    target_compile_definitions(NCCLDevCommManagerTest PRIVATE USE_ROCM USE_NCCL)
     if(INSTALL_TEST)
       install(TARGETS c10d_hip_test DESTINATION lib)
     endif()

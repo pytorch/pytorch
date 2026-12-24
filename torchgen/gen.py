@@ -8,8 +8,7 @@ import os
 from collections import defaultdict, namedtuple, OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, TYPE_CHECKING, TypeVar
-from typing_extensions import assert_never
+from typing import Any, assert_never, Literal, TYPE_CHECKING, TypeVar
 
 import yaml
 
@@ -59,8 +58,10 @@ from torchgen.model import (
     DispatchKey,
     FRAGMENT_NAMESPACES,
     FunctionSchema,
+    gets_generated_inplace_meta_kernel,
     is_cuda_dispatch_key,
     is_generic_dispatch_key,
+    is_mps_dispatch_key,
     is_ufunc_dispatch_key,
     is_xpu_dispatch_key,
     Location,
@@ -218,8 +219,10 @@ def parse_native_yaml_struct(
             dispatch_key=k,
             use_out_as_primary=True,
             external=False,
-            # Only cuda-like devices in tree require device guards
-            device_guard=is_cuda_dispatch_key(k) or is_xpu_dispatch_key(k),
+            # Only cuda-like devices and MPS in tree require device guards
+            device_guard=is_cuda_dispatch_key(k)
+            or is_xpu_dispatch_key(k)
+            or is_mps_dispatch_key(k),
             index=v,
         )
     return ParsedYaml(rs, indices)
@@ -2408,6 +2411,10 @@ def gen_source_files(
                         DispatchKey.CompositeExplicitAutogradNonFunctional,
                     ):
                         is_registered = True
+                    # The generated Meta kernels of unstructured inplace ops need
+                    # their TORCH_API declaration from <op>_meta_dispatch.h.
+                    elif gets_generated_inplace_meta_kernel(g, backend_index):
+                        is_registered = True
                     if not is_registered:
                         continue
 
@@ -2447,6 +2454,11 @@ def gen_source_files(
             op: m
             for (key, op), m in native_aot_manifests.items()
             if key == dispatch_key
+            or (
+                dispatch_key == DispatchKey.CompositeExplicitAutograd
+                and key == DispatchKey.CUDA
+                and not m.structured
+            )
         }
 
         register_dispatch_key_base_env = {
@@ -3117,7 +3129,11 @@ def main() -> None:
     native_aot_manifests = (
         parse_native_aot_manifests(native_aot_ops_dir) if native_aot_ops_dir else {}
     )
-    validate_native_aot_manifests(native_aot_manifests, grouped_native_functions)
+    validate_native_aot_manifests(
+        native_aot_manifests,
+        grouped_native_functions,
+        backend_indices=backend_indices,
+    )
 
     # NB: It is mandatory to NOT use os.path.join here, as the install directory
     # will eventually be ingested by cmake, which does not respect Windows style

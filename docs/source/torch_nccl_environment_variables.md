@@ -20,6 +20,8 @@ These variables configure the `nccl`, `nccl-lazy` and `nccl-legacy` backends. Ea
   - **All NCCL backends.** Control whether or not wait() is blocking or non-blocking. Default: ``0``.
 * - ``TORCH_NCCL_USE_COMM_NONBLOCKING``
   - **All NCCL backends.** If set to ``1``, create NCCL communicators in nonblocking mode. An explicit ``blocking`` value in the NCCL config takes precedence. Default: ``0``.
+* - ``TORCH_NCCL_ENCRYPTION_PSK``
+  - **`nccl` and `nccl-lazy` only.** Pre-shared key for NCCL socket encryption, used when ``ProcessGroupNCCL.Options.encryption_psk`` is unset and no key has been applied yet; see that option for requirements. Has no effect when ``nccl`` resolves to ``nccl-legacy``. Group or communicator creation fails if the key can't be applied, including when set after a keyless nccl2 group was created. Never logged. Default: unset.
 * - ``TORCH_NCCL_NONBLOCKING_TIMEOUT``
   - **nccl-legacy only.** Timeout in seconds for nonblocking NCCL communicator operations (init, abort, finalize). Default: ``1800``.
 * - ``TORCH_NCCL_RANKS_PER_ROOT``
@@ -29,7 +31,7 @@ These variables configure the `nccl`, `nccl-lazy` and `nccl-legacy` backends. Ea
 * - ``TORCH_NCCL_CUDA_EVENT_CACHE``
   - **All NCCL backends.** Whether to reuse CUDA events through a cache instead of creating and destroying them per collective. Destroying a CUDA event while the CUDA global lock is held can hang. Default: ``1``.
 * - ``TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK``
-  - **nccl-legacy only.** If set to ``1``, register CUDA caching allocator hooks so that allocated and freed segments are registered and deregistered with all NCCL communicators. Default: ``0``.
+  - **All NCCL backends.** If set to ``1``, default-pool segments are registered and deregistered with every communicator on their device. Ignored when ``expandable_segments`` is enabled. ``nccl`` and ``nccl-lazy`` always register segments of private MemPools, including CUDA graph pools, and read the flag once when the allocator hook is first initialized. For these two backends, invalid or empty values disable default-pool registration with a warning. Default: ``0``.
 * - ``TORCH_NCCL_SHOW_EAGER_INIT_P2P_SERIALIZATION_WARNING``
   - **nccl-legacy only.** Whether to warn that point-to-point operations are serialized when the communicator is eagerly initialized. Default: ``1``.
 * - ``TORCH_NCCL_DESYNC_DEBUG``

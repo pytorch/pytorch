@@ -4,9 +4,7 @@ import itertools
 import logging
 import re
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any, TypeVar
-from typing_extensions import Self
-from unittest.mock import patch
+from typing import Any, Self, TypeVar
 
 import sympy
 
@@ -15,7 +13,7 @@ from torch._inductor.utils import get_free_symbols
 from torch.fx.experimental.symbolic_shapes import free_symbols, free_unbacked_symbols
 from torch.utils._ordered_set import OrderedSet
 
-from ..utils._sympy.symbol import make_symbol, SymT
+from ..utils._sympy.symbol import make_symbol, symbol_is_type, SymT
 from .codegen.common import index_prevent_reordering
 from .ops_handler import DefaultHandler
 from .utils import (
@@ -336,6 +334,33 @@ class MemoryDep(Dep):
             return True
         return isinstance(self.index, sympy.Symbol) and self.index in self.var_names
 
+    def is_non_overlapping(self) -> bool:
+        """Prove disjoint affine accesses, allowing gaps in storage."""
+        # An indirect offset varies per iteration, so it is not a constant shift.
+        if any(
+            symbol_is_type(s, (SymT.TMP, SymT.INDIRECT))
+            for s in self.index.free_symbols
+        ):
+            return False
+        sizevars = V.graph.sizevars
+        strides = sizevars.stride_vars(self.index, self.var_names)
+        affine = self.get_offset() + sum(
+            stride * var for stride, var in zip(strides, self.var_names)
+        )
+        if not sizevars.statically_known_equals(self.index, affine):
+            return False
+        # Hints choose an order; symbolic inequalities establish its safety.
+        hints = [sizevars.optimization_hint(stride, fallback=1) for stride in strides]
+        span = sympy.S.One
+        for axis in sorted(range(len(strides)), key=hints.__getitem__):
+            stride, size = strides[axis], self.size[axis]
+            if not sizevars.statically_known_gt(size, 0) or not (
+                sizevars.statically_known_geq(stride, span)
+            ):
+                return False
+            span += (size - 1) * stride
+        return True
+
     def stride1_for_last_dim(self, result_for_complex_expression: bool = True) -> bool:
         """
         Whether the stride for the last dimension is 1.
@@ -485,6 +510,15 @@ class IndexExprDep:
     var_names: tuple[sympy.Symbol, ...]
     size: tuple[sympy.Expr, ...]
 
+    def get_free_symbol_uses(
+        self, unbacked_only: bool = False
+    ) -> OrderedSet[sympy.Symbol]:
+        return (
+            get_free_symbols(self.index, unbacked_only)
+            | get_free_symbols(self.size, unbacked_only)
+            | get_free_symbols(self.var_names, unbacked_only)
+        )
+
 
 @dataclasses.dataclass
 class ReadWrites:
@@ -562,7 +596,7 @@ class ReadWrites:
     ) -> OrderedSet[sympy.Symbol]:
         result: OrderedSet[sympy.Symbol] = OrderedSet()
 
-        for dep in self.reads_and_writes():
+        for dep in itertools.chain(self.reads_and_writes(), self.index_exprs):
             result |= dep.get_free_symbol_uses(unbacked_only)
         return result
 
@@ -892,8 +926,10 @@ class FreeSymbolsOpsHandler(DefaultHandler):
         self, name: str, args: tuple[object, ...], kwargs: dict[str, object]
     ) -> Any:
         for a in itertools.chain(args, kwargs.values()):
-            if isinstance(a, (sympy.Expr, sympy.logic.boolalg.Boolean)):
-                self.symbols |= self.get_symbols(a)
+            # Some ops take symbols inside tuple args, e.g. bucketize's boundaries.
+            for leaf in a if isinstance(a, tuple) else (a,):
+                if isinstance(leaf, (sympy.Expr, sympy.logic.boolalg.Boolean)):
+                    self.symbols |= self.get_symbols(leaf)
 
     def indirect_indexing(
         self,
@@ -952,16 +988,13 @@ def extract_free_symbols(
     rindex: Sequence[sympy.Expr] | None = None,
     unbacked_only: bool = True,
 ) -> OrderedSet[sympy.Symbol]:
-    from .ir import FlexibleLayout
+    from .ir import allow_accessing_flexible_strides
 
     args = [index, rindex] if rindex is not None else [index]
     handler = FreeSymbolsOpsHandler(unbacked_only)
     # NB: I cargo culted the allow_indexing patch here, I don't understand why
     # people do this all over
-    with (
-        V.set_ops_handler(handler),
-        patch.object(FlexibleLayout, "allow_indexing", True),
-    ):
+    with V.set_ops_handler(handler), allow_accessing_flexible_strides():
         fn(*args)
     return handler.symbols
 
