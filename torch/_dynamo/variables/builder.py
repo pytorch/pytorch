@@ -284,7 +284,7 @@ from .higher_order_ops import (
     TorchHigherOrderOperatorVariable,
 )
 from .iter import CountIteratorVariable, ItertoolsVariable
-from .lazy import LazyConstantVariable, LazyVariableTracker
+from .lazy import LazyCache, LazyConstantVariable, LazyVariableTracker
 from .lists import (
     BaseListVariable,
     ByteArrayVariable,
@@ -803,6 +803,11 @@ def _tensor_input_realization_failure(
     )
 
 
+class _UnsupportedFrozenValue(LazyCache):
+    def realize(self) -> None:
+        FrozenDictVariable.unsupported("frozendict value")
+
+
 class VariableBuilder:
     """Wrap a python value in a VariableTracker() instance"""
 
@@ -1225,9 +1230,15 @@ class VariableBuilder:
             if not constant:
                 install_guard(key_source.make_guard(GuardBuilder.EQUALS_MATCH))
             key_vt = ConstantVariable.create(key, source=key_source)
-            items[HashableTracker(key_vt)] = LazyVariableTracker.create(
-                item, GetItemSource(pair, 1), tx=self.tx
-            )
+            source = GetItemSource(pair, 1)
+            if type(item) is list or type(item) is dict:
+                # Mutable metadata can be unused. Never specialize its aliasing.
+                member = LazyVariableTracker(
+                    _UnsupportedFrozenValue(item, source), source=source
+                )
+            else:
+                member = LazyVariableTracker.create(item, source, tx=self.tx)
+            items[HashableTracker(key_vt)] = member
         result = FrozenDictVariable(self.tx, items, source=self.source)
         return self.tx.output.side_effects.track_mutable(value, result)
 

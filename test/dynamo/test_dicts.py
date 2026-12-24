@@ -767,6 +767,17 @@ class DictTests(torch._dynamo.test_case.TestCase):
         for mapping in ({key: 1}, {"other": 1}, {key: 2}):
             self.assertEqual(compiled(x, mapping, key), fn(x, mapping, key))
 
+    def test_nan_probe_reuses_graph(self):
+        def fn(x, v):
+            return x + (v in {0.0, 1.0})
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        for _ in range(3):
+            self.assertEqual(compiled(x, float("nan")), x)
+        self.assertEqual(counter.frame_count, 1)
+
     def test_cyclic_list_key(self):
         def fn(x, key):
             try:
@@ -777,7 +788,9 @@ class DictTests(torch._dynamo.test_case.TestCase):
         key = []
         key.append(key)
         x = torch.ones(1)
-        self.assertEqual(torch.compile(fn, backend="eager")(x, key), x + 1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, key), x + 1
+        )
 
     @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
     @parametrize("operation", ["contains", "get", "pop", "setitem", "delitem"])
