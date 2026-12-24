@@ -8878,6 +8878,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             inductor_meta["coordinate_descent_check_all_directions"] = (
                 config.coordinate_descent_check_all_directions
             )
+            if config.coordinate_descent_compile_ahead:
+                inductor_meta["coordinate_descent_compile_ahead"] = True
         return inductor_meta
 
     def inductor_meta_per_kernel(self) -> dict[str, Any]:
