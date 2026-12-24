@@ -5280,6 +5280,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 )
             else:
                 mask_vars = OrderedSet()
+            if override_mask:
+                mask_vars = OrderedSet([override_mask])
             if self._load_mask:
                 mask_vars.add(self._load_mask)
             return IndexingOptions(
@@ -5670,6 +5672,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     def _mask_shape(self, mask: str | TritonCSEVariable) -> BlockShapeType:
         if isinstance(mask, TritonCSEVariable):
             return mask.shape
+        if mask in ("True", "False"):
+            return ()
         return self._range_tree_mask_shape(mask)
 
     def _broadcast_shape_with_masks(
