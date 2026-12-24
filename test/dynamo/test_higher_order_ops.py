@@ -3700,6 +3700,56 @@ class GraphModule(torch.nn.Module):
             )
         self.assertEqual(actual, expected)
 
+    # Cloned into the compiled-autograd suite, which can't trace create_fw_bw_graph
+    @torch._dynamo.compiled_autograd._disable()
+    def test_flex_attention_backward_joint_graph_warns(self):
+        from torch._higher_order_ops.flex_attention import create_fw_bw_graph
+        from torch.fx.experimental.proxy_tensor import make_fx
+        from torch.nn.attention.flex_attention import create_block_mask
+
+        def score_mod(score, b, h, q, k):
+            return score
+
+        block_mask = create_block_mask(
+            lambda b, h, q, k: q >= k, B=1, H=1, Q_LEN=2, KV_LEN=2, device="cpu"
+        )
+        x = torch.randn(1, 1, 2, 4)
+        logsumexp = torch.zeros(1, 1, 2)
+        idx = torch.zeros((), dtype=torch.int)
+        example_vals = (torch.zeros((), requires_grad=True), idx, idx, idx, idx)
+        _, joint_graph = create_fw_bw_graph(score_mod, example_vals, ())
+
+        def backward(x, logsumexp, joint_graph):
+            return torch.ops.higher_order.flex_attention_backward(
+                x,
+                x,
+                x,
+                x,
+                logsumexp,
+                x,
+                None,
+                score_mod,
+                joint_graph,
+                block_mask.as_tuple(),
+                0.5,
+                {},
+                (),
+                (),
+            )
+
+        msg = "graph-breaks on flex_attention_backward with a precomputed joint_graph"
+        compiled = torch.compile(backward, backend="eager")
+        with torch.no_grad():
+            traced = make_fx(lambda x, lse: backward(x, lse, joint_graph))(x, logsumexp)
+            with warnings.catch_warnings():
+                warnings.filterwarnings("error", message=f".*{msg}")
+                expected = compiled(x, logsumexp, None)
+                # make_fx graphs hold pretraced submodules but don't graph-break
+                torch.compile(traced, backend="eager", fullgraph=True)(x, logsumexp)
+            with self.assertWarnsRegex(UserWarning, msg):
+                actual = compiled(x, logsumexp, joint_graph)
+        self.assertEqual(actual, expected)
+
     def test_flex_attention_backward_score_mod_input_mutation_rejected(self):
         from torch._higher_order_ops.flex_attention import (
             flex_attention as flex_attention_hop,
