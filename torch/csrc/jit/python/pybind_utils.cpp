@@ -1046,22 +1046,17 @@ py::object _get_operation_for_overload_or_packet(
 std::optional<InferredType> detail::_tryToInferTypeImpl(py::handle input) {
 #ifdef USE_DISTRIBUTED
   if (py::isinstance<c10d::ProcessGroup>(input)) {
+    // A FakeScriptObject of a ProcessGroup passes isinstance too. Keep the
+    // wrapper: a trace tells a group that is a graph input from one made in
+    // the graph by the object it is handed. get_process_group() in
+    // c10d/Functional.cpp unwraps it for a kernel.
+    if (py::hasattr(input, "real_obj")) {
+      return InferredType(PyObjectType::get());
+    }
     return InferredType(CapsuleType::get());
   }
   if (py::isinstance<c10d::ReduceOp>(input)) {
     return InferredType(CapsuleType::get());
-  }
-  // During Dynamo tracing with compile-on-one-rank (CooR), opaque reference
-  // types like ProcessGroup are wrapped in FakeScriptObject.  Python-level
-  // isinstance() sees through the wrapper (via CustomClassBaseMeta), but the
-  // C++ py::isinstance above does too -- yet the subsequent pybind11 cast would
-  // fail because FakeScriptObject is not a C++ bound object.  Detect this
-  // case by checking for the wrapped real_obj attribute.
-  if (py::hasattr(input, "real_obj")) {
-    py::object real = input.attr("real_obj");
-    if (py::isinstance<c10d::ProcessGroup>(real)) {
-      return InferredType(CapsuleType::get());
-    }
   }
 #endif
 

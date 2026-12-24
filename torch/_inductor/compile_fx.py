@@ -1780,7 +1780,7 @@ class _InProcessFxCompile(FxCompile):
                     )
                     torch._inductor.debug._inductor_post_to_pre_grad_nodes = (
                         create_mapping_pre_post_grad_nodes(
-                            torch._inductor.debug._pre_grad_graph_id,
+                            torch._inductor.debug._pre_grad_graph_uid,
                             provenance_tracking_json,
                         )
                     )
@@ -3044,9 +3044,7 @@ def compile_fx_forward(
     model_outputs = pytree.arg_tree_leaves(*model_outputs_node.args)
     user_visible_output_idxs: list[int] = []
     context = torch._guards.TracingContext.try_get()
-    fw_metadata = (
-        context.fw_metadata if context is not None and not is_inference else None
-    )
+    fw_metadata = context.fw_metadata if context is not None else None
     fw_out_layout = (
         context.fw_out_layout
         if context is not None and fw_metadata is not None
@@ -3060,7 +3058,7 @@ def compile_fx_forward(
         num_model_outputs = len(model_outputs)
 
         # See Note [User Outputs in the inductor graph]
-        if fw_out_layout is not None:
+        if fw_out_layout is not None and not is_inference:
             original_output_start_index = fw_out_layout.user_outputs().start
             orig_output_end_idx = fw_out_layout.user_outputs().stop
         else:
@@ -3104,6 +3102,7 @@ def compile_fx_forward(
         user_visible_output_idxs.extend(fw_out_layout.intermediate_bases().indices())
         alias_of_output = OutputType.alias_of_intermediate_base_is_user_output
         alias_types = (
+            OutputType.alias_of_input,
             OutputType.alias_of_intermediate,
             OutputType.alias_of_intermediate_save_as_output,
             alias_of_output,
@@ -3259,7 +3258,8 @@ def run_pre_grad_passes(
         payload_fn=lambda: model_.print_readable(
             print_output=False, include_stride=True, include_device=True
         )
-        + f"\n\n # graph id: {id(model_.graph)}",
+        + f"\n\n # graph id: {id(model_.graph)}"
+        + f"\n # graph uid: {torch.fx.traceback._graph_uid(model_.graph)}",
     )
     pre_grad_graphs_log.debug(
         "%s",
@@ -3271,7 +3271,8 @@ def run_pre_grad_passes(
             colored=True,
         ),
     )
-    torch._inductor.debug._pre_grad_graph_id = id(model_.graph)
+    graph_uid = torch.fx.traceback._graph_uid(model_.graph)
+    torch._inductor.debug._pre_grad_graph_uid = graph_uid
 
     if config.effective_provenance_tracking_level() == 1:
         for node in model_.graph.nodes:
@@ -3290,7 +3291,8 @@ def run_pre_grad_passes(
         payload_fn=lambda: model_.print_readable(
             print_output=False, include_stride=True, include_device=True
         )
-        + f"\n\n # graph id: {id(model_.graph)}",
+        + f"\n\n # graph id: {id(model_.graph)}"
+        + f"\n # graph uid: {torch.fx.traceback._graph_uid(model_.graph)}",
     )
     return model_
 
