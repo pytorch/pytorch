@@ -250,7 +250,7 @@ class TestComplexTensorGeneric(TestCase):
         from torch._subclasses.complex_tensor import ComplexTensor
 
         def fn():
-            xc = ComplexTensor(torch.zeros(10)[:2], torch.zeros(10)[:2])
+            xc = ComplexTensor(torch.arange(10.0)[:2], (-torch.arange(10.0))[:2])
             return xc.as_strided_((10,), (1,))
 
         with torch._dynamo.config.patch(use_cpp_fake_tensor=use_cpp_fake_tensor):
@@ -260,7 +260,8 @@ class TestComplexTensorGeneric(TestCase):
         self.assertEqual(result.re.shape, (10,))
         self.assertEqual(result.im.shape, (10,))
         self.assertEqual(result.stride(), (1,))
-        self.assertEqual(result.as_interleaved(), fn().as_interleaved())
+        self.assertEqual(result.re, torch.arange(10.0))
+        self.assertEqual(result.im, -torch.arange(10.0))
 
     def test_as_strided_inplace_error_leaves_components_untouched(self):
         from torch._subclasses.complex_tensor import ComplexTensor
@@ -338,10 +339,13 @@ class TestComplexTensorGeneric(TestCase):
 
         t = torch.randn(4, dtype=torch.complex64)
         x = ComplexTensor.from_interleaved(t)
+        torch._dynamo.utils.counters.clear()
         with torch._dynamo.config.patch(use_cpp_fake_tensor=use_cpp_fake_tensor):
             # No fullgraph: Dynamo graph breaks on a resized out= after fake-running the op.
             result = torch.compile(fn, backend="eager")(x)
 
+        graph_breaks = torch._dynamo.utils.counters["graph_break"]
+        self.assertTrue(any("Shape mismatch with out=" in key for key in graph_breaks))
         self.assertEqual(result.shape, (4,))
         self.assertEqual(result.stride(), (1,))
         self.assertEqual(result.as_interleaved(), torch.fft.fft(t))
