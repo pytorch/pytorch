@@ -6377,6 +6377,48 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             # The ops before and after the split custom op form two graphs.
             self.assertEqual(self.get_manager().new_graph_id().id, 2)
 
+        @config.patch(
+            {
+                "implicit_fallbacks": True,
+                "graph_partition": True,
+                "reorder_for_peak_memory": False,
+                "triton.reorder_for_reducing_graph_partitions": False,
+            }
+        )
+        def test_graph_partition_multi_output_split_by_fusion(self, device):
+            # Fusing `a` with `c` places unsafe_add_one between the getitems of
+            # two_outputs(x). `d` forces `a` to be materialized before that op.
+            @torch.library.custom_op("mylib::two_outputs", mutates_args=())
+            def two_outputs(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                return x * 2, x * 3
+
+            two_outputs.register_fake(lambda x: (x.clone(), x.clone()))
+
+            @torch.library.custom_op(
+                "mylib::unsafe_add_one",
+                mutates_args=(),
+                tags=(torch._C.Tag.cudagraph_unsafe,),
+            )
+            def unsafe_add_one(x: torch.Tensor) -> torch.Tensor:
+                return x + 1
+
+            unsafe_add_one.register_fake(lambda x: torch.empty_like(x))
+
+            def f(x):
+                a = x.sin()
+                d, _ = two_outputs(a)
+                b0, b1 = two_outputs(x)
+                c = x * b0 + unsafe_add_one(x)
+                return a, c, d, b1 + 1
+
+            compiled_f = torch.compile(f, mode="reduce-overhead", fullgraph=True)
+            x = torch.randn(64, device=device)
+
+            _, code = run_and_get_code(compiled_f, x)
+            self.assertEqual(get_num_partitions(code), 2)
+            for _ in range(3):
+                self.assertEqual(f(x), compiled_f(x))
+
         @config.patch(implicit_fallbacks=True)
         @torch._inductor.config.patch("graph_partition", True)
         def test_graph_partition_cross_device_output_custom_op(self, device):

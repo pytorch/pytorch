@@ -7057,6 +7057,9 @@ class Scheduler:
             self.nodes = self.maybe_reorder_for_minimizing_partition(self.nodes)
             self.nodes = self.reorder_for_partition_with_simple_dependency(self.nodes)
 
+        if V.graph.partition_plan.cudagraphs_per_partition:
+            self.nodes = self.place_multi_outputs_after_parent(self.nodes)
+
         self.compute_last_usage()
 
         if torch._inductor.config.test_configs.track_memory_lifecycle:
@@ -13580,6 +13583,37 @@ class Scheduler:
             return reordered_nodes
 
         return nodes
+
+    def place_multi_outputs_after_parent(
+        self, nodes: list[BaseSchedulerNode]
+    ) -> list[BaseSchedulerNode]:
+        """
+        Reorder nodes so that each MultiOutput immediately follows the node that
+        produces its tuple, keeping both in the same graph partition.
+        """
+        children: dict[BaseSchedulerNode, list[BaseSchedulerNode]] = defaultdict(list)
+        moved: OrderedSet[BaseSchedulerNode] = OrderedSet()
+        buf_to_node = {b.get_name(): n for n in nodes for b in n.get_outputs()}
+        for node in nodes:
+            if isinstance(node.node, ir.MultiOutput) and isinstance(
+                packed := node.node.inputs[0], ir.IRNode
+            ):
+                parent = buf_to_node.get(packed.get_name())
+                if parent is not None:
+                    children[parent].append(node)
+                    moved.add(node)
+
+        result: list[BaseSchedulerNode] = []
+
+        def emit(node: BaseSchedulerNode) -> None:
+            result.append(node)
+            for child in children.get(node, ()):
+                emit(child)
+
+        for node in nodes:
+            if node not in moved:
+                emit(node)
+        return result
 
     def reorder_for_partition_with_simple_dependency(
         self, nodes: list[BaseSchedulerNode]
