@@ -2572,6 +2572,13 @@ def safe_expand(r: _SympyT) -> _SympyT:
         return r
 
 
+# sympy doesn't cache free_symbols and axioms can be deep FloorDiv/Mod trees, so
+# recomputing them on every _maybe_evaluate_static call dominates compile time
+@lru_cache(4096)
+def _axiom_free_symbols(axiom: SympyBoolean) -> frozenset[sympy.Symbol]:
+    return frozenset(axiom.free_symbols)
+
+
 class _SymbolInfo(NamedTuple):
     k: sympy.Symbol
     vr: ValueRanges[sympy.Expr] | None
@@ -5489,10 +5496,20 @@ class ShapeEnv:
                 i != len(ex_stride) - 1
                 and ex_stride[i] == ex_size[i + 1] * ex_stride[i + 1]
             )
-            if val in (0, 1) and not contiguous_stride:
+            dynamic_stride = dynamic_strides[i]
+            size_one_dynamic = dynamic_stride == DimDynamic.DYNAMIC and ex_size[i] == 1
+            if size_one_dynamic:
+                out_stride = self.create_unspecified_symbol(
+                    val,
+                    TensorPropertySource(source, TensorProperty.STRIDE, i),
+                    dynamic_dim=DimDynamic.DYNAMIC,
+                    constraint_dim=constraint_strides[i],
+                    symbolic_context=symbolic_context,
+                )
+                self._constrain_range(out_stride, 0, int_oo)
+            elif val in (0, 1) and not contiguous_stride:
                 out_stride = sympy.Integer(val)
             else:
-                dynamic_stride = dynamic_strides[i]
                 if dynamic_stride == DimDynamic.INFER_STRIDE and val in candidates:
                     # Set stride to a candidate only for DimDynamic.INFER_STRIDE
                     out_stride = candidates[val]
@@ -7552,7 +7569,7 @@ class ShapeEnv:
             subst = {}
             expr_free_symbols = expr.free_symbols
             for e in axioms:
-                if e.free_symbols.issubset(expr_free_symbols):
+                if _axiom_free_symbols(e).issubset(expr_free_symbols):
                     subst.update(dict(self.get_implications(self.simplify(e))))
 
             if self._resimplify_floor_div_axioms:
@@ -8148,7 +8165,12 @@ class ShapeEnv:
             if not tgt_bound.issubset(src_bound) and len(tgt.free_symbols) == 1:
                 b = next(iter(tgt.free_symbols))
                 # Try to invert the equality
-                r = try_solve(sympy.Eq(a, tgt), b, floordiv_inequality=False)
+                r = try_solve(
+                    sympy.Eq(a, tgt),
+                    b,
+                    floordiv_inequality=False,
+                    bounds=self.bound_sympy,
+                )
                 if r is not None:
                     self.log.debug(
                         "set_replacement: solve for %s in %s == %s gives %s",
@@ -8401,7 +8423,12 @@ class ShapeEnv:
                 elif trivial_solve(rhs, lhs):
                     self._set_replacement(rhs, self._find(lhs), "trivial_rhs")
                 else:
-                    r = try_solve(expr, free[0], floordiv_inequality=False)
+                    r = try_solve(
+                        expr,
+                        free[0],
+                        floordiv_inequality=False,
+                        bounds=self.bound_sympy,
+                    )
                     if r is not None and all(
                         t.is_integer for t in sympy.preorder_traversal(r[1])
                     ):
@@ -9341,7 +9368,7 @@ class ShapeEnv:
                 # for jagged layout NestedTensors today
                 continue
 
-            r = try_solve(expr, symbol)
+            r = try_solve(expr, symbol, bounds=self.bound_sympy)
 
             if r is None or not (symbol.is_integer and r[1].is_integer):
                 # Range refinement only supports integer symbols for now.

@@ -27,6 +27,7 @@ from .common import (
     _flex_kernel_tuning_options,
     can_skip_boundary_checks,
     configs_within_example_budget,
+    contiguous_last_dim,
     create_indices_fake,
     create_num_blocks_fake_generator,
     freeze_irnodes,
@@ -286,6 +287,11 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
             full_kv_indices,
         ]
     )
+    kv_num_blocks = contiguous_last_dim(kv_num_blocks)
+    kv_indices = contiguous_last_dim(kv_indices)
+    if has_full_blocks:
+        full_kv_num_blocks = contiguous_last_dim(full_kv_num_blocks)
+        full_kv_indices = contiguous_last_dim(full_kv_indices)
     score_mod_other_buffers = maybe_realize(score_mod_other_buffers)
     mask_mod_other_buffers = maybe_realize(mask_mod_other_buffers)
 
