@@ -184,6 +184,25 @@ class TestUtils(TestCase):
         res = utils.same(a, b, fp64_ref=fp64_ref, equal_nan=True)
         self.assertTrue(res)
 
+    def test_chunk_rmse_matches_rmse(self):
+        torch.manual_seed(0)
+        ref = torch.randn(4, 11, dtype=torch.float64)
+        res = torch.randn(4, 11, dtype=torch.bfloat16)
+        expected = torch.sqrt(torch.mean(torch.square(ref - res)))
+        actual = utils.chunk_rmse(ref, res, chunk_size=7)
+        self.assertEqual(actual, expected, atol=1e-6, rtol=1e-6)
+
+    @unittest.skipUnless(torch.xpu.is_available(), "requires XPU")
+    def test_rmse_uses_chunk_rmse_on_xpu(self):
+        torch.manual_seed(0)
+        ref = torch.randn(4, 11, dtype=torch.float64, device="xpu")
+        res = torch.randn(4, 11, dtype=torch.bfloat16, device="xpu")
+        with mock.patch.object(utils, "chunk_rmse", wraps=utils.chunk_rmse) as chunk:
+            actual = utils.rmse(ref, res)
+        chunk.assert_called_once_with(ref, res)
+        expected = torch.sqrt(torch.mean(torch.square(ref - res)))
+        self.assertEqual(actual, expected, atol=1e-6, rtol=1e-6)
+
     def test_same_iou_for_bool_propagates_to_instances(self):
         Instances = type("Instances", (), {})
         ref = Instances()

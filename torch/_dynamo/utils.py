@@ -3772,10 +3772,40 @@ def deepcopy_to_fake_tensor(
         return wrap_fake_exception(lambda: copy.deepcopy(obj))
 
 
+def chunk_rmse(
+    ref: torch.Tensor, res: torch.Tensor, chunk_size: int = 1 << 24
+) -> torch.Tensor:
+    """
+    Calculate root mean squared error in chunks to avoid allocating full-size
+    temporaries for large fp64-promoting tensors. The default chunk_size
+    (2**24 elements) keeps each fp64 temporary around 128 MiB.
+    """
+    if (
+        ref.shape != res.shape
+        or not ref.is_contiguous()
+        or not res.is_contiguous()
+        or torch.promote_types(ref.dtype, res.dtype) != torch.float64
+        or ref.numel() <= chunk_size
+    ):
+        return torch.sqrt(torch.mean(torch.square(ref - res)))
+
+    ref_flat = ref.reshape(-1)
+    res_flat = res.reshape(-1)
+    numel = ref_flat.numel()
+    sum_sq = torch.zeros((), dtype=torch.float64, device=ref.device)
+    for start in range(0, numel, chunk_size):
+        end = min(start + chunk_size, numel)
+        diff = ref_flat[start:end] - res_flat[start:end].to(torch.float64)
+        sum_sq = sum_sq + torch.square(diff).sum()
+    return torch.sqrt(sum_sq / numel)
+
+
 def rmse(ref: torch.Tensor, res: torch.Tensor) -> torch.Tensor:
     """
     Calculate root mean squared error
     """
+    if ref.device.type == "xpu":
+        return chunk_rmse(ref, res)
     return torch.sqrt(torch.mean(torch.square(ref - res)))
 
 
