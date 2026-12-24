@@ -2144,7 +2144,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
         @torch.compile(backend=cnts, fullgraph=True)
         def fn_del(obj, x):
             obj.k = 1
-            del obj.__dict__["k"]
+            del obj.k
             return x + 1 if "k" in obj.__dict__ else x + 2
 
         x = torch.zeros(1)
