@@ -2608,24 +2608,41 @@ def force_save_fw_mutated_input_readers(joint_module: fx.GraphModule) -> None:
         )
 
 
+def _draws_from_rng_state(node: fx.Node) -> bool:
+    # philox_rand takes its seed and offset as inputs, so it is safe to rerun.
+    if (
+        node.op != "call_function"
+        or node.target is torch.ops.rngprims.philox_rand.default
+    ):
+        return False
+    if is_rng_op(node) or node.target is torch._prims.rng_prims.run_dtensor_rng_op:
+        return True
+    # A higher-order op such as invoke_subgraph draws if a subgraph it runs does.
+    owning_mod = node.graph.owning_module
+    return any(
+        isinstance(arg, fx.Node)
+        and arg.op == "get_attr"
+        and isinstance(sub := getattr(owning_mod, arg.target, None), fx.GraphModule)
+        and any(_draws_from_rng_state(n) for n in sub.graph.nodes)
+        for arg in pytree.tree_leaves((node.args, node.kwargs))
+    )
+
+
 def force_save_rng_ops(joint_module: fx.GraphModule) -> None:
-    # A forward RNG op draws from the generator's live state, so a copy in the
-    # backward would draw different values. Save its results, and keep it in the
-    # forward even if only the backward reads them. functionalize_rng_ops replays
-    # AC-tagged ones from a saved state, and philox_rand takes its seed and offset
-    # as inputs, so both stay recomputable.
+    # A forward op that draws from the generator's live state would draw different
+    # values if the backward reran it. Save its results, and keep it in the forward
+    # even if only the backward reads them. AC-tagged ops are left to the checkpoint
+    # policy; functionalize_rng_ops replays the RNG ops among them that end up in
+    # both graphs.
     for node in joint_module.graph.nodes:
         if (
-            node.op != "call_function"
-            or not is_rng_op(node)
-            or node.target is torch.ops.rngprims.philox_rand.default
-            or must_recompute(node)
-            or not _has_tag_is_forward(node)
+            _has_tag_is_forward(node)
+            and not must_recompute(node)
+            and _draws_from_rng_state(node)
         ):
-            continue
-        for result in _tensor_results(node):
-            result.meta["recompute"] = CheckpointPolicy.MUST_SAVE
-            result.meta["reads_rng_state"] = True
+            for result in _tensor_results(node):
+                result.meta["recompute"] = CheckpointPolicy.MUST_SAVE
+                result.meta["reads_rng_state"] = True
 
 
 def _reads_fw_state(node: fx.Node) -> bool:
@@ -4493,7 +4510,8 @@ def min_cut_rematerialization_partition(
         force_save_collectives(joint_module)
 
     force_save_effectful_ops(joint_module)
-    force_save_rng_ops(joint_module)
+    if not config.unsafe_allow_recompute_of_rng_ops:
+        force_save_rng_ops(joint_module)
     force_save_bw_mutation_src(joint_module)
     if not config.unsafe_allow_recompute_of_mutated_input_reads:
         force_save_fw_mutated_input_readers(joint_module)
