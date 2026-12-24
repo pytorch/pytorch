@@ -261,11 +261,115 @@ class Vectorized<float> {
   Vectorized<float> acos() const {
     return Vectorized<float>(Sleef_acosf16_u10(values));
   }
-  // Sleef acoshf/sinhf/coshf overflow for large float inputs where the scalar
-  // C library returns finite results, because Sleef uses float-range
-  // intermediates internally while the scalar C library uses double precision.
+  // Division-free Lookup8 float32 acoshf (<= 1 ULP, zero overflow up to
+  // FLT_MAX via x >= 8192.0f bypass, no Sleef dependency, zero static data).
   Vectorized<float> acosh() const {
-    return map(std::acosh);
+    constexpr float kNear1K0 = -8.333330938e-02f;
+    constexpr float kNear1K1 = +1.874933414e-02f;
+    constexpr float kNear1K2 = -5.574177088e-03f;
+    constexpr float kNear1K3 = +1.871471798e-03f;
+    constexpr float kNear1K4 = -6.323617376e-04f;
+    constexpr float kNear1K5 = +1.758860576e-04f;
+    constexpr float kNear1K6 = -2.698452633e-05f;
+    constexpr float kLut8C3 = +3.333323002e-01f;
+    constexpr float kLut8C4 = -2.505171597e-01f;
+    constexpr float kLut8C5 = +2.007917911e-01f;
+    constexpr float kLn2Hi = 0.693145751953125f;
+    constexpr float kLn2Lo = 1.428606765330187045e-6f;
+
+    const __m512 x = values;
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 two = _mm512_set1_ps(2.0f);
+    const __m512 m_one = _mm512_set1_ps(-1.0f);
+
+    const __mmask16 is_near = _mm512_cmp_ps_mask(x, two, _CMP_LT_OQ);
+    const __mmask16 is_large =
+        _mm512_cmp_ps_mask(x, _mm512_set1_ps(8192.0f), _CMP_GE_OQ);
+
+    const __m512 t = _mm512_sub_ps(x, one);
+    const __m512 a = _mm512_add_ps(t, t);
+    const __m512 r = _mm512_fmadd_ps(x, x, m_one);
+    const __m512 sqrt_arg = _mm512_mask_blend_ps(is_near, r, a);
+
+    const __m512 u = _mm512_sqrt_ps(sqrt_arg);
+    const __m512 h0 =
+        _mm512_mul_ps(_mm512_set1_ps(0.5f), _mm512_rsqrt14_ps(a));
+
+    const __m512 t2 = _mm512_mul_ps(t, t);
+    __m512 pe =
+        _mm512_fmadd_ps(_mm512_set1_ps(kNear1K6), t2, _mm512_set1_ps(kNear1K4));
+    __m512 po =
+        _mm512_fmadd_ps(_mm512_set1_ps(kNear1K5), t2, _mm512_set1_ps(kNear1K3));
+    pe = _mm512_fmadd_ps(pe, t2, _mm512_set1_ps(kNear1K2));
+    po = _mm512_fmadd_ps(po, t2, _mm512_set1_ps(kNear1K1));
+    pe = _mm512_fmadd_ps(pe, t2, _mm512_set1_ps(kNear1K0));
+    const __m512 qn = _mm512_fmadd_ps(po, t, pe);
+
+    const __m512 ru = _mm512_fnmadd_ps(u, u, a);
+    const __m512 ut = _mm512_mul_ps(u, t);
+    const __m512 res_near =
+        _mm512_add_ps(u, _mm512_fmadd_ps(ut, qn, _mm512_mul_ps(h0, ru)));
+
+    const __m512 arg_log = _mm512_mask_blend_ps(is_large, _mm512_add_ps(x, u), x);
+    const __m512i ai = _mm512_castps_si512(arg_log);
+    const __m512i e_raw =
+        _mm512_sub_epi32(_mm512_srli_epi32(ai, 23), _mm512_set1_epi32(127));
+    const __m512i e_int =
+        _mm512_mask_add_epi32(e_raw, is_large, e_raw, _mm512_set1_epi32(1));
+    const __m512 ef = _mm512_cvtepi32_ps(e_int);
+
+    const __m512i idx = _mm512_srli_epi32(ai, 20);
+    const __m512i mi = _mm512_or_si512(
+        _mm512_and_si512(ai, _mm512_set1_epi32(0x007fffff)),
+        _mm512_set1_epi32(0x3f800000));
+    const __m512 m = _mm512_castsi512_ps(mi);
+
+    const __m512 t_invc = _mm512_setr_ps(
+        9.411764741e-01f, 8.421052694e-01f, 7.619047761e-01f, 6.956521869e-01f,
+        6.399999857e-01f, 5.925925970e-01f, 5.517241359e-01f, 5.161290169e-01f,
+        9.411764741e-01f, 8.421052694e-01f, 7.619047761e-01f, 6.956521869e-01f,
+        6.399999857e-01f, 5.925925970e-01f, 5.517241359e-01f, 5.161290169e-01f);
+    const __m512 t_hi = _mm512_setr_ps(
+        +6.060791016e-02f, +1.718750000e-01f, +2.719116211e-01f, +3.629150391e-01f,
+        +4.462890625e-01f, +5.232543945e-01f, +5.947265625e-01f, +6.613769531e-01f,
+        +6.060791016e-02f, +1.718750000e-01f, +2.719116211e-01f, +3.629150391e-01f,
+        +4.462890625e-01f, +5.232543945e-01f, +5.947265625e-01f, +6.613769531e-01f);
+    const __m512 t_lo = _mm512_setr_ps(
+        +1.670793426e-05f, -2.475052315e-05f, +2.207576290e-05f, -9.563999811e-06f,
+        -1.937519755e-06f, -6.258217127e-06f, -1.945102849e-05f, +2.155892253e-05f,
+        +1.670793426e-05f, -2.475052315e-05f, +2.207576290e-05f, -9.563999811e-06f,
+        -1.937519755e-06f, -6.258217127e-06f, -1.945102849e-05f, +2.155892253e-05f);
+
+    const __m512 invc = _mm512_permutexvar_ps(idx, t_invc);
+    const __m512 l_hi = _mm512_permutexvar_ps(idx, t_hi);
+    const __m512 l_lo = _mm512_permutexvar_ps(idx, t_lo);
+
+    const __m512 z = _mm512_fmadd_ps(m, invc, m_one);
+    const __m512 z2 = _mm512_mul_ps(z, z);
+    __m512 q =
+        _mm512_fmadd_ps(_mm512_set1_ps(kLut8C5), z, _mm512_set1_ps(kLut8C4));
+    q = _mm512_fmadd_ps(q, z, _mm512_set1_ps(kLut8C3));
+    q = _mm512_fmadd_ps(q, z, _mm512_set1_ps(-0.5f));
+
+    const __m512 lo = _mm512_fmadd_ps(
+        z2, q, _mm512_fmadd_ps(ef, _mm512_set1_ps(kLn2Lo), l_lo));
+    const __m512 hi = _mm512_fmadd_ps(ef, _mm512_set1_ps(kLn2Hi), l_hi);
+    const __m512 res_gen = _mm512_add_ps(hi, _mm512_add_ps(z, lo));
+
+    __m512 res = _mm512_mask_blend_ps(is_near, res_gen, res_near);
+
+    const __m512i xi = _mm512_castps_si512(x);
+    const __mmask16 is_one =
+        _mm512_cmpeq_epi32_mask(xi, _mm512_set1_epi32(0x3f800000));
+    const __mmask16 is_inf =
+        _mm512_cmpeq_epi32_mask(xi, _mm512_set1_epi32(0x7f800000));
+    const __mmask16 is_bad = _mm512_cmp_ps_mask(x, one, _CMP_NGE_UQ);
+
+    res = _mm512_mask_blend_ps(is_one, res, _mm512_setzero_ps());
+    res = _mm512_mask_blend_ps(is_inf, res, x);
+    res = _mm512_mask_blend_ps(
+        is_bad, res, _mm512_set1_ps(std::numeric_limits<float>::quiet_NaN()));
+    return Vectorized<float>(res);
   }
   Vectorized<float> asin() const {
     return Vectorized<float>(Sleef_asinf16_u10(values));
