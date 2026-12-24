@@ -234,7 +234,7 @@ def parse_profile_event_list(
             continue
 
         category = "unknown"
-        if ev.key.startswith("triton_"):
+        if ev.key.startswith(("triton_", "gluon_")):
             if ev.key.startswith("triton_poi"):
                 category = "triton_pointwise"
             elif ev.key.startswith("triton_red"):

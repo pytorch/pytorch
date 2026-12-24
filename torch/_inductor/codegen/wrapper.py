@@ -5294,6 +5294,11 @@ class PythonWrapperCodegen(CodeGen):
             TMADescriptorArg,
         )
 
+        # CTA clusters are only supported for templates.
+        config_dicts = [config_to_dict(cfg) for cfg in configs]
+        for config_dict in config_dicts:
+            config_dict.pop("num_ctas", None)
+
         original_name = kernel.__name__
         signature: list[KernelArgType] = []
         constants: dict[str, Any] = {}
@@ -5504,12 +5509,14 @@ class PythonWrapperCodegen(CodeGen):
                     f"expected non-empty grids matching configs, got {len(grids)} grids and {len(configs)} configs"
                 )
             precomputed_grids = []
-            for grid, cfg in sorted(
-                zip(grids, configs), key=lambda x: len(x[1].kwargs), reverse=True
+            for grid, _, config_dict in sorted(
+                zip(grids, configs, config_dicts),
+                key=lambda x: len(x[1].kwargs),
+                reverse=True,
             ):
                 precomputed_grids.append(
                     {
-                        "config": config_to_dict(cfg),
+                        "config": config_dict,
                         "python": [*map(pexpr, grid)],
                         "cpp": [*map(cexpr, grid)],
                         "python_slow": [*map(pexpr, grid)],
@@ -5588,7 +5595,7 @@ class PythonWrapperCodegen(CodeGen):
         compile_wrapper.splice(
             f"""
             @triton_heuristics.user_autotune(
-                configs={[*map(config_to_dict, configs)]!r},
+                configs={config_dicts!r},
                 inductor_meta={inductor_meta!r},
                 triton_meta={triton_meta!r},
                 filename=__file__,

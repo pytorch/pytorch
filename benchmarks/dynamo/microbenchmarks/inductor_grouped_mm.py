@@ -422,9 +422,11 @@ def _proton_profile_gluon(
             backend="instrumentation",
             mode=proton.mode.Default(**mode_kwargs),
         )
-        _, code = run_and_get_code(compiled, A, Bt, offs)
-        torch.cuda.synchronize()
-        proton.finalize(session, output_format=output_format)
+        try:
+            _, code = run_and_get_code(compiled, A, Bt, offs)
+            torch.cuda.synchronize()
+        finally:
+            proton.finalize(session, output_format=output_format)
     if not _config_matches_source(pinned, "\n".join(code)):
         raise RuntimeError(f"the profiled kernel is not the pinned config {pinned}")
 
@@ -704,7 +706,7 @@ def benchmark_grouped_mm(
                         A,
                         Bt,
                         offs,
-                        proton_out,
+                        f"{proton_out}_G{G}_M{M}_N{N}_K{K}",
                         proton_buffer_type,
                         proton_buffer_size,
                         proton_sample_warps,
@@ -864,9 +866,9 @@ if __name__ == "__main__":
         type=str,
         default=None,
         help=(
-            "Path prefix for a Proton instrumentation profile of the Gluon "
-            "kernel, compiled again with Proton scopes after the Gluon "
-            "backend is timed. Needs the gluon backend."
+            "Path prefix for the Proton instrumentation profiles of the Gluon "
+            "kernel, one per shape, compiled again with Proton scopes after "
+            "the Gluon backend is timed. Needs the gluon backend."
         ),
     )
     parser.add_argument(

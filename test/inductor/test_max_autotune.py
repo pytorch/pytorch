@@ -9759,6 +9759,43 @@ class TestTensorDescriptorCompatibility(TestCase):
             # 2 <= s0, s1 <= 1024 bounds s0*s1 by 2**20, well inside int32.
             self.assertTrue(checker.are_block_parameters_compatible(block_params))
 
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    def test_gluon_grouped_mm_ragged_rows_limit(self):
+        from torch._inductor.ir import InputBuffer
+        from torch._inductor.kernel.mm_grouped import can_use_gluon_kernel
+        from torch._inductor.sizevars import SizeVarAllocator
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        def can_use(a_size, a_stride, b_size, b_stride, device="cuda"):
+            def buffer(name, size, stride):
+                layout = FixedLayout(torch.device(device), torch.bfloat16, size, stride)
+                return InputBuffer(name=name, layout=layout)
+
+            a, b = buffer("a", a_size, a_stride), buffer("b", b_size, b_stride)
+            offs = mock.Mock() if len(a_size) == 2 or len(b_size) == 2 else None
+            with (
+                V.set_graph_handler(mock.Mock(sizevars=SizeVarAllocator(ShapeEnv()))),
+                mock.patch("torch.cuda.is_available", return_value=True),
+                mock.patch("torch.cuda.get_device_capability", return_value=(10, 0)),
+                mock.patch.object(torch.version, "hip", None),
+            ):
+                return can_use_gluon_kernel(a, b, offs, None, None)
+
+        limit = 1 << 30
+        for rows in (limit, limit + 1):
+            fits = rows <= limit
+            # 2d/3d: M is ragged.
+            self.assertEqual(can_use([rows, 8], [8, 1], [1, 8, 8], [64, 8, 1]), fits)
+            # 2d/2d: K is ragged only when it is the outer dimension of both.
+            self.assertEqual(can_use([8, rows], [1, 8], [rows, 8], [8, 1]), fits)
+            self.assertTrue(can_use([8, rows], [rows, 1], [rows, 8], [8, 1]))
+            # 3d/3d has no ragged dimension.
+            b_stride = [64, 8, 1]
+            self.assertTrue(
+                can_use([1, rows, 8], [8 * rows, 8, 1], [1, 8, 8], b_stride)
+            )
+        self.assertFalse(can_use([8, 8], [8, 1], [1, 8, 8], [64, 8, 1], "xpu"))
+
 
 def simple_fn():
     return 42
