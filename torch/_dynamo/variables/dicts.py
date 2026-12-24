@@ -55,6 +55,7 @@ from ..source import (
     is_from_local_source,
     TypeDictSource,
 )
+from ..types import FrameAction, FrameExecStrategy
 from ..utils import (
     _item_debug_repr,
     check_positional,
@@ -131,7 +132,7 @@ def _get_literal_key(key: VariableTracker) -> Any:
 
 
 def _contains_nan(value: Any, seen: set[int] | None = None) -> bool:
-    if type(value) in (list, tuple, frozenset, dict, slice):
+    if type(value) in (list, frozenset, dict, slice) or issubclass(type(value), tuple):
         if seen is None:
             seen = set()
         if id(value) in seen:
@@ -144,6 +145,8 @@ def _contains_nan(value: Any, seen: set[int] | None = None) -> bool:
             )
         if type(value) is slice:
             value = (value.start, value.stop, value.step)
+        elif issubclass(type(value), tuple):
+            value = tuple.__iter__(value)
         return any(_contains_nan(item, seen) for item in value)
     return type(value) in (float, complex) and value != value
 
@@ -1750,6 +1753,9 @@ class FrozenDictVariable(VariableTracker):
         super().__init__(**kwargs)
         if tx.output.frozendict_members is None:
             tx.output.frozendict_members = set()
+            for probe in tx.output.pending_nan_hashes or ():
+                _guard_nan_key(probe)
+            tx.output.pending_nan_hashes = None
         local_values: set[VariableTracker] = set()
         for key, value in items.items():
             value = value.unwrap()
@@ -1769,8 +1775,6 @@ class FrozenDictVariable(VariableTracker):
             elif isinstance(value, (variables.LazyConstantVariable, ConstantVariable)):
                 if value.source is None:
                     local_values.add(value)
-                # Composite hashes (e.g. slices) can bypass the member's hash slot.
-                _guard_nan_key(value)
                 continue
             elif isinstance(
                 value,
@@ -1784,6 +1788,28 @@ class FrozenDictVariable(VariableTracker):
             self.unsupported("frozendict value")
         self.check_constants(tx, local_values)
         self.items = items
+
+    @staticmethod
+    def has_member(
+        tx: "InstructionTranslatorBase", items: Iterable[VariableTracker]
+    ) -> bool:
+        members = tx.output.frozendict_members
+        return members is not None and any(
+            (item.source or item) in members for item in items
+        )
+
+    @staticmethod
+    def guard_nan_hash(tx: "InstructionTranslatorBase", key: VariableTracker) -> None:
+        # A probe can be hashed before a frozen member is inserted. Defer its
+        # identity guard so ordinary set lookups still reuse graphs across NaNs.
+        if not torch._has_frozendict or key.source is None:
+            return
+        if tx.output.frozendict_members is not None:
+            _guard_nan_key(key)
+        else:
+            if tx.output.pending_nan_hashes is None:
+                tx.output.pending_nan_hashes = set()
+            tx.output.pending_nan_hashes.add(key)
 
     @staticmethod
     def guard_nan_search(
@@ -1801,9 +1827,10 @@ class FrozenDictVariable(VariableTracker):
             return
         operands: list[VariableTracker] = []
         VariableTracker.visit(operands.append, (sequence, probe))
-        if any((item.source or item) in members for item in operands):
+        if FrozenDictVariable.has_member(tx, operands):
             for item in operands:
-                _guard_nan_key(item)
+                if isinstance(item, ConstantVariable):
+                    _guard_nan_key(item)
 
     @staticmethod
     def check_tensor_alias(
@@ -1825,6 +1852,33 @@ class FrozenDictVariable(VariableTracker):
             preserve_skip_frame_after_inline=True,
             apply_to_code=False,
         )
+
+    @classmethod
+    def unsupported_iterable(cls, kind: type, context: str) -> NoReturn:
+        # Builtin iteration needs no Python frame. Keep unrelated children compilable.
+        if any(
+            kind is t
+            for t in (
+                range,
+                set,
+                frozenset,
+                collections.deque,
+                collections.OrderedDict,
+                dict_values,
+                dict_items,
+                type(iter([])),
+                type(iter(())),
+            )
+        ):
+            cls.unsupported(context)
+        # Even inspecting a user iterator's frame can trigger __class__.
+        try:
+            cls.unsupported(context)
+        except Unsupported as exc:
+            exc.frame_exec_strategy = FrameExecStrategy(
+                FrameAction.SKIP, FrameAction.SKIP
+            )
+            raise
 
     @staticmethod
     def check_key(key: VariableTracker) -> None:
@@ -1866,7 +1920,18 @@ class FrozenDictVariable(VariableTracker):
         check_positional(tx, "frozendict", len(args), 0, 1)
         storage = ConstDictVariable({}, mutation_type=ValueMutationNew())
         if args:
-            other = args[0].realize()
+            other = args[0]
+            if type(other) is variables.LazyVariableTracker and not other.is_realized():
+                kind = other.peek_type()
+                # Wrapping a dict can inspect or hash a key before check_key runs.
+                if kind is dict and any(
+                    type(k) is not str and type(k) is not int
+                    for k in other.peek_value()
+                ):
+                    cls.unsupported("frozendict key")
+                if not any(kind is t for t in (dict, list, tuple, torch._frozendict)):
+                    cls.unsupported_iterable(kind, "frozendict iterable")
+            other = other.realize()
             sequences = (variables.ListVariable, variables.TupleVariable)
             iterators = (
                 variables.ListIteratorVariable,
@@ -1886,6 +1951,13 @@ class FrozenDictVariable(VariableTracker):
             ):
                 # Validate each key before a strict zip can raise on a later pair.
                 for pair in lazily_unpack(tx, other):
+                    if (
+                        type(pair) is variables.LazyVariableTracker
+                        and not pair.is_realized()
+                        and pair.peek_type() is not list
+                        and pair.peek_type() is not tuple
+                    ):
+                        cls.unsupported("frozendict pair")
                     pair = pair.realize()
                     if not istype(pair, sequences) or len(pair.items) != 2:
                         cls.unsupported("frozendict pair")
@@ -2112,6 +2184,9 @@ class MappingProxyVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if isinstance(self.dv_dict, FrozenDictVariable):
+            # Proxy methods validate their own arguments before delegation.
+            FrozenDictVariable.unsupported("frozendict proxy method")
         return self.dv_dict.call_method(tx, name, args, kwargs)
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
