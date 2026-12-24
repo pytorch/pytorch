@@ -1080,6 +1080,10 @@ class TestFunctionalDifferentials(MultiThreadedTestCase):
 
 class TestFunctionalDifferentialsWithCompileDevice(DistributedTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    # @with_comms strips the device index before calling each test, so
+    # device=device uses the current device selected by create_pg for this rank.
+
     # ============================================================
     # torch.compile Integration Tests
     # ============================================================
