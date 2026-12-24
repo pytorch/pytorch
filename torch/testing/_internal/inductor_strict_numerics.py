@@ -10,9 +10,10 @@ from torch.utils._pytree import tree_leaves
 def assert_strict_equal(
     actual: Any, expected: Any, *, check_device: bool = False
 ) -> None:
-    """Require equal structure, dtypes, shapes, NaN positions and exact values.
+    """Require equal nesting, dtypes, shapes, NaN positions and exact values.
 
-    All NaNs compare equal and -0 equals +0.
+    All NaNs compare equal and -0 equals +0. Sequence and mapping types are not
+    compared (a list matches a tuple), and devices only with `check_device`.
     """
     torch.testing.assert_close(
         actual,
