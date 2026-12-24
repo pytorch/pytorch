@@ -149,11 +149,18 @@ Tensor& _sobol_engine_scramble_(Tensor& sobolstate, const Tensor& ltm, int64_t d
       int64_t vdj = ss_a[d][j], l = 1, t2 = 0;
       for (int64_t p = MAXBIT - 1; p >= 0; --p) {
         int64_t lsmdp = ltm_d_a[d][p];
-        int64_t t1 = 0;
-        for (const auto k : c10::irange(MAXBIT)) {
-          t1 += (bitsubseq(lsmdp, k, 1) * bitsubseq(vdj, k, 1));
-        }
-        t1 = t1 % 2;
+        uint64_t prod = static_cast<uint64_t>(lsmdp & vdj);
+#if defined(__GNUC__) || defined(__clang__)
+        int64_t t1 = __builtin_popcountll(prod) & 1;
+#else
+        prod ^= prod >> 32;
+        prod ^= prod >> 16;
+        prod ^= prod >> 8;
+        prod ^= prod >> 4;
+        prod ^= prod >> 2;
+        prod ^= prod >> 1;
+        int64_t t1 = static_cast<int64_t>(prod & 1);
+#endif
         t2 = t2 + t1 * l;
         l = l << 1;
       }
