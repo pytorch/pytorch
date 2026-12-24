@@ -10,6 +10,7 @@
 #include <ATen/native/mps/kernels/LinearAlgebra.h>
 #include <ATen/native/mps/operations/GemmHeuristics.h>
 #include <ATen/native/mps/operations/MatmulUtils.h>
+#include <ATen/record_function.h>
 #include <utility>
 
 #include <fmt/format.h>
@@ -176,6 +177,10 @@ void encode_gemv_launch(const GemvLaunch& launch,
                         const Tensor& bias,
                         const Scalar& alpha,
                         const Scalar& beta) {
+  std::optional<at::RecordFunction> record;
+  if (auto callbacks = at::getStepCallbacksUnlessEmptyInline(at::RecordScope::FUNCTION)) {
+    record.emplace(std::move(*callbacks)).before(launch.kernel);
+  }
   const std::array<float, 2> alpha_beta = {static_cast<float>(alpha.toDouble()), static_cast<float>(beta.toDouble())};
   auto stream = getCurrentMPSStream();
   dispatch_sync_with_rethrow(stream->queue(), ^() {
@@ -266,20 +271,29 @@ bool dispatch_gemv_rows(const Tensor& A,
                         const ResolvedMatrix& matrix,
                         const Scalar& alpha,
                         const Scalar& beta,
-                        GemmEpilogue epi) {
+                        GemmEpilogue epi,
+                        const GemvPolicy& policy) {
   using namespace std::string_view_literals;
 
   const bool has_bias = epi == GemmEpilogue::Bias;
   TORCH_INTERNAL_ASSERT(!has_bias || bias.has_value());
   const auto dt = out.scalar_type();
   const auto rows = A.size(0), K = A.size(1), N = out.size(1);
-  const int nsimd = K >= gemv_tuning(dt, true).rows_sk_min_k ? kGemvRowsSimdgroups : 1;
-  auto kernel = fmt::format("gemv_rows_{}_{}_{}_{}",
-                            scalarToMetalTypeString(dt),
-                            nsimd,
-                            std::bit_ceil(static_cast<uint64_t>(rows)),
-                            has_bias ? "ab"sv : "none"sv);
-  const auto launch = prepare_gemv_launch(std::move(kernel), nsimd, N, kGemvRowsCols);
+  const auto tile = policy.pick_rows(dt, N, K, matrix.transposed);
+  if (!tile) {
+    return false;
+  }
+  const auto epilogue = has_bias ? "ab"sv : "none"sv;
+  const auto rn = std::bit_ceil(static_cast<uint64_t>(rows));
+  const auto type = scalarToMetalTypeString(dt);
+  std::string kernel;
+  if (matrix.transposed) {
+    kernel = fmt::format("gemv_rows_{}_{}_{}_{}", type, tile->nsimd, rn, epilogue);
+  } else {
+    const auto kq = c10::metal::simdgroup_size * kGemvWideLoadBytes / (tile->cols * out.itemsize());
+    kernel = fmt::format("gemv_t2d_{}_{}_{}_{}_r{}", type, tile->nsimd, kq, epilogue, rn);
+  }
+  const auto launch = prepare_gemv_launch(std::move(kernel), tile->nsimd, N, tile->cols);
   if (!launch) {
     return false;
   }
@@ -287,6 +301,7 @@ bool dispatch_gemv_rows(const Tensor& A,
   const GemvDims dims{.n = N,
                       .K = K,
                       .ld = matrix.ld,
+                      .xs = A.stride(1),
                       .bias_r = has_bias ? expanded_bias.stride(0) : 0,
                       .bias_c = has_bias ? expanded_bias.stride(1) : 0,
                       .rows = rows,
@@ -298,7 +313,7 @@ bool dispatch_gemv_rows(const Tensor& A,
 
 // GEMV gate for mm/addmm: dispatch when out is rank-1 (M==1 xor N==1) and
 // unit-stride along its length, or when 2 to kGemvRowsMax rows multiply a
-// column-major B, otherwise return false to fall back. A=(M,K), B=(K,N).
+// suitably aligned B. A=(M,K), B=(K,N).
 bool try_mps_gemv(const Tensor& A,
                   const Tensor& B,
                   const Tensor& out,
@@ -307,7 +322,7 @@ bool try_mps_gemv(const Tensor& A,
                   const Scalar& beta,
                   GemmEpilogue epi) {
   const auto dtype = out.scalar_type();
-  if (dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16) {
+  if (!supportedFloatingType(dtype)) {
     return false;
   }
   const auto M = A.size(0);
@@ -331,12 +346,13 @@ bool try_mps_gemv(const Tensor& A,
   const bool k_fits = K <= std::numeric_limits<int32_t>::max() - kGemvMaxKOvershoot;
   const bool bias_fits = !bias.has_value() || offsetsFitIn<int32_t>(*bias);
   const bool idx64 = !(k_fits && bias_fits && offsetsFitIn<int32_t>(A, B, out));
+  const auto policy = GemvPolicy::current();
   if (few_rows) {
-    const bool b_aligned = matrix.transposed && wide_load_aligned(dtype, matrix.ld | matrix.tensor.storage_offset());
+    const bool b_aligned = matrix.stride == 1 && wide_load_aligned(dtype, matrix.ld | matrix.tensor.storage_offset());
     const bool a_aligned = A.stride(1) == 1 && wide_load_aligned(dtype, A.stride(0) | A.storage_offset());
-    return b_aligned && a_aligned && !idx64 && dispatch_gemv_rows(A, out, bias, matrix, alpha, beta, epi);
+    return b_aligned && (!matrix.transposed || a_aligned) && !idx64 &&
+        dispatch_gemv_rows(A, out, bias, matrix, alpha, beta, epi, policy);
   }
-  const GemvPolicy policy = GemvPolicy::current();
   return dispatch_gemv(A, B, out, bias, matrix, alpha, beta, epi, policy, m_is_one, outlen, idx64);
 }
 
