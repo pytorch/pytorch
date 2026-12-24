@@ -645,6 +645,9 @@ def _cast(value, device_type: str, dtype: _dtype):
         }
     elif isinstance(value, collections.abc.Iterable):
         iterable = (_cast(v, device_type, dtype) for v in value)
+        if isinstance(value, tuple) and hasattr(value, "_fields"):
+            # namedtuple constructors take one argument per field
+            return type(value)(*iterable)
         if isinstance(value, (list, tuple)):
             return type(value)(iterable)
         else:
