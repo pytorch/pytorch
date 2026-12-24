@@ -686,6 +686,15 @@ def _arithmetic_opmath(p, x, y):
 
 STRICT_CASES += [
     Case(
+        "xlogy_scalar_log",
+        # tl_math.log and libdevice.log round log(2.7296853065490723) differently.
+        lambda p, x: torch.xlogy(x, 2.7296853065490723),
+        lambda p: (torch.linspace(-10, 10, 1024, dtype=p.dtype, device=p.device),),
+        dtypes=(torch.float32,),
+        grid={"numerics": STRICT_MODES},
+        check={"code": ("libdevice.log(",), "not_code": ("tl_math.log(",)},
+    ),
+    Case(
         "quotient_specials",
         _quotient,
         _quotient_inputs,
@@ -2312,7 +2321,6 @@ BACKWARD_OPS = [op for op in POINTWISE_OPS if op.supports_autograd]
 # (op_id, dtype_label) pairs that must still differ from eager.
 POINTWISE_XFAIL = frozenset(
     {
-        ("xlogy", "float32"),
         ("float_power", "bfloat16"),
         ("float_power", "float16"),
         ("float_power", "float32"),
