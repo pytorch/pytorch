@@ -48,6 +48,7 @@ from torch._prims_common import (
     type_to_dtype,
 )
 from torch._refs import (
+    logaddexp2 as decomp_logaddexp2,
     native_layer_norm as decomp_native_layer_norm,
     roll as decomp_roll,
 )
@@ -151,6 +152,7 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten.threshold.default,
     aten.hardswish_backward.default,
     aten.mish_backward.default,
+    aten.logaddexp2.default,
     aten.sigmoid_backward.default,
     aten.silu_backward.default,
     aten.softplus.default,
@@ -650,6 +652,13 @@ def softplus(
     zero = torch.zeros((), dtype=a.dtype, device=a.device)
     result = torch.addcdiv(zero, torch.log1p(torch.exp(scaled)), divisor)
     return torch.where(scaled > threshold, a, result)
+
+
+@register_decomposition(aten.logaddexp2.default)
+def logaddexp2(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    if any(is_strict_cuda_triton(t.device) for t in (a, b)):
+        return NotImplemented  # strict numerics lowers it in opmath
+    return decomp_logaddexp2(a, b)
 
 
 @register_decomposition(aten.gelu_backward.default)
