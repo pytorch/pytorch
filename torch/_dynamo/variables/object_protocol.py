@@ -549,7 +549,7 @@ def pymapping_size(
     if obj.tp_as_sequence.sq_length is not None:
         raise_type_error(tx, f"{obj.python_type_name()} is not a mapping")
 
-    raise_type_error(tx, f"object of type {obj.python_type_name()} has no len()")
+    raise_type_error(tx, f"object of type '{obj.python_type_name()}' has no len()")
 
 
 def generic_size(
