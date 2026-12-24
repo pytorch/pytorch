@@ -1,4 +1,5 @@
 import operator
+from contextlib import nullcontext
 from functools import reduce
 from typing import cast
 
@@ -7,7 +8,7 @@ import torch.distributed._functional_collectives as funcol
 import torch.distributed.tensor._api as dtensor
 from torch._logging import LazyString
 from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
-from torch.distributed.tensor._op_schema import OpSchema, OutputSharding
+from torch.distributed.tensor._op_schema import OpInfo, OpSchema, OutputSharding
 from torch.distributed.tensor._redistribute import redistribute_local_tensor
 from torch.distributed.tensor._utils import (
     _format_implicit_redistribution_msg,
@@ -18,9 +19,10 @@ from torch.distributed.tensor.placement_types import (
     _StridedShard,
     Partial,
     Placement,
-    Replicate,
     Shard,
 )
+from torch.fx.experimental.symbolic_shapes import guard_or_false
+from torch.utils._debug_mode import get_active_debug_mode
 
 
 # Mapping from argmin/argmax ops to their corresponding value ops (min/max)
@@ -44,20 +46,22 @@ def _get_output_sharding(
     op_call: torch._ops.OpOverload,
     args: tuple[object, ...],
     kwargs: dict[str, object],
-) -> OutputSharding:
-    """Get the output sharding for the given op."""
+) -> tuple[OutputSharding, OpInfo]:
+    """Get the output sharding and unwrapped arguments for the given op."""
     op_info = dtensor.DTensor._op_dispatcher.unwrap_to_op_info(op_call, args, kwargs)
     dtensor.DTensor._op_dispatcher.sharding_propagator.propagate(op_info)
     output_sharding = op_info.output_sharding
     if output_sharding is None:
         raise AssertionError("output sharding should not be None")
-    return output_sharding
+    return output_sharding, op_info
 
 
 def _prep_arguments(
-    op_call_repr: str,
+    op_call: torch._ops.OpOverload,
     args: tuple[object, ...],
     kwargs: dict[str, object] | None,
+    output_sharding: OutputSharding,
+    op_info: OpInfo,
 ) -> tuple[
     torch.Tensor,
     torch.Size,
@@ -65,6 +69,8 @@ def _prep_arguments(
     tuple[Placement, ...],
     int | None,
     bool,
+    DTensorSpec,
+    DTensorSpec,
 ]:
     """
     Prepare arguments for nonlinear reduction ops.
@@ -73,9 +79,11 @@ def _prep_arguments(
         local_tensor: The local tensor to operate on
         global_shape: The global shape of the DTensor
         device_mesh: The device mesh
-        placements: The placements tuple
+        placements: The placements used after argument redistribution
         dim: The reduction dimension (can be None)
         keepdim: Whether to keep the reduced dimension
+        kept_spec: The input spec used for local computation
+        target_spec: The input spec selected by sharding propagation
     """
     input_dtensor = cast(dtensor.DTensor, args[0])
     dim: int | None = None
@@ -95,19 +103,79 @@ def _prep_arguments(
     device_mesh = input_dtensor.device_mesh
     placements = input_dtensor.placements
 
-    # check for partial placements and handle it as a replicate.
-    if any(isinstance(p, Partial) for p in placements):
-        target_placements = [
-            Replicate() if isinstance(p, Partial) else p for p in placements
-        ]
-        input_dtensor = input_dtensor.redistribute(
-            device_mesh=device_mesh, placements=target_placements
-        )
-        placements = input_dtensor.placements
+    kept_spec = target_spec = input_dtensor._spec
     local_tensor = input_dtensor.to_local()
+    if output_sharding.needs_redistribute:
+        from torch.distributed.tensor._ops._math_ops import (
+            _argmax_argmin_reduction_dims,
+        )
+
+        schema = output_sharding.redistribute_schema
+        if schema is None:
+            raise AssertionError("redistribute schema should not be None")
+        target_spec = cast(DTensorSpec, schema.args_schema[0])
+        input_placements = list(target_spec.placements)
+        reduced_dims = (
+            _argmax_argmin_reduction_dims(
+                op_call, args, kwargs or {}, input_dtensor.ndim
+            )
+            if input_dtensor.ndim > 0
+            else []
+        )
+        for reduced_dim in reduced_dims:
+            shard_dims = [
+                i
+                for i, p in enumerate(placements)
+                if isinstance(p, Shard) and p.dim == reduced_dim
+            ]
+            # Empty reduction shards need the replicated input to run the native op.
+            shard_sizes = [input_dtensor.shape[reduced_dim]]
+            for mesh_dim in shard_dims:
+                shard_sizes = [
+                    Shard.local_shard_size_and_offset(
+                        size, device_mesh.size(mesh_dim), rank
+                    )[0]
+                    for size in shard_sizes
+                    for rank in (0, device_mesh.size(mesh_dim) - 1)
+                ]
+            if all(guard_or_false(size > 0) for size in shard_sizes):
+                for mesh_dim in shard_dims:
+                    if target_spec.placements[mesh_dim].is_replicate():
+                        input_placements[mesh_dim] = placements[mesh_dim]
+        kept_spec = DTensorSpec(
+            target_spec.mesh,
+            tuple(input_placements),
+            tensor_meta=target_spec.tensor_meta,
+            use_strided_shard_as_shard_order=target_spec.use_strided_shard_as_shard_order,
+        )
+        if kept_spec != target_spec:
+            ExplicitRedistributionContext.observe_redistribution(
+                kept_spec,
+                target_spec,
+                LazyString(_format_implicit_redistribution_msg, schema),
+            )
+        dispatcher = dtensor.DTensor._op_dispatcher
+        dispatcher.redistribute_local_args_if_needed(
+            op_info,
+            output_sharding,
+            input_schema=OpSchema(
+                schema.op, (kept_spec, *schema.args_schema[1:]), schema.kwargs_schema
+            ),
+        )
+        local_tensor = cast(torch.Tensor, op_info.local_args[0])
+        placements = kept_spec.placements
     global_shape = input_dtensor.shape
 
-    return local_tensor, global_shape, device_mesh, placements, dim, keepdim
+    return (
+        local_tensor,
+        global_shape,
+        device_mesh,
+        placements,
+        dim,
+        keepdim,
+        kept_spec,
+        target_spec,
+    )
 
 
 def _get_expected_shape(
@@ -226,99 +294,68 @@ def argminmax_handler(
     if op_call not in _ARGMINMAX_REDUCTION_OPS:
         raise NotImplementedError(f"Unsupported reduction op: {op_call}")
 
-    local_tensor, global_shape, device_mesh, placements, dim, keepdim = _prep_arguments(
-        str(op_call), args, kwargs
-    )
-    output_sharding = _get_output_sharding(op_call, args, kwargs)
+    if cast(dtensor.DTensor, args[0]).dtype == torch.bool:
+        raise NotImplementedError(f"{op_call}: does not support bool input")
+
+    output_sharding, op_info = _get_output_sharding(op_call, args, kwargs)
+    (
+        local_tensor,
+        global_shape,
+        device_mesh,
+        placements,
+        dim,
+        keepdim,
+        kept_spec,
+        target_spec,
+    ) = _prep_arguments(op_call, args, kwargs, output_sharding, op_info)
 
     expected_shape = _get_expected_shape(local_tensor, dim, keepdim)
     shard_mesh_dims = _collect_shard_mesh_dims(
         str(op_call), local_tensor, placements, dim
     )
 
-    # Compute local reduction
+    if not shard_mesh_dims:
+        return dtensor.DTensor._op_dispatcher.wrap(
+            op_call(local_tensor, dim, keepdim), output_sharding.output_spec
+        )
+
+    # Compute local reduction before gathering just the values and indices.
+    val_op = _ARGMINMAX_REDUCTION_OPS[op_call]
     if dim is None:
-        val_op = _ARGMINMAX_REDUCTION_OPS[op_call]
-        # unsqueeze scalars to 1-d so they can be allgathered
         local_redux = val_op(local_tensor).unsqueeze(0)
         local_idx = op_call(local_tensor).unsqueeze(0)
     else:
-        val_op = _ARGMINMAX_REDUCTION_OPS[op_call]
         local_redux, local_idx = val_op(local_tensor, dim=dim, keepdim=True)
-
-    if not shard_mesh_dims:
-        return dtensor.DTensor._op_dispatcher.wrap(
-            local_idx.reshape(expected_shape), output_sharding.output_spec
-        )
 
     gather_dim, gathered_idxs = _convert_to_global_idxs(
         local_idx, global_shape, device_mesh, placements, dim
     )
-    gathered_redux, gather_idxs = _gather_tensors(
-        gather_dim, gathered_idxs, local_redux, device_mesh, shard_mesh_dims
+    debug_mode = get_active_debug_mode()
+    gather_context = (
+        debug_mode.record_redistribute_calls(0, kept_spec, target_spec)
+        if debug_mode is not None
+        else nullcontext()
     )
+    with gather_context:
+        gathered_redux, gather_idxs = _gather_tensors(
+            gather_dim, gathered_idxs, local_redux, device_mesh, shard_mesh_dims
+        )
     # Select the rank with the best value; use dim=0 when dim was None since
     # the scalars were unsqueezed to 1-d for gathering
     select_dim = 0 if dim is None else dim
     rank_winner = op_call(gathered_redux, select_dim, True)
     final_idx = torch.gather(gather_idxs, dim=gather_dim, index=rank_winner)
+    # Break ties by global index, including NaNs, rather than by gather order.
+    winner_value = torch.gather(gathered_redux, dim=gather_dim, index=rank_winner)
+    is_winner = (gathered_redux == winner_value) | (
+        torch.isnan(gathered_redux) & torch.isnan(winner_value)
+    )
+    final_idx = torch.where(is_winner, gather_idxs, final_idx).amin(
+        dim=gather_dim, keepdim=True
+    )
 
     return dtensor.DTensor._op_dispatcher.wrap(
         final_idx.reshape(expected_shape), output_sharding.output_spec
-    )
-
-
-def minmax_dim_handler(
-    op_call: torch._ops.OpOverload,
-    args: tuple[object, ...],
-    kwargs: dict[str, object],
-) -> object:
-    """
-    Handler for aten.min.dim and aten.max.dim ops.
-
-    This is a pure function handler that doesn't require instantiation.
-    """
-    local_tensor, global_shape, device_mesh, placements, dim, keepdim = _prep_arguments(
-        str(op_call), args, kwargs
-    )
-    output_sharding = _get_output_sharding(op_call, args, kwargs)
-
-    expected_shape = _get_expected_shape(local_tensor, dim, keepdim)
-    shard_mesh_dims = _collect_shard_mesh_dims(
-        str(op_call), local_tensor, placements, dim
-    )
-
-    # Compute local reduction - min/max with dim always requires dim
-    if dim is None:
-        raise AssertionError
-    local_redux, local_idx = op_call(local_tensor, dim=dim, keepdim=True)
-
-    if not shard_mesh_dims:
-        return dtensor.DTensor._op_dispatcher.wrap(
-            (
-                local_redux.reshape(expected_shape),
-                local_idx.reshape(expected_shape),
-            ),
-            output_sharding.output_spec,
-        )
-
-    gather_dim, gathered_idxs = _convert_to_global_idxs(
-        local_idx, global_shape, device_mesh, placements, dim
-    )
-
-    gathered_redux, gather_idxs = _gather_tensors(
-        gather_dim, gathered_idxs, local_redux, device_mesh, shard_mesh_dims
-    )
-    # The op_call here is min/max with dim which returns (values, indices)
-    final_redux, rank_winner = op_call(gathered_redux, dim, True)
-    final_idx = torch.gather(gather_idxs, dim=gather_dim, index=rank_winner)
-
-    return dtensor.DTensor._op_dispatcher.wrap(
-        (
-            final_redux.reshape(expected_shape),
-            final_idx.reshape(expected_shape),
-        ),
-        output_sharding.output_spec,
     )
 
 

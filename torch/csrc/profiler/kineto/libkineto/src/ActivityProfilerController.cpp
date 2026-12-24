@@ -28,6 +28,9 @@
 
 #include "output_json.h"
 #include "output_membuf.h"
+#ifdef KINETO_HAS_PERFETTO
+#include "output_perfetto.h"
+#endif
 
 #include "Logger.h"
 
@@ -64,7 +67,7 @@ std::vector<std::shared_ptr<LoggerCollector>> ActivityProfilerController::
 
 ActivityProfilerController::ActivityProfilerController(
     ConfigLoader& configLoader,
-    bool cpuOnly)
+    bool hasDeviceToTrace)
     : configLoader_(configLoader) {
   // Initialize ChromeTraceBaseTime first of all.
   ChromeTraceBaseTime::singleton().init();
@@ -82,14 +85,14 @@ ActivityProfilerController::ActivityProfilerController(
 
 #if defined(HAS_CUPTI)
   profiler_ = std::make_unique<CuptiActivityProfiler>(
-      CuptiActivityApi::singleton(), cpuOnly);
+      CuptiActivityApi::singleton(), hasDeviceToTrace);
 #elif defined(HAS_ROCTRACER)
   profiler_ = std::make_unique<RocmActivityProfiler>(
-      RocprofActivityApi::singleton(), cpuOnly);
+      RocprofActivityApi::singleton(), hasDeviceToTrace);
 #else
   // CPU-only profiling without any GPU backends is handled
   // directly by the GenericActivityProfiler.
-  profiler_ = std::make_unique<GenericActivityProfiler>(cpuOnly);
+  profiler_ = std::make_unique<GenericActivityProfiler>(hasDeviceToTrace);
 #endif
 
   syncHandler_ = std::make_unique<SyncActivityProfilerHandler>(*profiler_);
@@ -108,12 +111,19 @@ ActivityProfilerController::~ActivityProfilerController() {
 
 ActivityLoggerFactory& ActivityProfilerController::loggerFactory() {
   static ActivityLoggerFactory factory;
-  // Technique to ensure we register the ChromeTraceLogger as the file
-  // protocol once and only once on the static instance.
+  // Technique to ensure we register the built-in "file" protocol factories
+  // once and only once on the static instance.
   [[maybe_unused]] static const bool kFileProtocolRegistered = [] {
-    factory.addProtocol("file", [](const std::string& url) {
-      return std::unique_ptr<ActivityLogger>(new ChromeTraceLogger(url));
-    });
+    factory.addProtocol(
+        "file", TraceFormat::ChromeJson, [](const std::string& url) {
+          return std::unique_ptr<ActivityLogger>(new ChromeTraceLogger(url));
+        });
+#ifdef KINETO_HAS_PERFETTO
+    factory.addProtocol(
+        "file", TraceFormat::Perfetto, [](const std::string& url) {
+          return std::unique_ptr<ActivityLogger>(new PerfettoTraceLogger(url));
+        });
+#endif
     return true;
   }();
   return factory;
@@ -123,9 +133,21 @@ void ActivityProfilerController::addLoggerFactory(
     const std::string& protocol,
     ActivityLoggerFactory::FactoryFunc factory,
     bool warnOnOverwrite) {
-  if (loggerFactory().addProtocol(protocol, std::move(factory)) &&
+  addLoggerFactory(
+      protocol, TraceFormat::ChromeJson, std::move(factory), warnOnOverwrite);
+}
+
+void ActivityProfilerController::addLoggerFactory(
+    const std::string& protocol,
+    TraceFormat format,
+    ActivityLoggerFactory::FactoryFunc factory,
+    bool warnOnOverwrite) {
+  if (loggerFactory().addProtocol(protocol, format, std::move(factory)) &&
       warnOnOverwrite) {
-    LOG(WARNING) << "Overwriting logger factory for protocol: " << protocol;
+    LOG(WARNING) << "Overwriting "
+                 << (format == TraceFormat::Perfetto ? "Perfetto"
+                                                     : "ChromeJson")
+                 << " logger factory for protocol: " << protocol;
   }
 }
 

@@ -13,7 +13,6 @@ import contextlib
 import enum
 import functools
 import inspect
-import operator
 import sys
 import threading
 import types
@@ -21,25 +20,30 @@ import typing
 from collections.abc import Callable, Generator
 from functools import lru_cache, partial
 from typing import NoReturn, TYPE_CHECKING
+from typing_extensions import TypeIs
 
 import torch
 from torch._C._dynamo import (
     get_type_slots,
+    get_type_tp_name,
     has_slot,
     PyMappingSlots,
     PyNumberSlots,
     PySequenceSlots,
     PyTypeSlots,
 )
+from torch.fx.experimental.symbolic_shapes import guard_or_false
 
 from .. import config, graph_break_hints, polyfills, variables
 from ..exc import (
     handle_observed_exception,
     ObservedAttributeError,
     ObservedTypeError,
+    ObservedUserStopIteration,
     raise_attribute_error,
     raise_observed_exception,
     raise_type_error,
+    raise_value_error,
     UnhandledDescriptorError,
     unimplemented,
 )
@@ -77,7 +81,14 @@ from .constant import ConstantVariable
 
 
 if TYPE_CHECKING:
-    from ..symbolic_convert import InstructionTranslatorBase
+    from ..symbolic_convert import (
+        ExceptionTypes,
+        ExceptionVals,
+        InstructionTranslatorBase,
+    )
+    from .dicts import ConstDictVariable
+    from .lists import SliceVariable
+    from .sets import BaseSetVariable, SetVariable
 
 
 def vt_identity_compare(
@@ -196,6 +207,8 @@ def type_implements_mp_slot(obj_type: type, slot: int) -> bool:
 
 
 # Flag Include/object.h
+Py_TPFLAGS_SEQUENCE = 1 << 5
+Py_TPFLAGS_MAPPING = 1 << 6
 Py_TPFLAGS_DISALLOW_INSTANTIATION = 1 << 7
 Py_TPFLAGS_IMMUTABLETYPE = 1 << 8
 Py_TPFLAGS_HEAPTYPE = 1 << 9
@@ -206,6 +219,17 @@ def type_is_immutable(obj_type: type, /) -> bool:
         type.__dict__["__flags__"].__get__(obj_type, type(obj_type))
         & Py_TPFLAGS_IMMUTABLETYPE
     )
+
+
+def raise_if_immutable_type(
+    tx: "InstructionTranslatorBase", obj_type: type, name: VariableTracker
+) -> None:
+    """type_setattro rejects any write or delete on an immutable type."""
+    if type_is_immutable(obj_type):
+        raise_type_error(
+            tx,
+            f"cannot set {name.as_python_constant()!r} attribute of immutable type '{get_type_tp_name(obj_type)}'",
+        )
 
 
 def type_disallows_instantiation(obj_type: type) -> bool:
@@ -394,6 +418,84 @@ def pysequence_check(obj_type: type) -> bool:
     return type_implements_sq_item(obj_type)
 
 
+def pymapping_check(obj: VariableTracker) -> bool:
+    """Implements PyMapping_Check semantics for VariableTracker objects."""
+    # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c (PyMapping_Check)
+    return obj.tp_as_mapping.mp_subscript is not None
+
+
+def pylist_check(obj: VariableTracker) -> bool:
+    """Implements PyList_Check semantics for VariableTracker objects."""
+    return issubclass(obj.python_type(), list)
+
+
+def pytuple_check(obj: VariableTracker) -> bool:
+    """Implements PyTuple_Check semantics for VariableTracker objects."""
+    return issubclass(obj.python_type(), tuple)
+
+
+def pytuple_checkexact(obj: VariableTracker) -> bool:
+    return obj.python_type() is tuple
+
+
+def pylist_checkexact(obj: VariableTracker) -> bool:
+    return obj.python_type() is list
+
+
+def pyslice_check(obj: VariableTracker) -> TypeIs["SliceVariable"]:
+    # ref: https://github.com/python/cpython/blob/v3.13.0/Include/sliceobject.h (PySlice_Check)
+    return obj.python_type() is slice
+
+
+def pydict_check(obj: VariableTracker) -> TypeIs["ConstDictVariable"]:
+    # This is a simplified version of the CPython's PyDict_Check function:
+    return issubclass(obj.python_type(), dict)
+
+
+def pydict_checkexact(obj: VariableTracker) -> TypeIs["ConstDictVariable"]:
+    return obj.python_type() is dict
+
+
+def pyanyset_check(obj: VariableTracker) -> TypeIs["BaseSetVariable"]:
+    return issubclass(obj.python_type(), (set, frozenset))
+
+
+def pyanyset_checkexact(obj: VariableTracker) -> TypeIs["BaseSetVariable"]:
+    # ref: https://github.com/python/cpython/blob/v3.13.0/Include/setobject.h#L28-L29
+    return obj.python_type() in (set, frozenset)
+
+
+def pyset_check(obj: VariableTracker) -> TypeIs["SetVariable"]:
+    # ref: https://github.com/python/cpython/blob/v3.13.0/Include/setobject.h#L36-L38
+    return issubclass(obj.python_type(), set)
+
+
+def pyexception_class_check(val: VariableTracker) -> TypeIs["ExceptionTypes"]:
+    # Mirror's CPython PyExceptionClass_Check: PyType_Check(x) && PyType_FastSubclass(x, ...)
+    # https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Include/pyerrors.h#L60-L62
+    if not issubclass(maybe_get_python_type(val), type):
+        return False
+    return issubclass(val.as_python_constant(), BaseException)
+
+
+def pyexception_instance_check(val: VariableTracker) -> TypeIs["ExceptionVals"]:
+    # Mirror's CPython PyExceptionInstance_Check: PyType_FastSubclass(Py_TYPE(x), ...)
+    # https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Include/pyerrors.h#L64-L65
+    return issubclass(maybe_get_python_type(val), BaseException)
+
+
+def mappingproxy_check_mapping(
+    tx: "InstructionTranslatorBase", mapping: VariableTracker
+) -> None:
+    # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/descrobject.c (mappingproxy_check_mapping)
+    if not pymapping_check(mapping) or pylist_check(mapping) or pytuple_check(mapping):
+        raise_type_error(
+            tx,
+            "mappingproxy() argument must be a mapping, not "
+            f"{mapping.python_type_name()}",
+        )
+
+
 def pylong_check(obj_type: type) -> bool:
     """Implements PyLong_Check semantics for VariableTracker objects."""
     # ref: https://github.com/python/cpython/blob/v3.13.0/Include/longobject.h#L12-L13
@@ -415,6 +517,11 @@ def pycallable_check(obj_type: type) -> bool:
     ref: https://github.com/python/cpython/blob/v3.13.0/Objects/call.c#L52-L57
     """
     return type_implements_tp_call(obj_type)
+
+
+def wrapper_check(obj_type: type) -> bool:
+    # ref: https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L1306
+    return obj_type is types.MethodWrapperType
 
 
 def pyiter_send(
@@ -442,7 +549,7 @@ def pymapping_size(
     if obj.tp_as_sequence.sq_length is not None:
         raise_type_error(tx, f"{obj.python_type_name()} is not a mapping")
 
-    raise_type_error(tx, f"object of type {obj.python_type_name()} has no len()")
+    raise_type_error(tx, f"object of type '{obj.python_type_name()}' has no len()")
 
 
 def generic_size(
@@ -457,6 +564,60 @@ def generic_size(
     if obj.tp_as_sequence.sq_length:
         return obj.sq_length_impl(tx)
     return pymapping_size(tx, obj)
+
+
+def pyobject_length_hint(
+    tx: "InstructionTranslatorBase", obj: VariableTracker, default: int
+) -> VariableTracker:
+    """Mirrors PyObject_LengthHint: try __len__, then __length_hint__, falling
+    back to default for a missing slot, a TypeError raised by the slot, or a
+    NotImplemented result.
+
+    ref: https://github.com/python/cpython/blob/v3.13.3/Objects/abstract.c#L88-L150
+    """
+    from .tensor import SymNodeVariable
+
+    obj_type = maybe_get_python_type(obj)
+    if obj.tp_as_sequence.sq_length or obj.tp_as_mapping.mp_length:
+        try:
+            return generic_size(tx, obj)
+        except ObservedTypeError:
+            handle_observed_exception(tx)
+
+    if mro_lookup(obj_type, "__length_hint__") is NO_SUCH_SUBOBJ:
+        return ConstantVariable.create(default)
+    try:
+        hint = obj.call_method(tx, "__length_hint__", [], {})
+    except ObservedTypeError:
+        handle_observed_exception(tx)
+        return ConstantVariable.create(default)
+
+    if hint.is_constant_match(NotImplemented):
+        return ConstantVariable.create(default)
+    hint_type = maybe_get_python_type(hint)
+    if not issubclass(hint_type, int):
+        if sys.version_info >= (3, 15):
+            err_msg = f"{obj.python_qualified_name()}.__length_hint__() must return an int, not {hint.python_qualified_name()}"
+        else:
+            err_msg = f"__length_hint__ must be an integer, not {hint_type.__name__}"
+        raise_type_error(tx, err_msg)
+    if sys.version_info >= (3, 15):
+        negative_msg = f"{obj.python_qualified_name()}.__length_hint__() must return a non-negative int"
+    else:
+        negative_msg = "__length_hint__() should return >= 0"
+    if isinstance(hint, SymNodeVariable) and isinstance(hint.sym_num, torch.SymInt):
+        # Stay symbolic so a size-derived hint does not recompile per size.
+        if guard_or_false(hint.sym_num < 0):
+            raise_value_error(tx, negative_msg)
+        return hint
+    hint = specialize_symnode(hint)
+    if not hint.is_python_constant():
+        # e.g. a compile-time-only id(): cannot be range-checked, so unchecked.
+        return hint
+    val = pylong_as_ssize_t(tx, hint)
+    if val < 0:
+        raise_value_error(tx, negative_msg)
+    return ConstantVariable.create(val)
 
 
 def generic_is_true(
@@ -574,6 +735,48 @@ def generic_str(
         else:
             err_str = f"__str__ returned non-string (type {result_type.__name__})"
         raise_type_error(tx, err_str)
+    return result
+
+
+def object_format(
+    tx: "InstructionTranslatorBase",
+    obj: VariableTracker,
+    format_spec: VariableTracker,
+) -> VariableTracker:
+    """Mirrors object.__format__: str(obj) for an empty spec, TypeError otherwise.
+
+    https://github.com/python/cpython/blob/v3.13.3/Objects/typeobject.c#L7143-L7157
+    """
+    if not issubclass(format_spec.python_type(), str):
+        raise_type_error(
+            tx,
+            f"__format__() argument must be str, not {format_spec.python_type_name()}",
+        )
+    if format_spec.as_python_constant():
+        tp_name = get_type_tp_name(obj.python_type())
+        msg = f"unsupported format string passed to {tp_name}.__format__"
+        raise_type_error(tx, msg)
+    return generic_str(tx, obj)
+
+
+def pyobject_format(
+    tx: "InstructionTranslatorBase",
+    obj: VariableTracker,
+    format_spec: VariableTracker,
+) -> VariableTracker:
+    if isinstance(obj, (variables.TensorVariable, variables.SymNodeVariable)):
+        fmt = "{:" + format_spec.as_python_constant() + "}"
+        return variables.StringFormatVariable.create(tx, fmt, [obj], {})
+    obj_type = maybe_get_python_type(obj)
+    if format_spec.as_python_constant() == "":
+        if obj_type is str:
+            return obj
+        if obj_type is int:
+            return generic_str(tx, obj)
+    result = obj.call_method(tx, "__format__", [format_spec], {})
+    if not issubclass(maybe_get_python_type(result), str):
+        msg = f"__format__ must return a str, not {result.python_type_name()}"
+        raise_type_error(tx, msg)
     return result
 
 
@@ -723,7 +926,7 @@ def pysequence_delitem(
         raise_type_error(tx, f"'{s.python_type_name()}' is not a sequence")
 
     raise_type_error(
-        tx, f"'{s.python_type_name()}' object does not support item deletion"
+        tx, f"'{s.python_type_name()}' object doesn't support item deletion"
     )
 
 
@@ -738,16 +941,32 @@ def generic_delitem(
     if mp_ass_subscript is not None:
         return o.mp_ass_subscript_impl(tx, key, None)
 
-    key_type = maybe_get_python_type(key)
-    if pyindex_check(key_type):
-        key_value = key.nb_index_impl(tx)
-        return pysequence_delitem(tx, o, key_value)
-    elif o.tp_as_sequence.sq_ass_item is not None:
-        raise_type_error(
-            tx, f"sequence index must be integer, not {key.python_type_name()}"
-        )
+    # Heap types always get a tp_as_sequence struct; static types only when
+    # they fill one of its slots (int, float, object have none).
+    o_type = maybe_get_python_type(o)
+    is_heap_type = o_type.__flags__ & Py_TPFLAGS_HEAPTYPE
+    if is_heap_type or any(slot is not None for slot in o.tp_as_sequence):
+        if pyindex_check(maybe_get_python_type(key)):
+            key_value = pynumber_as_ssize_t(tx, key, IndexError)
+            return pysequence_delitem(tx, o, key_value)
+        elif o.tp_as_sequence.sq_ass_item is not None:
+            raise_type_error(
+                tx, f"sequence index must be integer, not '{key.python_type_name()}'"
+            )
 
-    raise_type_error(tx, f"'{o.python_type_name()}' does not support item deletion")
+    raise_type_error(
+        tx, f"'{o.python_type_name()}' object does not support item deletion"
+    )
+
+
+def pylong_copy(obj: VariableTracker) -> VariableTracker:
+    """Mirrors _PyLong_Copy, which PyNumber_Long and PyNumber_Index use to turn
+    a strict int subclass result into an exact int."""
+    from .constant import ConstantVariable
+
+    if obj.python_type() is int or not obj.is_python_constant():
+        return obj
+    return ConstantVariable.create(int.__int__(obj.as_python_constant()))
 
 
 def pynumber_int(
@@ -771,15 +990,17 @@ def pynumber_int(
 
     if obj.tp_as_number.nb_int is not None:
         res = obj.nb_int_impl(tx)
-        if res.python_type() is not int:
+        if not pylong_check(res.python_type()):
             raise_type_error(
                 tx,
                 f"__int__ returned non-int (type {res.python_type_name()})",
             )
-        return res
+        # A strict int subclass is accepted (CPython also emits a
+        # DeprecationWarning, which Dynamo does not model).
+        return pylong_copy(res)
 
     if obj.tp_as_number.nb_index is not None:
-        return obj.nb_index_impl(tx)
+        return pylong_copy(pynumber_index(tx, obj))
 
     # String/bytes/bytearray parsing fallback.
     # https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1598-L1612
@@ -809,19 +1030,7 @@ def pylong_from_base(
     any __index__-able object is accepted. Returns None (graph break) when the
     inputs cannot be resolved to Python constants.
     """
-    # base = PyNumber_AsSsize_t(obase, NULL) -> nb_index.
-    if obase.is_python_constant() and issubclass(obase.python_type(), int):
-        base_vt = obase
-    elif obase.tp_as_number.nb_index is not None:
-        base_vt = obase.nb_index_impl(tx)
-    else:
-        raise_type_error(
-            tx,
-            f"'{obase.python_type_name()}' object cannot be interpreted as an integer",
-        )
-    if not (base_vt.is_python_constant() and issubclass(base_vt.python_type(), int)):
-        return None
-    base = base_vt.as_python_constant()
+    base = pynumber_as_ssize_t(tx, obase, None).as_python_constant()
     if (base != 0 and base < 2) or base > 36:
         raise_observed_exception(
             ValueError, tx, args=["int() base must be >= 2 and <= 36, or 0"]
@@ -855,16 +1064,24 @@ def pynumber_float(
 
     if obj.tp_as_number.nb_float is not None:
         res = obj.nb_float_impl(tx)
-        if res.python_type() is not float:
-            raise_type_error(
-                tx,
-                f"__float__ returned non-float (type {res.python_type_name()})",
-            )
-        return res
+        if res.python_type() is float:
+            return res
+        if not issubclass(res.python_type(), float):
+            if sys.version_info >= (3, 15):
+                err_msg = f"{obj.python_qualified_name()}.__float__() must return a float, not {res.python_qualified_name()}"
+            else:
+                err_msg = f"{obj.python_type_name()}.__float__ returned non-float (type {res.python_type_name()})"
+            raise_type_error(tx, err_msg)
+        # A strict float subclass is converted to an exact float (CPython also
+        # emits a DeprecationWarning, which Dynamo does not model).
+        return pyfloat_as_double(tx, res)
 
     # https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1674-L1685
     if obj.tp_as_number.nb_index is not None:
-        return obj.nb_index_impl(tx)
+        index = pynumber_index(tx, obj)
+        if index.is_python_constant():
+            return ConstantVariable.create(pylong_as_double(tx, index))
+        return index.nb_float_impl(tx)
 
     # PyFloat_FromString fallback — handles str and bytes.
     # https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1691
@@ -912,7 +1129,7 @@ def pyfloat_as_double(
                     err_msg = f"{obj.python_type_name()}.__float__ returned non-float (type {result.python_type_name()})"
                 raise_type_error(tx, err_msg)
     elif obj.tp_as_number.nb_index is not None:
-        index = pynumber_index(tx, obj)
+        index = _pynumber_index(tx, obj)
         if index.is_python_constant():
             return ConstantVariable.create(pylong_as_double(tx, index))
         return index.nb_float_impl(tx)
@@ -965,15 +1182,15 @@ def pylong_as_ssize_t(tx: "InstructionTranslatorBase", obj: VariableTracker) -> 
     if not pylong_check(obj.python_type()):
         raise_type_error(tx, "an integer is required")
     # A Py_ssize_t holds no symbol, so a backed SymInt has to specialize here.
-    val = specialize_symnode(obj).as_python_constant()
+    # A C ssize_t, so a bool or an int subclass becomes a plain int.
+    val = int.__index__(specialize_symnode(obj).as_python_constant())
     if not -sys.maxsize - 1 <= val <= sys.maxsize:
         raise_observed_exception(
             OverflowError,
             tx,
             args=["Python int too large to convert to C ssize_t"],
         )
-    # A C ssize_t, so a bool or an int subclass comes back as a plain int.
-    return int(val)
+    return val
 
 
 def pynumber_as_ssize_t(
@@ -990,7 +1207,7 @@ def pynumber_as_ssize_t(
     """
     from .tensor import SymNodeVariable
 
-    value = pynumber_index(tx, item)
+    value = _pynumber_index(tx, item)
 
     # PyLong_AsSsize_t: a symbolic int must be specialized to a concrete
     # ssize_t (with guard) to be usable as a C index.
@@ -1000,10 +1217,12 @@ def pynumber_as_ssize_t(
         val = value.as_python_constant()
 
     if not isinstance(val, int):
-        raise AssertionError("pynumber_index did not return an int-like value")
+        raise AssertionError("_pynumber_index did not return an int-like value")
 
+    # The C value: no user __int__ or comparison runs on an int subclass.
+    val = int.__index__(val)
     if -sys.maxsize - 1 <= val <= sys.maxsize:
-        return ConstantVariable.create(int(val))
+        return ConstantVariable.create(val)
     if err is None:
         r = sys.maxsize if val > 0 else -sys.maxsize - 1
         return ConstantVariable.create(r)
@@ -1014,17 +1233,18 @@ def pynumber_as_ssize_t(
     )
 
 
-def pynumber_index(
+def _pynumber_index(
     tx: "InstructionTranslatorBase", obj: VariableTracker
-) -> "VariableTracker":
-    """Mirrors PyNumber_Index (index(x) dispatch)."""
+) -> VariableTracker:
+    """Mirrors _PyNumber_Index: an int or subclass comes back unchanged.
 
-    # An int or subclass never sees its own __index__, then normalizes to an
-    # exact int. A SymInt is not constant: nb_index is where it specializes.
-    # https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1417-L1419
-    # https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1456-L1464
-    if obj.is_python_constant() and pylong_check(obj.python_type()):
-        return ConstantVariable.create(operator.index(obj.as_python_constant()))
+    https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1411-L1450
+    """
+    # A SymInt reports int but is not one: nb_index is where it specializes.
+    if pylong_check(obj.python_type()) and not isinstance(
+        obj.realize(), variables.SymNodeVariable
+    ):
+        return obj
 
     if obj.tp_as_number.nb_index is None:
         raise_type_error(
@@ -1034,6 +1254,7 @@ def pynumber_index(
 
     result = obj.nb_index_impl(tx)
 
+    # CPython also emits a DeprecationWarning for a strict int subclass result.
     if not pylong_check(result.python_type()):
         if sys.version_info >= (3, 15):
             err_msg = f"{obj.python_qualified_name()}.__index__() must return an int, not {result.python_qualified_name()}"
@@ -1041,6 +1262,19 @@ def pynumber_index(
             err_msg = f"__index__ returned non-int (type {result.python_type_name()})"
         raise_type_error(tx, err_msg)
 
+    return result
+
+
+def pynumber_index(
+    tx: "InstructionTranslatorBase", obj: VariableTracker
+) -> VariableTracker:
+    """Mirrors PyNumber_Index (index(x) dispatch): _PyNumber_Index, then an exact int.
+
+    https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1456-L1464
+    """
+    result = _pynumber_index(tx, obj)
+    if result.python_type() is not int:
+        result = ConstantVariable.create(int.__index__(result.as_python_constant()))
     return result
 
 
@@ -1055,7 +1289,7 @@ def pynumber_tobase(
     resulting int in the requested base. Returns None (graph break) when the
     index result is not a Python constant.
     """
-    index = pynumber_index(tx, obj)
+    index = _pynumber_index(tx, obj)
     format_fn = {2: bin, 8: oct, 16: hex}[base]
     return ConstantVariable.create(format_fn(index.as_python_constant()))
 
@@ -1077,6 +1311,22 @@ def pyiter_next(
         raise_type_error(tx, f"expected an iterator, got '{obj.python_type_name()}'")
 
     return obj.tp_iternext_impl(tx)
+
+
+def pyiter_next_or_none(
+    tx: "InstructionTranslatorBase", obj: VariableTracker
+) -> VariableTracker | None:
+    """pyiter_next that returns None once the iterator is exhausted.
+
+    Clears the observed StopIteration like CPython's PyIter_Next, so callers
+    that treat exhaustion as a normal outcome don't leave it on the stack.
+    https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L2865-L2878
+    """
+    try:
+        return pyiter_next(tx, obj)
+    except ObservedUserStopIteration:
+        handle_observed_exception(tx)
+        return None
 
 
 def pynumber_negative(
@@ -1568,8 +1818,8 @@ def pysequence_repeat(
 ) -> VariableTracker:
     """Mirrors CPython's sequence_repeat helper.
 
-    Validates that ``n`` is index-like, converts it to an int, and dispatches
-    to ``seq.sq_repeat_impl(tx, count)``.
+    Validates that ``n`` is index-like, converts it with PyNumber_AsSsize_t
+    (OverflowError on overflow), and dispatches to ``seq.sq_repeat_impl``.
 
     https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1156-L1174
     """
@@ -1579,8 +1829,7 @@ def pysequence_repeat(
             tx,
             f"can't multiply sequence by non-int of type '{n.python_type_name()}'",
         )
-    count = n.nb_index_impl(tx)
-    validate_sequence_repeat_count(tx, count)
+    count = pynumber_as_ssize_t(tx, n, OverflowError)
     return seq.sq_repeat_impl(tx, count)
 
 
@@ -1600,22 +1849,8 @@ def pysequence_inplace_repeat(
             tx,
             f"can't multiply sequence by non-int of type '{n.python_type_name()}'",
         )
-    count = n.nb_index_impl(tx)
-    validate_sequence_repeat_count(tx, count)
+    count = pynumber_as_ssize_t(tx, n, OverflowError)
     return seq.sq_inplace_repeat_impl(tx, count)
-
-
-def validate_sequence_repeat_count(
-    tx: "InstructionTranslatorBase",
-    count: VariableTracker,
-) -> None:
-    n = count.as_python_constant()
-    if n < -sys.maxsize - 1 or n > sys.maxsize:
-        raise_observed_exception(
-            OverflowError,
-            tx,
-            args=["cannot fit 'int' into an index-sized integer"],
-        )
 
 
 def pynumber_multiply(
@@ -2063,7 +2298,11 @@ def generic_richcompare_bool(
     identity = vt_identity_compare(v, w)
     if identity is not None and identity.as_python_constant():
         return ConstantVariable.create(op == "__eq__")
-    return generic_richcompare(tx, v, w, op)
+    result = generic_richcompare(tx, v, w, op)
+    symbolic = result.is_tensor() or result.is_symnode_like()
+    if symbolic and not result.is_python_constant():
+        return result
+    return generic_is_true(tx, result)
 
 
 def generic_hash_impl(
@@ -2204,8 +2443,11 @@ def generic_issubclass(
                     cls_py,
                 )
             )
-        except TypeError as e:
-            raise_observed_exception(TypeError, tx, args=list(e.args))
+        except Exception as e:
+            # ABCMeta.__subclasscheck__ propagates whatever a user
+            # __subclasses__/__subclasshook__ raises. It is re-raised as a new
+            # instance of the same type built from its args, not the same object.
+            raise_observed_exception(type(e), tx, args=list(e.args))
 
     # TypeError gate, mirroring abstract.c L2822 ``recursive_issubclass``:
     # CPython reaches that fallback when ``_PyObject_LookupSpecial`` for
@@ -2294,12 +2536,13 @@ def guard_mro_absent(
     klass_source: Source,
     name: str,
     stop: int,
+    start: int = 0,
 ) -> None:
-    """Guard that *name* stays out of the ``__dict__`` of ``klass.__mro__[:stop]``."""
+    """Guard that *name* stays out of the ``__dict__`` of ``klass.__mro__[start:stop]``."""
     guards_context = tx.output.tracing_context.guards_context
     if guards_context.skip_install or is_from_skip_guard_source(klass_source):
         return
-    for idx in range(stop):
+    for idx in range(start, stop):
         absent_key = (id(klass), idx, name)
         if absent_key in tx.output.guarded_mro_absent_keys:
             continue

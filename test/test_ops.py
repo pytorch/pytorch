@@ -32,7 +32,6 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
     onlyAccelerator,
-    onlyCPU,
     onlyNativeDeviceTypesAnd,
     OpDTypes,
     ops,
@@ -144,7 +143,6 @@ _ops_and_refs_with_no_numpy_ref = [op for op in ops_and_refs if op.ref is None]
 aten = torch.ops.aten
 
 meta_consistency_out_dtype_mismatch_xfails = {
-    xfail("bucketize"),
     xfail("cross"),
     xfail("cummax"),
     xfail("cummin"),
@@ -200,6 +198,13 @@ meta_consistency_out_dtype_mismatch_xfails = {
     xfail("sparse.sampled_addmm"),
     xfail("take"),
     xfail("unfold_copy"),
+    # These OpInfos skip all of TestCommon as redundant.
+    skip("polygamma", "polygamma_n_1"),
+    skip("polygamma", "polygamma_n_2"),
+    skip("polygamma", "polygamma_n_3"),
+    skip("polygamma", "polygamma_n_4"),
+    skip("round", "decimals_3"),
+    skip("round", "decimals_neg_3"),
     # Output has dynamic shape.
     # Does not have a meta kernel implementation.
     skip("linalg.lstsq"),
@@ -252,161 +257,6 @@ class TestCommon(TestCase):
                 self.skipTest(
                     "Skipped! Only supports single tensor or iterable of tensor outputs."
                 )
-
-    def test_pointwise_tag_coverage(self):
-        pytorch_dir = os.path.abspath(__file__ + "/../../")
-        files = [
-            "aten/src/ATen/native/UnaryOps.cpp",
-            "aten/src/ATen/native/BinaryOps.cpp",
-            "aten/src/ATen/native/PointwiseOps.cpp",
-            "aten/src/ATen/native/TensorCompare.cpp",
-        ]
-
-        allowed_functions = (
-            # reduction version of these operators
-            "aten.max.default",
-            "aten.max.dim",
-            "aten.max.dim_max",
-            "aten.max.unary_out",
-            "aten.min.default",
-            "aten.min.dim",
-            "aten.min.dim_min",
-            "aten.min.unary_out",
-            # not pointwise
-            "aten.isin.Tensor_Tensor",
-            "aten.isin.Tensor_Tensor_out",
-            "aten.isin.Tensor_Scalar",
-            "aten.isin.Tensor_Scalar_out",
-            "aten.isin.Scalar_Tensor",
-            "aten.isin.Scalar_Tensor_out",
-            "aten.mode.default",
-            "aten.mode.values",
-        )
-
-        regex = re.compile(r"DEFINE_DISPATCH\(.*_stub")
-
-        def get_opoverloadpacket_from_dispatch(kernel):
-            if hasattr(torch.ops.aten, kernel):
-                return kernel
-            if hasattr(torch.ops.aten, f"__{kernel}__"):
-                return f"__{kernel}__"
-            if hasattr(torch.ops.aten, f"special_{kernel}"):
-                return f"special_{kernel}"
-            if "_" in kernel:
-                kernel_split = kernel.split("_")
-                new_kernel = "_".join(kernel_split[:-1])
-                if hasattr(torch.ops.aten, new_kernel):
-                    return new_kernel
-
-            # could not find op from kernel dispatch string
-            self.assertTrue(False)
-
-        for file_name in files:
-            with open(os.path.join(pytorch_dir, file_name)) as f:
-                lines = f.read()
-                matches = regex.findall(lines)
-                for match in matches:
-                    kernel = match[len("DEFINE_DISPATCH(") : -len("_stub")]
-
-                    # no op definition for it, but defined with DEFINE_DISPATCH ?
-                    if kernel == "trigamma":
-                        continue
-
-                    kernel = get_opoverloadpacket_from_dispatch(kernel)
-                    overloadpacket = getattr(torch.ops.aten, kernel)
-
-                    for overload in overloadpacket.op_overloads():
-                        if not torch._C._dispatch_has_kernel(overload.name()):
-                            continue
-
-                        # TODO: tags are not propagated to generated overload,
-                        # and there's no way of specifying them
-                        if torch.Tag.generated in overload.tags:
-                            continue
-
-                        if str(overload) in allowed_functions:
-                            continue
-
-                        self.assertTrue(torch.Tag.pointwise in overload.tags)
-
-    def test_reduction_tag_coverage(self):
-        """Test that operators with reduction tag are from reduction operator files."""
-        pytorch_dir = os.path.abspath(__file__ + "/../../")
-        files = [
-            "aten/src/ATen/native/ReduceOps.cpp",
-            "aten/src/ATen/native/ReduceAllOps.h",
-        ]
-
-        # Operators that are not pure reduction but have reduction overloads
-        allowed_functions = (
-            # min/max have both elementwise (binary) and reduction versions
-            "aten.min.other",
-            "aten.min.out",
-            "aten.max.other",
-            "aten.max.out",
-        )
-
-        regex = re.compile(r"DEFINE_DISPATCH\(.*_stub")
-
-        def get_opoverloadpacket_from_dispatch(kernel):
-            # Skip cumulative operations - they're in ReduceOps.cpp but aren't reductions
-            if kernel in ("cumsum", "cumprod", "logcumsumexp", "xor_sum"):
-                return None
-
-            # Special mappings for ambiguous kernel names
-            if kernel == "and":
-                return "all"
-            if kernel == "or":
-                return "any"
-
-            if hasattr(torch.ops.aten, kernel):
-                return kernel
-            if hasattr(torch.ops.aten, f"__{kernel}__"):
-                return f"__{kernel}__"
-            if hasattr(torch.ops.aten, f"special_{kernel}"):
-                return f"special_{kernel}"
-            if "_" in kernel:
-                kernel_split = kernel.split("_")
-                new_kernel = "_".join(kernel_split[:-1])
-                if hasattr(torch.ops.aten, new_kernel):
-                    return new_kernel
-
-            # could not find op from kernel dispatch string
-            return None
-
-        for file_name in files:
-            file_path = os.path.join(pytorch_dir, file_name)
-            if not os.path.exists(file_path):
-                continue
-
-            with open(file_path) as f:
-                lines = f.read()
-                matches = regex.findall(lines)
-                for match in matches:
-                    kernel = match[len("DEFINE_DISPATCH(") : -len("_stub")]
-
-                    kernel = get_opoverloadpacket_from_dispatch(kernel)
-                    if kernel is None:
-                        continue
-
-                    overloadpacket = getattr(torch.ops.aten, kernel)
-
-                    for overload in overloadpacket.op_overloads():
-                        if not torch._C._dispatch_has_kernel(overload.name()):
-                            continue
-
-                        # TODO: tags are not propagated to generated overload,
-                        # and there's no way of specifying them
-                        if torch.Tag.generated in overload.tags:
-                            continue
-
-                        if str(overload) in allowed_functions:
-                            continue
-
-                        self.assertTrue(
-                            torch.Tag.reduction in overload.tags,
-                            lambda msg: f"{msg}\n{overload} should have reduction tag",
-                        )
 
     @ops([op for op in op_db if has_reduction_tag(op)], dtypes=OpDTypes.none)
     def test_reduction_ops_reduce(self, device, op):
@@ -491,6 +341,43 @@ class TestCommon(TestCase):
         expected = torch.expm1(x.double())
         actual = torch.expm1(x.to(device)).cpu().double()
         self.assertEqual(actual, expected, atol=0, rtol=3e-7)
+
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    @parametrize("scalar", [1e39, -1e39, 3.4028235e38])
+    def test_binary_op_with_scalar_out_of_float_range(self, device, dtype, scalar):
+        # Like CPU, a double scalar out of float range becomes inf (or the largest float) instead of raising
+        if scalar == 3.4028235e38 and dtype != torch.float32:
+            self.skipTest("CPU makes this scalar inf in half/bfloat16, CUDA does not")
+        cpu_x = torch.tensor(
+            [
+                [0.0, 1.0, -2.5, 3.4028234663852886e38],
+                [math.inf, -math.inf, math.nan, -1.0],
+            ]
+        ).to(dtype)
+        dev_x = cpu_x.to(device)
+        cpu_s = torch.tensor(scalar, dtype=torch.float64)
+        for op in [torch.add, torch.sub, torch.lt, torch.eq]:
+            self.assertEqual(op(dev_x, scalar), op(cpu_x, scalar))
+            self.assertEqual(op(cpu_s, dev_x), op(cpu_s, cpu_x))
+            self.assertEqual(op(dev_x.t(), scalar), op(cpu_x.t(), scalar))
+            self.assertEqual(op(dev_x[0, :1], scalar), op(cpu_x[0, :1], scalar))
+
+    @parametrize("scalar", [complex(1e39, 0), complex(0, -1e39)])
+    def test_binary_op_with_complex_scalar_out_of_float_range(self, device, scalar):
+        cpu_z = torch.tensor(
+            [
+                [0.0, 1.0, -2.5, 3.4028234663852886e38],
+                [math.inf, -math.inf, math.nan, -1.0],
+            ]
+        ).to(torch.complex64)
+        dev_z = cpu_z.to(device)
+        cpu_s = torch.tensor(scalar, dtype=torch.complex128)
+        for op in [torch.mul, torch.eq]:
+            self.assertEqual(op(dev_z, scalar), op(cpu_z, scalar))
+            self.assertEqual(op(cpu_s, dev_z), op(cpu_s, cpu_z))
+            # On MPS the .t() and one-element cases skip the scalar fast path and read getMPSScalar
+            self.assertEqual(op(dev_z.t(), scalar), op(cpu_z.t(), scalar))
+            self.assertEqual(op(dev_z[0, :1], scalar), op(cpu_z[0, :1], scalar))
 
     @dtypes(torch.float32)
     @parametrize("op", ["elu", "celu", "selu"])
@@ -1856,13 +1743,18 @@ class TestCommon(TestCase):
                     f"The OpInfo sets `promotes_int_to_float=True`, but {dtype} was promoted to {output.dtype}."
                 )
 
+
+@unMarkDynamoStrictTest
+class TestCommonCpuOnly(TestCase):
+    exact_dtype = True
+    hw_classification = HardwareClassification.CPU
+
     # Checks whether running the operations on both CPU and meta devices raise errors
     # when the output tensors have mismatching data-types (i.e. data-types that are
     # different from the expected one).
     #
     # The idea is that the meta implementations should correctly reflect on the behavior
     # of other concrete devices (e.g. CPU and CUDA).
-    @onlyCPU
     @ops([op for op in op_db if op.supports_out], allowed_dtypes=(torch.float32,))
     @skipOps(meta_consistency_out_dtype_mismatch_xfails)
     @skipIfTorchDynamo("meta device runs only on eager")
@@ -1931,6 +1823,166 @@ class TestCommon(TestCase):
                 raise RuntimeError(f"{device} didn't fail, but meta did.") from meta_err
             elif device_err is not None and meta_err is None:
                 raise RuntimeError(f"{device} failed, but meta didn't.") from device_err
+
+
+@unMarkDynamoStrictTest
+class TestTagCoverage(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_pointwise_tag_coverage(self):
+        pytorch_dir = os.path.abspath(__file__ + "/../../")
+        files = [
+            "aten/src/ATen/native/UnaryOps.cpp",
+            "aten/src/ATen/native/BinaryOps.cpp",
+            "aten/src/ATen/native/PointwiseOps.cpp",
+            "aten/src/ATen/native/TensorCompare.cpp",
+        ]
+
+        allowed_functions = (
+            # reduction version of these operators
+            "aten.max.default",
+            "aten.max.dim",
+            "aten.max.dim_max",
+            "aten.max.unary_out",
+            "aten.min.default",
+            "aten.min.dim",
+            "aten.min.dim_min",
+            "aten.min.unary_out",
+            # not pointwise
+            "aten.isin.Tensor_Tensor",
+            "aten.isin.Tensor_Tensor_out",
+            "aten.isin.Tensor_Scalar",
+            "aten.isin.Tensor_Scalar_out",
+            "aten.isin.Scalar_Tensor",
+            "aten.isin.Scalar_Tensor_out",
+            "aten.mode.default",
+            "aten.mode.values",
+        )
+
+        regex = re.compile(r"DEFINE_DISPATCH\(.*_stub")
+
+        def get_opoverloadpacket_from_dispatch(kernel):
+            if hasattr(torch.ops.aten, kernel):
+                return kernel
+            if hasattr(torch.ops.aten, f"__{kernel}__"):
+                return f"__{kernel}__"
+            if hasattr(torch.ops.aten, f"special_{kernel}"):
+                return f"special_{kernel}"
+            if "_" in kernel:
+                kernel_split = kernel.split("_")
+                new_kernel = "_".join(kernel_split[:-1])
+                if hasattr(torch.ops.aten, new_kernel):
+                    return new_kernel
+
+            # could not find op from kernel dispatch string
+            self.assertTrue(False)
+
+        for file_name in files:
+            with open(os.path.join(pytorch_dir, file_name)) as f:
+                lines = f.read()
+                matches = regex.findall(lines)
+                for match in matches:
+                    kernel = match[len("DEFINE_DISPATCH(") : -len("_stub")]
+
+                    # no op definition for it, but defined with DEFINE_DISPATCH ?
+                    if kernel == "trigamma":
+                        continue
+
+                    kernel = get_opoverloadpacket_from_dispatch(kernel)
+                    overloadpacket = getattr(torch.ops.aten, kernel)
+
+                    for overload in overloadpacket.op_overloads():
+                        if not torch._C._dispatch_has_kernel(overload.name()):
+                            continue
+
+                        # TODO: tags are not propagated to generated overload,
+                        # and there's no way of specifying them
+                        if torch.Tag.generated in overload.tags:
+                            continue
+
+                        if str(overload) in allowed_functions:
+                            continue
+
+                        self.assertTrue(torch.Tag.pointwise in overload.tags)
+
+    def test_reduction_tag_coverage(self):
+        """Test that operators with reduction tag are from reduction operator files."""
+        pytorch_dir = os.path.abspath(__file__ + "/../../")
+        files = [
+            "aten/src/ATen/native/ReduceOps.cpp",
+            "aten/src/ATen/native/ReduceAllOps.h",
+        ]
+
+        # Operators that are not pure reduction but have reduction overloads
+        allowed_functions = (
+            # min/max have both elementwise (binary) and reduction versions
+            "aten.min.other",
+            "aten.min.out",
+            "aten.max.other",
+            "aten.max.out",
+        )
+
+        regex = re.compile(r"DEFINE_DISPATCH\(.*_stub")
+
+        def get_opoverloadpacket_from_dispatch(kernel):
+            # Skip cumulative operations - they're in ReduceOps.cpp but aren't reductions
+            if kernel in ("cumsum", "cumprod", "logcumsumexp", "xor_sum"):
+                return None
+
+            # Special mappings for ambiguous kernel names
+            if kernel == "and":
+                return "all"
+            if kernel == "or":
+                return "any"
+
+            if hasattr(torch.ops.aten, kernel):
+                return kernel
+            if hasattr(torch.ops.aten, f"__{kernel}__"):
+                return f"__{kernel}__"
+            if hasattr(torch.ops.aten, f"special_{kernel}"):
+                return f"special_{kernel}"
+            if "_" in kernel:
+                kernel_split = kernel.split("_")
+                new_kernel = "_".join(kernel_split[:-1])
+                if hasattr(torch.ops.aten, new_kernel):
+                    return new_kernel
+
+            # could not find op from kernel dispatch string
+            return None
+
+        for file_name in files:
+            file_path = os.path.join(pytorch_dir, file_name)
+            if not os.path.exists(file_path):
+                continue
+
+            with open(file_path) as f:
+                lines = f.read()
+                matches = regex.findall(lines)
+                for match in matches:
+                    kernel = match[len("DEFINE_DISPATCH(") : -len("_stub")]
+
+                    kernel = get_opoverloadpacket_from_dispatch(kernel)
+                    if kernel is None:
+                        continue
+
+                    overloadpacket = getattr(torch.ops.aten, kernel)
+
+                    for overload in overloadpacket.op_overloads():
+                        if not torch._C._dispatch_has_kernel(overload.name()):
+                            continue
+
+                        # TODO: tags are not propagated to generated overload,
+                        # and there's no way of specifying them
+                        if torch.Tag.generated in overload.tags:
+                            continue
+
+                        if str(overload) in allowed_functions:
+                            continue
+
+                        self.assertTrue(
+                            torch.Tag.reduction in overload.tags,
+                            lambda msg: f"{msg}\n{overload} should have reduction tag",
+                        )
 
 
 @unMarkDynamoStrictTest
@@ -2309,62 +2361,6 @@ class TestCompositeCompliance(TestCase):
 class TestMathBits(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    def _symbolic_meta(self, dtype):
-        shape_env = SymbolicShapeEnv()
-        size = shape_env.create_unbacked_symint()
-        constrain_range(size, min=1, max=10)
-        result = torch.empty_strided((size, 7), (7, 1), dtype=dtype, device="meta")
-        self.assertIsInstance(result.shape[0], torch.SymInt)
-        return result
-
-    @onlyCPU
-    def test_prims_as_strided_conjugate(self, device):
-        x = torch.randn(4, dtype=torch.cfloat, device=device).conj()
-        result = torch.ops.prims.as_strided(x, (2, 2), (2, 1), 0)
-
-        self.assertTrue(result.is_conj())
-        self.assertEqual(result, x.view(2, 2))
-
-        base = self._symbolic_meta(torch.cfloat)
-        torch._C._set_conj(base, True)
-        view = torch.ops.prims.as_strided(
-            base,
-            (base.shape[1], base.shape[0]),
-            (1, base.stride(0)),
-            0,
-        )
-        with torch.autograd.forward_ad.dual_level():
-            dual = torch.autograd.forward_ad.make_dual(view.clone(), view.clone())
-            view.copy_(dual)
-            tangent = torch.autograd.forward_ad.unpack_dual(view).tangent
-
-        self.assertTrue(tangent.is_conj())
-        self.assertEqual(tangent.shape, view.shape)
-
-    @onlyCPU
-    def test_prims_as_strided_negative(self, device):
-        x = torch._neg_view(torch.arange(4, dtype=torch.float, device=device))
-        result = torch.ops.prims.as_strided(x, (2, 2), (2, 1), 0)
-
-        self.assertTrue(result.is_neg())
-        self.assertEqual(result, x.view(2, 2))
-
-        base = self._symbolic_meta(torch.float)
-        torch._C._set_neg(base, True)
-        view = torch.ops.prims.as_strided(
-            base,
-            (base.shape[1], base.shape[0]),
-            (1, base.stride(0)),
-            0,
-        )
-        with torch.autograd.forward_ad.dual_level():
-            dual = torch.autograd.forward_ad.make_dual(base.clone(), base.clone())
-            base.copy_(dual)
-            tangent = torch.autograd.forward_ad.unpack_dual(view).tangent
-
-        self.assertTrue(tangent.is_neg())
-        self.assertEqual(tangent.shape, view.shape)
-
     # Tests that
     # 1. The operator's output for physically conjugated/negated tensors and conjugate/negative view tensors
     # produces the same value
@@ -2559,6 +2555,65 @@ class TestMathBits(TestCase):
             is_bit_set,
             torch.is_complex,
         )
+
+
+@unMarkDynamoStrictTest
+class TestMathBitsCpuOnly(TestCase):
+    hw_classification = HardwareClassification.CPU
+
+    def _symbolic_meta(self, dtype):
+        shape_env = SymbolicShapeEnv()
+        size = shape_env.create_unbacked_symint()
+        constrain_range(size, min=1, max=10)
+        result = torch.empty_strided((size, 7), (7, 1), dtype=dtype, device="meta")
+        self.assertIsInstance(result.shape[0], torch.SymInt)
+        return result
+
+    def test_prims_as_strided_conjugate(self, device):
+        x = torch.randn(4, dtype=torch.cfloat, device=device).conj()
+        result = torch.ops.prims.as_strided(x, (2, 2), (2, 1), 0)
+
+        self.assertTrue(result.is_conj())
+        self.assertEqual(result, x.view(2, 2))
+
+        base = self._symbolic_meta(torch.cfloat)
+        torch._C._set_conj(base, True)
+        view = torch.ops.prims.as_strided(
+            base,
+            (base.shape[1], base.shape[0]),
+            (1, base.stride(0)),
+            0,
+        )
+        with torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(view.clone(), view.clone())
+            view.copy_(dual)
+            tangent = torch.autograd.forward_ad.unpack_dual(view).tangent
+
+        self.assertTrue(tangent.is_conj())
+        self.assertEqual(tangent.shape, view.shape)
+
+    def test_prims_as_strided_negative(self, device):
+        x = torch._neg_view(torch.arange(4, dtype=torch.float, device=device))
+        result = torch.ops.prims.as_strided(x, (2, 2), (2, 1), 0)
+
+        self.assertTrue(result.is_neg())
+        self.assertEqual(result, x.view(2, 2))
+
+        base = self._symbolic_meta(torch.float)
+        torch._C._set_neg(base, True)
+        view = torch.ops.prims.as_strided(
+            base,
+            (base.shape[1], base.shape[0]),
+            (1, base.stride(0)),
+            0,
+        )
+        with torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(base.clone(), base.clone())
+            base.copy_(dual)
+            tangent = torch.autograd.forward_ad.unpack_dual(view).tangent
+
+        self.assertTrue(tangent.is_neg())
+        self.assertEqual(tangent.shape, view.shape)
 
 
 # input strides and size may have been altered due to the result of an inplace op
@@ -3343,9 +3398,11 @@ class TestForwardADWithScalars(TestCase):
 
 
 instantiate_device_type_tests(TestCommon, globals(), allow_xpu=True, allow_mps=True)
+instantiate_device_type_tests(TestCommonCpuOnly, globals(), only_for="cpu")
 instantiate_device_type_tests(TestCompositeCompliance, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestMathBits, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestRefsOpsInfo, globals(), only_for="cpu")
+instantiate_device_type_tests(TestMathBitsCpuOnly, globals(), only_for="cpu")
 instantiate_device_type_tests(TestFakeTensor, globals(), allow_xpu=True, allow_mps=True)
 instantiate_device_type_tests(TestTags, globals(), only_for="cpu")
 instantiate_device_type_tests(TestForwardADWithScalars, globals(), allow_xpu=True)

@@ -56,6 +56,7 @@ jobs:
       build-environment: linux-jammy-cuda13.2-py3.11-gcc11
       docker-image-name: ci-image:pytorch-linux-jammy-cuda13.2-cudnn9-py3-gcc11
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       cuda-arch-list: '7.5 8.6 8.9'
       selected-test-configs: ${{ inputs.periodic-configs != 'all' && inputs.periodic-configs || ((github.event_name != 'schedule' || github.event.schedule == '45 0 * * *') && 'periodic,periodic_daily' || 'periodic') }}
       test-matrix: |
@@ -94,6 +95,7 @@ jobs:
       build-environment: linux-jammy-py3.11-clang21
       docker-image-name: ci-image:pytorch-linux-jammy-py3.11-clang21
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       selected-test-configs: ${{ inputs.periodic-configs != 'all' && inputs.periodic-configs || ((github.event_name != 'schedule' || github.event.schedule == '45 0 * * *') && 'periodic,periodic_daily' || 'periodic') }}
       test-matrix: |
         { include: [
