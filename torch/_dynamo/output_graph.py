@@ -768,6 +768,7 @@ class OutputGraph(OutputGraphCommon):
     reconstruction_guards: frozenset[Guard] = frozenset()
     frozendict_members: set[Source | VariableTracker] | None = None
     pending_nan_hashes: set[VariableTracker] | None = None
+    hashed_frozen_nan: bool = False
     unguarded_tensor_aliases: set[Source] | None = None
 
     side_effects: SideEffects

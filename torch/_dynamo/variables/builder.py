@@ -805,7 +805,7 @@ def _tensor_input_realization_failure(
 
 class _UnsupportedFrozenValue(LazyCache):
     def realize(self) -> None:
-        FrozenDictVariable.unsupported("frozendict value")
+        FrozenDictVariable.unsupported("unsupported frozendict input value")
 
 
 class VariableBuilder:
@@ -1231,8 +1231,8 @@ class VariableBuilder:
                 install_guard(key_source.make_guard(GuardBuilder.EQUALS_MATCH))
             key_vt = ConstantVariable.create(key, source=key_source)
             source = GetItemSource(pair, 1)
-            if type(item) is list or type(item) is dict:
-                # Mutable metadata can be unused. Never specialize its aliasing.
+            if FrozenDictVariable.can_defer_value(type(item)):
+                # Unread metadata does not affect the graph.
                 member = LazyVariableTracker(
                     _UnsupportedFrozenValue(item, source), source=source
                 )
