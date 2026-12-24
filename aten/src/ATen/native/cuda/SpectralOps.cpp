@@ -223,6 +223,12 @@ const Tensor& _exec_fft(Tensor& out, const Tensor& self, IntArrayRef out_sizes,
   // Create the transform plan (either from cache or locally)
   const auto value_type = c10::toRealValueType(input.scalar_type());
   auto fft_type = GetCuFFTTransformType(input.is_complex(), out.is_complex());
+  // cuFFT requires complex alignment for real inputs. Clone only after
+  // sorting and collapsing batch dims so alignment cannot affect output strides.
+  if (fft_type == CuFFTTransformType::R2C &&
+      reinterpret_cast<std::uintptr_t>(input.const_data_ptr()) % (2 * input.element_size()) != 0) {
+    input = input.clone(MemoryFormat::Contiguous);
+  }
   CuFFTParams Params(input.strides(), out.strides(), signal_size, fft_type, value_type);
   CuFFTParamsLRUCache& plan_cache = cufft_get_plan_cache(input.device().index());
   std::unique_lock<std::mutex> guard(plan_cache.mutex, std::defer_lock);
@@ -361,18 +367,7 @@ Tensor _fft_r2c_cufft(const Tensor& self, IntArrayRef dim, int64_t normalization
       // CUDA_R_16BF → CUDA_C_16BF accordingly.
       auto proxy = at::empty(onesided_sizes, self.options().dtype(kComplexHalf));
 
-      // R2C requires real input to be over-aligned (same rule as float path).
-      const auto complex_size = 2 * self.element_size();
-      const bool complex_aligned =
-          (reinterpret_cast<std::uintptr_t>(self.const_data_ptr()) % complex_size == 0);
-      auto working_tensor = self;
-      if (!complex_aligned) {
-        working_tensor = self.movedim(last_dim, -1)
-                             .clone(MemoryFormat::Contiguous)
-                             .movedim(-1, last_dim);
-      }
-
-      _exec_fft(proxy, working_tensor, onesided_sizes, dim, /*forward=*/true);
+      _exec_fft(proxy, self, onesided_sizes, dim, /*forward=*/true);
 
       // Convert CUDA_C_16BF bytes (stored in the ComplexHalf proxy) to ComplexFloat:
       //   view_as_real    → Half tensor    [..., 2]  (bits are actually bfloat16)
@@ -414,16 +409,7 @@ Tensor _fft_r2c_cufft(const Tensor& self, IntArrayRef dim, int64_t normalization
   const auto out_options = self.options().dtype(c10::toComplexType(self.scalar_type()));
   auto output = at::empty(out_sizes, out_options);
 
-  // CuFFT requires real input to be over-aligned, as if it were complex
-  const auto complex_size = 2 * self.element_size();
-  const bool complex_aligned = (
-      reinterpret_cast<std::uintptr_t>(self.const_data_ptr()) % complex_size == 0);
   auto working_tensor = self;
-  if (!complex_aligned) {
-    working_tensor = self.movedim(last_dim, -1)
-                         .clone(MemoryFormat::Contiguous)
-                         .movedim(-1, last_dim);
-  }
 
   if (use_optimized_cufft_path(dim)) {
     _exec_fft(output, working_tensor, out_sizes, dim, /*forward=*/true);
