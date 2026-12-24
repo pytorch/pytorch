@@ -33,13 +33,16 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertIs(type(result), frozendict)
         self.assertEqual(list(result.items()), list(expected))
 
-    def assert_fallback(self, fn, *args, reason=None):
+    def assert_unsupported(self, fn, *args, reason):
         with self.assertRaisesRegex(
             torch._dynamo.exc.Unsupported, "Unsupported frozendict operation"
         ) as error:
             torch.compile(fn, backend="eager", fullgraph=True)(*args)
         if reason is not None:
             self.assertIn(f"Developer debug context: {reason}", str(error.exception))
+
+    def assert_fallback(self, fn, *args, reason=None):
+        self.assert_unsupported(fn, *args, reason=reason)
         result = torch.compile(fn, backend="eager")(*args)
         self.assertEqual(result, fn(*args))
         return result
@@ -279,6 +282,16 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         )
         self.assertIs(result, key)
 
+    def test_unrelated_set_union(self):
+        def fn(x, y):
+            d = frozendict(a=x, b=1000, c=None)
+            return d["a"] + len({x}.union([y])) + len({1000}.union([2]))
+
+        x, y = torch.ones(1), torch.zeros(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, y), fn(x, y)
+        )
+
     def test_unrelated_intersection(self):
         def fn(x):
             d = frozendict(a=x)
@@ -436,6 +449,33 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assert_fallback(fn, x, [pair], reason="frozendict pair")
         self.assert_fallback(fn, x, {pair: 1}, reason="frozendict key")
 
+        class Key(Pair):
+            def __iter__(self):
+                return super().__iter__()
+
+        self.assert_fallback(fn, x, {Key(pair): 1}.keys(), reason="frozendict iterable")
+
+    @parametrize(
+        "factory",
+        [reversed, subtest(lambda seq: dict.fromkeys(seq).keys(), name="keys")],
+    )
+    def test_constructor_fallback_allows_child_compilation(self, factory):
+        def child(x):
+            return x.cos() + 3
+
+        def fn(x, pairs):
+            return x + 1, frozendict(pairs), child(x)
+
+        x = torch.ones(1)
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter)
+        for _ in range(2):
+            self.assertEqual(
+                compiled(x, factory([("a", 1)])), (x + 1, frozendict(a=1), child(x))
+            )
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(counter.op_count, 2)
+
     def test_iterable_fallback(self):
         def fn(x, pairs):
             return x + frozendict(pairs)["x"]
@@ -554,6 +594,12 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             return src[123456] + (first is probe), first
 
         src = {123456: torch.ones(1)}
+        reason = {
+            "assign": "dict assignment from a frozen key",
+            "setdefault": "dict.setdefault with a frozen key",
+            "update": "dict.update from frozen keys",
+        }[method]
+        self.assert_unsupported(fn, {123456: 0}, src, 123456, reason=reason)
         counter = CompileCounter()
         compiled = torch.compile(fn, backend=counter)
         for shared in (False, True):
@@ -581,6 +627,9 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             return dst[123456] + 1, next(iter(dst))
 
         src = {123456: torch.ones(1)}
+        self.assert_unsupported(
+            fn, {123456: 0}, src, reason="dict.update from frozen keys"
+        )
         counter = CompileCounter()
         compiled = torch.compile(fn, backend=counter)
         for _ in range(2):
@@ -605,6 +654,19 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
                 return x - 1, False
 
         self.assert_fallback(fn, torch.ones(1), Probe())
+
+    def test_unrelated_nan_hash_reuses_graph(self):
+        def fn(x, a, b):
+            before = a in {0.0, 1.0}
+            d = frozendict(a=x)
+            return d["a"] + before + (slice(b) in {slice(0), slice(1)})
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        for _ in range(3):
+            self.assertEqual(compiled(x, float("nan"), float("nan")), x)
+        self.assertEqual(counter.frame_count, 1)
 
     def test_nan_return_reuses_graph(self):
         def fn(x, v):
