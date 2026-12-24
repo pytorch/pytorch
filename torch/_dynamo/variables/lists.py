@@ -572,6 +572,8 @@ class BaseListVariable(VariableTracker):
         ):
             # Like CPython, only exact dicts and sets skip __iter__; user
             # subclasses (UserDefinedDict/SetVariable) take the generic path.
+            if isinstance(args[0], ConstDictVariable):
+                args[0].mark_keys_copied()
             items = [item.vt for item in args[0].items]
             self.items.extend(items)
         elif isinstance(args[0], ConstantVariable):
@@ -3581,10 +3583,16 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
         return sys.version_info >= (3, 12)
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
+        from .dicts import _contains_nan, _guard_nan_key
+
         if sys.version_info < (3, 12):
             raise_type_error(tx, "unhashable type: 'slice'")
         # CPython slicehash: https://github.com/python/cpython/blob/e76aa128fe/Objects/sliceobject.c#L667
         s = self.as_python_constant()
+        # Hashing a slice bypasses the component trackers' hash slots. The
+        # probe may be hashed before the mapping it will be compared with.
+        if _contains_nan(s):
+            VariableTracker.visit(_guard_nan_key, self.items)
         try:
             h = hash(s)
         except TypeError as e:

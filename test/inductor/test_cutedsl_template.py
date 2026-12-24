@@ -8,6 +8,7 @@ import torch
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import ensure_nv_universal_gemm_available
 from torch._inductor.virtualized import V
+from torch.testing._internal.common_utils import HardwareClassification
 from torch.testing._internal.inductor_utils import MockGraphHandler
 
 
@@ -72,6 +73,8 @@ def {{kernel_name}}_jit(mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor, strea
 @unittest.skipUnless(HAS_CUTLASS, "requires cutlass")
 class TestCuteDSLTemplate(TestCase):
     """Test cases for CuteDSL template functionality."""
+
+    hw_classification = HardwareClassification.CUDA
 
     # dense_gemm_efc imports cutlass.operators, which ships in a separate
     # package that smoke_b200 cannot install (see TODO(#189590) in test.sh).
