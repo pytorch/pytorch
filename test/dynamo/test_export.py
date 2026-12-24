@@ -3503,6 +3503,16 @@ def forward(self, x):
         ):
             torch.export.export(torch.nn.Identity(), inputs, dynamic_shapes=shapes)
 
+        Other = namedtuple("Other", ["values"])
+        with self.assertRaisesRegex(
+            UserError, r"inputs\[0\]\['a'\].*Batch.*dynamic_shapes.*Other"
+        ):
+            torch.export.export(
+                torch.nn.Identity(),
+                inputs,
+                dynamic_shapes=({"a": Other(deque([[None, None]]))},),
+            )
+
     @unittest.skipIf(not torch._has_frozendict, "requires builtin frozendict")
     def test_frozendict_dynamic_shapes(self):
         class Combine(torch.nn.Module):

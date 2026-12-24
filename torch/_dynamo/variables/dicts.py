@@ -1699,7 +1699,7 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
 
 
 class FrozenDictVariable(VariableTracker):
-    """An exact builtin frozendict. Reuse dict iterators, but never expose dict writes."""
+    """A locally constructed builtin frozendict with tensor values."""
 
     if torch._has_frozendict:
         _cpython_type = torch._frozendict
@@ -1714,32 +1714,12 @@ class FrozenDictVariable(VariableTracker):
         if tx.output.frozendict_members is None:
             tx.output.frozendict_members = set()
         for key, value in items.items():
+            value = value.unwrap()
+            if not value.is_tensor():
+                self.unsupported("frozendict value")
             self.check_tensor_alias(tx, value)
             for vt in (key.vt, value):
                 tx.output.frozendict_members.add(vt.source or vt)
-            # Mutable children can alias other inputs. A later call may change
-            # that aliasing without changing the mapping's keys.
-            if type(value) is variables.LazyVariableTracker and not value.is_realized():
-                kind = value.peek_type()
-                if (
-                    kind is torch.Tensor
-                    or kind is torch.nn.Parameter
-                    or kind is torch._frozendict
-                    or kind is type(None)
-                ):
-                    continue
-            elif isinstance(
-                value,
-                (
-                    variables.LazyConstantVariable,
-                    ConstantVariable,
-                    variables.TensorVariable,
-                    variables.SymNodeVariable,
-                    FrozenDictVariable,
-                ),
-            ):
-                continue
-            self.unsupported("frozendict value")
         self.items = items
 
     @staticmethod
@@ -1773,6 +1753,24 @@ class FrozenDictVariable(VariableTracker):
         ):
             FrozenDictVariable.unsupported("frozendict key")
 
+    @classmethod
+    def construct(
+        cls,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> "FrozenDictVariable":
+        check_positional(tx, "frozendict", len(args), 0, 1)
+        storage = ConstDictVariable({}, mutation_type=ValueMutationNew())
+        if args:
+            cls.unsupported("positional frozendict construction")
+        if tx.output.untracked_keyword_ids and any(
+            id(key) in tx.output.untracked_keyword_ids for key in kwargs
+        ):
+            cls.unsupported("keyword names without a runtime key source")
+        storage.dict_update(tx, [], kwargs)
+        return cls(tx, storage.items)
+
     def python_type(self) -> type:
         return cast(type, self._cpython_type)
 
@@ -1790,15 +1788,23 @@ class FrozenDictVariable(VariableTracker):
             kwargs={"name": ConstantVariable.create(name), "obj": self},
         )
 
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        name = codegen.tx.output.install_global_by_id(
+            "__frozendict", self.python_type()
+        )
+        codegen.extend_output(codegen.load_function_name(name, push_null=True))
+        for key, value in self.items.items():
+            codegen(key.vt)
+            codegen(value)
+        codegen.append_output(create_instruction("BUILD_MAP", arg=len(self.items)))
+        codegen.extend_output(create_call_function(1, False))
+
     def mp_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return ConstantVariable.create(len(self.items))
 
     def _lookup(self, key: VariableTracker) -> VariableTracker | None:
         self.check_key(key)
-        value = self.items.get(HashableTracker(key))
-        if value is not None and not value.is_tensor():
-            self.unsupported("reading a scalar member")
-        return value
+        return self.items.get(HashableTracker(key))
 
     def mp_subscript_impl(
         self, tx: "InstructionTranslatorBase", key: VariableTracker
