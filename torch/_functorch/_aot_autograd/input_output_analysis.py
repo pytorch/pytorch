@@ -361,13 +361,13 @@ def create_synthetic_base_metadata(
                 # points at the synthetic base instead, and replaying the
                 # sequence on it would drop the outer input's storage offset /
                 # shape (returning `t0[0]`, or asserting on a shape mismatch).
-                # Drop the sequence so gen_alias_from_base regenerates the
-                # alias from the output's own metadata, which is expressed
-                # relative to the shared storage.
+                # Drop the sequence, so gen_alias_from_base falls back to the
+                # output's _view_func or to as_strided, which both account for
+                # that offset / shape.
                 # If the outer input *is* the synthetic base (merge_view_inputs
                 # reuses the common ._base, which is often one of the inputs),
                 # the sequence is still valid relative to it: keep it, so those
-                # outputs keep view replay instead of falling back to as_strided.
+                # outputs keep view replay.
                 new_view_meta_sequence = None
         existing_output_infos.append(
             OutputAliasInfo(
