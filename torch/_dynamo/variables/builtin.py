@@ -98,7 +98,13 @@ from .base import (
 )
 from .constant import ConstantVariable
 from .dicts import ConstDictVariable, DictItemsVariable, DictKeysVariable
-from .lists import BaseListVariable, ListVariable, TupleIteratorVariable, TupleVariable
+from .lists import (
+    BaseListVariable,
+    DequeVariable,
+    ListVariable,
+    TupleIteratorVariable,
+    TupleVariable,
+)
 from .misc import CellVariable, NullVariable
 from .object_protocol import (
     _is_skipped_constant_property,
@@ -1259,6 +1265,7 @@ class BuiltinVariable(TypeVariable):
                     NNModuleVariable,
                     BaseListVariable,
                     TupleVariable,
+                    DequeVariable,
                     UserDefinedVariable,
                     BaseUserFunctionVariable,
                     ConstDictVariable,
