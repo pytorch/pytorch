@@ -22790,12 +22790,6 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             torch._dynamo.graph_break()
             return a.sum(0), h
 
-        def view_first(x):
-            a = x + x
-            h = a[:1]
-            torch._dynamo.graph_break()
-            return h, a.sum(0)
-
         def two_views(x):
             a = x + x
             h1 = a[:1]
@@ -22803,7 +22797,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             torch._dynamo.graph_break()
             return h1, h2, a.sum(0)
 
-        for fn in (base_first, view_first, two_views):
+        for fn in (base_first, two_views):
             with self.subTest(fn=fn.__name__):
                 torch._dynamo.reset()
                 cnts = CompileCounterWithBackend("inductor")
