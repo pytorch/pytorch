@@ -85,18 +85,6 @@ bool check_mask_grad(sdp::sdp_params const& params, bool debug) {
   return false;
 }
 
-// OneDNN doesn't guarantee determinism for both forward and backward
-bool check_deterministic(const sdp::sdp_params& params, bool debug) {
-  auto& ctx = at::globalContext();
-  if (ctx.deterministicAlgorithms() && !ctx.deterministicAlgorithmsWarnOnly()) {
-    if (debug) {
-      TORCH_WARN("OneDNN attention on XPU is not deterministic.");
-    }
-    return false;
-  }
-  return true;
-}
-
 bool can_use_overrideable_attention(sdp::sdp_params const& params, bool debug) {
   constexpr auto supported_dtypes = std::to_array<at::ScalarType>(
       {at::kFloat, at::kBFloat16, at::kHalf}); // double is not supported
@@ -116,8 +104,7 @@ bool can_use_overrideable_attention(sdp::sdp_params const& params, bool debug) {
            sdp::check_nonzero_sequence_lengths_dense,
            sdp::check_last_dim_stride_equals_1_dense<
                false /*ignore_singleton_dim*/>,
-           check_head_dim_size_xpu,
-           check_deterministic});
+           check_head_dim_size_xpu});
   for (auto& constraint : constraints) {
     if (!constraint(params, debug)) {
       return false;
@@ -422,6 +409,10 @@ _scaled_dot_product_fused_attention_overrideable_xpu(
     philox_offset = at::empty({}, at::dtype(at::kLong));
   }
 
+  auto& ctx = at::globalContext();
+  const bool deterministic = ctx.deterministicMkldnn() ||
+      (ctx.deterministicAlgorithms() && !ctx.deterministicAlgorithmsWarnOnly());
+
   at::native::onednn::sdpa(
       batch_size,
       seq_len_q,
@@ -441,7 +432,8 @@ _scaled_dot_product_fused_attention_overrideable_xpu(
       logsumexp,
       dropout_p,
       philox_seed,
-      philox_offset);
+      philox_offset,
+      deterministic);
 
   return std::make_tuple(
       std::move(attention),
@@ -516,6 +508,20 @@ _scaled_dot_product_fused_attention_overrideable_backward_xpu(
   const int64_t head_dim_qk = query.size(3);
   const int64_t head_dim_v = value.size(3);
 
+  bool deterministic = false;
+  auto& ctx = at::globalContext();
+  if (ctx.deterministicMkldnn()) {
+    deterministic = true;
+  } else if (ctx.deterministicAlgorithms()) {
+    if (ctx.deterministicAlgorithmsWarnOnly()) {
+      TORCH_WARN_ONCE(
+          "OneDNN attention on XPU defaults to a non-deterministic algorithm. ",
+          "To explicitly enable determinism call torch.use_deterministic_algorithms(True, warn_only=False).");
+    } else {
+      deterministic = true;
+    }
+  }
+
   auto grad_q = at::empty_like(query);
   auto grad_k = at::empty_like(key);
   auto grad_v = at::empty_like(value);
@@ -543,7 +549,8 @@ _scaled_dot_product_fused_attention_overrideable_backward_xpu(
       grad_v,
       dropout_p,
       philox_seed,
-      philox_offset);
+      philox_offset,
+      deterministic);
   return std::make_tuple(
       std::move(grad_q),
       std::move(grad_k),
