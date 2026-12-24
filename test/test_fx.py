@@ -2688,37 +2688,28 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
         self.assertIsInstance(result[0], int)
         self.assertIsInstance(result[1], float)
 
-    def test_int_does_not_trace_trunc(self):
-        graph = Graph()
-        x = Proxy(graph.placeholder("x"))
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", DeprecationWarning)
-            with self.assertRaisesRegex(TypeError, "int.*Proxy"):
-                int(x)
-        self.assertEqual(len(graph.nodes), 1)
-
-    def test_floor_ceil_trunc_tracing(self):
+    def test_floor_ceil_tracing(self):
         def f(x):
             n = x.shape[0] / 3
-            return math.floor(n), math.ceil(n), math.trunc(-n)
+            return math.floor(n), math.ceil(n)
 
         graph = Tracer(autowrap_modules=()).trace(f)
         traced = GraphModule({}, graph)
-        self.assertEqual(traced(torch.empty(5)), (1, 2, -1))
-        self.assertEqual(traced(torch.empty(7)), (2, 3, -2))
+        self.assertEqual(traced(torch.empty(5)), (1, 2))
+        self.assertEqual(traced(torch.empty(7)), (2, 3))
 
     def test_rounding_targets_during_autowrap(self):
         # Capture the originals so the calls go through Proxy's magic methods.
-        floor, ceil, trunc = math.floor, math.ceil, math.trunc
+        floor, ceil = math.floor, math.ceil
 
         def f(x):
-            return floor(x), ceil(x), trunc(x)
+            return floor(x), ceil(x)
 
         traced = symbolic_trace(f)
         targets = [n.target for n in traced.graph.nodes if n.op == "call_function"]
-        self.assertEqual(targets, [math.floor, math.ceil, math.trunc])
+        self.assertEqual(targets, [math.floor, math.ceil])
         restored = pickle.loads(pickle.dumps(traced))
-        self.assertEqual(restored(-1.5), (-2, -1, -1))
+        self.assertEqual(restored(-1.5), (-2, -1))
 
     def test_torch_custom_ops(self):
         class M(torch.nn.Module):

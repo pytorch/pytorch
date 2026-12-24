@@ -5,13 +5,12 @@ import enum
 import inspect
 import logging
 import operator
-import sys
 import traceback
 import types
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from dataclasses import fields, is_dataclass
-from math import ceil as _ceil, floor as _floor, trunc as _trunc
+from math import ceil as _ceil, floor as _floor
 from typing import Any, cast, Never, TypeVar
 
 import torch
@@ -716,17 +715,6 @@ class Proxy:
 
     def __ceil__(self) -> "Proxy":
         return self.tracer.create_proxy("call_function", _ceil, (self,), {})
-
-    def __trunc__(self) -> "Proxy":
-        return self.tracer.create_proxy("call_function", _trunc, (self,), {})
-
-    if sys.version_info < (3, 14):
-        # Prevent int() from falling back to __trunc__ and emitting a node.
-        def __int__(self) -> Never:
-            raise TypeError(
-                "int() cannot convert an FX Proxy to an integer. "
-                "To trace this call, use torch.fx.wrap('int') at module scope."
-            )
 
     def __bool__(self) -> bool:
         if self.tracer.trace_asserts:
