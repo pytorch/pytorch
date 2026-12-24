@@ -1243,6 +1243,8 @@ class OpDecompositions:
     def erfcx(x: OpVarT) -> OpVarT:
         return ops.mul(ops.exp(ops.square(x)), ops.erfc(x))
 
+    # Strict-mode Cephes i0/i1 with the coefficient tables of CUDA's jiterator
+    # kernels (float32 and float64). The i1 variants differ in factor ordering.
     @staticmethod
     def _chbevl(
         x: OpVarT,
@@ -1346,8 +1348,6 @@ class OpDecompositions:
         result = ops.where(ops.le(abs_x, ops.constant(8.0, dtype)), small, large)
         return ops.where(ops.isinf(abs_x), ops.sub(x, x), result)
 
-    # The CUDA jiterator uses these coefficients for float32 and float64.
-    # Its i1 variants differ in factor ordering.
     @staticmethod
     def _strict_i1_impl(
         x: OpVarT, modified_bessel: bool = False, dtype: torch.dtype = torch.float32

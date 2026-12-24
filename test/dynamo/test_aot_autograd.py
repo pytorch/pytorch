@@ -871,6 +871,7 @@ class AotAutogradFallbackTests(torch._inductor.test_case.TestCase):
         self.assertTrue(torch._dynamo.testing.same(fn(x), opt_fn(x)))
 
     @torch._dynamo.config.patch("capture_scalar_outputs", True)
+    @torch._inductor.config.patch(numerics="strict_pointwise")
     def test_original_aten_symbolic_view_mutation_metadata(self):
         from torch._dynamo.backends.common import aot_autograd
         from torch._functorch._aot_autograd.utils import make_boxed_func
@@ -897,6 +898,7 @@ class AotAutogradFallbackTests(torch._inductor.test_case.TestCase):
         self.assertEqual(compiled(*args), fn(*args))
 
     @torch._dynamo.config.patch("capture_scalar_outputs", True)
+    @torch._inductor.config.patch(numerics="strict_pointwise")
     def test_original_aten_unbacked_select_mutation_metadata(self):
         from torch._dynamo.backends.common import aot_autograd
         from torch._functorch._aot_autograd.utils import make_boxed_func
@@ -1021,8 +1023,8 @@ class AotAutogradFallbackTests(torch._inductor.test_case.TestCase):
                 """\
 SeqNr|OrigAten|SrcFn|FwdSrcFn
 0|aten.convolution.default|conv2d|
-0|aten.add_.Tensor|add_|
-1|aten._native_batch_norm_legit.default|batch_norm|
+0|aten.add.Tensor|add_|
+1|aten._native_batch_norm_legit_functional.default|batch_norm|
 2|aten.relu.default|relu|
 2|aten.detach.default|relu|
 3|aten.add.Tensor|add|
