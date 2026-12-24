@@ -8018,6 +8018,7 @@ Please use `add.register_fake` to add an fake impl.""",
         self.assertTrue(called)
         self.assertEqual(result, x + y)
 
+    @skipIfTorchDynamo("Dynamo inspects __class__ while tracing BrokenList")
     @parametrize("use_proxy", [False, True])
     def test_any_requires_grad_preserves_class_lookup(self, use_proxy):
         class BrokenList(list):

@@ -80,6 +80,7 @@ class TestIndexing(TestCase):
         with self.assertRaises(IndexError):
             a.index_copy_(1, idx, c)
 
+    @skipIfTorchDynamo("Minimal wrapper subclass only implements eager indexing ops")
     def test_basic_indexing_uses_sym_sizes(self):
         class Wrapper(torch.Tensor):
             @classmethod
