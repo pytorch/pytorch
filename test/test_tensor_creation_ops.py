@@ -1746,10 +1746,6 @@ class TestTensorCreation(TestCase):
         prod = torch.cartesian_prod(b)
         self.assertEqual(b, prod)
 
-        with self.assertRaisesRegex(
-                RuntimeError, "cartesian_prod expects a non-empty TensorList"):
-            torch.cartesian_prod()
-
     def test_combinations(self, device):
         a = torch.tensor([1, 2, 3], device=device)
 
@@ -3580,6 +3576,11 @@ class TestTensorCreationGeneric(TestCase):
         scripted = torch.jit.script(scripted_meshgrid_empty)()
         self.assertIs(type(scripted), list)
         self.assertEqual(scripted, [])
+
+    def test_cartesian_prod_empty(self):
+        with self.assertRaisesRegex(
+                RuntimeError, "cartesian_prod expects a non-empty TensorList"):
+            torch.cartesian_prod()
 
 class TestTensorCreationCudaOnly(TestCase):
     hw_classification = HardwareClassification.CUDA
