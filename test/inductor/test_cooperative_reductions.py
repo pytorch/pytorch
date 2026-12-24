@@ -16,7 +16,6 @@ from torch._inductor.utils import run_and_get_code
 from torch.testing import assert_close
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
-    isRocmArchAnyOf,
     parametrize,
     skipIfXpu,
 )
@@ -311,13 +310,6 @@ class CooperativeReductionTests(TestCase):
             for _ in range(8):
                 x = x + torch.softmax(x, 1)
             return x
-
-        if config.triton.multi_kernel and isRocmArchAnyOf(("gfx1150",)):
-            # See https://github.com/pytorch/pytorch/pull/210920#discussion_r5033039749
-            # An expected failure would leave HIP error 720 for the next test.
-            self.skipTest(
-                "A multi-kernel candidate exceeds cooperative launch capacity on gfx1150"
-            )
 
         args = [torch.randn(4, 100000, device=GPU_TYPE)]
         source_code = self.run_and_check(fn, args)

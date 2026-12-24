@@ -67,6 +67,7 @@ from torch._inductor.runtime.runtime_utils import triton_config_to_hashable
 from torch._inductor.runtime.tiling import block_to_prefix, get_max_block
 from torch._inductor.runtime.triton_helpers import math as tl_math
 from torch._inductor.runtime.triton_heuristics import (
+    _check_hip_cooperative_occupancy,
     _check_max_grid_x,
     _enforce_native_matmul_config_min_xblock,
     _enforce_reduction_config_block_minimums,
@@ -180,6 +181,31 @@ class TestTritonHeuristics(TestCase):
         self.assertTrue(autotuner.compile_results)
         for result in autotuner.compile_results:
             self.assertTrue(result.kernel.metadata.launch_cooperative_grid)
+
+    def test_hip_cooperative_occupancy(self):
+        import ctypes
+
+        from torch._inductor.runtime.triton_compat import OutOfResources
+
+        def query(blocks, function, threads, shared):
+            self.assertEqual(
+                (function.value, threads.value, shared.value), (42, 512, 64)
+            )
+            ctypes.cast(blocks, ctypes.POINTER(ctypes.c_int))[0] = active
+            return status
+
+        with patch("torch.cuda._utils._get_hip_runtime_library") as runtime:
+            hip = runtime.return_value
+            hip.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor = query
+            active, status = 1, 0
+            _check_hip_cooperative_occupancy(42, 512, 64)
+            active = 0
+            with self.assertRaises(OutOfResources):
+                _check_hip_cooperative_occupancy(42, 512, 64)
+            # A failed query must not silently discard a candidate.
+            status = 1
+            with self.assertRaisesRegex(RuntimeError, "occupancy query failed"):
+                _check_hip_cooperative_occupancy(42, 512, 64)
 
     def test_extra_options_distinguish_configs(self):
         from torch._inductor.runtime.autotune_cache import _load_cached_autotuning
