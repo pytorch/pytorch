@@ -509,7 +509,8 @@ def _trace_window_entries(
                 c["block_z"].tolist(),
             )
             reg_l = c["registers_per_thread"].tolist()
-            shmem_l = (c["static_shared_memory"] + c["dynamic_shared_memory"]).tolist()
+            shmem = _total_shared_memory(c)
+            shmem_l = shmem.tolist() if shmem is not None else None
             prio_l = c["priority"].tolist()
             queued_l = c["queued"].tolist()
             chan_l = c["channel"].tolist()
@@ -531,7 +532,9 @@ def _trace_window_entries(
                         "grid": [gx[i], gy[i], gz[i]],
                         "block": [bx[i], by[i], bz[i]],
                         "registers per thread": reg_l[i],
-                        "shared memory": shmem_l[i],
+                        **(
+                            {"shared memory": shmem_l[i]} if shmem_l is not None else {}
+                        ),
                         "priority": prio_l[i],
                         "queued": queued_l[i],
                         "channel": chan_l[i],
@@ -1193,19 +1196,33 @@ _NON_CPU_CATS = frozenset(
     }
 )
 
+
+def _total_shared_memory(c: dict):
+    static = c.get("static_shared_memory")
+    dynamic = c.get("dynamic_shared_memory")
+    if static is None or dynamic is None:
+        return None
+    return np.asarray(static, dtype=np.int64) + np.asarray(dynamic, dtype=np.int64)
+
+
 # ComputeKernelLaunch.args, interned as InternedComputeArgName (field 1001 on InternedData).
 # Stable iids + the names the viewer's GPU Compute panel joins on (ExtraComputeArg.name_iid ->
-# InternedComputeArgName.name). value getter maps a kind's column dict to the per-event column
-# (None -> 0 / skipped, e.g. on memcpy/memset).
+# InternedComputeArgName.name). Entry shape is (iid, name, value_getter, skip_zero); value_getter
+# maps a kind's column dict to the per-event column (None -> 0 for that kind, and the arg is
+# omitted from launch_args only when every kind returns None). Non-kernel rows rely on the native
+# encoder's grid_x > 0 guard (cuspy_pftrace.cpp) to avoid emitting launch args when skip_zero=False.
+# NB: shared_mem_dynamic carries total shared memory (static + dynamic) to match Kineto's
+# PFTrace contract and Chrome JSON's "shared memory" arg, and keeps explicit 0 on kernel launches.
 _COMPUTE_ARGS = (
-    (1, "registers_per_thread", lambda c: c.get("registers_per_thread")),
-    (2, "shared_mem_dynamic", lambda c: c.get("dynamic_shared_memory")),
+    (1, "registers_per_thread", lambda c: c.get("registers_per_thread"), True),
+    (2, "shared_mem_dynamic", _total_shared_memory, False),
     (
         3,
         "thread_count",
         lambda c: (
             c["block_x"] * c["block_y"] * c["block_z"] if "block_x" in c else None
         ),
+        True,
     ),
 )
 
@@ -1444,7 +1461,8 @@ def _build_render_stages(
     memcpy_rows: tuple[int, int] | None = None
     row_offset = 0
     dim_p: dict[str, list] = {k: [] for k in _LAUNCH_DIMS}
-    arg_p: dict[int, list] = {iid: [] for iid, _n, _g in _COMPUTE_ARGS}
+    arg_p: dict[int, list] = {iid: [] for iid, _n, _g, _s in _COMPUTE_ARGS}
+    arg_present: dict[int, bool] = {iid: False for iid, _n, _g, _s in _COMPUTE_ARGS}
     extra_p: dict[str, list] = {k: [] for k, _g, _s in _RENDER_EXTRA}
     meta_p: list = []  # per-row spread blob (graph annotation + collective descriptor)
     stream_p: list = []
@@ -1514,8 +1532,10 @@ def _build_render_stages(
                     copy_extra.append((key, row_offset, values, value_names))
         for k in _LAUNCH_DIMS:
             dim_p[k].append(np.ascontiguousarray(c.get(k, z), dtype=np.int64))
-        for iid, _n, getter in _COMPUTE_ARGS:
+        for iid, _n, getter, _skip in _COMPUTE_ARGS:
             v = getter(c)
+            if v is not None:
+                arg_present[iid] = True
             arg_p[iid].append(z if v is None else np.ascontiguousarray(v, np.int64))
         for key, getter, _skip in _RENDER_EXTRA:
             v = getter(c)
@@ -1630,10 +1650,12 @@ def _build_render_stages(
     extra = [(k, np.concatenate(extra_p[k]), s) for k, _g, s in _RENDER_EXTRA]
     dims = tuple(np.concatenate(dim_p[k]) for k in _LAUNCH_DIMS)
     launch_args = [
-        (iid, np.concatenate(arg_p[iid]), True) for iid, _n, _g in _COMPUTE_ARGS
+        (iid, np.concatenate(arg_p[iid]), skip)
+        for iid, _n, _g, skip in _COMPUTE_ARGS
+        if arg_present[iid]
     ]
     launch = (*dims, kernel_iid, launch_args)
-    arg_names = [(iid, name) for iid, name, _g in _COMPUTE_ARGS]
+    arg_names = [(iid, name) for iid, name, _g, _s in _COMPUTE_ARGS]
     # CSR of the per-row spread blobs (offsets int64 length n+1 + concatenated bytes;
     # empty slice = nothing to spread), mirroring the CPU json_anno column. The native encoder
     # spreads each blob's top-level fields onto the render stage as extra_data.
