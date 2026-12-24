@@ -3262,8 +3262,7 @@ class TestMaxAutotune(TestCase):
         "ignore decompose_k when native matmul codegen",
     )
     def test_decompose_k_dynamic_k_unbacked(self):
-        """An unbacked K gets no decompose_k (it would need a guard), and one
-        compile serves every K."""
+        """An unbacked K gets no decompose_k, and one compile serves every K."""
         frames, names = self._compile_dynamic_k_mm((16384, 20224), unbacked=True)
         self.assertEqual(frames, 1)
         self.assertIn("mm", names)
@@ -3279,8 +3278,11 @@ class TestMaxAutotune(TestCase):
     def test_decompose_k_dynamic_k_no_threshold_guard(self):
         """The threshold (32 * 64 = 2048 here) is decided on the first K's hint
         and not guarded, so Ks on either side reuse one graph."""
-        frames, _ = self._compile_dynamic_k_mm((16384, 1024, 20224, 1280, 2048, 512))
+        frames, names = self._compile_dynamic_k_mm(
+            (16384, 1024, 20224, 1280, 2048, 512), only_decompose_k=True
+        )
         self.assertEqual(frames, 1)
+        self.assertTrue(any(n.startswith("decompose_k") for n in names), names)
 
     @unittest.skipIf(
         config.cpp_wrapper, "decompose_k not supported for cpp_wrapper yet"
@@ -3459,8 +3461,8 @@ class TestMaxAutotune(TestCase):
         "ignore decompose_k when native matmul codegen",
     )
     def test_decompose_k_dynamic_k_skips_user_range(self):
-        """A K with a declared mark_dynamic range is left alone, so the threshold
-        guard cannot narrow the range (ConstraintViolationError)."""
+        """A K with a declared mark_dynamic range is left alone, so the leftover
+        path's K guard cannot narrow the range (ConstraintViolationError)."""
         frames, names = self._compile_dynamic_k_mm((16384, 1024), mark_range=(2, 512))
         self.assertEqual(frames, 1)
         self.assertFalse(any(n.startswith("decompose_k") for n in names), names)
@@ -3513,52 +3515,10 @@ class TestMaxAutotune(TestCase):
         config.triton.native_matmul,
         "ignore decompose_k when native matmul codegen",
     )
-    def test_decompose_k_dynamic_k_shared_k_no_recompile(self):
-        """Two MMs share a dynamic K with thresholds 2048 and 16384. A K sweep
-        across both thresholds compiles once (a per-mm guard recompiled twice)."""
-
-        def f(x, y, z):
-            x = x.reshape(-1, 32).t()
-            return x @ y.reshape(-1, 64), x @ z.reshape(-1, 512)
-
-        torch._dynamo.reset()
-        cnt = CompileCounterWithBackend("inductor")
-        compiled = torch.compile(f, backend=cnt)
-        with (
-            tf32_off(),
-            config.patch(
-                {
-                    "max_autotune": True,
-                    "max_autotune_gemm_backends": "ATEN,TRITON",
-                    "test_configs.max_mm_configs": 1,
-                    "triton.decompose_k_threshold": 32,
-                    "triton.decompose_k_dynamic_k": True,
-                }
-            ),
-        ):
-            for i, s0 in enumerate((128, 32, 4)):  # K = 32768, 8192, 1024
-                x = torch.randn(s0, 256, 32, device=GPU_TYPE)
-                y = torch.randn(s0, 256, 64, device=GPU_TYPE)
-                z = torch.randn(s0, 256, 512, device=GPU_TYPE)
-                if i == 0:
-                    for t in (x, y, z):
-                        torch._dynamo.mark_dynamic(t, 0)
-                for out, ref in zip(compiled(x, y, z), f(x, y, z)):
-                    torch.testing.assert_close(
-                        out, ref, atol=1e-5 * ref.abs().max(), rtol=1e-5
-                    )
-        self.assertEqual(cnt.frame_count, 1)
-
-    @unittest.skipIf(
-        config.cpp_wrapper, "decompose_k not supported for cpp_wrapper yet"
-    )
-    @unittest.skipIf(
-        config.triton.native_matmul,
-        "ignore decompose_k when native matmul codegen",
-    )
     def test_decompose_k_dynamic_k_shared_k_two_mms(self):
-        """Two MMs share a dynamic K that clears both thresholds; both get
-        decompose_k."""
+        """Two MMs share a dynamic K. The first K clears both thresholds (2048 and
+        16384), so both get decompose_k, and a sweep across both thresholds reuses
+        that one graph."""
         mm_choices: list[list[str]] = []
 
         def record(choices):
@@ -3587,17 +3547,17 @@ class TestMaxAutotune(TestCase):
                     }
                 ),
             ):
-                # K = 256 * s0 = 32768 clears both thresholds (2048 and 16384).
-                x = torch.randn(128, 256, 32, device=GPU_TYPE)
-                y = torch.randn(128, 256, 64, device=GPU_TYPE)
-                z = torch.randn(128, 256, 512, device=GPU_TYPE)
-                for t in (x, y, z):
-                    torch._dynamo.mark_dynamic(t, 0)
-                outs = compiled(x, y, z)
-                for out, ref in zip(outs, f(x, y, z)):
-                    torch.testing.assert_close(
-                        out, ref, atol=1e-5 * ref.abs().max(), rtol=1e-5
-                    )
+                for i, s0 in enumerate((128, 32, 4)):  # K = 256 * s0
+                    x = torch.randn(s0, 256, 32, device=GPU_TYPE)
+                    y = torch.randn(s0, 256, 64, device=GPU_TYPE)
+                    z = torch.randn(s0, 256, 512, device=GPU_TYPE)
+                    if i == 0:
+                        for t in (x, y, z):
+                            torch._dynamo.mark_dynamic(t, 0)
+                    for out, ref in zip(compiled(x, y, z), f(x, y, z)):
+                        torch.testing.assert_close(
+                            out, ref, atol=1e-5 * ref.abs().max(), rtol=1e-5
+                        )
         finally:
             clear_preprocessing_fns(clear_defaults=False)
         self.assertEqual(cnt.frame_count, 1)

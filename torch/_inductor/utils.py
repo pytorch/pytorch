@@ -3571,7 +3571,7 @@ def _use_cutlass_for_op(op_name: str) -> bool:
 _IntLike: TypeAlias = int | sympy.Expr
 
 
-# Not cached: for a dynamic K this installs a guard on the current graph.
+# Not cached: the result depends on the hints, the config and V.graph.
 def use_decompose_k_choice(
     m: _IntLike, n: _IntLike, k: _IntLike, threshold_multiple: int = 1
 ) -> bool:
@@ -3610,6 +3610,7 @@ def use_decompose_k_choice(
         or not aten_bmm
         or threshold_multiple != 1
         or has_free_unbacked_symbols(large_k)
+        # A declared range is skipped so the leftover path's K guard can't narrow it.
         or has_strict_constraint((m, n, k))
     ):
         return False
