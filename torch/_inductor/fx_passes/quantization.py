@@ -1131,6 +1131,24 @@ def _register_quantization_reshape():
     )
 
 
+def _supports_woq_int8pack_mm(device_type: str) -> bool:
+    """Whether ``device_type`` registers a kernel for aten._weight_int8pack_mm.
+
+    Both WOQ int8pack patterns lower to this op, so its dispatcher registration
+    is the capability the matchers need. Using the dispatcher avoids any device
+    whitelist or mutable allowlist: backends that implement the op (including
+    out-of-tree backends) opt in simply by registering their kernel. Left
+    uncached so a kernel registered after an earlier query is still observed.
+    """
+    try:
+        dispatch_key = torch._C._dispatch_key_for_device(device_type)
+    except RuntimeError:
+        return False
+    return torch._C._dispatch_has_kernel_for_dispatch_key(
+        "aten::_weight_int8pack_mm.default", dispatch_key
+    )
+
+
 def _is_valid_concat_linear_int8_woq_optimization_pattern():
     def fn(match):
         if not config.cpp.enable_concat_linear:
@@ -1161,7 +1179,7 @@ def _is_valid_concat_linear_int8_woq_optimization_pattern():
             and w2.dtype == torch.int8
             and w3.dtype == torch.int8
             and scales.dtype == torch.bfloat16
-            and x.device.type in ("cpu", "cuda")
+            and _supports_woq_int8pack_mm(x.device.type)
             and x.device == w1.device
             and w1.device == w2.device
             and w2.device == w3.device
@@ -1189,7 +1207,7 @@ def _is_valid_woq_optimization_pattern():
             x.dtype == torch.bfloat16
             and weight.dtype == torch.int8
             and scales.dtype == torch.bfloat16
-            and x.device.type in ("cpu", "cuda", "xpu")
+            and _supports_woq_int8pack_mm(x.device.type)
             and x.device == weight.device
             and x.device == scales.device
         )
