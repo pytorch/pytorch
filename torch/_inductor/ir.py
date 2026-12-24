@@ -8169,8 +8169,8 @@ class ConcatKernel(NopKernel):
             hasattr(src.data, "layout")
             and isinstance(src.data.layout, FlexibleLayout)
             and not isinstance(src.data, ExternKernelAlloc)
-            # A template already planned around its layout (e.g. as a TMA base).
-            and src.data.maybe_get_name() not in V.graph.buffer_layout_constraints
+            # A TMA template already planned around its layout as an aligned base.
+            and src.data.maybe_get_name() not in V.graph.tma_layout_constraint_buffers
         )
 
     @cache_on_self_and_args("ConcatKernel")

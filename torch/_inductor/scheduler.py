@@ -6689,7 +6689,8 @@ def _order_reduction_epilogue_candidates(
     epilogue: when the fastest host needs partials, the fastest choice within
     tie of it whose tile spans N goes first, since only such a tile finishes
     rows in the tile. Returns the order and the choice moved first, if any,
-    which is benchmarked even past the unfused total."""
+    which is benchmarked even past the unfused total. With one benchmarked
+    choice (the default, for compile time) it takes the fastest host's place."""
     # Only Triton choices are moved, and only behind a Triton fastest host:
     # another backend's fastest host keeps its place.
     hosting_any = [(choice, ms) for choice, ms in choice_timings if hosts(choice)]
