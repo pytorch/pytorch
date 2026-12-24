@@ -47,7 +47,9 @@ def make_prim(
     doc: str = "",
     tags: Sequence[torch.Tag] | None = None,
 ):
-    if isinstance(return_type, tuple):
+    if return_type is _prims.RETURN_TYPE.INPLACE:
+        meta = impl_aten
+    elif isinstance(return_type, tuple):
 
         def meta(*args, **kwargs):
             return tuple(_prims.TensorMeta(o) for o in impl_aten(*args, **kwargs))
@@ -236,6 +238,7 @@ _unsafe_index_put_ = make_prim(
     lambda self, indices, values, accumulate=False: torch.ops.aten.index_put_(
         self, indices, values, accumulate
     ),
+    return_type=_prims.RETURN_TYPE.INPLACE,
     doc="Unsafe index_put_ (doesn't issue device asserts)",
 )
 fma = make_prim(
@@ -244,6 +247,27 @@ fma = make_prim(
     doc="Fused multiply add: fma(a, b, c) -> (a * b) + c without rounding after the multiplication",
     tags=(torch.Tag.pointwise,),
 )
+
+
+def addcmul_uses_fma(device: torch.device | None, dtype: torch.dtype | None) -> bool:
+    if dtype is None or not dtype.is_floating_point or device is None:
+        return False
+    if device.type == "cpu":
+        # C++ codegen only widens half and bfloat16; std::fma has no
+        # overload for the float8 types.
+        return dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    return device.type in ("cuda", "xpu")
+
+
+def addcmul_uses_single_fma(
+    device: torch.device | None, dtype: torch.dtype | None, value: object
+) -> bool:
+    if not addcmul_uses_fma(device, dtype):
+        return False
+    if value == 1:
+        return True
+    # XPU eager doesn't use one FMA for value=-1, so don't drift from it.
+    return value == -1 and device is not None and device.type != "xpu"
 
 
 def _fma_setup_context(ctx, inputs, output):

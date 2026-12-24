@@ -7,6 +7,7 @@
 #include <atomic>
 
 #if AT_MKL_ENABLED()
+#include <ATen/mkl/Utils.h>
 #include <mkl.h>
 #endif
 
@@ -26,6 +27,9 @@ thread_local int this_thread_id{0};
 } // namespace
 
 void init_num_threads() {
+#if AT_MKL_ENABLED()
+  at::mkl::init_vml_dispatch();
+#endif
   auto nthreads = num_threads.load();
   if (nthreads > 0) {
     set_num_threads(nthreads);

@@ -11,7 +11,7 @@ import torch
 from torch._guards import detect_fake_mode
 from torch._logging import LazyString
 from torch._ops import OpOverload
-from torch._subclasses import FakeTensorMode
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.distributed._functional_collectives import _are_we_tracing
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor._decompositions import DecompShardingStrategy
@@ -524,11 +524,7 @@ class ShardingPropagator:
         Propagate the tensor metadata, it could either return a TensorMeta
         or a list/tuple of TensorMetas
         """
-        if op_schema.op in (
-            aten.equal.default,
-            aten._local_scalar_dense.default,
-            aten._assert_async.msg,
-        ):
+        if op_schema.op == aten.equal.default:
             # data dependent ops can't be used for fake propagation
             return None
 
@@ -744,6 +740,18 @@ class ShardingPropagator:
         torch._C._log_api_usage_once(
             "torch.distributed.tensor._sharding_prop.ShardingPropagator.propogate_op_sharding_non_cached"
         )
+        # special case op, we don't need to propagate for local
+        # scalar. TODO: figure out a better way to handle this
+        if op_schema.op is aten._local_scalar_dense.default:
+            return OutputSharding(None, op_schema)
+
+        # assert ops produce no output, so there is nothing to propagate. They
+        # can show up inside other ops' decompositions, which we trace to derive
+        # a strategy, so raising here would make the enclosing op look like it
+        # has no strategy either.
+        if op_schema.op is aten._assert_async.msg:
+            return OutputSharding(None, op_schema)
+
         out_tensor_meta = self._propagate_tensor_meta_non_cached(op_schema)
 
         single_dim_strategy_info = self.op_single_dim_strategy_funcs.get(op_schema.op)
@@ -835,10 +843,39 @@ class ShardingPropagator:
                     if input_spec.placements != desired_spec.placements:
                         needs_redistribute = True
 
+                # Tensor kwargs that the op reads (e.g. linalg_pinv's atol/rtol)
+                # follow the positional args in input_specs, in kwargs_schema
+                # order. out= args come last; they are written, not redistributed.
+                expected_kwargs_specs: dict[str, object] = {}
+                if output_strategy.input_specs is not None:
+                    out_names = {
+                        a.name for a in op_schema.op._schema.arguments if a.is_out
+                    }
+                    input_kwargs = [
+                        (k, v)
+                        for k, v in op_schema.kwargs_schema.items()
+                        if isinstance(v, DTensorSpec) and k not in out_names
+                    ]
+                    kwarg_specs = output_strategy.input_specs[
+                        len(op_schema.args_spec) :
+                    ]
+                    for (name, input_spec), desired_spec in zip(
+                        input_kwargs, kwarg_specs
+                    ):
+                        if input_spec.placements != desired_spec.placements:
+                            expected_kwargs_specs[name] = (
+                                desired_spec.shallow_copy_with_tensor_meta(
+                                    input_spec.tensor_meta
+                                )
+                            )
+                            needs_redistribute = True
+
                 suggestion_schema = None
                 if needs_redistribute:
                     suggestion_schema = OpSchema(
-                        op_schema.op, tuple(expected_input_specs), {}
+                        op_schema.op,
+                        tuple(expected_input_specs),
+                        expected_kwargs_specs,
                     )
                     suggestion_schema._inplace_rewrap_schema_suggestion(op_schema)
 

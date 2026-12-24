@@ -239,9 +239,8 @@ struct C10_API BackendMeta : intrusive_ptr_target {
 // A fake can record the dispatch keys of the real tensor it stands for
 // (ExtraMeta::fake_dispatch_keys_, Python's FakeTensor.dispatch_keys), so that
 // guards built from the fake check the real tensor's keys rather than the
-// fake's own. Python also derives is_mkldnn and layout from them; here only
-// guards read them, so a fake recorded with an mkldnn tensor's keys still
-// reports its own layout.
+// fake's own. Python's is_mkldnn and layout properties also read them, while
+// native queries continue to see the fake's strided Meta backing.
 // Python keeps them on the output of a top-level alias or detach (dispatched,
 // through functionalization, or by calling fast_detach directly), but not of
 // other views. The fake fallback (FakeFallbackKernel.cpp) does the same for a
@@ -2538,7 +2537,7 @@ struct C10_API TensorImpl : public c10::intrusive_ptr_target {
     }
 #ifdef DEBUG
     TORCH_INTERNAL_ASSERT(
-        compute_numel() == numel_,
+        safe_compute_numel() == numel_,
         "If you are seeing this error, that means empty_tensor_restride was "
         "called before setting correct numel");
 #endif
@@ -2705,26 +2704,12 @@ struct C10_API TensorImpl : public c10::intrusive_ptr_target {
   }
 
   /**
-   * Compute the number of elements based on the sizes of a tensor.
+   * Compute the number of elements from the tensor sizes, checking for
+   * overflow.
    */
   // NB: This is ONLY called when sizes_and_strides_ is used directly; if
   // we are virtualizing, then numel calls are virtualized as well, and this
   // should never get called
-  int64_t compute_numel() const {
-    TORCH_INTERNAL_ASSERT_DEBUG_ONLY(!has_symbolic_sizes_strides_);
-#if C10_HAS_BUILTIN_OVERFLOW()
-    // Use overflow checks if supported by the compiler
-    return safe_compute_numel();
-#else
-    return c10::multiply_integers(sizes_and_strides_.sizes_arrayref());
-#endif
-  }
-
-  /**
-   * Compute the number of elements based on the sizes of a
-   * tensor. Catches integer overflow that may occur when a tensor
-   * using a sparse layout has multiple dimensions with large sizes.
-   */
   int64_t safe_compute_numel() const {
     TORCH_INTERNAL_ASSERT_DEBUG_ONLY(!has_symbolic_sizes_strides_);
     uint64_t n = 1;
@@ -2760,10 +2745,6 @@ struct C10_API TensorImpl : public c10::intrusive_ptr_target {
    * Recompute the cached numel of a tensor.  Call this if you modify
    * sizes.
    *
-   * For tensors with sparse layouts, use safe_refresh_numel() instead
-   * because it will catch integer overflow that may occur for tensors
-   * with sparse layouts and large dimensions.
-   *
    * NB: We may uselessly recompute cached numel even in situations where
    * it is completely never used (e.g., if CustomSizes for Python).  However,
    * we still must keep it up to date in case the Python overload
@@ -2775,24 +2756,12 @@ struct C10_API TensorImpl : public c10::intrusive_ptr_target {
     if (has_symbolic_sizes_strides_) {
       symbolic_shape_meta().refresh_numel();
     } else {
-      numel_ = compute_numel();
+      numel_ = safe_compute_numel();
     }
   }
 
-  /**
-   * Recompute the cached numel of a tensor.  Call this if you modify
-   * sizes. Use only for tensors with sparse layouts because only
-   * sparse tensor are likely to have sizes that may lead to integer
-   * overflow when computing numel.
-   */
   void safe_refresh_numel() {
-    if (has_symbolic_sizes_strides_) {
-      // NB: sym numel is done with symbolic integers, which handle overflow
-      // checking
-      symbolic_shape_meta().refresh_numel();
-    } else {
-      numel_ = safe_compute_numel();
-    }
+    refresh_numel();
   }
 
  private:

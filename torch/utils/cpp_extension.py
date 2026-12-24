@@ -443,7 +443,10 @@ COMMON_HIP_FLAGS = [
     '-DHIPBLAS_V2',
 ]
 
-if not IS_WINDOWS:
+if IS_WINDOWS:
+    # Prevent Windows headers used by ROCm projects from defining min/max macros.
+    COMMON_HIP_FLAGS.append('-DNOMINMAX')
+else:
     COMMON_HIP_FLAGS.append('-fPIC')
 
 COMMON_HIPCC_FLAGS = [
@@ -1729,7 +1732,7 @@ def CUDAExtension(name, sources, *args, **kwargs):
             hipify_extra_files_only=True,  # don't hipify everything in includes path
         )
 
-        hipified_sources = set()
+        hipified_sources = {}
         for source in sources:
             s_abs = _canonicalize_hip_source(source, build_dir)
             if s_abs in hipify_result and hipify_result[s_abs].hipified_path is not None:
@@ -1751,7 +1754,7 @@ def CUDAExtension(name, sources, *args, **kwargs):
             except ValueError:
                 # Cross-drive on Windows: no relative path exists; fall back to absolute (#91797).
                 hip_path = hipified_s_abs
-            hipified_sources.add(hip_path)
+            hipified_sources[hip_path] = None
 
         sources = list(hipified_sources)
 
@@ -1907,6 +1910,12 @@ def include_paths(device_type: str = "cpu", torch_include_dirs=True) -> list[str
         # Distros that package ROCm under /usr give /usr/include; see the CUDA branch below.
         if rocm_home_include != '/usr/include':
             paths.append(rocm_home_include)
+        # The hipccl directory holds libhipcxx, rocprim, hipCUB, rocThrust.
+        # In newer versions of ROCm, hipCUB and rocThrust require libhipcxx,
+        # which is only provided via hipccl.
+        hipccl_include = _join_rocm_home('include', 'hipccl')
+        if os.path.exists(hipccl_include):
+            paths.append(hipccl_include)
     elif device_type == "cuda":
         cuda_home_include = _join_cuda_home('include')
         # if we have the Debian/Ubuntu packages for cuda, we get /usr as cuda home.
@@ -2561,7 +2570,7 @@ def _jit_compile(name,
                         clean_ctx=clean_ctx
                     )
 
-                    hipified_sources = set()
+                    hipified_sources = {}
                     for source in sources:
                         s_abs = _canonicalize_hip_source(source, build_dir_real)
                         if s_abs in hipify_result and hipify_result[s_abs].hipified_path is not None:
@@ -2575,7 +2584,7 @@ def _jit_compile(name,
                                     "hipify did not process CUDA source '%s'; it will be built "
                                     "as-is, which typically fails under ROCm.", source)
                             hipified_s_abs = s_abs
-                        hipified_sources.add(hipified_s_abs)
+                        hipified_sources[hipified_s_abs] = None
                     sources = list(hipified_sources)
 
                 _write_ninja_file_and_build_library(
@@ -2980,7 +2989,7 @@ def _get_rocm_arch_flags(cflags: list[str] | None = None) -> list[str]:
                 device_arch = (device_properties.gcnArchName).split(":", 1)[0]
                 arch_set.add(device_arch)
 
-        archs = ";".join(arch_set)
+        archs = ";".join(sorted(arch_set))
 
         logger.warning(
             "The environment variable `PYTORCH_ROCM_ARCH` is not set, all archs for visible cards are included for compilation (%s).\n"

@@ -183,11 +183,11 @@ void applyEncryptionPsk(std::optional<std::string> psk) {
     group_constructed.store(true);
     return;
   }
-#if NCCL_VERSION_CODE < NCCL_VERSION(2, 32, 3) || defined(USE_ROCM)
+#if NCCL_VERSION_CODE < NCCL_VERSION(2, 32, 3)
   TORCH_CHECK(
       false,
-      "encryption_psk/TORCH_NCCL_ENCRYPTION_PSK requires NCCL >= 2.32.3 and "
-      "is not supported on ROCm");
+      "encryption_psk/TORCH_NCCL_ENCRYPTION_PSK requires NCCL >= 2.32.3 "
+      "(RCCL >= 2.32.3 on ROCm)");
 #endif
   // NCCL reads the key as a C string.
   TORCH_CHECK_VALUE(
@@ -823,6 +823,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::gather_single(
   // empty placeholder and gatherImpl ignores the (empty) output list.
   std::vector<at::Tensor> outputList;
   if (getRank() == opts.rootRank) {
+    ensureTensorContiguous(inputBuffer);
     ensureTensorContiguous(outputBuffer);
     TORCH_CHECK(
         inputBuffer.dtype() == outputBuffer.dtype(),
@@ -831,10 +832,13 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::gather_single(
     TORCH_CHECK(
         outputBuffer.numel() == count * getSize(),
         "output tensor size must be equal to world_size times input tensor size");
-    auto flat = outputBuffer.view(-1);
     outputList.reserve(getSize());
     for (const auto r : c10::irange(getSize())) {
-      outputList.push_back(flat.narrow(0, r * count, count));
+      // The root's copy_ must match the layout of the peers' raw receives.
+      outputList.push_back(outputBuffer.as_strided(
+          inputBuffer.sizes(),
+          inputBuffer.strides(),
+          outputBuffer.storage_offset() + r * count));
     }
   }
   ++sequence_number_;

@@ -27,7 +27,6 @@ from common_utils import (
     is_valid_inplace_sample_input,
     opsToleranceOverride,
     skip,
-    skipIf,
     tol1,
     xfail,
     xfailIf,
@@ -54,6 +53,7 @@ from torch.testing._internal.common_cuda import (
     with_tf32_off,
 )
 from torch.testing._internal.common_device_type import (
+    expectedFailureCUDA,
     instantiate_device_type_tests,
     onlyAccelerator,
     onlyCPU,
@@ -71,6 +71,7 @@ from torch.testing._internal.common_utils import (
     markDynamoStrictTest,
     parametrize,
     run_tests,
+    skipIfCppFakeTensor,
     skipIfTorchDynamo,
     subtest,
     TEST_WITH_ROCM,
@@ -4130,6 +4131,56 @@ class TestVmapBatchedGradientDevice(Namespace.TestVmapBase):
 
         self.assertEqual(actual, expected)
 
+    # CUDA memory efficient attention rejects the mask after the batch rule folds a vmap
+    # dim into a broadcast one, as the copy that makes leaves its unaligned stride (S = 6)
+    _xfail_unaligned_mask = (
+        [expectedFailureCUDA]
+        if PLATFORM_SUPPORTS_MEM_EFF_ATTENTION and not TEST_WITH_ROCM
+        else []
+    )
+
+    @parametrize("unbatched_kv", [False, True])
+    @parametrize(
+        "case",
+        [
+            subtest("mask_1LS", decorators=_xfail_unaligned_mask),
+            subtest("mask_LS", decorators=_xfail_unaligned_mask),
+            "mask_B1LS",
+            "3d_query",
+            "broadcast_batch",
+            "3d_gqa",
+            "5d_mask_HLS",
+        ],
+    )
+    def test_sdpa_broadcast_inputs(self, device, case, unbatched_kv):
+        # Batch rules fold the vmap dim into the leading dim of every input. With the vmap
+        # size equal to the number of heads, an input of lower rank or with broadcast batch
+        # dims that is not expanded first gets it folded into its heads and mixes examples.
+        V, B, H, L, S, D = 4, 2, 4, 8, 6, 16
+        q4, kv4 = (B, H, L, D), (B, H, S, D)
+        # (query, key and value, mask, enable_gqa) shapes
+        q, kv, mask, enable_gqa = {
+            "mask_1LS": (q4, kv4, (1, L, S), False),
+            "mask_LS": (q4, kv4, (L, S), False),
+            "mask_B1LS": (q4, kv4, (B, 1, L, S), False),
+            "3d_query": ((H, L, D), kv4, None, False),
+            "broadcast_batch": ((1, H, L, D), kv4, None, False),
+            "3d_gqa": ((H, L, D), (2, S, D), None, True),
+            "5d_mask_HLS": ((3, *q4), (3, *kv4), (H, L, S), False),
+        }[case]
+        shapes = [q, kv, kv] + ([mask] if mask else [])
+        args = [torch.randn(V, *s, device=device) for s in shapes]
+        in_dims = (0, None, None, 0) if unbatched_kv else (0, 0, 0, 0)
+        in_dims = in_dims[: len(args)]
+        inputs = [a if d is not None else a[0] for a, d in zip(args, in_dims)]
+
+        def fn(q, k, v, mask=None):
+            return F.scaled_dot_product_attention(
+                q, k, v, attn_mask=mask, enable_gqa=enable_gqa
+            )
+
+        self._vmap_test(fn, inputs, in_dims=in_dims)
+
     @onlyAccelerator
     @parametrize("backend", PLATFORM_SPECIFIC_SDPA)
     @parametrize("randomness", ["error", "same", "different"])
@@ -4162,11 +4213,6 @@ class TestVmapBatchedGradientDevice(Namespace.TestVmapBase):
                 in_dims=(0, 0, 0),
                 randomness=randomness,
             )(query, key, value)
-
-            if device_type == "xpu" and backend == SDPBackend.FLASH_ATTENTION:
-                # can_use_flash_attention rejects any non-zero dropout on XPU, so the
-                # call below would fail on the missing kernel, not on vmap randomness.
-                self.skipTest("XPU flash attention does not support dropout")
 
             fail_with_randomness = randomness == "error"
             if backend != SDPBackend.MATH:
@@ -4552,6 +4598,9 @@ class TestVmapOperatorsOpInfoDevice(TestCase):
         xfail("nn.functional.one_hot"),
         # RuntimeError: aten::_flash_attention_forward hit the vmap fallback which is currently disabled
         xfail("torch.ops.aten._flash_attention_forward"),
+        # No batching rule, and the fallback does not support Tensor[] returns.
+        xfail("nn.functional.quantize_tensor", "cutedsl", device_type="cuda"),
+        xfail("nn.functional.quantize_tensor_dual", "cutedsl", device_type="cuda"),
     }
 
     @with_tf32_off  # https://github.com/pytorch/pytorch/issues/86798
@@ -4595,10 +4644,6 @@ class TestVmapOperatorsOpInfoDevice(TestCase):
                 xfail("tril"),  # Exception not raised on error input
                 xfail("triu"),  # Exception not raised on error input
                 xfail("as_strided", "partial_views"),
-                # RuntimeError: output with shape [4, 4] doesn't match the broadcast shape [1, 4, 4]
-                xfail("addcdiv"),
-                xfail("addcmul"),
-                xfail("clamp"),
                 xfail("torch.ops.aten._efficient_attention_forward"),  # outputs ints
                 # TypeError: expected Tensor as element 0 in argument 0, but got float
                 xfail("item"),
@@ -4609,8 +4654,6 @@ class TestVmapOperatorsOpInfoDevice(TestCase):
                         sample.kwargs["memory_format"] == torch.channels_last
                     ),
                 ),
-                # https://github.com/pytorch/pytorch/issues/164556
-                skipIf("cholesky_solve", lambda *args: TEST_WITH_ROCM),
             }
         ),
     )
@@ -6645,6 +6688,7 @@ class TestVmapDevice(Namespace.TestVmapBase):
         check_vmap_fallback(self, test, torch._test_check_tensor)
 
 
+@skipIfCppFakeTensor("no nested tensor support")
 @markDynamoStrictTest
 class TestVmapNestedTensorDevice(Namespace.TestVmapBase):
     hw_classification = HardwareClassification.ACCELERATOR
@@ -6834,7 +6878,8 @@ instantiate_device_type_tests(
 instantiate_device_type_tests(
     TestVmapBatchedGradientDevice,
     globals(),
-    only_for=only_for,
+    only_for=only_for + ("mps",),
+    allow_mps=True,
     allow_xpu=True,
 )
 instantiate_device_type_tests(
