@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import torch
 import torch.fx as fx
+from torch._dynamo.backends.common import aot_autograd
 from torch._functorch import config as functorch_config
 from torch._functorch._aot_autograd.descriptors import (
     DummyAOTOutput,
@@ -957,6 +958,226 @@ class TestAOTAutogradLayouts(TestCase):
                 fullgraph=True,
             )(nt_inf)
             self.assertIsInstance(out_nt_inf, TwoTensor)
+
+    def test_tracing_context_fw_out_layout_restored_after_compile(self):
+        from torch._functorch.aot_autograd import aot_function
+        from torch._guards import tracing, TracingContext
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        fake_mode = FakeTensorMode()
+        ctx = TracingContext(fake_mode)
+        self.assertIsNone(ctx.fw_out_layout)
+        with tracing(ctx):
+            seen_during_compile: list[object] = []
+
+            def spy_compiler(gm, example_inputs):
+                seen_during_compile.append(ctx.fw_out_layout)
+                return gm
+
+            cf = aot_function(lambda x: (x * 2).sin(), spy_compiler)
+            x = torch.randn(4, requires_grad=True)
+            cf(x).sum().backward()
+            # spy_compiler runs for both forward (sees ForwardOutputLayout) and
+            # backward (sees restored None).
+            self.assertEqual(len(seen_during_compile), 2)
+            self.assertIsInstance(seen_during_compile[0], ForwardOutputLayout)
+            self.assertIsNone(seen_during_compile[1])
+            self.assertIsNone(ctx.fw_out_layout)
+
+            # Restores prior non-None layout on exception unwinding too.
+            sentinel = ForwardOutputLayout([(FwOut.USER_OUTPUTS, 1)])
+            ctx.fw_out_layout = sentinel
+
+            def failing_compiler(gm, example_inputs):
+                self.assertIsInstance(ctx.fw_out_layout, ForwardOutputLayout)
+                self.assertIsNot(ctx.fw_out_layout, sentinel)
+                raise RuntimeError("boom")
+
+            cf_fail = aot_function(lambda x: x + 1, failing_compiler)
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                cf_fail(torch.randn(4))
+            self.assertIs(ctx.fw_out_layout, sentinel)
+
+    def test_inductor_compile_fx_forward_mutated_subclass_layout(self):
+        from torch._guards import TracingContext
+
+        seen_counts: list[tuple[int, int]] = []
+
+        def checking_fw_compiler(gm, example_inputs):
+            out_n = next(iter(gm.graph.find_nodes(op="output")))
+            tc = TracingContext.try_get()
+            self.assertIsNotNone(tc)
+            self.assertIsNotNone(tc.fw_out_layout)
+            seen_counts.append((len(out_n.args[0]), tc.fw_out_layout.total))
+            return gm
+
+        with functorch_config.patch(debug_assert=True):
+            # Inference: mutated non-contiguous dynamic TwoTensor returned as output.
+            def f_return_x(x):
+                x.add_(1.0)
+                return x
+
+            b = TwoTensor(torch.randn(4, 6), torch.randn(4, 6))
+            x = (b * 2)[:, :1]
+            out = torch.compile(
+                f_return_x,
+                backend=aot_autograd(fw_compiler=checking_fw_compiler),
+                dynamic=True,
+                fullgraph=True,
+            )(x)
+            self.assertEqual(len(seen_counts), 1)
+            self.assertEqual(seen_counts[0][0], seen_counts[0][1])
+            self.assertIsInstance(out, TwoTensor)
+
+            # Nested TwoTensor inference with out-of-graph mutation under dynamic=True
+            nt_inf = TwoTensor(
+                TwoTensor(torch.randn(3, 5), torch.randn(3, 5)),
+                TwoTensor(torch.randn(3, 5), torch.randn(3, 5)),
+            )
+            seen_counts.clear()
+            out_nt_inf = torch.compile(
+                lambda z: (z.mul_(2), z + 1)[1],
+                backend=aot_autograd(fw_compiler=checking_fw_compiler),
+                dynamic=True,
+                fullgraph=True,
+            )(nt_inf)
+            self.assertEqual(len(seen_counts), 1)
+            self.assertEqual(seen_counts[0][0], seen_counts[0][1])
+            self.assertIsInstance(out_nt_inf, TwoTensor)
+
+            # Inductor compile_fx_forward alias-marking with mutated dynamic
+            # non-contiguous TwoTensor + aliased plain user outputs.
+            def f_ind_alias(x_in, y_in):
+                x_in.add_(1.0)
+                z = (y_in * 2).sin()
+                return x_in * 2, z, z.view(-1)
+
+            b3 = TwoTensor(torch.randn(4, 6), torch.randn(4, 6))
+            x3 = (b3 * 2)[:, :1]
+            y3 = torch.randn(4, 1, requires_grad=True)
+            ox3, oz3, ozv3 = torch.compile(
+                f_ind_alias, backend="inductor", dynamic=True, fullgraph=True
+            )(x3, y3)
+            (oz3.sum() + ozv3.sum()).backward()
+            self.assertIsInstance(ox3, TwoTensor)
+            self.assertIsNotNone(y3.grad)
+
+            # Mutated requires_grad non-leaf TwoTensor returning (TwoTensor, plain)
+            # exercises BOTH non-zero user_outputs().start (skipping 2 mutated
+            # inner components) AND user_outputs().stop (including all 3 inner
+            # user outputs instead of truncating to num_orig_model_outputs=2).
+            from unittest.mock import patch
+
+            from torch._inductor import compile_fx as compile_fx_mod
+
+            seen_user_visible: list[list[int]] = []
+            orig_compile_fx_forward = compile_fx_mod.compile_fx_forward
+            orig_compile_fx_inner = compile_fx_mod.compile_fx_inner
+
+            def spy_compile_fx_inner(gm, *args, **kwargs):
+                out_n = next(iter(gm.graph.find_nodes(op="output")))
+                seen_user_visible.append(
+                    list(out_n.meta.get("user_visible_output_idxs", []))
+                )
+                return orig_compile_fx_inner(gm, *args, **kwargs)
+
+            def spy_compile_fx_forward(*args, **kwargs):
+                kwargs["inner_compile"] = spy_compile_fx_inner
+                return orig_compile_fx_forward(*args, **kwargs)
+
+            def f_mut_sub_and_plain(x_in, y_in):
+                x_in.add_(1.0)
+                return x_in + 1.0, (y_in * 2).sin()
+
+            base_tt = TwoTensor(
+                torch.randn(4, 4, requires_grad=True),
+                torch.randn(4, 4, requires_grad=True),
+            )
+            x_mut = base_tt * 2
+            y_plain = torch.randn(4, 4, requires_grad=True)
+            with (
+                torch._inductor.config.patch(
+                    fx_graph_cache=False, keep_output_stride=True
+                ),
+                patch.object(
+                    compile_fx_mod, "compile_fx_forward", spy_compile_fx_forward
+                ),
+            ):
+                out_tt, out_p = torch.compile(
+                    f_mut_sub_and_plain, backend="inductor", fullgraph=True
+                )(x_mut, y_plain)
+            # 2 mutated inner inputs at [0, 1]; 3 user outputs (2 subclass + 1 plain) at [2, 3, 4]
+            self.assertEqual(seen_user_visible, [[2, 3, 4]])
+            self.assertIsInstance(out_tt, TwoTensor)
+            self.assertEqual(out_p.shape, y_plain.shape)
+
+            # Non-Node constant (None) inside user_outputs under dynamic-subclass
+            # alias fallback must be skipped rather than added to user_visible_output_idxs.
+            from torch._guards import tracing, TracingContext
+            from torch._inductor.compile_fx import (
+                compile_fx_forward,
+                CompilerConfigExtra,
+            )
+            from torch._subclasses.fake_tensor import FakeTensorMode
+
+            g_const = fx.Graph()
+            pa = g_const.placeholder("a")
+            pb = g_const.placeholder("b")
+            va = g_const.call_function(torch.ops.aten.add.Tensor, (pa, 1.0))
+            vb = g_const.call_function(torch.ops.aten.add.Tensor, (pb, 2.0))
+            g_const.output((va, vb, None))
+            gm_const = fx.GraphModule({}, g_const)
+
+            seen_const_visible: list[list[int]] = []
+
+            def fake_inner(gm, *args, **kwargs):
+                out_n = next(iter(gm.graph.find_nodes(op="output")))
+                seen_const_visible.append(
+                    list(out_n.meta.get("user_visible_output_idxs", []))
+                )
+                return gm
+
+            fake_mode = FakeTensorMode()
+            ctx_const = TracingContext(fake_mode)
+            # output_info has 2 entries (mismatching len(user_outputs)=3) with an alias type
+            ctx_const.fw_metadata = _make_meta(
+                num_inputs=2,
+                num_mutated=0,
+                num_outputs=2,
+                num_intermediate_bases=0,
+            )
+            ctx_const.fw_metadata.output_info[1] = OutputAliasInfo(
+                output_type=OutputType.alias_of_intermediate_base_is_user_output,
+                raw_type=torch.Tensor,
+                base_idx=0,
+                dynamic_dims=set(),
+                requires_grad=True,
+                requires_grad_for_backward=True,
+            )
+            ctx_const.fw_out_layout = ForwardOutputLayout(
+                [(FwOut.USER_OUTPUTS, 3), (FwOut.INTERMEDIATE_BASES, 0)]
+            )
+            with (
+                tracing(ctx_const),
+                torch._inductor.config.patch(keep_output_stride=False),
+            ):
+                with fake_mode:
+                    ex_inps = [torch.empty(2), torch.empty(2)]
+                compile_fx_forward(
+                    gm_const,
+                    ex_inps,
+                    num_orig_model_outputs=2,
+                    num_example_inputs=2,
+                    compiler_config_extra=CompilerConfigExtra(
+                        cudagraphs=False,
+                        graph_id=0,
+                        forward_device_index=None,
+                        forward_is_cudagraph_partitioned=False,
+                    ),
+                    inner_compile=fake_inner,
+                    is_inference=False,
+                )
+            self.assertEqual(seen_const_visible, [[0, 1]])
 
 
 if __name__ == "__main__":
