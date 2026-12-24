@@ -23,7 +23,8 @@ from .triton_helpers import get_constexprs
 
 
 # Modules closed while the current stream was capturing a CUDA graph. cuModuleUnload is
-# not permitted during capture and invalidates it, so they are unloaded once it ends.
+# not permitted during capture and invalidates it, so they are unloaded once it ends,
+# or at the next kernel load or close if the capture ends without the capture-end hook.
 _pending_module_unloads: list[tuple[Callable[[int], None], int]] = []
 
 
@@ -376,6 +377,7 @@ class StaticallyLaunchedTritonKernel:
         if self.device_agnostic:
             if device in self.functions:
                 return
+            _unload_pending_modules()
             (module, function, self.n_regs, self.n_spills) = self.C_impl._load_kernel(
                 self._agnostic_cubin_path(), self.name, self.shared, device
             )
@@ -390,6 +392,7 @@ class StaticallyLaunchedTritonKernel:
             raise AssertionError("cubin_path attribute not set before load_kernel")
         if self.cubin_path is None:
             raise AssertionError("cubin_path must not be None before load_kernel")
+        _unload_pending_modules()
         (self.module, self.function, self.n_regs, self.n_spills) = (
             self.C_impl._load_kernel(self.cubin_path, self.name, self.shared, device)
         )

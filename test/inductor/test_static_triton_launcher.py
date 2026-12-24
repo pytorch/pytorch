@@ -9,7 +9,8 @@ import tempfile
 import threading
 import unittest
 import weakref
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -603,37 +604,80 @@ class TestStaticTritonLauncherUnit(TestCase):
         self.assertIsNone(owner_ref())
         self.assertEqual(unloaded_modules, [0xC0FFEE])
 
-    def test_close_without_modules_keeps_deferred_unloads(self):
-        # A close() with nothing to release, such as the finalizer of a closed or
-        # never-loaded kernel, can run on a thread that is not capturing; it must
-        # leave the modules a capture deferred to the capture-end hook.
-        unloaded = []
-        fake_impl = SimpleNamespace(_unload_kernel=unloaded.append)
+    @staticmethod
+    def _fake_static_kernel(
+        module: int | None, unloaded: list[int], device_agnostic: bool = False
+    ) -> SimpleNamespace:
+        # Enough of a static kernel for load_kernel() and close().
+        return SimpleNamespace(
+            name="fake_kernel",
+            shared=0,
+            cubin_path="fake_kernel.cubin",
+            device_agnostic=device_agnostic,
+            _agnostic_cubin_path=lambda: "fake_kernel.cubin",
+            module=module,
+            function=None,
+            modules={},
+            functions={},
+            C_impl=SimpleNamespace(
+                _load_kernel=mock.Mock(return_value=(0xBEEF, 0xF00D, 0, 0)),
+                _unload_kernel=unloaded.append,
+            ),
+        )
 
-        def kernel(module):
-            return SimpleNamespace(
-                module=module, function=None, modules={}, functions={}, C_impl=fake_impl
-            )
-
-        loaded, never_loaded = kernel(0xC0FFEE), kernel(None)
-        self.addCleanup(_pending_module_unloads.clear)
+    @staticmethod
+    @contextmanager
+    def _mock_capture(capturing: bool) -> Iterator[None]:
         with (
             mock.patch("torch.cuda.is_available", return_value=True),
-            mock.patch("torch.cuda.is_current_stream_capturing", return_value=True),
+            mock.patch(
+                "torch.cuda.is_current_stream_capturing", return_value=capturing
+            ),
             mock.patch(
                 "torch._inductor.runtime.static_triton_launcher._register_unload_after_capture_hook"
             ),
         ):
+            yield
+
+    def test_close_without_modules_keeps_deferred_unloads(self) -> None:
+        # A close() with nothing to release, such as the finalizer of a closed or
+        # never-loaded kernel, can run on a thread that is not capturing; it must
+        # leave the modules a capture deferred to the capture-end hook.
+        unloaded = []
+        loaded = self._fake_static_kernel(0xC0FFEE, unloaded)
+        never_loaded = self._fake_static_kernel(None, unloaded)
+        self.addCleanup(_pending_module_unloads.clear)
+        with self._mock_capture(capturing=True):
             StaticallyLaunchedCudaKernel.close(loaded)
-        with (
-            mock.patch("torch.cuda.is_available", return_value=True),
-            mock.patch("torch.cuda.is_current_stream_capturing", return_value=False),
-        ):
+        with self._mock_capture(capturing=False):
             StaticallyLaunchedCudaKernel.close(loaded)
             StaticallyLaunchedCudaKernel.close(never_loaded)
             self.assertEqual(unloaded, [])
             _unload_pending_modules()
         self.assertEqual(unloaded, [0xC0FFEE])
+
+    @parametrize("device_agnostic", [False, True])
+    def test_load_kernel_unloads_modules_deferred_by_unhooked_capture(
+        self, device_agnostic: bool
+    ) -> None:
+        # capture_end_pre()/capture_end_post(), a failed capture_end() and
+        # torch.accelerator.Graph end a capture without the capture-end hook, so
+        # the next kernel load outside a capture unloads what the capture deferred.
+        unloaded = []
+        self.addCleanup(_pending_module_unloads.clear)
+        with self._mock_capture(capturing=True):
+            StaticallyLaunchedCudaKernel.close(
+                self._fake_static_kernel(0xC0FFEE, unloaded)
+            )
+            StaticallyLaunchedTritonKernel.load_kernel(
+                self._fake_static_kernel(None, unloaded, device_agnostic), 0
+            )
+        self.assertEqual(unloaded, [])
+        kernel = self._fake_static_kernel(None, unloaded, device_agnostic)
+        with self._mock_capture(capturing=False):
+            StaticallyLaunchedTritonKernel.load_kernel(kernel, 0)
+        self.assertEqual(unloaded, [0xC0FFEE])
+        kernel.C_impl._load_kernel.assert_called_once()
 
     def test_resolve_load_device_cpu_stays_none(self):
         # CPU has no device index; its DeviceGuard is a no-op. Resolving its None to a
