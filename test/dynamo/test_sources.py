@@ -12,6 +12,7 @@ from torch._dynamo.source import (
     GetItemSource,
     GlobalSource,
     is_from_local_source,
+    ListGetItemSource,
     LocalSource,
 )
 from torch.testing._internal.common_utils import HardwareClassification
@@ -34,8 +35,8 @@ class SourceTests(torch._dynamo.test_case.TestCase):
             "torch._dynamo.source.utils.frozendict_items",
             return_value=[(key, None), ("second", value)],
         ) as snapshot:
-            first = GetItemSource(source, 0)
-            second = GetItemSource(source, 1)
+            first = ListGetItemSource(source, 0)
+            second = ListGetItemSource(source, 1)
             self.assertIs(GetItemSource(first, 0).get_value(globals, {}, cache), key)
             self.assertIs(GetItemSource(second, 1).get_value(globals, {}, cache), value)
             snapshot.assert_called_once_with(mapping)
