@@ -318,6 +318,28 @@ Range constraints: {u0: VR[0, int_oo], u1: VR[0, int_oo]}""",
         ep.module()(torch.randn(20, 3), 42)
         ep.module()(torch.randn(50, 3), 99)
 
+    def test_scalar_int_var_negative_range(self):
+        class M(torch.nn.Module):
+            def forward(self, x, n):
+                return x + n
+
+        ep = export(
+            M(),
+            (torch.zeros(3), -3),
+            dynamic_shapes=PARAMS(
+                {
+                    "x": T([STATIC]),
+                    "n": IntVar("offset", min=-100, max=100),
+                }
+            ),
+            strict=self.strict,
+        )
+        (vr,) = ep.range_constraints.values()
+        self.assertEqual((vr.lower, vr.upper), (-100, 100))
+        x = torch.zeros(3)
+        self.assertEqual(ep.module()(x, -7), x - 7)
+        self.assertEqual(ep.module()(x, 42), x + 42)
+
     def test_multi_leaf_arg_with_leaf_spec_raises(self):
         class M(torch.nn.Module):
             def forward(self, xs):

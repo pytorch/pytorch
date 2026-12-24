@@ -5933,7 +5933,14 @@ class ShapeEnv:
 
             # Always allocate a fresh unbacked symbol
             out = self.create_unbacked_symint(source).node.expr
-            self._constrain_range_for_size(out)
+            # Only tensor sizes, strides and storage offsets are known to be
+            # non-negative. A plain int input (e.g. an IntVar or an entry in
+            # unbacked_sources) keeps the range the user gave it; if it is
+            # later used as a size, that use adds the >= 0 check itself.
+            from torch._dynamo.source import TensorPropertySource
+
+            if isinstance(source, TensorPropertySource):
+                self._constrain_range_for_size(out)
 
             # Apply min/max bounds via torch._check if specified
             if unbacked_min is not None or unbacked_max is not None:
