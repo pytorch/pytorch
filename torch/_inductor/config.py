@@ -2879,7 +2879,8 @@ class triton:
     # Try fusing row reductions of a Triton template's output into its epilogue,
     # for template configs whose output tile spans full rows. A fusion is kept
     # only when epilogue benchmarking shows it is faster, so this needs
-    # benchmark_template_fusion.
+    # benchmark_template_fusion. With both on, bmm also offers the Blackwell WS
+    # BMM template, but only when its output feeds a reduction.
     template_reduction_epilogue = (
         os.environ.get("TORCHINDUCTOR_TEMPLATE_REDUCTION_EPILOGUE", "1") == "1"
     )

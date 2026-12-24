@@ -233,8 +233,8 @@ _BMM_DOT_DECOMPOSE_DTYPES = (
 
 
 # Reductions a template epilogue can host, as they appear in the post-grad graph
-# (softmax, layer norm and logsumexp are decomposed by then; max/min over a dim
-# lower to arg reductions, which can't fuse).
+# (softmax, layer norm, logsumexp and std are decomposed by then; max/min over a
+# dim lower to arg reductions, which can't fuse).
 _EPILOGUE_REDUCTIONS = OrderedSet(
     [
         aten.sum,
@@ -243,8 +243,6 @@ _EPILOGUE_REDUCTIONS = OrderedSet(
         aten.amin,
         aten.var,
         aten.var_mean,
-        aten.std,
-        aten.std_mean,
         aten.prod,
     ]
 )
@@ -262,9 +260,9 @@ _PASS_THROUGH = OrderedSet(
 
 def _output_feeds_reduction(node: torch.fx.Node | None, max_depth: int = 8) -> bool:
     """Whether node's output reaches a reduction through views and pointwise ops
-    within max_depth users; the Blackwell WS BMM template only pays off fused.
-    A superset of what the scheduler fuses; True when node is None. An online
-    softmax (prims.prepare_softmax_online) doesn't count."""
+    within max_depth users, with reduction epilogues enabled; the Blackwell WS BMM
+    template only pays off fused. True when node is None and they are enabled. An
+    online softmax (prims.prepare_softmax_online) doesn't count."""
     # Reduction epilogues fuse only when template fusion is benchmarked.
     if not (
         inductor_config.triton.template_reduction_epilogue
@@ -464,8 +462,8 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
         if (
             out_dtype is None
             and use_triton_template(layout, check_max_autotune=True)
-            and _output_feeds_reduction(V.graph.current_node)
             and use_triton_blackwell_bmm_template(mat1, mat2, output_layout=layout)
+            and _output_feeds_reduction(V.graph.current_node)
         ):
             templates_to_use.append(blackwell_ws_persistent_tma_bmm_template)
 
@@ -616,11 +614,11 @@ def tuned_baddbmm(inp, mat1, mat2, *, alpha=1, beta=1, layout=None):
             kernel_inputs = MMKernelInputs(
                 [inp, mat1, mat2], scalars=dict(alpha=alpha, beta=beta)
             )
-        if (
-            use_triton_template(layout, check_max_autotune=True)
-            and _output_feeds_reduction(V.graph.current_node)
-            and use_triton_blackwell_bmm_template(mat1, mat2, output_layout=layout)
-        ):
+        # Unlike bmm, baddbmm gets the template whether or not a reduction
+        # follows: with the bias in its epilogue it wins on its own.
+        if use_triton_template(
+            layout, check_max_autotune=True
+        ) and use_triton_blackwell_bmm_template(mat1, mat2, output_layout=layout):
             templates_to_use.append(blackwell_ws_persistent_tma_bmm_template)
 
     # Single unified call for all templates
