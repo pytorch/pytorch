@@ -88,6 +88,7 @@ from torch.amp.autocast_mode import (
     _restore_autocast_state,
     _snapshot_autocast_state,
 )
+from torch.fx._lazy_graph_module import _LazyGraphModule, _use_lazy_graph_module
 from torch.fx.experimental.proxy_tensor import (
     _FAKE_TENSOR_ID_TO_PROXY_MAP_FOR_EXPORT,
     _ModuleStackTracer,
@@ -2341,6 +2342,63 @@ def forward(self, primals_1, primals_2):
 
         inp = [torch.ones(2, 2, requires_grad=True)]
         self.verify_aot_autograd(f, inp, test_mutation=False)
+
+    def test_view_of_custom_autograd_function_output_aliasing_input(self):
+        class Foo(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x.view_as(x)
+
+            @staticmethod
+            def backward(ctx, gx):
+                return gx * 100.0
+
+        for name, f in (
+            ("unsqueeze", lambda x: Foo.apply(x).unsqueeze(0)),
+            ("unsqueeze_expand", lambda x: Foo.apply(x).unsqueeze(0).expand(2, -1)),
+        ):
+            with self.subTest(name):
+                inp = [torch.ones(3, requires_grad=True)]
+                self.verify_aot_autograd(f, inp, test_mutation=False)
+
+    def test_mark_dirty_custom_autograd_function_output_still_aliases_input(self):
+        class Dirty(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                x.mul_(2)
+                ctx.mark_dirty(x)
+                return x
+
+            @staticmethod
+            def backward(ctx, gx):
+                return gx * 2
+
+        def view_of_dirty(x):
+            return Dirty.apply(x).view(-1)
+
+        def relu_after_dirty(x):
+            Dirty.apply(x)
+            x.relu_()
+            return x
+
+        for f in (view_of_dirty, relu_after_dirty):
+            for compile_fn in (
+                lambda f: aot_function(f, nop),
+                lambda f: torch.compile(f, backend="aot_eager"),
+            ):
+                with self.subTest(f.__name__):
+                    base_ref = torch.randn(3, requires_grad=True)
+                    x_ref = base_ref * 1
+                    x_cmp = base_ref.detach().clone().requires_grad_() * 1
+                    out_ref = f(x_ref)
+                    out_cmp = compile_fn(f)(x_cmp)
+                    self.assertEqual(out_cmp, out_ref)
+                    self.assertEqual(x_cmp, x_ref)
+                    self.assertEqual(
+                        out_cmp.untyped_storage().data_ptr(),
+                        x_cmp.untyped_storage().data_ptr(),
+                    )
+                    self.assertEqual(out_cmp is x_cmp, out_ref is x_ref)
 
     def test_input_mutation_requires_grad_detach(self):
         # Here, "a" requires grad, and gets mutated, so we append a copy_() to the end of the graph.
@@ -8645,6 +8703,78 @@ class TestPartitioning(AOTTestCase):
             raise AssertionError("ref_a.grad and res_a.grad not allclose")
         if not torch.allclose(ref_b.grad, res_b.grad, atol=1e-3, rtol=1e-3):
             raise AssertionError("ref_b.grad and res_b.grad not allclose")
+
+    def test_training_graphs_only_formatted_when_logged(self):
+        def compile_and_count_prints():
+            x = torch.randn(4, requires_grad=True)
+            with patch.object(
+                torch.fx.GraphModule,
+                "print_readable",
+                autospec=True,
+                side_effect=torch.fx.GraphModule.print_readable,
+            ) as print_readable:
+                aot_function(lambda x: x.sin().exp(), nop)(x).sum().backward()
+            self.assertEqual(x.grad, x.cos() * x.sin().exp())
+            return print_readable.call_count
+
+        with patch.object(trace_log, "handlers", []):
+            self.assertEqual(compile_and_count_prints(), 0)
+
+        with self.assertLogs(trace_log, level=logging.DEBUG) as logs:
+            self.assertGreater(compile_and_count_prints(), 0)
+        for name in ("aot_joint_graph", "aot_forward_graph", "aot_backward_graph"):
+            (payload,) = (r.payload for r in logs.records if name in r.metadata)
+            self.assertIn("def forward(", payload)
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    def test_partitioned_modules_are_lazy(self):
+        modules = []
+
+        def partition_fn(joint_module, joint_inputs, **kwargs):
+            with _use_lazy_graph_module(True):
+                modules.extend(
+                    min_cut_rematerialization_partition(
+                        joint_module, joint_inputs, **kwargs
+                    )
+                )
+            for module in modules:
+                self.assertIsInstance(module, _LazyGraphModule)
+                self.assertTrue(module._needs_recompile())
+            return tuple(modules)
+
+        x = torch.randn(4, requires_grad=True)
+        fn = aot_function(lambda x: x.sin().exp(), nop, partition_fn=partition_fn)
+        fn(x).sum().backward()
+        self.assertEqual(len(modules), 2)
+        self.assertEqual(x.grad, x.cos() * x.sin().exp())
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    @parametrize(
+        "partition_fn,num_backward_extractions",
+        [
+            (min_cut_rematerialization_partition, 1),
+            # Saves the output of exp, which the backward then turns out not to use.
+            (default_partition, 2),
+        ],
+        name_fn=lambda partition_fn, _: partition_fn.__name__,
+    )
+    def test_backward_extracted_again_only_if_inputs_change(
+        self, partition_fn, num_backward_extractions
+    ):
+        from torch._functorch import partitioners
+
+        x = torch.randn(4, requires_grad=True)
+        with patch.object(
+            partitioners,
+            "_extract_graph_with_inputs_outputs",
+            side_effect=partitioners._extract_graph_with_inputs_outputs,
+        ) as extract:
+            fn = aot_function(lambda x: x.sin().exp(), nop, partition_fn=partition_fn)
+            out = fn(x)
+        subgraphs = [call.args[4] for call in extract.call_args_list]
+        self.assertEqual(subgraphs.count("backward"), num_backward_extractions)
+        out.sum().backward()
+        self.assertEqual(x.grad, x.cos() * x.sin().exp())
 
     @unittest.skipIf(not USE_NETWORKX, "networkx not available")
     def test_partitioned_backward_nodes_are_backward_tagged(self):
@@ -16028,6 +16158,7 @@ FAILING_CACHE_TESTS = (
     "test_backward_mutation_data",  # Custom Autograd Function
     # "test_backward_mutation_metadata",  # Custom Autograd Function
     "test_input_output_aliase_custom_autograd_function",
+    "test_view_of_custom_autograd_function_output_aliasing_input",
     # Not a bypass: effect tokens fail under the cache, even without aliased
     # inputs.
     "test_input_mutation_aliases_other_input_effect_tokens",
