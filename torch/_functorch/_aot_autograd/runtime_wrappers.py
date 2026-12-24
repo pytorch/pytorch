@@ -1270,7 +1270,7 @@ class FunctionalizedRngRuntimeWrapper(InductorWrapper):
         *,
         fw_metadata: ViewAndMutationMeta,
     ) -> None:
-        if config.functionalize_rng_ops:
+        if fw_metadata.is_rng_op_functionalized:
             # Update example inputs for the fw_compiler
             fake_mode = detect_fake_mode()
             if fake_mode is None:
