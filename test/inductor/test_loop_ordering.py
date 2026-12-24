@@ -102,8 +102,8 @@ class GetPwRedSplitsTest(MockSchedulerTest):
         # #197077: an RMSNorm-style epilogue can broadcast the per-row
         # reduction over an extra axis, landing its pointwise product on
         # red_numel instead of pointwise_numel or pointwise_numel * red_numel.
-        # Callers that can fall back get None; without a flag the assert
-        # still guards the frame contract.
+        # The mismatch is structural, so callers get None regardless of
+        # none_if_not_divisible.
         from torch._inductor.tiling_utils import get_pw_red_splits
 
         node = self._fake_node([sympy.Integer(4096), sympy.Integer(4)])
