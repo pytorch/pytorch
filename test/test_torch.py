@@ -7237,14 +7237,15 @@ class TestTorchDeviceType(MemoryFormatTestHelpers, TestCase):
         self.assertFalse(torch.equal(z, x))
 
         # Fast path test: tensor flags, like neg and conj
-        # FIXME: is_neg()/is_conj() right after the view call are also disabled
-        # under inductor. See https://github.com/pytorch/pytorch/issues/100340
+        # FIXME: is_neg()/is_conj() and data_ptr() right after the view call
+        # are also disabled under inductor (aten._neg_view lowers to neg).
+        # See https://github.com/pytorch/pytorch/issues/100340
         # and https://github.com/pytorch/pytorch/issues/98175
         neg_0 = torch.tensor((1, 2, 3), dtype=torch.float, device=device)
         neg_1 = neg_0._neg_view()
         if not TEST_WITH_TORCHINDUCTOR:
             self.assertTrue(neg_1.is_neg())
-        self.assertEqual(neg_0.data_ptr(), neg_1.data_ptr())
+            self.assertEqual(neg_0.data_ptr(), neg_1.data_ptr())
         self.assertEqual(neg_0.storage_offset(), neg_1.storage_offset())
         self.assertEqual(neg_0.stride(), neg_1.stride())
         self.assertEqual(neg_0.size(), neg_1.size())
@@ -7259,7 +7260,7 @@ class TestTorchDeviceType(MemoryFormatTestHelpers, TestCase):
         conj_1 = conj_0.conj()
         if not TEST_WITH_TORCHINDUCTOR:
             self.assertTrue(conj_1.is_conj())
-        self.assertEqual(conj_0.data_ptr(), conj_1.data_ptr())
+            self.assertEqual(conj_0.data_ptr(), conj_1.data_ptr())
         self.assertEqual(conj_0.storage_offset(), conj_1.storage_offset())
         self.assertEqual(conj_0.stride(), conj_1.stride())
         self.assertEqual(conj_0.size(), conj_1.size())
