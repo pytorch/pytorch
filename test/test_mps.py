@@ -11608,6 +11608,32 @@ class TestConv3dChannelsLast3dMPS(NNTestCase):
 
 
 class TestLinalgMPS(TestCaseMPS):
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    @parametrize("m,cols_per_core,nsimd,tile_cols,kernel_rows", [
+        (2, 16, 16, 32, 2),
+        (4, 256, 16, 64, 4),
+        (3, 1024, 8, 128, 4),
+    ])
+    def test_gemv_t2d_rows(self, device, dtype, m, cols_per_core, nsimd, tile_cols, kernel_rows):
+        # Exercise all three tile widths with a partial final tile and a 16-byte aligned row stride.
+        cores = torch.backends.mps.get_core_count() or 10  # kGemvDefaultCores
+        vec = 16 // dtype.itemsize
+        k, n = 257, cols_per_core * cores + vec
+        bias_shape = (n,) if m == 2 else (m, n)
+        a, b, bias = (torch.randint(-2, 3, size, dtype=dtype) for size in ((m, k), (k, n), bias_shape))
+        x, y, bias_mps = a.to(device), b.to(device), bias.to(device)
+        with torch.profiler.profile() as prof:
+            mm = torch.mm(x, y)
+            addmm = torch.addmm(bias_mps, x, y, alpha=0.75, beta=0.5)
+        self.assertEqual(mm.cpu(), a @ b)
+        self.assertEqual(addmm.cpu(), torch.addmm(bias, a, b, alpha=0.75, beta=0.5))
+        metal_type = {torch.float32: "float", torch.float16: "half", torch.bfloat16: "bfloat"}[dtype]
+        kq = 32 * vec // tile_cols
+        kernel = f"gemv_t2d_{metal_type}_{nsimd}_{kq}"
+        names = {event.name for event in prof.events()}
+        self.assertIn(f"{kernel}_none_r{kernel_rows}", names)
+        self.assertIn(f"{kernel}_ab_r{kernel_rows}", names)
+
     def test__int_mm(self):
         torch.manual_seed(0)
 

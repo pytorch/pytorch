@@ -3115,6 +3115,18 @@ class BuiltinVariable(TypeVariable):
             )
         arg = args[0]
 
+        # Constant results cannot be resolved from frame locals or globals.
+        members = tx.output.frozendict_members
+        if (
+            members is not None
+            and arg.source
+            and is_constant_source(arg.source)
+            and (arg.source in members or isinstance(arg, variables.FrozenDictVariable))
+        ):
+            variables.FrozenDictVariable.unsupported(
+                "id() on a constant frozendict result"
+            )
+
         real_id = arg.get_id(tx)
         if real_id is not None:
             if arg.source:
