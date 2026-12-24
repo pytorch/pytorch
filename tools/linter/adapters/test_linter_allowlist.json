@@ -56,7 +56,6 @@
       "test/distributed/checkpoint/test_dtensor_checkpoint.py",
       "test/distributed/checkpoint/test_dtensor_resharding.py",
       "test/distributed/checkpoint/test_file_system_checkpoint.py",
-      "test/distributed/checkpoint/test_fsdp_model_state.py",
       "test/distributed/checkpoint/test_fsspec.py",
       "test/distributed/checkpoint/test_hf_safetensor_e2e.py",
       "test/distributed/checkpoint/test_hsdp_checkpoint.py",
