@@ -2,8 +2,13 @@
 #include <ATen/native/UnaryOps.h>
 
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <type_traits>
+#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 #include <ATen/Config.h>
 #include <ATen/Context.h>
@@ -388,11 +393,157 @@ static void cosh_kernel(TensorIteratorBase& iter) {
   });
 }
 
+static inline float acoshf_scalar_v4(float x) {
+  // Near-1 minimax coefficients for (acosh(1 + t) / sqrt(2t) - 1) / t on [0, 1].
+  static constexpr float kNear1K0 = -8.333330938e-02f;
+  static constexpr float kNear1K1 = +1.874933414e-02f;
+  static constexpr float kNear1K2 = -5.574177088e-03f;
+  static constexpr float kNear1K3 = +1.871471798e-03f;
+  static constexpr float kNear1K4 = -6.323617376e-04f;
+  static constexpr float kNear1K5 = +1.758860576e-04f;
+  static constexpr float kNear1K6 = -2.698452633e-05f;
+
+  // 64-entry L1 table for log(m) on m in [1, 2), indexed by (mantissa >> 17) & 63.
+  alignas(64) static constexpr float kLogInvC[64] = {
+      9.922480583e-01f, 9.770992398e-01f, 9.624060392e-01f, 9.481481314e-01f,
+      9.343065619e-01f, 9.208633304e-01f, 9.078013897e-01f, 8.951048851e-01f,
+      8.827586174e-01f, 8.707482815e-01f, 8.590604067e-01f, 8.476821184e-01f,
+      8.366013169e-01f, 8.258064389e-01f, 8.152866364e-01f, 8.050314188e-01f,
+      7.950310707e-01f, 7.852760553e-01f, 7.757575512e-01f, 7.664670944e-01f,
+      7.573964596e-01f, 7.485380173e-01f, 7.398843765e-01f, 7.314285636e-01f,
+      7.231638432e-01f, 7.150837779e-01f, 7.071823478e-01f, 6.994535327e-01f,
+      6.918919086e-01f, 6.844919920e-01f, 6.772486567e-01f, 6.701570749e-01f,
+      6.632124186e-01f, 6.564102769e-01f, 6.497461796e-01f, 6.432160735e-01f,
+      6.368159056e-01f, 6.305418611e-01f, 6.243902445e-01f, 6.183574796e-01f,
+      6.124401689e-01f, 6.066350937e-01f, 6.009389758e-01f, 5.953488350e-01f,
+      5.898617506e-01f, 5.844748616e-01f, 5.791855454e-01f, 5.739910603e-01f,
+      5.688889027e-01f, 5.638766289e-01f, 5.589519739e-01f, 5.541125536e-01f,
+      5.493562222e-01f, 5.446808338e-01f, 5.400843620e-01f, 5.355648398e-01f,
+      5.311203599e-01f, 5.267489552e-01f, 5.224489570e-01f, 5.182186365e-01f,
+      5.140562057e-01f, 5.099601746e-01f, 5.059288740e-01f, 5.019608140e-01f};
+  alignas(64) static constexpr float kLogHi[64] = {
+      +7.812500000e-03f, +2.319335938e-02f, +3.833007812e-02f, +5.322265625e-02f,
+      +6.793212891e-02f, +8.245849609e-02f, +9.674072266e-02f, +1.108398438e-01f,
+      +1.246948242e-01f, +1.384277344e-01f, +1.519165039e-01f, +1.652221680e-01f,
+      +1.784057617e-01f, +1.914062500e-01f, +2.042236328e-01f, +2.168579102e-01f,
+      +2.293701172e-01f, +2.416992188e-01f, +2.539062500e-01f, +2.659912109e-01f,
+      +2.778930664e-01f, +2.896118164e-01f, +3.012695312e-01f, +3.127441406e-01f,
+      +3.240966797e-01f, +3.353271484e-01f, +3.464965820e-01f, +3.574829102e-01f,
+      +3.683471680e-01f, +3.790893555e-01f, +3.897094727e-01f, +4.002685547e-01f,
+      +4.106445312e-01f, +4.209594727e-01f, +4.311523438e-01f, +4.412841797e-01f,
+      +4.512939453e-01f, +4.611816406e-01f, +4.710083008e-01f, +4.807128906e-01f,
+      +4.902954102e-01f, +4.998168945e-01f, +5.092773438e-01f, +5.186157227e-01f,
+      +5.278930664e-01f, +5.370483398e-01f, +5.461425781e-01f, +5.551147461e-01f,
+      +5.640869141e-01f, +5.729370117e-01f, +5.816650391e-01f, +5.903930664e-01f,
+      +5.989990234e-01f, +6.075439453e-01f, +6.160278320e-01f, +6.244506836e-01f,
+      +6.327514648e-01f, +6.410522461e-01f, +6.492309570e-01f, +6.573486328e-01f,
+      +6.654052734e-01f, +6.734008789e-01f, +6.813354492e-01f, +6.892089844e-01f};
+  alignas(64) static constexpr float kLogLo[64] = {
+      -3.035583177e-05f, -2.630335257e-05f, -1.123896891e-05f, +2.187596328e-05f,
+      +1.854091897e-05f, -1.484970016e-05f, -1.106453237e-05f, -2.546623364e-05f,
+      +8.658007573e-06f, -2.539102752e-05f, -4.665370170e-07f, +2.740585842e-05f,
+      +1.884112521e-06f, -1.138163316e-05f, -8.106285350e-06f, +1.606260412e-05f,
+      +3.965250926e-06f, +2.074141958e-05f, +8.991645700e-06f, -2.769969251e-05f,
+      -2.462844168e-05f, +2.146872612e-05f, -8.178320059e-06f, +1.158008945e-05f,
+      +2.278710417e-05f, +2.842282083e-05f, -2.985333413e-05f, -2.699376091e-05f,
+      -2.163102363e-05f, -1.102209171e-05f, +7.308751719e-06f, -2.540080459e-05f,
+      +1.541888014e-05f, +9.790788681e-06f, +2.114155723e-05f, -9.608172149e-06f,
+      -1.927788981e-05f, -5.908273579e-06f, -2.858649350e-05f, -2.434777525e-05f,
+      +8.614676517e-06f, +1.093777246e-05f, -1.545639498e-05f, -7.954722605e-06f,
+      -2.597585444e-05f, -6.832503004e-06f, -1.018383318e-05f, +2.671115544e-05f,
+      -1.679999150e-05f, -1.721717854e-05f, +2.668474008e-05f, -5.618872819e-06f,
+      +9.168071301e-06f, +1.133657679e-05f, +2.093613148e-06f, -1.736997001e-05f,
+      +1.515210715e-05f, -2.103640509e-05f, -2.967099590e-06f, +9.414749911e-06f,
+      +1.739635991e-05f, +2.176650378e-05f, +2.373554162e-05f, +2.423772457e-05f};
+
+  auto fast_fma = [](float a, float b, float c) -> float {
+#if defined(__FMA__) || defined(__FMA4__) || defined(__ARM_FEATURE_FMA) ||     (defined(__aarch64__) && !defined(__SOFTFP__))
+    return std::fma(a, b, c);
+#else
+    return a * b + c;
+#endif
+  };
+  auto approx_rsqrt = [](float a) -> float {
+#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64)
+    return _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(a)));
+#else
+    return 1.0f / std::sqrt(a);
+#endif
+  };
+  auto is_unlikely = [](bool cond) -> bool {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_expect(cond, 0);
+#else
+    return cond;
+#endif
+  };
+
+  uint32_t ix;
+  std::memcpy(&ix, &x, sizeof(ix));
+
+  if (is_unlikely(ix <= 0x3f800000u || ix >= 0x7f800000u)) {
+    if (ix == 0x3f800000u) return 0.0f;
+    if (ix == 0x7f800000u) return std::numeric_limits<float>::infinity();
+    return std::numeric_limits<float>::quiet_NaN();
+  }
+
+  if (ix < 0x40000000u) {
+    const float t = x - 1.0f;
+    const float a = t + t;
+    const float u = std::sqrt(a);
+    const float h0 = 0.5f * approx_rsqrt(a);
+
+    const float t2 = t * t;
+    float pe = fast_fma(kNear1K6, t2, kNear1K4);
+    float po = fast_fma(kNear1K5, t2, kNear1K3);
+    pe = fast_fma(pe, t2, kNear1K2);
+    po = fast_fma(po, t2, kNear1K1);
+    pe = fast_fma(pe, t2, kNear1K0);
+    const float q = fast_fma(po, t, pe);
+
+    const float ru = fast_fma(-u, u, a);
+    const float ut = u * t;
+    const float corr = fast_fma(ut, q, h0 * ru);
+    return u + corr;
+  }
+
+  float arg_log;
+  int32_t e_add = 0;
+  if (is_unlikely(ix >= 0x46000000u)) {
+    arg_log = x;
+    e_add = 1;
+  } else {
+    const float r = fast_fma(x, x, -1.0f);
+    arg_log = x + std::sqrt(r);
+  }
+
+  uint32_t ai;
+  std::memcpy(&ai, &arg_log, sizeof(ai));
+  const int32_t e = static_cast<int32_t>((ai >> 23) & 0xffu) - 127 + e_add;
+  const uint32_t idx = (ai >> 17) & 63u;
+  const uint32_t mi = (ai & 0x007fffffu) | 0x3f800000u;
+  float m;
+  std::memcpy(&m, &mi, sizeof(m));
+
+  const float z = fast_fma(m, kLogInvC[idx], -1.0f);
+  const float z2 = z * z;
+  const float q = fast_fma(0.333333343f, z, -0.5f);
+  const float ef = static_cast<float>(e);
+
+  constexpr float kLn2Hi = 0.693145751953125f;
+  constexpr float kLn2Lo = 1.428606765330187045e-6f;
+
+  float lo = fast_fma(ef, kLn2Lo, kLogLo[idx]);
+  lo = fast_fma(z2, q, lo);
+  const float hi = fast_fma(ef, kLn2Hi, kLogHi[idx]);
+  return hi + (z + lo);
+}
+
 static void acosh_kernel(TensorIteratorBase& iter) {
   if (iter.dtype() == kFloat) {
     cpu_kernel_vec(
       iter,
-      [=](float a) -> float { return std::acosh(a); },
+      [=](float a) -> float { return acoshf_scalar_v4(a); },
       [=](Vectorized<float> self_vec) { return self_vec.acosh(); });
   } else {
     AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND2(kBFloat16, kHalf, iter.dtype(), "acosh_cpu", [&]() {
