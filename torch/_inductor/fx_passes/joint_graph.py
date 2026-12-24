@@ -23,6 +23,7 @@ from torch._inductor.fx_utils import (
     rank_agnostic_passes,
 )
 from torch._inductor.utils import _device_is_available, get_gpu_type, GPU_TYPES
+from torch._prims_common import is_integer_dtype
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     guard_or_true,
@@ -1362,3 +1363,193 @@ def scatter_upon_const_tensor(
     # replace the scatter operation with pointwise equivalent
     # pyrefly: ignore [bad-argument-type]
     match.replace_by_example(repl_fn, [shape, background_val, dim, selector, val])
+
+
+# Sum of a one-hot:
+#   sum_d(where(index == arange(N)_d, value, 0) [* factor])
+#     -> where(0 <= index < N, value, 0) [* factor + 0 * factor]
+# Preconditions: the sum is over one dim d; index is an integer tensor; index,
+# value and factor are 0-dim or invariant (size 1 or stride 0) along d; the
+# arange is prims.iota(N, start=0, step=1) laid out along d; the zero is a
+# scalar 0; with a factor, N >= 2. At most one summed term is nonzero, so the
+# select is exact except for the sign of a zero result. log_softmax's backward
+# sums nll_loss's one-hot gradient this way, which otherwise costs a loop over
+# the class dim per row.
+
+
+def _is_invariant_along(arg, dim: int, ndim: int) -> bool:
+    """True if ``arg`` (a node or Python scalar), broadcast to ``ndim`` dims, has
+    one value along ``dim``. Only 0-dim and ``ndim``-dim tensors are accepted."""
+    if not isinstance(arg, torch.fx.Node):
+        return isinstance(arg, (bool, int, float))
+    val = arg.meta.get("val")
+    if not isinstance(val, torch.Tensor):
+        return False
+    if val.dim() != ndim:
+        return val.dim() == 0
+    return statically_known_true(val.size(dim) == 1) or statically_known_true(
+        val.stride(dim) == 0
+    )
+
+
+def _is_arange_along(node, dim: int, length) -> bool:
+    """True if ``node`` is ``arange(length)`` laid out along ``dim`` (all other
+    dims of size 1), possibly through views of a ``prims.iota``."""
+    if not isinstance(node, torch.fx.Node):
+        return False
+    val = node.meta.get("val")
+    if not isinstance(val, torch.Tensor) or val.dim() <= dim:
+        return False
+    if any(
+        not statically_known_true(size == (length if d == dim else 1))
+        for d, size in enumerate(val.shape)
+    ):
+        return False
+    while node.target in (
+        aten.view.default,
+        aten.reshape.default,
+        aten.unsqueeze.default,
+    ):
+        src = node.args[0]
+        if not isinstance(src, torch.fx.Node):
+            return False
+        node = src
+    if node.target != prims.iota.default:
+        return False
+    iota_length = node.args[0]
+    if isinstance(iota_length, torch.fx.Node):
+        iota_length = iota_length.meta.get("val")
+    if node.kwargs.get("start") != 0 or node.kwargs.get("step") != 1:
+        return False
+    return statically_known_true(iota_length == length)
+
+
+def _is_scalar_zero(arg) -> bool:
+    """True if ``arg`` is the number 0 or a 0-dim constant 0 tensor node."""
+    if isinstance(arg, torch.fx.Node):
+        if arg.target == aten.scalar_tensor.default:
+            arg = arg.args[0]
+        elif arg.target == aten.full.default and arg.args[0] in ([], ()):
+            arg = arg.args[1]
+    return isinstance(arg, (int, float)) and arg == 0
+
+
+def _summed_val(match: Match) -> torch.Tensor:
+    """The example value of the tensor that the matched ``sum`` reduces."""
+    summed = match.output_node().args[0]
+    if not isinstance(summed, torch.fx.Node):
+        raise AssertionError(f"expected an fx.Node to sum, got {summed}")
+    return summed.meta["val"]
+
+
+def sum_of_one_hot_extra_check(match: Match) -> bool:
+    """Check that the summed tensor is a one-hot along the summed dim.
+
+    The one-hot is ``where(index == arange(N), value, 0)``, optionally times
+    ``factor``. ``index``, ``value`` and ``factor`` must not vary along the
+    summed dim, and ``index`` must be an integer tensor. Records which ``eq``
+    operand is the index in ``match.kwargs["index_is_lhs"]``.
+    """
+    kwargs = match.kwargs
+    summed = _summed_val(match)
+    if len(kwargs["dims"]) != 1:
+        return False
+    dim = kwargs["dims"][0] % summed.dim()
+    length = summed.size(dim)
+    if not _is_scalar_zero(kwargs["zero"]):
+        return False
+    for index, arange in (
+        (kwargs["lhs"], kwargs["rhs"]),
+        (kwargs["rhs"], kwargs["lhs"]),
+    ):
+        if not _is_arange_along(arange, dim, length):
+            continue
+        index_val = index.meta.get("val") if isinstance(index, torch.fx.Node) else None
+        if (
+            not isinstance(index_val, torch.Tensor)
+            or not is_integer_dtype(index_val.dtype)
+            or not _is_invariant_along(index, dim, summed.dim())
+        ):
+            return False
+        if not _is_invariant_along(kwargs["value"], dim, summed.dim()):
+            return False
+        factor = kwargs.get("factor")
+        if factor is not None and not _is_invariant_along(factor, dim, summed.dim()):
+            return False
+        # With a factor, the rewrite propagates NaN from 0 * factor, which
+        # requires at least one off-hot element (see sum_of_one_hot).
+        if factor is not None and not statically_known_true(length >= 2):
+            return False
+        kwargs["index_is_lhs"] = index is kwargs["lhs"]
+        return True
+    return False
+
+
+def sum_of_one_hot(
+    match: Match, lhs, rhs, value, zero, dims, keepdim=False, factor=None, **kwargs
+):
+    """Replace the sum over ``dim`` of a one-hot with a pointwise select.
+
+    ``sum_d(where(index == arange(N)_d, value, 0) [* factor])``, with ``index``,
+    ``value`` and ``factor`` invariant along ``d``, has at most one nonzero term,
+    so it equals ``where(0 <= index < N, value, 0) [* factor]`` without a loop
+    over ``d``. This is the class-dim sum in the backward of
+    ``log_softmax`` + ``nll_loss`` (``cross_entropy``), where ``nll_loss``'s
+    one-hot gradient comes from ``scatter_upon_const_tensor``.
+
+    Numerics: exact, except that a zero result can have the other sign. The
+    off-hot terms ``0 * factor`` are NaN for an infinite or NaN ``factor``; the
+    rewrite adds one of them so it keeps that NaN.
+    """
+    index_is_lhs = kwargs["index_is_lhs"]
+    out_val = match.output_node().meta["val"]
+    dim = dims[0] % _summed_val(match).dim()
+
+    def repl(lhs, rhs, value, zero, factor):
+        def one_along_dim(t):
+            # Operands are 0-dim or invariant (size 1 or stride 0) along dim.
+            if isinstance(t, torch.Tensor) and t.dim():
+                return t.narrow(dim, 0, 1)
+            return t
+
+        index = one_along_dim(lhs if index_is_lhs else rhs)
+        length = (rhs if index_is_lhs else lhs).size(dim)
+        hot = torch.where((index >= 0) & (index < length), one_along_dim(value), zero)
+        if factor is not None:
+            factor = one_along_dim(factor)
+            hot = hot * factor + zero * factor
+        if not keepdim and hot.dim():
+            hot = hot.squeeze(dim)
+        return hot.to(out_val.dtype).expand(out_val.shape)
+
+    # pyrefly: ignore [bad-argument-type]
+    match.replace_by_example(repl, [lhs, rhs, value, zero, factor])
+
+
+def _sum_of_one_hot_patterns():
+    one_hot = CallFunction(
+        aten.where.self,
+        CallFunction(
+            aten.eq.Tensor, KeywordArg("lhs"), KeywordArg("rhs"), _users=MULTIPLE
+        ),
+        KeywordArg("value"),
+        KeywordArg("zero"),
+        _users=MULTIPLE,
+    )
+    yield one_hot
+    # The weighted one-hot also feeds log_softmax's backward subtraction.
+    yield CallFunction(aten.mul.Tensor, one_hot, KeywordArg("factor"), _users=MULTIPLE)
+    yield CallFunction(aten.mul.Tensor, KeywordArg("factor"), one_hot, _users=MULTIPLE)
+
+
+# pass_patterns[1] runs after scatter_upon_const_tensor (pass_patterns[0]) has
+# turned nll_loss_backward's scatter into the where(eq(...)) one-hot.
+for _summed, _keepdim in itertools.product(
+    _sum_of_one_hot_patterns(), ((), (KeywordArg("keepdim"),))
+):
+    register_graph_pattern(
+        CallFunction(aten.sum.dim_IntList, _summed, KeywordArg("dims"), *_keepdim),
+        # pyrefly: ignore [bad-argument-type]
+        pass_dict=pass_patterns[1],
+        extra_check=sum_of_one_hot_extra_check,
+    )(sum_of_one_hot)
