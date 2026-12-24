@@ -30,8 +30,11 @@ from torch._functorch._aot_autograd.layouts import (
     BwOut,
     compiled_bw_in_layout,
     compiled_bw_out_layout,
+    compiled_fw_in_layout,
     compiled_fw_out_layout,
+    ForwardInputLayout,
     ForwardOutputLayout,
+    FwIn,
     FwOut,
     raw_returns_layout,
     runtime_fw_out_layout,
@@ -1637,6 +1640,47 @@ class TestAOTAutogradLayouts(TestCase):
                 x = torch.randn(4)
                 self.assertEqual(cf(x), x + 1)
                 self.assertEqual(seen_arities, [(3, 3)])
+
+    def test_fw_in_layouts_and_subclass_order(self):
+        # FwIn enum does not collide with FwOut/BwIn/BwOut despite shared names
+        self.assertNotEqual(FwIn.FW_TOKENS, FwOut.FW_TOKENS)
+        self.assertNotEqual(FwIn.GRAPHSAFE_RNG, BwIn.GRAPHSAFE_RNG)
+        self.assertNotEqual(FwIn.RNG_SEED_OFFSET, BwIn.RNG_SEED_OFFSET)
+
+        outer_meta = _make_meta(
+            num_inputs=2,
+            num_tokens=1,
+            is_rng_op_functionalized=True,
+            num_graphsafe_rng_states=3,
+        )
+        inner_meta = _make_meta(num_inputs=5)
+        sub_meta = SubclassMeta()
+        sub_meta.fw_metadata = inner_meta
+
+        # Training compiled layout: (FW_TOKENS, PRIMALS, GRAPHSAFE_RNG, RNG_SEED_OFFSET)
+        tr_in = compiled_fw_in_layout(outer_meta, sub_meta, include_graphsafe_rng=True)
+        self.assertIsInstance(tr_in, ForwardInputLayout)
+        self.assertEqual(tr_in.fw_tokens(), SegmentSlice((FwIn.FW_TOKENS,), 0, 1))
+        self.assertEqual(tr_in.primals(), SegmentSlice((FwIn.PRIMALS,), 1, 6))
+        self.assertEqual(
+            tr_in.graphsafe_rng(), SegmentSlice((FwIn.GRAPHSAFE_RNG,), 6, 9)
+        )
+        self.assertEqual(
+            tr_in.rng_seed_offset(), SegmentSlice((FwIn.RNG_SEED_OFFSET,), 9, 11)
+        )
+        self.assertEqual(tr_in.total, 11)
+
+        # Inference compiled layout omits GRAPHSAFE_RNG
+        inf_in = compiled_fw_in_layout(
+            outer_meta, sub_meta, include_graphsafe_rng=False
+        )
+        self.assertNotIn(FwIn.GRAPHSAFE_RNG, inf_in)
+        with self.assertRaises(SegmentNotInLayoutError):
+            inf_in.graphsafe_rng()
+        self.assertEqual(
+            inf_in.rng_seed_offset(), SegmentSlice((FwIn.RNG_SEED_OFFSET,), 6, 8)
+        )
+        self.assertEqual(inf_in.total, 8)
 
 
 class TestAOTAutogradLayoutsCUDA(TestCase):

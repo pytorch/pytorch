@@ -93,6 +93,7 @@ from .layouts import (
     BwOut,
     compiled_bw_in_layout,
     compiled_bw_out_layout,
+    compiled_fw_in_layout,
     compiled_fw_out_layout,
     ForwardOutputLayout,
     FwOut,
@@ -2492,7 +2493,11 @@ def _categorize_saved_tensors_for_backward(
     # the args. With tensor-subclass inputs the graph's inputs are unwrapped,
     # and only the plain tensor inputs have an arg of their own.
     placeholders = fw_module.graph.find_nodes(op="placeholder")
-    placeholders = placeholders[len(fw_metadata.tokens) :]
+    fw_in_layout = compiled_fw_in_layout(
+        fw_metadata, maybe_subclass_meta, include_graphsafe_rng=True
+    )
+    primals_slice = fw_in_layout.primals()
+    placeholders = placeholders[primals_slice.start : primals_slice.stop]
     if fw_metadata.act_input_paths:
         # AsyncCollectiveTensor inputs are only waited on inside the compiled
         # forward, so the caller's tensor may be an unwaited wrapper.
@@ -3332,6 +3337,13 @@ def _aot_stage2b_compile_forward_or_inference(
             functionalized_rng_wrapper.pre_compile(
                 fw_module, adjusted_flat_args, aot_config, fw_metadata=fw_metadata
             )
+
+        if config.debug_assert:
+            fw_in_layout = compiled_fw_in_layout(
+                fw_metadata, maybe_subclass_meta, include_graphsafe_rng=not is_inference
+            )
+            fw_in_layout.check_len(adjusted_flat_args)
+            fw_in_layout.check_len(fw_module.graph.find_nodes(op="placeholder"))
 
         # Set tracing context
         tracing_context = torch._guards.TracingContext.try_get()
