@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 import abc
 import contextlib
+import copy
 import dis
 import itertools
 import operator
@@ -15,6 +16,7 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
+    requires_xpu,
 )
 
 
@@ -1968,6 +1970,44 @@ class NestedGraphBreakTests(torch._dynamo.test_case.TestCase):
         # NGB normally handles an inlined graph break in 2 frames.
         # With suppression, the break propagates to the parent, producing more.
         self.assertGreater(cnts.frame_count, 2)
+
+    @requires_xpu
+    @torch._dynamo.config.patch(nested_graph_breaks=True)
+    def test_qat_fused_conv_accuracy_on_xpu(self):
+        """QAT fused ConvBn output must match eager under NGB on XPU."""
+        from torch.ao.nn.intrinsic.qat.modules.conv_fused import ConvBnReLU2d
+        from torch.ao.quantization import get_default_qat_qconfig
+
+        torch.manual_seed(0)
+        conv = (
+            ConvBnReLU2d(
+                64,
+                64,
+                3,
+                padding=1,
+                bias=False,
+                qconfig=get_default_qat_qconfig("fbgemm"),
+            )
+            .eval()
+            .to("xpu")
+        )
+        x = torch.randn(8, 64, 56, 56, device="xpu")
+
+        def fn(mod, inp):
+            with torch.autocast("xpu", dtype=torch.float16):
+                return mod(inp) + 1
+
+        compiled_conv = copy.deepcopy(conv)
+        eager = fn(conv, x)
+        compiled = torch.compile(fn, backend="inductor")(compiled_conv, x)
+
+        # Before the XPU suppression, Inductor compiled the ConvBn body and
+        # its AMP conv output drifted from eager by up to 1 ULP after fp16
+        # rounding, which compounds into QAT accuracy failures. After the
+        # suppression the ConvBn body runs eagerly; use a loose tolerance to
+        # avoid device-specific rounding flakiness while still catching the
+        # ~1e-3 ULP drift.
+        torch.testing.assert_close(compiled, eager, rtol=1e-4, atol=1e-4)
 
     def test_ngb_with_unhashable_qualname(self):
         class UnhashableQualname(str):

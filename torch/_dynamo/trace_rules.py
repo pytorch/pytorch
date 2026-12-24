@@ -3627,6 +3627,7 @@ MOD_INLINELIST = [
     "torch._tensor",
     "torch.amp.autocast_mode",
     "torch.ao.nn",
+    "torch.ao.nn.intrinsic.qat.modules.conv_fused",
     "torch.ao.quantization.fx._decomposed",
     "torch.autograd.function",
     "torch.backends.cuda",
@@ -3672,6 +3673,18 @@ if torch.distributed.is_available():
 # internal operations are not worth compiling as separate NGB subgraphs.
 NGB_SUPPRESS_MODULES: set[str] = set()
 
+# Modules in MOD_INLINELIST where nested graph breaks should be suppressed only
+# on specific device types. Keys are torch device types (e.g. "xpu").
+NGB_SUPPRESS_MODULES_BY_DEVICE: dict[str, set[str]] = {
+    # QAT fused ConvBn modules call a Dynamo-skipped fake-quant function. Under
+    # NGB, resuming the ConvBn frame would compile its scaled-weight conv +
+    # batch-norm body into separate Inductor graphs; on XPU low-precision
+    # numerics differ from eager. Keep the body eager on XPU, matching pre-NGB.
+    "xpu": {
+        "torch.ao.nn.intrinsic.qat.modules.conv_fused",
+    },
+}
+
 # NGB-only module/qualname matching avoids importing test-only modules.
 NGB_SUPPRESS_FUNCTION_NAMES: dict[str, set[str]] = {
     "torch._prims_common.wrappers": {"_maybe_resize_out"},
@@ -3689,6 +3702,12 @@ if not NGB_SUPPRESS_MODULES <= MOD_INLINELIST:
         "NGB_SUPPRESS_MODULES entries must also be in MOD_INLINELIST: "
         f"{NGB_SUPPRESS_MODULES - MOD_INLINELIST}"
     )
+for _device_type, _device_modules in NGB_SUPPRESS_MODULES_BY_DEVICE.items():
+    if not _device_modules <= MOD_INLINELIST:
+        raise AssertionError(
+            f"NGB_SUPPRESS_MODULES_BY_DEVICE[{_device_type!r}] entries must also "
+            f"be in MOD_INLINELIST: {_device_modules - MOD_INLINELIST}"
+        )
 
 
 # By default, all functions under these modules are skipped.
@@ -4227,6 +4246,30 @@ def is_ngb_suppressed_module(filename: str) -> bool:
 
 
 @functools.cache
+def get_ngb_suppress_module_paths_by_device(device_type: str) -> set[str]:
+    torch_dir = _module_dir(torch)
+    if torch_dir is None:
+        return set()
+    return {
+        _as_posix_path(torch_dir + m[len("torch.") :].replace(".", "/"))
+        for m in NGB_SUPPRESS_MODULES_BY_DEVICE.get(device_type, set())
+    }
+
+
+@functools.cache
+def is_ngb_suppressed_module_on_device(
+    filename: str, device_type: str | None
+) -> bool:
+    if device_type is None:
+        return False
+    paths = get_ngb_suppress_module_paths_by_device(device_type)
+    if not paths:
+        return False
+    filename = normalize_path_separator(filename)
+    return filename.startswith(tuple(paths))
+
+
+@functools.cache
 def dynamo_dir() -> str | None:
     import torch._dynamo
 
@@ -4431,4 +4474,6 @@ def clear_lru_cache() -> None:
     torch._dynamo.trace_rules._is_builtin_inline_when_called.cache_clear()
     torch._dynamo.trace_rules.get_ngb_suppress_module_paths.cache_clear()
     torch._dynamo.trace_rules.is_ngb_suppressed_module.cache_clear()
+    torch._dynamo.trace_rules.get_ngb_suppress_module_paths_by_device.cache_clear()
+    torch._dynamo.trace_rules.is_ngb_suppressed_module_on_device.cache_clear()
     torch._dynamo.trace_rules.dynamo_dir.cache_clear()

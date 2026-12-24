@@ -123,6 +123,27 @@ except ModuleNotFoundError:
     _fsdp_param_group = None  # type: ignore[assignment]
 
 
+def _get_current_ngb_device_type() -> str | None:
+    """Return the device type of the tensor inputs currently being traced."""
+    try:
+        from torch._dynamo.symbolic_convert import InstructionTranslator
+
+        tx = InstructionTranslator.current_tx()
+    except (AttributeError, ImportError):
+        return None
+    output = tx.output
+    cached = getattr(output, "_ngb_suppress_device_type", None)
+    if cached is not None:
+        return cached
+    for arg in output.graphargs:
+        fake_tensor = arg.fake_tensor
+        if fake_tensor is not None and fake_tensor.device.type != "meta":
+            device_type = fake_tensor.device.type
+            output._ngb_suppress_device_type = device_type
+            return device_type
+    return None
+
+
 if TYPE_CHECKING:
     from torch._dynamo.codegen import PyCodegen
     from torch._dynamo.symbolic_convert import (
@@ -748,6 +769,10 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         ):
             return False
         if trace_rules.is_ngb_suppressed_module(filename):
+            return False
+        if trace_rules.is_ngb_suppressed_module_on_device(
+            filename, _get_current_ngb_device_type()
+        ):
             return False
         module = self.fn.__module__
         if type(module) is str:
