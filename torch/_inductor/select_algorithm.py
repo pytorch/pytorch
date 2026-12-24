@@ -3012,11 +3012,10 @@ class TritonTemplateKernel(TritonKernel):
                 )
             )
             indexing = self.indexing(index, block_ptr=False)
+            # Mask a 2-CTA phantom row tile so it skips the next region's slot.
+            in_rows = f"({origin[0]} < {m})"
             mask = indexing.mask_str
-            if columns:
-                # Mask the 2-CTA phantom row tile so it skips the next region's slot.
-                in_rows = f"({origin[0]} < {m})"
-                mask = in_rows if mask == "None" else f"{mask} & {in_rows}"
+            mask = in_rows if mask == "None" else f"{mask} & {in_rows}"
             if not columns and subtiles > 1:
                 # A trailing subtile can start past the last column; its slot
                 # would be past this partial's region in the workspace.
@@ -4421,7 +4420,7 @@ class TritonTemplate(KernelTemplate):
             ),
             hint_override=hint_override,
             output_tile=result.output_tile,
-            epilogue_tma=tma_store or tma_load_for_template_epilogue,
+            epilogue_tma=tma_store,
         )
 
 
@@ -4601,7 +4600,7 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         )
         self.hint_override = hint_override
         self.output_tile = output_tile
-        # Whether the epilogue can use TMA, so with_epilogue_tma_plan matters.
+        # Whether the epilogue TMA-stores, the only case with_epilogue_tma_plan changes.
         self.epilogue_tma = epilogue_tma
 
         self.n_regs = None
