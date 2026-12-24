@@ -5480,10 +5480,20 @@ class ShapeEnv:
                 i != len(ex_stride) - 1
                 and ex_stride[i] == ex_size[i + 1] * ex_stride[i + 1]
             )
-            if val in (0, 1) and not contiguous_stride:
+            dynamic_stride = dynamic_strides[i]
+            size_one_dynamic = dynamic_stride == DimDynamic.DYNAMIC and ex_size[i] == 1
+            if size_one_dynamic:
+                out_stride = self.create_unspecified_symbol(
+                    val,
+                    TensorPropertySource(source, TensorProperty.STRIDE, i),
+                    dynamic_dim=DimDynamic.DYNAMIC,
+                    constraint_dim=constraint_strides[i],
+                    symbolic_context=symbolic_context,
+                )
+                self._constrain_range(out_stride, 0, int_oo)
+            elif val in (0, 1) and not contiguous_stride:
                 out_stride = sympy.Integer(val)
             else:
-                dynamic_stride = dynamic_strides[i]
                 if dynamic_stride == DimDynamic.INFER_STRIDE and val in candidates:
                     # Set stride to a candidate only for DimDynamic.INFER_STRIDE
                     out_stride = candidates[val]

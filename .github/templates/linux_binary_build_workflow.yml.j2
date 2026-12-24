@@ -977,3 +977,12 @@ jobs:
       R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 {%- endif %}
 {%- endfor %}
+
+{#- Nightly and RC: refresh the indexes and validate once every wheel is uploaded.
+    The rocm preview lane is not waited on: it never runs on tags, and on nightly
+    only when its image is available, so a skipped run would skip the refresh. -#}
+{%- if branches == "nightly" and build_configs and build_configs[0]['package_type'] != 'libtorch' and "s390x" not in build_environment %}
+  {%- set index_upload_jobs = upload_jobs | rejectattr('name', 'equalto', 'manywheel-rocm-preview-upload') | map(attribute='name') | list %}
+
+  !{{ common.update_index_and_validate(index_upload_jobs, "linux-aarch64" if "aarch64" in build_environment else "linux") }}
+{%- endif %}
