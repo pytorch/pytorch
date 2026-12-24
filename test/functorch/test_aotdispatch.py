@@ -6423,6 +6423,245 @@ def forward(self, tangents_1):
         out = f(inp)
         self.assertEqual(out.stride(), inp.stride())
 
+    def test_subclass_bwd_symint_specialization_preserves_fw_output_arity(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/210543:
+        # Refining a SymInt during backward tracing causes t.size()/t.stride()
+        # to return concrete ints, which unwrap_tensor_subclasses must still
+        # emit according to subclass_fw_graph_out_meta so forward/backward
+        # output boundaries stay aligned.
+        transpose_count = 0
+
+        class ShardedLikeSub(torch.Tensor):
+            @staticmethod
+            def __new__(cls, inner, outer_shape, outer_stride):
+                return torch.Tensor._make_wrapper_subclass(
+                    cls,
+                    outer_shape,
+                    strides=outer_stride,
+                    dtype=inner.dtype,
+                    device=inner.device,
+                    requires_grad=inner.requires_grad,
+                )
+
+            def __init__(self, inner, outer_shape, outer_stride):
+                self.inner = inner
+
+            def __repr__(self):
+                return f"ShardedLikeSub(inner_shape={tuple(self.inner.shape)})"
+
+            def __tensor_flatten__(self):
+                return ["inner"], None
+
+            @staticmethod
+            def __tensor_unflatten__(inner_tensors, meta, outer_size, outer_stride):
+                return ShardedLikeSub(inner_tensors["inner"], outer_size, outer_stride)
+
+            @classmethod
+            def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+                nonlocal transpose_count
+                if func is torch.ops.aten.detach.default:
+                    a = args[0]
+                    return ShardedLikeSub(a.inner.detach(), a.shape, a.stride())
+                if func is torch.ops.aten.bmm.default:
+                    a, b = args[0], args[1]
+                    out_shape = (a.shape[0], a.shape[1], b.shape[2])
+                    out_stride = (out_shape[1] * out_shape[2], out_shape[2], 1)
+                    if transpose_count == 0:
+                        inner_out = torch.bmm(a.inner, b.inner[..., :1])
+                        return ShardedLikeSub(inner_out, out_shape, out_stride)
+                    inner_out = (
+                        a.inner.sum((1, 2), keepdim=True).expand(out_shape).clone()
+                    )
+                    return ShardedLikeSub(inner_out, out_shape, out_stride)
+                if func is torch.ops.aten.transpose.int:
+                    transpose_count += 1
+                    a, d0, d1 = args[0], args[1], args[2]
+                    if transpose_count == 2:
+                        # Mirrors DTensor's torch._check(orig_size >= logical_dim_size)
+                        # refining the symbolic dim (hint=2) to [2, 2].
+                        torch._check(2 >= a.shape[2])
+                    s = list(a.shape)
+                    s[d0], s[d1] = s[d1], s[d0]
+                    return ShardedLikeSub(
+                        a.inner.transpose(d0, d1),
+                        tuple(s),
+                        (s[1] * s[2], s[2], 1),
+                    )
+                raise NotImplementedError(func)
+
+        def f(a, b):
+            return torch.bmm(a, b)
+
+        raw_a = torch.randn(5, 3, 4, requires_grad=True)
+        raw_b = torch.randn(5, 4, 2, requires_grad=True)
+        a = ShardedLikeSub(raw_a, (5, 3, 4), (12, 4, 1))
+        b = ShardedLikeSub(raw_b, (5, 4, 2), (8, 2, 1))
+
+        cf = torch.compile(f, backend="aot_eager", dynamic=True, fullgraph=True)
+        out = cf(a, b)
+        self.assertIsInstance(out, ShardedLikeSub)
+        self.assertEqual(tuple(out.shape), (5, 3, 2))
+        self.assertEqual(tuple(out.stride()), (6, 2, 1))
+        self.assertEqual(tuple(out.inner.shape), (5, 3, 1))
+        self.assertEqual(tuple(out.inner.stride()), (3, 1, 1))
+
+    def test_unwrap_tensor_subclasses_with_subclass_metas_specialized_symints(self):
+        from torch._functorch._aot_autograd.descriptors import (
+            PlainAOTOutput,
+            SubclassGetAttrAOTOutput,
+            SubclassSizeAOTOutput,
+            SubclassStrideAOTOutput,
+        )
+        from torch._functorch._aot_autograd.subclass_utils import (
+            create_subclass_meta,
+            unwrap_tensor_subclasses,
+        )
+
+        shape_env = ShapeEnv()
+        fake_mode = FakeTensorMode(shape_env=shape_env)
+        a = torch.randn(4, 2)
+        b = torch.randn(4, 2)
+        torch._dynamo.mark_dynamic(a, 0)
+        torch._dynamo.mark_dynamic(a, 1)
+        torch._dynamo.mark_dynamic(b, 0)
+        torch._dynamo.mark_dynamic(b, 1)
+        with fake_mode:
+            fake_a = fake_mode.from_tensor(a)
+            fake_b = fake_mode.from_tensor(b)
+            fake_tt = TwoTensor(fake_a, fake_b)
+            subclass_metas = create_subclass_meta([fake_tt])
+
+            # Confirm dim 1 was symbolic when metadata was captured.
+            self.assertIsInstance(subclass_metas[0].outer_size[1], torch.SymInt)
+            self.assertTrue(
+                subclass_metas[0].attrs["a"].size_symbol_placeholders[1]
+            )
+
+            # Refine dim 1 from [2, oo) to [2, 2], then rebuild the tensors from
+            # the refined shape so size()/stride() return plain Python int(2)
+            # (matching what happens after __tensor_unflatten__ mid-trace) while
+            # subclass_metas still record dim 1 as a symbolic placeholder.
+            torch._check(2 >= fake_tt.shape[1])
+            torch._check(2 >= fake_a.shape[1])
+            torch._check(2 >= fake_b.shape[1])
+            specialized_a = fake_a.view(fake_a.shape[0], 2)
+            specialized_b = fake_b.view(fake_b.shape[0], 2)
+            specialized_tt = TwoTensor(specialized_a, specialized_b)
+            self.assertIsInstance(specialized_tt.size()[1], int)
+            self.assertIsInstance(specialized_a.size()[1], int)
+
+            unwrapped, descs = unwrap_tensor_subclasses(
+                [specialized_tt],
+                [PlainAOTOutput(0)],
+                append_symints=True,
+                subclass_metas=subclass_metas,
+            )
+
+        self.assertEqual(len(unwrapped), subclass_metas[0].arg_count)
+        self.assertEqual(len(descs), subclass_metas[0].arg_count)
+        # Inner plain tensor symints (dims 0 and 1, strides 0) + outer symints
+        outer_desc = PlainAOTOutput(0)
+        a_desc = SubclassGetAttrAOTOutput(outer_desc, "a")
+        b_desc = SubclassGetAttrAOTOutput(outer_desc, "b")
+        self.assertIn(SubclassSizeAOTOutput(a_desc, 1), descs)
+        self.assertIn(SubclassSizeAOTOutput(b_desc, 1), descs)
+        self.assertIn(SubclassSizeAOTOutput(outer_desc, 1), descs)
+        self.assertIn(SubclassStrideAOTOutput(outer_desc, 0), descs)
+
+    def test_aot_dispatch_subclass_fw_outs_with_rng_offset_and_specialized_symint(self):
+        from torch._functorch._aot_autograd.collect_metadata_analysis import (
+            run_functionalized_fw_and_collect_metadata,
+        )
+        from torch._functorch._aot_autograd.descriptors import (
+            PhiloxUpdatedForwardOffsetAOTOutput,
+            PlainAOTInput,
+            PlainAOTOutput,
+        )
+        from torch._functorch._aot_autograd.graph_capture_wrappers import (
+            aot_dispatch_subclass,
+        )
+
+        shape_env = ShapeEnv()
+        fake_mode = FakeTensorMode(shape_env=shape_env)
+        a = torch.randn(4, 2)
+        b = torch.randn(4, 2)
+        torch._dynamo.mark_dynamic(a, 0)
+        torch._dynamo.mark_dynamic(a, 1)
+        torch._dynamo.mark_dynamic(b, 0)
+        torch._dynamo.mark_dynamic(b, 1)
+        with fake_mode:
+            fake_a = fake_mode.from_tensor(a)
+            fake_b = fake_mode.from_tensor(b)
+            fake_tt = TwoTensor(fake_a, fake_b)
+            rng_offset = torch.tensor(0, dtype=torch.int64)
+
+            def fw_only(x):
+                return [x], [PlainAOTOutput(0)]
+
+            meta = run_functionalized_fw_and_collect_metadata(
+                lambda x: fw_only(x)[0],
+                flat_args_descs=[PlainAOTInput(0)],
+                static_input_indices=[],
+                keep_input_mutations=False,
+            )(fake_tt)
+            # Simulate create_functionalized_rng_ops_wrapper appending the forward
+            # RNG offset after the outputs recorded in subclass_fw_graph_out_meta.
+            meta.num_outputs_rng_offset = 1
+            expected_len = meta.subclass_fw_graph_out_meta[0].arg_count + 1
+
+            def flat_fn_with_rng(x):
+                return (
+                    (x, rng_offset),
+                    (PlainAOTOutput(0), PhiloxUpdatedForwardOffsetAOTOutput()),
+                )
+
+            info = aot_dispatch_subclass(
+                flat_fn_with_rng,
+                [fake_tt],
+                [PlainAOTInput(0)],
+                is_joint_structure=False,
+                meta=meta,
+                fw_only=fw_only,
+            )
+
+            # Specialize dim 1 and rebuild with plain int(2) before tracing fw_fn.
+            torch._check(2 >= fake_tt.shape[1])
+            torch._check(2 >= fake_a.shape[1])
+            torch._check(2 >= fake_b.shape[1])
+            specialized_tt = TwoTensor(
+                fake_a.view(fake_a.shape[0], 2),
+                fake_b.view(fake_b.shape[0], 2),
+            )
+            self.assertIsInstance(specialized_tt.size()[1], int)
+
+            def flat_fn_specialized(_x):
+                return (
+                    (specialized_tt, rng_offset),
+                    (PlainAOTOutput(0), PhiloxUpdatedForwardOffsetAOTOutput()),
+                )
+
+            info_specialized = aot_dispatch_subclass(
+                flat_fn_specialized,
+                [fake_tt],
+                [PlainAOTInput(0)],
+                is_joint_structure=False,
+                meta=meta,
+                fw_only=fw_only,
+            )
+            unwrapped_outs, unwrapped_descs = info_specialized.plain_tensor_trace_fn(
+                *info_specialized.plain_tensor_args
+            )
+
+            # Sanity check: the original non-specialized path also preserves the offset.
+            orig_outs, orig_descs = info.plain_tensor_trace_fn(*info.plain_tensor_args)
+
+        self.assertEqual(len(unwrapped_outs), expected_len)
+        self.assertIsInstance(unwrapped_descs[-1], PhiloxUpdatedForwardOffsetAOTOutput)
+        self.assertIs(unwrapped_outs[-1], rng_offset)
+        self.assertEqual(len(orig_outs), expected_len)
+        self.assertIsInstance(orig_descs[-1], PhiloxUpdatedForwardOffsetAOTOutput)
+        self.assertIs(orig_outs[-1], rng_offset)
+
 
 class TestAOTAutogradDevice(_TestAOTAutogradBase):
     hw_classification = HardwareClassification.ACCELERATOR
