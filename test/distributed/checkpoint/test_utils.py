@@ -27,7 +27,6 @@ from torch.testing._internal.common_device_type import (
     deviceCountAtLeast,
     instantiate_device_type_tests,
 )
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
@@ -251,14 +250,6 @@ class TestDistWrapper(DTensorContinuousTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
     world_size = 4 if torch.accelerator.device_count() >= 4 else 2
 
-    def setUp(self):
-        # DTensor workers bind ranks on the current accelerator.
-        worker_device_type = super().device_type
-        if self.device_type != worker_device_type:
-            self.skipTest(f"DTensor workers use {worker_device_type}")
-        super().setUp()
-
-    @skip_if_lt_x_gpu(4)
     @deviceCountAtLeast(4)
     def test_gather_object(self, devices):
         mesh_2d = dist.init_device_mesh(self.device_type, (2, self.world_size // 2))
@@ -279,7 +270,6 @@ class TestDistWrapper(DTensorContinuousTestBase):
         if gathered_objects != expected_objects:
             raise AssertionError(f"Expected {expected_objects}, got {gathered_objects}")
 
-    @skip_if_lt_x_gpu(4)
     @deviceCountAtLeast(4)
     def test_scatter_object(self, devices):
         mesh_2d = dist.init_device_mesh(self.device_type, (2, self.world_size // 2))
@@ -304,7 +294,6 @@ class TestDistWrapper(DTensorContinuousTestBase):
                 f"Expected {expected_objects}, got {scattered_objects}"
             )
 
-    @skip_if_lt_x_gpu(2)
     @deviceCountAtLeast(2)
     def test_broadcast_object_with_nonzero_coordinator(self, devices):
         # Everybody uses WORLD, but src is coordinator_rank=1
@@ -323,7 +312,6 @@ class TestDistWrapper(DTensorContinuousTestBase):
         if result != 1:
             raise AssertionError(f"Expected 1, got {result}")
 
-    @skip_if_lt_x_gpu(4)
     @deviceCountAtLeast(4)
     def test_broadcast_object_global_local_mismatch(self, devices):
         # reproduces issue 152310
@@ -348,7 +336,6 @@ class TestDistWrapper(DTensorContinuousTestBase):
         if got != expected:
             raise AssertionError(f"Expected {expected}, got {got}")
 
-    @skip_if_lt_x_gpu(2)
     @deviceCountAtLeast(2)
     def test_barrier(self, devices):
         mesh_2d = dist.init_device_mesh(self.device_type, (2, self.world_size // 2))
