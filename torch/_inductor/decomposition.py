@@ -23,8 +23,14 @@ from torch._decomp.decompositions import (
     _index_add,
     adaptive_max_pool3d as decomp_adaptive_max_pool3d,
     embedding_dense_backward as decomp_embedding_dense_backward,
+    gelu_backward as decomp_gelu_backward,
+    hardswish_backward as decomp_hardswish_backward,
+    mish_backward as decomp_mish_backward,
     pw_cast_for_opmath,
     pw_cast_for_opmath_non_tensor_args,
+    sigmoid_backward as decomp_sigmoid_backward,
+    silu_backward as decomp_silu_backward,
+    tanh_backward as decomp_tanh_backward,
 )
 from torch._decomp.decompositions_for_rng import extra_random_decomps
 from torch._dynamo.utils import counters
@@ -45,7 +51,11 @@ from torch._refs import (
     native_layer_norm as decomp_native_layer_norm,
     roll as decomp_roll,
 )
-from torch._refs.nn.functional import threshold as decomp_threshold
+from torch._refs.nn.functional import (
+    gelu as decomp_gelu,
+    softplus as decomp_softplus,
+    threshold as decomp_threshold,
+)
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     optimization_hint,
@@ -136,7 +146,15 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten._softmax_backward_data,
     aten.clamp_max,
     aten.clamp_min,
+    aten.gelu.default,
+    aten.gelu_backward.default,
     aten.threshold.default,
+    aten.hardswish_backward.default,
+    aten.mish_backward.default,
+    aten.sigmoid_backward.default,
+    aten.silu_backward.default,
+    aten.softplus.default,
+    aten.tanh_backward.default,
     aten.embedding_dense_backward,  # we fall back on xpu
     aten.native_layer_norm,  # we fall back on mtia
     aten.index_add,  # we conditionally call this decomp
@@ -507,11 +525,14 @@ def _strict_integral_clamp(
 
 def _strict_pw_cast(
     fallback: Callable[..., Any],
+    *,
+    result_dtype: Callable[..., torch.dtype] | None = None,
 ) -> Callable[[Callable[..., torch.Tensor]], Callable[..., Any]]:
-    """Under strict numerics, round every tensor operand to the promoted result dtype,
-    as TensorIterator does, compute in its opmath dtype and round the result back.
-    Calls `fallback` instead when no tensor operand is on a strict CUDA Triton device
-    or the result dtype is not floating point."""
+    """Under strict numerics, round every tensor operand to the result dtype (the
+    promoted dtype, or `result_dtype(*args, **kwargs)`), as TensorIterator does,
+    compute in its opmath dtype and round the result back. Calls `fallback` instead
+    when no tensor operand is on a strict CUDA Triton device or the result dtype is
+    not floating point."""
 
     def decorator(fn: Callable[..., torch.Tensor]) -> Callable[..., Any]:
         @functools.wraps(fn)
@@ -520,12 +541,15 @@ def _strict_pw_cast(
             tensors = [v for v in operands if isinstance(v, torch.Tensor)]
             if not any(is_strict_cuda_triton(t.device) for t in tensors):
                 return fallback(*args, **kwargs)
-            numbers = [v for v in operands if isinstance(v, (int, float))]
-            _, dtype = elementwise_dtypes(
-                *tensors,
-                *numbers,
-                type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH,
-            )
+            if result_dtype is None:
+                numbers = [v for v in operands if isinstance(v, (int, float))]
+                _, dtype = elementwise_dtypes(
+                    *tensors,
+                    *numbers,
+                    type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH,
+                )
+            else:
+                dtype = result_dtype(*args, **kwargs)
             if dtype not in (
                 torch.float16,
                 torch.bfloat16,
@@ -598,6 +622,107 @@ def clamp(
 @pw_cast_for_opmath
 def silu(x: torch.Tensor) -> torch.Tensor:
     return x / (1 + x.neg().exp())
+
+
+# CUDA's kBeta (M_SQRT2 * M_2_SQRTPI * 0.5) for the tanh approximation of GELU.
+_GELU_K_BETA = math.sqrt(2) * (2 / math.sqrt(math.pi)) * 0.5
+
+
+@register_decomposition(aten.gelu.default)
+@_strict_pw_cast(decomp_gelu)
+def gelu(a: torch.Tensor, approximate: str = "none") -> torch.Tensor:
+    if approximate != "tanh":
+        return cast(torch.Tensor, decomp_gelu(a, approximate))
+    inner = _GELU_K_BETA * torch.add(a, a * a * a, alpha=0.044715)
+    return 0.5 * a * (1 + torch.tanh(inner))
+
+
+@register_decomposition(aten.softplus.default)
+@_strict_pw_cast(decomp_softplus)
+def softplus(
+    a: torch.Tensor, beta: float | None = None, threshold: float = 20
+) -> torch.Tensor:
+    if beta is None:
+        return cast(torch.Tensor, decomp_softplus(a, beta, threshold))
+    divisor = torch.ones((), dtype=a.dtype, device=a.device) * beta
+    scaled = a * divisor
+    # addcdiv preserves true division.
+    zero = torch.zeros((), dtype=a.dtype, device=a.device)
+    result = torch.addcdiv(zero, torch.log1p(torch.exp(scaled)), divisor)
+    return torch.where(scaled > threshold, a, result)
+
+
+@register_decomposition(aten.gelu_backward.default)
+def gelu_backward(
+    grad_output: torch.Tensor, self: torch.Tensor, approximate: str = "none"
+) -> torch.Tensor:
+    if approximate != "tanh":
+        return decomp_gelu_backward(grad_output, self, approximate)
+    return _gelu_tanh_backward(grad_output, self)
+
+
+@_strict_pw_cast(functools.partial(decomp_gelu_backward, approximate="tanh"))
+def _gelu_tanh_backward(grad_output: torch.Tensor, self: torch.Tensor) -> torch.Tensor:
+    x_sq = self * self
+    t = torch.tanh(_GELU_K_BETA * torch.add(self, x_sq * self, alpha=0.044715))
+    one = torch.ones((), dtype=self.dtype, device=self.device)
+    tanh_derivative = torch.addcmul(one, -t, t)
+    # CUDA rounds 3 * kKappa in opmath precision before multiplying by x_sq.
+    alpha = 3 * 0.044715
+    if self.dtype != torch.float64:
+        kappa = round_scalar_to_dtype(0.044715, torch.float32)
+        alpha = round_scalar_to_dtype(3 * kappa, torch.float32)
+    inner_derivative = _GELU_K_BETA * torch.add(one, x_sq, alpha=alpha)
+    right_derivative = (0.5 * self) * tanh_derivative * inner_derivative
+    derivative = 0.5 * (1 + t) + right_derivative
+    return grad_output * derivative
+
+
+@register_decomposition(aten.hardswish_backward.default)
+@_strict_pw_cast(decomp_hardswish_backward)
+def hardswish_backward(grad_output: torch.Tensor, self: torch.Tensor) -> torch.Tensor:
+    half = torch.full((), 0.5, dtype=self.dtype, device=self.device)
+    three = torch.full((), 3, dtype=self.dtype, device=self.device)
+    # addcdiv preserves CUDA's rounded division instead of multiplying by 1/3.
+    slope = torch.addcdiv(half, self, three)
+    return torch.where(
+        self <= -3, 0.0, torch.where(self < 3, grad_output * slope, grad_output)
+    )
+
+
+# Unlike the other backwards, eager allocates Mish's output in self.dtype.
+@register_decomposition(aten.mish_backward.default)
+@_strict_pw_cast(decomp_mish_backward, result_dtype=lambda grad, self: self.dtype)
+def mish_backward(grad_output: torch.Tensor, self: torch.Tensor) -> torch.Tensor:
+    t = torch.tanh(torch.nn.functional.softplus(self))
+    s = torch.sigmoid(self)
+    one = torch.ones((), dtype=self.dtype, device=self.device)
+    derivative = torch.addcmul(t, self * s, torch.addcmul(one, -t, t))
+    return grad_output * derivative
+
+
+@register_decomposition(aten.silu_backward.default)
+@_strict_pw_cast(decomp_silu_backward)
+def silu_backward(grad_output: torch.Tensor, self: torch.Tensor) -> torch.Tensor:
+    s = torch.sigmoid(self)
+    one = torch.ones((), dtype=self.dtype, device=self.device)
+    factor = torch.addcmul(one, self, 1 - s)
+    product = grad_output * s
+    return product * factor
+
+
+@register_decomposition(aten.tanh_backward.default)
+@_strict_pw_cast(decomp_tanh_backward)
+def tanh_backward(grad_output: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+    one = torch.ones((), dtype=output.dtype, device=output.device)
+    return grad_output * torch.addcmul(one, -output, output)
+
+
+@register_decomposition(aten.sigmoid_backward.default)
+@_strict_pw_cast(decomp_sigmoid_backward)
+def sigmoid_backward(grad_output: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+    # CUDA associates left.
+    return grad_output * (1 - output) * output
 
 
 @register_decomposition([aten.full])
