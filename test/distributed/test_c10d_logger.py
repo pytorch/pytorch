@@ -15,7 +15,11 @@ if not dist.is_available():
     sys.exit(0)
 
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import DistributedTestBase, with_comms
+from torch.testing._internal.common_distributed import (
+    DistributedTestBase,
+    requires_nccl,
+    with_comms,
+)
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
@@ -41,14 +45,7 @@ class C10dErrorLoggerTest(TestCase):
         self.assertIsInstance(_c10d_logger.handlers[0], logging.NullHandler)
 
 
-class C10dErrorLoggerTestDevice(DistributedTestBase):
-    hw_classification = HardwareClassification.ACCELERATOR
-
-    def setUp(self) -> None:
-        if self.device_type == "cpu" and not dist.is_gloo_available():
-            self.skipTest("Gloo is unavailable for the CPU logger test")
-        super().setUp()
-
+class _C10dErrorLoggerTestBase(DistributedTestBase):
     @property
     def world_size(self):
         # Concurrency budget of the current environment, not a per-variant
@@ -75,7 +72,7 @@ class C10dErrorLoggerTestDevice(DistributedTestBase):
             pass
 
     @with_comms
-    def test_exception_logger(self, device) -> None:
+    def _check_exception_logger(self, device) -> None:
         device_type = torch.device(device).type
         rank_device = (
             torch.device("cpu")
@@ -92,13 +89,7 @@ class C10dErrorLoggerTestDevice(DistributedTestBase):
                 re.search("({.+})", captured.output[0]).group(0).replace("'", '"')
             )
 
-            # NCCL adds additional nccl_version data to the error_msg_dict
             expected_backend = self.backend(device_type)
-            if expected_backend == dist.Backend.NCCL:
-                self.assertEqual(len(error_msg_dict), 9)
-            else:
-                self.assertEqual(len(error_msg_dict), 8)
-
             self.assertIn("pg_name", error_msg_dict.keys())
             self.assertEqual("None", error_msg_dict["pg_name"])
 
@@ -107,13 +98,6 @@ class C10dErrorLoggerTestDevice(DistributedTestBase):
 
             self.assertIn("backend", error_msg_dict.keys())
             self.assertEqual(expected_backend, error_msg_dict["backend"])
-
-            if expected_backend == dist.Backend.NCCL:
-                self.assertIn("nccl_version", error_msg_dict.keys())
-                nccl_ver = torch.cuda.nccl.version()
-                self.assertEqual(
-                    ".".join(str(v) for v in nccl_ver), error_msg_dict["nccl_version"]
-                )
 
             # In this test case, group_size = world_size, since we don't have multiple processes on one node.
             self.assertIn("group_size", error_msg_dict.keys())
@@ -129,11 +113,45 @@ class C10dErrorLoggerTestDevice(DistributedTestBase):
             self.assertIn("local_rank", error_msg_dict.keys())
             self.assertIn(str(dist.get_rank()), error_msg_dict["local_rank"])
 
+        self._check_backend_fields(error_msg_dict)
         # Wait for all ranks to finish the assertions before teardown.
         dist.barrier()
 
+    def _check_backend_fields(self, error_msg_dict):
+        self.assertEqual(len(error_msg_dict), 8)
 
-instantiate_device_type_tests(C10dErrorLoggerTestDevice, globals(), allow_xpu=True)
+
+class C10dErrorLoggerTestDevice(_C10dErrorLoggerTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def setUp(self) -> None:
+        if self.device_type == "cpu" and not dist.is_gloo_available():
+            self.skipTest("Gloo is unavailable for the CPU logger test")
+        super().setUp()
+
+    def test_exception_logger(self, device) -> None:
+        self._check_exception_logger(device=device)
+
+
+class C10dErrorLoggerTestCUDA(_C10dErrorLoggerTestBase):
+    hw_classification = HardwareClassification.CUDA
+
+    @requires_nccl()
+    def test_exception_logger(self) -> None:
+        self._check_exception_logger(device="cuda")
+
+    def _check_backend_fields(self, error_msg_dict):
+        self.assertEqual(len(error_msg_dict), 9)
+        self.assertIn("nccl_version", error_msg_dict)
+        nccl_ver = torch.cuda.nccl.version()
+        self.assertEqual(
+            ".".join(str(v) for v in nccl_ver), error_msg_dict["nccl_version"]
+        )
+
+
+instantiate_device_type_tests(
+    C10dErrorLoggerTestDevice, globals(), except_for=("cuda",), allow_xpu=True
+)
 
 if __name__ == "__main__":
     run_tests()
