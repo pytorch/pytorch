@@ -3221,7 +3221,7 @@ class TestFlexFlashDynamicShapes(InductorTestCase):
         )
 
 
-class TestHierarchicalIndexGeneric(InductorTestCase):
+class TestHierarchicalIndex(InductorTestCase):
     hw_classification = HardwareClassification.GENERIC
 
     def test_flash_attention_unavailable_message_has_install_link(self):
