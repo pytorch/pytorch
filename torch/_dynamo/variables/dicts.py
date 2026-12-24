@@ -1738,6 +1738,24 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         raise NotImplementedError
 
 
+_ODICT_KEYS = type(collections.OrderedDict().keys())
+_BUILTIN_ITERABLES = (
+    range,
+    set,
+    frozenset,
+    str,
+    bytes,
+    collections.deque,
+    dict_items,
+    dict_values,
+    type(iter([])),
+    type(iter("")),
+    utils.list_reverseiterator,
+    utils.range_iterator,
+    utils.tuple_iterator,
+)
+
+
 class FrozenDictVariable(VariableTracker):
     """An exact builtin frozendict. Reuse dict iterators, but never expose dict writes."""
 
@@ -1753,9 +1771,6 @@ class FrozenDictVariable(VariableTracker):
         super().__init__(**kwargs)
         if tx.output.frozendict_members is None:
             tx.output.frozendict_members = set()
-            for probe in tx.output.pending_nan_hashes or ():
-                _guard_nan_key(probe)
-            tx.output.pending_nan_hashes = None
         local_values: set[VariableTracker] = set()
         for key, value in items.items():
             value = value.unwrap()
@@ -1800,16 +1815,26 @@ class FrozenDictVariable(VariableTracker):
 
     @staticmethod
     def guard_nan_hash(tx: "InstructionTranslatorBase", key: VariableTracker) -> None:
-        # A probe can be hashed before a frozen member is inserted. Defer its
-        # identity guard so ordinary set lookups still reuse graphs across NaNs.
+        # Hash misses bypass equality. Guard earlier probes as well, but only
+        # once a frozen member actually participates in a NaN hash.
         if not torch._has_frozendict or key.source is None:
             return
-        if tx.output.frozendict_members is not None:
+        output = tx.output
+        if output.hashed_frozen_nan:
             _guard_nan_key(key)
-        else:
-            if tx.output.pending_nan_hashes is None:
-                tx.output.pending_nan_hashes = set()
-            tx.output.pending_nan_hashes.add(key)
+            return
+        if output.pending_nan_hashes is None:
+            output.pending_nan_hashes = set()
+        output.pending_nan_hashes.add(key)
+        if (
+            output.frozendict_members
+            and key.source in output.frozendict_members
+            and _contains_nan(_get_literal_key(key))
+        ):
+            output.hashed_frozen_nan = True
+            for probe in output.pending_nan_hashes:
+                _guard_nan_key(probe)
+            output.pending_nan_hashes = None
 
     @staticmethod
     def guard_nan_search(
@@ -1854,23 +1879,37 @@ class FrozenDictVariable(VariableTracker):
         )
 
     @classmethod
-    def unsupported_iterable(cls, kind: type, context: str) -> NoReturn:
-        # Builtin iteration needs no Python frame. Keep unrelated children compilable.
+    def unsupported_iterable(cls, value: Any, context: str) -> NoReturn:
+        # Keep unrelated child frames compilable for builtin iterables.
+        kind = type(value)
+        if any(kind is t for t in _BUILTIN_ITERABLES):
+            cls.unsupported(context)
         if any(
             kind is t
             for t in (
-                range,
-                set,
-                frozenset,
-                collections.deque,
+                dict,
+                collections.defaultdict,
                 collections.OrderedDict,
-                dict_values,
-                dict_items,
-                type(iter([])),
-                type(iter(())),
+                dict_keys,
+                _ODICT_KEYS,
             )
         ):
-            cls.unsupported(context)
+            from .builder import _safe_ordered_dict_key
+
+            # Read raw storage: traversing an OrderedDict can itself rehash
+            # keys. A keys view can also yield a pair with a custom iterator.
+            owner = (
+                gc.get_referents(value)[0]
+                if kind is dict_keys or kind is _ODICT_KEYS
+                else value
+            )
+            keys = dict.__iter__(owner) if issubclass(type(owner), dict) else value
+            if all(
+                (type(k) is tuple and _safe_ordered_dict_key(k))
+                or any(type(k) is t for t in (int, str, float, bool, bytes, type(None)))
+                for k in keys
+            ):
+                cls.unsupported(context)
         # Even inspecting a user iterator's frame can trigger __class__.
         try:
             cls.unsupported(context)
@@ -1930,7 +1969,7 @@ class FrozenDictVariable(VariableTracker):
                 ):
                     cls.unsupported("frozendict key")
                 if not any(kind is t for t in (dict, list, tuple, torch._frozendict)):
-                    cls.unsupported_iterable(kind, "frozendict iterable")
+                    cls.unsupported_iterable(other.peek_value(), "frozendict iterable")
             other = other.realize()
             sequences = (variables.ListVariable, variables.TupleVariable)
             iterators = (
