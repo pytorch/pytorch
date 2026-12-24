@@ -908,6 +908,8 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         grad_to_none: list[torch.Tensor] | None = None,
         is_vetted_benchmarking: bool = False,
         device_type: str | torch.device | None = None,
+        cudagraph_benchmarking: bool | None = None,
+        cudagraph_unroll: int | None = None,
         **kwargs: Any,
     ) -> float | list[float]:
         """Benchmark a GPU callable using a custom benchmarking implementation.
@@ -934,6 +936,12 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         before each benchmark iteration.
         - is_vetted_benchmarking: in deterministic mode, we only allow
         benchmarking in vetted cases.
+        - cudagraph_benchmarking: Optionally, whether to time CUDA graph replays
+        of `_callable` (see `benchmark_gpu_with_cuda_graph`) on CUDA. None reads
+        `config.autotune_cudagraph_benchmarking`; callers pass the setting a
+        kernel was compiled with.
+        - cudagraph_unroll: Optionally, the calls of `_callable` captured per
+        graph; None reads `config.autotune_cudagraph_benchmarking_iters`.
         - **kwargs: Additional kwargs that may be passed to the fallback.
 
         Returns:
@@ -947,15 +955,17 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         device_type = _normalize_gpu_device_type(device_type)
         device_interface = get_interface_for_device(device_type)
 
+        if cudagraph_benchmarking is None:
+            cudagraph_benchmarking = inductor_config.autotune_cudagraph_benchmarking
         if (
             device_type == "cuda"
-            and inductor_config.autotune_cudagraph_benchmarking
-            and inductor_config.max_autotune
+            and cudagraph_benchmarking
             and not self._in_cudagraph_benchmark
         ):
             try:
                 return self.benchmark_gpu_with_cuda_graph(
                     _callable,
+                    cudagraph_unroll=cudagraph_unroll,
                     estimation_iters=estimation_iters,
                     memory_warmup_iters=memory_warmup_iters,
                     benchmark_iters=benchmark_iters,
@@ -963,6 +973,9 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
                     return_mode=return_mode,
                     grad_to_none=grad_to_none,
                     device_type=device_type,
+                    # Timing the replay is as deterministic as timing the
+                    # callable, so the caller's vetting carries over.
+                    is_vetted_benchmarking=is_vetted_benchmarking,
                 )
             except RuntimeError:
                 logger.warning(

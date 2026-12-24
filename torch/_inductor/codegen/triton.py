@@ -185,6 +185,7 @@ if TYPE_CHECKING:
     from torch.fx.experimental.symbolic_shapes import ShapeEnv, SympyBoolean
 
     from ..ir import IRNode
+    from ..row_chain import RowChainMember, RowChainSchedulerNode
     from ..utils import VarRanges
     from .common import BlockShapeType
     from .simd_kernel_features import SIMDKernelFeatures
@@ -8845,6 +8846,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             inductor_meta["profile_bandwidth_with_do_bench_using_profiling"] = (
                 config.profile_bandwidth_with_do_bench_using_profiling
             )
+        if config.autotune_cudagraph_benchmarking:
+            inductor_meta["autotune_cudagraph_benchmarking"] = True
+            inductor_meta["autotune_cudagraph_benchmarking_iters"] = max(
+                1, config.autotune_cudagraph_benchmarking_iters
+            )
         if config.coordinate_descent_tuning:
             inductor_meta["coordinate_descent_tuning"] = (
                 config.coordinate_descent_tuning
@@ -10077,6 +10083,16 @@ class TritonScheduling(SIMDScheduling):
         for node in scheduler.nodes:
             if isinstance(node, (SchedulerNode, FusedSchedulerNode)):
                 node.debug_device_str = debug_triton_code
+
+    def row_chain_member(self, node: BaseSchedulerNode) -> RowChainMember | None:
+        from ..row_chain import row_chain_member
+
+        return row_chain_member(self, node)
+
+    def codegen_row_chain(self, node: RowChainSchedulerNode) -> None:
+        from .triton_row_chain_kernel import codegen_row_chain
+
+        codegen_row_chain(self, node)
 
     @classmethod
     def get_backend_features(cls, device: torch.device):

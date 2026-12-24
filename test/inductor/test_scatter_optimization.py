@@ -1,6 +1,7 @@
 # Owner(s): ["module: inductor"]
 
 import copy
+import itertools
 import os
 import unittest
 from unittest import mock
@@ -251,6 +252,82 @@ class TestScatterOpt(TestCase):
             ms = benchmarker.benchmark_gpu(lambda: opt_f(opt_model, x, label))
             peak_mem = torch.accelerator.max_memory_allocated() / 10**9
             print(f"{ms=:.3f}, {peak_mem=:.3f} GB")
+
+    def _compiled_backward(self, f, x, *args, dynamic=False):
+        """Return the compiled gradient of ``f`` w.r.t. ``x`` and the backward code."""
+        x = x.detach().requires_grad_(True)
+        compiled = torch.compile(f, fullgraph=True, dynamic=dynamic)
+        grad, codes = run_and_get_code(
+            lambda: torch.autograd.grad(compiled(x, *args), x)[0]
+        )
+        return grad, codes[-1]
+
+    def test_cross_entropy_backward_is_pointwise(self):
+        """
+        log_softmax's backward sums nll_loss's one-hot gradient over the vocab.
+        The sum is rewritten to a select, so the backward is one pointwise
+        kernel instead of a reduction with a vocab loop.
+        """
+        T, V = 64, 1000
+        x = torch.randn(T, V, dtype=torch.bfloat16)
+        label = torch.randint(0, V, (T,))
+        label[::7] = -100
+        for reduction, dynamic in itertools.product(
+            ("mean", "sum", "none"), (False, True)
+        ):
+            torch._dynamo.reset()
+
+            def f(x, label):
+                loss = nn.functional.cross_entropy(
+                    x.float(), label, ignore_index=-100, reduction=reduction
+                )
+                return loss.sum()
+
+            grad, code = self._compiled_backward(f, x, label, dynamic=dynamic)
+            msg = f"{reduction=} {dynamic=}"
+            self.assertIn("triton_poi", code, msg)
+            self.assertNotIn("triton_red", code, msg)
+            self.assertNotIn("triton_per", code, msg)
+            x_eager = x.detach().requires_grad_(True)
+            (expected,) = torch.autograd.grad(f(x_eager, label), x_eager)
+            self.assertEqual(grad, expected, msg=msg)
+
+    def test_sum_of_one_hot_nonfinite_factor(self):
+        """
+        The summed 0 * factor terms are NaN for an infinite or NaN factor; the
+        rewritten select keeps that NaN, and out-of-range rows sum to 0 * factor.
+        """
+        T, N = 8, 16
+
+        def f(index, w):
+            safe = torch.where(index != -100, index, 0)
+            one_hot = torch.zeros(T, N).scatter(1, safe.unsqueeze(1), -1.0)
+            return (one_hot * w.unsqueeze(1)).sum(1)
+
+        index = torch.randint(0, N, (T,))
+        index[0] = -100
+        w = torch.randn(T)
+        w[1], w[2], w[3] = float("inf"), float("-inf"), float("nan")
+        actual, (code,) = run_and_get_code(torch.compile(f, fullgraph=True), index, w)
+        self.assertNotIn("triton_per", code)
+        self.assertNotIn("triton_red", code)
+        self.assertEqual(actual, f(index, w), equal_nan=True, atol=0, rtol=0)
+
+    def test_sum_of_one_hot_class_weights_not_rewritten(self):
+        """Class weights vary along the vocab, so the vocab sum stays a reduction."""
+        T, V = 64, 1000
+        x = torch.randn(T, V)
+        label = torch.randint(0, V, (T,))
+        weight = torch.rand(V)
+
+        def f(x, label):
+            return nn.functional.cross_entropy(x, label, weight=weight)
+
+        grad, code = self._compiled_backward(f, x, label)
+        self.assertTrue("triton_red" in code or "triton_per" in code)
+        x_eager = x.detach().requires_grad_(True)
+        (expected,) = torch.autograd.grad(f(x_eager, label), x_eager)
+        self.assertEqual(grad, expected)
 
 
 class TestPartitionedScatterOpt(TestCase):

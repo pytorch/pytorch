@@ -698,7 +698,10 @@ inductor_default_autotune_rep = int(
 # and benchmarks graph replay instead of eager kernel launches. This eliminates
 # host-side dispatch overhead from timing measurements, giving results that are
 # representative of CUDA graph replay execution. Useful when the compiled output
-# will run under external CUDA graph capture. Only applies with max_autotune.
+# will run under external CUDA graph capture. Applies to Inductor's CUDA
+# benchmarks in any mode, not only max_autotune. Runtime autotuning of generated
+# and user-defined Triton kernels and the multi-kernel choice use the value each
+# kernel was compiled with, so it can be set per torch.compile(options=...).
 autotune_cudagraph_benchmarking: bool = (
     os.environ.get("TORCHINDUCTOR_AUTOTUNE_CUDAGRAPH_BENCHMARKING") == "1"
 )
@@ -2976,6 +2979,15 @@ class triton:
         justknob="pytorch/inductor:nested_reduction",
         env_name_force="TORCHINDUCTOR_NESTED_REDUCTION",
         default=True,
+    )
+
+    # Run consecutive kernels that work row by row over the same rows (e.g. a
+    # [T*G, P] group top-2, a [T, G] top-k and a [T, E] masked top-k) as one
+    # kernel. See Note [Row-chained kernels] in torch/_inductor/row_chain.py.
+    # Off in fbcode until validated there, like mix_order_reduction.
+    row_chain_kernels: bool = Config(
+        env_name_force="TORCHINDUCTOR_ROW_CHAIN_KERNELS",
+        default=not is_fbcode(),
     )
 
     # Map for storing the amount of kernel runs with dumped input tensors

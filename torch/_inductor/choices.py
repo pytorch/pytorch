@@ -63,6 +63,9 @@ if TYPE_CHECKING:
 
 log: logging.Logger = logging.getLogger(__name__)
 
+# Largest reduction a persistent INNER reduction keeps in one tile row. Row
+# chains (row_chain.py) bound each member tile's row by the same limit.
+PERSISTENT_INNER_REDUCTION_THRESHOLD = 1024
 
 if TYPE_CHECKING or not config.is_fbcode():
 
@@ -764,7 +767,7 @@ class InductorChoices:
             ):
                 return False
         threshold = {
-            ReductionHint.INNER: 1024,
+            ReductionHint.INNER: PERSISTENT_INNER_REDUCTION_THRESHOLD,
         }.get(reduction_hint, 64)
 
         if reduction_hint not in (
