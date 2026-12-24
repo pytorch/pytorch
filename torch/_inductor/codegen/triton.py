@@ -8845,6 +8845,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             inductor_meta["profile_bandwidth_with_do_bench_using_profiling"] = (
                 config.profile_bandwidth_with_do_bench_using_profiling
             )
+        if config.autotune_cudagraph_benchmarking:
+            inductor_meta["autotune_cudagraph_benchmarking"] = True
+            inductor_meta["autotune_cudagraph_benchmarking_iters"] = max(
+                1, config.autotune_cudagraph_benchmarking_iters
+            )
         if config.coordinate_descent_tuning:
             inductor_meta["coordinate_descent_tuning"] = (
                 config.coordinate_descent_tuning

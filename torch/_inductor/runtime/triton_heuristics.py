@@ -1905,6 +1905,21 @@ class CachingAutotuner(KernelInterface):
 
         return TritonCompileResult(binary, cfg, compile_meta, self.inductor_meta)
 
+    def cudagraph_benchmarking_kwargs(self) -> dict[str, Any]:
+        """Benchmarker kwargs applying this kernel's codegen-time
+        ``autotune_cudagraph_benchmarking`` setting, so a per-compile option
+        reaches its runtime benchmarks. Empty off CUDA."""
+        if self.device_props.type != "cuda":
+            return {}
+        if not self.inductor_meta.get("autotune_cudagraph_benchmarking"):
+            return {"cudagraph_benchmarking": False}
+        return {
+            "cudagraph_benchmarking": True,
+            "cudagraph_unroll": self.inductor_meta[
+                "autotune_cudagraph_benchmarking_iters"
+            ],
+        }
+
     def bench(self, launcher, *args, with_profiler=False, **kwargs):
         """Measure the performance of a given launcher."""
         from torch.compiler._no_compile import check_compilation_allowed
@@ -2001,7 +2016,11 @@ class CachingAutotuner(KernelInterface):
         benchmark_kwargs = (
             {}
             if self.device_props.type == "cpu"
-            else {"rep": 40, "is_vetted_benchmarking": True}
+            else {
+                "rep": 40,
+                "is_vetted_benchmarking": True,
+                **self.cudagraph_benchmarking_kwargs(),
+            }
         )
         result = benchmarker.benchmark(
             fn=kernel_call,
