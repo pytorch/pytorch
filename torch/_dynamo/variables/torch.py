@@ -2003,6 +2003,11 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             **kwargs: VariableTracker,
         ) -> VariableTracker | None:
             if len(args) == 3 and "value" in kwargs and len(kwargs) == 1:
+                # Keep aten.addcdiv and its autograd formula for a constant value: eager
+                # computes it as one opmath expression, which div + mul + add cannot
+                # reproduce. Symbolic values still decompose so tensorify can lift them.
+                if kwargs["value"].is_python_constant():
+                    return None
                 # decompose addcdiv into constituent ops, prevents a graph break due to converting
                 # value to a scalar
                 result = _create_internal_torch_function(torch.div).call_function(

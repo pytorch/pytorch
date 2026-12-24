@@ -21849,11 +21849,11 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
     @xfail_if_triton_cpu
     @requires_cuda_and_triton
     def test_addcdiv_fma_uses_fma_and_div_rn(self):
-        """Test that addcdiv re-fusion emits tl.fma and triton.language.div_rn."""
+        """Test that addcdiv emits tl.fma and triton.language.div_rn."""
         from torch._dynamo.utils import counters
 
-        # Reset the compilation cache so the counter is incremented on a fresh
-        # compile regardless of what ran earlier in the test session.
+        # Reset the compilation cache so the counter reflects a fresh compile
+        # regardless of what ran earlier in the test session.
         torch._dynamo.reset()
         counters.clear()
         self_tensor = torch.randn(64, 64, device=GPU_TYPE)
@@ -21867,13 +21867,24 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         _, code = run_and_get_code(fn, self_tensor, tensor1, tensor2)
         code = " ".join(code)
 
-        # The counter increments inside the compilation process. In SUBPROCESS
-        # mode the compile runs in a child process so the counter is not visible
-        # here; skip that assertion and rely on the generated-code checks below.
+        # A constant value keeps aten.addcdiv, so the post-grad re-fusion never
+        # fires. In SUBPROCESS mode the compile runs in a child process so the
+        # counter is not visible here.
         if torch._inductor.compile_fx.fx_compile_mode != FxCompileMode.SUBPROCESS:
-            self.assertEqual(counters["inductor"].get("addcdiv_fma_fused", 0), 1)
+            self.assertEqual(counters["inductor"].get("addcdiv_fma_fused", 0), 0)
         self.assertIn("tl.fma", code)
         self.assertIn("triton.language.div_rn", code)
+
+    def test_addcdiv_symbolic_value_no_recompile(self):
+        # A changing Python float value becomes a SymFloat after one recompile.
+        cnt = CompileCounterWithBackend("inductor")
+        fn = torch.compile(
+            lambda s, t1, t2, v: torch.addcdiv(s, t1, t2, value=v), backend=cnt
+        )
+        s, t1, t2 = (torch.randn(8, device=self.device) for _ in range(3))
+        for v in (0.5, 1.5, 2.5, 3.5):
+            self.assertEqual(fn(s, t1, t2, v), torch.addcdiv(s, t1, t2, value=v))
+        self.assertLessEqual(cnt.frame_count, 2)
 
     @requires_cuda_and_triton
     @config.patch({"emulate_precision_casts": True})
