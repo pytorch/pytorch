@@ -2,6 +2,7 @@
 
 from unittest import mock
 
+import torch
 import torch.distributed as dist
 from torch.testing._internal.common_distributed import TEST_SKIPS
 from torch.testing._internal.common_utils import (
@@ -59,9 +60,31 @@ class _FakeInitPgCase:
 
     def __init__(self, backend):
         self._backend = backend
+        self.init_rpc = mock.Mock()
 
     def backend(self, device_type):
+        if isinstance(self._backend, Exception):
+            raise self._backend
         return self._backend
+
+    def init_pg(self, backend=None):
+        return ShardedTensorTestBase.init_pg(self, backend=backend)
+
+    def init_comms(self, init_rpc=True, backend=None):
+        return ShardedTensorTestBase.init_comms(
+            self, init_rpc=init_rpc, backend=backend
+        )
+
+
+class _FakeLegacyInitPgCase:
+    """Stand-in for a legacy caller that has no device_type attribute."""
+
+    world_size = 4
+    rank = 2
+    file_name = "/tmp/rendezvous"
+
+    def backend(self, device_type):
+        raise AssertionError("legacy callers must not resolve a backend")
 
 
 def _call_comms(fake, **decorator_kwargs):
@@ -211,6 +234,51 @@ class TestInitPgContract(TestCase):
         ):
             ShardedTensorTestBase.init_pg(fake)
         m_init.assert_not_called()
+
+    def test_legacy_caller_defaults_to_nccl(self):
+        fake = _FakeLegacyInitPgCase()
+        with (
+            mock.patch.object(
+                dist, "is_backend_available", return_value=True
+            ) as m_avail,
+            mock.patch.object(dist, "init_process_group") as m_init,
+            mock.patch("torch.get_device_module") as m_dev,
+            mock.patch.object(torch.accelerator, "is_available", return_value=True),
+            mock.patch.object(torch.accelerator, "set_device_index") as m_set,
+        ):
+            ShardedTensorTestBase.init_pg(fake)
+        m_avail.assert_called_once_with("nccl")
+        m_dev.assert_not_called()
+        m_set.assert_called_once_with(fake.rank)
+        self.assertEqual(m_init.call_args.kwargs["backend"], "nccl")
+
+    def test_missing_default_backend_raises_runtime_error(self):
+        fake = _FakeInitPgCase(ValueError("no default backend"))
+        with (
+            mock.patch.object(dist, "is_backend_available") as m_avail,
+            mock.patch.object(dist, "init_process_group") as m_init,
+            self.assertRaisesRegex(RuntimeError, "No default backend for device cuda!"),
+        ):
+            ShardedTensorTestBase.init_pg(fake)
+        m_avail.assert_not_called()
+        m_init.assert_not_called()
+
+    def test_init_comms_resolves_backend_from_device_type(self):
+        fake = _FakeInitPgCase("nccl")
+        device_module = _FakeDeviceModule(fake.world_size)
+        with (
+            mock.patch.object(
+                dist, "is_backend_available", return_value=True
+            ) as m_avail,
+            mock.patch.object(dist, "init_process_group") as m_init,
+            mock.patch("torch.get_device_module", return_value=device_module) as m_dev,
+        ):
+            fake.init_comms(init_rpc=False)
+        fake.init_rpc.assert_not_called()
+        m_avail.assert_called_once_with("nccl")
+        m_dev.assert_called_once_with(fake.device_type)
+        device_module.set_device.assert_called_once_with(fake.rank)
+        self.assertEqual(m_init.call_args.kwargs["backend"], "nccl")
 
 
 if __name__ == "__main__":
