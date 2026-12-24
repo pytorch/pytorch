@@ -3,6 +3,7 @@
 import math
 import random
 import unittest
+from fractions import Fraction
 from numbers import Number
 
 import numpy as np
@@ -62,7 +63,7 @@ from torch.testing._internal.common_utils import (
 )
 from torch.utils import _pytree as pytree
 
-from torch.testing._internal.common_utils import IS_WINDOWS, slowTestIf
+from torch.testing._internal.common_utils import IS_MACOS, IS_WINDOWS, slowTestIf
 
 if TEST_SCIPY:
     import scipy
@@ -1303,6 +1304,24 @@ class TestUnaryUfuncs(TestCase):
             atol=atol,
             rtol=rtol,
         )
+
+    @dtypes(torch.complex64, torch.complex128)
+    @parametrize("x", [-3 / 32, -0.5, -(2.0**-61)])
+    def test_log1p_complex_unit_circle(self, device, dtype, x):
+        # Compute |1 + z|**2 - 1 exactly for the rounded input (#210513).
+        z = torch.tensor(complex(x, math.sqrt(-x * (2 + x))), device=device, dtype=dtype)
+        x, y = Fraction(x), Fraction(z.imag.item())
+        r = x * (2 + x) + y * y
+        expected = 0.5 * math.log1p(float(r))
+        eps = torch.finfo(dtype).eps
+        # The generic CPU implementation relies on the platform's complex log.
+        atol = eps if self.device_type == "cpu" and not IS_MACOS else 0
+        self.assertEqual(torch.log1p(z).real, expected, atol=atol, rtol=4 * eps)
+
+    @dtypes(torch.complex64, torch.complex128)
+    def test_log1p_complex_signed_zero(self, device, dtype):
+        z = torch.tensor([complex(-0.0, 0.0), complex(-0.0, -0.0)], device=device, dtype=dtype)
+        self.assertEqual(torch.view_as_real(torch.log1p(z)).signbit(), torch.view_as_real(z).signbit())
 
     @dtypes(torch.complex64, torch.complex128)
     def test_log1p_complex(self, device, dtype):
