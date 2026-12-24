@@ -52,11 +52,13 @@ if TYPE_CHECKING:
     # False as emitted; load(allow_serve_time_compiles=True) flips it to True.
     _ALLOW_SERVE_TIME_COMPILES: bool = False
     # Per backend id, the Inductor config that backend is post-compiled under:
-    # CUDA graphs on if one of its graphs compiled with them asked for. A
-    # backend other than Inductor has no entry: its subgraphs have none.
+    # CUDA graphs on if one of its graphs compiled with them asked for, and the
+    # capture's cudagraph_trees. A backend other than Inductor has no entry:
+    # its subgraphs have none.
     CUDAGRAPH_CONFIG: dict[str, dict[str, bool]] = {}
-    # The capture's normalized mode/options, which a serve-time compile uses;
-    # None when they have no literal form.
+    # The capture's normalized mode/options and the CUDA graph settings it
+    # resolved at capture(), which a serve-time compile uses; None when the
+    # options have no literal form.
     INDUCTOR_OPTIONS: dict[str, object] | None = {}
     BACKEND: str = ""
     FN_NAME: str = ""
@@ -1010,9 +1012,14 @@ def _build_installed_forward():
         # A serve-time compile is not part of the artifact: record it nowhere.
         # caching_precompile would make optimize(package=None) create its own
         # package, which context(fn) fills from the on-disk Dynamo cache.
-        backend: object = BACKEND
-        if _ALLOW_SERVE_TIME_COMPILES and INDUCTOR_OPTIONS:
+        if not _ALLOW_SERVE_TIME_COMPILES:
+            # Nothing compiles, so nothing calls the stand-in: BACKEND may not
+            # be registered here, and looking it up would run its setup.
+            backend: object = "eager"
+        elif INDUCTOR_OPTIONS:
             backend = torch._TorchCompileInductorWrapper(None, INDUCTOR_OPTIONS, None)
+        else:
+            backend = BACKEND
         with torch._dynamo.config.patch(caching_precompile=False):
             context = torch._dynamo.optimize(
                 backend, package=None if _ALLOW_SERVE_TIME_COMPILES else package

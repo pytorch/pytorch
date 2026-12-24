@@ -151,6 +151,11 @@ def _train(model, optim, train_steps=1):
     return loss, train_state
 
 
+def _local_device(device, rank):
+    # Device parametrization supplies the same index in every worker.
+    return torch.device(torch.device(device).type, rank)
+
+
 class TestE2ESaveAndLoad(DTensorTestBase, VerifyStateDictMixin):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -159,12 +164,8 @@ class TestE2ESaveAndLoad(DTensorTestBase, VerifyStateDictMixin):
         curr_backend = dist.get_default_backend_for_device(device)
         return f"cpu:gloo,{device}:{curr_backend}"
 
-    def _local_device(self, device):
-        # Device parametrization supplies the same index in every worker.
-        return torch.device(torch.device(device).type, self.rank)
-
     def _create_model(self, device, compile, model_type, state_dict_options=None):
-        local_device = self._local_device(device)
+        local_device = _local_device(device, self.rank)
         device_type = local_device.type
         dummy_model = TestDummyModel().to(local_device)
 
@@ -267,7 +268,7 @@ class TestE2ESaveAndLoad(DTensorTestBase, VerifyStateDictMixin):
         async_checkpointer_type=None,
         zoc=False,
     ):
-        local_device = self._local_device(device)
+        local_device = _local_device(device, self.rank)
         model, optim = self._create_model(device, compile, ModelType.NONE)
         _train(model, optim, train_steps=2)
 
@@ -412,7 +413,7 @@ class TestCheckpointOrdering(DTensorContinuousTestBase):
         """
 
         world_size = self.world_size
-        device_type = torch.device(torch.device(device).type, self.rank)
+        local_device = _local_device(device, self.rank)
 
         class Foo:
             def state_dict(self):
@@ -420,11 +421,11 @@ class TestCheckpointOrdering(DTensorContinuousTestBase):
 
             def load_state_dict(self, state_dict):
                 tl = [
-                    torch.ones(2, dtype=torch.int64, device=device_type)
+                    torch.ones(2, dtype=torch.int64, device=local_device)
                     for _ in range(world_size)
                 ]
                 t = (
-                    torch.arange(2, dtype=torch.int64, device=device_type)
+                    torch.arange(2, dtype=torch.int64, device=local_device)
                     + 1
                     + 2 * dist.get_rank()
                 )
@@ -436,7 +437,7 @@ class TestCheckpointOrdering(DTensorContinuousTestBase):
 
             def load_state_dict(self, state_dict):
                 tensor = (
-                    torch.arange(2, dtype=torch.int64, device=device_type)
+                    torch.arange(2, dtype=torch.int64, device=local_device)
                     + 1
                     + 2 * dist.get_rank()
                 )

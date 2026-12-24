@@ -94,11 +94,11 @@ def _permute_strides(out: torch.Tensor, query_strides: tuple[int, ...]) -> torch
 
 
 def _resolve_out_dtype(
-    query_dtype: torch.dtype, out_dtype: torch.dtype | None
+    query_dtype: torch.dtype, out_dtype: torch.dtype | None, name: str = "out_dtype"
 ) -> torch.dtype:
-    """Resolve the ``out_dtype`` keyword argument of the flex_attention HOP.
+    """Resolve the ``out_dtype`` (forward) or ``grad_dtype`` (backward) HOP keyword.
 
-    The output may be the query dtype or a wider fp16/bf16/fp32 dtype. For fp16/bf16
+    The result may be the query dtype or a wider fp16/bf16/fp32 dtype. For fp16/bf16
     queries this is the ``torch.mm(..., out_dtype=...)`` contract (fp32 only); fp8
     queries may also widen to fp16/bf16.
     """
@@ -111,8 +111,8 @@ def _resolve_out_dtype(
     ):
         return out_dtype
     raise ValueError(
-        "out_dtype must be the query dtype or a wider float16, bfloat16, or float32 "
-        f"dtype, got query dtype {query_dtype} and out_dtype {out_dtype}"
+        f"{name} must be the query dtype or a wider float16, bfloat16, or float32 "
+        f"dtype, got query dtype {query_dtype} and {name} {out_dtype}"
     )
 
 
@@ -173,6 +173,8 @@ class FlexAttentionBackwardHOP(HigherOrderOperator):
         kernel_options: dict[str, Any],
         score_mod_other_buffers: tuple = (),
         mask_mod_other_buffers: tuple = (),
+        *,
+        grad_dtype: torch.dtype | None = None,
     ) -> tuple[
         torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor | None, ...]
     ]:
@@ -194,6 +196,7 @@ class FlexAttentionBackwardHOP(HigherOrderOperator):
             kernel_options,
             score_mod_other_buffers,
             mask_mod_other_buffers,
+            grad_dtype=grad_dtype,
         )
 
 
@@ -1118,6 +1121,8 @@ def sdpa_dense_backward(
     kernel_options: dict[str, Any],
     score_mod_other_buffers: tuple,
     mask_mod_other_buffers: tuple,
+    *,
+    grad_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor | None, ...]]:
     if query.dtype != key.dtype or query.dtype != value.dtype:
         raise ValueError(
@@ -1141,14 +1146,24 @@ def sdpa_dense_backward(
     Bq, Hq, seq_len_q, qk_head_dim = query.shape
     Bkv, Hkv, seq_len_kv, v_head_dim = value.shape
 
+    # The matmul operands are rounded to the input dtype, as in the kernels; a wider
+    # grad_dtype only widens the fp32-accumulated products and the head/batch sums.
+    grad_dtype = _resolve_out_dtype(query.dtype, grad_dtype, "grad_dtype")
+
     # Get outputs before calling repeat interleave and permute to input stride orders
-    actual_grad_query = query.new_empty((Bq, Hq, seq_len_q, qk_head_dim))
+    actual_grad_query = query.new_empty(
+        (Bq, Hq, seq_len_q, qk_head_dim), dtype=grad_dtype
+    )
     actual_grad_query = _permute_strides(actual_grad_query, query.stride())
 
-    actual_grad_key = key.new_empty((Bq, Hkv, seq_len_kv, qk_head_dim))
+    actual_grad_key = key.new_empty(
+        (Bq, Hkv, seq_len_kv, qk_head_dim), dtype=grad_dtype
+    )
     actual_grad_key = _permute_strides(actual_grad_key, key.stride())
 
-    actual_grad_value = value.new_empty((Bq, Hkv, seq_len_kv, v_head_dim))
+    actual_grad_value = value.new_empty(
+        (Bq, Hkv, seq_len_kv, v_head_dim), dtype=grad_dtype
+    )
     actual_grad_value = _permute_strides(actual_grad_value, value.stride())
 
     actual_grad_score_mod_captured = _new_captured_grad_buffers(
@@ -1196,7 +1211,8 @@ def sdpa_dense_backward(
     softmax_scores = torch.exp(post_mod_scores - logsumexp.unsqueeze(-1))
     softmax_scores = torch.where(masked_out_rows.unsqueeze(-1), 0, softmax_scores)
 
-    grad_value = softmax_scores.to(query.dtype).transpose(-2, -1) @ grad_out
+    grad_value = softmax_scores.to(query.dtype).to(grad_dtype).transpose(-2, -1)
+    grad_value = grad_value @ grad_out.to(grad_dtype)
 
     grad_softmax_scores = grad_out.to(dtype=softmax_scores.dtype) @ value.to(
         dtype=softmax_scores.dtype
@@ -1246,8 +1262,9 @@ def sdpa_dense_backward(
             mask_scores, grad_scores, torch.tensor(0, dtype=query.dtype)
         )
 
-    grad_query = grad_scores @ key
-    grad_key = grad_scores.transpose(-2, -1) @ query
+    grad_scores = grad_scores.to(grad_dtype)
+    grad_query = grad_scores @ key.to(grad_dtype)
+    grad_key = grad_scores.transpose(-2, -1) @ query.to(grad_dtype)
 
     # Reduce DK, DV along broadcasted heads.
     grad_key = grad_key.view(
@@ -1356,6 +1373,8 @@ def trace_flex_attention_backward(
     kernel_options: dict[str, Any],
     score_mod_other_buffers: tuple = (),
     mask_mod_other_buffers: tuple = (),
+    *,
+    grad_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor | None, ...]]:
     """We already have the forward graph and joint graph from the forward pass, so we create a proxy attach both graphs"""
     from torch._dynamo._trace_wrapped_higher_order_op import TransformGetItemToIndex
@@ -1394,6 +1413,7 @@ def trace_flex_attention_backward(
         kernel_options,
         score_mod_other_buffers,
         mask_mod_other_buffers,
+        grad_dtype=grad_dtype,
     )
 
     if not isinstance(proxy_mode.tracer, torch.fx.Tracer):
@@ -1430,7 +1450,7 @@ def trace_flex_attention_backward(
         "call_function",
         flex_attention_backward,
         proxy_args,
-        {},
+        {"grad_dtype": grad_dtype},
         name="flex_attention_backward",
     )
     return track_tensor_tree(
@@ -1458,6 +1478,8 @@ def flex_attention_backward_proxy_torch_dispatch_mode(
     kernel_options: dict[str, Any],
     score_mod_other_buffers: tuple = (),
     mask_mod_other_buffers: tuple = (),
+    *,
+    grad_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor | None, ...]]:
     if mode is None:
         raise AssertionError("Mode should always be enabled for python fallback key")
@@ -1480,6 +1502,7 @@ def flex_attention_backward_proxy_torch_dispatch_mode(
             kernel_options,
             score_mod_other_buffers,
             mask_mod_other_buffers,
+            grad_dtype=grad_dtype,
         )
 
 
@@ -1500,6 +1523,8 @@ def flex_attention_backward_functionalize(
     kernel_options: dict[str, Any],
     score_mod_other_buffers: tuple = (),
     mask_mod_other_buffers: tuple = (),
+    *,
+    grad_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor | None, ...]]:
     """Defines the functionalization rules for the flex_attention operator.
 
@@ -1591,6 +1616,7 @@ def flex_attention_backward_functionalize(
             kernel_options,
             score_mod_other_buffers_unwrapped,
             mask_mod_other_buffers_unwrapped,
+            grad_dtype=grad_dtype,
         )
 
     return ctx.wrap_tensors((grad_query, grad_key, grad_value, grad_score_mod_captured))  # type: ignore[return-value,arg-type]
@@ -1612,6 +1638,8 @@ def flex_attention_backward_fake_tensor_mode(
     kernel_options: dict[str, Any],
     score_mod_other_buffers: tuple = (),
     mask_mod_other_buffers: tuple = (),
+    *,
+    grad_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor | None, ...]]:
     if has_user_subclass(
         (
@@ -1634,17 +1662,22 @@ def flex_attention_backward_fake_tensor_mode(
     Bq, _, _, qk_head_dim = query.shape
     Bkv, Hkv, seq_len_kv, v_head_dim = value.shape
 
-    grad_query = query.new_empty(query.shape)
+    grad_dtype = _resolve_out_dtype(query.dtype, grad_dtype, "grad_dtype")
+    grad_query = query.new_empty(query.shape, dtype=grad_dtype)
     grad_query = _permute_strides(grad_query, query.stride())
 
     grad_score_mod_captured = _new_captured_grad_buffers(
         score_mod_other_buffers, joint_graph
     )
 
-    broadcasted_grad_key = key.new_empty((Bq, Hkv, seq_len_kv, qk_head_dim))
+    broadcasted_grad_key = key.new_empty(
+        (Bq, Hkv, seq_len_kv, qk_head_dim), dtype=grad_dtype
+    )
     broadcasted_grad_key = _permute_strides(broadcasted_grad_key, key.stride())
 
-    broadcasted_grad_value = value.new_empty((Bq, Hkv, seq_len_kv, v_head_dim))
+    broadcasted_grad_value = value.new_empty(
+        (Bq, Hkv, seq_len_kv, v_head_dim), dtype=grad_dtype
+    )
     broadcasted_grad_value = _permute_strides(broadcasted_grad_value, value.stride())
 
     from torch.fx.experimental.symbolic_shapes import guard_or_false, sym_and

@@ -1575,6 +1575,13 @@ class TestReductionsDevice(TestCase):
         self.assertEqual(x[0].prod(), 5 ** 14)
         self.assertEqual(x.prod(1), torch.full((2,), 5 ** 14, device=device))
 
+    @parametrize("n", [33, 100, 1000, 20000, 262185])
+    def test_prod_complex_units(self, device, n):
+        # Powers of i multiply exactly, so the result does not depend on the reduction order
+        units = torch.tensor([1, 1j, -1, -1j], dtype=torch.complex64)
+        k = torch.randint(4, (n,))
+        self.assertEqual(units[k].to(device).prod(), units[k.sum() % 4])
+
     @onlyAccelerator
     @skipIfMPS
     def test_max_mixed_devices(self, device):

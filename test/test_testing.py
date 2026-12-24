@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import unittest
 import unittest.mock
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -33,7 +34,19 @@ from torch.testing._internal.common_utils import (
     getRocmVersion, TemporaryFileName, sanitize_pytest_xml, set_cwd, add_skip_condition, check_if_enable, lazy_skip_if, skip_reason_at_collection,
     HardwareClassification,
 )
-from torch.testing._internal.common_cuda import _get_torch_rocm_version, has_device_side_assert
+from torch.testing._internal.common_cuda import (
+    SM100OrLater,
+    SM120OrLater,
+    SM53OrLater,
+    SM60OrLater,
+    SM70OrLater,
+    SM75OrLater,
+    SM80OrLater,
+    SM89OrLater,
+    SM90OrLater,
+    _get_torch_rocm_version,
+    has_device_side_assert,
+)
 from torch.testing._internal.common_device_type import \
     (PYTORCH_TESTING_DEVICE_EXCEPT_FOR_KEY, PYTORCH_TESTING_DEVICE_ONLY_FOR_KEY, dtypes,
      get_device_type_test_bases, instantiate_device_type_tests, onlyCPU, onlyCUDA, onlyNativeDeviceTypes,
@@ -4478,6 +4491,7 @@ class TestImports(TestCase):
             if IS_MACOS or IS_JETSON:
                 ignored_modules.append("torch.distributed.")
             else:
+                ignored_modules.append("torch.distributed._ibverbs")
                 ignored_modules.append("torch.distributed.nn.api.")
                 ignored_modules.append("torch.distributed.optim.")
                 ignored_modules.append("torch.distributed.rpc.")
@@ -4486,6 +4500,9 @@ class TestImports(TestCase):
             ignored_modules.append("torch.nn.parallel._replicated_tensor_ddp_interop")
             ignored_modules.append("torch.testing._internal.common_fsdp")
             ignored_modules.append("torch.testing._internal.common_distributed")
+
+        if not torch.distributed.is_available():
+            ignored_modules.append("torch.distributed._ibverbs")
 
         if sys.version_info < (3, 12):
             # depends on Python 3.12+ syntax
@@ -4947,6 +4964,25 @@ class TestHardwareClassifications(TestCase):
                 # -v lists each test that ran; the excluded labels must not be among them.
                 ran = set(re.findall(r"\b(test_generic|test_cpu|test_cuda|test_unclassified)\b", output))
                 self.assertEqual(ran, {"test_cuda", "test_unclassified"}, output)
+
+
+@unittest.skipUnless(TEST_WITH_ROCM, "ROCm only")
+class TestSMOrLater(TestCase):
+    def test_sm_or_later_is_nvidia_only(self):
+        # On ROCm, get_device_capability() is a gfx version, not an SM number.
+        flags = (
+            SM53OrLater,
+            SM60OrLater,
+            SM70OrLater,
+            SM75OrLater,
+            SM80OrLater,
+            SM89OrLater,
+            SM90OrLater,
+            SM100OrLater,
+            SM120OrLater,
+        )
+        for flag in flags:
+            self.assertFalse(bool(flag))
 
 
 instantiate_device_type_tests(TestOpInfoSampleFunctions, globals(), allow_xpu=True)
