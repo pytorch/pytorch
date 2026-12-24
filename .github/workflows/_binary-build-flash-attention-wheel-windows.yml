@@ -33,8 +33,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - cuda_version: "12.8.1"
-            cuda_short: "128"
+          - cuda_version: "13.2.2"
+            # The runners have no CUDA 13.0, and torch 2.10 has no cu132 wheels
+            cuda_short: "130"
             torch_cuda_arch_list: "8.0;8.6;9.0"
             runner: "windows.12xlarge"
             # FA3 is ABI stable after 2.9
@@ -100,9 +101,16 @@ jobs:
       - name: Apply Flash Attention patches for Windows
         run: |
           cd third_party/flash-attention/hopper
-          sed -i 's/bare_metal_version != Version("12.8")/& and not is_offline_build()/' setup.py
           # ldflags is empty when the patched _write_ninja_file compiles objects
           sed -i '/flags.append(f'"'"'ldflags = /i\    ldflags = [f for f in ldflags if f != "/LTCG"]' setup.py
+          # The CCCL headers of CUDA 13 reject MSVC's traditional preprocessor
+          sed -i 's#"-Xcompiler=/Zc:__cplusplus",#"-Xcompiler=/Zc:preprocessor", &#' setup.py
+          grep -q '"-Xcompiler=/Zc:preprocessor"' setup.py
+          # CUDA 13 aligns CUtensorMap to 128 bytes, and MSVC can't pass such a type
+          # by value (C2719). hopper/ comes first in the include path, so put a copy
+          # of cuda.h there with the 64-byte alignment of CUDA 12.
+          sed '/CUtensorMap_st {/,/} CUtensorMap;/s/alignas(128)/alignas(64)/' "${CUDA_HOME}/include/cuda.h" > cuda.h
+          grep -A 8 'CUtensorMap_st {' cuda.h | grep -q 'alignas(64)'
 
           sed -i "s/python_requires=\">=3.8\"/python_requires=\">=${PYTHON_VERSION}\"/" setup.py
           sed -i "s/\"torch\",/\"torch>=${PYTORCH_MIN_VERSION}\",/" setup.py
@@ -151,6 +159,9 @@ jobs:
               exit 1
             fi
           done
+          python -m pip install --no-deps "${FA_FINAL_PACKAGE_DIR}"/*.whl
+          cd "${CHECK_DIR}/.."
+          python -c "import flash_attn_interface"
       - uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
         with:
           name: flash-attn-3-wheel-cu${{ matrix.cuda_short }}-windows_amd64
