@@ -2657,6 +2657,56 @@ class TestSparse(TestSparseBase):
         self._test_sparse_mask_shape(0, 0, [10, 10, 10], [2, 0], dtype, device, coalesced)
         self._test_sparse_mask_shape(0, 0, [10, 10, 0], [2, 0], dtype, device, coalesced)
 
+    # https://github.com/pytorch/pytorch/issues/206545
+    @dtypes(torch.double, torch.cdouble)
+    @dtypesIfMPS(torch.float32, torch.complex64)
+    def test_sparse_mask_projection(self, device, dtype):
+        def coo(indices, values, size, coalesced):
+            return torch.sparse_coo_tensor(indices, values, size, dtype=dtype, device=device, is_coalesced=coalesced)
+
+        # (t indices, t is coalesced, mask indices, mask is coalesced, number of matches of each t entry in mask)
+        cases = [
+            ([0, 2], True, [0, 0], False, [2, 0]),
+            ([0, 2, 3], True, [3, 0, 3, 1], False, [1, 0, 2]),
+            ([0, 2], True, [0, 1, 4], True, [1, 0]),
+            ([0, 2], True, [1, 3], True, [0, 0]),
+            ([0, 1, 4], True, [4], True, [0, 0, 1]),
+            ([2, 0, 2], False, [0, 2], True, [1, 1, 1]),
+            ([2, 0, 2], False, [2, 2, 1], False, [2, 0, 2]),
+        ]
+        for (t_idx, t_coalesced, mask_idx, mask_coalesced, counts), dense_shape, accumulate in itertools.product(
+            cases, [(), (2,)], [True, False]
+        ):
+            # Lay the entries out along the diagonal of a matrix.
+            size = (5, 5, *dense_shape)
+            nnz = len(t_idx)
+            values = torch.arange(1, nnz + 1, device=device).to(dtype)
+            values = values.reshape(nnz, *(1 for _ in dense_shape)).expand(nnz, *dense_shape).clone()
+            if counts[-1] == 0:
+                # An infinite value must still become zero if it has no match.
+                values[-1] = float("inf")
+            t = coo([t_idx, t_idx], values, size, t_coalesced)
+            # The values of the mask must not matter, including explicit zeros.
+            mask = coo([mask_idx, mask_idx], torch.zeros(len(mask_idx), *dense_shape), size, mask_coalesced)
+
+            factor = [c if accumulate else min(c, 1) for c in counts]
+            expected = torch.stack([v * f if f else torch.zeros_like(v) for v, f in zip(values, factor)])
+
+            res = torch.ops.aten._sparse_mask_projection(t, mask, accumulate)
+            self.assertEqual(res._indices(), t._indices())
+            self.assertEqual(res._values(), expected)
+            self.assertEqual(res.is_coalesced(), t_coalesced)
+
+    @dtypes(torch.double)
+    @dtypesIfMPS(torch.float32)
+    def test_sparse_mask_backward_uncoalesced_mask(self, device, dtype):
+        # The mask has more entries than x, and one of them is repeated.
+        x = torch.sparse_coo_tensor(
+            [[0, 1], [0, 1]], [5, 7], (2, 2), dtype=dtype, device=device, is_coalesced=True, requires_grad=True)
+        mask = torch.sparse_coo_tensor([[0, 0, 1], [0, 0, 1]], [1, 1, 1], (2, 2), dtype=dtype, device=device)
+        torch.sparse.sum(x.sparse_mask(mask)).backward()
+        self.assertEqual(x.grad.to_dense(), torch.tensor([[2, 0], [0, 1]], dtype=dtype, device=device))
+
     @dtypes(torch.double, torch.cdouble)
     @dtypesIfMPS(torch.float32, torch.complex64)
     @skipIfCrossRef
