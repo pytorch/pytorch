@@ -1140,7 +1140,7 @@ class MetalKernel(SIMDKernel):
         """Prefixes of non-reduction ranges that may exceed the grid. These launch
         min(numel, grid_stride) threads that each loop over the range in grid_stride steps."""
         # 32-bit indexing already guards the whole iteration space to fit in int32
-        if self.get_index_dtype_as_torch_dtype() != torch.int64:
+        if self.get_index_dtype_and_disable_body_reuse() != torch.int64:
             return OrderedSet()
         return OrderedSet(
             t.prefix
