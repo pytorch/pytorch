@@ -1131,11 +1131,14 @@ def break_graph_if_unsupported(
 
                     # We don't support graph break under GenericContextWrappingVariable,
                     # If there is, we roll back to the checkpoint and fall back.
-                    if isinstance(excp, Unsupported):
-                        excp.remove_from_stats()
                     preserve_skip_frame = (
                         excp.skip_frame and excp.preserve_skip_frame_after_inline
                     )
+                    if preserve_skip_frame and excp.frame_exec_strategy is not None:
+                        # Wrapping the exception would discard its child-frame policy.
+                        raise
+                    if isinstance(excp, Unsupported):
+                        excp.remove_from_stats()
                     unimplemented(
                         gb_type="Graph break under GenericContextWrappingVariable",
                         context=f"Active generic context managers: {self.active_generic_context_managers}",
