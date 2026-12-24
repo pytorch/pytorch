@@ -14,7 +14,7 @@ if not c10d.is_available():
 from test_c10d_spawn import _torch_dist_nn_available, TestDistributedNNFunctions
 
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import requires_ucc, skip_if_lt_x_gpu
+from torch.testing._internal.common_distributed import requires_ucc
 from torch.testing._internal.common_utils import (
     decorateIf,
     HardwareClassification,
@@ -22,6 +22,17 @@ from torch.testing._internal.common_utils import (
     skip_but_pass_in_sandcastle,
     skip_but_pass_in_sandcastle_if,
     TEST_WITH_DEV_DBG_ASAN,
+)
+
+
+def _mark_two_gpus(test):
+    # CI reads this at collection. setUp checks the selected backend's devices.
+    test._min_gpus_required = 2
+    return test
+
+
+_mark_accelerator_tests = decorateIf(
+    _mark_two_gpus, lambda params: torch.device(params["device"]).type != "cpu"
 )
 
 
@@ -45,10 +56,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             super().setUp()
 
         @requires_ucc()
-        @decorateIf(
-            skip_if_lt_x_gpu(2),
-            lambda params: torch.device(params["device"]).type != "cpu",
-        )
+        @_mark_accelerator_tests
         @skip_but_pass_in_sandcastle_if(
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
@@ -56,10 +64,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             self._test_broadcast("ucc", device)
 
         @requires_ucc()
-        @decorateIf(
-            skip_if_lt_x_gpu(2),
-            lambda params: torch.device(params["device"]).type != "cpu",
-        )
+        @_mark_accelerator_tests
         @skip_but_pass_in_sandcastle_if(
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
@@ -67,10 +72,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             self._test_reduce("ucc", device)
 
         @requires_ucc()
-        @decorateIf(
-            skip_if_lt_x_gpu(2),
-            lambda params: torch.device(params["device"]).type != "cpu",
-        )
+        @_mark_accelerator_tests
         @skip_but_pass_in_sandcastle_if(
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
@@ -78,10 +80,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             self._test_allreduce("ucc", device)
 
         @requires_ucc()
-        @decorateIf(
-            skip_if_lt_x_gpu(2),
-            lambda params: torch.device(params["device"]).type != "cpu",
-        )
+        @_mark_accelerator_tests
         @skip_but_pass_in_sandcastle_if(
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
@@ -92,10 +91,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             self._test_all_gather("ucc", device)
 
         @requires_ucc()
-        @decorateIf(
-            skip_if_lt_x_gpu(2),
-            lambda params: torch.device(params["device"]).type != "cpu",
-        )
+        @_mark_accelerator_tests
         @skip_but_pass_in_sandcastle_if(
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
@@ -103,10 +99,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             self._test_all_to_all("ucc", device)
 
         @requires_ucc()
-        @decorateIf(
-            skip_if_lt_x_gpu(2),
-            lambda params: torch.device(params["device"]).type != "cpu",
-        )
+        @_mark_accelerator_tests
         @skip_but_pass_in_sandcastle_if(
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
