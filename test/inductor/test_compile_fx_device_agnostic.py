@@ -27,7 +27,7 @@ from torch._dynamo.device_interface import (
 )
 from torch._dynamo.variables.user_defined import UserDefinedClassVariable
 from torch._inductor.compile_fx import get_cuda_device_context, get_device_context
-from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -37,10 +37,10 @@ from torch.testing._internal.common_utils import (
 )
 
 
-def _fake_tensor_on(device: str, mode: FakeTensorMode) -> FakeTensor:
+def _fake_tensor_on(device: str, mode: FakeTensorMode) -> torch.Tensor:
     """Build a fake tensor tagged with an arbitrary (possibly CPU-only) device."""
-    meta = mode.from_tensor(torch.empty(2, device="meta"))
-    return FakeTensor(mode, meta, device=torch.device(device))
+    with mode:
+        return torch.empty(2, device=device)
 
 
 def _make_graph(*device_types: str) -> torch.fx.GraphModule:
