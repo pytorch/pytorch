@@ -555,7 +555,7 @@ def _saved_tensors_hooks_fingerprint(hooks: Any) -> tuple[str | None, ...] | Non
     for gm in hooks:
         h = hashlib.sha256(gm.code.encode())
         try:
-            for node in gm.graph.nodes:
+            for index, node in enumerate(gm.graph.nodes):
                 # gm.code names a call_function target only by name; the
                 # AOTAutograd cache's safety rule says which names that is
                 # enough for, and an fx.wrap user_cache_hash names the body.
@@ -563,7 +563,7 @@ def _saved_tensors_hooks_fingerprint(hooks: Any) -> tuple[str | None, ...] | Non
                 if node.op == "call_function":
                     check_node_safe(node)
                 if (user_hash := node.meta.get("user_cache_hash")) is not None:
-                    h.update(str(user_hash).encode())
+                    h.update(repr((index, str(user_hash))).encode())
         except Exception:
             # Anything check_node_safe cannot vouch for, including targets it
             # fails to introspect, is a cache bypass there and unverifiable here.

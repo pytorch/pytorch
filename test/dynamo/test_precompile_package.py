@@ -2265,6 +2265,24 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
             self.assertNotEqual(fingerprint(), rendered)
 
+    def test_saved_tensors_hooks_fingerprint_user_cache_hash_boundaries(self):
+        from torch._dynamo.guards import _saved_tensors_hooks_fingerprint
+
+        def fingerprint(hashes):
+            pack = torch.fx.symbolic_trace(lambda x: x + 1 + 2)
+            unpack = torch.fx.symbolic_trace(lambda x: x)
+            nodes = list(pack.graph.nodes)
+            for index, user_hash in enumerate(hashes):
+                nodes[index].meta["user_cache_hash"] = user_hash
+            return _saved_tensors_hooks_fingerprint((pack, unpack))
+
+        # Adjacent hashes must not merge into one string, and a hash must
+        # stay tied to the node it was recorded on.
+        self.assertNotEqual(fingerprint(["ab", "c"]), fingerprint(["a", "bc"]))
+        self.assertNotEqual(
+            fingerprint(["v1", "v2", ""]), fingerprint(["", "v1", "v2"])
+        )
+
     def test_wont_generalize_cancels_pins_only_within_a_frame(self):
         from torch._dynamo._guard_facts import (
             _pins_a_value,
