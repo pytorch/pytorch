@@ -179,6 +179,16 @@ class CPUReproTests(TestCase):
         with self.assertRaisesRegex(RuntimeError, "to be True"):
             compiled(torch.rand(101, 101))
 
+    def test_piecewise_loop_size(self):
+        def fn(x):
+            n = torch.sym_ite(x.shape[0] < 10, x.shape[0], x.shape[0] + 1)
+            return x.new_ones(n)
+
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=True)
+        for n in (7, 12):
+            x = torch.randn(n, 5)
+            self.assertEqual(compiled(x), fn(x))
+
     @torch._dynamo.config.patch(prefer_deferred_runtime_asserts_over_guards=True)
     def test_prefer_deferred_runtime_asserts_compound_backed_symint_compile(self):
         def fn(x):
@@ -2966,6 +2976,18 @@ class CPUReproTests(TestCase):
                     metrics.reset()
                     self.common(fn, (x, two))
 
+    @parametrize("dtype", (torch.int8, torch.int16, torch.int32, torch.int64))
+    def test_neg_abs_int_min_wraps(self, dtype):
+        # https://github.com/pytorch/pytorch/issues/198555
+        n = 67
+        x = torch.tensor([torch.iinfo(dtype).min, 1, -3, 7], dtype=dtype).repeat(17)[:n]
+        for fn in (lambda x: (-x).flip(0) < 0, lambda x: x.abs().flip(0) >= 0):
+            for simdlen in simd_lengths_to_test():
+                with config.patch({"cpp.simdlen": simdlen}):
+                    torch._dynamo.reset()
+                    metrics.reset()
+                    self.common(fn, (x,))
+
     def test_int_div(self):
         def fn(x, y):
             s3 = x.size(1)
@@ -4806,6 +4828,24 @@ class CPUReproTests(TestCase):
         x[4, 0] = -100
         x[1, 3] = 100
         self.common(argmin_argmax_fn, (x,))
+
+    def test_argmax_argmin_dynamic_shape_index(self):
+        # https://github.com/pytorch/pytorch/issues/209197
+        def fn(x):
+            y = F.interpolate(x, scale_factor=0.5, mode="nearest")
+            return torch.argmax(y), torch.argmin(y)
+
+        x = torch.randn(3, 2, 4, 5)
+        for simdlen in simd_lengths_to_test():
+            with config.patch({"cpp.simdlen": simdlen}):
+                torch._dynamo.reset()
+                metrics.reset()
+                compiled = torch.compile(
+                    fn, backend="inductor", fullgraph=True, dynamic=True
+                )
+                self.assertEqual(compiled(x), fn(x))
+                # Both reductions fuse into one vectorized kernel.
+                check_metrics_vec_kernel_count(1)
 
     @requires_vectorization
     def test_argmax_argmin_cpptile2d_2d_input(self):

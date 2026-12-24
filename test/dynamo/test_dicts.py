@@ -7,6 +7,7 @@ import inspect
 import itertools
 import operator
 import sys
+import threading
 import types
 import unittest
 import weakref
@@ -709,7 +710,10 @@ class DictTests(torch._dynamo.test_case.TestCase):
         )
 
     @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
-    @parametrize("operation", ["contains", "items_contains", "get", "pop", "delitem"])
+    @parametrize(
+        "operation",
+        ["contains", "items_contains", "get", "pop", "delitem", "setdefault"],
+    )
     @parametrize("present", [False, True])
     def test_input_dict_lookup_comparison_count(self, mapping_type, operation, present):
         class Key:
@@ -748,6 +752,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
             x, compiled_mapping, stored, probe
         )
         self.assertEqual(actual, expected)
+        self.assertEqual(len(compiled_mapping), len(eager_mapping))
 
     @parametrize("key", ["a", 3, (1, 2)])
     @parametrize("items_view", [False, True])
@@ -6118,6 +6123,110 @@ class DunderDictVariableTests(torch._dynamo.test_case.TestCase):
         f.d, f.e = 4, 5
         fn(f, x)
         self.assertEqual(cnts.frame_count, 1)
+
+    def test_dunder_dict_reconstruct_preserves_identity_across_graph_break(self):
+        class Foo:
+            def __init__(self, x):
+                self.x = x
+
+        @torch.compile(backend="eager")
+        def fn(x):
+            f = Foo(x + 1)
+            d = f.__dict__
+            torch._dynamo.graph_break()
+            d["k"] = 42
+            return f, d
+
+        x = torch.ones(2)
+        f, d = fn(x)
+        self.assertIs(d, f.__dict__)
+        self.assertEqual(f.k, 42)
+        self.assertEqual(f.x, x + 1)
+
+    def test_dunder_dict_reconstruct_nested_graph_break_cached_property(self):
+        # Mirrors Python 3.11's functools.cached_property.__get__, which holds
+        # `cache = instance.__dict__` across `with self.lock:` (a graph break).
+        class LockedCachedProperty:
+            def __init__(self, func):
+                self.func = func
+                self.attrname = None
+                self.lock = threading.RLock()
+
+            def __set_name__(self, owner, name):
+                self.attrname = name
+
+            def __get__(self, instance, owner=None):
+                if instance is None:
+                    return self
+                cache = instance.__dict__
+                val = cache.get(self.attrname)
+                if val is None:
+                    with self.lock:
+                        val = cache.get(self.attrname)
+                        if val is None:
+                            val = self.func(instance)
+                            cache[self.attrname] = val
+                return val
+
+        calls = 0
+
+        class Holder:
+            def __init__(self, x):
+                self.x = x
+
+            @LockedCachedProperty
+            def val(self):
+                nonlocal calls
+                calls += 1
+                return self.x * 2
+
+        @torch.compile(backend="eager")
+        def fn(x):
+            h = Holder(x + 1)
+            a = h.val
+            b = h.val
+            return a, b
+
+        x = torch.ones(2)
+        a, b = fn(x)
+        self.assertEqual(calls, 1)
+        self.assertIs(a, b)
+        self.assertEqual(a, (x + 1) * 2)
+
+    def test_dunder_dict_reconstruct_owner_only_reachable_via_dict(self):
+        class Foo:
+            def __init__(self, x):
+                self.x = x
+
+        @torch.compile(backend="eager")
+        def fn(x):
+            f = Foo(x + 1)
+            d = f.__dict__
+            torch._dynamo.graph_break()
+            d["k"] = 42
+            return d
+
+        x = torch.ones(2)
+        d = fn(x)
+        self.assertEqual(set(d.keys()), {"x", "k"})
+        self.assertEqual(d["k"], 42)
+        self.assertEqual(d["x"], x + 1)
+
+    def test_dunder_dict_reconstruct_threading_local(self):
+        @torch.compile(backend="eager")
+        def fn(x):
+            tl = threading.local()
+            tl.x = x + 1
+            d = tl.__dict__
+            torch._dynamo.graph_break()
+            d["k"] = 99
+            return tl, d
+
+        x = torch.ones(2)
+        tl, d = fn(x)
+        self.assertIs(d, tl.__dict__)
+        self.assertEqual(tl.k, 99)
+        self.assertEqual(tl.x, x + 1)
 
 
 instantiate_parametrized_tests(DictGuardTests)

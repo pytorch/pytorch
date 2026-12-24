@@ -27,6 +27,9 @@ _P2PGroupCacheEntry = tuple[_DirectedP2PGroupMap, tuple[_P2PSplitRound, ...]]
 _PP_EDGE_GROUP_CACHE: weakref.WeakKeyDictionary[
     dist.ProcessGroup, dict[_P2PGroupCacheKey, _P2PGroupCacheEntry]
 ] = weakref.WeakKeyDictionary()
+# P2POp carries the group but not the stage that selected it. Recognize directed
+# children at dispatch without extending their lifetime.
+_PP_EDGE_GROUPS: weakref.WeakSet[dist.ProcessGroup] = weakref.WeakSet()
 
 
 def _stage_rank_assignment(
@@ -291,6 +294,7 @@ def _build_p2p_edge_groups(
                     f"expected process group for edge {local_edge}, got {type(child)}"
                 )
             groups[local_edge] = child
+            _PP_EDGE_GROUPS.add(child)
 
     logger.info(
         "Pipeline P2P: using %d directed rank-edge split rounds",

@@ -103,6 +103,7 @@ from torch.testing._internal.common_quantization import (
 from torch.testing._internal.common_utils import (
     decorateIf,
     DeterministicGuard,
+    get_cycles_per_ms,
     HardwareClassification,
     IS_CI,
     IS_FBCODE,
@@ -948,7 +949,7 @@ class AOTInductorTestsTemplate:
 
         # Hold the default stream so that the run below is still queued when
         # the in-place update starts copying; the copies must wait for it.
-        torch.cuda._sleep(1_000_000_000)
+        torch.cuda._sleep(int(1000 * get_cycles_per_ms()))
         out = optimized(*example_inputs)
         optimized.load_constants(
             new_weights, check_full_update=True, allow_h2d_copy=True
@@ -3080,7 +3081,13 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
         example_inputs = (torch.randn(10, 10, device=self.device),)
         with config.patch({"aot_inductor.use_runtime_constant_folding": True}):
-            self.check_model(Model(self.device), example_inputs)
+            _, code = run_and_get_cpp_code(
+                self.check_model, Model(self.device), example_inputs
+            )
+        if not config.selective_decompose:
+            self.assertIn("aoti_torch_cpu_wrapped_fbgemm_pack_gemm_matrix_fp16", code)
+            self.assertIn("aoti_torch_cpu_wrapped_fbgemm_linear_fp16_weight", code)
+            self.assertNotIn("aoti_torch_proxy_executor_call_function", code)
 
     @skipIfNoFBGEMM
     def test_quantized_linear_bias_none(self):
@@ -3129,7 +3136,38 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
         example_inputs = (torch.randn(10, 10, device=self.device),)
         with config.patch({"aot_inductor.use_runtime_constant_folding": True}):
-            self.check_model(Model(self.device), example_inputs)
+            _, code = run_and_get_cpp_code(
+                self.check_model, Model(self.device), example_inputs
+            )
+        if not config.selective_decompose:
+            self.assertIn("aoti_torch_cpu__wrapped_linear_prepack", code)
+            self.assertIn("aoti_torch_cpu__wrapped_quantized_linear_prepacked", code)
+            self.assertNotIn("aoti_torch_proxy_executor_call_function", code)
+
+    @skipIfNoFBGEMM
+    def test_quantized_int8_linear_lite_mode(self):
+        # Lite mode skips the decomposition of wrapped_quantized_linear, and
+        # only the ops it decomposes into have C shims.
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.weight = torch.randn(10, 10, device=device)
+                self.bias = torch.randn(10, device=device)
+                self.scale = torch.tensor(0.1)
+                self.zero_point = torch.tensor(0)
+
+            def forward(self, x):
+                s, z = self.scale, self.zero_point
+                return torch.ops._quantized.wrapped_quantized_linear(
+                    x, s, z, self.weight, s, z, self.bias, s, z, 10
+                )
+
+        example_inputs = (torch.randn(10, 10, device=self.device),)
+        with config.patch(torch._inductor.lite_mode_options):
+            _, code = run_and_get_cpp_code(
+                self.check_model, Model(self.device), example_inputs
+            )
+        self.assertIn("aoti_torch_proxy_executor_call_function", code)
 
     def test_zero_grid_with_unbacked_symbols(self):
         class Repro(torch.nn.Module):
@@ -5336,6 +5374,30 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                 self.assertFalse(expected[1].is_contiguous())
                 self.assertEqual(actual[1], expected[1])
                 self.assertEqual(actual[1].stride(), expected[1].stride())
+
+    def test_return_view_constant_lite_mode(self):
+        # The transpose falls back to ATen, so the output aliases the constant
+        # through an ExternKernel rather than an IR view.
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.cst = torch.randn(5, 5, device=device)
+
+            def forward(self, x):
+                return (x, torch.transpose(self.cst, 0, 1))
+
+        x = torch.randn(5, device=self.device)
+        with config.patch(torch._inductor.lite_mode_options):
+            _, code = run_and_get_cpp_code(self.check_model, Model(self.device), (x,))
+        # check_model only notices a missing clone if the freed constant's
+        # memory gets overwritten. Minimal arrayref emits a dense clone in each
+        # of its two wrapper bodies; other paths preserve strides.
+        if self.use_minimal_arrayref_interface:
+            pat, expected = r"aoti_torch_clone\(buf\d+, &cached_output_\d+_tmp\)", 2
+        else:
+            pat = r"aoti_torch_clone_preserve_strides\(buf\d+, &output_handles\[1\]\)"
+            expected = 1
+        self.assertEqual(len(re.findall(pat, code)), expected)
 
     def test_profile_benchmark_harness(self):
         batch_size = 32
@@ -9665,6 +9727,32 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
         self.check_model(MyModel(), inps, dynamic_shapes=spec)
 
+    def test_input_codegen_solves_symbol_from_bound_symbols(self):
+        # w.size(1) is b.size(1) + x.size(1). Lowering the conv specializes it
+        # to 7, so b.size(1) is replaced with 7 - x.size(1). x.size(1) must be
+        # solved from the bound b.size(1), not from itself.
+        class Model(torch.nn.Module):
+            def forward(self, b, w, x):
+                x = torch.cat([x, b], dim=1)
+                return torch.nn.functional.conv2d(x, w, stride=2, padding=1)
+
+        def make_inputs(b_channels, x_channels):
+            return (
+                torch.randn(3, b_channels, 5, 3, device=self.device),
+                torch.randn(1, b_channels + x_channels, 2, 2, device=self.device),
+                torch.randn(3, x_channels, 5, 3, device=self.device),
+            )
+
+        model = Model()
+        example_inputs = make_inputs(4, 3)
+        dynamic_shapes = tuple((Dim.AUTO,) * t.dim() for t in example_inputs)
+        # The default guards, not deferred runtime asserts, create the replacement.
+        ep = torch.export.export(model, example_inputs, dynamic_shapes=dynamic_shapes)
+        package_path = torch._inductor.aoti_compile_and_package(ep)
+        compiled = torch._inductor.aoti_load_package(package_path)
+        for inputs in (example_inputs, make_inputs(5, 2)):
+            self.assertEqual(compiled(*inputs), model(*inputs))
+
     @common_utils.parametrize("mark_unbacked", (True, False))
     def test_unbacked_equals_input_size_runtime_assertion(self, mark_unbacked: bool):
         # This test checks the unbacked symint runtime assertions, for the following cases:
@@ -11972,6 +12060,38 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             inputs = (torch.ones(batch * 1496, 2, device=self.device),)
             self.assertEqual(optimized(*inputs), model(*inputs))
 
+    def test_dynamic_reshape_guard_with_zero_factor(self):
+        # https://github.com/pytorch/pytorch/issues/209364
+        # The second flatten's guard multiplies a factor that is zero at the
+        # sample input. The guard solver used to divide by it and narrow an
+        # unrelated symbol's range to exclude its own sample value.
+        class Model(torch.nn.Module):
+            def forward(self, x, w, w2):
+                y = torch.nn.functional.conv3d(x, w, stride=2, padding=1)
+                y = torch.nn.functional.conv_transpose3d(y, w2, padding=1)
+                y = torch.flatten(y, 3, 4)
+                return torch.flatten(y.transpose(1, 2), 2, 3)
+
+        model = Model()
+        example_inputs = (
+            torch.randn(3, 2, 3, 4, 3, device=self.device),
+            torch.randn(1, 2, 2, 3, 3, device=self.device),
+            torch.randn(1, 2, 2, 2, 2, device=self.device),
+        )
+        dynamic_shapes = {"x": [Dim.AUTO] * 5, "w": [Dim.AUTO] * 5, "w2": None}
+        # Export directly: AOTIRunnerUtil exports with
+        # prefer_deferred_runtime_asserts_over_guards=True, which skips the guard.
+        ep = torch.export.export(model, example_inputs, dynamic_shapes=dynamic_shapes)
+        with config.patch(
+            {
+                "aot_inductor.allow_stack_allocation": self.allow_stack_allocation,
+                "aot_inductor.use_minimal_arrayref_interface": self.use_minimal_arrayref_interface,
+            }
+        ):
+            package_path = torch._inductor.aoti_compile_and_package(ep)
+        compiled = AOTIRunnerUtil.load_package(package_path)
+        self.assertEqual(compiled(*example_inputs), model(*example_inputs))
+
     def test_boolean_indexing(self):
         class Model(torch.nn.Module):
             def forward(self, x, y, z, x1, z1):
@@ -13883,6 +14003,7 @@ GPU_TEST_FAILURES = {
     # quantized unsupported for GPU
     "test_quantized_linear": fail_gpu(("cuda", "xpu")),
     "test_quanatized_int8_linear": fail_gpu(("cuda", "xpu")),
+    "test_quantized_int8_linear_lite_mode": fail_gpu(("cuda", "xpu")),
     "test_quantized_linear_bias_none": fail_gpu(("cuda", "xpu")),
     # This test forces lazy dual-wrapper mode; torch.cond support for that
     # mode is covered by AOTInductorTestDualWrapper skips below.

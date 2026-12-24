@@ -99,8 +99,8 @@ jobs:
       cuda-version: "13.2"
     secrets: inherit
 
-  # GB300 (aarch64, sm100) inductor and multi-GPU distributed coverage, staged here to gauge runner
-  # capacity and shard durations on every main commit before it is considered for trunk.
+  # GB300 (aarch64, sm100) inductor coverage, staged here to gauge runner capacity and
+  # shard durations on every main commit before it is considered for trunk.
   linux-jammy-aarch64-cuda13_4-py3_12-gcc13-sm100-build:
     if: github.repository_owner == 'pytorch'
     name: linux-jammy-aarch64-cuda13.4-py3.12-gcc13-sm100
@@ -121,10 +121,6 @@ jobs:
         { include: [
           { config: "inductor", shard: 1, num_shards: 2, runner: "nv-l-arm64grace-16-200-gb300" },
           { config: "inductor", shard: 2, num_shards: 2, runner: "nv-l-arm64grace-16-200-gb300" },
-          { config: "distributed", shard: 1, num_shards: 4, runner: "nv-l-arm64grace-64-850-gb300-4" },
-          { config: "distributed", shard: 2, num_shards: 4, runner: "nv-l-arm64grace-64-850-gb300-4" },
-          { config: "distributed", shard: 3, num_shards: 4, runner: "nv-l-arm64grace-64-850-gb300-4" },
-          { config: "distributed", shard: 4, num_shards: 4, runner: "nv-l-arm64grace-64-850-gb300-4" },
         ]}
       python-version: "3.12"
       compiler: gcc13

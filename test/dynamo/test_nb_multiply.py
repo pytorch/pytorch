@@ -14,6 +14,22 @@ from torch.testing._internal.common_utils import (
 )
 
 
+class IndexOverflow:
+    def __index__(self):
+        return sys.maxsize + 1
+
+
+class IndexReturnsStr:
+    def __index__(self):
+        return "x"  # noqa: PLE0305
+
+
+class IntWithIndex(int):
+    # PyNumber_Index never calls __index__ on an int subclass.
+    def __index__(self):
+        return 100
+
+
 class UserDefinedClassWithMul:
     def __init__(self, value):
         self.value = value
@@ -191,6 +207,37 @@ class TestNbMultiply(torch._dynamo.test_case.TestCase):
             OverflowError, "cannot fit 'int' into an index-sized integer"
         ):
             () * (-sys.maxsize - 2)
+
+    @make_dynamo_test
+    def test_sequence_repeat_index_overflow_names_type(self):
+        msg = "cannot fit 'IndexOverflow' into an index-sized integer"
+        with self.assertRaisesRegex(OverflowError, msg):
+            [1] * IndexOverflow()
+        with self.assertRaisesRegex(OverflowError, msg):
+            IndexOverflow() * (1,)
+        values = [1]
+        with self.assertRaisesRegex(OverflowError, msg):
+            values *= IndexOverflow()
+
+    @make_dynamo_test
+    def test_sequence_repeat_index_returns_non_int(self):
+        if sys.version_info >= (3, 15):
+            msg = r"IndexReturnsStr\.__index__\(\) must return an int, not str"
+        else:
+            msg = r"__index__ returned non-int \(type str\)"
+        with self.assertRaisesRegex(TypeError, msg):
+            [1] * IndexReturnsStr()
+        values = [1]
+        with self.assertRaisesRegex(TypeError, msg):
+            values *= IndexReturnsStr()
+
+    @make_dynamo_test
+    def test_sequence_repeat_int_subclass_skips_index(self):
+        self.assertEqual([1, 2] * IntWithIndex(2), [1, 2, 1, 2])
+        self.assertEqual(IntWithIndex(2) * (1,), (1, 1))
+        values = [1]
+        values *= IntWithIndex(2)
+        self.assertEqual(values, [1, 1])
 
     @make_dynamo_test
     def test_list_mul_one_returns_new_list(self):
