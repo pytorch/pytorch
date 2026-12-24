@@ -3625,8 +3625,7 @@ def iter_contains(
     search: VariableTracker,
     tx: InstructionTranslatorBase,
 ) -> VariableTracker:
-    from .variables import ConstantVariable
-    from .variables.dicts import _contains_nan
+    from .variables import ConstantVariable, FrozenDictVariable
     from .variables.object_protocol import generic_richcompare_bool
 
     items = list(items)
@@ -3637,13 +3636,12 @@ def iter_contains(
     # or raise), so fall through to the per-element richcompare loop otherwise.
     if search.is_python_constant() and all(x.is_python_constant() for x in items):
         search_val = search.as_python_constant()
-        if not (tx.output.frozendict_members and _contains_nan(search_val)):
-            found_const = any(
-                x.as_python_constant() is search_val
-                or x.as_python_constant() == search_val
-                for x in items
-            )
-            return ConstantVariable.create(found_const)
+        FrozenDictVariable.guard_nan_search(tx, items, search, search_val)
+        found_const = any(
+            x.as_python_constant() is search_val or x.as_python_constant() == search_val
+            for x in items
+        )
+        return ConstantVariable.create(found_const)
     found: VariableTracker | None = None
     for x in items:
         check = generic_richcompare_bool(tx, x, search, "__eq__")

@@ -2304,7 +2304,10 @@ def generic_richcompare_bool(
     if op not in ("__eq__", "__ne__"):
         raise AssertionError(f"generic_richcompare_bool only supports eq/ne, got {op}")
     members = tx.output.frozendict_members
-    if members and ((v.source or v) in members or (w.source or w) in members):
+    frozen_member = members and (
+        (v.source or v) in members or (w.source or w) in members
+    )
+    if frozen_member:
         from .dicts import _guard_nan_key
 
         _guard_nan_key(v)
@@ -2314,10 +2317,18 @@ def generic_richcompare_bool(
         v, w = v.realize(), w.realize()
         if v is not w and (v.is_tensor() or w.is_tensor()):
             variables.FrozenDictVariable.unsupported("frozendict tensor comparison")
+        # SymNode equality can return False before trying the reflected method.
+        if isinstance(v, variables.SymNodeVariable) and isinstance(
+            w, variables.UserDefinedVariable
+        ):
+            variables.FrozenDictVariable.unsupported("symbolic value comparison")
     identity = vt_identity_compare(v, w)
     if identity is not None and identity.as_python_constant():
         return ConstantVariable.create(op == "__eq__")
     result = generic_richcompare(tx, v, w, op)
+    # A reflected __eq__ can return a tensor even for two non-tensor operands.
+    if frozen_member and result.is_tensor():
+        variables.FrozenDictVariable.unsupported("frozendict tensor comparison")
     symbolic = result.is_tensor() or result.is_symnode_like()
     if symbolic and not result.is_python_constant():
         return result
