@@ -2,6 +2,7 @@
 
 #include <ATen/ATen.h>
 #include <ATen/FakeTensor.h>
+#include <ATen/SavedTensorHooks.h>
 #include <ATen/SparseCsrTensorImpl.h>
 #include <ATen/SparseTensorImpl.h>
 #include <ATen/ThreadLocalState.h>
@@ -617,6 +618,33 @@ TEST(TestNative, InKernelInvocationReportsMetaDevice) {
       },
       c10::Error);
   EXPECT_FALSE(c10::impl::FakeTensorModeTLS::in_kernel_invocation());
+}
+
+TEST(TestNative, DefaultSavedTensorHooksOnWorker) {
+  const at::ThreadLocalState defaults;
+  std::thread worker([&] {
+    using Hooks = at::SavedTensorDefaultHooks;
+    auto check_guard = [&](const char* state) {
+      SCOPED_TRACE(state);
+      const auto error = Hooks::get_disabled_error_message();
+      const bool tracing = Hooks::get_tls_state().is_tracing;
+      {
+        at::ThreadLocalStateGuard guard(defaults);
+        EXPECT_TRUE(Hooks::is_enabled());
+        EXPECT_FALSE(Hooks::get_tls_state().is_tracing);
+      }
+      EXPECT_EQ(Hooks::get_disabled_error_message(), error);
+      EXPECT_EQ(Hooks::get_tls_state().is_tracing, tracing);
+    };
+
+    Hooks::disable("worker");
+    check_guard("disabled only");
+    Hooks::set_tracing(true);
+    check_guard("disabled and tracing");
+    Hooks::enable();
+    check_guard("tracing only");
+  });
+  worker.join();
 }
 
 TEST(TestNative, NativeTestGPU) {
