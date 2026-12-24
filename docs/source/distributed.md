@@ -951,6 +951,19 @@ Please refer to the [profiler documentation](https://pytorch.org/docs/main/profi
 ```{eval-rst}
 .. autofunction:: torch.distributed.distributed_c10d.record_comm
 ```
+### Autograd and distributed collectives
+
+The collectives exposed by `torch.distributed` provide communication primitives between processes. They should not be assumed to automatically propagate gradients through arbitrary collective operations.
+
+For distributed model training, choose an API that explicitly supports the required autograd semantics:
+
+- **DistributedDataParallel (DDP):** synchronizes gradients across model replicas during distributed training.
+- **DTensor:** provides distributed tensor abstractions and supports distributed operations with defined semantics.
+- **Custom autograd functions:** may be appropriate when implementing a specialized collective with a deliberately defined backward operation.
+
+Do not assume that replacing a regular `torch.distributed` collective with an API from `torch.distributed.nn` is the recommended migration path. Consult the current API documentation and deprecation guidance before selecting an alternative.
+
+The forward and backward semantics of a distributed operation must be understood independently. A communication operation that produces the expected forward values does not necessarily implement the gradient behavior required by a training algorithm.
 
 ## Hooks
 
