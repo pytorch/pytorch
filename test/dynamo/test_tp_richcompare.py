@@ -185,7 +185,7 @@ class TpRichcompareTests(torch._dynamo.test_case.TestCase):
         self._assert_all_cmp_equals(1, "1", error_ops=self._ORDERING_OPS)
 
     # =====================================================================
-    # List / Tuple comparison (BaseListVariable)
+    # List / Tuple comparison
     # =====================================================================
 
     def test_list_cmp(self):

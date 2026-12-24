@@ -37,7 +37,7 @@ from typing import Any, cast, NoReturn, TYPE_CHECKING, TypeGuard
 import torch._C
 import torch._numpy as tnp
 import torch.utils._pytree as pytree
-from torch._dynamo.variables.lists import TupleVariable
+from torch._dynamo.variables.tuples import TupleVariable
 from torch._guards import ReconstructionStatus, Source
 
 from .. import config, graph_break_hints, trace_rules, variables
