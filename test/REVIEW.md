@@ -183,10 +183,12 @@ with the reason for the change; an undocumented reduction is a finding.
 
 ## Rule 7: Requirements for `tools/linter/adapters/test_linter_allowlist.json`
 
-`tools/linter/adapters/test_linter_allowlist.json` is the list of test files
-that do not yet meet these rules. A test-refactoring PR should delete the
-corresponding entries from this file (advisory rather than mandatory,
-because one file may be refactored across several PRs).
+`tools/linter/adapters/test_linter_allowlist.json` lists the test files exempt
+from these rules in two sections: `refactor_required` (files that do not yet
+meet the rules) and `refactor_exempt` (files that will intentionally never be
+migrated). A test-refactoring PR should drop the corresponding entry from
+`refactor_required` (advisory rather than mandatory, because one file may be
+refactored across several PRs).
 
 ## Before approving
 
