@@ -2659,8 +2659,9 @@ class TritonOverrides(OpOverrides):
     # pyrefly: ignore [bad-override]
     def log(x):
         if config.eager_numerics.use_pytorch_libdevice or utils.is_strict_cuda_triton():
-            # Strict numerics should use the backend math library entry point.
-            # On ROCm this maps to OCML and avoids Triton's generic log lowering.
+            # Use the backend math library entry point, as eager does. On ROCm
+            # (use_pytorch_libdevice only) this maps to OCML and avoids Triton's
+            # generic log lowering.
             return f"libdevice.log({x})"
         return f"tl_math.log({x})"
 
@@ -2779,8 +2780,6 @@ class TritonKernelOverrides(TritonOverrides):
     def _setup_libdevice_routing(cls):
         """Set up routing to libdevice implementations for fp64 inputs."""
 
-        from torch._inductor.codegen.common import OpDecompositions
-
         for fn_name in torch._inductor.utils.op_requires_libdevice_fp64:
             if not hasattr(cls, fn_name):
                 raise AssertionError(f"missing method {fn_name} on {cls}")
@@ -2816,12 +2815,8 @@ class TritonKernelOverrides(TritonOverrides):
 
     @staticmethod
     def log_ndtr(x):
-        if utils.is_strict_cuda_triton() and triton_arg_dtype(x) in (
-            torch.float32,
-            torch.float64,
-        ):
-            return f"triton_helpers.aten_log_ndtr({x})"
-        return cast(Any, TritonOverrides).log_ndtr(x)
+        # Only the strict float32/float64 log_ndtr lowering emits ops.log_ndtr.
+        return f"triton_helpers.aten_log_ndtr({x})"
 
     @staticmethod
     def _cyl_bessel_i(order, x):
@@ -2831,13 +2826,16 @@ class TritonKernelOverrides(TritonOverrides):
             torch.float32,
             torch.float64,
         ):
-            dtype = torch.float64 if dtype == torch.float64 else torch.float32
+            compute_dtype = torch.float64 if dtype == torch.float64 else torch.float32
             strict = (
                 OpDecompositions._strict_i1_impl
                 if order
                 else OpDecompositions._strict_i0
             )
-            return strict(ops.to_dtype(x, dtype), dtype=dtype).value
+            result = strict(ops.to_dtype(x, compute_dtype), dtype=compute_dtype).value
+            if dtype != compute_dtype:
+                result = ops.to_dtype(result, cast(torch.dtype, dtype))
+            return result
         return _triton_cyl_bessel_i(order, x)
 
     @staticmethod
@@ -2854,7 +2852,8 @@ class TritonKernelOverrides(TritonOverrides):
             torch.float32,
             torch.float64,
         ):
-            # CUDA's modified i0 leaves the final FP64 recurrence unfused.
+            # Matches the compiled jiterator kernel, which leaves the final FP64
+            # recurrence step unfused.
             return OpDecompositions._strict_i0(
                 x, cast(torch.dtype, dtype), fuse_final=dtype != torch.float64
             ).value
