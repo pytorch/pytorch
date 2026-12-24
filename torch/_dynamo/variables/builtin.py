@@ -2288,6 +2288,17 @@ class BuiltinVariable(TypeVariable):
                 return default
             raise_value_error(tx, f"{name}() iterable argument is empty")
 
+        # Tensor minimum/maximum are elementwise and do not select an input object.
+        members = tx.output.frozendict_members
+        if (
+            members
+            and len(items) > 1
+            and any(
+                (item.source or item) in members and item.is_tensor() for item in items
+            )
+        ):
+            variables.FrozenDictVariable.unsupported("frozendict tensor comparison")
+
         if key is not None or not all(
             i.is_tensor() or isinstance(i, (SymNodeVariable, ConstantVariable))
             for i in items

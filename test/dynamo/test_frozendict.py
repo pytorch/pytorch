@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 
 import operator
+import types
 import unittest
 
 import torch
@@ -28,11 +29,13 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertIs(type(result), frozendict)
         self.assertEqual(list(result.items()), list(expected))
 
-    def assert_fallback(self, fn, *args):
+    def assert_fallback(self, fn, *args, reason=None):
         with self.assertRaisesRegex(
             torch._dynamo.exc.Unsupported, "Unsupported frozendict operation"
-        ):
+        ) as error:
             torch.compile(fn, backend="eager", fullgraph=True)(*args)
+        if reason is not None:
+            self.assertIn(f"Developer debug context: {reason}", str(error.exception))
         result = torch.compile(fn, backend="eager")(*args)
         self.assertEqual(result, fn(*args))
         return result
@@ -55,6 +58,28 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             self.assertIs(found, present)
             if probe is x:
                 self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("op", [min, max], name_fn=lambda op: op.__name__)
+    def test_tensor_min_max(self, op):
+        def fn(x, y):
+            d = frozendict(a=x, b=y)
+            try:
+                return op(d["a"], d["b"]) + 1
+            except RuntimeError:
+                return x - 1
+
+        self.assert_fallback(
+            fn, torch.ones(2), torch.zeros(2), reason="frozendict tensor comparison"
+        )
+
+    def test_proxy_method(self):
+        def fn(x):
+            try:
+                types.MappingProxyType(frozendict(a=x)).get("a", default=0)
+            except TypeError as e:
+                return x + 1, e.args
+
+        self.assert_fallback(fn, torch.ones(1), reason="frozendict proxy method")
 
     def test_member_global_alias(self):
         global _frozen_tensor
@@ -94,8 +119,12 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
         x = torch.ones(1)
         self.assertIs(type(fn(x)), make)
-        with unittest.mock.patch("builtins.frozendict", dict):
-            self.assert_frozen_items(fn(x), [("a", x + 1)])
+        with (
+            unittest.mock.patch("builtins.frozendict", dict),
+            unittest.mock.patch.dict(globals(), frozendict=dict),
+        ):
+            result = fn(x)
+        self.assert_frozen_items(result, [("a", x + 1)])
         self.assertEqual(counter.frame_count, 1)
 
     def test_missing_key(self):
@@ -152,7 +181,9 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             except (TypeError, NotImplementedError):
                 return None
 
-        result = self.assert_fallback(fn, torch.ones(1))
+        result = self.assert_fallback(
+            fn, torch.ones(1), reason="frozen dict.fromkeys result"
+        )
         self.assertIs(type(result), frozendict)
         self.assertEqual(list(result), ["b", "a"])
         self.assertIs(result["b"], result["a"])
@@ -181,7 +212,9 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
                 return x - 1
 
         get = partial(frozendict.get, Placeholder, "a")
-        self.assert_fallback(fn, torch.ones(1), get)
+        self.assert_fallback(
+            fn, torch.ones(1), get, reason="partial of frozendict descriptor"
+        )
 
     @parametrize("factory", ["direct", "call", "partial", "wrapped"])
     def test_duplicate_proxy_keyword(self, factory):

@@ -1930,6 +1930,9 @@ class MappingProxyVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if isinstance(self.dv_dict, FrozenDictVariable):
+            # Proxy methods validate their own arguments before delegation.
+            FrozenDictVariable.unsupported("frozendict proxy method")
         return self.dv_dict.call_method(tx, name, args, kwargs)
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
