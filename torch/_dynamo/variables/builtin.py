@@ -3537,9 +3537,7 @@ class DictBuiltinVariable(TypeVariable):
             [user_cls, *args],
             kwargs,
         )
-        if isinstance(result, variables.FrozenDictVariable) and not isinstance(
-            user_cls, FrozenDictBuiltinVariable
-        ):
+        if isinstance(result, variables.FrozenDictVariable):
             variables.FrozenDictVariable.unsupported("frozen dict.fromkeys result")
         return result
 
@@ -3564,24 +3562,8 @@ class FrozenDictBuiltinVariable(TypeVariable):
     ) -> VariableTracker:
         no_keywords(tx, "frozendict.fromkeys", kwargs)
         check_positional(tx, "fromkeys", len(args), 1, 2)
-        keys = args[0].realize()
-        if type(keys) is DictKeysVariable:
-            keys = keys.dv_dict
-        if type(keys) is ConstDictVariable:
-            items = variables.FrozenDictVariable.snapshot_items(tx, keys)
-            keys = TupleVariable([key.vt for key in items])
-        elif type(keys) is ListVariable or type(keys) is TupleVariable:
-            for key in keys.items:
-                variables.FrozenDictVariable.check_key(key)
-        elif not isinstance(keys, variables.FrozenDictVariable) and not (
-            isinstance(keys, ConstantVariable)
-            and type(keys.value) is str
-            # CPython allocates fresh one-character strings outside Latin-1.
-            and all(ord(c) < 256 for c in keys.value)
-        ):
-            variables.FrozenDictVariable.unsupported("frozendict.fromkeys iterable")
-
-        return DictBuiltinVariable.call_custom_dict_fromkeys(tx, self, keys, *args[1:])
+        value = args[1] if len(args) == 2 else ConstantVariable.create(None)
+        return variables.FrozenDictVariable.fromkeys(tx, args[0], value)
 
     tp_methods = {"fromkeys": Method(fromkeys)}
 
