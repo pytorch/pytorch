@@ -18,6 +18,7 @@ from .schemas import MutationType
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from typing import Self
 
     from .schemas import SubclassMeta, ViewAndMutationMeta
 
@@ -277,6 +278,26 @@ class SegmentLayout(Generic[S]):
         self.check_len(seq)
         return seq[self[seg].single_index()]
 
+    def strip_prefix(self, seg: S) -> Self:
+        self._validate_segment_type(seg)
+        if not self._segments or self._segments[0] is not seg:
+            raise ValueError(
+                f"{seg} is not the leading segment of {type(self).__name__} "
+                f"(segments={self._segments!r})"
+            )
+        return type(self)([(s, len(self._slices[s])) for s in self._segments[1:]])
+
+    def without(self, seg: S) -> Self:
+        self._validate_segment_type(seg)
+        if seg not in self._slices:
+            present = [s.value for s in self._segments]
+            raise SegmentNotInLayoutError(
+                f"Segment {seg.value!r} is not in {type(self).__name__} (present: {present})"
+            )
+        return type(self)(
+            [(s, len(self._slices[s])) for s in self._segments if s is not seg]
+        )
+
     def __eq__(self, other: object) -> bool:
         if type(self) is not type(other) or not isinstance(other, SegmentLayout):
             return NotImplemented
@@ -331,6 +352,14 @@ class ForwardOutputLayout(SegmentLayout[FwOut]):
 
     def saved_tensors(self) -> SegmentSlice[FwOut]:
         return self.contiguous_span(FwOut.SAVED_TENSORS_VC, FwOut.SAVED_TENSORS_NO_VC)
+
+    def saved_outputs(self) -> SegmentSlice[FwOut]:
+        return self.contiguous_span(
+            FwOut.SAVED_TENSORS_VC,
+            FwOut.SAVED_TENSORS_NO_VC,
+            FwOut.SAVED_OPAQUE,
+            FwOut.SAVED_SYMINTS,
+        )
 
 
 class BackwardInputLayout(SegmentLayout[BwIn]):

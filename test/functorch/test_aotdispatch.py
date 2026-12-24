@@ -16594,9 +16594,6 @@ FAILING_CACHE_TESTS = (
     "test_backward_mutation_data",  # Custom Autograd Function
     # "test_backward_mutation_metadata",  # Custom Autograd Function
     "test_input_output_aliase_custom_autograd_function",
-    # Not a bypass: effect tokens fail under the cache, even without aliased
-    # inputs.
-    "test_input_mutation_aliases_other_input_effect_tokens",
 )
 
 
