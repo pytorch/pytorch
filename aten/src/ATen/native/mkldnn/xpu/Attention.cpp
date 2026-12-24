@@ -704,11 +704,16 @@ _scaled_dot_product_flash_attention_xpu_quantized(
   // the CUDA FA3 quantized op.
   const std::vector<int64_t> output_shape = {
       batch_size, num_head_q, seq_len_q, head_dim_v};
-  at::Tensor output =
-      at::empty(output_shape, query.options().dtype(at::kBFloat16));
+  at::Tensor output;
+  alloc_with_matching_layout(query, output, output_shape, at::kBFloat16);
 
-  // logsumexp is only needed by backward, which FP8 does not support.
-  at::Tensor logsumexp, debug_attn_mask;
+  // logsumexp is only needed by backward, which FP8 does not support. Return
+  // defined zero-sized tensors to align with meta/FA3 and vmap batch rules
+  // without allocating memory.
+  at::Tensor logsumexp =
+      at::empty({batch_size, num_head_q, 0}, query.options().dtype(at::kFloat));
+  at::Tensor debug_attn_mask =
+      at::empty({0}, query.options().dtype(at::kBFloat16));
   // dropout is rejected above.
   auto philox_seed = at::empty({}, at::dtype(at::kLong));
   auto philox_offset = at::empty({}, at::dtype(at::kLong));

@@ -135,21 +135,6 @@ struct SDPALogicalParams {
     if (at::native::onednn::is_broadcast(reshaped_value)) {
       at::native::onednn::undo_broadcast(reshaped_value);
     }
-    if (q_descale_.has_value()) {
-      if (at::native::onednn::is_broadcast(reshaped_q_descale)) {
-        at::native::onednn::undo_broadcast(reshaped_q_descale);
-      }
-    }
-    if (k_descale_.has_value()) {
-      if (at::native::onednn::is_broadcast(reshaped_k_descale)) {
-        at::native::onednn::undo_broadcast(reshaped_k_descale);
-      }
-    }
-    if (v_descale_.has_value()) {
-      if (at::native::onednn::is_broadcast(reshaped_v_descale)) {
-        at::native::onednn::undo_broadcast(reshaped_v_descale);
-      }
-    }
     if (attn_mask_.has_value() &&
         at::native::onednn::is_broadcast(reshaped_attn_mask)) {
       at::native::onednn::undo_broadcast(reshaped_attn_mask);
@@ -1209,6 +1194,8 @@ void sdpa(
   std::optional<Tensor> k_descale_aligned = std::nullopt;
   std::optional<Tensor> v_descale_aligned = std::nullopt;
   if (q_descale.has_value()) {
+    // oneDNN GPU SDPA indexes Q/K/V descales densely without reading strides,
+    // so ensure they are contiguous before 64-byte alignment checks.
     at::Tensor q_descale_grouped = q_descale.value();
     if (num_head_q != num_head_kv) {
       // oneDNN GQA expects one q scale per query head
@@ -1216,10 +1203,14 @@ void sdpa(
       q_descale_grouped = q_descale_grouped.unsqueeze(-1)
                               .expand({batch_size, num_head_kv, group_size})
                               .contiguous();
+    } else {
+      q_descale_grouped = q_descale_grouped.contiguous();
     }
     q_descale_aligned = ensure_alignment_for_sdpa(q_descale_grouped);
-    k_descale_aligned = ensure_alignment_for_sdpa(k_descale.value());
-    v_descale_aligned = ensure_alignment_for_sdpa(v_descale.value());
+    k_descale_aligned =
+        ensure_alignment_for_sdpa(k_descale.value().contiguous());
+    v_descale_aligned =
+        ensure_alignment_for_sdpa(v_descale.value().contiguous());
   }
 
   const auto get_tril_mask = [&]() {
@@ -1308,7 +1299,6 @@ void sdpa(
   }
   ADD_INPUT(value_aligned);
 
-  std::optional<at::Tensor> p_scale;
   if (q_descale.has_value()) {
     ADD_INPUT((*q_descale_aligned));
     ADD_INPUT((*k_descale_aligned));
