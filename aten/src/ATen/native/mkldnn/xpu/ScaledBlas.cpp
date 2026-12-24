@@ -524,8 +524,7 @@ Tensor& _scaled_mm_out_xpu(
   Tensor scale_a_internal = scale_a;
   Tensor scale_b_internal = scale_b;
 
-  if (scaling_choice_a == ScalingType::BlockWise128x128 ||
-      scaling_choice_a == ScalingType::BlockWise1x128 ||
+  if (scaling_choice_a == ScalingType::BlockWise1x128 ||
       scaling_choice_a == ScalingType::BlockWise1x32 ||
       scaling_choice_a == ScalingType::BlockWise1x16) {
     scale_a_internal = scale_a.is_contiguous() ? scale_a : scale_a.contiguous();
