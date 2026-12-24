@@ -1576,7 +1576,7 @@ def get_kernel_metadata(
                 if layout is None:
                     return ""
                 shape_annotation = f"{stringify_shape(layout.size)}"
-                stride_annotation = f"{stringify_shape(layout.stride)}"
+                stride_annotation = f"{stringify_shape(layout.stride_hint())}"
                 # Under compile-on-one-rank, render the bare device type so this kernel
                 # provenance comment is byte-identical across ranks.
                 from torch.fx.experimental.proxy_tensor import _coor_enabled
@@ -4452,7 +4452,7 @@ def is_dynamic(*args: object) -> bool:
             t, (ir.TensorBox, ir.StorageBox, ir.BaseView, ir.ComputedBuffer, ir.Buffer)
         ):
             if has_free_symbols(t.maybe_get_size() or ()) or has_free_symbols(
-                t.maybe_get_stride() or ()
+                t.maybe_get_stride_hint() or ()
             ):
                 return True
         elif not isinstance(t, ir.IRNode):
@@ -6239,9 +6239,11 @@ def forwarded_cuda_compile_options() -> list[str]:
     """CUDA Triton compile options forwarded from kernel configs.
 
     ``ctas_per_cga`` is also set by Meta autoWS 2CTA templates, so it must be
-    forwarded even when TLX is off.
+    forwarded even when TLX is off. ``maxnreg`` lets template kernel_options
+    cap registers, as a user triton.Config can. Templates forward these keys on
+    every device; backends without the option drop it in ``parse_options``.
     """
-    return list(dict.fromkeys(["ctas_per_cga", *tlx_only_cuda_options()]))
+    return list(dict.fromkeys(["ctas_per_cga", "maxnreg", *tlx_only_cuda_options()]))
 
 
 def tlx_only_hip_options() -> list[str]:
