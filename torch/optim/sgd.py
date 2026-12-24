@@ -497,6 +497,32 @@ def _fused_sgd(
         return
     if has_sparse_grad:
         raise RuntimeError("`_fused_sgd` does not support sparse gradients")
+    no_momentum_buffer = momentum == 0
+    has_buffer = [t is not None for t in momentum_buffer_list]
+    if not no_momentum_buffer and any(has_buffer) and not all(has_buffer):
+        # Some params have no momentum buffer yet, e.g. because they got their
+        # first grad after the first step. Like the for-loop and foreach
+        # implementations, give those a first step of their own.
+        for with_buffer in (False, True):
+            idx = [i for i, h in enumerate(has_buffer) if h == with_buffer]
+            bufs = [momentum_buffer_list[i] for i in idx]
+            _fused_sgd(
+                [params[i] for i in idx],
+                [grads[i] for i in idx],
+                bufs,
+                grad_scale,
+                found_inf,
+                weight_decay=weight_decay,
+                momentum=momentum,
+                lr=lr,
+                dampening=dampening,
+                nesterov=nesterov,
+                maximize=maximize,
+                has_sparse_grad=has_sparse_grad,
+            )
+            for i, buf in zip(idx, bufs, strict=True):
+                momentum_buffer_list[i] = buf
+        return
     grad_scale_dict: DeviceDict = (
         {grad_scale.device: grad_scale} if grad_scale is not None else {}
     )
@@ -504,7 +530,6 @@ def _fused_sgd(
         {found_inf.device: found_inf} if found_inf is not None else {}
     )
 
-    no_momentum_buffer = momentum == 0
     is_first_step = (
         all(t is None for t in momentum_buffer_list) and not no_momentum_buffer
     )
