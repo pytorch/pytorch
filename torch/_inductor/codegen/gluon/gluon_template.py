@@ -58,6 +58,8 @@ def _get_gluon_template_kernel_class():
                 var = self.tma_store_vars.get(name)
                 if var is None:
                     return self._inner.store(name, index, value, mode)
+                if mode not in (None, "tma"):
+                    raise AssertionError(f"unexpected store mode {mode} for {name}")
                 V.kernel.store_buffer_names.add(name)
                 V.kernel.cse.store_cache[name] = value
                 dtype = triton_type(V.graph.get_dtype(name))
@@ -278,7 +280,6 @@ class GluonTemplate(KernelTemplate):
         existing = self.all_templates.get(name)
         if existing is not None and existing.src_hash != self.src_hash:
             raise AssertionError(f"duplicate template name: {name}")
-        GluonTemplate.all_templates[name] = self
         self.debug = debug
 
         self._triton_template = _get_gluon_triton_template_class()(
@@ -290,6 +291,7 @@ class GluonTemplate(KernelTemplate):
         )
         # Override the kernel_type for this specific instance
         self._triton_template.kernel_type = _get_gluon_template_kernel_class()
+        GluonTemplate.all_templates[name] = self
 
     @property
     def uid(self) -> str:

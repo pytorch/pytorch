@@ -3,6 +3,8 @@ import logging
 from dataclasses import asdict, dataclass
 from typing import Any, cast
 
+import sympy
+
 import torch
 from torch._dynamo.utils import counters
 from torch._inductor.codegen.cutedsl.cutedsl_template import CuteDSLTemplate
@@ -341,6 +343,8 @@ def get_flydsl_grouped_mm_template_kwargs(
 def has_grouped_mm_triton_support(device: torch.device | None = None) -> bool:
     if not torch.cuda.is_available():
         return False
+    if device is not None and device.type != "cuda":
+        return False
     if torch.version.hip:
         # The grouped GEMM Triton template is supported on ROCm too. ATen
         # remains a separate autotune choice when fallback kernels are enabled.
@@ -508,8 +512,12 @@ def can_use_gluon_kernel(
     if not torch.cuda.is_available() or torch.version.hip:
         return False
 
+    device = mat_a.get_device()
+    if device is None or device.type != "cuda":
+        return False
+
     # Check for Blackwell GPU (SM 10.0 or 10.3)
-    major, minor = torch.cuda.get_device_capability(mat_a.get_device())
+    major, minor = torch.cuda.get_device_capability(device)
     if not (major == 10 and minor in [0, 3]):
         return False
 
@@ -532,16 +540,29 @@ def can_use_gluon_kernel(
     elif offs is not None:
         return False
 
-    # tcgen05 reads fp32 (tf32) operands from shared memory only K-major.
+    # tcgen05 computes fp32 as tf32, and reads such operands from shared memory
+    # only K-major.
     a_is_k_major = mat_a.get_stride()[-1] == 1
     b_is_k_major = mat_b.get_stride()[-2] == 1
-    if mat_a.get_dtype() == torch.float32 and not (a_is_k_major and b_is_k_major):
+    allow_tf32 = torch.backends.cuda.matmul.fp32_precision == "tf32"
+    if mat_a.get_dtype() == torch.float32 and not (
+        allow_tf32 and a_is_k_major and b_is_k_major
+    ):
         return False
 
     # Gluon descriptor shapes are int32, and it has no pointer-load fallback.
-    return _descriptor_shapes_fit_in_int32(
-        [mat_a.get_size(), mat_b.get_size()], add_guards=True
-    )
+    a_size, b_size = mat_a.get_size(), mat_b.get_size()
+    if not _descriptor_shapes_fit_in_int32([a_size, b_size], add_guards=True):
+        return False
+
+    # Ragged descriptors address at most 2**30 rows (triton/tools/ragged_tma.py).
+    if len(a_size) == 2 and len(b_size) == 3:
+        ragged_rows = a_size[0]
+    elif len(a_size) == 2 and not a_is_k_major and not b_is_k_major:
+        ragged_rows = a_size[1]
+    else:
+        return True
+    return bool(V.graph.sizevars.guard_or_false(sympy.Le(ragged_rows, 1 << 30)))
 
 
 def create_offsets(offs_box, m1_is_2d, m2_is_2d, m, n, k, alignment):
@@ -800,7 +821,12 @@ def _tuned_grouped_mm_common(
             "A_IS_K_MAJOR": a_is_k_major,
             "B_IS_K_MAJOR": b_is_k_major,
         }
-        can_use_tma_store = can_use_tma(output_layout=layout)
+        # TMA needs 16-byte aligned group offsets along C's innermost dimension.
+        # Eager always requires the same only for bf16.
+        n_is_varying = b_is_2d and not a_is_2d
+        can_use_tma_store = can_use_tma(output_layout=layout) and (
+            not n_is_varying or mat_a.get_dtype() == torch.bfloat16
+        )
         # Lazy compile launches without a cluster.
         lazy_cpp_wrapper = (
             V.graph.cpp_wrapper
