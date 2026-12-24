@@ -179,7 +179,6 @@ from .source import (
     DataclassFieldsSource,
     DefaultsSource,
     DictGetItemSource,
-    DictKeysSource,
     DictSubclassGetItemSource,
     DynamicScalarSource,
     FlattenScriptObjectSource,
@@ -231,7 +230,6 @@ from .utils import (
     common_constant_types,
     constants_identical,
     dataclass_fields,
-    dict_key_list,
     dict_keys,
     enumerate_items_with_dict_position,
     frozendict_items,
@@ -874,7 +872,6 @@ def _ordered_dict_order(value: object) -> tuple[int, ...] | None:
 # Chained sources whose value is a plain Python function of the base value.
 # Their guard manager is a lambda_manager hung off the base's manager.
 _CHAINED_SOURCE_LAMBDAS: dict[type[Source], Callable[[Any], Any]] = {
-    DictKeysSource: dict_key_list,
     FrozenDictItemsSource: frozendict_items,
     NumpyTensorSource: from_numpy,
     SubclassAttrListSource: lambda x: x.__tensor_flatten__()[0],
