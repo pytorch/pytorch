@@ -117,6 +117,8 @@ def check_codegen(
 
 # xfail by default, set is_skip=True to skip
 test_failures = {
+    # Scalar and empty inputs do not emit a dynamic C++ loop.
+    "test_any_uint8_scalar_and_empty_dynamic_shapes": TestFailure(("cpu",)),
     # histogramdd remains an external ATen call, so it emits no dynamic loop.
     "test_kwargs_dynamic_shapes": TestFailure(("cpu",)),
     #
