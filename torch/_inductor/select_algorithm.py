@@ -4569,11 +4569,7 @@ def create_benchmark_cache_key(
     """Separate timing and prescreen caches by the effective benchmark policy."""
     if benchmark_with_cudagraphs:
         policy = "cudagraph_required"
-    elif (
-        device_type == "cuda"
-        and config.autotune_cudagraph_benchmarking
-        and config.max_autotune
-    ):
+    elif device_type == "cuda" and config.autotune_cudagraph_benchmarking:
         policy = "cudagraph_auto"
     else:
         policy = "eager"

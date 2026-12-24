@@ -698,7 +698,10 @@ inductor_default_autotune_rep = int(
 # and benchmarks graph replay instead of eager kernel launches. This eliminates
 # host-side dispatch overhead from timing measurements, giving results that are
 # representative of CUDA graph replay execution. Useful when the compiled output
-# will run under external CUDA graph capture. Only applies with max_autotune.
+# will run under external CUDA graph capture. Applies to Inductor's CUDA
+# benchmarks in any mode, not only max_autotune. Runtime autotuning of generated
+# and user-defined Triton kernels and the multi-kernel choice use the value each
+# kernel was compiled with, so it can be set per torch.compile(options=...).
 autotune_cudagraph_benchmarking: bool = (
     os.environ.get("TORCHINDUCTOR_AUTOTUNE_CUDAGRAPH_BENCHMARKING") == "1"
 )

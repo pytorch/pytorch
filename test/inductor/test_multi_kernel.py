@@ -99,6 +99,7 @@ def _benchmark_lock_call(events):
             clone_args=lambda *args, **kwargs: (args, kwargs),
             run=lambda *args, **kwargs: events.append(f"run_{index}"),
             device_props=SimpleNamespace(type="cuda"),
+            cudagraph_benchmarking_kwargs=dict,
         )
 
     multi_kernel_call = object.__new__(MultiKernelCall)
@@ -231,6 +232,23 @@ class MultiKernelTestGeneric(TestCase):
                 "lock_exit",
             ],
         )
+
+    def test_benchmark_sub_kernels_uses_each_kernels_cudagraph_setting(self):
+        # The persistent vs non-persistent choice is timed the way each
+        # sub-kernel was compiled to be autotuned.
+        multi_kernel_call = _benchmark_lock_call([])
+        graph_kwargs = {"cudagraph_benchmarking": True, "cudagraph_unroll": 4}
+        multi_kernel_call._kernels[1].cudagraph_benchmarking_kwargs = lambda: (
+            graph_kwargs
+        )
+        with unittest.mock.patch(
+            "torch._inductor.codegen.multi_kernel.benchmarker.benchmark",
+            return_value=1.0,
+        ) as benchmark:
+            multi_kernel_call.benchmark_sub_kernels("arg")
+        first, second = (call.kwargs for call in benchmark.call_args_list)
+        self.assertNotIn("cudagraph_benchmarking", first)
+        self.assertEqual({key: second[key] for key in graph_kwargs}, graph_kwargs)
 
     def test_benchmark_sub_kernels_releases_gpu_lock_on_failure(self):
         events = []

@@ -364,6 +364,8 @@ class InductorMeta(typing.TypedDict, total=False):
     profile_bandwidth_regex: str
     profile_bandwidth_output: str
     profile_bandwidth_with_do_bench_using_profiling: bool
+    autotune_cudagraph_benchmarking: bool
+    autotune_cudagraph_benchmarking_iters: int
     coordinate_descent_tuning: bool
     coordinate_descent_search_radius: int
     coordinate_descent_check_all_directions: bool
