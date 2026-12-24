@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 
 __all__ = [
+    "PARTITIONER_SAVED_COUNTS_META_KEY",
     "FwIn",
     "FwOut",
     "BwIn",
@@ -44,6 +45,8 @@ __all__ = [
     "bw_out_trailing_counts",
 ]
 
+
+PARTITIONER_SAVED_COUNTS_META_KEY = "aot_partitioner_saved_counts"
 
 S = TypeVar("S", bound=Enum)
 T = TypeVar("T")

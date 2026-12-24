@@ -36,6 +36,7 @@ from torch._functorch._aot_autograd.layouts import (
     ForwardOutputLayout,
     FwIn,
     FwOut,
+    PARTITIONER_SAVED_COUNTS_META_KEY,
     raw_returns_layout,
     runtime_fw_out_layout,
     SegmentLayout,
@@ -1681,6 +1682,251 @@ class TestAOTAutogradLayouts(TestCase):
             inf_in.rng_seed_offset(), SegmentSlice((FwIn.RNG_SEED_OFFSET,), 6, 8)
         )
         self.assertEqual(inf_in.total, 8)
+
+    def test_is_builtin_partitioner(self):
+        import functools
+        from unittest.mock import patch
+
+        from torch._functorch._aot_autograd.graph_compile import _is_builtin_partitioner
+        from torch._functorch.partitioners import (
+            default_partition,
+            min_cut_rematerialization_partition,
+        )
+        from torch._inductor import compile_fx, config as inductor_config
+
+        self.assertTrue(_is_builtin_partitioner(default_partition))
+        self.assertTrue(_is_builtin_partitioner(min_cut_rematerialization_partition))
+        self.assertTrue(
+            _is_builtin_partitioner(
+                functools.partial(default_partition, num_fwd_outputs=1)
+            )
+        )
+
+        class CustomPartial(functools.partial):
+            pass
+
+        self.assertFalse(_is_builtin_partitioner(CustomPartial(default_partition)))
+
+        @functools.wraps(compile_fx.partition_fn)
+        def wrapped_compile_fx_partition(*args, **kwargs):
+            return compile_fx.partition_fn(*args, **kwargs)
+
+        self.assertFalse(_is_builtin_partitioner(wrapped_compile_fx_partition))
+        self.assertFalse(_is_builtin_partitioner(lambda gm, inps: (gm, gm)))
+
+        with inductor_config.patch(custom_partitioner_fn=None):
+            self.assertTrue(_is_builtin_partitioner(compile_fx.partition_fn))
+            self.assertTrue(
+                _is_builtin_partitioner(
+                    functools.partial(
+                        compile_fx.partition_fn,
+                        partitioner_fn_override=default_partition,
+                    )
+                )
+            )
+            self.assertFalse(
+                _is_builtin_partitioner(
+                    functools.partial(
+                        compile_fx.partition_fn,
+                        partitioner_fn_override=wrapped_compile_fx_partition,
+                    )
+                )
+            )
+            # Monkeypatching compile_fx.min_cut_rematerialization_partition must
+            # not be mistaken for an unmodified builtin partitioner.
+            with patch.object(
+                compile_fx,
+                "min_cut_rematerialization_partition",
+                wrapped_compile_fx_partition,
+            ):
+                self.assertFalse(_is_builtin_partitioner(compile_fx.partition_fn))
+
+        with inductor_config.patch(custom_partitioner_fn=object()):
+            self.assertFalse(_is_builtin_partitioner(compile_fx.partition_fn))
+
+    def test_partitioner_saved_counts_meta_and_custom_partitioner_fallback(self):
+        from torch._functorch.aot_autograd import aot_function
+        from torch._functorch.partitioners import default_partition
+
+        nop = lambda gm, _: gm  # noqa: E731
+
+        seen_meta: list[object] = []
+
+        def recording_partition(joint_module, joint_inputs, **kwargs):
+            fw_m, bw_m = default_partition(joint_module, joint_inputs, **kwargs)
+            seen_meta.append(fw_m.meta.get(PARTITIONER_SAVED_COUNTS_META_KEY))
+            return fw_m, bw_m
+
+        def custom_no_hint_partition(joint_module, joint_inputs, **kwargs):
+            fw_m, bw_m = default_partition(joint_module, joint_inputs, **kwargs)
+            fw_m.meta.pop(PARTITIONER_SAVED_COUNTS_META_KEY, None)
+            return fw_m, bw_m
+
+        def f(x, y):
+            return (x * y).sin()
+
+        with functorch_config.patch(debug_assert=True):
+            cf = aot_function(f, nop, partition_fn=recording_partition)
+            x = torch.randn(4, 4, requires_grad=True)
+            y = torch.randn(4, 4, requires_grad=True)
+            cf(x, y).sum().backward()
+            self.assertEqual(len(seen_meta), 1)
+            self.assertIsInstance(seen_meta[0], tuple)
+            self.assertEqual(len(seen_meta[0]), 4)
+            self.assertGreater(seen_meta[0][0], 0)
+
+            # Builtin partitioner runs debug_assert cross-check cleanly
+            cf_builtin = aot_function(f, nop, partition_fn=default_partition)
+            xb = x.detach().clone().requires_grad_(True)
+            yb = y.detach().clone().requires_grad_(True)
+            cf_builtin(xb, yb).sum().backward()
+            self.assertEqual(xb.grad, x.grad)
+
+            # Corrupting PARTITIONER_SAVED_COUNTS_META_KEY on a builtin
+            # partitioner raises under debug_assert=True.
+            from torch._functorch._aot_autograd.graph_compile import (
+                _categorize_saved_tensors_for_backward,
+            )
+
+            fw_bad_g = fx.Graph()
+            p0 = fw_bad_g.placeholder("p0")
+            p0.meta["val"] = torch.ones(2)
+            fw_bad_g.output((p0,))
+            fw_bad_mod = fx.GraphModule({}, fw_bad_g)
+            fw_bad_mod.meta[PARTITIONER_SAVED_COUNTS_META_KEY] = (0, 1, 0, 0)
+            bw_empty_g = fx.Graph()
+            bw_empty_g.output(())
+            bw_empty_mod = fx.GraphModule({}, bw_empty_g)
+            bad_meta = _make_meta(num_inputs=1, num_mutated=0, num_outputs=0)
+            with self.assertRaisesRegex(AssertionError, "partitioner saved counts"):
+                _categorize_saved_tensors_for_backward(
+                    fw_bad_mod,
+                    bw_empty_mod,
+                    bad_meta,
+                    bad_meta,
+                    num_inner_fwd_outputs=0,
+                    is_builtin_partitioner=True,
+                )
+
+            # Custom partitioner omitting meta hint works cleanly
+            cf_custom = aot_function(f, nop, partition_fn=custom_no_hint_partition)
+            x2 = x.detach().clone().requires_grad_(True)
+            y2 = y.detach().clone().requires_grad_(True)
+            cf_custom(x2, y2).sum().backward()
+            self.assertEqual(x2.grad, x.grad)
+            self.assertEqual(y2.grad, y.grad)
+
+            # Custom wrapper partitioner that delegates to default_partition and
+            # appends a saved output inherits a stale meta hint, which must not
+            # crash debug_assert or donated saved-tensor hook filtering.
+            def wrapper_mutating_partition(joint_module, joint_inputs, **kwargs):
+                fw_m, bw_m = default_partition(joint_module, joint_inputs, **kwargs)
+                fw_out = next(iter(fw_m.graph.find_nodes(op="output")))
+                extra_out = fw_out.args[0][0]
+                fw_out.args = ((*fw_out.args[0], extra_out),)
+                fw_out.meta.pop("desc", None)
+                bw_phs = list(bw_m.graph.find_nodes(op="placeholder"))
+                with bw_m.graph.inserting_before(bw_phs[-1]):
+                    extra_ph = bw_m.graph.placeholder("extra_unused_saved")
+                    extra_ph.meta["val"] = extra_out.meta["val"]
+                fw_m.recompile()
+                bw_m.recompile()
+                return fw_m, bw_m
+
+            cf_wrap = aot_function(f, nop, partition_fn=wrapper_mutating_partition)
+            x3 = x.detach().clone().requires_grad_(True)
+            y3 = y.detach().clone().requires_grad_(True)
+            cf_wrap(x3, y3).sum().backward()
+            self.assertEqual(x3.grad, x.grad)
+            self.assertEqual(y3.grad, y.grad)
+
+            # Custom wrapper partitioner that changes the saved-value mix while
+            # preserving total saved length (e.g. swapping a saved SymInt for a
+            # donated intermediate tensor) still packs both donated tensors
+            # under saved_tensors_hooks_filtering_mode="donated".
+            seen_fw_graphs: list[fx.GraphModule] = []
+
+            def spy_fw_compiler(gm, example_inputs):
+                seen_fw_graphs.append(gm)
+                return gm
+
+            def mix_swapping_wrapper_partition(joint_module, joint_inputs, **kwargs):
+                fw_m, bw_m = default_partition(joint_module, joint_inputs, **kwargs)
+                fw_out = next(iter(fw_m.graph.find_nodes(op="output")))
+                fw_phs = list(fw_m.graph.find_nodes(op="placeholder"))
+                with fw_m.graph.inserting_before(fw_out):
+                    extra_mid = fw_m.graph.call_function(
+                        torch.ops.aten.add.Tensor, (fw_phs[-1], 1.0)
+                    )
+                    extra_mid.meta["val"] = fw_phs[-1].meta["val"] + 1.0
+                outs = list(fw_out.args[0])
+                sym_idx = next(
+                    i
+                    for i, n in enumerate(outs)
+                    if isinstance(n, fx.Node)
+                    and isinstance(n.meta.get("val"), torch.SymInt)
+                )
+                outs.pop()
+                outs.insert(sym_idx, extra_mid)
+                fw_out.args = (tuple(outs),)
+                fw_out.meta.pop("desc", None)
+                bw_phs = list(bw_m.graph.find_nodes(op="placeholder"))
+                bw_sym_phs = [
+                    n for n in bw_phs if isinstance(n.meta.get("val"), torch.SymInt)
+                ]
+                dropped_sym = bw_sym_phs[-1]
+                bw_first_tangent = next(
+                    n for n in bw_phs if n.name.startswith("tangents_")
+                )
+                with bw_m.graph.inserting_before(bw_first_tangent):
+                    new_bw_ph = bw_m.graph.placeholder(extra_mid.name)
+                    new_bw_ph.meta["val"] = extra_mid.meta["val"]
+                last_bw_ph = list(bw_m.graph.find_nodes(op="placeholder"))[-1]
+                with bw_m.graph.inserting_after(last_bw_ph):
+                    sym_dim = bw_m.graph.call_function(
+                        torch.ops.aten.sym_size.int, (new_bw_ph, 1)
+                    )
+                    sym_dim.meta["val"] = dropped_sym.meta["val"]
+                dropped_sym.replace_all_uses_with(sym_dim)
+                bw_m.graph.erase_node(dropped_sym)
+                fw_m.recompile()
+                bw_m.recompile()
+                return fw_m, bw_m
+
+            def dyn_fn(a, b):
+                return ((a + b).sin()).sum()
+
+            pack_gm = fx.symbolic_trace(lambda t: t.neg())
+            unpack_gm = fx.symbolic_trace(lambda t: t.neg())
+            with (
+                functorch_config.patch(
+                    donated_buffer=True,
+                    saved_tensors_hooks_filtering_mode="donated",
+                ),
+                torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm),
+            ):
+                compiled_swap = torch.compile(
+                    dyn_fn,
+                    backend=aot_autograd(
+                        fw_compiler=spy_fw_compiler,
+                        bw_compiler=nop,
+                        partition_fn=mix_swapping_wrapper_partition,
+                    ),
+                    dynamic=True,
+                )
+                a = torch.randn(4, 5, requires_grad=True)
+                b = torch.randn(4, 5, requires_grad=True)
+                compiled_swap(a, b).backward()
+                self.assertEqual(len(seen_fw_graphs), 1)
+                fw_out_nodes = next(
+                    iter(seen_fw_graphs[0].graph.find_nodes(op="output"))
+                ).args[0]
+                packed_outs = [
+                    n
+                    for n in fw_out_nodes
+                    if isinstance(n, fx.Node) and n.target is torch.ops.aten.neg.default
+                ]
+                self.assertEqual(len(packed_outs), 2)
 
 
 class TestAOTAutogradLayoutsCUDA(TestCase):
