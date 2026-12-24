@@ -3583,7 +3583,7 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
         return sys.version_info >= (3, 12)
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-        from .dicts import _contains_nan, _guard_nan_key
+        from .dicts import _contains_nan
 
         if sys.version_info < (3, 12):
             raise_type_error(tx, "unhashable type: 'slice'")
@@ -3592,7 +3592,10 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
         # Hashing a slice bypasses the component trackers' hash slots. The
         # probe may be hashed before the mapping it will be compared with.
         if _contains_nan(s):
-            VariableTracker.visit(_guard_nan_key, self.items)
+            VariableTracker.visit(
+                lambda item: variables.FrozenDictVariable.guard_nan_hash(tx, item),
+                self.items,
+            )
         try:
             h = hash(s)
         except TypeError as e:
