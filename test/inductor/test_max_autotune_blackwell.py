@@ -4093,8 +4093,10 @@ class TestBlackwellBMMTemplate(TestCase):
                     "max_autotune": True,
                     "max_autotune_gemm_backends": "ATEN,TRITON",
                     "triton.enable_persistent_tma_matmul": True,
-                    "triton.template_reduction_epilogue": True,
-                    "benchmark_template_fusion": True,
+                    # Run the template whenever it is offered.
+                    "test_configs.autotune_choice_name_regex": (
+                        "blackwell_bmm" if offset == 8 else None
+                    ),
                     "compile_threads": 1,
                 }
             ),
@@ -4110,19 +4112,21 @@ class TestBlackwellBMMTemplate(TestCase):
         "Need Blackwell with device-side TMA support in Triton",
     )
     @parametrize("order", ("cat_first", "bmm_first"))
-    @parametrize("lead", (1, 8))
+    # (lead, tail) widths around y: 288-byte cat rows, and 270-byte ones.
+    @parametrize("widths", ((1, 15), (8, 8), (1, 6)))
     def test_tuned_bmm_blackwell_bmm_template_cat_aliased_operand(
-        self, lead: int, order: str
+        self, widths: tuple[int, int], order: str
     ):
         """An operand also written into a cat output at a 2-byte offset would
         fault the template with a misaligned address. Lowered after the cat, the
         operand sits in the cat's view and the template is offered only at a
         16-byte offset; lowered before it, the cat copies the operand instead of
         aliasing it under the template."""
+        lead, tail = widths
         # Small integers keep the bmm and the sum exact.
         x = torch.randint(-1, 2, (4, 256, 128), device=GPU_TYPE).bfloat16()
         w1 = torch.randint(-1, 2, (4, 256, lead), device=GPU_TYPE).bfloat16()
-        w2 = torch.randint(-1, 2, (4, 256, 16 - lead), device=GPU_TYPE).bfloat16()
+        w2 = torch.randint(-1, 2, (4, 256, tail), device=GPU_TYPE).bfloat16()
         b = torch.randint(-1, 2, (4, 128, 128), device=GPU_TYPE).bfloat16()
 
         def fn(x, w1, w2, b):
@@ -4133,7 +4137,7 @@ class TestBlackwellBMMTemplate(TestCase):
             z = torch.bmm(y, b).float().sum(-1)
             return torch.cat([w1, y, w2 * z[..., None].bfloat16()], dim=2), z
 
-        offered_expected = order == "bmm_first" or lead == 8
+        offered_expected = order == "bmm_first" or widths == (8, 8)
         offered, spy = self._offered_bmm_choices()
         with (
             spy,
@@ -4142,8 +4146,6 @@ class TestBlackwellBMMTemplate(TestCase):
                     "max_autotune": True,
                     "max_autotune_gemm_backends": "ATEN,TRITON",
                     "triton.enable_persistent_tma_matmul": True,
-                    "triton.template_reduction_epilogue": True,
-                    "benchmark_template_fusion": True,
                     "compile_threads": 1,
                     # Run the template whenever it is offered.
                     "test_configs.autotune_choice_name_regex": (
