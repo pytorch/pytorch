@@ -147,6 +147,13 @@ __MATH_FUNCTIONS_DECL__ double normcdf(double x) {
   return ::normcdf(x);
 }
 
+__MATH_FUNCTIONS_DECL__ float erfinv(float x) {
+  return ::erfinvf(x);
+}
+__MATH_FUNCTIONS_DECL__ double erfinv(double x) {
+  return ::erfinv(x);
+}
+
 } // namespace c10::cuda::compat
 
 #endif
