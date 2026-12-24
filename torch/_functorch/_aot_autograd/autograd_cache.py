@@ -9,7 +9,6 @@ import collections
 import contextlib
 import dataclasses
 import functools
-import hashlib
 import json
 import logging
 import os
@@ -38,6 +37,8 @@ from torch._dynamo.utils import (
 from torch._functorch import config
 from torch._inductor.codecache import (
     _ident,
+    _qualified_type_name,
+    _TensorMetadataRef,
     add_ephemeral_timeout_increase_for_distributed,
     AOTAUTOGRAD_CACHE_PREFIX,
     BypassFxGraphCache,
@@ -66,7 +67,10 @@ from torch.compiler._cache import (
     CacheArtifactFactory,
     CacheArtifactRecorder,
 )
-from torch.fx.experimental.symbolic_shapes import guarding_hint_or_throw
+from torch.fx.experimental.symbolic_shapes import (
+    guarding_hint_or_throw,
+    GuardOnDataDependentSymNode,
+)
 from torch.fx.node import Node
 from torch.utils._triton import has_triton_package
 
@@ -80,6 +84,11 @@ from .aot_autograd_result import (
     CompiledForward,
     GenericAOTAutogradResult,
     SerializedGraphModule,
+)
+from .input_output_analysis import (
+    _use_storage_overlap_partition_guard,
+    add_input_mutation_storage_overlap_partition_guard,
+    storage_overlap_partition_for_cache_key,
 )
 from .runtime_wrappers import (
     CompilerWrapper,
@@ -148,6 +157,24 @@ def should_use_local_autograd_cache() -> bool:
 
 def should_bundle_autograd_cache() -> bool:
     return config.bundled_autograd_cache or torch._dynamo.config.caching_precompile
+
+
+def check_bundled_output_code(
+    compiled: Callable[..., Any], aot_config: AOTConfig
+) -> None:
+    """Raise unless a compiler returned what make_entry can bundle."""
+    from torch._dynamo.eval_frame import innermost_fn
+
+    if aot_config.cache_info is None or not should_bundle_autograd_cache():
+        return
+    # make_entry reaches the OutputCode through __wrapped__, past AOTAutograd's
+    # wrappers, so a wrapper the compiler put around it would be left out.
+    # aot_autograd() returns a backward under torch._dynamo.disable.
+    if not isinstance(innermost_fn(compiled), OutputCode):
+        raise AssertionError(
+            f"expected OutputCode, got {type(compiled)}: a graph is bundled into "
+            "the AOTAutograd cache only when its compilers return an OutputCode"
+        )
 
 
 def sync_cache_decision_cross_ranks(local_hit: bool) -> bool:
@@ -385,7 +412,6 @@ def check_cacheable(gm: torch.fx.GraphModule) -> None:
     """
     Checks that the graph module only uses supported operators
     """
-    nodes = gm.graph.nodes
     if torch._inductor.config.freezing:
         raise BypassAOTAutogradCache("Cannot cache a graph with freezing enabled")
 
@@ -399,17 +425,11 @@ def check_cacheable(gm: torch.fx.GraphModule) -> None:
         raise BypassAOTAutogradCache(
             "Won't cache a graph with fakify_first_call enabled"
         )
-    for node in nodes:
-        check_node_safe(node)
-
-    # Saved tensors hooks are globally set subgraphs,
-    # that are not used explicitly in the main graph.
-    # They are inlined in aot_autograd graphs.
-    # Subgraphs are only used for caching logic.
-    if hasattr(gm, "saved_tensors_hooks_pack_0"):
-        check_cacheable(gm.saved_tensors_hooks_pack_0)  # type: ignore[arg-type]
-        # We have guarantee of unpack subgraph existence if pack subgraph exists
-        check_cacheable(gm.saved_tensors_hooks_unpack_0)  # type: ignore[arg-type]
+    # Nested GraphModules (HOP bodies, saved tensors hooks) are hashed as code, but
+    # what they call (e.g. an allow_in_graph function) is not, so check them too.
+    for module in _iter_graph_modules(gm):
+        for node in module.graph.nodes:
+            check_node_safe(node)
 
 
 def _get_context_fn_cache_hash(context_fn: Callable[..., Any]) -> str | None:
@@ -558,6 +578,36 @@ def _get_custom_estimator_solver_uuids(
     return runtime_estimator_uuid, solver_uuid
 
 
+def _collect_aliased_input_storage_offsets(
+    example_inputs: Sequence[Any],
+) -> tuple[tuple[tuple[int, int], ...], ...]:
+    from torch.multiprocessing.reductions import StorageWeakRef
+    from torch.utils._python_dispatch import is_traceable_wrapper_subclass
+
+    storage_ref_to_idx: dict[StorageWeakRef, list[int]] = collections.defaultdict(list)
+    for i, inp in enumerate(example_inputs):
+        if (
+            not isinstance(inp, torch.Tensor)
+            or is_traceable_wrapper_subclass(inp)
+            or not torch._C._has_storage(inp)
+        ):
+            continue
+        storage_ref_to_idx[StorageWeakRef(inp.untyped_storage())].append(i)
+
+    aliased_offsets: list[tuple[tuple[int, int], ...]] = []
+    for indices in storage_ref_to_idx.values():
+        if len(indices) <= 1:
+            continue
+        group_offsets = tuple(
+            (idx, offset)
+            for idx in indices
+            if isinstance(offset := example_inputs[idx].storage_offset(), int)
+        )
+        if group_offsets:
+            aliased_offsets.append(group_offsets)
+    return tuple(aliased_offsets)
+
+
 class AOTAutogradCacheDetails(FxGraphHashDetails):
     """
     Object to capture all the details for a dynamo graph module relevant to computing
@@ -651,6 +701,21 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
         # _save_config_ignore) since they're not serializable. We must access the
         # config module directly to get the patched runtime values.
         self.custom_estimator_solver_uuids = _get_custom_estimator_solver_uuids(config)
+        # extract_tensor_metadata_for_cache_key zeroes storage_offset, which is
+        # safe for non-aliased inputs, but AOTSyntheticBaseWrapper bakes concrete
+        # storage offsets into synthetic-base views when inputs share storage.
+        self.aliased_input_storage_offsets = _collect_aliased_input_storage_offsets(
+            example_inputs
+        )
+        # Input aliasing decides whether AOTAutograd builds synthetic bases, so
+        # graphs traced with different input storage overlap must not share an entry.
+        self.input_storage_overlap = storage_overlap_partition_for_cache_key(
+            aot_config, example_inputs
+        )
+        # The killswitch decides whether inputs mutated only in the backward get
+        # synthetic bases, and a hit only re-installs the overlap guard while it
+        # is on.
+        self.storage_overlap_partition_guard = _use_storage_overlap_partition_guard()
         self._init_fx_graph_hash_details(gm, example_inputs, fx_config)
 
     def _record_runtime_state(self, gm: torch.fx.GraphModule) -> None:
@@ -775,43 +840,57 @@ class AOTAutogradCachePickler(FxGraphCachePickler):
         return (_ident, ((dict_without_graph, import_block),))
 
     # [NOTE] Tensor subclass stable hashing for AOT autograd cache
-    # Python's hash() varies with PYTHONHASHSEED, making cache keys unstable
-    # across processes. We use blake2b for cross-process determinism.
-    #
     # EXTENSION POINT: Traceable wrapper subclasses can override cache key
-    # generation by implementing _stable_hash_for_caching(self) -> str.
-    # This method should return a deterministic string that uniquely identifies
-    # the tensor's metadata for caching purposes. See DTensor for an example.
-    #
-    # We can't define a default method on subclasses because there is no abstract
-    # base subclass, and we don't want to pollute torch.Tensor. Instead, we provide
-    # a default implementation here that uses __tensor_flatten__ to recursively
-    # hash inner tensors and metadata.
+    # generation by implementing _stable_hash_for_caching(self) -> str (see
+    # DTensor). Otherwise `_tensor_subclass_cache_payload` reduces outer
+    # metadata, stabilized flatten metadata, and inner tensors through this
+    # pickler directly.
 
-    def _hash_bytes_for_cache(self, data: bytes) -> str:
-        return hashlib.blake2b(data, digest_size=16).hexdigest()
-
-    def _hash_pickled_value_for_cache(self, value: object) -> str:
-        return self._hash_bytes_for_cache(pickle.dumps(value))
-
-    def _stable_hash_for_cache_value(self, obj: object) -> str:
-        """Get a stable hash for an object used inside tensor subclass metadata."""
-        from torch._custom_class_base import CustomClassBase
+    @staticmethod
+    def _is_custom_cached_tensor_subclass(tensor: torch.Tensor) -> bool:
         from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
-        if hasattr(obj, "_stable_hash_for_caching"):
-            return obj._stable_hash_for_caching()
-        if isinstance(obj, torch.Tensor) and is_traceable_wrapper_subclass(obj):
-            return self._default_stable_hash_for_caching(obj)
-        if isinstance(obj, CustomClassBase):
-            # Opaque objects are runtime pass-throughs; only the type matters
-            # for cache key purposes, not the instance identity or value.
-            return self._hash_bytes_for_cache(type(obj).__qualname__.encode())
-        if isinstance(obj, torch.Tensor):
-            return self._hash_pickled_value_for_cache(
-                extract_tensor_metadata_for_cache_key(obj)
+        return hasattr(
+            tensor, "_stable_hash_for_caching"
+        ) or is_traceable_wrapper_subclass(tensor)
+
+    def _reduce_tensor_metadata_ref(
+        self, ref: _TensorMetadataRef
+    ) -> tuple[Callable[..., Any], tuple[Any, ...]]:
+        tensor = ref.tensor
+        if self._is_custom_cached_tensor_subclass(tensor):
+            return self._reduce_tensor_subclass(tensor)
+        return super()._reduce_tensor_metadata_ref(ref)
+
+    def _tensor_subclass_cache_payload(self, tensor: torch.Tensor) -> tuple[Any, ...]:
+        """Return the cache payload for a traceable wrapper subclass; this pickler reduces its SymInts.
+
+        Example:
+            TwoTensor(a=[s0, 4] f32, b=[s0, 4] f32)
+            -> ("torch.testing._internal.two_tensor.TwoTensor", TensorMetadata(outer), None, (("a", a), ("b", b)))
+        """
+        inner_tensor_names, subclass_metadata = tensor.__tensor_flatten__()  # type: ignore[attr-defined]
+        _, (outer_metadata,) = self._reduce_fake_tensor(tensor)
+        # Pass inner tensors raw so plain Python and C++ FakeTensors reduce via
+        # `_reduce_tensor` with identical keys, while nested subclasses hit
+        # `reducer_override` -> `_reduce_tensor_subclass`.
+        inner_items = []
+        for name in inner_tensor_names:
+            inner = getattr(tensor, name)
+            inner_items.append(
+                (
+                    name,
+                    inner
+                    if isinstance(inner, torch.Tensor)
+                    else self._stabilize_tensor_subclass_metadata(inner),
+                )
             )
-        return self._hash_pickled_value_for_cache(obj)
+        return (
+            _qualified_type_name(tensor),
+            outer_metadata,
+            self._stabilize_tensor_subclass_metadata(subclass_metadata),
+            tuple(inner_items),
+        )
 
     def _reduce_tensor_subclass(
         self, tensor: torch.Tensor
@@ -826,24 +905,26 @@ class AOTAutogradCachePickler(FxGraphCachePickler):
                 "For PT2-compatible tensor subclasses, it is recommended to implement "
                 "_stable_hash_for_caching(self) -> str for stable AOT autograd caching."
             )
-            return (_ident, (self._default_stable_hash_for_caching(tensor),))
+            return (_ident, (self._tensor_subclass_cache_payload(tensor),))
         return self._reduce_tensor(tensor)
-
-    def _collect_inner_tensor_hashes(
-        self, tensor: torch.Tensor, inner_tensor_names: Sequence[str]
-    ) -> dict[str, str]:
-        inner_hashes = {}
-        for name in inner_tensor_names:
-            inner_hashes[name] = self._stable_hash_for_cache_value(
-                getattr(tensor, name)
-            )
-        return inner_hashes
 
     def _stabilize_tensor_subclass_metadata(self, obj: Any) -> Any:
         from torch._custom_class_base import CustomClassBase
+        from torch._subclasses.fake_tensor import is_fake
 
         if isinstance(obj, CustomClassBase):
             return type(obj).__qualname__
+        if isinstance(obj, torch.Tensor):
+            # Flatten metadata rebuilds subclass outputs, so key plain dense
+            # real tensors on both metadata and values.
+            if (
+                is_fake(obj)
+                or obj.is_meta
+                or obj.layout != torch.strided
+                or type(obj) is not torch.Tensor
+            ):
+                return obj
+            return (obj, obj.tolist())
         if isinstance(obj, tuple):
             return tuple(self._stabilize_tensor_subclass_metadata(x) for x in obj)
         if isinstance(obj, list):
@@ -870,19 +951,6 @@ class AOTAutogradCachePickler(FxGraphCachePickler):
         if isinstance(obj, weakref.WeakSet):
             return {self._stabilize_tensor_subclass_metadata(x) for x in obj}
         return obj
-
-    def _default_stable_hash_for_caching(self, tensor: torch.Tensor) -> str:
-        """
-        Default stable hash implementation for traceable wrapper subclasses.
-        """
-        inner_tensor_names, subclass_metadata = tensor.__tensor_flatten__()  # type: ignore[attr-defined]
-        cache_payload = (
-            tensor.shape,
-            tensor.requires_grad,
-            self._stabilize_tensor_subclass_metadata(subclass_metadata),
-            self._collect_inner_tensor_hashes(tensor, inner_tensor_names),
-        )
-        return self._hash_pickled_value_for_cache(cache_payload)
 
     def _reduce_aot_config(
         self, aot_config: AOTConfig
@@ -1189,6 +1257,8 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
     FXGraphCache uses those symints and its saved guards to repopulate the ShapeEnv with guards.
     **No new guards are generated into the shape env after inductor finishes compiling**, so the guards
     saved by inductor are sufficient for correctness for both AOTAutograd and Inductor's caches.
+    The exception is the StorageOverlapPartition guard AOTAutograd emits for graphs that mutate their inputs: it is
+    not a ShapeEnv guard, so try_load re-emits it on a hit.
     """
 
     @staticmethod
@@ -1313,6 +1383,25 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
             # which is true either way.
             if compiled_fn is not None:
                 log.info("AOTAutograd cache hit for key %s", cache_key)
+                # The trace path emits this guard during graph capture, which a
+                # cache hit skips.
+                meta = entry.runtime_metadata
+                bw_mutated = (
+                    meta.indices_of_inputs_that_requires_grad_with_mutations_in_bw
+                )
+                if _use_storage_overlap_partition_guard():
+                    if any(i.mutates_data for i in meta.input_info):
+                        add_input_mutation_storage_overlap_partition_guard(
+                            aot_config, args
+                        )
+                    elif bw_mutated:
+                        # As on the trace path, inputs mutated only in the
+                        # backward get no guard when unbacked sizes make the
+                        # overlap undecidable.
+                        with contextlib.suppress(GuardOnDataDependentSymNode):
+                            add_input_mutation_storage_overlap_partition_guard(
+                                aot_config, args
+                            )
 
                 counters["aot_autograd"]["autograd_cache_hit"] += 1
                 cache_state = "hit"

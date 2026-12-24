@@ -16,6 +16,7 @@ from torch._guards import detect_fake_mode
 from torch._higher_order_ops.schema import HopSchema
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class
+from torch._library.utils import zip_schema
 from torch._ops import HigherOrderOperator, OperatorBase, OpOverload
 from torch._subclasses.fake_tensor import (
     _validate_and_convert_non_fake_tensors,
@@ -187,6 +188,9 @@ class _VmapCombineFnWrapper:
         unbatched xs), the stale markers would silently reinterpret a batch axis as
         data. Passing ``expected_out_dims`` makes the wrapper raise a clear error on
         the first call instead, before the divergence corrupts a later level.
+      - ``__call__`` runs a GraphModule ``combine_fn`` through an interpreter, so
+        re-traced nodes keep their meta (annotate regions, recompute tags).
+        ``create_hop_joint_graph`` relies on this when scan runs under vmap.
     """
 
     def __init__(
@@ -208,7 +212,10 @@ class _VmapCombineFnWrapper:
 
     def __call__(self, *args: Any) -> Any:
         outputs, per_slice_out_dims = restore_vmap(
-            self.combine_fn, self.in_dims, self.batch_size, self.randomness
+            _maybe_run_with_interpreter(self.combine_fn),
+            self.in_dims,
+            self.batch_size,
+            self.randomness,
         )(*args)
         outputs = pytree.tree_map(
             lambda out, bdim: out.movedim(bdim, -1) if bdim is not None else out,
@@ -1079,8 +1086,13 @@ def create_bw_fn(
     )
     n_primals = len(args)
 
+    # Interpret graph modules so re-traced nodes keep their meta (e.g. annotate
+    # tags, stack_trace, recompute). A plain function sets its meta again when
+    # re-run. Wrappers that hold a GraphModule must interpret that graph
+    # themselves; this only wraps a GraphModule, it does not look inside them.
     bw_fn = create_joint(
-        prepare_fw_with_masks_all_requires_grad(fn), aot_config=dummy_aot_config
+        prepare_fw_with_masks_all_requires_grad(_maybe_run_with_interpreter(fn)),
+        aot_config=dummy_aot_config,
     )
 
     def flat_fn(*args_and_grad_outs):
@@ -1308,10 +1320,14 @@ def check_input_alias_and_mutation_return_outputs(
         if node.op == "call_function" and isinstance(
             node.target, torch._ops.OpOverload
         ):
-            for arg, arg_schema in zip(node.args, node.target._schema.arguments):
+            for arg_schema, arg in zip_schema(
+                node.target._schema, node.args, node.kwargs
+            ):
                 if not arg_schema.is_write:
                     continue
                 for arg_node in pytree.tree_leaves(arg):
+                    if arg_node is None:
+                        continue
                     arg_val = _get_example_value(arg_node)
                     if not isinstance(arg_val, torch.Tensor):
                         raise AssertionError(

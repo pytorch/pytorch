@@ -5,6 +5,7 @@ import itertools
 import sympy
 
 import torch
+from torch._dynamo.source import ConstantSource
 from torch._subclasses import FakeTensorMode
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor._collective_utils import pad_tensor, unpad_tensor
@@ -20,6 +21,7 @@ from torch.distributed.tensor.placement_types import (
 )
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import (
+    DimDynamic,
     free_symbols,
     free_unbacked_symbols,
     GuardOnDataDependentSymNode,
@@ -399,6 +401,67 @@ class PlacementTypesTestCase(TestCase):
         self.assertEqual(len(shards), 2)
         self.assertEqual(pad_sizes, [])
         self.assertTrue(free_unbacked_symbols(shards[0].size(1).node.expr))
+
+    def test_strided_shard_size_only_query_is_closed_form(self):
+        # offset_mode=NONE reads one shard size without building index tensors:
+        # it matches the sizes the offsets imply, adds no guard on a symbolic
+        # size, and with an unbacked rank (the coordinate under one-rank compile)
+        # stays rank-independent whenever every rank gets the same size.
+        shape_env = ShapeEnv(specialize_zero_one=False)
+        none_mode, all_mode = _StridedShardOffsetMode.NONE, _StridedShardOffsetMode.ALL
+
+        def backed(value):
+            source = ConstantSource(f"s{len(shape_env.var_to_val)}")
+            symbol = shape_env.create_symbol(value, source, DimDynamic.DYNAMIC)
+            return shape_env.create_symintnode(symbol, hint=value)
+
+        unbacked_rank = shape_env.create_unbacked_symint()
+        sym_sizes = [backed(size) for size in range(13)]
+        sym_ranks = [backed(rank) for rank in range(4)]
+        for split_factor, num_chunks, size in itertools.product(
+            range(1, 5), range(1, 5), range(13)
+        ):
+            placement = _StridedShard(dim=0, split_factor=split_factor)
+            sizes = []
+            for rank in range(num_chunks):
+                _, offsets = placement.local_shard_size_and_offset(
+                    size, num_chunks, rank, all_mode
+                )
+                sizes.append(len(offsets))
+                self.assertEqual(
+                    placement.local_shard_size_and_offset(
+                        size, num_chunks, rank, none_mode
+                    ),
+                    (len(offsets), None),
+                )
+                local_size, offset = placement.local_shard_size_and_offset(
+                    sym_sizes[size], num_chunks, sym_ranks[rank], none_mode
+                )
+                self.assertIsNone(offset)
+                self.assertEqual(optimization_hint(local_size), len(offsets))
+            local_size, offset = placement.local_shard_size_and_offset(
+                size, num_chunks, unbacked_rank, none_mode
+            )
+            self.assertIsNone(offset)
+            if len(set(sizes)) == 1:
+                self.assertIs(type(local_size), int)
+                self.assertEqual(local_size, sizes[0])
+            else:
+                self.assertIsInstance(local_size, torch.SymInt)
+                for rank in range(num_chunks):
+                    evaluated = int(
+                        local_size.node.expr.subs(unbacked_rank.node.expr, rank)
+                    )
+                    self.assertEqual(evaluated, sizes[rank])
+        # Statically-even symbolic sizes stay rank-independent with an unbacked rank.
+        even_sym = 4 * sym_sizes[3]
+        local_size, offset = _StridedShard(
+            dim=0, split_factor=2
+        ).local_shard_size_and_offset(even_sym, 2, unbacked_rank, none_mode)
+        self.assertIsNone(offset)
+        self.assertNotIn(unbacked_rank.node.expr, free_symbols(local_size.node.expr))
+        self.assertEqual(optimization_hint(local_size), 6)
+        self.assertEqual(shape_env.guards, [])
 
 
 if __name__ == "__main__":

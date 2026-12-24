@@ -279,7 +279,8 @@ Tensor& _scaled_gemm(
     const bool use_fast_accum,
     Tensor& out,
     const std::optional<Tensor>& alpha = std::nullopt,
-    const ScaledGemmEpilogue& epilogue = {}) {
+    const ScaledGemmEpilogue& epilogue = {},
+    const std::optional<Tensor>& scale_result = std::nullopt) {
   // Note: XPU does not support fast_accum for now, we will warn and always pass
   // false to the call.
   if (use_fast_accum) {
@@ -290,8 +291,11 @@ Tensor& _scaled_gemm(
   if (epilogue.accumulator.has_value() && !out.is_same(*epilogue.accumulator)) {
     out.copy_(*epilogue.accumulator);
   }
-  // TODO: scale_result is not defined or used!
-  std::optional<Tensor> scale_result = std::nullopt;
+  // FP8-out only (CUDA semantics); reciprocal since oneDNN DST scale divides.
+  std::optional<Tensor> dst_scale = std::nullopt;
+  if (scale_result && isFloat8Type(out.scalar_type())) {
+    dst_scale = scale_result->reciprocal();
+  }
   at::native::onednn::scaled_matmul(
       mat1,
       mat2,
@@ -301,7 +305,7 @@ Tensor& _scaled_gemm(
       scaling_choice_a,
       scaling_choice_b,
       bias,
-      scale_result,
+      dst_scale,
       false /* use_fast_accum */,
       alpha,
       epilogue.alpha,
@@ -340,8 +344,8 @@ Tensor& _scaled_gemm(
 //        BlockWise1x32: [K//32, N] (MXFP8/MXFP4, Float8_e8m0fnu);
 //        BlockWise1x16: [K//16, N] (NVFP4, Float8_e4m3fn);
 //        BlockWise128x128: [K//128, N//128]
-//    - `scale_result`: a scalar tensor with the scale of the output (not
-//    currently supported on XPU)
+//    - `scale_result`: a scalar tensor with the scale of the output, only
+//    applied when the output is a Float8 type (ignored for 16/32-bit outputs)
 //    - `use_fast_accum`: not supported on XPU, silently ignored
 //    - `out`: a reference to the output tensor
 
@@ -485,7 +489,6 @@ Tensor& _scaled_mm_out_xpu(
     return out;
   }
 
-  // TODO: Scale_result is not supported by now!!
   // API shapes match CUDA v1. oneDNN needs row-major contiguous.
   // scale_a: [M, K//128] or [M//128, K//128] or [M, K//32] or [M, K//16]
   // scale_b: [K//128, N] or [K//128, N//128] or [K//32, N] or [K//16, N]
@@ -518,7 +521,10 @@ Tensor& _scaled_mm_out_xpu(
       scaling_choice_b,
       bias,
       false /* use_fast_accum */,
-      out);
+      out,
+      /*alpha=*/std::nullopt,
+      /*epilogue=*/{},
+      scale_result);
 }
 
 Tensor _scaled_mm_xpu(

@@ -3,6 +3,7 @@
 import math
 import random
 import unittest
+from fractions import Fraction
 from numbers import Number
 
 import numpy as np
@@ -30,6 +31,7 @@ from torch.testing._internal.common_dtype import (
     complex_types,
     float8_types_and,
     floating_and_complex_types_and,
+    floating_types,
     floating_types_and,
     get_all_math_dtypes,
     integral_types_and,
@@ -61,7 +63,7 @@ from torch.testing._internal.common_utils import (
 )
 from torch.utils import _pytree as pytree
 
-from torch.testing._internal.common_utils import IS_WINDOWS, slowTestIf
+from torch.testing._internal.common_utils import IS_MACOS, IS_WINDOWS, slowTestIf
 
 if TEST_SCIPY:
     import scipy
@@ -574,6 +576,17 @@ class TestUnaryUfuncs(TestCase):
             res = torch.nan_to_num(a, **{kwarg_name: 21})
             res_check = gen_tensor([21, 456])
             self.assertEqual(res, res_check)
+
+    @dtypes(torch.float32)
+    def test_round_decimals_rounding_boundaries(self, device, dtype):
+        for decimals, values, expected in [
+            (1, [0.25, 1.45], [0.2, 1.4]),
+            (-2, [250.0, 1949.9999], [200.0, 1900.0]),
+            (-1, [15.0, 1234.0], [20.0, 1230.0]),
+        ]:
+            x = torch.tensor(values, device=device, dtype=dtype)
+            expected = torch.tensor(expected, device=device, dtype=dtype)
+            self.assertEqual(torch.round(x, decimals=decimals), expected, atol=0, rtol=0)
 
     @dtypes(torch.cdouble)
     def test_complex_edge_values(self, device, dtype):
@@ -1094,6 +1107,41 @@ class TestUnaryUfuncs(TestCase):
         out.backward(torch.ones_like(inputTensor))
         self.assertEqual(inputTensor.grad, expetedTensor)
 
+    @parametrize("op", ["sigmoid", "tanh"])
+    @dtypes(torch.half, torch.bfloat16)
+    def test_activation_backward_reduced_precision(self, device, dtype, op):
+        # Should be computed in float and rounded once. 1027 elements cover
+        # the vectorized loop and the scalar tail.
+        grad = torch.randn(1027, device=device).to(dtype)
+        out = getattr(torch, op)(torch.randn(1027, device=device)).to(dtype)
+        g, y = grad.float(), out.float()
+        expected = g * (1 - y) * y if op == "sigmoid" else g * (1 - y * y)
+        actual = getattr(torch.ops.aten, f"{op}_backward")(grad, out)
+        self.assertEqual(actual, expected.to(dtype), atol=0, rtol=0)
+
+    @dtypes(*floating_types())
+    def test_tanh_backward_layout_invariance(self, device, dtype):
+        # Contiguous vectorized, scalar tail, unaligned unrolled, and
+        # non-contiguous paths should all produce bitwise-identical results.
+        # Restricted to float32/float64: half/bf16 squares are exact in float
+        # opmath (so FMA contraction cannot differ), and ROCm's strided vs
+        # vectorized fp16 paths have a pre-existing 1-ULP difference.
+        grad = torch.randn(32, 257, device=device, dtype=dtype)
+        out = torch.tanh(torch.randn(32, 257, device=device, dtype=dtype))
+
+        grad_nc, out_nc = grad[:, :256], out[:, :256]
+        res_nc = torch.ops.aten.tanh_backward(grad_nc, out_nc)
+        res_c = torch.ops.aten.tanh_backward(grad_nc.contiguous(), out_nc.contiguous())
+        res_row = torch.ops.aten.tanh_backward(grad_nc[:1], out_nc[:1])
+        self.assertEqual(res_nc, res_c, atol=0, rtol=0)
+        self.assertEqual(res_nc[:1], res_row, atol=0, rtol=0)
+
+        grad_1d = grad.reshape(-1)
+        out_1d = out.reshape(-1)
+        res_aligned = torch.ops.aten.tanh_backward(grad_1d, out_1d)
+        res_unaligned = torch.ops.aten.tanh_backward(grad_1d[1:], out_1d[1:])
+        self.assertEqual(res_unaligned, res_aligned[1:], atol=0, rtol=0)
+
     @skipIfNoSciPy
     @dtypes(torch.float, torch.double)
     def test_silu(self, device, dtype):
@@ -1256,6 +1304,24 @@ class TestUnaryUfuncs(TestCase):
             atol=atol,
             rtol=rtol,
         )
+
+    @dtypes(torch.complex64, torch.complex128)
+    @parametrize("x", [-3 / 32, -0.5, -(2.0**-61)])
+    def test_log1p_complex_unit_circle(self, device, dtype, x):
+        # Compute |1 + z|**2 - 1 exactly for the rounded input (#210513).
+        z = torch.tensor(complex(x, math.sqrt(-x * (2 + x))), device=device, dtype=dtype)
+        x, y = Fraction(x), Fraction(z.imag.item())
+        r = x * (2 + x) + y * y
+        expected = 0.5 * math.log1p(float(r))
+        eps = torch.finfo(dtype).eps
+        # The generic CPU implementation relies on the platform's complex log.
+        atol = eps if self.device_type == "cpu" and not IS_MACOS else 0
+        self.assertEqual(torch.log1p(z).real, expected, atol=atol, rtol=4 * eps)
+
+    @dtypes(torch.complex64, torch.complex128)
+    def test_log1p_complex_signed_zero(self, device, dtype):
+        z = torch.tensor([complex(-0.0, 0.0), complex(-0.0, -0.0)], device=device, dtype=dtype)
+        self.assertEqual(torch.view_as_real(torch.log1p(z)).signbit(), torch.view_as_real(z).signbit())
 
     @dtypes(torch.complex64, torch.complex128)
     def test_log1p_complex(self, device, dtype):

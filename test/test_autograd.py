@@ -52,6 +52,7 @@ from torch.autograd.profiler_util import (
 )
 from torch.testing import make_tensor
 from torch.testing._internal.common_device_type import (
+    Capability,
     deviceCountAtLeast,
     dtypes,
     dtypesIfCUDA,
@@ -60,6 +61,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
     preserves_device_selection,
+    requires_capabilities,
     skipMeta,
     skipXPUIf,
 )
@@ -13348,6 +13350,65 @@ class TestAutogradForwardMode(TestCase):
 class TestAutogradDeviceType(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @dtypes(torch.float16)
+    def test_logsumexp_jvp_fp16_overflow(self, device, dtype):
+        primal = torch.zeros(3, dtype=dtype, device=device)
+        tangent = torch.tensor(
+            [-61440.0, -45056.0, 32768.0], dtype=dtype, device=device
+        )
+
+        _, tangent_out = torch.func.jvp(
+            partial(torch.logsumexp, dim=0), (primal,), (tangent,)
+        )
+        self.assertEqual(
+            tangent_out, torch.tensor(-24576.0, dtype=dtype, device=device)
+        )
+
+        _, tangent_out = torch.func.jvp(
+            partial(torch.log_softmax, dim=0), (primal,), (tangent,)
+        )
+        self.assertEqual(
+            tangent_out,
+            torch.tensor([-36864.0, -20480.0, 57344.0], dtype=dtype, device=device),
+        )
+
+    @dtypes(torch.bfloat16)
+    def test_softmax_jvp_bfloat16_constant_tangent(self, device, dtype):
+        x = torch.zeros(3, dtype=dtype, device=device)
+        t = torch.full((3,), 100.0, dtype=dtype, device=device)
+        for op in (torch.log_softmax, torch.softmax):
+            _, tangent = torch.func.jvp(partial(op, dim=0), (x,), (t,))
+            self.assertEqual(tangent, torch.zeros_like(x), atol=0, rtol=0)
+
+    @dtypes(torch.float16)
+    def test_logcumsumexp_jvp_fp16_overflow(self, device, dtype):
+        primal = torch.zeros(3, dtype=dtype, device=device)
+        tangent = torch.tensor(
+            [-61440.0, -45056.0, 32768.0], dtype=dtype, device=device
+        )
+        _, jvp = torch.func.jvp(
+            partial(torch.logcumsumexp, dim=0), (primal,), (tangent,)
+        )
+        expected = torch.tensor(
+            [-61440.0, -53248.0, -24576.0], dtype=dtype, device=device
+        )
+        self.assertEqual(jvp, expected)
+
+    @dtypes(torch.float16)
+    def test_logcumsumexp_jvp_fp16_underflow(self, device, dtype):
+        x = torch.tensor([0.0, 20.0], dtype=dtype, device=device)
+        t = torch.tensor([5.0, 7.0], dtype=dtype, device=device)
+        _, jvp = torch.func.jvp(partial(torch.logcumsumexp, dim=0), (x,), (t,))
+        self.assertEqual(jvp, t, atol=0, rtol=0)
+
+    @dtypes(torch.bfloat16)
+    def test_logcumsumexp_jvp_bfloat16_constant_tangent(self, device, dtype):
+        # 257 and 771 round differently in bfloat16 before division.
+        x = torch.zeros(257, dtype=dtype, device=device)
+        t = torch.full_like(x, 3.0)
+        _, jvp = torch.func.jvp(partial(torch.logcumsumexp, dim=0), (x,), (t,))
+        self.assertEqual(jvp, t, atol=0, rtol=0)
+
     @parametrize("shape,dim", [((0,), None), ((3, 0), 1), ((0, 3), 0)])
     def test_mean_empty_double_backward(self, device, shape, dim):
         x = torch.empty(shape, device=device, requires_grad=True)
@@ -13932,6 +13993,24 @@ class TestAutogradDeviceType(TestCase):
             z = x.to(torch.bfloat16)
             self.assertTrue(z.requires_grad)
 
+    def test_forward_ad_view_across_levels(self, device):
+        base = torch.zeros(3, device=device)
+        view = base[1:]
+        primal = torch.ones_like(base)
+        tangent = torch.tensor([2.0, 3.0, 4.0], device=device)
+
+        # The view predates the level and picks up its tangent from the base.
+        with fwAD.dual_level() as level:
+            base.copy_(fwAD.make_dual(primal, tangent))
+            self.assertEqual(fwAD.unpack_dual(view * 2).tangent, tangent[1:] * 2)
+
+        # Pass the level explicitly so unpack_dual doesn't short-circuit in Python.
+        self.assertIsNone(fwAD.unpack_dual(view, level=level).tangent)
+        with fwAD.dual_level():
+            self.assertIsNone(fwAD.unpack_dual(view).tangent)
+            base.copy_(fwAD.make_dual(primal, -tangent))
+            self.assertEqual(fwAD.unpack_dual(view * 2).tangent, -tangent[1:] * 2)
+
     def test_copy_forward_ad_broadcasting(self, device):
         # copy_ allows the src to have a different shape from self as long as src is
         # broadcastable to self. Make sure forward AD handles this case.
@@ -14494,6 +14573,102 @@ class TestAutogradDeviceType(TestCase):
         self.assertEqual(model.a.grad.device, torch.device("cpu"))
         self.assertEqual(model.b.grad.device, torch.device("cpu"))
 
+    @staticmethod
+    def _logsumexp_grads(out_fn, x, grad=None):
+        # create_graph=True takes the formula whose gradient can be
+        # differentiated again.
+        return [
+            torch.autograd.grad(out_fn(x), x, grad, create_graph=create_graph)[0]
+            for create_graph in (False, True)
+        ]
+
+    @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    def test_logsumexp_backward_large_offset(self, device, dtype):
+        # logsumexp(x) is rounded to the spacing of dtype near the offset, but
+        # the gradient must still be softmax(x).
+        offset = {
+            torch.half: -1000.0,
+            torch.bfloat16: -100.0,
+            torch.float: -1e4,
+            torch.double: 1e16,
+        }[dtype]
+        # On CPU, narrow rows take the formula and wide rows the fused softmax.
+        for width in (2, 256):
+            x = torch.full(
+                (3, width), offset, device=device, dtype=dtype, requires_grad=True
+            )
+            for grad in self._logsumexp_grads(
+                lambda x: torch.logsumexp(x, dim=1).sum(), x
+            ):
+                self.assertEqual(grad, torch.full_like(x, 1 / width))
+
+        y = torch.full(
+            (2, 3, 4), offset, device=device, dtype=dtype, requires_grad=True
+        )
+        for grad in self._logsumexp_grads(
+            lambda y: torch.logsumexp(y, dim=(0, 2), keepdim=True).sum(), y
+        ):
+            self.assertEqual(grad, torch.full_like(y, 0.125))
+
+    @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    def test_logsumexp_backward_nonfinite(self, device, dtype):
+        inf, nan = float("inf"), float("nan")
+        x = torch.tensor(
+            [[inf, 1.0, 2.0], [-inf, 1.0, 2.0], [-inf, -inf, -inf], [nan, 1.0, 2.0]],
+            device=device,
+            dtype=dtype,
+            requires_grad=True,
+        )
+        p1, p2 = torch.tensor([1.0, 2.0], dtype=torch.double).softmax(0).tolist()
+        expected = torch.tensor(
+            [[nan, nan, nan], [0.0, p1, p2], [nan, nan, nan], [nan, nan, nan]],
+            device=device,
+            dtype=dtype,
+        )
+        for grad in self._logsumexp_grads(lambda x: torch.logsumexp(x, dim=1).sum(), x):
+            self.assertEqual(grad, expected, equal_nan=True)
+
+        # Padding each row with -inf to a width that takes the fused softmax on
+        # CPU leaves the gradient unchanged, and the padding gets 0 in the slice
+        # with a finite result.
+        wide = torch.full((4, 256), -inf, device=device, dtype=dtype)
+        wide[:, :3] = x.detach()
+        wide.requires_grad_()
+        wide_expected = torch.full_like(wide, nan)
+        wide_expected[:, :3] = expected
+        wide_expected[1, 3:] = 0
+        for grad in self._logsumexp_grads(
+            lambda x: torch.logsumexp(x, dim=1).sum(), wide
+        ):
+            self.assertEqual(grad, wide_expected, equal_nan=True)
+
+        y = x.detach().unsqueeze(1).repeat(1, 2, 1).requires_grad_()
+        expected[1] /= 2
+        for grad in self._logsumexp_grads(
+            lambda y: torch.logsumexp(y, dim=(1, 2), keepdim=True).sum(), y
+        ):
+            self.assertEqual(
+                grad, expected.unsqueeze(1).repeat(1, 2, 1), equal_nan=True
+            )
+
+    def test_logsumexp_backward_overflow(self, device):
+        # The float16 result overflows to inf although every input is finite.
+        x = torch.zeros(1, 70000, device=device, dtype=torch.half, requires_grad=True)
+        self.assertEqual(torch.logsumexp(x, dim=1).item(), float("inf"))
+        for grad in self._logsumexp_grads(lambda x: torch.logsumexp(x, dim=1).sum(), x):
+            self.assertEqual(grad, torch.zeros_like(x))
+
+        # Rounding the result to float16 makes the per-slice sum 0.40625, so
+        # dividing grad by it first would overflow.
+        x = torch.full(
+            (3,), -4000.0, device=device, dtype=torch.half, requires_grad=True
+        )
+        upstream = torch.tensor(32768.0, device=device, dtype=torch.half)
+        for grad in self._logsumexp_grads(
+            lambda x: torch.logsumexp(x, dim=0), x, upstream
+        ):
+            self.assertEqual(grad, torch.full_like(x, 32768 / 3))
+
     @dtypes(torch.double)
     def test_cdist_gradgrad(self, device, dtype):
         # Second-order (double) backward for cdist / _cdist_backward. p < 1 is
@@ -14939,12 +15114,9 @@ class TestAutogradDeviceType(TestCase):
 
             self.assertTrue(gradcheck(func, x, fast_mode=True))
 
+    @requires_capabilities(Capability.dtype.bf16)
     def test_checkpointing_non_reentrant_autocast(self, device):
         device_type = torch.device(device).type
-        if (device_type == "cuda" and not torch.cuda.is_bf16_supported()) or (
-            device_type == "xpu" and not torch.xpu.is_bf16_supported()
-        ):
-            raise unittest.SkipTest("Test requires bf16 support")
         for enabled in [True, False]:
 
             def foo(x, y, z):
@@ -16506,7 +16678,9 @@ class TestMultithreadAutogradDevice(TestCase):
                     y = x * x
                     if len(model.device_ids) >= 2:
                         # DataParallel calls forward in separate threads without propagating TLS.
-                        _self.assertEqual(len(w), 0)
+                        _self.assertFalse(
+                            w, "saved tensor hooks propagated to a DataParallel replica"
+                        )
                     else:
                         _self.assertGreater(len(w), 0)
 
@@ -18214,6 +18388,43 @@ class TestAutogradMultipleDispatch(TestCase):
 
         TestFn.apply(inp, None).sum().backward()
         self.assertFalse(threads_eq)
+
+    def test_saved_tensor_hooks_tls_in_reentrant_backward(self, device):
+        from torch._dynamo.utils import _disable_saved_tensors_hooks_during_tracing
+
+        events = []
+
+        def pack(t):
+            events.append("pack")
+            return t.detach()
+
+        def unpack(t):
+            events.append("unpack")
+            return t
+
+        def run_backward(grad):
+            with torch.enable_grad():
+                t = grad.detach().requires_grad_()
+                with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+                    t.sin().backward()
+                # Only hooks propagated from the caller should be active here.
+                t.sin().backward()
+
+        x = torch.ones((), device=device, requires_grad=True)
+        x.register_hook(run_backward)
+        # Both contexts have an empty hook stack, but neither is the default state.
+        with torch.autograd.graph.disable_saved_tensors_hooks("hooks disabled"):
+            with self.assertRaisesRegex(RuntimeError, "hooks disabled"):
+                x.sum().backward()
+        with _disable_saved_tensors_hooks_during_tracing():
+            x.sum().backward()
+        self.assertEqual(events, [])
+        with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+            x.sum().backward()
+        self.assertEqual(events, ["pack", "unpack"] * 2)
+        events.clear()
+        x.sum().backward()
+        self.assertEqual(events, ["pack", "unpack"])
 
     @onlyAccelerator
     def test_backward_tls_stash(self, device):
