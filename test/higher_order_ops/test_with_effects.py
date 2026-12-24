@@ -281,18 +281,19 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         aot_loop = backend.fw_graphs[0].graph.find_nodes(
             op="call_function", target=loop_op
         )[0]
-        self.assertNotIn("num_effect_tokens", aot_loop.kwargs)
+        self.assertEqual(len(aot_loop.args[2]), 3)
+        self.assertFalse(aot_loop.is_impure())
 
         ep = torch.export.export(M(), inputs).run_decompositions()
         self.assertEqual(ep.module()(*inputs), expected)
         export_loop = ep.graph_module.graph.find_nodes(
             op="call_function", target=loop_op
         )[0]
-        self.assertNotIn("num_effect_tokens", export_loop.kwargs)
+        self.assertEqual(len(export_loop.args[2]), 3)
 
     def test_effectful_while_loop_aot_eager_and_functionalize(self):
-        # aot_eager keeps effect tokens lifted, and torch.func.functionalize
-        # runs effectful ops as plain ops; neither should need the token carry.
+        # aot_eager keeps the outer token lifted. torch.func.functionalize
+        # runs effectful ops directly.
         def f(matrix, count):
             def cond(i, out):
                 return i < count
@@ -376,10 +377,57 @@ def forward(self, arg0_1, arg1_1, arg2_1):
                             compiled(singular, inputs[1])
                         self.assertEqual(compiled(singular, torch.tensor(0)), singular)
 
+    def test_retrace_while_loop_with_none_token(self):
+        # AOT passes None at runtime for a lifted token. Retracing must keep
+        # the token output at index 0 and the user result at index 1.
+        def f(i):
+            return with_effects(
+                None,
+                torch.ops.higher_order.while_loop,
+                lambda x: x < 2,
+                lambda x: (x + 1,),
+                (i,),
+                (),
+            )
+
+        x = torch.tensor(0)
+        gm = make_fx(f, tracing_mode="fake")(x)
+        self.assertEqual(gm(x), f(x))
+
+    @skipIfTorchDynamo("test inspects inner torch.compile/AOT backend graph")
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
+    def test_effectful_while_loop_after_reused_region(self):
+        def loop(m, n):
+            def body(i, out):
+                return i + 1, out + torch.linalg.inv(m)
+
+            carries = (torch.zeros_like(n), torch.zeros_like(m))
+            return torch.while_loop(lambda i, out: i < n, body, carries)[1]
+
+        region = torch.compiler.nested_compile_region(loop)
+
+        def f(a, b, n):
+            return region(a, n) + region(b, n) + loop(a, n)
+
+        backend = AotEagerAndRecordGraphs()
+        compiled = torch.compile(f, backend=backend, fullgraph=True)
+        eye = torch.eye(2)
+        self.assertEqual(compiled(eye, 2 * eye, torch.tensor(2)), 5 * eye)
+        graph = backend.fw_graphs[0].graph
+        first, second = graph.find_nodes(
+            op="call_function", target=torch.ops.higher_order.invoke_subgraph
+        )
+        (wrapped,) = graph.find_nodes(op="call_function", target=with_effects)
+        self.assertEqual(second.args[2].args, (first, 0))
+        self.assertEqual(wrapped.args[0].args, (second, 0))
+
+        singular = torch.zeros_like(eye)
+        self.assertEqual(compiled(eye, singular, torch.tensor(0)), singular)
+        with self.assertRaisesRegex(torch.linalg.LinAlgError, "singular"):
+            compiled(eye, singular, torch.tensor(1))
+
     @skipIfTorchDynamo("test inspects inner torch.compile/AOT backend graph")
     def test_effectful_while_loop_force_saved(self):
-        # The partitioner runs before unlift_tokens rewrites the tokenized loop
-        # into with_effects, so it must already count the loop as effectful.
         from torch._functorch.partitioners import (
             CheckpointPolicy,
             force_save_effectful_ops,
@@ -398,10 +446,28 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         backend = AotEagerAndRecordGraphs()
         torch.compile(f, backend=backend, fullgraph=True)(torch.eye(2), torch.tensor(2))
         gm = backend.fw_graphs[0]
-        (loop,) = gm.graph.find_nodes(
-            op="call_function", target=torch.ops.higher_order.while_loop
+        (loop,) = gm.graph.find_nodes(op="call_function", target=with_effects)
+        token, op, cond, body, carries, additional = loop.args
+        self.assertIs(op, torch.ops.higher_order.while_loop)
+        self.assertEqual(token.op, "placeholder")
+        self.assertEqual(len(carries), 2)
+        self.assertEqual(gm.graph.output_node().args[0][0].args, (loop, 0))
+
+        # Only the wrapper takes the outer token. The condition and body
+        # have the original signature and the body has a separate chain.
+        for subgraph in (cond, body):
+            graph = gm.get_submodule(subgraph.target).graph
+            self.assertEqual(
+                len(graph.find_nodes(op="placeholder")), len(carries) + len(additional)
+            )
+        body_graph = gm.get_submodule(body.target).graph
+        (effect,) = body_graph.find_nodes(op="call_function", target=with_effects)
+        self.assertIs(effect.args[0].target, torch.ops.prims._make_token.default)
+        (sink,) = body_graph.find_nodes(
+            op="call_function", target=torch.ops.prims._sink_tokens.default
         )
-        self.assertEqual(loop.kwargs["num_effect_tokens"], 1)
+        self.assertEqual(sink.args[0][0].args, (effect, 0))
+        self.assertEqual(len(body_graph.output_node().args[0]), len(carries))
 
         force_save_effectful_ops(gm)
         self.assertTrue(loop.users)

@@ -1697,6 +1697,42 @@ class WhileLoopTests(TestCase):
         self.assertIsInstance(token, torch.fx.Node)
         self.assertIs(token.args[0], first)
 
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_while_loop_effect_order_unused_result(self, backend):
+        from torch._library.effects import EffectType
+
+        events = []
+
+        def record(x, tag):
+            events.append((tag, x.item()))
+
+        with torch.library._scoped_library("test_loop", "FRAGMENT") as lib:
+            lib.define("record(Tensor x, int tag) -> ()")
+            lib.impl("record", record, "CPU")
+            lib.impl("record", lambda x, tag: None, "Meta")
+            torch.library._register_effectful_op(
+                "test_loop::record", EffectType.ORDERED, lib=lib
+            )
+            log = torch.ops.test_loop.record.default
+
+            def f(n):
+                def body(i):
+                    log(i, 1)
+                    log(i, 2)
+                    return (i + 1,)
+
+                log(n, 0)
+                torch.while_loop(lambda i: i < n, body, (torch.zeros_like(n),))
+                log(n, 3)
+                return n + 1
+
+            compiled = torch.compile(f, backend=backend, fullgraph=True)
+            for n in (0, 2, 1):
+                events.clear()
+                self.assertEqual(compiled(torch.tensor(n)), torch.tensor(n + 1))
+                inner = [(tag, i) for i in range(n) for tag in (1, 2)]
+                self.assertEqual(events, [(0, n), *inner, (3, n)])
+
     @requires_gpu
     def test_while_loop_effect_provenance_gpu(self):
         inv = torch.linalg.inv
@@ -1748,8 +1784,7 @@ class WhileLoopTests(TestCase):
         )
         loop_op = torch.ops.higher_order.while_loop
         loop = next(node for node in with_effect_nodes if node.args[1] is loop_op)
-        # The zero-element user carry must survive as a user carry; only the
-        # marker-designated token is stripped.
+        # A zero-element tensor is still a user carry.
         self.assertEqual(len(loop.args[4]), 3)
 
     def test_while_loop_effect_nested(self):
@@ -1873,29 +1908,32 @@ class WhileLoopTests(TestCase):
         ):
             torch.compile(fn, fullgraph=True)(torch.eye(2), torch.tensor(2))
 
-    def test_while_loop_effect_in_nested_cond_error(self):
+    @parametrize("backend", ["aot_eager", "inductor"])
+    @parametrize("order", ["only", "before", "after"])
+    def test_while_loop_effect_in_nested_cond_error(self, backend, order):
         def true_fn(m):
             return torch.linalg.inv(m).contiguous()
 
-        def false_fn(m):
-            return m.clone()
-
-        def fn(matrix, count):
-            def cond(i, out):
-                return i < count
-
+        def fn(matrix, safe, count):
             def body(i, out):
-                return i + 1, out + torch.cond(i >= 0, true_fn, false_fn, (matrix,))
+                if order == "before":
+                    out = out + torch.linalg.inv(safe)
+                out = out + torch.cond(i >= 0, true_fn, torch.clone, (matrix,))
+                if order == "after":
+                    out = out + torch.linalg.inv(safe)
+                return i + 1, out
 
             carries = (torch.zeros_like(count), torch.zeros_like(matrix))
-            return torch.while_loop(cond, body, carries)[1]
+            return torch.while_loop(lambda i, out: i < count, body, carries)[1]
 
-        compiled = torch.compile(fn, fullgraph=True)
+        # A direct effect on either side of cond must not hide the failing
+        # inverse in the selected branch.
+        compiled = torch.compile(fn, backend=backend, fullgraph=True)
         with self.assertRaisesRegex(
             torch._dynamo.exc.BackendCompilerFailed,
             "effects inside a nested higher-order op",
         ):
-            compiled(torch.eye(2) * 2, torch.tensor(2))
+            compiled(torch.zeros(2, 2), torch.eye(2), torch.tensor(1))
 
     def test_while_loop_effect_autograd_error(self):
         def fn(matrix, count):
