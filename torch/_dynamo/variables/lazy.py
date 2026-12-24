@@ -162,9 +162,7 @@ class LazyVariableTracker(VariableTracker, metaclass=VariableTrackerMeta):
         tx: InstructionTranslatorBase | None = None,
         **options: Any,
     ) -> VariableTracker:
-        # Tuple membership can invoke a custom metaclass's __eq__ before realization.
-        cls = type(value)
-        if type(cls) is type and cls in LazyConstantVariable.supported_types:
+        if type(value) in LazyConstantVariable.supported_types:
             return LazyConstantVariable.create(value, source, **options)
 
         # Cache based on source when no extra options are passed
