@@ -55,7 +55,10 @@
     "umbrella": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["issue", "match"],
+      "required": [
+        "issue",
+        "match"
+      ],
       "properties": {
         "issue": {
           "type": "integer",
@@ -64,7 +67,10 @@
         },
         "match": {
           "type": "string",
-          "enum": ["covered", "uncertain"],
+          "enum": [
+            "covered",
+            "uncertain"
+          ],
           "description": "covered means full issue/comment context establishes the catalog scope and exclusions; uncertain permits only a link and human review. The catalog, not the model, chooses link or close."
         }
       },
@@ -73,6 +79,10 @@
     "reasoning": {
       "type": "string",
       "description": "2-6 sentences: what the issue is about and why these labels."
+    },
+    "borderline_priority": {
+      "type": "boolean",
+      "description": "Optional telemetry-only flag (not applied to GitHub): set true when you considered escalating to triage review under Step 1.6 or Step 5a but chose decision=label (triaged) instead."
     }
   }
 }
