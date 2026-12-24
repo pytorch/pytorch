@@ -7,6 +7,7 @@ import itertools
 import math
 import operator
 import unittest
+import weakref
 from unittest import mock
 
 import numpy as np
@@ -1999,6 +2000,36 @@ Ne(Eq(u1, 1), Eq(u0, 1))""",
         if not a0:
             raise AssertionError("expected a0 to be truthy")
         self.assertEqual(len(shape_env.guards), 0)
+
+    def test_symint_proxy_in_size(self):
+        sym = ShapeEnv().create_unbacked_symint()
+        proxy = weakref.proxy(sym)
+        size = torch.Size([proxy, 3])
+        self.assertIs(size[0], proxy)
+        self.assertEqual(repr(size), f"torch.Size([{sym}, 3])")
+
+    @parametrize(
+        "make_sym",
+        [
+            ShapeEnv.create_unbacked_symint,
+            ShapeEnv.create_unbacked_symfloat,
+            ShapeEnv.create_unbacked_symbool,
+        ],
+        name_fn=lambda fn: fn.__name__,
+    )
+    def test_symbolic_scalar_proxy(self, make_sym):
+        class CaptureAlpha(TorchDispatchMode):
+            alpha: SymInt | SymFloat | SymBool
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                self.alpha = kwargs["alpha"]
+                return args[0]
+
+        sym = make_sym(ShapeEnv())
+        x = torch.ones(1)
+        with CaptureAlpha() as mode:
+            torch.add(x, x, alpha=weakref.proxy(sym))
+        self.assertIs(mode.alpha.node, sym.node)
 
     def test_symint_as_scalar(self):
         shape_env = ShapeEnv()
