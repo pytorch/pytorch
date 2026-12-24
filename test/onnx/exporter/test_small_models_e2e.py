@@ -1394,6 +1394,33 @@ class DynamoExporterNewOpsetsTest(common_utils.TestCase, _WithExport):
 
         onnx_testing.assert_onnx_program(onnx_program, atol=1e-2, rtol=1)
 
+    def test_attention_opset_23_single_kv_head_without_enable_gqa(self):
+        # Eager SDPA broadcasts a single key/value head across all query heads
+        # even when enable_gqa is False, so the export should accept it too.
+        class Model(torch.nn.Module):
+            def __init__(self, is_causal):
+                super().__init__()
+                self.is_causal = is_causal
+
+            def forward(self, query, key, value):
+                return torch.nn.functional.scaled_dot_product_attention(
+                    query, key, value, is_causal=self.is_causal
+                )
+
+        query = torch.rand(2, 8, 16, 32)
+        key = torch.rand(2, 1, 16, 32)
+        value = torch.rand(2, 1, 16, 32)
+
+        for is_causal in (False, True):
+            with self.subTest(is_causal=is_causal):
+                onnx_program = self.export(
+                    Model(is_causal), (query, key, value), opset_version=23
+                )
+                self.assertEqual(
+                    ["Attention"], [n.op_type for n in onnx_program.model.graph]
+                )
+                onnx_testing.assert_onnx_program(onnx_program, atol=1e-5, rtol=1e-5)
+
     def test_rms_norm(self):
         """Test RMS normalization with various configurations."""
 
