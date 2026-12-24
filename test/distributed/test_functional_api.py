@@ -569,11 +569,12 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
     @with_comms
     def test_all_gather_into_tensor_coalesced(self, device):
         exit_if_lt_x_accelerators(self.world_size)
+        device_type = torch.device(device).type
         tensors = [
-            torch.ones([4], device=device),
-            torch.ones([4], device=device) + 1,
+            torch.ones([4], device=device_type),
+            torch.ones([4], device=device_type) + 1,
         ]
-        mesh = dt.DeviceMesh(device, torch.arange(self.world_size))
+        mesh = dt.DeviceMesh(device_type, torch.arange(self.world_size))
 
         res = ft_c.all_gather_single_coalesced(tensors, mesh)
         self.assertEqual(2, len(res))
@@ -582,11 +583,12 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
 
     @with_comms
     def test_all_to_all_single(self, device):
-        mesh = dt.DeviceMesh(device, torch.arange(self.world_size))
+        device_type = torch.device(device).type
+        mesh = dt.DeviceMesh(device_type, torch.arange(self.world_size))
         rank = dist.get_rank()
 
         row = self.world_size * (rank + 1) * (self.world_size + 1) / 2
-        x = torch.ones(int(row), 5, device=device) * (rank + 1)
+        x = torch.ones(int(row), 5, device=device_type) * (rank + 1)
         split_sizes = [(i + 1) * (rank + 1) for i in range(self.world_size)]
         y = ft_c.all_to_all_single(
             x, output_split_sizes=split_sizes, input_split_sizes=split_sizes, group=mesh
@@ -599,11 +601,12 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
 
     @with_comms
     def test_all_to_all_single_1d_input(self, device):
-        mesh = dt.DeviceMesh(device, torch.arange(self.world_size))
+        device_type = torch.device(device).type
+        mesh = dt.DeviceMesh(device_type, torch.arange(self.world_size))
         rank = dist.get_rank()
 
         row = self.world_size * (rank + 1) * (self.world_size + 1) / 2
-        x = torch.ones(int(row), device=device) * (rank + 1)
+        x = torch.ones(int(row), device=device_type) * (rank + 1)
         split_sizes = [(i + 1) * (rank + 1) for i in range(self.world_size)]
         y = ft_c.all_to_all_single(
             x, output_split_sizes=split_sizes, input_split_sizes=split_sizes, group=mesh
@@ -616,10 +619,13 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
 
     @with_comms
     def test_all_to_all_single_split_sizes_none(self, device):
-        mesh = dt.DeviceMesh(device, torch.arange(self.world_size))
+        device_type = torch.device(device).type
+        mesh = dt.DeviceMesh(device_type, torch.arange(self.world_size))
         rank = dist.get_rank()
 
-        x = torch.ones(self.world_size, self.world_size, device=device) * (rank + 1)
+        x = torch.ones(self.world_size, self.world_size, device=device_type) * (
+            rank + 1
+        )
         y = ft_c.all_to_all_single(
             x, output_split_sizes=None, input_split_sizes=None, group=mesh
         )
@@ -640,7 +646,8 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
             return ft_c.all_reduce(t, "sum", pg)
 
         compiled_allreduce = torch.compile(allreduce, fullgraph=True)
-        compiled_allreduce(torch.randn(8, device=device), self.pg)
+        device_type = torch.device(device).type
+        compiled_allreduce(torch.randn(8, device=device_type), self.pg)
 
     @skipIf(
         not has_triton(),
@@ -682,7 +689,8 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
                 return batch * 5
 
         compiled_func = torch.compile(func)
-        compiled_func(torch.ones((100,), device=device), self.pg, self.rank)
+        device_type = torch.device(device).type
+        compiled_func(torch.ones((100,), device=device_type), self.pg, self.rank)
         dist.barrier()
 
 
@@ -698,10 +706,11 @@ class TestDistributedBackendCollectivesWithWorldSize4(
     @with_comms
     def test_permute_tensor_with_sub_group(self, device):
         exit_if_lt_x_accelerators(self.world_size)
+        device_type = torch.device(device).type
         mesh_dim_names = ["dp", "tp"]
 
         mesh_2d = dt.init_device_mesh(
-            device, (2, self.world_size // 2), mesh_dim_names=mesh_dim_names
+            device_type, (2, self.world_size // 2), mesh_dim_names=mesh_dim_names
         )
 
         for mesh_name in mesh_dim_names:
@@ -709,11 +718,13 @@ class TestDistributedBackendCollectivesWithWorldSize4(
             rank = mesh.get_local_rank()
 
             # rank0: [0., 1.], rank1: [2., 3.]
-            send_tensor = torch.arange(2, dtype=torch.float32, device=device) + 2 * rank
+            send_tensor = (
+                torch.arange(2, dtype=torch.float32, device=device_type) + 2 * rank
+            )
             recvd_tensor = ft_c.permute_tensor(send_tensor, [1, 0], group=mesh)
 
             # rank0: [2., 3.], rank1: [0., 1.]
-            expected = torch.arange(2, dtype=torch.float32, device=device) + 2 * (
+            expected = torch.arange(2, dtype=torch.float32, device=device_type) + 2 * (
                 (rank - 1 + 2) % 2
             )
             self.assertEqual(
@@ -826,8 +837,9 @@ class TestFunctionalAutogradWithDistributedBackend(DistributedTestBase):
 
     @with_comms
     def test_all_to_all_single(self, device) -> None:
+        device_type = torch.device(device).type
         group = self.pg
-        t = torch.ones((self.world_size, 2), requires_grad=True, device=device)
+        t = torch.ones((self.world_size, 2), requires_grad=True, device=device_type)
 
         sizes = [1] * self.world_size
         if not t.requires_grad:
