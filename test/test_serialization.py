@@ -1502,7 +1502,7 @@ class TestSerialization(TestCase, SerializationMixin):
     @parametrize("unsafe_global", [True, False])
     def test_weights_only_error(self, unsafe_global):
         sd = {'t': TwoTensor(torch.randn(2), torch.randn(2))}
-        pickle_protocol = torch.serialization.DEFAULT_PROTOCOL if unsafe_global else 5
+        pickle_protocol = torch.serialization.DEFAULT_PROTOCOL if unsafe_global else 0
         with BytesIOContext() as f:
             torch.save(sd, f, pickle_protocol=pickle_protocol)
             f.seek(0)
@@ -1591,6 +1591,20 @@ class TestSerialization(TestCase, SerializationMixin):
         #       as nullptr storage is disabled.
         with self.assertRaisesRegex(RuntimeError, 'ZeroTensor is not serializable'):
             _save_load_check(t)
+
+    @parametrize('pickle_protocol', (2, 3, 4, 5))
+    @parametrize('weights_only', (False, True))
+    def test_serialization_pickle_protocol_version(self, pickle_protocol, weights_only):
+        sd = {
+            't': torch.randn(2, 2),
+            'p': torch.nn.Parameter(torch.randn(3)),
+            'od': OrderedDict(a=1, b=2.5),
+            'nested': [1, (2, None, True), {3, 4}, b'bytes', bytearray(b'ba'), 'str' * 100],
+        }
+        with BytesIOContext() as f:
+            torch.save(sd, f, pickle_protocol=pickle_protocol)
+            f.seek(0)
+            self.assertEqual(torch.load(f, weights_only=weights_only), sd)
 
     def test_serialization_byteorder_mark(self):
         lstm = torch.nn.LSTM(3, 3)
