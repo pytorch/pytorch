@@ -1,5 +1,6 @@
 # Owner(s): ["module: inductor"]
 
+import contextlib
 import copy
 import itertools
 import os
@@ -205,6 +206,180 @@ class TestScatterOpt(TestCase):
                 lambda msg: f"{msg}\n{expect=}\n{actual=}\n",
             )
             self.check_metric()
+
+    @unittest.skipUnless(HAS_GPU, "scatter of a tensor src is rewritten on GPU only")
+    def test_scatter_src_few_indices(self):
+        M, N, K = 1024, 256, 4
+
+        def f(index, src):
+            return torch.zeros(M, N).scatter(1, index, src)
+
+        index = torch.randint(0, N, (M, K))
+        # Row 0 repeats an index: the later entry wins, as in deterministic scatter.
+        index[0] = torch.tensor([3, 3, 7, 3])
+        src = torch.randn(M, K)
+        with DeterministicGuard(True):
+            expect = f(index, src)
+            actual = torch.compile(f)(index, src)
+
+        self.assertEqual(expect, actual, atol=0, rtol=0)
+        self.check_metric(1)
+        self.assertEqual(
+            metrics.num_bytes_accessed,
+            M * N * torch.float.itemsize
+            + M * K * (torch.int64.itemsize + torch.float.itemsize),
+        )
+
+    @unittest.skipUnless(HAS_GPU, "scatter of a tensor src is rewritten on GPU only")
+    def test_topk_backward_deterministic(self):
+        def f(logits):
+            weights, _ = logits.softmax(-1).topk(8)
+            return weights
+
+        logits = torch.randn(512, 128, requires_grad=True)
+        grad = torch.randn(512, 8)
+        with DeterministicGuard(True):
+            (expect,) = torch.autograd.grad(f(logits), logits, grad)
+            (actual,) = torch.autograd.grad(torch.compile(f)(logits), logits, grad)
+
+        self.assertEqual(expect, actual)
+        self.check_metric(1)
+
+    @unittest.skipUnless(HAS_GPU, "scatter of a tensor src is rewritten on GPU only")
+    def test_scatter_src_gating(self):
+        def f(index, src, length):
+            zeros = torch.zeros(index.shape[0], length, device=index.device)
+            return zeros.scatter(1, index, src)
+
+        mode_contexts = {
+            "default": contextlib.nullcontext,
+            "deterministic": lambda: config.patch(deterministic=True),
+            "batch_invariant": lambda: config.patch(batch_invariant=True),
+            "deterministic_algorithms": lambda: DeterministicGuard(True),
+        }
+        cases = [
+            ("default", GPU_TYPE, 1, 64, 0, 1),
+            ("default", GPU_TYPE, 4, 64, 0, 0),
+            ("deterministic", GPU_TYPE, 4, 64, 0, 1),
+            ("batch_invariant", GPU_TYPE, 4, 64, 0, 1),
+            ("deterministic_algorithms", GPU_TYPE, 16, 64, 0, 1),
+            ("deterministic_algorithms", GPU_TYPE, 17, 64, 0, 0),
+            ("deterministic_algorithms", GPU_TYPE, 8, 2**14, 0, 1),
+            ("deterministic_algorithms", GPU_TYPE, 8, 2**14 + 1, 0, 0),
+            ("default", GPU_TYPE, 1, 64, 1, 0),
+            ("deterministic_algorithms", "cpu", 1, 64, 0, 0),
+        ]
+        for mode, device, k, length, extra_src, matches in cases:
+            with (
+                self.subTest(
+                    mode=mode, device=device, k=k, length=length, extra_src=extra_src
+                ),
+                fresh_cache(),
+                mode_contexts[mode](),
+            ):
+                torch._dynamo.reset()
+                metrics.reset()
+
+                index = torch.rand(4, length, device=device).argsort(-1)[:, :k]
+                src = torch.randn(4, k + extra_src, device=device)
+                actual = torch.compile(f)(index, src, length)
+
+                self.assertEqual(actual, f(index, src, length))
+                self.check_metric(matches)
+
+    @unittest.skipUnless(HAS_GPU, "scatter of a tensor src is rewritten on GPU only")
+    def test_scatter_src_edge_cases(self):
+        with self.subTest(case="int64_src_float_fill"), fresh_cache():
+            torch._dynamo.reset()
+            metrics.reset()
+
+            def f_int(index, src):
+                full = torch.full((4, 8), 1.5, dtype=torch.int64)
+                return full.scatter(1, index, src)
+
+            index = torch.randint(0, 8, (4, 1))
+            src = torch.full((4, 1), 2**53 + 1)
+            out = torch.compile(f_int)(index, src)
+
+            self.assertEqual(out, f_int(index, src), atol=0, rtol=0)
+            self.check_metric(1)
+
+        functions = {
+            "topk_1": lambda x: x.softmax(-1).topk(1).values.sum(),
+            "topk_4": lambda x: (x.softmax(-1).topk(4).values * torch.arange(4)).sum(),
+            "sort": lambda x: (x.sort(-1).values * torch.arange(x.shape[-1])).sum(),
+        }
+        cases = [
+            ("dynamic_true", "topk_1", None, ((8, 16), (16, 24)), False, 1),
+            ("dynamic_true_k4", "topk_4", None, ((8, 16), (16, 24)), True, 1),
+            ("dynamic_rows", "topk_4", (0,), ((8, 16), (16, 16)), True, 1),
+            ("dynamic_row_length", "topk_4", (1,), ((8, 16), (8, 24)), True, 1),
+            ("dynamic_indices", "sort", (1,), ((8, 16), (8, 24)), True, 0),
+        ]
+        for case, name, dynamic_dims, shapes, deterministic, matches in cases:
+            with (
+                self.subTest(case=case),
+                fresh_cache(),
+                DeterministicGuard(deterministic),
+            ):
+                torch._dynamo.reset()
+                metrics.reset()
+                counters.clear()
+
+                fn = functions[name]
+                compiled = torch.compile(fn, dynamic=dynamic_dims is None)
+                for shape in shapes:
+                    x = torch.randn(shape, requires_grad=True)
+                    x_ref = x.detach().clone().requires_grad_()
+                    for dim in dynamic_dims or ():
+                        torch._dynamo.mark_dynamic(x, dim)
+                    compiled(x).backward()
+                    fn(x_ref).backward()
+                    self.assertEqual(x.grad, x_ref.grad)
+
+                self.assertEqual(counters["stats"]["unique_graphs"], 1)
+                self.check_metric(matches)
+
+        def scatter_topk(like, scores):
+            values, index = scores.topk(8)
+            return torch.zeros_like(like).scatter(1, index, values)
+
+        with (
+            self.subTest(case="max_compares_no_guard"),
+            fresh_cache(),
+            DeterministicGuard(True),
+        ):
+            torch._dynamo.reset()
+            metrics.reset()
+            counters.clear()
+            like = torch.empty(16, 2**14 + 1)
+            scores = torch.randn(16, 2**14 + 1)
+            compiled = torch.compile(scatter_topk, dynamic=True)
+            for rows in (6, 16):
+                self.assertEqual(
+                    compiled(like, scores[:rows]), scatter_topk(like, scores[:rows])
+                )
+            self.assertEqual(counters["stats"]["unique_graphs"], 1)
+            self.check_metric(0)
+
+        with (
+            self.subTest(case="unbacked_indices"),
+            fresh_cache(),
+            torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True),
+        ):
+            torch._dynamo.reset()
+            metrics.reset()
+
+            def f_unbacked(x):
+                return (x[x > 0].sort().values * 2).sum()
+
+            x = torch.randn(16, requires_grad=True)
+            x_ref = x.detach().clone().requires_grad_()
+            torch.compile(f_unbacked)(x).backward()
+            f_unbacked(x_ref).backward()
+
+            self.assertEqual(x.grad, x_ref.grad)
+            self.check_metric(0)
 
     def test_cross_entropy_loss(self):
         """
