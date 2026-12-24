@@ -19803,16 +19803,16 @@ if __name__ == '__main__':
             with self.assertRaisesRegex(RuntimeError, msg):
                 torch.ops.aten._fused_rms_norm_backward(X, X, [8], rstd, w, [True, True])
 
-    @unittest.skipIf(not TEST_CUDNN, "needs cudnn")
+    @skipCUDAIfNoCudnn
     @set_default_dtype(torch.double)
     def test_RNN_dropout(self, device):
         # checking the assumption that cuDNN sticks dropout in between
         # RNN layers
         for p in (0, 0.276, 0.731, 1):
             for train in (True, False):
-                for cuda in (True, False):
+                for on_device in (True, False):
                     rnn = nn.RNN(10, 1000, 2, bias=False, dropout=p, nonlinearity='relu')
-                    if cuda:
+                    if on_device:
                         rnn.to(device)
 
                     if train:
@@ -19825,7 +19825,7 @@ if __name__ == '__main__':
                     rnn.weight_hh_l1.data.fill_(1)
                     input = torch.ones(1, 1, 10)
                     hx = torch.zeros(2, 1, 1000)
-                    if cuda:
+                    if on_device:
                         input = input.to(device)
                         hx = hx.to(device)
 
@@ -19847,13 +19847,13 @@ if __name__ == '__main__':
                     self.assertEqual(hy.data[0][0][0], 10)
                     self.assertEqual(hy.data[1][0][0], output_val)
 
-    @unittest.skipIf(not TEST_CUDNN, "needs cudnn")
+    @skipCUDAIfNoCudnn
     def test_RNN_dropout_state(self, device):
         for p in (0, 0.1234):
             for train in (True, False):
-                for cuda in (True, False):
+                for on_device in (True, False):
                     rnn = nn.RNN(100, 100, 2, bias=False, dropout=p, nonlinearity='relu')
-                    if cuda:
+                    if on_device:
                         rnn.to(device)
 
                     if train:
@@ -19862,7 +19862,7 @@ if __name__ == '__main__':
                         rnn.eval()
                     input = torch.rand(1, 1, 100)
                     hx = torch.rand(2, 1, 100)
-                    if cuda:
+                    if on_device:
                         input = input.to(device)
                         hx = hx.to(device)
 
@@ -19888,13 +19888,13 @@ if __name__ == '__main__':
                         self.assertNotEqual(hy1, hy2)
                         self.assertNotEqual(hy1, hy3)
 
-    @unittest.skipIf(not TEST_CUDNN, "needs cudnn")
+    @skipCUDAIfNoCudnn
     @set_default_dtype(torch.double)
     def test_RNN_change_dropout(self, device):
-        for train, cuda in product((True, False), repeat=2):
+        for train, on_device in product((True, False), repeat=2):
             rnn = nn.RNN(100, 100, 2, dropout=0, nonlinearity='relu')
             input = torch.rand(3, 2, 100)
-            if cuda:
+            if on_device:
                 input.data = input.data.to(device)
                 rnn.to(device)
 
@@ -19925,7 +19925,6 @@ if __name__ == '__main__':
                         self.assertNotEqual(output2.data, prev_output)
                 prev_output = output1.data
 
-    @unittest.skipIf(not TEST_CUDA, "CUDA not available")
     def test_RNN_dropout_gradients(self, device):
         # Regression test for ROCm/ROCm#6339: a multi-layer GRU with dropout set
         # via the module parameter (which routes through the fused cuDNN/MIOpen
@@ -19960,8 +19959,7 @@ if __name__ == '__main__':
                 self.assertIsNotNone(param.grad)
                 self.assertGreater(param.grad.abs().sum().item(), 0.0)
 
-    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
-    @unittest.skipIf(not TEST_CUDNN, "needs cudnn")
+    @skipCUDAIfNoCudnn
     def test_batchnorm_cudnn_nhwc(self, device):
         def run_test(input, grad_output):
             c = input.size(1)
@@ -19997,7 +19995,6 @@ if __name__ == '__main__':
         grad = grad.permute(0, 2, 1, 3)
         run_test(input, grad)
 
-    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
     def test_batchnorm_cudnn_half(self, device):
         # THNN
         input = torch.randint(1, 10, (2, 3, 2, 2), dtype=torch.half, device=device, requires_grad=True)
