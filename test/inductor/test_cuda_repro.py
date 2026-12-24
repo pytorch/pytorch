@@ -1435,6 +1435,19 @@ class CudaReproTests(TestCase):
             lambda msg: f"{msg}\nexpected norm <= 1.0 but got {norm.item()}",
         )
 
+    @config.patch(use_fast_math=True)
+    def test_exp_with_fast_math_flushes_to_zero(self):
+        """use_fast_math lowers fp32 exp to the ftz ex2 (triton_helpers.exp, also
+        used by the online softmax), so a subnormal result is flushed to zero."""
+        x = torch.tensor([-100.0, -1.0, 0.0, 3.0], device=device_type)
+        out, code = run_and_get_code(torch.compile(torch.exp), x)
+        FileCheck().check("triton_helpers.exp(").run(code[0])
+        self.assertEqual(out[0].item(), 0.0)
+        self.assertEqual(out[1:], x[1:].exp(), atol=0, rtol=1e-6)
+
+        x = torch.randn(64, device=device_type, dtype=torch.float64)
+        self.assertEqual(torch.compile(torch.exp)(x), x.exp())
+
     def test_libdevice_routing(self):
         def foo(x):
             return x.exp()

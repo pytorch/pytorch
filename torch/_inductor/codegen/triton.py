@@ -1873,13 +1873,13 @@ class TritonOverrides(OpOverrides):
     def exp(x):
         """
         When use_fast_math, use the ftz (flushing to zero) variant
-        of exponent computation.
+        of exponent computation (see ``triton_helpers.exp``).
 
         Check https://github.com/triton-lang/triton/issues/5735 for
         more details.
         """
         if config.use_fast_math:
-            return f"tl_math.exp({x})"
+            return f"triton_helpers.exp({x}, True)"
         else:
             return f"libdevice.exp({x})"
 

@@ -446,6 +446,11 @@ def max_with_index(value, index, dim):
 @triton.jit
 def exp(x, use_fast_math: tl.constexpr):
     if use_fast_math:
+        if x.dtype == tl.float32:
+            # nvcc's --use_fast_math lowering of expf (__expf): ex2.approx.ftz
+            # of x * log2(e). math.exp lowers to the non-ftz ex2.approx, which
+            # adds a subnormal-range fixup to every exp.
+            return libdevice.exp2(x * _LOG_2_E)
         return math.exp(x)
     else:
         return libdevice.exp(x)
