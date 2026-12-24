@@ -4137,6 +4137,38 @@ partial_fn = functools.partial(fn, scale=2)
         x = torch.randn(3)
         self.assertEqual(torch.compile(fn, backend="eager")(gru, x), fn(gru, x))
 
+    def test_match_sequence_without_len(self):
+        class NoLen:
+            pass
+
+        collections.abc.Sequence.register(NoLen)
+
+        def fn(x):
+            try:
+                match NoLen():
+                    case []:
+                        return x + 1
+            except TypeError as e:
+                return x, str(e)
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_match_sequence_len_override(self):
+        class Len3(list):
+            def __len__(self):
+                return 3
+
+        def fn(x):
+            match Len3([1, 2]):
+                case [_, _, _]:
+                    return x + 3
+                case _:
+                    return x - 1
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     @parametrize("name, expected", (("ceil", 42), ("floor", 7), ("trunc", 3)))
     def test_math_ceil_floor_trunc_custom_object(self, name, expected):
         class C:
