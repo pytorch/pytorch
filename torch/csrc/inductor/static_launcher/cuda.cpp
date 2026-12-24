@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include <c10/util/irange.h>
+#include <torch/csrc/utils/disable_torch_function.h>
 #include <torch/csrc/utils/python_numbers.h>
 #include <cstring>
 #include <filesystem>
@@ -76,21 +77,29 @@ CUdeviceptr getPointer(PyObject* obj) {
     // valid nullptr
     return data_ptr;
   }
-  auto ptr = THPObjectPtr{PyObject_GetAttrString(obj, "data_ptr")};
-  TORCH_CHECK(
-      ptr != nullptr,
-      "Pointer argument must be either uint64 or have data_ptr method")
-  auto empty_tuple = THPObjectPtr{PyTuple_New(0)};
-  auto ret = THPObjectPtr{PyObject_Call(ptr, empty_tuple, nullptr)};
-  TORCH_CHECK(
-      THPUtils_checkLong(ret),
-      "data_ptr method of Pointer object must return 64-bit int");
+  if (THPVariable_CheckExact(obj) && !torch::has_torch_function(obj)) {
+    data_ptr =
+        reinterpret_cast<CUdeviceptr>(THPVariable_Unpack(obj).data_ptr());
+  } else {
+    auto ptr = THPObjectPtr{
+        PyObject_GetAttr(obj, THPVariable_interned_strings.data_ptr)};
+    TORCH_CHECK(
+        ptr != nullptr,
+        "Pointer argument must be either uint64 or have data_ptr method")
+    auto empty_tuple = THPObjectPtr{PyTuple_New(0)};
+    TORCH_CHECK_PYTHON(empty_tuple);
+    auto ret = THPObjectPtr{PyObject_Call(ptr, empty_tuple, nullptr)};
+    TORCH_CHECK_PYTHON(ret);
+    TORCH_CHECK(
+        THPUtils_checkLong(ret),
+        "data_ptr method of Pointer object must return 64-bit int");
 
 #if defined(USE_ROCM)
-  data_ptr = reinterpret_cast<hipDeviceptr_t>(THPUtils_unpackUInt64(ret));
+    data_ptr = reinterpret_cast<hipDeviceptr_t>(THPUtils_unpackUInt64(ret));
 #else
-  data_ptr = THPUtils_unpackUInt64(ret);
+    data_ptr = THPUtils_unpackUInt64(ret);
 #endif
+  }
 
   if (!data_ptr)
     return data_ptr;
@@ -790,7 +799,8 @@ inline CUdeviceptr getPointerFast(PyObject* obj) {
   }
   // Slow fallback for non-tensor objects with a data_ptr() method
   // (e.g. tensor-like wrappers / proxy objects).
-  PyObject* data_ptr_method = PyObject_GetAttrString(obj, "data_ptr");
+  PyObject* data_ptr_method =
+      PyObject_GetAttr(obj, THPVariable_interned_strings.data_ptr);
   TORCH_CHECK(
       data_ptr_method,
       "_FastCudaLauncher: expected tensor or object with data_ptr() method");
