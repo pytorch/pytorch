@@ -82,6 +82,8 @@ class TestNativePointwise(TestCase):
         can change the native kernel's vectorization and summation order, so it is
         only compared with default tolerances.
         """
+        if numerics == "strict" and torch.version.hip is not None:
+            self.skipTest("strict numerics requires NVIDIA CUDA")
         calls = list(calls)
         compiled_calls, compilations = [], []
         with config.patch(
