@@ -363,9 +363,9 @@ void MPSProfiler::beginProfileGPUInterval(const void* handle) {
 }
 
 void MPSProfiler::endProfileKernel(const void* handle, MPSStream* stream, SyncType syncType) {
-  if (hasCallbacksForScope(RecordScope::METAL_KERNEL) && ![(id)handle isKindOfClass:[MPSGraph class]]) {
+  if (hasCallbacksForScope(RecordScope::DEVICE_FUNCTION) && ![(id)handle isKindOfClass:[MPSGraph class]]) {
     auto gpuTime = std::make_shared<std::promise<double>>();
-    RecordFunction guard(RecordScope::METAL_KERNEL);
+    RecordFunction guard(RecordScope::DEVICE_FUNCTION);
     guard.setDeviceTimeUs(gpuTime->get_future());
     guard.before(([(id)handle label] ?: NSStringFromClass([(id)handle class])).UTF8String);
     [stream->commandBuffer() addCompletedHandler:^(id<MTLCommandBuffer> cb) {
