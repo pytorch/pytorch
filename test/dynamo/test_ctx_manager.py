@@ -3848,10 +3848,6 @@ class CtxManagerTestsDevice(torch._dynamo.test_case.TestCase):
         res = opt_fn(x)
         self.assertEqual(ref, res)
 
-    # Skip HPU until HPUTestBase declares this capability in _capabilities().
-    @skipHPU
-    # Skip PrivateUse1 until the backend declares this capability in _capabilities().
-    @skipPRIVATEUSE1
     @requires_capabilities(Capability.dtype.bf16)
     def test_autocast_bf16(self, device):
         device_type = torch.device(device).type
@@ -3978,10 +3974,6 @@ class CtxManagerTestsDevice(torch._dynamo.test_case.TestCase):
 class CtxManagerAutocastDeviceTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    # Skip HPU until HPUTestBase declares this capability in _capabilities().
-    @skipHPU
-    # Skip PrivateUse1 until the backend declares this capability in _capabilities().
-    @skipPRIVATEUSE1
     @requires_capabilities(Capability.attention.flash_attention)
     def test_autocast_sdpa(self, device):
         device_type = torch.device(device).type
@@ -4042,10 +4034,6 @@ class CtxManagerAutocastDeviceTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(compiled.device.index, 0)
         self.assertEqual(compiled.dtype, torch.float32)
 
-    # Skip HPU until HPUTestBase declares this capability in _capabilities().
-    @skipHPU
-    # Skip PrivateUse1 until the backend declares this capability in _capabilities().
-    @skipPRIVATEUSE1
     @requires_capabilities(Capability.dtype.bf16)
     def test_graph_break_inlining_autocast_acc(self, device):
         _graph_break_inlining_autocast_test_helper(self, device)
@@ -5022,6 +5010,8 @@ instantiate_device_type_tests(ComprehensionGeneratorTests, globals(), allow_xpu=
 instantiate_device_type_tests(
     CtxManagerTestsDevice, globals(), except_for=("cpu",), allow_xpu=True
 )
+_CTX_MANAGER_AUTOCAST_DEVICE_TEST_BASES = (CtxManagerAutocastDeviceTests,)
+
 instantiate_device_type_tests(
     CtxManagerAutocastDeviceTests, globals(), except_for=("cpu",), allow_xpu=True
 )
@@ -5041,8 +5031,8 @@ def get_ctx_manager_autocast_device_test_classes():
         cls
         for cls in globals().values()
         if isinstance(cls, type)
-        and cls.__name__.startswith("CtxManagerAutocastDeviceTests")
-        and cls.__name__ != "CtxManagerAutocastDeviceTests"
+        and cls not in _CTX_MANAGER_AUTOCAST_DEVICE_TEST_BASES
+        and issubclass(cls, _CTX_MANAGER_AUTOCAST_DEVICE_TEST_BASES)
     ]
 
 
