@@ -1447,7 +1447,11 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual([type(d) for d in actual], [MyOrderedDict] * 3 + [OrderedDict])
         self.assertEqual(actual, expected)
 
-    @parametrize("cls", [dict, SimpleDict, defaultdict])
+    @parametrize(
+        "cls",
+        [dict, SimpleDict, defaultdict]
+        + ([torch._frozendict] if torch._has_frozendict else []),
+    )
     def test_dict_fromkeys_bad_args(self, cls):
         def fn(x):
             msgs = []

@@ -4225,20 +4225,9 @@ class FunctoolsPartialVariable(VariableTracker):
                     variables.FrozenDictVariable.unsupported(
                         "partial of frozendict method"
                     )
-        if (
-            torch._has_frozendict
-            and self.keywords
-            and isinstance(
-                self.func,
-                (
-                    variables.DictBuiltinVariable,
-                    variables.FrozenDictBuiltinVariable,
-                    BaseUserFunctionVariable,
-                ),
-            )
-        ):
+        if torch._has_frozendict and self.keywords:
             # Keyword names lose their runtime identity when a partial is inlined.
-            tx.output.has_partial_keywords = True
+            tx.output.untracked_keyword_ids.update(map(id, self.keywords))
         merged_args = self.args + args
         merged_kwargs = {**self.keywords, **kwargs}
         return self.func.call_function(tx, merged_args, merged_kwargs)
