@@ -734,18 +734,34 @@ from a multi-output view call"
                 #    (ii) alias_of_intermediate_save_as_output; or
                 #    (iii) alias_of_intermediate_base_is_user_output.
                 #
-                # No need to worry about in-place view operations here, since
-                # this functionalization step eliminates mutations.
-                #
-                # i.e. we have access to the actual base tensor, before the
-                # in-place operation was applied.
+                # ViewMetaSequence(o) records views relative to the original
+                # un-viewed, pre-metadata-mutation base tensor, whereas at
+                # runtime gen_alias_from_base replays it on the returned
+                # intermediate base / user output tensor. Record only the
+                # suffix applied after base_tensor; when base_tensor's view
+                # metas are not a prefix of o's (e.g. an in-place view op ran
+                # on the base after o was created), from_relative returns None
+                # and falls back to the same path used for metadata-mutated
+                # inputs.
                 output_type
                 in (
                     OutputType.alias_of_intermediate,
                     OutputType.alias_of_intermediate_save_as_output,
                     OutputType.alias_of_intermediate_base_is_user_output,
                 )
-            ) or (
+                and base_idx is not None
+            ):
+                base_tensor = (
+                    flat_f_outs[base_idx]
+                    if output_type
+                    == OutputType.alias_of_intermediate_base_is_user_output
+                    else intermediate_bases[base_idx]
+                )
+                if isinstance(o, FunctionalTensor) and isinstance(
+                    base_tensor, FunctionalTensor
+                ):
+                    view_meta_sequence = ViewMetaSequence.from_relative(o, base_tensor)
+            elif (
                 # 2. If the output_type is alias_of_input, and no in-place view
                 #    operation was run on the input (base tensor).
                 #
