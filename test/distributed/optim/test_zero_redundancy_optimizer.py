@@ -8,7 +8,6 @@
 import copy
 import os
 import sys
-import unittest
 from contextlib import contextmanager, nullcontext
 from typing import Any, cast
 
@@ -43,6 +42,8 @@ from torch.testing._internal.common_distributed import (
     TEST_SKIPS,
 )
 from torch.testing._internal.common_utils import (
+    device_sleep,
+    get_cycles_per_ms,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
@@ -175,9 +176,11 @@ class TestZeroRedundancyOptimizerSingleRank(TestZeroRedundancyOptimizerContinuou
         # Check that the exposed `param_groups`` are on the proper device
         self.assertEqual(o.param_groups[0]["params"][0].device, x.device)
 
-    @unittest.skipUnless(device_type == "cuda", "Requires CUDA or ROCm")
     def test_consolidated_state_ready_on_cpu(self):
         """Consolidated state must be readable immediately, without a device sync."""
+        if device_type not in ("cuda", "xpu"):
+            self.skipTest("Requires CUDA, ROCm, or XPU")
+
         param = torch.nn.Parameter(torch.zeros(1024 * 1024, device=self.device))
         optim = ZeroRedundancyOptimizer([param], optimizer_class=AdamW, lr=0.01)
         param.grad = torch.randn_like(param)
@@ -186,8 +189,10 @@ class TestZeroRedundancyOptimizerSingleRank(TestZeroRedundancyOptimizerContinuou
 
         # Delay the copy after consolidation creates its device-side messenger,
         # since creating that tensor can synchronize the stream.
+        cycles = int(100 * get_cycles_per_ms(device_type))
+
         def delay_copy(optimizer, state_dict):
-            torch.cuda._sleep(100_000_000)
+            device_sleep(device_type, cycles)
 
         optim.optim.register_state_dict_post_hook(delay_copy)
         optim.consolidate_state_dict(to=0)

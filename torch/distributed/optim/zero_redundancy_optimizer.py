@@ -515,6 +515,9 @@ class ZeroRedundancyOptimizer(Optimizer, Joinable):
         r"""
         Consolidate a list of ``state_dict`` s (one per rank) on the target rank.
 
+        When this method returns, the target rank can immediately read or
+        save the consolidated optimizer state on CPU via :meth:`state_dict`.
+
         Arguments:
             to (int): the rank that receives the optimizer states (default: 0).
 
