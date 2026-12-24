@@ -1746,6 +1746,61 @@ Ne(Eq(u1, 1), Eq(u0, 1))""",
                 for n in (40, 64, 65, 100):
                     self.assertEqual(gm(torch.randn(n)).shape, (size_fn(n),))
 
+    def test_build_proxy_untracked_to_float(self):
+        from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing
+
+        for name, size_fn in [
+            ("trunc", lambda n: math.trunc(0.5 * n)),
+            ("floor", lambda n: math.floor(0.5 * n)),
+            ("ceil", lambda n: math.ceil(0.5 * n)),
+            ("round", lambda n: round(0.5 * n)),
+        ]:
+            with self.subTest(name=name):
+
+                def f(x):
+                    with disable_proxy_modes_tracing():
+                        size = size_fn(x.shape[0])
+                    return x.new_zeros(size)
+
+                gm = make_fx(f, tracing_mode="symbolic")(torch.randn(8))
+                for n in (6, 7, 8, 9):
+                    self.assertEqual(gm(torch.randn(n)).shape, (size_fn(n),))
+
+        for name, sf_fn in [
+            ("sym_float", lambda n: torch.sym_float(n)),
+            ("scaled_sym_float", lambda n: 0.5 * torch.sym_float(n)),
+        ]:
+            with self.subTest(name=name):
+
+                def f(x):
+                    with disable_proxy_modes_tracing():
+                        sf = sf_fn(x.shape[0])
+                    return x + sf
+
+                gm = make_fx(f, tracing_mode="symbolic")(torch.randn(8))
+                for n in (5, 8, 11):
+                    x = torch.randn(n)
+                    self.assertEqual(gm(x), x + sf_fn(n))
+
+    @fresh_cache()
+    @parametrize("op_name", ["quantile", "nanquantile"])
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_compile_interpolate_quantile_dynamic(self, op_name, backend):
+        op = getattr(torch, op_name)
+
+        def f(x):
+            y = F.interpolate(x, scale_factor=0.5, mode="bilinear", align_corners=False)
+            return op(y, 0.75, dim=-1)
+
+        cnt = CompileCounterWithBackend(backend)
+        compiled = torch.compile(f, backend=cnt, dynamic=True, fullgraph=True)
+        for shape in [(2, 3, 6, 8), (3, 4, 8, 10), (2, 5, 7, 9)]:
+            x = torch.randn(*shape)
+            if op_name == "nanquantile":
+                x[0, 0, 0, 0] = float("nan")
+            self.assertEqual(compiled(x), f(x), equal_nan=True)
+        self.assertEqual(cnt.frame_count, 1)
+
     def test_build_proxy_untracked_symint_no_cross_symbol_cycle(self):
         """
         p == s1 is computed from an untracked a == s0 and q == s0 from an
