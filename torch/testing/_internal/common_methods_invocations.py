@@ -7682,6 +7682,15 @@ def sample_inputs_cutedsl_quantize_tensor(op_info, device, dtype, requires_grad,
     yield SampleInput(input, kwargs={**recipe, "swizzle_type": F.SwizzleType.SWIZZLE_32_4_4,
                                      "scaling_type_use_square_block_size": True})
 
+    scale = input.float().abs().amax() / (6 * 448)
+    yield SampleInput(input, kwargs={
+        **recipe,
+        "qdata_dtype": torch.float4_e2m1fn_x2,
+        "scaling_algorithm": F.ScalingAlgorithm.NVFP4_E4M3_RN,
+        "scaling_type": F.ScalingType.BlockWise1x16,
+        "precalculated_scale": [scale],
+    })
+
 
 def sample_inputs_cutedsl_quantize_tensor_dual(op_info, device, dtype, requires_grad, **kwargs_unused):
     from torch.nn import functional as F
@@ -7696,6 +7705,16 @@ def sample_inputs_cutedsl_quantize_tensor_dual(op_info, device, dtype, requires_
     }
     yield SampleInput(input, kwargs=recipe)
     yield SampleInput(input, kwargs={**recipe, "qdata_dtype": torch.float4_e2m1fn_x2})
+
+    scale = input.float().abs().amax() / (6 * 448)
+    yield SampleInput(input, kwargs={
+        "dim": (-2, -1),
+        "qdata_dtype": torch.float4_e2m1fn_x2,
+        "scaling_algorithm": F.ScalingAlgorithm.NVFP4_E4M3_RN,
+        "scaling_type": F.ScalingType.BlockWise1x16,
+        "swizzle_type": F.SwizzleType.SWIZZLE_32_4_4,
+        "precalculated_scale": ([scale], [scale * 2]),
+    })
 
 
 def _cutedsl_linear_cross_entropy_eligible(sample):
@@ -12451,6 +12470,8 @@ def sample_inputs_abs(op_info, device, dtype, requires_grad, op_kwargs=None, **k
 
 
 # Operator database (sorted alphabetically)
+_LOGSPACE_XFAIL_ACTIVE = not (TEST_WITH_ROCM and getRocmVersion() >= (10, 4))
+
 op_db: list[OpInfo] = [
     UnaryUfuncInfo('abs',
                    aliases=('absolute', ),
@@ -12867,10 +12888,6 @@ op_db: list[OpInfo] = [
                     supports_fwgrad_bwgrad=True,
                     rhs_make_tensor_kwargs=dict(exclude_zero=False),
                     skips=(
-                        DecorateInfo(unittest.expectedFailure,
-                                     'TestBinaryUfuncsDevice',
-                                     'test_type_promotion',
-                                     device_type='xpu'),
                         # dispatch to lazy test failed
                         DecorateInfo(unittest.expectedFailure, 'TestLazyOpInfoDevice', 'test_dispatched_to_lazy'),
                         # test error disabled since rhs non-tensor python scalar is supported
@@ -12885,10 +12902,6 @@ op_db: list[OpInfo] = [
                     supports_fwgrad_bwgrad=True,
                     rhs_make_tensor_kwargs=dict(exclude_zero=False),
                     skips=(
-                        DecorateInfo(unittest.expectedFailure,
-                                     'TestBinaryUfuncsDevice',
-                                     'test_type_promotion',
-                                     device_type='xpu'),
                         # dispatch to lazy test failed
                         DecorateInfo(unittest.expectedFailure, 'TestLazyOpInfoDevice', 'test_dispatched_to_lazy'),
                         # test error disabled since rhs non-tensor python scalar is supported
@@ -14809,9 +14822,9 @@ op_db: list[OpInfo] = [
 
                # Off-by-one issue when casting floats to ints
                DecorateInfo(unittest.expectedFailure, 'TestDecomp', 'test_quick',
-                            dtypes=(torch.int16, torch.int32, torch.int64), device_type=("cuda", "xpu")),
+                            dtypes=(torch.int16, torch.int32, torch.int64), device_type=("cuda", "xpu"), active_if=_LOGSPACE_XFAIL_ACTIVE),
                DecorateInfo(unittest.expectedFailure, 'TestDecomp', 'test_comprehensive',
-                            dtypes=(torch.int16, torch.int32, torch.int64), device_type=("cuda", "xpu")),
+                            dtypes=(torch.int16, torch.int32, torch.int64), device_type=("cuda", "xpu"), active_if=_LOGSPACE_XFAIL_ACTIVE),
                # UserWarning: CUDA caching allocator reports a memory leak not verified by the driver API
                # in __main__.TestJitCUDA.test_variant_consistency_jit_logspace_cuda_complex64!
                # Caching allocator allocated memory was 0 and is now reported as 307200 on device 0.
@@ -14844,9 +14857,9 @@ op_db: list[OpInfo] = [
 
                # Off-by-one issue when casting floats to ints
                DecorateInfo(unittest.expectedFailure, 'TestDecomp', 'test_quick',
-                            dtypes=(torch.int16, torch.int32, torch.int64), device_type=("cuda", "xpu")),
+                            dtypes=(torch.int16, torch.int32, torch.int64), device_type=("cuda", "xpu"), active_if=_LOGSPACE_XFAIL_ACTIVE),
                DecorateInfo(unittest.expectedFailure, 'TestDecomp', 'test_comprehensive',
-                            dtypes=(torch.int16, torch.int32, torch.int64), device_type=("cuda", "xpu")),
+                            dtypes=(torch.int16, torch.int32, torch.int64), device_type=("cuda", "xpu"), active_if=_LOGSPACE_XFAIL_ACTIVE),
                # UserWarning: CUDA caching allocator reports a memory leak not verified by the driver API
                # in __main__.TestJitCUDA.test_variant_consistency_jit_logspace_cuda_complex64!
                # Caching allocator allocated memory was 0 and is now reported as 307200 on device 0.
@@ -15130,6 +15143,12 @@ op_db: list[OpInfo] = [
                DecorateInfo(toleranceOverride({torch.float32: tol(atol=0, rtol=1e-5)}),
                             'TestCommon', 'test_noncontiguous_samples',
                             device_type='cpu'),
+               # With a strided out=, bmm for the sample with shapes (S, S, M, M), (S, S, M, S) runs
+               # one gemm per matrix instead of one batched gemm on CPU, and a Metal kernel instead
+               # of MPSGraph on MPS before macOS 26, so float32 results can differ in the last bits
+               # (one element by 1.05e-5 on x86 with MKL, one by 1.67e-5 on an M1)
+               DecorateInfo(toleranceOverride({torch.float32: tol(atol=1e-4, rtol=0)}),
+                            'TestCommon', 'test_out', device_type=('cpu', 'mps')),
                DecorateInfo(
                    toleranceOverride({
                        torch.float32: tol(atol=1e-5, rtol=1e-5),
@@ -15139,8 +15158,6 @@ op_db: list[OpInfo] = [
                ),
            ],
            skips=(
-               # Strides are not the same!
-               DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out'),
                # https://github.com/pytorch/pytorch/issues/67470
                DecorateInfo(unittest.skip("67470!"),
                             'TestCommon', 'test_noncontiguous_samples',
@@ -15359,7 +15376,6 @@ op_db: list[OpInfo] = [
         skips=(
             # Incorrectly attempts to use a scalar for the second argument
             DecorateInfo(unittest.expectedFailure, 'TestJit', 'test_jit_alias_remapping'),
-            DecorateInfo(unittest.expectedFailure, 'TestBinaryUfuncsDevice', 'test_type_promotion', device_type='xpu'),
         )),
     BinaryUfuncInfo(
         'maximum',
@@ -15368,10 +15384,7 @@ op_db: list[OpInfo] = [
         supports_forward_ad=True,
         supports_fwgrad_bwgrad=True,
         ref=np.maximum,
-        supports_rhs_python_scalar=False,
-        skips=(
-            DecorateInfo(unittest.expectedFailure, 'TestBinaryUfuncsDevice', 'test_type_promotion', device_type='xpu'),
-        )),
+        supports_rhs_python_scalar=False),
     BinaryUfuncInfo(
         'min',
         aliases=('minimum',),
@@ -15386,10 +15399,6 @@ op_db: list[OpInfo] = [
         skips=(
             # Incorrectly attempts to use a scalar for the second argument
             DecorateInfo(unittest.expectedFailure, 'TestJit', 'test_jit_alias_remapping'),
-            DecorateInfo(unittest.expectedFailure,
-                         'TestBinaryUfuncsDevice',
-                         'test_type_promotion',
-                         device_type='xpu'),
         )),
     BinaryUfuncInfo(
         'minimum',
@@ -15399,12 +15408,6 @@ op_db: list[OpInfo] = [
         supports_fwgrad_bwgrad=True,
         ref=np.minimum,
         supports_rhs_python_scalar=False,
-        skips=(
-            DecorateInfo(unittest.expectedFailure,
-                         'TestBinaryUfuncsDevice',
-                         'test_type_promotion',
-                         device_type='xpu'),
-        ),
     ),
     BinaryUfuncInfo('logical_and',
                     ref=np.logical_and,
@@ -17468,10 +17471,6 @@ op_db: list[OpInfo] = [
                DecorateInfo(unittest.expectedFailure, 'TestCommon', device_type='mps', dtypes=(torch.int64,)),
                # https://github.com/pytorch/pytorch/issues/156514
                DecorateInfo(unittest.skip, "TestInductorOpInfo", "test_comprehensive", device_type="cuda", dtypes=(torch.float16,)),
-           ),
-           decorators=(
-               # Strides are not the same!
-               DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out'),
            )),
     OpInfo('nn.functional.bilinear',
            aten_name='bilinear',
@@ -17818,6 +17817,7 @@ op_db: list[OpInfo] = [
         if not PLATFORM_SUPPORTS_BF16
         else custom_types(torch.float16, torch.bfloat16),
         dtypesIfXPU=custom_types(torch.float16, torch.bfloat16),
+        backward_dtypesIfXPU=custom_types(torch.float16, torch.bfloat16),
         supports_out=False,
         has_nondeterministic_output=True,
         supports_autograd=True,
@@ -24219,13 +24219,13 @@ python_ref_db = [
             # Off-by-one issue when casting floats to ints
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref_torch_fallback',
                          dtypes=(torch.int16, torch.int32, torch.int64),
-                         device_type="cuda"),
+                         device_type="cuda", active_if=_LOGSPACE_XFAIL_ACTIVE),
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref',
                          dtypes=(torch.int16, torch.int32, torch.int64),
-                         device_type="cuda"),
+                         device_type="cuda", active_if=_LOGSPACE_XFAIL_ACTIVE),
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref_executor',
                          dtypes=(torch.int16, torch.int32, torch.int64),
-                         device_type="cuda"),
+                         device_type="cuda", active_if=_LOGSPACE_XFAIL_ACTIVE),
             # https://github.com/intel/torch-xpu-ops/pull/2483
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref_torch_fallback',
                          dtypes=(torch.int16, torch.int32, torch.int64),
@@ -24251,19 +24251,17 @@ python_ref_db = [
             # Off-by-one issue when casting floats to ints
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref_torch_fallback',
                          dtypes=(torch.int16, torch.int32, torch.int64),
-                         device_type="cuda"),
-            DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref',
-                         dtypes=(torch.int16, torch.int32, torch.int64),
-                         device_type="cuda"),
+                         device_type="cuda", active_if=_LOGSPACE_XFAIL_ACTIVE),
             DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_python_ref_executor',
                          dtypes=(torch.int16, torch.int32, torch.int64),
-                         device_type="cuda"),
+                         device_type="cuda", active_if=_LOGSPACE_XFAIL_ACTIVE),
             # TODO copy doesn't have prim refs
             DecorateInfo(
                 unittest.expectedFailure, 'TestCommon', 'test_python_ref',
                 dtypes=(
                     torch.float32, torch.float64, torch.float16, torch.complex64,
-                    torch.complex128, torch.bfloat16, torch.int8, torch.uint8
+                    torch.complex128, torch.bfloat16,
+                    torch.int16, torch.int32, torch.int64, torch.int8, torch.uint8
                 ),
                 device_type="cuda"
             ),

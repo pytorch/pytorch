@@ -979,3 +979,11 @@ _create_arg_bypass[list] = lambda self, a: [self.create_arg(elem) for elem in a]
 _create_arg_bypass[dict] = _create_arg_dict
 _create_arg_bypass[immutable_list] = _create_arg_bypass[list]
 _create_arg_bypass[immutable_dict] = _create_arg_bypass[dict]
+
+# The types that no TracerBase.create_arg override in torch treats specially, so
+# the overrides can look these up before running their own, slower checks.
+_create_arg_common = {
+    t: handler
+    for t, handler in _create_arg_bypass.items()
+    if t not in (torch.Tensor, torch.SymInt, torch.SymFloat, torch.SymBool)
+}
