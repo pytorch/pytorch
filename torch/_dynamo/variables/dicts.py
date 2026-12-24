@@ -749,8 +749,6 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         site_orig: str | None = None,
     ) -> HashableTracker:
         _guard_nan_key(key, site_orig=site_orig)
-        if tx.output.frozendict_members:
-            FrozenDictVariable.guard_nan_search(tx, self, key, _get_literal_key(key))
         try:
             return HashableTracker(key)
         except ObservedTypeError:
@@ -1347,6 +1345,10 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 )
             )
         else:
+            # As in update(), an equal key already in the input keeps its identity.
+            members = tx.output.frozendict_members
+            if self.source and members and (key.source or key) in members:
+                FrozenDictVariable.unsupported("dict assignment from a frozen key")
             self.install_dict_keys_match_guard(
                 recompile_hint=(
                     f"`{name}[key] = value` uses a complete key-set guard due to "
@@ -1780,14 +1782,7 @@ class FrozenDictVariable(VariableTracker):
         if not members or not _contains_nan(probe_value):
             return
         operands: list[VariableTracker] = []
-        # A dictionary hash miss can skip equality entirely. Include the
-        # stored keys in the identity check, without walking the values.
-        candidates = (
-            [key.vt for key in sequence.items]
-            if isinstance(sequence, ConstDictVariable)
-            else sequence
-        )
-        VariableTracker.visit(operands.append, (candidates, probe))
+        VariableTracker.visit(operands.append, (sequence, probe))
         if any((item.source or item) in members for item in operands):
             for item in operands:
                 _guard_nan_key(item)
