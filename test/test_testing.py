@@ -4720,6 +4720,21 @@ class TestOpInfoSampleFunctions(TestCase):
 
     @parametrize("requires_grad", [False, True])
     @dtypes(torch.float32, torch.float64)
+    def test_where_reference_scalar_gradients(self, device, dtype, requires_grad):
+        from torch.utils._pytree import tree_leaves
+
+        op = next(op for op in op_db if op.name == "where")
+        samples = list(op.reference_inputs(device, dtype, requires_grad=requires_grad))
+        for sample in samples:
+            output = op.op(sample.input, *sample.args, **sample.kwargs)
+            tensors = [value for value in tree_leaves((sample.input, sample.args))
+                       if isinstance(value, torch.Tensor) and value.requires_grad]
+            if tensors and output.requires_grad:
+                grads = torch.autograd.grad(output, tensors, grad_outputs=torch.ones_like(output), allow_unused=True)
+                self.assertEqual(len(grads), len(tensors))
+
+    @parametrize("requires_grad", [False, True])
+    @dtypes(torch.float32, torch.float64)
     def test_binary_reference_input_gradients(self, device, dtype, requires_grad):
         from torch.testing._internal.opinfo.core import generate_elementwise_binary_noncontiguous_tensors
 
@@ -4733,7 +4748,7 @@ class TestOpInfoSampleFunctions(TestCase):
             for tensor in (sample.input, *sample.args):
                 self.assertEqual(tensor.requires_grad, requires_grad)
 
-    @parametrize("op_name", ["addcmul", "addcdiv", "clamp"])
+    @parametrize("op_name", ["addcmul", "addcdiv", "clamp", "where"])
     @parametrize("requires_grad", [False, True])
     @dtypes(torch.float32, torch.float64)
     def test_ternary_reference_input_gradients(self, device, dtype, op_name, requires_grad):
