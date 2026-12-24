@@ -40,7 +40,7 @@ jobs:
       image: ghcr.io/actions/actions-runner:latest
     steps:
       - name: Setup Linux
-        uses: pytorch/test-infra/.github/actions/setup-linux-pytorch@atalman/setup-linux-pytorch
+        uses: pytorch/test-infra/.github/actions/setup-linux-pytorch@main
         with:
           submodules: false
           use-arc: true

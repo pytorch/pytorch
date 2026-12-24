@@ -58,7 +58,7 @@ jobs:
           chmod +x /usr/bin/sudo
 
       - name: Setup Linux
-        uses: pytorch/test-infra/.github/actions/setup-linux-pytorch@atalman/setup-linux-pytorch
+        uses: pytorch/test-infra/.github/actions/setup-linux-pytorch@main
         with:
           submodules: false
           use-arc: true

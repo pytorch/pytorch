@@ -98,7 +98,7 @@ jobs:
 
       - name: Setup Linux
         id: setup-linux
-        uses: pytorch/test-infra/.github/actions/setup-linux-pytorch@atalman/setup-linux-pytorch
+        uses: pytorch/test-infra/.github/actions/setup-linux-pytorch@main
         with:
           submodules: 'false'
           github-token: ${{ secrets.GITHUB_TOKEN }}
