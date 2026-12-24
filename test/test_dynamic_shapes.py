@@ -1722,10 +1722,10 @@ Ne(Eq(u1, 1), Eq(u0, 1))""",
     def test_build_proxy_untracked_symint_rounding(self):
         """
         A size computed with proxy tracing disabled (as DTensor sharding
-        propagation does) from int / int and a rounding function, e.g. the
-        efficient-attention meta padding the logsumexp to
-        math.ceil(s0 / 32) * 32, is rebuilt from its sympy expression
-        (CeilToInt(IntTrueDiv(s0, 32))) when it is used under tracing.
+        propagation does) from int / int or float scaling (ToFloat) and a
+        rounding function, e.g. math.ceil(s0 / 32) * 32 or
+        TruncToInt(0.5 * ToFloat(s0)) from scaled F.interpolate sizes, is
+        rebuilt from its sympy expression when it is used under tracing.
         """
         from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing
 
@@ -1734,6 +1734,10 @@ Ne(Eq(u1, 1), Eq(u0, 1))""",
             ("floor", lambda n: math.floor(n / 32) * 32 + 32),
             ("trunc", lambda n: math.trunc(n / 32) * 32 + 32),
             ("round", lambda n: round(n / 32) * 32 + 32),
+            ("trunc_to_float", lambda n: math.trunc(0.5 * n)),
+            ("floor_to_float", lambda n: math.floor(0.5 * n)),
+            ("ceil_to_float", lambda n: math.ceil(0.5 * n)),
+            ("round_to_float", lambda n: round(0.5 * n)),
         ]:
             with self.subTest(name):
 
@@ -1747,24 +1751,11 @@ Ne(Eq(u1, 1), Eq(u0, 1))""",
                     self.assertEqual(gm(torch.randn(n)).shape, (size_fn(n),))
 
     def test_build_proxy_untracked_to_float(self):
+        """
+        A SymFloat computed with proxy tracing disabled from ToFloat(s0)
+        (see #210077) is rebuilt via torch.sym_float when used under tracing.
+        """
         from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing
-
-        for name, size_fn in [
-            ("trunc", lambda n: math.trunc(0.5 * n)),
-            ("floor", lambda n: math.floor(0.5 * n)),
-            ("ceil", lambda n: math.ceil(0.5 * n)),
-            ("round", lambda n: round(0.5 * n)),
-        ]:
-            with self.subTest(name=name):
-
-                def f(x):
-                    with disable_proxy_modes_tracing():
-                        size = size_fn(x.shape[0])
-                    return x.new_zeros(size)
-
-                gm = make_fx(f, tracing_mode="symbolic")(torch.randn(8))
-                for n in (6, 7, 8, 9):
-                    self.assertEqual(gm(torch.randn(n)).shape, (size_fn(n),))
 
         for name, sf_fn in [
             ("sym_float", lambda n: torch.sym_float(n)),
@@ -1798,7 +1789,7 @@ Ne(Eq(u1, 1), Eq(u0, 1))""",
             x = torch.randn(*shape)
             if op_name == "nanquantile":
                 x[0, 0, 0, 0] = float("nan")
-            self.assertEqual(compiled(x), f(x), equal_nan=True)
+            self.assertEqual(compiled(x), f(x))
         self.assertEqual(cnt.frame_count, 1)
 
     def test_build_proxy_untracked_symint_no_cross_symbol_cycle(self):
