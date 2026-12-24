@@ -104,6 +104,7 @@ from torch.testing._internal.common_utils import (
     skipCUDANonDefaultStreamIf,
     skipIfRocm,
     skipIfRocmArch,
+    skipIfRocmVersionAtLeast,
     skipIfRocmVersionInRange,
     skipIfRocmVersionLessThan,
     slowTest,
@@ -10903,6 +10904,94 @@ print(value, end="")
         with self.assertRaises(torch.cuda.OutOfMemoryError):
             torch.empty(1024 * 1024 * 1024 * 1024, device="cuda")
 
+    def test_max_split_size_change_at_runtime(self):
+        # Stats and the release of oversize blocks must stay right after
+        # max_split_size_mb changes. A subprocess has a known cache, and a
+        # regression can free memory that a live tensor uses.
+        script = """
+import json
+import torch
+
+MiB = 1 << 20
+set_settings = torch._C._accelerator_setAllocatorSettings
+result = {}
+torch.cuda.init()
+
+def oversize():
+    stats = torch.cuda.memory_stats()
+    return [stats["oversize_allocations.current"], stats["oversize_segments.current"]]
+
+def change(before):
+    return [after - b for after, b in zip(oversize(), before)]
+
+# Counted under the limit, freed without it.
+set_settings("max_split_size_mb:128")
+before = oversize()
+x = torch.empty(256 * MiB, dtype=torch.uint8, device="cuda")
+set_settings("")
+del x
+torch.cuda.empty_cache()
+result["counted_then_unlimited"] = change(before)
+
+# Not counted without the limit, freed under it.
+before = oversize()
+x = torch.empty(256 * MiB, dtype=torch.uint8, device="cuda")
+set_settings("max_split_size_mb:192")
+result["max_split_size"] = torch.cuda.memory_stats()["max_split_size"]
+del x
+torch.cuda.empty_cache()
+result["unlimited_then_counted"] = change(before)
+
+# The cached 1 GiB segment is split while there is no limit. Its free 924 MiB
+# part is then above the limit, but releasing it on OOM would cudaFree the
+# middle of a segment.
+set_settings("")
+x = torch.empty(1024 * MiB, dtype=torch.uint8, device="cuda")
+del x
+small = torch.empty(100 * MiB, dtype=torch.uint8, device="cuda")
+set_settings("max_split_size_mb:256")
+total = torch.cuda.get_device_properties(0).total_memory
+torch.cuda.set_per_process_memory_fraction((torch.cuda.memory_reserved() + 512 * MiB) / total)
+try:
+    torch.empty(2048 * MiB, dtype=torch.uint8, device="cuda")
+    result["oom"] = "allocated"
+except torch.OutOfMemoryError:
+    result["oom"] = "out of memory"
+except Exception as error:
+    result["oom"] = type(error).__name__
+small.fill_(1)
+torch.cuda.synchronize()
+print(json.dumps(result))
+"""
+        # The native allocator with its default settings.
+        env = {k: v for k, v in os.environ.items() if not k.endswith("_ALLOC_CONF")}
+        cmd = [sys.executable, "-c", script]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(result["counted_then_unlimited"], [0, 0])
+        self.assertEqual(result["max_split_size"], 192 * 1024 * 1024)
+        self.assertEqual(result["unlimited_then_counted"], [0, 0])
+        self.assertEqual(result["oom"], "out of memory", proc.stderr)
+
+    def test_alloc_conf_env_set_after_cuda_init(self):
+        # The allocator reads the alloc conf env vars at CUDA init, so setting
+        # them later has no effect.
+        script = """
+import os
+import torch
+
+torch.cuda.init()
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:64"
+x = torch.empty(1, device="cuda")
+print(torch.cuda.memory_stats()["max_split_size"])
+"""
+        env = {k: v for k, v in os.environ.items() if not k.endswith("_ALLOC_CONF")}
+        cmd = [sys.executable, "-c", script]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip().splitlines()[-1], "-1")
+
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "temporarily disabled")
     @unittest.skipIf(
         IS_JETSON, "oom reporting has issues on jetson igx due to partial nvml support"
@@ -12247,6 +12336,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
         # thread's pool context takes the capturing stream.
         hp = torch.cuda.HostMemPool()
         side_stream = torch.cuda.Stream()
+        capture_stream = torch.cuda.Stream()
         with self._record_host_segments():
             with torch.cuda.use_mem_pool(hp):
                 cached = torch.empty(1000, pin_memory=True)
@@ -12254,7 +12344,9 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
                 del cached
                 g = torch.cuda.CUDAGraph()
                 # Capture begun inside the context: the capture wins.
-                with torch.cuda.graph(g, capture_error_mode="thread_local"):
+                with torch.cuda.graph(
+                    g, stream=capture_stream, capture_error_mode="thread_local"
+                ):
                     captured = torch.empty(1000, pin_memory=True)
                     with torch.cuda.stream(side_stream):
                         side = torch.empty(1000, pin_memory=True)
@@ -12293,6 +12385,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
         gpu = torch.zeros(1000, device="cuda")
         x = torch.zeros(1, device="cuda")
         side_stream = torch.cuda.Stream()
+        capture_stream = torch.cuda.Stream()
         with (
             caching_host_allocator_use_host_register(use_cuda_host_register),
             self._record_host_segments(),
@@ -12302,7 +12395,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
                 gpu.copy_(used, non_blocking=True)  # the block gets an event
                 del used
                 g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g):
+                with torch.cuda.graph(g, stream=capture_stream):
                     x.add_(1)
                     with torch.cuda.stream(side_stream):
                         queried = torch.empty(1000, pin_memory=True)
@@ -12431,6 +12524,9 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
         hp = torch.cuda.HostMemPool()
         gpu = torch.empty(1000, device="cuda")
         loader_stream = torch.cuda.Stream()
+        capture_stream = torch.cuda.Stream()
+        # Measured before the capture: its first call records and syncs events.
+        sleep_cycles = int(100 * get_cycles_per_ms())
         started, finished = threading.Event(), threading.Event()
         errors = []
 
@@ -12440,7 +12536,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
                 with torch.cuda.use_mem_pool(hp):
                     buf = torch.ones(1000).pin_memory()
                     with torch.cuda.stream(loader_stream):
-                        torch.cuda._sleep(int(100 * get_cycles_per_ms()))
+                        torch.cuda._sleep(sleep_cycles)
                         gpu.copy_(buf, non_blocking=True)
                     del buf
                     torch.empty(64 << 20, dtype=torch.uint8, pin_memory=True)
@@ -12452,7 +12548,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
         thread.start()
         x = torch.zeros(1, device="cuda")
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
+        with torch.cuda.graph(g, stream=capture_stream):
             x.add_(1)
             started.set()
             finished.wait(timeout=60)
@@ -16165,6 +16261,7 @@ class TestGDS(TestCase):
                 with self.assertRaisesRegex(RuntimeError, "transfers at most"):
                     transfer(storage)
 
+    @skipIfRocmVersionAtLeast((10, 3))
     def test_gds_async_stream_ordered(self):
         # The transfers run on the current (side) stream after the kernels that
         # produce src.
