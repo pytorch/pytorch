@@ -4491,6 +4491,7 @@ class TestImports(TestCase):
             if IS_MACOS or IS_JETSON:
                 ignored_modules.append("torch.distributed.")
             else:
+                ignored_modules.append("torch.distributed._ibverbs")
                 ignored_modules.append("torch.distributed.nn.api.")
                 ignored_modules.append("torch.distributed.optim.")
                 ignored_modules.append("torch.distributed.rpc.")
@@ -4499,6 +4500,9 @@ class TestImports(TestCase):
             ignored_modules.append("torch.nn.parallel._replicated_tensor_ddp_interop")
             ignored_modules.append("torch.testing._internal.common_fsdp")
             ignored_modules.append("torch.testing._internal.common_distributed")
+
+        if not torch.distributed.is_available():
+            ignored_modules.append("torch.distributed._ibverbs")
 
         if sys.version_info < (3, 12):
             # depends on Python 3.12+ syntax
