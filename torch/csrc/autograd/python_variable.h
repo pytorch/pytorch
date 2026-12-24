@@ -36,6 +36,16 @@ TORCH_PYTHON_API void activateGPUTrace();
 TORCH_PYTHON_API extern PyObject* THPVariableClass;
 TORCH_PYTHON_API extern PyObject* ParameterClass;
 
+// Interned by THPVariable_initModule. Hot attribute lookups use these rather
+// than C strings because the type attribute cache keys on the name object's
+// identity.
+struct THPVariableInternedStrings {
+  PyObject* torch_function;
+  PyObject* torch_dispatch;
+  PyObject* data_ptr;
+};
+TORCH_PYTHON_API extern THPVariableInternedStrings THPVariable_interned_strings;
+
 bool THPVariable_initModule(PyObject* module);
 TORCH_PYTHON_API PyObject* THPVariable_Wrap(at::TensorBase&& var);
 TORCH_PYTHON_API PyObject* THPVariable_Wrap(const at::TensorBase& var);
