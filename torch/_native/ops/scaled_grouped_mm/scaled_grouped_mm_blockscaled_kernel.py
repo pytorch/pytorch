@@ -1814,6 +1814,10 @@ class Sm100GroupedBlockScaledGemmKernel:
         else:
             # 2d/2d: offs partition the contraction dim (K) of both A and B.
             packed_off_start = cutlass.Int64(off_start // logical_vals_per_elem)
+            cute_testing.assert_(
+                packed_off_start * sizeof_ab % 16 == 0,
+                "groups along K must start at 16-byte aligned addresses",
+            )
             byte_off_a = packed_off_start * stride_a_packed[1] * sizeof_ab
             byte_off_b = packed_off_start * stride_b_packed[1] * sizeof_ab
             byte_off_c = cutlass.Int64(g) * cutlass.Int64(M) * stride_c[0] * sizeof_c

@@ -1,9 +1,9 @@
+import functools
 from collections.abc import Sequence
 from typing import cast, NamedTuple
 
 import torch
 from torch import Tensor
-from torch._meta_registrations import ceil_div, round_up
 from torch._native.instrumentation import instrumented_cutedsl_cache
 from torch._native.utils.capability import device_ok, is_traced, on_current_device
 from torch._native.utils.tensor import const_data_ptr
@@ -18,6 +18,14 @@ from .scaled_grouped_mm_blockscaled_heuristics import (
 
 # CUDA's limit for the y and z grid dimensions.
 _MAX_GRID_DIM_YZ = 65535
+
+
+def _ceil_div(a: int, b: int) -> int:
+    return (a + b - 1) // b
+
+
+def _round_up(a: int, b: int) -> int:
+    return _ceil_div(a, b) * b
 
 
 class _BlockScaledFormat(NamedTuple):
@@ -106,7 +114,7 @@ def _output_size_stride(
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     # Same layout as ATen's compute_grouped_gemm_output_size_stride for bf16.
     M, N = mat_a.size(0), mat_b.size(-1)
-    N_padded = round_up(N, 8)
+    N_padded = _round_up(N, 8)
     if mat_b.dim() == 2:
         return (ngroups, M, N), (M * N_padded, N_padded, 1)
     return (M, N), (N_padded, 1)
@@ -245,6 +253,7 @@ def _get_cluster_tile_shape_mn(
     return cta_tile_m * cluster_shape_mn[0], mma_tile_mn[1] * cluster_shape_mn[1]
 
 
+@functools.lru_cache(maxsize=1024)
 def _select_launch(
     fmt: _BlockScaledFormat, M: int, N: int, K: int, ngroups: int, b_is_2d: bool
 ) -> tuple[_KernelConfig, tuple[int, int, int]]:
@@ -258,15 +267,15 @@ def _select_launch(
     )
     if b_is_2d:
         rows, cols = (N, M) if config.transpose_ab else (M, N)
-        clusters_m = ceil_div(rows, cluster_tile_m)
-        clusters_n = ceil_div(cols, cluster_tile_n)
+        clusters_m = _ceil_div(rows, cluster_tile_m)
+        clusters_n = _ceil_div(cols, cluster_tile_n)
         return config, (clusters_m * cluster_m, clusters_n * cluster_n, ngroups)
 
     # Upper bound over the group splits of M, as offs is on the device.
     m_tile, n_tile = cluster_tile_m, cluster_tile_n
     if config.transpose_ab:
         m_tile, n_tile = cluster_tile_n, cluster_tile_m
-    num_clusters = (ceil_div(M, m_tile) + ngroups - 1) * ceil_div(N, n_tile)
+    num_clusters = (_ceil_div(M, m_tile) + ngroups - 1) * _ceil_div(N, n_tile)
     return config, (cluster_m, cluster_n, num_clusters)
 
 
@@ -307,8 +316,6 @@ def scaled_grouped_mm_blockscaled(
     out: Tensor | None = None,
 ) -> Tensor:
     # Assumes _should_use_cutedsl_scaled_grouped_mm_blockscaled accepted the inputs.
-    # The rest of ATen's validation runs natively in the compiled function, from
-    # the fake-tensor constraints; only what those can't express is checked here.
     from torch._native.cutedsl.hw_caps import caps
     from torch._native.cutedsl.launch import read_only, stream
 
@@ -316,48 +323,12 @@ def scaled_grouped_mm_blockscaled(
     fmt = _validated_blockscaled_format(mat_a, scale_a)
 
     device = mat_a.device
-    if any(t.device != device for t in (mat_b, offs, *scale_a, *scale_b)):
-        raise ValueError("all tensors must be on the same device as mat_a")
-
     ngroups = int(offs.numel())
     mat_a_m = int(mat_a.size(0))
     mat_b_n = int(mat_b.size(-1))
     logical_k_a = int(mat_a.size(-1)) * fmt.logical_vals_per_elem
-    # Repeats some native checks, as empty inputs return before those run.
-    if mat_a.size(-1) != mat_b.size(-2):
-        raise ValueError("contraction dimension of mat_a and mat_b must match")
-    if mat_b_n % 16 != 0:
-        raise ValueError(
-            f"Expected mat_b shape to be divisible by 16, got {tuple(mat_b.shape)}"
-        )
-    if offs.dtype != torch.int32:
-        raise ValueError("Offsets have to be int32")
-    if not b_is_2d and mat_b.size(0) != ngroups:
-        raise ValueError(
-            f"mat_b has {mat_b.size(0)} groups, but offs has {ngroups} elements"
-        )
     scale_a0 = scale_a[0]
     scale_b0 = scale_b[0]
-    if scale_a0.size(0) < mat_a_m:
-        raise ValueError(
-            f"for block-scaled, mat_a of shape {tuple(mat_a.shape)} needs a 2d "
-            f"scale with at least {mat_a_m} rows, got {tuple(scale_a0.shape)}"
-        )
-    if b_is_2d:
-        if scale_b0.size(0) < mat_b_n:
-            raise ValueError(
-                f"for block-scaled, mat_b of shape {tuple(mat_b.shape)} needs a 2d "
-                f"scale with at least {mat_b_n} rows, got {tuple(scale_b0.shape)}"
-            )
-    else:
-        scale_b_cols = round_up(logical_k_a // fmt.scale_ab_vec_size, 4)
-        expected_scale_b = (mat_b.size(0), scale_b_cols * round_up(mat_b_n, 128))
-        if tuple(scale_b0.shape) != expected_scale_b:
-            raise ValueError(
-                f"for block-scaled 2d-3d grouped GEMM, mat_b of shape "
-                f"{tuple(mat_b.shape)} needs scale shape {expected_scale_b}, "
-                f"got {tuple(scale_b0.shape)}"
-            )
     global_scale_ptrs = (0, 0)
     if fmt.name == "nvfp4":
         if any(scale[1].numel() not in (1, ngroups) for scale in (scale_a, scale_b)):
@@ -397,6 +368,10 @@ def scaled_grouped_mm_blockscaled(
         ngroups, device
     )
 
+    scale_cols = _round_up(logical_k_a // fmt.scale_ab_vec_size, 4)
+    # Whole 128-row blocks only: the scale layout rounds rows up to them.
+    sf_act_rows = scale_a0.numel() // scale_cols // 128 * 128
+
     mat_a_ptr = const_data_ptr(mat_a)
     mat_b_ptr = const_data_ptr(mat_b)
     out_ptr = out.data_ptr()
@@ -426,7 +401,7 @@ def scaled_grouped_mm_blockscaled(
         out_stride,
         (
             (
-                round_up(logical_k_a // fmt.scale_ab_vec_size, 4),
+                scale_cols,
                 1,
             )
             if (not b_is_2d) and fmt.name == "nvfp4"
@@ -454,7 +429,7 @@ def scaled_grouped_mm_blockscaled(
         tensormaps,
         read_only(offs),
         group_offsets,
-        scale_a0.numel() // round_up(logical_k_a // fmt.scale_ab_vec_size, 4),
+        sf_act_rows,
         (mat_a_m, mat_b_n, logical_k_a),
         (
             mat_a_ptr,
@@ -501,7 +476,7 @@ def _should_use_cutedsl_scaled_grouped_mm_blockscaled(
         return False
     if is_traced(mat_a) or not device_ok(mat_a, (10,)):
         return False
-    if not on_current_device(mat_a) or mat_b.device != mat_a.device:
+    if not on_current_device(mat_a):
         return False
     if mat_a.dim() != 2 or mat_b.dim() not in (2, 3):
         return False
@@ -542,9 +517,27 @@ def _should_use_cutedsl_scaled_grouped_mm_blockscaled(
     # Our kernel has no group limit, but ATen's MSLK path rejects these counts.
     if not 1 <= offs.size(0) <= 1024:
         return False
+    if any(t.device != mat_a.device for t in (mat_b, offs, *scale_a, *scale_b)):
+        return False
+    # ATen raises for everything declined up to the layout checks.
+    if offs.dtype != torch.int32 or mat_b.size(-1) % 16 != 0:
+        return False
+    if mat_a.size(-1) != mat_b.size(-2):
+        return False
     scales = (scale_a[0], scale_b[0])
     if any(scale.dim() != 2 for scale in scales):
         return False
+    if scales[0].size(0) < mat_a.size(0):
+        return False
+    if mat_b.dim() == 2:
+        if scales[1].size(0) < mat_b.size(-1):
+            return False
+    else:
+        logical_k = mat_a.size(-1) * fmt.logical_vals_per_elem
+        scale_cols = _round_up(logical_k // fmt.scale_ab_vec_size, 4)
+        scale_b_shape = (offs.size(0), scale_cols * _round_up(mat_b.size(-1), 128))
+        if mat_b.size(0) != offs.size(0) or tuple(scales[1].shape) != scale_b_shape:
+            return False
     # The kernel assumes packed layouts, and ATen's MSLK path rejects others.
     packed = (mat_a, mat_b.transpose(-2, -1), *scales)
     if not all(t.is_contiguous() for t in packed):
@@ -583,8 +576,4 @@ def _should_use_cutedsl_scaled_grouped_mm_blockscaled_out(
     )
 
 
-__all__ = [
-    "scaled_grouped_mm_blockscaled",
-    "_should_use_cutedsl_scaled_grouped_mm_blockscaled",
-    "_should_use_cutedsl_scaled_grouped_mm_blockscaled_out",
-]
+__all__ = ["scaled_grouped_mm_blockscaled"]

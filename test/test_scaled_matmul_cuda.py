@@ -870,6 +870,20 @@ class _TestFP8MatmulMixin:
             yield
         spy.assert_called()
 
+    def _assert_device_assert_fires(self, code, expected, device):
+        # A failed device assert ends the process, so run in a new one.
+        code = "\n".join([
+            "import torch",
+            "from torch.nn.functional import scaled_grouped_mm, ScalingType, SwizzleType",
+            code.replace("DEVICE", repr(device)),
+            "torch.cuda.synchronize()",
+            "raise SystemExit('device assert did not fire')",
+        ])
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
+        self.assertNotEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertNotIn("device assert did not fire", proc.stderr)
+        self.assertIn(expected, proc.stdout + proc.stderr)
+
     def _run_scaled_grouped_mm_2d_2d(self, G, M, N, K, format, use_out, device, input_group_end_offsets, compare_cpp):
         torch.manual_seed(42)
 
@@ -4152,20 +4166,16 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
             offs = offs.to(torch.int64)
         else:
             xq = xq.t().contiguous().t()
-        # ATen reports the cases the override declines.
-        declined = {
-            "scale_b_3d": "must have a 2d scale|MSLK MXFP8 grouped GEMM requires",
-            "mat_a_transposed": "Expected mat1 to not be transposed",
-        }
+        # The override declines these, so ATen reports them.
         msg = {
-            "scale_a_rows": "needs a 2d scale with at least 512 rows",
-            "scale_b_size": "needs scale shape",
-            "offs_count": "mat_b has 4 groups, but offs has 3 elements",
+            "scale_a_rows": "must have scale.shape.0. >= 512",
+            "scale_b_size": "must have scale shape",
+            "scale_b_3d": "must have a 2d scale",
+            "offs_count": "matrix batch sizes have to match",
             "offs_dtype": "Offsets have to be int32",
-            **declined,
+            "mat_a_transposed": "Expected mat1 to not be transposed",
         }[case]
-        dispatch = contextlib.nullcontext() if case in declined else self._assert_runs_cutedsl()
-        with dispatch, self.assertRaisesRegex((ValueError, RuntimeError), msg):
+        with self.assertRaisesRegex((ValueError, RuntimeError), f"{msg}|MSLK MXFP8 grouped GEMM requires"):
             _mxfp8_scaled_grouped_mm(xq, wq, xs, ws, offs)
 
     @skipIfNoCuteDSLScaledGroupedMM
@@ -4180,8 +4190,6 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
             "scale_a_too_narrow": "scale_a must hold every group's rows padded to 128",
         }[case]
         code = "\n".join([
-            "import torch",
-            "from torch.nn.functional import scaled_grouped_mm, ScalingType, SwizzleType",
             inspect.getsource(_zero_mxfp8_2d_3d_inputs),
             inspect.getsource(_mxfp8_scaled_grouped_mm),
             "xq, wq, xs, ws, offs = _zero_mxfp8_2d_3d_inputs(4, 256, 256, 256, DEVICE)",
@@ -4194,13 +4202,24 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
             "else:",
             "    xs = xs[:256]",
             "_mxfp8_scaled_grouped_mm(xq, wq, xs, ws, offs)",
-            "torch.cuda.synchronize()",
-            "raise SystemExit('device assert did not fire')",
-        ]).replace("CASE", repr(case)).replace("DEVICE", repr(device))
-        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
-        self.assertNotEqual(proc.returncode, 0, msg=proc.stderr)
-        self.assertNotIn("device assert did not fire", proc.stderr)
-        self.assertIn(expected, proc.stdout + proc.stderr)
+        ]).replace("CASE", repr(case))
+        self._assert_device_assert_fires(code, expected, device)
+
+    @skipIfNoCuteDSLScaledGroupedMM
+    def test_scaled_grouped_mm_nvfp4_2d_2d_misaligned_group(self, device):
+        # 16 FP4 values are 8 bytes, but TMA needs 16-byte aligned addresses.
+        code = """
+x = torch.zeros((256, 64), dtype=torch.uint8, device=DEVICE).view(torch.float4_e2m1fn_x2)
+scales = [torch.zeros((256, 12), dtype=torch.float8_e4m3fn, device=DEVICE), torch.ones(2, device=DEVICE)]
+recipe = [ScalingType.BlockWise1x16, ScalingType.TensorWise]
+swizzle = [SwizzleType.SWIZZLE_32_4_4]
+offs = torch.tensor([16, 128], dtype=torch.int32, device=DEVICE)
+scaled_grouped_mm(
+    x, x.t(), scales, recipe, scales, recipe,
+    swizzle_a=swizzle, swizzle_b=swizzle, offs=offs, output_dtype=torch.bfloat16,
+)
+"""
+        self._assert_device_assert_fires(code, "groups along K must start at 16-byte aligned addresses", device)
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM, mxfp8_grouped_mm_skip_msg)
     @parametrize("padded", ["mat_a", "mat_b", "scale_a", "scale_b"])
@@ -4221,7 +4240,8 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
     @parametrize("G", [1, 4])
     def test_scaled_grouped_mm_mx_empty_output(self, layout, M, N, G, device):
         make_inputs = _zero_mxfp8_2d_2d_inputs if layout == "2d_2d" else _zero_mxfp8_2d_3d_inputs
-        out = _mxfp8_scaled_grouped_mm(*make_inputs(G, M, N, 512, device))
+        with self._assert_runs_cutedsl():
+            out = _mxfp8_scaled_grouped_mm(*make_inputs(G, M, N, 512, device))
         self.assertEqual(out.shape, (G, M, N) if layout == "2d_2d" else (M, N))
 
     @skipIfNoCuteDSLScaledGroupedMM
@@ -4238,10 +4258,10 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
             wq = torch.zeros((*wq.shape[:-1], 512), dtype=wq.dtype, device=device)
         msg = {
             "offs_dtype": "Offsets have to be int32",
-            "offs_count": "mat_b has 4 groups, but offs has 3 elements",
+            "offs_count": "matrix batch sizes have to match",
             "contraction": "contraction dimension of mat_a and mat_b must match",
         }[invalid]
-        with self.assertRaisesRegex(ValueError, msg):
+        with self.assertRaisesRegex((ValueError, RuntimeError), msg):
             _mxfp8_scaled_grouped_mm(xq, wq, xs, ws, offs)
 
     @skipIfNoCuteDSLScaledGroupedMM
@@ -4273,26 +4293,22 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
         xs, ws = (torch.ones(s.shape, device=device).to(s.dtype) for s in (xs, ws))
         expected = _mxfp8_scaled_grouped_mm(xq, wq, xs, ws, offs)
         self.assertGreater(expected.abs().max().item(), 0)
-        self.assertEqual(_mxfp8_scaled_grouped_mm(xq, wq, xs.view(256, 16), ws, offs), expected)
+        with self._assert_runs_cutedsl():
+            out = _mxfp8_scaled_grouped_mm(xq, wq, xs.view(256, 16), ws, offs)
+        self.assertEqual(out, expected)
 
     @skipIfNoCuteDSLScaledGroupedMM
-    @parametrize("layout,G,M,N,accepted", [
-        ("2d_3d", 1024, 32768, 4096, True),
-        ("2d_3d", 1024, 32768, 16384, False),
-        ("2d_2d", 1, 144, 2**24 - 256, True),
-        ("2d_2d", 1, 144, 2**24, False),
+    @parametrize("layout,G,M,N,grid", [
+        ("2d_3d", 1024, 32768, 4096, (2, 1, 24560)),
+        ("2d_3d", 1024, 32768, 16384, (2, 1, 98240)),
+        ("2d_2d", 1, 144, 2**24 - 256, (2, 65535, 1)),
+        ("2d_2d", 1, 144, 2**24, (2, 65536, 1)),
     ])
-    def test_scaled_grouped_mm_mx_launch_grid_limit(self, layout, G, M, N, accepted, device):
-        # Too many clusters for one launch must go to ATen.
-        from torch._native.ops.scaled_grouped_mm.cutedsl_impl import _cond
-
-        make_inputs = _zero_mxfp8_2d_2d_inputs if layout == "2d_2d" else _zero_mxfp8_2d_3d_inputs
-        xq, wq, xs, ws, offs = make_inputs(G, M, N, 128, device)
-        recipe = [ScalingType.BlockWise1x32.value]
-        swizzle = [SwizzleType.SWIZZLE_32_4_4.value]
-        self.assertEqual(
-            _cond(xq, wq.transpose(-2, -1), [xs], recipe, swizzle, [ws], recipe, swizzle, offs), accepted
-        )
+    def test_scaled_grouped_mm_mx_launch_grid(self, layout, G, M, N, grid, device):
+        # The condition declines grids over CUDA's limit of 65535 in y and z.
+        module = importlib.import_module("torch._native.ops.scaled_grouped_mm.scaled_grouped_mm_blockscaled")
+        fmt = module._BLOCKSCALED_FORMATS["mxfp8"]
+        self.assertEqual(module._select_launch(fmt, M, N, 128, G, layout == "2d_2d")[1], grid)
 
     @skipIfNoCuteDSLScaledGroupedMM
     @parametrize("shared", ["a", "b"])
@@ -4313,7 +4329,9 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
 
         expected = run(single.repeat(G))
         self.assertGreater(expected.abs().max().item(), 0)
-        self.assertEqual(run(single), expected)
+        with self._assert_runs_cutedsl():
+            out = run(single)
+        self.assertEqual(out, expected)
 
     @skipIfNoCuteDSLScaledGroupedMM
     def test_scaled_grouped_mm_mx_concurrent_streams(self, device):
@@ -4325,7 +4343,8 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
             wq = torch.randn(wq.shape, device=device).to(wq.dtype)
             xs, ws = (torch.ones(s.shape, device=device).to(s.dtype) for s in (xs, ws))
             cases.append((xq, wq, xs, ws, offs))
-        expected = [_mxfp8_scaled_grouped_mm(*case) for case in cases]
+        with self._assert_runs_cutedsl():
+            expected = [_mxfp8_scaled_grouped_mm(*case) for case in cases]
         torch.cuda.synchronize(device)
 
         streams = [torch.cuda.Stream(device) for _ in cases]
