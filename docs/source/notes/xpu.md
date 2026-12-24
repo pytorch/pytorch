@@ -46,7 +46,7 @@ The {mod}`torch.xpu` module provides telemetry APIs to query real-time hardware 
 - {func}`torch.xpu.temperature`: GPU core temperature
 - {func}`torch.xpu.clock_rate`: GPU clock frequency
 - {func}`torch.xpu.power_draw`: Power consumption
-- {func}`torch.xpu.utilization`: Engine utilization
+- {func}`torch.xpu.utilization`: Compute engine utilization
 - {func}`torch.xpu.memory_usage`: Memory bandwidth utilization
 - {func}`torch.xpu.device_memory_used`: Global memory usage
 - {func}`torch.xpu.memory.list_gpu_processes`: Memory usage per process
