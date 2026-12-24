@@ -2364,6 +2364,16 @@ def _leaf_results(node: fx.Node) -> list[fx.Node]:
     return [n for n in leaves if not isinstance(n.meta.get("val"), (tuple, list))]
 
 
+def save_forward_comparison(node: fx.Node) -> bool:
+    """Preserve a forward decision if backward consumes it, e.g. where."""
+    if not (_has_tag_is_forward(node) or _has_tag_must_be_in_forward(node)):
+        return False
+    # Recomputing it alongside backward predicates can change its precision.
+    # Respect explicit checkpoint policies.
+    node.meta.setdefault("recompute", CheckpointPolicy.MUST_SAVE)
+    return True
+
+
 def force_save_collectives(joint_module: fx.GraphModule) -> None:
     """
     By default, the partitioner is not allowed to recompute collectives

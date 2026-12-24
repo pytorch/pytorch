@@ -855,10 +855,18 @@ def _has_saved_lowp_output_use(node: torch.fx.Node | None) -> bool:
 
 # Note [Low precision pointwise barriers]
 # Tracing marks eager pointwise boundaries under emulate_precision_casts.
-# Independently, the joint graph marks backward tensor comparisons on
-# matching fp16 or bf16 inputs. A fused input can carry extra precision
-# even if nothing is saved. Comparison input rounding therefore applies
-# regardless of emulate_precision_casts_on_saved_tensors.
+# Independently, the joint graph marks backward comparisons of matching
+# fp16/bf16 tensors or a low-precision tensor and a numeric scalar. A fused
+# input can carry extra precision even if nothing is saved. A scalar
+# comparison after a direct widening cast records the original input dtype
+# so only the tensor is rounded, without narrowing the FP32 threshold.
+#
+# Merging nodes must preserve the barrier (see partition_key). Even with
+# identical arguments, a forward mask used by backward may require different
+# precision. Save that decision by default instead of replaying it. Compiled
+# Autograd retraces backward as inference and can lose metadata, so reapply
+# the barrier to matching comparisons there. These rules are independent of
+# emulate_precision_casts_on_saved_tensors.
 #
 # For a tagged op, make_pointwise rounds low-precision tensor inputs and
 # low-precision outputs to their declared dtypes. Tensor comparisons have
@@ -1005,6 +1013,11 @@ def make_pointwise(
         # See Note [Low precision pointwise barriers].
         low_pr_fp = (torch.bfloat16, torch.float16)
         emulate_precision_casts = _has_lowp_pointwise_barrier(current_node)
+        comparison_input_dtype = (
+            current_node.meta.get("comparison_input_dtype")
+            if emulate_precision_casts and current_node is not None
+            else None
+        )
         truncate_saved_output = (
             config.emulate_precision_casts_on_saved_tensors
             and not emulate_precision_casts
@@ -1025,6 +1038,8 @@ def make_pointwise(
                 for inp_index, load in enumerate(loaders):
                     inp = inputs[inp_index]
                     inp_dtype = inp.get_dtype()
+                    if inp_index == 0 and comparison_input_dtype is not None:
+                        inp_dtype = comparison_input_dtype
                     if (
                         emulate_precision_casts
                         and inp_dtype in low_pr_fp

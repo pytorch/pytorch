@@ -742,11 +742,13 @@ def _recursive_joint_graph_passes(
     gm: GraphModule,
     skip_invoke_subgraph: bool = False,
     input_device: torch.device | None = None,
+    *,
+    is_inference: bool = False,
 ) -> GraphModule:
     def _run_on_sub_graph_module(subgraph_name: str) -> None:
         subgraph = getattr(gm, subgraph_name)
         new_subgraph = _recursive_joint_graph_passes(
-            subgraph, skip_invoke_subgraph, input_device
+            subgraph, skip_invoke_subgraph, input_device, is_inference=is_inference
         )
         setattr(gm, subgraph_name, new_subgraph)
 
@@ -772,7 +774,7 @@ def _recursive_joint_graph_passes(
             for subgraph_name in old_subgraph_names:
                 _run_on_sub_graph_module(subgraph_name)
 
-            out_gm = joint_graph_passes(gm, input_device)
+            out_gm = joint_graph_passes(gm, input_device, is_inference=is_inference)
 
             # Some joint graph passes may create new sub graph module. Run one round
             # for the newly created graph modules.
@@ -2606,6 +2608,7 @@ def fw_compiler_freezing(
     aot_autograd_model = _recursive_joint_graph_passes(
         aot_autograd_model,
         input_device=next(iter(inputs_devices)),
+        is_inference=True,
     )
 
     layout_opt = GraphLowering.decide_layout_opt(aot_autograd_model, is_inference=True)
@@ -3022,7 +3025,9 @@ def compile_fx_forward(
         _recursive_record_original_output_strides(gm)
 
         inputs_devices = get_inputs_devices(example_inputs, gm)
-        gm = _recursive_joint_graph_passes(gm, input_device=next(iter(inputs_devices)))
+        gm = _recursive_joint_graph_passes(
+            gm, input_device=next(iter(inputs_devices)), is_inference=True
+        )
 
         trace_structured(
             "artifact",

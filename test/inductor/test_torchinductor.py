@@ -1650,6 +1650,24 @@ def _check_lowp_comparison_barriers(test, *, pointwise=False):
 class TestLowPrecisionComparisons(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_lowp_extrema_inference(self):
+        from torch._inductor.fx_passes import joint_graph
+
+        seen = []
+
+        def check_graph(graph):
+            seen.extend(graph.find_nodes(op="call_function", target=aten.eq.Tensor))
+
+        x = torch.ones(4, dtype=torch.float16)
+        y = torch.zeros_like(x)
+        with (
+            config.patch(joint_custom_post_pass=check_graph),
+            patch.object(joint_graph, "_preserve_lowp_backward_comparisons") as preserve,
+        ):
+            self.assertEqual(torch.compile(torch.eq, fullgraph=True)(x, y), x == y)
+        self.assertTrue(seen)
+        preserve.assert_not_called()
+
     def test_lowp_extrema_backward_dependencies(self):
         from torch._inductor.fx_passes.joint_graph import (
             _preserve_lowp_backward_comparisons,
@@ -1670,10 +1688,27 @@ class TestLowPrecisionComparisons(TestCase):
             for op in _LOWP_COMPARISONS
             for lhs in (x, tangent, forced)
         ]
+        checks.extend(
+            (graph.call_function(op.Scalar, (lhs, 1.0)), lhs is not x)
+            for op in (aten.eq, aten.ne, aten.lt, aten.le, aten.gt, aten.ge)
+            for lhs in (x, tangent, forced)
+        )
         _preserve_lowp_backward_comparisons(graph)
         for node, expected in checks:
             self.assertEqual(
                 node.meta.get("low_precision_pointwise_barrier", False), expected
+            )
+
+        # A joint graph need not have any tangent placeholders.
+        tangent.replace_all_uses_with(x)
+        graph.erase_node(tangent)
+        for node, _ in checks:
+            node.meta.pop("low_precision_pointwise_barrier", None)
+        _preserve_lowp_backward_comparisons(graph)
+        for node, _ in checks:
+            self.assertEqual(
+                node.meta.get("low_precision_pointwise_barrier", False),
+                node.args[0] is forced,
             )
 
 
@@ -22947,14 +22982,46 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 dynamic=False,
             ),
         ):
-            pair, maximum = torch.compile(fn, fullgraph=True)(x, delta, y)
+            maximum, amax = torch.compile(fn, fullgraph=True)(x, delta, y)
             dz, dy = torch.autograd.grad(
-                (pair, maximum), (delta, y), (x, torch.ones_like(maximum))
+                (maximum, amax), (delta, y), (x, torch.ones_like(amax))
             )
         self.assertTrue(barriers and all(barriers))
         # Each rounded tie gets half from maximum and a quarter from amax.
         self.assertEqual(dz, torch.full_like(x, 0.75), atol=0, rtol=0)
         self.assertEqual(dy, torch.full_like(x, 0.5), atol=0, rtol=0)
+
+    @parametrize("dtype", (torch.float16, torch.bfloat16))
+    def test_lowp_extrema_scalar_backward(self, dtype):
+        if not self.is_dtype_supported(dtype):
+            self.skipTest(f"dtype {dtype} not supported on {self.device}")
+
+        def fn(x, d):
+            z = x * d + x
+            return (
+                z.clamp(max=1.0),
+                z.clamp(min=1.0),
+                torch.nn.functional.hardtanh(z, -1.0, 1.0),
+            )
+
+        d = torch.tensor(
+            [-(2**-12), 0, 2**-12, -0.25, 0.25],
+            dtype=dtype,
+            device=self.device,
+            requires_grad=True,
+        )
+        x = torch.ones_like(d)
+        expected = fn(x, d)
+        actual = torch.compile(fn, fullgraph=True)(x, d)
+        # Check each branch independently. The first three values round
+        # to the boundary and the last two are strictly inside or outside.
+        for ref, out in zip(expected, actual):
+            self.assertEqual(
+                torch.autograd.grad(out, d, x, retain_graph=True),
+                torch.autograd.grad(ref, d, x, retain_graph=True),
+                atol=0,
+                rtol=0,
+            )
 
     # end of class CommonTemplate - add new tests here
 
