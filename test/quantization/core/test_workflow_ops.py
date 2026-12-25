@@ -1295,6 +1295,7 @@ class TestFusedObsFakeQuant(TestCase):
                             in_running_max_ref[i].item(),
                             torch.quint8,
                             preserve_sparsity=symmetric_quant,
+                            store_scale_as_float32=device == "cuda",
                         )
                     x_in = _fake_quantize_per_channel_affine_reference(
                         x, x_scale, x_zero_point, 0, 0, 255
