@@ -1348,6 +1348,12 @@ force_pointwise_cat = False
 # rarely needed.
 cat_fuse_computed_input_copies = False
 
+# Lower a cat whose inputs share a read to one store per input, fused into one kernel,
+# when every user needs the cat in memory. See Note [Shared-read cat lowering].
+cat_shared_read_stores = (
+    os.environ.get("TORCHINDUCTOR_CAT_SHARED_READ_STORES", "1") == "1"
+)
+
 # replace small reductions with pointwise, disable with `= 1`
 unroll_reductions_threshold = 8
 

@@ -148,9 +148,6 @@ _T = TypeVar("_T")
 _P = ParamSpec("_P")
 _FLATTENED_READ_VAR = sympy.Dummy("flattened_read", integer=True, nonnegative=True)
 _REINDEXING_FUSION_LAUNCH_OVERHEAD_NS = 1_000
-# Max ratio of extra single-user buffer elements to shared read bytes before
-# `can_fusion_increase_peak_memory` refuses a fusion; shared with `lowering.py`.
-FUSION_PEAK_MEMORY_RATIO = 32
 
 
 @dataclasses.dataclass
@@ -6931,6 +6928,7 @@ class Scheduler:
         self._populate_mempool_assignments()
 
         self.nodes = self.fuse_nodes(self.nodes)
+        self.count_split_shared_read_cats()
         if config._post_fusion_custom_pass is not None:
             self.nodes = config._post_fusion_custom_pass(self.nodes)
 
@@ -7994,6 +7992,24 @@ class Scheduler:
                 # There is still an issue due to different snode in a
                 # FusedSchedulerNode having different merged loops.
                 # Skip CPU backend for now.
+
+    def count_split_shared_read_cats(self) -> None:
+        """Count cats whose stores `lowering.cat` expected to fuse, but which did not.
+
+        See Note [Shared-read cat lowering]."""
+        for buf in V.graph.buffers:
+            if not (isinstance(buf, ir.ConcatKernel) and buf.expect_fused_stores):
+                continue
+            kernels = OrderedSet(
+                self.name_to_fused_node[
+                    self.name_to_buf[inp.get_name()].defining_op_name()
+                ]
+                for inp in buf.inputs
+                if isinstance(inp, ir.Buffer)
+            )
+            if len(kernels) > 1:
+                counters["inductor"]["shared_read_cat_split"] += 1
+                fusion_log.debug("shared-read cat %s split: %s", buf, kernels)
 
     def fuse_nodes(self, nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
         """
@@ -10325,9 +10341,7 @@ class Scheduler:
         bw_saving = self.score_fusion_memory(node1, node2)
 
         # The factor 32 here is quite arbitrary.
-        if V.graph.sizevars.statically_known_gt(
-            memory_overhead, FUSION_PEAK_MEMORY_RATIO * bw_saving
-        ):
+        if V.graph.sizevars.statically_known_gt(memory_overhead, 32 * bw_saving):
             return True
         return False
 

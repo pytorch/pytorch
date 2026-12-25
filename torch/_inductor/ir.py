@@ -7982,8 +7982,14 @@ class ConcatKernel(NopKernel):
     storage for the upstream data.
     """
 
+    # Set when `lowering.cat` chose this over pointwise_cat because the scheduler
+    # should fuse the inputs' stores. See Note [Shared-read cat lowering].
+    expect_fused_stores: bool = False
+
     @classmethod
-    def create(cls, inputs: Sequence[IRNode], dim: int) -> StorageBox:
+    def create(
+        cls, inputs: Sequence[IRNode], dim: int, expect_fused_stores: bool = False
+    ) -> StorageBox:
         """
         Create the concat kernel from inputs
         """
@@ -8074,6 +8080,7 @@ class ConcatKernel(NopKernel):
             ),
             inputs=[],
         )
+        concat_kernel.expect_fused_stores = expect_fused_stores
         kernel = StorageBox(concat_kernel)
         # An input computed straight into the concat storage would leak any
         # in-place mutation of that input into the concat result. Conservative
