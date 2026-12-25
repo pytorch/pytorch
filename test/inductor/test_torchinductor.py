@@ -9509,6 +9509,38 @@ for dtype in (torch.int32, torch.int64):
 
         self.common(fn, (value, mask, source))
 
+    @parametrize("dtype", [torch.float32, torch.bfloat16])
+    @parametrize("num_selected,num_source", [(0, 0), (0, 3), (4, 4), (4, 7), (8, 8)])
+    def test_masked_scatter_backward(self, dtype, num_selected, num_source):
+        def fn(grad, mask, source):
+            return aten.masked_scatter_backward(grad, mask, source.shape)
+
+        grad = make_tensor(8, 5, dtype=dtype, device=self.device)
+        mask = (torch.arange(8, device=self.device) * 3 % 8 < num_selected).view(8, 1)
+        source = torch.empty(num_source, 5, device=self.device)
+
+        self.common(fn, (grad, mask, source))
+
+    def test_masked_scatter_backward_empty_grad(self):
+        def fn(grad, mask, source):
+            return aten.masked_scatter_backward(grad, mask, source.shape)
+
+        grad = torch.empty(0, 5, device=self.device)
+        mask = torch.empty(0, 1, dtype=torch.bool, device=self.device)
+        source = torch.empty(3, 5, device=self.device)
+
+        self.common(fn, (grad, mask, source))
+
+    def test_masked_scatter_backward_noncontiguous(self):
+        def fn(grad, mask, source):
+            return aten.masked_scatter_backward(grad, mask, source.shape)
+
+        grad = make_tensor(5, 8, dtype=torch.float32, device=self.device).t()
+        mask = (torch.arange(40, device=self.device) % 3 == 0).view(5, 8).t()
+        source = torch.empty(4, 5, device=self.device)
+
+        self.common(fn, (grad, mask, source))
+
     def test_scatter_empty_index(self):
         def fn(x):
             m = torch.nn.AdaptiveMaxPool1d((0,), return_indices=False).eval()

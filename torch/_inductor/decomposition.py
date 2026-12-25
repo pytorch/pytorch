@@ -1358,6 +1358,28 @@ def masked_scatter(
     return NotImplemented
 
 
+@register_decomposition(aten.masked_scatter_backward)
+def masked_scatter_backward(
+    grad_output: torch.Tensor,
+    mask: torch.Tensor,
+    sizes: list[int],
+) -> torch.Tensor:
+    from .codegen.common import BackendFeature, has_backend_feature
+
+    if has_backend_feature(
+        grad_output.device, BackendFeature.MASKED_SCATTER_WITH_INDEX
+    ):
+        # Unlike eager's masked_select, this keeps all shapes static. Unselected
+        # elements are scattered to an extra last slot, which is then dropped.
+        grad_output, mask = aten.broadcast_tensors([grad_output, mask])
+        grad_flat, mask_flat = grad_output.reshape(-1), mask.reshape(-1)
+        numel = math.prod(sizes)
+        source_idx = torch.where(mask_flat, mask_flat.cumsum(0) - 1, numel)
+        result = grad_flat.new_zeros(numel + 1).scatter(0, source_idx, grad_flat)
+        return result[:numel].reshape(sizes)
+    return NotImplemented
+
+
 @register_decomposition(quantized_decomposed.choose_qparams.tensor)
 def choose_qparams_tensor(
     input: torch.Tensor,
