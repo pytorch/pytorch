@@ -1355,8 +1355,8 @@ def scatter_upon_const_tensor(
         scatter.src(full(c), dim, idx, src) -> where(idx == arange, src, c)
         scatter_add(full(c), dim, idx, src) -> where(idx == arange, c + src, c)
 
-    TODO: for unfused scatter_add, where can be slower than zeros + scatter_add;
-    gating per graph needs scheduler fusion info.
+    TODO: when nothing fuses with it, where can be slower than full + scatter, for all
+    three ops and most along dim 0. Gating per graph needs scheduler fusion info.
     """
     from torch._inductor import metrics
 
