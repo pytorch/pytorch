@@ -379,9 +379,16 @@ class _CapturedBackends:
 
     def collect(self) -> dict[str, BackendCacheArtifact[Any]]:
         """The compiled subgraphs this capture produced, keyed by backend id."""
+        from torch._dynamo.aot_compile_types import (
+            BundledAOTAutogradSerializableCallable,
+            SerializableCallable,
+        )
         from torch._dynamo.eval_frame import innermost_fn
         from torch._dynamo.output_graph import noop_graph_call
-        from torch._dynamo.precompile_context import EagerCacheArtifact
+        from torch._dynamo.precompile_context import (
+            EagerCacheArtifact,
+            SerializableCallableCacheArtifact,
+        )
         from torch._functorch._aot_autograd.aot_autograd_result import (
             BundledAOTAutogradCacheArtifact,
         )
@@ -397,7 +404,11 @@ class _CapturedBackends:
         for backend_id in sorted(entry.backend_ids):
             artifact = self._artifacts.get(backend_id)
             backend = self._package.cached_backends.get(backend_id)
-            if artifact is None and backend is not None:
+            if isinstance(backend, SerializableCallable):
+                # What the backend returned, over a graph AOTAutograd filed
+                # while the backend compiled.
+                artifact = SerializableCallableCacheArtifact(backend_id, backend)
+            elif artifact is None and backend is not None:
                 # An eager "backend" is an fx graph with no compiled artifact of
                 # its own, and output_graph short-circuits an empty graph to
                 # noop_graph_call without filing anything under its id, which
@@ -413,36 +424,45 @@ class _CapturedBackends:
             if self._backend_name not in ("inductor", "eager"):
                 hint += (
                     " A custom backend has to compile through AOTAutograd, with "
-                    "compilers that return an OutputCode that pickles. A "
+                    "compilers that return an OutputCode that pickles, or return "
+                    "a torch._dynamo.aot_compile_types.SerializableCallable. A "
                     "registered backend is given by its name."
                 )
             raise PackageError(
                 f"precompile captured {len(entry.backend_ids)} backend graph(s) but "
                 f"{len(missing)} of them recorded no serializable artifact: "
                 f"{missing}. A graph reaches the artifact through the AOTAutograd "
-                "cache (bundled_autograd_cache); one that cache bypassed, or that "
-                f"was compiled without it, cannot be served. {hint}"
+                "cache (bundled_autograd_cache) or as the SerializableCallable its "
+                f"backend returned; one with neither cannot be served. {hint}"
             )
         if self._backend_name != "inductor":
             for backend_id in entry.backend_ids:
                 artifact = collected[str(backend_id)]
-                if not isinstance(artifact, BundledAOTAutogradCacheArtifact):
-                    continue
                 returned = self._package.cached_backends.get(backend_id)
-                # The artifact holds what AOTAutograd returned alone, not a
-                # wrapper a backend put around it.
-                inner = None if returned is None else innermost_fn(returned)
-                if (
-                    not isinstance(inner, types.FunctionType)
-                    or aot_backend_ids.get(inner) != backend_id
-                ):
-                    raise PackageError(
-                        f"the {self._backend_name!r} backend compiled graph "
-                        f"{backend_id} through AOTAutograd but returned another "
-                        "callable, which the artifact would leave out. Return "
-                        "the callable the AOTAutograd backend returns."
-                    )
-                compiled = (artifact.content.compiled_fw, artifact.content.compiled_bw)
+                if isinstance(artifact, BundledAOTAutogradCacheArtifact):
+                    # The artifact holds what AOTAutograd returned alone, not a
+                    # wrapper a backend put around it.
+                    inner = None if returned is None else innermost_fn(returned)
+                    if (
+                        not isinstance(inner, types.FunctionType)
+                        or aot_backend_ids.get(inner) != backend_id
+                    ):
+                        raise PackageError(
+                            f"the {self._backend_name!r} backend compiled graph "
+                            f"{backend_id} through AOTAutograd but returned another "
+                            "callable, which the artifact would leave out. Return "
+                            "the callable the AOTAutograd backend returns."
+                        )
+                # What AOTAutograd compiled: the entry it filed under the graph's
+                # id and, for a backend that compiled a copy of the graph, the
+                # one in the BundledAOTAutogradSerializableCallable it returned.
+                filed = self._artifacts.get(backend_id)
+                entries = []
+                if isinstance(filed, BundledAOTAutogradCacheArtifact):
+                    entries.append(filed.content)
+                if isinstance(returned, BundledAOTAutogradSerializableCallable):
+                    entries.append(returned.compiled_fn.serialize())
+                compiled = [c for e in entries for c in (e.compiled_fw, e.compiled_bw)]
                 if any(isinstance(c.result, CompiledFxGraph) for c in compiled if c):
                     # Freezing and loading Inductor's kernels is set up from the
                     # capture's backend, before anything compiles.
