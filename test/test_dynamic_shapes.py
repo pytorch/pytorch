@@ -4768,6 +4768,14 @@ class TestUnbacked(TestCase):
         # empty dict
         self.assertEqual(list(_iterate_exprs({})), [])
 
+    def test_iterate_exprs_sequence(self):
+        a, b = sympy.symbols("a b")
+        nested = [1, a, (2, b, True), 2.5, None, "s", torch.Size([3, 4]), [a + b, 0]]
+        self.assertEqual(list(_iterate_exprs(nested)), [a, b, a + b])
+        self.assertEqual(list(_iterate_exprs((3, 4))), [])
+        with self.assertRaisesRegex(AssertionError, "cannot extract sympy expressions"):
+            list(_iterate_exprs([1, object()]))
+
     @skipIfTorchDynamo("https://github.com/pytorch/pytorch/issues/156135")
     @torch._dynamo.config.patch("capture_scalar_outputs", True)
     @parametrize("backend", ["inductor", "eager"])
