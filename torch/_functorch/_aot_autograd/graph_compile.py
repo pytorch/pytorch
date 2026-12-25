@@ -96,27 +96,25 @@ from .layouts import (
     compiled_bw_in_layout,
     compiled_bw_out_layout,
     compiled_fw_out_layout,
+    ForwardOutputLayout,
     FwOut,
 )
 from .logging_utils import get_aot_graph_name, track_graph_compiling
 from .runtime_wrappers import (
     _should_disable_saved_tensors_hooks,
     AOTDedupeWrapper,
-    AOTDispatchAutograd,
     AOTDispatchAutogradCompileSpec,
-    AOTDispatchSubclassWrapper,
     AOTSyntheticBaseWrapper,
+    apply_fw_post_compile_wrappers,
+    apply_outer_post_compile_wrappers,
     AutogradLazyBackwardCompileInfo,
     CompilerWrapper,
     DebugAssertWrapper,
-    EffectTokensWrapper,
     FakifiedOutWrapper,
     FunctionalizedRngRuntimeWrapper,
     make_runtime_safe,
     post_compile,
     pre_compile,
-    RuntimeWrapper,
-    SerializableCompiledFunction,
 )
 from .schemas import (
     AOTConfig,
@@ -650,8 +648,8 @@ def _aot_stage2b_inference_compile(
     # pyrefly: ignore [implicit-any]
     inference_compiler: Callable,
     # pyrefly: ignore [implicit-any]
-) -> Callable:
-    return _aot_stage2b_compile_forward_or_inference(
+) -> tuple[Callable, ForwardOutputLayout]:
+    _, compiled_fw, fw_out_layout = _aot_stage2b_compile_forward_or_inference(
         fw_module,
         updated_flat_args,  # type: ignore[arg-type]
         maybe_subclass_meta,
@@ -659,7 +657,8 @@ def _aot_stage2b_inference_compile(
         aot_config,
         inference_compiler,
         is_inference=True,
-    )[1]
+    )
+    return compiled_fw, fw_out_layout
 
 
 def aot_stage2_inference(
@@ -724,7 +723,7 @@ def aot_stage2_inference(
             ),
         )
 
-    compiled_fw = _aot_stage2b_inference_compile(
+    compiled_fw, fw_out_layout = _aot_stage2b_inference_compile(
         fw_module,
         updated_flat_args,  # type: ignore[arg-type]
         maybe_subclass_meta,
@@ -748,6 +747,7 @@ def aot_stage2_inference(
         compiled_fw,
         wrappers,
         entry,
+        fw_out_layout=fw_out_layout,
     )
 
 
@@ -802,25 +802,17 @@ def _aot_stage2c_make_inference_function(
     compiled_fw: Callable[..., Any],
     wrappers: list[CompilerWrapper],
     entry: GenericAOTAutogradResult[Any, Any] | None,
+    *,
+    fw_out_layout: ForwardOutputLayout | None = None,
 ) -> DispatchReturn:
-    if entry is not None:
-        compiled_fw = SerializableCompiledFunction(compiled_fw, lambda: entry)
-
-    disable_amp = torch._C._is_any_autocast_enabled()
-    compiled_fn = RuntimeWrapper(
-        indices_of_inps_to_detach=[],
-        trace_joint=False,
-        disable_amp=disable_amp,
-    ).post_compile(
+    return apply_outer_post_compile_wrappers(
         compiled_fw,
+        wrappers,
         aot_config,
-        runtime_metadata=fw_metadata,
+        fw_metadata=fw_metadata,
+        serializable_entry=entry,
+        fw_out_layout=fw_out_layout,
     )
-
-    compiled_fn = post_compile(
-        wrappers, compiled_fn, aot_config, runtime_metadata=fw_metadata
-    )
-    return compiled_fn
 
 
 def collect_fw_donated_buffer_idxs(
@@ -2808,7 +2800,7 @@ def _aot_stage2b_fw_compile(
     # pyrefly: ignore [implicit-any]
     fw_compiler: Callable,
     # pyrefly: ignore [implicit-any]
-) -> tuple[list[tuple[IntLikeType, ...] | None] | None, Callable]:
+) -> tuple[list[tuple[IntLikeType, ...] | None] | None, Callable, ForwardOutputLayout]:
     return _aot_stage2b_compile_forward_or_inference(
         fw_module,
         adjusted_flat_args,
@@ -3031,7 +3023,7 @@ def aot_stage2_autograd(
         fw_module, bw_module, maybe_subclass_meta, fw_metadata, aot_config
     )
 
-    fwd_output_strides, compiled_fw_func = _aot_stage2b_fw_compile(
+    fwd_output_strides, compiled_fw_func, fw_out_layout = _aot_stage2b_fw_compile(
         fw_module,
         adjusted_flat_args,
         maybe_subclass_meta,
@@ -3083,6 +3075,7 @@ def aot_stage2_autograd(
         entry,  # type: ignore[arg-type]
         _indices_of_inps_to_detach,
         num_symints_saved_for_bw,
+        fw_out_layout=fw_out_layout,
     )
 
 
@@ -3101,6 +3094,8 @@ def _aot_stage2c_make_autograd_function(
     entry: GenericAOTAutogradResult[Any, Any] | None,
     _indices_of_inps_to_detach: list[int],
     num_symints_saved_for_bw: int,
+    *,
+    fw_out_layout: ForwardOutputLayout | None = None,
 ) -> DispatchReturn:
     backward_state_indices = [
         idx for idx, x in enumerate(flat_args) if isinstance(x, BackwardState)
@@ -3125,26 +3120,24 @@ def _aot_stage2c_make_autograd_function(
         fw_metadata=fw_metadata,
         try_save_cache_entry=try_save_cache_entry,
     )
-    compiled_fn = AOTDispatchAutograd.post_compile(compile_spec)
 
-    if entry is not None:
-        compiled_fn = SerializableCompiledFunction(compiled_fn, lambda: entry)
-
+    debug_assert_wrapper: DebugAssertWrapper | None = None
     if config.debug_assert:
         flat_requires_grad: list[bool | None] = [
             a.requires_grad if isinstance(a, Tensor) else None for a in flat_args
         ]
-        compiled_fn = DebugAssertWrapper(
-            flat_requires_grad=flat_requires_grad
-        ).post_compile(compiled_fn, aot_config, runtime_metadata=fw_metadata)
+        debug_assert_wrapper = DebugAssertWrapper(flat_requires_grad=flat_requires_grad)
 
-    compiled_fn = post_compile(
+    return apply_outer_post_compile_wrappers(
+        compiled_fw_func,
         wrappers,
-        compiled_fn,
         aot_config,
-        runtime_metadata=fw_metadata,
+        fw_metadata=fw_metadata,
+        autograd_compile_spec=compile_spec,
+        serializable_entry=entry,
+        debug_assert_wrapper=debug_assert_wrapper,
+        fw_out_layout=fw_out_layout,
     )
-    return compiled_fn
 
 
 def _cache_autograd_info(
@@ -3269,11 +3262,12 @@ def _aot_stage2b_compile_forward_or_inference(
     is_inference: bool,
     num_fw_outs_saved_for_bw: int | None = None,
     # pyrefly: ignore [implicit-any]
-) -> tuple[list[tuple[IntLikeType, ...] | None] | None, Callable]:
+) -> tuple[list[tuple[IntLikeType, ...] | None] | None, Callable, ForwardOutputLayout]:
     """
     Compile the forward or inference graph. Returns:
     - the output strides of the forward graph
     - the compiled forward/inference function
+    - the post-wrapper ForwardOutputLayout
 
     Args:
         fw_module: The forward graph module to compile
@@ -3394,31 +3388,15 @@ def _aot_stage2b_compile_forward_or_inference(
             fakified_out_wrapper.set_fwd_output_strides(fwd_output_strides)  # type: ignore[arg-type]
 
         # Apply post-compile wrappers
-        compiled_fw_func = EffectTokensWrapper().post_compile(
+        compiled_fw_func, fw_out_layout = apply_fw_post_compile_wrappers(
             compiled_fw_func,
             aot_config,
-            runtime_metadata=fw_metadata,
-        )
-
-        compiled_fw_func = AOTDispatchSubclassWrapper(
-            fw_only=None,
-            trace_joint=False,
+            fw_metadata=fw_metadata,
             maybe_subclass_meta=maybe_subclass_meta,
+            is_inference=is_inference,
             num_fw_outs_saved_for_bw=num_fw_outs_saved_for_bw,
-        ).post_compile(
-            compiled_fw_func,
-            aot_config,
-            runtime_metadata=fw_metadata,
+            functionalized_rng_wrapper=functionalized_rng_wrapper,
+            fakified_out_wrapper=fakified_out_wrapper,
         )
 
-        compiled_fw_func = functionalized_rng_wrapper.post_compile(
-            compiled_fw_func, aot_config, runtime_metadata=fw_metadata
-        )
-
-        compiled_fw_func = fakified_out_wrapper.post_compile(
-            compiled_fw_func,
-            aot_config,
-            runtime_metadata=fw_metadata,
-        )
-
-        return fwd_output_strides, compiled_fw_func
+        return fwd_output_strides, compiled_fw_func, fw_out_layout
