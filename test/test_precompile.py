@@ -34,6 +34,10 @@ from unittest import mock
 
 import torch
 import torch.utils._pytree as _pytree
+from torch._dynamo.aot_compile_types import (
+    BundledAOTAutogradSerializableCallable,
+    GraphModuleSerializableCallable,
+)
 from torch._dynamo.decorators import mark_dynamic, mark_unbacked
 from torch._dynamo.exc import BackendCompilerFailed, InvalidBackend
 from torch._dynamo.symbolic_convert import UNNAMED_SCOPE_PREFIX
@@ -4802,6 +4806,7 @@ import types
 from itertools import count
 
 import torch
+from torch._dynamo.aot_compile_types import GraphModuleSerializableCallable
 from torch._dynamo.backends.common import aot_autograd
 from torch._dynamo.backends.debugging import AOTEagerOutputCode
 from torch._functorch.aot_autograd import aot_module_simplified
@@ -5034,6 +5039,22 @@ wrapped_fw_backend = aot_autograd(fw_compiler=wrapped_output_code_compiler)
 wrapped_bw_backend = aot_autograd(
     fw_compiler=output_code_compiler, bw_compiler=wrapped_output_code_compiler
 )
+
+
+class RecordingCallable(GraphModuleSerializableCallable):
+    def __call__(self, *args):
+        BACKEND_EVENTS.append("ran callable")
+        return super().__call__(*args)
+
+
+def self_serializing_backend(gm, example_inputs):
+    BACKEND_EVENTS.append("compiled")
+    return RecordingCallable(gm)
+
+
+def self_serializing_aot_backend(gm, example_inputs):
+    output_code_backend(gm, example_inputs)
+    return RecordingCallable(gm)
 
 
 def bare_callable_backend(gm, example_inputs):
@@ -6489,11 +6510,21 @@ class TestPrecompileDynamoCapture(TestCase):
         self.model.load_state_dict(state)
         self._serve_in_fresh_process([((self.x2,), {}, None)], grads)
 
+    _CUSTOM_BACKENDS = [
+        "aot_eager",
+        "output_code_backend",
+        "aot_module_backend",
+        "self_serializing_backend",
+        "self_serializing_aot_backend",
+    ]
+
     @skipIfCrossRef
-    @parametrize("backend", ["aot_eager", "output_code_backend", "aot_module_backend"])
+    @parametrize("backend", _CUSTOM_BACKENDS)
     def test_a_custom_backend_is_served_in_a_fresh_process(self, backend):
-        # A registered name, and AOTAutograd backends whose compiler returns an
-        # OutputCode: aot_autograd(...) and a function calling aot_module_simplified.
+        # A registered name, AOTAutograd backends whose compiler returns an
+        # OutputCode (aot_autograd(...) and a function calling
+        # aot_module_simplified), and backends that return a SerializableCallable,
+        # the last after compiling the graph through AOTAutograd too.
         step = self.mod.step
         with self._capture(step, backend=getattr(self.mod, backend, backend)) as cap:
             y2 = cap(self.model, self.x2, scale=2.0)
@@ -6505,10 +6536,10 @@ class TestPrecompileDynamoCapture(TestCase):
         recorded = {
             "aot_eager": "aot_eager",
             "output_code_backend": "torch._dynamo.backends.common.AotAutograd",
-            "aot_module_backend": f"{self.mod.__name__}.aot_module_backend",
         }
+        name = recorded.get(backend, f"{self.module_name}.{backend}")
         with open(self.artifact) as f:
-            self.assertIn(f"\nBACKEND = {recorded[backend]!r}\n", f.read())
+            self.assertIn(f"\nBACKEND = {name!r}\n", f.read())
         # python_code holds the graphs. Only an "inductor" capture also ships
         # them in the cache bundle, where load() would unpack them to disk.
         bundle = torch.load(self.cache, weights_only=True)["artifact"]
@@ -6516,9 +6547,10 @@ class TestPrecompileDynamoCapture(TestCase):
         calls = [((self.x2,), {"scale": 2.0}, y2), ((self.x3,), {}, y3)]
         stdout = self._serve_in_fresh_process(calls)
         if backend != "aot_eager":
-            # The serving process ran what the backend compiled, each call's
+            # The serving process ran what the backend returned, each call's
             # two graphs, and compiled nothing.
-            self.assertIn(f"backend events {['ran'] * 4}", stdout)
+            ran = "ran callable" if "self_serializing" in backend else "ran"
+            self.assertIn(f"backend events {[ran] * 4}", stdout)
 
     @skipIfCrossRef
     @parametrize("backend", ["aot_eager", "output_code_backend"])
@@ -6594,13 +6626,28 @@ class TestPrecompileDynamoCapture(TestCase):
 
     def test_inductor_graphs_are_saved_only_for_the_inductor_backend(self):
         single = self.mod.single
-        # A backend that lowers with Inductor after work of its own.
-        with self.assertRaisesRegex(PrecompileError, "with Inductor, which precompile"):
-            with self._capture(
-                single, backend=lambda gm, xs: compile_fx(gm, xs)
-            ) as cap:
-                cap(self.model, self.x2)
-        self.assertFalse(os.path.exists(self.artifact))
+        bundled = BundledAOTAutogradSerializableCallable
+
+        def returns_another(gm, xs):
+            compile_fx(gm, xs)
+            return GraphModuleSerializableCallable(gm)
+
+        # Backends that lower with Inductor after work of their own. The last
+        # three return a SerializableCallable: Inductor's graph, the same over
+        # a copy of the graph that AOTAutograd files under no backend id, and
+        # another callable.
+        for backend in (
+            lambda gm, xs: compile_fx(gm, xs),
+            lambda gm, xs: bundled(compile_fx(gm, xs)),
+            lambda gm, xs: bundled(compile_fx(torch.fx.GraphModule(gm, gm.graph), xs)),
+            returns_another,
+        ):
+            with self.assertRaisesRegex(
+                PrecompileError, "with Inductor, which precompile"
+            ):
+                with self._capture(single, backend=backend) as cap:
+                    cap(self.model, self.x2)
+            self.assertFalse(os.path.exists(self.artifact))
 
     def test_a_dynamo_capture_validates_backend_like_torch_compile(self):
         single = self.mod.single
