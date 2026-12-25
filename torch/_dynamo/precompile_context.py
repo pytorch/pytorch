@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
 import torch
+from torch._dynamo.aot_compile_types import SerializableCallable
 from torch._dynamo.package import (
     _BackendId,
     _DynamoCacheEntry,
@@ -104,6 +105,24 @@ class EagerCacheArtifact(BackendCacheArtifact[Any]):
             if isinstance(submodule, torch.fx.GraphModule):
                 submodule.recompile()
         return gm.forward
+
+
+class SerializableCallableCacheArtifact(BackendCacheArtifact[Any]):
+    """
+    A custom backend's compiled function that serializes itself: a
+    SerializableCallable, held as its class and the bytes its
+    serialize_compile_artifacts returned.
+    """
+
+    def __init__(self, key: str, compiled_fn: SerializableCallable) -> None:
+        cls = type(compiled_fn)
+        # pyrefly: ignore [abstract-method-call]
+        data = cls.serialize_compile_artifacts(compiled_fn)
+        super().__init__(key, (cls, data))
+
+    def after_deserialization(self) -> Any:
+        cls, data = self.content
+        return cls.deserialize_compile_artifacts(data)
 
 
 class BypassDynamoCacheEntry(Exception):
