@@ -9993,6 +9993,37 @@ def _register_cpp_meta_supports_symint_ops() -> None:
         )
 
 
+@register_meta(aten.affine_grid_generator_backward)
+@out_wrapper()
+def meta_affine_grid_generator_backward(
+    grad: Tensor, size: list[int], align_corners: bool
+):
+    torch._check(
+        len(size) in (4, 5),
+        lambda: "affine_grid_generator needs 4d (spatial) or 5d (volumetric) inputs.",
+    )
+    if len(size) == 4:
+        n, _, h, w = size
+        torch._check(
+            grad.shape == (n, h, w, 2),
+            lambda: (
+                f"Expected grad_grid of shape {(n, h, w, 2)}, "
+                f"got {tuple(grad.shape)}"
+            ),
+        )
+        return grad.new_empty((n, 2, 3))
+    else:
+        n, _, d, h, w = size
+        torch._check(
+            grad.shape == (n, d, h, w, 3),
+            lambda: (
+                f"Expected grad_grid of shape {(n, d, h, w, 3)}, "
+                f"got {tuple(grad.shape)}"
+            ),
+        )
+        return grad.new_empty((n, 3, 4))
+
+
 activate_meta()
 # Initial decorators run before their function names are bound in the module.
 _register_static_shape_decomps(decomposition_table)

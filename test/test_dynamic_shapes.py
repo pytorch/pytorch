@@ -8856,6 +8856,33 @@ class TestTransferSymbolsFromForeignShapeEnvDevice(TestCase):
         )
 
 
+    def test_affine_grid_generator_backward_4d_symbolic(self):
+        def fn(grad):
+            return torch.ops.aten.affine_grid_generator_backward(
+                grad, [grad.shape[0], 3, grad.shape[1], grad.shape[2]], False
+            )
+
+        compiled = torch.compile(
+            fn, backend="aot_eager_decomp_partition", fullgraph=True, dynamic=True
+        )
+        grad = torch.randn(5, 6, 7, 2)
+        self.assertEqual(compiled(grad), fn(grad))
+
+    def test_affine_grid_generator_backward_5d_symbolic(self):
+        def fn(grad):
+            return torch.ops.aten.affine_grid_generator_backward(
+                grad,
+                [grad.shape[0], 3, grad.shape[1], grad.shape[2], grad.shape[3]],
+                True,
+            )
+
+        compiled = torch.compile(
+            fn, backend="aot_eager_decomp_partition", fullgraph=True, dynamic=True
+        )
+        grad = torch.randn(2, 3, 4, 5, 3)
+        self.assertEqual(compiled(grad), fn(grad))
+
+
 instantiate_device_type_tests(
     TestTransferSymbolsFromForeignShapeEnvDevice,
     globals(),
