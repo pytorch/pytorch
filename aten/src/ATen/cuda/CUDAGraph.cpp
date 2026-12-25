@@ -179,6 +179,9 @@ void CUDAGraph::capture_begin(MempoolId_t pool/*={0,0}*/, cudaStreamCaptureMode 
 
   capture_stream_ = stream;
   capture_dev_ = c10::cuda::current_device();
+#if !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
+  abandoned_parent_capture_ = false;
+#endif
 
   // Allocate on the capture stream, before execution-pool routing starts.
   // Recycled storage may still be used by earlier work on this stream.
@@ -764,6 +767,17 @@ getCurrentCUDAStream(), &cond_node, nullptr, 1, cudaStreamSetCaptureDependencies
   conditional_node_raw_streams_.emplace(raw_child_stream);
   conditional_graph_capture_ids_.push(0);
   conditional_node_handles_.push(handle);
+  struct RollbackGuard {
+    CUDAGraph* self;
+    bool committed = false;
+    ~RollbackGuard() {
+      if (!committed) {
+        self->conditional_node_handles_.pop();
+        self->conditional_graph_capture_ids_.pop();
+        self->conditional_node_raw_streams_.pop();
+      }
+    }
+  } rollback{this};
 
   c10::cuda::CUDACachingAllocator::endAllocateToPool(capture_dev_, mempool_id_);
   at::getHostAllocator(at::kCUDA)->end_allocate_to_pool(mempool_id_);
@@ -790,6 +804,7 @@ getCurrentCUDAStream(), &cond_node, nullptr, 1, cudaStreamSetCaptureDependencies
           parent_dependency_stream.stream()});
 
   conditional_node_streams_.emplace(child_stream);
+  rollback.committed = true;
 
   {
     std::unique_lock<std::mutex> lock(_currently_capturing_graphs_mutex);

@@ -2192,11 +2192,20 @@ class graph:
                                         still_capturing = (
                                             torch.cuda.is_current_stream_capturing()
                                         )
+                                        capture_state_known = True
                                 except Exception:
-                                    still_capturing = False
+                                    capture_state_known = False
                             except Exception as retry_exc:
                                 cleanup_exc = retry_exc
-                        if still_capturing:
+                        if not capture_state_known:
+                            log.warning(
+                                "%s; capture state could not be determined; the graph and capture stream may be unusable",
+                                cleanup_msg,
+                                exc_info=cleanup_exc
+                                if cleanup_exc is not None
+                                else exc,
+                            )
+                        elif still_capturing:
                             log.warning(
                                 "%s; capture remains active and the graph and capture stream are unusable",
                                 cleanup_msg,
