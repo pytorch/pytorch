@@ -8797,17 +8797,6 @@ class TestTorch(TestCase):
             torch.from_numpy(a)
             torch.from_numpy(a)
 
-    def test_grad_scaler_default_device(self):
-        accel = torch.accelerator.current_accelerator()
-        with warnings.catch_warnings():
-            # "CUDA is not available" warning on builds without a usable CUDA device
-            warnings.simplefilter("ignore")
-            scaler = torch.amp.GradScaler()
-        self.assertEqual(scaler._device, accel.type if accel is not None else "cuda")
-        if accel is None:
-            # BC: without an accelerator, GradScaler() still disables itself
-            self.assertFalse(scaler.is_enabled())
-
     def test_newaxis_numpy_comparison(self):
         def run_test(tensor, *idx):
             npt = tensor.numpy()
@@ -9639,106 +9628,6 @@ class TestTorch(TestCase):
         self.assertEqual(bytes.nbytes(), 4)
         self.assertEqual(bytes.tolist(), [1, 2, 3, 4])
         self.assertTrue(isinstance(bytes, torch.ByteStorage))
-
-    def test_storage_error(self):
-        quantized_storages = [
-            torch.QInt32Storage,
-            torch.QInt8Storage,
-            torch.QUInt2x4Storage,
-            torch.QUInt4x2Storage,
-            torch.QUInt8Storage,
-        ]
-
-        with self.assertRaisesRegex(RuntimeError, r"Only child classes of _LegacyStorage can be instantiated"):
-            torch.storage._LegacyStorage()
-
-        for storage_class in torch._storage_classes:
-            if storage_class in [torch.UntypedStorage, torch.TypedStorage]:
-                continue
-
-            device = 'cuda' if storage_class.__module__ == 'torch.cuda' else 'cpu'
-            dtype = storage_class.dtype
-
-            if device == 'cuda' and not torch.cuda.is_available():
-                continue
-
-            # Legacy <type>Storage constructor errors
-            with self.assertRaisesRegex(RuntimeError, r"'device' cannot be specified"):
-                storage_class(device='cpu')
-
-            with self.assertRaisesRegex(RuntimeError, r"'dtype' cannot be specified"):
-                storage_class(dtype=torch.float)
-
-            with self.assertRaisesRegex(TypeError, r"got an unexpected keyword"):
-                storage_class(sdlkjf=torch.float)
-
-            with self.assertRaisesRegex(RuntimeError, r"Too many positional arguments"):
-                storage_class(0, 0)
-
-            with self.assertRaisesRegex(TypeError, r"invalid data type"):
-                storage_class('string')
-
-            with self.assertRaisesRegex(TypeError, r"Argument type not recognized"):
-                storage_class(torch.tensor([]))
-
-            s = storage_class()
-
-            with self.assertRaisesRegex(RuntimeError, r"No positional arguments"):
-                storage_class(0, wrap_storage=s.untyped())
-
-            with self.assertRaisesRegex(TypeError, r"must be UntypedStorage"):
-                storage_class(wrap_storage=s)
-
-            if torch.cuda.is_available():
-                if storage_class in quantized_storages:
-                    with self.assertRaisesRegex(RuntimeError, r"Cannot create CUDA storage with quantized dtype"):
-                        s.cuda()
-
-                else:
-
-                    if s.is_cuda:
-                        s_other_device = s.cpu()
-                    else:
-                        s_other_device = s.cuda()
-
-                    with self.assertRaisesRegex(RuntimeError, r"Device of 'wrap_storage' must be"):
-                        storage_class(wrap_storage=s_other_device.untyped())
-
-            # TypedStorage constructor errors
-            with self.assertRaisesRegex(RuntimeError, r"No positional arguments"):
-                torch.TypedStorage(0, wrap_storage=s.untyped(), dtype=dtype)
-
-            with self.assertRaisesRegex(RuntimeError, r"Argument 'dtype' must be specified"):
-                torch.TypedStorage(wrap_storage=s.untyped())
-
-            with self.assertRaisesRegex(TypeError, r"Argument 'dtype' must be torch.dtype"):
-                torch.TypedStorage(wrap_storage=s.untyped(), dtype=0)
-
-            with self.assertRaisesRegex(RuntimeError, r"Argument 'device' should not be specified"):
-                torch.TypedStorage(wrap_storage=s.untyped(), dtype=dtype, device=device)
-
-            with self.assertRaisesRegex(TypeError, r"Argument 'wrap_storage' must be UntypedStorage"):
-                torch.TypedStorage(wrap_storage=s, dtype=dtype)
-
-            with self.assertRaisesRegex(RuntimeError, r"Storage device not recognized"):
-                torch.TypedStorage(dtype=dtype, device='xla')
-
-            if torch.cuda.is_available():
-                if storage_class in quantized_storages:
-                    with self.assertRaisesRegex(RuntimeError, r"Cannot create CUDA storage with quantized dtype"):
-                        torch.TypedStorage(dtype=dtype, device='cuda')
-
-            with self.assertRaisesRegex(TypeError, r"Argument type not recognized"):
-                torch.TypedStorage(torch.tensor([]), dtype=dtype, device=device)
-
-            with self.assertRaisesRegex(RuntimeError, r"Too many positional arguments"):
-                torch.TypedStorage(0, 0, dtype=dtype, device=device)
-
-            if isinstance(s, torch.TypedStorage):
-                s_other = torch.TypedStorage([1, 2, 3, 4], device=device, dtype=dtype)
-
-                with self.assertRaisesRegex(RuntimeError, r'cannot set item'):
-                    s.fill_(s_other)
 
     def test_storage_error_no_attribute(self):
         storage_classes = [
@@ -10621,18 +10510,6 @@ tensor([[[1.+1.j, 1.+1.j, 1.+1.j,  ..., 1.+1.j, 1.+1.j, 1.+1.j],
         torch._assert_async(torch.tensor(0 + 0.1j))
         with self.assertRaisesRegex(RuntimeError, "Expected Tensor with single nonzero value, but got zero"):
             torch._assert_async(torch.tensor(0 + 0j))
-
-    # NB: we must not be built with CUDA; if we are built with CUDA but no CUDA
-    # is available, we get a different error.
-    @unittest.skipIf(torch.backends.cuda.is_built() or IS_SANDCASTLE, "CUDA is built, can't test CUDA not built error")
-    def test_cuda_not_built(self):
-        msg = "Torch not compiled with CUDA enabled"
-        self.assertRaisesRegex(AssertionError, msg, lambda: torch.cuda.current_device())
-        self.assertRaisesRegex(AssertionError, msg, lambda: torch.tensor([1], device="cuda"))
-        self.assertRaisesRegex(AssertionError, msg, lambda: torch.tensor([1]).cuda())
-        self.assertRaisesRegex(TypeError, msg, lambda: torch.cuda.FloatTensor())
-        self.assertRaisesRegex(TypeError, msg, lambda: torch.set_default_tensor_type(torch.cuda.FloatTensor))
-        self.assertRaisesRegex(AssertionError, msg, lambda: torch.tensor([1]).to(device="cuda"))
 
     def test_has_internal_overlap(self):
         OVERLAP_NO = 0
@@ -12426,19 +12303,6 @@ tensor([[[1.+1.j, 1.+1.j, 1.+1.j,  ..., 1.+1.j, 1.+1.j, 1.+1.j],
         self.assertEqual(y1, y1_expect.tolist())
         self.assertEqual(y2, y1_expect.imag.tolist())
 
-    @unittest.skipIf(torch.backends.cuda.is_built(), "Skipped for cuda-enabled build")
-    def test_no_cuda_monkeypatch(self):
-        # Note that this is not in test_cuda.py as this whole file is skipped when cuda
-        # is not available.
-        with self.assertRaisesRegex(RuntimeError, "torch.cuda.Stream requires CUDA support"):
-            torch.cuda.Stream()
-
-        with self.assertRaisesRegex(RuntimeError, "Tried to instantiate dummy base class Event"):
-            torch.cuda.Event()
-
-        with self.assertRaisesRegex(RuntimeError, "Tried to instantiate dummy base class CUDAGraph"):
-            torch.cuda.graphs.CUDAGraph()
-
     def test_tensor_where_scalar(self):
 
         a = torch.arange(4.0)
@@ -12953,6 +12817,146 @@ class TestTorchCPU(TestCase):
         self.assertIs(result, out)
         self.assertEqual(out.as_subclass(torch.Tensor), torch.full((n,), 7.0, device=device))
         self.assertEqual(arena, torch.zeros_like(arena))
+
+class TestTorchCpuOnly(TestCase):
+    hw_classification = HardwareClassification.CPU
+    exact_dtype = True
+
+    def test_grad_scaler_default_device(self):
+        accel = torch.accelerator.current_accelerator()
+        with warnings.catch_warnings():
+            # "CUDA is not available" warning on builds without a usable CUDA device
+            warnings.simplefilter("ignore")
+            scaler = torch.amp.GradScaler()
+        self.assertEqual(scaler._device, accel.type if accel is not None else "cuda")
+        if accel is None:
+            # BC: without an accelerator, GradScaler() still disables itself
+            self.assertFalse(scaler.is_enabled())
+
+    def test_storage_error(self):
+        quantized_storages = [
+            torch.QInt32Storage,
+            torch.QInt8Storage,
+            torch.QUInt2x4Storage,
+            torch.QUInt4x2Storage,
+            torch.QUInt8Storage,
+        ]
+
+        with self.assertRaisesRegex(RuntimeError, r"Only child classes of _LegacyStorage can be instantiated"):
+            torch.storage._LegacyStorage()
+
+        for storage_class in torch._storage_classes:
+            if storage_class in [torch.UntypedStorage, torch.TypedStorage]:
+                continue
+
+            device = 'cuda' if storage_class.__module__ == 'torch.cuda' else 'cpu'
+            dtype = storage_class.dtype
+
+            if device == 'cuda' and not torch.cuda.is_available():
+                continue
+
+            # Legacy <type>Storage constructor errors
+            with self.assertRaisesRegex(RuntimeError, r"'device' cannot be specified"):
+                storage_class(device='cpu')
+
+            with self.assertRaisesRegex(RuntimeError, r"'dtype' cannot be specified"):
+                storage_class(dtype=torch.float)
+
+            with self.assertRaisesRegex(TypeError, r"got an unexpected keyword"):
+                storage_class(sdlkjf=torch.float)
+
+            with self.assertRaisesRegex(RuntimeError, r"Too many positional arguments"):
+                storage_class(0, 0)
+
+            with self.assertRaisesRegex(TypeError, r"invalid data type"):
+                storage_class('string')
+
+            with self.assertRaisesRegex(TypeError, r"Argument type not recognized"):
+                storage_class(torch.tensor([]))
+
+            s = storage_class()
+
+            with self.assertRaisesRegex(RuntimeError, r"No positional arguments"):
+                storage_class(0, wrap_storage=s.untyped())
+
+            with self.assertRaisesRegex(TypeError, r"must be UntypedStorage"):
+                storage_class(wrap_storage=s)
+
+            if torch.cuda.is_available():
+                if storage_class in quantized_storages:
+                    with self.assertRaisesRegex(RuntimeError, r"Cannot create CUDA storage with quantized dtype"):
+                        s.cuda()
+
+                else:
+
+                    if s.is_cuda:
+                        s_other_device = s.cpu()
+                    else:
+                        s_other_device = s.cuda()
+
+                    with self.assertRaisesRegex(RuntimeError, r"Device of 'wrap_storage' must be"):
+                        storage_class(wrap_storage=s_other_device.untyped())
+
+            # TypedStorage constructor errors
+            with self.assertRaisesRegex(RuntimeError, r"No positional arguments"):
+                torch.TypedStorage(0, wrap_storage=s.untyped(), dtype=dtype)
+
+            with self.assertRaisesRegex(RuntimeError, r"Argument 'dtype' must be specified"):
+                torch.TypedStorage(wrap_storage=s.untyped())
+
+            with self.assertRaisesRegex(TypeError, r"Argument 'dtype' must be torch.dtype"):
+                torch.TypedStorage(wrap_storage=s.untyped(), dtype=0)
+
+            with self.assertRaisesRegex(RuntimeError, r"Argument 'device' should not be specified"):
+                torch.TypedStorage(wrap_storage=s.untyped(), dtype=dtype, device=device)
+
+            with self.assertRaisesRegex(TypeError, r"Argument 'wrap_storage' must be UntypedStorage"):
+                torch.TypedStorage(wrap_storage=s, dtype=dtype)
+
+            with self.assertRaisesRegex(RuntimeError, r"Storage device not recognized"):
+                torch.TypedStorage(dtype=dtype, device='xla')
+
+            if torch.cuda.is_available():
+                if storage_class in quantized_storages:
+                    with self.assertRaisesRegex(RuntimeError, r"Cannot create CUDA storage with quantized dtype"):
+                        torch.TypedStorage(dtype=dtype, device='cuda')
+
+            with self.assertRaisesRegex(TypeError, r"Argument type not recognized"):
+                torch.TypedStorage(torch.tensor([]), dtype=dtype, device=device)
+
+            with self.assertRaisesRegex(RuntimeError, r"Too many positional arguments"):
+                torch.TypedStorage(0, 0, dtype=dtype, device=device)
+
+            if isinstance(s, torch.TypedStorage):
+                s_other = torch.TypedStorage([1, 2, 3, 4], device=device, dtype=dtype)
+
+                with self.assertRaisesRegex(RuntimeError, r'cannot set item'):
+                    s.fill_(s_other)
+
+    # NB: we must not be built with CUDA; if we are built with CUDA but no CUDA
+    # is available, we get a different error.
+    @unittest.skipIf(torch.backends.cuda.is_built() or IS_SANDCASTLE, "CUDA is built, can't test CUDA not built error")
+    def test_cuda_not_built(self):
+        msg = "Torch not compiled with CUDA enabled"
+        self.assertRaisesRegex(AssertionError, msg, lambda: torch.cuda.current_device())
+        self.assertRaisesRegex(AssertionError, msg, lambda: torch.tensor([1], device="cuda"))
+        self.assertRaisesRegex(AssertionError, msg, lambda: torch.tensor([1]).cuda())
+        self.assertRaisesRegex(TypeError, msg, lambda: torch.cuda.FloatTensor())
+        self.assertRaisesRegex(TypeError, msg, lambda: torch.set_default_tensor_type(torch.cuda.FloatTensor))
+        self.assertRaisesRegex(AssertionError, msg, lambda: torch.tensor([1]).to(device="cuda"))
+
+    @unittest.skipIf(torch.backends.cuda.is_built(), "Skipped for cuda-enabled build")
+    def test_no_cuda_monkeypatch(self):
+        # Note that this is not in test_cuda.py as this whole file is skipped when cuda
+        # is not available.
+        with self.assertRaisesRegex(RuntimeError, "torch.cuda.Stream requires CUDA support"):
+            torch.cuda.Stream()
+
+        with self.assertRaisesRegex(RuntimeError, "Tried to instantiate dummy base class Event"):
+            torch.cuda.Event()
+
+        with self.assertRaisesRegex(RuntimeError, "Tried to instantiate dummy base class CUDAGraph"):
+            torch.cuda.graphs.CUDAGraph()
 
 # The following block extends TestTorch with negative dim wrapping tests
 # FIXME: replace these with OpInfo sample inputs or systemic OpInfo tests
