@@ -886,9 +886,15 @@ torch.testing._internal.fake_config_module3.e_func = _warnings.warn""",
             revert()
             self.assertEqual(config._get_dict(readonly_values=True), base)
             self.assertEqual(config.get_hash(), base_hash)
-            # Too many changes: the next call starts with a new set of changed keys.
-            for key in list(base)[: config._GET_DICT_DIRTY_KEYS_CAP + 1]:
-                config._mark_get_dict_dirty(key)
+        # As with other changes, too many changed keys drop the cached results.
+        others = [key for key in base if key not in ("e_int", "e_bool", "e_float")]
+        for key in others[: config._GET_DICT_DIRTY_KEYS_CAP - 2]:
+            config._mark_get_dict_dirty(key)
+        self.assertEqual(
+            len(config._get_dict_dirty_keys_var.get()), config._GET_DICT_DIRTY_KEYS_CAP
+        )
+        config._make_closure_patcher(e_float=2.0)()()
+        self.assertIsNone(config._get_dict_dirty_keys_var.get())
 
     def test_get_hash_per_thread_isolation(self):
         """Each thread should compute its own hash based on its own config values."""
