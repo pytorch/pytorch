@@ -350,6 +350,7 @@ struct PyObjectDispatchFunc {
   // state behind pointers and delete it in tp_dealloc.
   c10::OperatorHandle* handle;
   PyObjectDispatchSchema* schema_info;
+  uint64_t schema_generation;
   c10::impl::PyInterpreter* interpreter;
   vectorcallfunc vectorcall;
 };
@@ -362,6 +363,7 @@ struct PyObjectRedispatchFunc {
   // state behind pointers and delete it in tp_dealloc.
   c10::OperatorHandle* handle;
   PyObjectDispatchSchema* schema_info;
+  uint64_t schema_generation;
   c10::impl::PyInterpreter* interpreter;
   vectorcallfunc vectorcall;
   // Redispatch below Autograd: mask the key set with after_autograd_keyset
@@ -1698,8 +1700,16 @@ static PyObject* pyobject_dispatch_vectorcall(
         self->cpp_dispatch_fn, args, static_cast<size_t>(nargs), kwnames);
   }
   Py_ssize_t nkwargs = kwnames == nullptr ? 0 : PyTuple_GET_SIZE(kwnames);
-  if (pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 0))
+  const bool has_tf =
+      pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 0);
+  // Check after pyobject_dispatch_has_torch_function because __torch_function__
+  // attribute lookup can run arbitrary Python and mutate the op's schema.
+  if (self->handle->schemaGeneration() != self->schema_generation)
       [[unlikely]] {
+    return PyObject_Vectorcall(
+        self->cpp_dispatch_fn, args, static_cast<size_t>(nargs), kwnames);
+  }
+  if (has_tf) [[unlikely]] {
     if (auto result = pyobject_dispatch_handle_torch_function(
             self, args, nargs, kwnames)) {
       return result.release().ptr();
@@ -1798,14 +1808,17 @@ static PyObject* pyobject_redispatch_vectorcall(
     key_set = key_set & c10::after_autograd_keyset;
   }
   bool skip_torch_function = torch::peek_should_skip_torch_function();
-  if (!skip_torch_function &&
-      pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 1))
+  if (skip_torch_function) [[unlikely]] {
+    key_set = key_set.remove(c10::DispatchKey::Python);
+  }
+  // Check schemaGeneration() after pyobject_dispatch_has_torch_function so a
+  // re-entrant schema change during __torch_function__ lookup still falls back.
+  if ((!skip_torch_function &&
+       pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 1)) ||
+      self->handle->schemaGeneration() != self->schema_generation)
       [[unlikely]] {
     return pyobject_dispatch_call_redispatch_cpp(
         self->cpp_redispatch_fn, key_set, args, nargs, nkwargs, kwnames, 1);
-  }
-  if (skip_torch_function) [[unlikely]] {
-    key_set = key_set.remove(c10::DispatchKey::Python);
   }
   return pyobject_dispatch_with_keyset(
       self,
@@ -1850,6 +1863,7 @@ static PyObject* make_pyobject_dispatch_func(
     PyObject* op_overload,
     vectorcallfunc vectorcall) {
   auto owned_handle = std::make_unique<c10::OperatorHandle>(handle);
+  const uint64_t schema_generation = handle.schemaGeneration();
   auto schema_info = make_pyobject_dispatch_schema(handle.schema());
   auto op_overload_ref =
       py::reinterpret_steal<py::object>(PyWeakref_NewRef(op_overload, nullptr));
@@ -1865,6 +1879,7 @@ static PyObject* make_pyobject_dispatch_func(
       c10::ObservedOperators::isObserved(handle.operator_name());
   result->handle = owned_handle.release();
   result->schema_info = schema_info.release();
+  result->schema_generation = schema_generation;
   result->interpreter = getPyInterpreter();
   result->vectorcall = vectorcall;
   return reinterpret_cast<PyObject*>(result);
@@ -1876,6 +1891,7 @@ static PyObject* make_pyobject_redispatch_func(
     vectorcallfunc vectorcall,
     bool below_autograd) {
   auto owned_handle = std::make_unique<c10::OperatorHandle>(handle);
+  const uint64_t schema_generation = handle.schemaGeneration();
   auto schema_info =
       make_pyobject_dispatch_schema(handle.schema(), /*include_args=*/false);
   auto* result =
@@ -1885,6 +1901,7 @@ static PyObject* make_pyobject_redispatch_func(
   result->cpp_redispatch_fn = cpp_redispatch_fn;
   result->handle = owned_handle.release();
   result->schema_info = schema_info.release();
+  result->schema_generation = schema_generation;
   result->interpreter = getPyInterpreter();
   result->vectorcall = vectorcall;
   result->below_autograd = below_autograd;
