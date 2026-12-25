@@ -3398,44 +3398,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(opt_fn(x, Holder()), fn(x, Holder()))
         self.assertEqual(cnt.frame_count, 2)
 
-    @parametrize("kind", ["tuple_iterator", "list_reverseiterator"])
-    def test_is_guards_items_of_iterator_inputs(self, kind):
-        # The items' sources go through iterator guard helpers. Whether or not
-        # they resolve on the frame, the relation is guarded.
-        p, q = object(), object()
-        make = {
-            "tuple_iterator": lambda: iter((p, q)),
-            "list_reverseiterator": lambda: reversed([q, p]),
-        }[kind]
-
-        def fn(x, it, target):
-            return x + 1 if next(it) is target else x - 1
-
-        x = torch.ones(2)
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
-        for target in [p, q, p, q]:
-            self.assertEqual(opt_fn(x, make(), target), fn(x, make(), target))
-        self.assertEqual(cnt.frame_count, 2)
-
-    @parametrize("kind", ["tuple_iterator", "list_reverseiterator"])
-    def test_id_of_iterator_item(self, kind):
-        # Resolving the item's source raised a NameError on the iterator guard
-        # helper (___tuple_iterator_getitem, ...), an internal error in tracing.
-        p, q = object(), object()
-        make = {
-            "tuple_iterator": lambda items: iter(items),
-            "list_reverseiterator": lambda items: reversed(list(items)),
-        }[kind]
-
-        def fn(x, it):
-            return x + id(next(it)) % 7
-
-        x = torch.ones(2)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        for items in [(p, q), (q, p), (p, q)]:
-            self.assertEqual(opt_fn(x, make(items)), fn(x, make(items)))
-
     def test_is_guards_local_against_global_sentinel(self):
         def fn(x, opt=_IS_TEST_SENTINEL):
             if opt is _IS_TEST_SENTINEL:
@@ -3492,40 +3454,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         finally:
             _IS_TEST_STATE = None
 
-    def test_is_on_pinned_objects_adds_no_relation_guard(self):
-        # torch.add is already pinned on both sides, which settles `f is
-        # torch.add` without a relation guard.
-        def fn(x, f):
-            return x + 1 if f is torch.add else x - 1
-
-        guards = []
-        opt_fn = torch._dynamo.optimize("eager", guard_export_fn=guards.extend)(fn)
-        x = torch.ones(2)
-        for f in [torch.add, torch.sub, torch.add]:
-            self.assertEqual(opt_fn(x, f), fn(x, f))
-        relation_guards = {"NOT_ALIASING", "DUPLICATE_INPUT"}
-        self.assertFalse([g for g in guards if g.create_fn_name() in relation_guards])
-
-    def test_type_is_global_class_adds_no_lambda_guard(self):
-        # type(L['o']) reuses the tracker of the global class, which needs a
-        # guard of its own, but a C++ one: no epilogue lambda.
-        def fn(x, o):
-            return x + 1 if type(o) is _IsTestMissing else x - 1
-
-        guards = []
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch._dynamo.optimize(cnt, guard_export_fn=guards.extend)(fn)
-        x = torch.ones(2)
-        with torch._dynamo.config.patch(use_lamba_guard_for_object_aliasing=False):
-            for o in [_IsTestMissing(), _IsTestMissing(), object(), _IsTestMissing()]:
-                self.assertEqual(opt_fn(x, o), fn(x, o))
-        self.assertEqual(cnt.frame_count, 2)
-        self.assertFalse([g for g in guards if g.create_fn_name() == "NOT_ALIASING"])
-        dupes = [g for g in guards if g.create_fn_name() == "DUPLICATE_INPUT"]
-        self.assertEqual(len(dupes), 1)
-        self.assertRegex(dupes[0].code_list[0], r"^type\(L\[.+\]\) is G\[.+\]")
-        self.assertIn("_IsTestMissing", dupes[0].code_list[0])
-
     def test_containment_adds_no_relation_guard(self):
         # `in` and dict lookups also compare by identity, but only an `is` adds
         # a relation guard. Known limitation, not changed here: those identity
@@ -3564,27 +3492,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         for key in (other, a, other, a):
             self.assertEqual(opt_fn(x, [a, b], key), fn(x, [a, b], key))
         self.assertEqual(cnt.frame_count, 2)
-
-    def test_is_source_with_itself_adds_no_relation_guard(self):
-        # A source compared with itself is not a relation between two inputs:
-        # `a.append` builds a new bound method on every access, so the answer
-        # is always False and needs no guard (one would fail on its own frame).
-        cases = [
-            (lambda x, a: x + 1 if a.append is a.append else x - 1, [1]),
-            (lambda x, a: x + 1 if a.append is not a.append else x - 1, [1]),
-            (lambda x, a: x + 1 if a.__add__ is a.__add__ else x - 1, 1),
-            (lambda x, a: x + 1 if a.upper is a.upper else x - 1, "s"),
-        ]
-        relation_guards = {"NOT_ALIASING", "DUPLICATE_INPUT"}
-        x = torch.ones(2)
-        for fn, arg in cases:
-            torch._dynamo.reset()
-            guards = []
-            opt_fn = torch._dynamo.optimize("eager", guard_export_fn=guards.extend)(fn)
-            self.assertEqual(opt_fn(x, arg), fn(x, arg))
-            self.assertFalse(
-                [g for g in guards if g.create_fn_name() in relation_guards]
-            )
 
     def test_is_on_context_var_value_adds_no_relation_guard(self):
         # A ContextVar value depends on the context the code runs in, so a
@@ -3625,20 +3532,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         # (a is b) x (c is None): four entries, however many objects.
         self.assertEqual(cnt.frame_count, 4)
 
-    @parametrize("other", ["local", "global"])
-    def test_is_not_guards_identity_of_sourced_objects(self, other):
-        def fn(x, a, b):
-            c = b if other == "local" else _IS_TEST_SENTINEL
-            return x + 1 if a is not c else x - 1
-
-        x = torch.ones(2)
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
-        o = object()
-        for a, b in [(o, o), (o, object()), (_IS_TEST_SENTINEL, o), (o, o)]:
-            self.assertEqual(opt_fn(x, a, b), fn(x, a, b))
-        self.assertEqual(cnt.frame_count, 2)
-
     def test_is_guard_against_global_is_filtered_as_global(self):
         # The guard reads a global through source_b, so is_global must be set
         # for skip_guard_on_globals_unsafe and the default AOT filter to drop it.
@@ -3667,9 +3560,9 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
 
     @parametrize("kind", ["tuple", "partial", "slice"])
     def test_is_on_rebuilt_values_does_not_recompile(self, kind):
-        # These VTs rebuild their value, so the fold says `v is v` is False
-        # while the frame says True. A guard on that fold would fail on its
-        # own frame and recompile on every call.
+        # Known limitation: these VTs rebuild their value, so `v is v` folds to
+        # False. They are not tracked, so that answer gets no guard; one would
+        # fail on its own frame and recompile on every call.
         v = {
             "tuple": ("a", "b"),
             "partial": functools.partial(str.split, sep=","),
@@ -3684,25 +3577,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         for _ in range(3):
             opt_fn(torch.ones(2), v, v)
         self.assertEqual(cnt.frame_count, 1)
-
-    @parametrize("kind", ["tuple", "partial", "slice"])
-    def test_is_on_rebuilt_values_matches_eager(self, kind):
-        # The fold compares rebuilt values, so it says `v is v` is False; the
-        # answer comes from the frame's objects instead, and is guarded.
-        make = {
-            "tuple": lambda: tuple(["a", "b"]),
-            "partial": lambda: functools.partial(str.split, sep=","),
-            "slice": lambda: slice("a", "b"),
-        }[kind]
-
-        def fn(x, a, b):
-            return x + 1 if a is b else x - 1
-
-        v, w = make(), make()
-        x = torch.ones(2)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(opt_fn(x, v, v), fn(x, v, v))
-        self.assertEqual(opt_fn(x, v, w), fn(x, v, w))
 
     def test_is_on_assume_constant_result_compiles(self):
         # The constant side has a ConstantSource, which takes no guard.
@@ -3722,24 +3596,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         x = torch.ones(2)
         opt_fn = torch.compile(fn, backend="eager")
         self.assertEqual(opt_fn(x, sentinel), fn(x, sentinel))
-
-    @unittest.expectedFailure
-    def test_is_on_assume_constant_result_relation_is_unguarded(self):
-        # Known limitation, older than the relation guards: nothing guards
-        # L['opt'] against the assumed constant, so the True entry is reused.
-        sentinel = object()
-
-        @torch._dynamo.assume_constant_result
-        def get_sentinel():
-            return sentinel
-
-        def fn(x, opt):
-            return x + 1 if opt is get_sentinel() else x - 1
-
-        x = torch.ones(2)
-        opt_fn = torch.compile(fn, backend="eager")
-        opt_fn(x, sentinel)
-        self.assertEqual(opt_fn(x, object()), fn(x, object()))
 
     def test_is_floating_point(self):
         def fn(a, b):

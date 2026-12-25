@@ -973,7 +973,6 @@ class GuardBuilder(GuardBuilderBase):
         self._cached_guard_managers: dict[str, GuardManager] = {}
         self._cached_duplicate_input_guards: set[tuple[str, str]] = set()
         self.object_aliasing_guard_codes: list[tuple[str, str]] = []
-        self._cached_not_aliasing_guards: set[frozenset[str]] = set()
         self.guard_nn_modules = config.guard_nn_modules and justknobs_check(
             "pytorch/compiler:guard_nn_modules"
         )
@@ -2984,11 +2983,9 @@ class GuardBuilder(GuardBuilderBase):
         if (refs := self._relation_guard_refs(guard, source_b)) is None:
             return
         ref_a, ref_b = refs
-        key = frozenset(refs)
-        if key in self._cached_not_aliasing_guards:
-            return
-        self._cached_not_aliasing_guards.add(key)
         code_part = f"{ref_b} is not {ref_a}"
+        if any(code_part == code for code, _ in self.object_aliasing_guard_codes):
+            return
         self._set_guard_export_info(guard, [code_part])
         verbose_code_part = get_verbose_code_parts(code_part, guard)[0]
         self.object_aliasing_guard_codes.append((code_part, verbose_code_part))
@@ -5917,10 +5914,8 @@ def make_dupe_guard(
         # reconcile guards builder scopes in compile_check_fn. This technically means we miss a guard here,
         # so maybe we should do this refactor before we land this...
         # TODO(voz): Combine local and global guard builders.
-        # Until then, a folded `is` (BuiltinVariable's handle_is) and a tracker
-        # reused across scopes (VariableBuilder._reuse_tracked_variable) install
-        # DUPLICATE_INPUT across scopes themselves; its C++ aliasing leaf relates
-        # a local to a global.
+        # Until then, VariableBuilder._reuse_tracked_variable installs
+        # DUPLICATE_INPUT across scopes itself.
         if ser_source_is_local == source_is_local:
             # Note - this is a little aggressive - these being duplicate input does not always matter.
             # However, this should always be a sound guard to add here.
