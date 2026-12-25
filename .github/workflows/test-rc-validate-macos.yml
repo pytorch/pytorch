@@ -1,0 +1,37 @@
+# [DO NOT MERGE] Test for #210639: the validate job alone for os=macos, without
+# building anything, for the test channel (as on an RC tag) and then the nightly
+# channel (as on a nightly push). One workflow per os, like the generated wheel
+# workflows: test-infra's generate_release_matrix.yml cancels concurrent calls
+# from the same workflow and commit, and the two channels run one after the
+# other for the same reason.
+name: "[TEST] validate macos"
+
+on:
+  push:
+    branches:
+      - atalman/test-rc-index-validate
+  workflow_dispatch:
+
+jobs:
+  validate-test:
+    if: ${{ github.repository_owner == 'pytorch' }}
+    permissions:
+      id-token: write
+      contents: read
+    uses: pytorch/test-infra/.github/workflows/validate-binaries.yml@main
+    with:
+      os: macos
+      channel: test
+      torchonly: true
+
+  validate-nightly:
+    if: ${{ !cancelled() && github.repository_owner == 'pytorch' }}
+    needs: validate-test
+    permissions:
+      id-token: write
+      contents: read
+    uses: pytorch/test-infra/.github/workflows/validate-binaries.yml@main
+    with:
+      os: macos
+      channel: nightly
+      torchonly: true
