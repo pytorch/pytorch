@@ -3041,25 +3041,37 @@ def compile_fx_forward(
 
     model_outputs_node = output_node(gm)
     clone_live_user_outputs = _cudagraph_trees_clone_live_user_outputs()
-    model_outputs = None
+    model_outputs = pytree.arg_tree_leaves(*model_outputs_node.args)
     user_visible_output_idxs: list[int] = []
     context = torch._guards.TracingContext.try_get()
     fw_metadata = context.fw_metadata if context is not None else None
+    fw_out_layout = (
+        context.fw_out_layout
+        if context is not None and fw_metadata is not None
+        else None
+    )
+    if fw_metadata is not None and fw_out_layout is None:
+        from torch._functorch._aot_autograd.layouts import compiled_fw_out_layout
+
+        fw_out_layout = compiled_fw_out_layout(fw_metadata, include_saved=False)
+    user_outputs_slice = (
+        fw_out_layout.user_outputs() if fw_out_layout is not None else None
+    )
     if config.keep_output_stride or clone_live_user_outputs:
-        model_outputs = pytree.arg_tree_leaves(*model_outputs_node.args)
         num_model_outputs = len(model_outputs)
 
         # See Note [User Outputs in the inductor graph]
-        if fw_metadata is not None and not is_inference:
-            original_output_start_index = fw_metadata.num_mutated_inp_runtime_indices
+        if user_outputs_slice is not None and not is_inference:
+            original_output_start_index = user_outputs_slice.start
+            orig_output_end_idx = user_outputs_slice.stop
         else:
+            if num_orig_model_outputs > num_model_outputs:
+                raise AssertionError(
+                    f"Expected num_orig_model_outputs ({num_orig_model_outputs}) "
+                    f"<= num_model_outputs ({num_model_outputs})"
+                )
             original_output_start_index = 0
-
-        if num_orig_model_outputs > num_model_outputs:
-            raise AssertionError(
-                f"Expected num_orig_model_outputs ({num_orig_model_outputs}) "
-                f"<= num_model_outputs ({num_model_outputs})"
-            )
+            orig_output_end_idx = num_orig_model_outputs
 
         # Note [User Outputs in the inductor graph]
         # We makes the following assumption
@@ -3074,7 +3086,6 @@ def compile_fx_forward(
         # module's output.
         # To make things safe, we'll use original_output_start_index field
         # set by AOTAutograd to decide where the original module outputs start.
-        orig_output_end_idx = original_output_start_index + num_orig_model_outputs
         # Sanity check: we are about to splice out the "user" outputs from the full set
         # of "graph" outputs. Make sure we're within bounds.
         if orig_output_end_idx > num_model_outputs:
@@ -3090,15 +3101,12 @@ def compile_fx_forward(
         ]
 
     # AOTAutograd regenerates output aliases using both output and base layouts.
-    if fw_metadata is not None:
-        num_mutated_inputs = fw_metadata.num_mutated_inp_runtime_indices
-        intermediate_base_start = num_mutated_inputs + fw_metadata.num_outputs
-        user_visible_output_idxs.extend(
-            range(
-                intermediate_base_start,
-                intermediate_base_start + fw_metadata.num_intermediate_bases,
-            )
-        )
+    if (
+        fw_metadata is not None
+        and fw_out_layout is not None
+        and user_outputs_slice is not None
+    ):
+        user_visible_output_idxs.extend(fw_out_layout.intermediate_bases().indices())
         alias_of_output = OutputType.alias_of_intermediate_base_is_user_output
         alias_types = (
             OutputType.alias_of_input,
@@ -3106,17 +3114,35 @@ def compile_fx_forward(
             OutputType.alias_of_intermediate_save_as_output,
             alias_of_output,
         )
-        for idx, info in enumerate(fw_metadata.output_info):
-            if info.output_type in alias_types:
-                output_idx = num_mutated_inputs + idx
-                if output_idx not in user_visible_output_idxs:
+        if len(fw_metadata.output_info) == len(user_outputs_slice):
+            for idx, info in enumerate(fw_metadata.output_info):
+                if info.output_type in alias_types:
+                    output_idx = user_outputs_slice.index(idx)
+                    if (
+                        isinstance(model_outputs[output_idx], torch.fx.Node)
+                        and output_idx not in user_visible_output_idxs
+                    ):
+                        user_visible_output_idxs.append(output_idx)
+                if info.output_type == alias_of_output:
+                    if info.base_idx is None:
+                        raise AssertionError("Expected a user output base index")
+                    base_idx = user_outputs_slice.index(info.base_idx)
+                    if (
+                        isinstance(model_outputs[base_idx], torch.fx.Node)
+                        and base_idx not in user_visible_output_idxs
+                    ):
+                        user_visible_output_idxs.append(base_idx)
+        elif any(info.output_type in alias_types for info in fw_metadata.output_info):
+            # Under dynamic-shape tensor subclasses, inner_meta.output_info is
+            # collected pre-from_fun and can differ in length from the traced
+            # inner user_outputs segment. Conservatively preserve strides on
+            # all tensor user outputs so alias regeneration remains valid.
+            for output_idx in user_outputs_slice.indices():
+                if (
+                    isinstance(model_outputs[output_idx], torch.fx.Node)
+                    and output_idx not in user_visible_output_idxs
+                ):
                     user_visible_output_idxs.append(output_idx)
-            if info.output_type == alias_of_output:
-                if info.base_idx is None:
-                    raise AssertionError("Expected a user output base index")
-                base_idx = num_mutated_inputs + info.base_idx
-                if base_idx not in user_visible_output_idxs:
-                    user_visible_output_idxs.append(base_idx)
 
     model_outputs_node.meta["user_visible_output_idxs"] = user_visible_output_idxs
 

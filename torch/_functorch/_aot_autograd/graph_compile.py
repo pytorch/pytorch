@@ -3349,25 +3349,35 @@ def _aot_stage2b_compile_forward_or_inference(
         )
 
         # Set tracing context
-        if tracing_context := torch._guards.TracingContext.try_get():
+        tracing_context = torch._guards.TracingContext.try_get()
+        prev_fw_out_layout = None
+        if tracing_context is not None:
             tracing_context.fw_metadata = _get_inner_meta(
                 maybe_subclass_meta, fw_metadata
             )
-
-        if config.enable_complex_wrapper:
-            from .complex_decomposition import decompose_complex_in_graph
-
-            fw_module = decompose_complex_in_graph(
-                fw_module, adjusted_flat_args, aot_config.decompositions
+            prev_fw_out_layout = tracing_context.fw_out_layout
+            tracing_context.fw_out_layout = compiled_fw_out_layout(
+                fw_metadata, maybe_subclass_meta, include_saved=not is_inference
             )
 
-        graph_name = get_aot_graph_name()
-        with (
-            TracingContext.report_output_strides() as fwd_output_strides,
-            dynamo_timed("aot_call_fw_compiler", log_pt2_compile_event=True),
-        ):
-            # pyrefly: ignore[not-callable]
-            compiled_fw_func = compiler(fw_module, adjusted_flat_args)
+        try:
+            if config.enable_complex_wrapper:
+                from .complex_decomposition import decompose_complex_in_graph
+
+                fw_module = decompose_complex_in_graph(
+                    fw_module, adjusted_flat_args, aot_config.decompositions
+                )
+
+            graph_name = get_aot_graph_name()
+            with (
+                TracingContext.report_output_strides() as fwd_output_strides,
+                dynamo_timed("aot_call_fw_compiler", log_pt2_compile_event=True),
+            ):
+                # pyrefly: ignore[not-callable]
+                compiled_fw_func = compiler(fw_module, adjusted_flat_args)
+        finally:
+            if tracing_context is not None:
+                tracing_context.fw_out_layout = prev_fw_out_layout
         check_bundled_output_code(compiled_fw_func, aot_config)
         compiled_fw_func = maybe_wrap_compiled_graph(
             compiled_fw_func,
