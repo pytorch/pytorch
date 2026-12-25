@@ -71,7 +71,7 @@ from torch.utils._triton import has_triton_reduction_ordering
 from .._dynamo.utils import import_submodule
 from . import config, inductor_prims, ir, test_operators  # NOQA: F401
 from .decomposition import decompositions, get_decompositions
-from .dependencies import Dep, MemoryDep
+from .dependencies import MemoryDep
 from .fx_utils import get_mutated_schema_args
 from .ir import (
     BaseView,
@@ -2900,8 +2900,10 @@ def _cat_realized_by_all_users(node: torch.fx.Node) -> bool:
 #
 # Lowering must choose before the scheduler exists: a pointwise_cat has no per-input
 # stores left to fuse. So `_cat_stores_share_a_read` accepts only inputs that the
-# scheduler's horizontal fusion takes without a cost decision: same size, loops in
-# memory order, no read larger than the input, and one full-size read in common.
+# scheduler's horizontal fusion takes without a cost decision: same size, one full-size
+# read in common, and either
+#   - the same reads in every input, so equal loops and no buffer only one input reads, or
+#   - loops in memory order, and no read larger than the input.
 # `Scheduler.count_split_shared_read_cats` counts the cats where it still split them.
 def _cat_stores_share_a_read(inputs: list[TensorBox]) -> bool:
     """True if ConcatKernel's stores should fuse. See Note [Shared-read cat lowering].
@@ -2912,7 +2914,8 @@ def _cat_stores_share_a_read(inputs: list[TensorBox]) -> bool:
         a, b = x.chunk(2); cat([a + 1, b * 2])  False  x is read at different offsets
         cat([x * s, y * s]), s of shape [F]     False  s is broadcast
         cat([x + y[idx], x * 2])                False  y is read through an index
-        cat([x.t().sin(), x.t().cos()])         False  x.t() is not in memory order
+        cat([x.t().sin(), x.t().cos()])         True   same reads
+        cat([x.t() + y, x.t().cos()])           False  x.t() is not in memory order
     """
     size = inputs[0].get_size()
     if not all(
@@ -2925,9 +2928,14 @@ def _cat_stores_share_a_read(inputs: list[TensorBox]) -> bool:
     sizevars = V.graph.sizevars
     numel = sympy_product(size)
 
-    def is_simple_read(dep: Dep) -> bool:
+    reads_per_input = [inp.get_reads() for inp in inputs]
+    memory_reads: list[MemoryDep] = []
+    for dep in itertools.chain(*reads_per_input):
         if not isinstance(dep, MemoryDep) or dep.is_indirect():
             return False
+        memory_reads.append(dep)
+
+    def is_simple_read(dep: MemoryDep) -> bool:
         strides = sizevars.stride_hints(dep.index, dep.var_names)
         # `abs` in this module is the aten.abs lowering.
         nonzero = [operator.abs(stride) for stride in strides if stride != 0]
@@ -2936,11 +2944,13 @@ def _cat_stores_share_a_read(inputs: list[TensorBox]) -> bool:
             V.graph.get_numel(dep.name), numel
         )
 
-    reads_per_input = [inp.get_reads() for inp in inputs]
-    if not all(is_simple_read(dep) for dep in itertools.chain(*reads_per_input)):
+    first_reads, *other_reads = reads_per_input
+    same_reads = config.loop_ordering_after_fusion and all(
+        reads == first_reads for reads in other_reads
+    )
+    if not same_reads and not all(is_simple_read(dep) for dep in memory_reads):
         return False
 
-    first_reads, *other_reads = reads_per_input
     # The scheduler refuses 0 shared bytes even when the threshold is 0.
     min_shared_bytes = max(1, config.score_fusion_memory_threshold)
     return any(

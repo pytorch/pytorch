@@ -24047,7 +24047,7 @@ if RUN_GPU:
             self.assertEqual(fn_opt(*inps), fn(*inps))
 
         @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "uses bfloat16 which requires SM >= 80")
-        @parametrize("case", ["output", "mm", "addmm", "stack"])
+        @parametrize("case", ["output", "mm", "addmm", "stack", "rope"])
         @config.patch(fx_graph_cache=False)
         def test_shared_read_cat_fuses_stores(self, case):
             """Cat inputs that share reads get one kernel that loads them once and
@@ -24075,7 +24075,19 @@ if RUN_GPU:
             def stack(gate, up, dy, w13):
                 return torch.stack([gate.sin(), gate.cos()], -1)
 
-            fn = {"output": output, "mm": mm, "addmm": addmm, "stack": stack}[case]
+            def rope(gate, up, dy, w13):
+                # Both inputs read both halves of q, permuted.
+                q1, q2 = gate.view(64, 8, 16).transpose(0, 1).chunk(2, -1)
+                cos, sin = up[:, :8], up[:, 8:16]
+                return torch.cat([q1 * cos - q2 * sin, q2 * cos + q1 * sin], -1)
+
+            fn = {
+                "output": output,
+                "mm": mm,
+                "addmm": addmm,
+                "stack": stack,
+                "rope": rope,
+            }[case]
             args = [
                 torch.randn(shape, device=GPU_TYPE, dtype=torch.bfloat16)
                 for shape in [(64, 128), (64, 128), (64, 128), (256, 128)]
@@ -24109,6 +24121,7 @@ if RUN_GPU:
                 "copy",
                 "broadcast_mm",
                 "transposed",
+                "same_transposed_no_loop_reordering",
                 "chain",
                 "gather",
                 "io_limit",
@@ -24159,7 +24172,11 @@ if RUN_GPU:
 
             def transposed(x, y, scale, bias, idx, out):
                 # Loop order depends on each input's other reads.
-                return torch.cat([x.t().sin(), x.t().cos()], 1)
+                return torch.cat([x.t() + y, x.t().cos()], 1)
+
+            def same_transposed(x, y, scale, bias, idx, out):
+                # The second input loads x.t() twice, which can flip its loop order.
+                return torch.cat([x.t().sin(), x.t() * x.t().sigmoid()], 1)
 
             def chain(x, y, scale, bias, idx, out):
                 # No read is common to all three: y links 0-1, x links 0-2.
@@ -24204,6 +24221,11 @@ if RUN_GPU:
                 "copy": (cat_copy, 1, {}),
                 "broadcast_mm": (broadcast_mm, 1, {}),
                 "transposed": (transposed, 1, {}),
+                "same_transposed_no_loop_reordering": (
+                    same_transposed,
+                    1,
+                    {"loop_ordering_after_fusion": False},
+                ),
                 "chain": (chain, 1, {}),
                 "gather": (gather, 1, {}),
                 # x and the two stores: 3 buffers.
