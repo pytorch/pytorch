@@ -29,7 +29,12 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
 )
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_CPU, HAS_GPU
+from torch.testing._internal.inductor_utils import (
+    GPU_TYPE,
+    HAS_CPU,
+    HAS_GPU,
+    IS_BIG_GPU,
+)
 
 
 ALL_BENCHMARKER_CLASSES = (
@@ -1161,6 +1166,312 @@ class TestBenchmarker(TestCase):
             + [flush] * warmup_flushes
             + [flush, "call"] * 4,
         )
+
+
+@unittest.skipIf(
+    not torch.cuda.is_available() or torch.version.hip is not None, "requires CUDA"
+)
+class TestBenchmarkPreStartSleep(TestCase):
+    def _trace(self, sleep_us, estimate_ms, bench_ms, max_autotune_gemm=True):
+        """Run benchmark_gpu with fake events that report estimate_ms for the
+        estimation loop and bench_ms after it; return the call trace and result."""
+        from torch._inductor import config
+
+        events = []
+        phase = {"bench": False}
+
+        class FakeEvent:
+            def __init__(self, kind):
+                self.kind = kind
+
+            def record(self):
+                events.append(self.kind)
+
+            def elapsed_time(self, other):
+                return bench_ms if phase["bench"] else estimate_ms
+
+        class FakeBenchmarker(InductorBenchmarker):
+            def get_event_pairs(self, iters, device_type=None):
+                pairs = [(FakeEvent("start"), FakeEvent("end")) for _ in range(iters)]
+                if events.count("start"):
+                    phase["bench"] = True
+                return pairs
+
+            def get_event_pairs_min_timing(self, event_pairs):
+                return event_pairs[0][0].elapsed_time(event_pairs[0][1])
+
+        with (
+            config.patch(
+                benchmark_pre_start_sleep_us=sleep_us,
+                max_autotune=False,
+                max_autotune_gemm=max_autotune_gemm,
+            ),
+            patch.object(
+                torch.cuda, "_sleep", lambda cycles: events.append(("sleep", cycles))
+            ),
+        ):
+            result = FakeBenchmarker().benchmark_gpu(
+                lambda: events.append("call"),
+                estimation_iters=3,
+                memory_warmup_iters=1,
+                benchmark_iters=100,
+                max_benchmark_duration=25,
+            )
+        return events, result
+
+    def _iterations(self, events):
+        timed = events[1:]  # the first call is the untimed warmup
+        return [timed[i : i + 4] for i in range(0, len(timed), 4)]
+
+    def test_sleep_precedes_every_timed_start(self):
+        events, _ = self._trace(50.0, estimate_ms=0.01, bench_ms=0.01)
+        self.assertEqual(events[0], "call")
+        khz = torch.cuda.get_device_properties(0).clock_rate
+        for it in self._iterations(events):
+            self.assertEqual(
+                [e if isinstance(e, str) else e[0] for e in it],
+                ["sleep", "start", "call", "end"],
+            )
+            self.assertEqual(it[0][1], int(0.05 * khz))
+
+    def test_long_kernels_stretch_the_sleep_within_the_budget(self):
+        events, result = self._trace(50.0, estimate_ms=2.0, bench_ms=2.5)
+        iterations = self._iterations(events)
+        khz = torch.cuda.get_device_properties(0).clock_rate
+        estimation, timed = iterations[:3], iterations[3:]
+        self.assertTrue(all(it[0][1] == int(0.05 * khz) for it in estimation))
+        self.assertTrue(all(it[0][1] == int(2.0 * khz) for it in timed))
+        # 25 ms budget / (2.0 ms kernel + 2.0 ms sleep)
+        self.assertEqual(len(timed), 6)
+        # estimation samples ran unstretched, so they don't set the result
+        self.assertEqual(result, 2.5)
+
+    def test_very_long_kernels_keep_as_many_timed_samples(self):
+        events, result = self._trace(50.0, estimate_ms=10.0, bench_ms=10.5)
+        # 25 ms budget fits one stretched run; keep estimation_iters (3) instead
+        self.assertEqual(len(self._iterations(events)[3:]), 3)
+        self.assertEqual(result, 10.5)
+
+    def test_every_device_type_form_gets_the_sleep(self):
+        from torch._inductor import config
+
+        with config.patch(benchmark_pre_start_sleep_us=100.0, max_autotune_gemm=True):
+            for device_type in ("cuda", torch.device("cuda"), None):
+                self.assertEqual(
+                    InductorBenchmarker()._pre_start_sleep_ms(device_type, 0.0), 0.1
+                )
+
+    def test_zero_disables_sleep(self):
+        events, result = self._trace(0.0, estimate_ms=2.0, bench_ms=2.5)
+        self.assertNotIn("sleep", [e if isinstance(e, str) else e[0] for e in events])
+        self.assertEqual(result, 2.0)
+
+    def test_no_sleep_without_max_autotune(self):
+        events, _ = self._trace(50.0, 0.01, 0.01, max_autotune_gemm=False)
+        self.assertNotIn("sleep", [e if isinstance(e, str) else e[0] for e in events])
+
+
+def _fake_choice(name, extern=False):
+    from torch._inductor.ir import ChoiceCaller
+    from torch._inductor.select_algorithm import ExternKernelCaller
+
+    choice = object.__new__(ExternKernelCaller if extern else ChoiceCaller)
+    choice.name = name
+    return choice
+
+
+class TestNearTieRebenchmark(TestCase):
+    def _run(self, timings, rebench, preference=1.05, reps=3):
+        from torch._inductor.select_algorithm import rebenchmark_near_ties
+
+        calls = []
+
+        def benchmark_fn(choices):
+            calls.append([c.name for c in choices])
+            return {c: rebench[c.name] for c in choices}
+
+        from torch._inductor import config
+
+        with config.patch(
+            max_autotune_extern_gemm_preference=preference,
+            max_autotune_near_tie_rebenchmark_reps=reps,
+        ):
+            return rebenchmark_near_ties(benchmark_fn, timings), calls
+
+    def test_extern_vs_template_tie_is_rebenchmarked(self):
+        t1, t2 = _fake_choice("t1"), _fake_choice("t2")
+        mm = _fake_choice("mm", extern=True)
+        # t1 and t2 are the top two, but the decision is t1 against the extern
+        timings = {t1: 1.00, t2: 1.01, mm: 1.04}
+        out, calls = self._run(timings, {"t1": 1.10, "mm": 0.99})
+        self.assertEqual(calls, [["mm", "t1"], ["t1", "mm"], ["mm", "t1"]])
+        # each keeps its min over the original and re-benchmarked samples
+        self.assertEqual(out, {t1: 1.00, t2: 1.01, mm: 0.99})
+
+    def test_rebenchmark_just_past_decision_boundary(self):
+        t1, mm = _fake_choice("t1"), _fake_choice("mm", extern=True)
+        # 1.06 is just past the 1.05 preference, where the template would win
+        timings = {t1: 1.00, mm: 1.06}
+        out, calls = self._run(timings, {"t1": 1.01, "mm": 1.02})
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(out, {t1: 1.00, mm: 1.02})
+
+    def test_band_edges(self):
+        t1, mm = _fake_choice("t1"), _fake_choice("mm", extern=True)
+        # pref 1.05: re-benchmark when the extern is 1x to 1.05^2 = 1.1025x slower
+        for mm_timing, inside in (
+            (0.98, False),
+            (1.00, True),
+            (1.10, True),
+            (1.11, False),
+        ):
+            timings = {t1: 1.00, mm: mm_timing}
+            out, calls = self._run(timings, {"t1": 0.5, "mm": 0.5})
+            self.assertEqual(bool(calls), inside, mm_timing)
+            if not inside:
+                self.assertIs(out, timings)
+
+    def test_band_is_capped_for_large_preferences(self):
+        t1, mm = _fake_choice("t1"), _fake_choice("mm", extern=True)
+        # pref 1.5 re-benchmarks only within 1.05x of 1.5, not anything up to 2.25x
+        for mm_timing, inside in (
+            (1.20, False),
+            (1.45, True),
+            (1.55, True),
+            (1.60, False),
+        ):
+            out, calls = self._run(
+                {t1: 1.00, mm: mm_timing}, {"t1": 1.0, "mm": 1.5}, 1.5
+            )
+            self.assertEqual(bool(calls), inside, mm_timing)
+
+    def test_no_rebenchmark_without_extern(self):
+        t1, t2 = _fake_choice("t1"), _fake_choice("t2")
+        timings = {t1: 1.00, t2: 1.01}
+        out, calls = self._run(timings, {"t1": 0.5, "t2": 0.5})
+        self.assertEqual(calls, [])
+        self.assertIs(out, timings)
+
+    def test_disabled_without_preference(self):
+        t1, mm = _fake_choice("t1"), _fake_choice("mm", extern=True)
+        timings = {t1: 1.00, mm: 1.01}
+        for preference, reps in ((1.0, 3), (1.05, 0)):
+            out, calls = self._run(timings, {"t1": 0.5, "mm": 0.5}, preference, reps)
+            self.assertEqual(calls, [])
+            self.assertIs(out, timings)
+
+    def test_failed_rebenchmark_keeps_original_sample(self):
+        t1, mm = _fake_choice("t1"), _fake_choice("mm", extern=True)
+        timings = {t1: 1.00, mm: 1.01}
+        out, _ = self._run(timings, {"t1": float("inf"), "mm": 0.9})
+        self.assertEqual(out, {t1: 1.00, mm: 0.9})
+
+    def test_autotune_benchmark_rebenchmarks_except_collectives(self):
+        from torch._inductor import config
+        from torch._inductor.select_algorithm import AlgorithmSelectorCache
+
+        t1, mm = _fake_choice("t1"), _fake_choice("mm", extern=True)
+        for kwargs, expected_calls, expected in (
+            ({}, 4, {t1: 1.00, mm: 0.98}),
+            ({"is_collective": True}, 1, {t1: 1.00, mm: 1.01}),
+            ({"rebenchmark": False}, 1, {t1: 1.00, mm: 1.01}),
+        ):
+            calls = []
+
+            def benchmark_fn(choices):
+                first = not calls
+                calls.append([c.name for c in choices])
+                return {
+                    c: {"t1": 1.00, "mm": 1.01 if first else 0.98}[c.name]
+                    for c in choices
+                }
+
+            with (
+                patch.object(
+                    AlgorithmSelectorCache,
+                    "make_benchmark_fn",
+                    lambda *a, **k: benchmark_fn,
+                ),
+                config.patch(
+                    max_autotune_extern_gemm_preference=1.05,
+                    max_autotune_near_tie_rebenchmark_reps=3,
+                ),
+            ):
+                out = AlgorithmSelectorCache().benchmark(
+                    [t1, mm], [], None, None, **kwargs
+                )
+            self.assertEqual(len(calls), expected_calls)
+            self.assertEqual(out, expected)
+
+
+@unittest.skipIf(
+    not torch.cuda.is_available() or torch.version.hip is not None, "requires CUDA"
+)
+@unittest.skipIf(not IS_BIG_GPU, "max-autotune templates need enough SMs")
+@instantiate_parametrized_tests
+class TestNearTieRebenchmarkReal(TestCase):
+    @parametrize("subproc", (False, True))
+    def test_real_benchmark_fn_rebenchmarks_the_pair(self, subproc):
+        """A mm autotune whose first timings land in the band re-benchmarks the
+        real choices through the real benchmark_fn, in-process or in a subprocess."""
+        import math
+
+        from torch._inductor import config
+        from torch._inductor.select_algorithm import (
+            AlgorithmSelectorCache,
+            ExternKernelCaller,
+        )
+
+        real_make = AlgorithmSelectorCache.make_benchmark_fn
+        calls = []
+
+        def make_benchmark_fn(*args, **kwargs):
+            benchmark_fn = real_make(*args, **kwargs)
+
+            def spy(choices):
+                timings = benchmark_fn(choices)
+                calls.append((list(choices), dict(timings)))
+                if len(calls) == 1:
+                    finite = [c for c in timings if math.isfinite(timings[c])]
+                    extern = min(
+                        (c for c in finite if isinstance(c, ExternKernelCaller)),
+                        key=timings.__getitem__,
+                    )
+                    other = min(
+                        (c for c in finite if not isinstance(c, ExternKernelCaller)),
+                        key=timings.__getitem__,
+                    )
+                    # put the pair on the preference's decision boundary
+                    timings = {**timings, extern: timings[other] * 1.05}
+                return timings
+
+            return spy
+
+        a = torch.randn(512, 512, device="cuda")
+        b = torch.randn(512, 512, device="cuda")
+        torch._dynamo.reset()
+        with (
+            patch.object(
+                AlgorithmSelectorCache,
+                "make_benchmark_fn",
+                staticmethod(make_benchmark_fn),
+            ),
+            config.patch(
+                max_autotune_gemm=True,
+                max_autotune_gemm_backends="ATEN,TRITON",
+                max_autotune_extern_gemm_preference=1.05,
+                max_autotune_near_tie_rebenchmark_reps=3,
+                autotune_in_subproc=subproc,
+                force_disable_caches=True,
+            ),
+        ):
+            out = torch.compile(lambda x, y: x @ y)(a, b)
+        torch.testing.assert_close(out, a @ b, atol=1e-2, rtol=1e-2)
+        reps = [(pair, t) for pair, t in calls[1:] if len(pair) == 2]
+        self.assertEqual(len(reps), 3)
+        for pair, timings in reps:
+            for choice in pair:
+                self.assertTrue(math.isfinite(timings[choice]) and timings[choice] > 0)
 
 
 class TestGpuBenchmarkDeviceTypes(TestCase):
