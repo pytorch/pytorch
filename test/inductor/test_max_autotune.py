@@ -833,6 +833,311 @@ class TestMaxAutotune(TestCase):
             actual, fn(mask, a, pool, w, bias), atol=2e-2, rtol=2e-2
         )
 
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    @parametrize("template", ("bmm_xpu_persistent", "bmm_xpu_non_persistent"))
+    def test_max_autotune_xpu_bmm_templates(self, template: str):
+        from torch.xpu._utils import XPUArch
+
+        B, M, N, K = 8, 128, 256, 128
+        a = torch.randn((B, M, K), dtype=torch.bfloat16, device=GPU_TYPE)
+        b = torch.randn((B, K, N), dtype=torch.bfloat16, device=GPU_TYPE)
+
+        with (
+            fresh_cache(),
+            mock.patch(
+                "torch.xpu._utils.get_xpu_arch",
+                return_value=XPUArch.Xe2,
+            ),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "triton.native_matmul": False,
+                    "test_configs.autotune_choice_name_regex": template,
+                }
+            ),
+        ):
+            c_actual, code = run_and_get_code(
+                torch.compile(lambda x, y: torch.bmm(x, y)), a, b
+            )
+
+        # Per-batch descriptor loads, the tile loop, and the rank-3 descriptor
+        # store (with pre-cast for 2D block stores); a pointer store would still
+        # be numerically correct.
+        FileCheck().check("triton_tem_fused_bmm").check(
+            "tl.make_tensor_descriptor"
+        ).check("for tile_id in tl.range(").check("tl.load_tensor_descriptor").check(
+            "acc = acc.to("
+        ).check("tma_descriptor0.store([").run(code[0])
+        FileCheck().check_not("tl.store(out_ptr").run(code[0])
+        torch.testing.assert_close(c_actual, torch.bmm(a, b), atol=1e-2, rtol=1e-2)
+
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    @parametrize("template", ("bmm_xpu_persistent", "bmm_xpu_non_persistent"))
+    @parametrize("inp_shape", ("full", "row", "matrix", "cancel"))
+    def test_max_autotune_xpu_baddbmm_templates(self, template: str, inp_shape: str):
+        from torch.xpu._utils import XPUArch
+
+        B, M, N, K = 8, 128, 256, 128
+        a = torch.randn((B, M, K), dtype=torch.bfloat16, device=GPU_TYPE)
+        b = torch.randn((B, K, N), dtype=torch.bfloat16, device=GPU_TYPE)
+        if inp_shape == "cancel":
+            # Catches pre-casting acc to bf16 before addmm_epilogue: cancelling
+            # a@b against bf16(a@b) exposes ~0.125 double-rounding error.
+            inp = torch.bmm(a.float(), b.float()).to(torch.bfloat16)
+            beta, alpha = 1.0, -1.0
+        else:
+            # inp broadcasts to [B, M, N] from each of these.
+            inp = torch.randn(
+                {"full": (B, M, N), "row": (N,), "matrix": (M, N)}[inp_shape],
+                dtype=torch.bfloat16,
+                device=GPU_TYPE,
+            )
+            beta, alpha = 0.5, 2.0
+
+        def baddbmm(z, x, y):
+            return torch.baddbmm(z, x, y, beta=beta, alpha=alpha)
+
+        with (
+            fresh_cache(),
+            mock.patch(
+                "torch.xpu._utils.get_xpu_arch",
+                return_value=XPUArch.Xe2,
+            ),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "triton.native_matmul": False,
+                    "test_configs.autotune_choice_name_regex": template,
+                }
+            ),
+        ):
+            c_actual, code = run_and_get_code(torch.compile(baddbmm), inp, a, b)
+
+        if template == "bmm_xpu_persistent":
+            FileCheck().check("triton_tem_fused_baddbmm").check(
+                "tl.load_tensor_descriptor"
+            ).check("tma_descriptor0.store([").run(code[0])
+            FileCheck().check_not("tl.store(out_ptr").run(code[0])
+            FileCheck().check_not("acc = acc.to(").run(code[0])
+        else:
+            # Non-persistent baddbmm uses pointer stores (no TMA_STORE pre-cast);
+            # the `cancel` case below checks numeric precision end-to-end.
+            FileCheck().check("triton_tem_fused_baddbmm").check(
+                "tl.load_tensor_descriptor"
+            ).check("tl.store(out_ptr").run(code[0])
+            FileCheck().check_not("tma_descriptor0.store([").run(code[0])
+        torch.testing.assert_close(c_actual, baddbmm(inp, a, b), atol=1e-2, rtol=1e-2)
+
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    @parametrize("layout", ("tn", "nt"))
+    def test_max_autotune_xpu_bmm_templates_transposed(self, layout: str):
+        from torch.xpu._utils import XPUArch
+
+        B, M, N, K = 4, 128, 256, 128
+        if layout == "tn":
+            a = torch.randn((B, K, M), dtype=torch.bfloat16, device=GPU_TYPE).mT
+            b = torch.randn((B, K, N), dtype=torch.bfloat16, device=GPU_TYPE)
+            expected_flag = "A_ROW_MAJOR : tl.constexpr = False"
+        else:
+            a = torch.randn((B, M, K), dtype=torch.bfloat16, device=GPU_TYPE)
+            b = torch.randn((B, N, K), dtype=torch.bfloat16, device=GPU_TYPE).mT
+            expected_flag = "B_ROW_MAJOR : tl.constexpr = False"
+
+        with (
+            fresh_cache(),
+            mock.patch(
+                "torch.xpu._utils.get_xpu_arch",
+                return_value=XPUArch.Xe2,
+            ),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "triton.native_matmul": False,
+                    "test_configs.autotune_choice_name_regex": "bmm_xpu_persistent",
+                }
+            ),
+        ):
+            c_actual, code = run_and_get_code(
+                torch.compile(lambda x, y: torch.bmm(x, y)), a, b
+            )
+
+        FileCheck().check("triton_tem_fused_bmm").check(expected_flag).check(
+            "tl.load_tensor_descriptor"
+        ).check("tma_descriptor0.store([").run(code[0])
+        torch.testing.assert_close(c_actual, torch.bmm(a, b), atol=1e-2, rtol=1e-2)
+
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    def test_max_autotune_xpu_bmm_templates_pointer_store_fallback(self):
+        from torch.xpu._utils import XPUArch
+
+        # Column-major B admits the template (its outer stride K is 16-byte
+        # aligned), while the odd N makes the output row pitch unaligned so
+        # the template must fall back to pointer stores.
+        B, M, N, K = 4, 128, 257, 128
+        a = torch.randn((B, M, K), dtype=torch.bfloat16, device=GPU_TYPE)
+        b = torch.randn((B, N, K), dtype=torch.bfloat16, device=GPU_TYPE).mT
+
+        with (
+            fresh_cache(),
+            mock.patch(
+                "torch.xpu._utils.get_xpu_arch",
+                return_value=XPUArch.Xe2,
+            ),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "triton.native_matmul": False,
+                    "test_configs.autotune_choice_name_regex": "bmm_xpu_persistent",
+                }
+            ),
+        ):
+            c_actual, code = run_and_get_code(
+                torch.compile(lambda x, y: torch.bmm(x, y)), a, b
+            )
+
+        FileCheck().check("triton_tem_fused_bmm").check(
+            "B_ROW_MAJOR : tl.constexpr = False"
+        ).check("tl.load_tensor_descriptor").check("tl.store(out_ptr").run(code[0])
+        FileCheck().check_not("tma_descriptor0.store([").run(code[0])
+        torch.testing.assert_close(c_actual, torch.bmm(a, b), atol=1e-2, rtol=1e-2)
+
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    def test_max_autotune_xpu_bmm_templates_rejects_odd_inner_dim(self):
+        from torch.xpu._utils import XPUArch
+
+        # Sliced bf16 operands with 16-byte aligned outer strides (96 * 2 = 192B)
+        # but an odd logical K=89 (178B, not 4-byte aligned) must not select the
+        # XPU descriptor bmm templates.
+        B, M, N, K, K_STRIDE = 4, 128, 128, 89, 96
+        a = torch.randn((B, M, K_STRIDE), dtype=torch.bfloat16, device=GPU_TYPE)[
+            :, :, :K
+        ]
+        b = torch.randn((B, N, K_STRIDE), dtype=torch.bfloat16, device=GPU_TYPE).mT[
+            :, :K, :
+        ]
+        all_choices: list[str] = []
+        xpu_bmm_choices: list[str] = []
+
+        def record_choices(choices):
+            for choice in choices:
+                all_choices.append(choice.name)
+                if "bmm_xpu_" in choice.name:
+                    xpu_bmm_choices.append(choice.name)
+            return choices
+
+        add_preprocessing_fn(record_choices)
+        try:
+            torch._dynamo.reset()
+            with (
+                fresh_cache(),
+                mock.patch(
+                    "torch.xpu._utils.get_xpu_arch",
+                    return_value=XPUArch.Xe2,
+                ),
+                config.patch(
+                    {
+                        "max_autotune": True,
+                        "triton.native_matmul": False,
+                    }
+                ),
+            ):
+                c_actual = torch.compile(lambda x, y: torch.bmm(x, y))(a, b)
+        finally:
+            clear_preprocessing_fns(clear_defaults=False)
+
+        self.assertTrue(all_choices)
+        self.assertEqual(xpu_bmm_choices, [])
+        torch.testing.assert_close(c_actual, torch.bmm(a, b), atol=1e-2, rtol=1e-2)
+
+        # Positive control: the same shape with 4-byte aligned K=K_STRIDE offers bmm_xpu_*.
+        a_even = torch.randn((B, M, K_STRIDE), dtype=torch.bfloat16, device=GPU_TYPE)
+        b_even = torch.randn((B, N, K_STRIDE), dtype=torch.bfloat16, device=GPU_TYPE).mT
+        xpu_bmm_choices.clear()
+
+        def record_positive(choices):
+            for choice in choices:
+                if "bmm_xpu_" in choice.name:
+                    xpu_bmm_choices.append(choice.name)
+            return choices[:1]
+
+        add_preprocessing_fn(record_positive)
+        try:
+            torch._dynamo.reset()
+            with (
+                fresh_cache(),
+                mock.patch(
+                    "torch.xpu._utils.get_xpu_arch",
+                    return_value=XPUArch.Xe2,
+                ),
+                config.patch(
+                    {
+                        "max_autotune": True,
+                        "triton.native_matmul": False,
+                    }
+                ),
+            ):
+                torch.compile(lambda x, y: torch.bmm(x, y))(a_even, b_even)
+        finally:
+            clear_preprocessing_fns(clear_defaults=False)
+
+        self.assertTrue(xpu_bmm_choices)
+
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    @parametrize("template", ("bmm_xpu_persistent", "bmm_xpu_non_persistent"))
+    def test_max_autotune_xpu_bmm_templates_block_k_fits_k(self, template: str):
+        from torch.xpu._utils import XPUArch
+
+        # Both pools hold BLOCK_K entries wider than this K. Such a block is all
+        # zero-filled padding past K, so it is never offered.
+        B, M, N, K = 8, 128, 256, 80
+        a = torch.randn((B, M, K), dtype=torch.bfloat16, device=GPU_TYPE)
+        b = torch.randn((B, K, N), dtype=torch.bfloat16, device=GPU_TYPE)
+        descriptions: list[str] = []
+
+        def record_choices(choices):
+            for choice in choices:
+                if choice.name.startswith("triton_bmm_"):
+                    descriptions.append(choice.description)
+            return choices
+
+        add_preprocessing_fn(record_choices)
+        try:
+            torch._dynamo.reset()
+            with (
+                fresh_cache(),
+                mock.patch(
+                    "torch.xpu._utils.get_xpu_arch",
+                    return_value=XPUArch.Xe2,
+                ),
+                config.patch(
+                    {
+                        "max_autotune": True,
+                        "triton.native_matmul": False,
+                        "test_configs.autotune_choice_name_regex": template,
+                    }
+                ),
+            ):
+                c_actual = torch.compile(lambda x, y: torch.bmm(x, y))(a, b)
+        finally:
+            clear_preprocessing_fns(clear_defaults=False)
+
+        self.assertTrue(descriptions)
+        block_ks = [
+            int(m) for d in descriptions for m in re.findall(r"BLOCK_K=(\d+)", d)
+        ]
+        self.assertTrue(block_ks)
+        self.assertFalse(
+            [bk for bk in block_ks if bk > K],
+            f"offered BLOCK_K wider than K={K}: {sorted(set(block_ks))}",
+        )
+        torch.testing.assert_close(c_actual, torch.bmm(a, b), atol=1e-2, rtol=1e-2)
+
     def test_use_triton_tma_template_rejects_descriptor_shapes_exceeding_int32(self):
         from torch._inductor.utils import use_triton_tma_template
 
