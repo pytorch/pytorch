@@ -8,6 +8,7 @@ import torch
 from torch._dynamo.utils import counters
 from torch._inductor.codegen.rocm.ck_universal_gemm_template import CKGemmTemplate
 from torch._inductor.kernel.mm_common import load_kernel_template
+from torch.utils._ordered_set import OrderedSet
 
 from .. import config as inductor_config, ir, lowering as L
 from ..kernel_inputs import MMKernelInputs
@@ -231,6 +232,70 @@ _BMM_DOT_DECOMPOSE_DTYPES = (
 )
 
 
+# Reductions a template epilogue can host, as they appear in the post-grad graph
+# (softmax, layer norm, logsumexp and std are decomposed by then; max/min over a
+# dim lower to arg reductions, which can't fuse).
+_EPILOGUE_REDUCTIONS = OrderedSet(
+    [
+        aten.sum,
+        aten.mean,
+        aten.amax,
+        aten.amin,
+        aten.var,
+        aten.var_mean,
+        aten.prod,
+    ]
+)
+# Ops that only cast or reshape the output. _unsafe_view, e.g. from matmul's
+# decomposition, is not a view in its schema.
+_PASS_THROUGH = OrderedSet(
+    [
+        aten._to_copy,
+        aten._unsafe_view,
+        aten.alias,
+        torch.ops.prims.convert_element_type,
+    ]
+)
+
+
+def _output_feeds_reduction(node: torch.fx.Node | None, max_depth: int = 8) -> bool:
+    """Whether node's output reaches a reduction through views and pointwise ops
+    within max_depth users, with reduction epilogues enabled; the Blackwell WS BMM
+    template only pays off fused. True when node is None and they are enabled. An
+    online softmax (prims.prepare_softmax_online) doesn't count."""
+    # Reduction epilogues fuse only when template fusion is benchmarked.
+    if not (
+        inductor_config.triton.template_reduction_epilogue
+        and inductor_config.benchmark_template_fusion
+    ):
+        return False
+    if node is None:
+        return True
+    frontier, seen = [node], OrderedSet([node])
+    for _ in range(max_depth):
+        users = []
+        for n in frontier:
+            for user in n.users:
+                if user in seen or user.op != "call_function":
+                    continue
+                seen.add(user)
+                target = user.target
+                if not isinstance(target, torch._ops.OpOverload):
+                    continue
+                if target.overloadpacket in _EPILOGUE_REDUCTIONS:
+                    return True
+                if (
+                    torch.Tag.pointwise in target.tags
+                    or target.is_view
+                    or target.overloadpacket in _PASS_THROUGH
+                ):
+                    users.append(user)
+        if not users:
+            return False
+        frontier = users
+    return False
+
+
 @L.register_lowering(aten.bmm)
 def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
     """
@@ -398,6 +463,7 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
             out_dtype is None
             and use_triton_template(layout, check_max_autotune=True)
             and use_triton_blackwell_bmm_template(mat1, mat2, output_layout=layout)
+            and _output_feeds_reduction(V.graph.current_node)
         ):
             templates_to_use.append(blackwell_ws_persistent_tma_bmm_template)
 
@@ -548,6 +614,8 @@ def tuned_baddbmm(inp, mat1, mat2, *, alpha=1, beta=1, layout=None):
             kernel_inputs = MMKernelInputs(
                 [inp, mat1, mat2], scalars=dict(alpha=alpha, beta=beta)
             )
+        # Unlike bmm, baddbmm gets the template whether or not a reduction
+        # follows: with the bias in its epilogue it wins on its own.
         if use_triton_template(
             layout, check_max_autotune=True
         ) and use_triton_blackwell_bmm_template(mat1, mat2, output_layout=layout):
