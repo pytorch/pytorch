@@ -127,7 +127,7 @@ ALIAS_SPECIALIZATION(_feature_alpha_dropout, true,  true )
 std::tuple<Tensor,Tensor>
 native_dropout_cpu(const Tensor& input, double p, std::optional<bool> train) {
   if (input.numel() == 0) {
-    return std::make_tuple(input, at::empty_like(input, input.options()));
+    return std::make_tuple(input, at::empty_like(input, input.options().dtype(kBool)));
   }
 
   Tensor mask;
