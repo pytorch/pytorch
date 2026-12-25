@@ -2,6 +2,9 @@
 
 import copy
 import math
+import os
+import pickle
+import tempfile
 from typing import Any
 
 import torch
@@ -14,6 +17,7 @@ from torch.distributed.flight_recorder.components.types import (
     Op,
 )
 from torch.distributed.flight_recorder.components.utils import match_one_event
+from torch.distributed.flight_recorder.fr_trace import main as analyze_trace
 from torch.testing._internal.common_utils import run_tests, TestCase
 
 
@@ -559,6 +563,410 @@ class FlightRecorderE2ETest(TestCase):
         self.assertEqual(db.collectives[1].collective_name, f"{backend}:_reduce_oop")
         self.assertEqual(db.collectives[1].record_id, 1)
         self.assertEqual(db.collectives[1].pass_check, True)
+
+
+class FlightRecorderIncompleteRanksTest(TestCase):
+    version = "2.8"
+
+    @staticmethod
+    def _entry(
+        record_id=0,
+        seq=0,
+        state="scheduled",
+        name="all_reduce",
+        line=None,
+        backend="gloo",
+    ):
+        entry = create_one_entry(
+            record_id,
+            name,
+            [[8]],
+            [[8]],
+            state=state,
+            collective_seq_id=seq,
+            pg_info=("0", "default_pg"),
+            backend=backend,
+            input_dtypes=["Float"],
+            output_dtypes=["Float"],
+        )
+        if line is not None:
+            entry["frames"] = [
+                {"name": "all_reduce", "filename": "distributed_c10d.py", "line": 1},
+                {"name": "_train_step", "filename": "recipe.py", "line": line},
+            ]
+        return entry
+
+    def _details(
+        self,
+        ranks=(0, 1, 2),
+        expected=(0, 1, 2, 3),
+        entries_by_rank=None,
+        num_entries=12,
+        version=None,
+    ):
+        ver = version or self.version
+        pg = {"0": {"name": "0", "desc": "default_pg", "ranks": str(list(expected))}}
+        default_entries = (
+            [self._entry(i, i, "completed") for i in range(num_entries)]
+            if entries_by_rank is None
+            else None
+        )
+        return {
+            f"rank_{r}": {
+                "rank": r,
+                "version": ver,
+                "entries": (
+                    entries_by_rank[r]
+                    if entries_by_rank is not None
+                    else copy.deepcopy(default_entries)
+                ),
+                "pg_config": copy.deepcopy(pg),
+            }
+            for r in ranks
+        }
+
+    def _analyze(self, details, version=None):
+        args = JobConfig().parse_args(["--allow-incomplete-ranks"])
+        with self.assertLogs("Flight Recorder", level="INFO") as logs:
+            db = build_db(details, args, version or self.version)
+        return db, "\n".join(logs.output)
+
+    def test_missing_rank_and_present_mismatch(self):
+        with self.subTest("missing_rank_marks_group_incomplete"):
+            details = self._details()
+            pg1 = {"name": "1", "desc": "sub_pg", "ranks": "[0, 1, 2]"}
+            for dump in details.values():
+                dump["pg_config"]["1"] = dict(pg1)
+                e = self._entry(12, 0, "completed")
+                e["process_group"] = ("1", "sub_pg")
+                dump["entries"].append(e)
+            db, logs = self._analyze(details)
+            self.assertNotIn("Too many mismatches", logs)
+            self.assertIn("Incomplete dump matching:", logs)
+            self.assertNotIn("We cannot decide what's wrong", logs)
+            inc = [c for c in db.collectives if c.pg_desc == "0:default_pg"]
+            self.assertEqual(len(inc), 12)
+            self.assertTrue(
+                all(not c.pass_check and c.missing_ranks == {3} for c in inc)
+            )
+            self.assertEqual(
+                [c.pass_check for c in db.collectives if c.pg_desc == "1:sub_pg"],
+                [True],
+            )
+            self.assertEqual(len(db.ncclcalls), 39)
+            self.assertEqual(sum(c.collective_id is None for c in db.ncclcalls), 36)
+
+        with self.subTest("present_rank_mismatch_with_missing_rank"):
+            mm_details = self._details(ranks=(0, 1), expected=(0, 1, 2))
+            mm_details["rank_1"]["entries"][-1]["profiling_name"] = "gloo:broadcast"
+            db_mm, logs_mm = self._analyze(mm_details)
+            for token in ("COLLECTIVE_TYPE_MISMATCH", "all_reduce", "broadcast"):
+                self.assertIn(token, logs_mm)
+            self.assertIn("Incomplete dump matching: 11", logs_mm)
+            self.assertNotIn("Too many mismatches", logs_mm)
+            self.assertEqual(len(db_mm.collectives), 12)
+            row = db_mm.collectives[-1]
+            self.assertFalse(row.pass_check)
+            self.assertEqual(row.missing_ranks, {2})
+            mm = row.mismatch_collectives[1]
+            self.assertEqual(mm.collective_name, "gloo:broadcast")
+            self.assertEqual(
+                mm.type_of_mismatch.state, MatchState.COLLECTIVE_TYPE_MISMATCH
+            )
+
+        with self.subTest("mixed_missing_dump_and_not_joined"):
+            mixed = self._details(ranks=(0, 1, 2), expected=(0, 1, 2, 3))
+            mixed["rank_2"]["entries"].pop()
+            db_mixed, logs_mixed = self._analyze(mixed)
+            self.assertEqual(db_mixed.collectives[-1].missing_ranks, {2, 3})
+            self.assertIn("ranks ([2]) did not join", logs_mixed)
+            self.assertIn("missed FR dumps from ranks ([3])", logs_mixed)
+
+    def _non_p2p_batch(self, mismatch):
+        entries_by_rank = {}
+        for rank in (0, 1):
+            s = self._entry(1, 0, "completed", "_broadcast_oop")
+            if mismatch and rank == 1:
+                s["input_sizes"] = s["output_sizes"] = [[9]]
+            m = self._entry(2, 0, "completed", "ALLGATHER_coalesced")
+            m["input_sizes"] = m["output_sizes"] = [[]]
+            entries_by_rank[rank] = [
+                self._entry(0, 0, "completed", "_broadcast_oop"),
+                s,
+                m,
+            ]
+        return self._details((0, 1), (0, 1, 2), entries_by_rank=entries_by_rank)
+
+    def test_non_p2p_coalesced_after_missing_dump(self):
+        with self.subTest("matching_with_missing_dump"):
+            db_ok, logs_ok = self._analyze(self._non_p2p_batch(False))
+            self.assertEqual([r.record_id for r in db_ok.collectives], [0, 1, 2])
+            self.assertIn("Incomplete dump matching: 1", logs_ok)
+            self.assertNotIn("SIZE_OR_SYNTAX_MISMATCH", logs_ok)
+
+        with self.subTest("size_mismatch_with_missing_dump"):
+            db_bad, logs_bad = self._analyze(self._non_p2p_batch(True))
+            self.assertIn("SIZE_OR_SYNTAX_MISMATCH", logs_bad)
+            st = db_bad.collectives[1].mismatch_collectives[1].type_of_mismatch.state
+            self.assertEqual(st, MatchState.SIZE_OR_SYNTAX_MISMATCH)
+            self.assertNotIn("Incomplete dump matching:", logs_bad)
+
+        with self.subTest("unequal_batch_length_keeps_subsequent_matching"):
+            unequal = self._non_p2p_batch(False)
+            for rank, dump in enumerate(unequal.values()):
+                later = self._entry(3, 1, "completed")
+                if rank == 1:
+                    dump["entries"].pop(1)
+                    later["input_sizes"] = later["output_sizes"] = [[9]]
+                dump["entries"].append(later)
+            db_u, logs_u = self._analyze(unequal)
+            self.assertIn("SIZE_OR_SYNTAX_MISMATCH", logs_u)
+            later = [r for r in db_u.collectives if r.collective_seq_id == "1"]
+            self.assertEqual(len(later), 1)
+            st_u = later[0].mismatch_collectives[1].type_of_mismatch.state
+            self.assertEqual(st_u, MatchState.SIZE_OR_SYNTAX_MISMATCH)
+
+    def _p2p_details(self, ops_by_rank, expected=(0, 1), version=None):
+        entries_by_rank = {}
+        for rank, ops in ops_by_rank.items():
+            entries = []
+            for i, spec in enumerate(ops):
+                name, extra = (spec, {}) if isinstance(spec, str) else spec
+                entry = self._entry(i, 0, "completed", name, backend="nccl")
+                entry["is_p2p"] = True
+                entry.update(extra)
+                entries.append(entry)
+            if entries:
+                entries.append(
+                    self._entry(
+                        len(entries), 0, "completed", "coalesced", backend="nccl"
+                    )
+                )
+            entries_by_rank[rank] = entries
+        return self._details(
+            tuple(ops_by_rank),
+            expected,
+            entries_by_rank=entries_by_rank,
+            version=version,
+        )
+
+    def test_p2p_coalesced_matching_and_missing_peer(self):
+        for ver in ("2.8", "2.6"):
+            with self.subTest("present_pair_matches", version=ver):
+                db, logs = self._analyze(
+                    self._p2p_details(
+                        {0: ["send 0->1"], 1: ["recv 1<-0"]}, (0, 1, 2), version=ver
+                    ),
+                    version=ver,
+                )
+                self.assertEqual([c.pass_check for c in db.collectives], [True])
+                self.assertEqual([c.collective_id for c in db.ncclcalls], [0, 0])
+                self.assertNotIn("MISMATCH", logs)
+
+            with self.subTest("missing_peer_incomplete", version=ver):
+                ops = (
+                    {0: ["send 0->2"], 1: []}
+                    if ver == "2.8"
+                    else {0: ["send 0->1", "send 0->2"], 1: ["recv 1<-0"]}
+                )
+                db, logs = self._analyze(
+                    self._p2p_details(ops, (0, 1, 2), version=ver),
+                    version=ver,
+                )
+                self.assertEqual(db.collectives, [])
+                self.assertIn("Incomplete dump matching: 1", logs)
+                self.assertNotIn("MISMATCH", logs)
+                self.assertEqual(
+                    [c.collective_id for c in db.ncclcalls],
+                    [None] * (1 if ver == "2.8" else 2),
+                )
+
+        for case, ops, exp, versions in (
+            (
+                "size_mismatch_with_missing_peer",
+                {
+                    0: ["send 0->2", "send 0->1"],
+                    1: [("recv 1<-0", {"output_sizes": [[9]]})],
+                },
+                (0, 1, 2),
+                ("2.8", "2.6"),
+            ),
+            (
+                "p2p_vs_collective",
+                {0: ["send 0->2"], 1: [("all_reduce", {"is_p2p": False})]},
+                (0, 1, 2),
+                ("2.8",),
+            ),
+            (
+                "unmatched_extra_send",
+                {0: ["send 0->1"], 1: ["recv 1<-0", "send 1->0"]},
+                (0, 1),
+                ("2.8", "2.6"),
+            ),
+        ):
+            for ver in versions:
+                with self.subTest(case, version=ver):
+                    db_bad, logs_bad = self._analyze(
+                        self._p2p_details(ops, exp, version=ver), version=ver
+                    )
+                    self.assertEqual(db_bad.collectives, [])
+                    self.assertEqual(
+                        [c.collective_id for c in db_bad.ncclcalls], [None, None]
+                    )
+                    self.assertIn("MISMATCH", logs_bad)
+                    self.assertNotIn("Incomplete dump matching:", logs_bad)
+
+    def test_strict_error_identifies_missing_and_skipped_files(self):
+        pat = r"Missing readable dump files from ranks.*3.*--allow-incomplete-ranks"
+        with self.assertRaisesRegex(AssertionError, pat):
+            build_db(
+                self._details(num_entries=1), JobConfig().parse_args([]), self.version
+            )
+        with tempfile.TemporaryDirectory() as trace_dir:
+            for name, dump in self._details((0, 1), (0, 1, 2), num_entries=1).items():
+                with open(os.path.join(trace_dir, name), "wb") as out:
+                    pickle.dump(dump, out)
+            open(os.path.join(trace_dir, "rank_2"), "wb").close()
+            pat_skipped = r"ranks \{2\}.*unreadable.*rank_2.*--allow-incomplete-ranks"
+            with self.assertRaisesRegex(AssertionError, pat_skipped):
+                analyze_trace([trace_dir, "-p", "rank_"])
+
+    def _analyze_entries(self, entry_by_rank, drop=()):
+        expected = tuple(sorted(entry_by_rank))
+        present = tuple(r for r in expected if r not in drop)
+        details = self._details(
+            present, expected, entries_by_rank={r: [entry_by_rank[r]] for r in present}
+        )
+        _, joined = self._analyze(details)
+        return joined, [line for line in joined.splitlines() if "error msg:" in line]
+
+    def test_culprit_and_state_only_reporting(self):
+        with self.subTest("type_mismatch_separates_state_only_rank"):
+            st = {
+                0: self._entry(state="completed", line=132),
+                1: self._entry(state="completed", name="broadcast", line=130),
+                2: self._entry(state="completed", line=132),
+                3: self._entry(state="scheduled", line=132),
+            }
+            logs_st, (err_st,) = self._analyze_entries(st)
+            self.assertIn(
+                "Culprit rank 1; Error type: COLLECTIVE_TYPE_MISMATCH", err_st
+            )
+            self.assertNotIn("rank 3", err_st)
+            for tok in (
+                "reference rank: 0",
+                "collective stack trace (reference rank 0)",
+                "_train_step at recipe.py:132",
+                "state differs only",
+                "rank 3; Error type: COLLECTIVE_STATE_MISMATCH",
+                "culprit rank 1 entry: 'gloo:broadcast'",
+                "culprit rank 1 stack trace",
+                "_train_step at recipe.py:130",
+            ):
+                self.assertIn(tok, logs_st)
+            self.assertNotIn("culprit rank 3", logs_st)
+
+        with self.subTest("solo_state_mismatch_is_culprit"):
+            solo = {r: self._entry(state="completed", line=132) for r in (0, 1, 2)}
+            solo[3] = self._entry(state="scheduled", line=140)
+            solo_logs, _ = self._analyze_entries(solo)
+            self.assertIn(
+                "Culprit rank 3; Error type: COLLECTIVE_STATE_MISMATCH", solo_logs
+            )
+            self.assertNotIn("state differs only", solo_logs)
+            self.assertIn("_train_step at recipe.py:140", solo_logs)
+
+    def test_reference_rank_in_the_minority_is_the_culprit(self):
+        with self.subTest("two_distinct_outliers"):
+            last5 = {r: self._entry(line=132) for r in (1, 2, 3)}
+            last5[0] = self._entry(name="broadcast", line=130)
+            last5[4] = self._entry(name="all_gather", line=135)
+            logs5, (err5,) = self._analyze_entries(last5)
+            for tok in (
+                "Culprit rank 0; Error type: COLLECTIVE_TYPE_MISMATCH",
+                "the majority of readable dumps (ranks [1, 2, 3])",
+                "Culprit rank 4;",
+                "gloo:all_gather",
+                "Float",
+            ):
+                self.assertIn(tok, err5)
+            self.assertNotIn("Culprit rank 1", err5)
+            self.assertIn("_train_step at recipe.py:130", logs5)
+            self.assertIn("majority rank 1 stack trace", logs5)
+            self.assertIn("culprit rank 4 stack trace", logs5)
+
+        with self.subTest("agreeing_ref_minority_pair"):
+            pair = {r: self._entry(line=132) for r in (2, 3, 4)}
+            pair[0] = self._entry(name="scatter", line=130)
+            pair[0]["input_sizes"], pair[0]["input_dtypes"] = [[8]] * 5, ["Float"] * 5
+            pair[1] = self._entry(name="scatter", line=131)
+            pair[1]["input_sizes"], pair[1]["input_dtypes"] = [[]], []
+            logs_p, (err_p,) = self._analyze_entries(pair)
+            self.assertIn("Culprit rank 0; Error type: COLLECTIVE_TYPE_MISMATCH", err_p)
+            self.assertIn("Culprit rank 1; Error type: COLLECTIVE_TYPE_MISMATCH", err_p)
+            self.assertIn("in=[[]]([])", err_p)
+            self.assertIn("culprit rank 1 entry: 'gloo:scatter' in=[[]]([])", logs_p)
+            self.assertIn("culprit rank 1 stack trace", logs_p)
+            self.assertIn("_train_step at recipe.py:131", logs_p)
+            self.assertIn("majority rank 2 stack trace", logs_p)
+
+        with self.subTest("state_only_suppressed_for_ref_minority"):
+            sup = {r: self._entry(line=132) for r in (1, 2, 3)}
+            sup[0] = self._entry(state="completed", name="broadcast", line=130)
+            sup[4] = self._entry(state="scheduled", name="broadcast", line=130)
+            sup_logs, (sup_err,) = self._analyze_entries(sup)
+            self.assertIn("Culprit rank 0;", sup_err)
+            self.assertIn("Culprit rank 4;", sup_err)
+            self.assertNotIn("state differs only", sup_logs)
+
+        with self.subTest("scatter_asymmetric_majority"):
+            sc = {r: self._entry(name="scatter", line=132) for r in (1, 2, 3, 4)}
+            sc[1]["input_sizes"], sc[1]["input_dtypes"] = [[8]] * 5, ["Float"] * 5
+            for r in (2, 3, 4):
+                sc[r]["input_sizes"], sc[r]["input_dtypes"] = [[]], []
+            sc[0] = self._entry(name="broadcast", line=130)
+            _, (sc_err,) = self._analyze_entries(sc)
+            self.assertIn(
+                "Culprit rank 0; Error type: COLLECTIVE_TYPE_MISMATCH", sc_err
+            )
+            self.assertNotIn("Culprit rank 1", sc_err)
+
+    def test_no_majority_and_self_invalid_collectives(self):
+        with self.subTest("partial_1v1_split"):
+            last = {r: self._entry(line=132) for r in (0, 2, 3)}
+            last[1] = self._entry(name="broadcast", line=130)
+            logs, (err,) = self._analyze_entries(last, drop=(2, 3))
+            self.assertNotIn("Culprit rank", err)
+            for tok in (
+                "No culprit named: the readable dumps disagree without a majority",
+                "Ranks [0] recorded 'gloo:all_reduce'",
+                "rank 1 recorded 'gloo:broadcast'",
+                "dumps from more ranks would decide it",
+            ):
+                self.assertIn(tok, err)
+            self.assertIn("differing rank 1 stack trace", logs)
+            self.assertIn("_train_step at recipe.py:130", logs)
+
+        with self.subTest("complete_2v1v1_split"):
+            split = {0: self._entry(line=132), 2: self._entry(line=132)}
+            split[1] = self._entry(name="broadcast", line=130)
+            split[3] = self._entry(name="all_gather", line=131)
+            _, (split_err,) = self._analyze_entries(split)
+            self.assertIn("No culprit named", split_err)
+            self.assertNotIn("dumps from more ranks would decide it", split_err)
+            self.assertLess(split_err.index("rank 1"), split_err.index("rank 3"))
+
+        with self.subTest("all_identical_self_invalid_collective"):
+            inv = {}
+            for r in (0, 1, 2):
+                e = self._entry(name="all_gather", line=132)
+                e["output_sizes"] = [[17]]
+                inv[r] = e
+            inv_logs, (inv_err,) = self._analyze_entries(inv)
+            self.assertIn("All readable ranks ([0, 1, 2]) recorded an invalid", inv_err)
+            self.assertIn("SIZE_OR_SYNTAX_MISMATCH", inv_err)
+            self.assertNotIn("disagree without a majority", inv_err)
+            self.assertNotIn("differing rank", inv_logs)
 
 
 class FlightRecorderHookShapeTest(TestCase):
