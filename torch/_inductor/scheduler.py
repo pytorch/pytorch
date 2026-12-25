@@ -8953,6 +8953,16 @@ class Scheduler:
                 ms2 = node2._get_estimated_runtime()
                 ms2_fused = _estimate_fused_epilogue_runtime(node1, node2, ms2)
 
+            def hosts_epilogue(choice: ir.ChoiceCaller) -> bool:
+                # An NVGEMM choice the main loop would benchmark can host it too.
+                if isinstance(choice, NVUniversalGemmCaller):
+                    return (
+                        consumer_fusion
+                        and choice.supports_epilogue_fusion
+                        and choice_fits_reduction_epilogue(choice)
+                    )
+                return choice_supports_fusion(choice)
+
             reordered_choice = None
             if (
                 template_reduction
@@ -8963,7 +8973,7 @@ class Scheduler:
                     _order_reduction_epilogue_candidates(
                         choice_timings_iter,
                         multi_node.get_size()[-1],
-                        choice_supports_fusion,
+                        hosts_epilogue,
                     )
                 )
 
