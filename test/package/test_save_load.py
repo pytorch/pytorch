@@ -180,6 +180,22 @@ class TestSaveLoad(PackageTestCase):
         self.assertEqual(len(unpickled_container), 1)
         self.assertEqual(container[0](), unpickled_container[0]())
 
+    def test_load_pickle_unknown_persistent_id(self):
+        class UnknownPersistentIdPickler(pickle.Pickler):
+            def persistent_id(self, obj):
+                return ("unknown_typename", 0) if obj == "marker" else None
+
+        data = BytesIO()
+        UnknownPersistentIdPickler(data).dump("marker")
+
+        buffer = BytesIO()
+        with PackageExporter(buffer) as exporter:
+            exporter.save_binary("obj", "obj.pkl", data.getvalue())
+        buffer.seek(0)
+        importer = PackageImporter(buffer)
+        with self.assertRaisesRegex(RuntimeError, "unknown_typename"):
+            importer.load_pickle("obj", "obj.pkl")
+
     def test_exporting_mismatched_code(self):
         """
         If an object with the same qualified name is loaded from different
