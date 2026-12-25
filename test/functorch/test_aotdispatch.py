@@ -9493,6 +9493,455 @@ def forward(self, primals_1, tangents_1):
                     lambda msg: f"{msg}\nQuantized placeholder {quant_placeholder.name} should have minimal direct users",
                 )
 
+    def test_quantize_activation_segment_placement_and_lint(self):
+        import torch.fx as fx
+        from torch._functorch.partitioners import (
+            enable_activation_quantization,
+            perform_fp8_activation_quantization,
+        )
+        from torch._library.fake_class_registry import FakeScriptObject
+        from torch._subclasses.fake_tensor import (
+            extract_tensor_metadata,
+            FakeTensorMode,
+        )
+        from torch.fx.experimental._backward_state import BackwardState
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        def make_opaque():
+            return FakeScriptObject(object(), "dummy_opaque", None)
+
+        def build_modules():
+            shape_env = ShapeEnv()
+            fake_mode = FakeTensorMode(shape_env=shape_env)
+            with fake_mode:
+                s0_val = shape_env.create_unbacked_symint()
+                t_val = torch.randn(100, 100, dtype=torch.bfloat16)
+
+            fwd_g = fx.Graph()
+            x = fwd_g.placeholder("primals_1")
+            x.meta["val"] = t_val
+            x.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+
+            u0 = fwd_g.call_function(torch.ops.aten.add.Tensor, (x, x))
+            u0.meta["val"] = t_val
+            u0.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+
+            vc0 = fwd_g.call_function(torch.ops.aten.mul.Tensor, (x, x))
+            vc0.meta["val"] = t_val
+            vc0.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+
+            vc1 = fwd_g.call_function(torch.ops.aten.sub.Tensor, (x, x))
+            vc1.meta["val"] = t_val
+            vc1.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+
+            no_vc = fwd_g.call_function(torch.ops.aten.sin.default, (x,))
+            no_vc.meta["val"] = t_val
+            no_vc.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            no_vc.meta["saved_tensor_with_no_vc_check"] = True
+
+            opq = fwd_g.placeholder("opq")
+            opq.meta["val"] = make_opaque()
+
+            sym = fwd_g.placeholder("s0")
+            sym.meta["val"] = s0_val
+
+            out_n = fwd_g.output((u0, vc0, vc1, no_vc, opq, sym))
+            out_n.meta["desc"] = ["u0", "vc0", "vc1", "no_vc", "opq", "sym"]
+            out_n.meta["output_stack_traces"] = [None] * 6
+            fwd_mod = fx.GraphModule({}, fwd_g)
+
+            bwd_g = fx.Graph()
+            b_sym = bwd_g.placeholder("s0")
+            b_sym.meta["val"] = s0_val
+            b_vc0 = bwd_g.placeholder(vc0.name)
+            b_vc0.meta["val"] = t_val
+            b_vc0.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            b_vc1 = bwd_g.placeholder(vc1.name)
+            b_vc1.meta["val"] = t_val
+            b_vc1.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            b_no_vc = bwd_g.placeholder(no_vc.name)
+            b_no_vc.meta["val"] = t_val
+            b_no_vc.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            b_no_vc.meta["saved_tensor_with_no_vc_check"] = True
+            b_opq = bwd_g.placeholder("opq")
+            b_opq.meta["val"] = make_opaque()
+            b_tan = bwd_g.placeholder("tangents_1")
+            b_tan.meta["val"] = t_val
+            b_tan.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            b_state = bwd_g.placeholder("bw_state")
+            b_state.meta["val"] = BackwardState()
+
+            r0 = bwd_g.call_function(torch.ops.aten.mul.Tensor, (b_vc0, b_tan))
+            r1 = bwd_g.call_function(torch.ops.aten.add.Tensor, (r0, b_vc1))
+            r2 = bwd_g.call_function(torch.ops.aten.add.Tensor, (r1, b_no_vc))
+            bwd_g.output((r2,))
+            bwd_mod = fx.GraphModule({}, bwd_g)
+            return fwd_mod, bwd_mod, [vc0, vc1, no_vc]
+
+        base_cfg = {
+            "allowed_dtypes": "torch.bfloat16",
+            "size_in_mb": 0.0,
+            "exclude_primals": False,
+            "skip_dynamo_guards": True,
+            "quantize_dynamic_shape": False,
+            "quant_type": "torch.float16",
+        }
+
+        def assert_placeholders_first(gm):
+            seen_non_ph = False
+            for node in gm.graph.nodes:
+                if node.op == "placeholder":
+                    self.assertFalse(
+                        seen_non_ph,
+                        f"placeholder {node.name!r} appeared after non-placeholder",
+                    )
+                else:
+                    seen_non_ph = True
+
+        # Case 1: use_scaling=True keeps no_vc untouched, inserts scales at end of
+        # SAVED_TENSORS_VC (before no_vc/opaque/symints/tangents/bw_state), pops stale desc,
+        # and passes FX lint.
+        with patch.dict(
+            "torch._inductor.config.post_grad_fusion_options",
+            {"activation_quantization_aten_pass": {**base_cfg, "use_scaling": True}},
+        ):
+            fwd_mod, bwd_mod, saved_vals = build_modules()
+            enable_activation_quantization(
+                saved_vals, fwd_mod, bwd_mod, num_fwd_outputs=1
+            )
+            fwd_mod.graph.lint()
+            bwd_mod.graph.lint()
+            assert_placeholders_first(bwd_mod)
+
+            fwd_out = fwd_mod.graph.find_nodes(op="output")[0]
+            self.assertNotIn("desc", fwd_out.meta)
+            self.assertNotIn("output_stack_traces", fwd_out.meta)
+            fwd_out_names = [n.name for n in fwd_out.args[0]]
+            self.assertEqual(
+                fwd_out_names,
+                [
+                    "add_tensor",
+                    "fp8_quant_pos_1_mul_tensor",
+                    "fp8_quant_pos_2_sub_tensor",
+                    "fp8_scale_pos_1_mul_tensor",
+                    "fp8_scale_pos_2_sub_tensor",
+                    "sin_default",
+                    "opq",
+                    "s0",
+                ],
+            )
+            bwd_ph_names = [n.name for n in bwd_mod.graph.find_nodes(op="placeholder")]
+            self.assertEqual(
+                bwd_ph_names,
+                [
+                    "s0",
+                    "fp8_quant_pos_1_mul_tensor",
+                    "fp8_quant_pos_2_sub_tensor",
+                    "fp8_scale_pos_1_mul_tensor",
+                    "fp8_scale_pos_2_sub_tensor",
+                    "sin_default",
+                    "opq",
+                    "tangents_1",
+                    "bw_state",
+                ],
+            )
+
+        # Case 2: use_scaling=False keeps all placeholders before dequant call_functions.
+        with patch.dict(
+            "torch._inductor.config.post_grad_fusion_options",
+            {"activation_quantization_aten_pass": {**base_cfg, "use_scaling": False}},
+        ):
+            fwd_mod, bwd_mod, saved_vals = build_modules()
+            enable_activation_quantization(
+                saved_vals, fwd_mod, bwd_mod, num_fwd_outputs=1
+            )
+            fwd_mod.graph.lint()
+            bwd_mod.graph.lint()
+            assert_placeholders_first(bwd_mod)
+            bwd_call_names = [
+                n.name for n in bwd_mod.graph.nodes if n.op == "call_function"
+            ]
+            self.assertTrue(
+                any("dequant" in name for name in bwd_call_names),
+                f"expected dequant nodes in backward graph, got {bwd_call_names}",
+            )
+
+        # Case 3: fallback when bwd_module has no trailing placeholders after SAVED_TENSORS_VC
+        # preserves forward order across multiple fp8_scale placeholders.
+        with patch.dict(
+            "torch._inductor.config.post_grad_fusion_options",
+            {"activation_quantization_aten_pass": {**base_cfg, "use_scaling": True}},
+        ):
+            t_val = torch.randn(100, 100, dtype=torch.bfloat16)
+            fwd_g = fx.Graph()
+            x = fwd_g.placeholder("primals_1")
+            x.meta["val"] = t_val
+            x.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            a0 = fwd_g.call_function(torch.ops.aten.mul.Tensor, (x, x))
+            a0.meta["val"] = t_val
+            a0.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            a0.meta["saved_for_quantization"] = True
+            a1 = fwd_g.call_function(torch.ops.aten.sub.Tensor, (x, x))
+            a1.meta["val"] = t_val
+            a1.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            a1.meta["saved_for_quantization"] = True
+            fwd_g.output((a0, a1))
+            fwd_mod = fx.GraphModule({}, fwd_g)
+
+            bwd_g = fx.Graph()
+            b_a0 = bwd_g.placeholder(a0.name)
+            b_a0.meta["val"] = t_val
+            b_a0.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            b_a0.meta["saved_for_quantization"] = True
+            b_a0.meta["dequant_type"] = torch.bfloat16
+            b_a1 = bwd_g.placeholder(a1.name)
+            b_a1.meta["val"] = t_val
+            b_a1.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            b_a1.meta["saved_for_quantization"] = True
+            b_a1.meta["dequant_type"] = torch.bfloat16
+            res = bwd_g.call_function(torch.ops.aten.add.Tensor, (b_a0, b_a1))
+            bwd_g.output((res,))
+            bwd_mod = fx.GraphModule({}, bwd_g)
+
+            perform_fp8_activation_quantization(
+                fwd_mod,
+                bwd_mod,
+                {n.name: n for n in bwd_mod.graph.find_nodes(op="placeholder")},
+                num_fwd_outputs=0,
+            )
+            fwd_mod.graph.lint()
+            bwd_mod.graph.lint()
+            self.assertEqual(
+                [n.name for n in bwd_mod.graph.find_nodes(op="placeholder")],
+                [
+                    "fp8_quant_pos_0_mul_tensor",
+                    "fp8_quant_pos_1_sub_tensor",
+                    "fp8_scale_pos_0_mul_tensor",
+                    "fp8_scale_pos_1_sub_tensor",
+                ],
+            )
+
+        # Quantizing a saved primal placeholder when another placeholder follows
+        # must insert quantization ops after the last placeholder (both scaling
+        # modes), preserving FX's placeholders-first invariant.
+        for use_scaling in (True, False):
+            with torch._inductor.config.patch(
+                post_grad_fusion_options={
+                    "activation_quantization_aten_pass": {
+                        "quant_type": "torch.float8_e5m2",
+                        "use_scaling": use_scaling,
+                    }
+                }
+            ):
+                fwd_g = fx.Graph()
+                p0 = fwd_g.placeholder("primals_1")
+                p0.meta["val"] = t_val
+                p0.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+                p0.meta["saved_for_quantization"] = True
+                p1 = fwd_g.placeholder("primals_2")
+                p1.meta["val"] = t_val
+                p1.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+                out_y = fwd_g.call_function(torch.ops.aten.add.Tensor, (p0, p1))
+                out_y.meta["val"] = t_val
+                fwd_g.output((out_y, p0))
+                fwd_mod = fx.GraphModule({}, fwd_g)
+
+                bwd_g = fx.Graph()
+                b_p0 = bwd_g.placeholder("primals_1")
+                b_p0.meta["val"] = t_val
+                b_p0.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+                b_p0.meta["saved_for_quantization"] = True
+                b_p0.meta["dequant_type"] = torch.bfloat16
+                b_tan = bwd_g.placeholder("tangents_1")
+                b_tan.meta["val"] = t_val
+                res = bwd_g.call_function(torch.ops.aten.add.Tensor, (b_p0, b_tan))
+                bwd_g.output((res,))
+                bwd_mod = fx.GraphModule({}, bwd_g)
+
+                perform_fp8_activation_quantization(
+                    fwd_mod,
+                    bwd_mod,
+                    {n.name: n for n in bwd_mod.graph.find_nodes(op="placeholder")},
+                    num_fwd_outputs=1,
+                )
+                fwd_mod.graph.lint()
+                bwd_mod.graph.lint()
+                seen_non_ph = False
+                for n in fwd_mod.graph.nodes:
+                    if n.op == "placeholder":
+                        self.assertFalse(
+                            seen_non_ph,
+                            f"Forward placeholder {n.name} appeared after non-placeholder",
+                        )
+                    else:
+                        seen_non_ph = True
+
+    def test_functionalize_rng_ops_places_rng_state_in_saved_tensors_vc(self):
+        import torch.fx as fx
+        from torch._functorch.partitioners import functionalize_rng_ops
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+        from torch.utils.checkpoint import CheckpointPolicy
+
+        shape_env = ShapeEnv()
+        fake_mode = FakeTensorMode(shape_env=shape_env)
+        with fake_mode:
+            s0_val = shape_env.create_unbacked_symint()
+            t_val = torch.randn(4, device="cpu")
+
+            joint_g = fx.Graph()
+            j_x = joint_g.placeholder("primals_1")
+            j_x.meta["val"] = t_val
+            j_rand = joint_g.call_function(torch.ops.aten.rand.default, ([4],))
+            j_rand.meta["val"] = t_val
+            j_rand.meta["recompute"] = CheckpointPolicy.MUST_RECOMPUTE
+            joint_g.output((j_rand,))
+            joint_mod = fx.GraphModule({}, joint_g)
+
+            fw_g = fx.Graph()
+            f_x = fw_g.placeholder("primals_1")
+            f_x.meta["val"] = t_val
+            f_sym = fw_g.placeholder("s0")
+            f_sym.meta["val"] = s0_val
+            f_rand = fw_g.call_function(torch.ops.aten.rand.default, ([4],))
+            f_rand.name = j_rand.name
+            f_rand.meta["val"] = t_val
+            f_u0 = fw_g.call_function(torch.ops.aten.add.Tensor, (f_x, f_rand))
+            f_u0.meta["val"] = t_val
+            f_vc = fw_g.call_function(torch.ops.aten.mul.Tensor, (f_x, f_x))
+            f_vc.meta["val"] = t_val
+            f_no_vc = fw_g.call_function(torch.ops.aten.sin.default, (f_x,))
+            f_no_vc.meta["val"] = t_val
+            f_no_vc.meta["saved_tensor_with_no_vc_check"] = True
+            fw_g.output((f_u0, f_vc, f_no_vc, f_sym))
+            fw_mod = fx.GraphModule({}, fw_g)
+
+            bw_g = fx.Graph()
+            b_sym = bw_g.placeholder("s0")
+            b_sym.meta["val"] = s0_val
+            b_vc = bw_g.placeholder(f_vc.name)
+            b_vc.meta["val"] = t_val
+            b_no_vc = bw_g.placeholder(f_no_vc.name)
+            b_no_vc.meta["val"] = t_val
+            b_no_vc.meta["saved_tensor_with_no_vc_check"] = True
+            b_tan = bw_g.placeholder("tangents_1")
+            b_tan.meta["val"] = t_val
+            b_rand = bw_g.call_function(torch.ops.aten.rand.default, ([4],))
+            b_rand.name = j_rand.name
+            b_rand.meta["val"] = t_val
+            b_out = bw_g.call_function(torch.ops.aten.add.Tensor, (b_rand, b_tan))
+            bw_g.output((b_out,))
+            bw_mod = fx.GraphModule({}, bw_g)
+
+            fw_mod, bw_mod = functionalize_rng_ops(
+                joint_mod, fw_mod, bw_mod, num_sym_nodes=1, num_fwd_outputs=1
+            )
+            fw_mod.graph.lint()
+            bw_mod.graph.lint()
+
+            fw_outs = next(iter(fw_mod.graph.find_nodes(op="output"))).args[0]
+            self.assertEqual(len(fw_outs), 5)
+            self.assertEqual(fw_outs[0].name, "add_tensor")
+            self.assertEqual(fw_outs[1].name, "mul_tensor")
+            self.assertEqual(fw_outs[2].target, operator.getitem)
+            self.assertEqual(fw_outs[3].name, "sin_default")
+            self.assertEqual(fw_outs[4].name, "s0")
+
+            bw_phs = [n.name for n in bw_mod.graph.find_nodes(op="placeholder")]
+            self.assertEqual(
+                bw_phs,
+                ["s0", "mul_tensor", "rng_state_output_0", "sin_default", "tangents_1"],
+            )
+
+            # Clamping check: when SAVED_TENSORS_VC is empty and a user output carries
+            # saved_tensor_with_no_vc_check, insertion still stops at num_fwd_outputs.
+            fw_g2 = fx.Graph()
+            f2_x = fw_g2.placeholder("primals_1")
+            f2_x.meta["val"] = t_val
+            f2_rand = fw_g2.call_function(torch.ops.aten.rand.default, ([4],))
+            f2_rand.name = j_rand.name
+            f2_rand.meta["val"] = t_val
+            f2_u0 = fw_g2.call_function(torch.ops.aten.add.Tensor, (f2_x, f2_rand))
+            f2_u0.meta["val"] = t_val
+            f2_u0.meta["saved_tensor_with_no_vc_check"] = True
+            f2_no_vc = fw_g2.call_function(torch.ops.aten.sin.default, (f2_x,))
+            f2_no_vc.meta["val"] = t_val
+            f2_no_vc.meta["saved_tensor_with_no_vc_check"] = True
+            fw_g2.output((f2_u0, f2_no_vc))
+            fw_mod2 = fx.GraphModule({}, fw_g2)
+
+            bw_g2 = fx.Graph()
+            b2_no_vc = bw_g2.placeholder(f2_no_vc.name)
+            b2_no_vc.meta["val"] = t_val
+            b2_no_vc.meta["saved_tensor_with_no_vc_check"] = True
+            b2_tan = bw_g2.placeholder("tangents_1")
+            b2_tan.meta["val"] = t_val
+            b2_rand = bw_g2.call_function(torch.ops.aten.rand.default, ([4],))
+            b2_rand.name = j_rand.name
+            b2_rand.meta["val"] = t_val
+            b2_out = bw_g2.call_function(torch.ops.aten.add.Tensor, (b2_rand, b2_tan))
+            bw_g2.output((b2_out,))
+            bw_mod2 = fx.GraphModule({}, bw_g2)
+
+            fw_mod2, bw_mod2 = functionalize_rng_ops(
+                joint_mod, fw_mod2, bw_mod2, num_sym_nodes=0, num_fwd_outputs=1
+            )
+            fw_outs2 = next(iter(fw_mod2.graph.find_nodes(op="output"))).args[0]
+            self.assertEqual(len(fw_outs2), 3)
+            self.assertEqual(fw_outs2[0].name, "add_tensor")
+            self.assertEqual(fw_outs2[1].target, operator.getitem)
+            self.assertEqual(fw_outs2[2].name, "sin_default")
+            self.assertEqual(
+                [n.name for n in bw_mod2.graph.find_nodes(op="placeholder")],
+                ["rng_state_output_0", "sin_default", "tangents_1"],
+            )
+
+        # _find_saved_tensors_vc_bw_insert_before stops on trailing symints after
+        # seeing non-sym saved tensors (e.g. omit_aot_autograd_runtime=True graphs).
+        from torch._functorch.partitioners import (
+            _find_saved_tensors_vc_bw_insert_before,
+        )
+
+        with fake_mode:
+            s_val = shape_env.create_unbacked_symint()
+            t_val = torch.empty(4)
+        bw_sym_g = fx.Graph()
+        p_lead_sym = bw_sym_g.placeholder("s_lead")
+        p_lead_sym.meta["val"] = s_val
+        p_vc = bw_sym_g.placeholder("vc0")
+        p_vc.meta["val"] = t_val
+        p_trail_sym = bw_sym_g.placeholder("s_trail")
+        p_trail_sym.meta["val"] = s_val
+        self.assertIs(
+            _find_saved_tensors_vc_bw_insert_before([p_lead_sym, p_vc, p_trail_sym]),
+            p_trail_sym,
+        )
+
+    def test_offload_activation_preserves_no_vc_check(self):
+        import torch.fx as fx
+        from torch._functorch._activation_offloading.activation_offloading import (
+            offload_activation_fw,
+            offload_activation_fw_async,
+        )
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        for offload_fn in (offload_activation_fw, offload_activation_fw_async):
+            with FakeTensorMode():
+                g = fx.Graph()
+                p = g.placeholder("x")
+                p.meta["val"] = torch.empty(4)
+                s = g.call_function(torch.ops.aten.sin.default, (p,))
+                s.meta["val"] = torch.empty(4)
+                s.meta["saved_for_offloading"] = True
+                s.meta["saved_tensor_with_no_vc_check"] = True
+                out_n = g.output((s,))
+                offload_fn(g)
+                replaced = out_n.args[0][0]
+                self.assertIsNot(replaced, s)
+                self.assertTrue(
+                    replaced.meta.get("saved_tensor_with_no_vc_check", False)
+                )
+
     def test_size_of_device_valued_node(self):
         """_size_of should treat a device-valued node as zero bytes, not raise.
 
