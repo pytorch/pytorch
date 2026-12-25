@@ -11502,9 +11502,11 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             torch.randn(*batch, 32, 64, dtype=input_dtype),
         )
         self.check_model(Model(), example_inputs)
-        self.code_check_count(
-            Model(), example_inputs, f"aoti_torch_cpu_{name}_dtype_out(", 1
-        )
+        # Lite mode calls the overload without out=, which has no shim.
+        if os.environ.get("TORCHINDUCTOR_LITE_MODE") != "1":
+            self.code_check_count(
+                Model(), example_inputs, f"aoti_torch_cpu_{name}_dtype_out(", 1
+            )
 
     @_requires_non_mps_gpu
     @unittest.skipIf(config.triton.native_matmul, "matmul is generated")
