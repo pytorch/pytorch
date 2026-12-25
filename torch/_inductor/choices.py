@@ -1020,7 +1020,9 @@ class InductorChoices:
         node2: BaseSchedulerNode,
         shared_data_score: int,
     ) -> bool:
-        """Hook for heuristics to prevent horizontal (consumer/consumer) fusions"""
+        """Hook for heuristics to prevent horizontal (consumer/consumer) fusions
+
+        Note [Shared-read cat lowering] in lowering.py relies on these rules."""
         if MixOrderReduction.can_fuse(node1, node2):
             # For mix order reduction, we disregard shared data or
             # distance.

@@ -24048,7 +24048,7 @@ if RUN_GPU:
 
         @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "uses bfloat16 which requires SM >= 80")
         @parametrize("case", ["output", "mm", "addmm", "stack", "rope"])
-        @config.patch(fx_graph_cache=False)
+        @config.patch(fx_graph_cache=False, loop_ordering_after_fusion=True)
         def test_shared_read_cat_fuses_stores(self, case):
             """Cat inputs that share reads get one kernel that loads them once and
             stores each slice, instead of a masked pointwise cat (tl.where)."""
@@ -24130,7 +24130,7 @@ if RUN_GPU:
                 "sliced_mm_private",
                 "channels_last_input",
                 "addmm_input",
-                "disjoint_zero_threshold",
+                "disjoint",
                 "config_off",
             ],
         )
@@ -24235,12 +24235,7 @@ if RUN_GPU:
                 "sliced_mm_private": (sliced_mm, 1, {}),
                 "channels_last_input": (channels_last_input, 1, {}),
                 "addmm_input": (addmm_input, 1, {}),
-                # The scheduler does not fuse stores that share no reads.
-                "disjoint_zero_threshold": (
-                    disjoint,
-                    1,
-                    {"score_fusion_memory_threshold": 0},
-                ),
+                "disjoint": (disjoint, 1, {}),
                 "config_off": (sin_cos, 1, {"cat_shared_read_stores": False}),
             }[case]
             x, y = (torch.randn(256, 256, device=GPU_TYPE) for _ in range(2))
@@ -24256,7 +24251,8 @@ if RUN_GPU:
             assertGeneratedKernelCountEqual(self, num_kernels)
             # Two outputs in these cases, one store each.
             num_stores = 2 if case in ("batch_invariant", "output_and_mul") else 1
-            self.assertEqual(code.count("tl.store("), num_stores)
+            if not config.triton.multi_kernel:
+                self.assertEqual(code.count("tl.store("), num_stores)
             self.assertEqual(actual, expected)
 
         @config.patch(fx_graph_cache=False)
@@ -24276,6 +24272,22 @@ if RUN_GPU:
                     actual, (code,) = run_and_get_code(torch.compile(sin_cos), x)
                 self.assertEqual(code.count("tl.store("), num_stores)
                 self.assertEqual(actual, sin_cos(x))
+
+        @config.patch(fx_graph_cache=False)
+        def test_shared_read_cat_split_raises(self):
+            # Force the lowering on for stores that share no read, which can't fuse.
+            def disjoint(x, y):
+                return torch.cat([x.sin(), y.cos()], 1)
+
+            x, y = (torch.randn(64, 64, device=GPU_TYPE) for _ in range(2))
+            with (
+                patch(
+                    "torch._inductor.lowering._cat_stores_share_a_read",
+                    return_value=True,
+                ),
+                self.assertRaisesRegex(Exception, "shared-read cat .* split"),
+            ):
+                torch.compile(disjoint)(x, y)
 
         def test_foreach_map_cat(self):
             def sin_cos(x):

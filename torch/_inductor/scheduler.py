@@ -8009,7 +8009,10 @@ class Scheduler:
             )
             if len(kernels) > 1:
                 counters["inductor"]["shared_read_cat_split"] += 1
-                fusion_log.debug("shared-read cat %s split: %s", buf, kernels)
+                message = f"shared-read cat {buf.get_name()} split into {kernels}"
+                if config.test_configs.raise_on_split_shared_read_cat:
+                    raise RuntimeError(message)
+                fusion_log.debug(message)
 
     def fuse_nodes(self, nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
         """
@@ -10308,6 +10311,7 @@ class Scheduler:
     ) -> bool:
         """
         Return true if fusing the two nodes can potentially increasing peak memory.
+        See also Note [Shared-read cat lowering] in lowering.py.
 
         The implementation is more like a heuristic since we don't really know if we are at peak
         or not when trying to fuse these two nodes. The order of nodes may change later which makes the

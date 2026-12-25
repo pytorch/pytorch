@@ -2665,8 +2665,8 @@ def cat(inputs, dim=0):
 
     from .graph import GraphLowering
 
-    # A _foreach_map subgraph can't register the buffer ConcatKernel stores to, and
-    # V.current_node is the outer _foreach_map node there.
+    # A subgraph inlined into one kernel (foreach_map, flex attention's score_mod) can't
+    # register the buffer ConcatKernel stores to, and V.current_node is the outer node.
     if not isinstance(V.graph, GraphLowering):
         return pointwise_cat(inputs, dim)
 
@@ -2817,7 +2817,6 @@ def cat(inputs, dim=0):
                 and not recombined
                 and len(inputs) <= config.max_fusion_size
                 and _cat_realized_by_all_users(cat_node)
-                and _cat_stores_share_a_read(inputs)
                 and (
                     max_buffers is None
                     or len(OrderedSet().union(*(x.get_read_names() for x in inputs)))
@@ -2832,6 +2831,8 @@ def cat(inputs, dim=0):
                         _is_channels_last_fx_arg(arg) for arg in cat_node.args[0]
                     )
                 )
+                # Last: it traces every input.
+                and _cat_stores_share_a_read(inputs)
             )
 
         horizontal_fuse_cat = (
@@ -2902,7 +2903,8 @@ def _cat_realized_by_all_users(node: torch.fx.Node) -> bool:
 # stores left to fuse. So `_cat_stores_share_a_read` accepts only inputs that the
 # scheduler's horizontal fusion takes without a cost decision: same size, one full-size
 # read in common, and either
-#   - the same reads in every input, so equal loops and no buffer only one input reads, or
+#   - the same reads in every input, so no buffer only one input reads, and equal loops
+#     once config.loop_ordering_after_fusion reorders them, or
 #   - loops in memory order, and no read larger than the input.
 # `Scheduler.count_split_shared_read_cats` counts the cats where it still split them.
 def _cat_stores_share_a_read(inputs: list[TensorBox]) -> bool:
@@ -2914,7 +2916,7 @@ def _cat_stores_share_a_read(inputs: list[TensorBox]) -> bool:
         a, b = x.chunk(2); cat([a + 1, b * 2])  False  x is read at different offsets
         cat([x * s, y * s]), s of shape [F]     False  s is broadcast
         cat([x + y[idx], x * 2])                False  y is read through an index
-        cat([x.t().sin(), x.t().cos()])         True   same reads
+        cat([x.t().sin(), x.t().cos()])         True   same reads, with loop reordering
         cat([x.t() + y, x.t().cos()])           False  x.t() is not in memory order
     """
     size = inputs[0].get_size()
@@ -2951,7 +2953,7 @@ def _cat_stores_share_a_read(inputs: list[TensorBox]) -> bool:
     if not same_reads and not all(is_simple_read(dep) for dep in memory_reads):
         return False
 
-    # The scheduler refuses 0 shared bytes even when the threshold is 0.
+    # Without config.aggressive_fusion, the scheduler refuses 0 shared bytes too.
     min_shared_bytes = max(1, config.score_fusion_memory_threshold)
     return any(
         sizevars.statically_known_equals(dep.get_numel(), numel)

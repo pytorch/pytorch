@@ -1349,7 +1349,8 @@ force_pointwise_cat = False
 cat_fuse_computed_input_copies = False
 
 # Lower a cat whose inputs share a read to one store per input, fused into one kernel,
-# when every user needs the cat in memory. See Note [Shared-read cat lowering].
+# when every user needs the cat in memory. Permuted reads (RoPE) also need
+# loop_ordering_after_fusion. See Note [Shared-read cat lowering].
 cat_shared_read_stores = (
     os.environ.get("TORCHINDUCTOR_CAT_SHARED_READ_STORES", "1") == "1"
 )
@@ -3969,6 +3970,10 @@ class test_configs:
     strict_flexible_layout_strides = (
         os.environ.get("TORCHINDUCTOR_STRICT_FLEXIBLE_LAYOUT_STRIDES", "0") == "1"
     )
+
+    # Raise when the scheduler splits a cat whose stores lowering expected to fuse; see
+    # Note [Shared-read cat lowering] in lowering.py. On in inductor tests.
+    raise_on_split_shared_read_cat: bool = False
 
     # Force custom op autotuning choice selection:
     # - None: normal autotuning (default)
