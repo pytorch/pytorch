@@ -34,7 +34,14 @@ from .graph_capture_wrappers import (
     fn_prepped_for_autograd,
     handle_effect_tokens_fn,
 )
-from .schemas import AOTConfig, FxValue, SubclassMeta, TraceFn, ViewAndMutationMeta
+from .schemas import (
+    AOTConfig,
+    FxValue,
+    MutationType,
+    SubclassMeta,
+    TraceFn,
+    ViewAndMutationMeta,
+)
 from .streams import (
     assign_backward_streams,
     assign_epilogue_copy_streams,
@@ -367,16 +374,36 @@ def aot_dispatch_base_graph(
     if aot_config.is_export and mod_when_exporting_non_strict is not None:
         # We update metadata to consider any assigned buffers as buffer mutations.
         i = len(dict(mod_when_exporting_non_strict.named_parameters()))
+        mutated_buffers = False
         for name, _ in mod_when_exporting_non_strict.named_buffers():
             if name in assigned_buffers and not fw_metadata.input_info[i].mutates_data:
                 fw_metadata.input_info[i] = dataclasses.replace(
-                    fw_metadata.input_info[i], mutates_data=True
+                    fw_metadata.input_info[i],
+                    mutates_data=True,
+                    keep_input_mutations=False,
                 )
-                fw_metadata.num_mutated_inp_runtime_indices += 1
+                mutated_buffers = True
             i += 1
+        if mutated_buffers:
+            fw_metadata.mutated_inp_runtime_indices = [
+                idx
+                for idx, m in enumerate(fw_metadata.input_info)
+                if m.mutation_type == MutationType.MUTATED_OUT_GRAPH
+            ]
+            fw_metadata.num_mutated_inp_runtime_indices = len(
+                fw_metadata.mutated_inp_runtime_indices
+            )
+            fw_metadata.num_forward_returns = (
+                fw_metadata.num_mutated_inp_runtime_indices
+                + fw_metadata.num_outputs
+                + fw_metadata.num_intermediate_bases
+            )
+            fw_metadata.num_forward = (
+                fw_metadata.num_forward_returns + fw_metadata.num_outputs_rng_offset
+            )
 
         # We add nodes corresponding to buffer assignments as output nodes in the graph.
-        add_nodes = []
+        add_nodes: list[torch.fx.Node] = []
         output_node = list(fw_module.graph.nodes)[-1]
         for name in assigned_buffers.values():
             for node in fw_module.graph.nodes:
@@ -384,6 +411,9 @@ def aot_dispatch_base_graph(
                     add_nodes.append(node)
                     node.users[output_node] = None
         output_node.args = ((*add_nodes, *output_node.args[0]),)
+        if add_nodes:
+            output_node.meta.pop("desc", None)
+            output_node.meta.pop("output_stack_traces", None)
 
     # As long as we opted to remove input mutations, then
     # there should be *NO* mutating ops in the graph at this point.
