@@ -74,7 +74,6 @@ Nightly:
   - google-pytorch/torch_tpu
   - aws-neuron/private-torch-neuronx
   - versi379/pytorch-tccl-ci
-  - Ascend/pytorch
   - pytorch/crcr-test
 
 Release:
