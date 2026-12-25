@@ -778,19 +778,22 @@ class DictTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(compiled(x, float("nan")), x)
         self.assertEqual(counter.frame_count, 1)
 
-    def test_cyclic_list_key(self):
+    def test_unhashable_nan_and_cyclic_list_keys(self):
         def fn(x, key):
             try:
                 return x + (key in {})
             except TypeError:
                 return x + 1
 
-        key = []
-        key.append(key)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
         x = torch.ones(1)
-        self.assertEqual(
-            torch.compile(fn, backend="eager", fullgraph=True)(x, key), x + 1
-        )
+        for key in [[float("nan")] for _ in range(3)]:
+            self.assertEqual(compiled(x, key), x + 1)
+        self.assertEqual(counter.frame_count, 1)
+        cycle = []
+        cycle.append(cycle)
+        self.assertEqual(compiled(x, cycle), x + 1)
 
     @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
     @parametrize("operation", ["contains", "get", "pop", "setitem", "delitem"])
