@@ -24,15 +24,18 @@ if TYPE_CHECKING:
 
 
 __all__ = [
+    "FwIn",
     "FwOut",
     "BwIn",
     "BwOut",
     "SegmentNotInLayoutError",
     "SegmentSlice",
     "SegmentLayout",
+    "ForwardInputLayout",
     "ForwardOutputLayout",
     "BackwardInputLayout",
     "BackwardOutputLayout",
+    "compiled_fw_in_layout",
     "compiled_fw_out_layout",
     "runtime_fw_out_layout",
     "raw_returns_layout",
@@ -44,6 +47,22 @@ __all__ = [
 
 S = TypeVar("S", bound=Enum)
 T = TypeVar("T")
+
+
+class FwIn(Enum):
+    """Canonical compiled forward input segments in wire order.
+
+    Declaration order is the enforced canonical order for ``ForwardInputLayout``:
+    - ``FW_TOKENS``: lifted forward side-effect tokens.
+    - ``PRIMALS``: forward model inputs (unwrapped under tensor subclasses).
+    - ``GRAPHSAFE_RNG``: cloned per-call generator states for graphsafe RNG ops.
+    - ``RNG_SEED_OFFSET``: functionalized ``(seed, offset)`` pair (0 or 2 elements).
+    """
+
+    FW_TOKENS = "fw_tokens"
+    PRIMALS = "primals"
+    GRAPHSAFE_RNG = "graphsafe_rng"
+    RNG_SEED_OFFSET = "rng_seed_offset"
 
 
 class FwOut(Enum):
@@ -380,6 +399,24 @@ class SegmentLayout(Generic[S]):
         return f"{type(self).__name__}({parts})"
 
 
+class ForwardInputLayout(SegmentLayout[FwIn]):
+    """Typed ``SegmentLayout`` for compiled forward graph inputs (``FwIn``)."""
+
+    _enum_cls = FwIn
+
+    def fw_tokens(self) -> SegmentSlice[FwIn]:
+        return self[FwIn.FW_TOKENS]
+
+    def primals(self) -> SegmentSlice[FwIn]:
+        return self[FwIn.PRIMALS]
+
+    def graphsafe_rng(self) -> SegmentSlice[FwIn]:
+        return self[FwIn.GRAPHSAFE_RNG]
+
+    def rng_seed_offset(self) -> SegmentSlice[FwIn]:
+        return self[FwIn.RNG_SEED_OFFSET]
+
+
 class ForwardOutputLayout(SegmentLayout[FwOut]):
     """Typed ``SegmentLayout`` for forward graph and wrapper outputs (``FwOut``)."""
 
@@ -566,6 +603,34 @@ def _inner_raw_return_counts(
 
 def _rng_offset_count(meta: ViewAndMutationMeta) -> int:
     return meta.num_outputs_rng_offset if meta.is_rng_op_functionalized else 0
+
+
+def compiled_fw_in_layout(
+    fw_metadata: ViewAndMutationMeta,
+    maybe_subclass_meta: SubclassMeta | None = None,
+    *,
+    include_graphsafe_rng: bool,
+) -> ForwardInputLayout:
+    """Layout of the compiled (inner) forward FX graph's inputs.
+
+    Uses unwrapped ``inner_meta.input_info`` counts for ``PRIMALS`` when
+    ``maybe_subclass_meta`` is provided. Set ``include_graphsafe_rng=True`` for
+    training forward graphs (which may append graphsafe RNG state inputs) and
+    ``False`` for inference graphs.
+    """
+    inner_meta = (
+        fw_metadata if maybe_subclass_meta is None else maybe_subclass_meta.fw_metadata
+    )
+    segs: list[tuple[FwIn, int]] = [
+        (FwIn.FW_TOKENS, len(fw_metadata.tokens)),
+        (FwIn.PRIMALS, len(inner_meta.input_info)),
+    ]
+    if include_graphsafe_rng:
+        segs.append((FwIn.GRAPHSAFE_RNG, fw_metadata.num_graphsafe_rng_states))
+    segs.append(
+        (FwIn.RNG_SEED_OFFSET, 2 if fw_metadata.is_rng_op_functionalized else 0)
+    )
+    return ForwardInputLayout(segs)
 
 
 def compiled_fw_out_layout(
