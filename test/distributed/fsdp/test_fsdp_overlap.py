@@ -246,23 +246,25 @@ class TestForwardOverlapWorldSizeOne(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_forward_overlap(self, device):
-        device_type = torch.device(device).type
-        if not hasattr(torch.get_device_module(device_type), "_sleep"):
-            self.skipTest(f"{device_type} does not support device sleep")
-        self._dist_train(device_type)
+        self._dist_train(torch.device(device).type)
 
 
 class TestForwardOverlapWorldSizeTwo(TestForwardOverlapWorldSizeOne):
+    # Device parametrization only discovers tests defined directly on the class.
+    test_forward_overlap = TestForwardOverlapWorldSizeOne.test_forward_overlap
+
     @property
     def world_size(self):
         return 2
 
 
+# HPU lacks the device sleep API used to simulate compute and communication.
 instantiate_device_type_tests(
-    TestForwardOverlapWorldSizeOne,
-    globals(),
-    except_for=["cpu"],
-    allow_xpu=True,
+    TestForwardOverlapWorldSizeOne, globals(), except_for=("cpu", "hpu"), allow_xpu=True
 )
+instantiate_device_type_tests(
+    TestForwardOverlapWorldSizeTwo, globals(), except_for=("cpu", "hpu"), allow_xpu=True
+)
+
 if __name__ == "__main__":
     run_tests()
