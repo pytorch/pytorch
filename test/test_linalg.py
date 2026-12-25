@@ -12693,6 +12693,9 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
     @skipCUDAIfRocm
     @dtypes(torch.bfloat16, torch.half)
     def test_baddbmm_out_distinct_c_and_d_is_selected(self, device, dtype):
+        if os.getenv("DISABLE_ADDMM_CUDA_LT") == "1":
+            self.skipTest("DISABLE_ADDMM_CUDA_LT keeps baddbmm off the Lt path")
+
         from torch.profiler import profile, ProfilerActivity
 
         b, m, n, k = 16, 128, 192, 64

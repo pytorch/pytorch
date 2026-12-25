@@ -1409,7 +1409,9 @@ Tensor& _baddbmm_out_dtype_cuda(const Tensor& self, const Tensor& batch1, const 
 
   // Check self's shape for every beta: baddbmm_out_cuda_impl reads self only
   // when beta != 0.
-  expand_size(self, out.sizes(), "baddbmm");
+  TORCH_CHECK(
+      at::is_expandable_to(self.sizes(), out.sizes()),
+      "baddbmm: self of shape ", self.sizes(), " is not expandable to ", out.sizes());
   // Pass `self` directly, as _addmm_dtype_out_cuda does: same-dtype fp16/bf16
   // calls can use the distinct-C/D cuBLASLt path, and mixed-dtype calls copy
   // self into out inside baddbmm_out_cuda_impl.

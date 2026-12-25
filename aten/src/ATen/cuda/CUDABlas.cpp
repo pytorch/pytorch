@@ -1323,7 +1323,7 @@ bool bgemm_with_distinct_c_and_d(
   TORCH_INTERNAL_ASSERT(
       c_in != nullptr && d_out != nullptr,
       "bgemm_with_distinct_c_and_d requires non-null C and D pointers");
-  if (m <= 0 || m > INT_MAX || n <= 0 || n > INT_MAX || k <= 0 || k > INT_MAX ||
+  if (m <= 1 || m > INT_MAX || n <= 1 || n > INT_MAX || k <= 1 || k > INT_MAX ||
       lda <= 0 || lda > INT_MAX || ldb <= 0 || ldb > INT_MAX ||
       ld_c < m || ld_c > INT_MAX || ld_d < m || ld_d > INT_MAX ||
       num_batches <= 0 || num_batches > INT_MAX) {
