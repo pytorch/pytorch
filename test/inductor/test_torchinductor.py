@@ -23218,6 +23218,28 @@ if RUN_GPU or HAS_MPS:
                 self.common(fn, (x,), check_lowp=False)
 
         @requires_cuda_and_triton
+        def test_signbit_copysign_negative_zero_cuda(self):
+            def fn(x, y):
+                return torch.signbit(torch.copysign(x, y))
+
+            dtypes = [torch.float16, torch.float32, torch.float64]
+            if PLATFORM_SUPPORTS_BF16:
+                dtypes.append(torch.bfloat16)
+
+            for dtype in dtypes:
+                x = torch.tensor(
+                    [[0.0, 0.0, -0.0, 1.0], [-1.0, 0.0, 2.5, -2.5]],
+                    device=self.device,
+                    dtype=dtype,
+                )
+                y = torch.tensor(
+                    [[-1.0, 1.0, -1.0, -1.0], [1.0, -0.0, 1.0, -1.0]],
+                    device=self.device,
+                    dtype=dtype,
+                )
+                self.common(fn, (x, y), check_lowp=False)
+
+        @requires_cuda_and_triton
         def test_modified_bessel_i_inf_matches_eager(self):
             ops = (
                 ("i0", torch.special.i0),
@@ -25285,6 +25307,24 @@ if RUN_GPU:
             result, code = run_and_get_code(torch.compile(fn), inp)
             self.assertIn("0x80000000", code[0])
             torch.testing.assert_close(result, fn(inp))
+
+        def test_signbit_dtype_equality_codegen(self):
+            def fn(x, y):
+                return torch.signbit(torch.copysign(x, y))
+
+            x = torch.tensor(
+                [0.0, -0.0, 1.0, -1.0], dtype=torch.float32, device=GPU_TYPE
+            )
+            y = torch.tensor(
+                [-1.0, 1.0, -1.0, 1.0], dtype=torch.float32, device=GPU_TYPE
+            )
+
+            result, code = run_and_get_code(torch.compile(fn, fullgraph=True), x, y)
+            self.assertEqual(result, fn(x, y))
+            self.assertIn(".dtype == tl.float32", code[0])
+            self.assertIn(".dtype == tl.float64", code[0])
+            self.assertNotIn(".dtype is tl.float32", code[0])
+            self.assertNotIn(".dtype is tl.float64", code[0])
 
         @torch._inductor.config.patch(
             {"triton.tile_reductions": True, "triton.coalesce_tiling_analysis": False}
