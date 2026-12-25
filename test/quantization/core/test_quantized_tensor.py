@@ -16,7 +16,6 @@ from torch.testing._internal.common_utils import (
     TemporaryFileName,
     TestCase,
 )
-from torch.testing._internal.common_cuda import TEST_CUDA
 import torch.testing._internal.hypothesis_utils as hu
 from torch.testing._internal.common_quantization import get_supported_device_types
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
@@ -143,6 +142,7 @@ def _compress_uniform_simplified(X, bit_rate, xmin, xmax, fp16_scale_bias=True):
     loss = np.sqrt(loss)
 
     return Xq, loss
+
 
 
 
@@ -305,58 +305,6 @@ class TestQuantizedTensor(TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Quantized copy only works with contiguous and NHWC Tensors"):
                     qt1[:, 0] = t2[:, 0]
 
-    def test_qtensor_float_assignment(self):
-        # Scalar Tensor
-        # item
-        scale = 1.0
-        zero_point = 2
-        devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
-        for device in devices:
-            r = torch.ones(1, dtype=torch.float).to(device=device)
-            for dtype in [torch.qint8, torch.quint8, torch.qint32]:
-                qr = torch.quantize_per_tensor(r, scale, zero_point, dtype=dtype)
-                self.assertEqual(qr.item(), 1)
-                self.assertEqual(qr[0].item(), 1)
-                # assignment
-                self.assertTrue(qr[0].is_quantized)
-                qr[0] = torch.Tensor([11.3]).to(device=device)  # float assignment
-                self.assertEqual(qr.item(), 11)
-                x = torch.ones(1, dtype=torch.float).to(device=device) * 15.3
-                # Copying from a float Tensor
-                qr[:] = x
-                self.assertEqual(qr.item(), 15)
-
-                dtype_msg = str(dtype) + ", "
-                if device == "cuda":
-                    self.assertEqual(' '.join(str(qr).split()),
-                                     "tensor([15.], device='" + str(qr.device) + "', size=(1,), dtype=" + dtype_msg +
-                                     "quantization_scheme=torch.per_tensor_affine, " +
-                                     "scale=1.0, zero_point=2)")
-                else:
-                    self.assertEqual(' '.join(str(qr).split()),
-                                     "tensor([15.], size=(1,), dtype=" + dtype_msg +
-                                     "quantization_scheme=torch.per_tensor_affine, " +
-                                     "scale=1.0, zero_point=2)")
-
-    def test_qtensor_quant_dequant(self):
-        scale = 0.02
-        zero_point = 2
-        for device in get_supported_device_types():
-            r = torch.rand(3, 2, 4, 5, dtype=torch.float, device=device) * 4 - 2
-            for memory_format in [torch.contiguous_format, torch.channels_last]:
-                r = r.contiguous(memory_format=memory_format)
-                for dtype in [torch.qint8, torch.quint8, torch.qint32]:
-                    qr = torch.quantize_per_tensor(r, scale, zero_point, dtype)
-                    rqr = qr.dequantize()
-                    self.assertTrue(np.allclose(r.cpu().numpy(), rqr.cpu().numpy(), atol=2 / scale))
-        # Also check 5D tensors work.
-        for device in get_supported_device_types():
-            r = torch.rand(3, 2, 4, 5, 6, dtype=torch.float, device=device) * 4 - 2
-            for dtype in [torch.qint8, torch.quint8, torch.qint32]:
-                qr = torch.quantize_per_tensor(r, scale, zero_point, dtype)
-                rqr = qr.dequantize()
-                self.assertTrue(np.allclose(r.cpu().numpy(), rqr.cpu().numpy(), atol=2 / scale))
-
     # legacy constructor/new doesn't support qtensors
     def test_qtensor_legacy_new_failure(self):
         r = torch.rand(3, 2, dtype=torch.float) * 4 - 2
@@ -369,35 +317,6 @@ class TestQuantizedTensor(TestCase):
         self.assertRaises(RuntimeError, lambda: qr.new(torch.Size([2, 3])))
         self.assertRaises(RuntimeError, lambda: qr.new([6]))
 
-    def test_qtensor_creation(self):
-        scale = 0.5
-        zero_point = 10
-        numel = 10
-        for device in get_supported_device_types():
-            q = torch._empty_affine_quantized([numel], scale=scale, zero_point=zero_point,
-                                              device=device, dtype=torch.quint8)
-            self.assertEqual(scale, q.q_scale())
-            self.assertEqual(zero_point, q.q_zero_point())
-
-            # create Tensor from uint8_t Tensor, scale and zero_point
-            int_tensor = torch.randint(0, 100, size=(10,), device=device, dtype=torch.uint8)
-            q = torch._make_per_tensor_quantized_tensor(int_tensor, scale, zero_point)
-            self.assertEqual(int_tensor, q.int_repr())
-            self.assertEqual(scale, q.q_scale())
-            self.assertEqual(zero_point, q.q_zero_point())
-
-            # create via empty_like
-            q = torch._empty_affine_quantized([numel], scale=scale, zero_point=zero_point,
-                                              device=device, dtype=torch.quint8)
-            q_el = torch.empty_like(q)
-            self.assertEqual(q.q_scale(), q_el.q_scale())
-            self.assertEqual(q.q_zero_point(), q_el.q_zero_point())
-            self.assertEqual(q.dtype, q_el.dtype)
-
-            # create via empty_like but change the dtype (currently not supported)
-            with self.assertRaises(RuntimeError):
-                torch.empty_like(q, dtype=torch.qint8)
-
     def test_qtensor_dtypes(self):
         r = torch.rand(3, 2, dtype=torch.float) * 4 - 2
         scale = 0.2
@@ -406,78 +325,6 @@ class TestQuantizedTensor(TestCase):
             qr = torch.quantize_per_tensor(r, scale, zero_point, dtype)
             rqr = qr.dequantize()
             self.assertTrue(np.allclose(r.numpy(), rqr.numpy(), atol=2 / scale))
-
-    @unittest.skipIf(not TEST_CUDA, "No gpu is available.")
-    def test_per_tensor_to_device(self):
-        dtypes = [
-            torch.quint8,
-            torch.qint8,
-            torch.qint32,
-        ]
-        device = torch.device('cuda')
-        for dtype in dtypes:
-            r = torch.rand(2, 2, dtype=torch.float) * 10
-            scale = torch.rand(2).abs().max().item()
-            zero_point = (torch.rand(2) * 10).round().to(torch.long).max().item()
-
-            qr = torch.quantize_per_tensor(r, scale, zero_point, dtype)
-            qr = qr.to(device)
-            qr_cuda = torch.quantize_per_tensor(r.to(device), scale, zero_point, dtype)
-            qr_cuda = qr_cuda.to('cpu')
-            self.assertEqual('cuda', qr.device.type)
-            self.assertEqual('cpu', qr_cuda.device.type)
-
-    @unittest.skipIf(not TEST_CUDA, "No gpu is available.")
-    def test_per_channel_to_device(self):
-        dtype_and_zero_types = [
-            (torch.quint8, torch.float),
-            (torch.qint8, torch.float),
-            #  (torch.qint32, torch.float) not supported for quantize_per_channel
-            (torch.quint8, torch.long),
-            (torch.qint8, torch.long),
-            (torch.qint32, torch.long),
-        ]
-        axis = 1
-        device = torch.device('cuda')
-        for dtype, zero_type in dtype_and_zero_types:
-            r = torch.rand(2, 2, dtype=torch.float) * 10
-            scales = torch.rand(2).abs()
-            zero_points = (torch.rand(2) * 10).round().to(zero_type)
-
-            dqr = torch.quantize_per_channel(r, scales, zero_points, axis, dtype)
-            dqr = dqr.to(device)
-            dqr_cuda = torch.quantize_per_channel(r.to(device), scales.to(
-                device), zero_points.to(device), axis, dtype)
-            dqr_cuda = dqr_cuda.to('cpu')
-
-            self.assertEqual('cuda', dqr.device.type)
-            self.assertEqual('cuda', dqr.q_per_channel_scales().device.type)
-            self.assertEqual('cuda', dqr.q_per_channel_zero_points().device.type)
-
-            self.assertEqual('cpu', dqr_cuda.device.type)
-            self.assertEqual('cpu', dqr_cuda.q_per_channel_scales().device.type)
-            self.assertEqual('cpu', dqr_cuda.q_per_channel_zero_points().device.type)
-
-    @unittest.skipIf(not torch.cuda.is_available(), 'CUDA is not available')
-    def test_compare_per_tensor_device_numerics(self):
-        dtypes = [
-            torch.quint8,
-            torch.qint8,
-            torch.qint32,
-        ]
-        device = torch.device('cuda')
-        for dtype in dtypes:
-            r = torch.rand(2, 2) * 10
-            r[0, 0] = 2.5
-            scale = torch.rand(2).abs().max().item()
-            zero_point = (torch.rand(2) * 10).round().to(torch.long).max().item()
-
-            qtr = torch.quantize_per_tensor(r, scale, zero_point, dtype)
-            dqtr = qtr.dequantize()
-            qtr_cuda = torch.quantize_per_tensor(r.to(device), scale, zero_point, dtype)
-            dqtr_cuda = qtr_cuda.dequantize()
-            self.assertEqual(qtr.int_repr(), qtr_cuda.int_repr())
-            self.assertTrue(np.allclose(dqtr, dqtr_cuda.cpu()))
 
     @unittest.skipIf(not torch.cuda.is_available(), 'CUDA is not available')
     def test_compare_per_channel_device_numerics(self):
@@ -703,28 +550,6 @@ class TestQuantizedTensor(TestCase):
                 # should work
                 qx.permute([1, 0])
 
-    def test_qtensor_per_channel_permute(self):
-        for device in get_supported_device_types():
-            r = torch.rand(20, 10, 2, 2, dtype=torch.float, device=device) * 4 - 2
-            dtype = torch.qint8
-            scales = torch.rand(10, device=device) * 0.02 + 0.01
-            zero_points = torch.round(torch.rand(10, device=device) * 2 - 1).to(torch.long)
-            qr = torch.quantize_per_channel(r, scales, zero_points, 1, dtype)
-
-            # we can't reorder the axis
-            with self.assertRaises(RuntimeError):
-                qr.transpose(0, 1)
-
-            # but we can change memory format
-            qlast = qr.contiguous(memory_format=torch.channels_last)
-            self.assertEqual(qr.stride(), sorted(qr.stride(), reverse=True))
-            self.assertNotEqual(qlast.stride(), sorted(qlast.stride(), reverse=True))
-            self.assertEqual(qr.int_repr(), qlast.int_repr())
-            self.assertEqual(scales.to(dtype=torch.float64), qlast.q_per_channel_scales())
-            self.assertEqual(zero_points, qlast.q_per_channel_zero_points())
-            self.assertEqual(1, qlast.q_per_channel_axis())
-            self.assertEqual(qlast.dequantize(), qr.dequantize())
-
     def test_qtensor_load_save(self):
         scale = 0.2
         zero_point = 10
@@ -809,148 +634,6 @@ class TestQuantizedTensor(TestCase):
         q = torch._make_per_tensor_quantized_tensor(q_int, scale=scale, zero_point=zero_point)
         qc = deepcopy(q)
         self.assertEqual(qc, q)
-
-    def test_clone(self):
-        numel = 10
-        scale = 0.5
-        zero_point = 10
-
-        options = itertools.product(
-            get_supported_device_types(),
-            [torch.qint8, torch.quint8, torch.qint32])
-
-        for device, dtype in options:
-            per_tensor_quantized = torch._empty_affine_quantized(
-                [numel], scale=scale, zero_point=zero_point,
-                device=device, dtype=dtype)
-            per_channel_quantized = torch._empty_per_channel_affine_quantized(
-                [numel],
-                scales=torch.tensor([scale] * numel, device=device),
-                zero_points=torch.tensor([zero_point] * numel, device=device),
-                axis=0,
-                device=device,
-                dtype=dtype
-            )
-            qtensors = [per_tensor_quantized, per_channel_quantized]
-
-            for q in qtensors:
-                q2 = q.clone()
-                # Check to make sure the scale and zero_point has been copied.
-                self.assertEqual(q, q2)
-
-    def test_qtensor_fill_per_tensor(self):
-        numel = 10
-        scale = 0.5
-        zero_point = 10
-
-        ones = torch.ones(numel).to(torch.float)
-
-        qtypes = [torch.qint8, torch.quint8, torch.qint32]
-        vals2fill = [-1, 1, 2**32]  # positive, negative, overflow
-
-        devices = get_supported_device_types()
-        for qtype, val2fill, device in itertools.product(qtypes, vals2fill, devices):
-            ones = ones.to(device)
-            q_filled = torch._empty_affine_quantized(
-                [numel], scale=scale, zero_point=zero_point, device=device,
-                dtype=qtype)
-            q_filled.fill_(val2fill)
-            # reference tensor for comparing q_filled
-            q_ref = torch.quantize_per_tensor(ones * val2fill, scale,
-                                              zero_point, qtype)
-            self.assertEqual(q_filled.int_repr(), q_ref.int_repr())
-            self.assertEqual(q_filled.dequantize(), q_ref.dequantize())
-            # Make sure the scale and zero_point don't change
-            self.assertEqual(q_filled.q_scale(), scale)
-            self.assertEqual(q_filled.q_zero_point(), zero_point)
-
-    # Adapted from test_qtensor_fill_per_tensor but for a NHWC tensor (requires 4D)
-    def test_qtensor_fill_per_tensor_nhwc(self):
-        dims = torch.randint(low=1, high=10, size=(4, )).tolist()
-        scale = 0.5
-        zero_point = 10
-
-        ones = torch.ones(dims).to(torch.float)
-
-        qtypes = [torch.qint8, torch.quint8, torch.qint32]
-        vals2fill = [-1, 1, 2**32]  # positive, negative, overflow
-        memory_formats = [torch.contiguous_format, torch.channels_last]
-        devices = get_supported_device_types()
-        for qtype, val2fill, memory_format, device in itertools.product(qtypes, vals2fill, memory_formats, devices):
-            q_filled = torch._empty_affine_quantized(
-                dims, scale=scale, zero_point=zero_point, device=device,
-                dtype=qtype, memory_format=memory_format)
-            q_filled.fill_(val2fill)
-            # reference tensor for comparing q_filled
-            q_ref = torch.quantize_per_tensor(ones * val2fill, scale,
-                                              zero_point, qtype)
-            self.assertEqual(q_filled.int_repr(), q_ref.int_repr())
-            self.assertEqual(q_filled.dequantize(), q_ref.dequantize())
-            # Make sure the scale and zero_point don't change
-            self.assertEqual(q_filled.q_scale(), scale)
-            self.assertEqual(q_filled.q_zero_point(), zero_point)
-
-    # adapted from test_qtensor_fill_per_tensor
-    def test_qtensor_fill_per_channel(self):
-        dims = [4, 5]
-        axis = 0
-        # adding a constant to avoid too small of a scale
-        scales = torch.rand(dims[axis], dtype=torch.float64) + 0.1
-        zero_points = torch.randint(low=0, high=10, size=(dims[axis], ))
-
-        ones = torch.ones(dims).to(torch.float)
-
-        qtypes = [torch.qint8, torch.quint8, torch.qint32]
-        vals2fill = [-1, 1, 2**32]  # positive, negative, overflow
-
-        devices = get_supported_device_types()
-        for qtype, val2fill, device in itertools.product(qtypes, vals2fill, devices):
-            scales = scales.to(device)
-            zero_points = zero_points.to(device)
-            ones = ones.to(device)
-            q_filled = torch._empty_per_channel_affine_quantized(
-                dims, scales=scales, zero_points=zero_points, device=device,
-                axis=axis, dtype=qtype)
-            q_filled.fill_(val2fill)
-            # reference tensor for comparing q_filled
-            q_ref = torch.quantize_per_channel(ones * val2fill, scales=scales,
-                                               zero_points=zero_points, axis=axis, dtype=qtype)
-            self.assertEqual(q_filled.int_repr(), q_ref.int_repr())
-            self.assertEqual(q_filled.dequantize(), q_ref.dequantize())
-            # Make sure the scale and zero_point don't change
-            self.assertEqual(q_filled.q_per_channel_scales(), scales)
-            self.assertEqual(q_filled.q_per_channel_zero_points(), zero_points)
-
-    # adapted from test_qtensor_fill_per_channel and test_qtensor_fill_per_tensor_nhwc
-    def test_qtensor_fill_per_channel_nhwc(self):
-        dims = torch.randint(low=1, high=10, size=(4, )).tolist()
-        axis = 0
-        # adding a constant to avoid too small of a scale
-        scales = torch.rand(dims[axis], dtype=torch.float64) + 0.1
-        zero_points = torch.randint(low=0, high=10, size=(dims[axis], ))
-
-        ones = torch.ones(dims).to(torch.float)
-
-        qtypes = [torch.qint8, torch.quint8, torch.qint32]
-        vals2fill = [-1, 1, 2**32]  # positive, negative, overflow
-        memory_formats = [torch.contiguous_format, torch.channels_last]
-        devices = get_supported_device_types()
-        for qtype, val2fill, memory_format, device in itertools.product(qtypes, vals2fill, memory_formats, devices):
-            scales = scales.to(device)
-            zero_points = zero_points.to(device)
-            ones = ones.to(device)
-            q_filled = torch._empty_per_channel_affine_quantized(
-                dims, scales=scales, zero_points=zero_points, device=device,
-                axis=axis, dtype=qtype, memory_format=memory_format)
-            q_filled.fill_(val2fill)
-            # reference tensor for comparing q_filled
-            q_ref = torch.quantize_per_channel(ones * val2fill, scales=scales,
-                                               zero_points=zero_points, axis=axis, dtype=qtype)
-            self.assertEqual(q_filled.int_repr(), q_ref.int_repr())
-            self.assertEqual(q_filled.dequantize(), q_ref.dequantize())
-            # Make sure the scale and zero_point don't change
-            self.assertEqual(q_filled.q_per_channel_scales(), scales)
-            self.assertEqual(q_filled.q_per_channel_zero_points(), zero_points)
 
     def test_qtensor_view(self):
         scale, zero_point, dtype = 1.0, 2, torch.uint8
@@ -1096,17 +779,6 @@ class TestQuantizedTensor(TestCase):
             self.assertEqual(qz.q_per_channel_axis(), 1)
             with self.assertRaisesRegex(RuntimeError, "Squeeze is only possible on non-axis dimension for Per-Channel"):
                 qz = qy.squeeze()
-
-    def test_repeat(self):
-        scale, zero_point, dtype = 1.0, 2, torch.uint8
-        for device in get_supported_device_types():
-            q_int = torch.randint(0, 100, [3], dtype=dtype, device=device)
-            q_int_repeat = q_int.repeat(4, 2)
-            q_ref = torch._make_per_tensor_quantized_tensor(q_int_repeat, scale=scale, zero_point=zero_point)
-
-            q = torch._make_per_tensor_quantized_tensor(q_int, scale=scale, zero_point=zero_point)
-            q_repeat = q.repeat(4, 2)
-            self.assertEqual(q_ref, q_repeat)
 
     def test_qscheme_pickle(self):
         f = Foo()
@@ -1632,6 +1304,315 @@ class TestQuantizedTensorDevice(TestCase):
 
     def test_qtensor_index_select(self, device):
         self._test_qtensor_index_select(device)
+
+    def test_qtensor_quant_dequant(self, device):
+        scale = 0.02
+        zero_point = 2
+        r = torch.rand(3, 2, 4, 5, dtype=torch.float, device=device) * 4 - 2
+        for memory_format in [torch.contiguous_format, torch.channels_last]:
+            r = r.contiguous(memory_format=memory_format)
+            for dtype in [torch.qint8, torch.quint8, torch.qint32]:
+                qr = torch.quantize_per_tensor(r, scale, zero_point, dtype)
+                rqr = qr.dequantize()
+                self.assertTrue(np.allclose(r.cpu().numpy(), rqr.cpu().numpy(), atol=2 / scale))
+        # Also check 5D tensors work.
+        r = torch.rand(3, 2, 4, 5, 6, dtype=torch.float, device=device) * 4 - 2
+        for dtype in [torch.qint8, torch.quint8, torch.qint32]:
+            qr = torch.quantize_per_tensor(r, scale, zero_point, dtype)
+            rqr = qr.dequantize()
+            self.assertTrue(np.allclose(r.cpu().numpy(), rqr.cpu().numpy(), atol=2 / scale))
+
+    def test_per_tensor_to_device(self, device):
+        dtypes = [
+            torch.quint8,
+            torch.qint8,
+            torch.qint32,
+        ]
+        device_type = torch.device(device).type
+        for dtype in dtypes:
+            r = torch.rand(2, 2, dtype=torch.float) * 10
+            scale = torch.rand(2).abs().max().item()
+            zero_point = (torch.rand(2) * 10).round().to(torch.long).max().item()
+
+            qr = torch.quantize_per_tensor(r, scale, zero_point, dtype)
+            qr = qr.to(device)
+            qr_cuda = torch.quantize_per_tensor(r.to(device), scale, zero_point, dtype)
+            qr_cuda = qr_cuda.to('cpu')
+            self.assertEqual(device_type, qr.device.type)
+            self.assertEqual('cpu', qr_cuda.device.type)
+
+    def test_compare_per_tensor_device_numerics(self, device):
+        dtypes = [
+            torch.quint8,
+            torch.qint8,
+            torch.qint32,
+        ]
+        for dtype in dtypes:
+            r = torch.rand(2, 2) * 10
+            r[0, 0] = 2.5
+            scale = torch.rand(2).abs().max().item()
+            zero_point = (torch.rand(2) * 10).round().to(torch.long).max().item()
+
+            qtr = torch.quantize_per_tensor(r, scale, zero_point, dtype)
+            dqtr = qtr.dequantize()
+            qtr_cuda = torch.quantize_per_tensor(r.to(device), scale, zero_point, dtype)
+            dqtr_cuda = qtr_cuda.dequantize()
+            self.assertEqual(qtr.int_repr(), qtr_cuda.int_repr())
+            self.assertTrue(np.allclose(dqtr, dqtr_cuda.cpu()))
+
+    def test_qtensor_per_channel_permute(self, device):
+        r = torch.rand(20, 10, 2, 2, dtype=torch.float, device=device) * 4 - 2
+        dtype = torch.qint8
+        scales = torch.rand(10, device=device) * 0.02 + 0.01
+        zero_points = torch.round(torch.rand(10, device=device) * 2 - 1).to(torch.long)
+        qr = torch.quantize_per_channel(r, scales, zero_points, 1, dtype)
+
+        # we can't reorder the axis
+        with self.assertRaises(RuntimeError):
+            qr.transpose(0, 1)
+
+        # but we can change memory format
+        qlast = qr.contiguous(memory_format=torch.channels_last)
+        self.assertEqual(qr.stride(), sorted(qr.stride(), reverse=True))
+        self.assertNotEqual(qlast.stride(), sorted(qlast.stride(), reverse=True))
+        self.assertEqual(qr.int_repr(), qlast.int_repr())
+        self.assertEqual(scales.to(dtype=torch.float64), qlast.q_per_channel_scales())
+        self.assertEqual(zero_points, qlast.q_per_channel_zero_points())
+        self.assertEqual(1, qlast.q_per_channel_axis())
+        self.assertEqual(qlast.dequantize(), qr.dequantize())
+
+    def test_clone(self, device):
+        numel = 10
+        scale = 0.5
+        zero_point = 10
+
+        for dtype in [torch.qint8, torch.quint8, torch.qint32]:
+            per_tensor_quantized = torch._empty_affine_quantized(
+                [numel], scale=scale, zero_point=zero_point,
+                device=device, dtype=dtype)
+            per_channel_quantized = torch._empty_per_channel_affine_quantized(
+                [numel],
+                scales=torch.tensor([scale] * numel, device=device),
+                zero_points=torch.tensor([zero_point] * numel, device=device),
+                axis=0,
+                device=device,
+                dtype=dtype
+            )
+            qtensors = [per_tensor_quantized, per_channel_quantized]
+
+            for q in qtensors:
+                q2 = q.clone()
+                # Check to make sure the scale and zero_point has been copied.
+                self.assertEqual(q, q2)
+
+    def test_qtensor_fill_per_tensor(self, device):
+        numel = 10
+        scale = 0.5
+        zero_point = 10
+
+        ones = torch.ones(numel).to(torch.float)
+
+        qtypes = [torch.qint8, torch.quint8, torch.qint32]
+        vals2fill = [-1, 1, 2**32]  # positive, negative, overflow
+
+        for qtype, val2fill in itertools.product(qtypes, vals2fill):
+            ones = ones.to(device)
+            q_filled = torch._empty_affine_quantized(
+                [numel], scale=scale, zero_point=zero_point, device=device,
+                dtype=qtype)
+            q_filled.fill_(val2fill)
+            # reference tensor for comparing q_filled
+            q_ref = torch.quantize_per_tensor(ones * val2fill, scale,
+                                              zero_point, qtype)
+            self.assertEqual(q_filled.int_repr(), q_ref.int_repr())
+            self.assertEqual(q_filled.dequantize(), q_ref.dequantize())
+            # Make sure the scale and zero_point don't change
+            self.assertEqual(q_filled.q_scale(), scale)
+            self.assertEqual(q_filled.q_zero_point(), zero_point)
+
+    def test_repeat(self, device):
+        scale, zero_point, dtype = 1.0, 2, torch.uint8
+        q_int = torch.randint(0, 100, [3], dtype=dtype, device=device)
+        q_int_repeat = q_int.repeat(4, 2)
+        q_ref = torch._make_per_tensor_quantized_tensor(q_int_repeat, scale=scale, zero_point=zero_point)
+
+        q = torch._make_per_tensor_quantized_tensor(q_int, scale=scale, zero_point=zero_point)
+        q_repeat = q.repeat(4, 2)
+        self.assertEqual(q_ref, q_repeat)
+
+    def test_qtensor_float_assignment(self, device):
+        # Scalar Tensor
+        # item
+        scale = 1.0
+        zero_point = 2
+        r = torch.ones(1, dtype=torch.float).to(device=device)
+        for dtype in [torch.qint8, torch.quint8, torch.qint32]:
+            qr = torch.quantize_per_tensor(r, scale, zero_point, dtype=dtype)
+            self.assertEqual(qr.item(), 1)
+            self.assertEqual(qr[0].item(), 1)
+            # assignment
+            self.assertTrue(qr[0].is_quantized)
+            qr[0] = torch.Tensor([11.3]).to(device=device)  # float assignment
+            self.assertEqual(qr.item(), 11)
+            x = torch.ones(1, dtype=torch.float).to(device=device) * 15.3
+            # Copying from a float Tensor
+            qr[:] = x
+            self.assertEqual(qr.item(), 15)
+
+            dtype_msg = str(dtype) + ", "
+            if torch.device(device).type != "cpu":
+                self.assertEqual(' '.join(str(qr).split()),
+                                 "tensor([15.], device='" + str(qr.device) + "', size=(1,), dtype=" + dtype_msg +
+                                 "quantization_scheme=torch.per_tensor_affine, " +
+                                 "scale=1.0, zero_point=2)")
+            else:
+                self.assertEqual(' '.join(str(qr).split()),
+                                 "tensor([15.], size=(1,), dtype=" + dtype_msg +
+                                 "quantization_scheme=torch.per_tensor_affine, " +
+                                 "scale=1.0, zero_point=2)")
+
+    def test_qtensor_creation(self, device):
+        scale = 0.5
+        zero_point = 10
+        numel = 10
+        q = torch._empty_affine_quantized([numel], scale=scale, zero_point=zero_point,
+                                          device=device, dtype=torch.quint8)
+        self.assertEqual(scale, q.q_scale())
+        self.assertEqual(zero_point, q.q_zero_point())
+
+        # create Tensor from uint8_t Tensor, scale and zero_point
+        int_tensor = torch.randint(0, 100, size=(10,), device=device, dtype=torch.uint8)
+        q = torch._make_per_tensor_quantized_tensor(int_tensor, scale, zero_point)
+        self.assertEqual(int_tensor, q.int_repr())
+        self.assertEqual(scale, q.q_scale())
+        self.assertEqual(zero_point, q.q_zero_point())
+
+        # create via empty_like
+        q = torch._empty_affine_quantized([numel], scale=scale, zero_point=zero_point,
+                                          device=device, dtype=torch.quint8)
+        q_el = torch.empty_like(q)
+        self.assertEqual(q.q_scale(), q_el.q_scale())
+        self.assertEqual(q.q_zero_point(), q_el.q_zero_point())
+        self.assertEqual(q.dtype, q_el.dtype)
+
+        # create via empty_like but change the dtype (currently not supported)
+        with self.assertRaises(RuntimeError):
+            torch.empty_like(q, dtype=torch.qint8)
+
+    def test_per_channel_to_device(self, device):
+        dtype_and_zero_types = [
+            (torch.quint8, torch.float),
+            (torch.qint8, torch.float),
+            #  (torch.qint32, torch.float) not supported for quantize_per_channel
+            (torch.quint8, torch.long),
+            (torch.qint8, torch.long),
+            (torch.qint32, torch.long),
+        ]
+        axis = 1
+        device_type = torch.device(device).type
+        for dtype, zero_type in dtype_and_zero_types:
+            r = torch.rand(2, 2, dtype=torch.float) * 10
+            scales = torch.rand(2).abs()
+            zero_points = (torch.rand(2) * 10).round().to(zero_type)
+
+            dqr = torch.quantize_per_channel(r, scales, zero_points, axis, dtype)
+            dqr = dqr.to(device)
+            dqr_cuda = torch.quantize_per_channel(r.to(device), scales.to(
+                device), zero_points.to(device), axis, dtype)
+            dqr_cuda = dqr_cuda.to('cpu')
+
+            self.assertEqual(device_type, dqr.device.type)
+            self.assertEqual(device_type, dqr.q_per_channel_scales().device.type)
+            self.assertEqual(device_type, dqr.q_per_channel_zero_points().device.type)
+
+            self.assertEqual('cpu', dqr_cuda.device.type)
+            self.assertEqual('cpu', dqr_cuda.q_per_channel_scales().device.type)
+            self.assertEqual('cpu', dqr_cuda.q_per_channel_zero_points().device.type)
+
+    # Adapted from test_qtensor_fill_per_tensor but for a NHWC tensor (requires 4D)
+    def test_qtensor_fill_per_tensor_nhwc(self, device):
+        dims = torch.randint(low=1, high=10, size=(4, )).tolist()
+        scale = 0.5
+        zero_point = 10
+
+        ones = torch.ones(dims).to(torch.float)
+
+        qtypes = [torch.qint8, torch.quint8, torch.qint32]
+        vals2fill = [-1, 1, 2**32]  # positive, negative, overflow
+        memory_formats = [torch.contiguous_format, torch.channels_last]
+        for qtype, val2fill, memory_format in itertools.product(qtypes, vals2fill, memory_formats):
+            q_filled = torch._empty_affine_quantized(
+                dims, scale=scale, zero_point=zero_point, device=device,
+                dtype=qtype, memory_format=memory_format)
+            q_filled.fill_(val2fill)
+            # reference tensor for comparing q_filled
+            q_ref = torch.quantize_per_tensor(ones * val2fill, scale,
+                                              zero_point, qtype)
+            self.assertEqual(q_filled.int_repr(), q_ref.int_repr())
+            self.assertEqual(q_filled.dequantize(), q_ref.dequantize())
+            # Make sure the scale and zero_point don't change
+            self.assertEqual(q_filled.q_scale(), scale)
+            self.assertEqual(q_filled.q_zero_point(), zero_point)
+
+    # adapted from test_qtensor_fill_per_tensor
+    def test_qtensor_fill_per_channel(self, device):
+        dims = [4, 5]
+        axis = 0
+        # adding a constant to avoid too small of a scale
+        scales = torch.rand(dims[axis], dtype=torch.float64) + 0.1
+        zero_points = torch.randint(low=0, high=10, size=(dims[axis], ))
+
+        ones = torch.ones(dims).to(torch.float)
+
+        qtypes = [torch.qint8, torch.quint8, torch.qint32]
+        vals2fill = [-1, 1, 2**32]  # positive, negative, overflow
+
+        for qtype, val2fill in itertools.product(qtypes, vals2fill):
+            scales = scales.to(device)
+            zero_points = zero_points.to(device)
+            ones = ones.to(device)
+            q_filled = torch._empty_per_channel_affine_quantized(
+                dims, scales=scales, zero_points=zero_points, device=device,
+                axis=axis, dtype=qtype)
+            q_filled.fill_(val2fill)
+            # reference tensor for comparing q_filled
+            q_ref = torch.quantize_per_channel(ones * val2fill, scales=scales,
+                                               zero_points=zero_points, axis=axis, dtype=qtype)
+            self.assertEqual(q_filled.int_repr(), q_ref.int_repr())
+            self.assertEqual(q_filled.dequantize(), q_ref.dequantize())
+            # Make sure the scale and zero_point don't change
+            self.assertEqual(q_filled.q_per_channel_scales(), scales)
+            self.assertEqual(q_filled.q_per_channel_zero_points(), zero_points)
+
+    # adapted from test_qtensor_fill_per_channel and test_qtensor_fill_per_tensor_nhwc
+    def test_qtensor_fill_per_channel_nhwc(self, device):
+        dims = torch.randint(low=1, high=10, size=(4, )).tolist()
+        axis = 0
+        # adding a constant to avoid too small of a scale
+        scales = torch.rand(dims[axis], dtype=torch.float64) + 0.1
+        zero_points = torch.randint(low=0, high=10, size=(dims[axis], ))
+
+        ones = torch.ones(dims).to(torch.float)
+
+        qtypes = [torch.qint8, torch.quint8, torch.qint32]
+        vals2fill = [-1, 1, 2**32]  # positive, negative, overflow
+        memory_formats = [torch.contiguous_format, torch.channels_last]
+        for qtype, val2fill, memory_format in itertools.product(qtypes, vals2fill, memory_formats):
+            scales = scales.to(device)
+            zero_points = zero_points.to(device)
+            ones = ones.to(device)
+            q_filled = torch._empty_per_channel_affine_quantized(
+                dims, scales=scales, zero_points=zero_points, device=device,
+                axis=axis, dtype=qtype, memory_format=memory_format)
+            q_filled.fill_(val2fill)
+            # reference tensor for comparing q_filled
+            q_ref = torch.quantize_per_channel(ones * val2fill, scales=scales,
+                                               zero_points=zero_points, axis=axis, dtype=qtype)
+            self.assertEqual(q_filled.int_repr(), q_ref.int_repr())
+            self.assertEqual(q_filled.dequantize(), q_ref.dequantize())
+            # Make sure the scale and zero_point don't change
+            self.assertEqual(q_filled.q_per_channel_scales(), scales)
+            self.assertEqual(q_filled.q_per_channel_zero_points(), zero_points)
 
 
 instantiate_device_type_tests(TestQuantizedTensorDevice, globals())
