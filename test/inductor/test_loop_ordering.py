@@ -1020,14 +1020,17 @@ class LoopOrderingTest(TestCase):
         class Mod(nn.Module):
             def __init__(self, channels, groups):
                 super().__init__()
-                self.conv = nn.Conv2d(channels, channels, 3, padding=1)
+                # Keep the post-conv pointwise add explicit so backends that fuse
+                # conv bias (e.g. XPU oneDNN) still exercise the reindexing guard.
+                self.conv = nn.Conv2d(channels, channels, 3, padding=1, bias=False)
+                self.bias = nn.Parameter(torch.randn(1, channels, 1, 1))
                 self.norm = nn.GroupNorm(groups, channels, eps=1e-6)
                 self.skip = nn.Conv2d(channels, channels, 1)
 
             def forward(self, x, residual):
                 x = (x + residual) / 1.41421356237
                 x = F.interpolate(x, scale_factor=2.0, mode="nearest")
-                x = self.conv(x)
+                x = self.conv(x) + self.bias
                 y = F.silu(self.norm(x))
                 return y + (self.skip(x) * 0.01)
 
