@@ -544,6 +544,10 @@ def _unspecialize_scan_inputs(
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     from torch._dynamo.utils import clone_input
 
+    # Clone fake init tensors too (clone_input is a no-op on fake tensors):
+    # each carry needs a distinct fake tensor so clearing fake constants does
+    # not leak across iterations, and so trace_scan does not alias carries
+    # with each other or with an init tensor also captured by combine_fn.
     sample_inits = [
         x_init.clone() if is_fake(x_init) else clone_input(x_init) for x_init in init
     ]
