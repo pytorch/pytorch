@@ -3,6 +3,24 @@
 from types import SimpleNamespace
 
 import torch
+import torch.fx as fx
+from torch._functorch import config as functorch_config
+from torch._functorch._aot_autograd.descriptors import (
+    DummyAOTOutput,
+    ForwardTokenAOTOutput,
+    InputMutationAOTOutput,
+    IntermediateBaseAOTOutput,
+    MetadataMutationAOTOutput,
+    PhiloxUpdatedForwardOffsetAOTOutput,
+    PlainAOTInput,
+    PlainAOTOutput,
+    SavedForBackwardsAOTOutput,
+    SavedForBackwardsNoVcCheckAOTOutput,
+    SubclassGetAttrAOTOutput,
+)
+from torch._functorch._aot_autograd.graph_compile import (
+    _debug_validate_fw_output_descriptors,
+)
 from torch._functorch._aot_autograd.layouts import (
     BackwardInputLayout,
     BackwardOutputLayout,
@@ -36,6 +54,7 @@ from torch.testing._internal.common_utils import (
     run_tests,
     TestCase,
 )
+from torch.testing._internal.two_tensor import TwoTensor
 
 
 def _make_input_info(
@@ -810,6 +829,134 @@ class TestAOTAutogradLayouts(TestCase):
         self.assertEqual(len(seen_sub_metas), 1)
         sub_meta = seen_sub_metas[0]
         self.assertEqual(sub_meta.inner_fw_raw_return_counts, (0, 4, 0))
+
+    def test_debug_validate_fw_output_descriptors(self):
+        meta = _make_meta(
+            num_inputs=2,
+            num_mutated=1,
+            num_outputs=2,
+            num_intermediate_bases=1,
+            num_tokens=1,
+            is_rng_op_functionalized=True,
+            saved_counts=(1, 1, 1, 1),
+        )
+        # 1 token + 1 mutated + 2 outputs + 1 intermediate + 1 rng + 1 vc + 1 no_vc + 1 opaque + 1 sym = 10
+        g = fx.Graph()
+        xs = [g.placeholder(f"p{i}") for i in range(10)]
+        out_n = g.output(tuple(xs))
+        fw_mod = fx.GraphModule({}, g)
+
+        valid_descs = [
+            ForwardTokenAOTOutput(0),
+            SubclassGetAttrAOTOutput(InputMutationAOTOutput(PlainAOTInput(0)), "a"),
+            PlainAOTOutput(0),
+            MetadataMutationAOTOutput(0),
+            IntermediateBaseAOTOutput(0),
+            PhiloxUpdatedForwardOffsetAOTOutput(),
+            SavedForBackwardsAOTOutput(0),
+            SavedForBackwardsNoVcCheckAOTOutput(1),
+            SavedForBackwardsAOTOutput(2),
+            SavedForBackwardsAOTOutput(3),
+        ]
+        out_n.meta["desc"] = valid_descs
+        _debug_validate_fw_output_descriptors(fw_mod, meta, None)
+
+        # None entries (missing joint desc) and DummyAOTOutput do not false-positive
+        out_n.meta["desc"] = [None, DummyAOTOutput(0), *valid_descs[2:]]
+        _debug_validate_fw_output_descriptors(fw_mod, meta, None)
+
+        # Missing or mismatched-length desc is skipped gracefully
+        out_n.meta.pop("desc")
+        _debug_validate_fw_output_descriptors(fw_mod, meta, None)
+        out_n.meta["desc"] = valid_descs[:-1]
+        _debug_validate_fw_output_descriptors(fw_mod, meta, None)
+
+        # Misaligned descriptor raises AssertionError
+        bad_descs = list(valid_descs)
+        bad_descs[7] = SavedForBackwardsAOTOutput(
+            1
+        )  # VC desc inside SAVED_TENSORS_NO_VC
+        out_n.meta["desc"] = bad_descs
+        with self.assertRaises(AssertionError):
+            _debug_validate_fw_output_descriptors(fw_mod, meta, None)
+
+    def test_debug_assert_end_to_end_training_and_subclass(self):
+        with functorch_config.patch(debug_assert=True):
+
+            @torch.compile(backend="aot_eager_decomp_partition")
+            def f(x, y):
+                x.add_(1)
+                z = (x * y).sin()
+                return z, z.view(-1)
+
+            x = torch.randn(4, 4, requires_grad=True)
+            y = torch.randn(4, 4, requires_grad=True)
+            x_in = x + 0
+            z, zv = f(x_in, y)
+            (z.sum() + zv.sum()).backward()
+            self.assertIsNotNone(y.grad)
+
+            @torch.compile(backend="aot_eager")
+            def g(t):
+                return t * 2 + 1
+
+            a = torch.randn(4, requires_grad=True)
+            b = torch.randn(4, requires_grad=True)
+            tt = TwoTensor(a, b)
+            out = g(tt)
+            out.sum().backward()
+            self.assertIsInstance(tt.grad, TwoTensor)
+
+    def test_dynamic_noncontiguous_mutated_subclass_layout_matches_graph(self):
+        from torch._functorch.aot_autograd import aot_function
+
+        nop = lambda gm, _: gm  # noqa: E731
+
+        with functorch_config.patch(debug_assert=True):
+            # Training: mutated non-grad non-contiguous dynamic TwoTensor + grad plain tensor
+            def f_xy(x_in, y_in):
+                x_in.add_(1.0)
+                return x_in, y_in * 2
+
+            b2 = TwoTensor(torch.randn(4, 6), torch.randn(4, 6))
+            x2 = (b2 * 2)[:, :1]
+            y2 = torch.randn(4, 1, requires_grad=True)
+            out_x, out_y = aot_function(
+                f_xy, fw_compiler=nop, bw_compiler=nop, dynamic=True
+            )(x2, y2)
+            out_y.sum().backward()
+            self.assertIsInstance(out_x, TwoTensor)
+            self.assertIsNotNone(y2.grad)
+
+            # Nested TwoTensor under dynamic=True: Pass-1 subclass_fw_graph_out_meta
+            # records upper-bound arg_count (25) while Pass-2 inner graph emits 4.
+            t1 = TwoTensor(
+                torch.randn(4, 5, requires_grad=True),
+                torch.randn(4, 5, requires_grad=True),
+            )
+            t2 = TwoTensor(
+                torch.randn(4, 5, requires_grad=True),
+                torch.randn(4, 5, requires_grad=True),
+            )
+            nt = TwoTensor(t1, t2)
+            out_nt = torch.compile(
+                lambda z: (z * 2).sin(), backend="aot_eager", dynamic=True
+            )(nt)
+            out_nt.sum().backward()
+            self.assertIsInstance(out_nt, TwoTensor)
+
+            # Nested TwoTensor inference with out-of-graph mutation under dynamic=True
+            nt_inf = TwoTensor(
+                TwoTensor(torch.randn(3, 5), torch.randn(3, 5)),
+                TwoTensor(torch.randn(3, 5), torch.randn(3, 5)),
+            )
+            out_nt_inf = torch.compile(
+                lambda z: (z.mul_(2), z + 1)[1],
+                backend="aot_eager",
+                dynamic=True,
+                fullgraph=True,
+            )(nt_inf)
+            self.assertIsInstance(out_nt_inf, TwoTensor)
 
 
 if __name__ == "__main__":
