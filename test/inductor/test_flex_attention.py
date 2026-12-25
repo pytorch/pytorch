@@ -7,6 +7,7 @@ import json
 import math
 import os
 import random
+import re
 import string
 import tempfile
 import types
@@ -2598,6 +2599,47 @@ class TestFlexAttention(InductorTestCase):
             return score
 
         self.run_test(all_bias, dtype, device=device)
+
+    @supported_platform
+    @common_utils.parametrize(
+        "capture",
+        [
+            "computed",
+            "computed_permuted",
+            "computed_expanded",
+            "computed_strided",
+            "input_strided",
+        ],
+    )
+    @temp_float32_matmul_precision("highest")
+    def test_captured_buffer_layouts(self, device, capture):
+        make_pad = {
+            "computed": lambda m, m2x: m.bool(),
+            "computed_permuted": lambda m, m2x: m.t().contiguous().bool().t(),
+            "computed_expanded": lambda m, m2x: m[-1:].bool().expand(B, S),
+            "computed_strided": lambda m, m2x: m.repeat_interleave(2, 1).bool()[:, ::2],
+            "input_strided": lambda m, m2x: m2x[:, ::2],
+        }[capture]
+
+        def fn(q, k, v, attn_mask, attn_mask_2x):
+            pad = make_pad(attn_mask, attn_mask_2x)
+
+            def score_mod(score, b, h, q_idx, kv_idx):
+                return torch.where(pad[b, kv_idx], score, -float("inf"))
+
+            def mask_mod(b, h, q_idx, kv_idx):
+                return pad[b, kv_idx] & (q_idx >= kv_idx)
+
+            block_mask = create_block_mask(mask_mod, B, None, S, S, device=device)
+            return flex_attention(q, k, v, score_mod=score_mod, block_mask=block_mask)
+
+        q, k, v = (torch.randn(B, H, S, D, device=device) for _ in range(3))
+        attn_mask = torch.ones(B, S, dtype=torch.long, device=device)
+        attn_mask[1, S // 2 + 7 :] = 0
+        attn_mask_2x = attn_mask.repeat_interleave(2, 1).bool()
+        inputs = (q, k, v, attn_mask, attn_mask_2x)
+        out = torch.compile(fn, fullgraph=True)(*inputs)
+        self.assertEqual(out, fn(*inputs), atol=2e-5, rtol=2e-5)
 
     @supported_platform
     @skip_on_cpu
@@ -8176,6 +8218,28 @@ class GraphModule(torch.nn.Module):
             compiled_out = torch.compile(model)(x)
 
         torch.testing.assert_close(compiled_out, eager_out, rtol=1e-4, atol=1e-4)
+
+    @supported_platform
+    @skip_on_cuda
+    @skip_on_xpu
+    @skip_on_mps
+    def test_cpu_score_mod_captured_sizevar(self, device):
+        q = torch.randn(1, 1, 1, 16, device=device)
+        k = torch.randn(1, 1, 64, 16, device=device)
+        v = torch.randn(1, 1, 64, 16, device=device)
+        bias = torch.randn(7, device=device)
+        torch._dynamo.mark_dynamic(bias, 0)
+
+        def f(q, k, v, bias):
+            def score_mod(score, b, h, q_idx, kv_idx):
+                return score + bias[kv_idx % bias.shape[0]]
+
+            return flex_attention(q, k, v, score_mod=score_mod)
+
+        out, code = run_and_get_code(torch.compile(f), q, k, v, bias)
+        self.assertEqual(out, f(q, k, v, bias))
+        FileCheck().check("cur_kvSplitSize").run(code[0])
+        self.assertIsNone(re.search(r"cur_(q|kv)SplitSize\w", code[0]))
 
     @supported_platform
     @skip_on_cuda
