@@ -1363,18 +1363,18 @@ class ConfigModule(ModuleType):
         # its patch on every call, and looking these up is much of the cost.
         hash_dirty_var = self._hash_dirty_var
         dirty_keys_var = self._get_dict_dirty_keys_var
-        marked: set[str] | None = None
+        dirty_keys_cap = self._GET_DICT_DIRTY_KEYS_CAP
 
         def mark_dirty() -> None:
-            nonlocal marked
             # Setting a ContextVar is slow, and this one is usually still set.
             if not hash_dirty_var.get():
                 hash_dirty_var.set(True)
-            # Keys are never removed from this set, so add them only once.
+            # The same as _mark_get_dict_dirty for every key.
             dirty_keys = dirty_keys_var.get()
-            if dirty_keys is not None and dirty_keys is not marked:
+            if dirty_keys is not None:
                 dirty_keys.update(changes)
-                marked = dirty_keys
+                if len(dirty_keys) > dirty_keys_cap:
+                    dirty_keys_var.set(None)
 
         def change() -> Callable[[], None]:
             prior = {k: config[k].user_override.get() for k in changes}
