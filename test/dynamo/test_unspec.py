@@ -2214,8 +2214,7 @@ class UnspecTestsDevice(torch._dynamo.test_case.TestCase):
             (device, [torch.bfloat16]),
             (device, [torch.bfloat16, torch.float32]),
         )
-        # XPU's eager div kernel lives out-of-tree and may round differently.
-        tol = {} if torch.device(device).type == "xpu" else {"atol": 0, "rtol": 0}
+        is_xpu = torch.device(device).type == "xpu"
         for (name, op), (list_device, dtypes) in itertools.product(ops.items(), lists):
             values = torch.cat([torch.tensor([1e-4, 1.0, 3.0]), torch.randn(61) * 3])
             xs = [values.to(device=list_device, dtype=dtype) for dtype in dtypes]
@@ -2227,6 +2226,9 @@ class UnspecTestsDevice(torch._dynamo.test_case.TestCase):
                 with self.subTest(
                     op=name, list_device=list_device, dtypes=dtypes, scalar=value
                 ):
+                    # XPU's eager div kernel lives out-of-tree and may round differently.
+                    exact = not (is_xpu and name == "div")
+                    tol = {"atol": 0, "rtol": 0} if exact else {}
                     self.assertEqual(compiled_op(xs, t), op(xs, t), **tol)
             self.assertEqual(cnt.frame_count, 1)
 

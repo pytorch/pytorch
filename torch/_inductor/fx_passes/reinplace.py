@@ -722,7 +722,8 @@ def _is_control_deps_ordering_only_use(
 #    producer is not fused into one entry if another entry writes what it reads,
 #    or reads what it writes.
 # So a functional foreach matches eager. An in-place one written by the user matches
-# `aot_eager`, which also reads the old values; eager on CPU reads the new ones.
+# `aot_eager`, which also reads the old values. Eager on CPU, and on CUDA when the list
+# misses the foreach fast path (mixed dtypes or strides), reads the new ones.
 def _foreach_input_aliases_other_target(
     node: torch.fx.Node,
     mutated_args: Sequence[torch.fx.Node],

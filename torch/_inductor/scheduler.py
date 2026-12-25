@@ -5718,6 +5718,9 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
             consumer = typing.cast(ForeachKernelSchedulerNode, consumer)
             consumer_subnode = consumer.get_consumer_subnode_for(producer)
             if consumer_subnode is not None:
+                if not consumer.scheduler.can_fuse(producer, consumer_subnode):
+                    return False
+
                 # Producer joins one sub-kernel and sub-kernels run in parallel, so no
                 # other sub-node may write a buffer it reads or read a buffer it writes.
                 # See Note [foreach in-place reads of another target] in reinplace.py.
@@ -5748,7 +5751,7 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
                     if producer_writes & read_names(other):
                         why("another foreach sub-node reads the producer's output")
                         return False
-                return consumer.scheduler.can_fuse(producer, consumer_subnode)
+                return True
 
             why("candidate producer is not dep of any foreach consumer")
             return False

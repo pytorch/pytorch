@@ -17,6 +17,7 @@ from torch._prims_common import (
     elementwise_dtypes,
     ELEMENTWISE_TYPE_PROMOTION_KIND,
     get_computation_dtype,
+    is_low_precision_dtype,
 )
 from torch._subclasses.fake_tensor import is_fake_tensor
 from torch.fx._utils import lazy_format_graph_code
@@ -681,8 +682,7 @@ def _tensorify_impl(
                     # eager rounds it to a bf16/fp16 entry's dtype: 70000 -> inf in fp16.
                     scalar_device = args[1].node.meta["val"].device
                     if scalar_device.type != "cpu" and any(
-                        v.device != scalar_device
-                        or v.dtype in (torch.bfloat16, torch.float16)
+                        v.device != scalar_device or is_low_precision_dtype(v.dtype)
                         for v in out_val
                     ):
                         failed_tensorify_ops.add(str(node.target))
@@ -691,8 +691,7 @@ def _tensorify_impl(
                     # Eager CPU add rounds the scalar to a bf16/fp16 entry's dtype,
                     # but Inductor's CPU add of an fp32 0-d tensor does not.
                     if replacement_op is torch.ops.aten._foreach_add.List and any(
-                        v.device.type == "cpu"
-                        and v.dtype in (torch.bfloat16, torch.float16)
+                        v.device.type == "cpu" and is_low_precision_dtype(v.dtype)
                         for v in out_val
                     ):
                         failed_tensorify_ops.add(str(node.target))
