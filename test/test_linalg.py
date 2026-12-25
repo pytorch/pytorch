@@ -1462,6 +1462,25 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
             Href = torch.autograd.functional.hessian(torch.linalg.det, M)
             self.assertEqual(H, Href, atol=1e-9, rtol=1e-7)
 
+    @skipCUDAIfNoCusolver
+    @skipCPUIfNoLapack
+    @dtypes(torch.double, torch.cdouble)
+    def test_eig_eigh_reverse_over_forward(self, device, dtype):
+        # The JVP of the eigenvectors divided by L_i - L_i = 0 on the diagonal and then
+        # zeroed the result, so its value was right but its backward was always NaN.
+        A = torch.diag(torch.arange(1., 5., device=device)).to(dtype)
+        A = (A + 0.1 * torch.randn_like(A)).requires_grad_()
+        dA = torch.randn_like(A).requires_grad_()
+
+        # abs() removes the sign or phase, which is arbitrary for an eigenvector
+        for fn in (lambda X: torch.linalg.eigh(X + X.mH).eigenvectors.abs(),
+                   lambda X: torch.linalg.eig(X).eigenvectors.abs()):
+            def jvp(X, dX):
+                with fwAD.dual_level():
+                    return fwAD.unpack_dual(fn(fwAD.make_dual(X, dX))).tangent
+
+            self.assertTrue(torch.autograd.gradcheck(jvp, (A, dA)))
+
     @skipCPUIfNoLapack
     @dtypes(*floating_and_complex_types())
     @precisionOverride({torch.float32: 1e-4, torch.complex64: 1e-4})
