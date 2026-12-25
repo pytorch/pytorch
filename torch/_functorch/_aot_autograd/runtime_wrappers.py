@@ -82,6 +82,7 @@ from .input_output_analysis import (
 )
 from .layouts import (
     bw_out_trailing_counts,
+    ForwardOutputLayout,
     FwOut,
     raw_returns_layout,
     runtime_fw_out_layout,
@@ -723,13 +724,17 @@ class _RuntimeForwardEpilogue:
             torch._C._set_grad_enabled(self.runtime_metadata.grad_enabled_mutation)
         return ret_outs
 
+    @functools.cached_property
+    def _returns_layout(self) -> ForwardOutputLayout:
+        return raw_returns_layout(self.runtime_metadata)
+
     def _validate_compiled_output_arity(self, all_outs: list[Any]) -> None:
-        raw_returns_layout(self.runtime_metadata).check_len(all_outs)
+        self._returns_layout.check_len(all_outs)
 
     def _split_mutated_inputs(
         self, all_outs: list[Any]
     ) -> tuple[list[Any] | None, list[Any]]:
-        mutated = raw_returns_layout(self.runtime_metadata).mutated_inputs()
+        mutated = self._returns_layout.mutated_inputs()
         if not mutated:
             return None, all_outs
         return (
@@ -2754,10 +2759,14 @@ class AOTDispatchAutogradCompileSpec:
 class _AutogradSavedState:
     metadata: ViewAndMutationMeta
 
+    @functools.cached_property
+    def _fw_layout(self) -> ForwardOutputLayout:
+        return runtime_fw_out_layout(self.metadata, include_saved=True)
+
     # Readable reference for _codegen_save_from_forward, which replaces it on the
     # hot path. Keep the two in sync.
     def save_from_forward(self, ctx: Any, fw_outs: Sequence[Any]) -> None:
-        fw_layout = runtime_fw_out_layout(self.metadata, include_saved=True)
+        fw_layout = self._fw_layout
         tensors_saved_with_vc_check = fw_layout.extract(FwOut.SAVED_TENSORS_VC, fw_outs)
         tensors_saved_no_vc_check = fw_layout.extract(
             FwOut.SAVED_TENSORS_NO_VC, fw_outs
@@ -2825,9 +2834,13 @@ class _AutogradSavedState:
 class _AutogradForwardEpilogue:
     metadata: ViewAndMutationMeta
 
+    @functools.cached_property
+    def _returns_layout(self) -> ForwardOutputLayout:
+        return raw_returns_layout(self.metadata)
+
     def finalize(self, ctx: Any, fw_outs: Sequence[Any]) -> tuple[Any, ...]:
         num_outputs_aliased = self.metadata.num_outputs_aliased
-        returns_layout = raw_returns_layout(self.metadata)
+        returns_layout = self._returns_layout
         mutated = returns_layout.mutated_inputs()
         user_outputs = returns_layout.user_outputs()
 
