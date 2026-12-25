@@ -1,12 +1,17 @@
 # Owner(s): ["module: linear algebra"]
 
 import contextlib
+import importlib
+import inspect
 import json
 import math
 import re
 import itertools
+import subprocess
+import sys
 import tempfile
 import unittest
+import unittest.mock
 
 import torch
 
@@ -87,6 +92,7 @@ from torch.testing._internal.common_quantized import (
     to_mxfp,
     compute_error,
     data_to_nvfp4_scale,
+    data_to_nvfp4_with_global_scale,
     from_blocked_format,
     generate_jagged_offs,
     pack_uint4,
@@ -104,6 +110,12 @@ f8_msg = "FP8 is only supported on H100+, SM 8.9 and MI300+, XPU and CPU devices
 f8_grouped_msg = "FP8 grouped is only supported on SM90 and MI300/MI350 devices"
 mx_skip_msg = "MX gemm is only supported on CUDA capability 10.0+"
 mxfp8_grouped_mm_skip_msg = "MXFP8 grouped GEMM is only supported when PyTorch is built with USE_MSLK=1 on SM100+"
+HAS_CUTEDSL_SCALED_GROUPED_MM = bool(
+    IS_SM10X and "_scaled_grouped_mm_v2" in torch.backends.python_native.get_dsl_operations("cutedsl")
+)
+skipIfNoCuteDSLScaledGroupedMM = unittest.skipIf(
+    not HAS_CUTEDSL_SCALED_GROUPED_MM, "the CuTeDSL scaled grouped GEMM override is not active"
+)
 cublaslt_fp32_block_skip_msg = "cuBLASLt grouped FP32 block scaling requires SM90 and CUDA 13.4+"
 cublaslt_grouped_mm_skip_msg = "cuBLASLt scaled grouped GEMM requires SM9.x/SM10.x/SM11.x with CUDA 13.4+"
 cublaslt_mnk4_skip_msg = "cuBLASLt MNxK4 requires SM10.x/SM11.x with CUDA 13.4+ and cuBLASLt 13.8.1+"
@@ -385,7 +397,6 @@ def scaled_grouped_mm_wrap(
             use_fast_accum=use_fast_accum)
 
 
-
 def mm_float8_emulated(x, x_scale, y, y_scale, out_dtype, bias: torch.Tensor | None = None) -> torch.Tensor:
     # naive implementation: dq -> op -> q
     x_fp32 = x.to(torch.float) / x_scale
@@ -548,42 +559,6 @@ def data_to_mx_scale(x, block_size, recipe):
     return scale_e8m0_biased.reshape(orig_shape[0], -1)
 
 
-def data_to_nvfp4_with_global_scale(x, block_size):
-    # Simple (slow) reference implementation of NVFP4 two-level-scaling
-    orig_shape = x.shape
-    x = x.float().reshape(-1, block_size)
-
-    # Per-block-amax
-    block_max = torch.amax(torch.abs(x), 1) + 1e-12
-
-    # Per-tensor max
-    global_max = x.abs().max()
-
-    # Constants
-    # Global encoding scale for block-scales
-    S_enc = FP4_MAX_VAL * F8E4M3_MAX_VAL / global_max
-    S_dec = 1. / S_enc
-
-    # Per-block decode-scale
-    S_dec_b = block_max / FP4_MAX_VAL
-
-    # Stored scaled-e4m3 per-block decode scales
-    S_dec_b_e4m3 = (S_dec_b * S_enc).to(torch.float8_e4m3fn)
-
-    # Actual per-block encoding scale
-    S_enc_b = S_enc / S_dec_b_e4m3.float()
-
-    # scale & reshape input, reshape scales
-    x = (S_enc_b.unsqueeze(1) * x).reshape(orig_shape)
-    S_dec_b_e4m3 = S_dec_b_e4m3.reshape(orig_shape[0], -1)
-
-    # cast input
-    x_fp4 = _float32_to_float4_e2m1fn_x2(x)
-
-    # fp4x2, fp8_e4m3, float respectively
-    return x_fp4, S_dec_b_e4m3, S_dec.float()
-
-
 def _convert_to_nvfp4_with_hp_ref(t):
     # Convert a tensor to nvfp4, returning:
     #   t_hp : reconstructed bf16 version of t_lp
@@ -659,6 +634,8 @@ def _2d_grouped_tensor_to_blocked_scaled(t, MN, G, offs, format='mxfp8'):
                     t_scale_slice
                 )  # (round_up(M, 128), round_up(K_group//32, 4))
             t_blocked_scale_list.append(t_scale_slice)
+        elif format == 'nvfp4':
+            t_global_scale_list.append(torch.ones((), dtype=torch.float32, device=t.device))
 
     # Assemble the full XQ and WQ
     tq = torch.cat(t_list, dim=1).contiguous()
@@ -679,6 +656,82 @@ def _2d_grouped_tensor_to_blocked_scaled(t, MN, G, offs, format='mxfp8'):
         t_global_scales = torch.stack(t_global_scale_list)
 
     return th, tq, t_blocked_scales, t_global_scales
+
+def _copy_to_end_of_device_mapping(t):
+    # Places a copy of `t` so that it ends exactly where a VMM mapping ends, with
+    # the following page reserved but unmapped, so any read past `t` faults.
+    from torch.cuda._utils import _check_cuda_bindings_driver as check, _HAS_CUDA_BINDINGS
+
+    if not _HAS_CUDA_BINDINGS:
+        raise unittest.SkipTest("cuda.bindings is required")
+    from cuda.bindings import driver
+
+    nbytes = t.numel() * t.element_size()
+    prop = driver.CUmemAllocationProp()
+    prop.type = driver.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location.type = driver.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+    prop.location.id = t.device.index
+    granularity = check(driver.cuMemGetAllocationGranularity(
+        prop, driver.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM
+    ))
+    mapped = -(-nbytes // granularity) * granularity
+    with contextlib.ExitStack() as cleanup:
+        base = int(check(driver.cuMemAddressReserve(mapped + granularity, granularity, 0, 0)))
+        cleanup.callback(lambda: check(driver.cuMemAddressFree(base, mapped + granularity)))
+        handle = check(driver.cuMemCreate(mapped, prop, 0))
+        cleanup.callback(lambda: check(driver.cuMemRelease(handle)))
+        check(driver.cuMemMap(base, mapped, 0, handle, 0))
+        cleanup.callback(lambda: check(driver.cuMemUnmap(base, mapped)))
+        access = driver.CUmemAccessDesc()
+        access.location = prop.location
+        access.flags = driver.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+        check(driver.cuMemSetAccess(base, mapped, [access], 1))
+
+        class _CudaArray:
+            __cuda_array_interface__ = {
+                "shape": (nbytes,), "typestr": "|u1", "data": (base + mapped - nbytes, False), "version": 3,
+            }
+
+        guarded = torch.as_tensor(_CudaArray(), device=t.device)
+        cleanup.callback(torch.cuda.synchronize, t.device)
+        guarded.copy_(t.contiguous().view(-1).view(torch.uint8))
+        release = cleanup.pop_all().close
+
+    return guarded.view(t.dtype).view(t.shape), release
+
+
+def _zero_mxfp8_2d_3d_inputs(G, M, N, K, device):
+    # Correctly shaped mxfp8 2d-3d inputs with zero data, for validation tests.
+    offs = torch.arange(1, G + 1, dtype=torch.int32, device=device) * (M // G)
+    scale_a_rows = G * ((M // G + 127) // 128 * 128)
+    scale_cols = (K // 32 + 3) // 4 * 4
+    # ATen wants 16-byte row strides even for K=0.
+    xq = torch.zeros((M, max(K, 16)), dtype=torch.float8_e4m3fn, device=device)[:, :K]
+    wq = torch.zeros((G, N, max(K, 16)), dtype=torch.float8_e4m3fn, device=device)[..., :K]
+    xs = torch.zeros((scale_a_rows, scale_cols), dtype=torch.float8_e8m0fnu, device=device)
+    ws = torch.zeros((G, scale_cols * ((N + 127) // 128 * 128)), dtype=torch.float8_e8m0fnu, device=device)
+    return xq, wq, xs, ws, offs
+
+
+def _zero_mxfp8_2d_2d_inputs(G, M, N, K, device):
+    offs = torch.arange(1, G + 1, dtype=torch.int32, device=device) * (K // G)
+    scale_cols = G * ((K // G // 32 + 3) // 4 * 4)
+    # ATen wants 16-byte row strides even for K=0.
+    xq = torch.zeros((M, max(K, 16)), dtype=torch.float8_e4m3fn, device=device)[:, :K]
+    wq = torch.zeros((N, max(K, 16)), dtype=torch.float8_e4m3fn, device=device)[..., :K]
+    xs = torch.zeros(((M + 127) // 128 * 128, scale_cols), dtype=torch.float8_e8m0fnu, device=device)
+    ws = torch.zeros(((N + 127) // 128 * 128, scale_cols), dtype=torch.float8_e8m0fnu, device=device)
+    return xq, wq, xs, ws, offs
+
+
+def _mxfp8_scaled_grouped_mm(xq, wq, xs, ws, offs):
+    recipe = [ScalingType.BlockWise1x32]
+    swizzle = [SwizzleType.SWIZZLE_32_4_4]
+    return scaled_grouped_mm(
+        xq, wq.transpose(-2, -1), [xs], recipe, [ws], recipe,
+        swizzle_a=swizzle, swizzle_b=swizzle, offs=offs, output_dtype=torch.bfloat16,
+    )
+
 
 def _build_scaled_grouped_mm_kwargs(scale_a, scale_b, offs, format):
     # Build some standard args that are wordy
@@ -807,6 +860,271 @@ class _TestFP8MatmulMixin:
         self.assertIs(captured_output, captured_input)
         self.assertEqual(captured_input.data_ptr(), data_ptr)
         self.assertEqual(captured_input, expected, atol=5e-2, rtol=5e-2)
+
+    @contextlib.contextmanager
+    def _assert_runs_cutedsl(self):
+        # Registration alone does not prove it: the override can decline and fall back to ATen.
+        module = importlib.import_module("torch._native.ops.scaled_grouped_mm.scaled_grouped_mm_blockscaled")
+        impl = module.scaled_grouped_mm_blockscaled
+        with unittest.mock.patch.object(module, "scaled_grouped_mm_blockscaled", wraps=impl) as spy:
+            yield
+        spy.assert_called()
+
+    def _assert_device_assert_fires(self, code, expected, device):
+        # A failed device assert ends the process, so run in a new one.
+        code = "\n".join([
+            "import torch",
+            "from torch.nn.functional import scaled_grouped_mm, ScalingType, SwizzleType",
+            code.replace("DEVICE", repr(device)),
+            "torch.cuda.synchronize()",
+            "raise SystemExit('device assert did not fire')",
+        ])
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
+        self.assertNotEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertNotIn("device assert did not fire", proc.stderr)
+        self.assertIn(expected, proc.stdout + proc.stderr)
+
+    def _run_scaled_grouped_mm_2d_2d(self, G, M, N, K, format, use_out, device, input_group_end_offsets, compare_cpp):
+        torch.manual_seed(42)
+
+        total_K = K  # Alias for clarity, communicating this consists of several groups along this dim
+        X = torch.randn((M, total_K), dtype=torch.bfloat16, device=device) * 0.1
+        W = torch.randn((N, total_K), dtype=torch.bfloat16, device=device) * 0.01
+
+        xh, xq, x_blocked_scales, x_global_scales = _2d_grouped_tensor_to_blocked_scaled(
+            X, M, G, input_group_end_offsets, format=format
+        )
+        wh, wq, w_blocked_scales, w_global_scales = _2d_grouped_tensor_to_blocked_scaled(
+            W, N, G, input_group_end_offsets, format=format
+        )
+
+        if format in ["mxfp4", "mxfp8"]:
+            kwargs = _build_scaled_grouped_mm_kwargs(
+                x_blocked_scales,
+                w_blocked_scales,
+                input_group_end_offsets,
+                format,
+            )
+        elif format == "nvfp4":
+            kwargs = _build_scaled_grouped_mm_kwargs(
+                [x_blocked_scales, x_global_scales],
+                [w_blocked_scales, w_global_scales],
+                input_group_end_offsets,
+                format,
+            )
+        else:
+            raise ValueError(f'format must be mxfp8|nvfp4|mxfp4, got "{format}"')
+
+        if format == 'nvfp4':
+            if x_global_scales.numel() != w_global_scales.numel():
+                raise AssertionError(f"scale numel mismatch: {x_global_scales.numel()} != {w_global_scales.numel()}")
+            if x_global_scales.numel() != G:
+                raise AssertionError(f"scale numel should be {G}, got {x_global_scales.numel()}")
+
+        # When requested, route through the structured `.out` overload so the
+        # correctness assertion below also covers the out= path.
+        if use_out:
+            kwargs["out"] = torch.empty(
+                (G, M, N), dtype=torch.bfloat16, device=device
+            )
+
+        # Compute mxfp8 grouped mm output
+        y_lp = scaled_grouped_mm_wrap(
+            xq,
+            wq.transpose(-2, -1),
+            **kwargs,
+        )
+        compare_cpp = compare_cpp and HAS_CUTEDSL_SCALED_GROUPED_MM
+        if compare_cpp:
+            cpp_kwargs = {**kwargs, "out": torch.empty_like(kwargs["out"])} if use_out else kwargs
+            with torch.backends.python_native.operations_disabled("_scaled_grouped_mm_v2", "_scaled_grouped_mm_v2.out"):
+                y_cpp = scaled_grouped_mm_wrap(xq, wq.transpose(-2, -1), **cpp_kwargs)
+
+        if use_out:
+            self.assertEqual(y_lp.data_ptr(), kwargs["out"].data_ptr())
+
+        # bf16 reference output
+        y_bf16 = grouped_mm(
+            # Note: Reference result should be on reconstructed, not original values.
+            #       as-in float(fp4(t)) not t itself.
+            xh, wh.t(), offs=input_group_end_offsets, out_dtype=torch.bfloat16
+        )
+
+        # Assert no NaNs
+        if y_lp.isnan().any():
+            raise AssertionError("low-precision output contains NaN")
+
+        # Assert outputs are close
+        torch.testing.assert_close(y_lp, y_bf16, atol=8.0e-2, rtol=8.0e-2)
+        if compare_cpp:
+            torch.testing.assert_close(y_cpp, y_bf16, atol=8.0e-2, rtol=8.0e-2)
+        return y_lp
+
+    def _run_scaled_grouped_mm_2d_3d(
+        self, G, M, N, K, format, use_out, device, compare_cpp,
+        input_group_end_offsets=None, guard_input_end=False,
+    ):
+        torch.manual_seed(42)
+
+        # Simulate 2d-3d grouped gemm `out = input @ weight.t()`
+        # 2D inputs with groups along M, 3D weights.
+        block_size = 16 if format == "nvfp4" else 32
+        total_M = M  # Alias for clarity that M dim contains groups.
+        X = torch.randn((total_M, K), dtype=torch.bfloat16, device=device) * 0.1
+        W = torch.randn((G, N, K), dtype=torch.bfloat16, device=device) * 0.01
+        if input_group_end_offsets is None:
+            input_group_end_offsets = generate_jagged_offs(
+                G, total_M, multiple_of=32 if total_M >= 32 else 1, device=device
+            )
+
+        # For each constituent 2d subtensor in the 3d weights, quantize and convert scale to blocked format separately,
+        # as they each used for independent gemm in the grouped gemm.
+        def _3d_to_blocked_scaled(W, G, format):
+            wh_list = []
+            wq_list = []
+            w_scale_list = []
+            w_global_scale_list = []
+            for i in range(G):
+                if format == "mxfp8":
+                    wh, wq, w_scale = _convert_to_mxfp8_with_hp_ref(W[i])
+                elif format == "nvfp4":
+                    wh, wq, w_scale, w_global_scale = _convert_to_nvfp4_with_hp_ref(W[i])
+                    w_global_scale_list.append(w_global_scale)
+                elif format == "mxfp4":
+                    wh, wq, w_scale = _convert_to_mxfp4_with_hp_ref(W[i])
+                else:
+                    raise ValueError(f'format must be mxfp8|nvfp4|mxfp4, got "{format}"')
+
+                # Swizzle scaled
+                if torch.version.cuda:
+                    w_scale = to_blocked(w_scale)
+
+                wh_list.append(wh)
+                wq_list.append(wq)
+                w_scale_list.append(w_scale)
+            wh = torch.stack(wh_list, dim=0).contiguous()
+            wq = torch.stack(wq_list, dim=0).contiguous()
+            w_scale = torch.stack(w_scale_list, dim=0).contiguous()
+            # Global scales only exist for nvfp4
+            if len(w_global_scale_list) > 0:
+                w_global_scales = torch.stack(w_global_scale_list)
+            else:
+                w_global_scales = None
+            return wh, wq, w_scale, w_global_scales
+
+        wh, wq, w_blocked_scales, w_global_scales = _3d_to_blocked_scaled(W, G, format)
+
+        # For each group along `total_M` in the 2D tensor, quantize and convert scale to blocked format separately,
+        # as they each used for independent gemm in the grouped gemm.
+        def _2d_to_blocked_scaled(X, K, G, offs, format):
+            xh_list = []
+            xq_list = []
+            x_scale_list = []
+            x_global_scale_list = []
+            for i in range(G):
+                prev_group_end = 0 if i == 0 else input_group_end_offsets[i - 1]
+                curr_group_end = input_group_end_offsets[i]
+                group_size = curr_group_end - prev_group_end
+                if group_size > 0:
+                    x_slice = X[prev_group_end:curr_group_end, :]
+                    if format == "mxfp8":
+                        xh, xq, x_scale = _convert_to_mxfp8_with_hp_ref(x_slice)
+                    elif format == "nvfp4":
+                        xh, xq, x_scale, x_global_scale = _convert_to_nvfp4_with_hp_ref(x_slice)
+                        x_global_scale_list.append(x_global_scale)
+                    elif format == "mxfp4":
+                        xh, xq, x_scale = _convert_to_mxfp4_with_hp_ref(x_slice)
+                    else:
+                        raise ValueError(f'format must be mxfp8|nvfp4|mxfp4, got "{format}"')
+
+                    if torch.version.cuda:
+                        x_scale = to_blocked(x_scale)
+                    xh_list.append(xh)
+                    xq_list.append(xq)
+                    x_scale_list.append(x_scale)
+            xh = torch.cat(xh_list, dim=0).contiguous()
+            xq = torch.cat(xq_list, dim=0).contiguous()
+            x_scale = torch.cat(x_scale_list, dim=0).contiguous()
+            x_scale = x_scale.reshape(-1, K // block_size)
+            xq = xq.view(-1, xq.shape[-1])
+            xh = xh.view(-1, xh.shape[-1])
+
+            x_global_scales = None
+            if len(x_global_scale_list) > 0:
+                x_global_scales = torch.stack(x_global_scale_list)
+
+            return xh, xq, x_scale, x_global_scales
+
+        xh, xq, x_blocked_scales, x_global_scales = _2d_to_blocked_scaled(X, K, G, input_group_end_offsets, format)
+        if guard_input_end:
+            xq, release = _copy_to_end_of_device_mapping(xq)
+            self.addCleanup(release)
+
+        if torch.device(device).type == "xpu":
+            # XPU OneDNN GroupedMM expects weight scales in [G, K/blocks, N] layout;
+            # the helper above returns them as [G, N, K/blocks], so transpose them here.
+            w_blocked_scales = w_blocked_scales.transpose(-2, -1)
+
+        if format in ["mxfp8", "mxfp4"]:
+            kwargs = _build_scaled_grouped_mm_kwargs(
+                x_blocked_scales,
+                w_blocked_scales,
+                input_group_end_offsets,
+                format,
+            )
+        elif format == "nvfp4":
+            kwargs = _build_scaled_grouped_mm_kwargs(
+                [x_blocked_scales, x_global_scales],
+                [w_blocked_scales, w_global_scales],
+                input_group_end_offsets,
+                format,
+            )
+        else:
+            raise ValueError(f'format must be mxfp8|nvfp4, got "{format}"')
+
+        if format == 'nvfp4':
+            if x_global_scales.numel() != w_global_scales.numel():
+                raise AssertionError(f"scale numel mismatch: {x_global_scales.numel()} != {w_global_scales.numel()}")
+            if x_global_scales.numel() != G:
+                raise AssertionError(f"scale numel should be {G}, got {x_global_scales.numel()}")
+
+        # When requested, route through the structured `.out` overload so the
+        # correctness assertion below also covers the out= path. The 2d-3d case
+        # produces a 2D [total_M, N] output.
+        if use_out:
+            kwargs["out"] = torch.empty(
+                (total_M, N), dtype=torch.bfloat16, device=device
+            )
+
+        # Compute low-precision grouped gemm.
+        y_lp = scaled_grouped_mm_wrap(
+            xq,
+            wq.transpose(-2, -1),
+            **kwargs
+        )
+        compare_cpp = compare_cpp and HAS_CUTEDSL_SCALED_GROUPED_MM
+        if compare_cpp:
+            cpp_kwargs = {**kwargs, "out": torch.empty_like(kwargs["out"])} if use_out else kwargs
+            with torch.backends.python_native.operations_disabled("_scaled_grouped_mm_v2", "_scaled_grouped_mm_v2.out"):
+                y_cpp = scaled_grouped_mm_wrap(xq, wq.transpose(-2, -1), **cpp_kwargs)
+
+        if use_out:
+            self.assertEqual(y_lp.data_ptr(), kwargs["out"].data_ptr())
+
+        # Compute reference bf16 grouped gemm.
+        # Note: Reference result should be on reconstructed, not original values.
+        #       as-in float(fp4(t)) not t itself.
+        y_bf16 = grouped_mm(
+            xh,
+            wh.transpose(-2, -1),
+            offs=input_group_end_offsets,
+            out_dtype=torch.bfloat16,
+        )
+
+        # Assert outputs are close.
+        torch.testing.assert_close(y_lp, y_bf16, atol=8.0e-2, rtol=8.0e-2)
+        if compare_cpp:
+            torch.testing.assert_close(y_cpp, y_bf16, atol=8.0e-2, rtol=8.0e-2)
 
 
 @instantiate_parametrized_tests
@@ -1129,77 +1447,10 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @parametrize("format", ["mxfp8"] + (["nvfp4", "mxfp4"] if torch.version.cuda else ["nvfp4"] if torch.backends.mps.is_available() else []))
     @parametrize("use_out", [False, True])
     def test_mxfp8_nvfp4_scaled_grouped_mm_2d_2d(self, G, M, N, K, format, use_out, device):
-        torch.manual_seed(42)
-
-        total_K = K  # Alias for clarity, communicating this consists of several groups along this dim
         # On MPS, NVFP4 groups of K may start at any block, half of them 8 bytes past a 16-byte boundary
         multiple_of = 16 if format == "nvfp4" and torch.device(device).type == "mps" else 32
-        input_group_end_offsets = generate_jagged_offs(
-            G, total_K, multiple_of=multiple_of, device=device
-        )
-        X = torch.randn((M, total_K), dtype=torch.bfloat16, device=device) * 0.1
-        W = torch.randn((N, total_K), dtype=torch.bfloat16, device=device) * 0.01
-
-        xh, xq, x_blocked_scales, x_global_scales = _2d_grouped_tensor_to_blocked_scaled(
-            X, M, G, input_group_end_offsets, format=format
-        )
-        wh, wq, w_blocked_scales, w_global_scales = _2d_grouped_tensor_to_blocked_scaled(
-            W, N, G, input_group_end_offsets, format=format
-        )
-
-        if format in ["mxfp4", "mxfp8"]:
-            kwargs = _build_scaled_grouped_mm_kwargs(
-                x_blocked_scales,
-                w_blocked_scales,
-                input_group_end_offsets,
-                format,
-            )
-        elif format == "nvfp4":
-            kwargs = _build_scaled_grouped_mm_kwargs(
-                [x_blocked_scales, x_global_scales],
-                [w_blocked_scales, w_global_scales],
-                input_group_end_offsets,
-                format,
-            )
-        else:
-            raise ValueError(f'format must be mxfp8|nvfp4|mxfp4, got "{format}"')
-
-        if format == 'nvfp4':
-            if x_global_scales.numel() != w_global_scales.numel():
-                raise AssertionError(f"scale numel mismatch: {x_global_scales.numel()} != {w_global_scales.numel()}")
-            if x_global_scales.numel() != G:
-                raise AssertionError(f"scale numel should be {G}, got {x_global_scales.numel()}")
-
-        # When requested, route through the structured `.out` overload so the
-        # correctness assertion below also covers the out= path.
-        if use_out:
-            kwargs["out"] = torch.empty(
-                (G, M, N), dtype=torch.bfloat16, device=device
-            )
-
-        # Compute mxfp8 grouped mm output
-        y_lp = scaled_grouped_mm_wrap(
-            xq,
-            wq.transpose(-2, -1),
-            **kwargs,
-        )
-
-        if use_out:
-            self.assertEqual(y_lp.data_ptr(), kwargs["out"].data_ptr())
-
-        # bf16 reference output
-        y_bf16 = grouped_mm(
-            # Note: Reference result should be on reconstructed, not original values.
-            #       as-in float(fp4(t)) not t itself.
-            xh, wh.t(), offs=input_group_end_offsets, out_dtype=torch.bfloat16
-        )
-
-        # Assert no NaNs
-        if y_lp.isnan().any():
-            raise AssertionError("low-precision output contains NaN")
-
-        # Assert outputs are close
-        torch.testing.assert_close(y_lp, y_bf16, atol=8.0e-2, rtol=8.0e-2)
+        offs = generate_jagged_offs(G, K, multiple_of=multiple_of, device=device)
+        self._run_scaled_grouped_mm_2d_2d(G, M, N, K, format, use_out, device, offs, compare_cpp=True)
 
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM, mxfp8_grouped_mm_skip_msg)
@@ -1212,156 +1463,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @parametrize("format", ["mxfp8"] + (["nvfp4", "mxfp4"] if torch.version.cuda or torch.version.xpu else ["nvfp4"] if torch.backends.mps.is_available() else []))
     @parametrize("use_out", [False, True])
     def test_mxfp8_scaled_grouped_mm_2d_3d(self, G, M, N, K, format, use_out, device):
-        torch.manual_seed(42)
-
-        # Simulate 2d-3d grouped gemm `out = input @ weight.t()`
-        # 2D inputs with groups along M, 3D weights.
-        block_size = 16 if format == "nvfp4" else 32
-        total_M = M  # Alias for clarity that M dim contains groups.
-        X = torch.randn((total_M, K), dtype=torch.bfloat16, device=device) * 0.1
-        W = torch.randn((G, N, K), dtype=torch.bfloat16, device=device) * 0.01
-        input_group_end_offsets = generate_jagged_offs(
-            G, total_M, multiple_of=32 if total_M >= 32 else 1, device=device
-        )
-
-        # For each constituent 2d subtensor in the 3d weights, quantize and convert scale to blocked format separately,
-        # as they each used for independent gemm in the grouped gemm.
-        def _3d_to_blocked_scaled(W, G, format):
-            wh_list = []
-            wq_list = []
-            w_scale_list = []
-            w_global_scale_list = []
-            for i in range(G):
-                if format == "mxfp8":
-                    wh, wq, w_scale = _convert_to_mxfp8_with_hp_ref(W[i])
-                elif format == "nvfp4":
-                    wh, wq, w_scale, w_global_scale = _convert_to_nvfp4_with_hp_ref(W[i])
-                    w_global_scale_list.append(w_global_scale)
-                elif format == "mxfp4":
-                    wh, wq, w_scale = _convert_to_mxfp4_with_hp_ref(W[i])
-                else:
-                    raise ValueError(f'format must be mxfp8|nvfp4|mxfp4, got "{format}"')
-
-                # Swizzle scaled
-                if torch.version.cuda:
-                    w_scale = to_blocked(w_scale)
-
-                wh_list.append(wh)
-                wq_list.append(wq)
-                w_scale_list.append(w_scale)
-            wh = torch.stack(wh_list, dim=0).contiguous()
-            wq = torch.stack(wq_list, dim=0).contiguous()
-            w_scale = torch.stack(w_scale_list, dim=0).contiguous()
-            # Global scales only exist for nvfp4
-            if len(w_global_scale_list) > 0:
-                w_global_scales = torch.stack(w_global_scale_list)
-            else:
-                w_global_scales = None
-            return wh, wq, w_scale, w_global_scales
-
-        wh, wq, w_blocked_scales, w_global_scales = _3d_to_blocked_scaled(W, G, format)
-
-        # For each group along `total_M` in the 2D tensor, quantize and convert scale to blocked format separately,
-        # as they each used for independent gemm in the grouped gemm.
-        def _2d_to_blocked_scaled(X, K, G, offs, format):
-            xh_list = []
-            xq_list = []
-            x_scale_list = []
-            x_global_scale_list = []
-            for i in range(G):
-                prev_group_end = 0 if i == 0 else input_group_end_offsets[i - 1]
-                curr_group_end = input_group_end_offsets[i]
-                group_size = curr_group_end - prev_group_end
-                if group_size > 0:
-                    x_slice = X[prev_group_end:curr_group_end, :]
-                    if format == "mxfp8":
-                        xh, xq, x_scale = _convert_to_mxfp8_with_hp_ref(x_slice)
-                    elif format == "nvfp4":
-                        xh, xq, x_scale, x_global_scale = _convert_to_nvfp4_with_hp_ref(x_slice)
-                        x_global_scale_list.append(x_global_scale)
-                    elif format == "mxfp4":
-                        xh, xq, x_scale = _convert_to_mxfp4_with_hp_ref(x_slice)
-                    else:
-                        raise ValueError(f'format must be mxfp8|nvfp4|mxfp4, got "{format}"')
-
-                    if torch.version.cuda:
-                        x_scale = to_blocked(x_scale)
-                    xh_list.append(xh)
-                    xq_list.append(xq)
-                    x_scale_list.append(x_scale)
-            xh = torch.cat(xh_list, dim=0).contiguous()
-            xq = torch.cat(xq_list, dim=0).contiguous()
-            x_scale = torch.cat(x_scale_list, dim=0).contiguous()
-            x_scale = x_scale.reshape(-1, K // block_size)
-            xq = xq.view(-1, xq.shape[-1])
-            xh = xh.view(-1, xh.shape[-1])
-
-            x_global_scales = None
-            if len(x_global_scale_list) > 0:
-                x_global_scales = torch.stack(x_global_scale_list)
-
-            return xh, xq, x_scale, x_global_scales
-
-        xh, xq, x_blocked_scales, x_global_scales = _2d_to_blocked_scaled(X, K, G, input_group_end_offsets, format)
-
-        if torch.device(device).type == "xpu":
-            # XPU OneDNN GroupedMM expects weight scales in [G, K/blocks, N] layout;
-            # the helper above returns them as [G, N, K/blocks], so transpose them here.
-            w_blocked_scales = w_blocked_scales.transpose(-2, -1)
-
-        if format in ["mxfp8", "mxfp4"]:
-            kwargs = _build_scaled_grouped_mm_kwargs(
-                x_blocked_scales,
-                w_blocked_scales,
-                input_group_end_offsets,
-                format,
-            )
-        elif format == "nvfp4":
-            kwargs = _build_scaled_grouped_mm_kwargs(
-                [x_blocked_scales, x_global_scales],
-                [w_blocked_scales, w_global_scales],
-                input_group_end_offsets,
-                format,
-            )
-        else:
-            raise ValueError(f'format must be mxfp8|nvfp4, got "{format}"')
-
-        if format == 'nvfp4':
-            if x_global_scales.numel() != w_global_scales.numel():
-                raise AssertionError(f"scale numel mismatch: {x_global_scales.numel()} != {w_global_scales.numel()}")
-            if x_global_scales.numel() != G:
-                raise AssertionError(f"scale numel should be {G}, got {x_global_scales.numel()}")
-
-        # When requested, route through the structured `.out` overload so the
-        # correctness assertion below also covers the out= path. The 2d-3d case
-        # produces a 2D [total_M, N] output.
-        if use_out:
-            kwargs["out"] = torch.empty(
-                (total_M, N), dtype=torch.bfloat16, device=device
-            )
-
-        # Compute low-precision grouped gemm.
-        y_lp = scaled_grouped_mm_wrap(
-            xq,
-            wq.transpose(-2, -1),
-            **kwargs
-        )
-
-        if use_out:
-            self.assertEqual(y_lp.data_ptr(), kwargs["out"].data_ptr())
-
-        # Compute reference bf16 grouped gemm.
-        # Note: Reference result should be on reconstructed, not original values.
-        #       as-in float(fp4(t)) not t itself.
-        y_bf16 = grouped_mm(
-            xh,
-            wh.transpose(-2, -1),
-            offs=input_group_end_offsets,
-            out_dtype=torch.bfloat16,
-        )
-
-        # Assert outputs are close.
-        torch.testing.assert_close(y_lp, y_bf16, atol=8.0e-2, rtol=8.0e-2)
+        self._run_scaled_grouped_mm_2d_3d(G, M, N, K, format, use_out, device, compare_cpp=True)
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("base_dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -3994,6 +4096,282 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
             scaled_grouped_mm_wrap(
                 a, a.transpose(-2, -1), scale, scale, ScalingType.TensorWise, ScalingType.TensorWise,
             )
+
+    @skipIfNoCuteDSLScaledGroupedMM
+    @parametrize("format", ["mxfp8", "nvfp4", "mxfp4"])
+    def test_scaled_grouped_mm_2d_2d_empty_groups(self, format, device):
+        # Groups with no K rows must produce zeros, also when the CTA ran a
+        # non-empty tile before, so there are more tiles than SMs. The C++
+        # path leaves such groups unwritten, so this targets CuTeDSL only.
+        # K is large enough for the non-empty groups' outputs to exceed the tolerance.
+        offs = torch.tensor([1, 1, 2, 2, 3, 3, 4, 4], dtype=torch.int32, device=device) * 2048
+        with self._assert_runs_cutedsl():
+            y = self._run_scaled_grouped_mm_2d_2d(8, 2048, 2048, 8192, format, False, device, offs, compare_cpp=False)
+        self.assertEqual(y[1::2], torch.zeros_like(y[1::2]), atol=0, rtol=0)
+
+    @skipIfNoCuteDSLScaledGroupedMM
+    @parametrize("format", ["mxfp8", "nvfp4", "mxfp4"])
+    def test_scaled_grouped_mm_2d_3d_n64_tiles(self, format, device):
+        # Jagged groups averaging 64 rows select a 64-wide N tile, with some
+        # groups spanning several N tiles.
+        with self._assert_runs_cutedsl():
+            self._run_scaled_grouped_mm_2d_3d(16, 1024, 8192, 4096, format, False, device, compare_cpp=False)
+
+    @skipIfNoCuteDSLScaledGroupedMM
+    @parametrize("format", ["mxfp8", "nvfp4", "mxfp4"])
+    def test_scaled_grouped_mm_2d_3d_phantom_clusters(self, format, device):
+        # Many small groups make about a third of the launched clusters
+        # padding, which retiring clusters cancel; no real tile may be cancelled.
+        for _ in range(3):
+            with self._assert_runs_cutedsl():
+                self._run_scaled_grouped_mm_2d_3d(128, 4096, 2048, 512, format, False, device, compare_cpp=False)
+
+    @skipIfNoCuteDSLScaledGroupedMM
+    @parametrize("format", ["mxfp8", "nvfp4", "mxfp4"])
+    def test_scaled_grouped_mm_2d_3d_input_at_mapping_end(self, format, device):
+        # Groups smaller than the N tile leave TMA boxes past the last group's
+        # rows; with the input ending at unmapped memory those must not fault.
+        offs = torch.tensor([32, 64, 96, 128], dtype=torch.int32, device=device)
+        with self._assert_runs_cutedsl():
+            self._run_scaled_grouped_mm_2d_3d(
+                4, 128, 4096, 2048, format, False, device, compare_cpp=False,
+                input_group_end_offsets=offs, guard_input_end=True,
+            )
+
+    @skipIfNoCuteDSLScaledGroupedMM
+    @parametrize("layout", ["2d_2d", "2d_3d"])
+    def test_scaled_grouped_mm_empty_contraction(self, layout, device):
+        G, M, N = 4, 256, 512
+        make_inputs = _zero_mxfp8_2d_2d_inputs if layout == "2d_2d" else _zero_mxfp8_2d_3d_inputs
+        with self._assert_runs_cutedsl():
+            out = _mxfp8_scaled_grouped_mm(*make_inputs(G, M, N, 0, device))
+        self.assertEqual(out.shape, (G, M, N) if layout == "2d_2d" else (M, N))
+        self.assertEqual(out, torch.zeros_like(out))
+
+    @skipIfNoCuteDSLScaledGroupedMM
+    @parametrize("case", ["scale_a_rows", "scale_b_size", "scale_b_3d", "offs_count", "offs_dtype", "mat_a_transposed"])
+    def test_scaled_grouped_mm_2d_3d_invalid_inputs(self, case, device):
+        # Inputs ATen rejects must raise here too, not compute on garbage.
+        G, M, N, K = 4, 512, 256, 256
+        xq, wq, xs, ws, offs = _zero_mxfp8_2d_3d_inputs(G, M, N, K, device)
+        if case == "scale_a_rows":
+            xs = xs[: M // 2]
+        elif case == "scale_b_size":
+            ws = ws[:, : ws.shape[1] // 2].contiguous()
+        elif case == "scale_b_3d":
+            ws = ws.view(G, -1, 4)
+        elif case == "offs_count":
+            offs = offs[:-1]
+        elif case == "offs_dtype":
+            offs = offs.to(torch.int64)
+        else:
+            xq = xq.t().contiguous().t()
+        # The override declines these, so ATen reports them.
+        msg = {
+            "scale_a_rows": "must have scale.shape.0. >= 512",
+            "scale_b_size": "must have scale shape",
+            "scale_b_3d": "must have a 2d scale",
+            "offs_count": "matrix batch sizes have to match",
+            "offs_dtype": "Offsets have to be int32",
+            "mat_a_transposed": "Expected mat1 to not be transposed",
+        }[case]
+        with self.assertRaisesRegex((ValueError, RuntimeError), f"{msg}|MSLK MXFP8 grouped GEMM requires"):
+            _mxfp8_scaled_grouped_mm(xq, wq, xs, ws, offs)
+
+    @skipIfNoCuteDSLScaledGroupedMM
+    @parametrize("case", ["offs_past_m", "offs_decreasing", "scale_a_rows_unpadded", "scale_a_too_narrow"])
+    def test_scaled_grouped_mm_2d_3d_device_asserts(self, case, device):
+        # Offsets live on the device, so like ATen's kernels the CuTeDSL kernel
+        # checks them there; a failed device assert ends the process.
+        expected = {
+            "offs_past_m": "group offsets must not exceed mat_a.size(0)",
+            "offs_decreasing": "group offsets must be nondecreasing",
+            "scale_a_rows_unpadded": "scale_a must hold every group's rows padded to 128",
+            "scale_a_too_narrow": "scale_a must hold every group's rows padded to 128",
+        }[case]
+        code = "\n".join([
+            inspect.getsource(_zero_mxfp8_2d_3d_inputs),
+            inspect.getsource(_mxfp8_scaled_grouped_mm),
+            "xq, wq, xs, ws, offs = _zero_mxfp8_2d_3d_inputs(4, 256, 256, 256, DEVICE)",
+            "if CASE == 'offs_past_m':",
+            "    offs[-1] = 512",
+            "elif CASE == 'offs_decreasing':",
+            "    offs[1] = 32",
+            "elif CASE == 'scale_a_too_narrow':",
+            "    xs = xs[:, :4].contiguous()",
+            "else:",
+            "    xs = xs[:256]",
+            "_mxfp8_scaled_grouped_mm(xq, wq, xs, ws, offs)",
+        ]).replace("CASE", repr(case))
+        self._assert_device_assert_fires(code, expected, device)
+
+    @skipIfNoCuteDSLScaledGroupedMM
+    def test_scaled_grouped_mm_nvfp4_2d_2d_misaligned_group(self, device):
+        # 16 FP4 values are 8 bytes, but TMA needs 16-byte aligned addresses.
+        code = """
+x = torch.zeros((256, 64), dtype=torch.uint8, device=DEVICE).view(torch.float4_e2m1fn_x2)
+scales = [torch.zeros((256, 12), dtype=torch.float8_e4m3fn, device=DEVICE), torch.ones(2, device=DEVICE)]
+recipe = [ScalingType.BlockWise1x16, ScalingType.TensorWise]
+swizzle = [SwizzleType.SWIZZLE_32_4_4]
+offs = torch.tensor([16, 128], dtype=torch.int32, device=DEVICE)
+scaled_grouped_mm(
+    x, x.t(), scales, recipe, scales, recipe,
+    swizzle_a=swizzle, swizzle_b=swizzle, offs=offs, output_dtype=torch.bfloat16,
+)
+"""
+        self._assert_device_assert_fires(code, "groups along K must start at 16-byte aligned addresses", device)
+
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM, mxfp8_grouped_mm_skip_msg)
+    @parametrize("padded", ["mat_a", "mat_b", "scale_a", "scale_b"])
+    @parametrize("format", ["mxfp8", "mxfp4"])
+    def test_scaled_grouped_mm_mx_rejects_padded_rows(self, padded, format, device):
+        *inputs, offs = _zero_mxfp8_2d_2d_inputs(4, 128, 128, 512, device)
+        if format == "mxfp4":
+            inputs[:2] = [torch.empty(128, 256, dtype=torch.float4_e2m1fn_x2, device=device) for _ in range(2)]
+        idx = ["mat_a", "mat_b", "scale_a", "scale_b"].index(padded)
+        rows, cols = inputs[idx].shape
+        inputs[idx] = torch.empty(rows, cols + 16, dtype=inputs[idx].dtype, device=device)[:, :cols]
+        with self.assertRaisesRegex(RuntimeError, "must be (contiguous|row major|column major)"):
+            _mxfp8_scaled_grouped_mm(*inputs, offs)
+
+    @skipIfNoCuteDSLScaledGroupedMM
+    @parametrize("layout", ["2d_2d", "2d_3d"])
+    @parametrize("M,N", [(0, 256), (256, 0)])
+    @parametrize("G", [1, 4])
+    def test_scaled_grouped_mm_mx_empty_output(self, layout, M, N, G, device):
+        make_inputs = _zero_mxfp8_2d_2d_inputs if layout == "2d_2d" else _zero_mxfp8_2d_3d_inputs
+        with self._assert_runs_cutedsl():
+            out = _mxfp8_scaled_grouped_mm(*make_inputs(G, M, N, 512, device))
+        self.assertEqual(out.shape, (G, M, N) if layout == "2d_2d" else (M, N))
+        # ATen's strides, which treat empty dimensions as 1.
+        strides = (max(M, 1) * max(N, 1), max(N, 1), 1)
+        self.assertEqual(out.stride(), strides if layout == "2d_2d" else strides[1:])
+
+    @skipIfNoCuteDSLScaledGroupedMM
+    @parametrize("empty", ["M", "N", "K"])
+    @parametrize("invalid", ["offs_dtype", "offs_count", "contraction"])
+    def test_scaled_grouped_mm_mx_empty_invalid_inputs(self, empty, invalid, device):
+        shape = {"M": 256, "N": 256, "K": 256, empty: 0}
+        xq, wq, xs, ws, offs = _zero_mxfp8_2d_3d_inputs(4, shape["M"], shape["N"], shape["K"], device)
+        if invalid == "offs_dtype":
+            offs = offs.to(torch.int64)
+        elif invalid == "offs_count":
+            offs = offs[:-1]
+        else:
+            wq = torch.zeros((*wq.shape[:-1], 512), dtype=wq.dtype, device=device)
+        msg = {
+            "offs_dtype": "Offsets have to be int32",
+            "offs_count": "matrix batch sizes have to match",
+            "contraction": "contraction dimension of mat_a and mat_b must match",
+        }[invalid]
+        with self.assertRaisesRegex((ValueError, RuntimeError), msg):
+            _mxfp8_scaled_grouped_mm(xq, wq, xs, ws, offs)
+
+    @skipIfNoCuteDSLScaledGroupedMM
+    @parametrize("invalid", ["pointer", "row_stride", "inner_stride", "batch_stride"])
+    def test_scaled_grouped_mm_mx_empty_invalid_layout(self, invalid, device):
+        M, N, K = (256, 256, 0) if invalid in ("row_stride", "inner_stride") else (256, 0, 128)
+        xq, wq, xs, ws, offs = _zero_mxfp8_2d_3d_inputs(4, M, N, K, device)
+        if invalid == "pointer":
+            xq = torch.zeros(M * K + 1, dtype=xq.dtype, device=device)[1:].view(M, K)
+            msg = "expected data_ptr to be aligned to 16 bytes"
+        elif invalid == "row_stride":
+            xq = torch.zeros((M, K), dtype=xq.dtype, device=device)
+            msg = "strides should be multiple of 16 bytes"
+        elif invalid == "inner_stride":
+            xq = torch.empty_strided((M, K), (16, 2), dtype=xq.dtype, device=device)
+            msg = "Invalid strides/sizes"
+        else:
+            wq = torch.empty_strided((4, N, K), (1, K, 1), dtype=wq.dtype, device=device)
+            msg = "batch stride must yield 16-byte-aligned per-batch pointers"
+        with self.assertRaisesRegex(RuntimeError, msg):
+            _mxfp8_scaled_grouped_mm(xq, wq, xs, ws, offs)
+
+    @skipIfNoCuteDSLScaledGroupedMM
+    def test_scaled_grouped_mm_mx_wide_scale_a(self, device):
+        # Same scale storage as fewer but wider rows.
+        xq, wq, xs, ws, offs = _zero_mxfp8_2d_3d_inputs(4, 256, 256, 256, device)
+        xq = torch.randn(xq.shape, device=device).to(xq.dtype)
+        wq = torch.randn(wq.shape, device=device).to(wq.dtype)
+        xs, ws = (torch.ones(s.shape, device=device).to(s.dtype) for s in (xs, ws))
+        expected = _mxfp8_scaled_grouped_mm(xq, wq, xs, ws, offs)
+        self.assertGreater(expected.abs().max().item(), 0)
+        with self._assert_runs_cutedsl():
+            out = _mxfp8_scaled_grouped_mm(xq, wq, xs.view(256, 16), ws, offs)
+        self.assertEqual(out, expected)
+
+    @skipIfNoCuteDSLScaledGroupedMM
+    @parametrize("layout,G,M,N,fits", [
+        ("2d_3d", 1024, 32768, 4096, True),
+        ("2d_3d", 1024, 32768, 16384, False),
+        ("2d_2d", 1, 144, 2**24 - 256, True),
+        ("2d_2d", 1, 144, 2**24, False),
+    ])
+    def test_scaled_grouped_mm_mx_launch_grid(self, layout, G, M, N, fits, device):
+        module = importlib.import_module("torch._native.ops.scaled_grouped_mm.scaled_grouped_mm_blockscaled")
+        fmt = module._BLOCKSCALED_FORMATS["mxfp8"]
+        _, grid = module._select_launch(fmt, M, N, 128, G, layout == "2d_2d")
+        self.assertEqual(max(grid[1:]) <= module._MAX_GRID_DIM_YZ, fits)
+
+    @skipIfNoCuteDSLScaledGroupedMM
+    @parametrize("layout", ["2d_2d", "2d_3d"])
+    def test_scaled_grouped_mm_mx_declines_large_grid(self, layout, device):
+        # A lower limit stands in for inputs too large to allocate here.
+        module = importlib.import_module("torch._native.ops.scaled_grouped_mm.scaled_grouped_mm_blockscaled")
+        make_inputs = _zero_mxfp8_2d_2d_inputs if layout == "2d_2d" else _zero_mxfp8_2d_3d_inputs
+        xq, wq, xs, ws, offs = make_inputs(1, 256, 1024, 256, device)
+        recipe, swizzle = [ScalingType.BlockWise1x32.value], [SwizzleType.SWIZZLE_32_4_4.value]
+        args = (xq, wq.transpose(-2, -1), [xs], recipe, swizzle, [ws], recipe, swizzle, offs, None, None, (), False)
+        self.assertTrue(module._should_use_cutedsl_scaled_grouped_mm_blockscaled(*args))
+        with unittest.mock.patch.object(module, "_MAX_GRID_DIM_YZ", 0):
+            self.assertFalse(module._should_use_cutedsl_scaled_grouped_mm_blockscaled(*args))
+
+    @skipIfNoCuteDSLScaledGroupedMM
+    @parametrize("shared", ["a", "b"])
+    def test_scaled_grouped_mm_nvfp4_shared_global_scale(self, shared, device):
+        G, M, N, K = 4, 512, 256, 512
+        offs = torch.arange(1, G + 1, dtype=torch.int32, device=device) * (M // G)
+        xq = torch.randint(256, (M, K // 2), dtype=torch.uint8, device=device).view(torch.float4_e2m1fn_x2)
+        wq = torch.randint(256, (G, N, K // 2), dtype=torch.uint8, device=device).view(torch.float4_e2m1fn_x2)
+        xs = torch.ones(M, K // 16, device=device).to(torch.float8_e4m3fn)
+        ws = torch.ones(G, N * K // 16, device=device).to(torch.float8_e4m3fn)
+        single = torch.full((1,), 0.5, device=device)
+        per_group = torch.arange(1, G + 1, dtype=torch.float32, device=device)
+
+        def run(shared_scale):
+            x_global, w_global = (shared_scale, per_group) if shared == "a" else (per_group, shared_scale)
+            kwargs = _build_scaled_grouped_mm_kwargs([xs, x_global], [ws, w_global], offs, "nvfp4")
+            return scaled_grouped_mm_wrap(xq, wq.transpose(-2, -1), **kwargs)
+
+        expected = run(single.repeat(G))
+        self.assertGreater(expected.abs().max().item(), 0)
+        with self._assert_runs_cutedsl():
+            out = run(single)
+        self.assertEqual(out, expected)
+
+    @skipIfNoCuteDSLScaledGroupedMM
+    def test_scaled_grouped_mm_mx_concurrent_streams(self, device):
+        # Overlapping calls must not share per-call metadata such as TMA descriptors.
+        cases = []
+        for G in (4, 16):
+            xq, wq, xs, ws, offs = _zero_mxfp8_2d_3d_inputs(G, 8192, 2048, 2048, device)
+            xq = torch.randn(xq.shape, device=device).to(xq.dtype)
+            wq = torch.randn(wq.shape, device=device).to(wq.dtype)
+            xs, ws = (torch.ones(s.shape, device=device).to(s.dtype) for s in (xs, ws))
+            cases.append((xq, wq, xs, ws, offs))
+        with self._assert_runs_cutedsl():
+            expected = [_mxfp8_scaled_grouped_mm(*case) for case in cases]
+        torch.cuda.synchronize(device)
+
+        streams = [torch.cuda.Stream(device) for _ in cases]
+        results = []
+        for _ in range(20):
+            for i, (stream, case) in enumerate(zip(streams, cases)):
+                with torch.cuda.stream(stream):
+                    results.append((i, _mxfp8_scaled_grouped_mm(*case)))
+        torch.cuda.synchronize(device)
+        for i, result in results:
+            self.assertEqual(result, expected[i])
 
     @skipIfRocm
     @unittest.skipIf(IS_SM10X and "USE_MSLK" in torch.__config__.show(), "MSLK grouped GEMM is supported")
