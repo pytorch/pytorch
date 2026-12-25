@@ -2117,6 +2117,8 @@ class UnspecTestsDevice(torch._dynamo.test_case.TestCase):
             [torch.bfloat16, torch.float32],
         ]
         scalars = (0.0013, 0.37, 2.9)
+        # On ROCm, fp16 mul can differ from eager in the last bit.
+        exact = exact and not (TEST_WITH_ROCM and device != "cpu")
         tol = {"atol": 0, "rtol": 0} if exact else {}
         for (name, op), dtypes in itertools.product(ops.items(), dtype_lists):
             # On CPU, bf16/fp16 foreach add specializes (see
