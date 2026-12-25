@@ -793,6 +793,8 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(counter.frame_count, 1)
         cycle = []
         cycle.append(cycle)
+        self.assertFalse(dicts_variables._contains_nan(cycle))
+        self.assertTrue(dicts_variables._contains_nan([cycle, float("nan")]))
         self.assertEqual(compiled(x, cycle), x + 1)
 
     @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
