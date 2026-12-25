@@ -173,6 +173,7 @@ set(CMAKE_C_STANDARD
 
 # ---[ Utils
 include(cmake/public/utils.cmake)
+include(cmake/ExplicitRequests.cmake)
 
 # --- [ Check that minimal gcc version is 11.3+
 if(CMAKE_COMPILER_IS_GNUCXX AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 11.3)
@@ -353,30 +354,26 @@ option(USE_ASAN "Use Address+Undefined Sanitizers" OFF)
 option(USE_LSAN "Use Leak Sanitizer" OFF)
 option(USE_TSAN "Use Thread Sanitizer" OFF)
 
-# Track whether USE_CUDA was explicitly set by the user (before option() is called)
-# If USE_CUDA is already defined in cache, it means user explicitly set it
-if(DEFINED CACHE{USE_CUDA})
-  set(_USE_CUDA_EXPLICITLY_SET TRUE)
-else()
-  set(_USE_CUDA_EXPLICITLY_SET FALSE)
-endif()
+# remember whether the user set USE_CUDA before the
+# pytorch_dependent_option() below installs the default, cuda.cmake
+# errors out if they asked for CUDA and it is not there. CUDA is
+# incompatible with TSAN
+pytorch_dependent_option(USE_CUDA "Use CUDA" ON "NOT USE_TSAN" OFF)
 
-# CUDA is incompatible with TSAN
-cmake_dependent_option(USE_CUDA "Use CUDA" ON "NOT USE_TSAN" OFF)
-
-# If USE_XPU is already defined in cache, it means user explicitly set it
-if(DEFINED CACHE{USE_XPU})
-  set(_USE_XPU_EXPLICITLY_SET TRUE)
-else()
-  set(_USE_XPU_EXPLICITLY_SET FALSE)
-endif()
-
-option(USE_XPU "Use XPU" ON)
+pytorch_option(USE_XPU "Use XPU" ON)
 option(USE_MTIA "Use MTIA" OFF)
 cmake_dependent_option(
   BUILD_LAZY_CUDA_LINALG "Build cuda linalg ops as separate library" ON
   "USE_CUDA AND LINUX AND BUILD_PYTHON" OFF)
-cmake_dependent_option(USE_ROCM "Use ROCm" ON "LINUX OR WIN32" OFF)
+# the dependent option retypes an explicit USE_ROCM=ON to OFF on platforms
+# it does not support, so the refusal below reads the recorded request
+# instead of the value. the toolkit-not-found case is
+# cmake/public/LoadHIP.cmake's business
+pytorch_dependent_option(USE_ROCM "Use ROCm" ON "LINUX OR WIN32" OFF)
+if(NOT (LINUX OR WIN32))
+  pytorch_refuse_explicit_request(USE_ROCM ROCm
+    "is only supported on Linux and Windows")
+endif()
 cmake_dependent_option(USE_ROCM_CK_GEMM "Use ROCm Composable Kernel for GEMMs" ON "USE_ROCM;NOT WIN32" OFF)
 # Single source of truth for the GPU archs Composable Kernel GEMM supports. It
 # drives both the ck_gemm build arch filter (torch_filter_ck_gemm_arches in
@@ -407,10 +404,28 @@ option(USE_MAGMA "Use MAGMA" ON)
 option(USE_NATIVE_ARCH "Use -march=native" OFF)
 cmake_dependent_option(USE_MPS "Use MPS for macOS build" ON "MPS_FOUND" OFF)
 option(USE_DISTRIBUTED "Use distributed" ON)
-cmake_dependent_option(USE_NCCL "Use NCCL" ON
-                       "USE_DISTRIBUTED;USE_CUDA OR USE_ROCM;UNIX;NOT APPLE" OFF)
-cmake_dependent_option(USE_XCCL "Use XCCL" ON
-                       "USE_XPU;UNIX;NOT APPLE" OFF)
+# same early refusal as USE_ROCM above, for the parts of the condition we
+# can already decide here: the platform and distributed parts, and whether
+# any NCCL-capable backend is even asked for. whether a CUDA or ROCm build
+# actually materializes gets checked at the fallback site in
+# cmake/Dependencies.cmake
+pytorch_dependent_option(USE_NCCL "Use NCCL" ON
+                         "USE_DISTRIBUTED;USE_CUDA OR USE_ROCM;UNIX;NOT APPLE" OFF)
+if(NOT (USE_DISTRIBUTED AND UNIX AND NOT APPLE))
+  pytorch_refuse_explicit_request(USE_NCCL NCCL
+    "requires USE_DISTRIBUTED on a non-Apple UNIX platform")
+elseif(NOT (USE_CUDA OR USE_ROCM))
+  pytorch_refuse_explicit_request(USE_NCCL NCCL
+    "requires a CUDA or ROCm build")
+endif()
+pytorch_dependent_option(USE_XCCL "Use XCCL" ON
+                          "USE_XPU;UNIX;NOT APPLE" OFF)
+if(NOT (UNIX AND NOT APPLE))
+  pytorch_refuse_explicit_request(USE_XCCL XCCL
+    "requires a non-Apple UNIX platform")
+elseif(NOT USE_XPU)
+  pytorch_refuse_explicit_request(USE_XCCL XCCL "requires an XPU build")
+endif()
 cmake_dependent_option(USE_RCCL "Use RCCL" ON "USE_NCCL;NOT WIN32" OFF)
 cmake_dependent_option(USE_STATIC_NCCL "Use static NCCL" OFF "USE_NCCL" OFF)
 cmake_dependent_option(USE_SYSTEM_NCCL "Use system-wide NCCL" OFF "USE_NCCL"
