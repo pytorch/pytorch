@@ -6357,7 +6357,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         return (
             config.nested_graph_breaks
             and self._allow_nested_graph_breaks
-            and self.funcvar.should_allow_nested_graph_breaks()
+            and self.funcvar.should_allow_nested_graph_breaks(tx=self)
             and self._can_compile_inline_stack(self.parent)
             and self.output.current_tracer.parent is None
         )
@@ -6367,7 +6367,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         while isinstance(tx, InliningInstructionTranslator):
             if (
                 not tx._allow_nested_graph_breaks
-                or not tx.funcvar.should_allow_nested_graph_breaks()
+                or not tx.funcvar.should_allow_nested_graph_breaks(tx=tx)
                 or not tx._can_compile_partial_graph()
             ):
                 return False

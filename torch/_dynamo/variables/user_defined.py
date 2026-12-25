@@ -4844,7 +4844,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     from unittest.mock import patch
 
                     with patch.object(
-                        resolved, "should_allow_nested_graph_breaks", lambda: False
+                        resolved, "should_allow_nested_graph_breaks", lambda tx=None: False
                     ):
                         return resolved.call_function(tx, [other], {})
                 break
