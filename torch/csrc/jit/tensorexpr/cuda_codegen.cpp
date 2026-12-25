@@ -4,6 +4,7 @@
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #include <ATen/native/cuda/jit_utils.h>
 #include <c10/cuda/CUDAFunctions.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/util/irange.h>
 #include <torch/csrc/jit/codegen/fuser/cuda/fused_kernel.h>
 #include <torch/csrc/jit/codegen/fuser/cuda/resource_strings.h>
@@ -1072,11 +1073,7 @@ void CudaCodeGen::call_with_numel(void** args, int64_t numel) {
     ptr_to_args[i] = buffer_args[i].isVar() ? args[i] : (&args[i]);
   }
 
-  const auto device = this->device().index();
-  const auto prior_device = at::cuda::current_device();
-  if (prior_device != device) {
-    at::cuda::set_device(device);
-  }
+  const c10::cuda::CUDAGuard device_guard(this->device());
 
   auto stream = at::cuda::getCurrentCUDAStream();
   at::cuda::jit::initializeCudaContext();
@@ -1092,10 +1089,6 @@ void CudaCodeGen::call_with_numel(void** args, int64_t numel) {
       stream,
       ptr_to_args.data(),
       nullptr));
-
-  if (prior_device != device) {
-    at::cuda::set_device(prior_device);
-  }
 }
 
 void CudaCodeGen::call_raw(const std::vector<void*>& raw_args) {
@@ -1192,10 +1185,7 @@ void CudaCodeGen::call_raw(const std::vector<void*>& raw_args) {
     ptr_to_args[buffer_args.size() + 1] = &rand_offset;
   }
 
-  auto prior_device = at::cuda::current_device();
-  if (prior_device != this->device().index()) {
-    at::cuda::set_device(this->device().index());
-  }
+  const c10::cuda::CUDAGuard device_guard(this->device());
   // Launch the kernels
   auto stream = at::cuda::getCurrentCUDAStream();
   at::cuda::jit::initializeCudaContext();
@@ -1211,10 +1201,6 @@ void CudaCodeGen::call_raw(const std::vector<void*>& raw_args) {
       stream,
       ptr_to_args.data(),
       nullptr));
-
-  if (prior_device != this->device().index()) {
-    at::cuda::set_device(prior_device);
-  }
 }
 
 void CudaCodeGen::call(const std::vector<CallArg>& args) {
@@ -1247,13 +1233,8 @@ at::Tensor CudaCodeGen::empty_strided(
 void CudaCodeGen::CompileToNVRTC(
     const std::string& code,
     const std::string& func_name) {
+  const c10::cuda::CUDAGuard device_guard(this->device());
   at::cuda::jit::initializeCudaContext();
-  // Note: hacked at::DeviceGuard since at::DeviceGuard was failing to work
-  // properly in some scenarios
-  auto prior_device = at::cuda::current_device();
-  if (prior_device != this->device().index()) {
-    at::cuda::set_device(this->device().index());
-  }
   // Acquires device and NVRTC properties (for compile arch and occupancy
   // calculations)
   cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
@@ -1326,10 +1307,6 @@ void CudaCodeGen::CompileToNVRTC(
   AT_CUDA_DRIVER_CHECK(nvrtc().cuModuleLoadData(&module, ptx.data()));
   AT_CUDA_DRIVER_CHECK(
       nvrtc().cuModuleGetFunction(&function_, module, func_name.c_str()));
-
-  if (prior_device != this->device().index()) {
-    at::cuda::set_device(prior_device);
-  }
 }
 
 CudaCodeGen::~CudaCodeGen() = default;
