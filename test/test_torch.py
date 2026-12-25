@@ -1545,20 +1545,25 @@ class TestTorchDeviceType(TestCase):
             'max_unpooling3d_forward_out')
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
-    def test_nondeterministic_alert_interpolate_linear(self, device):
+    def test_no_nondeterministic_alert_interpolate_linear(self, device):
         device_type = torch.device(device).type
         input = torch.randn(1, 2, 4, device=device, requires_grad=True)
-        res = torch.nn.functional.interpolate(
-            input,
-            size=12,
-            mode='linear',
-            align_corners=False)
-        grad = torch.ones_like(res)
 
+        def fn():
+            res = torch.nn.functional.interpolate(
+                input,
+                size=12,
+                mode='linear',
+                align_corners=False)
+            grad = torch.ones_like(res)
+            return res.backward(grad)
+
+        should_alert = device_type == 'xpu' or (
+            device_type == 'cuda' and torch.version.hip is not None)
         self.check_nondeterministic_alert(
-            lambda: res.backward(grad),
+            fn,
             f'upsample_linear1d_backward_out_{device_type}',
-            device_type in NONDETERMINISTIC_ALERT_DEVICES)
+            should_alert)
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_no_nondeterministic_alert_interpolate_bilinear(self, device):
@@ -1761,6 +1766,122 @@ class TestTorchDeviceType(TestCase):
             reference_input, **interp_kwargs)
         reference_output.backward(output_grad.cpu().contiguous())
         self.assertEqual(grad.cpu(), reference_input.grad, atol=atol, rtol=rtol)
+
+    @onlyCUDA
+    @skipIfRocm
+    @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
+    def test_deterministic_interpolate_linear(self, device):
+        cases = [
+            ({}, (1, 8, 4), 13, torch.float16, False, 1e-2),
+            ({}, (3, 5, 17), 6, torch.bfloat16, True, 5e-2),
+            ({"scale_factor": 1.3, "recompute_scale_factor": False},
+             (1, 3, 4), 5, torch.float32, False, 1e-5),
+            ({}, (2, 3, 1), 7, torch.float64, False, 1e-10),
+            ({}, (2, 3, 4), 4, torch.float32, False, 1e-5),
+        ]
+        for extra, shape, out_w, dtype, align_corners, tol in cases:
+            kwargs = {"mode": "linear", "align_corners": align_corners, **extra}
+            if "scale_factor" not in extra:
+                kwargs["size"] = out_w
+            input = torch.randn(*shape, device=device, dtype=dtype).requires_grad_()
+            output_grad = torch.randn(shape[0], shape[1], out_w, device=device, dtype=dtype)
+            grad = None
+            with DeterministicGuard(True):
+                for _ in range(2):
+                    input.grad = None
+                    output = torch.nn.functional.interpolate(input, **kwargs)
+                    output.backward(output_grad)
+                    if grad is None:
+                        grad = input.grad.detach().clone()
+                    else:
+                        self.assertEqual(grad, input.grad, atol=0, rtol=0)
+            reference_input = input.detach().cpu().requires_grad_()
+            reference_output = torch.nn.functional.interpolate(reference_input, **kwargs)
+            reference_output.backward(output_grad.cpu())
+            self.assertEqual(grad.cpu(), reference_input.grad, atol=tol, rtol=tol)
+
+    @onlyCUDA
+    @skipIfRocm
+    @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
+    def test_deterministic_interpolate_linear_noncontiguous_grad(self, device):
+        # Non-contiguous grad tensors through the backward out overload; padding
+        # must remain untouched.
+        input_size, output_size = [1, 4, 6], [10]
+        grad_output = torch.randn(1, 4, output_size[0] * 2, device=device)[..., ::2]
+        self.assertFalse(grad_output.is_contiguous())
+        padded = torch.full((1, 4, input_size[2] * 2 + 1), -7.5, device=device)
+        grad_input = padded[..., 1::2]
+        self.assertFalse(grad_input.is_contiguous())
+        with DeterministicGuard(True):
+            torch.ops.aten.upsample_linear1d_backward.grad_input(
+                grad_output, output_size, input_size, False, None, grad_input=grad_input)
+        reference_input = torch.empty(input_size, device=device).requires_grad_()
+        output = torch.nn.functional.interpolate(
+            reference_input, size=output_size, mode="linear", align_corners=False)
+        output.backward(grad_output.contiguous())
+        self.assertEqual(grad_input, reference_input.grad, atol=1e-5, rtol=1e-5)
+        self.assertTrue((padded[..., ::2] == -7.5).all())
+        self.assertTrue((padded[..., -1] == -7.5).all())
+
+        # FP32 cannot represent every integer past 2**24; the gather range must
+        # still cover the rounded forward mapping.
+        x = torch.randn(1, 1, 2**24 + 1, device=device, requires_grad=True)
+        with DeterministicGuard(True):
+            y = torch.nn.functional.interpolate(x, size=2, mode="linear", align_corners=True)
+            y[..., -1].sum().backward()
+        self.assertEqual(x.grad[..., -1].item(), 1.0)
+        iw, ow, oi = 3_600_001, 36_000_001, 33_554_450
+        grad_output = torch.zeros(1, 1, ow, device=device)
+        grad_output[0, 0, oi] = 1.0
+        with DeterministicGuard(True):
+            grad_input = torch.ops.aten.upsample_linear1d_backward.default(
+                grad_output, [ow], [1, 1, iw], True, None)
+        self.assertEqual(grad_input[0, 0, 3_355_444].item(), 0.25)
+        self.assertEqual(grad_input[0, 0, 3_355_445].item(), 0.75)
+        del grad_output
+        self.assertEqual(grad_input.sum().item(), 1.0)
+
+        # The last source coordinate of a valid shape can round up to the input
+        # size itself; the clamped gather must still land on the last input.
+        grad_output = torch.tensor([[[0.0, 1.0]]], device=device)
+        with DeterministicGuard(True):
+            grad_input = torch.ops.aten.upsample_linear1d_backward.default(
+                grad_output, [2], [1, 1, 2**24 + 4], True, None)
+        self.assertEqual(grad_input[0, 0, -1].item(), 1.0)
+        self.assertEqual(grad_input.sum().item(), 1.0)
+
+        # Zero scale at a single output: finite gradients give [g, 0, 0], and an
+        # infinite upstream gradient makes input 1 NaN through its zero-weight
+        # alias, matching the atomic kernel.
+        x = torch.randn(2, 1, 3, device=device, requires_grad=True)
+        with DeterministicGuard(True):
+            y = torch.nn.functional.interpolate(x, size=1, mode="linear", align_corners=True)
+            y.backward(torch.tensor([[[2.5]], [[float("inf")]]], device=device))
+        self.assertEqual(x.grad[0, 0].tolist(), [2.5, 0.0, 0.0])
+        self.assertTrue(x.grad[1, 0, 0].isinf())
+        self.assertTrue(x.grad[1, 0, 1].isnan())
+        self.assertEqual(x.grad[1, 0, 2].item(), 0.0)
+
+        # The gather accumulates in accscalar_t; an fp16 atomic sum of 4096 ones
+        # would stall at 2048.
+        grad_output = torch.ones(1, 1, 4096, device=device, dtype=torch.float16)
+        with DeterministicGuard(True):
+            grad_input = torch.ops.aten.upsample_linear1d_backward.default(
+                grad_output, [4096], [1, 1, 1], True, None)
+        self.assertEqual(grad_input.item(), 4096.0)
+
+    @onlyCUDA
+    @skipIfRocm
+    def test_deterministic_interpolate_linear_width_limit(self, device):
+        # Widths past INT_MAX cannot be narrowed for the gather kernels. An
+        # expanded view keeps the allocation tiny while the logical width
+        # reaches the check.
+        width = 2**31
+        grad_output = torch.empty(1, 1, 1, device=device).expand(1, 1, width)
+        with DeterministicGuard(True), self.assertRaisesRegex(
+                RuntimeError, "width exceeds"):
+            torch.ops.aten.upsample_linear1d_backward.default(
+                grad_output, [width], [1, 1, 2], False, None)
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_nondeterministic_alert_interpolate_bicubic(self, device):

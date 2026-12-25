@@ -1873,6 +1873,8 @@ def use_deterministic_algorithms(
           with ``return_indices=True`` when attempting to differentiate a CUDA or XPU tensor
         * :func:`torch.nn.functional.interpolate` with ``mode='bilinear'`` and ``antialias=False``
           when attempting to differentiate a CUDA tensor
+        * :func:`torch.nn.functional.interpolate` with ``mode='linear'``
+          when attempting to differentiate a CUDA tensor, except on ROCm
         * :class:`torch.nn.Embedding` when attempting to differentiate a CUDA tensor
         * :func:`torch.Tensor.scatter_reduce` when called on MPS tensor
         * :func:`torch.Tensor.index_reduce` with ``reduce='prod'\'mean'``
@@ -1901,7 +1903,7 @@ def use_deterministic_algorithms(
         * :func:`torch.nn.functional.interpolate` when attempting to differentiate a CUDA tensor
           and one of the following modes is used:
 
-          - ``linear``
+          - ``linear`` (ROCm only)
           - ``bicubic``
           - ``trilinear``
 
