@@ -621,7 +621,8 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
 
     Wrapper hoisting also requires:
     (a) `config.hoist_fp64_cpu_scalar_compute` on and a GPU Triton backend,
-    (b) CUDA graphs off (the wrapper only runs during capture),
+    (b) CUDA graphs off (the wrapper only runs during capture; see
+        `_compute_fp64_gpu_scalar_once`),
     (c) no FX wrapper (which launches only Triton kernels), and
     (d) a value that changes between calls: reads a 0-D CPU buffer or uses a symbol.
     """
@@ -716,6 +717,60 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
     return x
 
 
+def _compute_fp64_gpu_scalar_once(x: TensorBox) -> None:
+    """Give a 0-D GPU expression with an expensive fp64 op its own one-element kernel.
+
+    CUDA graphs replay kernels only, so `maybe_copy_cpu_scalar` can't compute a Python
+    float expression in the wrapper. Those floats arrive as elements of an fp64 GPU buffer:
+
+        add_(m, alpha=-lr / (1 - 0.9**t)), m and the output of shape [N]
+        inlined   N threads run libdevice.pow and an fp64 division
+        realized  1 thread runs them, N threads load the fp64 result
+
+    Equal expressions, such as one per optimizer parameter, share one kernel. A mutation
+    of a buffer they read, such as `_foreach_add_([step], 1)`, starts a new one.
+    """
+    storage = x.data
+    if not isinstance(storage, ir.StorageBox):
+        return
+    pointwise = storage.data
+    if not (
+        isinstance(pointwise, ir.Pointwise)
+        # A CPU expression would get a CPU buffer, which CUDA graphs can't replay.
+        and pointwise.get_device() != torch.device("cpu")
+        and len(x.get_size()) == 0
+        and any(V.graph.get_dtype(name) == torch.float64 for name in x.get_read_names())
+        and pointwise.inner_fn_opcount().used_ops
+        & (_HOST_SCALAR_UNARY_EXPENSIVE_OPS | _HOST_SCALAR_BINARY_EXPENSIVE_OPS)
+    ):
+        return
+
+    expression = V.KernelFormatterHandler.ir_to_string(pointwise.inner_fn, ())
+    key = (pointwise.get_dtype(), expression)
+    operations = V.graph.operations
+    if key in V.graph.fp64_gpu_scalars:
+        buffer, dependencies, num_checked = V.graph.fp64_gpu_scalars[key]
+        if not any(
+            name in dependencies
+            for operation in operations[num_checked:]
+            for output in operation.get_outputs()
+            for name in output.get_mutation_names()
+        ):
+            storage.data = buffer
+            V.graph.fp64_gpu_scalars[key] = (buffer, dependencies, len(operations))
+            return
+
+    dependencies = x.get_read_names()
+    storage.realize()
+    name = storage.data.get_name()
+    V.graph.no_fuse_buffer_names.add(name)
+    V.graph.fp64_gpu_scalars[key] = (
+        storage.data,
+        dependencies | OrderedSet([name]),
+        len(operations),
+    )
+
+
 def transform_args(
     args: list[Any],
     kwargs: dict[str, Any],
@@ -759,6 +814,22 @@ def transform_args(
 
         for k in kwargs_indices:
             kwargs[k] = maybe_copy_cpu_scalar(kwargs[k], device)
+
+        from .graph import GraphLowering
+
+        tensor_args = [args[i] for i in args_indices] + [
+            kwargs[k] for k in kwargs_indices
+        ]
+        if (
+            config.hoist_fp64_cpu_scalar_compute
+            and config.triton.cudagraphs
+            and is_gpu(device.type)
+            and is_triton(device)
+            and isinstance(V.graph, GraphLowering)
+            and any(len(arg.get_size()) > 0 for arg in tensor_args)
+        ):
+            for arg in tensor_args:
+                _compute_fp64_gpu_scalar_once(arg)
 
         # sometimes args are an immutable list so we can't mutate them
         def promote(arg: Any) -> Any:

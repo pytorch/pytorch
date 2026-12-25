@@ -663,6 +663,11 @@ class GraphLowering(torch.fx.Interpreter):
         # kernels.
         self.unaligned_buffers: OrderedSet[str] = OrderedSet()
         self.no_fuse_buffer_names: OrderedSet[str] = OrderedSet()
+        # (dtype, expression) -> (buffer, names it depends on, number of operations
+        # checked for mutations of them). See `lowering._compute_fp64_gpu_scalar_once`.
+        self.fp64_gpu_scalars: dict[
+            tuple[torch.dtype, str], tuple[ir.IRNode, OrderedSet[str], int]
+        ] = {}
 
         # Layout constraints for Triton template buffers.
         # Maps buffer name -> expected FixedLayout (computed speculatively without freezing)

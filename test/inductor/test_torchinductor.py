@@ -21268,7 +21268,8 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
     @skip_if_cpu
     @requires_gpu_and_triton
     @parametrize(
-        "case", ["pow", "div", "floor_divide", "int_step", "float32_item", "fp32_abs"]
+        "case",
+        ["pow", "div", "floor_divide", "int_step", "float32_item", "fp32_neg_abs"],
     )
     @parametrize("dtype", [torch.float32, torch.bfloat16])
     @torch._dynamo.config.patch(
@@ -21304,8 +21305,8 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 (torch.tensor(3.0), torch.tensor(4.0)),
                 "libdevice.pow",
             ),
-            "fp32_abs": (
-                lambda t, s: torch.where((-(s**-0.5)).float().abs() == 1.0, t, t * 2),
+            "fp32_neg_abs": (
+                lambda t, s: torch.where((-(s**-0.5).float()).abs() == 1.0, t, t * 2),
                 (fp64(1.0), fp64(4.0)),
                 "libdevice.pow",
             ),
@@ -21576,6 +21577,56 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
         skips = torch._dynamo.utils.counters["inductor"]["cudagraph_skips"]
         self.assertEqual(skips, 0)
+
+    @skip_if_cpu
+    @requires_cuda
+    @skip_if_cpp_wrapper("CUDA graphs with reduce-overhead use the Python wrapper")
+    def test_fp64_scalar_computed_once_under_cudagraphs(self):
+        # CUDA graphs replay kernels only: one one-element kernel runs the pow for
+        # both tensors, instead of every thread of the kernels that read it.
+        def fn(xs, step):
+            return [x * ((1.0 - 0.9**step) ** -0.5) for x in xs]
+
+        xs = [torch.randn(64, 64, device=self.device) for _ in range(2)]
+        compiled = torch.compile(fn, mode="reduce-overhead")
+
+        def run_steps():
+            for step in (1.0, 2.0, 3.0, 4.0):
+                torch.compiler.cudagraph_mark_step_begin()
+                self.assertEqual(compiled(xs, step), fn(xs, step))
+
+        _, codes = run_and_get_code(run_steps)
+        kernels = codes[-1].split("@triton.jit")[1:]
+        (pow_kernel,) = [kernel for kernel in kernels if "libdevice.pow" in kernel]
+        self.assertIn("xnumel = 1\n", pow_kernel)
+
+    @skip_if_cpu
+    @requires_cuda
+    @skip_if_cpp_wrapper("CUDA graphs with reduce-overhead use the Python wrapper")
+    def test_fp64_scalar_recomputed_after_mutation_under_cudagraphs(self):
+        # `_foreach_add_` stays in place: both expressions read the same buffer name.
+        # `add_` becomes a new buffer.
+        for increment in (
+            lambda step: torch._foreach_add_([step], 1.0),
+            lambda step: step.add_(1.0),
+        ):
+
+            def fn(x, step):
+                before = x * ((1.0 - 0.9**step) ** -0.5)
+                increment(step)
+                return before, x * ((1.0 - 0.9**step) ** -0.5)
+
+            torch._dynamo.reset()
+            compiled = torch.compile(fn, mode="reduce-overhead")
+            x = torch.randn(64, 64, device=self.device)
+            for value in (1.0, 2.0, 3.0):
+                step, expected_step = (
+                    torch.tensor(value, dtype=torch.float64, device=self.device)
+                    for _ in range(2)
+                )
+                torch.compiler.cudagraph_mark_step_begin()
+                self.assertEqual(compiled(x, step), fn(x, expected_step))
+                self.assertEqual(step, expected_step)
 
     @skip_if_cpu
     @requires_gpu_and_triton
