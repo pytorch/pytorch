@@ -39,8 +39,9 @@ def run_deepseek_grouped_gemm(
 
     group_count = mat_a.size(0) if offs is None else offs.numel()
     config = select_config(mat_a, mat_b, group_count)
-    metadata = allocate_group_metadata(group_count, mat_a.device)
+    metadata = None
     if offs is not None:
+        metadata = allocate_group_metadata(group_count, mat_a.device)
         launch_build_group_metadata(
             mat_a,
             mat_b,

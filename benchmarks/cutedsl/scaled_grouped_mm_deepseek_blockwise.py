@@ -1,8 +1,6 @@
 """Benchmark SM90 DeepSeek FP8 grouped mm."""
 
 import argparse
-import contextlib
-import functools
 import gc
 import time
 import warnings
@@ -107,7 +105,7 @@ def _require_cutedsl_scaled_grouped_mm_override():
         version = python_native.cutedsl.version
         raise RuntimeError(
             "CuTeDSL override for aten::_scaled_grouped_mm_v2 is not "
-            "registered. Current nvidia-cutlass-dsl version: "
+            "registered. It requires CUDA older than 13.4. Current nvidia-cutlass-dsl version: "
             f"{version}. If this is a newer local test version, rerun "
             "with TORCH_NATIVE_SKIP_VERSION_CHECK=1."
         )
@@ -793,10 +791,6 @@ def _make_case_fns(
     return grouped_op, reference
 
 
-def _cublaslt_grouped_available() -> bool:
-    return tuple(map(int, torch.version.cuda.split("."))) >= (13, 4)
-
-
 def benchmark_deepseek_scaled_grouped_mm(
     gmnk=None,
     seed=0,
@@ -808,7 +802,6 @@ def benchmark_deepseek_scaled_grouped_mm(
     rtol=7e-2,
     atol=6e-1,
     backend="both",
-    reference="auto",
     emit_us_only=False,
     use_cuda_graphs=False,
     stat="median",
@@ -828,17 +821,6 @@ def benchmark_deepseek_scaled_grouped_mm(
     if backend in ("both", "cute"):
         _require_cutedsl_scaled_grouped_mm_override()
 
-    if reference == "auto":
-        reference = "cublaslt" if _cublaslt_grouped_available() else "loop"
-    # The same op with the override disabled reaches cuBLASLt.
-    reference_context = contextlib.nullcontext
-    if reference == "cublaslt":
-        reference_context = functools.partial(
-            python_native.operations_disabled,
-            "_scaled_grouped_mm_v2",
-            "_scaled_grouped_mm_v2.out",
-        )
-
     torch.manual_seed(seed)
     run_ref = backend in ("both", "reference")
     run_cute = backend in ("both", "cute")
@@ -853,13 +835,9 @@ def benchmark_deepseek_scaled_grouped_mm(
         if rows % 4 != 0:
             raise ValueError(f"M must be divisible by 4 for {layout}, got {rows}")
         label = (
-            "cuBLASLt grouped"
-            if reference == "cublaslt"
-            else (
-                "G=1 (direct torch._scaled_mm)"
-                if g == 1
-                else f"G={g} (per-group torch._scaled_mm loop)"
-            )
+            "G=1 (direct torch._scaled_mm)"
+            if g == 1
+            else f"G={g} (per-group torch._scaled_mm loop)"
         )
         if not emit_us_only:
             print(
@@ -872,12 +850,11 @@ def benchmark_deepseek_scaled_grouped_mm(
         fn_cute, fn_ref = _make_case_fns(
             m, g, k, n, lhs_block, rhs_block, grouping, layout, run_cute
         )
-        if reference == "cublaslt":
-            fn_ref = fn_cute
-        bench_ref = None
-        if run_ref:
-            with reference_context():
-                bench_ref = _maybe_wrap_cuda_graph(fn_ref, "reference", use_cuda_graphs)
+        bench_ref = (
+            _maybe_wrap_cuda_graph(fn_ref, "reference", use_cuda_graphs)
+            if run_ref
+            else None
+        )
         bench_cute = (
             _maybe_wrap_cuda_graph(fn_cute, "cute", use_cuda_graphs)
             if run_cute
@@ -887,8 +864,7 @@ def benchmark_deepseek_scaled_grouped_mm(
         ref_res = None
         cute_res = None
         if run_ref:
-            with reference_context():
-                ref_res = _do_bench_cuda(bench_ref, warmup=warmup, rep=rep, stat=stat)
+            ref_res = _do_bench_cuda(bench_ref, warmup=warmup, rep=rep, stat=stat)
         if run_cute:
             if run_ref:
                 bench_ref = None
@@ -903,11 +879,7 @@ def benchmark_deepseek_scaled_grouped_mm(
             gc.collect()
             torch.cuda.empty_cache()
             try:
-                with reference_context():
-                    expected = fn_ref()
-                if reference == "cublaslt":
-                    # Both backends write the same preallocated output.
-                    expected = expected.clone()
+                expected = fn_ref()
                 actual = fn_cute()
                 rows = max(1, (1 << 26) // max(1, expected[0].numel()))
                 for a, e in zip(actual.split(rows), expected.split(rows)):
@@ -1029,13 +1001,6 @@ if __name__ == "__main__":
         default="both",
     )
     parser.add_argument(
-        "--reference",
-        choices=["auto", "cublaslt", "loop"],
-        default="auto",
-        help="cublaslt: native grouped GEMM (CUDA 13.4+). loop: one scaled_mm per "
-        "group. auto: cublaslt when available.",
-    )
-    parser.add_argument(
         "--use-cuda-graphs",
         action="store_true",
         default=False,
@@ -1069,7 +1034,6 @@ if __name__ == "__main__":
         rtol=args.rtol,
         atol=args.atol,
         backend=args.backend,
-        reference=args.reference,
         emit_us_only=args.emit_us_only,
         use_cuda_graphs=args.use_cuda_graphs,
         stat=args.stat,

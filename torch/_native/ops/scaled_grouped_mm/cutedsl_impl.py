@@ -156,6 +156,10 @@ def _out_impl(
 
 
 def register_to_dispatch() -> None:
+    # From CUDA 13.4 on, ATen runs these recipes through cuBLASLt.
+    cuda_version = torch.version.cuda
+    if cuda_version and tuple(map(int, cuda_version.split(".")[:2])) >= (13, 4):
+        return
     for op_symbol, cond, impl in (
         ("_scaled_grouped_mm_v2", _cond, _impl),
         ("_scaled_grouped_mm_v2.out", _out_cond, _out_impl),

@@ -3,7 +3,6 @@
 import contextlib
 import json
 import math
-import os
 import re
 import itertools
 import subprocess
@@ -109,13 +108,9 @@ f8_msg = "FP8 is only supported on H100+, SM 8.9 and MI300+, XPU and CPU devices
 f8_grouped_msg = "FP8 grouped is only supported on SM90 and MI300/MI350 devices"
 mx_skip_msg = "MX gemm is only supported on CUDA capability 10.0+"
 mxfp8_grouped_mm_skip_msg = "MXFP8 grouped GEMM is only supported when PyTorch is built with USE_MSLK=1 on SM100+"
-# Keeps cuBLASLt tests on ATen where a CuTeDSL override would also accept the inputs.
-disable_grouped_mm_overrides = torch.backends.python_native.operations_disabled(
-    "_scaled_grouped_mm_v2", "_scaled_grouped_mm_v2.out"
-)
 cublaslt_fp32_block_skip_msg = "cuBLASLt grouped FP32 block scaling requires SM90 and CUDA 13.4+"
 cublaslt_grouped_mm_skip_msg = "cuBLASLt scaled grouped GEMM requires SM9.x/SM10.x/SM11.x with CUDA 13.4+"
-deepseek_grouped_skip_msg = "the CuTeDSL DeepSeek grouped GEMM requires SM90"
+deepseek_grouped_skip_msg = "the CuTeDSL DeepSeek grouped GEMM requires SM90 and CUDA older than 13.4"
 cublaslt_mnk4_skip_msg = "cuBLASLt MNxK4 requires SM10.x/SM11.x with CUDA 13.4+ and cuBLASLt 13.8.1+"
 
 
@@ -3893,7 +3888,7 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
         spy.assert_called()
 
     @skipIfNoCuteDSL
-    @unittest.skipIf(not IS_SM90, deepseek_grouped_skip_msg)
+    @unittest.skipIf(not IS_SM90 or _get_torch_cuda_version() >= (13, 4), deepseek_grouped_skip_msg)
     @parametrize("out_overload", [False, True])
     @parametrize("recipe_a,recipe_b", DEEPSEEK_RECIPE_PAIRS)
     @parametrize("op,group_m,group_n,group_k", [
@@ -3934,7 +3929,7 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
         self.assertEqual(actual, expected, atol=5e-2, rtol=1.6e-2)
 
     @skipIfNoCuteDSL
-    @unittest.skipIf(not IS_SM90, deepseek_grouped_skip_msg)
+    @unittest.skipIf(not IS_SM90 or _get_torch_cuda_version() >= (13, 4), deepseek_grouped_skip_msg)
     @parametrize("operand,group_n", [
         # Leaves the last group's second 64-row TMA piece fully past the end of B.
         ("b", 1088),
@@ -3958,7 +3953,7 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
         self.assertEqual(actual, expected, atol=5e-2, rtol=1.6e-2)
 
     @skipIfNoCuteDSL
-    @unittest.skipIf(not IS_SM90, deepseek_grouped_skip_msg)
+    @unittest.skipIf(not IS_SM90 or _get_torch_cuda_version() >= (13, 4), deepseek_grouped_skip_msg)
     def test_scaled_grouped_mm_deepseek_concurrent_graphs(self, device):
         # Graphs captured on one stream may run at the same time on others, so
         # they must not share metadata or descriptors.
@@ -3986,11 +3981,11 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
                 self.assertEqual(out, expected, atol=0, rtol=0)
 
     @skipIfNoCuteDSL
-    @unittest.skipIf(not IS_SM90, deepseek_grouped_skip_msg)
+    @unittest.skipIf(not IS_SM90 or _get_torch_cuda_version() >= (13, 4), deepseek_grouped_skip_msg)
     @parametrize("op,offs,scale_a_numel,message", [
         ("2d/3d", [66, 128], 256, "scale_a requires group M divisible by 4"),
         ("2d/3d", [64, 128], 192, "scale_a is too small for the grouped block scale layout"),
-        ("2d/2d", [136, 256], 256, "groups must start at 16-byte aligned addresses"),
+        ("2d/2d", [136, 256], 384, "groups must start at 16-byte aligned addresses"),
     ])
     def test_scaled_grouped_mm_deepseek_device_asserts(self, op, offs, scale_a_numel, message, device):
         # A failed device assert ends the process, so run in a new one.
@@ -3999,7 +3994,7 @@ import torch
 from torch.nn.functional import scaled_grouped_mm, ScalingType
 a = torch.ones(128, 256, device={device!r}).to(torch.float8_e4m3fn)
 b = a if {op!r} == "2d/2d" else torch.stack([a, a])
-scale_b = torch.ones(256 if {op!r} == "2d/2d" else (2, 256), device={device!r})
+scale_b = torch.ones(384 if {op!r} == "2d/2d" else (2, 256), device={device!r})
 recipe = ScalingType.BlockWise1x128
 scaled_grouped_mm(
     a, b.transpose(-2, -1), torch.ones({scale_a_numel}, device={device!r}), recipe, scale_b, recipe,
@@ -4014,7 +4009,7 @@ raise SystemExit("device assert did not fire")
         self.assertIn(message, proc.stdout + proc.stderr)
 
     @skipIfNoCuteDSL
-    @unittest.skipIf(not IS_SM90, deepseek_grouped_skip_msg)
+    @unittest.skipIf(not IS_SM90 or _get_torch_cuda_version() >= (13, 4), deepseek_grouped_skip_msg)
     def test_scaled_grouped_mm_deepseek_eligibility(self, device):
         from torch._native.ops.scaled_grouped_mm.cutedsl_impl import _cond, _out_cond
 
@@ -4622,7 +4617,6 @@ raise SystemExit("device assert did not fire")
         ("3d/3d", "partial", torch.float32),
     ])
     @parametrize("scale_pair", ["1x128/1x128", "1x128/128x128", "128x128/1x128"])
-    @disable_grouped_mm_overrides
     def test_scaled_grouped_gemm_cublaslt_hopper_block_scales(self, op, case, out_dtype, scale_pair, device):
         recipe_by_name = {
             "1x128": ScalingType.BlockWise1x128,
@@ -4665,7 +4659,6 @@ raise SystemExit("device assert did not fire")
         ("swizzle", side, swizzle) for side in ("a", "b")
         for swizzle in (SwizzleType.SWIZZLE_32_4_4, [SwizzleType.NO_SWIZZLE, SwizzleType.SWIZZLE_32_4_4])
     ])
-    @disable_grouped_mm_overrides
     def test_scaled_grouped_gemm_cublaslt_hopper_validation(self, device, case, side, swizzle):
         recipe = ScalingType.BlockWise1x128
         recipe_a = ScalingType.BlockWise128x128 if case in ("pair", "fixed_m_2d") else recipe
@@ -4702,7 +4695,6 @@ raise SystemExit("device assert did not fire")
         (ScalingType.BlockWise1x128, ScalingType.BlockWise128x128),
         (ScalingType.BlockWise128x128, ScalingType.BlockWise1x128),
     ])
-    @disable_grouped_mm_overrides
     def test_scaled_grouped_gemm_cublaslt_hopper_scale_rank(self, device, op, side, recipe_a, recipe_b):
         a, b_t, sa, sb, offs, _ = self.scaled_grouped_gemm_cublaslt_hopper_scale_helper(
             op, recipe_a, recipe_b, device
@@ -4734,7 +4726,6 @@ raise SystemExit("device assert did not fire")
 
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_CUBLASLT_FP32_BLOCK_GROUPED_GEMM, cublaslt_fp32_block_skip_msg)
-    @disable_grouped_mm_overrides
     def test_scaled_grouped_gemm_cublaslt_hopper_zero_scale_stride(self, device):
         a = torch.ones(1, 128, 128, device=device, dtype=torch.float8_e4m3fn)
         scale = torch.ones(1, 128, device=device).as_strided((1, 128), (0, 1))
@@ -4760,7 +4751,7 @@ scaled_grouped_mm(a, b.transpose(-2, -1), sa, ScalingType.BlockWise1x128,
                   sb, ScalingType.BlockWise1x128,
                   offs=torch.tensor([8, 14], device='cuda', dtype=torch.int32))
 torch.cuda.synchronize()
-""", env={**os.environ, "TORCH_DISABLE_NATIVE_JIT": "1"})
+""")
         dimension = "M" if side == "a" else "N"
         self.assertIn(f"scale_{side} requires group {dimension} divisible by 4".encode(), stderr)
 
@@ -4776,7 +4767,7 @@ scaled_grouped_mm(a, b, torch.empty(0, device='cuda'), ScalingType.BlockWise1x12
                   torch.ones(1, 128, device='cuda'), ScalingType.BlockWise1x128,
                   offs=torch.tensor([128], device='cuda', dtype=torch.int32))
 torch.cuda.synchronize()
-""", env={**os.environ, "TORCH_DISABLE_NATIVE_JIT": "1"})
+""")
         self.assertIn(b"scale_a is too small for the grouped block scale layout", stderr)
 
     @skipIfRocm

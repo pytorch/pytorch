@@ -420,12 +420,12 @@ class _DeepSeekPersistentWgmma(_DeepSeekWgmmaBase):
         mat_b: cute.Tensor,
         scale_a: cute.Tensor,
         scale_b: cute.Tensor,
-        scale_offsets: cute.Tensor,
-        problem_sizes: cute.Tensor,
-        tile_offsets: cute.Tensor,
-        total_tiles: cute.Tensor,
-        ptrs_abc: cute.Tensor,
-        tensormaps: cute.Tensor,
+        scale_offsets: cute.Tensor | None,
+        problem_sizes: cute.Tensor | None,
+        tile_offsets: cute.Tensor | None,
+        total_tiles: cute.Tensor | None,
+        ptrs_abc: cute.Tensor | None,
+        tensormaps: cute.Tensor | None,
         out: cute.Tensor,
         k: Int32,
         num_ctas: Int32,
@@ -611,12 +611,12 @@ class _DeepSeekPersistentWgmma(_DeepSeekWgmmaBase):
         mC_mnl: cute.Tensor,
         scale_a: cute.Tensor,
         scale_b: cute.Tensor,
-        scale_offsets: cute.Tensor,
-        problem_sizes: cute.Tensor,
-        tile_offsets: cute.Tensor,
-        total_tiles: cute.Tensor,
-        ptrs_abc: cute.Tensor,
-        tensormaps: cute.Tensor,
+        scale_offsets: cute.Tensor | None,
+        problem_sizes: cute.Tensor | None,
+        tile_offsets: cute.Tensor | None,
+        total_tiles: cute.Tensor | None,
+        ptrs_abc: cute.Tensor | None,
+        tensormaps: cute.Tensor | None,
         stride_a_m: cutlass.Int64,
         stride_a_k: cutlass.Int64,
         stride_b_n: cutlass.Int64,
@@ -682,18 +682,21 @@ class _DeepSeekPersistentWgmma(_DeepSeekWgmmaBase):
             storage.tensormap_buffer.data_ptr() + i * tensormap_i64_stride
             for i in range(self.num_tensormaps)
         )
-        desc_c_ptr = self._descriptor_ptr(tensormap_manager, tensormaps, bidx, 1, 0)
+        desc_c_ptr = None
+        if cutlass.const_expr(self.dynamic_c):
+            desc_c_ptr = self._descriptor_ptr(tensormap_manager, tensormaps, bidx, 1, 0)
         # A only ever takes slot 0 and C slot 1; B takes the one that is free.
         b_slot = 1 if self.dynamic_a else 0
         # Acquire-fence any tensormap an earlier launch left in this memory
         # before this launch's first update_tensormap call.
-        for slot in range(self.num_tensormaps):
-            for copy in range(self.num_tensormap_copies):
-                tensormap_manager.fence_tensormap_update(
-                    self._descriptor_ptr(
-                        tensormap_manager, tensormaps, bidx, slot, copy
+        if cutlass.const_expr(not self.batched):
+            for slot in range(self.num_tensormaps):
+                for copy in range(self.num_tensormap_copies):
+                    tensormap_manager.fence_tensormap_update(
+                        self._descriptor_ptr(
+                            tensormap_manager, tensormaps, bidx, slot, copy
+                        )
                     )
-                )
 
         sA_stage = cute.slice_(sA_layout, (None, None, 0))
         sB_stage = cute.slice_(sB_layout, (None, None, 0))
@@ -1254,6 +1257,26 @@ def _compile_deepseek_persistent_wgmma(
     g = sym()
     n = sym()
 
+    group_args = (None,) * 6
+    if not batched:
+        group_args = (
+            fake_compact(Int32, (sym(), 2), stride_order=(1, 0)),
+            fake_compact(Int32, (sym(), 3), stride_order=(1, 0)),
+            fake_compact(Int32, (sym(),)),
+            fake_compact(Int32, (sym(),)),
+            fake_compact(cutlass.Int64, (sym(), 3), stride_order=(1, 0)),
+            fake_compact(
+                cutlass.Int64,
+                (
+                    sym(),
+                    _DeepSeekPersistentWgmma.num_tensormaps,
+                    _DeepSeekPersistentWgmma.num_tensormap_copies,
+                    _DeepSeekPersistentWgmma.bytes_per_tensormap // 8,
+                ),
+                stride_order=(3, 2, 1, 0),
+            ),
+        )
+
     return compile_kernel(
         kernel,
         _make_fake_batched_operand(Float8E4M3FN, g if batched else sym(), m, k)
@@ -1262,21 +1285,7 @@ def _compile_deepseek_persistent_wgmma(
         _make_fake_mat_b_tensor(Float8E4M3FN, g, k, n),
         fake_compact(Float32, (sym(),), align=16),
         fake_compact(Float32, (sym(),), align=16),
-        fake_compact(Int32, (sym(), 2), stride_order=(1, 0)),
-        fake_compact(Int32, (sym(), 3), stride_order=(1, 0)),
-        fake_compact(Int32, (sym(),)),
-        fake_compact(Int32, (sym(),)),
-        fake_compact(cutlass.Int64, (sym(), 3), stride_order=(1, 0)),
-        fake_compact(
-            cutlass.Int64,
-            (
-                sym(),
-                _DeepSeekPersistentWgmma.num_tensormaps,
-                _DeepSeekPersistentWgmma.num_tensormap_copies,
-                _DeepSeekPersistentWgmma.bytes_per_tensormap // 8,
-            ),
-            stride_order=(3, 2, 1, 0),
-        ),
+        *group_args,
         _make_fake_out_tensor(BFloat16, m, n, groups_split_k or batched),
         zero_i32,
         zero_i32,
@@ -1293,7 +1302,7 @@ def launch_deepseek_grouped_wgmma(
     scale_b,
     recipe_a: int,
     recipe_b: int,
-    metadata: GroupMetadata,
+    metadata: GroupMetadata | None,
     out,
     config: HopperDeepSeekConfig,
     num_sms: int,
@@ -1302,16 +1311,27 @@ def launch_deepseek_grouped_wgmma(
     epi_stage: int = 4,
 ) -> None:
     num_blocks = num_sms // config.cluster_n * config.cluster_n
-    tensormaps = torch.empty(
-        (
-            num_blocks,
-            _DeepSeekPersistentWgmma.num_tensormaps,
-            _DeepSeekPersistentWgmma.num_tensormap_copies,
-            _DeepSeekPersistentWgmma.bytes_per_tensormap // 8,
-        ),
-        dtype=torch.int64,
-        device=mat_a.device,
-    )
+    # 3d-3d has no per-group metadata or descriptors.
+    group_args = (None,) * 6
+    if metadata is not None:
+        tensormaps = torch.empty(
+            (
+                num_blocks,
+                _DeepSeekPersistentWgmma.num_tensormaps,
+                _DeepSeekPersistentWgmma.num_tensormap_copies,
+                _DeepSeekPersistentWgmma.bytes_per_tensormap // 8,
+            ),
+            dtype=torch.int64,
+            device=mat_a.device,
+        )
+        group_args = (
+            metadata.scale_offsets,
+            metadata.problem_sizes,
+            metadata.tile_offsets,
+            metadata.total_tiles,
+            metadata.ptrs_abc,
+            tensormaps,
+        )
     b_is_2d = mat_b.dim() == 2
     a_is_3d = mat_a.dim() == 3
     small_scale_a = recipe_a == BLOCKWISE_1X128 and scale_a.numel() < config.tile_m
@@ -1337,12 +1357,7 @@ def launch_deepseek_grouped_wgmma(
         read_only(mat_b),
         read_only(scale_a.view(-1)),
         read_only(scale_b.view(-1)),
-        metadata.scale_offsets,
-        metadata.problem_sizes,
-        metadata.tile_offsets,
-        metadata.total_tiles,
-        metadata.ptrs_abc,
-        tensormaps,
+        *group_args,
         out,
         mat_a.size(-1),
         num_blocks,
