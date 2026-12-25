@@ -110,6 +110,11 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
         expected = run(fn)
         self.assertEqual(expected[1], torch.zeros_like(w))
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported,
+            r"autograd\.Function\.apply with frozendict input",
+        ):
+            run(torch.compile(fn, backend="eager", fullgraph=True))
         self.assertEqual(run(torch.compile(fn, backend="eager")), expected)
 
     def test_partial_bound_get(self):
@@ -274,13 +279,16 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(counter.frame_count, 4)
 
     @torch._dynamo.config.patch(raise_on_ctx_manager_usage=False)
-    def test_tensor_in_frame_ignores_unused_members(self):
+    def test_tensor_in_frame_guards_only_used_members(self):
         def fn(d):
             return d["x"] + 1
 
         counter = CompileCounter()
         x = torch.ones(1)
-        with torch._dynamo.optimize_assert(counter, dynamic=False):
+        failures = []
+        with torch._dynamo.optimize(
+            counter, nopython=True, dynamic=False, guard_fail_fn=failures.append
+        ):
             for unused in ([1, 2], [], 2, 3):
                 self.assertEqual(fn(frozendict(x=x, unused=unused)), x + 1)
                 self.assertEqual(counter.frame_count, 1)
@@ -288,6 +296,8 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(changed.dtype, torch.double)
         self.assertEqual(changed, x.double() + 1)
         self.assertEqual(counter.frame_count, 2)
+        self.assertEqual(len(failures), 1)
+        self.assertRegex(failures[0].reason, r"frozendict_items.*dtype")
 
     def test_return_input_with_unused_metadata(self):
         def fn(d):
@@ -411,20 +421,24 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             self.assertIs(next(iter(result)), key)
 
     def test_reconstruct_dict_keys_in_one_pass(self):
-        @torch.compile(backend="eager", fullgraph=True)
+        counter = CompileCounter()
+
+        @torch.compile(backend=counter, fullgraph=True)
         def fn(x, d):
-            return x + 1, frozendict(d)
+            return x + 1, list(d), frozendict(d)
 
         x = torch.ones(1)
-        fn(x, dict.fromkeys(range(1000, 1008), x))
-        d = dict.fromkeys(range(1000, 1008), x)
+        fn(x, dict.fromkeys(range(10000, 10008), x))
+        d = dict.fromkeys(range(10000, 10008), x)
         utils = torch._dynamo.utils
         with unittest.mock.patch.object(
             utils, "dict_key_list", wraps=utils.dict_key_list
         ) as snapshot:
-            _, result = fn(x, d)
+            _, keys, result = fn(x, d)
+        self.assertEqual(counter.frame_count, 1)
         snapshot.assert_called_once()
-        for actual, expected in zip(result, d, strict=True):
+        for alias, actual, expected in zip(keys, result, d, strict=True):
+            self.assertIs(alias, actual)
             self.assertIs(actual, expected)
 
     @parametrize_mapping_type
@@ -1132,11 +1146,12 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(counter.frame_count, 1)
 
     @parametrize("mixed", [False, True])
-    def test_nan_probe_after_member_hash(self, mixed):
+    def test_nan_probe_around_member_hash(self, mixed):
         def fn(x, d, probe):
+            before = probe in {1.0, "other"}
             size = len({frozendict(d)["a"]})
-            found = probe in {1.0, "other"} if mixed else probe in {1.0, 2.0}
-            return x + size + found
+            after = probe in {1.0, "other"} if mixed else probe in {1.0, 2.0}
+            return x + size + before + after
 
         x, d = torch.ones(1), {"a": float("nan")}
         counter = CompileCounter()

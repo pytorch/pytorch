@@ -9,6 +9,7 @@ of these are skipped without being traced.
 
 from __future__ import annotations
 
+import weakref
 from types import ModuleType
 from typing import TYPE_CHECKING
 
@@ -60,6 +61,12 @@ def has_tensor_in_frame(frame: DynamoFrameType) -> bool:
             return seen_ids[obj_id]
         seen_ids[obj_id] = False
 
+        # Weak proxies forward __class__ to the live tensor or module.
+        if issubclass(type(obj), weakref.ProxyTypes):
+            try:
+                return isinstance(obj, (torch.Tensor, torch.nn.Module))
+            except ReferenceError:
+                return False
         if torch._has_frozendict and issubclass(type(obj), torch._frozendict):
             # Probing an arbitrary member with isinstance can run its __class__ hook.
             return type(obj) is torch._frozendict and any(
