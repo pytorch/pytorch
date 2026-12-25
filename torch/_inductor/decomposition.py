@@ -1375,6 +1375,7 @@ def masked_scatter_backward(
         grad_flat, mask_flat = grad_output.reshape(-1), mask.reshape(-1)
         numel = math.prod(sizes)
         source_idx = torch.where(mask_flat, mask_flat.cumsum(0) - 1, numel)
+        source_idx = source_idx.clamp(max=numel)
         result = grad_flat.new_zeros(numel + 1).scatter(0, source_idx, grad_flat)
         return result[:numel].reshape(sizes)
     return NotImplemented

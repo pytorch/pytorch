@@ -65,8 +65,10 @@ from torch._inductor.aoti_eager import (
     load_aoti_eager_cache,
 )
 from torch._inductor.codegen.common import (
+    BackendFeature,
     DataTypePropagation,
     get_device_op_overrides,
+    has_backend_feature,
     OptimizationContext,
 )
 from torch._inductor.graph import GraphLowering
@@ -1589,6 +1591,19 @@ if torch.bfloat16 not in test_dtypes and not HAS_GPU:
         for pair in itertools.product([*test_dtypes, torch.bfloat16], repeat=2)
         if torch.bfloat16 in pair
     ]
+
+
+def _check_masked_scatter_backward(self: TestCase, grad, mask, source):
+    def fn(grad, mask, source):
+        return aten.masked_scatter_backward(grad, mask, source.shape)
+
+    self.common(fn, (grad, mask, source))
+
+    if has_backend_feature(self.device, BackendFeature.MASKED_SCATTER_WITH_INDEX):
+        _, codes = run_and_get_code(torch.compile(fn), grad, mask, source)
+        self.assertGreater(len(codes), 0)
+        for code in codes:
+            self.assertNotRegex(code, r"masked_scatter_backward(\.default)?\(")
 
 
 def _pdl_last_kernel_code(self: TestCase, middle, *args):
@@ -9509,37 +9524,47 @@ for dtype in (torch.int32, torch.int64):
 
         self.common(fn, (value, mask, source))
 
+    @skip_if_cpu
     @parametrize("dtype", [torch.float32, torch.bfloat16])
     @parametrize("num_selected,num_source", [(0, 0), (0, 3), (4, 4), (4, 7), (8, 8)])
     def test_masked_scatter_backward(self, dtype, num_selected, num_source):
-        def fn(grad, mask, source):
-            return aten.masked_scatter_backward(grad, mask, source.shape)
-
         grad = make_tensor(8, 5, dtype=dtype, device=self.device)
         mask = (torch.arange(8, device=self.device) * 3 % 8 < num_selected).view(8, 1)
         source = torch.empty(num_source, 5, device=self.device)
 
-        self.common(fn, (grad, mask, source))
+        _check_masked_scatter_backward(self, grad, mask, source)
 
+    @skip_if_cpu
     def test_masked_scatter_backward_empty_grad(self):
-        def fn(grad, mask, source):
-            return aten.masked_scatter_backward(grad, mask, source.shape)
-
         grad = torch.empty(0, 5, device=self.device)
         mask = torch.empty(0, 1, dtype=torch.bool, device=self.device)
         source = torch.empty(3, 5, device=self.device)
 
-        self.common(fn, (grad, mask, source))
+        _check_masked_scatter_backward(self, grad, mask, source)
 
+    @skip_if_cpu
     def test_masked_scatter_backward_noncontiguous(self):
-        def fn(grad, mask, source):
-            return aten.masked_scatter_backward(grad, mask, source.shape)
-
         grad = make_tensor(5, 8, dtype=torch.float32, device=self.device).t()
         mask = (torch.arange(40, device=self.device) % 3 == 0).view(5, 8).t()
         source = torch.empty(4, 5, device=self.device)
 
-        self.common(fn, (grad, mask, source))
+        _check_masked_scatter_backward(self, grad, mask, source)
+
+    def test_masked_scatter_backward_too_many_selected(self):
+        if not has_backend_feature(
+            self.device, BackendFeature.MASKED_SCATTER_WITH_INDEX
+        ):
+            self.skipTest("requires the masked_scatter_backward decomposition")
+
+        @torch.compile
+        def fn(grad, mask, source):
+            return aten.masked_scatter_backward(grad, mask, source.shape)
+
+        grad = make_tensor(8, 5, dtype=torch.float32, device=self.device)
+        mask = torch.arange(8, device=self.device).view(8, 1) % 4 != 0
+        source = torch.empty(3, 5, device=self.device)
+
+        self.assertEqual(fn(grad, mask, source), grad[mask.view(-1)][:3])
 
     def test_scatter_empty_index(self):
         def fn(x):
