@@ -40,6 +40,33 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(result, fn(*args))
         return result
 
+    def test_autograd_function(self):
+        class Scale(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, d):
+                return x * d["w"]
+
+            @staticmethod
+            def backward(ctx, grad):
+                return grad, None
+
+        def fn(x, w):
+            return Scale.apply(x, frozendict(w=w))
+
+        w = torch.randn(3, requires_grad=True)
+        x = torch.ones(3)
+        result = torch.compile(fn, backend="eager")(x, w)
+        self.assertEqual(result, fn(x, w))
+        self.assertFalse(result.requires_grad)
+        with self.assertRaisesRegex(RuntimeError, "does not require grad"):
+            result.sum().backward()
+        self.assertIsNone(w.grad)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported,
+            "autograd.Function.apply with frozendict input",
+        ):
+            torch.compile(fn, backend="eager", fullgraph=True)(x, w)
+
     def test_tensor_membership(self):
         def fn(tensor, probe):
             d = frozendict(a=tensor)

@@ -1736,7 +1736,7 @@ class FrozenDictVariable(VariableTracker):
         unimplemented(
             gb_type="Unsupported frozendict operation",
             context=context,
-            explanation="Dynamo supports basic reads and construction of builtin frozendicts with string or integer keys.",
+            explanation="Dynamo cannot trace this frozendict operation while preserving Python semantics.",
             hints=["Run this operation outside the compiled region."],
             skip_frame=True,
             preserve_skip_frame_after_inline=True,
