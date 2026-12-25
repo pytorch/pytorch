@@ -2159,27 +2159,43 @@ class graph:
                     cleanup_exc: Exception | None = exc
                     try:
                         cleanup_msg = "CUDA graph capture_end() failed while unwinding an earlier exception"
-                        if torch.cuda.current_stream() != self.capture_stream:
-                            # Retry only capture_end_pre() (not hooks/instantiate) on
-                            # self.capture_stream to abort capture without completing it.
-                            try:
-                                with torch.cuda.stream(self.capture_stream):
-                                    self.cuda_graph.capture_end_pre()
-                                cleanup_exc = None
-                                cleanup_msg = (
-                                    "CUDA graph capture_end() failed on switched stream; "
-                                    "aborted capture on capture stream"
-                                )
-                            except Exception as retry_exc:
-                                cleanup_exc = retry_exc
                         still_capturing = True
+                        capture_state_known = False
                         try:
                             with torch.cuda.stream(self.capture_stream):
                                 still_capturing = (
                                     torch.cuda.is_current_stream_capturing()
                                 )
+                                capture_state_known = True
                         except Exception:
                             pass
+                        if (
+                            capture_state_known
+                            and still_capturing
+                            and torch.cuda.current_stream() != self.capture_stream
+                        ):
+                            # Retry capture_end_pre() only while self.capture_stream
+                            # is still capturing (not if a hook switched streams after
+                            # capture already ended), then reset() so the partial graph
+                            # cannot be lazily instantiated and replayed.
+                            try:
+                                with torch.cuda.stream(self.capture_stream):
+                                    self.cuda_graph.capture_end_pre()
+                                    self.cuda_graph.reset()
+                                cleanup_exc = None
+                                cleanup_msg = (
+                                    "CUDA graph capture_end() failed on switched stream; "
+                                    "aborted capture on capture stream"
+                                )
+                                try:
+                                    with torch.cuda.stream(self.capture_stream):
+                                        still_capturing = (
+                                            torch.cuda.is_current_stream_capturing()
+                                        )
+                                except Exception:
+                                    still_capturing = False
+                            except Exception as retry_exc:
+                                cleanup_exc = retry_exc
                         if still_capturing:
                             log.warning(
                                 "%s; capture remains active and the graph and capture stream are unusable",

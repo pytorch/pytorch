@@ -253,6 +253,7 @@ struct TORCH_CUDA_CPP_API CUDAGraph {
   };
 
   std::stack<at::cuda::CUDAStreamGuard> conditional_node_streams_;
+  bool abandoned_parent_capture_ = false;
   std::stack<CaptureId_t> conditional_graph_capture_ids_;
   std::stack<OwnedCUDAStream> conditional_node_raw_streams_;
   std::stack<cudaGraphConditionalHandle> conditional_node_handles_;

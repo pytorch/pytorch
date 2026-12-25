@@ -295,7 +295,7 @@ void CUDAGraph::capture_end_pre() {
   // node capture is still active or failed to end; calling EndCapture after a
   // failed conditional EndCapture can segfault or hang in the CUDA driver.
   TORCH_CHECK(
-      conditional_graph_capture_ids_.empty(),
+      !abandoned_parent_capture_ && conditional_graph_capture_ids_.empty(),
       "Cannot end parent CUDA graph capture while a conditional node capture "
       "is still active or failed to end.");
 #endif
@@ -540,8 +540,28 @@ void CUDAGraph::reset() {
     has_graph_exec_ = false;
   }
 #if !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
-  while (!conditional_node_streams_.empty()) {
-    conditional_node_streams_.pop();
+  if (!conditional_graph_capture_ids_.empty()) {
+    abandoned_parent_capture_ = true;
+  }
+  if (!conditional_node_streams_.empty()) {
+    // Popping CUDAStreamGuard restores the parent capture stream; preserve the
+    // caller's current device and capture_dev_'s stream so eager work does not
+    // get routed into an abandoned capture.
+    const auto saved_device = c10::cuda::current_device();
+    const bool has_capture_dev =
+        capture_dev_ != UNDEFINED_DEVICE &&
+        capture_dev_ < c10::cuda::device_count();
+    std::optional<at::cuda::CUDAStream> saved_capture_dev_stream;
+    if (has_capture_dev) {
+      saved_capture_dev_stream = at::cuda::getCurrentCUDAStream(capture_dev_);
+    }
+    while (!conditional_node_streams_.empty()) {
+      conditional_node_streams_.pop();
+    }
+    if (saved_capture_dev_stream.has_value()) {
+      at::cuda::setCurrentCUDAStream(*saved_capture_dev_stream);
+    }
+    c10::cuda::set_device(saved_device);
   }
   while (!conditional_graph_capture_ids_.empty()) {
     conditional_graph_capture_ids_.pop();
