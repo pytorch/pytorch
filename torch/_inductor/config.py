@@ -2869,7 +2869,8 @@ class triton:
 
     # Whether persistent matmul kernels should be enabled. On NVIDIA H100+ with TMA support,
     # this enables TMA persistent kernels (on datacenter Blackwell also the WS BMM
-    # template for bmm/baddbmm). On AMD GPUs without TMA, this enables
+    # template for baddbmm, and for a bmm whose output feeds a reduction; see
+    # template_reduction_epilogue). On AMD GPUs without TMA, this enables
     # non-TMA persistent kernels as a fallback.
     enable_persistent_tma_matmul = (
         os.environ.get("ENABLE_PERSISTENT_TMA_MATMUL", "0") == "1"
@@ -2879,8 +2880,8 @@ class triton:
     # Try fusing row reductions of a Triton template's output into its epilogue,
     # for template configs whose output tile spans full rows. A fusion is kept
     # only when epilogue benchmarking shows it is faster, so this needs
-    # benchmark_template_fusion. With both on, bmm also offers the Blackwell WS
-    # BMM template, but only when its output feeds a reduction.
+    # benchmark_template_fusion. bmm is offered the Blackwell WS BMM template
+    # only when both are on and its output feeds a reduction.
     template_reduction_epilogue = (
         os.environ.get("TORCHINDUCTOR_TEMPLATE_REDUCTION_EPILOGUE", "1") == "1"
     )
