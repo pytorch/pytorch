@@ -71,6 +71,7 @@ from ..utils import (
     decompose_index,
     expr_fits_within_32bit,
     get_dtype_size,
+    get_num_sms,
     IndentedBuffer,
     is_affine_indexing,
     Placeholder,
@@ -539,6 +540,9 @@ def codegen_reduced_buffer(buffer_name: str, reduced: str) -> None:
 # Torch ops that finish per-tile reduction partials in the wrapper.
 PARTIAL_REDUCTION_OPS = {"sum": "sum", "max": "amax", "min": "amin"}
 
+# template_reduction_axis of a sum over the batch dim of a (B, M, N) template
+# output. See TritonTemplateKernel.codegen_batch_reduction_epilogue.
+BATCH_AXIS = 2
 # template_reduction_axis of a reduction over the M dim of a (B, M, N) template
 # output, i.e. each batch's columns.
 BATCH_COLUMN_AXIS = 3
@@ -549,6 +553,36 @@ def template_output_matrix(template: ir.Buffer) -> tuple[sympy.Expr, sympy.Expr]
     folded into M."""
     *batch, n = template.get_size()
     return sympy_product(batch), n
+
+
+def batch_reduction_partials(
+    tile: tuple[int, int, int], template: ir.Buffer
+) -> int | None:
+    """The number of partial sums a batch reduction over tiles of shape tile
+    stores, or None: the persistent loop's program count must be a multiple of
+    the tiles per batch so each program sees one (row, col) tile."""
+    # The partials layout and the batch loop's masks need static sizes.
+    if not all(isinstance(s, sympy.Integer) for s in template.get_size()):
+        return None
+    b, m, n = map(int, template.get_size())
+    tiles_per_batch = ceildiv(m, tile[0]) * ceildiv(n, tile[1] * tile[2])
+    programs = min(get_num_sms(), b * tiles_per_batch)
+    if tile[2] != 1 or programs % tiles_per_batch:
+        return None
+    return programs // tiles_per_batch
+
+
+def reduction_output_name(node: scheduler.BaseSchedulerNode) -> str:
+    """The buffer a reduction node computes; for the first stage of a split
+    reduction, that of the second stage."""
+    if isinstance(
+        node, scheduler.SchedulerNode
+    ) and scheduler.MixOrderReduction.is_split_reduction(node):
+        stage2 = node.get_outputs()[0].users[0].node
+        if not isinstance(stage2, scheduler.BaseSchedulerNode):
+            raise AssertionError(f"{node.get_name()} has no second stage")
+        return stage2.get_outputs()[0].node.get_name()
+    return node.get_outputs()[0].node.get_name()
 
 
 def finishes_from_partials(
@@ -614,8 +648,9 @@ def template_reduction_axis(
     produced: OrderedSet[str],
 ) -> int | None:
     """The dim of the row-major (M, N) template output that reduction node
-    keeps: 0 row, 1 column, BATCH_COLUMN_AXIS for just a batched output's M
-    dim, else None. node must read produced in place."""
+    keeps: 0 row, 1 column, BATCH_AXIS for a sum over just a batched output's
+    batch dim, BATCH_COLUMN_AXIS for just its M dim, else None. node must read
+    produced in place."""
     m, n = template_output_matrix(template)
 
     # The template writes its output in place; see epilogue_writes_in_place.
@@ -676,6 +711,26 @@ def template_reduction_axis(
     ):
         return BATCH_COLUMN_AXIS
 
+    # A (rows, cols) position outermost, then the batch.
+    def batch_major(dep):
+        strides = ir.FlexibleLayout.contiguous_strides(dep.size[:-1])
+        return (
+            len(dep.var_names) >= 2
+            and dep.size[-1] == batch
+            and dep.index == sympy_dot((*strides, rows * n), dep.var_names)
+        )
+
+    pointwise, reduced = unsplit.get_ranges()
+    if (
+        unsplit.group[1] == (rows * n, batch)
+        and list(pointwise) in ([rows * n], [rows, n])
+        and list(reduced) == [batch]
+        and finishes_from_partials(unsplit, m, n)
+        and isinstance(unsplit.node, ir.ComputedBuffer)
+        and unsplit.node.get_reduction_type() == "sum"
+        and reads(unsplit, batch_major)
+    ):
+        return BATCH_AXIS
     return None
 
 
@@ -685,13 +740,13 @@ def finished_after_kernel(
     epilogue_nodes: Sequence[scheduler.BaseSchedulerNode],
 ) -> tuple[list[scheduler.BaseSchedulerNode], list[scheduler.BaseSchedulerNode]]:
     """The epilogue reductions that store per-tile partials (column reductions,
-    and row reductions when tile is narrower than the output), plus the
-    epilogue nodes reading their results, which run after the kernel."""
+    row reductions when tile is narrower than the output, batch reductions),
+    plus the epilogue nodes reading their results, which run after the kernel."""
     m, n = template_output_matrix(template)
     produced = OrderedSet([template.get_name()]).union(
         *(node.get_buffer_names() for node in epilogue_nodes)
     )
-    axes: tuple[int, ...] = (1, BATCH_COLUMN_AXIS)
+    axes: tuple[int, ...] = (1, BATCH_AXIS, BATCH_COLUMN_AXIS)
     if not V.graph.sizevars.statically_known_geq(tile[1] * tile[2], n):
         axes = (0, *axes)
     partials = [
@@ -724,7 +779,9 @@ def tile_fits_reduction_epilogue(
         produced |= node.get_buffer_names()
     reductions = [node for node in epilogue_nodes if node.is_reduction()]
     axes = [template_reduction_axis(node, template, produced) for node in reductions]
-    if any(axis not in (0, 1, BATCH_COLUMN_AXIS) for axis in axes):
+    if any(axis not in (0, 1, BATCH_AXIS, BATCH_COLUMN_AXIS) for axis in axes):
+        return False
+    if BATCH_AXIS in axes and batch_reduction_partials(tile, template) is None:
         return False
     partials, after = finished_after_kernel(tile, template, epilogue_nodes)
     if any(node.is_reduction() for node in after) or not all(
@@ -735,8 +792,9 @@ def tile_fits_reduction_epilogue(
     columns = [node for node, axis in zip(reductions, axes) if axis != 0]
     if columns:
         epilogue_nodes = [node for node in epilogue_nodes if node not in columns]
-        # Column reductions run after the row ones and read only the template
-        # output and the nodes before the first row reduction.
+        # Column reductions run after the row ones, and batch reductions before
+        # them, so both read only the template output and the nodes before the
+        # first row reduction.
         first_row = next(
             (i for i, node in enumerate(epilogue_nodes) if node.is_reduction()),
             len(epilogue_nodes),
@@ -3813,13 +3871,13 @@ class SIMDScheduling(BaseScheduling):
             template = node1.get_template_node()
             nodes = (*node1.get_nodes(), *node2.get_nodes())
             produced = OrderedSet().union(*(node.get_buffer_names() for node in nodes))
-            # A column reduction of the template output, which the tiling
-            # checks below can't express. Its group can't identify it: a
+            # A column or batch reduction of the template output, which the
+            # tiling checks below can't express. Its group can't identify it: a
             # split column reduction's can equal the output's (M, N).
             if any(
                 node.is_reduction()
                 and template_reduction_axis(node, template, produced)
-                in (1, BATCH_COLUMN_AXIS)
+                in (1, BATCH_AXIS, BATCH_COLUMN_AXIS)
                 for node in nodes
             ) and self.can_fuse_template_reduction_epilogue(node1, node2):
                 return True
