@@ -3822,6 +3822,18 @@ class TestSelectAlgorithmDynamicShapes(_DynamicShapesTestBase):
         self.assertEqual(counters["inductor"]["cpp_templated_kernel_counter"], 1)
 
 
+    def test_bmm_n_zero_max_autotune(self):
+        a = torch.randn(48, 2, 2)
+        b_t = torch.randn(48, 0, 2).transpose(1, 2)
+        compiled_t = torch.compile(torch.bmm, mode="max-autotune")
+        self.assertEqual(compiled_t(a, b_t), torch.bmm(a, b_t))
+
+        torch._dynamo.reset()
+        b_c = torch.randn(48, 2, 0)
+        compiled_c = torch.compile(torch.bmm, mode="max-autotune")
+        self.assertEqual(compiled_c(a, b_c), torch.bmm(a, b_c))
+
+
 instantiate_device_type_tests(TestSelectAlgorithm, globals(), only_for="cpu")
 instantiate_device_type_tests(
     TestSelectAlgorithmDynamicShapes, globals(), only_for="cpu"

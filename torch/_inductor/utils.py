@@ -3883,6 +3883,10 @@ def use_cpp_gemm_template(
         use_4x2_dim=is_woq_int4,
     )
 
+    # Zero-sized inputs cannot use CppGemmTemplate / CppBmmTemplate
+    if any(dim == 0 for dim in (*layout.size, m, n, k)):
+        return False
+
     # TODO(jgong5): support dynamic shapes for n or k
     if has_free_symbols((n, k)):
         return False
