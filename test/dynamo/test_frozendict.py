@@ -240,20 +240,24 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             self.assertIs(next(iter(result)), key)
 
     def test_reconstruct_dict_keys_in_one_pass(self):
-        @torch.compile(backend="eager", fullgraph=True)
+        counter = CompileCounter()
+
+        @torch.compile(backend=counter, fullgraph=True)
         def fn(x, d):
-            return x + 1, frozendict(d)
+            return x + 1, list(d), frozendict(d)
 
         x = torch.ones(1)
-        fn(x, dict.fromkeys(range(1000, 1008), x))
-        d = dict.fromkeys(range(1000, 1008), x)
+        fn(x, dict.fromkeys(range(10000, 10008), x))
+        d = dict.fromkeys(range(10000, 10008), x)
         utils = torch._dynamo.utils
         with unittest.mock.patch.object(
             utils, "dict_key_list", wraps=utils.dict_key_list
         ) as snapshot:
-            _, result = fn(x, d)
+            _, keys, result = fn(x, d)
+        self.assertEqual(counter.frame_count, 1)
         snapshot.assert_called_once()
-        for actual, expected in zip(result, d, strict=True):
+        for alias, actual, expected in zip(keys, result, d, strict=True):
+            self.assertIs(alias, actual)
             self.assertIs(actual, expected)
 
     def test_key_identity(self):
@@ -715,11 +719,12 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(counter.frame_count, 1)
 
     @parametrize("mixed", [False, True])
-    def test_nan_probe_after_member_hash(self, mixed):
+    def test_nan_probe_around_member_hash(self, mixed):
         def fn(x, d, probe):
+            before = probe in {1.0, "other"}
             size = len({frozendict(d)["a"]})
-            found = probe in {1.0, "other"} if mixed else probe in {1.0, 2.0}
-            return x + size + found
+            after = probe in {1.0, "other"} if mixed else probe in {1.0, 2.0}
+            return x + size + before + after
 
         x, d = torch.ones(1), {"a": float("nan")}
         counter = CompileCounter()
