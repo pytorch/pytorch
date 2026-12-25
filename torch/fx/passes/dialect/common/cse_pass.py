@@ -115,13 +115,30 @@ class CSEPass(PassBase):
             else:  # n.op == 'call_function', should never see n.op == 'call_module' or 'call_method'
                 # substitute args and kwargs members to their mapping in env if exists
                 # specs can be used to reconstruct nested list/dictionaries
+                def substitute_leaf(v: Any) -> Any:
+                    if isinstance(v, Node) and v in env:
+                        return env[v]
+                    # slices are pytree leaves, so map the nodes inside them too
+                    if isinstance(v, slice):
+                        return slice(
+                            substitute_leaf(v.start),
+                            substitute_leaf(v.stop),
+                            substitute_leaf(v.step),
+                        )
+                    return v
+
                 def substitute(arg_list: Any) -> tuple[tuple[Any, ...], Any]:
                     arg_list, spec = tree_flatten(arg_list)
                     for i in range(len(arg_list)):
-                        v = arg_list[i]
-                        if isinstance(v, Node) and v in env:
-                            arg_list[i] = env[v]
+                        arg_list[i] = substitute_leaf(arg_list[i])
                     return tuple(arg_list), spec
+
+                # slice objects are not hashable before Python 3.12
+                def hashable(arg_list: tuple[Any, ...]) -> tuple[Any, ...]:
+                    return tuple(
+                        (slice, v.start, v.stop, v.step) if isinstance(v, slice) else v
+                        for v in arg_list
+                    )
 
                 args, args_spec = substitute(n.args)
                 kwargs, kwargs_spec = substitute(n.kwargs)
@@ -137,7 +154,7 @@ class CSEPass(PassBase):
                 }
 
                 # hash substituted args to a number, do not hash specs because specs are not hashable
-                hash_arg = hash((args, kwargs))
+                hash_arg = hash((hashable(args), hashable(kwargs)))
                 hash_val = (n.target, hash_arg)
 
                 # check if a node has a substitute and can be eliminated
