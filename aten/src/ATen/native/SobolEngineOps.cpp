@@ -4,6 +4,7 @@
 
 #include <ATen/native/SobolEngineOpsUtils.h>
 #include <c10/util/irange.h>
+#include <bit>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -149,11 +150,7 @@ Tensor& _sobol_engine_scramble_(Tensor& sobolstate, const Tensor& ltm, int64_t d
       int64_t vdj = ss_a[d][j], l = 1, t2 = 0;
       for (int64_t p = MAXBIT - 1; p >= 0; --p) {
         int64_t lsmdp = ltm_d_a[d][p];
-        int64_t t1 = 0;
-        for (const auto k : c10::irange(MAXBIT)) {
-          t1 += (bitsubseq(lsmdp, k, 1) * bitsubseq(vdj, k, 1));
-        }
-        t1 = t1 % 2;
+        const auto t1 = std::popcount(static_cast<uint64_t>(lsmdp & vdj)) & 1;
         t2 = t2 + t1 * l;
         l = l << 1;
       }
