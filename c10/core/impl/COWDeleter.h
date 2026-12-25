@@ -52,8 +52,8 @@ class C10_API COWDeleterContext {
 
   using LastReference = std::unique_ptr<void, DeleterFnPtr>;
 
-  // Returns ownership on the last release, otherwise null. CUDA callers
-  // must establish completion dependencies before taking ownership.
+  // Returns ownership on the last release, otherwise null. CUDA and XPU
+  // callers must establish completion dependencies before taking ownership.
   LastReference decrement_refcount(
       std::unique_ptr<COWCompletion> completion = nullptr);
 
@@ -64,7 +64,7 @@ class C10_API COWDeleterContext {
   std::mutex mutex_;
   std::unique_ptr<void, DeleterFnPtr> data_;
   std::atomic<std::int64_t> refcount_ = 1;
-  // CUDA allocation/reuse stream; nullopt for CPU and other synchronous
+  // Allocation/reuse stream (CUDA/XPU); nullopt for CPU and other synchronous
   // allocators. Immutable because callers rely on it for allocation lifetime.
   std::optional<Stream> stream_;
   uint64_t capture_id_;
