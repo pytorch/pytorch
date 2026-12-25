@@ -81,8 +81,11 @@ enable_autograd_cache: bool = Config(
     default=True,
 )
 
+# Allow Dynamo-traced custom autograd.Function graphs (autograd_function_apply, whose
+# fwd/bwd subgraphs the cache key and safety check cover) in AOTAutogradCache.
+# Opt out with TORCHINDUCTOR_AUTOGRAD_CACHE_ALLOW_CUSTOM_AUTOGRAD=0 (exactly 0).
 autograd_cache_allow_custom_autograd_functions: bool = Config(
-    env_name_force="TORCHINDUCTOR_AUTOGRAD_CACHE_ALLOW_CUSTOM_AUTOGRAD", default=False
+    env_name_force="TORCHINDUCTOR_AUTOGRAD_CACHE_ALLOW_CUSTOM_AUTOGRAD", default=True
 )
 
 # For now, this is just for enabling unit testing in test_aot_autograd_cache.py
