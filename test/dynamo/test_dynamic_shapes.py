@@ -80,6 +80,7 @@ tests = [
     test_higher_order_ops.FuncTorchHigherOrderOpTests,
     test_aot_autograd.AotAutogradFallbackTests,
     test_sdpa.TestSDPA,
+    test_sdpa.TestSDPACUDA,
 ]
 tests.extend(test_functions.get_function_device_test_classes())
 for test in tests:
