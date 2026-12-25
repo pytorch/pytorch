@@ -1369,22 +1369,32 @@ class ConfigModule(ModuleType):
         # A function compiled with torch.compile(dynamic=...) applies and reverts
         # its patch on every call, and looking these up is much of the cost.
         hash_dirty_var = self._hash_dirty_var
-        mark_get_dict_dirty = self._mark_get_dict_dirty
+        dirty_keys_var = self._get_dict_dirty_keys_var
+        marked: set[str] | None = None
+
+        def mark_dirty() -> None:
+            nonlocal marked
+            # Setting a ContextVar is slow, and this one is usually still set.
+            if not hash_dirty_var.get():
+                hash_dirty_var.set(True)
+            # Keys are never removed from this set, so add them only once.
+            dirty_keys = dirty_keys_var.get()
+            if dirty_keys is not None and dirty_keys is not marked:
+                dirty_keys.update(changes)
+                marked = dirty_keys
 
         def change() -> Callable[[], None]:
             prior = {k: config[k].user_override.get() for k in changes}
+            mark_dirty()
             for k, v in changes.items():
                 if k == "_custom_ops_profile":
                     self._enable_cpp_fake_custom_op_profiles(v)
                 config[k].user_override.set(v)
-                hash_dirty_var.set(True)
-                mark_get_dict_dirty(k)
 
             def revert() -> None:
+                mark_dirty()
                 for k, v in prior.items():
                     config[k].user_override.set(v)
-                    hash_dirty_var.set(True)
-                    mark_get_dict_dirty(k)
 
             return revert
 
