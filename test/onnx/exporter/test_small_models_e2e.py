@@ -1394,6 +1394,20 @@ class DynamoExporterNewOpsetsTest(common_utils.TestCase, _WithExport):
 
         onnx_testing.assert_onnx_program(onnx_program, atol=1e-2, rtol=1)
 
+    @common_utils.parametrize("scale", [0.0, -0.5])
+    def test_attention_opset_23_nonpositive_scale(self, scale):
+        class Model(torch.nn.Module):
+            def forward(self, query, key, value):
+                return torch.nn.functional.scaled_dot_product_attention(
+                    query, key, value, scale=scale
+                )
+
+        query = torch.tensor([[[[1.0, 0.0]]]])
+        key = torch.tensor([[[[2.0, 0.0], [0.0, 1.0]]]])
+        value = torch.tensor([[[[1.0, 0.0], [0.0, 1.0]]]])
+        program = self.export(Model(), (query, key, value), opset_version=23)
+        onnx_testing.assert_onnx_program(program)
+
     def test_rms_norm(self):
         """Test RMS normalization with various configurations."""
 

@@ -151,6 +151,13 @@ def aten_scaled_dot_product_attention_23(
         # num_heads attributes are needed for 3D attention inputs:
         # (shape: [B, S, N*H]), 4D shape is ([B, N, S, H]).
 
+        if scale is not None and scale <= 0:
+            if scale == 0:
+                query = op23.Mul(query, op23.CastLike(0, query))
+                scale = 1.0
+            else:
+                query = op23.Neg(query)
+                scale = -scale
         Y, _, _, _ = op23.Attention(
             query,
             key,
