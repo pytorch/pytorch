@@ -24,10 +24,24 @@
         [0, 1] if B_ROW_MAJOR else [1, 0]
     )}}
 
+    num_pid_in_group = GROUP_M * grid_n
+    {%- if USE_CLC %}
+    sched = tl.clc_tile_scheduler()
+    while tl.condition(
+        sched.is_valid(),
+        warp_specialize=WARP_SPECIALIZE,
+        data_partition_factor=DATA_PARTITION_FACTOR,
+        separate_epilogue_store=SEPARATE_EPILOGUE_STORE,
+        smem_operand_ring_first=True,
+        {%- if TILE_PREFETCH_DEPTH > 1 %}
+        tile_prefetch_depth=TILE_PREFETCH_DEPTH,
+        {%- endif %}
+    ):
+        tile_id = sched.tile_id[0]
+    {%- else %}
     # tile_id_c is used in the epilogue to break the dependency between
     # the prologue and the epilogue
     tile_id_c = start_pid - NUM_SMS
-    num_pid_in_group = GROUP_M * grid_n
 
     {%- if USE_META_WS %}
     for tile_id in tl.range(
@@ -44,6 +58,7 @@
     for tile_id in tl.range(
         start_pid, num_tiles, NUM_SMS, flatten=FLATTEN, warp_specialize=WARP_SPECIALIZE
     ):
+    {%- endif %}
     {%- endif %}
         pid_m, pid_n = _compute_pid(
             tile_id, num_pid_in_group, grid_m, GROUP_M
@@ -82,7 +97,11 @@
             )
             {%- endif %}
 
+        {%- if USE_CLC %}
+        tile_id_c = tile_id
+        {%- else %}
         tile_id_c += NUM_SMS
+        {%- endif %}
         pid_m, pid_n = _compute_pid(
             tile_id_c, num_pid_in_group, grid_m, GROUP_M
         )
@@ -100,3 +119,6 @@
                 block_indexing=True,
                 subtile_loop=("i", "EPILOGUE_SUBTILE"),
             )}}
+        {%- if USE_CLC %}
+        sched = sched.advance()
+        {%- endif %}
