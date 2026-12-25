@@ -51,7 +51,7 @@ from torch.testing._internal.common_nn import NNTestCase, NewModuleTest, Criteri
     module_tests, criterion_tests, loss_reference_fns, _create_basic_net, \
     ctcloss_reference, get_new_module_tests, single_batch_reference_fn, _test_bfloat16_ops, _test_module_empty_input
 from torch.testing._internal.common_device_type import dtypesIfMPS, instantiate_device_type_tests, dtypes, \
-    dtypesIfCUDA, precisionOverride, onlyCPU, onlyAccelerator, \
+    dtypesIfCUDA, precisionOverride, onlyAccelerator, \
     skipCUDAIf, skipCUDAIfMiopen, skipCUDAIfNoCudnn, skipCUDAIfNotRocm, largeMPSBufferTest, skipMPS, \
     skipXPU, deviceCountAtLeast, largeTensorTest, expectedFailureMeta, \
     expectedFailureMPS, expectedFailureXPU, skipMeta, get_all_device_types, skipCUDAIfNoSparseGeneric, toleranceOverride, tol
@@ -10449,149 +10449,6 @@ class TestNNDeviceType(NNTestCase):
                 self.assertEqual(grad_in.shape, grad_in_cpu.shape)
                 self.assertEqual(grad_in.device, grad_out.device)
 
-    @staticmethod
-    def _inter_area_reference(x, output_size, scale_factors=None):
-        # cv::resize(..., interpolation=INTER_AREA) in float64, from per-axis weight matrices.
-        input_size = x.shape[-2:]
-        if tuple(output_size) == tuple(input_size):
-            return x.cpu().double()  # cv::resize copies the input if no size changes
-        inv_scales = scale_factors or [o / i for o, i in zip(output_size, input_size)]
-        scales = [1 / s for s in inv_scales]
-        # Area weights if no axis grows, at most 2 input pixels per output pixel on both axes otherwise.
-        linear = min(scales) < 1
-
-        def weights(n_in, n_out, scale, inv_scale):
-            w = torch.zeros(n_out, n_in, dtype=torch.float64)
-            for i in range(n_out):
-                if linear:
-                    sx = math.floor(i * scale)
-                    if sx >= n_in - 1:
-                        w[i, n_in - 1] = 1
-                        continue
-                    fx = (i + 1) - (sx + 1) * inv_scale
-                    fx = 0.0 if fx <= 0 else fx - math.floor(fx)
-                    w[i, sx], w[i, sx + 1] = 1 - fx, fx
-                else:
-                    fsx1 = i * scale
-                    fsx2 = fsx1 + scale
-                    cell_width = min(scale, n_in - fsx1)
-                    sx2 = min(math.floor(fsx2), n_in - 1)
-                    sx1 = min(math.ceil(fsx1), sx2)
-                    if sx1 - fsx1 > 1e-3:
-                        w[i, sx1 - 1] = (sx1 - fsx1) / cell_width
-                    w[i, sx1:sx2] = 1 / cell_width
-                    if fsx2 - sx2 > 1e-3:
-                        w[i, sx2] = min(fsx2 - sx2, 1, cell_width) / cell_width
-            return w
-
-        wh, ww = (weights(n_in, n_out, s, inv) for n_in, n_out, s, inv in zip(input_size, output_size, scales, inv_scales))
-        return torch.einsum("hi,ncij,wj->nchw", wh, x.cpu().double(), ww)
-
-    @onlyCPU
-    @dtypes(torch.float32, torch.uint8)
-    def test_upsamplingInterArea2d_opencv_values(self, device, dtype):
-        # Expected values from cv2.resize(x, (w, h), interpolation=cv2.INTER_AREA) with OpenCV 5.1.0,
-        # for x = (arange * 7) % 23 (float32) or (arange * 37) % 256 (uint8).
-        cases = [
-            # area weights, non-integer factors
-            ((5, 7), (3, 4), [4.2, 13.571428, 9.142858, 17.200001, 9.0, 11.8, 10.0, 11.485715, 13.800001, 6.085715,
-                              12.828572, 7.742857], [17, 80, 144, 207, 22, 85, 149, 212, 27, 90, 154, 217]),
-            # area weights, integer factors
-            ((6, 6), (3, 2), [8.833334, 10.666667, 12.333334, 10.333334, 12.0, 10.0], [63, 131, 165, 63, 140, 123]),
-            # linear coefficients: the height grows, the width shrinks
-            ((3, 7), (5, 4), [3.0, 13.0, 9.571428, 16.0, 4.0, 14.0, 8.380952, 17.0, 6.0, 16.0, 6.0, 19.0, 8.0, 18.0, 8.0,
-                              12.238094, 9.0, 19.0, 9.0, 8.857142],
-             [16, 69, 137, 206, 17, 70, 138, 207, 19, 72, 140, 209, 21, 74, 142, 211, 22, 75, 143, 212]),
-            # linear coefficients: both sizes grow
-            ((2, 3), (5, 4), [0.0, 4.666667, 9.333334, 14.0, 0.0, 4.666667, 9.333334, 14.0, 10.5, 7.5, 8.333334, 13.0,
-                              21.0, 10.333333, 7.333333, 12.0, 21.0, 10.333333, 7.333333, 12.0],
-             [0, 25, 49, 74, 0, 25, 49, 74, 56, 80, 105, 130, 111, 136, 160, 185, 111, 136, 160, 185]),
-            ((4, 5), (1, 1), [11.3], [108]),
-        ]
-        for input_size, output_size, expected_float, expected_uint8 in cases:
-            n = input_size[0] * input_size[1]
-            if dtype == torch.uint8:
-                x = ((torch.arange(n) * 37) % 256).to(torch.uint8).reshape(1, 1, *input_size)
-                expected, tol = torch.tensor(expected_uint8, dtype=dtype), dict(atol=1, rtol=0)
-            else:
-                x = ((torch.arange(n, dtype=dtype) * 7) % 23).reshape(1, 1, *input_size)
-                expected, tol = torch.tensor(expected_float, dtype=dtype), dict(atol=1e-5, rtol=1e-5)
-            out = F.interpolate(x.to(device), size=output_size, mode="inter-area")
-            self.assertEqual(out.flatten(), expected, **tol, msg=f"{input_size} -> {output_size}")
-
-        # cv2.resize(x, None, fx=0.45, fy=0.45, interpolation=cv2.INTER_AREA) on 10x10: the scale is
-        # 0.45, not the output/input size ratio of 0.4.
-        if dtype == torch.uint8:
-            x = ((torch.arange(100) * 37) % 256).to(torch.uint8).reshape(1, 1, 10, 10)
-            expected = torch.tensor([84, 131, 120, 93, 128, 123, 118, 135, 145, 119, 139, 140, 121, 157, 143, 126],
-                                    dtype=dtype)
-            tol = dict(atol=1, rtol=0)
-        else:
-            x = ((torch.arange(100, dtype=dtype) * 7) % 23).reshape(1, 1, 10, 10)
-            expected = torch.tensor([5.2, 14.964999, 13.0, 8.85, 7.4, 7.85, 13.82, 10.360001, 9.599999, 10.05, 10.5,
-                                     9.8, 11.799999, 12.25, 12.700001, 12.0])
-            tol = dict(atol=1e-5, rtol=1e-5)
-        out = F.interpolate(x.to(device), scale_factor=0.45, mode="inter-area")
-        self.assertEqual(out.flatten(), expected, **tol)
-
-        # cv2.resize(x, None, fx=0.5, fy=1.04, interpolation=cv2.INTER_AREA) on 5x6: the height keeps its
-        # size but is resampled, as its scale isn't 1.
-        if dtype == torch.uint8:
-            x = ((torch.arange(30) * 37) % 256).to(torch.uint8).reshape(1, 1, 5, 6)
-            expected = torch.tensor([19, 93, 167, 108, 60, 134, 199, 27, 101, 177, 107, 69, 144, 197, 36], dtype=dtype)
-            tol = dict(atol=1, rtol=0)
-        else:
-            x = ((torch.arange(30, dtype=dtype) * 7) % 23).reshape(1, 1, 5, 6)
-            expected = torch.tensor([3.5, 17.5, 8.5, 10.7, 13.660001, 4.66, 17.9, 9.82, 11.4, 14.98, 5.98, 8.48, 11.14,
-                                     11.8, 14.299999])
-            tol = dict(atol=1e-5, rtol=1e-5)
-        out = F.interpolate(x.to(device), scale_factor=(1.04, 0.5), mode="inter-area")
-        self.assertEqual(out.flatten(), expected, **tol)
-
-    @onlyCPU
-    @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
-    @parametrize_test("num_channels", [1, 3, 4, 5])
-    @dtypes(torch.float32, torch.float64, torch.uint8)
-    def test_upsamplingInterArea2d_vs_reference(self, device, dtype, memory_format, num_channels):
-        # uint8 with 1 to 4 channels uses the AVX2 kernels (NEON: 3 channels, channels-last), the other cases
-        # the separable kernel.
-        tol = {torch.uint8: dict(atol=1, rtol=0), torch.float32: dict(atol=1e-5, rtol=1e-5),
-               torch.float64: dict(atol=1e-6, rtol=1e-6)}[dtype]
-        torch.manual_seed(0)
-        cases = [
-            ((37, 53), (11, 17), None),  # area weights, non-integer factors
-            ((24, 30), (12, 10), None),  # area weights, integer factors
-            ((24, 30), (24, 7), None),  # area weights, horizontal pass only
-            ((24, 30), (5, 30), None),  # area weights, vertical pass only
-            ((9, 11), (1, 1), None),  # area weights, single output pixel
-            ((7, 40), (13, 9), None),  # linear coefficients, the height grows
-            ((40, 7), (9, 13), None),  # linear coefficients, the width grows
-            ((5, 6), (12, 17), None),  # linear coefficients, both grow
-            ((1, 1), (3, 2), None),  # linear coefficients, single input pixel
-            ((10, 10), (4, 4), [0.45, 0.45]),  # explicit scale factor, area weights
-            ((5, 6), (3, 7), [0.6, 1.3]),  # explicit scale factors, linear coefficients
-            ((10, 20), (10, 10), [1.04, 0.5]),  # the height keeps its size but is resampled
-            ((20, 10), (10, 10), [0.5, 1.04]),  # the width keeps its size but is resampled
-            ((10, 10), (10, 10), [1.04, 1.04]),  # no size changes: a copy, as in cv::resize
-        ]
-        for input_size, output_size, scale_factors in cases:
-            if dtype == torch.uint8:
-                x = torch.randint(0, 256, (2, num_channels, *input_size), dtype=dtype, device=device)
-            else:
-                x = torch.rand(2, num_channels, *input_size, dtype=dtype, device=device)
-            x = x.contiguous(memory_format=memory_format)
-            if scale_factors is None:
-                out = F.interpolate(x, size=output_size, mode="inter-area")
-            else:
-                out = F.interpolate(x, scale_factor=scale_factors, mode="inter-area")
-            self.assertEqual(out.shape[-2:], output_size)
-            if input_size != (1, 1):  # a 1x1 input is both contiguous and channels_last
-                self.assertTrue(out.is_contiguous(memory_format=memory_format))
-            expected = self._inter_area_reference(x, output_size, scale_factors)
-            if dtype == torch.uint8:
-                expected = expected.round().clamp(0, 255)
-            self.assertEqual(out.double().cpu(), expected, **tol, msg=f"{input_size} -> {output_size}")
-
     @skipMeta
     def test_upsamplingInterArea2d_unsupported_device(self, device):
         if torch.device(device).type == "cpu":
@@ -10599,106 +10456,6 @@ class TestNNDeviceType(NNTestCase):
         x = torch.rand(1, 3, 8, 8, device=device)
         with self.assertRaisesRegex((RuntimeError, NotImplementedError), "_upsample_inter_area2d"):
             F.interpolate(x, size=(4, 4), mode="inter-area")
-
-    @onlyCPU
-    def test_upsamplingInterArea2d_strided_out(self, device):
-        op = torch.ops.aten._upsample_inter_area2d
-        x = torch.full((1, 3, 8, 8), 42, dtype=torch.uint8, device=device)
-        backing = x.new_zeros((1, 3, 6, 4))
-        out = backing[:, :, ::2, :]
-        strides = out.stride()
-        self.assertIs(op.out(x, [3, 4], out=out), out)
-        self.assertEqual(out.stride(), strides)
-        self.assertEqual(out, op.default(x, [3, 4]))
-        self.assertEqual(backing[:, :, 1::2, :], torch.zeros_like(out))
-
-    @onlyCPU
-    def test_upsamplingInterArea2d_singleton_width_input(self, device):
-        x = torch.tensor([0, 10, 20, 30], dtype=torch.uint8, device=device)
-        x = x.reshape(1, 1, 4, 1)
-        # Contiguity does not constrain the stride of a size-one dimension.
-        view = x.as_strided(x.shape, (4, 4, 1, 0))
-        self.assertTrue(view.is_contiguous())
-        expected = torch.tensor([5, 25], dtype=torch.uint8, device=device)
-        result = F.interpolate(view, size=(2, 1), mode="inter-area")
-        self.assertEqual(result.flatten(), expected)
-
-    @onlyCPU
-    def test_upsamplingInterArea2d_symbolic_out(self, device):
-        from torch.fx.experimental.proxy_tensor import make_fx
-
-        op = torch.ops.aten._upsample_inter_area2d.out
-
-        def resize(x):
-            return op(x, [x.size(2), 4], out=x.new_empty(0))
-
-        x = torch.rand(1, 3, 8, 8, device=device)
-        traced = make_fx(resize, tracing_mode="symbolic")(x)
-        other = torch.rand(1, 3, 12, 8, device=device)
-        self.assertEqual(traced(other), resize(other))
-
-    @onlyCPU
-    @parametrize_test("scale", [2.0, 0.45])
-    def test_upsamplingInterArea2d_dynamic_export(self, device, scale):
-        class Resize(torch.nn.Module):
-            def forward(self, x):
-                return F.interpolate(x, scale_factor=scale, mode="inter-area")
-
-        resize = Resize()
-        x = torch.rand(1, 3, 8, 8, device=device)
-        height = torch.export.Dim("height", min=6, max=16)
-        exported = torch.export.export(resize, (x,), dynamic_shapes=({2: height},))
-        other = torch.rand(1, 3, 12, 8, device=device)
-        self.assertEqual(exported.module()(other), resize(other))
-
-    @onlyCPU
-    @parametrize_test("batch_size,dtype,decoder_view", [
-        (1, torch.float32, False), (2, torch.uint8, False), (1, torch.uint8, True),
-    ])
-    def test_upsamplingInterArea2d_dynamic_channels(self, device, batch_size, dtype, decoder_view):
-        class Resize(torch.nn.Module):
-            def forward(self, x):
-                return F.interpolate(x, size=(4, 6), mode="inter-area")
-
-        def make_input(c):
-            if decoder_view:
-                return torch.ones(8, 12, c, dtype=dtype, device=device).permute(2, 0, 1)[None]
-            return torch.ones(batch_size, c, 8, 12, dtype=dtype, device=device)
-
-        resize = Resize()
-        channels = torch.export.Dim("channels", min=2, max=6)
-        exported = torch.export.export(resize, (make_input(3),), dynamic_shapes=({1: channels},))
-        for c in (3, 5):
-            x = make_input(c)
-            actual, expected = exported.module()(x), resize(x)
-            self.assertEqual(actual, expected)
-            self.assertEqual(actual.stride(), expected.stride())
-
-    @onlyCPU
-    def test_upsamplingInterArea2d_inconsistent_scales(self, device):
-        op = torch.ops.aten._upsample_inter_area2d.default
-        x = torch.empty(1, 3, 10, 10, device=device)
-        error = r"the output size must be floor\(input size \* scale\) for width"
-        with self.assertRaisesRegex(RuntimeError, error):
-            op(x, [5, 5], 0.5, 0.4999999)
-        with FakeTensorMode() as mode, self.assertRaisesRegex(RuntimeError, error):
-            op(mode.from_tensor(x), [5, 5], 0.5, 0.4999999)
-
-    @onlyCPU
-    def test_upsamplingInterArea2d_errors(self, device):
-        x = torch.rand(1, 3, 8, 8, device=device)
-        with self.assertRaisesRegex(ValueError, "align_corners option can only be set"):
-            F.interpolate(x, size=(4, 4), mode="inter-area", align_corners=False)
-        with self.assertRaisesRegex(ValueError, "Anti-alias option is restricted"):
-            F.interpolate(x, size=(4, 4), mode="inter-area", antialias=True)
-        with self.assertRaisesRegex(NotImplementedError, "Got 3D input, but inter-area mode needs 4D input"):
-            F.interpolate(x[0], size=4, mode="inter-area")
-        with self.assertRaisesRegex(NotImplementedError, "Got 5D input, but inter-area mode needs 4D input"):
-            F.interpolate(x[None], size=(2, 4, 4), mode="inter-area")
-        with self.assertRaisesRegex(RuntimeError, "derivative for '_upsample_inter_area2d' is not implemented"):
-            F.interpolate(x.clone().requires_grad_(), size=(4, 4), mode="inter-area").sum().backward()
-        with fwAD.dual_level(), self.assertRaisesRegex(RuntimeError, "forward AD"):
-            F.interpolate(fwAD.make_dual(x, torch.rand_like(x)), size=(4, 4), mode="inter-area")
 
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
     @parametrize_test("mode", ["bilinear", "bicubic", "lanczos"])
@@ -12611,28 +12368,6 @@ class TestNNDeviceType(NNTestCase):
         )
         self.assertEqual(tangent, torch.zeros_like(output))
 
-    @onlyCPU
-    @dtypes(torch.float)
-    def test_grid_sample_cpu_fallback_forward_ad(self, device, dtype):
-        input = torch.randn(1, 2, 5, 6, device=device, dtype=dtype)
-        grid = torch.rand(1, 3, 4, 2, device=device, dtype=dtype) - 0.5
-        tangents = (torch.randn_like(input), torch.randn_like(grid))
-
-        def sample(input, grid):
-            return torch._grid_sampler_2d_cpu_fallback(
-                input, grid, 0, 0, False
-            )
-
-        actual = torch.func.jvp(sample, (input, grid), tangents)
-        expected = torch.func.jvp(
-            lambda input, grid: F.grid_sample(
-                input, grid, mode='bilinear', align_corners=False
-            ),
-            (input, grid),
-            tangents,
-        )
-        self.assertEqual(actual, expected, atol=1e-4, rtol=5e-5)
-
     @parametrize_test("padding_mode", ["zeros", "border", "reflection"])
     @expectedFailureMPS  # TypeError: the MPS framework doesn't support float64
     @dtypes(torch.double)
@@ -14381,102 +14116,6 @@ class TestNNDeviceType(NNTestCase):
                 test_dtype(func, x, torch.bfloat16)
 
 
-    @onlyCPU
-    @dtypes(torch.float32)
-    @parametrize_test("noncontiguous", [False, True])
-    @parametrize_test("case", [
-        subtest((None, 2, (8, 10), (2, 2), (2, 2), (0, 0), (1, 1)), name="unbatched"),
-        subtest((2, 3, (128, 130), (2, 2), (2, 2), (0, 0), (1, 1)), name="tiles_2x2"),
-        subtest((1, 4, (96, 99), (2, 3), (2, 3), (0, 0), (1, 1)), name="tiles_rect"),
-        subtest((2, 3, (127, 129), (1, 1), (1, 1), (0, 0), (1, 1)), name="pointwise"),
-        subtest((2, 3, (63, 65), (3, 3), (1, 1), (1, 1), (1, 1)), name="overlap"),
-        subtest((2, 3, (65, 67), (2, 2), (2, 2), (0, 0), (1, 1)), name="partial_tiles"),
-        subtest((2, 3, (64, 66), (2, 2), (3, 3), (0, 0), (1, 1)), name="gaps"),
-        subtest((2, 3, (63, 65), (2, 3), (1, 2), (2, 1), (2, 3)), name="dilation"),
-        subtest((8, 1, (64, 66), (3, 3), (1, 1), (1, 1), (1, 1)), name="batch_only"),
-        subtest((2, 1, (64, 128), (1, 1), (1, 1), (0, 0), (1, 1)), name="parallel_limit"),
-        subtest((2, 1, (64, 129), (1, 1), (1, 1), (0, 0), (1, 1)), name="above_limit"),
-        subtest((0, 2, (8, 10), (2, 2), (2, 2), (0, 0), (1, 1)), name="empty_batch"),
-        subtest((2, 1, (2, 3), (2, 3), (2, 3), (5, 7), (3, 2)), name="large_padding"),
-        subtest((1, 4, (4, 5), (3, 3), (1, 1), (1, 512), (1, 1)), name="wide_padding"),
-    ])
-    def test_fold_reference(self, device, dtype, noncontiguous, case):
-        self._test_fold_reference(device, dtype, noncontiguous, case)
-
-    @onlyCPU
-    @dtypes(torch.float64, torch.float16, torch.bfloat16,
-            torch.complex64, torch.complex128, torch.bool)
-    def test_fold_reference_dtypes(self, device, dtype):
-        case = (2, 3, (17, 19), (3, 3), (1, 1), (1, 1), (1, 1))
-        self._test_fold_reference(device, dtype, True, case)
-
-    def _test_fold_reference(self, device, dtype, noncontiguous, case):
-        batch, channels, size, kernel, stride, padding, dilation = case
-        n = 1 if batch is None else batch
-        h, w = size
-        kh, kw = kernel
-        sh, sw = stride
-        ph, pw = padding
-        dh, dw = dilation
-        oh = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
-        ow = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
-        columns = torch.randint(-2, 3, (n, channels * kh * kw, oh * ow), device=device).to(dtype)
-        if dtype.is_complex:
-            columns += 1j * columns.flip(-1)
-        if noncontiguous:
-            columns = columns.transpose(-1, -2).contiguous().transpose(-1, -2)
-
-        # Small integers keep the reference sum exact for every tested dtype.
-        rows = torch.arange(kh, device=device)[:, None] * dh + torch.arange(oh, device=device) * sh - ph
-        cols = torch.arange(kw, device=device)[:, None] * dw + torch.arange(ow, device=device) * sw - pw
-        rows, cols = rows[:, None, :, None], cols[None, :, None, :]
-        valid = ((rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)).flatten()
-        indices = (rows * w + cols).flatten()[valid]
-        expected = torch.zeros(n, channels, h * w, device=device, dtype=dtype)
-        expected.scatter_add_(2, indices.expand(n, channels, -1),
-                              columns.reshape(n, channels, kh * kw * oh * ow)[..., valid])
-        expected = expected.reshape(n, channels, h, w)
-        if batch is None:
-            columns, expected = columns.squeeze(0), expected.squeeze(0)
-        kwargs = dict(kernel_size=kernel, stride=stride, padding=padding, dilation=dilation)
-        self.assertEqual(F.fold(columns, size, **kwargs), expected, atol=0, rtol=0)
-        if dtype != torch.bool:
-            image = torch.zeros_like(expected, requires_grad=True)
-            F.unfold(image, **kwargs).backward(columns)
-            self.assertEqual(image.grad, expected, atol=0, rtol=0)
-
-    @onlyCPU
-    @dtypes(torch.float32)
-    def test_fold_out_batch_stride(self, device, dtype):
-        columns = torch.randint(-2, 3, (4, 9, 64 * 65), device=device).to(dtype)
-        expected = F.fold(columns, (64, 65), (3, 3), padding=1)
-        storage = torch.full((8, 1, 64, 65), 7, device=device, dtype=dtype)
-        output = storage[1::2]
-        torch.ops.aten.col2im.out(columns, (64, 65), (3, 3), (1, 1), (1, 1), (1, 1), out=output)
-        self.assertEqual(output, expected, atol=0, rtol=0)
-        self.assertEqual(storage[::2], torch.full_like(storage[::2], 7))
-
-    @onlyCPU
-    @dtypes(torch.float32, torch.complex64)
-    @parametrize_test("kernel", [(1, 1), (2, 2), (2, 3)])
-    def test_fold_nonoverlap_signed_zero(self, device, dtype, kernel):
-        kh, kw = kernel
-        columns = torch.full((2, 4 * kh * kw, (96 // kh) * (96 // kw)), -0.0, device=device, dtype=dtype)
-        if dtype.is_complex:
-            torch.view_as_real(columns).fill_(-0.0)
-        output = F.fold(columns, (96, 96), kernel, stride=kernel)
-        self.assertEqual(output, torch.zeros_like(output))
-        values = torch.view_as_real(output) if dtype.is_complex else output
-        self.assertFalse(torch.signbit(values).any())
-
-    @onlyCPU
-    @parametrize_test("kernel", [(1, 1), (2, 3), (3, 3)])
-    def test_fold_output_storage(self, device, kernel):
-        image = torch.randn(2, 3, 17, 19, device=device)
-        columns = F.unfold(image, kernel, padding=1)
-        output = F.fold(columns, (17, 19), kernel, padding=1)
-        self.assertEqual(output.untyped_storage().nbytes(), output.numel() * output.element_size())
-
     def test_logsigmoid_out(self, device):
         # this isn't actually documented, but was broken previously:
         # https://github.com/pytorch/pytorch/issues/36499
@@ -14713,36 +14352,17 @@ class TestNNDeviceType(NNTestCase):
         expected_bf16 = torch.tensor([0., 0., 1.], device=device, dtype=dtype)
         self.assertEqual(a_bf16.grad, expected_bf16)
 
-    @onlyCPU
-    def test_rrelu_with_noise_out_smaller_than_input(self, device):
-        # A short out used to be written past its end and corrupt the heap.
+    @skipMPS
+    @onlyAccelerator
+    def test_rrelu_with_noise_cuda_noncontiguous_noise(self, device):
+        # A non-contiguous noise used to be copied into a temporary that
+        # the kernel wrote into and never copied back. It materializes now.
         x = torch.randn(64, device=device)
-        noise = torch.empty_like(x)
-        out = torch.empty(2, device=device)
+        noise = torch.empty(128, device=device)[::2]
+        out = torch.empty(64, device=device)
         torch._C._nn.rrelu_with_noise(x, noise, 0.1, 0.3, True, None, out=out)
-        self.assertEqual(out.shape, x.shape)
-
-    @onlyCPU
-    def test_rrelu_with_noise_noncontiguous_noise(self, device):
-        # A strided noise materializes, the same way a strided out does.
-        x = torch.randn(4, 16, device=device)
-        noise = torch.randn(4, 32, device=device)[:, ::2]
-        out = torch._C._nn.rrelu_with_noise(x, noise, 0.1, 0.3, True)
         self.assertEqual(out, x * noise)
 
-    @onlyCPU
-    def test_rrelu_with_noise_expanded_noise(self, device):
-        # An expanded noise's storage holds one element; writing through its
-        # data pointer used to go past the storage. Distinct per-element noise
-        # values cannot land there, so the copy back rejects it.
-        x = torch.randn(64, device=device)
-        expanded_noise = torch.zeros(1, device=device).expand(64)
-        with self.assertRaisesRegex(
-            RuntimeError, "refers to a single memory location"
-        ):
-            torch._C._nn.rrelu_with_noise(x, expanded_noise, 0.1, 0.3, True)
-
-    @onlyCPU
     @expectedFailureMPS  # NotImplementedError: aten::rrelu_with_noise https://github.com/pytorch/pytorch/issues/77764
     def test_rrelu_bounds_validation(self, device):
         """Test RReLU bounds validation for finite and infinite values."""
@@ -14780,18 +14400,6 @@ class TestNNDeviceType(NNTestCase):
         with self.assertRaisesRegex(RuntimeError, "Lower bound should be less than or equal to the upper bound"):
             F.rrelu(x, lower=0.5, upper=0.3)
 
-    @skipMPS
-    @onlyAccelerator
-    def test_rrelu_with_noise_cuda_noncontiguous_noise(self, device):
-        # A non-contiguous noise used to be copied into a temporary that
-        # the kernel wrote into and never copied back. It materializes now.
-        x = torch.randn(64, device=device)
-        noise = torch.empty(128, device=device)[::2]
-        out = torch.empty(64, device=device)
-        torch._C._nn.rrelu_with_noise(x, noise, 0.1, 0.3, True, None, out=out)
-        self.assertEqual(out, x * noise)
-
-    @onlyCPU
     def test_softshrink(self, device):
         x = torch.tensor([[1.21, 0.56, 0.5001, 0.4999, 1.2357, -0.4999, -0.5001, -1.154,
                            0.254, -0.24, -0.225, 0.104, 0.002, -0.001, 0.0574, 1.2344,
@@ -18792,6 +18400,378 @@ class TestNNCPU(NNTestCase):
         # Provide both masks
         with torch.no_grad():
             model(src, src_mask=src_mask, src_key_padding_mask=src_key_padding_mask)
+
+    @staticmethod
+    def _inter_area_reference(x, output_size, scale_factors=None):
+        # cv::resize(..., interpolation=INTER_AREA) in float64, from per-axis weight matrices.
+        input_size = x.shape[-2:]
+        if tuple(output_size) == tuple(input_size):
+            return x.double()  # cv::resize copies the input if no size changes
+        inv_scales = scale_factors or [o / i for o, i in zip(output_size, input_size)]
+        scales = [1 / s for s in inv_scales]
+        # Area weights if no axis grows, at most 2 input pixels per output pixel on both axes otherwise.
+        linear = min(scales) < 1
+
+        def weights(n_in, n_out, scale, inv_scale):
+            w = torch.zeros(n_out, n_in, dtype=torch.float64)
+            for i in range(n_out):
+                if linear:
+                    sx = math.floor(i * scale)
+                    if sx >= n_in - 1:
+                        w[i, n_in - 1] = 1
+                        continue
+                    fx = (i + 1) - (sx + 1) * inv_scale
+                    fx = 0.0 if fx <= 0 else fx - math.floor(fx)
+                    w[i, sx], w[i, sx + 1] = 1 - fx, fx
+                else:
+                    fsx1 = i * scale
+                    fsx2 = fsx1 + scale
+                    cell_width = min(scale, n_in - fsx1)
+                    sx2 = min(math.floor(fsx2), n_in - 1)
+                    sx1 = min(math.ceil(fsx1), sx2)
+                    if sx1 - fsx1 > 1e-3:
+                        w[i, sx1 - 1] = (sx1 - fsx1) / cell_width
+                    w[i, sx1:sx2] = 1 / cell_width
+                    if fsx2 - sx2 > 1e-3:
+                        w[i, sx2] = min(fsx2 - sx2, 1, cell_width) / cell_width
+            return w
+
+        wh, ww = (weights(n_in, n_out, s, inv) for n_in, n_out, s, inv in zip(input_size, output_size, scales, inv_scales))
+        return torch.einsum("hi,ncij,wj->nchw", wh, x.double(), ww)
+
+    @dtypes(torch.float32, torch.uint8)
+    def test_upsamplingInterArea2d_opencv_values(self, device, dtype):
+        # Expected values from cv2.resize(x, (w, h), interpolation=cv2.INTER_AREA) with OpenCV 5.1.0,
+        # for x = (arange * 7) % 23 (float32) or (arange * 37) % 256 (uint8).
+        cases = [
+            # area weights, non-integer factors
+            ((5, 7), (3, 4), [4.2, 13.571428, 9.142858, 17.200001, 9.0, 11.8, 10.0, 11.485715, 13.800001, 6.085715,
+                              12.828572, 7.742857], [17, 80, 144, 207, 22, 85, 149, 212, 27, 90, 154, 217]),
+            # area weights, integer factors
+            ((6, 6), (3, 2), [8.833334, 10.666667, 12.333334, 10.333334, 12.0, 10.0], [63, 131, 165, 63, 140, 123]),
+            # linear coefficients: the height grows, the width shrinks
+            ((3, 7), (5, 4), [3.0, 13.0, 9.571428, 16.0, 4.0, 14.0, 8.380952, 17.0, 6.0, 16.0, 6.0, 19.0, 8.0, 18.0, 8.0,
+                              12.238094, 9.0, 19.0, 9.0, 8.857142],
+             [16, 69, 137, 206, 17, 70, 138, 207, 19, 72, 140, 209, 21, 74, 142, 211, 22, 75, 143, 212]),
+            # linear coefficients: both sizes grow
+            ((2, 3), (5, 4), [0.0, 4.666667, 9.333334, 14.0, 0.0, 4.666667, 9.333334, 14.0, 10.5, 7.5, 8.333334, 13.0,
+                              21.0, 10.333333, 7.333333, 12.0, 21.0, 10.333333, 7.333333, 12.0],
+             [0, 25, 49, 74, 0, 25, 49, 74, 56, 80, 105, 130, 111, 136, 160, 185, 111, 136, 160, 185]),
+            ((4, 5), (1, 1), [11.3], [108]),
+        ]
+        for input_size, output_size, expected_float, expected_uint8 in cases:
+            n = input_size[0] * input_size[1]
+            if dtype == torch.uint8:
+                x = ((torch.arange(n) * 37) % 256).to(torch.uint8).reshape(1, 1, *input_size)
+                expected, tol = torch.tensor(expected_uint8, dtype=dtype), dict(atol=1, rtol=0)
+            else:
+                x = ((torch.arange(n, dtype=dtype) * 7) % 23).reshape(1, 1, *input_size)
+                expected, tol = torch.tensor(expected_float, dtype=dtype), dict(atol=1e-5, rtol=1e-5)
+            out = F.interpolate(x, size=output_size, mode="inter-area")
+            self.assertEqual(out.flatten(), expected, **tol, msg=f"{input_size} -> {output_size}")
+
+        # cv2.resize(x, None, fx=0.45, fy=0.45, interpolation=cv2.INTER_AREA) on 10x10: the scale is
+        # 0.45, not the output/input size ratio of 0.4.
+        if dtype == torch.uint8:
+            x = ((torch.arange(100) * 37) % 256).to(torch.uint8).reshape(1, 1, 10, 10)
+            expected = torch.tensor([84, 131, 120, 93, 128, 123, 118, 135, 145, 119, 139, 140, 121, 157, 143, 126],
+                                    dtype=dtype)
+            tol = dict(atol=1, rtol=0)
+        else:
+            x = ((torch.arange(100, dtype=dtype) * 7) % 23).reshape(1, 1, 10, 10)
+            expected = torch.tensor([5.2, 14.964999, 13.0, 8.85, 7.4, 7.85, 13.82, 10.360001, 9.599999, 10.05, 10.5,
+                                     9.8, 11.799999, 12.25, 12.700001, 12.0])
+            tol = dict(atol=1e-5, rtol=1e-5)
+        out = F.interpolate(x, scale_factor=0.45, mode="inter-area")
+        self.assertEqual(out.flatten(), expected, **tol)
+
+        # cv2.resize(x, None, fx=0.5, fy=1.04, interpolation=cv2.INTER_AREA) on 5x6: the height keeps its
+        # size but is resampled, as its scale isn't 1.
+        if dtype == torch.uint8:
+            x = ((torch.arange(30) * 37) % 256).to(torch.uint8).reshape(1, 1, 5, 6)
+            expected = torch.tensor([19, 93, 167, 108, 60, 134, 199, 27, 101, 177, 107, 69, 144, 197, 36], dtype=dtype)
+            tol = dict(atol=1, rtol=0)
+        else:
+            x = ((torch.arange(30, dtype=dtype) * 7) % 23).reshape(1, 1, 5, 6)
+            expected = torch.tensor([3.5, 17.5, 8.5, 10.7, 13.660001, 4.66, 17.9, 9.82, 11.4, 14.98, 5.98, 8.48, 11.14,
+                                     11.8, 14.299999])
+            tol = dict(atol=1e-5, rtol=1e-5)
+        out = F.interpolate(x, scale_factor=(1.04, 0.5), mode="inter-area")
+        self.assertEqual(out.flatten(), expected, **tol)
+
+    @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
+    @parametrize_test("num_channels", [1, 3, 4, 5])
+    @dtypes(torch.float32, torch.float64, torch.uint8)
+    def test_upsamplingInterArea2d_vs_reference(self, device, dtype, memory_format, num_channels):
+        # uint8 with 1 to 4 channels uses the AVX2 kernels (NEON: 3 channels, channels-last), the other cases
+        # the separable kernel.
+        tol = {torch.uint8: dict(atol=1, rtol=0), torch.float32: dict(atol=1e-5, rtol=1e-5),
+               torch.float64: dict(atol=1e-6, rtol=1e-6)}[dtype]
+        torch.manual_seed(0)
+        cases = [
+            ((37, 53), (11, 17), None),  # area weights, non-integer factors
+            ((24, 30), (12, 10), None),  # area weights, integer factors
+            ((24, 30), (24, 7), None),  # area weights, horizontal pass only
+            ((24, 30), (5, 30), None),  # area weights, vertical pass only
+            ((9, 11), (1, 1), None),  # area weights, single output pixel
+            ((7, 40), (13, 9), None),  # linear coefficients, the height grows
+            ((40, 7), (9, 13), None),  # linear coefficients, the width grows
+            ((5, 6), (12, 17), None),  # linear coefficients, both grow
+            ((1, 1), (3, 2), None),  # linear coefficients, single input pixel
+            ((10, 10), (4, 4), [0.45, 0.45]),  # explicit scale factor, area weights
+            ((5, 6), (3, 7), [0.6, 1.3]),  # explicit scale factors, linear coefficients
+            ((10, 20), (10, 10), [1.04, 0.5]),  # the height keeps its size but is resampled
+            ((20, 10), (10, 10), [0.5, 1.04]),  # the width keeps its size but is resampled
+            ((10, 10), (10, 10), [1.04, 1.04]),  # no size changes: a copy, as in cv::resize
+        ]
+        for input_size, output_size, scale_factors in cases:
+            if dtype == torch.uint8:
+                x = torch.randint(0, 256, (2, num_channels, *input_size), dtype=dtype, device=device)
+            else:
+                x = torch.rand(2, num_channels, *input_size, dtype=dtype, device=device)
+            x = x.contiguous(memory_format=memory_format)
+            if scale_factors is None:
+                out = F.interpolate(x, size=output_size, mode="inter-area")
+            else:
+                out = F.interpolate(x, scale_factor=scale_factors, mode="inter-area")
+            self.assertEqual(out.shape[-2:], output_size)
+            if input_size != (1, 1):  # a 1x1 input is both contiguous and channels_last
+                self.assertTrue(out.is_contiguous(memory_format=memory_format))
+            expected = self._inter_area_reference(x, output_size, scale_factors)
+            if dtype == torch.uint8:
+                expected = expected.round().clamp(0, 255)
+            self.assertEqual(out.double(), expected, **tol, msg=f"{input_size} -> {output_size}")
+
+    def test_upsamplingInterArea2d_strided_out(self, device):
+        op = torch.ops.aten._upsample_inter_area2d
+        x = torch.full((1, 3, 8, 8), 42, dtype=torch.uint8, device=device)
+        backing = x.new_zeros((1, 3, 6, 4))
+        out = backing[:, :, ::2, :]
+        strides = out.stride()
+        self.assertIs(op.out(x, [3, 4], out=out), out)
+        self.assertEqual(out.stride(), strides)
+        self.assertEqual(out, op.default(x, [3, 4]))
+        self.assertEqual(backing[:, :, 1::2, :], torch.zeros_like(out))
+
+    def test_upsamplingInterArea2d_singleton_width_input(self, device):
+        x = torch.tensor([0, 10, 20, 30], dtype=torch.uint8, device=device)
+        x = x.reshape(1, 1, 4, 1)
+        # Contiguity does not constrain the stride of a size-one dimension.
+        view = x.as_strided(x.shape, (4, 4, 1, 0))
+        self.assertTrue(view.is_contiguous())
+        expected = torch.tensor([5, 25], dtype=torch.uint8, device=device)
+        result = F.interpolate(view, size=(2, 1), mode="inter-area")
+        self.assertEqual(result.flatten(), expected)
+
+    def test_upsamplingInterArea2d_symbolic_out(self, device):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        op = torch.ops.aten._upsample_inter_area2d.out
+
+        def resize(x):
+            return op(x, [x.size(2), 4], out=x.new_empty(0))
+
+        x = torch.rand(1, 3, 8, 8, device=device)
+        traced = make_fx(resize, tracing_mode="symbolic")(x)
+        other = torch.rand(1, 3, 12, 8, device=device)
+        self.assertEqual(traced(other), resize(other))
+
+    @parametrize_test("scale", [2.0, 0.45])
+    def test_upsamplingInterArea2d_dynamic_export(self, device, scale):
+        class Resize(torch.nn.Module):
+            def forward(self, x):
+                return F.interpolate(x, scale_factor=scale, mode="inter-area")
+
+        resize = Resize()
+        x = torch.rand(1, 3, 8, 8, device=device)
+        height = torch.export.Dim("height", min=6, max=16)
+        exported = torch.export.export(resize, (x,), dynamic_shapes=({2: height},))
+        other = torch.rand(1, 3, 12, 8, device=device)
+        self.assertEqual(exported.module()(other), resize(other))
+
+    @parametrize_test("batch_size,dtype,decoder_view", [
+        (1, torch.float32, False), (2, torch.uint8, False), (1, torch.uint8, True),
+    ])
+    def test_upsamplingInterArea2d_dynamic_channels(self, device, batch_size, dtype, decoder_view):
+        class Resize(torch.nn.Module):
+            def forward(self, x):
+                return F.interpolate(x, size=(4, 6), mode="inter-area")
+
+        def make_input(c):
+            if decoder_view:
+                return torch.ones(8, 12, c, dtype=dtype, device=device).permute(2, 0, 1)[None]
+            return torch.ones(batch_size, c, 8, 12, dtype=dtype, device=device)
+
+        resize = Resize()
+        channels = torch.export.Dim("channels", min=2, max=6)
+        exported = torch.export.export(resize, (make_input(3),), dynamic_shapes=({1: channels},))
+        for c in (3, 5):
+            x = make_input(c)
+            actual, expected = exported.module()(x), resize(x)
+            self.assertEqual(actual, expected)
+            self.assertEqual(actual.stride(), expected.stride())
+
+    def test_upsamplingInterArea2d_inconsistent_scales(self, device):
+        op = torch.ops.aten._upsample_inter_area2d.default
+        x = torch.empty(1, 3, 10, 10, device=device)
+        error = r"the output size must be floor\(input size \* scale\) for width"
+        with self.assertRaisesRegex(RuntimeError, error):
+            op(x, [5, 5], 0.5, 0.4999999)
+        with FakeTensorMode() as mode, self.assertRaisesRegex(RuntimeError, error):
+            op(mode.from_tensor(x), [5, 5], 0.5, 0.4999999)
+
+    def test_upsamplingInterArea2d_errors(self, device):
+        x = torch.rand(1, 3, 8, 8, device=device)
+        with self.assertRaisesRegex(ValueError, "align_corners option can only be set"):
+            F.interpolate(x, size=(4, 4), mode="inter-area", align_corners=False)
+        with self.assertRaisesRegex(ValueError, "Anti-alias option is restricted"):
+            F.interpolate(x, size=(4, 4), mode="inter-area", antialias=True)
+        with self.assertRaisesRegex(NotImplementedError, "Got 3D input, but inter-area mode needs 4D input"):
+            F.interpolate(x[0], size=4, mode="inter-area")
+        with self.assertRaisesRegex(NotImplementedError, "Got 5D input, but inter-area mode needs 4D input"):
+            F.interpolate(x[None], size=(2, 4, 4), mode="inter-area")
+        with self.assertRaisesRegex(RuntimeError, "derivative for '_upsample_inter_area2d' is not implemented"):
+            F.interpolate(x.clone().requires_grad_(), size=(4, 4), mode="inter-area").sum().backward()
+        with fwAD.dual_level(), self.assertRaisesRegex(RuntimeError, "forward AD"):
+            F.interpolate(fwAD.make_dual(x, torch.rand_like(x)), size=(4, 4), mode="inter-area")
+
+    @dtypes(torch.float)
+    def test_grid_sample_cpu_fallback_forward_ad(self, device, dtype):
+        input = torch.randn(1, 2, 5, 6, device=device, dtype=dtype)
+        grid = torch.rand(1, 3, 4, 2, device=device, dtype=dtype) - 0.5
+        tangents = (torch.randn_like(input), torch.randn_like(grid))
+
+        def sample(input, grid):
+            return torch._grid_sampler_2d_cpu_fallback(
+                input, grid, 0, 0, False
+            )
+
+        actual = torch.func.jvp(sample, (input, grid), tangents)
+        expected = torch.func.jvp(
+            lambda input, grid: F.grid_sample(
+                input, grid, mode='bilinear', align_corners=False
+            ),
+            (input, grid),
+            tangents,
+        )
+        self.assertEqual(actual, expected, atol=1e-4, rtol=5e-5)
+
+    @dtypes(torch.float32)
+    @parametrize_test("noncontiguous", [False, True])
+    @parametrize_test("case", [
+        subtest((None, 2, (8, 10), (2, 2), (2, 2), (0, 0), (1, 1)), name="unbatched"),
+        subtest((2, 3, (128, 130), (2, 2), (2, 2), (0, 0), (1, 1)), name="tiles_2x2"),
+        subtest((1, 4, (96, 99), (2, 3), (2, 3), (0, 0), (1, 1)), name="tiles_rect"),
+        subtest((2, 3, (127, 129), (1, 1), (1, 1), (0, 0), (1, 1)), name="pointwise"),
+        subtest((2, 3, (63, 65), (3, 3), (1, 1), (1, 1), (1, 1)), name="overlap"),
+        subtest((2, 3, (65, 67), (2, 2), (2, 2), (0, 0), (1, 1)), name="partial_tiles"),
+        subtest((2, 3, (64, 66), (2, 2), (3, 3), (0, 0), (1, 1)), name="gaps"),
+        subtest((2, 3, (63, 65), (2, 3), (1, 2), (2, 1), (2, 3)), name="dilation"),
+        subtest((8, 1, (64, 66), (3, 3), (1, 1), (1, 1), (1, 1)), name="batch_only"),
+        subtest((2, 1, (64, 128), (1, 1), (1, 1), (0, 0), (1, 1)), name="parallel_limit"),
+        subtest((2, 1, (64, 129), (1, 1), (1, 1), (0, 0), (1, 1)), name="above_limit"),
+        subtest((0, 2, (8, 10), (2, 2), (2, 2), (0, 0), (1, 1)), name="empty_batch"),
+        subtest((2, 1, (2, 3), (2, 3), (2, 3), (5, 7), (3, 2)), name="large_padding"),
+        subtest((1, 4, (4, 5), (3, 3), (1, 1), (1, 512), (1, 1)), name="wide_padding"),
+    ])
+    def test_fold_reference(self, device, dtype, noncontiguous, case):
+        self._test_fold_reference(device, dtype, noncontiguous, case)
+
+    @dtypes(torch.float64, torch.float16, torch.bfloat16,
+            torch.complex64, torch.complex128, torch.bool)
+    def test_fold_reference_dtypes(self, device, dtype):
+        case = (2, 3, (17, 19), (3, 3), (1, 1), (1, 1), (1, 1))
+        self._test_fold_reference(device, dtype, True, case)
+
+    def _test_fold_reference(self, device, dtype, noncontiguous, case):
+        batch, channels, size, kernel, stride, padding, dilation = case
+        n = 1 if batch is None else batch
+        h, w = size
+        kh, kw = kernel
+        sh, sw = stride
+        ph, pw = padding
+        dh, dw = dilation
+        oh = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+        ow = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+        columns = torch.randint(-2, 3, (n, channels * kh * kw, oh * ow), device=device).to(dtype)
+        if dtype.is_complex:
+            columns += 1j * columns.flip(-1)
+        if noncontiguous:
+            columns = columns.transpose(-1, -2).contiguous().transpose(-1, -2)
+
+        # Small integers keep the reference sum exact for every tested dtype.
+        rows = torch.arange(kh, device=device)[:, None] * dh + torch.arange(oh, device=device) * sh - ph
+        cols = torch.arange(kw, device=device)[:, None] * dw + torch.arange(ow, device=device) * sw - pw
+        rows, cols = rows[:, None, :, None], cols[None, :, None, :]
+        valid = ((rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)).flatten()
+        indices = (rows * w + cols).flatten()[valid]
+        expected = torch.zeros(n, channels, h * w, device=device, dtype=dtype)
+        expected.scatter_add_(2, indices.expand(n, channels, -1),
+                              columns.reshape(n, channels, kh * kw * oh * ow)[..., valid])
+        expected = expected.reshape(n, channels, h, w)
+        if batch is None:
+            columns, expected = columns.squeeze(0), expected.squeeze(0)
+        kwargs = dict(kernel_size=kernel, stride=stride, padding=padding, dilation=dilation)
+        self.assertEqual(F.fold(columns, size, **kwargs), expected, atol=0, rtol=0)
+        if dtype != torch.bool:
+            image = torch.zeros_like(expected, requires_grad=True)
+            F.unfold(image, **kwargs).backward(columns)
+            self.assertEqual(image.grad, expected, atol=0, rtol=0)
+
+    @dtypes(torch.float32)
+    def test_fold_out_batch_stride(self, device, dtype):
+        columns = torch.randint(-2, 3, (4, 9, 64 * 65), device=device).to(dtype)
+        expected = F.fold(columns, (64, 65), (3, 3), padding=1)
+        storage = torch.full((8, 1, 64, 65), 7, device=device, dtype=dtype)
+        output = storage[1::2]
+        torch.ops.aten.col2im.out(columns, (64, 65), (3, 3), (1, 1), (1, 1), (1, 1), out=output)
+        self.assertEqual(output, expected, atol=0, rtol=0)
+        self.assertEqual(storage[::2], torch.full_like(storage[::2], 7))
+
+    @dtypes(torch.float32, torch.complex64)
+    @parametrize_test("kernel", [(1, 1), (2, 2), (2, 3)])
+    def test_fold_nonoverlap_signed_zero(self, device, dtype, kernel):
+        kh, kw = kernel
+        columns = torch.full((2, 4 * kh * kw, (96 // kh) * (96 // kw)), -0.0, device=device, dtype=dtype)
+        if dtype.is_complex:
+            torch.view_as_real(columns).fill_(-0.0)
+        output = F.fold(columns, (96, 96), kernel, stride=kernel)
+        self.assertEqual(output, torch.zeros_like(output))
+        values = torch.view_as_real(output) if dtype.is_complex else output
+        self.assertFalse(torch.signbit(values).any())
+
+    @parametrize_test("kernel", [(1, 1), (2, 3), (3, 3)])
+    def test_fold_output_storage(self, device, kernel):
+        image = torch.randn(2, 3, 17, 19, device=device)
+        columns = F.unfold(image, kernel, padding=1)
+        output = F.fold(columns, (17, 19), kernel, padding=1)
+        self.assertEqual(output.untyped_storage().nbytes(), output.numel() * output.element_size())
+
+    def test_rrelu_with_noise_out_smaller_than_input(self, device):
+        # A short out used to be written past its end and corrupt the heap.
+        x = torch.randn(64, device=device)
+        noise = torch.empty_like(x)
+        out = torch.empty(2, device=device)
+        torch._C._nn.rrelu_with_noise(x, noise, 0.1, 0.3, True, None, out=out)
+        self.assertEqual(out.shape, x.shape)
+
+    def test_rrelu_with_noise_noncontiguous_noise(self, device):
+        # A strided noise materializes, the same way a strided out does.
+        x = torch.randn(4, 16, device=device)
+        noise = torch.randn(4, 32, device=device)[:, ::2]
+        out = torch._C._nn.rrelu_with_noise(x, noise, 0.1, 0.3, True)
+        self.assertEqual(out, x * noise)
+
+    def test_rrelu_with_noise_expanded_noise(self, device):
+        # An expanded noise's storage holds one element; writing through its
+        # data pointer used to go past the storage. Distinct per-element noise
+        # values cannot land there, so the copy back rejects it.
+        x = torch.randn(64, device=device)
+        expanded_noise = torch.zeros(1, device=device).expand(64)
+        with self.assertRaisesRegex(
+            RuntimeError, "refers to a single memory location"
+        ):
+            torch._C._nn.rrelu_with_noise(x, expanded_noise, 0.1, 0.3, True)
 
 
 class TestNNCUDA(NNTestCase):
