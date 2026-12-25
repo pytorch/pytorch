@@ -60,7 +60,9 @@ def has_tensor_in_frame(frame: DynamoFrameType) -> bool:
             return seen_ids[obj_id]
         seen_ids[obj_id] = False
 
-        if isinstance(obj, (torch.Tensor, torch.nn.Module)) or (
+        # Checking a callback frame must not invoke the receiver's __class__
+        # property just to decide whether that frame should be compiled.
+        if issubclass(type(obj), (torch.Tensor, torch.nn.Module)) or (
             istype(obj, type) and issubclass(obj, torch.nn.Module)
         ):
             seen_ids[obj_id] = True
@@ -68,7 +70,7 @@ def has_tensor_in_frame(frame: DynamoFrameType) -> bool:
         elif (
             config.trace_numpy
             and np
-            and (istype(obj, np.ndarray) or isinstance(obj, np.generic))
+            and (istype(obj, np.ndarray) or issubclass(type(obj), np.generic))
         ):
             seen_ids[obj_id] = True
             return seen_ids[obj_id]
