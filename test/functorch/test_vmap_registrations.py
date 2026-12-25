@@ -34,7 +34,6 @@ xfail_functorch_batched_decomposition = {
 }
 
 xfail_not_implemented = {
-    "aten::affine_grid_generator_backward",
     "aten::alpha_dropout",
     "aten::alpha_dropout_",
     "aten::argwhere",
