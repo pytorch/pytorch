@@ -12,6 +12,7 @@ import torch.utils.pytree as generic_pytree
 from torch._dynamo.test_case import run_tests, TestCase
 from torch.testing._internal.common_utils import (
     decorateIf,
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     subtest,
@@ -133,6 +134,8 @@ def _assert_trees_allclose(test_case: TestCase, ref, res) -> None:
 
 @instantiate_parametrized_tests
 class TreeMapCompileTests(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         torch._dynamo.reset()
@@ -1132,6 +1135,8 @@ class TreeMapCompileTests(TestCase):
 
 @instantiate_parametrized_tests
 class TreeMapWithPathCompileTests(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         torch._dynamo.reset()
