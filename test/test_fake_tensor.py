@@ -1901,14 +1901,21 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
             self.assertRaises(DynamicOutputShapeException, lambda: torch.nonzero(x))
 
     def test_one_hot_invalid_num_classes(self):
+        def check(size, num_classes, device):
+            x = torch.zeros(size, dtype=torch.long, device=device)
+            with self.assertRaisesRegex(RuntimeError, "num_classes should be positive"):
+                torch.nn.functional.one_hot(x, num_classes)
+
         for num_classes in (0, -2):
             for size in (0, 5):
-                with FakeTensorMode():
-                    x = torch.zeros(size, dtype=torch.long)
-                    with self.assertRaisesRegex(
-                        RuntimeError, "num_classes should be positive"
+                for device in ("cpu", "meta"):
+                    with self.subTest(
+                        size=size, num_classes=num_classes, device=device
                     ):
-                        torch.nn.functional.one_hot(x, num_classes)
+                        check(size, num_classes, device)
+                with self.subTest(size=size, num_classes=num_classes, device="fake"):
+                    with FakeTensorMode():
+                        check(size, num_classes, "cpu")
 
     def test_symbolic_number_tensor_argument_not_constant(self):
         shape_env = ShapeEnv()

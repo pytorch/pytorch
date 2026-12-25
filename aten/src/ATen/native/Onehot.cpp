@@ -18,6 +18,8 @@ namespace at::native {
 
 Tensor one_hot(const Tensor &self, int64_t num_classes) {
     TORCH_CHECK(self.dtype() == kLong, "one_hot is only applicable to index tensor of type LongTensor.");
+    // Reads no tensor data, so it also holds for fake and meta tensors.
+    TORCH_CHECK(num_classes == -1 || num_classes > 0, "num_classes should be positive");
 
     // using meta bit test to catch Fake Tensor as well until __torch_function__
     if (self.key_set().has_all(DispatchKeySet(BackendComponent::MetaBit)) ||
@@ -25,10 +27,6 @@ Tensor one_hot(const Tensor &self, int64_t num_classes) {
         // functional version that torch.compiles better and works with dynamic shapes
         if (num_classes == -1) {
           num_classes = self.max().item().toLong() + 1;
-        } else {
-          // No input, empty or not, is valid here, so this check does not
-          // depend on the values of `self` and is safe to run under compile.
-          TORCH_CHECK(num_classes > 0, "num_classes should be positive");
         }
         {
           // If `self` is a DTensor, then allow implicit replication
@@ -65,9 +63,6 @@ Tensor one_hot(const Tensor &self, int64_t num_classes) {
       }
     } else if (num_classes == -1) {
         num_classes = self.max().item<int64_t>() + 1;
-    } else {
-        //for cuda, assert that num_classes is at least 1
-        TORCH_CHECK(num_classes >= 1, "num_classes should be positive");
     }
 
     shape.emplace_back(num_classes);
