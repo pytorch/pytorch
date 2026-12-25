@@ -168,10 +168,13 @@ cuda::blas::GEMMAndBiasActivationEpilogue activation_to_gemm_and_blas_arg(Activa
  * Checks whether DISABLE_ADDMM_CUDA_LT is set.
  * Additionally, for ROCM we test whether the architecture supports the Lt.
  */
-static bool isGloballyDisabledAddmmCudaLt(const at::Device& device) {
+static bool isGloballyDisabledAddmmCudaLt(
+    const at::Device& device,
+    [[maybe_unused]] at::ScalarType scalar_type) {
   /* On ROCM, we have the following order of precedence:
   - When hipBLASLt is NOT supported on the architecture, return true.
   - If and only if the environment is set, then return the value that it set to.
+  - If fp32 GEMMs use rocBLAS on this arch (see gemm_internal<float>), return true for fp32.
   - If the environment variable is NOT set, treturn a value based on the preferred BLAS backend.
   */
   static const auto is_addmm_cuda_lt_disabled = c10::utils::get_env("DISABLE_ADDMM_CUDA_LT");
@@ -185,6 +188,11 @@ static bool isGloballyDisabledAddmmCudaLt(const at::Device& device) {
   // If environment variable is explicitly set, respect it
   if (is_addmm_cuda_lt_disabled.has_value()) {
     return is_addmm_cuda_lt_disabled == "1";
+  }
+
+  if (scalar_type == at::ScalarType::Float &&
+      at::globalContext().blasPreferCublasForFloat()) {
+    return true;
   }
 
   // The available BLAS backends on ROCm are: rocBLAS, hipBLASLt, and CK.
@@ -576,10 +584,10 @@ Tensor& addmm_out_cuda_impl(Tensor& result, const Tensor& self, const Tensor& ma
   checkAllSameGPU(__func__, targs);
 
   // Handle whether to use the Lt interface {
-  // Not cached: on ROCm the answer depends on the device and on the preferred BLAS backend, which can change.
+  // Not cached: on ROCm the answer depends on the device, the dtype and the preferred BLAS backend, which can change.
   // If the lt path fails, we recurse back into this function with disable_addmm_cuda_lt_override set.
-  bool disable_addmm_cuda_lt = isGloballyDisabledAddmmCudaLt(self.device()) || disable_addmm_cuda_lt_override;
-  // Everything above is a property of the build/device rather than the inputs.
+  bool disable_addmm_cuda_lt = isGloballyDisabledAddmmCudaLt(self.device(), mat1.scalar_type()) || disable_addmm_cuda_lt_override;
+  // Everything above depends on the build, device, backend and dtype, not on the input shapes or layouts.
   // The distinct-C/D path applies its own input checks, so it keys off this.
   const bool disable_addmm_cuda_lt_for_device = disable_addmm_cuda_lt;
   // Condition on the input

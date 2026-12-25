@@ -681,6 +681,29 @@ at::BlasBackend Context::blasPreferredBackend() {
   return blas_preferred_backend;
 }
 
+bool Context::blasPreferCublasForFloat() {
+#ifdef USE_ROCM
+  if (blas_cublaslt_explicit ||
+      blasPreferredBackend() != at::BlasBackend::Cublaslt) {
+    return false;
+  }
+  // On gfx1100, hipBLASLt's fp32 GEMMs are slower than rocBLAS's (#210084).
+  // gfx1101 and gfx1151 have the same default but have not been measured.
+  static const bool float_prefers_rocblas = []() {
+    const std::vector<std::string> archs = {"gfx1100"};
+    for (auto index : c10::irange(detail::getCUDAHooks().deviceCount())) {
+      if (!detail::getCUDAHooks().isGPUArch(archs, index)) {
+        return false;
+      }
+    }
+    return true;
+  }();
+  return float_prefers_rocblas;
+#else
+  return false;
+#endif
+}
+
 #ifdef USE_ROCM
 namespace {
 // Split a comma-separated arch list (from the generated AT_ROCM_CK_SDPA_ARCHS /
@@ -776,6 +799,7 @@ void Context::setBlasPreferredBackend(at::BlasBackend b) {
     );
   }
   blas_preferred_backend = b;
+  blas_cublaslt_explicit = (b == at::BlasBackend::Cublaslt);
 #endif
 }
 

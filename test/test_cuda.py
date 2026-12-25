@@ -1299,6 +1299,83 @@ print("RETRIED")
             torch.backends.cuda.preferred_blas_library("default")
             _check_default()
 
+    @unittest.skipIf(not TEST_WITH_ROCM, "ROCm only")
+    @unittest.skipIf(IS_FBCODE or IS_SANDCASTLE, "Does not work in fbcode yet")
+    def test_gfx1100_fp32_gemm_default_uses_rocblas(self):
+        # On gfx1100, hipBLASLt is the default BLAS backend (fast for fp16/bf16)
+        # but its fp32 GEMMs are slower than rocBLAS, so fp32 mm/bmm/addmm use
+        # rocBLAS unless hipBLASLt is chosen explicitly. See #210084.
+        archs = [
+            torch.cuda.get_device_properties(i).gcnArchName
+            for i in range(torch.cuda.device_count())
+        ]
+        if not all(gcn_arch_matches(a, "gfx1100") for a in archs):
+            self.skipTest("requires every visible device to be gfx1100")
+        # Each case runs in a fresh process: the env var is read at startup, and
+        # the explicit-choice state must not leak between cases.
+        script = """
+import json, sys, torch
+from torch.profiler import profile, ProfilerActivity
+if len(sys.argv) > 1:
+    torch.backends.cuda.preferred_blas_library(sys.argv[1])
+out = {"preferred": str(torch.backends.cuda.preferred_blas_library())}
+for dtype in (torch.float32, torch.bfloat16):
+    a = torch.randn(256, 256, device="cuda", dtype=dtype)
+    a3 = torch.randn(2, 256, 256, device="cuda", dtype=dtype)
+    lin = torch.nn.Linear(256, 256, device="cuda", dtype=dtype)
+    for name, fn in (("mm", lambda: a @ a), ("bmm", lambda: a3 @ a3), ("linear", lambda: lin(a))):
+        fn()
+        torch.cuda.synchronize()
+        with profile(activities=[ProfilerActivity.CUDA]) as p:
+            fn()
+            torch.cuda.synchronize()
+        # hipBLASLt GEMM kernels are built with user-argument support and carry
+        # "UserArgs" in their name; rocBLAS kernels do not.
+        out[f"{dtype}-{name}"] = any(
+            "UserArgs" in e.name for e in p.events() if e.device_type.name == "CUDA"
+        )
+print(json.dumps(out))
+"""
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in (
+                "TORCH_BLAS_PREFER_CUBLASLT",
+                "TORCH_BLAS_PREFER_HIPBLASLT",
+                "DISABLE_ADDMM_CUDA_LT",
+            )
+        }
+
+        def run(extra_env=None, *args):
+            r = subprocess.check_output(
+                [sys.executable, "-c", script, *args], env={**env, **(extra_env or {})}
+            )
+            return json.loads(r.decode().strip().splitlines()[-1])
+
+        default = run()
+        if default["preferred"] != "_BlasBackend.Cublaslt":
+            self.skipTest("hipBLASLt is not the default backend on this ROCm version")
+        for op in ("mm", "bmm", "linear"):
+            # default: fp32 on rocBLAS, bf16 still on hipBLASLt
+            self.assertFalse(default[f"torch.float32-{op}"], op)
+            self.assertTrue(default[f"torch.bfloat16-{op}"], op)
+        # an explicit hipBLASLt choice still applies to fp32
+        for explicit in (
+            run({"TORCH_BLAS_PREFER_HIPBLASLT": "1"}),
+            run(None, "cublaslt"),
+        ):
+            for op in ("mm", "bmm", "linear"):
+                self.assertTrue(explicit[f"torch.float32-{op}"], op)
+        # going back to "default" restores the fp32 rocBLAS routing
+        reset = run(None, "default")
+        for op in ("mm", "bmm", "linear"):
+            self.assertFalse(reset[f"torch.float32-{op}"], op)
+        # an explicit DISABLE_ADDMM_CUDA_LT=0 still enables the hipBLASLt bias
+        # epilogue for fp32 Linear
+        lt_forced = run({"DISABLE_ADDMM_CUDA_LT": "0"})
+        self.assertTrue(lt_forced["torch.float32-linear"])
+
     @unittest.skipIf(
         not has_cusolver() and (not has_hipsolver()), "cuSOLVER/hipSOLVER not available"
     )

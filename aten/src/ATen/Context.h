@@ -359,6 +359,9 @@ class TORCH_API Context {
   at::BlasBackend blasDefaultBackend();
   at::BlasBackend blasPreferredBackend();
   void setBlasPreferredBackend(at::BlasBackend /*b*/);
+  // ROCm: fp32 GEMMs use rocBLAS when hipBLASLt is only the default backend
+  // on an arch where its fp32 GEMMs are slower.
+  bool blasPreferCublasForFloat();
 
   at::ROCmFABackend getROCmFAPreferredBackend();
   void setROCmFAPreferredBackend(at::ROCmFABackend /*b*/);
@@ -608,6 +611,9 @@ class TORCH_API Context {
               false) // alias
              ? at::BlasBackend::Cublas
              : at::BlasBackend::Default);
+  // blasPreferredBackend() overwrites Default, so remember an explicit choice.
+  bool blas_cublaslt_explicit =
+      blas_preferred_backend == at::BlasBackend::Cublaslt;
   at::ROCmFABackend rocm_fa_preferred_backend =
       c10::utils::check_env("TORCH_ROCM_FA_PREFER_CK") == true
       ? at::ROCmFABackend::Ck
