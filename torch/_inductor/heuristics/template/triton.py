@@ -52,12 +52,12 @@ from ...utils import (
     get_num_sms,
     get_tma_workspace_arg,
     has_free_symbols,
+    has_strict_constraint,
     is_gfx1250_arch,
     kpack_supported,
     mfma_kdim,
     mfma_supported,
     rocm_gfx_arch,
-    strict_constraint_symbols,
     tdm_descriptor_row_major,
     TMA_ALIGNMENT,
     TMA_DESCRIPTOR_SIZE,
@@ -2958,15 +2958,6 @@ def _bounded_range_spans(dim: Any, threshold: int) -> bool:
     return vr.upper not in (int_oo, sympy.oo) and vr.lower < threshold <= vr.upper
 
 
-def _has_strict_constraint(dims: Sequence[Any]) -> bool:
-    """Whether any of dims depends on an input dim under a user min/max."""
-    shape_env = V.graph.sizevars.shape_env
-    free = OrderedSet(
-        s for d in dims for s in shape_env.replace(sympy.sympify(d)).free_symbols
-    )
-    return bool(free) and any(s in free for s in strict_constraint_symbols(shape_env))
-
-
 def _cuda_tf32_major(device: torch.device) -> int | None:
     """Compute capability major of device if it supports TF32, else None.
 
@@ -3018,7 +3009,7 @@ def mm_allow_tf32(
             not fp32_tf32
             or V.graph.aot_mode
             or any(_bounded_range_spans(d, t) for d, t in thresholds)
-            or _has_strict_constraint([d for d, _ in thresholds])
+            or has_strict_constraint([d for d, _ in thresholds])
         ):
             return V.graph.sizevars.statically_known_true(size_threshold)
         return bool(V.graph.sizevars.guard_or_false(size_threshold))
