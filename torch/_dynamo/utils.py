@@ -1956,6 +1956,27 @@ def add_compilation_metrics_to_chromium(c: CompilationMetrics) -> None:
     )
 
 
+# The last snapshot of each config, and the JSON made from it.
+_logged_configs: dict[str, tuple[dict[str, Any], str]] = {}
+
+
+def _config_to_json(
+    name: str, snapshot: dict[str, Any], to_json: Callable[[dict[str, Any]], str]
+) -> str:
+    last = _logged_configs.get(name)
+    # Snapshots share the values of options that didn't change. Don't compare with ==,
+    # which doesn't tell True from 1.
+    if (
+        last is not None
+        and last[0].keys() == snapshot.keys()
+        and all(last[0][key] is value for key, value in snapshot.items())
+    ):
+        return last[1]
+    result = to_json(dict(snapshot))
+    _logged_configs[name] = snapshot, result
+    return result
+
+
 def _get_dynamo_config_for_logging() -> str | None:
     def clean_for_json(d: dict[str, Any]) -> dict[str, Any]:
         blocklist = {
@@ -1994,8 +2015,11 @@ def _get_dynamo_config_for_logging() -> str | None:
             if key not in blocklist
         }
 
-    config_dict = clean_for_json(config.get_config_copy(readonly_values=True))
-    return json.dumps(config_dict, sort_keys=True)
+    return _config_to_json(
+        "dynamo",
+        config.get_config_copy(readonly_values=True),
+        lambda d: json.dumps(clean_for_json(d), sort_keys=True),
+    )
 
 
 def _compiler_config_for_logging() -> str | None:
@@ -2020,8 +2044,11 @@ def _compiler_config_for_logging() -> str | None:
     except (TypeError, AttributeError):
         return "Compiler Config cannot be pickled"
 
-    config_dict = clean_for_json(compiler_config_copy)
-    return json.dumps(config_dict, sort_keys=True)
+    return _config_to_json(
+        "compiler",
+        compiler_config_copy,
+        lambda d: json.dumps(clean_for_json(d), sort_keys=True),
+    )
 
 
 def _scrubbed_inductor_config_for_logging() -> str | None:
@@ -2029,16 +2056,34 @@ def _scrubbed_inductor_config_for_logging() -> str | None:
     Method to parse and scrub uninteresting configs from inductor config
     """
 
-    # TypeSafeSerializer for json.dumps()
-    # Skips complex types as values in config dict
-    class TypeSafeSerializer(json.JSONEncoder):
-        def default(self, o: Any) -> Any:
-            try:
-                return super().default(o)
-            except Exception:
-                return "Value is not JSON serializable"
+    def to_json(inductor_config_copy: dict[str, Any]) -> str:
+        # TypeSafeSerializer for json.dumps()
+        # Skips complex types as values in config dict
+        class TypeSafeSerializer(json.JSONEncoder):
+            def default(self, o: Any) -> Any:
+                try:
+                    return super().default(o)
+                except Exception:
+                    return "Value is not JSON serializable"
 
-    keys_to_scrub: set[Any] = set()
+        keys_to_scrub: set[Any] = set()
+        for key, val in inductor_config_copy.items():
+            if not isinstance(key, str):
+                keys_to_scrub.add(key)
+            # Convert set() to list for json.dumps()
+            if isinstance(val, set):
+                inductor_config_copy[key] = list(val)
+        # Evict unwanted keys
+        for key in keys_to_scrub:
+            del inductor_config_copy[key]
+        # Stringify Inductor config
+        return json.dumps(
+            inductor_config_copy,
+            cls=TypeSafeSerializer,
+            skipkeys=True,
+            sort_keys=True,
+        )
+
     inductor_conf_str = None
     inductor_config_copy = None
 
@@ -2054,21 +2099,8 @@ def _scrubbed_inductor_config_for_logging() -> str | None:
 
     if inductor_config_copy is not None:
         try:
-            for key, val in inductor_config_copy.items():
-                if not isinstance(key, str):
-                    keys_to_scrub.add(key)
-                # Convert set() to list for json.dumps()
-                if isinstance(val, set):
-                    inductor_config_copy[key] = list(val)
-            # Evict unwanted keys
-            for key in keys_to_scrub:
-                del inductor_config_copy[key]
-            # Stringify Inductor config
-            inductor_conf_str = json.dumps(
-                inductor_config_copy,
-                cls=TypeSafeSerializer,
-                skipkeys=True,
-                sort_keys=True,
+            inductor_conf_str = _config_to_json(
+                "inductor", inductor_config_copy, to_json
             )
         except Exception:
             # Don't crash because of runtime logging errors
