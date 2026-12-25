@@ -56,10 +56,10 @@ if TYPE_CHECKING:
     # capture's cudagraph_trees. A backend other than Inductor has no entry:
     # its subgraphs have none.
     CUDAGRAPH_CONFIG: dict[str, dict[str, bool]] = {}
-    # The capture's normalized mode/options and the CUDA graph settings it
-    # resolved at capture(), which a serve-time compile uses; None when the
-    # options have no literal form.
-    INDUCTOR_OPTIONS: dict[str, object] | None = {}
+    # What a serve-time compile gives BACKEND: Inductor's normalized mode/options
+    # and the CUDA graph settings it resolved at capture(), or another backend's
+    # options; None when the options have no literal form.
+    BACKEND_OPTIONS: dict[str, object] | None = {}
     BACKEND: str = ""
     FN_NAME: str = ""
     ENTRY_MODULE: str = ""
@@ -1016,10 +1016,12 @@ def _build_installed_forward():
             # Nothing compiles, so nothing calls the stand-in: BACKEND may not
             # be registered here, and looking it up would run its setup.
             backend: object = "eager"
-        elif INDUCTOR_OPTIONS:
-            backend = torch._TorchCompileInductorWrapper(None, INDUCTOR_OPTIONS, None)
-        else:
+        elif not BACKEND_OPTIONS:
             backend = BACKEND
+        elif BACKEND == "inductor":
+            backend = torch._TorchCompileInductorWrapper(None, BACKEND_OPTIONS, None)
+        else:
+            backend = torch._TorchCompileWrapper(BACKEND, None, BACKEND_OPTIONS, None)
         with torch._dynamo.config.patch(caching_precompile=False):
             context = torch._dynamo.optimize(
                 backend, package=None if _ALLOW_SERVE_TIME_COMPILES else package
