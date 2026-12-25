@@ -3774,7 +3774,7 @@ def deepcopy_to_fake_tensor(
 
 @torch.no_grad()
 def chunk_rmse(
-    ref: torch.Tensor, res: torch.Tensor, chunk_size: int = 1 << 24
+    ref: torch.Tensor, res: torch.Tensor, *, chunk_size: int = 1 << 24
 ) -> torch.Tensor:
     """
     Calculate root mean squared error in chunks to avoid allocating full-size
@@ -3785,7 +3785,8 @@ def chunk_rmse(
     inputs, a promoted dtype other than float64, or tensors with at most
     ``chunk_size`` elements.
     """
-    assert chunk_size > 0, "chunk_size must be positive"
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
     if (
         ref.shape != res.shape
         or not ref.is_contiguous()
@@ -3806,9 +3807,10 @@ def chunk_rmse(
     return torch.sqrt(sum_sq / numel)
 
 
+@torch.no_grad()
 def rmse(ref: torch.Tensor, res: torch.Tensor) -> torch.Tensor:
     """
-    Calculate root mean squared error
+    Calculate root mean squared error without tracking gradients.
     """
     return chunk_rmse(ref, res)
 
