@@ -1359,6 +1359,183 @@ class DynamoExporterTest(common_utils.TestCase, _WithExport):
             ["QuantizeLinear"], [node.op_type for node in onnx_program.model.graph]
         )
 
+    @common_utils.parametrize(
+        "fn",
+        [
+            common_utils.subtest(
+                lambda: torch.hamming_window(8), name="hamming_default"
+            ),
+            common_utils.subtest(
+                lambda: torch.hamming_window(8, periodic=True),
+                name="hamming_periodic_true",
+            ),
+            common_utils.subtest(
+                lambda: torch.hamming_window(8, periodic=False),
+                name="hamming_periodic_false",
+            ),
+            common_utils.subtest(
+                lambda: torch.hamming_window(8, periodic=False, alpha=0.5),
+                name="hamming_alpha",
+            ),
+            common_utils.subtest(
+                lambda: torch.hamming_window(8, periodic=False, alpha=0.5, beta=0.5),
+                name="hamming_alpha_beta",
+            ),
+            common_utils.subtest(
+                lambda: torch.blackman_window(8), name="blackman_default"
+            ),
+            common_utils.subtest(
+                lambda: torch.blackman_window(1), name="blackman_default_len1"
+            ),
+            common_utils.subtest(
+                lambda: torch.blackman_window(8, periodic=True),
+                name="blackman_periodic_true",
+            ),
+            common_utils.subtest(
+                lambda: torch.blackman_window(8, periodic=False),
+                name="blackman_periodic_false",
+            ),
+            common_utils.subtest(
+                lambda: torch.bartlett_window(8), name="bartlett_default"
+            ),
+            common_utils.subtest(
+                lambda: torch.bartlett_window(8, periodic=True),
+                name="bartlett_periodic_true",
+            ),
+            common_utils.subtest(
+                lambda: torch.bartlett_window(8, periodic=False),
+                name="bartlett_periodic_false",
+            ),
+            common_utils.subtest(lambda: torch.kaiser_window(8), name="kaiser_default"),
+            common_utils.subtest(
+                lambda: torch.kaiser_window(8, periodic=False),
+                name="kaiser_periodic_false",
+            ),
+            common_utils.subtest(
+                lambda: torch.kaiser_window(8, True, 2.0), name="kaiser_beta_periodic"
+            ),
+            common_utils.subtest(
+                lambda: torch.kaiser_window(8, False, 2.0), name="kaiser_beta_symmetric"
+            ),
+            common_utils.subtest(
+                lambda: torch.kaiser_window(8, True, 20.0, dtype=torch.float64),
+                name="kaiser_large_beta_fp64",
+            ),
+        ],
+    )
+    def test_window_functions(self, fn):
+        class Model(torch.nn.Module):
+            def forward(self):
+                return fn()
+
+        onnx_program = self.export(Model(), (), opset_version=18)
+        onnx.checker.check_model(onnx_program.model_proto, full_check=True)
+        onnx_testing.assert_onnx_program(onnx_program, args=())
+
+    def test_window_functions_edge_lengths_and_dtypes(self):
+        for length in (0, 1, 2, 5):
+            for periodic in (True, False):
+
+                class Model(torch.nn.Module):
+                    def forward(self):
+                        return (
+                            torch.hamming_window(length, periodic=periodic),
+                            torch.blackman_window(length, periodic=periodic),
+                            torch.bartlett_window(length, periodic=periodic),
+                            torch.kaiser_window(length, periodic, 0.0),
+                            torch.kaiser_window(length, periodic, -2.0),
+                            torch.kaiser_window(length, periodic, 50.0),
+                        )
+
+                onnx_program = self.export(Model(), (), opset_version=18)
+                onnx.checker.check_model(onnx_program.model_proto, full_check=True)
+                onnx_testing.assert_onnx_program(onnx_program, args=())
+
+        for dtype, rtol, atol in (
+            (torch.float16, 2e-3, 2e-3),
+            (torch.float64, 1e-5, 1e-6),
+        ):
+
+            class DtypeModel(torch.nn.Module):
+                def forward(self):
+                    return (
+                        torch.hamming_window(9, periodic=False, dtype=dtype),
+                        torch.blackman_window(9, periodic=False, dtype=dtype),
+                        torch.bartlett_window(8, periodic=False, dtype=dtype),
+                        torch.kaiser_window(8, True, 2.0, dtype=dtype),
+                    )
+
+            onnx_program = self.export(
+                DtypeModel(), (), opset_version=18, optimize=False
+            )
+            onnx.checker.check_model(onnx_program.model_proto, full_check=True)
+            onnx_testing.assert_onnx_program(
+                onnx_program, args=(), rtol=rtol, atol=atol
+            )
+
+        # Verify bfloat16 export passes checker and matches eager within bf16 rounding
+        # (computed in float32 then cast once, matching hann_window_periodic).
+        class Bf16Model(torch.nn.Module):
+            def forward(self):
+                return (
+                    torch.hamming_window(9, dtype=torch.bfloat16),
+                    torch.blackman_window(9, periodic=False, dtype=torch.bfloat16),
+                    torch.bartlett_window(8, periodic=False, dtype=torch.bfloat16),
+                    torch.kaiser_window(8, True, 2.0, dtype=torch.bfloat16),
+                )
+
+        bf16_program = self.export(Bf16Model(), (), opset_version=18)
+        onnx.checker.check_model(bf16_program.model_proto, full_check=True)
+        onnx_testing.assert_onnx_program(bf16_program, args=(), rtol=3e-2, atol=2e-2)
+        # Verify large-beta kaiser_window matches eager overflow/NaN masks.
+        for dtype, beta in (
+            (torch.float32, 100.0),
+            (torch.float64, 1000.0),
+            (torch.float32, float("inf")),
+            (torch.float32, float("nan")),
+        ):
+
+            class KaiserOverflowModel(torch.nn.Module):
+                def forward(self):
+                    return (
+                        torch.kaiser_window(1, True, beta, dtype=dtype),
+                        torch.kaiser_window(6, True, beta, dtype=dtype),
+                    )
+
+            kaiser_program = self.export(KaiserOverflowModel(), (), opset_version=18)
+            onnx.checker.check_model(kaiser_program.model_proto, full_check=True)
+            got_1, got_6 = kaiser_program()
+            ref_1, ref_6 = KaiserOverflowModel()()
+            torch.testing.assert_close(got_1, ref_1, equal_nan=True)
+            torch.testing.assert_close(got_6, ref_6, equal_nan=True)
+
+        # Capture-then-convert must preserve the default dtype active at capture time.
+        prev_dtype = torch.get_default_dtype()
+        try:
+            for capture_dtype, convert_dtype in (
+                (torch.float32, torch.float64),
+                (torch.float64, torch.float32),
+            ):
+                torch.set_default_dtype(capture_dtype)
+
+                class DefaultDtypeModel(torch.nn.Module):
+                    def forward(self):
+                        return (
+                            torch.hamming_window(8),
+                            torch.bartlett_window(8),
+                            torch.kaiser_window(8, True, 2.0),
+                        )
+
+                ep = torch.export.export(DefaultDtypeModel(), ())
+                torch.set_default_dtype(convert_dtype)
+                onnx_program = self.export(ep, opset_version=18)
+                onnx.checker.check_model(onnx_program.model_proto, full_check=True)
+                outputs = onnx_program()
+                for out in outputs:
+                    self.assertEqual(out.dtype, capture_dtype)
+        finally:
+            torch.set_default_dtype(prev_dtype)
+
 
 @common_utils.instantiate_parametrized_tests
 class DynamoExporterNewOpsetsTest(common_utils.TestCase, _WithExport):

@@ -7,6 +7,23 @@ from torch.onnx._internal.exporter import _decomp, _registration
 from torch.onnx._internal.fx import passes
 
 
+_WINDOW_FACTORY_OPS = frozenset(
+    {
+        torch.ops.aten.hamming_window.default,
+        torch.ops.aten.hamming_window.periodic,
+        torch.ops.aten.hamming_window.periodic_alpha,
+        torch.ops.aten.hamming_window.periodic_alpha_beta,
+        torch.ops.aten.blackman_window.default,
+        torch.ops.aten.blackman_window.periodic,
+        torch.ops.aten.bartlett_window.default,
+        torch.ops.aten.bartlett_window.periodic,
+        torch.ops.aten.kaiser_window.default,
+        torch.ops.aten.kaiser_window.periodic,
+        torch.ops.aten.kaiser_window.beta,
+    }
+)
+
+
 def decompose_with_registry(
     exported_program: torch.export.ExportedProgram, registry: _registration.ONNXRegistry
 ) -> torch.export.ExportedProgram:
@@ -16,7 +33,28 @@ def decompose_with_registry(
     """
     onnx_registered_ops = set(_decomp.get_onnx_implemented_overloads(registry))
     decomp_table = _decomp.create_onnx_friendly_decomposition_table(onnx_registered_ops)
-    return exported_program.run_decompositions(decomp_table)
+    # Materialize captured output dtypes on window factory nodes before
+    # run_decompositions so a later torch.set_default_dtype change cannot alter
+    # the dtype captured during torch.export.
+    saved_kwargs: list[tuple[torch.fx.Node, dict]] = []
+    for gm in exported_program.graph_module.modules():
+        if not isinstance(gm, torch.fx.GraphModule):
+            continue
+        for node in gm.graph.nodes:
+            if (
+                node.op == "call_function"
+                and node.target in _WINDOW_FACTORY_OPS
+                and node.kwargs.get("dtype") is None
+            ):
+                meta_val = node.meta.get("val")
+                if isinstance(meta_val, torch.Tensor):
+                    saved_kwargs.append((node, dict(node.kwargs)))
+                    node.kwargs = {**node.kwargs, "dtype": meta_val.dtype}
+    try:
+        return exported_program.run_decompositions(decomp_table)
+    finally:
+        for node, orig_kwargs in saved_kwargs:
+            node.kwargs = orig_kwargs
 
 
 def insert_type_promotion_nodes(
