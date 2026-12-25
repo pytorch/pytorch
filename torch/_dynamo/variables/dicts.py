@@ -55,7 +55,6 @@ from ..source import (
     is_from_local_source,
     TypeDictSource,
 )
-from ..types import FrameAction, FrameExecStrategy
 from ..utils import (
     _item_debug_repr,
     check_positional,
@@ -760,9 +759,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         *,
         site_orig: str | None = None,
     ) -> HashableTracker:
-        _guard_nan_key(key, site_orig=site_orig)
         try:
-            return HashableTracker(key)
+            hashed = HashableTracker(key)
         except ObservedTypeError:
             if sys.version_info < (3, 14):
                 raise
@@ -773,6 +771,9 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 tx,
                 f"cannot use '{key.python_qualified_name()}' as a dict key ({message})",
             )
+
+        _guard_nan_key(key, site_orig=site_orig)
+        return hashed
 
     def mp_subscript_impl(
         self,
@@ -1000,8 +1001,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             f"{', default' if len(args) == 2 else ''})"
         )
         if isinstance(self, OrderedDictVariable):
-            _guard_nan_key(args[0], site_orig=site_orig)
             key = HashableTracker(args[0])
+            _guard_nan_key(args[0], site_orig=site_orig)
         else:
             key = self._lookup_key(tx, args[0], site_orig=site_orig)
         # A __dict__ deletion marker is already absent; do not record another
@@ -1380,8 +1381,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         )
         site_orig = f"del {site_orig}" if value is None else f"{site_orig} = value"
         if isinstance(self, OrderedDictVariable):
-            _guard_nan_key(key, site_orig=site_orig)
             hkey = HashableTracker(key)
+            _guard_nan_key(key, site_orig=site_orig)
         else:
             hkey = self._lookup_key(tx, key, site_orig=site_orig)
         tx.output.side_effects.mutation(self)
@@ -1738,24 +1739,6 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         raise NotImplementedError
 
 
-_ODICT_KEYS = type(collections.OrderedDict().keys())
-_BUILTIN_ITERABLES = (
-    range,
-    set,
-    frozenset,
-    str,
-    bytes,
-    collections.deque,
-    dict_items,
-    dict_values,
-    type(iter([])),
-    type(iter("")),
-    utils.list_reverseiterator,
-    utils.range_iterator,
-    utils.tuple_iterator,
-)
-
-
 class FrozenDictVariable(VariableTracker):
     """An exact builtin frozendict. Reuse dict iterators, but never expose dict writes."""
 
@@ -1890,53 +1873,12 @@ class FrozenDictVariable(VariableTracker):
         unimplemented(
             gb_type="Unsupported frozendict operation",
             context=context,
-            explanation="Dynamo supports basic reads and construction of builtin frozendicts with string or integer keys.",
+            explanation="Dynamo cannot trace this frozendict operation while preserving Python semantics.",
             hints=["Run this operation outside the compiled region."],
             skip_frame=True,
             preserve_skip_frame_after_inline=True,
             apply_to_code=False,
         )
-
-    @classmethod
-    def unsupported_iterable(cls, value: Any, context: str) -> NoReturn:
-        # Keep unrelated child frames compilable for builtin iterables.
-        kind = type(value)
-        if any(kind is t for t in _BUILTIN_ITERABLES):
-            cls.unsupported(context)
-        if any(
-            kind is t
-            for t in (
-                dict,
-                collections.defaultdict,
-                collections.OrderedDict,
-                dict_keys,
-                _ODICT_KEYS,
-            )
-        ):
-            from .builder import _safe_ordered_dict_key
-
-            # Read raw storage: traversing an OrderedDict can itself rehash
-            # keys. A keys view can also yield a pair with a custom iterator.
-            owner = (
-                gc.get_referents(value)[0]
-                if kind is dict_keys or kind is _ODICT_KEYS
-                else value
-            )
-            keys = dict.__iter__(owner) if issubclass(type(owner), dict) else value
-            if all(
-                (type(k) is tuple and _safe_ordered_dict_key(k))
-                or any(type(k) is t for t in (int, str, float, bool, bytes, type(None)))
-                for k in keys
-            ):
-                cls.unsupported(context)
-        # Even inspecting a user iterator's frame can trigger __class__.
-        try:
-            cls.unsupported(context)
-        except Unsupported as exc:
-            exc.frame_exec_strategy = FrameExecStrategy(
-                FrameAction.SKIP, FrameAction.SKIP
-            )
-            raise
 
     @staticmethod
     def check_key(key: VariableTracker) -> None:
@@ -1988,7 +1930,7 @@ class FrozenDictVariable(VariableTracker):
                 ):
                     cls.unsupported("frozendict key")
                 if not any(kind is t for t in (dict, list, tuple, torch._frozendict)):
-                    cls.unsupported_iterable(other.peek_value(), "frozendict iterable")
+                    cls.unsupported("frozendict iterable")
             other = other.realize()
             sequences = (variables.ListVariable, variables.TupleVariable)
             iterators = (
