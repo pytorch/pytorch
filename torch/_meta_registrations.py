@@ -8123,6 +8123,9 @@ def upsample_nearest3d(input, output_size, scales_d=None, scales_h=None, scales_
     ]
 )
 def meta_sort(self, stable=None, dim=-1, descending=False, values=None, indices=None):
+    torch._check_type(
+        not self.dtype.is_complex, lambda: "Sort does not support complex dtypes"
+    )
     v, i = torch.empty_like(self), torch.empty_like(self, dtype=torch.int64)
     if values is not None and indices is not None:
         if not isinstance(values, TensorLike):
