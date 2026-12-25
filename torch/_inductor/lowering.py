@@ -548,7 +548,11 @@ def _sym_to_expr(a: Any) -> Any:
 
 # TODO: remove once get_size() returns SymInts.
 def _get_symint_shapes(tensors: Sequence[Any]) -> list[torch.Size] | None:
-    """SymInt shapes of tensors, if their sizes match the tensor inputs of the current FX node."""
+    """
+    meta["val"] shapes of the current FX node's tensor inputs, matched to tensors
+    by position. None unless the node is a symint lowering and each shape is
+    statically known to equal the IR sizes of its tensor.
+    """
     node = V.graph.current_node
     if len(tensors) < 2 or node is None or node.target not in symint_lowerings:
         return None
@@ -561,13 +565,16 @@ def _get_symint_shapes(tensors: Sequence[Any]) -> list[torch.Size] | None:
     inputs = [n for n in inputs if isinstance(env.get(n), TensorBox)]
     if len(inputs) != len(tensors):
         return None
-    sizes = [list(env[n].get_size()) for n in inputs]
-    if sizes != [list(t.get_size()) for t in tensors]:
-        return None
 
     vals = [n.meta.get("val") for n in inputs]
     shapes = [val.shape for val in vals if isinstance(val, torch.Tensor)]
-    return shapes if len(shapes) == len(vals) else None
+    if len(shapes) != len(vals):
+        return None
+    sizevars = V.graph.sizevars
+    for t, shape in zip(tensors, shapes):
+        if not sizevars.statically_known_list_equals(t.get_size(), _shape_exprs(shape)):
+            return None
+    return shapes
 
 
 def _contains_symtype(a: Any) -> bool:
@@ -623,8 +630,8 @@ def _register_lowering(
         broadcast: True to apply broadcasting to tensor inputs
         type_promotion_kind: kind of type promotion applied to tensor inputs, `None` means no type promotion
         convert_input_to_bool: some logical ops require inputs are converted to bool
-        symint_args: decomp_fn receives the SymInts from the FX graph, and its
-            symbolic results are returned as sympy. SymInts are only passed in
+        symint_args: decomp_fn receives the SymInts, SymFloats and SymBools from
+            the FX graph, and its symbolic results are returned as sympy. SymInts are only passed in
             when lowering_dict is the global lowerings dict.
     """
 
@@ -1697,12 +1704,13 @@ def expand(x, sizes, *, implicit=False, graph_fanout=False):
     # this kwarg the lowering rejects graphs produced by dynamo autograd where
     # aten.expand.default is emitted with implicit=False.
     del implicit
-    sizes = [_sym_to_expr(s) for s in sizes]
     (x,) = promote_constants([x])
     if isinstance(x, ir.BaseConstant):
         return ExpandView.create(x, tuple(sizes))
     if not (isinstance(x, TensorBox)):
         raise AssertionError("expected: isinstance(x, TensorBox)")
+    if not (isinstance(sizes, (list, tuple))):
+        raise AssertionError("expected: isinstance(sizes, (list, tuple))")
     if tuple(x.get_size()) == tuple(sizes):
         return x
 
@@ -10626,6 +10634,7 @@ def force_fallback(op: torch._ops.OpOverload):
         raise AssertionError("Only OpOverload to make the clean up easier")
     old_handler = lowerings.get(op)
     was_symint_lowering = op in symint_lowerings
+    was_fallback = op in fallbacks
     try:
         register_lowering(op)(fallback_handler(op))
         yield
@@ -10636,3 +10645,5 @@ def force_fallback(op: torch._ops.OpOverload):
             lowerings.pop(op)
         if was_symint_lowering:
             symint_lowerings.add(op)
+        if not was_fallback:
+            fallbacks.discard(op)

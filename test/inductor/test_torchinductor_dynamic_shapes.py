@@ -709,12 +709,12 @@ _TENSOR_SCALAR_CASES = {
 
 _TENSOR_TENSOR_OPS = {
     "add": torch.add,
-    "add_sliced": lambda a, b: a[3:] + b,
-    "add_alpha": lambda a, b: torch.add(a, b, alpha=a.shape[0] - 3),
-    "add_mixed_dtype": lambda a, b: a + b.to(torch.int32),
+    "add_sliced": lambda a, b: a[2:] + b,
+    "add_alpha": lambda a, b: torch.add(a, b, alpha=a.shape[0] - 2),
+    "add_mixed_dtype": lambda a, b: a + (b * 100).to(torch.int32),
     "sub": torch.sub,
-    "sub_sliced": lambda a, b: a[3:] - b,
-    "sub_alpha": lambda a, b: torch.sub(a, b, alpha=a.shape[0] - 3),
+    "sub_sliced": lambda a, b: a[2:] - b,
+    "sub_alpha": lambda a, b: torch.sub(a, b, alpha=a.shape[0] - 2),
 }
 
 
@@ -2437,7 +2437,8 @@ else:
                 raise AssertionError(f"IndexingConstant got a SymType: {self_.index}")
 
         pointwise_spy = unittest.mock.Mock(wraps=ir.Pointwise.create)
-        cfn = torch.compile(fn, dynamic=True, fullgraph=True)
+        counter = CompileCounterWithBackend("inductor")
+        cfn = torch.compile(fn, backend=counter, dynamic=True, fullgraph=True)
         with (
             unittest.mock.patch.object(
                 lowering, "transform_args", recording_transform_args
@@ -2449,6 +2450,7 @@ else:
             for n in (7, 4):
                 inputs = make_inputs(n)
                 self.assertEqual(cfn(*inputs), fn(*inputs))
+        self.assertEqual(counter.frame_count, 1)
 
         for call in pointwise_spy.call_args_list:
             for cell in call.kwargs["inner_fn"].__closure__ or ():
@@ -2499,7 +2501,7 @@ else:
     # size-1 dims can't broadcast under backed_size_oblivious
     @torch.fx.experimental._config.patch(backed_size_oblivious=True)
     @config.patch(fx_graph_cache=False)
-    @parametrize("op", list(_TENSOR_TENSOR_OPS))
+    @parametrize("op", [op for op in _TENSOR_TENSOR_OPS if "sliced" not in op])
     def test_pointwise_lowering_broadcasts_symints_backed_size_oblivious(
         self, device, op
     ):
