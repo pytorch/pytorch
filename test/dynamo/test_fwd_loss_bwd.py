@@ -175,6 +175,8 @@ class <lambda>(torch.nn.Module):
         def fn(x):
             res = mod(x)
             loss = res.sum()
+            # Use literal keys here. Dynamo cannot recover the identity of
+            # computed parameter names when constructing a frozendict.
             if torch._has_frozendict and mapping_cls is torch._frozendict:
                 params = mapping_cls(
                     OrderedDict([("weight", mod.weight), ("bias", mod.bias)])
