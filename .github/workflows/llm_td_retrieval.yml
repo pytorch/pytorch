@@ -31,7 +31,7 @@ jobs:
     steps:
       - name: Setup Linux
         timeout-minutes: 25
-        uses: pytorch/pytorch/.github/actions/setup-linux@main
+        uses: pytorch/test-infra/.github/actions/setup-linux-pytorch@main
         with:
           use-arc: true
           submodules: false
