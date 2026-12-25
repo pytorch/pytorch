@@ -976,6 +976,47 @@ del TestGenericProxyTensor
 
 
 class TestRealProxyTensor(TestCase):
+    def test_make_fx_does_not_patch_nn_module(self):
+        orig = nn.Module.__call__, nn.Module.__getattr__
+        patched = []
+
+        class M(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = nn.Linear(2, 2)
+
+            def forward(self, x):
+                patched.append((nn.Module.__call__, nn.Module.__getattr__) != orig)
+                return self.lin(x)
+
+        m, x = M(), torch.ones(1, 2)
+        code = make_fx(m)(x).code
+        self.assertEqual(patched, [False])
+
+        def f(p):
+            # The patches keep m from the enclosing trace, which can't find it in its root.
+            codes.append(make_fx(m)(x).code)
+            return p + 1
+
+        codes = []
+        torch.fx.symbolic_trace(f)
+        self.assertEqual(patched, [False, True])
+        self.assertEqual(codes, [code])
+        self.assertEqual((nn.Module.__call__, nn.Module.__getattr__), orig)
+
+    def test_tracer_hooks_need_nn_module_patches(self):
+        class Subclass(PythonKeyTracer):
+            def call_module(self, m, forward, args, kwargs):
+                return super().call_module(m, forward, args, kwargs)
+
+        self.assertFalse(PythonKeyTracer()._needs_module_patches())
+        self.assertTrue(Subclass()._needs_module_patches())
+        self.assertTrue(PythonKeyTracer(autowrap_modules=(operator,))._needs_module_patches())
+        tracer = PythonKeyTracer()
+        tracer.getattr = functools.partial(tracer.getattr)
+        self.assertTrue(tracer._needs_module_patches())
+        self.assertTrue(torch.fx.Tracer()._needs_module_patches())
+
     hw_classification = HardwareClassification.GENERIC
 
     def test_cuda_graph_rejects_fake_inputs(self):
