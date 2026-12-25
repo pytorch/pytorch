@@ -866,6 +866,22 @@ torch.testing._internal.fake_config_module3.e_func = _warnings.warn""",
         d3 = config._get_dict(readonly_values=True)
         self.assertEqual(d3["e_int"], 1)
 
+    def test_closure_patcher_invalidates_all_options(self):
+        """Every use of a patcher should be reflected in the hash and cached results."""
+        change_fn = config._make_closure_patcher(e_int=42, e_bool=False)
+        base, base_hash = config._get_dict(readonly_values=True), config.get_hash()
+        for _ in range(3):
+            revert = change_fn()
+            patched = config._get_dict(readonly_values=True)
+            self.assertEqual((patched["e_int"], patched["e_bool"]), (42, False))
+            self.assertNotEqual(config.get_hash(), base_hash)
+            revert()
+            self.assertEqual(config._get_dict(readonly_values=True), base)
+            self.assertEqual(config.get_hash(), base_hash)
+            # Too many changes: the next call starts with a new set of changed keys.
+            for key in list(base)[: config._GET_DICT_DIRTY_KEYS_CAP + 1]:
+                config._mark_get_dict_dirty(key)
+
     def test_get_hash_per_thread_isolation(self):
         """Each thread should compute its own hash based on its own config values."""
         import threading
