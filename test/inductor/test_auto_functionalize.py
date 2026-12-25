@@ -2045,6 +2045,76 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
             y = f(x, w)
         self.assertEqual(y, x.sin())
 
+    def test_inference_mode_view_non_inference_input(self):
+        class MarkDirtyFn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.mark_dirty(x)
+                return x
+
+            @staticmethod
+            def backward(ctx, grad):
+                return grad
+
+        class Model(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("freqs", torch.randn(8, 4), persistent=False)
+
+            @torch.inference_mode()
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                h = MarkDirtyFn.apply(x)
+                self.freqs = self.freqs.to(h.device)
+                freqs = self.freqs[0 : h.shape[0]]
+                return h + freqs
+
+        m = Model()
+        with torch.inference_mode():
+            m.freqs = m.freqs.to("cpu")
+
+        x = torch.randn(4, 4)
+        with torch.no_grad():
+            expected = m(x.clone())
+
+        for dynamic in (False, True):
+            torch._dynamo.reset()
+            compiled = torch.compile(
+                m, fullgraph=True, backend="aot_eager", dynamic=dynamic
+            )
+            with torch.no_grad():
+                actual = compiled(x.clone())
+            self.assertEqual(actual, expected)
+
+    def test_inference_mode_view_requires_grad_input(self):
+        def slice_add(x: torch.Tensor) -> torch.Tensor:
+            with torch.inference_mode():
+                v = x[0:2]
+            return v + 1
+
+        def repeated_view_add(x: torch.Tensor) -> torch.Tensor:
+            with torch.inference_mode():
+                v1 = x.view(2, 8)
+                v2 = x.view(2, 8)
+            return v1 + v2
+
+        def view_only(x: torch.Tensor) -> torch.Tensor:
+            with torch.inference_mode():
+                return x[0:2]
+
+        x_eager = torch.randn(4, 4, requires_grad=True)
+        for fn in (slice_add, repeated_view_add, view_only):
+            torch._dynamo.reset()
+            expected = fn(x_eager)
+            x_compiled = x_eager.detach().clone().requires_grad_(True)
+            actual = torch.compile(fn, fullgraph=True, backend="aot_eager")(x_compiled)
+            self.assertEqual(actual, expected)
+            self.assertEqual(actual.requires_grad, expected.requires_grad)
+            self.assertEqual(torch.is_inference(actual), torch.is_inference(expected))
+            if fn is slice_add:
+                expected.sum().backward()
+                actual.sum().backward()
+                self.assertEqual(x_compiled.grad, x_eager.grad)
+
     @torch._inductor.config.patch(enable_auto_functionalized_v2=True)
     def test_scheduling_with_multiple_mutates(self):
         with torch.library._scoped_library("mylib_scheduling", "FRAGMENT") as lib:
