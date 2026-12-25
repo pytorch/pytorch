@@ -3312,7 +3312,7 @@
     {
       "Gb_type": "Unsupported frozendict operation",
       "Context": "context",
-      "Explanation": "Dynamo supports basic reads and construction of builtin frozendicts with string or integer keys.",
+      "Explanation": "Dynamo cannot trace this frozendict operation while preserving Python semantics.",
       "Hints": [
         "Run this operation outside the compiled region."
       ]
