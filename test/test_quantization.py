@@ -48,6 +48,10 @@ try:
     from quantization.core.test_quantized_tensor import TestQuantizedTensorDevicePRIVATEUSE1  # noqa: F401
 except ImportError as e:
     log.warning(e)
+try:
+    from quantization.core.test_quantized_tensor import TestQuantizedTensorCUDACUDA  # noqa: F401
+except ImportError as e:
+    log.warning(e)
 # 4. Modules
 from quantization.core.test_workflow_module import TestFakeQuantize  # noqa: F401
 from quantization.core.test_workflow_module import TestObserver  # noqa: F401
