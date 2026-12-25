@@ -429,7 +429,6 @@ def transform_args(
     broadcast: bool,
     type_promotion_kind: ELEMENTWISE_TYPE_PROMOTION_KIND | None,
     convert_input_to_bool: bool,
-    symint_shapes: tuple[list[torch.Size], torch.Size] | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
     """
     Transforms arguments for broadcasting and type promotion
@@ -492,11 +491,14 @@ def transform_args(
         kwargs = {k: promote(v) for k, v in kwargs.items()}
 
     if broadcast:
-        tensors = [args[i] for i in args_indices] + [kwargs[k] for k in kwargs_indices]
-        if symint_shapes is None:
-            broadcasted = broadcast_tensors(*tensors)
-        else:
-            broadcasted = _expand_to_symint_shape(tensors, *symint_shapes)
+        broadcasted = broadcast_tensors(
+            *list(
+                itertools.chain(
+                    (args[i] for i in args_indices),
+                    (kwargs[k] for k in kwargs_indices),
+                )
+            )
+        )
         size = list(broadcasted[0].get_size())
 
         for i, x in zip(args_indices, broadcasted[: len(args_indices)]):
@@ -545,32 +547,27 @@ def _sym_to_expr(a: Any) -> Any:
 
 
 # TODO: remove once get_size() returns SymInts.
-def _get_symint_shapes(
-    overloads: list[torch._ops.OpOverload], args: list[Any], kwargs: dict[str, Any]
-) -> tuple[list[torch.Size], torch.Size] | None:
-    """Input and output shapes of the current FX node, as SymInts."""
+def _get_symint_shapes(tensors: Sequence[Any]) -> list[torch.Size] | None:
+    """SymInt shapes of tensors, if their sizes match the tensor inputs of the current FX node."""
     node = V.graph.current_node
-    tensors = [a for a in (*args, *kwargs.values()) if isinstance(a, TensorBox)]
-    if len(tensors) < 2 or node is None or node.target not in overloads:
+    if len(tensors) < 2 or node is None or node.target not in symint_lowerings:
         return None
     if not V.graph.reuse_shape_env:
         return None
 
     env = V.graph.env
-    nodes = (*node.args, *node.kwargs.values())
-    inputs = [n for n in nodes if isinstance(n, torch.fx.Node)]
+    inputs = pytree.tree_leaves((node.args, node.kwargs))
+    inputs = [n for n in inputs if isinstance(n, torch.fx.Node)]
     inputs = [n for n in inputs if isinstance(env.get(n), TensorBox)]
     if len(inputs) != len(tensors):
         return None
-    if any(env[n] is not t for n, t in zip(inputs, tensors)):
+    sizes = [list(env[n].get_size()) for n in inputs]
+    if sizes != [list(t.get_size()) for t in tensors]:
         return None
 
-    vals = [n.meta.get("val") for n in (*inputs, node)]
+    vals = [n.meta.get("val") for n in inputs]
     shapes = [val.shape for val in vals if isinstance(val, torch.Tensor)]
-    if len(shapes) != len(vals):
-        return None
-    *input_shapes, output_shape = shapes
-    return input_shapes, output_shape
+    return shapes if len(shapes) == len(vals) else None
 
 
 def _contains_symtype(a: Any) -> bool:
@@ -650,16 +647,8 @@ def _register_lowering(
             if any(x == "out" for x in kwargs):
                 raise AssertionError("out= ops aren't yet supported")
 
-        symint_shapes = None
-        if symint_args and broadcast:
-            symint_shapes = _get_symint_shapes(aten_fn, args, kwargs)
         args, kwargs = transform_args(
-            args,
-            kwargs,
-            broadcast,
-            type_promotion_kind,
-            convert_input_to_bool,
-            symint_shapes,
+            args, kwargs, broadcast, type_promotion_kind, convert_input_to_bool
         )
 
         if unpacked:
@@ -706,26 +695,41 @@ def register_lowering(
     )
 
 
+def _is_size_one_or_false(size: int | torch.SymInt | sympy.Expr) -> bool:
+    if isinstance(size, torch.SymInt):
+        return guard_or_false(size == 1)
+    return V.graph.sizevars.is_size_one_or_false(size)
+
+
+def _shape_exprs(shape: Sequence[Any]) -> tuple[Any, ...]:
+    return tuple(_sym_to_expr(s) for s in shape)
+
+
 def broadcast_symbolic_shapes(a, b):
     """
     Broadcasting logic based on symbolic shapes.
 
     We give the shapes 0 and 1 concrete values, while all other shapes
-    are symbolic sympy formulas.
+    are symbolic sympy formulas or SymInts.
     """
     b = tuple(b)
-    if not a or a == b:
+    if not a or _shape_exprs(a) == _shape_exprs(b):
         return b
 
     output = []
     for x, y in itertools.zip_longest(reversed(a), reversed(b), fillvalue=sympy.S.One):
-        if V.graph.sizevars.is_size_one_or_false(y):
+        if _is_size_one_or_false(y):
             output.append(x)
-        elif V.graph.sizevars.is_size_one_or_false(x):
+        elif _is_size_one_or_false(x):
             output.append(y)
         else:
-            V.graph.sizevars.check_equals(x, y)
-            if len(sympy.expand(y).free_symbols) < len(sympy.expand(x).free_symbols):
+            x_expr, y_expr = _sym_to_expr(x), _sym_to_expr(y)
+            if isinstance(x, torch.SymInt) or isinstance(y, torch.SymInt):
+                torch._check(x == y)
+            else:
+                V.graph.sizevars.check_equals(x, y)
+            num_x_symbols = len(sympy.expand(x_expr).free_symbols)
+            if len(sympy.expand(y_expr).free_symbols) < num_x_symbols:
                 output.append(y)  # prefer shorter formula
             else:
                 output.append(x)
@@ -1571,39 +1575,19 @@ def broadcast_tensors(*inputs):
         if isinstance(inputs[0], (list, tuple)):
             return broadcast_tensors(*inputs[0])
         return inputs
-    target: list[sympy.Expr] = functools.reduce(
-        broadcast_symbolic_shapes, (x.get_size() for x in inputs), ()
-    )
+    # TODO: use get_size() alone once it returns SymInts.
+    shapes = _get_symint_shapes(inputs) or [x.get_size() for x in inputs]
+    target = functools.reduce(broadcast_symbolic_shapes, shapes, ())
     outputs = []
-    for x in inputs:
-        if (sizes := tuple(x.get_size())) == target:
+    for x, sizes in zip(inputs, shapes):
+        if _shape_exprs(sizes) == _shape_exprs(target):
             pass
 
         elif len(sizes) != len(target) or any(
-            V.graph.sizevars.is_size_one_or_false(a)
-            != V.graph.sizevars.is_size_one_or_false(b)
+            _is_size_one_or_false(a) != _is_size_one_or_false(b)
             for a, b in zip(sizes, target)
         ):
             x = expand(x, target)
-        outputs.append(x)
-    return outputs
-
-
-# TODO: share the loop with broadcast_tensors, or drop this once get_size()
-# returns SymInts.
-def _expand_to_symint_shape(tensors, shapes, target):
-    """Like broadcast_tensors, but compares the SymInt shapes from the FX graph."""
-    sizes = [_sym_to_expr(s) for s in target]
-    outputs = []
-    for x, shape in zip(tensors, shapes):
-        # Compare exprs as `==` on SymInts would guard.
-        if [_sym_to_expr(s) for s in shape] == sizes:
-            pass
-        elif len(shape) != len(target) or any(
-            guard_or_false(a == 1) != guard_or_false(b == 1)
-            for a, b in zip(shape, target)
-        ):
-            x = expand(x, sizes)
         outputs.append(x)
     return outputs
 
@@ -1713,13 +1697,12 @@ def expand(x, sizes, *, implicit=False, graph_fanout=False):
     # this kwarg the lowering rejects graphs produced by dynamo autograd where
     # aten.expand.default is emitted with implicit=False.
     del implicit
+    sizes = [_sym_to_expr(s) for s in sizes]
     (x,) = promote_constants([x])
     if isinstance(x, ir.BaseConstant):
         return ExpandView.create(x, tuple(sizes))
     if not (isinstance(x, TensorBox)):
         raise AssertionError("expected: isinstance(x, TensorBox)")
-    if not (isinstance(sizes, (list, tuple))):
-        raise AssertionError("expected: isinstance(sizes, (list, tuple))")
     if tuple(x.get_size()) == tuple(sizes):
         return x
 

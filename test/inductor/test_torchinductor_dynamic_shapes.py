@@ -711,6 +711,7 @@ _TENSOR_TENSOR_OPS = {
     "add": torch.add,
     "add_sliced": lambda a, b: a[3:] + b,
     "add_alpha": lambda a, b: torch.add(a, b, alpha=a.shape[0] - 3),
+    "add_mixed_dtype": lambda a, b: a + b.to(torch.int32),
     "sub": torch.sub,
     "sub_sliced": lambda a, b: a[3:] - b,
     "sub_alpha": lambda a, b: torch.sub(a, b, alpha=a.shape[0] - 3),
@@ -2473,10 +2474,7 @@ else:
             )
         )
 
-    @config.patch(fx_graph_cache=False)
-    @parametrize("op", list(_TENSOR_TENSOR_OPS))
-    @parametrize("shapes", list(_BROADCAST_SHAPES))
-    def test_pointwise_lowering_broadcasts_symints(self, device, op, shapes):
+    def _check_symint_broadcast(self, device, op, shapes):
         lowering = torch._inductor.lowering
         get_shapes = lowering._get_symint_shapes
         results = []
@@ -2493,6 +2491,21 @@ else:
         self.assertTrue(any(r is not None for r in results))
 
     @config.patch(fx_graph_cache=False)
+    @parametrize("op", list(_TENSOR_TENSOR_OPS))
+    @parametrize("shapes", list(_BROADCAST_SHAPES))
+    def test_pointwise_lowering_broadcasts_symints(self, device, op, shapes):
+        self._check_symint_broadcast(device, op, shapes)
+
+    # size-1 dims can't broadcast under backed_size_oblivious
+    @torch.fx.experimental._config.patch(backed_size_oblivious=True)
+    @config.patch(fx_graph_cache=False)
+    @parametrize("op", list(_TENSOR_TENSOR_OPS))
+    def test_pointwise_lowering_broadcasts_symints_backed_size_oblivious(
+        self, device, op
+    ):
+        self._check_symint_broadcast(device, op, "rank")
+
+    @config.patch(fx_graph_cache=False)
     def test_nested_pointwise_lowering_ignores_symint_shapes(self, device):
         lowering = torch._inductor.lowering
         target = torch.ops.aten.add.Tensor
@@ -2503,8 +2516,8 @@ else:
 
         def probing_add(x, y):
             x_slice, y_slice = slice_(x, 1, 0, 1), slice_(y, 1, 0, 1)
-            shapes["outer"] = get_shapes([target], [x, y], {})
-            shapes["nested"] = get_shapes([target], [x_slice, y_slice], {})
+            shapes["outer"] = get_shapes([x, y])
+            shapes["nested"] = get_shapes([x_slice, y_slice])
             return add(x, y)
 
         x, y = torch.randn(7, 3, device=device), torch.randn(1, 3, device=device)
