@@ -7586,7 +7586,7 @@ def _triton_cache_namespace(directory):
         yield
 
 
-def _write_triton_runtime_entries():
+def _write_triton_runtime_entries(*, binary="kernel.cubin"):
     # The three kinds of entry Triton's FileCacheManager commits at runtime.
     from triton.runtime.cache import get_cache_manager
 
@@ -7594,7 +7594,7 @@ def _write_triton_runtime_entries():
     native = "launcher" + sysconfig.get_config_var("EXT_SUFFIX")
     files = {
         "kernel.json": cache.put(b'{"name":"kernel"}', "kernel.json"),
-        "kernel.cubin": cache.put(b"kernel binary", "kernel.cubin"),
+        binary: cache.put(b"kernel binary", binary),
     }
     cache.put_group("kernel.json", files)
     cache.put(b"native binary", native)
@@ -7739,6 +7739,26 @@ class TestTritonRuntimeCacheTransport(TestCase):
                         for name in ("kernel.json", "kernel.cubin")
                     },
                 )
+
+    def test_roundtrip_accepts_an_out_of_tree_kernel_binary(self):
+        from torch.compiler._triton_runtime_cache import (
+            export_runtime_cache,
+            import_runtime_cache,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            producer = pathlib.Path(tmp, "producer")
+            consumer = pathlib.Path(tmp, "consumer")
+            with _triton_cache_namespace(producer):
+                key, native = _write_triton_runtime_entries(binary="kernel.npubin")
+                bundle = export_runtime_cache(context=self.CONTEXT)
+            with _triton_cache_namespace(consumer):
+                import_runtime_cache(bundle, context=self.CONTEXT)
+                for name in (native, "kernel.npubin", "kernel.autotune.json"):
+                    self.assertEqual(
+                        (consumer / key / name).read_bytes(),
+                        (producer / key / name).read_bytes(),
+                    )
 
     def test_export_leaves_out_excluded_keys(self):
         from triton.runtime.cache import get_cache_manager
