@@ -21387,6 +21387,11 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
     def test_fp64_cpu_scalar_hoist_disabled_stays_inlined(self, setting):
         if config.cpp_wrapper and setting in ("fx_wrapper", "graph_fx_wrapper"):
             self.skipTest("the FX wrapper replaces the cpp wrapper")
+        if (
+            setting != "hoist_off"
+            and torch._inductor.compile_fx.fx_compile_mode == FxCompileMode.SUBPROCESS
+        ):
+            self.skipTest("no FX wrapper or patched is_triton in a compile subprocess")
 
         # The config switch, the FX wrapper (config or per-graph), and non-Triton
         # GPU backends keep the fp64 pow in the GPU kernel.
