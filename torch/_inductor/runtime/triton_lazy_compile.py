@@ -161,6 +161,14 @@ def run_triton_kernel_with_autotune(
     if not isinstance(kernel_fn, CachingAutotuner):
         raise AssertionError(f"Expected CachingAutotuner, got {type(kernel_fn)}")
 
+    configs = kernel_fn.configs or [r.config for r in kernel_fn.compile_results]
+    for candidate in configs:
+        if (num_ctas := getattr(candidate, "num_ctas", 1)) != 1:
+            raise RuntimeError(
+                f"Kernel {kernel_name}: lazy compile does not support num_ctas={num_ctas}, "
+                "set torch._inductor.config.triton.autotune_at_compile_time=True"
+            )
+
     inductor_meta = kernel_fn.inductor_meta
     inductor_meta["store_cubin"] = True
 

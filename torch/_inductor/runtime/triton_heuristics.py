@@ -1743,6 +1743,7 @@ class CachingAutotuner(KernelInterface):
         )
         compile_meta["num_warps"] = cfg.num_warps
         compile_meta["num_stages"] = cfg.num_stages
+        compile_meta["num_ctas"] = getattr(cfg, "num_ctas", 1)
 
         cfg_kwargs = {**cfg.kwargs}
         if self.device_props.type == "hip":
@@ -1860,6 +1861,7 @@ class CachingAutotuner(KernelInterface):
         options = {
             "num_warps": compile_meta["num_warps"],
             "num_stages": compile_meta["num_stages"],
+            "num_ctas": compile_meta["num_ctas"],
             "debug": compile_meta["debug"],
             "sanitize_overflow": False,  # turn off additional asserts added for overflow checks
         }
@@ -2735,10 +2737,6 @@ class CachingAutotuner(KernelInterface):
 
         # Prefer Level 0 launch metadata schema (versioned, stable contract)
         # over hasattr probing of CompiledKernel internals.
-        # TODO: When the AOTI C++ launch path gains cuLaunchKernelEx support for
-        # CTA clusters, add num_ctas/cluster_dims here from the schema.
-        # Currently num_ctas is already captured via config_to_dict(launcher.config)
-        # for scratch space scaling, but is not used in the actual kernel launch.
         binary_metadata = binary.metadata
         triton_meta = self.triton_meta
         compiled_signature = getattr(launcher, "signature", None)
@@ -4425,6 +4423,8 @@ def hash_configs(configs: list[Config]):
             hasher.update(f"maxnreg={maxnreg}\n".encode())
         if (ctas_per_cga := config_ctas_per_cga(cfg)) is not None:
             hasher.update(f"ctas_per_cga={ctas_per_cga}\n".encode())
+        if (num_ctas := getattr(cfg, "num_ctas", 1)) != 1:
+            hasher.update(f"num_ctas={num_ctas}\n".encode())
         if num_cpu_threads := getattr(cfg, "num_cpu_threads", None):
             hasher.update(f"num_cpu_threads={num_cpu_threads}\n".encode())
         if extra_options := getattr(cfg, "extra_options", None):
@@ -6411,6 +6411,7 @@ def template(
     triton_meta: TritonMeta,
     num_consumer_groups=0,
     num_buffers_warp_spec=0,
+    num_ctas=1,
     filename=None,
     inductor_meta: InductorMeta | None = None,
     **kwargs,
@@ -6422,6 +6423,7 @@ def template(
     config_args = {
         "num_stages": num_stages,
         "num_warps": num_warps,
+        "num_ctas": num_ctas,
     }
     config_kwargs = {}
 
@@ -6493,6 +6495,8 @@ def config_to_dict(config: Config) -> dict[str, Any]:
         config_dict["ctas_per_cga"] = ctas_per_cga
     if num_cpu_threads := getattr(config, "num_cpu_threads", None):
         config_dict["num_cpu_threads"] = num_cpu_threads
+    if getattr(config, "num_ctas", 1) != 1:
+        config_dict["num_ctas"] = config.num_ctas
     if HAS_WARP_SPEC:
         config_dict.update(
             {
