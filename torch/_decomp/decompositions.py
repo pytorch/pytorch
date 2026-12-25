@@ -5145,6 +5145,60 @@ def affine_grid_generator(theta: Tensor, size: list[int], align_corners: bool):
         return _affine_grid_generator_5d(theta, size, align_corners=align_corners)
 
 
+def _affine_grid_generator_4d_backward(
+    grad_grid: Tensor, size: list[int], align_corners: bool
+):
+    n, _, h, w = size
+    torch._check(
+        grad_grid.shape == (n, h, w, 2),
+        lambda: f"Expected grad_grid of shape {(n, h, w, 2)}, got {tuple(grad_grid.shape)}",
+    )
+    base_grid = _make_base_grid_4d(grad_grid, h, w, align_corners=align_corners)
+    # base_grid: (h * w, 3), grad_grid: (n, h * w, 2) -> grad_theta: (n, 2, 3)
+    grad_theta = torch.matmul(
+        grad_grid.reshape(n, h * w, 2).transpose(1, 2),
+        base_grid.view(h * w, 3),
+    )
+    return grad_theta
+
+
+def _affine_grid_generator_5d_backward(
+    grad_grid: Tensor, size: list[int], align_corners: bool
+):
+    n, _, d, h, w = size
+    torch._check(
+        grad_grid.shape == (n, d, h, w, 3),
+        lambda: f"Expected grad_grid of shape {(n, d, h, w, 3)}, got {tuple(grad_grid.shape)}",
+    )
+    base_grid = _make_base_grid_5d(grad_grid, d, h, w, align_corners=align_corners)
+    # base_grid: (d * h * w, 4), grad_grid: (n, d * h * w, 3) -> grad_theta: (n, 3, 4)
+    grad_theta = torch.matmul(
+        grad_grid.reshape(n, d * h * w, 3).transpose(1, 2),
+        base_grid.view(d * h * w, 4),
+    )
+    return grad_theta
+
+
+@register_decomposition(aten.affine_grid_generator_backward)
+@out_wrapper()
+@pw_cast_for_opmath
+def affine_grid_generator_backward(
+    grad: Tensor, size: list[int], align_corners: bool
+):
+    torch._check(
+        len(size) in (4, 5),
+        lambda: "affine_grid_generator needs 4d (spatial) or 5d (volumetric) inputs.",
+    )
+    if len(size) == 4:
+        return _affine_grid_generator_4d_backward(
+            grad, size, align_corners=align_corners
+        )
+    else:
+        return _affine_grid_generator_5d_backward(
+            grad, size, align_corners=align_corners
+        )
+
+
 def _grid_sampler_2d(
     a: Tensor,
     grid: Tensor,
