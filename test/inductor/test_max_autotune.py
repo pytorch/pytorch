@@ -4437,7 +4437,7 @@ class TestMaxAutotune(TestCase):
             | {"index_dtype"},
             make_key_args,
         )
-        self.assertEqual(len(generate_and_load_args), 22)
+        self.assertEqual(len(generate_and_load_args), 23)
 
     @fresh_cache()
     @config.patch(
@@ -4534,7 +4534,8 @@ class TestMaxAutotune(TestCase):
                         'input_aliasing':(0,1),
                         'num_stages':1,'num_warps':2,'prefix_args':0,'suffix_args':0,'call_sizes':[10,30],
                         'layout':"[[10,30],[30,1],torch.float32,device(type='cuda',index=0),0]",
-                        'num_consumer_groups':0,'num_buffers_warp_spec':0,'epilogue_fn_hash':'identity','tma_store':False,
+                        'num_consumer_groups':0,'num_buffers_warp_spec':0,'num_ctas':1,
+                        'epilogue_fn_hash':'identity','tma_store':False,
                         'tma_load_for_template_epilogue':False,'transpose_discontiguous_tensor_descriptors_override':None,
                         'kwargs':{'EVEN_K':False,'USE_FAST_ACCUM':False,'ACC_TYPE':'tl.float32',
                         'BLOCK_M':16,'BLOCK_N':32,'BLOCK_K':16,'GROUP_M':8,'ALLOW_TF32':False},
@@ -4578,7 +4579,7 @@ class TestMaxAutotune(TestCase):
                     'input_aliasing':(0,1),
                     'num_stages':1,'num_warps':2,'prefix_args':0,'suffix_args':0,'call_sizes':[s77,s94],
                     'layout':"[[s77,s94],[s94,1],torch.float32,device(type='cuda',index=0),0]",'num_consumer_groups':0,
-                    'num_buffers_warp_spec':0,'epilogue_fn_hash':'identity','tma_store':False,
+                    'num_buffers_warp_spec':0,'num_ctas':1,'epilogue_fn_hash':'identity','tma_store':False,
                     'tma_load_for_template_epilogue':False,'transpose_discontiguous_tensor_descriptors_override':None,
                     'kwargs':{'EVEN_K':False,'USE_FAST_ACCUM':False,'ACC_TYPE':'tl.float32','BLOCK_M':16,'BLOCK_N':32,
                     'BLOCK_K':16,'GROUP_M':8,'ALLOW_TF32':False},
@@ -10450,6 +10451,83 @@ class TestTensorDescriptorCompatibility(TestCase):
             )
             # 2 <= s0, s1 <= 1024 bounds s0*s1 by 2**20, well inside int32.
             self.assertTrue(checker.are_block_parameters_compatible(block_params))
+
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    def test_gluon_grouped_mm_ragged_rows_limit(self):
+        try:
+            from triton.experimental import gluon  # noqa: F401
+        except ImportError:
+            self.skipTest("Need Gluon")
+
+        from torch._dynamo.source import ConstantSource
+        from torch._inductor.ir import InputBuffer
+        from torch._inductor.kernel.mm_grouped import can_use_gluon_kernel
+        from torch._inductor.sizevars import SizeVarAllocator
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+        from torch.utils._sympy.value_ranges import ValueRanges
+
+        def can_use(
+            a_size,
+            a_stride,
+            b_size,
+            b_stride,
+            device="cuda",
+            shape_env=None,
+            aot_mode=False,
+        ):
+            def buffer(name, size, stride):
+                layout = FixedLayout(torch.device(device), torch.bfloat16, size, stride)
+                return InputBuffer(name=name, layout=layout)
+
+            a, b = buffer("a", a_size, a_stride), buffer("b", b_size, b_stride)
+            offs = mock.Mock() if len(a_size) == 2 or len(b_size) == 2 else None
+            sizevars = SizeVarAllocator(shape_env or ShapeEnv())
+            with (
+                V.set_graph_handler(mock.Mock(sizevars=sizevars, aot_mode=aot_mode)),
+                mock.patch(
+                    "torch._inductor.kernel.mm_grouped.has_triton", return_value=True
+                ),
+                mock.patch("torch.cuda.is_available", return_value=True),
+                mock.patch("torch.cuda.get_device_capability", return_value=(10, 0)),
+                mock.patch.object(torch.version, "hip", None),
+            ):
+                return can_use_gluon_kernel(a, b, offs, None, None)
+
+        limit = 1 << 30
+        for rows in (limit, limit + 1):
+            fits = rows <= limit
+            # 2d/3d: M is ragged.
+            self.assertEqual(can_use([rows, 8], [8, 1], [1, 8, 8], [64, 8, 1]), fits)
+            # 2d/2d: K is ragged only when it is the outer dimension of both.
+            self.assertEqual(can_use([8, rows], [1, 8], [rows, 8], [8, 1]), fits)
+            self.assertTrue(can_use([8, rows], [rows, 1], [rows, 8], [8, 1]))
+            # 3d/3d has no ragged dimension.
+            b_stride = [64, 8, 1]
+            self.assertTrue(
+                can_use([1, rows, 8], [8 * rows, 8, 1], [1, 8, 8], b_stride)
+            )
+        self.assertFalse(can_use([8, 8], [8, 1], [1, 8, 8], [64, 8, 1], "xpu"))
+
+        # AOTI does not check guards at runtime, so there the limit must be provable.
+        for aot_mode, max_rows, fits in (
+            (False, None, True),
+            (True, None, False),
+            (True, limit, True),
+            (True, limit + 1, False),
+        ):
+            for ragged_k in (False, True):
+                shape_env = ShapeEnv()
+                rows = shape_env.create_symbol(1024, ConstantSource("rows"))
+                if max_rows is not None:
+                    shape_env.var_to_range[rows] = ValueRanges(2, max_rows)
+                if ragged_k:
+                    args = [8, rows], [1, 8], [rows, 8], [8, 1]
+                else:
+                    args = [rows, 8], [8, 1], [1, 8, 8], [64, 8, 1]
+                self.assertEqual(
+                    can_use(*args, shape_env=shape_env, aot_mode=aot_mode), fits
+                )
+                self.assertEqual(bool(shape_env.guards), not aot_mode)
 
 
 def simple_fn():

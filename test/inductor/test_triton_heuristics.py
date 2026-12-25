@@ -4602,6 +4602,8 @@ class TestPrecomputedGridConfigMatching(TestCase):
             "grid_type": "PrecomputedGrid",
             **self._meta(candidates, declared_constexpr_names),
         }
+        autotuner.configs = None
+        autotuner.compile_results = [types.SimpleNamespace(config=config)]
         autotuner.launchers = [types.SimpleNamespace(config=config)]
         autotuner.run = MagicMock()
         return autotuner
@@ -4654,6 +4656,23 @@ class TestPrecomputedGridConfigMatching(TestCase):
             run_triton_kernel_with_autotune(
                 {"fake_kernel": autotuner}, "fake_kernel", None, []
             )
+
+    def test_lazy_autotune_rejects_num_ctas_before_running(self):
+        from torch._inductor.runtime.triton_lazy_compile import (
+            run_triton_kernel_with_autotune,
+        )
+
+        config = triton.Config({"BLOCK": 128}, num_warps=8, num_ctas=2)
+        for compiled in (True, False):
+            autotuner = self._fake_lazy_autotuner(config, self._candidates())
+            if not compiled:
+                autotuner.configs = [config]
+                autotuner.compile_results = autotuner.launchers = []
+            with self.assertRaisesRegex(RuntimeError, "num_ctas=2"):
+                run_triton_kernel_with_autotune(
+                    {"fake_kernel": autotuner}, "fake_kernel", None, []
+                )
+            autotuner.run.assert_not_called()
 
     def test_lazy_autotune_keeps_declared_num_stages_in_match_key(self):
         # run_triton_kernel_with_autotune passes its inductor_meta to

@@ -4034,6 +4034,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     helper_functions: HelperFunctions
     kexpr: Callable[[sympy.Expr], str] = texpr
     allow_block_ptr = True
+    broadcast_scalar_loads = True
     tma_compatibility_checker_cls = TMACompatibilityChecker
     block_ptr_options_cls: type[BlockPtrOptions] = BlockPtrOptions
     tensor_descriptor_options_cls: type[TensorDescriptorOptions] = (
@@ -6252,7 +6253,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 self._host_tma_non_materializable.add(var)
                 self._discard_host_tma_descriptor(var)
                 line = f"tl.load({var} + ({original_index}))"
-                append_broadcast = indexing.expand_str
+                if self.broadcast_scalar_loads:
+                    append_broadcast = indexing.expand_str
                 shape = ()
             else:
                 self._reject_if_template_host_tma(var)
@@ -10273,9 +10275,10 @@ class TritonScheduling(SIMDScheduling):
             if fused_name:
                 fused_name = V.choices.customize_fused_kernel_name(fused_name, src_code)
             kernel_category = get_kernel_category_by_source_code(src_code)[:3]
+            backend_prefix = "gluon" if "@gluon.jit" in src_code else "triton"
             version = kernel.dual_index_dtype_version
             kernel_name = "_".join(
-                ["triton", kernel_category, fused_name]
+                [backend_prefix, kernel_category, fused_name]
                 + ([version] if version else [])
                 + [wrapper.next_kernel_suffix()]
             )
