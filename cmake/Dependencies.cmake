@@ -869,6 +869,72 @@ if(BUILD_PYTHON)
   endif()
 endif()
 
+# ---[ Windows: release vs debug CPython
+# Release (pythonXY.dll) and debug (pythonXY_d.dll) CPython differ in ABI
+# (Py_DEBUG), so everything that touches the Python C API must target the
+# flavor of the interpreter we build for, independently of CMAKE_BUILD_TYPE.
+# Out of the box the flavor follows the build type instead: FindPython links
+# pythonXY_d.lib and adds a "_d" module postfix for Debug, and pyconfig.h turns
+# _DEBUG (implied by /MDd) into Py_DEBUG plus an auto-link of pythonXY_d.lib.
+# Override the FindPython side here and define Py_DEBUG only for a debug
+# interpreter; torch/csrc/utils/PythonWrapper.h hides _DEBUG from Python.h
+# when Py_DEBUG is not defined (the same convention pybind11 uses).
+if(MSVC AND TARGET Python::Module)
+  # probe if python interpreter has debug capabilities
+  execute_process(
+    COMMAND "${Python_EXECUTABLE}" -c "import sys; print(hasattr(sys, 'gettotalrefcount'))"
+    OUTPUT_VARIABLE _python_is_debug
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    COMMAND_ERROR_IS_FATAL ANY)
+  if(_python_is_debug STREQUAL "True")
+    set(TORCH_PYTHON_IS_DEBUG ON)
+    set(_python_config DEBUG)
+  else()
+    set(TORCH_PYTHON_IS_DEBUG OFF)
+    set(_python_config RELEASE)
+  endif()
+  set(_python_lib "${Python_LIBRARY_${_python_config}}")
+  if(NOT _python_lib)
+    message(FATAL_ERROR
+      "${Python_EXECUTABLE} is a ${_python_config} CPython, but its import "
+      "library was not found (Python_LIBRARY_${_python_config}).")
+  endif()
+  message(STATUS "Building for ${_python_config} CPython: ${_python_lib}")
+
+  # Undo FindPython's per-build-type choices. When it finds both pythonXY.lib
+  # and pythonXY_d.lib, Python::Module gets RELEASE and DEBUG variants (Debug
+  # builds pick the _d one), Python_LIBRARIES becomes "optimized ... debug ...",
+  # and Python_DEBUG_POSTFIX ("_d") makes Python_add_library rename modules in
+  # Debug builds only. Pin all three to the interpreter's flavor instead.
+  get_target_property(_python_imported_configs Python::Module IMPORTED_CONFIGURATIONS)
+  if(_python_imported_configs)
+    foreach(_cfg IN LISTS CMAKE_CONFIGURATION_TYPES CMAKE_BUILD_TYPE)
+      string(TOUPPER "${_cfg}" _cfg)
+      set_property(TARGET Python::Module PROPERTY MAP_IMPORTED_CONFIG_${_cfg} ${_python_config})
+    endforeach()
+  endif()
+  set(Python_LIBRARIES "${_python_lib}")
+  # torch/CMakeLists.txt adds the "_d" suffix to torch._C itself, for a debug
+  # interpreter in every build type.
+  set(Python_DEBUG_POSTFIX "")
+
+  # Same on the compiler side: pyconfig.h defines Py_DEBUG only under _DEBUG
+  # (Debug builds), so define it for a debug interpreter in every build type.
+  # Its value is empty so that pyconfig.h's own "#define Py_DEBUG" is not a
+  # redefinition (C4005).
+  get_filename_component(_python_lib_name "${_python_lib}" NAME_WE)
+  if(TORCH_PYTHON_IS_DEBUG)
+    target_compile_definitions(Python::Module INTERFACE "Py_DEBUG=")
+    string(REGEX REPLACE "_d$" "" _python_other_lib_name "${_python_lib_name}")
+  else()
+    set(_python_other_lib_name "${_python_lib_name}_d")
+  endif()
+  # pyconfig.h also auto-links pythonXY.lib or pythonXY_d.lib depending on
+  # _DEBUG. FindPython adds Py_NO_LINK_LIB to prevent that, but Python < 3.14
+  # ignores it, so drop the other flavor's library explicitly.
+  target_link_options(Python::Module INTERFACE "/NODEFAULTLIB:${_python_other_lib_name}.lib")
+endif()
+
 # ---[ pybind11
 if(USE_SYSTEM_PYBIND11)
   find_package(pybind11 CONFIG)
@@ -934,7 +1000,7 @@ if(USE_OPENMP AND NOT TARGET caffe2::openmp)
     list(APPEND Caffe2_DEPENDENCY_LIBS caffe2::openmp)
     if(MSVC AND OpenMP_CXX_LIBRARIES MATCHES ".*libiomp5md\\.lib.*")
       target_compile_definitions(caffe2::openmp INTERFACE _OPENMP_NOFORCE_MANIFEST)
-      target_link_options(caffe2::openmp INTERFACE "/NODEFAULTLIB:vcomp")
+      target_link_options(caffe2::openmp INTERFACE "/NODEFAULTLIB:vcomp" "/NODEFAULTLIB:vcompd")
     endif()
   else()
     message(WARNING "Not compiling with OpenMP. Suppress this warning with -DUSE_OPENMP=OFF")
