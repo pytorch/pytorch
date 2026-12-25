@@ -2603,9 +2603,7 @@ class TritonTemplateKernel(TritonKernel):
             if rows_per_batch is None:
                 raise AssertionError("a batched tile origin needs rows_per_batch")
             sizevars = V.graph.sizevars
-            if not sizevars.statically_known_equals(
-                sympy.Mod(shape[0], rows_per_batch), 0
-            ):
+            if not sizevars.statically_known_multiple_of(shape[0], rows_per_batch):
                 return False
             shape = [
                 sizevars.simplify(FloorDiv(shape[0], rows_per_batch)),
