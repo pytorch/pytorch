@@ -1758,6 +1758,36 @@ class TestSDPAPatternRewriterTemplate(TestCase):
 
         self._check_common(dot_prod_attention, check_train=False, has_dropout=True)
 
+    def _test_sdpa_rewriter_20_single_key_permute(self):
+        # Like _test_sdpa_rewriter_20, but the key is transposed with one
+        # permute instead of a transpose followed by .transpose(-2, -1).
+        def dot_prod_attention(
+            query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, training
+        ) -> torch.Tensor:
+            """Input tensors assumed to have shape (batch_size, seq_len, n_head, embed_dim)"""
+            q = query.transpose(1, 2)
+            k = key.permute(0, 2, 3, 1)
+            v = value.transpose(1, 2)
+            bs = q.size(0)
+            k_len = k.size(-1)
+            q = q / math.sqrt(q.size(-1))
+            scores = torch.matmul(q, k)
+            attn_mask = torch.ones(
+                bs, k_len, dtype=torch.bool, device=query.device
+            ).tril(diagonal=0)
+            attn_mask = (attn_mask == 0).view((bs, 1, 1, k_len)).expand_as(scores)
+            scores = scores.masked_fill(attn_mask, -float("inf"))
+            weights = torch.nn.functional.softmax(scores, dim=-1)
+            weights = torch.nn.functional.dropout(
+                weights,
+                p=0.4,
+                training=training,
+                inplace=False,
+            )
+            return torch.matmul(weights, v)
+
+        self._check_common(dot_prod_attention, check_train=False, has_dropout=True)
+
     def _test_sdpa_rewriter_21(self):
         def dot_prod_attention(
             query: torch.Tensor,
@@ -2667,6 +2697,9 @@ if HAS_XPU_AND_TRITON or (HAS_CUDA_AND_TRITON and PLATFORM_SUPPORTS_FUSED_ATTENT
         test_sdpa_rewriter_20_gpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_20
         )
+        test_sdpa_rewriter_20_single_key_permute_gpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_20_single_key_permute
+        )
         test_sdpa_rewriter_21_gpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_21
         )
@@ -2839,6 +2872,9 @@ if RUN_CPU:
         )
         test_sdpa_rewriter_20_cpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_20
+        )
+        test_sdpa_rewriter_20_single_key_permute_cpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_20_single_key_permute
         )
         test_sdpa_rewriter_21_cpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_21
