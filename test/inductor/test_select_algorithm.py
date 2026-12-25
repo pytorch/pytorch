@@ -171,10 +171,35 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
         self.assertIsInstance(out, ShapeAsConstantBuffer)
         self.assertEqual(out.expr, sympy.Integer(2048))
 
+    def test_benchmark_cache_key_is_unchanged_by_default(self):
+        # inactive measurement policies add no suffix, so warm local caches still hit
+        defaults = {
+            "max_autotune": True,
+            "benchmark_pre_start_sleep_us": 0,
+            "max_autotune_extern_gemm_preference": 1.0,
+            "max_autotune_near_tie_rebenchmark_reps": 3,
+            "autotune_cudagraph_benchmarking_iters": 4,
+        }
+        with config.patch(autotune_cudagraph_benchmarking=False, **defaults):
+            self.assertEqual(
+                select_algorithm.create_benchmark_cache_key("inputs", "cuda", False),
+                "inputs:benchmark_policy=eager",
+            )
+        with config.patch(autotune_cudagraph_benchmarking=True, **defaults):
+            self.assertEqual(
+                select_algorithm.create_benchmark_cache_key("inputs", "cuda", False),
+                "inputs:benchmark_policy=cudagraph_auto:cudagraph_unroll=4",
+            )
+            self.assertEqual(
+                select_algorithm.create_benchmark_cache_key("inputs", "cuda", True),
+                "inputs:benchmark_policy=cudagraph_required:cudagraph_unroll=4",
+            )
+
     def test_benchmark_cache_key_includes_measurement_policy(self):
         inputs_key = "inputs"
         with config.patch(
             max_autotune=True,
+            benchmark_pre_start_sleep_us=100,
             autotune_cudagraph_benchmarking=False,
         ):
             eager = select_algorithm.create_benchmark_cache_key(
@@ -182,6 +207,7 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
             )
         with config.patch(
             max_autotune=True,
+            benchmark_pre_start_sleep_us=100,
             autotune_cudagraph_benchmarking=True,
             autotune_cudagraph_benchmarking_iters=4,
         ):
@@ -194,6 +220,7 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
             cpu = select_algorithm.create_benchmark_cache_key(inputs_key, "cpu", False)
         with config.patch(
             max_autotune=True,
+            benchmark_pre_start_sleep_us=100,
             autotune_cudagraph_benchmarking=True,
             autotune_cudagraph_benchmarking_iters=8,
         ):
@@ -201,8 +228,58 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
                 inputs_key, "cuda", False
             )
 
-        self.assertEqual(len({eager, automatic, required, differently_unrolled}), 4)
-        self.assertEqual(cpu, eager)
+        with config.patch(
+            max_autotune=True,
+            autotune_cudagraph_benchmarking=False,
+            benchmark_pre_start_sleep_us=0,
+        ):
+            eager_no_sleep = select_algorithm.create_benchmark_cache_key(
+                inputs_key, "cuda", False
+            )
+        # the reps key only while a preference turns re-benchmarking on
+        reps_keys = {}
+        for preference in (1.0, 1.05):
+            for reps in (1, 3):
+                with config.patch(
+                    max_autotune=True,
+                    autotune_cudagraph_benchmarking=False,
+                    max_autotune_extern_gemm_preference=preference,
+                    max_autotune_near_tie_rebenchmark_reps=reps,
+                ):
+                    reps_keys[preference, reps] = (
+                        select_algorithm.create_benchmark_cache_key(
+                            inputs_key, "cuda", False
+                        )
+                    )
+        self.assertEqual(reps_keys[1.0, 1], reps_keys[1.0, 3])
+        self.assertNotEqual(reps_keys[1.05, 1], reps_keys[1.05, 3])
+        self.assertNotEqual(reps_keys[1.0, 3], reps_keys[1.05, 3])
+
+        class PreferExtern(InductorChoices):
+            def extern_choice_preference(self, timings):
+                return 1.1
+
+        hook_keys = set()
+        with V.set_choices_handler(PreferExtern()):
+            for reps in (1, 3):
+                with config.patch(
+                    max_autotune=True,
+                    autotune_cudagraph_benchmarking=False,
+                    max_autotune_extern_gemm_preference=1.0,
+                    max_autotune_near_tie_rebenchmark_reps=reps,
+                ):
+                    hook_keys.add(
+                        select_algorithm.create_benchmark_cache_key(
+                            inputs_key, "cuda", False
+                        )
+                    )
+        self.assertEqual(len(hook_keys), 2)
+
+        policies = {eager, automatic, required, differently_unrolled}
+        self.assertEqual(len(policies), 4)
+        # The pre-start sleep only applies on NVIDIA GPUs.
+        self.assertEqual(cpu, eager_no_sleep)
+        self.assertEqual(cpu == eager, torch.version.hip is not None)
 
     # cudagraph benchmarking policy is CUDA-only (autotune_process.py)
     @xfailIf(TEST_XPU)
@@ -227,6 +304,22 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
 
             self.assertFalse(config.max_autotune)
             self.assertFalse(config.autotune_cudagraph_benchmarking)
+
+    def test_benchmark_request_restores_pre_start_sleep_policy(self):
+        import pickle
+
+        tensor_meta = self._tensor_meta(GPU_TYPE)
+        with config.patch(
+            max_autotune=False, max_autotune_gemm=True, benchmark_pre_start_sleep_us=50
+        ):
+            request = BenchmarkRequest("kernel", [tensor_meta], tensor_meta, ())
+        request = pickle.loads(pickle.dumps(request))
+
+        with config.patch(max_autotune_gemm=False, benchmark_pre_start_sleep_us=0):
+            with request.apply_benchmark_config():
+                self.assertTrue(config.max_autotune_gemm)
+                self.assertEqual(config.benchmark_pre_start_sleep_us, 50)
+            self.assertFalse(config.max_autotune_gemm)
 
     def test_benchmark_request_finds_gpu_after_cpu_auxiliary_input(self):
         cpu_meta = self._tensor_meta("cpu")
