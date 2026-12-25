@@ -233,6 +233,79 @@ class TestEstimateDeviceResolution(TestCase):
         finally:
             self._destroy_pg()
 
+    def test_nccl_estimate_uses_collective_tensor_device(self):
+        """The NCCL time estimator queries the collective's own device, not cuda."""
+        from torch._inductor.comm_analysis import (
+            estimate_nccl_collective_runtime_from_fx_node,
+        )
+        from torch.distributed.distributed_c10d import Backend
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.empty(4, dtype=torch.float32, device="cpu")
+        node = graph.call_function(
+            torch.ops._c10d_functional.all_gather_into_tensor.default,
+            args=(inp, 2, "pg"),
+        )
+        node.meta["val"] = torch.empty(8, dtype=torch.float32, device="cpu")
+
+        backend = SimpleNamespace(_supports_time_estimate=True)
+        pg = mock.Mock()
+        pg._get_backend.return_value = backend
+        pg.size.return_value = 2
+
+        class StopBeforeCollective(Exception):
+            pass
+
+        class FakeEstimatorContext:
+            def __enter__(self):
+                # Stop before issuing the real collective inside the context.
+                raise StopBeforeCollective
+
+            def __exit__(self, *exc_info):
+                return False
+
+        def fake_time_estimator(group, device):
+            self.assertEqual(group, pg)
+            self.assertEqual(device, torch.device("cpu"))
+            return FakeEstimatorContext()
+
+        with (
+            mock.patch(
+                "torch._inductor.fx_passes.bucketing._resolve_group_name",
+                return_value="pg",
+            ),
+            mock.patch(
+                "torch.distributed.distributed_c10d._get_group_size_by_name",
+                return_value=2,
+            ),
+            mock.patch(
+                "torch.distributed.distributed_c10d._resolve_process_group",
+                return_value=pg,
+            ),
+            mock.patch(
+                "torch.distributed.distributed_c10d.get_backend",
+                return_value=Backend.NCCL,
+            ),
+            mock.patch(
+                "torch.distributed._time_estimator", side_effect=fake_time_estimator
+            ),
+            mock.patch(
+                "torch._inductor.comm_analysis.estimate_fx_collective_size",
+                return_value=16,
+            ),
+            mock.patch(
+                "torch._inductor.comm_analysis.get_collective_type_from_kernel_name",
+                return_value=None,
+            ),
+        ):
+            with self.assertRaises(StopBeforeCollective):
+                estimate_nccl_collective_runtime_from_fx_node(
+                    node, use_nccl_estimator=True
+                )
+
+        pg._get_backend.assert_called_once_with(torch.device("cpu"))
+
 
 instantiate_device_type_tests(TestEstimateDeviceResolution, globals(), except_for="cpu")
 
