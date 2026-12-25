@@ -1791,34 +1791,29 @@ def _pad_circular(g: jit_utils.GraphContext, input: _C.Value, pad: _C.Value):
     for idx in range(ndim):
         pad_r = padding[-(2 * idx + 1)]
         pad_l = padding[-(2 * idx + 2)]
-        tensors = []
-        if pad_l > 0:
-            left = symbolic_helper._slice_helper(
-                g, cur, axes=[2 + idx], starts=[-(pad_l)], ends=[_constants.INT64_MAX]
-            )
-            tensors.append(left)
-
+        axis = idx - ndim
         if pad_l < 0 or pad_r < 0:
-            start = builtins.max(0, -pad_l)
-            end = -(builtins.max(0, -pad_r))
-            middle = symbolic_helper._slice_helper(
+            cur = symbolic_helper._slice_helper(
                 g,
                 cur,
-                axes=[2 + idx],
-                starts=[start],
-                ends=[end],
+                axes=[axis],
+                starts=[builtins.max(0, -pad_l)],
+                ends=[pad_r if pad_r < 0 else _constants.INT64_MAX],
             )
-            tensors.append(middle)
-        else:
-            tensors.append(cur)
 
+        tensors = [cur]
+        if pad_l > 0:
+            left = symbolic_helper._slice_helper(
+                g, cur, axes=[axis], starts=[-pad_l], ends=[_constants.INT64_MAX]
+            )
+            tensors.insert(0, left)
         if pad_r > 0:
             right = symbolic_helper._slice_helper(
-                g, cur, axes=[2 + idx], starts=[0], ends=[pad_r]
+                g, cur, axes=[axis], starts=[0], ends=[pad_r]
             )
             tensors.append(right)
-
-        cur = g.op("Concat", *tensors, axis_i=(2 + idx))
+        if len(tensors) > 1:
+            cur = g.op("Concat", *tensors, axis_i=axis)
 
     return cur
 
