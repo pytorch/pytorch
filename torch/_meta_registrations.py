@@ -8129,14 +8129,17 @@ def meta_sort(self, stable=None, dim=-1, descending=False, values=None, indices=
             raise AssertionError(f"values must be TensorLike, got {type(values)}")
         if not isinstance(indices, TensorLike):
             raise AssertionError(f"indices must be TensorLike, got {type(indices)}")
-        # Makes sure values and indices have the same strides. For cases where
-        # these have different shapes, like (5, 10, 5) and (0) in msort.
+        # Like the real kernel, give an out tensor the strides of self only
+        # when it has to be resized (e.g. shape (0) in msort). An out tensor
+        # that already has the right shape keeps its own strides.
         out_shape = v.shape
         out_stride = v.stride()
-        values = _maybe_resize_out(values, out_shape)
-        indices = _maybe_resize_out(indices, out_shape)
-        values.as_strided_(out_shape, out_stride)
-        indices.as_strided_(out_shape, out_stride)
+        if not utils.same_shape(values.shape, out_shape):
+            values = _maybe_resize_out(values, out_shape)
+            values.as_strided_(out_shape, out_stride)
+        if not utils.same_shape(indices.shape, out_shape):
+            indices = _maybe_resize_out(indices, out_shape)
+            indices.as_strided_(out_shape, out_stride)
         _safe_copy_out(copy_from=v, copy_to=values)  # type: ignore[arg-type]
         _safe_copy_out(copy_from=i, copy_to=indices)  # type: ignore[arg-type]
         return values, indices
