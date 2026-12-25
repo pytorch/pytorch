@@ -754,6 +754,55 @@ class TestPruningNN(NNTestCase):
                         self.assertFalse(name + "_mask" in dict(m.named_buffers()))
                         self.assertFalse(name + "_orig" in dict(m.named_parameters()))
 
+    def test_failed_pruning_call_keeps_existing_pruning(self):
+        r"""Test that a pruning call that fails validation leaves the
+        existing pruning of the tensor in place.
+        """
+
+        def pruning_hooks(m):
+            return [
+                h
+                for h in m._forward_pre_hooks.values()
+                if isinstance(h, prune.BasePruningMethod)
+            ]
+
+        def check_unchanged(m, hook, mask, weight):
+            self.assertEqual(pruning_hooks(m), [hook])
+            self.assertTrue("weight_orig" in dict(m.named_parameters()))
+            self.assertFalse("weight" in dict(m.named_parameters()))
+            self.assertEqual(m.weight_mask, mask)
+            self.assertEqual(m.weight, weight)
+
+        bad_calls = [
+            lambda m: prune.l1_unstructured(m, name="weight", amount=2.0),
+            lambda m: prune.random_unstructured(m, name="weight", amount=-1),
+            lambda m: prune.l1_unstructured(
+                m, name="weight", amount=0.5, importance_scores=torch.ones(2, 2)
+            ),
+        ]
+        for n_prior in (1, 2):
+            for i, bad_call in enumerate(bad_calls):
+                with self.subTest(n_prior=n_prior, call=i):
+                    m = nn.Linear(5, 7)
+                    for _ in range(n_prior):
+                        prune.l1_unstructured(m, name="weight", amount=0.2)
+                    (hook,) = pruning_hooks(m)
+                    if n_prior == 2:
+                        self.assertIsInstance(hook, prune.PruningContainer)
+                    n_methods = len(hook) if n_prior == 2 else None
+                    mask = m.weight_mask.clone()
+                    weight = m.weight.clone()
+
+                    with self.assertRaises((ValueError, AssertionError)):
+                        bad_call(m)
+
+                    check_unchanged(m, hook, mask, weight)
+                    if n_methods is not None:
+                        self.assertEqual(len(hook), n_methods)
+                    # the module still prunes on forward
+                    m(torch.randn(3, 5))
+                    self.assertEqual(m.weight, m.weight_orig * m.weight_mask)
+
     def test_pruning_serialization_model(self):
         # create a model
         model = torch.nn.Sequential(
