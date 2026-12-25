@@ -2001,6 +2001,30 @@ class TestForeachDevice(TestCase):
                     copy_(t, s, non_blocking)
                 self.assertEqual(output2, ref_input_cpu)
 
+    @parametrize("op", [torch._foreach_minimum, torch._foreach_maximum])
+    @parametrize("scalar_list", [False, True])
+    def test_minimum_maximum_scalar_jvp(self, device, op, scalar_list):
+        x = torch.tensor([1.0, 2.0, 3.0], device=device, dtype=torch.double)
+        tangent = torch.tensor([3.0, 4.0, 5.0], device=device, dtype=torch.double)
+        bounds = [2.0, -2.0] if scalar_list else 2.0
+        ref = torch.minimum if op is torch._foreach_minimum else torch.maximum
+
+        def foreach(a, b):
+            return op([a, b], bounds)
+
+        def reference(a, b):
+            return (
+                ref(a, a.new_tensor(2.0)),
+                ref(b, b.new_tensor(-2.0 if scalar_list else 2.0)),
+            )
+
+        primals = (x, -x)
+        tangents = (tangent, -tangent)
+        self.assertEqual(
+            torch.func.jvp(foreach, primals, tangents),
+            torch.func.jvp(reference, primals, tangents),
+        )
+
     # Test reverse-mode & forward-mode AD if supported.
     @onlyAccelerator
     @ops(
