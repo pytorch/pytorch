@@ -708,6 +708,19 @@ class FunctionalTensorMode(TorchDispatchMode):
         ):
             with torch.utils._mode_utils.no_dispatch():
                 func(*args, **kwargs)
+        elif func is torch.ops.aten.set_.source_Tensor:
+            # set_ also replaces the wrapper's sizes, strides and storage.
+            # Its CPU kernel requires concrete sizes, so route through the Meta
+            # kernel to support symbolic sizes.
+            with (
+                torch.utils._mode_utils.no_dispatch(),
+                torch._C._ForceDispatchKeyGuard(
+                    torch._C._dispatch_tls_local_include_set()
+                    | torch._C.DispatchKeySet(torch._C.DispatchKey.Meta),
+                    torch._C._dispatch_tls_local_exclude_set(),
+                ),
+            ):
+                func(*args, **kwargs)
         # Wrapper tensor subclasses do not have correct aliasing info! Use this util to manually correct the output aliasing.
         # inplace ops like `aten.add_()` are expected to return inputs **directly**, instead of creating fresh tensor objects.
         # Use this util to figure out the right thing to return.

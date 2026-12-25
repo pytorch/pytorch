@@ -2325,6 +2325,18 @@ def forward(self, x_1):
     return add""",
         )
 
+    def test_python_functionalization_set__updates_metadata(self):
+        # `set_` on an intermediate changes its shape; the Python FunctionalTensor
+        # wrapper must update its metadata so subsequent indexing sees the new shape.
+        def f(base):
+            y = base[1:, 0]
+            x = torch.empty(0)
+            x.set_(y)
+            return x[0]
+
+        base = torch.tensor([[0.0, 1.0], [2.0, 3.0]])
+        self.assertEqual(dispatch_functionalize(f)(base), f(base))
+
     def test_python_functionalization_zero_tensor(self):
         def f(x):
             y = torch.ops.aten._efficientzerotensor([4])

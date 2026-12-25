@@ -1565,6 +1565,20 @@ def forward(self, primals_1):
     return (add,)""",
         )
 
+    def test_set__intermediate_metadata_mutation(self):
+        # `set_` on an intermediate can change its shape and strides. The
+        # FunctionalTensor wrapper's metadata must follow, or later ops see
+        # the pre-set_ metadata.
+        def f(base):
+            y = base[1:, 0]
+            x = torch.empty(0)
+            x.set_(y)
+            return x[0]
+
+        inp = [torch.tensor([[0.0, 1.0], [2.0, 3.0]])]
+        self.verify_aot_autograd(f, inp)
+        self.verify_aot_autograd(f, inp, dynamic=True)
+
     def test_input_mutation_simple_with_none_and_nontensor(self):
         # Tensor, None, int
         def f(a, b, c):
