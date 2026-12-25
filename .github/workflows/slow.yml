@@ -55,6 +55,7 @@ jobs:
       build-environment: linux-jammy-cuda13.2-py3.11-gcc11-sm86
       docker-image-name: ci-image:pytorch-linux-jammy-cuda13.2-cudnn9-py3-gcc11
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       cuda-arch-list: 8.6
       test-matrix: |
         { include: [
@@ -92,6 +93,7 @@ jobs:
       build-environment: linux-jammy-cuda13.4-py3.11-gcc11-sm86
       docker-image-name: ci-image:pytorch-linux-jammy-cuda13.4-cudnn9-py3-gcc11
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       cuda-arch-list: 8.6
       test-matrix: |
         { include: [
@@ -129,6 +131,7 @@ jobs:
       build-environment: linux-jammy-py3.11-clang21
       docker-image-name: ci-image:pytorch-linux-jammy-py3.11-clang21
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       test-matrix: |
         { include: [
           { config: "slow", shard: 1, num_shards: 2, runner: "mt-l-x86iavx512-8-64" },
@@ -163,6 +166,7 @@ jobs:
       build-environment: linux-jammy-py3.11-clang21-asan
       docker-image-name: ci-image:pytorch-linux-jammy-py3.11-clang21
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       test-matrix: |
         { include: [
           { config: "slow", shard: 1, num_shards: 3, runner: "${{ needs.get-label-type.outputs.label-type }}l-x86iavx512-16-128" },
@@ -200,6 +204,7 @@ jobs:
       docker-image-name: ci-image:pytorch-linux-noble-rocm-n-py3.11
       rocm-arch-list: gfx950
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       test-matrix: |
         { include: [
           { config: "slow", shard: 1, num_shards: 3, runner: "linux.rocm.gpu.mi350.dpx.1", owners: ["module:rocm"] },

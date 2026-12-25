@@ -24,7 +24,7 @@ from torch._C._dynamo.guards import set_is_in_mode_without_ignore_compile_intern
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
     from torch._custom_class_base import CustomClassBase
     from torch._subclasses.fake_tensor import _FakeModeEnterRecord, CppFakeTensorMode
@@ -845,7 +845,7 @@ def get_alias_info(func) -> SchemaInfo:
 
 
 def autograd_would_have_decomposed(
-    func: torch._ops.OpOverload, flat_args: Sequence[torch.Tensor | object]
+    func: torch._ops.OpOverload, flat_args: Iterable[torch.Tensor | object]
 ) -> bool:
     """
     Suppose that an operator has CompositeImplicitAutograd decomp registered.

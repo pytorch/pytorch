@@ -67,8 +67,13 @@ void THCPMemPool_init(PyObject* module) {
              bool use_on_oom,
              bool no_split) {
             torch::utils::device_lazy_init(at::kCUDA);
-            return std::make_shared<::at::cuda::MemPool>(
-                std::move(allocator), is_user_created, use_on_oom, no_split);
+            return std::shared_ptr<::at::cuda::MemPool>(
+                new ::at::cuda::MemPool(
+                    std::move(allocator),
+                    is_user_created,
+                    use_on_oom,
+                    no_split),
+                torch::impl::destroy_without_gil<::at::cuda::MemPool>);
           }))
       .def_property_readonly("id", &::at::cuda::MemPool::id)
       .def_property_readonly(

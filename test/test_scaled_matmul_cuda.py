@@ -3,10 +3,14 @@
 import contextlib
 import json
 import math
+import os
 import re
 import itertools
+import subprocess
+import sys
 import tempfile
 import unittest
+import unittest.mock
 
 import torch
 
@@ -25,6 +29,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.testing._internal.common_cuda import (
     IS_SM12X,
     IS_SM10X,
+    IS_SM89,
     IS_SM90,
     _get_torch_cuda_version,
     _get_torch_rocm_version,
@@ -39,8 +44,6 @@ from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_MX_GEMM,
     PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM,
     SM100OrLater,
-    SM89OrLater,
-    SM90OrLater,
     with_tf32_off,
 )
 from torch.testing._internal.common_device_type import (
@@ -79,9 +82,10 @@ from torch.testing._internal.common_utils import (
     TEST_CUDA,
     HardwareClassification,
     TestCase,
+    xfailIfNoAcceleratorTriton,
 )
 from torch.testing._internal.common_quantized import (
-    _bfloat16_to_float4_e2m1fn_x2,
+    _float32_to_float4_e2m1fn_x2,
     _floatx_unpacked_to_f32,
     ceil_div, to_blocked,
     to_mx_swizzled_gfx1250,
@@ -105,9 +109,21 @@ f8_msg = "FP8 is only supported on H100+, SM 8.9 and MI300+, XPU and CPU devices
 f8_grouped_msg = "FP8 grouped is only supported on SM90 and MI300/MI350 devices"
 mx_skip_msg = "MX gemm is only supported on CUDA capability 10.0+"
 mxfp8_grouped_mm_skip_msg = "MXFP8 grouped GEMM is only supported when PyTorch is built with USE_MSLK=1 on SM100+"
+# Keeps cuBLASLt tests on ATen where a CuTeDSL override would also accept the inputs.
+disable_grouped_mm_overrides = torch.backends.python_native.operations_disabled(
+    "_scaled_grouped_mm_v2", "_scaled_grouped_mm_v2.out"
+)
 cublaslt_fp32_block_skip_msg = "cuBLASLt grouped FP32 block scaling requires SM90 and CUDA 13.4+"
 cublaslt_grouped_mm_skip_msg = "cuBLASLt scaled grouped GEMM requires SM9.x/SM10.x/SM11.x with CUDA 13.4+"
+deepseek_grouped_skip_msg = "the CuTeDSL DeepSeek grouped GEMM requires SM90"
 cublaslt_mnk4_skip_msg = "cuBLASLt MNxK4 requires SM10.x/SM11.x with CUDA 13.4+ and cuBLASLt 13.8.1+"
+
+
+DEEPSEEK_RECIPE_PAIRS = [
+    (ScalingType.BlockWise1x128, ScalingType.BlockWise1x128),
+    (ScalingType.BlockWise1x128, ScalingType.BlockWise128x128),
+    (ScalingType.BlockWise128x128, ScalingType.BlockWise1x128),
+]
 
 
 def xfailIfNoFP8(fn):
@@ -595,7 +611,7 @@ def data_to_mx_scale(x, block_size, recipe):
 def data_to_nvfp4_with_global_scale(x, block_size):
     # Simple (slow) reference implementation of NVFP4 two-level-scaling
     orig_shape = x.shape
-    x = x.reshape(-1, block_size)
+    x = x.float().reshape(-1, block_size)
 
     # Per-block-amax
     block_max = torch.amax(torch.abs(x), 1) + 1e-12
@@ -618,34 +634,15 @@ def data_to_nvfp4_with_global_scale(x, block_size):
     S_enc_b = S_enc / S_dec_b_e4m3.float()
 
     # scale & reshape input, reshape scales
-    x = (S_enc_b.unsqueeze(1) * x).bfloat16().reshape(orig_shape)
+    x = (S_enc_b.unsqueeze(1) * x).reshape(orig_shape)
     S_dec_b_e4m3 = S_dec_b_e4m3.reshape(orig_shape[0], -1)
 
     # cast input
-    x_fp4 = _bfloat16_to_float4_e2m1fn_x2(x)
+    x_fp4 = _float32_to_float4_e2m1fn_x2(x)
 
     # fp4x2, fp8_e4m3, float respectively
     return x_fp4, S_dec_b_e4m3, S_dec.float()
 
-
-def unpack_uint4(uint8_data) -> torch.Tensor:
-    # Take a packed uint8 tensor (i.e. nvfp4) and unpack into
-    # a tensor twice as wide. Useful for dequant operations.
-    shape = list(uint8_data.shape)
-    # 2x packed elements -> single non-packed => adjust shape
-    shape[-1] *= 2
-    out = torch.empty(
-        *shape,
-        device=uint8_data.device,
-        dtype=torch.uint8
-    ).view(-1)
-
-    uint8_data_as_uint8 = uint8_data.view(torch.uint8).view(-1)
-
-    out[1::2] = uint8_data_as_uint8[:] >> 4
-    out[::2] = uint8_data_as_uint8 & 15
-
-    return out.view(shape)
 
 def _convert_to_nvfp4_with_hp_ref(t):
     # Convert a tensor to nvfp4, returning:
@@ -657,30 +654,17 @@ def _convert_to_nvfp4_with_hp_ref(t):
         t,
         16,
     )
-    t_hp = from_blocked_format(
-        _floatx_unpacked_to_f32(
-            unpack_uint4(t_lp),
-            FP4_EBITS,
-            FP4_MBITS),
-        t_scale,
-        blocksize=16) * t_global_scale
+    t_hp = from_blocked_format(t_lp, t_scale, blocksize=16) * t_global_scale
 
     return t_hp, t_lp, t_scale, t_global_scale
 
 def _convert_to_mxfp4_with_hp_ref(t):
-    # Convert a tensor to mxfp8, returning:
+    # Convert a tensor to mxfp4, returning:
     #   t_hp : reconstructed bf16 version of t_lp
-    #   t_lp : fp8_e4m3 tensor
+    #   t_lp : fp4 tensor (2x elements packed into uint8)
     #   t_scale: fp8_e8m0 block-wise scaling factors (non-swizzled)
     t_scale, t_lp = to_mxfp(t, format="mxfp4")
-    t_hp = from_blocked_format(
-        _floatx_unpacked_to_f32(
-            unpack_uint4(t_lp),
-            FP4_EBITS,
-            FP4_MBITS),
-        t_scale,
-        blocksize=32
-    )
+    t_hp = from_blocked_format(t_lp, t_scale, blocksize=32)
 
     return t_hp, t_lp, t_scale
 
@@ -844,6 +828,33 @@ def make_grouped_gemm_inputs(
     return a, b_t, offs, out_cat, a_groups, b_groups
 
 
+def make_deepseek_grouped_inputs(op, recipe_a, recipe_b, group_m, group_n, group_k, device):
+    """Random operands with scales in the layout scaled_grouped_mm documents, and the expected output."""
+    hp_a, hp_b = [], []
+
+    def make(recipe, hp_groups):
+        block = 1 if recipe == ScalingType.BlockWise1x128 else 128
+
+        def make_group(group, outer, k):
+            value = torch.randn(outer, k, device=device).to(e4m3_type)
+            scale = torch.rand(ceil_div(outer, block), ceil_div(k, 128), device=device) + 0.5
+            expanded = scale.repeat_interleave(block, 0)[:outer].repeat_interleave(128, 1)[:, :k]
+            hp_groups.append(value.float() * expanded)
+            if block == 1:
+                return value, scale.t().reshape(-1)
+            return value, _pad_128x128_scales(scale)[0].reshape(-1)
+
+        return make_group
+
+    (a, scale_a), (b_t, scale_b), offs, out_cat, _, _ = make_grouped_gemm_inputs(
+        op, group_m, group_n, group_k, make(recipe_a, hp_a), make(recipe_b, hp_b), device
+    )
+    expected = combine_grouped_gemm_values(
+        [(x @ y.t()).to(torch.bfloat16) for x, y in zip(hp_a, hp_b)], out_cat
+    )
+    return a, b_t.transpose(-2, -1), scale_a, scale_b, offs, expected
+
+
 class _TestFP8MatmulMixin:
 
     def assert_scaled_addmm_inplace(self, input, expected, args, **kwargs):
@@ -889,6 +900,21 @@ class _TestFP8MatmulMixin:
 class TestFP8MatmulGeneric(TestCase):
 
     hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("total_m,n,group_count,layout,expected", [
+        (128, 128, 1, None, (64, 64, 1)),
+        (384, 256, 2, None, (64, 64, 1)),
+        (1024, 2048, 1, None, (128, 128, 1)),
+        (4, 2048, 1, None, (64, 64, 2)),
+        (32768, 256, 1, None, (128, 128, 2)),
+        (128, 2176, 2, "jagged_n", (64, 128, 1)),
+    ])
+    def test_scaled_grouped_mm_deepseek_config(self, total_m, n, group_count, layout, expected):
+        from torch._native.ops.scaled_grouped_mm.hopper_config import select_kernel_config
+
+        kwargs = {layout: True} if layout else {}
+        config = select_kernel_config(total_m, n, group_count, num_sms=132, **kwargs)
+        self.assertEqual((config.tile_m, config.tile_n, config.cluster_n), expected)
 
     def test_pack_uint4(self):
         """
@@ -1198,8 +1224,10 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @unittest.skipIf(not PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM, mxfp8_grouped_mm_skip_msg)
     @parametrize("G", [1, 4, 16])
     @parametrize("M", [2048, 2049])
-    @parametrize("N", [8192])
-    @parametrize("K", [16640])
+    # Smaller on MPS: each threadgroup loops over all of K, and long-running threadgroups get the command buffer
+    # aborted by the macOS GPU watchdog on shared CI runners
+    @parametrize("N", [1024 if torch.backends.mps.is_available() else 8192])
+    @parametrize("K", [2080 if torch.backends.mps.is_available() else 16640])
     @parametrize("format", ["mxfp8"] + (["nvfp4", "mxfp4"] if torch.version.cuda else ["nvfp4"] if torch.backends.mps.is_available() else []))
     @parametrize("use_out", [False, True])
     def test_mxfp8_nvfp4_scaled_grouped_mm_2d_2d(self, G, M, N, K, format, use_out, device):
@@ -1279,9 +1307,10 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @unittest.skipIf(not PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM, mxfp8_grouped_mm_skip_msg)
     @parametrize("G", [1, 4, 16])
     # The decode-sized M, with no more rows than groups, takes the MPS few rows kernels
-    @parametrize("M", [16640, subtest(16, decorators=[onlyMPS])])
-    @parametrize("N", [8192])
-    @parametrize("K", [4096])
+    @parametrize("M", [2080 if torch.backends.mps.is_available() else 16640, subtest(16, decorators=[onlyMPS])])
+    # Smaller on MPS to stay clear of the macOS GPU watchdog, see test_mxfp8_nvfp4_scaled_grouped_mm_2d_2d
+    @parametrize("N", [1024 if torch.backends.mps.is_available() else 8192])
+    @parametrize("K", [1024 if torch.backends.mps.is_available() else 4096])
     @parametrize("format", ["mxfp8"] + (["nvfp4", "mxfp4"] if torch.version.cuda or torch.version.xpu else ["nvfp4"] if torch.backends.mps.is_available() else []))
     @parametrize("use_out", [False, True])
     def test_mxfp8_scaled_grouped_mm_2d_3d(self, G, M, N, K, format, use_out, device):
@@ -1774,6 +1803,10 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
     @parametrize("two_level", [False, True])
     @parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float32])
+    @decorateIf(
+        xfailIfNoAcceleratorTriton,
+        lambda p: p['two_level'] and p['output_dtype'] == torch.bfloat16 and 'mps' not in p['device'],
+    )
     def test_scaled_addmm_nvfp4(self, device, two_level, output_dtype):
         m = n = k = 128
         alpha, beta = 4.0, -0.5
@@ -1781,8 +1814,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         input_before = input.clone()
         mat1_ref = torch.eye(m, k, device=device, dtype=torch.bfloat16)
         mat2_ref = torch.eye(n, k, device=device, dtype=torch.bfloat16)
-        mat1 = _bfloat16_to_float4_e2m1fn_x2(mat1_ref)
-        mat2 = _bfloat16_to_float4_e2m1fn_x2(mat2_ref).t()
+        mat1 = _float32_to_float4_e2m1fn_x2(mat1_ref.float())
+        mat2 = _float32_to_float4_e2m1fn_x2(mat2_ref.float()).t()
         swizzle = mx_swizzle_for(device, mat1.dtype)
         scale_a = torch.ones(m, k // 16, device=device, dtype=torch.float8_e4m3fn)
         scale_b = torch.ones(n, k // 16, device=device, dtype=torch.float8_e4m3fn)
@@ -1854,6 +1887,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @skipMPS
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @xfailIfNoAcceleratorTriton
     def test_scaled_addmm_fullgraph(self, device):
         from torch._inductor.utils import run_and_get_code
 
@@ -2029,7 +2063,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         self.assertEqual(out_fp8, out_fp8_s)
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or (IS_WINDOWS and not torch.version.hip), f8_msg)
-    @skipCUDAIf(not SM89OrLater, "rowwise implementation is currently sm89-sm100 specific")
     @parametrize("use_fast_accum", [True, False])
     def test_float8_rowwise_scaling_sanity(self, device, use_fast_accum: bool) -> None:
 
@@ -2165,7 +2198,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 e5m2()
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or (IS_WINDOWS and not torch.version.hip), f8_msg)
-    @skipCUDAIf(not SM89OrLater, "rowwise implementation is currently sm89-sm100 specific")
     @parametrize("base_dtype", [torch.bfloat16, torch.float16, torch.float32])
     @parametrize("shapes", [
         (128, 512, 256),
@@ -2250,7 +2282,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         test()
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or (IS_WINDOWS and not torch.version.hip), f8_msg)
-    @skipCUDAIf(not SM89OrLater, "rowwise implementation is currently sm89-sm100 specific")
     @parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float32])
     @parametrize("wrap_v2", [True, False])
     @with_tf32_off
@@ -2661,6 +2692,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("which_dim_zero", [0, 1, 2])
     @parametrize("use_torch_compile", [False, True])
+    @decorateIf(xfailIfNoAcceleratorTriton, lambda p: p['use_torch_compile'] and 'mps' not in p['device'])
     def test_zero_dim_tensorwise(self, which_dim_zero, use_torch_compile, device) -> None:
         x_dtype, y_dtype = e4m3_type, e4m3_type
         out_dtype = torch.bfloat16
@@ -2885,8 +2917,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
             else:  # nvfp4 # mxfp4
-                A = _bfloat16_to_float4_e2m1fn_x2(A_ref)
-                B = _bfloat16_to_float4_e2m1fn_x2(B_ref)
+                A = _float32_to_float4_e2m1fn_x2(A_ref.float())
+                B = _float32_to_float4_e2m1fn_x2(B_ref.float())
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
 
@@ -2900,8 +2932,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
             else:  # nvfp4 # mxfp4
-                A = _bfloat16_to_float4_e2m1fn_x2(A_ref)
-                B = _bfloat16_to_float4_e2m1fn_x2(B_ref)
+                A = _float32_to_float4_e2m1fn_x2(A_ref.float())
+                B = _float32_to_float4_e2m1fn_x2(B_ref.float())
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
 
@@ -2916,8 +2948,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
             else:  # nvfp4 # mxfp4
-                A = _bfloat16_to_float4_e2m1fn_x2(A_ref)
-                B = _bfloat16_to_float4_e2m1fn_x2(B_ref)
+                A = _float32_to_float4_e2m1fn_x2(A_ref.float())
+                B = _float32_to_float4_e2m1fn_x2(B_ref.float())
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
 
@@ -2932,8 +2964,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
             else:  # nvfp4 # mxfp4
-                A = _bfloat16_to_float4_e2m1fn_x2(A_ref)
-                B = _bfloat16_to_float4_e2m1fn_x2(B_ref)
+                A = _float32_to_float4_e2m1fn_x2(A_ref.float())
+                B = _float32_to_float4_e2m1fn_x2(B_ref.float())
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
 
@@ -2950,8 +2982,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 A[1][0:BLOCK_SIZE] = 2
                 A_scale[1][0] = 2
             else:  # nvfp4 # mxfp4
-                A = _bfloat16_to_float4_e2m1fn_x2(A_ref)
-                B = _bfloat16_to_float4_e2m1fn_x2(B_ref)
+                A = _float32_to_float4_e2m1fn_x2(A_ref.float())
+                B = _float32_to_float4_e2m1fn_x2(B_ref.float())
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
                 A_ref[1][0:BLOCK_SIZE] = 4
@@ -2971,8 +3003,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 B[1][0:BLOCK_SIZE] = 2
                 B_scale[1][0] = 2
             else:  # nvfp4 # mxfp4
-                A = _bfloat16_to_float4_e2m1fn_x2(A_ref)
-                B = _bfloat16_to_float4_e2m1fn_x2(B_ref)
+                A = _float32_to_float4_e2m1fn_x2(A_ref.float())
+                B = _float32_to_float4_e2m1fn_x2(B_ref.float())
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
                 B_ref[1][0:BLOCK_SIZE] = 4
@@ -3007,8 +3039,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                     FP4_EBITS,
                     FP4_MBITS
                 ).bfloat16()
-                A = _bfloat16_to_float4_e2m1fn_x2(A_ref)
-                B = _bfloat16_to_float4_e2m1fn_x2(B_ref)
+                A = _float32_to_float4_e2m1fn_x2(A_ref.float())
+                B = _float32_to_float4_e2m1fn_x2(B_ref.float())
                 A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
                 B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
 
@@ -3040,12 +3072,12 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 max_val = FP4_MAX_VAL
                 min_val = -1 * max_val
 
-                A = (A_ref.reshape(-1, BLOCK_SIZE) / A_scale.reshape(M * ceil_div(K, BLOCK_SIZE), 1).bfloat16()).reshape(M, K)
+                A = (A_ref.reshape(-1, BLOCK_SIZE) / A_scale.reshape(M * ceil_div(K, BLOCK_SIZE), 1).float()).reshape(M, K)
                 A = A.clamp(min=min_val, max=max_val)
-                A = _bfloat16_to_float4_e2m1fn_x2(A)
-                B = (B_ref.reshape(-1, BLOCK_SIZE) / B_scale.reshape(N * ceil_div(K, BLOCK_SIZE), 1).bfloat16()).reshape(N, K)
+                A = _float32_to_float4_e2m1fn_x2(A)
+                B = (B_ref.reshape(-1, BLOCK_SIZE) / B_scale.reshape(N * ceil_div(K, BLOCK_SIZE), 1).float()).reshape(N, K)
                 B = B.clamp(min=min_val, max=max_val)
-                B = _bfloat16_to_float4_e2m1fn_x2(B)
+                B = _float32_to_float4_e2m1fn_x2(B)
 
                 approx_match_sqnr_target = 15 if recipe == "mxfp4" else 15.8
 
@@ -3140,8 +3172,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             x_lowp = x.to(e4m3_type)
             y_lowp = y.to(e4m3_type).t()
         else:  # nvfp4 #mxfp4
-            x_lowp = _bfloat16_to_float4_e2m1fn_x2(x.bfloat16())
-            y_lowp = _bfloat16_to_float4_e2m1fn_x2(y.bfloat16()).t()
+            x_lowp = _float32_to_float4_e2m1fn_x2(x)
+            y_lowp = _float32_to_float4_e2m1fn_x2(y).t()
 
         block = (
             ScalingType.BlockWise1x16
@@ -3414,6 +3446,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
+    @decorateIf(xfailIfNoAcceleratorTriton, lambda p: 'mps' not in p['device'])
     def test_blockwise_mxfp8_compile(self, device) -> None:
 
         M, K, N = 128, 128, 128
@@ -3466,6 +3499,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         unittest.skip('MXFP4 is not supported on MPS'),
         lambda p: 'mps' in p['device'] and p['recipe'] == 'mxfp4',
     )
+    @decorateIf(xfailIfNoAcceleratorTriton, lambda p: 'mps' not in p['device'])
     def test_blockwise_nvfp4_mxfp4_compile(self, device, recipe) -> None:
         if recipe == "nvfp4" and torch.version.hip and not rocm_nvfp4_supported():
             raise unittest.SkipTest("nvfp4 on ROCm requires gfx1250 and ROCm 10.0, skipping")
@@ -3481,8 +3515,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         A_ref = torch.eye(M, device=device, dtype=torch.bfloat16)
         B_ref = torch.eye(M, device=device, dtype=torch.bfloat16)
 
-        A = _bfloat16_to_float4_e2m1fn_x2(A_ref)
-        B = _bfloat16_to_float4_e2m1fn_x2(B_ref)
+        A = _float32_to_float4_e2m1fn_x2(A_ref.float())
+        B = _float32_to_float4_e2m1fn_x2(B_ref.float())
 
         A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
         B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=fp4_scaling_dtype)
@@ -3499,7 +3533,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         @torch.compile(backend="inductor")
         def quantize_and_scaled_mm(a):
             return scaled_mm_wrap(
-                _bfloat16_to_float4_e2m1fn_x2(a),
+                _float32_to_float4_e2m1fn_x2(a.float()),
                 B.t(),
                 A_scale,
                 B_scale,
@@ -3537,8 +3571,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             a_ref = torch.ones(m, k, device=device, dtype=torch.bfloat16)
             b_ref = torch.ones(n, k, device=device, dtype=torch.bfloat16)
             if fp4:
-                a = _bfloat16_to_float4_e2m1fn_x2(a_ref)
-                b = _bfloat16_to_float4_e2m1fn_x2(b_ref)
+                a = _float32_to_float4_e2m1fn_x2(a_ref.float())
+                b = _float32_to_float4_e2m1fn_x2(b_ref.float())
             else:
                 a = a_ref.to(mat_dtype)
                 b = b_ref.to(mat_dtype)
@@ -3609,8 +3643,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             if recipe == "mxfp8":
                 q = (ref.reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
                 return q.clamp(-F8E4M3_MAX_VAL, F8E4M3_MAX_VAL).to(torch.float8_e4m3fn)
-            q = (ref.reshape(-1, BLOCK_SIZE) / blocks.bfloat16()).reshape(rows, K)
-            return _bfloat16_to_float4_e2m1fn_x2(q.clamp(-FP4_MAX_VAL, FP4_MAX_VAL))
+            q = (ref.reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
+            return _float32_to_float4_e2m1fn_x2(q.clamp(-FP4_MAX_VAL, FP4_MAX_VAL))
 
         A, B = quantize(A_ref, A_scale, M), quantize(B_ref, B_scale, N)
         C_ref = A_ref @ B_ref.t()
@@ -3731,8 +3765,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             if recipe == "mxfp8":
                 q = (ref.reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
                 return q.clamp(-F8E4M3_MAX_VAL, F8E4M3_MAX_VAL).to(torch.float8_e4m3fn)
-            q = (ref.reshape(-1, BLOCK_SIZE) / blocks.bfloat16()).reshape(rows, K)
-            return _bfloat16_to_float4_e2m1fn_x2(q.clamp(-FP4_MAX_VAL, FP4_MAX_VAL))
+            q = (ref.reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
+            return _float32_to_float4_e2m1fn_x2(q.clamp(-FP4_MAX_VAL, FP4_MAX_VAL))
 
         A, B = quantize(A_ref, A_scale, M), quantize(B_ref, B_scale, N)
         C_ref = A_ref @ B_ref.t()
@@ -3761,6 +3795,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @decorateIf(xfailIfNoAcceleratorTriton, lambda p: 'mps' not in p['device'])
     def test_scaled_mm_v2_fullgraph(self, device) -> None:
         m, n, k = 15, 32, 16
         a = torch.randn(m, k, device=device, dtype=torch.bfloat16).to(e4m3_type)
@@ -3831,655 +3866,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             atol = 3e-3
         self.assertEqual(out, out_emulated, atol=atol, rtol=rtol)
 
-    @onlyAccelerator
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or IS_WINDOWS, f8_msg)
-    @skipCUDAIf(not IS_SM90, "DeepSeek style (1x128, 128x128) grouped scaling requires SM90 (Hopper)")
-    @skipIfNoCuteDSL
-    @parametrize("out_overload", [False, True])
-    @parametrize(
-        "lhs_block,rhs_block,group_sizes,K,N,expected_config",
-        [
-            (1, 1, (128,), 256, 128, (64, 64, 1)),
-            (1, 128, (128,), 256, 128, (64, 64, 1)),
-            (128, 1, (128,), 256, 128, (64, 64, 1)),
-            (1, 1, (128, 256), 384, 256, (64, 64, 1)),
-            (1, 128, (128, 256), 384, 256, (64, 64, 1)),
-            (128, 1, (128, 256), 384, 256, (64, 64, 1)),
-            (1, 1, (1024,), 256, 2048, (128, 128, 1)),
-            (1, 128, (1024,), 256, 2048, (128, 128, 1)),
-            (128, 1, (1024,), 256, 2048, (128, 128, 1)),
-            (1, 1, (4,), 256, 2048, (64, 64, 2)),
-            (1, 128, (4,), 256, 2048, (64, 64, 2)),
-            (1, 1, (132, 128), 256, 144, (64, 64, 1)),
-            (1, 128, (132, 128), 256, 256, (64, 64, 1)),
-            (1, 1, (32768,), 256, 256, (128, 128, 2)),
-            (1, 128, (32768,), 256, 256, (128, 128, 2)),
-        ],
-    )
-    def test_scaled_grouped_mm_deepseek_blockwise_numerics(
-        self,
-        out_overload,
-        lhs_block,
-        rhs_block,
-        group_sizes,
-        K,
-        N,
-        expected_config,
-        device,
-    ):
-        """Covers the three DeepSeek recipes and production kernel variants."""
-        from torch._native.ops.scaled_grouped_mm.hopper_config import (
-            select_kernel_config,
-        )
-
-        self.assertIn("_scaled_grouped_mm_v2", torch.backends.python_native.get_dsl_operations("cutedsl"))
-
-        torch.manual_seed(42)
-        total_m = sum(group_sizes)
-        num_sms = torch.cuda.get_device_properties(device).multi_processor_count
-        config = select_kernel_config(total_m, N, K, len(group_sizes), num_sms)
-        self.assertEqual(
-            (config.tile_m, config.tile_n, config.cluster_n), expected_config
-        )
-        offs = torch.tensor(
-            list(itertools.accumulate(group_sizes)), device=device, dtype=torch.int32
-        )
-        lhs_recipe = ScalingType.BlockWise1x128 if lhs_block == 1 else ScalingType.BlockWise128x128
-        rhs_recipe = ScalingType.BlockWise1x128 if rhs_block == 1 else ScalingType.BlockWise128x128
-
-        a = torch.randn(total_m, K, device=device, dtype=torch.bfloat16)
-        a_fp8, a_scale = tensor_to_scale_block(a, e4m3_type, lhs_block, 128)
-        if lhs_block == 1:
-            a_scale = a_scale.t().contiguous().t()
-        else:
-            a_scale, _ = _pad_128x128_scales(a_scale)
-            a_scale = a_scale.t()
-
-        b_fp8_groups, b_scale_op_groups = [], []
-        out_ref = torch.empty(total_m, N, device=device, dtype=torch.bfloat16)
-        start = 0
-        for end in offs.tolist():
-            b_i = torch.randn(N, K, device=device, dtype=torch.bfloat16)
-            b_fp8_i, b_scale_nat_i = tensor_to_scale_block(b_i, e4m3_type, rhs_block, 128)
-            if rhs_block == 1:
-                b_scale_op_i = b_scale_nat_i.t().contiguous().t()
-                b_scale_ref_i = b_scale_op_i
-            else:
-                b_scale_op_i, _ = _pad_128x128_scales(b_scale_nat_i)
-                b_scale_op_i = b_scale_op_i.t()
-                b_scale_ref_i = b_scale_op_i
-            b_fp8_groups.append(b_fp8_i)
-            b_scale_op_groups.append(b_scale_op_i)
-
-            if lhs_block == 1:
-                a_scale_ref_i = a_scale[start:end, :].t().contiguous().t()
-            else:
-                a_scale_ref_i = a_scale[:, start // 128 : end // 128]
-            out_ref[start:end, :] = scaled_mm_wrap(
-                a_fp8[start:end, :], b_fp8_i.t(),
-                scale_a=a_scale_ref_i, scale_recipe_a=lhs_recipe,
-                scale_b=b_scale_ref_i, scale_recipe_b=rhs_recipe,
-                out_dtype=torch.bfloat16,
-            )
-            start = end
-
-        mat2 = torch.stack(b_fp8_groups, dim=0).transpose(-2, -1)  # [G, K, N]
-        if rhs_block == 1:
-            scale_b = torch.empty_strided(
-                (len(group_sizes), N, K // 128),
-                (N * (K // 128), 1, N),
-                device=device,
-                dtype=torch.float32,
-            )
-        else:
-            l4 = round_up(K // 128, 4)
-            scale_b = torch.empty_strided(
-                (len(group_sizes), l4, N // 128),
-                (l4 * (N // 128), 1, l4),
-                device=device,
-                dtype=torch.float32,
-            )
-        for i, b_scale_op_i in enumerate(b_scale_op_groups):
-            scale_b[i].copy_(b_scale_op_i)
-
-        kwargs = dict(
-            offs=offs, out_dtype=torch.bfloat16,
-        )
-        if out_overload:
-            out = torch.empty(total_m, N, device=device, dtype=torch.bfloat16)
-            actual = scaled_grouped_mm_wrap(
-                a_fp8, mat2, [a_scale], [scale_b],
-                [lhs_recipe], [rhs_recipe], out=out, **kwargs,
-            )
-        else:
-            actual = scaled_grouped_mm_wrap(
-                a_fp8, mat2, a_scale, scale_b,
-                lhs_recipe, rhs_recipe, **kwargs,
-            )
-
-        self.assertEqual(actual, out_ref, atol=6e-1, rtol=7e-2)
-
-    @onlyAccelerator
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or IS_WINDOWS, f8_msg)
-    @skipCUDAIf(not IS_SM90, "DeepSeek style grouped scaling requires SM90 (Hopper)")
-    @skipIfNoCuteDSL
-    @parametrize("out_overload", [False, True])
-    @parametrize(
-        "lhs_block,rhs_block,group_ks,M,N",
-        [
-            (1, 128, (256, 256), 128, 256),
-            (1, 1, (256, 256), 128, 256),
-            (128, 1, (256, 256), 128, 256),
-            (1, 128, (128, 256, 512), 256, 128),
-            (1, 128, (256,), 64, 256),
-            (1, 128, (256, 0, 256), 128, 256),
-            # More tiles than SMs, so a CTA reaches an empty group after a full one.
-            (1, 128, (128, 0, 256, 0, 128, 0, 256, 0), 1024, 1024),
-        ],
-    )
-    def test_scaled_grouped_mm_deepseek_blockwise_2d_2d(
-        self, out_overload, lhs_block, rhs_block, group_ks, M, N, device
-    ):
-        """offs splits K: A is (M, K), B is (K, N), out is (G, M, N)."""
-        self.assertIn("_scaled_grouped_mm_v2", torch.backends.python_native.get_dsl_operations("cutedsl"))
-
-        torch.manual_seed(42)
-        K = sum(group_ks)
-        G = len(group_ks)
-        offs = torch.tensor(
-            list(itertools.accumulate(group_ks)), device=device, dtype=torch.int32
-        )
-        lhs_recipe = ScalingType.BlockWise1x128 if lhs_block == 1 else ScalingType.BlockWise128x128
-        rhs_recipe = ScalingType.BlockWise1x128 if rhs_block == 1 else ScalingType.BlockWise128x128
-
-        a = torch.randn(M, K, device=device, dtype=torch.bfloat16)
-        a_fp8, a_scale_nat = tensor_to_scale_block(a, e4m3_type, lhs_block, 128)
-        b = torch.randn(N, K, device=device, dtype=torch.bfloat16)
-        b_fp8, b_scale_nat = tensor_to_scale_block(b, e4m3_type, rhs_block, 128)
-
-        def _op_layout(nat, block):
-            if block == 1:
-                return nat.t().contiguous().t()
-            # A (1, kb) slice counts as contiguous whatever its strides,
-            # so pad/contiguous can no-op.
-            kb = nat.shape[-1]
-            padded = torch.zeros(
-                nat.shape[0], round_up(kb, 4), device=nat.device, dtype=nat.dtype
-            )
-            padded[:, :kb] = nat
-            return padded.t()
-
-        a_scale = _op_layout(a_scale_nat, lhs_block)
-        scale_b = _op_layout(b_scale_nat, rhs_block)
-        mat2 = b_fp8.t()
-
-        # An empty group contributes no tokens, so its dW slice stays zero.
-        out_ref = torch.zeros(G, M, N, device=device, dtype=torch.bfloat16)
-        start = 0
-        for g, end in enumerate(offs.tolist()):
-            if end == start:
-                continue
-            kb0, kb1 = start // 128, end // 128
-            a_ref = _op_layout(a_scale_nat[:, kb0:kb1], lhs_block)
-            b_ref = _op_layout(b_scale_nat[:, kb0:kb1], rhs_block)
-            out_ref[g] = scaled_mm_wrap(
-                a_fp8[:, start:end], b_fp8[:, start:end].t(),
-                scale_a=a_ref, scale_recipe_a=lhs_recipe,
-                scale_b=b_ref, scale_recipe_b=rhs_recipe,
-                out_dtype=torch.bfloat16,
-            )
-            start = end
-
-        kwargs = {"offs": offs, "out_dtype": torch.bfloat16}
-        if out_overload:
-            padded_n = round_up(N, 8)
-            out = torch.empty_strided(
-                (G, M, N), (M * padded_n, padded_n, 1),
-                device=device, dtype=torch.bfloat16,
-            ).fill_(float("nan"))
-            actual = scaled_grouped_mm_wrap(
-                a_fp8, mat2, [a_scale], [scale_b],
-                [lhs_recipe], [rhs_recipe], out=out, **kwargs,
-            )
-        else:
-            actual = scaled_grouped_mm_wrap(
-                a_fp8, mat2, a_scale, scale_b,
-                lhs_recipe, rhs_recipe, **kwargs,
-            )
-
-        self.assertEqual(actual, out_ref, atol=6e-1, rtol=7e-2)
-
-    @onlyAccelerator
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or IS_WINDOWS, f8_msg)
-    @skipCUDAIf(not IS_SM90, "DeepSeek style grouped scaling requires SM90 (Hopper)")
-    @skipIfNoCuteDSL
-    @parametrize("out_overload", [False, True])
-    @parametrize(
-        "lhs_block,rhs_block,B,M,N,K",
-        [
-            (1, 128, 2, 128, 256, 256),
-            (1, 1, 2, 128, 256, 256),
-            (128, 1, 2, 128, 256, 256),
-            (1, 128, 5, 256, 128, 512),
-            (1, 128, 1, 64, 256, 256),
-        ],
-    )
-    def test_scaled_grouped_mm_deepseek_blockwise_3d_3d(
-        self, out_overload, lhs_block, rhs_block, B, M, N, K, device
-    ):
-        """No offs: A is (B, M, K), B is (B, K, N), out is (B, M, N)."""
-        self.assertIn("_scaled_grouped_mm_v2", torch.backends.python_native.get_dsl_operations("cutedsl"))
-
-        torch.manual_seed(42)
-        lhs_recipe = ScalingType.BlockWise1x128 if lhs_block == 1 else ScalingType.BlockWise128x128
-        rhs_recipe = ScalingType.BlockWise1x128 if rhs_block == 1 else ScalingType.BlockWise128x128
-
-        def _op_layout(nat, block):
-            if block == 1:
-                return nat.t().contiguous().t()
-            kb = nat.shape[-1]
-            padded = torch.zeros(
-                nat.shape[0], round_up(kb, 4), device=nat.device, dtype=nat.dtype
-            )
-            padded[:, :kb] = nat
-            return padded.t()
-
-        def _stack_op(scales):
-            # Each op-layout scale is (d0, d1) with strides (1, d0); the batched
-            # form keeps that per batch, which torch.stack would not.
-            d0, d1 = scales[0].shape
-            out = torch.empty_strided(
-                (len(scales), d0, d1), (d0 * d1, 1, d0),
-                device=scales[0].device, dtype=scales[0].dtype,
-            )
-            for i, sc in enumerate(scales):
-                out[i].copy_(sc)
-            return out
-
-        a_fp8_l, a_scale_l, b_fp8_l, b_scale_l = [], [], [], []
-        out_ref = torch.empty(B, M, N, device=device, dtype=torch.bfloat16)
-        for i in range(B):
-            a = torch.randn(M, K, device=device, dtype=torch.bfloat16)
-            a_fp8_i, a_q = tensor_to_scale_block(a, e4m3_type, lhs_block, 128)
-            a_s = _op_layout(a_q, lhs_block)
-            b = torch.randn(N, K, device=device, dtype=torch.bfloat16)
-            b_fp8_i, b_q = tensor_to_scale_block(b, e4m3_type, rhs_block, 128)
-            b_s = _op_layout(b_q, rhs_block)
-            out_ref[i] = scaled_mm_wrap(
-                a_fp8_i, b_fp8_i.t(),
-                scale_a=a_s, scale_recipe_a=lhs_recipe,
-                scale_b=b_s, scale_recipe_b=rhs_recipe,
-                out_dtype=torch.bfloat16,
-            )
-            a_fp8_l.append(a_fp8_i)
-            a_scale_l.append(a_s)
-            b_fp8_l.append(b_fp8_i)
-            b_scale_l.append(b_s)
-
-        mat_a = torch.stack(a_fp8_l, dim=0)
-        mat2 = torch.stack(b_fp8_l, dim=0).transpose(-2, -1)
-        a_scale = _stack_op(a_scale_l)
-        scale_b = _stack_op(b_scale_l)
-
-        kwargs = {"out_dtype": torch.bfloat16}
-        if out_overload:
-            padded_n = round_up(N, 8)
-            out = torch.empty_strided(
-                (B, M, N), (M * padded_n, padded_n, 1),
-                device=device, dtype=torch.bfloat16,
-            )
-            actual = scaled_grouped_mm_wrap(
-                mat_a, mat2, [a_scale], [scale_b],
-                [lhs_recipe], [rhs_recipe], out=out, **kwargs,
-            )
-        else:
-            actual = scaled_grouped_mm_wrap(
-                mat_a, mat2, a_scale, scale_b,
-                lhs_recipe, rhs_recipe, **kwargs,
-            )
-
-        self.assertEqual(actual, out_ref, atol=6e-1, rtol=7e-2)
-
-    @onlyAccelerator
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or IS_WINDOWS, f8_msg)
-    @skipCUDAIf(not IS_SM90, "DeepSeek style grouped scaling requires SM90 (Hopper)")
-    @skipIfNoCuteDSL
-    @parametrize("out_overload", [False, True])
-    @parametrize(
-        "lhs_block,rhs_block,G,M,N,K",
-        [
-            (1, 128, 2, 128, 256, 256),
-            (1, 1, 2, 128, 256, 256),
-            (128, 1, 2, 128, 256, 256),
-            (1, 1, 3, 256, 384, 512),
-            (1, 128, 1, 64, 256, 256),
-        ],
-    )
-    def test_scaled_grouped_mm_deepseek_blockwise_3d_2d(
-        self, out_overload, lhs_block, rhs_block, G, M, N, K, device
-    ):
-        """offs splits N: A is (G, M, K), B is (K, N), out is (M, N)."""
-        self.assertIn("_scaled_grouped_mm_v2", torch.backends.python_native.get_dsl_operations("cutedsl"))
-
-        torch.manual_seed(42)
-        lhs_recipe = ScalingType.BlockWise1x128 if lhs_block == 1 else ScalingType.BlockWise128x128
-        rhs_recipe = ScalingType.BlockWise1x128 if rhs_block == 1 else ScalingType.BlockWise128x128
-
-        def _op_layout(nat, block):
-            if block == 1:
-                return nat.t().contiguous().t()
-            kb = nat.shape[-1]
-            padded = torch.zeros(
-                nat.shape[0], round_up(kb, 4), device=nat.device, dtype=nat.dtype
-            )
-            padded[:, :kb] = nat
-            return padded.t()
-
-        def _stack_op(scales):
-            d0, d1 = scales[0].shape
-            out = torch.empty_strided(
-                (len(scales), d0, d1), (d0 * d1, 1, d0),
-                device=scales[0].device, dtype=scales[0].dtype,
-            )
-            for i, sc in enumerate(scales):
-                out[i].copy_(sc)
-            return out
-
-        # Column counts per group: 128-aligned so either B recipe is expressible.
-        cols = [N // G] * G
-        cols[-1] += N - sum(cols)
-        cols = [round_up(c, 128) for c in cols[:-1]]
-        cols.append(N - sum(cols))
-        self.assertTrue(all(c > 0 for c in cols), f"bad split {cols} for N={N}")
-        offs = torch.tensor(
-            list(itertools.accumulate(cols)), device=device, dtype=torch.int32
-        )
-
-        b = torch.randn(N, K, device=device, dtype=torch.bfloat16)
-        b_fp8, b_q = tensor_to_scale_block(b, e4m3_type, rhs_block, 128)
-        scale_b = _op_layout(b_q, rhs_block)
-
-        a_fp8_l, a_scale_l = [], []
-        out_ref = torch.empty(M, N, device=device, dtype=torch.bfloat16)
-        start = 0
-        for i, end in enumerate(itertools.accumulate(cols)):
-            a = torch.randn(M, K, device=device, dtype=torch.bfloat16)
-            a_fp8_i, a_q = tensor_to_scale_block(a, e4m3_type, lhs_block, 128)
-            a_s = _op_layout(a_q, lhs_block)
-            rows = slice(start, end) if rhs_block == 1 else slice(start // 128, end // 128)
-            out_ref[:, start:end] = scaled_mm_wrap(
-                a_fp8_i, b_fp8[start:end].t(),
-                scale_a=a_s, scale_recipe_a=lhs_recipe,
-                scale_b=_op_layout(b_q[rows], rhs_block),
-                scale_recipe_b=rhs_recipe,
-                out_dtype=torch.bfloat16,
-            )
-            a_fp8_l.append(a_fp8_i)
-            a_scale_l.append(a_s)
-            start = end
-
-        mat_a = torch.stack(a_fp8_l, dim=0)
-        mat2 = b_fp8.t()
-        a_scale = _stack_op(a_scale_l)
-
-        kwargs = {"out_dtype": torch.bfloat16, "offs": offs}
-        if out_overload:
-            padded_n = round_up(N, 8)
-            out = torch.empty_strided(
-                (M, N), (padded_n, 1), device=device, dtype=torch.bfloat16
-            )
-            actual = scaled_grouped_mm_wrap(
-                mat_a, mat2, [a_scale], [scale_b],
-                [lhs_recipe], [rhs_recipe], out=out, **kwargs,
-            )
-        else:
-            actual = scaled_grouped_mm_wrap(
-                mat_a, mat2, a_scale, scale_b,
-                lhs_recipe, rhs_recipe, **kwargs,
-            )
-
-        self.assertEqual(actual, out_ref, atol=6e-1, rtol=7e-2)
-
-    @onlyAccelerator
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or IS_WINDOWS, f8_msg)
-    @skipCUDAIf(not IS_SM90, "DeepSeek style grouped scaling requires SM90 (Hopper)")
-    @skipIfNoCuteDSL
-    def test_scaled_grouped_mm_deepseek_3d_2d_input_at_mapping_end(self, device):
-        # 1088-column groups leave each group's last 128-wide B tile half empty, so its
-        # second 64-row TMA piece is fully out of bounds, for the last group past B
-        # itself. The driver sets TMA descriptor bit 21 for B, and it survives
-        # tensormap.replace; on Blackwell that makes such pieces read memory.
-        from torch._native.ops.scaled_grouped_mm.hopper_config import select_kernel_config
-
-        self.assertIn("_scaled_grouped_mm_v2", torch.backends.python_native.get_dsl_operations("cutedsl"))
-        torch.manual_seed(42)
-        G, M, K, cols = 2, 128, 256, 1088
-        N = G * cols
-        num_sms = torch.cuda.get_device_properties(device).multi_processor_count
-        config = select_kernel_config(total_m=M, n=N, k=K, group_count=G, num_sms=num_sms, jagged_n=True)
-        self.assertEqual(config.tile_n, 128)
-
-        recipe = ScalingType.BlockWise1x128
-        a_fp8_l = []
-        a_scale = torch.empty_strided((G, M, K // 128), (M * (K // 128), 1, M), device=device, dtype=torch.float32)
-        for g in range(G):
-            a_fp8_g, a_q = tensor_to_scale_block(torch.randn(M, K, device=device, dtype=torch.bfloat16), e4m3_type, 1, 128)
-            a_fp8_l.append(a_fp8_g)
-            a_scale[g].copy_(a_q)
-        mat_a = torch.stack(a_fp8_l)
-        b_fp8, b_q = tensor_to_scale_block(torch.randn(N, K, device=device, dtype=torch.bfloat16), e4m3_type, 1, 128)
-        scale_b = b_q.t().contiguous().t()
-        offs = torch.tensor([cols * (g + 1) for g in range(G)], device=device, dtype=torch.int32)
-
-        def run(b):
-            return scaled_grouped_mm_wrap(
-                mat_a, b.t(), a_scale, scale_b, recipe, recipe, offs=offs, out_dtype=torch.bfloat16
-            )
-
-        expected = run(b_fp8)
-        guarded, release = _copy_to_end_of_device_mapping(b_fp8)
-        self.addCleanup(release)
-        self.assertEqual(run(guarded), expected, atol=0, rtol=0)
-
-    @onlyAccelerator
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or IS_WINDOWS, f8_msg)
-    @skipCUDAIf(not IS_SM90, "DeepSeek grouped eligibility requires SM90")
-    @skipIfNoCuteDSL
-    def test_scaled_grouped_mm_deepseek_eligibility(self, device):
-        from torch._native.ops.scaled_grouped_mm.cutedsl_impl import _cond, _out_cond
-
-        M, K, N, G = 128, 256, 128, 1
-        a = torch.empty((M, K), device=device, dtype=e4m3_type)
-        b = torch.empty_strided(
-            (G, K, N), (K * N, 1, K), device=device, dtype=e4m3_type
-        )
-        scale_a = torch.empty_strided(
-            (M, K // 128), (1, M), device=device, dtype=torch.float32
-        )
-        scale_b = torch.empty_strided(
-            (G, N, K // 128),
-            (N * (K // 128), 1, N),
-            device=device,
-            dtype=torch.float32,
-        )
-        offs = torch.tensor([M], device=device, dtype=torch.int32)
-        recipe = ScalingType.BlockWise1x128.value
-        swizzle = SwizzleType.NO_SWIZZLE.value
-
-        def eligible(a=a, b=b, scale_a=scale_a, scale_b=scale_b, offs=offs):
-            return _cond(
-                a,
-                b,
-                [scale_a],
-                [recipe],
-                [swizzle],
-                [scale_b],
-                [recipe],
-                [swizzle],
-                offs=offs,
-                out_dtype=torch.bfloat16,
-            )
-
-        def misaligned_like(t):
-            storage = torch.empty(
-                t.numel() + 16, device=t.device, dtype=t.dtype
-            )
-            return storage.as_strided(t.shape, t.stride(), storage_offset=1)
-
-        self.assertTrue(eligible())
-        self.assertFalse(eligible(a=misaligned_like(a)))
-        self.assertFalse(eligible(b=misaligned_like(b)))
-        self.assertFalse(eligible(scale_a=misaligned_like(scale_a)))
-        self.assertFalse(eligible(scale_b=misaligned_like(scale_b)))
-        self.assertFalse(eligible(offs=torch.tensor([M], dtype=torch.int32)))
-        strided_offs = torch.tensor([M, 0], device=device, dtype=torch.int32)[::2]
-        self.assertFalse(eligible(offs=strided_offs))
-        self.assertFalse(
-            eligible(a=a[:, :0], b=b[:, :0], scale_a=scale_a[:, :0], scale_b=scale_b[:, :, :0])
-        )
-
-        out = torch.empty((M, N), device=device, dtype=torch.bfloat16)
-        self.assertTrue(
-            _out_cond(
-                a,
-                b,
-                [scale_a],
-                [recipe],
-                [swizzle],
-                [scale_b],
-                [recipe],
-                [swizzle],
-                offs=offs,
-                out_dtype=torch.bfloat16,
-                out=out,
-            )
-        )
-        self.assertFalse(
-            _out_cond(
-                a,
-                b,
-                [scale_a],
-                [recipe],
-                [swizzle],
-                [scale_b],
-                [recipe],
-                [swizzle],
-                offs=offs,
-                out_dtype=torch.bfloat16,
-                out=misaligned_like(out),
-            )
-        )
-
-    @onlyAccelerator
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or IS_WINDOWS, f8_msg)
-    @skipCUDAIf(not IS_SM90, "DeepSeek grouped metadata requires SM90")
-    @skipIfNoCuteDSL
-    @parametrize("lhs_block", [1, 128])
-    @parametrize(
-        "tile_m,tile_n", [(64, 64), (64, 128), (128, 64), (128, 128)]
-    )
-    def test_scaled_grouped_mm_deepseek_group_metadata(
-        self, lhs_block, tile_m, tile_n, device
-    ):
-        from torch._native.ops.scaled_grouped_mm.hopper_config import (
-            HopperDeepSeekConfig,
-        )
-        from torch._native.ops.scaled_grouped_mm.group_meta import (
-            build_group_metadata,
-        )
-
-        group_sizes = (128, 256, 384)
-        total_m, K, N = sum(group_sizes), 256, 256
-        G = len(group_sizes)
-        offs = torch.tensor(
-            list(itertools.accumulate(group_sizes)), device=device, dtype=torch.int32
-        )
-        a = torch.empty((total_m, K), device=device, dtype=e4m3_type)
-        b = torch.empty_strided(
-            (G, K, N), (K * N, 1, K), device=device, dtype=e4m3_type
-        )
-        out = torch.empty_strided(
-            (total_m, N),
-            (round_up(N, 8), 1),
-            device=device,
-            dtype=torch.bfloat16,
-        )
-        if lhs_block == 1:
-            recipe_a = ScalingType.BlockWise1x128.value
-            scale_a = torch.empty_strided(
-                (total_m, K // 128), (1, total_m), device=device
-            )
-        else:
-            recipe_a = ScalingType.BlockWise128x128.value
-            scale_a = torch.empty_strided(
-                (round_up(K // 128, 4), total_m // 128),
-                (1, round_up(K // 128, 4)),
-                device=device,
-            )
-        scale_b = torch.empty_strided(
-            (G, N, K // 128), (N * (K // 128), 1, N), device=device
-        )
-
-        config = HopperDeepSeekConfig(tile_m, tile_n, 1, 1)
-        metadata = build_group_metadata(
-            a, b, scale_a, scale_b, recipe_a, offs, out, config=config
-        )
-        mnkl, ptrs_abc, ptrs_scale, tile_offsets, total_tiles = metadata
-        starts = torch.tensor(
-            (0, *offs[:-1].tolist()), device=device, dtype=torch.int64
-        )
-        sizes = torch.tensor(group_sizes, device=device, dtype=torch.int32)
-        expected_mnkl = torch.stack(
-            (
-                sizes,
-                torch.full((G,), N, device=device, dtype=torch.int32),
-                torch.full((G,), K, device=device, dtype=torch.int32),
-                torch.ones((G,), device=device, dtype=torch.int32),
-            ),
-            dim=1,
-        )
-        self.assertEqual(mnkl, expected_mnkl)
-
-        elem_ab, elem_c = a.element_size(), out.element_size()
-        expected_abc = torch.stack(
-            (
-                a.data_ptr() + starts * a.stride(0) * elem_ab,
-                b.data_ptr()
-                + torch.arange(G, device=device) * b.stride(0) * elem_ab,
-                out.data_ptr() + starts * out.stride(0) * elem_c,
-            ),
-            dim=1,
-        )
-        self.assertEqual(ptrs_abc, expected_abc)
-
-        elem_scale = scale_a.element_size()
-        if lhs_block == 1:
-            scale_a_starts = starts * scale_a.stride(0)
-        else:
-            scale_a_starts = (starts // 128) * scale_a.stride(1)
-        expected_scale = torch.stack(
-            (
-                scale_a.data_ptr() + scale_a_starts * elem_scale,
-                scale_b.data_ptr()
-                + torch.arange(G, device=device) * scale_b.stride(0) * elem_scale,
-            ),
-            dim=1,
-        )
-        self.assertEqual(ptrs_scale, expected_scale)
-        expected_offsets = [0]
-        for group, group_m in enumerate(group_sizes):
-            tiles_m = round_up(group_m, tile_m) // tile_m
-            tiles_n = round_up(N, tile_n) // tile_n
-            expected_offsets.append(expected_offsets[-1] + tiles_m * tiles_n)
-        expected_offsets_t = torch.tensor(
-            expected_offsets, device=device, dtype=torch.int32
-        )
-        self.assertEqual(tile_offsets, expected_offsets_t)
-        self.assertEqual(
-            total_tiles,
-            torch.tensor([expected_offsets[-1]], device=device, dtype=torch.int32),
-        )
-
     @xfailIfNoFP8
     def test_scaled_mm_few_rows_fp8_values(self, device):
         values = torch.arange(256, dtype=torch.uint8).view(e4m3_type)
@@ -4496,7 +3882,192 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
 
     hw_classification = HardwareClassification.CUDA
 
+    @contextlib.contextmanager
+    def _assert_runs_deepseek_cutedsl(self):
+        # Registration alone does not prove it: the override can decline and fall back to ATen.
+        from torch._native.ops.scaled_grouped_mm import cutedsl_impl
+
+        impl = cutedsl_impl.run_deepseek_grouped_gemm
+        with unittest.mock.patch.object(cutedsl_impl, "run_deepseek_grouped_gemm", wraps=impl) as spy:
+            yield
+        spy.assert_called()
+
+    @skipIfNoCuteDSL
+    @unittest.skipIf(not IS_SM90, deepseek_grouped_skip_msg)
+    @parametrize("out_overload", [False, True])
+    @parametrize("recipe_a,recipe_b", DEEPSEEK_RECIPE_PAIRS)
+    @parametrize("op,group_m,group_n,group_k", [
+        ("2d/3d", (128, 256, 384), 256, 384),
+        # Fewer A scales than one M tile, with A multicast across a CTA pair.
+        ("2d/3d", (4,), 2048, 256),
+        ("2d/3d", (1024,), 2048, 256),
+        ("2d/3d", (32768,), 256, 256),
+        # Groups that are not a multiple of the scale block or the tile.
+        ("2d/3d", (132, 0, 124, 68), 144, 128),
+        ("2d/3d", (68, 200), 272, 144),
+        ("2d/2d", 128, 256, (256, 0, 256)),
+        # K groups that end inside a 128-wide block.
+        ("2d/2d", 132, 272, (128, 64)),
+        ("2d/2d", 128, 256, (144, 16, 352)),
+        # More tiles than SMs, so a CTA reaches an empty group after a full one.
+        ("2d/2d", 1024, 1024, (128, 0, 256, 0, 128, 0, 256, 0)),
+        # Short K, so a CTA moves to another group while loads are in flight.
+        ("2d/2d", 1024, 512, (144, 112) * 16),
+        ("3d/2d", 128, (256, 128), 256),
+        ("3d/2d", 68, (32, 32), 256),
+        ("3d/2d", 132, (136, 248, 128), 144),
+        ("3d/3d", (128, 128), 256, 256),
+        ("3d/3d", (64,), 64, 384),
+        ("3d/3d", (132,) * 5, 144, 272),
+    ])
+    def test_scaled_grouped_mm_deepseek(self, op, group_m, group_n, group_k, recipe_a, recipe_b, out_overload, device):
+        sizes = (group_m, group_n, group_k)
+        groups = max(len(size) for size in sizes if isinstance(size, tuple))
+        sizes = [size if isinstance(size, tuple) else (size,) * groups for size in sizes]
+        a, b, scale_a, scale_b, offs, expected = make_deepseek_grouped_inputs(op, recipe_a, recipe_b, *sizes, device)
+        out = torch.full_like(expected, float("nan")) if out_overload else None
+        swizzle = SwizzleType.NO_SWIZZLE if out_overload else None
+        with self._assert_runs_deepseek_cutedsl():
+            actual = scaled_grouped_mm_wrap(
+                a, b, scale_a, scale_b, recipe_a, recipe_b, swizzle, swizzle, offs=offs, out=out
+            )
+        self.assertEqual(actual, expected, atol=5e-2, rtol=1.6e-2)
+
+    @skipIfNoCuteDSL
+    @unittest.skipIf(not IS_SM90, deepseek_grouped_skip_msg)
+    @parametrize("operand,group_n", [
+        # Leaves the last group's second 64-row TMA piece fully past the end of B.
+        ("b", 1088),
+        # The last tile is as large as, or larger than, what remains of the scales.
+        ("scale_a", 256),
+        ("scale_b", 32),
+        ("scale_b", 1088),
+    ])
+    def test_scaled_grouped_mm_deepseek_input_at_mapping_end(self, operand, group_n, device):
+        recipe = ScalingType.BlockWise1x128
+        a, b, scale_a, scale_b, offs, expected = make_deepseek_grouped_inputs(
+            "3d/2d", recipe, recipe, (68, 68), (group_n, group_n), (256, 256), device
+        )
+        operands = {"b": b.t(), "scale_a": scale_a, "scale_b": scale_b}
+        operands[operand], release = _copy_to_end_of_device_mapping(operands[operand])
+        self.addCleanup(release)
+        with self._assert_runs_deepseek_cutedsl():
+            actual = scaled_grouped_mm(
+                a, operands["b"].t(), operands["scale_a"], recipe, operands["scale_b"], recipe, offs=offs
+            )
+        self.assertEqual(actual, expected, atol=5e-2, rtol=1.6e-2)
+
+    @skipIfNoCuteDSL
+    @unittest.skipIf(not IS_SM90, deepseek_grouped_skip_msg)
+    def test_scaled_grouped_mm_deepseek_concurrent_graphs(self, device):
+        # Graphs captured on one stream may run at the same time on others, so
+        # they must not share metadata or descriptors.
+        recipe = ScalingType.BlockWise1x128
+        capture_stream = torch.cuda.Stream(device)
+        runs = []
+        for _ in range(2):
+            a, b, scale_a, scale_b, offs, _ = make_deepseek_grouped_inputs(
+                "2d/3d", recipe, recipe, (128,) * 32, (2048,) * 32, (1024,) * 32, device
+            )
+            args = (a, b, scale_a, recipe, scale_b, recipe)
+            with self._assert_runs_deepseek_cutedsl():
+                expected = scaled_grouped_mm(*args, offs=offs)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=capture_stream):
+                out = scaled_grouped_mm(*args, offs=offs)
+            runs.append((graph, torch.cuda.Stream(device), args, offs, out, expected))
+        for _ in range(20):
+            for graph, stream, _, _, out, _ in runs:
+                with torch.cuda.stream(stream):
+                    out.zero_()
+                    graph.replay()
+            torch.cuda.synchronize(device)
+            for *_, out, expected in runs:
+                self.assertEqual(out, expected, atol=0, rtol=0)
+
+    @skipIfNoCuteDSL
+    @unittest.skipIf(not IS_SM90, deepseek_grouped_skip_msg)
+    @parametrize("op,offs,scale_a_numel,message", [
+        ("2d/3d", [66, 128], 256, "scale_a requires group M divisible by 4"),
+        ("2d/3d", [64, 128], 192, "scale_a is too small for the grouped block scale layout"),
+        ("2d/2d", [136, 256], 256, "groups must start at 16-byte aligned addresses"),
+    ])
+    def test_scaled_grouped_mm_deepseek_device_asserts(self, op, offs, scale_a_numel, message, device):
+        # A failed device assert ends the process, so run in a new one.
+        code = f"""
+import torch
+from torch.nn.functional import scaled_grouped_mm, ScalingType
+a = torch.ones(128, 256, device={device!r}).to(torch.float8_e4m3fn)
+b = a if {op!r} == "2d/2d" else torch.stack([a, a])
+scale_b = torch.ones(256 if {op!r} == "2d/2d" else (2, 256), device={device!r})
+recipe = ScalingType.BlockWise1x128
+scaled_grouped_mm(
+    a, b.transpose(-2, -1), torch.ones({scale_a_numel}, device={device!r}), recipe, scale_b, recipe,
+    offs=torch.tensor({offs}, device={device!r}, dtype=torch.int32),
+)
+torch.cuda.synchronize()
+raise SystemExit("device assert did not fire")
+"""
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
+        self.assertNotEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertNotIn("device assert did not fire", proc.stderr)
+        self.assertIn(message, proc.stdout + proc.stderr)
+
+    @skipIfNoCuteDSL
+    @unittest.skipIf(not IS_SM90, deepseek_grouped_skip_msg)
+    def test_scaled_grouped_mm_deepseek_eligibility(self, device):
+        from torch._native.ops.scaled_grouped_mm.cutedsl_impl import _cond, _out_cond
+
+        recipe = ScalingType.BlockWise1x128
+
+        def inputs(op="2d/3d", group_m=(128, 128), group_n=(128, 128), group_k=(256, 256)):
+            return make_deepseek_grouped_inputs(op, recipe, recipe, group_m, group_n, group_k, device)[:5]
+
+        def eligible(args, swizzle=(), out=None):
+            a, b, scale_a, scale_b, offs = args
+            args = (a, b, [scale_a], [recipe.value], swizzle, [scale_b], [recipe.value], swizzle, offs)
+            return _cond(*args) if out is None else _out_cond(*args, out=out)
+
+        def misaligned_like(t):
+            storage = torch.empty(t.numel() + 16, device=t.device, dtype=t.dtype)
+            return storage.as_strided(t.shape, t.stride(), storage_offset=1)
+
+        args = inputs()
+        self.assertTrue(eligible(args))
+        self.assertTrue(eligible(args, swizzle=[SwizzleType.NO_SWIZZLE.value]))
+        self.assertFalse(eligible(args, swizzle=[SwizzleType.SWIZZLE_32_4_4.value]))
+        for i in range(4):
+            self.assertFalse(eligible((*args[:i], misaligned_like(args[i]), *args[i + 1:])))
+        a, b, scale_a, scale_b, offs = args
+        self.assertFalse(eligible((a, b, scale_a, scale_b, offs.cpu())))
+        self.assertFalse(eligible((a, b, scale_a, scale_b, offs.repeat_interleave(2)[::2])))
+        self.assertFalse(eligible((a, b, scale_a.view(256, 2), scale_b, offs)))
+        self.assertFalse(eligible((a, b, scale_a, scale_b[:, :-4].contiguous(), offs)))
+
+        # A batch stride that would misalign the second group's scales.
+        a, b, scale_a, scale_b, _ = inputs("3d/3d")
+        self.assertTrue(eligible((a, b, scale_a, scale_b, None)))
+        padded = pad(scale_a, (0, 1))[:, :-1]
+        self.assertFalse(eligible((a, b, padded, scale_b, None)))
+
+        self.assertFalse(eligible((*inputs("3d/3d", group_m=(66, 66))[:4], None)))
+        self.assertFalse(eligible(inputs(group_m=(0, 0))))
+        self.assertFalse(eligible(inputs(group_k=(0, 0))))
+        groups = 1025
+        self.assertFalse(eligible(inputs("2d/3d", (4,) * groups, (64,) * groups, (16,) * groups)))
+
+        out = torch.empty((256, 128), device=device, dtype=torch.bfloat16)
+        self.assertTrue(eligible(args, out=out))
+        self.assertFalse(eligible(args, out=misaligned_like(out)))
+
     @skipIfRocm
+    # The row-wise CUTLASS kernels are compiled out on Windows; only SM90 with cuBLAS >= 12.9 uses cuBLASLt instead.
+    # Keep above @parametrize: expectedFailure marks the function in place, so below it leaks into other variants.
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda p: IS_WINDOWS and p['recipe'] == ScalingType.RowWise
+        and (p['grouped'] or not (IS_SM90 and _get_torch_cuda_version() >= (12, 9))),
+    )
     @parametrize("recipe", [ScalingType.TensorWise, ScalingType.RowWise])
     @parametrize("swizzle", [None, SwizzleType.NO_SWIZZLE, SwizzleType.SWIZZLE_MN_K4,
                             [SwizzleType.NO_SWIZZLE, SwizzleType.SWIZZLE_MN_K4]])
@@ -4749,8 +4320,8 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
     @parametrize("side", ["a", "b"])
     @parametrize("trailing", [False, True])
     def test_scaled_grouped_mm_rejects_unsupported_mnk4_swizzle(self, device, recipe, side, trailing):
-        value = torch.ones(128, 128, device=device, dtype=torch.bfloat16)
-        a = _bfloat16_to_float4_e2m1fn_x2(value)
+        value = torch.ones(128, 128, device=device, dtype=torch.float32)
+        a = _float32_to_float4_e2m1fn_x2(value)
         scaling = ScalingType.BlockWise1x32 if recipe == "mxfp4" else ScalingType.BlockWise1x16
         dtype = torch.float8_e8m0fnu if recipe == "mxfp4" else torch.float8_e4m3fn
         scale = torch.ones(512 if recipe == "mxfp4" else 1024, device=device, dtype=dtype).reshape(128, -1)
@@ -5051,6 +4622,7 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
         ("3d/3d", "partial", torch.float32),
     ])
     @parametrize("scale_pair", ["1x128/1x128", "1x128/128x128", "128x128/1x128"])
+    @disable_grouped_mm_overrides
     def test_scaled_grouped_gemm_cublaslt_hopper_block_scales(self, op, case, out_dtype, scale_pair, device):
         recipe_by_name = {
             "1x128": ScalingType.BlockWise1x128,
@@ -5093,6 +4665,7 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
         ("swizzle", side, swizzle) for side in ("a", "b")
         for swizzle in (SwizzleType.SWIZZLE_32_4_4, [SwizzleType.NO_SWIZZLE, SwizzleType.SWIZZLE_32_4_4])
     ])
+    @disable_grouped_mm_overrides
     def test_scaled_grouped_gemm_cublaslt_hopper_validation(self, device, case, side, swizzle):
         recipe = ScalingType.BlockWise1x128
         recipe_a = ScalingType.BlockWise128x128 if case in ("pair", "fixed_m_2d") else recipe
@@ -5129,6 +4702,7 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
         (ScalingType.BlockWise1x128, ScalingType.BlockWise128x128),
         (ScalingType.BlockWise128x128, ScalingType.BlockWise1x128),
     ])
+    @disable_grouped_mm_overrides
     def test_scaled_grouped_gemm_cublaslt_hopper_scale_rank(self, device, op, side, recipe_a, recipe_b):
         a, b_t, sa, sb, offs, _ = self.scaled_grouped_gemm_cublaslt_hopper_scale_helper(
             op, recipe_a, recipe_b, device
@@ -5160,6 +4734,7 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
 
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_CUBLASLT_FP32_BLOCK_GROUPED_GEMM, cublaslt_fp32_block_skip_msg)
+    @disable_grouped_mm_overrides
     def test_scaled_grouped_gemm_cublaslt_hopper_zero_scale_stride(self, device):
         a = torch.ones(1, 128, 128, device=device, dtype=torch.float8_e4m3fn)
         scale = torch.ones(1, 128, device=device).as_strided((1, 128), (0, 1))
@@ -5185,7 +4760,7 @@ scaled_grouped_mm(a, b.transpose(-2, -1), sa, ScalingType.BlockWise1x128,
                   sb, ScalingType.BlockWise1x128,
                   offs=torch.tensor([8, 14], device='cuda', dtype=torch.int32))
 torch.cuda.synchronize()
-""")
+""", env={**os.environ, "TORCH_DISABLE_NATIVE_JIT": "1"})
         dimension = "M" if side == "a" else "N"
         self.assertIn(f"scale_{side} requires group {dimension} divisible by 4".encode(), stderr)
 
@@ -5201,7 +4776,7 @@ scaled_grouped_mm(a, b, torch.empty(0, device='cuda'), ScalingType.BlockWise1x12
                   torch.ones(1, 128, device='cuda'), ScalingType.BlockWise1x128,
                   offs=torch.tensor([128], device='cuda', dtype=torch.int32))
 torch.cuda.synchronize()
-""")
+""", env={**os.environ, "TORCH_DISABLE_NATIVE_JIT": "1"})
         self.assertIn(b"scale_a is too small for the grouped block scale layout", stderr)
 
     @skipIfRocm
@@ -5744,7 +5319,7 @@ print("tunableop_keys_ok")
 
     @unittest.skipIf(IS_WINDOWS, "Windows doesn't support row-wise scaling")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @unittest.skipIf(not SM90OrLater, "sm89 kernel isn't opted into carveout yet")
+    @unittest.skipIf(IS_SM89, "sm89 kernel isn't opted into carveout yet")
     def test_honor_sm_carveout(self, device) -> None:
         torch.manual_seed(42)
 
@@ -5950,7 +5525,6 @@ print("tunableop_keys_ok")
         )
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or IS_WINDOWS, f8_msg)
-    @skipCUDAIf(not SM89OrLater, "rowwise implementation is currently sm89-sm100 specific")
     @parametrize("wrap_v2", [True, False])
     @unittest.skipIf(torch.version.hip, 'hipblaslt rowwise _scaled_mm only supports BFloat16')
     def test_scaled_mm_row_wise_fp32_out_with_bias_errors(self, wrap_v2, device):
@@ -6101,8 +5675,8 @@ print("tunableop_keys_ok")
                 )
 
         # NVFP4 two-level: swizzle=[SWIZZLE_32_4_4, NO_SWIZZLE]
-        x = _bfloat16_to_float4_e2m1fn_x2(x.to(torch.bfloat16))
-        w = _bfloat16_to_float4_e2m1fn_x2(w.to(torch.bfloat16))
+        x = _float32_to_float4_e2m1fn_x2(x.float())
+        w = _float32_to_float4_e2m1fn_x2(w.float())
 
         x_scale = torch.full((M, K // 16), 1., dtype=torch.float8_e4m3fn, device=device)
         w_scale = torch.full((N, K // 16), 1., dtype=torch.float8_e4m3fn, device=device)
@@ -6202,8 +5776,8 @@ print("tunableop_keys_ok")
             if recipe == "mxfp8":
                 q = (ref.reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
                 return q.clamp(-F8E4M3_MAX_VAL, F8E4M3_MAX_VAL).to(torch.float8_e4m3fn)
-            q = (ref.reshape(-1, BLOCK_SIZE) / blocks.bfloat16()).reshape(rows, K)
-            return _bfloat16_to_float4_e2m1fn_x2(q.clamp(-FP4_MAX_VAL, FP4_MAX_VAL))
+            q = (ref.reshape(-1, BLOCK_SIZE) / blocks.float()).reshape(rows, K)
+            return _float32_to_float4_e2m1fn_x2(q.clamp(-FP4_MAX_VAL, FP4_MAX_VAL))
 
         A, B = quantize(A_ref, A_scale, M), quantize(B_ref, B_scale, N)
         C_ref = A_ref @ B_ref.t()

@@ -220,6 +220,33 @@ class TestMaxAutotuneBlackwell(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @unittest.skipIf(not meta_ws_enabled(), "Needs Meta Triton autoWS")
+    def test_blackwell_persistent_tma_smem_operand_ring_first(self):
+        # fp32 output: the wide epilogue is the case that needs operand-ring-first.
+        M, N, K = 2048, 2048, 2048
+        a = torch.randint(-1, 2, (M, K), device=GPU_TYPE).to(torch.bfloat16)
+        b = torch.randint(-1, 2, (K, N), device=GPU_TYPE).to(torch.bfloat16)
+        with config.patch(
+            {
+                "max_autotune": True,
+                "triton.enable_persistent_tma_matmul": True,
+                "triton.enable_template_autows": True,
+                "triton.enable_host_side_tma": False,
+                "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
+            }
+        ):
+            c_actual, code = run_and_get_code(
+                torch.compile(lambda a, b: torch.mm(a, b).float()), a, b
+            )
+        self.assertEqual(c_actual, (a.float() @ b.float()))
+        FileCheck().check("warp_specialize=WARP_SPECIALIZE").check(
+            "smem_operand_ring_first=True"
+        ).run(code[0])
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
     @largeTensorTest("20 GB", device=GPU_TYPE)
     def test_blackwell_mm_tma_store_large_output_int64_indexing(self):
         """An output past 2^31 elements makes the kernel index in int64; the
@@ -737,6 +764,8 @@ class TestMaxAutotuneBlackwell(TestCase):
         kernel = SimpleNamespace(
             _host_tma_non_materializable=OrderedSet(),
             _is_host_tma_materializable=TritonKernel._is_host_tma_materializable,
+            # _can_materialize_host_tma reads the per-kernel property, not config.
+            host_side_tma_enabled=True,
         )
 
         def materializable(shape, can_lift):
@@ -751,11 +780,10 @@ class TestMaxAutotuneBlackwell(TestCase):
                 kernel, "in_ptr0", indexing, torch.float32
             )
 
-        with config.patch("triton.enable_host_side_tma", True):
-            self.assertTrue(materializable([1024], can_lift=True))
-            # The launcher can't resolve s0, so a template epilogue access with
-            # a dynamic dim must keep its in-kernel descriptor.
-            self.assertFalse(materializable([s0], can_lift=True))
+        self.assertTrue(materializable([1024], can_lift=True))
+        # The launcher can't resolve s0, so a template epilogue access with
+        # a dynamic dim must keep its in-kernel descriptor.
+        self.assertFalse(materializable([s0], can_lift=True))
 
     def test_host_tma_never_clones_misaligned_output(self):
         from torch._inductor.runtime.triton_heuristics import _host_tma_aligned
@@ -1357,6 +1385,14 @@ class TestBlackwellTMALoadFusion(TestCase):
                         "triton.enable_persistent_tma_matmul": True,
                         "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
                         "benchmark_template_fusion": True,
+                        # TODO(T305160831): remove this pin once TorchTLX falls
+                        # back to classic codegen for callers without
+                        # row-partials support. Without it, TLX's
+                        # reduction-epilogue plan vetoes fusion of these pinned
+                        # native-template choices (RowPartialsUnsupported, a
+                        # CantSplit) and this test fails in fbcode while passing
+                        # in OSS, where upstream Triton ships no TorchTLX.
+                        "triton.tlx_mode": None,
                         **patches,
                     }
                 ),
@@ -2216,6 +2252,46 @@ class TestBlackwellAutoWSConfigs(TestCase):
         self.assertTrue(configs[0]["WARP_SPECIALIZE"])
         self.assertEqual(configs[0]["FLATTEN"], not global_meta_ws)
 
+    @parametrize("tma_store", (False, True))
+    def test_narrow_epilogue_tma_box_pruned(self, tma_store):
+        # An epilogue box of BLOCK_N // EPILOGUE_SUBTILE = 32 // 4 columns is
+        # 16 bytes for the bf16 output but 8 bytes for a fused fp8 store, below
+        # TMA's 16-byte minimum.
+        mat1, mat2 = mock.Mock(), mock.Mock()
+        mat1.get_dtype.return_value = torch.bfloat16
+        mat2.get_dtype.return_value = torch.bfloat16
+        kernel_inputs = MMKernelInputs([mat1, mat2], mat1_idx=0, mat2_idx=1)
+        base = {
+            "A_ROW_MAJOR": True,
+            "BLOCK_M": 256,
+            "BLOCK_N": 32,
+            "BLOCK_K": 64,
+            "num_stages": 4,
+            "num_warps": 8,
+            "WARP_SPECIALIZE": True,
+            "FLATTEN": False,
+            "USE_META_WS": False,
+            "tma_store": tma_store,
+        }
+        with (
+            mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
+            mock.patch.object(
+                TMATemplateConfigMixin,
+                "_get_template_configs_impl",
+                return_value=iter([{**base, "EPILOGUE_SUBTILE": s} for s in (1, 2, 4)]),
+            ),
+            mock.patch.object(
+                CUDABlackwellPersistentTMATemplateConfigHeuristic,
+                "_allow_tf32",
+                return_value=False,
+            ),
+        ):
+            heuristic = CUDABlackwellPersistentTMATemplateConfigHeuristic()
+            configs = list(heuristic._get_template_configs_impl(kernel_inputs, "mm"))
+        self.assertEqual(
+            [c["EPILOGUE_SUBTILE"] for c in configs], [1, 2] if tma_store else [1, 2, 4]
+        )
+
 
 @instantiate_parametrized_tests
 class TestBlackwellBMMTemplate(TestCase):
@@ -2403,10 +2479,11 @@ class TestBlackwellBMMTemplate(TestCase):
         "Need Blackwell with device-side TMA support in Triton",
     )
     @parametrize("fp32_precision", ("ieee", "tf32"))
-    @parametrize("n", (128, 512))
+    @parametrize("n", (32, 128, 512))
     def test_blackwell_bmm_template_allow_tf32(self, fp32_precision: str, n: int):
-        # fp32 follows the shared TF32 gate, including min(N, K) >= 512.
-        expect_tf32 = fp32_precision == "tf32" and n >= 512
+        # fp32 follows the shared TF32 gate: batched GEMMs on SM10x need
+        # min(N, K) >= 64.
+        expect_tf32 = fp32_precision == "tf32" and n >= 64
         if meta_ws_enabled() and not expect_tf32:
             self.skipTest("Meta autoWS fails to warp-specialize IEEE fp32 dots")
         a = torch.randint(-2, 3, (2, 256, 512), device=GPU_TYPE).float()

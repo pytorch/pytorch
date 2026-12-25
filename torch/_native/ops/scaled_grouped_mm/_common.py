@@ -1,6 +1,6 @@
 """Shared helpers for DeepSeek grouped mm."""
 
-from torch._meta_registrations import round_up
+from torch._meta_registrations import ceil_div, round_up
 from torch.nn.functional import ScalingType, SwizzleType
 
 
@@ -9,13 +9,12 @@ BLOCKWISE_128X128 = ScalingType.BlockWise128x128.value
 NO_SWIZZLE = SwizzleType.NO_SWIZZLE.value
 
 
-# cp.async.bulk needs 16-byte-aligned addresses, so a copy may start up to
-# align-1 elements before the tile.
-BULK_COPY_ALIGN_BYTES = 16
-FP32_SCALE_COPY_ALIGN_ELEMS = BULK_COPY_ALIGN_BYTES // 4
+def scale_values_per_group(recipe: int, outer, k):
+    """Float32 values one group stores in the layout scaled_grouped_mm documents.
 
-
-def fp32_scale_stage_size(tile_size: int) -> int:
-    return round_up(
-        tile_size + FP32_SCALE_COPY_ALIGN_ELEMS - 1, FP32_SCALE_COPY_ALIGN_ELEMS
-    )
+    Works on Python ints and on cutlass Int32 values.
+    """
+    k_blocks = ceil_div(k, 128)
+    if recipe == BLOCKWISE_1X128:
+        return outer * k_blocks
+    return round_up(k_blocks, 4) * ceil_div(outer, 128)

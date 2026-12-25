@@ -1,6 +1,8 @@
 """Benchmark SM90 DeepSeek FP8 grouped mm."""
 
 import argparse
+import contextlib
+import functools
 import gc
 import time
 import warnings
@@ -111,74 +113,26 @@ def _require_cutedsl_scaled_grouped_mm_override():
         )
 
 
-def _generate_offsets(total, groups, device, mode="balanced", align=1):
-    if total <= 0:
-        return torch.zeros(groups, device=device, dtype=torch.int32)
-    if align < 1:
-        raise ValueError(f"align must be >= 1, got {align}")
-    if mode not in ("balanced", "random"):
-        raise ValueError(f"mode must be 'balanced' or 'random', got {mode}")
-
+def _generate_offsets(total, groups, device, mode, align):
+    if total % align != 0:
+        raise ValueError(
+            f"the split dimension must be divisible by {align}, got {total}"
+        )
+    units = total // align
     if mode == "balanced":
-        if align == 1:
-            base = total // groups
-            remainder = total - base * groups
-            if remainder != 0:
-                warnings.warn(
-                    (
-                        f"grouping='balanced' with M={total}, G={groups}: "
-                        f"using base size {base} and placing tail "
-                        f"{remainder} in the last group"
-                    ),
-                    stacklevel=2,
-                )
-            counts = torch.full((groups,), base, device=device, dtype=torch.int64)
-            if remainder > 0:
-                counts[-1] += remainder
-        else:
-            units = total // align
-            remainder = total - units * align
-            base_units = units // groups
-            extra_units = units - base_units * groups
-            counts = torch.full(
-                (groups,), base_units * align, device=device, dtype=torch.int64
+        counts = torch.full((groups,), units // groups, device=device)
+        extra = units % groups
+        if extra > 0:
+            counts[-extra:] += 1
+            warnings.warn(
+                f"{total} does not split evenly into {groups} groups: "
+                f"the last {extra} are larger by {align}",
+                stacklevel=2,
             )
-            if extra_units > 0:
-                counts[-extra_units:] += align
-            if remainder != 0 or extra_units != 0:
-                warnings.warn(
-                    (
-                        f"grouping='balanced' with M={total}, G={groups}, "
-                        f"align={align}: "
-                        f"using aligned base size {base_units * align} "
-                        "and placing "
-                        f"{extra_units * align + remainder} values in "
-                        "the last groups"
-                    ),
-                    stacklevel=2,
-                )
-            if remainder > 0:
-                counts[-1] += remainder
-    elif align == 1:
-        probs = torch.full((groups,), 1.0 / groups, device=device)
-        counts = torch.distributions.Multinomial(
-            total_count=total, probs=probs
-        ).sample()
-        counts = counts.to(dtype=torch.int64)
     else:
-        units = total // align
-        remainder = total - units * align
         probs = torch.full((groups,), 1.0 / groups, device=device)
-        if units == 0:
-            counts = torch.zeros(groups, device=device, dtype=torch.int64)
-        else:
-            counts = torch.distributions.Multinomial(
-                total_count=units, probs=probs
-            ).sample()
-            counts = counts.to(dtype=torch.int64) * align
-        counts[-1] += remainder
-
-    return torch.cumsum(counts, dim=0).to(dtype=torch.int32)
+        counts = torch.distributions.Multinomial(units, probs).sample().long()
+    return (counts.cumsum(0) * align).to(torch.int32)
 
 
 def _quantize_block(x: torch.Tensor, block_outer: int, block_inner: int = 128):
@@ -243,7 +197,8 @@ def _build_inputs(
     device: str,
     grouping: str = "balanced",
 ):
-    align = 128 if lhs_block == 128 else 1
+    # Both backends need each group's M to be a multiple of 4.
+    align = 128 if lhs_block == 128 else 4
     offs = _generate_offsets(total_m, g, device, mode=grouping, align=align)
     a = torch.randn(total_m, K, device=device, dtype=torch.bfloat16)
     a_fp8, a_scale = _quantize_block(a, block_outer=lhs_block)
@@ -562,12 +517,51 @@ def _maybe_wrap_cuda_graph(fn, label: str, use_cuda_graphs: bool):
         return fn
 
 
-def _make_grouped_op(a_fp8, mat2, a_scale, scale_b, lhs_recipe, rhs_recipe, offs):
+def _pack_scales(logical, block, split_k, sizes):
+    """Convert per-operand scales to the layout scaled_grouped_mm documents."""
+    if logical.dim() == 3:
+        return logical.transpose(-2, -1).flatten(1).contiguous()
+    parts = []
+    start = 0
+    for size in sizes:
+        end = start + size
+        if split_k and block == 128:
+            part = logical[start // 128 : end // 128]
+            part = torch.nn.functional.pad(
+                part, (0, 0, 0, round_up(part.size(0), 4) - part.size(0))
+            )
+        elif split_k or block == 128:
+            part = logical[:, start // 128 : end // 128]
+        else:
+            part = logical[start:end]
+        parts.append(part.t().reshape(-1))
+        start = end
+    return torch.cat(parts)
+
+
+def _make_grouped_op(
+    a_fp8,
+    mat2,
+    a_scale,
+    scale_b,
+    lhs_recipe,
+    rhs_recipe,
+    offs,
+    require_cutedsl,
+):
     from torch._native.ops.scaled_grouped_mm.cutedsl_impl import _cond
     from torch._native.ops.scaled_grouped_mm.group_meta import expected_out_size_stride
 
     lhs_recipe_int = lhs_recipe.value
     rhs_recipe_int = rhs_recipe.value
+    sizes = [] if offs is None else offs.diff(prepend=offs.new_zeros(1)).tolist()
+    split_k = a_fp8.dim() == 2 and mat2.dim() == 2
+    a_scale, scale_b = (
+        _pack_scales(
+            scale, 1 if recipe == ScalingType.BlockWise1x128 else 128, split_k, sizes
+        )
+        for scale, recipe in ((a_scale, lhs_recipe), (scale_b, rhs_recipe))
+    )
     swizzle_int = SwizzleType.NO_SWIZZLE.value
     out_size, out_stride = expected_out_size_stride(
         a_fp8,
@@ -578,7 +572,7 @@ def _make_grouped_op(a_fp8, mat2, a_scale, scale_b, lhs_recipe, rhs_recipe, offs
     out = torch.empty_strided(
         out_size, out_stride, device=a_fp8.device, dtype=torch.bfloat16
     )
-    if not _cond(
+    if require_cutedsl and not _cond(
         a_fp8,
         mat2,
         [a_scale],
@@ -689,7 +683,7 @@ def _make_reference(
 
 
 def _make_case_fns(
-    total_m, g, K, N, lhs_block, rhs_block, grouping="balanced", layout="2d_3d"
+    total_m, g, K, N, lhs_block, rhs_block, grouping, layout, require_cutedsl
 ):
     device = "cuda"
     lhs_recipe = (
@@ -704,7 +698,14 @@ def _make_case_fns(
         )
         return (
             _make_grouped_op(
-                mat_a, mat2, a_scale, scale_b, lhs_recipe, rhs_recipe, None
+                mat_a,
+                mat2,
+                a_scale,
+                scale_b,
+                lhs_recipe,
+                rhs_recipe,
+                None,
+                require_cutedsl,
             ),
             _make_reference_3d3d(
                 per_batch,
@@ -722,7 +723,14 @@ def _make_case_fns(
         )
         return (
             _make_grouped_op(
-                mat_a, mat2, a_scale, scale_b, lhs_recipe, rhs_recipe, offs
+                mat_a,
+                mat2,
+                a_scale,
+                scale_b,
+                lhs_recipe,
+                rhs_recipe,
+                offs,
+                require_cutedsl,
             ),
             _make_reference_3d2d(
                 per_group,
@@ -742,7 +750,14 @@ def _make_case_fns(
         )
         return (
             _make_grouped_op(
-                a_fp8, mat2, a_scale, scale_b, lhs_recipe, rhs_recipe, offs
+                a_fp8,
+                mat2,
+                a_scale,
+                scale_b,
+                lhs_recipe,
+                rhs_recipe,
+                offs,
+                require_cutedsl,
             ),
             _make_reference_2d2d(
                 a_fp8,
@@ -761,7 +776,7 @@ def _make_case_fns(
     )
 
     grouped_op = _make_grouped_op(
-        a_fp8, mat2, a_scale, scale_b, lhs_recipe, rhs_recipe, offs
+        a_fp8, mat2, a_scale, scale_b, lhs_recipe, rhs_recipe, offs, require_cutedsl
     )
     reference = _make_reference(
         a_fp8,
@@ -778,6 +793,10 @@ def _make_case_fns(
     return grouped_op, reference
 
 
+def _cublaslt_grouped_available() -> bool:
+    return tuple(map(int, torch.version.cuda.split("."))) >= (13, 4)
+
+
 def benchmark_deepseek_scaled_grouped_mm(
     gmnk=None,
     seed=0,
@@ -789,6 +808,7 @@ def benchmark_deepseek_scaled_grouped_mm(
     rtol=7e-2,
     atol=6e-1,
     backend="both",
+    reference="auto",
     emit_us_only=False,
     use_cuda_graphs=False,
     stat="median",
@@ -808,6 +828,17 @@ def benchmark_deepseek_scaled_grouped_mm(
     if backend in ("both", "cute"):
         _require_cutedsl_scaled_grouped_mm_override()
 
+    if reference == "auto":
+        reference = "cublaslt" if _cublaslt_grouped_available() else "loop"
+    # The same op with the override disabled reaches cuBLASLt.
+    reference_context = contextlib.nullcontext
+    if reference == "cublaslt":
+        reference_context = functools.partial(
+            python_native.operations_disabled,
+            "_scaled_grouped_mm_v2",
+            "_scaled_grouped_mm_v2.out",
+        )
+
     torch.manual_seed(seed)
     run_ref = backend in ("both", "reference")
     run_cute = backend in ("both", "cute")
@@ -818,10 +849,17 @@ def benchmark_deepseek_scaled_grouped_mm(
     for g, m, n, k in gmnk:
         if lhs_block == 128 and rhs_block == 128:
             raise ValueError("DeepSeek scaled_mm does not support 128x128 x 128x128")
+        rows = m // g if layout.startswith("3d") else m
+        if rows % 4 != 0:
+            raise ValueError(f"M must be divisible by 4 for {layout}, got {rows}")
         label = (
-            "G=1 (direct torch._scaled_mm)"
-            if g == 1
-            else f"G={g} (per-group torch._scaled_mm loop)"
+            "cuBLASLt grouped"
+            if reference == "cublaslt"
+            else (
+                "G=1 (direct torch._scaled_mm)"
+                if g == 1
+                else f"G={g} (per-group torch._scaled_mm loop)"
+            )
         )
         if not emit_us_only:
             print(
@@ -832,13 +870,14 @@ def benchmark_deepseek_scaled_grouped_mm(
             )
 
         fn_cute, fn_ref = _make_case_fns(
-            m, g, k, n, lhs_block, rhs_block, grouping=grouping, layout=layout
+            m, g, k, n, lhs_block, rhs_block, grouping, layout, run_cute
         )
-        bench_ref = (
-            _maybe_wrap_cuda_graph(fn_ref, "reference", use_cuda_graphs)
-            if run_ref
-            else None
-        )
+        if reference == "cublaslt":
+            fn_ref = fn_cute
+        bench_ref = None
+        if run_ref:
+            with reference_context():
+                bench_ref = _maybe_wrap_cuda_graph(fn_ref, "reference", use_cuda_graphs)
         bench_cute = (
             _maybe_wrap_cuda_graph(fn_cute, "cute", use_cuda_graphs)
             if run_cute
@@ -848,7 +887,8 @@ def benchmark_deepseek_scaled_grouped_mm(
         ref_res = None
         cute_res = None
         if run_ref:
-            ref_res = _do_bench_cuda(bench_ref, warmup=warmup, rep=rep, stat=stat)
+            with reference_context():
+                ref_res = _do_bench_cuda(bench_ref, warmup=warmup, rep=rep, stat=stat)
         if run_cute:
             if run_ref:
                 bench_ref = None
@@ -863,7 +903,11 @@ def benchmark_deepseek_scaled_grouped_mm(
             gc.collect()
             torch.cuda.empty_cache()
             try:
-                expected = fn_ref()
+                with reference_context():
+                    expected = fn_ref()
+                if reference == "cublaslt":
+                    # Both backends write the same preallocated output.
+                    expected = expected.clone()
                 actual = fn_cute()
                 rows = max(1, (1 << 26) // max(1, expected[0].numel()))
                 for a, e in zip(actual.split(rows), expected.split(rows)):
@@ -985,6 +1029,13 @@ if __name__ == "__main__":
         default="both",
     )
     parser.add_argument(
+        "--reference",
+        choices=["auto", "cublaslt", "loop"],
+        default="auto",
+        help="cublaslt: native grouped GEMM (CUDA 13.4+). loop: one scaled_mm per "
+        "group. auto: cublaslt when available.",
+    )
+    parser.add_argument(
         "--use-cuda-graphs",
         action="store_true",
         default=False,
@@ -1018,6 +1069,7 @@ if __name__ == "__main__":
         rtol=args.rtol,
         atol=args.atol,
         backend=args.backend,
+        reference=args.reference,
         emit_us_only=args.emit_us_only,
         use_cuda_graphs=args.use_cuda_graphs,
         stat=args.stat,

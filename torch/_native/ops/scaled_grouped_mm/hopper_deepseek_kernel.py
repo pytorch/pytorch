@@ -3,9 +3,24 @@
 import torch
 from torch._native.cutedsl.hw_caps import caps
 
-from ._common import BLOCKWISE_1X128
-from .group_meta import build_group_metadata
-from .hopper_config import select_kernel_config
+from .group_meta import allocate_group_metadata
+from .hopper_config import HopperDeepSeekConfig, select_kernel_config
+
+
+def select_config(
+    mat_a: torch.Tensor, mat_b: torch.Tensor, group_count: int
+) -> HopperDeepSeekConfig:
+    b_is_2d = mat_b.dim() == 2
+    a_is_3d = mat_a.dim() == 3
+    return select_kernel_config(
+        total_m=mat_a.size(-2),
+        n=mat_b.size(-1),
+        group_count=group_count,
+        num_sms=caps(mat_a.device.index).sm_count,
+        groups_split_k=b_is_2d and not a_is_3d,
+        batched=a_is_3d and not b_is_2d,
+        jagged_n=a_is_3d and b_is_2d,
+    )
 
 
 def run_deepseek_grouped_gemm(
@@ -15,56 +30,29 @@ def run_deepseek_grouped_gemm(
     scale_b: torch.Tensor,
     recipe_a: int,
     recipe_b: int,
-    offs: torch.Tensor,
+    offs: torch.Tensor | None,
     out: torch.Tensor,
 ) -> torch.Tensor:
-    num_sms = caps(mat_a.device.index).sm_count
-    b_is_2d = mat_b.dim() == 2
-    a_is_3d = mat_a.dim() == 3
-    batched = a_is_3d and not b_is_2d
-    jagged_n = a_is_3d and b_is_2d
-    total_m = mat_a.size(-2)
-    n = mat_b.size(-1)
-    group_count = mat_a.size(0) if batched else offs.numel()
-    config = select_kernel_config(
-        total_m=total_m,
-        n=n,
-        k=mat_a.size(-1),
-        group_count=group_count,
-        num_sms=num_sms,
-        groups_split_k=b_is_2d and not jagged_n,
-        batched=batched,
-        jagged_n=jagged_n,
-    )
-    # A group_start // 128 truncation needs 128-aligned boundaries: on the
-    # A-scale row when offs splits M, on the B-scale column when it splits N.
-    # A ragged N additionally starts B's and C's per-group TMA descriptors at
-    # the group's column, and a bf16 C needs 8 elements for 16-byte alignment.
-    # The metadata kernel asserts this on device; reading offs back here would
-    # sync, which cannot be captured into a CUDA graph.
-    if b_is_2d and not jagged_n:
-        offs_align = 128
-    elif jagged_n:
-        offs_align = 128 if recipe_b != BLOCKWISE_1X128 else 8
-    else:
-        offs_align = 128 if recipe_a != BLOCKWISE_1X128 else 1
-    problem_sizes, ptrs_abc, _, tile_offsets, total_tiles = build_group_metadata(
-        mat_a,
-        mat_b,
-        scale_a,
-        scale_b,
-        recipe_a,
-        offs,
-        out,
-        config=config,
-        offs_align=offs_align,
-    )
-    # Batched needs no group metadata; offs is unread, so reuse a tensor of the
-    # right dtype/rank rather than allocating one.
-    offs_arg = tile_offsets if batched else offs
-    # Local import: keeps cutlass off the `import torch` path.
+    # Local imports: keep cutlass off the `import torch` path.
+    from .group_metadata_kernel import launch_build_group_metadata
     from .wgmma_kernel import launch_deepseek_grouped_wgmma
 
+    group_count = mat_a.size(0) if offs is None else offs.numel()
+    config = select_config(mat_a, mat_b, group_count)
+    metadata = allocate_group_metadata(group_count, mat_a.device)
+    if offs is not None:
+        launch_build_group_metadata(
+            mat_a,
+            mat_b,
+            scale_a,
+            scale_b,
+            recipe_a,
+            recipe_b,
+            offs,
+            out,
+            config,
+            metadata,
+        )
     launch_deepseek_grouped_wgmma(
         mat_a,
         mat_b,
@@ -72,18 +60,9 @@ def run_deepseek_grouped_gemm(
         scale_b,
         recipe_a,
         recipe_b,
-        offs_arg,
-        problem_sizes,
-        tile_offsets,
-        total_tiles,
-        ptrs_abc,
+        metadata,
         out,
-        config.tile_m,
-        config.tile_n,
-        config.cluster_m,
-        config.cluster_n,
-        num_sms,
-        config.a_scale_wide,
-        config.b_scale_wide,
+        config,
+        caps(mat_a.device.index).sm_count,
     )
     return out

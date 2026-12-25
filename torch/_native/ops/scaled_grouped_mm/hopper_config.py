@@ -12,10 +12,6 @@ class HopperDeepSeekConfig(NamedTuple):
     tile_n: int
     cluster_m: int
     cluster_n: int
-    # Compile-time in the kernel: tx_count must be a Python value. The wide
-    # copies are always safe; the narrow ones need a provably aligned start.
-    a_scale_wide: bool = True
-    b_scale_wide: bool = True
 
 
 _FIXED_CONFIG = HopperDeepSeekConfig(tile_m=64, tile_n=128, cluster_m=1, cluster_n=1)
@@ -65,14 +61,12 @@ def _tile_rank(
 def select_kernel_config(
     total_m: int | None = None,
     n: int | None = None,
-    k: int | None = None,
     group_count: int | None = None,
     num_sms: int | None = None,
     groups_split_k: bool = False,
     batched: bool = False,
     jagged_n: bool = False,
 ) -> HopperDeepSeekConfig:
-    del k
     if not total_m or not n or not group_count:
         return _validate_config(_FIXED_CONFIG)
     if not num_sms:
@@ -113,21 +107,8 @@ def select_kernel_config(
     # guaranteed to divide them all.
     if cluster_n_eligible and tiles_n % 2 == 0 and not jagged_n:
         cluster_n = 2
-    # The narrow A-scale copy needs an aligned M start: splitting K keeps it at
-    # m_tile * tile_m, splitting M does not.
-    if uniform_m:
-        a_scale_wide = total_m % tile_m != 0
-    else:
-        a_scale_wide = not (group_count == 1 and total_m % tile_m == 0)
     return _validate_config(
         HopperDeepSeekConfig(
-            tile_m=tile_m,
-            tile_n=tile_n,
-            cluster_m=1,
-            cluster_n=cluster_n,
-            a_scale_wide=a_scale_wide,
-            # A group's columns start at its offs value, which need not be a
-            # multiple of tile_n, so the staged B scale must tolerate a shift.
-            b_scale_wide=jagged_n or n % tile_n != 0,
+            tile_m=tile_m, tile_n=tile_n, cluster_m=1, cluster_n=cluster_n
         )
     )
