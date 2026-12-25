@@ -2025,6 +2025,176 @@ __host__ void scan_outer_dim(const TensorBase& self, const TensorBase& result,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+#ifdef USE_ROCM
+/* Inclusive scan along the innermost dimension for a few long rows.
+ *
+ * tensor_kernel_scan_innermost_dim gives each row to one block, which walks the
+ * row one chunk at a time, so a handful of long rows leaves most of the device
+ * idle. Here every row is cut into tiles and each pass is one block per tile:
+ *   1. reduce each tile to partials[row][tile];
+ *   2. exclusive scan of partials[row][:] for each row;
+ *   3. scan each tile again, starting from partials[row][tile].
+ * binary_op must be associative and commutative, and init its identity.
+ */
+constexpr uint32_t kTileScanThreads = 512;
+
+template <typename T>
+constexpr int64_t tile_scan_items_per_thread() {
+  return sizeof(T) >= 16 ? 4 : 8;
+}
+
+template <typename T>
+constexpr int64_t tile_scan_tile_size() {
+  return kTileScanThreads * tile_scan_items_per_thread<T>();
+}
+
+// Returns the exclusive prefix of v across the block (init for thread 0) and
+// writes the block total to *total. buf holds kTileScanThreads values.
+template <typename T, class BinaryFunction>
+__device__ T tile_scan_block_exclusive(T v, T* buf, T init, T* total, BinaryFunction binary_op) {
+  const uint32_t t = threadIdx.x;
+  buf[t] = v;
+  __syncthreads();
+  for (uint32_t offset = 1; offset < kTileScanThreads; offset <<= 1) {
+    const T prev = t >= offset ? buf[t - offset] : init;
+    __syncthreads();
+    if (t >= offset) {
+      buf[t] = binary_op(prev, buf[t]);
+    }
+    __syncthreads();
+  }
+  const T exclusive = t > 0 ? buf[t - 1] : init;
+  *total = buf[kTileScanThreads - 1];
+  __syncthreads();
+  return exclusive;
+}
+
+template <typename T, class BinaryFunction>
+__global__ void tensor_kernel_scan_innermost_dim_tile_reduce(
+    T* partials, const T* src_, const int64_t row_size, const int64_t num_tiles,
+    T init, BinaryFunction binary_op) {
+  alignas(16) extern __shared__ char tile_scan_smem[];
+  T* buf = reinterpret_cast<T*>(tile_scan_smem);
+  constexpr int64_t items_per_thread = tile_scan_items_per_thread<T>();
+  constexpr int64_t tile_size = tile_scan_tile_size<T>();
+  const int64_t tile = blockIdx.x;
+  const int64_t row = blockIdx.y;
+  const int64_t start = tile * tile_size;
+  const int64_t num_valid = std::min(tile_size, row_size - start);
+  const T* src = src_ + row * row_size + start;
+
+  T acc = init;
+  for (int64_t i = 0; i < items_per_thread; ++i) {
+    const int64_t idx = i * kTileScanThreads + threadIdx.x;
+    if (idx < num_valid) {
+      acc = binary_op(acc, src[idx]);
+    }
+  }
+  buf[threadIdx.x] = acc;
+  __syncthreads();
+  for (uint32_t s = kTileScanThreads / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) {
+      buf[threadIdx.x] = binary_op(buf[threadIdx.x], buf[threadIdx.x + s]);
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    partials[row * num_tiles + tile] = buf[0];
+  }
+}
+
+template <typename T, class BinaryFunction>
+__global__ void tensor_kernel_scan_innermost_dim_tile_partials(
+    T* partials_, const int64_t num_tiles, T init, BinaryFunction binary_op) {
+  alignas(16) extern __shared__ char tile_scan_smem[];
+  T* buf = reinterpret_cast<T*>(tile_scan_smem);
+  T* partials = partials_ + static_cast<int64_t>(blockIdx.x) * num_tiles;
+
+  T carry = init;
+  for (int64_t base = 0; base < num_tiles; base += kTileScanThreads) {
+    const int64_t i = base + threadIdx.x;
+    const T v = i < num_tiles ? partials[i] : init;
+    T total;
+    const T exclusive = tile_scan_block_exclusive(v, buf, init, &total, binary_op);
+    if (i < num_tiles) {
+      partials[i] = binary_op(carry, exclusive);
+    }
+    carry = binary_op(carry, total);
+  }
+}
+
+template <typename T, class BinaryFunction>
+__global__ void tensor_kernel_scan_innermost_dim_tile_downsweep(
+    T* tgt_, const T* src_, const T* partials, const int64_t row_size,
+    const int64_t num_tiles, T init, BinaryFunction binary_op) {
+  alignas(16) extern __shared__ char tile_scan_smem[];
+  constexpr int64_t items_per_thread = tile_scan_items_per_thread<T>();
+  constexpr int64_t tile_size = tile_scan_tile_size<T>();
+  T* tile_buf = reinterpret_cast<T*>(tile_scan_smem);
+  T* buf = tile_buf + tile_size;
+  const int64_t tile = blockIdx.x;
+  const int64_t row = blockIdx.y;
+  const int64_t start = tile * tile_size;
+  const int64_t num_valid = std::min(tile_size, row_size - start);
+  const T* src = src_ + row * row_size + start;
+  T* tgt = tgt_ + row * row_size + start;
+
+  for (int64_t i = 0; i < items_per_thread; ++i) {
+    const int64_t idx = i * kTileScanThreads + threadIdx.x;
+    tile_buf[idx] = idx < num_valid ? src[idx] : init;
+  }
+  __syncthreads();
+
+  T local[items_per_thread];
+  T run = init;
+  for (int64_t j = 0; j < items_per_thread; ++j) {
+    run = binary_op(run, tile_buf[threadIdx.x * items_per_thread + j]);
+    local[j] = run;
+  }
+  T total;
+  const T exclusive = tile_scan_block_exclusive(run, buf, init, &total, binary_op);
+  const T prefix = binary_op(partials[row * num_tiles + tile], exclusive);
+  for (int64_t j = 0; j < items_per_thread; ++j) {
+    tile_buf[threadIdx.x * items_per_thread + j] = binary_op(prefix, local[j]);
+  }
+  __syncthreads();
+
+  for (int64_t i = 0; i < items_per_thread; ++i) {
+    const int64_t idx = i * kTileScanThreads + threadIdx.x;
+    if (idx < num_valid) {
+      tgt[idx] = tile_buf[idx];
+    }
+  }
+}
+
+template <typename scalar_t, class BinaryFunction>
+void scan_innermost_dim_tiled(const TensorBase& self, const TensorBase& result,
+                              int64_t num_rows, int64_t row_size,
+                              scalar_t init, BinaryFunction binary_op) {
+  constexpr int64_t tile_size = tile_scan_tile_size<scalar_t>();
+  const int64_t num_tiles = ceil_div(row_size, tile_size);
+  auto& allocator = *c10::cuda::CUDACachingAllocator::get();
+  auto partials_owner = allocator.allocate(num_rows * num_tiles * sizeof(scalar_t));
+  scalar_t* partials = static_cast<scalar_t*>(partials_owner.get());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const dim3 tile_grid(static_cast<uint32_t>(num_tiles), static_cast<uint32_t>(num_rows));
+  const dim3 row_grid(static_cast<uint32_t>(num_rows));
+  const size_t buf_bytes = kTileScanThreads * sizeof(scalar_t);
+
+  tensor_kernel_scan_innermost_dim_tile_reduce<scalar_t><<<tile_grid, kTileScanThreads, buf_bytes, stream>>>(
+      partials, self.const_data_ptr<scalar_t>(), row_size, num_tiles, init, binary_op);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  tensor_kernel_scan_innermost_dim_tile_partials<scalar_t><<<row_grid, kTileScanThreads, buf_bytes, stream>>>(
+      partials, num_tiles, init, binary_op);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  tensor_kernel_scan_innermost_dim_tile_downsweep<scalar_t><<<tile_grid, kTileScanThreads,
+                                                              tile_size * sizeof(scalar_t) + buf_bytes, stream>>>(
+      result.mutable_data_ptr<scalar_t>(), self.const_data_ptr<scalar_t>(), partials,
+      row_size, num_tiles, init, binary_op);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+#endif
+
 template <typename scalar_t, class BinaryFunction>
 void scan_innermost_dim(const TensorBase& self, const TensorBase& result,
                         scalar_t init, BinaryFunction binary_op) {
@@ -2056,6 +2226,17 @@ void scan_innermost_dim(const TensorBase& self, const TensorBase& result,
 
   check_fits_in_unsigned(num_rows, "Number of rows (self.numel()/self.size(self.dim()-1))");
   check_fits_in_unsigned(row_size, "row_size");
+
+#ifdef USE_ROCM
+  // Thresholds from a rows sweep on gfx1250 at 4.05M int64 elements: the
+  // one-block-per-row kernel is 2.4x or more slower than a device-wide scan
+  // while the grid is under ~50 blocks, and within 1.25x from ~100 blocks up.
+  const int64_t num_sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  if (int64_t{grid.x} * 4 < num_sms && row_size >= (int64_t{1} << 16)) {
+    scan_innermost_dim_tiled<scalar_t>(self, result, num_rows, row_size, init, binary_op);
+    return;
+  }
+#endif
 
   tensor_kernel_scan_innermost_dim<scalar_t><<<grid, threads, num_threads * 2 * sizeof(scalar_t),
                                                at::cuda::getCurrentCUDAStream()>>>(
