@@ -53,19 +53,26 @@ Install the [PyTorch Cross-Repo CI Relay](https://github.com/apps/pytorch-fdn-cr
 ### Step 2: Add Your Repository to the Allowlist
 
 Submit a pull request to ``pytorch/pytorch`` adding or upgrading your repository in ``.github/allowlist.yml``.
+The L1–L4 tiers go under ``PerPR`` and apply to pull requests only. Repositories that validate nightly builds or
+release candidates are listed under ``Nightly`` or ``Release``, which have no levels.
 
 ```{eval-rst}
 .. code-block:: yaml
 
-   L1:
-     - org1/downstream-repo1
-   L2:
+   PerPR:
+     L1:
+       - org1/downstream-repo1
+     L2:
+       - org2/downstream-repo2
+     L3:
+       <LABEL_NAME>:
+         org3/downstream-repo3: [oncall1, oncall2]
+     L4:
+       - org4/downstream-repo4: [oncall1, oncall2]
+   Nightly:
      - org2/downstream-repo2
-   L3:
-     <LABEL_NAME>:
-       org3/downstream-repo3: [oncall1, oncall2]
-   L4:
-     - org4/downstream-repo4: [oncall1, oncall2]
+   Release:
+     - org2/downstream-repo2
 ```
 
 ```{note}
