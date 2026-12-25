@@ -60,7 +60,7 @@ from torch.testing._internal.common_device_type import (
     preserves_device_selection,
     dtypes, dtypesIfCUDA, dtypesIfCPU, dtypesIfXPU, deviceCountAtLeast,
     skipMeta, PYTORCH_CUDA_MEMCHECK, largeTensorTest, skipCUDAIfNotRocm,
-    get_all_device_types, skipXLA, onlyAccelerator, skipCUDAIf)
+    skipXLA, onlyAccelerator, skipCUDAIf)
 import torch.backends.quantized
 import torch.testing._internal.data
 from torch.testing._internal.common_cuda import (
@@ -1184,8 +1184,8 @@ class TestTorchDeviceType(MemoryFormatTestHelpers, TestCase):
             small2 = torch.randn(*dims_small2, device=device).float()
             small2_expanded = small2.expand(*dims_full)
 
-        if small.device.type in ('cuda', 'xpu') and fn in ['map', 'map2']:
-            # map and map2 are not implemented on CUDA/XPU tensors
+        if small.device.type != 'cpu' and fn in ['map', 'map2']:
+            # map and map2 are only implemented on CPU tensors
             # https://github.com/intel/torch-xpu-ops/issues/5374
             return
 
@@ -3744,7 +3744,7 @@ class TestTorchDeviceType(MemoryFormatTestHelpers, TestCase):
                 UserWarning, "This overload of addcmul is deprecated"):
             self.assertEqual(actual, torch.addcmul(a, alpha, b, c))
 
-        if self.device_type == 'cuda' and dtype == torch.half:
+        if dtype == torch.half:
             a = torch.tensor([60000.0], device=device, dtype=dtype)
             b = torch.tensor([60000.0], device=device, dtype=dtype)
             c = torch.tensor([2.0], device=device, dtype=dtype)
@@ -4562,7 +4562,7 @@ class TestTorchDeviceType(MemoryFormatTestHelpers, TestCase):
         else:
             _test_addcdiv()
 
-        if self.device_type == 'cuda' and dtype == torch.half:
+        if dtype == torch.half:
             a = torch.tensor([60000.0], device=device, dtype=dtype)
             b = torch.tensor([60000.0], device=device, dtype=dtype)
             c = torch.tensor([1.0], device=device, dtype=dtype)
@@ -6833,6 +6833,53 @@ class TestTorchDeviceType(MemoryFormatTestHelpers, TestCase):
         ):
             dest.index_add(0, index, source)
 
+    @unittest.mock.patch.object(torch._dynamo.config, "suppress_errors", False)
+    @set_default_dtype(torch.double)
+    def test_index_add_correctness(self, device):
+        # Check whether index_add can get correct result when
+        # alpha is 1, and dtype of index is torch.long,
+        # i.e., using scatter_add
+        def helper(dim, dtype, device, size_result, size_source):
+            tensor = torch.zeros(size_result, dtype=dtype, device=device)
+            index = torch.randint(0, size_result[dim], (size_source[dim],),
+                                  dtype=torch.long, device=device)
+            if dtype.is_floating_point or dtype.is_complex:
+                source = torch.rand(size_source, dtype=dtype, device=device)
+            elif dtype.is_signed:
+                source = torch.randint(-2, 5, size_source, dtype=dtype, device=device)
+            else:
+                source = torch.randint(0, 5, size_source, dtype=dtype, device=device)
+
+            ref_out = tensor.index_add(dim, index, source, alpha=2.) / 2.
+            ref_out = ref_out.to(dtype=dtype)
+            out = tensor.index_add(dim, index, source)
+
+            # Determine tolerances based on dtype and device
+            # Low-precision types (float16, bfloat16) on GPU have non-deterministic
+            # accumulation order, leading to larger rounding differences.
+            # See: https://github.com/pytorch/pytorch/issues/91184
+            if torch.device(device).type != 'cpu' and dtype in (torch.half, torch.bfloat16):
+                # Relaxed tolerance for low-precision GPU accumulation
+                atol, rtol = 1e-1, 1e-1
+            else:
+                # scatter_add uses fp32 as accumulate type, while index_add doesn't.
+                atol, rtol = 1e-2, 1e-2
+
+            self.assertEqual(out, ref_out.to(dtype=dtype), atol=atol, rtol=rtol)
+
+        for dim in [-1, -2, -3]:
+            for dtype in all_types_and_complex_and(torch.half, torch.bfloat16):
+                for size in [(2, 512, 256), (5, 256, 256)]:
+                    helper(dim, dtype, device, size, size)
+
+                # Check bound
+                result = torch.zeros(1, 512, 256, dtype=dtype)
+                source = torch.ones(1, 512, 256, dtype=dtype)
+                index = torch.ones(257).to(dtype=torch.long)
+                self.assertRaises(RuntimeError, lambda: result.index_add_(dim, index, source))
+                index = (torch.ones(256) * 257).to(dtype=torch.long)
+                self.assertRaises(RuntimeError, lambda: result.index_add_(dim, index, source))
+
     def test_normal_shape(self, device):
         tensor1 = torch.rand(1, device=device)
         tensor4 = torch.rand(4, device=device)
@@ -7147,6 +7194,105 @@ class TestTorchDeviceType(MemoryFormatTestHelpers, TestCase):
         self._test_to_with_layout(torch.strided, device)
         if torch.version.cuda is not None:
             self._test_to_with_layout(torch.sparse_csr, device)
+
+    # FIXME: move this test test_testing.py (along with allclose testing)
+    # NOTE: test_equal will be deprecated in favor of torch.testing.assert_close
+    #   once torch.testing is out of beta
+    def test_equal(self, device):
+        # Contiguous, 1D
+        t1 = torch.tensor((3., 4., 9., 10.), device=device)
+        t2 = t1.contiguous()
+        t3 = torch.tensor((1., 9., 3., 10.), device=device)
+        t4 = torch.tensor((3., 4., 9.), device=device)
+        t5 = torch.tensor([], device=device)
+        self.assertTrue(t1.equal(t2))
+        self.assertFalse(t1.equal(t3))
+        self.assertFalse(t1.equal(t4))
+        self.assertFalse(t1.equal(t5))
+        self.assertTrue(torch.equal(t1, t2))
+        self.assertFalse(torch.equal(t1, t3))
+        self.assertFalse(torch.equal(t1, t4))
+        self.assertFalse(torch.equal(t1, t5))
+
+        # Non contiguous, 2D
+        s = torch.tensor(((1, 2, 3, 4), (5, 6, 7, 8)), device=device)
+        s1 = s[:, 1:3]
+        s2 = s1.clone()
+        s3 = torch.tensor(((2, 3), (6, 7)), device=device)
+        s4 = torch.tensor(((0, 0), (0, 0)), device=device)
+
+        self.assertFalse(s1.is_contiguous())
+        self.assertTrue(s1.equal(s2))
+        self.assertTrue(s1.equal(s3))
+        self.assertFalse(s1.equal(s4))
+        self.assertTrue(torch.equal(s1, s2))
+        self.assertTrue(torch.equal(s1, s3))
+        self.assertFalse(torch.equal(s1, s4))
+
+        # Different dtypes
+        x = torch.tensor((1, 2, 3), dtype=torch.float, device=device)
+        y = torch.tensor((1, 2, 3), dtype=torch.int, device=device)
+        z = torch.tensor((1, -1), dtype=torch.int, device=device)
+        self.assertTrue(torch.equal(x, y))
+        self.assertFalse(torch.equal(z, x))
+
+        # Fast path test: tensor flags, like neg and conj
+        # FIXME: is_neg()/is_conj() and data_ptr() right after the view call
+        # are also disabled under inductor (aten._neg_view lowers to neg).
+        # See https://github.com/pytorch/pytorch/issues/100340
+        # and https://github.com/pytorch/pytorch/issues/98175
+        neg_0 = torch.tensor((1, 2, 3), dtype=torch.float, device=device)
+        neg_1 = neg_0._neg_view()
+        if not TEST_WITH_TORCHINDUCTOR:
+            self.assertTrue(neg_1.is_neg())
+            self.assertEqual(neg_0.data_ptr(), neg_1.data_ptr())
+        self.assertEqual(neg_0.storage_offset(), neg_1.storage_offset())
+        self.assertEqual(neg_0.stride(), neg_1.stride())
+        self.assertEqual(neg_0.size(), neg_1.size())
+        self.assertFalse(torch.equal(neg_0, neg_1))
+        # FIXME: Disable the following check due to the inductor failure
+        # See https://github.com/pytorch/pytorch/issues/100340 and
+        # https://github.com/pytorch/pytorch/issues/98175
+        if not TEST_WITH_TORCHINDUCTOR:
+            self.assertTrue(torch.equal(neg_0, neg_1._neg_view()))
+
+        conj_0 = torch.tensor([1.0 + 2.0j, 2.0 + 1.0j], device=device)
+        conj_1 = conj_0.conj()
+        if not TEST_WITH_TORCHINDUCTOR:
+            self.assertTrue(conj_1.is_conj())
+            self.assertEqual(conj_0.data_ptr(), conj_1.data_ptr())
+        self.assertEqual(conj_0.storage_offset(), conj_1.storage_offset())
+        self.assertEqual(conj_0.stride(), conj_1.stride())
+        self.assertEqual(conj_0.size(), conj_1.size())
+        self.assertFalse(torch.equal(conj_0, conj_1))
+        # FIXME: Disable the following check due to the inductor failure
+        # See https://github.com/pytorch/pytorch/issues/100340 and
+        # https://github.com/pytorch/pytorch/issues/98175
+        if not TEST_WITH_TORCHINDUCTOR:
+            self.assertTrue(torch.equal(conj_0, conj_1.conj()))
+
+        # Fast path test: two tensors share the same storage, but different dtype
+        s_0 = torch.rand((2, 3), dtype=torch.float, device=device)
+        s_1 = s_0.view(dtype=torch.int32)
+        self.assertEqual(s_0.data_ptr(), s_1.data_ptr())
+        self.assertEqual(s_0.storage_offset(), s_1.storage_offset())
+        self.assertEqual(s_0.stride(), s_1.stride())
+        self.assertEqual(s_0.size(), s_1.size())
+        self.assertFalse(torch.equal(s_0, s_1))
+
+        # Fast path test: two tensors share the same storage, but different strides
+        t_0 = torch.rand((2, 3), dtype=torch.float, device=device)
+        t_1 = t_0.t()
+        self.assertEqual(t_0.data_ptr(), t_1.data_ptr())
+        self.assertEqual(t_0.storage_offset(), t_1.storage_offset())
+        self.assertNotEqual(t_0.stride(), t_1.stride())
+        self.assertNotEqual(t_0.size(), t_1.size())
+        self.assertFalse(torch.equal(t_0, t_1))
+
+        # Fast path: tensor containing `nan` is not equal to self
+        for dtype in floating_and_complex_types():
+            t = torch.tensor([1., float('nan')], dtype=dtype)
+            self.assertFalse(torch.equal(t, t))
 
 
 class TestTorchCUDA(MemoryFormatTestHelpers, TestCase):
@@ -8816,56 +8962,6 @@ class TestTorch(TestCase):
 
     @unittest.mock.patch.object(torch._dynamo.config, "suppress_errors", False)
     @set_default_dtype(torch.double)
-    def test_index_add_correctness(self):
-        # Check whether index_add can get correct result when
-        # alpha is 1, and dtype of index is torch.long,
-        # i.e., using scatter_add
-        def helper(dim, dtype, device, size_result, size_source):
-            tensor = torch.zeros(size_result, dtype=dtype, device=device)
-            index = torch.randint(0, size_result[dim], (size_source[dim],),
-                                  dtype=torch.long, device=device)
-            if dtype.is_floating_point or dtype.is_complex:
-                source = torch.rand(size_source, dtype=dtype, device=device)
-            elif dtype.is_signed:
-                source = torch.randint(-2, 5, size_source, dtype=dtype, device=device)
-            else:
-                source = torch.randint(0, 5, size_source, dtype=dtype, device=device)
-
-            ref_out = tensor.index_add(dim, index, source, alpha=2.) / 2.
-            ref_out = ref_out.to(dtype=dtype)
-            out = tensor.index_add(dim, index, source)
-
-            # Determine tolerances based on dtype and device
-            # Low-precision types (float16, bfloat16) on GPU have non-deterministic
-            # accumulation order, leading to larger rounding differences.
-            # See: https://github.com/pytorch/pytorch/issues/91184
-            if device == 'cuda' and dtype in (torch.half, torch.bfloat16):
-                # Relaxed tolerance for low-precision GPU accumulation
-                atol, rtol = 1e-1, 1e-1
-            elif device == 'cuda':
-                atol, rtol = 1e-2, 1e-2
-            else:
-                # scatter_add uses fp32 as accumulate type, while index_add doesn't.
-                atol, rtol = 1e-2, 1e-2
-
-            self.assertEqual(out, ref_out.to(dtype=dtype), atol=atol, rtol=rtol)
-
-        for dim in [-1, -2, -3]:
-            for dtype in all_types_and_complex_and(torch.half, torch.bfloat16):
-                for device in get_all_device_types():
-                    for size in [(2, 512, 256), (5, 256, 256)]:
-                        helper(dim, dtype, device, size, size)
-
-                # Check bound
-                result = torch.zeros(1, 512, 256, dtype=dtype)
-                source = torch.ones(1, 512, 256, dtype=dtype)
-                index = torch.ones(257).to(dtype=torch.long)
-                self.assertRaises(RuntimeError, lambda: result.index_add_(dim, index, source))
-                index = (torch.ones(256) * 257).to(dtype=torch.long)
-                self.assertRaises(RuntimeError, lambda: result.index_add_(dim, index, source))
-
-    @unittest.mock.patch.object(torch._dynamo.config, "suppress_errors", False)
-    @set_default_dtype(torch.double)
     def test_linspace_logspace(self):
         # Ensure the output does not require grad regardless of inputs requiring guard or not.
         # The output of factory functions should not be part of any computational graph.
@@ -9051,103 +9147,6 @@ class TestTorch(TestCase):
         self.assertRaises(RuntimeError,
                           lambda: f_cpu.set_(d_cpu.storage(), 0, d_cpu.size(), d_cpu.stride()))
         self.assertRaises(RuntimeError, lambda: f_cpu.set_(d_cpu))
-
-    # FIXME: move this test test_testing.py (along with allclose testing)
-    # NOTE: test_equal will be deprecated in favor of torch.testing.assert_close
-    #   once torch.testing is out of beta
-    def test_equal(self):
-        for device in ["cpu", "cuda"]:
-            if device == "cuda" and not torch.cuda.is_available():
-                continue
-
-            # Contiguous, 1D
-            t1 = torch.tensor((3., 4., 9., 10.), device=device)
-            t2 = t1.contiguous()
-            t3 = torch.tensor((1., 9., 3., 10.), device=device)
-            t4 = torch.tensor((3., 4., 9.), device=device)
-            t5 = torch.tensor([], device=device)
-            self.assertTrue(t1.equal(t2))
-            self.assertFalse(t1.equal(t3))
-            self.assertFalse(t1.equal(t4))
-            self.assertFalse(t1.equal(t5))
-            self.assertTrue(torch.equal(t1, t2))
-            self.assertFalse(torch.equal(t1, t3))
-            self.assertFalse(torch.equal(t1, t4))
-            self.assertFalse(torch.equal(t1, t5))
-
-            # Non contiguous, 2D
-            s = torch.tensor(((1, 2, 3, 4), (5, 6, 7, 8)), device=device)
-            s1 = s[:, 1:3]
-            s2 = s1.clone()
-            s3 = torch.tensor(((2, 3), (6, 7)), device=device)
-            s4 = torch.tensor(((0, 0), (0, 0)), device=device)
-
-            self.assertFalse(s1.is_contiguous())
-            self.assertTrue(s1.equal(s2))
-            self.assertTrue(s1.equal(s3))
-            self.assertFalse(s1.equal(s4))
-            self.assertTrue(torch.equal(s1, s2))
-            self.assertTrue(torch.equal(s1, s3))
-            self.assertFalse(torch.equal(s1, s4))
-
-            # Different dtypes
-            x = torch.tensor((1, 2, 3), dtype=torch.float, device=device)
-            y = torch.tensor((1, 2, 3), dtype=torch.int, device=device)
-            z = torch.tensor((1, -1), dtype=torch.int, device=device)
-            self.assertTrue(torch.equal(x, y))
-            self.assertFalse(torch.equal(z, x))
-
-            # Fast path test: tensor flags, like neg and conj
-            neg_0 = torch.tensor((1, 2, 3), dtype=torch.float, device=device)
-            neg_1 = neg_0._neg_view()
-            self.assertTrue(neg_1.is_neg())
-            self.assertEqual(neg_0.data_ptr(), neg_1.data_ptr())
-            self.assertEqual(neg_0.storage_offset(), neg_1.storage_offset())
-            self.assertEqual(neg_0.stride(), neg_1.stride())
-            self.assertEqual(neg_0.size(), neg_1.size())
-            self.assertFalse(torch.equal(neg_0, neg_1))
-            # FIXME: Disable the following check due to the inductor failure
-            # See https://github.com/pytorch/pytorch/issues/100340 and
-            # https://github.com/pytorch/pytorch/issues/98175
-            if not TEST_WITH_TORCHINDUCTOR:
-                self.assertTrue(torch.equal(neg_0, neg_1._neg_view()))
-
-            conj_0 = torch.tensor([1.0 + 2.0j, 2.0 + 1.0j], device=device)
-            conj_1 = conj_0.conj()
-            self.assertTrue(conj_1.is_conj())
-            self.assertEqual(conj_0.data_ptr(), conj_1.data_ptr())
-            self.assertEqual(conj_0.storage_offset(), conj_1.storage_offset())
-            self.assertEqual(conj_0.stride(), conj_1.stride())
-            self.assertEqual(conj_0.size(), conj_1.size())
-            self.assertFalse(torch.equal(conj_0, conj_1))
-            # FIXME: Disable the following check due to the inductor failure
-            # See https://github.com/pytorch/pytorch/issues/100340 and
-            # https://github.com/pytorch/pytorch/issues/98175
-            if not TEST_WITH_TORCHINDUCTOR:
-                self.assertTrue(torch.equal(conj_0, conj_1.conj()))
-
-            # Fast path test: two tensors share the same storage, but different dtype
-            s_0 = torch.rand((2, 3), dtype=torch.float, device=device)
-            s_1 = s_0.view(dtype=torch.int32)
-            self.assertEqual(s_0.data_ptr(), s_1.data_ptr())
-            self.assertEqual(s_0.storage_offset(), s_1.storage_offset())
-            self.assertEqual(s_0.stride(), s_1.stride())
-            self.assertEqual(s_0.size(), s_1.size())
-            self.assertFalse(torch.equal(s_0, s_1))
-
-            # Fast path test: two tensors share the same storage, but different strides
-            t_0 = torch.rand((2, 3), dtype=torch.float, device=device)
-            t_1 = t_0.t()
-            self.assertEqual(t_0.data_ptr(), t_1.data_ptr())
-            self.assertEqual(t_0.storage_offset(), t_1.storage_offset())
-            self.assertNotEqual(t_0.stride(), t_1.stride())
-            self.assertNotEqual(t_0.size(), t_1.size())
-            self.assertFalse(torch.equal(t_0, t_1))
-
-            # Fast path: tensor containing `nan` is not equal to self
-            for dtype in floating_and_complex_types():
-                t = torch.tensor([1., float('nan')], dtype=dtype)
-                self.assertFalse(torch.equal(t, t))
 
     def test_element_size(self):
         byte = torch.ByteStorage().element_size()
