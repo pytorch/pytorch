@@ -796,7 +796,9 @@ class _RuntimeForwardEpilogue:
                 else:
                     if not meta.mutates_data:
                         raise AssertionError("expected meta.mutates_data to be True")
-                if meta.is_leaf and original_inpt.requires_grad:
+                if (
+                    meta.is_leaf and original_inpt.requires_grad
+                ) or _is_view_of_leaf_requiring_grad(original_inpt):
                     # We can hit this situation in this case:
                     #   def f(x):
                     #       x.detach().mul_(2)
@@ -809,6 +811,8 @@ class _RuntimeForwardEpilogue:
                     # if all of the mutations to the leaf input were non-autograd-tracking mutations
                     # (aka mutations under no_grad(), or on detached views).
                     # In that case, we fully want to hide the mutation from autograd, so detaching is ok.
+                    # The same holds for a view of such a leaf (e.g. x[1:4]), which autograd
+                    # also refuses to mutate in place.
                     original_inpt.detach().copy_(updated_inpt)
                 else:
                     # Check if we have stream index information for this mutated input
@@ -951,6 +955,20 @@ def _codegen_compiled_fn_invocation(
 _EpilogueApplyMutationsFn = Callable[[dict[int, Tensor], list[Any]], None]
 _EpilogueReplayAliasesFn = Callable[[dict[int, Tensor], list[Any]], list[Any]]
 
+
+
+def _is_view_of_leaf_requiring_grad(t: object) -> bool:
+    # Autograd refuses in-place ops on a view of a leaf that requires grad.
+    # If AOTAutograd still sees a data mutation on such an input, every
+    # mutation was hidden from autograd (e.g. x.detach().add_(1)), so the
+    # write-back can go through a detached alias, as for the leaf itself.
+    return (
+        isinstance(t, torch.Tensor)
+        and t._is_view()
+        and t._base is not None
+        and t._base.is_leaf
+        and t._base.requires_grad
+    )
 
 def _codegen_epilogue(
     buf: "PySourceBuilder",
@@ -1110,7 +1128,11 @@ def _create_runtime_wrapper(
             args="orig_inputs, updated_inputs",
             artifact_name="mutation_epilogue",
         )
-        buf.bind(torch=torch, _unwrap_tensoralias=_unwrap_tensoralias)
+        buf.bind(
+            torch=torch,
+            _unwrap_tensoralias=_unwrap_tensoralias,
+            _is_view_of_leaf_requiring_grad=_is_view_of_leaf_requiring_grad,
+        )
         wrote_body = False
         with buf.indent():
             for i, inpt_idx in enumerate(runtime_metadata.mutated_inp_runtime_indices):
@@ -1166,7 +1188,12 @@ def _create_runtime_wrapper(
                             )
                             buf.writeline(f"raise RuntimeError({msg_name})")
                         else:
-                            buf.writeline(f"{oi}.copy_({ui})")
+                            # See _RuntimeForwardEpilogue._apply_input_mutations.
+                            buf.writeline(
+                                f"if _is_view_of_leaf_requiring_grad({oi}): "
+                                f"{oi}.detach().copy_({ui})"
+                            )
+                            buf.writeline(f"else: {oi}.copy_({ui})")
             if not wrote_body:
                 buf.writeline("pass")
 
