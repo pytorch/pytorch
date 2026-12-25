@@ -8,10 +8,7 @@ from typing import Any, cast
 
 import torch
 from torch._inductor.utils import get_collective_config, infer_scale_swizzle
-from torch.fx.experimental.symbolic_shapes import (
-    statically_known_false,
-    statically_known_true,
-)
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.nn.functional import ScalingType, SwizzleType
 from torch.utils._ordered_set import OrderedSet
 
@@ -407,9 +404,8 @@ def _is_rank_ordered_partition(
         )
 
     source_size = _get_tensor(cast(torch.fx.Node, pieces[0].args[0])).size(dim)
-    # Under dynamic shapes, _chunk_or_narrow_cat emits chunks of size // group_size
-    # without proving divisibility, so only reject what is known not to divide.
-    if statically_known_false(source_size % group_size == 0):
+    # reduce_scatter_single asserts this, so it is known for dynamic sizes too.
+    if not statically_known_true(source_size % group_size == 0):
         return False
     chunk_size = source_size // group_size
 
@@ -581,12 +577,19 @@ def find_reduce_scatter_patterns(graph: torch.fx.Graph):
         )
 
     def _match_split_cat_reduce_scatter(
-        pattern: PatternExpr, wait_node: torch.fx.Node
-    ) -> Match | None:
-        match = pattern.match(wait_node)
-        if not isinstance(match, Match):
+        wait_node: torch.fx.Node,
+    ) -> _ReduceScatterMatch | None:
+        for pattern in (
+            non_zero_dim_reduce_scatter_pattern_single_user,
+            non_zero_dim_reduce_scatter_pattern_multi_user,
+        ):
+            match = pattern.match(wait_node)
+            if isinstance(match, Match):
+                break
+        else:
             return None
-        reduce_scatter_node = cast(torch.fx.Node, wait_node.args[0])
+
+        reduce_scatter_node = match.nodes[-2]
         cat_node = cast(torch.fx.Node, reduce_scatter_node.args[0])
         if not _is_rank_ordered_partition(
             cast("list[torch.fx.Node]", cat_node.args[0]),
@@ -594,26 +597,23 @@ def find_reduce_scatter_patterns(graph: torch.fx.Graph):
             get_arg_value(reduce_scatter_node, 2, "group_size"),
         ):
             return None
-        return match
+
+        return _ReduceScatterMatch(
+            match=match,
+            input_node=match.kwargs["input"],
+            reduce_scatter_node=reduce_scatter_node,
+            wait_tensor_node=wait_node,
+            reduce_op=match.kwargs["reduce_op"],
+            scatter_dim=match.kwargs["scatter_dim"],
+            group_name=match.kwargs["group_name"],
+        )
 
     for node in reversed(graph.nodes):
         if node.target == c10d.wait_tensor.default:
             if rs_match := _match_slice_cat_reduce_scatter(node):
                 reduce_scatters.append(rs_match)
-            elif match := _match_split_cat_reduce_scatter(
-                non_zero_dim_reduce_scatter_pattern_single_user, node
-            ):
-                reduce_scatters.append(
-                    _ReduceScatterMatch(
-                        match=match,
-                        input_node=match.kwargs["input"],
-                        reduce_scatter_node=match.nodes[-2],
-                        wait_tensor_node=node,
-                        reduce_op=match.kwargs["reduce_op"],
-                        scatter_dim=match.kwargs["scatter_dim"],
-                        group_name=match.kwargs["group_name"],
-                    )
-                )
+            elif rs_match := _match_split_cat_reduce_scatter(node):
+                reduce_scatters.append(rs_match)
             elif match := zero_dim_reduce_scatter_pattern_single_user.match(node):
                 if not isinstance(match, Match):
                     raise AssertionError(f"expected a Match, got {type(match)}")
@@ -625,20 +625,6 @@ def find_reduce_scatter_patterns(graph: torch.fx.Graph):
                         wait_tensor_node=node,
                         reduce_op=match.kwargs["reduce_op"],
                         scatter_dim=0,
-                        group_name=match.kwargs["group_name"],
-                    )
-                )
-            elif match := _match_split_cat_reduce_scatter(
-                non_zero_dim_reduce_scatter_pattern_multi_user, node
-            ):
-                reduce_scatters.append(
-                    _ReduceScatterMatch(
-                        match=match,
-                        input_node=match.kwargs["input"],
-                        reduce_scatter_node=match.nodes[-2],
-                        wait_tensor_node=node,
-                        reduce_op=match.kwargs["reduce_op"],
-                        scatter_dim=match.kwargs["scatter_dim"],
                         group_name=match.kwargs["group_name"],
                     )
                 )

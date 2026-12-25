@@ -625,7 +625,8 @@ class MicroPipelineTPTest(TestCase):
             ([(8, 16), (0, 8)], False),  # reversed
             ([(0, 4), (4, 8), (8, 12), (12, 16)], False),  # two chunks per rank
             ([(0, 4), (4, 8)], False),  # does not cover the matmul output
-            ([(0, 8), (0, 8)], False),  # repeated
+            # Repeats the second chunk, since rank 0 gets the first one if fused.
+            ([(8, 16), (8, 16)], False),
         ],
         name_fn=lambda bounds, _: "_".join(f"{start}to{end}" for start, end in bounds),
     )
@@ -653,7 +654,56 @@ class MicroPipelineTPTest(TestCase):
         self.assertEqual("fused_matmul_reduce_scatter" in str(gm.graph), should_fuse)
 
         with _test_mode():
-            self.assertEqual(torch.compile(func)(A, B), func(A, B))
+            compiled = torch.compile(func)
+            code = run_and_get_triton_code(compiled, A, B)
+            self.assertEqual("fused_matmul_reduce_scatter" in code, should_fuse)
+            self.assertEqual(compiled(A, B), func(A, B))
+
+    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @parametrize("unbacked", [False, True])
+    @parametrize(
+        "order,check_divisible,should_fuse",
+        [
+            ((0, 1), True, True),
+            ((1, 0), True, False),
+            # An odd size would drop the last column, which the fused op can't do.
+            ((0, 1), False, False),
+        ],
+        name_fn=lambda order, check, _: f"{order[0]}{order[1]}_check_{check}",
+    )
+    @fresh_cache()
+    def test_fuse_matmul_reduce_scatter_dynamic_cat_order(
+        self, unbacked, order, check_divisible, should_fuse
+    ):
+        group = dist.group.WORLD
+
+        def func(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+            if check_divisible:
+                torch._check(B.shape[1] % 2 == 0)
+            C = A @ B
+            chunk_size = C.shape[1] // 2
+            pieces = [C.narrow(1, i * chunk_size, chunk_size) for i in order]
+            return reduce_scatter_single(torch.cat(pieces, dim=0), "avg", 0, group)
+
+        def make_inputs(num_cols: int) -> tuple[torch.Tensor, torch.Tensor]:
+            A = torch.ones(64, 32, device=device_type)
+            B = torch.arange(float(num_cols), device=device_type).repeat(32, 1) / 32
+            return A, B
+
+        A, B = make_inputs(16)
+        if unbacked:
+            torch._dynamo.decorators.mark_unbacked(B, 1, hint_override=16)
+        else:
+            torch._dynamo.mark_dynamic(B, 1)
+
+        with _test_mode():
+            compiled = torch.compile(func, fullgraph=True)
+            code = run_and_get_triton_code(compiled, A, B)
+            self.assertEqual("fused_matmul_reduce_scatter" in code, should_fuse)
+            self.assertEqual(compiled(A, B), func(A, B))
+            if not check_divisible:
+                A, B = make_inputs(17)
+                self.assertEqual(compiled(A, B), func(A, B))
 
     @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, "Test requires FP8 support")
