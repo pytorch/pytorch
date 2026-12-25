@@ -2,6 +2,10 @@
 #ifdef _WIN32
 #include <torch/headeronly/util/win32-headers.h>
 #include <functional> // std::function
+#if defined(_OPENMP) && defined(_MSC_VER) && !defined(__clang__) && \
+    !defined(_OPENMP_LLVM_RUNTIME)
+#include <omp.h>
+#endif
 #ifdef USE_MMAP_SELF
 #include <errno.h>
 #include <fcntl.h>
@@ -300,12 +304,14 @@ int munmap(void* addr, size_t length) {
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <optional>
-#include <regex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -1519,9 +1525,29 @@ inline void parse_device_str(
     const std::string& device_str,
     int32_t& device_type,
     int32_t& device_idx) {
-  std::regex re("(cpu|cuda|xpu|mps|mtia)(:([0-9]+))?");
-  std::smatch sm;
-  bool matched = std::regex_match(device_str, sm, re);
+  // In-tree devices match (cpu|cuda|xpu|mps|mtia)(:[0-9]+)?.
+  const std::string_view str(device_str);
+  const size_t colon = str.find(':');
+  const std::string_view name = str.substr(0, colon);
+  bool matched = name == "cpu" || name == "cuda" || name == "xpu" ||
+      name == "mps" || name == "mtia";
+  int64_t index = -1;
+  if (matched && colon != std::string_view::npos) {
+    const std::string_view digits = str.substr(colon + 1);
+    matched = !digits.empty();
+    index = 0;
+    for (const char c : digits) {
+      if (c < '0' || c > '9') {
+        matched = false;
+        break;
+      }
+      index = index * 10 + (c - '0');
+      if (index > std::numeric_limits<int32_t>::max()) {
+        matched = false;
+        break;
+      }
+    }
+  }
 #ifdef AOTI_USE_PRIVATEUSE1
   if (!matched) {
     // c10::Device knows the registered PrivateUse1 name and validates the index
@@ -1538,31 +1564,26 @@ inline void parse_device_str(
 #endif
   AOTI_RUNTIME_CHECK(matched, "Invalid device: " + device_str);
 
-  if (sm[1].str() == "cpu") {
+  if (name == "cpu") {
     device_type = aoti_torch_device_type_cpu();
-  } else if (sm[1].str() == "cuda") {
+  } else if (name == "cuda") {
     device_type = aoti_torch_device_type_cuda();
 #ifdef USE_XPU
-  } else if (sm[1].str() == "xpu") {
+  } else if (name == "xpu") {
     device_type = aoti_torch_device_type_xpu();
 #endif
 #ifdef USE_MPS
-  } else if (sm[1].str() == "mps") {
+  } else if (name == "mps") {
     device_type = aoti_torch_device_type_mps();
 #endif
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0 && defined(USE_MTIA)
-  } else if (sm[1].str() == "mtia") {
+  } else if (name == "mtia") {
     device_type = aoti_torch_device_type_mtia();
 #endif
   } else {
     AOTI_RUNTIME_CHECK(false, "Invalid device: " + device_str);
   }
-
-  if (sm[3].matched) {
-    device_idx = stoi(sm[3].str());
-  } else {
-    device_idx = -1;
-  }
+  device_idx = static_cast<int32_t>(index);
 }
 
 #ifdef USE_CUDA
@@ -1637,6 +1658,23 @@ class AOTInductorModelBase {
         constants_info_(num_constants),
         cubin_dir_(std::move(cubin_dir)),
         include_weights(include_weights) {
+#if defined(_WIN32) && defined(_OPENMP) && defined(_MSC_VER) && \
+    !defined(__clang__) && !defined(_OPENMP_LLVM_RUNTIME)
+    // MSVC's omp.h declares this function dllimport, so its address belongs to
+    // the runtime rather than an import thunk in the model DLL.
+    // Keep the runtime alive for its workers without retaining model DLLs.
+    HMODULE openmp_runtime = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(&omp_get_max_threads),
+            &openmp_runtime)) {
+      const auto error = GetLastError();
+      AOTI_RUNTIME_CHECK(
+          false,
+          "Failed to retain the OpenMP runtime: " + std::to_string(error));
+    }
+#endif
     parse_device_str(device_str, device_type_, device_idx_);
 
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0 && defined(USE_MTIA)

@@ -1046,8 +1046,8 @@ static scalar_t _igam_helper_asymptotic_series(
     absoldterm = absterm;
     afac /= a;
   }
-  res +=
-      sgn * std::exp(-0.5 * a * eta * eta) * sum / std::sqrt(2 * pi<float> * a);
+  res += sgn * std::exp(-0.5 * a * eta * eta) * sum /
+      std::sqrt(2 * pi<scalar_t> * a);
 
   return res;
 }
