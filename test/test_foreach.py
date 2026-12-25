@@ -2001,7 +2001,11 @@ class TestForeachDevice(TestCase):
                     copy_(t, s, non_blocking)
                 self.assertEqual(output2, ref_input_cpu)
 
-    @parametrize("op", [torch._foreach_minimum, torch._foreach_maximum])
+    @parametrize(
+        "op",
+        [torch._foreach_minimum, torch._foreach_maximum],
+        name_fn=lambda f: f.__name__,
+    )
     @parametrize("scalar_list", [False, True])
     def test_minimum_maximum_scalar_jvp(self, device, op, scalar_list):
         x = torch.tensor([1.0, 2.0, 3.0], device=device, dtype=torch.double)
@@ -2251,6 +2255,11 @@ def check_autodiff_sample(op, sample, dtype, is_inplace):
                 False,
                 "result type ComplexDouble can't be cast to the desired output type Double",
             )
+    if is_inplace and op.name in ("_foreach_minimum", "_foreach_maximum"):
+        # Only the TensorList overload supports forward AD in place.
+        rhs = sample.args[0]
+        if isinstance(rhs, Number) or isinstance(rhs[0], Number):
+            return False, f"Trying to use forward AD with {op.name}_"
     return True, ""
 
 

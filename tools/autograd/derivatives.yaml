@@ -3325,21 +3325,23 @@
 
 # note(crcrpar): following definitions seem necessary because the reference native functions
 # of `maximum` and `minimum` don't have the overload def with Scalar as their second argument.
+# As in the foreach backward rules, strict comparisons pass the input tangent
+# through for a NaN input, unlike the two-tensor minimum/maximum JVPs.
 - name: _foreach_minimum.Scalar(Tensor[] self, Scalar scalar) -> Tensor[]
   self: at::where(self[i] == scalar, grads[i] / 2, grads[i]).masked_fill_(self[i] > scalar, 0)
-  result: at::where(self_p == scalar, self_t / 2, self_t).masked_fill(self_p > scalar, 0)
+  result: masked_fill_inplace_if_safe(at::where(self_p == scalar, self_t / 2, self_t), self_p > scalar, 0)
 
 - name: _foreach_minimum.ScalarList(Tensor[] self, Scalar[] scalars) -> Tensor[]
   self: at::where(self[i] == scalars[i], grads[i] / 2, grads[i]).masked_fill_(self[i] > scalars[i], 0)
-  result: at::where(self_p == scalars[i], self_t / 2, self_t).masked_fill(self_p > scalars[i], 0)
+  result: masked_fill_inplace_if_safe(at::where(self_p == scalars[i], self_t / 2, self_t), self_p > scalars[i], 0)
 
 - name: _foreach_maximum.Scalar(Tensor[] self, Scalar scalar) -> Tensor[]
   self: at::where(self[i] == scalar, grads[i] / 2, grads[i]).masked_fill_(self[i] < scalar, 0)
-  result: at::where(self_p == scalar, self_t / 2, self_t).masked_fill(self_p < scalar, 0)
+  result: masked_fill_inplace_if_safe(at::where(self_p == scalar, self_t / 2, self_t), self_p < scalar, 0)
 
 - name: _foreach_maximum.ScalarList(Tensor[] self, Scalar[] scalars) -> Tensor[]
   self: at::where(self[i] == scalars[i], grads[i] / 2, grads[i]).masked_fill_(self[i] < scalars[i], 0)
-  result: at::where(self_p == scalars[i], self_t / 2, self_t).masked_fill(self_p < scalars[i], 0)
+  result: masked_fill_inplace_if_safe(at::where(self_p == scalars[i], self_t / 2, self_t), self_p < scalars[i], 0)
 
 # note(crcrpar): forward-mode AD is tricky for a simple string replace to handle:
 #   formula.replace("p", "ord") produces `norm_jvord(self_ord, self_t, ord, result)`
