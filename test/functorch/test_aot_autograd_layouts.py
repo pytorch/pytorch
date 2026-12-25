@@ -56,6 +56,7 @@ from torch._functorch._aot_autograd.schemas import (
     ViewAndMutationMeta,
 )
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
@@ -1448,6 +1449,276 @@ class TestAOTAutogradLayouts(TestCase):
             self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 1)
             self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
             self.assertEqual(counters["aot_autograd"]["autograd_cache_bypass"], 0)
+
+    def test_partitioner_fw_graphsafe_rng_before_seed_offset(self):
+        from unittest.mock import patch
+
+        from torch._functorch.partitioners import (
+            _find_fw_graphsafe_rng_insert_after,
+            apply_graphsafe_rng_functionalization,
+            thread_graphsafe_rng_from_hops,
+        )
+
+        def make_hop_outer(outer_ph_names, is_backward):
+            sub_g = fx.Graph()
+            rng_name = "bwd_rng_state_0" if is_backward else "fwd_rng_state_0"
+            s_p0 = sub_g.placeholder("x")
+            s_rng = sub_g.placeholder(rng_name)
+            s_rng.meta["val"] = torch.empty(0)
+            sub_g.output((s_p0,))
+            sub_gm = fx.GraphModule({}, sub_g)
+
+            g = fx.Graph()
+            phs = [g.placeholder(n) for n in outer_ph_names]
+            get_sub = g.get_attr("sub")
+            call = g.call_function(
+                torch.ops.higher_order.invoke_subgraph, (get_sub, "sub_id", phs[0])
+            )
+            g.output((call,))
+            gm = fx.GraphModule({"sub": sub_gm}, g)
+            return gm
+
+        # Forward with primals + fwd_seed/fwd_base_offset: fwd_rng_state_0 goes before seed/offset
+        fw_gm = make_hop_outer(["p0", "fwd_seed", "fwd_base_offset"], is_backward=False)
+        fw_phs = list(fw_gm.graph.find_nodes(op="placeholder"))
+        self.assertEqual(_find_fw_graphsafe_rng_insert_after(fw_phs).name, "p0")
+        fw_gm = thread_graphsafe_rng_from_hops(fw_gm, is_backward=False)
+        self.assertEqual(
+            [n.name for n in fw_gm.graph.find_nodes(op="placeholder")],
+            ["p0", "fwd_rng_state_0", "fwd_seed", "fwd_base_offset"],
+        )
+
+        # Forward with 0 primals (only fwd_seed/fwd_base_offset): fwd_rng_state_0 goes first
+        fw_empty_gm = make_hop_outer(["fwd_seed", "fwd_base_offset"], is_backward=False)
+        self.assertIsNone(
+            _find_fw_graphsafe_rng_insert_after(
+                list(fw_empty_gm.graph.find_nodes(op="placeholder"))
+            )
+        )
+        fw_empty_gm = thread_graphsafe_rng_from_hops(fw_empty_gm, is_backward=False)
+        self.assertEqual(
+            [n.name for n in fw_empty_gm.graph.find_nodes(op="placeholder")],
+            ["fwd_rng_state_0", "fwd_seed", "fwd_base_offset"],
+        )
+
+        # Backward keeps bwd_rng_state_0 at the tail (after bwd_seed/bwd_base_offset)
+        bw_gm = make_hop_outer(
+            ["tangents_1", "bwd_seed", "bwd_base_offset"], is_backward=True
+        )
+        bw_gm = thread_graphsafe_rng_from_hops(bw_gm, is_backward=True)
+        self.assertEqual(
+            [n.name for n in bw_gm.graph.find_nodes(op="placeholder")],
+            ["tangents_1", "bwd_seed", "bwd_base_offset", "bwd_rng_state_0"],
+        )
+
+        # apply_graphsafe_rng_functionalization with last_fwd_input=None (0-primal
+        # forward graph containing only fwd_seed/fwd_base_offset) preserves order
+        # across multiple inserted rng states before fwd_seed.
+        fw_g0 = fx.Graph()
+        f_seed = fw_g0.placeholder("fwd_seed")
+        f_off = fw_g0.placeholder("fwd_base_offset")
+        f_rand0 = fw_g0.call_function(torch.ops.aten.rand.default, ([2],))
+        f_rand1 = fw_g0.call_function(torch.ops.aten.rand.default, ([2],))
+        fw_g0.output((f_rand0, f_rand1))
+        fw_m0 = fx.GraphModule({}, fw_g0)
+
+        bw_g0 = fx.Graph()
+        b_tan = bw_g0.placeholder("tangents_1")
+        b_rand0 = bw_g0.call_function(torch.ops.aten.rand.default, ([2],))
+        b_rand1 = bw_g0.call_function(torch.ops.aten.rand.default, ([2],))
+        bw_g0.output((b_tan,))
+        bw_m0 = fx.GraphModule({}, bw_g0)
+
+        last_fw_in = _find_fw_graphsafe_rng_insert_after([f_seed, f_off])
+        self.assertIsNone(last_fw_in)
+        dummy_gen = SimpleNamespace(
+            clone_state=lambda: torch.empty(0, dtype=torch.uint8)
+        )
+        with patch(
+            "torch._functorch.partitioners.get_default_generator",
+            return_value=dummy_gen,
+        ):
+            last_fw_in, last_bw_in = apply_graphsafe_rng_functionalization(
+                fw_m0,
+                bw_m0,
+                f_rand0,
+                b_rand0,
+                torch.device("cuda", 0),
+                rng_count=0,
+                last_fwd_input=last_fw_in,
+                last_bwd_input=b_tan,
+            )
+            apply_graphsafe_rng_functionalization(
+                fw_m0,
+                bw_m0,
+                f_rand1,
+                b_rand1,
+                torch.device("cuda", 0),
+                rng_count=1,
+                last_fwd_input=last_fw_in,
+                last_bwd_input=last_bw_in,
+            )
+        self.assertEqual(
+            [n.name for n in fw_m0.graph.find_nodes(op="placeholder")],
+            ["fwd_rng_state_0", "fwd_rng_state_1", "fwd_seed", "fwd_base_offset"],
+        )
+        self.assertEqual(
+            [n.name for n in bw_m0.graph.find_nodes(op="placeholder")],
+            ["tangents_1", "bwd_rng_state_0", "bwd_rng_state_1"],
+        )
+
+    def test_functionalized_rng_pre_compile_gates_and_inference_no_double_append(self):
+        from unittest.mock import patch
+
+        from torch._functorch.aot_autograd import aot_function
+        from torch._prims_common import CUDARngStateHelper
+
+        aot_cfg = AOTConfig(
+            fw_compiler=lambda gm, _: gm,
+            bw_compiler=lambda gm, _: gm,
+            partition_fn=lambda gm, _: (gm, gm),
+            decompositions={},
+            num_params_buffers=0,
+            aot_id=0,
+            keep_inference_input_mutations=False,
+        )
+        wrapper = FunctionalizedRngRuntimeWrapper()
+
+        def fake_rng_state(_fake_mode=None):
+            return (
+                torch.tensor(0, dtype=torch.int64),
+                torch.tensor(0, dtype=torch.int64),
+            )
+
+        with (
+            patch.object(
+                CUDARngStateHelper,
+                "get_torch_state_as_tuple",
+                staticmethod(fake_rng_state),
+            ),
+            patch.object(
+                CUDARngStateHelper,
+                "set_new_offset",
+                staticmethod(lambda offset, _fake_mode=None: None),
+            ),
+        ):
+            # pre_compile gates on fw_metadata.is_rng_op_functionalized, not config flag
+            with functorch_config.patch(functionalize_rng_ops=True), FakeTensorMode():
+                args_no_rng: list = [torch.empty(2)]
+                wrapper.pre_compile(
+                    fx.GraphModule({}, fx.Graph()),
+                    args_no_rng,
+                    aot_cfg,
+                    fw_metadata=_make_meta(is_rng_op_functionalized=False),
+                )
+                self.assertEqual(len(args_no_rng), 1)
+
+                args_with_rng: list = [torch.empty(2)]
+                wrapper.pre_compile(
+                    fx.GraphModule({}, fx.Graph()),
+                    args_with_rng,
+                    aot_cfg,
+                    fw_metadata=_make_meta(is_rng_op_functionalized=True),
+                )
+                self.assertEqual(len(args_with_rng), 3)
+
+            # Inference with functionalize_rng_ops=True:
+            # create_functionalized_rng_ops_wrapper already appends (seed, offset)
+            # so fw_module has 3 placeholders and must receive 3 (not 5) example inputs.
+            seen_arities: list[tuple[int, int]] = []
+
+            def checking_compiler(gm, example_inputs):
+                phs = list(gm.graph.find_nodes(op="placeholder"))
+                seen_arities.append((len(phs), len(example_inputs)))
+                return gm
+
+            with functorch_config.patch(debug_assert=True, functionalize_rng_ops=True):
+                cf = aot_function(lambda x: x + 1, checking_compiler)
+                x = torch.randn(4)
+                self.assertEqual(cf(x), x + 1)
+                self.assertEqual(seen_arities, [(3, 3)])
+
+
+class TestAOTAutogradLayoutsCUDA(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def test_functionalized_rng_inference_and_graphsafe_order(self, device):
+        from torch._functorch.aot_autograd import aot_function
+        from torch._functorch.partitioners import min_cut_rematerialization_partition
+        from torch._higher_order_ops.wrap import tag_activation_checkpoint
+
+        seen_arities: list[tuple[int, int]] = []
+
+        def checking_compiler(gm, example_inputs):
+            phs = list(gm.graph.find_nodes(op="placeholder"))
+            seen_arities.append((len(phs), len(example_inputs)))
+            return gm
+
+        with functorch_config.patch(debug_assert=True, functionalize_rng_ops=True):
+            # Real CUDA inference RNG op: must not double-append (seed, offset)
+            cf_cuda = aot_function(lambda t: torch.rand_like(t) + t, checking_compiler)
+            xc = torch.randn(4, device=device)
+            out_c = cf_cuda(xc)
+            self.assertEqual(out_c.shape, xc.shape)
+            self.assertEqual(seen_arities, [(3, 3)])
+
+            # Combined functionalize_rng_ops + graphsafe_rng_functionalization +
+            # tag_activation_checkpoint on CUDA: fwd_rng_state_0 sits before
+            # fwd_seed/fwd_base_offset and matches runtime calling convention.
+            seen_fw_phs: list[list[str]] = []
+
+            def ph_spy_fw(gm, example_inputs):
+                phs = [n.name for n in gm.graph.find_nodes(op="placeholder")]
+                seen_fw_phs.append(phs)
+                self.assertEqual(len(phs), len(example_inputs))
+                return gm
+
+            body_g = fx.Graph()
+            gt = body_g.placeholder("t")
+            gp = body_g.call_function(
+                torch.ops.aten.randperm.default,
+                (16,),
+                {"device": torch.device(device)},
+            )
+            gf = body_g.call_function(
+                torch.ops.prims.convert_element_type.default, (gp, torch.float32)
+            )
+            gm_mul = body_g.call_function(torch.ops.aten.mul.Tensor, (gt, gf))
+            gm_sin = body_g.call_function(torch.ops.aten.sin.default, (gm_mul,))
+            gm_sq = body_g.call_function(torch.ops.aten.mul.Tensor, (gm_sin, gm_sin))
+            body_g.output((gm_sq,))
+            body_gm = fx.GraphModule({}, body_g)
+
+            def combined_fn(t):
+                return tag_activation_checkpoint(body_gm, t)[
+                    0
+                ] + torch.nn.functional.dropout(t, p=0.5)
+
+            with functorch_config.patch(graphsafe_rng_functionalization=True):
+                cf_train = torch.compile(
+                    combined_fn,
+                    backend=aot_autograd(
+                        fw_compiler=ph_spy_fw,
+                        bw_compiler=lambda gm, _: gm,
+                        partition_fn=min_cut_rematerialization_partition,
+                    ),
+                )
+                xt = torch.randn(16, device=device, requires_grad=True)
+                yt = cf_train(xt)
+                yt.sum().backward()
+                self.assertEqual(len(seen_fw_phs), 1)
+                phs = seen_fw_phs[0]
+                rng_idx = next(
+                    i for i, n in enumerate(phs) if n.startswith("fwd_rng_state_")
+                )
+                seed_idx = next(
+                    i for i, n in enumerate(phs) if n.startswith("fwd_seed")
+                )
+                self.assertLess(rng_idx, seed_idx)
+                self.assertIsNotNone(xt.grad)
+
+
+instantiate_device_type_tests(TestAOTAutogradLayoutsCUDA, globals(), only_for="cuda")
 
 
 if __name__ == "__main__":
