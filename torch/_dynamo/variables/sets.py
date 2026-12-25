@@ -21,6 +21,7 @@ import types
 from collections.abc import Iterable, Iterator
 from typing import Any, TYPE_CHECKING
 
+import torch
 from torch.utils._ordered_set import OrderedSet
 
 from .. import variables
@@ -323,11 +324,12 @@ class BaseSetVariable(VariableTracker):
             # though it is not hashable.
             item = FrozensetVariable(item.items)  # type: ignore[missing-attribute]
         # A NaN cannot match a set of builtin scalar literals unless it is
-        # itself a member. Avoid an identity guard when no member is NaN.
+        # itself a member. Skip hashing even before a later frozen member
+        # makes pending NaN probes require identity guards.
         if (
-            tx.output.frozendict_members
-            and type(self) is FrozensetVariable
+            type(self) is FrozensetVariable
             and self.source is None
+            and torch._has_frozendict
             and isinstance(item, ConstantVariable)
             and istype(item.value, (float, complex))
             and item.value != item.value

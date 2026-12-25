@@ -494,6 +494,9 @@ and by isolating the lintrunner environment from the general development
 environment using uv.
 You can pass additional arguments to lintrunner by adding them after a
 separating double dash (`--`), for example `spin quicklint -- --take CLANGTIDY`.
+On Windows, use `spin quicklint -- --take RUFF,PYFMT` to run Python checks
+without downloading native tools that are unavailable on Windows.
+Use `spin quickfix -- --take RUFF,PYFMT` to apply their fixes.
 
 |command||
 |-|-|

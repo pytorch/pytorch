@@ -796,6 +796,7 @@ def run_corroboration(
     labels: tuple[str, ...] = ("in progress",),
     trigger_event: str = "labeled",
     trigger_label: str = "in progress",
+    user: object = {"login": "a-contributor"},  # None leaves "user" out
 ):
     """Execute `prepare`'s corroboration step against a stubbed `gh`.
 
@@ -822,6 +823,7 @@ def run_corroboration(
             "draft": False,
             "labels": [{"name": name} for name in labels],
             "changed_files": 3,
+            **({} if user is None else {"user": user}),
         }
     )
     # `merge_base` is what `.merge_base_commit.sha` must YIELD, so the literal
@@ -3100,8 +3102,10 @@ class TestNoWorkflowSetsAnUnmodelledEnvironmentName(unittest.TestCase):
             "A_APPEND_SYSTEM_PROMPT",
             "A_CLAUDE_ARGS",
             "B_CLAUDE_ARGS",
-            # The canary share, read by prepare's routing step.
+            # The canary share and opt-in list, read by prepare's routing step.
             "PERCENT",
+            "AUTHORS",
+            "PR_AUTHOR",
             "IS_FORK",
             "MAX_CHANGED_FILES",
             "MAX_DIFF_BYTES",
@@ -7361,6 +7365,80 @@ class TestTheProvenanceGuardsRejectWhenTheyDisagree(unittest.TestCase):
                 f"an agreeing {label} pull request recorded {written!r}; the "
                 "review job runs only when eligible AND fresh are true.",
             )
+            self.assertEqual(got.get("author"), "a-contributor")
+
+    def test_the_author_is_the_apis_login_or_empty(self):
+        """The sandbox opt-in matches on it, so a missing or malformed login
+        is recorded as empty, which matches no listed author."""
+        for user, expect in (
+            ({"login": "Huy-Do1"}, "Huy-Do1"),
+            ({"login": "dependabot[bot]"}, "dependabot[bot]"),
+            ({"login": "x[bot]y"}, ""),
+            ({"login": "[bot]"}, ""),
+            (None, ""),
+            ({}, ""),
+            ({"login": None}, ""),
+            ({"login": ""}, ""),
+            ({"login": "a b"}, ""),
+            ({"login": "x\nroute=sandbox"}, ""),
+            # $(...) strips a trailing newline and drops a NUL, so a check in
+            # bash would pass both as "huydhn".
+            ({"login": "huydhn\n"}, ""),
+            ({"login": "hu\u0000ydhn"}, ""),
+            ({"login": 12345}, ""),
+            ("huydhn", ""),
+            (["huydhn"], ""),
+        ):
+            with self.subTest(user=user), tempfile.TemporaryDirectory() as td:
+                proc, out, _argv = run_corroboration("c" * 40, td, user=user)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                got = sole_outputs(self, out.read_text())
+                self.assertEqual(got["author"], expect)
+                # A bad login costs the opt-in, never the review.
+                self.assertEqual(
+                    (got["eligible"], got["fresh"], got["too_large"]),
+                    ("true", "true", "false"),
+                )
+
+    def test_the_opt_in_reads_the_variable_and_the_apis_author(self):
+        """The executed route cases inject AUTHORS and PR_AUTHOR. Pin what the
+        step is fed: the repository variable, and the PR author `freshness`
+        read from the API, not whoever triggered the run."""
+        prepare = strip_comments(job_block(STAGE2.read_text(), "prepare"))
+        step = named_step(prepare, "Choose the review's runner")
+        self.assertRegex(step, r"(?m)^        id: route$")
+        env = mapping_items(indented_block(step, "env"))
+        self.assertEqual(
+            env,
+            {
+                "PERCENT": "${{ vars.PR_REVIEW_SANDBOX_PERCENT }}",
+                "AUTHORS": "${{ vars.PR_REVIEW_SANDBOX_AUTHORS }}",
+                "PR_AUTHOR": "${{ steps.freshness.outputs.author }}",
+                "PR_NUMBER": "${{ steps.coords.outputs.pr_number }}",
+            },
+        )
+        for name, expected in (
+            ("AUTHORS", "${{ vars.PR_REVIEW_SANDBOX_AUTHORS }}"),
+            ("PR_AUTHOR", "${{ steps.freshness.outputs.author }}"),
+        ):
+            with self.subTest(variable=name):
+                self.assertEqual(env.get(name), expected)
+                self.assertEqual(env_values(prepare, name), [expected])
+
+    def test_both_sides_of_the_opt_in_hold_logins_to_one_pattern(self):
+        """The author test exercises `freshness`'s copy of the pattern and the
+        route tests the list's; they stay one rule only while they are equal."""
+        prepare = strip_comments(job_block(STAGE2.read_text(), "prepare"))
+        expected = r"\\A[A-Za-z0-9-]+(\\[bot\\])?\\z"
+        for name in (
+            "Corroborate the claimed PR against the trusted API",
+            "Choose the review's runner",
+        ):
+            with self.subTest(step=name):
+                self.assertEqual(
+                    re.findall(r'test\("([^"]*)"\)', named_step(prepare, name)),
+                    [expected],
+                )
 
     def test_a_pull_request_that_moved_on_is_skipped_rather_than_reviewed(self):
         """The freshness branch, which the agreeing controls never reach.
@@ -7472,6 +7550,7 @@ class TestTheReadersPremisesStillHold(unittest.TestCase):
         (STAGE2, "prepare", "Download Stage-1 artifact"),
         (STAGE2, "prepare", "Close out an oversized request"),
         (STAGE2, "prepare", "Corroborate the claimed PR against the trusted API"),
+        (STAGE2, "prepare", "Choose the review's runner"),
         (STAGE2, "review", "Fetch the merge base"),
         (STAGE1, "capture", "Capture PR coordinates"),
         (SUITE_CI, "test", "Refuse a suppressed or emptied suite"),
@@ -8274,10 +8353,15 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
                 os.listdir(work / "pr"), [".git"], "the PR is objects only"
             )
 
-    def route(self, percent, pr="12345"):
+    def route(self, percent, pr="12345", authors="", author="a-contributor"):
         with tempfile.TemporaryDirectory() as td:
             # Unset, the variable's expression is ''.
-            env = {"PR_NUMBER": pr, "PERCENT": "" if percent is None else percent}
+            env = {
+                "PR_NUMBER": pr,
+                "PERCENT": "" if percent is None else percent,
+                "AUTHORS": authors,
+                "PR_AUTHOR": author,
+            }
             proc, out = run_step(
                 strip_comments(job_block(self.text, "prepare")),
                 "Choose the review's runner",
@@ -8295,6 +8379,21 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
         return (
             int(hashlib.sha256(f"pr-review-sandbox:{pr}".encode()).hexdigest()[:8], 16)
             % 100
+        )
+
+    def test_the_route_runs_for_every_reviewed_pr_and_leaves_the_job(self):
+        """The executed cases run the step body alone: pin that it runs
+        whenever a review will, and that its answer is what `prepare` exports."""
+        prepare = strip_comments(job_block(self.text, "prepare"))
+        self.assertEqual(
+            step_if(prepare, "Choose the review's runner"),
+            "steps.freshness.outputs.eligible == 'true' && "
+            "steps.freshness.outputs.fresh == 'true' && "
+            "steps.freshness.outputs.too_large != 'true'",
+        )
+        self.assertEqual(
+            mapping_items(indented_block(prepare, "outputs")).get("route"),
+            "${{ steps.route.outputs.route }}",
         )
 
     def test_the_route_reads_only_a_whole_percentage(self):
@@ -8321,6 +8420,70 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
                     self.route("08", p)[0],
                     "sandbox" if self.bucket(p) < 8 else "hosted",
                 )
+
+    def test_listed_authors_go_to_the_sandbox_whatever_the_percentage(self):
+        listed = '["huydhn", "Another-User"]'
+        hosted = next(
+            str(n) for n in range(100000, 100100) if self.bucket(str(n)) >= 50
+        )
+        for percent in (None, "0", "50", "abc"):
+            for author in ("huydhn", "HuyDHN", "another-user"):
+                with self.subTest(percent=percent, author=author):
+                    route, log = self.route(percent, hosted, listed, author)
+                    self.assertEqual(route, "sandbox")
+                    # Never "reviewing hosted" beside a sandbox route.
+                    self.assertEqual(
+                        "PR_REVIEW_SANDBOX_PERCENT is not a whole number from 0 "
+                        "to 100; ignoring it" in log,
+                        percent == "abc",
+                    )
+                    self.assertNotIn("hosted", log)
+            for author in ("someone", "huy", "huydhn2", "nother-user"):
+                with self.subTest(percent=percent, author=author):
+                    route, log = self.route(percent, hosted, listed, author)
+                    self.assertEqual(route, "hosted")
+                    self.assertNotIn("AUTHORS", log)
+        with self.subTest("an unlisted author still follows the percentage"):
+            self.assertEqual(self.route("100", hosted, listed, "someone")[0], "sandbox")
+        with self.subTest("an empty login matches no entry"):
+            self.assertEqual(self.route("0", hosted, listed, "")[0], "hosted")
+        with self.subTest("a listed bot keeps its suffix"):
+            bots = '["pytorchbot", "dependabot[bot]"]'
+            self.assertEqual(
+                self.route("0", hosted, bots, "dependabot[bot]")[0], "sandbox"
+            )
+            self.assertEqual(self.route("0", hosted, bots, "dependabot")[0], "hosted")
+        with self.subTest("an unset or empty list changes nothing"):
+            self.assertEqual(self.route("0", hosted, "", "huydhn")[0], "hosted")
+            self.assertEqual(self.route("0", hosted, "[]", "huydhn")[0], "hosted")
+        for bad in (
+            "huydhn",
+            '{"huydhn": true}',
+            "[1]",
+            '["huydhn", 1]',
+            '"huydhn"',
+            "[",
+            '["huydhn"] 5',
+            '["someone"] ["huydhn"]',
+            # jq 1.6 reads a raw record separator as a document boundary.
+            '["huydhn"]\x1e["someone"]',
+            '["hu\x1fydhn"]',
+            # Valid JSON, but an entry no login matches spoils the whole list.
+            '["huydhn", "bad login"]',
+            '["huydhn", ""]',
+            '["huydhn", "\\u0000"]',
+            '["huydhn", "huy\\n"]',
+        ):
+            for percent in ("0", "100"):
+                with self.subTest(authors=bad, percent=percent):
+                    route, log = self.route(percent, hosted, bad, "huydhn")
+                    self.assertEqual(route, "hosted" if percent == "0" else "sandbox")
+                    self.assertIn("::warning::PR_REVIEW_SANDBOX_AUTHORS is not", log)
+        with self.subTest("whitespace between tokens is still JSON"):
+            spaced = '\t[\r\n  "huydhn"\n]\n'
+            route, log = self.route("0", hosted, spaced, "huydhn")
+            self.assertEqual(route, "sandbox")
+            self.assertNotIn("AUTHORS", log)
 
     def test_the_route_is_a_stable_hash_bucket(self):
         for p in [str(n) for n in range(1, 30)] + ["170000", "171234"]:
