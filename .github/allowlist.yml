@@ -1,9 +1,11 @@
 # Cross Repo CI Relay (CRCR) Allowlist
 #
 # This document defines which downstream repositories can receive PyTorch
-# PR events or feedback through CRCR. Each repository is assigned a level
-# (L1-L4), which determines the depth to which downstream repositories can
-# participate.
+# PR events or feedback through CRCR. Under PerPR, each repository is assigned
+# a level (L1-L4), which determines the depth to which downstream repositories
+# can participate in PRs. Nightly and Release are flat lists with no levels:
+# the repositories that validate nightly builds and release candidates. A
+# repository can appear in more than one of the three.
 #
 # Trust Levels:
 #
@@ -23,61 +25,57 @@
 
 # Example:
 #
-# L1:
-#   - org1/downstream-repo1
+# PerPR:
+#   L1:
+#     - org1/downstream-repo1
 #
-# L2:
+#   L2:
+#     - org2/downstream-repo2
+#
+#   L3:
+#     <LABEL_NAME>:
+#       org3/downstream-repo3: [@oncall1,@oncall2]
+#
+#   L4:
+#     - org4/downstream-repo4: [@oncall1,@oncall2]
+#
+# Nightly:
 #   - org2/downstream-repo2
 #
-# L3:
-#   <LABEL_NAME>:
-#     org3/downstream-repo3: [@oncall1,@oncall2]
-#
-# L4:
-#   - org4/downstream-repo4: [@oncall1,@oncall2]
+# Release:
+#   - org2/downstream-repo2
 
-L1:
-  - riseproject-dev/pytorch-ci
-  - NVIDIA-dev/pytorch-oot-internal
-  - RBLN-SW/torch-rbln
-  - Cambricon/torch_mlu_ci
+PerPR:
+  L1:
+    - riseproject-dev/pytorch-ci
+    - NVIDIA-dev/pytorch-oot-internal
+    - RBLN-SW/torch-rbln
+    - Cambricon/torch_mlu_ci
 
-L2:
-  - ROCm/pytorch-windows-ci:
-      events:
-        - pull_request
-  - NVIDIA/pytorch-windows-ci:
-      events:
-        - nightly
-  - TorchedHat/pytorch-redhat-ci:
-      events:
-        - nightly
-        - release
-  - torch-spyre/torch-spyre:
-      events:
-        - pull_request
-        - nightly
+  L2:
+    - ROCm/pytorch-windows-ci
+    - torch-spyre/torch-spyre
+    - google-pytorch/torch_tpu
+
+  L3:
+    npu:
+      Ascend/pytorch: [huangjingwei, kerer-ai, zyw-hw]
+    # Canonical test repos for CRCR.
+    crcr-test:
+      pytorch/crcr-test: [atalman, can-gaa-hou, fffrog, jewelkm89, KarhouTam, subinz1]
+
+Nightly:
+  - NVIDIA/pytorch-windows-ci
+  - TorchedHat/pytorch-redhat-ci
+  - torch-spyre/torch-spyre
   # vLLM reports its scheduled nightly results directly through CRCR.
-  - vllm-project/vllm:
-      events:
-        - nightly
-  - Isalia20/pytorch-mps-ci:
-      events:
-        - nightly
-  - google-pytorch/torch_tpu:
-      events:
-        - pull_request
-        - nightly
-  - aws-neuron/private-torch-neuronx:
-      events:
-        - nightly
-  - versi379/pytorch-tccl-ci:
-      events:
-        - nightly
+  - vllm-project/vllm
+  - Isalia20/pytorch-mps-ci
+  - google-pytorch/torch_tpu
+  - aws-neuron/private-torch-neuronx
+  - versi379/pytorch-tccl-ci
+  - Ascend/pytorch
+  - pytorch/crcr-test
 
-L3:
-  npu:
-    Ascend/pytorch: [huangjingwei, kerer-ai, zyw-hw]
-  # Canonical test repos for CRCR.
-  crcr-test:
-    pytorch/crcr-test: [atalman, can-gaa-hou, fffrog, jewelkm89, KarhouTam, subinz1]
+Release:
+  - TorchedHat/pytorch-redhat-ci
