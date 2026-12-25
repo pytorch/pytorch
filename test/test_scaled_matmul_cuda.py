@@ -5,8 +5,11 @@ import json
 import math
 import re
 import itertools
+import subprocess
+import sys
 import tempfile
 import unittest
+import unittest.mock
 
 import torch
 
@@ -72,6 +75,7 @@ from torch.testing._internal.common_utils import (
     random_matrix_with_scaled_reduction_dim,
     run_tests,
     runOnRocmArch,
+    skipIfNoCuteDSL,
     skipIfRocm,
     skipIfTorchDynamo,
     TEST_CUDA,
@@ -106,7 +110,15 @@ mx_skip_msg = "MX gemm is only supported on CUDA capability 10.0+"
 mxfp8_grouped_mm_skip_msg = "MXFP8 grouped GEMM is only supported when PyTorch is built with USE_MSLK=1 on SM100+"
 cublaslt_fp32_block_skip_msg = "cuBLASLt grouped FP32 block scaling requires SM90 and CUDA 13.4+"
 cublaslt_grouped_mm_skip_msg = "cuBLASLt scaled grouped GEMM requires SM9.x/SM10.x/SM11.x with CUDA 13.4+"
+deepseek_grouped_skip_msg = "the CuTeDSL DeepSeek grouped GEMM requires SM90 and CUDA older than 13.4"
 cublaslt_mnk4_skip_msg = "cuBLASLt MNxK4 requires SM10.x/SM11.x with CUDA 13.4+ and cuBLASLt 13.8.1+"
+
+
+DEEPSEEK_RECIPE_PAIRS = [
+    (ScalingType.BlockWise1x128, ScalingType.BlockWise1x128),
+    (ScalingType.BlockWise1x128, ScalingType.BlockWise128x128),
+    (ScalingType.BlockWise128x128, ScalingType.BlockWise1x128),
+]
 
 
 def xfailIfNoFP8(fn):
@@ -246,6 +258,49 @@ def rocm_nvfp4_supported() -> bool:
     if not torch.version.hip:
         return False
     return is_gfx1250_family() and _get_torch_rocm_version() >= (10, 0)
+
+
+def _copy_to_end_of_device_mapping(t):
+    # Places a copy of `t` so that it ends exactly where a VMM mapping ends, with
+    # the following page reserved but unmapped, so any read past `t` faults.
+    from torch.cuda._utils import _check_cuda_bindings_driver as check, _HAS_CUDA_BINDINGS
+
+    if not _HAS_CUDA_BINDINGS:
+        raise unittest.SkipTest("cuda.bindings is required")
+    from cuda.bindings import driver
+
+    nbytes = t.numel() * t.element_size()
+    prop = driver.CUmemAllocationProp()
+    prop.type = driver.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location.type = driver.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+    prop.location.id = t.device.index
+    granularity = check(driver.cuMemGetAllocationGranularity(
+        prop, driver.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM
+    ))
+    mapped = round_up(nbytes, granularity)
+    base = int(check(driver.cuMemAddressReserve(mapped + granularity, granularity, 0, 0)))
+    handle = check(driver.cuMemCreate(mapped, prop, 0))
+    check(driver.cuMemMap(base, mapped, 0, handle, 0))
+    access = driver.CUmemAccessDesc()
+    access.location = prop.location
+    access.flags = driver.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+    check(driver.cuMemSetAccess(base, mapped, [access], 1))
+
+    class _CudaArray:
+        __cuda_array_interface__ = {
+            "shape": (nbytes,), "typestr": "|u1", "data": (base + mapped - nbytes, False), "version": 3,
+        }
+
+    guarded = torch.as_tensor(_CudaArray(), device=t.device)
+    guarded.copy_(t.contiguous().view(-1).view(torch.uint8))
+
+    def release():
+        torch.cuda.synchronize(t.device)
+        check(driver.cuMemUnmap(base, mapped))
+        check(driver.cuMemRelease(handle))
+        check(driver.cuMemAddressFree(base, mapped + granularity))
+
+    return guarded.view(t.dtype).view(t.shape), release
 
 
 def mx_swizzle_for(device, mat_dtype) -> SwizzleType:
@@ -768,6 +823,33 @@ def make_grouped_gemm_inputs(
     return a, b_t, offs, out_cat, a_groups, b_groups
 
 
+def make_deepseek_grouped_inputs(op, recipe_a, recipe_b, group_m, group_n, group_k, device):
+    """Random operands with scales in the layout scaled_grouped_mm documents, and the expected output."""
+    hp_a, hp_b = [], []
+
+    def make(recipe, hp_groups):
+        block = 1 if recipe == ScalingType.BlockWise1x128 else 128
+
+        def make_group(group, outer, k):
+            value = torch.randn(outer, k, device=device).to(e4m3_type)
+            scale = torch.rand(ceil_div(outer, block), ceil_div(k, 128), device=device) + 0.5
+            expanded = scale.repeat_interleave(block, 0)[:outer].repeat_interleave(128, 1)[:, :k]
+            hp_groups.append(value.float() * expanded)
+            if block == 1:
+                return value, scale.t().reshape(-1)
+            return value, _pad_128x128_scales(scale)[0].reshape(-1)
+
+        return make_group
+
+    (a, scale_a), (b_t, scale_b), offs, out_cat, _, _ = make_grouped_gemm_inputs(
+        op, group_m, group_n, group_k, make(recipe_a, hp_a), make(recipe_b, hp_b), device
+    )
+    expected = combine_grouped_gemm_values(
+        [(x @ y.t()).to(torch.bfloat16) for x, y in zip(hp_a, hp_b)], out_cat
+    )
+    return a, b_t.transpose(-2, -1), scale_a, scale_b, offs, expected
+
+
 class _TestFP8MatmulMixin:
 
     def assert_scaled_addmm_inplace(self, input, expected, args, **kwargs):
@@ -813,6 +895,21 @@ class _TestFP8MatmulMixin:
 class TestFP8MatmulGeneric(TestCase):
 
     hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("total_m,n,group_count,layout,expected", [
+        (128, 128, 1, None, (64, 64, 1)),
+        (384, 256, 2, None, (64, 64, 1)),
+        (1024, 2048, 1, None, (128, 128, 1)),
+        (4, 2048, 1, None, (64, 64, 2)),
+        (32768, 256, 1, None, (128, 128, 2)),
+        (128, 2176, 2, "jagged_n", (64, 128, 1)),
+    ])
+    def test_scaled_grouped_mm_deepseek_config(self, total_m, n, group_count, layout, expected):
+        from torch._native.ops.scaled_grouped_mm.hopper_config import select_kernel_config
+
+        kwargs = {layout: True} if layout else {}
+        config = select_kernel_config(total_m, n, group_count, num_sms=132, **kwargs)
+        self.assertEqual((config.tile_m, config.tile_n, config.cluster_n), expected)
 
     def test_pack_uint4(self):
         """
@@ -3779,6 +3876,184 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
 
     hw_classification = HardwareClassification.CUDA
+
+    @contextlib.contextmanager
+    def _assert_runs_deepseek_cutedsl(self):
+        # Registration alone does not prove it: the override can decline and fall back to ATen.
+        from torch._native.ops.scaled_grouped_mm import cutedsl_impl
+
+        impl = cutedsl_impl.run_deepseek_grouped_gemm
+        with unittest.mock.patch.object(cutedsl_impl, "run_deepseek_grouped_gemm", wraps=impl) as spy:
+            yield
+        spy.assert_called()
+
+    @skipIfNoCuteDSL
+    @unittest.skipIf(not IS_SM90 or _get_torch_cuda_version() >= (13, 4), deepseek_grouped_skip_msg)
+    @parametrize("out_overload", [False, True])
+    @parametrize("recipe_a,recipe_b", DEEPSEEK_RECIPE_PAIRS)
+    @parametrize("op,group_m,group_n,group_k", [
+        ("2d/3d", (128, 256, 384), 256, 384),
+        # Fewer A scales than one M tile, with A multicast across a CTA pair.
+        ("2d/3d", (4,), 2048, 256),
+        ("2d/3d", (1024,), 2048, 256),
+        ("2d/3d", (32768,), 256, 256),
+        # Groups that are not a multiple of the scale block or the tile.
+        ("2d/3d", (132, 0, 124, 68), 144, 128),
+        ("2d/3d", (68, 200), 272, 144),
+        ("2d/2d", 128, 256, (256, 0, 256)),
+        # K groups that end inside a 128-wide block.
+        ("2d/2d", 132, 272, (128, 64)),
+        ("2d/2d", 128, 256, (144, 16, 352)),
+        # More tiles than SMs, so a CTA reaches an empty group after a full one.
+        ("2d/2d", 1024, 1024, (128, 0, 256, 0, 128, 0, 256, 0)),
+        # Short K, so a CTA moves to another group while loads are in flight.
+        ("2d/2d", 1024, 512, (144, 112) * 16),
+        ("3d/2d", 128, (256, 128), 256),
+        ("3d/2d", 68, (32, 32), 256),
+        ("3d/2d", 132, (136, 248, 128), 144),
+        ("3d/3d", (128, 128), 256, 256),
+        ("3d/3d", (64,), 64, 384),
+        ("3d/3d", (132,) * 5, 144, 272),
+    ])
+    def test_scaled_grouped_mm_deepseek(self, op, group_m, group_n, group_k, recipe_a, recipe_b, out_overload, device):
+        sizes = (group_m, group_n, group_k)
+        groups = max(len(size) for size in sizes if isinstance(size, tuple))
+        sizes = [size if isinstance(size, tuple) else (size,) * groups for size in sizes]
+        a, b, scale_a, scale_b, offs, expected = make_deepseek_grouped_inputs(op, recipe_a, recipe_b, *sizes, device)
+        out = torch.full_like(expected, float("nan")) if out_overload else None
+        swizzle = SwizzleType.NO_SWIZZLE if out_overload else None
+        with self._assert_runs_deepseek_cutedsl():
+            actual = scaled_grouped_mm_wrap(
+                a, b, scale_a, scale_b, recipe_a, recipe_b, swizzle, swizzle, offs=offs, out=out
+            )
+        self.assertEqual(actual, expected, atol=5e-2, rtol=1.6e-2)
+
+    @skipIfNoCuteDSL
+    @unittest.skipIf(not IS_SM90 or _get_torch_cuda_version() >= (13, 4), deepseek_grouped_skip_msg)
+    @parametrize("operand,group_n", [
+        # Leaves the last group's second 64-row TMA piece fully past the end of B.
+        ("b", 1088),
+        # The last tile is as large as, or larger than, what remains of the scales.
+        ("scale_a", 256),
+        ("scale_b", 32),
+        ("scale_b", 1088),
+    ])
+    def test_scaled_grouped_mm_deepseek_input_at_mapping_end(self, operand, group_n, device):
+        recipe = ScalingType.BlockWise1x128
+        a, b, scale_a, scale_b, offs, expected = make_deepseek_grouped_inputs(
+            "3d/2d", recipe, recipe, (68, 68), (group_n, group_n), (256, 256), device
+        )
+        operands = {"b": b.t(), "scale_a": scale_a, "scale_b": scale_b}
+        operands[operand], release = _copy_to_end_of_device_mapping(operands[operand])
+        self.addCleanup(release)
+        with self._assert_runs_deepseek_cutedsl():
+            actual = scaled_grouped_mm(
+                a, operands["b"].t(), operands["scale_a"], recipe, operands["scale_b"], recipe, offs=offs
+            )
+        self.assertEqual(actual, expected, atol=5e-2, rtol=1.6e-2)
+
+    @skipIfNoCuteDSL
+    @unittest.skipIf(not IS_SM90 or _get_torch_cuda_version() >= (13, 4), deepseek_grouped_skip_msg)
+    def test_scaled_grouped_mm_deepseek_concurrent_graphs(self, device):
+        # Graphs captured on one stream may run at the same time on others, so
+        # they must not share metadata or descriptors.
+        recipe = ScalingType.BlockWise1x128
+        capture_stream = torch.cuda.Stream(device)
+        runs = []
+        for _ in range(2):
+            a, b, scale_a, scale_b, offs, _ = make_deepseek_grouped_inputs(
+                "2d/3d", recipe, recipe, (128,) * 32, (2048,) * 32, (1024,) * 32, device
+            )
+            args = (a, b, scale_a, recipe, scale_b, recipe)
+            with self._assert_runs_deepseek_cutedsl():
+                expected = scaled_grouped_mm(*args, offs=offs)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=capture_stream):
+                out = scaled_grouped_mm(*args, offs=offs)
+            runs.append((graph, torch.cuda.Stream(device), args, offs, out, expected))
+        for _ in range(20):
+            for graph, stream, _, _, out, _ in runs:
+                with torch.cuda.stream(stream):
+                    out.zero_()
+                    graph.replay()
+            torch.cuda.synchronize(device)
+            for *_, out, expected in runs:
+                self.assertEqual(out, expected, atol=0, rtol=0)
+
+    @skipIfNoCuteDSL
+    @unittest.skipIf(not IS_SM90 or _get_torch_cuda_version() >= (13, 4), deepseek_grouped_skip_msg)
+    @parametrize("op,offs,scale_a_numel,message", [
+        ("2d/3d", [66, 128], 256, "scale_a requires group M divisible by 4"),
+        ("2d/3d", [64, 128], 192, "scale_a is too small for the grouped block scale layout"),
+        ("2d/2d", [136, 256], 384, "groups must start at 16-byte aligned addresses"),
+    ])
+    def test_scaled_grouped_mm_deepseek_device_asserts(self, op, offs, scale_a_numel, message, device):
+        # A failed device assert ends the process, so run in a new one.
+        code = f"""
+import torch
+from torch.nn.functional import scaled_grouped_mm, ScalingType
+a = torch.ones(128, 256, device={device!r}).to(torch.float8_e4m3fn)
+b = a if {op!r} == "2d/2d" else torch.stack([a, a])
+scale_b = torch.ones(384 if {op!r} == "2d/2d" else (2, 256), device={device!r})
+recipe = ScalingType.BlockWise1x128
+scaled_grouped_mm(
+    a, b.transpose(-2, -1), torch.ones({scale_a_numel}, device={device!r}), recipe, scale_b, recipe,
+    offs=torch.tensor({offs}, device={device!r}, dtype=torch.int32),
+)
+torch.cuda.synchronize()
+raise SystemExit("device assert did not fire")
+"""
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
+        self.assertNotEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertNotIn("device assert did not fire", proc.stderr)
+        self.assertIn(message, proc.stdout + proc.stderr)
+
+    @skipIfNoCuteDSL
+    @unittest.skipIf(not IS_SM90 or _get_torch_cuda_version() >= (13, 4), deepseek_grouped_skip_msg)
+    def test_scaled_grouped_mm_deepseek_eligibility(self, device):
+        from torch._native.ops.scaled_grouped_mm.cutedsl_impl import _cond, _out_cond
+
+        recipe = ScalingType.BlockWise1x128
+
+        def inputs(op="2d/3d", group_m=(128, 128), group_n=(128, 128), group_k=(256, 256)):
+            return make_deepseek_grouped_inputs(op, recipe, recipe, group_m, group_n, group_k, device)[:5]
+
+        def eligible(args, swizzle=(), out=None):
+            a, b, scale_a, scale_b, offs = args
+            args = (a, b, [scale_a], [recipe.value], swizzle, [scale_b], [recipe.value], swizzle, offs)
+            return _cond(*args) if out is None else _out_cond(*args, out=out)
+
+        def misaligned_like(t):
+            storage = torch.empty(t.numel() + 16, device=t.device, dtype=t.dtype)
+            return storage.as_strided(t.shape, t.stride(), storage_offset=1)
+
+        args = inputs()
+        self.assertTrue(eligible(args))
+        self.assertTrue(eligible(args, swizzle=[SwizzleType.NO_SWIZZLE.value]))
+        self.assertFalse(eligible(args, swizzle=[SwizzleType.SWIZZLE_32_4_4.value]))
+        for i in range(4):
+            self.assertFalse(eligible((*args[:i], misaligned_like(args[i]), *args[i + 1:])))
+        a, b, scale_a, scale_b, offs = args
+        self.assertFalse(eligible((a, b, scale_a, scale_b, offs.cpu())))
+        self.assertFalse(eligible((a, b, scale_a, scale_b, offs.repeat_interleave(2)[::2])))
+        self.assertFalse(eligible((a, b, scale_a.view(256, 2), scale_b, offs)))
+        self.assertFalse(eligible((a, b, scale_a, scale_b[:, :-4].contiguous(), offs)))
+
+        # A batch stride that would misalign the second group's scales.
+        a, b, scale_a, scale_b, _ = inputs("3d/3d")
+        self.assertTrue(eligible((a, b, scale_a, scale_b, None)))
+        padded = pad(scale_a, (0, 1))[:, :-1]
+        self.assertFalse(eligible((a, b, padded, scale_b, None)))
+
+        self.assertFalse(eligible((*inputs("3d/3d", group_m=(66, 66))[:4], None)))
+        self.assertFalse(eligible(inputs(group_m=(0, 0))))
+        self.assertFalse(eligible(inputs(group_k=(0, 0))))
+        groups = 1025
+        self.assertFalse(eligible(inputs("2d/3d", (4,) * groups, (64,) * groups, (16,) * groups)))
+
+        out = torch.empty((256, 128), device=device, dtype=torch.bfloat16)
+        self.assertTrue(eligible(args, out=out))
+        self.assertFalse(eligible(args, out=misaligned_like(out)))
 
     @skipIfRocm
     # The row-wise CUTLASS kernels are compiled out on Windows; only SM90 with cuBLAS >= 12.9 uses cuBLASLt instead.
