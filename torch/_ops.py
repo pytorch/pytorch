@@ -908,6 +908,12 @@ class _PyObjectDispatcher(Generic[_P, _T]):
 
 
 class _OpOverloadCall(property):
+    def __init__(self, fget=None, fset=None, fdel=None, doc=None):
+        super().__init__(fget, fset, fdel, doc)
+        # Python 3.11 drops an explicit doc on a property subclass instance.
+        if doc is not None:
+            self.__doc__ = doc
+
     # Preserve unbound calls like OpOverload.__call__(op, self=x).
     def __call__(self, op, /, *args, **kwargs):
         return op._op(*args, **kwargs)
