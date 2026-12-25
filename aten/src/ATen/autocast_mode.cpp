@@ -107,6 +107,18 @@ void set_autocast_dtype(at::DeviceType device_type, at::ScalarType dtype) {
   autocast_dtype[static_cast<int>(device_type)] = dtype;
 }
 
+namespace detail {
+
+AutocastDtypes get_autocast_dtypes() {
+  return autocast_dtype;
+}
+
+void set_autocast_dtypes(const AutocastDtypes& dtypes) {
+  autocast_dtype = dtypes;
+}
+
+} // namespace detail
+
 bool is_autocast_cache_enabled() {
   return cache_enabled;
 }

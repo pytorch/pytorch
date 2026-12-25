@@ -22,7 +22,7 @@ from torch._dynamo.testing import (
     expectedFailureDynamic,
     rand_strided,
 )
-from torch._dynamo.utils import guard_failures
+from torch._dynamo.utils import counters, guard_failures
 from torch._functorch._aot_autograd import input_output_analysis
 from torch._functorch.aot_autograd import _aot_export_function, create_functional_call
 from torch._functorch.partitioners import _extract_fwd_bwd_modules
@@ -1856,6 +1856,179 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
         self.assertRegex(
             failures[0], r"___check_storage_overlap_partition\(.*\], \(\), \(.*\)\)"
         )
+
+    @parametrize("dynamic", [False, True])
+    @parametrize("first_aliased", [False, True])
+    def test_input_mutation_in_bw_storage_overlap(self, dynamic, first_aliased):
+        # buf is mutated only in the backward, so synthetic bases (decided
+        # from forward mutations) must still account for y aliasing buf.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(buf, y)
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, g):
+                buf, y = ctx.saved_tensors
+                before = y * 1
+                buf.add_(1)
+                return g * 2 + (y - before), None, None
+
+        def f(x, buf, y):
+            return Fn.apply(x, buf, y)
+
+        def run(fn, aliased):
+            x = torch.ones(4, requires_grad=True)
+            buf = torch.zeros(4)
+            y = buf.view(-1) if aliased else torch.zeros(4)
+            fn(x, buf, y).sum().backward()
+            return x.grad, buf
+
+        compiler = CompileCounterWithBackend("aot_eager")
+        opt_f = torch.compile(f, backend=compiler, dynamic=dynamic)
+        for aliased in (first_aliased, not first_aliased):
+            self.assertEqual(run(opt_f, aliased), run(f, aliased))
+        self.assertEqual(compiler.frame_count, 2)
+        (failure,) = guard_failures[f.__code__]
+        self.assertIn("___check_storage_overlap_partition", failure)
+
+    @parametrize("forward_mutation", [False, True])
+    def test_input_mutation_in_bw_storage_overlap_with_set_(self, forward_mutation):
+        # The joint trace applies set_() to the fake inputs, making p alias q.
+        # The overlap guard, whether it comes from merge_view_inputs (forward
+        # mutation of a) or from buf's backward mutation, must describe the
+        # inputs as they were before tracing, or it fails on its own frame.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(buf)
+                return x * 2 + y.sum()
+
+            @staticmethod
+            def backward(ctx, g):
+                (buf,) = ctx.saved_tensors
+                buf.add_(1)
+                return g * 2, None, None
+
+        def f(x, a, buf, y, p, q):
+            if forward_mutation:
+                a.add_(1)
+            torch.ops.aten.set_.source_Tensor(p, q)
+            return Fn.apply(x, buf, y) + p.sum()
+
+        def make_inputs():
+            buf = torch.zeros(4)
+            x = torch.ones(4, requires_grad=True)
+            return x, torch.zeros(4), buf, buf.view(-1), torch.zeros(4), torch.ones(4)
+
+        compiler = _AOTGuardCapture()
+        opt_f = torch.compile(f, backend=compiler, fullgraph=True)
+        for _ in range(2):
+            ref_args, args = make_inputs(), make_inputs()
+            f(*ref_args).sum().backward()
+            opt_f(*args).sum().backward()
+            self.assertEqual(ref_args, args)
+            self.assertEqual(ref_args[0].grad, args[0].grad)
+        self.assertEqual(compiler.counter.frame_count, 1)
+        self.assertEqual(len(compiler.partition_guards()), 1)
+
+    def test_input_mutation_in_bw_retrace_only_for_synthetic_base(self):
+        # buf.detach() overlaps buf but can't get a synthetic base, so there is
+        # no retrace and the graph matches the one for disjoint inputs, down to
+        # static_input_indices (which the first trace shifts for the effect
+        # token of torch.linalg.inv). buf.view(-1) gets a synthetic base, so it
+        # is retraced.
+        from torch._dynamo.backends.common import aot_autograd
+
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(buf)
+                return x * 2 + y.sum()
+
+            @staticmethod
+            def backward(ctx, g):
+                (buf,) = ctx.saved_tensors
+                buf.add_(1)
+                return g * 2, None, None
+
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.ones(4))
+
+            def forward(self, x, buf, y, m):
+                return Fn.apply(x * self.w, buf, y) + torch.linalg.inv(m).sum()
+
+        static_input_indices = []
+
+        def fw_compiler(gm, example_inputs):
+            fw_metadata = TracingContext.get().fw_metadata
+            static_input_indices.append(list(fw_metadata.static_input_indices))
+            return gm
+
+        backend = aot_autograd(fw_compiler=fw_compiler, bw_compiler=lambda gm, _: gm)
+        retraces = []
+        for aliasing in ("disjoint", "detach", "view"):
+            torch._dynamo.reset()
+            counters.clear()
+            buf = torch.zeros(4)
+            if aliasing == "disjoint":
+                y = torch.zeros(4)
+            elif aliasing == "detach":
+                y = buf.detach()
+            else:
+                y = buf.view(-1)
+            x = torch.ones(4, requires_grad=True)
+            logger = "torch._functorch._aot_autograd.graph_compile"
+            with self.assertLogs(logger, level="DEBUG") as logs:
+                torch.compile(M(), backend=backend)(x, buf, y, torch.eye(2) * 2)
+            retraces.append(counters["aot_autograd"]["backward_mutation_retrace"])
+            if aliasing == "detach":
+                self.assertTrue(any("stay separate" in m for m in logs.output))
+            elif aliasing == "view":
+                self.assertTrue(any("retracing" in m for m in logs.output))
+        self.assertEqual(retraces, [0, 0, 1])
+        self.assertEqual(static_input_indices[1], static_input_indices[0])
+
+    @parametrize("bw_mutation", [False, True])
+    def test_input_mutation_in_bw_unbacked_aliased_inputs(self, bw_mutation):
+        # Unbacked sizes make the overlap of buf and y undecidable, which must
+        # not fail the compile of a training graph: it gets no backward-mutation
+        # guard and no retrace, as before backward mutations were handled.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf):
+                ctx.save_for_backward(buf)
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, g):
+                (buf,) = ctx.saved_tensors
+                if bw_mutation:
+                    buf.add_(1)
+                return g * 2, None
+
+        def f(x, buf, y):
+            return Fn.apply(x, buf).sum() + y.sum()
+
+        def make_inputs():
+            buf = torch.zeros(10)
+            y = buf[2:]
+            torch._dynamo.decorators.mark_unbacked(buf, 0)
+            torch._dynamo.decorators.mark_unbacked(y, 0)
+            return torch.ones(4, requires_grad=True), buf, y
+
+        ref_args, args = make_inputs(), make_inputs()
+        compiler = _AOTGuardCapture()
+        counters.clear()
+        f(*ref_args).backward()
+        torch.compile(f, backend=compiler, fullgraph=True)(*args).backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual(ref_args[0].grad, args[0].grad)
+        self.assertEqual(compiler.partition_guards(), [])
+        self.assertEqual(counters["aot_autograd"]["backward_mutation_retrace"], 0)
 
     def test_input_mutation_storage_overlap_full_view_recompiles(self):
         def f(field, indices, gain, workspace):

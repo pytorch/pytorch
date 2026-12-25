@@ -16,12 +16,13 @@ from torch._higher_order_ops.flex_gemm import _PRESERVE_FLEX_GEMM_GEMM_OP
 from torch._inductor.constant_folding import ConstantFolder
 from torch._inductor.fx_passes.dedupe_symint_uses import _SymHashingDict
 from torch._inductor.fx_utils import (
+    get_mutated_input_nodes,
+    get_mutated_storages,
     get_node_storage,
     rank_agnostic_device,
     rank_agnostic_passes,
 )
 from torch._inductor.utils import _device_is_available, get_gpu_type, GPU_TYPES
-from torch._library.utils import zip_schema
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     guard_or_true,
@@ -111,12 +112,16 @@ def remove_no_ops(
     ones: OrderedSet[torch.fx.Node],
 ):
     """
-    Removes operations that are essentially no-ops e.g. (+ 0, - 0, * 1, / 1)
+    Removes operations that are essentially no-ops e.g. (+ 0, - 0, * 1, / 1).
+    Ops are kept when removing them would create a user-visible input-output
+    or output-output alias (see "Altering Aliasing" in fx_passes/README.md).
     """
-    from .post_grad import _aliased_by_writing_op
+    from .post_grad import _aliased_by_writing_op, _UserVisibleAliasTracker
 
     with torch.utils._python_dispatch._disable_current_modes():
         graph = gm.graph
+        alias_tracker = _UserVisibleAliasTracker(graph)
+        mutated_storages = get_mutated_storages(gm)
 
         def fake_tensors_eq(t1, t2, fields=("shape", "dtype", "device")):
             if any(not isinstance(t, torch.Tensor) for t in (t1, t2)):
@@ -134,16 +139,12 @@ def remove_no_ops(
             return True
 
         def is_mutated(n):
-            """Check if a node is mutated by any in-place operation."""
-            for user in n.users:
-                if user.op != "call_function" or not hasattr(user.target, "_schema"):
-                    continue
-                for i, arg in enumerate(user.args):
-                    if arg is n:
-                        schema_arg = user.target._schema.arguments[i]
-                        if schema_arg.alias_info and schema_arg.alias_info.is_write:
-                            return True
-            return False
+            """Check if an in-place op writes n, directly or through an alias of
+            its storage (e.g. a write to the base of a view)."""
+            storage = get_node_storage(n)
+            if storage is None:
+                return any(n in get_mutated_input_nodes(user) for user in n.users)
+            return storage in mutated_storages
 
         def isScalarValue(arg):
             return isinstance(arg, (int, float))
@@ -161,13 +162,28 @@ def remove_no_ops(
                     return
 
             # https://github.com/pytorch/pytorch/issues/174187
-            # Don't replace if the replacement value is mutated in-place.
+            # Don't replace if the replacement value is mutated in-place, even
+            # through another view of its storage, like the input-mutation
+            # copy_ that AOT emits for `y = buf.view(-1) * 1; buf.copy_(z)`.
             # The original node acts as an implicit copy; removing it would
             # cause users to observe the post-mutation value instead.
             if is_mutated(replacement):
                 return
 
-            if not fake_tensors_eq(node.meta["val"], replacement.meta["val"]):
+            is_direct_replacement = fake_tensors_eq(
+                node.meta["val"], replacement.meta["val"]
+            )
+            node_storage = None
+            src_storage = None
+            if is_direct_replacement:
+                # Don't introduce new aliasing between user-visible inputs and
+                # outputs (or between outputs).
+                # See fx_passes/README.md ("Altering Aliasing").
+                node_storage = alias_tracker.storage_of(node)
+                src_storage = alias_tracker.storage_of(replacement)
+                if alias_tracker.creates_user_visible_alias(node_storage, src_storage):
+                    return
+            else:
                 if fake_tensors_eq(
                     node.meta["val"],
                     replacement.meta["val"],
@@ -187,6 +203,8 @@ def remove_no_ops(
             node.replace_all_uses_with(replacement)
             replacement.meta.update(node.meta)
             graph.erase_node(node)
+            if is_direct_replacement:
+                alias_tracker.record_replacement(node_storage, src_storage)
 
         for node in graph.find_nodes(op="call_function", target=aten.add.Tensor):
             if len(node.args) == 2:
@@ -337,7 +355,6 @@ class UniformValueConstantFolder(ConstantFolder):
         super().__init__(gm, skip_constructors)
         self.node_storages_ptrs: dict[torch.fx.Node, int] = {}
         self.constant_data_ptrs: dict[torch.fx.Node, StorageWeakRef] = {}
-        self.mutated_storages = self._collect_mutated_storages()
         # we may constant fold a tensor which in the graph has a sym size
         # see: [constant folding refining of symints]
         self.node_replacements_shapes: dict[torch.fx.Node, list[int]] = {}
@@ -411,41 +428,6 @@ class UniformValueConstantFolder(ConstantFolder):
             )
             self.add_node_replacement(op, t)
 
-    def _collect_mutated_storages(self) -> OrderedSet[int]:
-        mutated_storages: OrderedSet[int] = OrderedSet()
-
-        def add_mutated_storage(arg: torch.fx.Node) -> None:
-            storage = get_node_storage(arg)
-            if storage is not None:
-                mutated_storages.add(storage)
-
-        graph = typing.cast(torch.fx.Graph, self.module.graph)
-        for op, target in graph._find_nodes_lookup_table.table:
-            if (
-                op != "call_function"
-                or not isinstance(target, torch._ops.OpOverload)
-                or not target._schema.is_mutable
-            ):
-                continue
-
-            for node in graph.find_nodes(op=op, target=target, sort=False):
-                for schema_arg, arg in zip_schema(
-                    target._schema, node.args, node.kwargs
-                ):
-                    if (
-                        schema_arg.alias_info is None
-                        or not schema_arg.alias_info.is_write
-                    ):
-                        continue
-
-                    pytree.tree_map_only(torch.fx.Node, add_mutated_storage, arg)
-
-        return mutated_storages
-
-    def _aliases_mutated_storage(self, node: torch.fx.Node) -> bool:
-        storage = get_node_storage(node)
-        return storage is not None and storage in self.mutated_storages
-
     def _support_dynamic_shape(self):
         return True
 
@@ -471,11 +453,6 @@ class UniformValueConstantFolder(ConstantFolder):
         # 3. for pointwise ops, run node to get the substitute value
         # 4. deal with some special ops
         # otherwise, stop deduce value and return unknown value
-
-        # Values read from a mutated storage must remain runtime reads. Folding
-        # them would make later calls reuse the compile-time value.
-        if self._aliases_mutated_storage(node):
-            return self.unknown_value
 
         # TODO: cat, more indexing
         # TODO - do on cpu to avoid syncs
@@ -978,6 +955,11 @@ def pointless_convert(match: Match, arg, dtype1: torch.dtype, dtype2: torch.dtyp
         if config.emulate_precision_casts and not _is_lossless_fp_widening_cast(
             arg_val.dtype, dtype1
         ):
+            return
+        # Like eager, float64 -> float32 -> float16 rounds twice, unlike float64
+        # -> float16 (also for bfloat16).
+        low = (torch.float16, torch.bfloat16)
+        if arg_val.dtype == torch.float64 and dtype1 == torch.float32 and dtype2 in low:
             return
         repl = graph.call_function(
             torch.ops.prims.convert_element_type.default, (arg, dtype2)
