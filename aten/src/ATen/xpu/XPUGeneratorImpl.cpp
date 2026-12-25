@@ -102,11 +102,11 @@ void XPUGeneratorCaptureState::initialize() {
   auto device = c10::xpu::current_device();
   auto& queue = allocation_queues[device];
   if (!queue) {
-    queue = std::make_unique<sycl::queue>(
+    queue = C10_XPU_CHECK(std::make_unique<sycl::queue>(
         c10::xpu::get_device_context(),
         c10::xpu::get_raw_device(device),
         c10::xpu::asyncHandler,
-        sycl::property_list{sycl::property::queue::in_order{}});
+        sycl::property_list{sycl::property::queue::in_order{}}));
   }
   auto stream = c10::xpu::getStreamFromExternal(queue.get(), device);
   c10::StreamGuard stream_guard(stream);
