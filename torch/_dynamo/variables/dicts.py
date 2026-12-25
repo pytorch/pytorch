@@ -1942,12 +1942,16 @@ class FrozenDictVariable(VariableTracker):
             cls.unsupported("modified dictionary")
         # Equal keys in a subsequent input can be distinct objects.
         mapping.install_dict_order_guard(tx)
-        return {
-            HashableTracker(
-                key.vt.clone(source=DictSnapshotKeySource(source, i))
-            ): value
-            for i, (key, value) in enumerate(mapping.items.items())
-        }
+        # Earlier iterations of mapping may already have exposed the original
+        # sourceless key trackers. Reload those aliases from the same snapshot.
+        if tx.output.frozendict_key_sources is None:
+            tx.output.frozendict_key_sources = {}
+        items = {}
+        for i, (key, value) in enumerate(mapping.items.items()):
+            key_source = DictSnapshotKeySource(source, i)
+            tx.output.frozendict_key_sources[key.vt] = key_source
+            items[HashableTracker(key.vt.clone(source=key_source))] = value
+        return items
 
     @classmethod
     def construct(
