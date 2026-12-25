@@ -630,6 +630,11 @@ def tma_store_outputs_within_budget(
     return kept
 
 
+# Template kwargs present only when a template reads its inputs through TMA
+# descriptors (device- or host-side), which need a 16-byte aligned base.
+_TMA_TEMPLATE_KEYS = ("TMA_SIZE", "TMA_EXPERIMENTAL_API", "HOST_SIDE_TMA")
+
+
 class TritonTemplateKernel(TritonKernel):
     """
     A specialized kernel class for Triton templates that handles code generation
@@ -2489,6 +2494,8 @@ class TritonTemplateKernel(TritonKernel):
                     )
                 else:
                     V.graph.buffer_layout_constraints[node_name] = fixed_layout_copy
+                if any(k in self.meta for k in _TMA_TEMPLATE_KEYS):
+                    V.graph.tma_layout_constraint_buffers.add(node_name)
 
                 return list(fixed_layout_copy.stride)
         # Already frozen or not a FlexibleLayout, just return current strides

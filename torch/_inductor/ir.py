@@ -4121,6 +4121,9 @@ def is_unaligned(node: IRNode) -> bool:
         return is_unaligned(node.data) or has_unaligned_layout
 
     if isinstance(node, Buffer):
+        # A buffer realized into a cat output keeps its real offset in the view.
+        if isinstance(node.layout, NonOwningLayout):
+            return is_unaligned(node.layout.view)
         return node.get_name() in V.graph.unaligned_buffers
 
     # assume to be aligned otherwise
@@ -8166,6 +8169,8 @@ class ConcatKernel(NopKernel):
             hasattr(src.data, "layout")
             and isinstance(src.data.layout, FlexibleLayout)
             and not isinstance(src.data, ExternKernelAlloc)
+            # A TMA template already planned around its layout as an aligned base.
+            and src.data.maybe_get_name() not in V.graph.tma_layout_constraint_buffers
         )
 
     @cache_on_self_and_args("ConcatKernel")

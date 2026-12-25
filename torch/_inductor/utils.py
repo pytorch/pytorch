@@ -3280,6 +3280,29 @@ def use_triton_blackwell_tma_template(
     return has_triton_tensor_descriptor_host_tma() and is_datacenter_blackwell_arch()
 
 
+def use_triton_blackwell_bmm_template(
+    mat1: IRNode, mat2: IRNode, *, output_layout: Layout
+) -> bool:
+    """Whether tuned_bmm/tuned_baddbmm may offer the Blackwell persistent TMA BMM
+    template: the device and descriptor sizes. Stride and alignment checks live
+    in the template's config heuristic."""
+    from torch.utils._triton import has_triton_tensor_descriptor_host_tma
+
+    from .codegen.cuda.cuda_env import is_datacenter_blackwell_arch
+
+    if (
+        not config.triton.enable_persistent_tma_matmul
+        or torch.version.hip
+        or output_layout.device.type != "cuda"
+        or not has_triton_tensor_descriptor_host_tma()
+        or not is_datacenter_blackwell_arch()
+    ):
+        return False
+    return _descriptor_shapes_fit_in_int32(
+        [mat1.get_size(), mat2.get_size(), output_layout.size]
+    )
+
+
 def use_triton_scaling_template(
     scale_option_a: ScalingType,
     scale_option_b: ScalingType,
