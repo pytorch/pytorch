@@ -110,6 +110,11 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
         expected = run(fn)
         self.assertEqual(expected[1], torch.zeros_like(w))
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported,
+            r"autograd\.Function\.apply with frozendict input",
+        ):
+            run(torch.compile(fn, backend="eager", fullgraph=True))
         self.assertEqual(run(torch.compile(fn, backend="eager")), expected)
 
     def test_partial_bound_get(self):
@@ -274,13 +279,16 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(counter.frame_count, 4)
 
     @torch._dynamo.config.patch(raise_on_ctx_manager_usage=False)
-    def test_tensor_in_frame_ignores_unused_members(self):
+    def test_tensor_in_frame_guards_only_used_members(self):
         def fn(d):
             return d["x"] + 1
 
         counter = CompileCounter()
         x = torch.ones(1)
-        with torch._dynamo.optimize_assert(counter, dynamic=False):
+        failures = []
+        with torch._dynamo.optimize(
+            counter, nopython=True, dynamic=False, guard_fail_fn=failures.append
+        ):
             for unused in ([1, 2], [], 2, 3):
                 self.assertEqual(fn(frozendict(x=x, unused=unused)), x + 1)
                 self.assertEqual(counter.frame_count, 1)
@@ -288,6 +296,8 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(changed.dtype, torch.double)
         self.assertEqual(changed, x.double() + 1)
         self.assertEqual(counter.frame_count, 2)
+        self.assertEqual(len(failures), 1)
+        self.assertRegex(failures[0].reason, r"frozendict_items.*dtype")
 
     def test_return_input_with_unused_metadata(self):
         def fn(d):
@@ -411,20 +421,24 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             self.assertIs(next(iter(result)), key)
 
     def test_reconstruct_dict_keys_in_one_pass(self):
-        @torch.compile(backend="eager", fullgraph=True)
+        counter = CompileCounter()
+
+        @torch.compile(backend=counter, fullgraph=True)
         def fn(x, d):
-            return x + 1, frozendict(d)
+            return x + 1, list(d), frozendict(d)
 
         x = torch.ones(1)
-        fn(x, dict.fromkeys(range(1000, 1008), x))
-        d = dict.fromkeys(range(1000, 1008), x)
+        fn(x, dict.fromkeys(range(10000, 10008), x))
+        d = dict.fromkeys(range(10000, 10008), x)
         utils = torch._dynamo.utils
         with unittest.mock.patch.object(
             utils, "dict_key_list", wraps=utils.dict_key_list
         ) as snapshot:
-            _, result = fn(x, d)
+            _, keys, result = fn(x, d)
+        self.assertEqual(counter.frame_count, 1)
         snapshot.assert_called_once()
-        for actual, expected in zip(result, d, strict=True):
+        for alias, actual, expected in zip(keys, result, d, strict=True):
+            self.assertIs(alias, actual)
             self.assertIs(actual, expected)
 
     @parametrize_mapping_type
@@ -804,10 +818,15 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             return x + 1, next(iter(frozendict(mapping)))
 
         target = {"call": frozendict.__call__, "user": Factory}.get(wrapper, dict)
-        compiled = torch.compile(fn, backend="eager")
+        reason = (
+            "partial of frozendict method"
+            if wrapper == "call"
+            else "computed frozendict member"
+        )
         for _ in range(2):
             key = "".join(["partial", "key"])
-            _, actual = compiled(torch.ones(1), partial(target, **{key: 1}))
+            make = partial(target, **{key: 1})
+            _, actual = self.assert_fallback(fn, torch.ones(1), make, reason=reason)
             self.assertIs(actual, key)
 
     @parametrize("factory", ["direct", "call", "partial", "wrapped", "dict"])
@@ -922,6 +941,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(counter.frame_count, 1)
         for view in (d.values(), d.items()):
             self.assert_frozen_items(fn(x, view)[1], [(k, 1) for k in view])
+        self.assertEqual(counter.frame_count, 1)
 
     @parametrize("kind", ["class", "instance", "view", "ordered_view"])
     def test_fromkeys_dict_callbacks(self, kind):
@@ -1366,11 +1386,12 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(counter.frame_count, 1)
 
     @parametrize("mixed", [False, True])
-    def test_nan_probe_after_member_hash(self, mixed):
+    def test_nan_probe_around_member_hash(self, mixed):
         def fn(x, d, probe):
+            before = probe in {1.0, "other"}
             size = len({frozendict(d)["a"]})
-            found = probe in {1.0, "other"} if mixed else probe in {1.0, 2.0}
-            return x + size + found
+            after = probe in {1.0, "other"} if mixed else probe in {1.0, 2.0}
+            return x + size + before + after
 
         x, d = torch.ones(1), {"a": float("nan")}
         counter = CompileCounter()
@@ -1574,7 +1595,6 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
     @parametrize("fromkeys", [False, True])
     def test_interned_key_identity(self, fromkeys):
-        @torch.compile(backend="eager")
         def fn(x, s):
             if fromkeys:
                 return x + 1, frozendict.fromkeys([s + ""], x)
@@ -1584,7 +1604,9 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         other = key.encode().decode()
         self.assertIsNot(key, other)
         for name in (key, other):
-            _, result = fn(torch.ones(1), name)
+            _, result = self.assert_fallback(
+                fn, torch.ones(1), name, reason="computed frozendict member"
+            )
             self.assertIs(next(iter(result)), name)
 
     def test_computed_value_identity(self):
@@ -1599,14 +1621,17 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
     @parametrize("fromkeys", [False, True])
     def test_folded_key_identity(self, fromkeys):
-        @torch.compile(backend="eager")
         def fn(x, s):
             if fromkeys:
                 return x + 1, next(iter(frozendict.fromkeys(list(s))))
             return x + 1, next(iter(frozendict([(s[0], x)])))
 
         x = torch.ones(1)
-        self.assertIsNot(fn(x, chr(256))[1], fn(x, chr(256))[1])
+        first, second = (
+            self.assert_fallback(fn, x, chr(256), reason="computed frozendict member")
+            for _ in range(2)
+        )
+        self.assertIsNot(first[1], second[1])
 
     def test_literal_key_identity(self):
         def fn(x, key):
