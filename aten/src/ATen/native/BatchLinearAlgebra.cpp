@@ -544,6 +544,10 @@ TORCH_META_FUNC(linalg_ldl_solve)
 
   // prefer column major strides
   auto result_strides = at::native::batched_matrix_contiguous_strides(B_broadcast_size, /*f_contig=*/true);
+  const auto& out = maybe_get_output(0);
+  TORCH_CHECK(
+      !out.defined() || !out.is_same(LD) || LD.sizes().equals(B_broadcast_size),
+      "linalg.ldl_solve: cannot resize out when it is the factor tensor");
   set_output_strided(0, B_broadcast_size, result_strides, B.options());
 }
 
@@ -681,6 +685,10 @@ TORCH_META_FUNC(linalg_lu_solve)(const Tensor& LU,
   auto B_broadcast_size = std::get<0>(at::native::_linalg_broadcast_batch_dims(B, LU));
   auto result_strides = at::native::batched_matrix_contiguous_strides(B_broadcast_size, /*f_contig=*/left);
 
+  const auto& out = maybe_get_output(0);
+  TORCH_CHECK(
+      !out.defined() || !out.is_same(LU) || LU.sizes().equals(B_broadcast_size),
+      "linalg.lu_solve: cannot resize out when it is the factor tensor");
   set_output_strided(0, B_broadcast_size, result_strides, B.options());
 }
 
@@ -2181,7 +2189,8 @@ TORCH_IMPL_FUNC(linalg_lu_solve_out)(const Tensor& LU,
     return;
   }
 
-  // Preserve the factor before writing to an output that shares its storage.
+  // getrs needs column-major factors. Preserve aliased factors before result
+  // is transposed for a right solve or overwritten with the right-hand side.
   auto LU_ = at::native::borrow_else_clone(
       LU.mT().is_contiguous() && !LU.is_alias_of(result), LU, LU, /*contig=*/false);
 
@@ -3807,7 +3816,7 @@ TORCH_IMPL_FUNC(linalg_ldl_solve_out)
   auto pivots_ = pivots.expect_contiguous();
 
   auto LD_ = at::native::borrow_else_clone(
-      LD.mT().is_contiguous(), LD, LD, /*contig=*/false);
+      LD.mT().is_contiguous() && !LD.is_alias_of(result), LD, LD, /*contig=*/false);
   result.copy_(B);
   TORCH_INTERNAL_ASSERT_DEBUG_ONLY(batchCount(result) == batchCount(result));
 

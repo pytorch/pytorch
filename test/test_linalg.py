@@ -6416,14 +6416,31 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
 
     @skipCUDAIfNoCusolver
     @skipCPUIfNoLapack
-    @parametrize("partial", [False, True])
-    def test_linalg_lu_solve_out_aliases_factor(self, device, partial):
-        A = torch.tensor([[2., 1.], [1., 3.]], dtype=torch.double, device=device)
+    @parametrize("column_view", [False, True])
+    @parametrize("left", [False, True])
+    @parametrize("adjoint", [False, True])
+    def test_linalg_lu_solve_out_aliases_factor(self, device, column_view, left, adjoint):
+        A = torch.tensor([[2., 1.], [4., 3.]], dtype=torch.double, device=device)
         LU, pivots = torch.linalg.lu_factor(A)
-        out = LU[:, :1] if partial else LU
+        if left:
+            out = LU[:, 1:2] if column_view else LU
+        else:
+            LU = LU.contiguous()
+            out = LU[1:2, :] if column_view else LU
         B = torch.ones_like(out)
-        torch.linalg.lu_solve(LU, pivots, B, out=out)
-        self.assertEqual(A @ out, B)
+        torch.linalg.lu_solve(LU, pivots, B, left=left, adjoint=adjoint, out=out)
+        op_A = A.mH if adjoint else A
+        self.assertEqual(op_A @ out if left else out @ op_A, B)
+
+    @skipCUDAIfNoCusolver
+    @skipCPUIfNoLapack
+    def test_linalg_lu_solve_rejects_factor_resize(self, device):
+        A = torch.eye(2, device=device)
+        LU, pivots = torch.linalg.lu_factor(A)
+        for B in (A[:, :1], A.expand(2, 2, 2)):
+            with self.assertRaisesRegex(RuntimeError, "cannot resize out"):
+                torch.linalg.lu_solve(LU, pivots, B, out=LU)
+            self.assertEqual(LU.shape, A.shape)
 
     @skipCPUIfNoLapack
     @dtypes(torch.double)
@@ -9138,6 +9155,20 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         nrhss = (1, 7)
         for shape, batch, nrhs, hermitian in itertools.product(shapes, batches, nrhss, hermitians):
             run_test(shape, batch, nrhs, hermitian)
+
+    @skipCPUIfNoLapack
+    @skipCUDAIf(
+        TEST_WITH_ROCM and ROCM_VERSION < (7, 14),
+        "hipsolverDnXsytrs requires ROCm >= 7.14"
+    )
+    def test_ldl_solve_out_aliases_factor(self, device):
+        A = torch.tensor([[2., 1.], [1., 3.]], dtype=torch.double, device=device)
+        LD, pivots = torch.linalg.ldl_factor(A)
+        B = torch.ones_like(A)
+        with self.assertRaisesRegex(RuntimeError, "cannot resize out"):
+            torch.linalg.ldl_solve(LD, pivots, B[:, :1], out=LD)
+        torch.linalg.ldl_solve(LD, pivots, B, out=LD)
+        self.assertEqual(A @ LD, B)
 
     @onlyCPU
     @skipCPUIfNoLapack
