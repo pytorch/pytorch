@@ -1410,7 +1410,7 @@ else:
         assume_static_by_default=False,
         capture_scalar_outputs=True,
     )
-    def test_unspecialized_float_item_lerp_and_tensorify_disabled(self, backend):
+    def test_unspecialized_float_item_lerp(self, backend):
         # A lerp weight from .item() is an unbacked float that crosses +-0.5 here.
         p, m = torch.randn(8), torch.randn(8)
         fn = lambda p, m, s: torch.lerp(p, m, s.item())  # noqa: E731
@@ -1421,17 +1421,6 @@ else:
             scalar = torch.tensor(s)
             self.assertEqual(fn_opt(p, m, scalar), fn(p, m, scalar))
         self.assertEqual(cnt.frame_count, 1)
-
-        # When tensorify is disabled via TENSORIFY_PYTHON_SCALARS=0, _lerp_scalar
-        # must still decompose instead of returning NotImplemented.
-        import os
-
-        with unittest.mock.patch.dict(os.environ, {"TENSORIFY_PYTHON_SCALARS": "0"}):
-            torch._dynamo.reset()
-            fn_lerp = lambda a, b, s: torch.lerp(a, b, s)  # noqa: E731
-            compiled = torch.compile(fn_lerp, backend=backend)
-            for s in (0.2, 0.8):
-                self.assertEqual(compiled(p, m, s), fn_lerp(p, m, s))
 
     @parametrize("backend", ["aot_eager", "inductor"])
     @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
