@@ -1358,48 +1358,6 @@ class TestTorchDeviceType(TestCase):
                     max_val = torch.iinfo(dtype).max
                 self.assertTrue(res.eq(max_val).all())
 
-    @onlyCUDA
-    @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
-    def test_nondeterministic_alert_sparse_mm(self, device):
-        # cuSPARSE has deterministic algorithms for these; hipSPARSE does not,
-        # so ROCm alerts instead. See Note [Enabling Deterministic Operations]
-        should_alert = TEST_WITH_ROCM
-        dense = torch.randn(4, 3, device=device)
-        vec = torch.randn(4, device=device)
-        coo = torch.eye(4, device=device).to_sparse_coo()
-        csr = torch.eye(4, device=device).to_sparse_csr()
-
-        self.check_nondeterministic_alert(
-            lambda: torch.mm(coo, dense),
-            'addmm_out_sparse_dense_cuda',
-            should_alert)
-        self.check_nondeterministic_alert(
-            lambda: torch.mm(csr, dense),
-            'addmm_out_sparse_compressed_cuda',
-            should_alert)
-        self.check_nondeterministic_alert(
-            lambda: torch.mv(csr, vec),
-            'addmv_out_sparse_compressed_cuda',
-            should_alert)
-        self.check_nondeterministic_alert(
-            lambda: torch.addmm(dense, coo, dense),
-            'addmm_out_sparse_dense_cuda',
-            should_alert)
-        self.check_nondeterministic_alert(
-            lambda: torch.addmm(dense, csr, dense),
-            'addmm_out_sparse_compressed_cuda',
-            should_alert)
-        self.check_nondeterministic_alert(
-            lambda: torch.addmv(vec, csr, vec),
-            'addmv_out_sparse_compressed_cuda',
-            should_alert)
-        csr_batched = torch.sparse_csr_tensor(
-            csr.crow_indices(), csr.col_indices(), csr.values(), (2, 4, 4), check_invariants=False)
-        self.check_nondeterministic_alert(
-            lambda: torch.bmm(csr_batched, dense.expand(2, 4, 3).contiguous()),
-            'addmm_out_sparse_compressed_cuda',
-            should_alert)
-
     # FIXME: update OpInfos to support "nondeterministic samples" and port these tests
     #   to that architecture
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
@@ -3309,117 +3267,7 @@ class TestTorchDeviceType(TestCase):
         self.assertFalse(y.is_contiguous())
         self.assertEqual(out, y, atol=0., rtol=0.)
 
-    @onlyCUDA
-    @dtypes(*all_types_and_complex_and(torch.half, torch.bfloat16))
-    def test_cumsum_cumprod_last_dim(self, device, dtype):
-        # On MI350 and MI450 these rows and 1-D lines cover each ROCm row-scan strategy: a group of
-        # lanes, a warp or a block per row, and long lines split into chunks. The inputs keep
-        # every result exact in `dtype` for any combine order: integers wrap around (odd factors for
-        # cumprod, so products never reach 0). Floating-point cumsum inputs are differences of a
-        # random sequence of integers that are exact in `dtype`, so every run of them sums to the
-        # difference of two of those integers, which is exact too (in each of the real and imaginary
-        # parts); over that range a wrong carry rarely cancels out. cumprod inputs are +-1 (+-1j).
-        shapes = [(8, 5), (5000, 300), (3, 5000), (3, 200_001), (5000,), (2_000_001,)]
-        for shape, op in product(shapes, (torch.cumsum, torch.cumprod)):
-            if dtype.is_floating_point or dtype.is_complex:
-                if op is torch.cumsum:
-                    high = int(2 / torch.finfo(dtype).eps)
-                    b = torch.randint(0, high, (2, *shape[:-1], shape[-1] + 1)).to(dtype)
-                    x = b[0, ..., 1:] - b[0, ..., :-1]
-                    if dtype.is_complex:
-                        x = x + 1j * (b[1, ..., 1:] - b[1, ..., :-1])
-                else:
-                    vals = torch.tensor([-1, 1] + ([1j, -1j] if dtype.is_complex else []), dtype=dtype)
-                    x = vals[torch.randint(len(vals), shape)]
-            elif op is torch.cumsum:
-                x = make_tensor(shape, dtype=dtype, device="cpu")
-            else:
-                x = torch.randint(0, 5, shape, dtype=dtype) * 2 + 1
-            expected = op(x, -1, dtype=dtype)
-            x = x.to(device)
-            self.assertEqual(op(x, -1, dtype=dtype), expected, atol=0, rtol=0)
-            # A one-element storage offset misaligns 16-byte vector accesses.
-            x_off = torch.empty(x.numel() + 1, dtype=dtype, device=device)[1:].view(shape)
-            x_off.copy_(x)
-            self.assertEqual(op(x_off, -1, dtype=dtype), expected, atol=0, rtol=0)
-            getattr(x_off, op.__name__ + "_")(-1)
-            self.assertEqual(x_off, expected, atol=0, rtol=0)
-
-    def _check_cumsum_cumprod_outer_dim(self, device, dtype, cases):
-        # Scans each case aligned, one element into its storage and in place. The inputs keep every
-        # result exact in `dtype` for any combine order: integers wrap around (odd factors for
-        # cumprod, so products never reach 0). Floating-point cumsum inputs are, along `dim`,
-        # differences of a random sequence of integers that are exact in `dtype`, as in
-        # test_cumsum_cumprod_last_dim. cumprod inputs are +-1 (+-1j).
-        for (shape, dim), op in product(cases, (torch.cumsum, torch.cumprod)):
-            if dtype.is_floating_point or dtype.is_complex:
-                if op is torch.cumsum:
-                    high = int(2 / torch.finfo(dtype).eps)
-                    n = shape[dim]
-                    parts = 2 if dtype.is_complex else 1
-                    b = torch.randint(0, high, (parts, *shape[:dim], n + 1, *shape[dim + 1:])).to(dtype)
-                    x = b[0].narrow(dim, 1, n) - b[0].narrow(dim, 0, n)
-                    if dtype.is_complex:
-                        x = x + 1j * (b[1].narrow(dim, 1, n) - b[1].narrow(dim, 0, n))
-                else:
-                    vals = torch.tensor([-1, 1] + ([1j, -1j] if dtype.is_complex else []), dtype=dtype)
-                    x = vals[torch.randint(len(vals), shape)]
-            elif op is torch.cumsum:
-                x = make_tensor(shape, dtype=dtype, device="cpu")
-            else:
-                x = torch.randint(0, 5, shape, dtype=dtype) * 2 + 1
-            expected = op(x, dim, dtype=dtype)
-            if x.nbytes >= 10 * 2**20:
-                torch.cuda.empty_cache()
-            x = x.to(device)
-            self.assertEqual(op(x, dim, dtype=dtype), expected, atol=0, rtol=0)
-            # A one-element storage offset misaligns 16-byte vector accesses.
-            x_off = torch.empty(x.numel() + 1, dtype=dtype, device=device)[1:].view(shape)
-            x_off.copy_(x)
-            self.assertEqual(op(x_off, dim, dtype=dtype), expected, atol=0, rtol=0)
-            getattr(x_off, op.__name__ + "_")(dim)
-            self.assertEqual(x_off, expected, atol=0, rtol=0)
-
-    @onlyCUDA
-    @dtypes(*all_types_and_complex_and(torch.half, torch.bfloat16))
-    def test_cumsum_cumprod_outer_dim(self, device, dtype):
-        # On MI350 and MI450, scans along a non-last dim of at least 32 rows (16 on MI450) run a
-        # tiled kernel that splits long columns into chunks. These shapes cover narrow and wide
-        # tiles, partial tiles, several outer rows and chunked columns. On MI350, tiles are copied an
-        # element at a time when the rows are not a whole number of 16-byte vectors, as in most of
-        # these shapes, and for 1- and 2-byte types also one element into their storage. There, the
-        # shapes of fewer than 32 rows, (32, 5) for 1-byte types, and (40, 1024) for 8-byte types and
-        # for 1- and 2-byte types under the offset run the stock kernel; on MI450 only (16, 5) for
-        # 1-byte types does. c128 always does.
-        cases = [
-            ((16, 5), 0),
-            ((32, 5), 0),
-            ((300, 3), 0),
-            ((1024, 4), 0),
-            ((257, 33), 0),
-            ((20, 1000), 0),
-            ((40, 1024), 0),
-            ((600, 64), 0),
-            ((200, 301), 0),
-            ((4, 300, 33), 1),
-            ((4, 200, 15), 1),
-            ((65536, 4), 0),
-            ((3, 20001, 3), 1),
-        ]
-        self._check_cumsum_cumprod_outer_dim(device, dtype, cases)
-
-    @onlyCUDA
-    @skipIfTorchInductor("inductor lowers cumsum / cumprod itself; this tests the ATen kernels")
-    @skipCUDAIfNotRocm
-    @runOnRocmArch(MI350_ARCH + MI450_ARCH)
-    @dtypes(*all_types_and(torch.half, torch.bfloat16, torch.cfloat))
-    def test_cumsum_cumprod_outer_dim_tile_end(self, device, dtype):
-        # (2621440, 4) is 10 MiB or more: with the cache emptied it most likely gets an allocation of
-        # its own, so an access past the end of the tiled kernel's last tile faults. The stock kernel
-        # walks its 4 columns with 4 threads, which is too slow for a unit test.
-        self._check_cumsum_cumprod_outer_dim(device, dtype, [((2621440, 4), 0)])
-
-    @onlyCUDA
+    @onlyAccelerator
     @dtypes(*floating_types())
     def test_cumsum_cumprod_special_values(self, device, dtype):
         # -inf, inf and nan on lines within one tile and across the tile and chunk boundaries of the
@@ -3446,7 +3294,7 @@ class TestTorchDeviceType(TestCase):
             getattr(x, op.__name__ + "_")(dim)
             self.assertEqual(x, expected, atol=0, rtol=0)
 
-    @onlyCUDA
+    @onlyAccelerator
     @skipIfTorchInductor("inductor lowers cumsum / cumprod itself; this tests the ATen kernels")
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double, torch.cfloat)
     def test_cumsum_cumprod_no_spurious_overflow(self, device, dtype):
@@ -3467,31 +3315,7 @@ class TestTorchDeviceType(TestCase):
             x = line.view(view).expand(shape).to(dtype).contiguous()
             self.assertEqual(op(x.to(device), dim), op(x, dim), atol=0, rtol=0)
 
-    @onlyCUDA
-    @skipIfTorchInductor("inductor lowers cumsum / cumprod itself; this tests the ATen kernels")
-    @skipCUDAIfNotRocm
-    @runOnRocmArch(MI350_ARCH + MI450_ARCH)
-    @largeTensorTest('12GB')
-    def test_cumsum_more_than_2_32_elements(self, device):
-        # The stock kernels give each of these lines to a single block (last dim) or thread (outer
-        # dim), which is too slow for a unit test.
-        for shape, dim in (((2, 2**31 + 16), 1), ((2, 2**30 + 8, 2), 1)):
-            # Random values make every chunk and tile carry visible modulo 256.
-            x = torch.randint(0, 256, shape, dtype=torch.uint8, device=device)
-            res = x.cumsum(dim, dtype=torch.uint8)
-            # res is the cumsum modulo 256 iff it starts with x[0] and each step adds x[i]. Checked in
-            # slices with elementwise ops, so no scan is involved and the temporaries stay small.
-            n = shape[dim]
-            self.assertTrue(torch.equal(res.narrow(dim, 0, 1), x.narrow(dim, 0, 1)))
-            step = 2**27
-            for start in range(1, n, step):
-                length = min(step, n - start)
-                diff = res.narrow(dim, start, length) - res.narrow(dim, start - 1, length)
-                self.assertTrue(torch.equal(diff, x.narrow(dim, start, length)),
-                                f"{shape} along {dim}: wrong result in [{start}, {start + length})")
-            del x, res
-
-    @onlyCUDA
+    @onlyAccelerator
     @skipIfTorchInductor("inductor lowers cumsum / cumprod itself; this tests the ATen kernels")
     @dtypes(torch.uint8, torch.int8, torch.int16, torch.half, torch.bfloat16)
     def test_cumsum_cumprod_unaligned(self, device, dtype):
@@ -3544,72 +3368,6 @@ class TestTorchDeviceType(TestCase):
                 for b, off in ((buf, in_off), (out_buf, out_off)):
                     guards = torch.cat((b[:off], b[off + n:]))
                     self.assertTrue(torch.all(guards == guard), f"{shape} along {dim}: guard overwritten")
-
-    @onlyCUDA
-    @skipIfTorchInductor("inductor lowers cumsum / cumprod itself; this tests the ATen kernels")
-    @dtypes(torch.int32, torch.int64, torch.float, torch.double, torch.cfloat)
-    def test_cumsum_many_short_rows(self, device, dtype):
-        # Enough rows that ROCm gives each row to a group of lanes, with row ends at every position
-        # within a lane's elements (8 for 4-byte types, 4 for 8-byte types; lengths 9 to 16), also
-        # in the first lane of a later tile (257 for 4-byte types, 129 and 257 for 8-byte types).
-        # (655360, 4) is 10 MiB or more: with the cache emptied it most likely gets an allocation of
-        # its own, so a read past the end of the last row faults. The results are exact in `dtype`.
-        shapes = [(655360, 4)] + [(40000, n) for n in (9, 10, 11, 12, 13, 14, 15, 16, 31, 63, 129, 131, 257, 262, 300)]
-        for shape in shapes:
-            if shape[0] == 655360:
-                torch.cuda.empty_cache()
-            x = torch.randint(-3, 4, shape).to(dtype)
-            expected = torch.cumsum(x, 1, dtype=dtype)
-            out = torch.empty(shape, dtype=dtype, device=device)
-            torch.cumsum(x.to(device), 1, dtype=dtype, out=out)
-            self.assertEqual(out, expected, atol=0, rtol=0)
-
-    @onlyCUDA
-    @skipIfTorchInductor("inductor lowers cumsum / cumprod itself; this tests the ATen kernels")
-    @skipCUDAIfNotRocm
-    @runOnRocmArch(MI350_ARCH + MI450_ARCH)
-    @dtypes(torch.int16, torch.half)
-    def test_cumsum_cumprod_last_dim_odd_address(self, device, dtype):
-        # A 2-byte tensor at an odd address, which external memory can give (here through
-        # __cuda_array_interface__): its elements straddle dwords, so the ROCm row-scan kernels
-        # store them one at a time. Skipped on CUDA, which requires 2-byte accesses to be aligned.
-        class Interface:
-            def __init__(self, ptr, shape, typestr):
-                self.__cuda_array_interface__ = {"data": (ptr, False), "shape": shape, "typestr": typestr, "version": 2}
-
-        typestr = {torch.int16: "<i2", torch.half: "<f2"}[dtype]
-        guard = 0x5A
-        for shape in ((4, 33), (64, 257), (3, 100_003)):
-            n = shape[0] * shape[1]
-            raw = torch.full((2 * n + 2,), guard, dtype=torch.uint8, device=device)
-            t = torch.as_tensor(Interface(raw.data_ptr() + 1, shape, typestr), device=device)
-            x = torch.tensor([-1, 1], dtype=dtype)[torch.randint(2, shape)]
-            expected = torch.cumprod(x, -1, dtype=dtype)
-            t.copy_(x)
-            self.assertEqual(torch.cumprod(t, -1, dtype=dtype), expected, atol=0, rtol=0)
-            t.cumprod_(-1)
-            self.assertEqual(t, expected, atol=0, rtol=0)
-            self.assertEqual(raw[[0, -1]].tolist(), [guard, guard])
-
-    @onlyCUDA
-    @skipIfTorchInductor("inductor lowers cumsum / cumprod itself; this tests the ATen kernels")
-    @skipCUDAIfNotRocm
-    @runOnRocmArch(MI350_ARCH + MI450_ARCH)
-    @dtypes(torch.half, torch.bfloat16)
-    def test_cumsum_alignment_independent(self, device, dtype):
-        # These lines run the chunked last-dim and outer-dim paths. A misaligned input switches them
-        # from vector to dword-aligned or element accesses, which must give the same bits, as must
-        # reruns. (CUB and hipCUB scan 1-D inputs with a look-back that can group partial sums
-        # differently from run to run.)
-        cases = [((100_000,), 0), ((2_000_000,), 0), ((3, 200_000), 1), ((1, 16_777_216), 1), ((65536, 8), 0)]
-        for shape, dim in cases:
-            x = torch.randn(shape, dtype=dtype, device=device)
-            ref = x.cumsum(dim)
-            x_off = torch.empty(x.numel() + 1, dtype=dtype, device=device)[1:].view(shape)
-            x_off.copy_(x)
-            self.assertEqual(x_off.cumsum(dim), ref, atol=0, rtol=0)
-            for _ in range(3):
-                self.assertEqual(x.cumsum(dim), ref, atol=0, rtol=0)
 
     def _test_cumminmax_helper(self, x, fn, expected_val, expected_ind):
         val, ind = fn(x, -1)
@@ -8641,6 +8399,240 @@ class TestTorchCUDA(TestCase):
                              msg=f"{dtype} outer={outer} width={width} src={sides[0]} dst={sides[1]}")
         # the fixed seed must exercise both the chunk kernel and the fallback
         self.assertTrue(any(used) and not all(used), sum(used))
+
+    @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
+    def test_nondeterministic_alert_sparse_mm(self, device):
+        # cuSPARSE has deterministic algorithms for these; hipSPARSE does not,
+        # so ROCm alerts instead. See Note [Enabling Deterministic Operations]
+        should_alert = TEST_WITH_ROCM
+        dense = torch.randn(4, 3, device=device)
+        vec = torch.randn(4, device=device)
+        coo = torch.eye(4, device=device).to_sparse_coo()
+        csr = torch.eye(4, device=device).to_sparse_csr()
+
+        self.check_nondeterministic_alert(
+            lambda: torch.mm(coo, dense),
+            'addmm_out_sparse_dense_cuda',
+            should_alert)
+        self.check_nondeterministic_alert(
+            lambda: torch.mm(csr, dense),
+            'addmm_out_sparse_compressed_cuda',
+            should_alert)
+        self.check_nondeterministic_alert(
+            lambda: torch.mv(csr, vec),
+            'addmv_out_sparse_compressed_cuda',
+            should_alert)
+        self.check_nondeterministic_alert(
+            lambda: torch.addmm(dense, coo, dense),
+            'addmm_out_sparse_dense_cuda',
+            should_alert)
+        self.check_nondeterministic_alert(
+            lambda: torch.addmm(dense, csr, dense),
+            'addmm_out_sparse_compressed_cuda',
+            should_alert)
+        self.check_nondeterministic_alert(
+            lambda: torch.addmv(vec, csr, vec),
+            'addmv_out_sparse_compressed_cuda',
+            should_alert)
+        csr_batched = torch.sparse_csr_tensor(
+            csr.crow_indices(), csr.col_indices(), csr.values(), (2, 4, 4), check_invariants=False)
+        self.check_nondeterministic_alert(
+            lambda: torch.bmm(csr_batched, dense.expand(2, 4, 3).contiguous()),
+            'addmm_out_sparse_compressed_cuda',
+            should_alert)
+
+    @dtypes(*all_types_and_complex_and(torch.half, torch.bfloat16))
+    def test_cumsum_cumprod_last_dim(self, device, dtype):
+        # On MI350 and MI450 these rows and 1-D lines cover each ROCm row-scan strategy: a group of
+        # lanes, a warp or a block per row, and long lines split into chunks. The inputs keep
+        # every result exact in `dtype` for any combine order: integers wrap around (odd factors for
+        # cumprod, so products never reach 0). Floating-point cumsum inputs are differences of a
+        # random sequence of integers that are exact in `dtype`, so every run of them sums to the
+        # difference of two of those integers, which is exact too (in each of the real and imaginary
+        # parts); over that range a wrong carry rarely cancels out. cumprod inputs are +-1 (+-1j).
+        shapes = [(8, 5), (5000, 300), (3, 5000), (3, 200_001), (5000,), (2_000_001,)]
+        for shape, op in product(shapes, (torch.cumsum, torch.cumprod)):
+            if dtype.is_floating_point or dtype.is_complex:
+                if op is torch.cumsum:
+                    high = int(2 / torch.finfo(dtype).eps)
+                    b = torch.randint(0, high, (2, *shape[:-1], shape[-1] + 1)).to(dtype)
+                    x = b[0, ..., 1:] - b[0, ..., :-1]
+                    if dtype.is_complex:
+                        x = x + 1j * (b[1, ..., 1:] - b[1, ..., :-1])
+                else:
+                    vals = torch.tensor([-1, 1] + ([1j, -1j] if dtype.is_complex else []), dtype=dtype)
+                    x = vals[torch.randint(len(vals), shape)]
+            elif op is torch.cumsum:
+                x = make_tensor(shape, dtype=dtype, device="cpu")
+            else:
+                x = torch.randint(0, 5, shape, dtype=dtype) * 2 + 1
+            expected = op(x, -1, dtype=dtype)
+            x = x.to(device)
+            self.assertEqual(op(x, -1, dtype=dtype), expected, atol=0, rtol=0)
+            # A one-element storage offset misaligns 16-byte vector accesses.
+            x_off = torch.empty(x.numel() + 1, dtype=dtype, device=device)[1:].view(shape)
+            x_off.copy_(x)
+            self.assertEqual(op(x_off, -1, dtype=dtype), expected, atol=0, rtol=0)
+            getattr(x_off, op.__name__ + "_")(-1)
+            self.assertEqual(x_off, expected, atol=0, rtol=0)
+
+    def _check_cumsum_cumprod_outer_dim(self, device, dtype, cases):
+        # Scans each case aligned, one element into its storage and in place. The inputs keep every
+        # result exact in `dtype` for any combine order: integers wrap around (odd factors for
+        # cumprod, so products never reach 0). Floating-point cumsum inputs are, along `dim`,
+        # differences of a random sequence of integers that are exact in `dtype`, as in
+        # test_cumsum_cumprod_last_dim. cumprod inputs are +-1 (+-1j).
+        for (shape, dim), op in product(cases, (torch.cumsum, torch.cumprod)):
+            if dtype.is_floating_point or dtype.is_complex:
+                if op is torch.cumsum:
+                    high = int(2 / torch.finfo(dtype).eps)
+                    n = shape[dim]
+                    parts = 2 if dtype.is_complex else 1
+                    b = torch.randint(0, high, (parts, *shape[:dim], n + 1, *shape[dim + 1:])).to(dtype)
+                    x = b[0].narrow(dim, 1, n) - b[0].narrow(dim, 0, n)
+                    if dtype.is_complex:
+                        x = x + 1j * (b[1].narrow(dim, 1, n) - b[1].narrow(dim, 0, n))
+                else:
+                    vals = torch.tensor([-1, 1] + ([1j, -1j] if dtype.is_complex else []), dtype=dtype)
+                    x = vals[torch.randint(len(vals), shape)]
+            elif op is torch.cumsum:
+                x = make_tensor(shape, dtype=dtype, device="cpu")
+            else:
+                x = torch.randint(0, 5, shape, dtype=dtype) * 2 + 1
+            expected = op(x, dim, dtype=dtype)
+            if x.nbytes >= 10 * 2**20:
+                torch.cuda.empty_cache()
+            x = x.to(device)
+            self.assertEqual(op(x, dim, dtype=dtype), expected, atol=0, rtol=0)
+            # A one-element storage offset misaligns 16-byte vector accesses.
+            x_off = torch.empty(x.numel() + 1, dtype=dtype, device=device)[1:].view(shape)
+            x_off.copy_(x)
+            self.assertEqual(op(x_off, dim, dtype=dtype), expected, atol=0, rtol=0)
+            getattr(x_off, op.__name__ + "_")(dim)
+            self.assertEqual(x_off, expected, atol=0, rtol=0)
+
+    @dtypes(*all_types_and_complex_and(torch.half, torch.bfloat16))
+    def test_cumsum_cumprod_outer_dim(self, device, dtype):
+        # On MI350 and MI450, scans along a non-last dim of at least 32 rows (16 on MI450) run a
+        # tiled kernel that splits long columns into chunks. These shapes cover narrow and wide
+        # tiles, partial tiles, several outer rows and chunked columns. On MI350, tiles are copied an
+        # element at a time when the rows are not a whole number of 16-byte vectors, as in most of
+        # these shapes, and for 1- and 2-byte types also one element into their storage. There, the
+        # shapes of fewer than 32 rows, (32, 5) for 1-byte types, and (40, 1024) for 8-byte types and
+        # for 1- and 2-byte types under the offset run the stock kernel; on MI450 only (16, 5) for
+        # 1-byte types does. c128 always does.
+        cases = [
+            ((16, 5), 0),
+            ((32, 5), 0),
+            ((300, 3), 0),
+            ((1024, 4), 0),
+            ((257, 33), 0),
+            ((20, 1000), 0),
+            ((40, 1024), 0),
+            ((600, 64), 0),
+            ((200, 301), 0),
+            ((4, 300, 33), 1),
+            ((4, 200, 15), 1),
+            ((65536, 4), 0),
+            ((3, 20001, 3), 1),
+        ]
+        self._check_cumsum_cumprod_outer_dim(device, dtype, cases)
+
+    @skipIfTorchInductor("inductor lowers cumsum / cumprod itself; this tests the ATen kernels")
+    @skipCUDAIfNotRocm
+    @runOnRocmArch(MI350_ARCH + MI450_ARCH)
+    @dtypes(*all_types_and(torch.half, torch.bfloat16, torch.cfloat))
+    def test_cumsum_cumprod_outer_dim_tile_end(self, device, dtype):
+        # (2621440, 4) is 10 MiB or more: with the cache emptied it most likely gets an allocation of
+        # its own, so an access past the end of the tiled kernel's last tile faults. The stock kernel
+        # walks its 4 columns with 4 threads, which is too slow for a unit test.
+        self._check_cumsum_cumprod_outer_dim(device, dtype, [((2621440, 4), 0)])
+
+    @skipIfTorchInductor("inductor lowers cumsum / cumprod itself; this tests the ATen kernels")
+    @skipCUDAIfNotRocm
+    @runOnRocmArch(MI350_ARCH + MI450_ARCH)
+    @largeTensorTest('12GB')
+    def test_cumsum_more_than_2_32_elements(self, device):
+        # The stock kernels give each of these lines to a single block (last dim) or thread (outer
+        # dim), which is too slow for a unit test.
+        for shape, dim in (((2, 2**31 + 16), 1), ((2, 2**30 + 8, 2), 1)):
+            # Random values make every chunk and tile carry visible modulo 256.
+            x = torch.randint(0, 256, shape, dtype=torch.uint8, device=device)
+            res = x.cumsum(dim, dtype=torch.uint8)
+            # res is the cumsum modulo 256 iff it starts with x[0] and each step adds x[i]. Checked in
+            # slices with elementwise ops, so no scan is involved and the temporaries stay small.
+            n = shape[dim]
+            self.assertTrue(torch.equal(res.narrow(dim, 0, 1), x.narrow(dim, 0, 1)))
+            step = 2**27
+            for start in range(1, n, step):
+                length = min(step, n - start)
+                diff = res.narrow(dim, start, length) - res.narrow(dim, start - 1, length)
+                self.assertTrue(torch.equal(diff, x.narrow(dim, start, length)),
+                                f"{shape} along {dim}: wrong result in [{start}, {start + length})")
+            del x, res
+
+    @skipIfTorchInductor("inductor lowers cumsum / cumprod itself; this tests the ATen kernels")
+    @dtypes(torch.int32, torch.int64, torch.float, torch.double, torch.cfloat)
+    def test_cumsum_many_short_rows(self, device, dtype):
+        # Enough rows that ROCm gives each row to a group of lanes, with row ends at every position
+        # within a lane's elements (8 for 4-byte types, 4 for 8-byte types; lengths 9 to 16), also
+        # in the first lane of a later tile (257 for 4-byte types, 129 and 257 for 8-byte types).
+        # (655360, 4) is 10 MiB or more: with the cache emptied it most likely gets an allocation of
+        # its own, so a read past the end of the last row faults. The results are exact in `dtype`.
+        shapes = [(655360, 4)] + [(40000, n) for n in (9, 10, 11, 12, 13, 14, 15, 16, 31, 63, 129, 131, 257, 262, 300)]
+        for shape in shapes:
+            if shape[0] == 655360:
+                torch.cuda.empty_cache()
+            x = torch.randint(-3, 4, shape).to(dtype)
+            expected = torch.cumsum(x, 1, dtype=dtype)
+            out = torch.empty(shape, dtype=dtype, device=device)
+            torch.cumsum(x.to(device), 1, dtype=dtype, out=out)
+            self.assertEqual(out, expected, atol=0, rtol=0)
+
+    @skipIfTorchInductor("inductor lowers cumsum / cumprod itself; this tests the ATen kernels")
+    @skipCUDAIfNotRocm
+    @runOnRocmArch(MI350_ARCH + MI450_ARCH)
+    @dtypes(torch.int16, torch.half)
+    def test_cumsum_cumprod_last_dim_odd_address(self, device, dtype):
+        # A 2-byte tensor at an odd address, which external memory can give (here through
+        # __cuda_array_interface__): its elements straddle dwords, so the ROCm row-scan kernels
+        # store them one at a time. Skipped on CUDA, which requires 2-byte accesses to be aligned.
+        class Interface:
+            def __init__(self, ptr, shape, typestr):
+                self.__cuda_array_interface__ = {"data": (ptr, False), "shape": shape, "typestr": typestr, "version": 2}
+
+        typestr = {torch.int16: "<i2", torch.half: "<f2"}[dtype]
+        guard = 0x5A
+        for shape in ((4, 33), (64, 257), (3, 100_003)):
+            n = shape[0] * shape[1]
+            raw = torch.full((2 * n + 2,), guard, dtype=torch.uint8, device=device)
+            t = torch.as_tensor(Interface(raw.data_ptr() + 1, shape, typestr), device=device)
+            x = torch.tensor([-1, 1], dtype=dtype)[torch.randint(2, shape)]
+            expected = torch.cumprod(x, -1, dtype=dtype)
+            t.copy_(x)
+            self.assertEqual(torch.cumprod(t, -1, dtype=dtype), expected, atol=0, rtol=0)
+            t.cumprod_(-1)
+            self.assertEqual(t, expected, atol=0, rtol=0)
+            self.assertEqual(raw[[0, -1]].tolist(), [guard, guard])
+
+    @skipIfTorchInductor("inductor lowers cumsum / cumprod itself; this tests the ATen kernels")
+    @skipCUDAIfNotRocm
+    @runOnRocmArch(MI350_ARCH + MI450_ARCH)
+    @dtypes(torch.half, torch.bfloat16)
+    def test_cumsum_alignment_independent(self, device, dtype):
+        # These lines run the chunked last-dim and outer-dim paths. A misaligned input switches them
+        # from vector to dword-aligned or element accesses, which must give the same bits, as must
+        # reruns. (CUB and hipCUB scan 1-D inputs with a look-back that can group partial sums
+        # differently from run to run.)
+        cases = [((100_000,), 0), ((2_000_000,), 0), ((3, 200_000), 1), ((1, 16_777_216), 1), ((65536, 8), 0)]
+        for shape, dim in cases:
+            x = torch.randn(shape, dtype=dtype, device=device)
+            ref = x.cumsum(dim)
+            x_off = torch.empty(x.numel() + 1, dtype=dtype, device=device)[1:].view(shape)
+            x_off.copy_(x)
+            self.assertEqual(x_off.cumsum(dim), ref, atol=0, rtol=0)
+            for _ in range(3):
+                self.assertEqual(x.cumsum(dim), ref, atol=0, rtol=0)
 
 # Tests that compare a device's computation with the (gold-standard) CPU's.
 class TestDevicePrecision(TestCase):
