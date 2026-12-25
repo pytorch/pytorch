@@ -22,7 +22,7 @@ from torch._inductor.fx_utils import (
     rank_agnostic_device,
     rank_agnostic_passes,
 )
-from torch._inductor.utils import _device_is_available, get_gpu_type, GPU_TYPES
+from torch._inductor.utils import _device_is_available, get_gpu_type, GPU_TYPES, is_gpu
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     guard_or_true,
@@ -1282,20 +1282,53 @@ for to_dtype in (False, True):
     )(div_softmax_pattern)
 
 
-def scatter_upon_const_tensor_extra_check(m):
+def scatter_upon_const_tensor_extra_check(m: Match) -> bool:
+    """Validate device, shape, and non-empty scatter dim for full + scatter rewrites."""
     if not config.optimize_scatter_upon_const_tensor:
         return False
-    full_shape = m.kwargs["shape"]
+
+    op = m.output_node().target
+    is_tensor_src = op in (aten.scatter.src, aten.scatter_add.default)
     selector = m.kwargs["selector"]
+    selector_ft = selector.meta["val"]
+
+    # TODO: allow CPU. The rewrite matches eager there and fused losses get faster, but
+    # an unfused one gets slower; it needs its own benchmarks and tests.
+    if is_tensor_src and not is_gpu(selector_ft.device.type):
+        return False
+
+    full_shape = [
+        dim_size.meta["val"] if isinstance(dim_size, torch.fx.Node) else dim_size
+        for dim_size in m.kwargs["shape"]
+    ]
     dim = m.kwargs["dim"]
     if dim < 0:
         dim += len(full_shape)
 
-    selector_ft = selector.meta["val"]
-    if selector_ft.dim() != len(full_shape):
-        raise AssertionError(
-            f"expected selector_ft.dim() == {len(full_shape)}, got {selector_ft.dim()}"
-        )
+    if selector_ft.dim() == 0 or selector_ft.dim() != len(full_shape):
+        return False
+
+    # Checked before the sizes below, so a selector this rejects adds no size guard.
+    if not statically_known_true(selector_ft.size(dim) == 1):
+        return False
+
+    # With no output element along dim, nothing would check the indices: eager raises
+    # out of bounds, the where would return an empty tensor.
+    if not statically_known_true(full_shape[dim] > 0):
+        return False
+
+    if is_tensor_src:
+        src_ft = m.kwargs["val"].meta["val"]
+        if not statically_known_true(sym_eq(src_ft.shape, selector_ft.shape)):
+            return False
+
+    # Reject dims that are dynamic on one side only before guard_or_false: its guard
+    # would pin them, which raises under mark_dynamic. Two dynamic sizes still guard.
+    for idx, select_sz, full_sz in zip(
+        itertools.count(), selector_ft.shape, full_shape
+    ):
+        if idx != dim and isinstance(select_sz, int) != isinstance(full_sz, int):
+            return False
 
     for idx, select_sz, full_sz in zip(
         itertools.count(), selector_ft.shape, full_shape
@@ -1303,80 +1336,84 @@ def scatter_upon_const_tensor_extra_check(m):
         if idx == dim:
             continue
 
-        # TODO: the pattern can be updated to support the case that index tensor
-        # is shorter. But that will need a more complex condition expression
-        # especially for multi-dimensional tensors.
-        # Skip it for now.
-        if isinstance(full_sz, torch.fx.Node):
-            full_sz = full_sz.meta["val"]
-        if select_sz < full_sz:
+        # Require equal sizes: a wider index is only valid when empty (eager skips its
+        # check, while where would take its width), and shorter indices would need a
+        # multi-dim mask expression (TODO: support shorter indices).
+        if not guard_or_false(select_sz == full_sz):
             return False
 
-    # Actually we can support small size larger than 1. It would be a bit
-    # tedious. E.g., we load all the index values (not many) and compare
-    # them with the position in tensor to decide what value to return.
-    return selector_ft.size(dim) == 1
+    return True
 
 
-@register_graph_pattern(
-    CallFunction(
-        aten.scatter.value,
-        CallFunction(
-            aten.full,
-            KeywordArg("shape"),
-            KeywordArg("background_val"),
-            dtype=KeywordArg("dtype"),
-            # the replacement takes its device from selector; scatter requires it
-            # to match the full's
-            device=Ignored(),
-        ),
-        KeywordArg("dim"),
-        KeywordArg("selector"),
-        KeywordArg("val"),  # scalar value
-    ),
-    # pyrefly: ignore [bad-argument-type]
-    pass_dict=patterns,
-    extra_check=scatter_upon_const_tensor_extra_check,
-)
 def scatter_upon_const_tensor(
     match: Match, shape, background_val, dtype, dim, selector, val
 ):
-    """
-    Match the pattern of full+scatter into a pointwise operation in joint graph.
+    """Rewrite full + single-index scatter into a pointwise where in joint graph.
 
-    TODO: Right now the scatter value must be a scalar. But we could support it
-    when it is a tensor as well.
+    Covers all three single-index scatter ops:
+        scatter.value(full(c), dim, idx, v) -> where(idx == arange, v, c)
+        scatter.src(full(c), dim, idx, src) -> where(idx == arange, src, c)
+        scatter_add(full(c), dim, idx, src) -> where(idx == arange, c + src, c)
+
+    TODO: when nothing fuses with it, where can be slower than full + scatter, for all
+    three ops and most along dim 0. Gating per graph needs scheduler fusion info.
     """
     from torch._inductor import metrics
 
     # pyrefly: ignore  # bad-assignment
     metrics.num_matches_for_scatter_upon_const_tensor += 1
 
-    # Create a replacement that uses torch.where for the pointwise operation
-    def repl_fn(shape, background_val, dim, selector, val):
-        # Create a tensor of indices for the scatter dimension
-        length = shape[dim]
-        indices = torch.arange(length, device=selector.device, dtype=torch.int64)
+    op = match.output_node().target
+    out_dtype = dtype if dtype is not None else match.output_node().meta["val"].dtype
 
-        # Reshape indices to have size 'length' at dim, then broadcast
+    def repl_fn(shape, background_val, dim, selector, val):
+        length = shape[dim]
         view_shape = [1] * len(shape)
         view_shape[dim] = length
-        indices_view = indices.view(*view_shape)
+        positions = torch.arange(length, device=selector.device, dtype=torch.int64)
+        positions = positions.view(*view_shape)
+        # scalar_tensor rounds the fill to out_dtype, like eager's full. A 0-D full
+        # would add bf16 0.1 as 0.1, not as 0.10009765625.
+        background = torch.scalar_tensor(
+            background_val, dtype=out_dtype, device=selector.device
+        )
 
-        # Broadcast selector to match full tensor shape
-        selector_expanded = selector.expand(shape)
+        if op is aten.scatter.value:
+            value = torch.scalar_tensor(val, dtype=out_dtype, device=selector.device)
+            return torch.where(selector.expand(shape) == positions, value, background)
 
-        # Create a mask for where to scatter
-        mask = selector_expanded == indices_view
+        # Gathering selector from positions returns the same values while keeping
+        # scatter.src / scatter_add's out-of-bounds error check.
+        selector = torch.gather(positions.expand(shape), dim, selector)
+        scattered = background + val if op is aten.scatter_add.default else val
+        return torch.where(selector == positions, scattered, background)
 
-        # Use torch.where to implement the scatter pointwise operation.
-        # When val and background_val are Python scalars, torch.where promotes
-        # the result to the default floating dtype (float32), which loses the
-        # const tensor's dtype. Cast back to dtype so the rewrite preserves
-        # aten.scatter.value semantics (the result has self's dtype, with the
-        # scalar value cast to it).
-        return torch.where(mask, val, background_val).to(dtype)
-
-    # replace the scatter operation with pointwise equivalent
     # pyrefly: ignore [bad-argument-type]
     match.replace_by_example(repl_fn, [shape, background_val, dim, selector, val])
+
+
+for _scatter_op in (
+    aten.scatter.value,
+    aten.scatter.src,
+    aten.scatter_add.default,
+):
+    register_graph_pattern(
+        CallFunction(
+            _scatter_op,
+            CallFunction(
+                aten.full,
+                KeywordArg("shape"),
+                KeywordArg("background_val"),
+                dtype=KeywordArg("dtype"),
+                # the replacement takes its device from selector; scatter requires it
+                # to match the full's
+                device=Ignored(),
+            ),
+            KeywordArg("dim"),
+            KeywordArg("selector"),
+            KeywordArg("val"),
+        ),
+        # pyrefly: ignore [bad-argument-type]
+        pass_dict=patterns,
+        extra_check=scatter_upon_const_tensor_extra_check,
+    )(scatter_upon_const_tensor)
