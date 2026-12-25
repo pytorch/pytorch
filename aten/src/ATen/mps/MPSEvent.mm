@@ -16,19 +16,20 @@ MPSEvent::~MPSEvent() {
 
 void MPSEvent::recordLocked(bool syncEvent, MPSStream* stream) {
   TORCH_INTERNAL_ASSERT(!m_enable_timing || syncEvent, "Timing-enabled MPS events must commit when recorded");
-  if (stream) {
+  if (m_stream != stream) {
     m_stream = stream;
   }
   // If the stream has been changed since the last `record` and there are still
   // pending signals on the previous stream, create a new Metal event so that
   // pending waits stay bound to the old Metal event.
-  if (m_signal_stream && m_signal_stream != m_stream && m_event.signaledValue < m_signalCounter.load()) {
+  if (m_signal_stream && m_signal_stream != stream && m_event.signaledValue < m_signalCounter.load()) {
     [m_event release];
-    m_event = [m_stream->device() newSharedEvent];
+    m_event = [stream->device() newSharedEvent];
   }
-  m_signal_stream = m_stream;
+  m_signal_stream = stream;
   // active encoders must end before encoding or waiting
-  m_stream->endKernelCoalescing();
+  stream->endKernelCoalescing();
+  const bool markerEncoded = m_enable_timing && stream->encodeTimingMarker();
   const uint64_t signalCounter = ++m_signalCounter;
   if (syncEvent) {
     // If there's pending work, encode a query signal before this event's
@@ -36,25 +37,24 @@ void MPSEvent::recordLocked(bool syncEvent, MPSStream* stream) {
     // guaranteed to have signaled too. This is only done when committing
     // (`syncEvent == true`), because an uncommitted query signal would make
     // `query` report pending work that it never commits.
-    m_stream->encodeQuerySignalIfNeeded();
+    stream->encodeQuerySignalIfNeeded();
   }
-  id<MTLCommandBuffer> commandBuffer = m_stream->commandBuffer();
+  id<MTLCommandBuffer> commandBuffer = stream->commandBuffer();
   if (m_enable_timing) {
     uint64_t timingGeneration;
     {
       std::lock_guard<std::mutex> lock(m_cpu_sync_mutex);
       timingGeneration = ++m_timing_generation;
     }
-    // Public timing events commit immediately after the signal, making the
-    // command buffer's GPU end time the timestamp for this event boundary.
+    // If the marker failed, report a zero timestamp so waitForTiming() still returns.
     [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-      notifyCpuSync(timingGeneration, cb.GPUEndTime);
+      notifyCpuSync(timingGeneration, markerEncoded ? cb.GPUEndTime : 0.0);
     }];
   }
   [commandBuffer encodeSignalEvent:m_event value:signalCounter];
   m_recorded.store(true);
   if (syncEvent) {
-    m_stream->synchronize(SyncType::COMMIT);
+    stream->synchronize(SyncType::COMMIT);
   }
 }
 
@@ -78,12 +78,14 @@ bool MPSEvent::waitLocked(bool syncEvent, MPSStream* stream) {
 }
 
 void MPSEvent::record(bool needsLock, bool syncEvent, MPSStream* stream) {
+  if (!stream) {
+    stream = m_stream;
+  }
   if (!needsLock) {
     recordLocked(syncEvent, stream);
     return;
   }
-  MPSStream* dispatch_stream = stream ? stream : m_stream;
-  dispatch_sync(dispatch_stream->queue(), ^() {
+  dispatch_sync(stream->queue(), ^() {
     @autoreleasepool {
       recordLocked(syncEvent, stream);
     }
@@ -257,7 +259,11 @@ double MPSEventPool::elapsedTime(id_t start_event_id, id_t end_event_id) {
   const double end_time = end_event->waitForTiming();
 
   TORCH_CHECK(start_time > 0.0 && end_time > 0.0,
-              "MPS event timing failed because the GPU work for an event did not complete");
+              "MPS event timing failed because a GPU timestamp was unavailable for ",
+              start_time > 0.0 ? "end" : "start",
+              " event ",
+              start_time > 0.0 ? end_event_id : start_event_id,
+              ". The timing marker could not be encoded or the GPU work did not complete.");
   TORCH_CHECK(
       end_time >= start_time, "End event ", end_event_id, " was not recorded after start event ", start_event_id);
   return (end_time - start_time) * 1e3;

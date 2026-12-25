@@ -714,6 +714,15 @@ autotune_cudagraph_benchmarking_iters: int = int(
     os.environ.get("TORCHINDUCTOR_AUTOTUNE_CUDAGRAPH_BENCHMARKING_ITERS", "1")
 )
 
+# Device-side sleep (us) InductorBenchmarker enqueues between each L2 flush and the
+# start event on NVIDIA GPUs whenever max_autotune(_gemm) is set at benchmark time
+# (including Triton configs autotuned at first run), so host launch latency isn't
+# timed as kernel time. Timed runs stretch it to the estimated runtime, keeping long
+# kernels under the power cap. Off (0) by default since it adds compile time; 100 works.
+benchmark_pre_start_sleep_us: float = float(
+    os.environ.get("TORCHINDUCTOR_BENCHMARK_PRE_START_SLEEP_US", "0")
+)
+
 
 # Modifies the number of autotuning choices displayed, set to None for all
 def _autotune_num_choices_displayed_default() -> int | None:
@@ -890,6 +899,14 @@ max_autotune_conv_bwd_input_backends = os.environ.get(
 # power-capped serving.
 max_autotune_extern_gemm_preference: float = 1.0
 
+# When V.choices.extern_choice_preference (pref) is > 1.0 and the best extern is
+# slower than the best other choice by about pref (within min(pref, 1.05) of it),
+# re-benchmark both this many times, keeping each one's min, before the preference
+# decides. Collectives and prescreening skip it. 0 disables.
+max_autotune_near_tie_rebenchmark_reps: int = int(
+    os.environ.get("TORCHINDUCTOR_MAX_AUTOTUNE_NEAR_TIE_REBENCHMARK_REPS", "3")
+)
+
 # Specify the size of the search space for GEMM autotuning.
 # DEFAULT     - balance between compile time overhead and performance
 # EXHAUSTIVE  - maximize performance
@@ -1014,6 +1031,12 @@ coordinate_descent_check_all_directions = (
 )
 coordinate_descent_search_radius = int(
     os.environ.get("TORCHINDUCTOR_COORDINATE_DESCENT_RADIUS", "1")
+)
+# Compile the configs that coordinate descent is about to time in the compile workers, a
+# batch at a time, when their process pool is ready. Off by default: it saves compile time
+# on some kernels but not on all.
+coordinate_descent_compile_ahead = (
+    os.environ.get("TORCHINDUCTOR_COORDINATE_DESCENT_COMPILE_AHEAD") == "1"
 )
 
 # AutoHeuristic is a framework that allows one to collect data from autotuning, use the data to learn a heuristic, and
@@ -2922,6 +2945,12 @@ class triton:
     # it as an autotuning choice for all matmuls
     decompose_k_threshold = int(
         os.environ.get("TORCHINDUCTOR_DECOMPOSE_K_THRESHOLD", "32")
+    )
+
+    # Offer ATen decompose_k for a backed dynamic K when the hints clear the
+    # threshold (not guarded); dims under a strict user min/max are skipped.
+    decompose_k_dynamic_k = (
+        os.environ.get("TORCHINDUCTOR_DECOMPOSE_K_DYNAMIC_K", "0") == "1"
     )
 
     # Skip decompose_k splits whose chunk (K // split) exceeds this: fp32 accumulation

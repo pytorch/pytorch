@@ -1912,7 +1912,7 @@ def _parse_artifact_metadata(python_code: str) -> dict[str, object]:
         "SERVING_MODE",
         "_ALLOW_SERVE_TIME_COMPILES",
         "CUDAGRAPH_CONFIG",
-        "INDUCTOR_OPTIONS",
+        "BACKEND_OPTIONS",
         "POLICY_DROPPED_GUARDS",
         "DROPPED_GUARD_CODE",
         "CUSTOM_OP_MODULES",
@@ -2871,7 +2871,7 @@ def _build_multigraph_python_source(
     custom_ops: tuple[tuple[str, str], ...],
     custom_op_keys: Mapping[tuple[str, str], tuple[str, ...]],
     cudagraph_config: Mapping[str, Mapping[str, bool]] | None,
-    inductor_options: Mapping[str, object] | None,
+    options: Mapping[str, object] | None,
 ) -> str:
     """Render a multi-graph capture as ``python_code``.
 
@@ -2905,12 +2905,12 @@ def _build_multigraph_python_source(
         # What a serve-time compile is configured with: the capture's options and
         # CUDA graph settings, or None when the options have no literal form (a
         # custom pass), which load() refuses.
-        options = dict(inductor_options or {})
+        options = dict(options or {})
         try:
             recordable = ast.literal_eval(repr(options)) == options
         except (ValueError, SyntaxError):
             recordable = False
-        buf.writeline(f"INDUCTOR_OPTIONS = {options if recordable else None!r}")
+        buf.writeline(f"BACKEND_OPTIONS = {options if recordable else None!r}")
     buf.writeline(f"FN_NAME = {entry.fn_name!r}")
     buf.writeline(f"ENTRY_MODULE = {entry.codes[0].python_module!r}")
     buf.writeline("# Per backend, the CUDA graph config load() post-compiles it under.")
@@ -3020,7 +3020,10 @@ def _build_multigraph_python_source(
         "# base64(pickle) of the backend artifacts the frames call by name: the"
     )
     buf.writeline(
-        "# bundled AOTAutograd entries (inductor) or the captured fx graphs (eager)."
+        "# bundled AOTAutograd entries (inductor) or the captured fx graphs (eager);"
+    )
+    buf.writeline(
+        "# a custom backend's are either, or its SerializableCallable's bytes."
     )
     buf.writeline("# " + "=" * 70)
     buf.writeline(f"_BACKENDS = {_b64(dict(backends))!r}")
@@ -3045,7 +3048,7 @@ def _build_multigraph_artifact(
     custom_ops: tuple[tuple[str, str], ...],
     custom_op_keys: Mapping[tuple[str, str], tuple[str, ...]],
     cudagraph_config: Mapping[str, Mapping[str, bool]] | None = None,
-    inductor_options: Mapping[str, object] | None = None,
+    options: Mapping[str, object] | None = None,
 ) -> tuple[str, bytes]:
     """``(python_code, cache)`` for a multi-graph capture.
 
@@ -3076,7 +3079,7 @@ def _build_multigraph_artifact(
         unreachable,
         *imports,
         cudagraph_config,
-        inductor_options,
+        options,
     )
     inductor_bundle = None
     if backend == "inductor":
@@ -3890,7 +3893,7 @@ def _runnable_from_pair(
             "flag and would still refuse every uncovered call. Recapture it under "
             "this torch."
         )
-    if allow_serve_time_compiles and meta.get("INDUCTOR_OPTIONS", {}) is None:
+    if allow_serve_time_compiles and meta.get("BACKEND_OPTIONS", {}) is None:
         raise PrecompileError(
             "allow_serve_time_compiles=True: this artifact's capture took options "
             "that are not all Python literals (such as a custom pass), so a "
@@ -4089,7 +4092,10 @@ def capture(
     backend callable. The artifact carries what the backend compiled, so the
     backend has to compile through AOTAutograd, with compilers that return an
     ``OutputCode`` (``aot_autograd(fw_compiler=...)``): its graphs are saved
-    through the AOTAutograd cache.
+    through the AOTAutograd cache. A backend that returns a
+    ``torch._dynamo.aot_compile_types.SerializableCallable`` instead is saved
+    through its own ``serialize_compile_artifacts``, and its class has to be
+    importable where the artifact is loaded.
     A backend that returns any other callable (a wrapper around the AOTAutograd
     one included), or whose compilers return Inductor's compiled graph without
     the backend being ``"inductor"``, raises
@@ -4119,8 +4125,12 @@ def capture(
     memory during the capture grows by roughly the backward's working set.
 
     ``mode`` and ``options`` configure Inductor as they do for
-    :func:`torch.compile`: at most one of them may be given, and only with
-    ``backend="inductor"``. They apply to every graph the capture compiles. A
+    :func:`torch.compile`: at most one of them may be given, and they apply to
+    every graph the capture compiles. With another backend, a
+    :class:`DynamoTracer` capture takes ``options`` alone and gives them to the
+    backend unchecked, as :func:`torch.compile` does: as the ``options``
+    keyword of each call to the backend. The rest of this paragraph is about
+    Inductor's options. A
     :class:`MakeFxTracer` capture refuses a ``mode`` or ``options`` that turns
     on ``triton.cudagraphs`` (such as ``mode="reduce-overhead"``) and serves
     no CUDA graphs whatever ``torch._inductor.config`` says: its module runs
@@ -4198,12 +4208,15 @@ def capture(
         )
     # Without mode or options the backend string compiles, as it always has.
     inductor: torch._TorchCompileInductorWrapper | None = None
-    if mode is not None or options is not None:
-        if backend != "inductor":
+    if backend != "inductor":
+        # A DynamoTracer capture gives options to the backend, as torch.compile does.
+        make_fx_options = options is not None and isinstance(tracer, MakeFxTracer)
+        if mode is not None or make_fx_options:
             raise ValueError(
-                f"precompile mode= and options= configure Inductor; backend={backend!r} "
-                "takes neither."
+                "precompile mode= configures Inductor, and so does options= in a "
+                f"MakeFxTracer capture; backend={backend!r} takes neither."
             )
+    elif mode is not None or options is not None:
         if mode is not None and options is not None:
             raise RuntimeError(
                 "Either mode or options can be specified, but both can't be "
@@ -4263,6 +4276,7 @@ def capture(
         session = precompile_capture(
             fn,
             backend=inductor or backend,
+            options=None if backend == "inductor" else options,
             guard_filter_fn=tracer.guard_filter_fn,
             recompile_limit=tracer.recompile_limit,
             dynamic=tracer.dynamic,
@@ -4381,8 +4395,8 @@ def load(
     ``allow_serve_time_compiles=True`` opts an installed artifact out of the
     refusal: a call no captured variant covers compiles with the artifact's
     backend and the capture's ``mode`` or ``options`` (recorded in the
-    artifact's ``INDUCTOR_OPTIONS``), as ``torch.compile`` would, under the
-    process-wide stance like any other compile. ``INDUCTOR_OPTIONS`` also
+    artifact's ``BACKEND_OPTIONS``), as ``torch.compile`` would, under the
+    process-wide stance like any other compile. Inductor's ``BACKEND_OPTIONS`` also
     holds ``triton.cudagraphs`` and ``triton.cudagraph_trees`` as the capture
     resolved them when ``capture()`` was called (its options over
     ``torch._inductor.config``), so a miss is lowered under the capture's two

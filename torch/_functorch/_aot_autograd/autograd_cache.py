@@ -9,7 +9,6 @@ import collections
 import contextlib
 import dataclasses
 import functools
-import hashlib
 import json
 import logging
 import os
@@ -38,6 +37,8 @@ from torch._dynamo.utils import (
 from torch._functorch import config
 from torch._inductor.codecache import (
     _ident,
+    _qualified_type_name,
+    _TensorMetadataRef,
     add_ephemeral_timeout_increase_for_distributed,
     AOTAUTOGRAD_CACHE_PREFIX,
     BypassFxGraphCache,
@@ -839,43 +840,57 @@ class AOTAutogradCachePickler(FxGraphCachePickler):
         return (_ident, ((dict_without_graph, import_block),))
 
     # [NOTE] Tensor subclass stable hashing for AOT autograd cache
-    # Python's hash() varies with PYTHONHASHSEED, making cache keys unstable
-    # across processes. We use blake2b for cross-process determinism.
-    #
     # EXTENSION POINT: Traceable wrapper subclasses can override cache key
-    # generation by implementing _stable_hash_for_caching(self) -> str.
-    # This method should return a deterministic string that uniquely identifies
-    # the tensor's metadata for caching purposes. See DTensor for an example.
-    #
-    # We can't define a default method on subclasses because there is no abstract
-    # base subclass, and we don't want to pollute torch.Tensor. Instead, we provide
-    # a default implementation here that uses __tensor_flatten__ to recursively
-    # hash inner tensors and metadata.
+    # generation by implementing _stable_hash_for_caching(self) -> str (see
+    # DTensor). Otherwise `_tensor_subclass_cache_payload` reduces outer
+    # metadata, stabilized flatten metadata, and inner tensors through this
+    # pickler directly.
 
-    def _hash_bytes_for_cache(self, data: bytes) -> str:
-        return hashlib.blake2b(data, digest_size=16).hexdigest()
-
-    def _hash_pickled_value_for_cache(self, value: object) -> str:
-        return self._hash_bytes_for_cache(pickle.dumps(value))
-
-    def _stable_hash_for_cache_value(self, obj: object) -> str:
-        """Get a stable hash for an object used inside tensor subclass metadata."""
-        from torch._custom_class_base import CustomClassBase
+    @staticmethod
+    def _is_custom_cached_tensor_subclass(tensor: torch.Tensor) -> bool:
         from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
-        if hasattr(obj, "_stable_hash_for_caching"):
-            return obj._stable_hash_for_caching()
-        if isinstance(obj, torch.Tensor) and is_traceable_wrapper_subclass(obj):
-            return self._default_stable_hash_for_caching(obj)
-        if isinstance(obj, CustomClassBase):
-            # Opaque objects are runtime pass-throughs; only the type matters
-            # for cache key purposes, not the instance identity or value.
-            return self._hash_bytes_for_cache(type(obj).__qualname__.encode())
-        if isinstance(obj, torch.Tensor):
-            return self._hash_pickled_value_for_cache(
-                extract_tensor_metadata_for_cache_key(obj)
+        return hasattr(
+            tensor, "_stable_hash_for_caching"
+        ) or is_traceable_wrapper_subclass(tensor)
+
+    def _reduce_tensor_metadata_ref(
+        self, ref: _TensorMetadataRef
+    ) -> tuple[Callable[..., Any], tuple[Any, ...]]:
+        tensor = ref.tensor
+        if self._is_custom_cached_tensor_subclass(tensor):
+            return self._reduce_tensor_subclass(tensor)
+        return super()._reduce_tensor_metadata_ref(ref)
+
+    def _tensor_subclass_cache_payload(self, tensor: torch.Tensor) -> tuple[Any, ...]:
+        """Return the cache payload for a traceable wrapper subclass; this pickler reduces its SymInts.
+
+        Example:
+            TwoTensor(a=[s0, 4] f32, b=[s0, 4] f32)
+            -> ("torch.testing._internal.two_tensor.TwoTensor", TensorMetadata(outer), None, (("a", a), ("b", b)))
+        """
+        inner_tensor_names, subclass_metadata = tensor.__tensor_flatten__()  # type: ignore[attr-defined]
+        _, (outer_metadata,) = self._reduce_fake_tensor(tensor)
+        # Pass inner tensors raw so plain Python and C++ FakeTensors reduce via
+        # `_reduce_tensor` with identical keys, while nested subclasses hit
+        # `reducer_override` -> `_reduce_tensor_subclass`.
+        inner_items = []
+        for name in inner_tensor_names:
+            inner = getattr(tensor, name)
+            inner_items.append(
+                (
+                    name,
+                    inner
+                    if isinstance(inner, torch.Tensor)
+                    else self._stabilize_tensor_subclass_metadata(inner),
+                )
             )
-        return self._hash_pickled_value_for_cache(obj)
+        return (
+            _qualified_type_name(tensor),
+            outer_metadata,
+            self._stabilize_tensor_subclass_metadata(subclass_metadata),
+            tuple(inner_items),
+        )
 
     def _reduce_tensor_subclass(
         self, tensor: torch.Tensor
@@ -890,24 +905,26 @@ class AOTAutogradCachePickler(FxGraphCachePickler):
                 "For PT2-compatible tensor subclasses, it is recommended to implement "
                 "_stable_hash_for_caching(self) -> str for stable AOT autograd caching."
             )
-            return (_ident, (self._default_stable_hash_for_caching(tensor),))
+            return (_ident, (self._tensor_subclass_cache_payload(tensor),))
         return self._reduce_tensor(tensor)
-
-    def _collect_inner_tensor_hashes(
-        self, tensor: torch.Tensor, inner_tensor_names: Sequence[str]
-    ) -> dict[str, str]:
-        inner_hashes = {}
-        for name in inner_tensor_names:
-            inner_hashes[name] = self._stable_hash_for_cache_value(
-                getattr(tensor, name)
-            )
-        return inner_hashes
 
     def _stabilize_tensor_subclass_metadata(self, obj: Any) -> Any:
         from torch._custom_class_base import CustomClassBase
+        from torch._subclasses.fake_tensor import is_fake
 
         if isinstance(obj, CustomClassBase):
             return type(obj).__qualname__
+        if isinstance(obj, torch.Tensor):
+            # Flatten metadata rebuilds subclass outputs, so key plain dense
+            # real tensors on both metadata and values.
+            if (
+                is_fake(obj)
+                or obj.is_meta
+                or obj.layout != torch.strided
+                or type(obj) is not torch.Tensor
+            ):
+                return obj
+            return (obj, obj.tolist())
         if isinstance(obj, tuple):
             return tuple(self._stabilize_tensor_subclass_metadata(x) for x in obj)
         if isinstance(obj, list):
@@ -934,19 +951,6 @@ class AOTAutogradCachePickler(FxGraphCachePickler):
         if isinstance(obj, weakref.WeakSet):
             return {self._stabilize_tensor_subclass_metadata(x) for x in obj}
         return obj
-
-    def _default_stable_hash_for_caching(self, tensor: torch.Tensor) -> str:
-        """
-        Default stable hash implementation for traceable wrapper subclasses.
-        """
-        inner_tensor_names, subclass_metadata = tensor.__tensor_flatten__()  # type: ignore[attr-defined]
-        cache_payload = (
-            tensor.shape,
-            tensor.requires_grad,
-            self._stabilize_tensor_subclass_metadata(subclass_metadata),
-            self._collect_inner_tensor_hashes(tensor, inner_tensor_names),
-        )
-        return self._hash_pickled_value_for_cache(cache_payload)
 
     def _reduce_aot_config(
         self, aot_config: AOTConfig
