@@ -2901,6 +2901,18 @@ else:
 
         f(torch.tensor([3], device=device))
 
+    def test_dynamic_size_one_stride(self, device):
+        def f(x):
+            return x.sin() + 1
+
+        cnt = CompileCounterWithBackend("inductor")
+        opt_f = torch.compile(f, backend=cnt, fullgraph=True)
+        base = torch.randn(64, device=device)
+        for stride in (4, 8, 0, 1, 48, 4):
+            x = base.as_strided((1, 64), (stride, 1))
+            self.assertEqual(opt_f(x), f(x))
+        self.assertEqual(cnt.frame_count, 2)
+
     @unittest.skipIf(
         IS_SM89,
         "Fails(with OOMS) on SM89, see https://github.com/pytorch/pytorch/issues/141915",
@@ -3219,6 +3231,66 @@ else:
             x = torch.randn(n, 3, device=device)
             t = torch.tensor(t, device=device)
             self.assertEqual(cfn(x, t), fn(x, t))
+
+    @config.patch(fx_graph_cache=False)
+    def test_sym_sum_lowering_receives_symints(self, device):
+        lowering = lowerings[torch.sym_sum]
+        calls = []
+        results = []
+
+        def recording_lowering(args):
+            calls.append(args)
+            results.append(lowering(args))
+            return results[-1]
+
+        def fn(x, y):
+            return torch.sym_sum([x.shape[0], y.shape[0], 3])
+
+        x = torch.randn(4, device=device)
+        y = torch.randn(5, device=device)
+        cfn = torch.compile(fn, dynamic=True, fullgraph=True)
+        with unittest.mock.patch.dict(lowerings, {torch.sym_sum: recording_lowering}):
+            self.assertEqual(cfn(x, y), fn(x, y))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([type(a) for a in calls[0]], [torch.SymInt, torch.SymInt, int])
+        self.assertIsInstance(results[0], sympy.Add)
+        self.assertEqual(len(results[0].free_symbols), 2)
+
+    @config.patch(fx_graph_cache=False)
+    def test_sym_sum_lowering_adds_no_guards(self, device):
+        lowering = lowerings[torch.sym_sum]
+        calls = []
+        new_guards = []
+
+        def recording_lowering(args):
+            calls.append(args)
+            guards = V.graph.sizevars.shape_env.guards
+            num_guards = len(guards)
+            out = lowering(args)
+            new_guards.extend(guards[num_guards:])
+            return out
+
+        def fn(x, y):
+            return torch.sym_sum([x.shape[0], y.shape[0], 3])
+
+        x = torch.randn(4, device=device)
+        y = torch.randn(5, device=device)
+        cfn = torch.compile(fn, dynamic=True, fullgraph=True)
+        with unittest.mock.patch.dict(lowerings, {torch.sym_sum: recording_lowering}):
+            self.assertEqual(cfn(x, y), fn(x, y))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(new_guards, [])
+
+    @torch._dynamo.config.patch(error_on_recompile=True)
+    def test_sym_sum_does_not_recompile(self, device):
+        def fn(x, y):
+            return torch.sym_sum([x.shape[0], y.shape[0], 3])
+
+        cfn = torch.compile(fn, dynamic=True, fullgraph=True)
+        for m, n in ((4, 5), (6, 2)):
+            x = torch.randn(m, device=device)
+            y = torch.randn(n, device=device)
+            self.assertEqual(cfn(x, y), fn(x, y))
 
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     @config.patch(fx_graph_cache=False)
