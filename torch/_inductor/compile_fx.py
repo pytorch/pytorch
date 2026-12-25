@@ -3054,13 +3054,16 @@ def compile_fx_forward(
         from torch._functorch._aot_autograd.layouts import compiled_fw_out_layout
 
         fw_out_layout = compiled_fw_out_layout(fw_metadata, include_saved=False)
+    user_outputs_slice = (
+        fw_out_layout.user_outputs() if fw_out_layout is not None else None
+    )
     if config.keep_output_stride or clone_live_user_outputs:
         num_model_outputs = len(model_outputs)
 
         # See Note [User Outputs in the inductor graph]
-        if fw_out_layout is not None and not is_inference:
-            original_output_start_index = fw_out_layout.user_outputs().start
-            orig_output_end_idx = fw_out_layout.user_outputs().stop
+        if user_outputs_slice is not None and not is_inference:
+            original_output_start_index = user_outputs_slice.start
+            orig_output_end_idx = user_outputs_slice.stop
         else:
             if num_orig_model_outputs > num_model_outputs:
                 raise AssertionError(
@@ -3098,7 +3101,11 @@ def compile_fx_forward(
         ]
 
     # AOTAutograd regenerates output aliases using both output and base layouts.
-    if fw_metadata is not None and fw_out_layout is not None:
+    if (
+        fw_metadata is not None
+        and fw_out_layout is not None
+        and user_outputs_slice is not None
+    ):
         user_visible_output_idxs.extend(fw_out_layout.intermediate_bases().indices())
         alias_of_output = OutputType.alias_of_intermediate_base_is_user_output
         alias_types = (
@@ -3107,7 +3114,6 @@ def compile_fx_forward(
             OutputType.alias_of_intermediate_save_as_output,
             alias_of_output,
         )
-        user_outputs_slice = fw_out_layout.user_outputs()
         if len(fw_metadata.output_info) == len(user_outputs_slice):
             for idx, info in enumerate(fw_metadata.output_info):
                 if info.output_type in alias_types:

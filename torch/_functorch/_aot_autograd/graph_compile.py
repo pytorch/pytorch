@@ -904,8 +904,9 @@ def collect_bw_donated_buffer_idxs(
         maybe_subclass_meta,
         saved_counts=saved_counts,
     )
-    saved_tensors = list(fw_layout.extract(fw_layout.saved_tensors(), fw_outs))
-    user_fw_outs = fw_outs[: fw_layout.saved_tensors().start]
+    fw_saved_tensors = fw_layout.saved_tensors()
+    saved_tensors = list(fw_layout.extract(fw_saved_tensors, fw_outs))
+    user_fw_outs = fw_outs[: fw_saved_tensors.start]
 
     fw_donated_buffer = collect_fw_donated_buffer_idxs(
         fw_ins,
@@ -1709,16 +1710,17 @@ def _scan_saved_for_bw_counts(
     num_opaque = 0
     num_symints = 0
     for n in fw_outs_saved_for_bw:
-        if isinstance(n, torch.fx.Node) and is_sym_node(n):
-            num_symints += 1
-        elif is_opaque_node(n):
-            num_opaque += 1
-        elif isinstance(n, torch.fx.Node) and n.meta.get(
-            "saved_tensor_with_no_vc_check", False
-        ):
-            num_no_vc += 1
-        else:
-            num_vc += 1
+        if isinstance(n, torch.fx.Node):
+            if is_sym_node(n):
+                num_symints += 1
+                continue
+            if is_opaque_node(n):
+                num_opaque += 1
+                continue
+            if n.meta.get("saved_tensor_with_no_vc_check", False):
+                num_no_vc += 1
+                continue
+        num_vc += 1
     return (num_vc, num_no_vc, num_opaque, num_symints)
 
 
@@ -1818,7 +1820,8 @@ def maybe_inline_graph_saved_tensors_hooks(
             maybe_subclass_meta,
             saved_counts=saved_counts,
         )
-        fw_donated_idxs = [i - bw_layout.saved_tensors().start for i in bw_donated_idxs]
+        bw_saved_start = bw_layout.saved_tensors().start
+        fw_donated_idxs = [i - bw_saved_start for i in bw_donated_idxs]
         allow_set = {fw_outs_saved_for_bw[i].name for i in fw_donated_idxs}  # type: ignore[union-attr]
     elif mode == "no_static":
         fw_g_inputs = fw_g.find_nodes(op="placeholder")
