@@ -2614,6 +2614,9 @@ def run_tests(
                 del os.environ["NUM_PARALLEL_PROCS"]
             finish(failure)
 
+        if not selected_tests_parallel:
+            return
+
         # This is used later to constrain memory per proc on the GPU. On ROCm
         # the number of procs is the number of GPUs, so we don't need to do this.
         memory_processes = options.pytest_xdist_workers or NUM_PROCS

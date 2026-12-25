@@ -1066,6 +1066,8 @@ ownership:
       - /torch/testing/_internal/common_device_type.py
       - /test/run_test.py: [huydhn, georgehong, jathu]
       - /tools/testing/: [huydhn, georgehong, jathu]
+      - /tools/ramjet/: [jathu]
+      - /test/tools/ramjet/: [jathu]
   - name: testing_ci
     labels: ["module: ci", "module: testing"]
     owners: [georgehong, huydhn, jathu, jeanschmidt]

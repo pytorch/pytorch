@@ -1306,6 +1306,8 @@
 # /torch/testing/_internal/common_device_type.py
 /test/run_test.py @huydhn @georgehong @jathu
 /tools/testing/ @huydhn @georgehong @jathu
+/tools/ramjet/ @jathu
+/test/tools/ramjet/ @jathu
 # label: module: ci, module: testing
 # owner: @georgehong @huydhn @jathu @jeanschmidt
 /.github/actions/download-td-artifacts/ @jeanschmidt @georgehong
