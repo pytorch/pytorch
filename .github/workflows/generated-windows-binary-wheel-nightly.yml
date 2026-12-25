@@ -2096,7 +2096,7 @@ jobs:
 
   update-index:
     # Same gate as the real uploads in _binary-upload.yml: other events dry-run them.
-    if: ${{ github.repository_owner == 'pytorch' && github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || startsWith(github.ref, 'refs/tags/v')) }}
+    if: ${{ !cancelled() && !failure() && github.repository_owner == 'pytorch' && github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || startsWith(github.ref, 'refs/tags/v')) }}
     needs: [wheel-cpu-upload, wheel-cuda-cu132-upload, wheel-cuda-cu134-upload, wheel-cuda-cu135-upload, wheel-xpu-upload]
     permissions:
       id-token: write
@@ -2104,6 +2104,7 @@ jobs:
     uses: pytorch/test-infra/.github/workflows/update-s3-html.yml@main
 
   validate:
+    if: ${{ !cancelled() && needs.update-index.result == 'success' }}
     needs: update-index
     permissions:
       id-token: write
