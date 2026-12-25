@@ -1700,11 +1700,13 @@ def addmm_dtype(
     beta: NumberType = 1,
     alpha: NumberType = 1,
 ):
-    torch._check(
-        self.dtype in (out_dtype, mat1.dtype),
-        lambda: f"self dtype must match either out_dtype or mat1 dtype, but got {self.dtype}",
-    )
-    utils.check_same_device(self, mat1, mat2, allow_cpu_scalar_tensors=False)
+    # Other backends check their own inputs, as in the out_dtype meta functions.
+    if torch._meta_registrations.device_hint(mat1) in ("cpu", "cuda", "xpu"):
+        torch._check(
+            self.dtype in (out_dtype, mat1.dtype),
+            lambda: f"self dtype must match either out_dtype or mat1 dtype, but got {self.dtype}",
+        )
+        utils.check_same_device(self, mat1, mat2, allow_cpu_scalar_tensors=False)
 
     # Same dtype: eager runs plain addmm (scales fp16 in fp32, truncates ints).
     if out_dtype == mat1.dtype:
@@ -6176,11 +6178,13 @@ def baddbmm_dtype(
     beta: NumberType = 1,
     alpha: NumberType = 1,
 ):
-    torch._check(
-        self.dtype in (out_dtype, batch1.dtype),
-        lambda: f"self dtype must match either out_dtype or batch1 dtype, but got {self.dtype}",
-    )
-    utils.check_same_device(self, batch1, batch2, allow_cpu_scalar_tensors=False)
+    # Other backends check their own inputs, as in the out_dtype meta functions.
+    if torch._meta_registrations.device_hint(batch1) in ("cpu", "cuda", "xpu"):
+        torch._check(
+            self.dtype in (out_dtype, batch1.dtype),
+            lambda: f"self dtype must match either out_dtype or batch1 dtype, but got {self.dtype}",
+        )
+        utils.check_same_device(self, batch1, batch2, allow_cpu_scalar_tensors=False)
 
     # Same dtype: eager runs plain baddbmm, which scales fp16 in fp32 and
     # truncates alpha and beta to int for int dtypes.

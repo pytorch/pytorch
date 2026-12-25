@@ -12707,6 +12707,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 actual = torch.compile(fn, fullgraph=True)(*args)
                 self.assertEqual(actual, expected)
 
+    @skip_if_device(lambda device: device == "mps", "MPS skips the K == 1 rewrite")
     @torch._dynamo.config.patch(specialize_float=False)
     def test_addmm_dynamic_beta_zero_ignores_nan_bias(self):
         # GPU K == 1 and CPU M == N == 1 take Inductor's pointwise addmm rewrite.
