@@ -5617,6 +5617,15 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
             msg="Conv3d initialization is inconsistent between memory formats"
         )
 
+    def test_softmax_bfloat16_half_to_float(self):
+        # half_to_float is only supported on MTIA
+        # Test meta tensors - both dtypes work for meta regardless of target device
+        for dtype in [torch.half, torch.bfloat16]:
+            x_meta = torch.randn(8, 16, device='meta', dtype=dtype)
+            result_meta = torch._softmax(x_meta, dim=1, half_to_float=True)
+            # Meta tensor result should also be float32
+            self.assertEqual(result_meta.dtype, torch.float32)
+            self.assertEqual(result_meta.shape, (8, 16))
 
 
 class TestFusionEval(TestCase):
@@ -17873,38 +17882,7 @@ class TestNNDeviceType(NNTestCase):
                 with self.assertRaisesRegex(RuntimeError, "Expected sequence length to be larger than 0 in RNN"):
                     rnn(input)
 
-    @dtypes(torch.bfloat16, torch.half)
-    @precisionOverride({torch.bfloat16: 2e-2, torch.half: 3e-3})
-    def test_masked_softmax_lowp(self, dtype):
-        sizes = [(1, 1, 32), (3, 16, 310), (12, 4, 1024), (4, 2, 1200)]
-        for (B, num_heads, L) in sizes:
-            for dim in [0, 3]:
-                input_lowp = torch.randn((B, num_heads, L, L), dtype=dtype).requires_grad_()
-                input_ref = input_lowp.float().detach().requires_grad_()
-                mask = torch.randint(0, 2, (B, L))
-                mask = mask.reshape(B, 1, 1, L).expand(B, num_heads, L, L).bool()
 
-                for mask_type in [1, 2]:
-                    res_ref = torch._masked_softmax(input_ref, mask, dim, mask_type)
-                    res = torch._masked_softmax(input_lowp, mask, dim, mask_type)
-                    self.assertEqual(res_ref.to(dtype), res)
-
-                    grad_lowp = torch.randn_like(res_ref).to(dtype=dtype)
-                    grad_ref = grad_lowp.float()
-
-                    res_ref.backward(grad_ref)
-                    res.backward(grad_lowp)
-                    self.assertEqual(input_ref.grad.to(dtype), input_lowp.grad)
-
-    def test_softmax_bfloat16_half_to_float(self):
-        # half_to_float is only supported on MTIA
-        # Test meta tensors - both dtypes work for meta regardless of target device
-        for dtype in [torch.half, torch.bfloat16]:
-            x_meta = torch.randn(8, 16, device='meta', dtype=dtype)
-            result_meta = torch._softmax(x_meta, dim=1, half_to_float=True)
-            # Meta tensor result should also be float32
-            self.assertEqual(result_meta.dtype, torch.float32)
-            self.assertEqual(result_meta.shape, (8, 16))
 
 
 class TestNNCPU(NNTestCase):
@@ -18500,6 +18478,28 @@ class TestNNCPU(NNTestCase):
         ):
             torch._C._nn.rrelu_with_noise(x, expanded_noise, 0.1, 0.3, True)
 
+    @dtypes(torch.bfloat16, torch.half)
+    @precisionOverride({torch.bfloat16: 2e-2, torch.half: 3e-3})
+    def test_masked_softmax_lowp(self, device, dtype):
+        sizes = [(1, 1, 32), (3, 16, 310), (12, 4, 1024), (4, 2, 1200)]
+        for (B, num_heads, L) in sizes:
+            for dim in [0, 3]:
+                input_lowp = torch.randn((B, num_heads, L, L), dtype=dtype, device=device).requires_grad_()
+                input_ref = input_lowp.float().detach().requires_grad_()
+                mask = torch.randint(0, 2, (B, L), device=device)
+                mask = mask.reshape(B, 1, 1, L).expand(B, num_heads, L, L).bool()
+
+                for mask_type in [1, 2]:
+                    res_ref = torch._masked_softmax(input_ref, mask, dim, mask_type)
+                    res = torch._masked_softmax(input_lowp, mask, dim, mask_type)
+                    self.assertEqual(res_ref.to(dtype), res)
+
+                    grad_lowp = torch.randn_like(res_ref).to(dtype=dtype)
+                    grad_ref = grad_lowp.float()
+
+                    res_ref.backward(grad_ref)
+                    res.backward(grad_lowp)
+                    self.assertEqual(input_ref.grad.to(dtype), input_lowp.grad)
 
 
 class TestNNCUDA(NNTestCase):
