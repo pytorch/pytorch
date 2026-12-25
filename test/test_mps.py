@@ -15090,6 +15090,8 @@ class TestConsistency(TestCaseMPS):
         # and CPU diverge by ~1e-5 like the rest of this list; complex64 outputs
         # of magnitude e^||A|| also need rtol rather than a tight atol.
         'matrix_exp',
+        # Jacobi rotations accumulate O(n * eps) error, ~2e-5 at n = 64
+        'linalg.eigh', 'linalg.eigvalsh',
         'addbmm',
         # Accumulates sigmoid + log + weighted sum rounding; CPU and MPS
         # end up within ~3e-5 of fp64 but differ from each other by more

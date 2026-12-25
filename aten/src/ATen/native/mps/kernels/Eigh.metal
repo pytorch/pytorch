@@ -42,10 +42,11 @@ inline uint32_t round_robin_slot(uint32_t k, uint32_t round, uint32_t ne) {
   return (i >= ne - 1 ? i - (ne - 1) : i) + 1;
 }
 
-// If kStage, all workspaces are in threadgroup memory. Otherwise they are in
-// device memory: A_work and Q_work are n x n per matrix, S_work holds sbuf,
-// F_work holds cbuf then wv, and U_work holds pbuf, qbuf, then ord.
-template <typename T, bool kStage>
+// If kStage, all workspaces but Q are in threadgroup memory. Otherwise they are
+// in device memory: A_work and Q_work are n x n per matrix, S_work holds sbuf,
+// F_work holds cbuf then wv, and U_work holds pbuf, qbuf, then ord. Q is in
+// threadgroup memory if kStageQ, which requires kStage.
+template <typename T, bool kStage, bool kStageQ>
 kernel void eigh_jacobi(
     device T* A [[buffer(0)]],
     device svd_real_t<T>* W [[buffer(1)]],
@@ -65,6 +66,8 @@ kernel void eigh_jacobi(
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
   using WS = EighWorkspace<kStage>;
+  // Orders accesses to Q as well as to the other workspaces
+  using WSQ = EighWorkspace<kStage && kStageQ>;
   const uint32_t tid = thread_pos.x;
   const uint32_t group_size = tpg.x;
   const uint32_t n = params.n;
@@ -77,7 +80,7 @@ kernel void eigh_jacobi(
   device T* A_b = A + mat;
   device T* Q_b = Q + mat;
   auto Aw = WS::select(Atg, A_work + mat);
-  auto Qw = WS::select(Qtg, Q_work + mat);
+  auto Qw = EighWorkspace<kStageQ>::select(Qtg, Q_work + mat);
 
   // Copy A into Aw, symmetrizing from the selected UPLO triangle (input may be
   // non-Hermitian otherwise); two-sided Jacobi needs an exactly Hermitian
@@ -229,7 +232,7 @@ kernel void eigh_jacobi(
           }
         }
       }
-      WS::barrier();
+      WSQ::barrier();
 
       if IF_CONSTEXPR (kStage) {
         for (uint32_t k = simd_group; k < n_pairs; k += num_sg) {
@@ -264,7 +267,7 @@ kernel void eigh_jacobi(
           }
         }
       }
-      WS::barrier();
+      WSQ::barrier();
     }
     if (atomic_load_explicit(&any_rotation, memory_order_relaxed) == 0u) {
       break;
@@ -327,9 +330,9 @@ kernel void eigh_jacobi(
   }
 }
 
-#define REGISTER_EIGH_JACOBI(T, MODE, STAGE)               \
+#define REGISTER_EIGH_JACOBI(T, MODE, STAGE, STAGE_Q)      \
   template [[host_name("eigh_jacobi_" #MODE "_" #T)]]      \
-  kernel void eigh_jacobi<T, STAGE>(                       \
+  kernel void eigh_jacobi<T, STAGE, STAGE_Q>(              \
       device T * A [[buffer(0)]],                          \
       device svd_real_t<T> * W [[buffer(1)]],              \
       device T * Q [[buffer(2)]],                          \
@@ -348,7 +351,9 @@ kernel void eigh_jacobi(
       uint simd_lane [[thread_index_in_simdgroup]],        \
       uint simd_group [[simdgroup_index_in_threadgroup]]);
 
-REGISTER_EIGH_JACOBI(float, staged, true);
-REGISTER_EIGH_JACOBI(float, device, false);
-REGISTER_EIGH_JACOBI(float2, staged, true);
-REGISTER_EIGH_JACOBI(float2, device, false);
+REGISTER_EIGH_JACOBI(float, staged, true, true);
+REGISTER_EIGH_JACOBI(float, hybrid, true, false);
+REGISTER_EIGH_JACOBI(float, device, false, false);
+REGISTER_EIGH_JACOBI(float2, staged, true, true);
+REGISTER_EIGH_JACOBI(float2, hybrid, true, false);
+REGISTER_EIGH_JACOBI(float2, device, false, false);
