@@ -147,6 +147,8 @@ Host pinned memory (e.g., tensors created with `pin_memory=True`) is also manage
 
 The device-agnostic memory management APIs in {mod}`torch.accelerator.memory` are supported on XPU and are compatible with {mod}`torch.xpu.memory`.
 
+Use of a caching allocator can interfere with memory checking tools. To debug memory errors, set `PYTORCH_NO_XPU_MEMORY_CACHING=1` in your environment to disable caching. {func}`~torch.xpu.memory.caching_allocator_enable` and {func}`~torch.xpu.memory.caching_allocator_disabled` switch caching at runtime; free memory in the mode it was allocated in.
+
 ### Allocator configuration
 
 The behavior of the XPU caching allocator can be controlled via the `PYTORCH_ALLOC_CONF` environment variable using the format `PYTORCH_ALLOC_CONF=<option>:<value>,<option2>:<value2>...`.
