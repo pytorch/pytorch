@@ -1,11 +1,17 @@
 # Owner(s): ["module: dynamo"]
 
+import dataclasses
+import dis
 from unittest import mock
 
 import torch
 import torch._dynamo.test_case
 import torch._dynamo.testing
 from torch._dynamo import resume_execution
+from torch._dynamo.bytecode_transformation import (
+    cleaned_instructions,
+    create_instruction,
+)
 
 
 def fn_creator():
@@ -91,6 +97,39 @@ class ResumeFunctionTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(counter.frame_count, 3)
         # Only the two resume functions should need bytecode assembly.
         self.assertEqual(transform.call_count, 2)
+
+    def test_deepcopy_instructions(self):
+        def fn(x, flag):
+            with torch.no_grad():
+                if flag:
+                    x = x + 1
+            return x
+
+        insts = cleaned_instructions(fn.__code__)
+        copies = resume_execution._deepcopy_instructions(insts)
+        self.assertEqual(len(insts), len(copies))
+        copy_of = dict(zip(insts, copies))
+        immutable = (int, str, dis.Positions, type(None))
+        self.assertTrue(any(inst.target for inst in insts))
+        for inst, new in copy_of.items():
+            self.assertIsNot(inst, new)
+            for field in dataclasses.fields(inst):
+                old_value, value = getattr(inst, field.name), getattr(new, field.name)
+                if field.name == "target":
+                    self.assertIs(value, copy_of[old_value] if old_value else None)
+                elif field.name == "exn_tab_entry":
+                    if old_value is not None:
+                        self.assertIsNot(value, old_value)
+                        self.assertIs(value.target, copy_of[old_value.target])
+                else:
+                    self.assertEqual(value, old_value)
+                    # The copy shares these, so they must be immutable.
+                    if field.name != "argval":
+                        self.assertIsInstance(value, immutable)
+
+        mutable = create_instruction("LOAD_CONST", argval=[1])
+        (new,) = resume_execution._deepcopy_instructions([mutable])
+        self.assertIsNot(new.argval, mutable.argval)
 
 
 if __name__ == "__main__":
