@@ -1,6 +1,8 @@
 # Owner(s): ["module: inductor"]
+import ast
 import contextlib
 import functools
+import re
 import unittest.mock
 from typing import Any
 from unittest.mock import patch
@@ -10,7 +12,10 @@ import torch._dynamo.config as dynamo_config
 import torch._inductor.config as inductor_config
 import torch._inductor.select_algorithm as select_algorithm
 import torch.nn.functional as F
-from torch._dynamo.testing import expectedFailureDynamicWrapper
+from torch._dynamo.testing import (
+    CompileCounterWithBackend,
+    expectedFailureDynamicWrapper,
+)
 from torch._dynamo.utils import counters
 from torch._inductor import config
 from torch._inductor.autotune_process import (
@@ -23,8 +28,19 @@ from torch._inductor.autotune_process import (
 )
 from torch._inductor.choices import InductorChoices
 from torch._inductor.codegen.common import KernelTemplate
+from torch._inductor.heuristics.registry import (
+    _HEURISTIC_CACHE,
+    _HEURISTIC_REGISTRY,
+    register_template_heuristic,
+)
+from torch._inductor.heuristics.template.triton import (
+    CUDAMMTemplateConfigHeuristic,
+    GemmConfig,
+)
 from torch._inductor.ir import FixedLayout, ShapeAsConstantBuffer
+from torch._inductor.kernel.bmm import bmm_template
 from torch._inductor.kernel_inputs import KernelInputs
+from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.triton_compat import Config as TritonConfig
 from torch._inductor.select_algorithm import (
     autotune_select_algorithm,
@@ -40,9 +56,11 @@ from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
 from torch.profiler import kineto_available
 from torch.testing import FileCheck
 from torch.testing._internal.common_utils import (
-    IS_LINUX,
+    instantiate_parametrized_tests,
     MI300_ARCH,
+    parametrize,
     skipIfRocmArch,
+    subtest,
     TEST_XPU,
     xfailIf,
 )
@@ -153,10 +171,35 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
         self.assertIsInstance(out, ShapeAsConstantBuffer)
         self.assertEqual(out.expr, sympy.Integer(2048))
 
+    def test_benchmark_cache_key_is_unchanged_by_default(self):
+        # inactive measurement policies add no suffix, so warm local caches still hit
+        defaults = {
+            "max_autotune": True,
+            "benchmark_pre_start_sleep_us": 0,
+            "max_autotune_extern_gemm_preference": 1.0,
+            "max_autotune_near_tie_rebenchmark_reps": 3,
+            "autotune_cudagraph_benchmarking_iters": 4,
+        }
+        with config.patch(autotune_cudagraph_benchmarking=False, **defaults):
+            self.assertEqual(
+                select_algorithm.create_benchmark_cache_key("inputs", "cuda", False),
+                "inputs:benchmark_policy=eager",
+            )
+        with config.patch(autotune_cudagraph_benchmarking=True, **defaults):
+            self.assertEqual(
+                select_algorithm.create_benchmark_cache_key("inputs", "cuda", False),
+                "inputs:benchmark_policy=cudagraph_auto:cudagraph_unroll=4",
+            )
+            self.assertEqual(
+                select_algorithm.create_benchmark_cache_key("inputs", "cuda", True),
+                "inputs:benchmark_policy=cudagraph_required:cudagraph_unroll=4",
+            )
+
     def test_benchmark_cache_key_includes_measurement_policy(self):
         inputs_key = "inputs"
         with config.patch(
             max_autotune=True,
+            benchmark_pre_start_sleep_us=100,
             autotune_cudagraph_benchmarking=False,
         ):
             eager = select_algorithm.create_benchmark_cache_key(
@@ -164,6 +207,7 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
             )
         with config.patch(
             max_autotune=True,
+            benchmark_pre_start_sleep_us=100,
             autotune_cudagraph_benchmarking=True,
             autotune_cudagraph_benchmarking_iters=4,
         ):
@@ -176,6 +220,7 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
             cpu = select_algorithm.create_benchmark_cache_key(inputs_key, "cpu", False)
         with config.patch(
             max_autotune=True,
+            benchmark_pre_start_sleep_us=100,
             autotune_cudagraph_benchmarking=True,
             autotune_cudagraph_benchmarking_iters=8,
         ):
@@ -183,8 +228,58 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
                 inputs_key, "cuda", False
             )
 
-        self.assertEqual(len({eager, automatic, required, differently_unrolled}), 4)
-        self.assertEqual(cpu, eager)
+        with config.patch(
+            max_autotune=True,
+            autotune_cudagraph_benchmarking=False,
+            benchmark_pre_start_sleep_us=0,
+        ):
+            eager_no_sleep = select_algorithm.create_benchmark_cache_key(
+                inputs_key, "cuda", False
+            )
+        # the reps key only while a preference turns re-benchmarking on
+        reps_keys = {}
+        for preference in (1.0, 1.05):
+            for reps in (1, 3):
+                with config.patch(
+                    max_autotune=True,
+                    autotune_cudagraph_benchmarking=False,
+                    max_autotune_extern_gemm_preference=preference,
+                    max_autotune_near_tie_rebenchmark_reps=reps,
+                ):
+                    reps_keys[preference, reps] = (
+                        select_algorithm.create_benchmark_cache_key(
+                            inputs_key, "cuda", False
+                        )
+                    )
+        self.assertEqual(reps_keys[1.0, 1], reps_keys[1.0, 3])
+        self.assertNotEqual(reps_keys[1.05, 1], reps_keys[1.05, 3])
+        self.assertNotEqual(reps_keys[1.0, 3], reps_keys[1.05, 3])
+
+        class PreferExtern(InductorChoices):
+            def extern_choice_preference(self, timings):
+                return 1.1
+
+        hook_keys = set()
+        with V.set_choices_handler(PreferExtern()):
+            for reps in (1, 3):
+                with config.patch(
+                    max_autotune=True,
+                    autotune_cudagraph_benchmarking=False,
+                    max_autotune_extern_gemm_preference=1.0,
+                    max_autotune_near_tie_rebenchmark_reps=reps,
+                ):
+                    hook_keys.add(
+                        select_algorithm.create_benchmark_cache_key(
+                            inputs_key, "cuda", False
+                        )
+                    )
+        self.assertEqual(len(hook_keys), 2)
+
+        policies = {eager, automatic, required, differently_unrolled}
+        self.assertEqual(len(policies), 4)
+        # The pre-start sleep only applies on NVIDIA GPUs.
+        self.assertEqual(cpu, eager_no_sleep)
+        self.assertEqual(cpu == eager, torch.version.hip is not None)
 
     # cudagraph benchmarking policy is CUDA-only (autotune_process.py)
     @xfailIf(TEST_XPU)
@@ -209,6 +304,22 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
 
             self.assertFalse(config.max_autotune)
             self.assertFalse(config.autotune_cudagraph_benchmarking)
+
+    def test_benchmark_request_restores_pre_start_sleep_policy(self):
+        import pickle
+
+        tensor_meta = self._tensor_meta(GPU_TYPE)
+        with config.patch(
+            max_autotune=False, max_autotune_gemm=True, benchmark_pre_start_sleep_us=50
+        ):
+            request = BenchmarkRequest("kernel", [tensor_meta], tensor_meta, ())
+        request = pickle.loads(pickle.dumps(request))
+
+        with config.patch(max_autotune_gemm=False, benchmark_pre_start_sleep_us=0):
+            with request.apply_benchmark_config():
+                self.assertTrue(config.max_autotune_gemm)
+                self.assertEqual(config.benchmark_pre_start_sleep_us, 50)
+            self.assertFalse(config.max_autotune_gemm)
 
     def test_benchmark_request_finds_gpu_after_cpu_auxiliary_input(self):
         cpu_meta = self._tensor_meta("cpu")
@@ -1059,6 +1170,16 @@ class TestBenchmarkChoiceFailures(TestCase):
                 failure = self._pool_failure(job)
                 self.assertIs(type(failure.__cause__), RuntimeError)
                 timings, bad, good = self._benchmark(failure)
+                self.assertEqual(timings, {bad: float("inf"), good: 1.0})
+
+    @requires_triton()
+    def test_triton_compilation_error_drops_choice(self):
+        from triton.compiler.errors import CompilationError
+
+        error = CompilationError(None, ast.AST(), "Descriptor block shape too small")
+        for exc in (error, self._pool_failure(functools.partial(_raise, error))):
+            with self.subTest(type(exc).__name__):
+                timings, bad, good = self._benchmark(exc)
                 self.assertEqual(timings, {bad: float("inf"), good: 1.0})
 
     def test_worker_fatal_failure_and_broken_pool_reraise(self):
@@ -2180,6 +2301,218 @@ class TestTemplateRender(TestCase):
         self.assertFalse(self._template_kernel_has_atomic_add(code))
 
 
+@requires_triton()
+@unittest.skipIf(
+    not torch.cuda.is_available() or torch.version.hip,
+    "small bmm template is CUDA-only",
+)
+class TestSmallBmmTemplate(TestCase):
+    """Default-mode Triton bmm choice for small matrices (bmm_small_template)."""
+
+    def setUp(self):
+        super().setUp()
+        if not is_big_gpu():
+            return self.skipTest("Need a big GPU for Triton templates")
+        self.enterContext(inductor_config.patch(bmm_small_template=True))
+        # The template is offered only on SM 10.0. Patch the check so these
+        # tests run on any CUDA GPU.
+        self.enterContext(self._patch_cc(100))
+        # Record whether the template is offered, and select it when it is.
+        self.offered = []
+
+        def keep_template(choices):
+            templates = [
+                c
+                for c in choices
+                if isinstance(c, select_algorithm.TritonTemplateCaller)
+            ]
+            self.offered.append(bool(templates))
+            return templates or choices
+
+        select_algorithm.clear_preprocessing_fns()
+        select_algorithm.add_preprocessing_fn(keep_template)
+        self.addCleanup(select_algorithm.clear_preprocessing_fns)
+
+    def _inputs(self, b, m, n, k, dtype=torch.bfloat16):
+        return (
+            torch.randn(b, m, k, device=GPU_TYPE, dtype=dtype),
+            torch.randn(b, k, n, device=GPU_TYPE, dtype=dtype),
+        )
+
+    def _patch_cc(self, cc):
+        return patch(
+            "torch._inductor.heuristics.template.triton.DeviceProperties",
+            **{"create.return_value.cc": cc},
+        )
+
+    def _check(self, offered, fn, *args):
+        # Compare with eager, and check that the template is offered and used.
+        out, code = run_and_get_code(torch.compile(fn), *args)
+        self.assertEqual(out, fn(*args))
+        self.assertEqual(self.offered, [offered])
+        code = "\n".join(code)
+        self.assertEqual("extern_kernels.bmm" in code, not offered)
+        return code
+
+    @parametrize(
+        "b,m,n,k,dtype,offered",
+        (
+            subtest((4096, 16, 128, 8, torch.bfloat16, True), name="wide"),
+            subtest((4096, 128, 16, 16, torch.float16, True), name="tall"),
+            subtest((4096, 24, 64, 24, torch.bfloat16, True), name="partial_blocks"),
+            subtest((4096, 16, 64, 64, torch.bfloat16, True), name="k_entry_bounds"),
+            subtest((4096, 64, 16, 32, torch.bfloat16, True), name="rows_k_bound"),
+            subtest((4096, 8, 96, 32, torch.bfloat16, True), name="cols_k_bound"),
+            subtest((164, 16, 128, 8, torch.bfloat16, True), name="size_cutoff"),
+            subtest((163, 16, 128, 8, torch.bfloat16, False), name="under_cutoff"),
+            subtest((4096, 16, 16, 65, torch.bfloat16, False), name="large_k"),
+            subtest((4096, 33, 16, 64, torch.bfloat16, False), name="rows_large_k"),
+            subtest((4096, 16, 65, 48, torch.bfloat16, False), name="cols_large_k"),
+            subtest((4096, 24, 64, 64, torch.bfloat16, False), name="large_entry"),
+            subtest((4096, 0, 128, 8, torch.bfloat16, False), name="empty"),
+            subtest((4096, 16, 64, 8, torch.float32, False), name="float32"),
+        ),
+    )
+    def test_shapes(self, b, m, n, k, dtype, offered):
+        self._check(offered, torch.bmm, *self._inputs(b, m, n, k, dtype))
+
+    @parametrize(
+        "patches,cc",
+        (
+            subtest(({"bmm_small_template": False}, 100), name="flag_off"),
+            subtest(({"deterministic": True}, 100), name="deterministic"),
+            subtest(({"batch_invariant": True}, 100), name="batch_invariant"),
+            subtest(({}, 103), name="sm103"),
+        ),
+    )
+    def test_disabled(self, patches, cc):
+        with config.patch(patches), self._patch_cc(cc):
+            self._check(False, torch.bmm, *self._inputs(4096, 16, 128, 8))
+
+    def test_out_dtype(self):
+        def fn(a, b):
+            return torch.bmm(a, b, out_dtype=torch.float32)
+
+        self._check(False, fn, *self._inputs(4096, 16, 128, 8))
+
+    def test_dynamic_matrix_dim(self):
+        a, b = self._inputs(4096, 16, 128, 16)
+        torch._dynamo.mark_dynamic(a, 1, min=2, max=32)
+        self._check(False, torch.bmm, a, b)
+
+    def test_dynamic_batch_under_cutoff(self):
+        a, b = self._inputs(64, 16, 128, 8)
+        torch._dynamo.mark_dynamic(a, 0, min=2, max=64)
+        torch._dynamo.mark_dynamic(b, 0, min=2, max=64)
+        self._check(False, torch.bmm, a, b)
+
+    @parametrize("unbacked", (False, True))
+    def test_dynamic_batch(self, unbacked):
+        # The first compile sees batch 3 and still offers the template. One kernel
+        # then serves every batch size, including one above the 65535 grid limit.
+        mark = (
+            torch._dynamo.decorators.mark_unbacked
+            if unbacked
+            else torch._dynamo.mark_dynamic
+        )
+        cnt = CompileCounterWithBackend("inductor")
+        fn = torch.compile(torch.bmm, backend=cnt)
+        for batch in (3, 4096, 70001):
+            a, b = self._inputs(batch, 16, 128, 8)
+            mark(a, 0)
+            mark(b, 0)
+            self.assertEqual(fn(a, b), torch.bmm(a, b))
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(self.offered, [True])
+
+    def test_broadcast_operand_and_epilogue(self):
+        # A batch-broadcast operand, a transposed operand, M not a multiple of
+        # BLOCK_M, and a pointwise consumer fused into the template.
+        def fn(a, b):
+            return torch.bmm(a, b) * 2
+
+        a = torch.randn(1, 24, 16, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(4096, 128, 16, device=GPU_TYPE, dtype=torch.bfloat16)
+        code = self._check(True, fn, a.expand(4096, 24, 16), b.mT)
+        self.assertIn("triton_tem_fused_bmm_mul", code)
+
+    def test_real_device_check(self):
+        # Without the patch, the template is offered only on SM 10.0 GPUs.
+        offered = torch.cuda.get_device_capability() == (10, 0)
+        with patch(
+            "torch._inductor.heuristics.template.triton.DeviceProperties",
+            DeviceProperties,
+        ):
+            self._check(offered, torch.bmm, *self._inputs(4096, 16, 128, 8))
+
+    @config.patch(max_autotune_allow_flexible_layouts=True)
+    def test_flexible_layouts(self):
+        self._check(True, torch.bmm, *self._inputs(4096, 16, 128, 8))
+
+    @parametrize("max_autotune,flag", ((False, True), (True, True), (True, False)))
+    def test_choices(self, max_autotune, flag):
+        # Default mode offers aten and the small-matrix config. Max-autotune offers
+        # aten and the stock configs (patched to one), with the flag on or off.
+        seen = []
+
+        def record(choices):
+            seen.append(choices)
+            return choices
+
+        select_algorithm.clear_preprocessing_fns()
+        select_algorithm.add_preprocessing_fn(record)
+        with (
+            config.patch(max_autotune=max_autotune, bmm_small_template=flag),
+            patch.object(
+                CUDAMMTemplateConfigHeuristic(),
+                "mm_configs",
+                [GemmConfig(32, 32, 32, 2, 4)],
+            ),
+        ):
+            torch.compile(torch.bmm)(*self._inputs(4096, 16, 128, 8))
+        (choices,) = seen
+        names = [c.name for c in choices]
+        stock = [n for n in names if re.fullmatch(r"triton_bmm_\d+", n)]
+        self.assertEqual(len(stock), 1, names)
+        self.assertTrue(
+            any(isinstance(c, select_algorithm.ExternKernelCaller) for c in choices)
+        )
+        # Under max-autotune, other templates can join.
+        if not max_autotune:
+            self.assertEqual(len(choices), 2, names)
+        # (BLOCK_M, BLOCK_K, BLOCK_N): the small-matrix tile, or the patched config
+        # scaled down to the matrices.
+        (template,) = [c for c in choices if c.name in stock]
+        tile = "(16, 16, 32)" if max_autotune else "(16, 16, 128)"
+        self.assertEqual(template.info_dict()["tile_shape"], tile)
+
+    @config.patch(max_autotune=True, bmm_small_template=False)
+    def test_heuristic_without_op_name(self):
+        # A heuristic registered for the bmm template without an op name applies
+        # to bmm.
+        names = []
+
+        def record(choices):
+            names.extend(c.name for c in choices)
+            return choices
+
+        select_algorithm.add_preprocessing_fn(record)
+        with patch.dict(_HEURISTIC_REGISTRY), patch.dict(_HEURISTIC_CACHE, clear=True):
+
+            @register_template_heuristic(bmm_template.uid, "cuda")
+            class OneConfig(CUDAMMTemplateConfigHeuristic):
+                def __init__(self):
+                    super().__init__()
+                    self.mm_configs = [GemmConfig(32, 32, 32, 2, 4)]
+
+            torch.compile(torch.bmm)(*self._inputs(4096, 16, 128, 8))
+        stock = [n for n in names if re.fullmatch(r"triton_bmm_\d+", n)]
+        self.assertEqual(len(stock), 1, names)
+
+
+instantiate_parametrized_tests(TestSmallBmmTemplate)
+
+
 if __name__ == "__main__":
-    if IS_LINUX and HAS_GPU and is_big_gpu():
+    if HAS_GPU and is_big_gpu():
         run_tests()

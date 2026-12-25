@@ -86,6 +86,26 @@ class TestDCE(TestCase):
         inputs_copy = copy.deepcopy(inputs)
         self.assertTrue(torch.equal(m(*inputs), traced(*inputs_copy)))
 
+    def test_impurity_only_checked_without_users(self):
+        g = torch.fx.Graph()
+        x = g.placeholder("x")
+        used = g.call_function(torch.relu, (x,))
+        kept = g.call_function(torch.neg, (used,))
+        chain = g.call_function(torch.abs, (g.call_function(torch.sin, (x,)),))
+        output = g.output(used)
+
+        checked = []
+
+        def is_impure(node):
+            checked.append(node)
+            return node.is_impure() or node is kept
+
+        self.assertTrue(g.eliminate_dead_code(is_impure))
+        # sin has no users anymore once abs is gone
+        self.assertEqual([n.name for n in checked], ["output", "abs_1", "sin", "neg"])
+        self.assertIs(checked[1], chain)
+        self.assertEqual(list(g.nodes), [x, used, kept, output])
+
     def test_simple(self):
         """
         Tests that a single node in the graph is DCE'd correctly.
@@ -383,6 +403,25 @@ class TestDCE(TestCase):
         # collective nodes should not be removed because they have side effects.
         self._run_dce_and_test(TestModule(), expect_dce_changes=False, custom=False)
         torch.distributed.destroy_process_group()
+
+    def test_op_overload_purity(self):
+        lib = torch.library.Library("purity_test", "DEF")  # noqa: SCOPED_LIBRARY
+        lib.define("untagged(Tensor x) -> Tensor")
+
+        x = torch.fx.Graph().placeholder("x")
+        aten = torch.ops.aten
+        for op, impure, impure_unless_random in (
+            (aten.sin.default, False, False),
+            (torch.ops.purity_test.untagged.default, False, False),
+            (aten.add_.Tensor, True, True),
+            (aten._assert_scalar.default, True, True),
+            (aten._linalg_check_errors.default, True, True),
+            (aten.bernoulli.default, True, False),
+        ):
+            with self.subTest(op=op):
+                node = x.graph.call_function(op, (x,))
+                self.assertEqual(node.is_impure(), impure)
+                self.assertEqual(node.is_impure(False), impure_unless_random)
 
     def test_side_effectful_op_overload_packet(self):
         """Test that OpOverloadPacket targets survive DCE when the default

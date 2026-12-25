@@ -359,7 +359,7 @@ def _nccl_pad_op_launches(group, device) -> dict:
 class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @property
     def device(self) -> torch.device:
-        return torch.device("cuda", self.rank)
+        return torch.device("cuda", self.local_rank)
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
@@ -367,11 +367,11 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
         # does not require a separate warm-up collective.
         if rdvz_file is None:
             raise AssertionError("Expected rdvz_file to not be None")
-        os.environ["LOCAL_RANK"] = str(rank)
+        os.environ["LOCAL_RANK"] = str(cls.local_rank)
         if TEST_WITH_ROCM:
             os.environ["NCCL_CUMEM_ENABLE"] = "1"
             os.environ["NCCL_WIN_ENABLE"] = "1"
-        device = torch.device("cuda", rank)
+        device = torch.device("cuda", cls.local_rank)
         torch.cuda.set_device(device)
         store = c10d.FileStore(rdvz_file, world_size)
         c10d.init_process_group(
@@ -389,7 +389,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_nccl_symmem_alloc(self):
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         # Exercise a regular collective before the symmetric-memory allocation.
         # device_id in _init_pg already requests eager communicator setup.
         c10d.all_reduce(torch.ones(1, device=self.device))
@@ -414,7 +414,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_nccl_symmem_rendezvous_many_allocations(self):
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         c10d.all_reduce(torch.ones(1, device=self.device))
         group_name = c10d.group.WORLD.group_name
 
@@ -464,7 +464,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_nccl_symmem_barrier(self):
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         c10d.all_reduce(torch.ones(1, device=self.device))
         group_name = c10d.group.WORLD.group_name
 
@@ -487,7 +487,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_nccl_symmem_barrier_channel_out_of_bounds(self):
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         c10d.all_reduce(torch.ones(1, device=self.device))
         group_name = c10d.group.WORLD.group_name
 
@@ -509,7 +509,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_nccl_symmem_signal_rank_out_of_bounds(self):
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         c10d.all_reduce(torch.ones(1, device=self.device))
         group_name = c10d.group.WORLD.group_name
 
@@ -556,7 +556,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_nccl_symmem_collective(self):
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         # Need this all_reduce to initialize NCCL communicator. Otherwise, the
         # test will hang.  TODO: investigate how NCCLSymmetricMemory can
         # initialize NCCL communicator.
@@ -584,7 +584,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_nccl_symmem_collective_cuda_graph(self):
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         # Need this all_reduce to initialize NCCL communicator. Otherwise, the
         # test will hang.  TODO: investigate how NCCLSymmetricMemory can
         # initialize NCCL communicator.
@@ -634,7 +634,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_nccl_symmem_tensor_creation_and_collective_cuda_graph(self):
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         c10d.all_reduce(torch.ones(1, device=self.device))
         group_name = c10d.group.WORLD.group_name
 
@@ -725,7 +725,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_nccl_symmem_capture_allocation_kill_switch(self):
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         c10d.all_reduce(torch.ones(1, device=self.device))
 
         # Continuous-test workers do not run per-test cleanups, so restore the
@@ -773,7 +773,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
         SymmetricMemoryTest.test_stream_serialization_graph_order in
         test_symmetric_memory.py, which states the ordering checked."""
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         c10d.all_reduce(torch.ones(1, device=self.device))
 
         group_b = (
@@ -821,7 +821,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
         SymmetricMemoryTest.test_stream_serialization_eager_order in
         test_symmetric_memory.py, for each op that can run eagerly."""
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         c10d.all_reduce(torch.ones(1, device=self.device))
 
         group_b = (
@@ -857,7 +857,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
         eager barrier b still waits for eager barrier a when a barrier of the
         same group is captured between them."""
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         c10d.all_reduce(torch.ones(1, device=self.device))
 
         barrier = _nccl_pad_op_launches(c10d.group.WORLD, self.device)["barrier"]
@@ -883,7 +883,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_nccl_symmem_put(self):
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         # Need this all_reduce to initialize NCCL communicator. Otherwise, the
         # test will hang.  TODO: investigate how NCCLSymmetricMemory can
         # initialize NCCL communicator.
@@ -923,7 +923,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_nccl_symmem_handle_signal(self):
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         # need this all_reduce to initialize NCCL communicator. Otherwise, the
         # test will hang.  TODO: investigate how NCCLSymmetricMemory can
         # initialize NCCL communicator.
@@ -964,7 +964,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     )
     def test_nccl_symmem_get(self):
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         # Need this all_reduce to initialize NCCL communicator. Otherwise, the
         # test will hang.  TODO: investigate how NCCLSymmetricMemory can
         # initialize NCCL communicator.
@@ -1001,7 +1001,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
         group ranks as peers. Rank 0 is outside the group, so ops that ignored
         group_name and used WORLD would hang."""
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         subgroup = c10d.new_group([1, 2])
         if self.rank in (1, 2):
             name = subgroup.group_name
@@ -1041,7 +1041,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_get(self):
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         c10d.all_reduce(torch.ones(1, device=self.device))
         group_name = c10d.group.WORLD.group_name
 
@@ -1126,7 +1126,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
         destination rank and written to a separate contiguous tensor; the source
         Grouped GEMM buffer is left unmodified."""
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         c10d.all_reduce(torch.ones(1, device=self.device))
         group_name = c10d.group.WORLD.group_name
 
@@ -1202,7 +1202,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
         """reduce_scatter_offset with uneven block sizes: j=0 and j=1 own blocks
         of different sizes, verifying that out[j] shapes differ across j."""
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         c10d.all_reduce(torch.ones(1, device=self.device))
         group_name = c10d.group.WORLD.group_name
 
@@ -1270,7 +1270,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
         it in used to be truncated, reducing only owned_sizes[j] % 65536 of its
         extent and returning wrong data with no error. The host rejects it instead."""
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         c10d.all_reduce(torch.ones(1, device=self.device))
         group_name = c10d.group.WORLD.group_name
 
@@ -1337,7 +1337,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
         """all_to_all_nd: (1,0)/(0,1); 3-D input [rows,G,loc] or [G,loc,cols] where supported."""
         scatter_dim, gather_dim = scatter_gather
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         c10d.all_reduce(torch.ones(1, device=self.device))
         group_name = c10d.group.WORLD.group_name
 
@@ -1423,7 +1423,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_put_wait_signal(self):
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         # Use this barrier to make sure all ranks are initialized.
         c10d.barrier()
         group_name = c10d.group.WORLD.group_name
@@ -1453,7 +1453,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_mempool_tensor_factory(self):
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         # Need this all_reduce to initialize NCCL communicator. Otherwise, the
         # test will hang.  TODO: investigate how NCCLSymmetricMemory can
         # initialize NCCL communicator.
@@ -1483,7 +1483,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_mempool_compute_ops(self):
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         # Need this all_reduce to initialize NCCL communicator. Otherwise, the
         # test will hang.  TODO: investigate how NCCLSymmetricMemory can
         # initialize NCCL communicator.
@@ -1517,7 +1517,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
         # same size again (recycling the freed block) and confirm the round-trip
         # still works on the recycled region.
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         c10d.all_reduce(torch.ones(1, device=self.device))
         group_name = c10d.group.WORLD.group_name
         mempool = symm_mem.get_mem_pool(self.device)
@@ -1559,7 +1559,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
         from torch._C._distributed_c10d import _SymmetricMemory
 
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         c10d.all_reduce(torch.ones(1, device=self.device))
         group_name = c10d.group.WORLD.group_name
 
@@ -1598,6 +1598,9 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @requires_nccl_version((2, 28), "NCCL symmetric kernels need nccl 2.28")
     @skip_if_lt_x_gpu(2)
     def test_nccl_symmem_mem_pool_all_reduce_symk(self):
+        from torch._C._autograd import DeviceType
+        from torch._C._distributed_c10d import _detect_dma_connectivity
+
         pg, nccl_backend, pool = self._symm_mem_pool_group()
         try:
             with torch.cuda.use_mem_pool(pool):
@@ -1606,7 +1609,15 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
                 )
             gpu_events = self._profile_gpu_events(lambda: c10d.all_reduce(t, group=pg))
             self.assertEqual(t, torch.full_like(t, sum(range(self.world_size))))
-            self.assertTrue(any("ncclSymk" in n for n in gpu_events), gpu_events)
+            # NCCL's specialized SymK kernels require NVLink between all ranks.
+            nvlink = _detect_dma_connectivity(DeviceType.CUDA, "nvlink").matrix
+            if all(
+                nvlink[src][dst] > 0
+                for src in range(self.world_size)
+                for dst in range(self.world_size)
+                if src != dst
+            ):
+                self.assertTrue(any("ncclSymk" in n for n in gpu_events), gpu_events)
         finally:
             nccl_backend.deregister_mem_pool(pool)
 
@@ -1657,7 +1668,7 @@ class NCCLSymmetricMemoryNccl2Test(MultiProcContinuousTest):
 
     @property
     def device(self) -> torch.device:
-        return torch.device("cuda", self.rank)
+        return torch.device("cuda", self.local_rank)
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
@@ -1665,11 +1676,11 @@ class NCCLSymmetricMemoryNccl2Test(MultiProcContinuousTest):
         # NCCLSymmetricMemoryTest.
         if rdvz_file is None:
             raise AssertionError("Expected rdvz_file to not be None")
-        os.environ["LOCAL_RANK"] = str(rank)
+        os.environ["LOCAL_RANK"] = str(cls.local_rank)
         if TEST_WITH_ROCM:
             os.environ["NCCL_CUMEM_ENABLE"] = "1"
             os.environ["NCCL_WIN_ENABLE"] = "1"
-        device = torch.device("cuda", rank)
+        device = torch.device("cuda", cls.local_rank)
         torch.cuda.set_device(device)
         store = c10d.FileStore(rdvz_file, world_size)
         c10d.init_process_group(
@@ -1690,7 +1701,7 @@ class NCCLSymmetricMemoryNccl2Test(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_nccl_symmem_rendezvous(self):
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         # Confirm the intended path: a torchcomms PG + the NCCL symm-mem backend.
         self.assertEqual(c10d.get_backend(c10d.group.WORLD), self.backend_name)
         self.assertEqual(symm_mem.get_backend(self.device), "NCCL")
@@ -1714,7 +1725,7 @@ class NCCLSymmetricMemoryNccl2Test(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_nccl_symmem_fresh_cuda_graph(self):
         symm_mem.set_backend("NCCL")
-        torch.cuda.set_device(self.rank)
+        torch.cuda.set_device(self.local_rank)
         self.assertEqual(c10d.get_backend(c10d.group.WORLD), self.backend_name)
         c10d.all_reduce(torch.ones(1, device=self.device))
         group_name = c10d.group.WORLD.group_name
@@ -1746,6 +1757,8 @@ def _host_cft_unsupported_reason() -> str | None:
     attributes. One NCCL requirement stays invisible here: libnccl itself
     must be built with CUDA >= 13.3.
     """
+    if TEST_WITH_ROCM:
+        return "host-side CFT is not supported on ROCm"
     if torch.cuda.get_device_capability() < (10, 0):
         return "host-side CFT requires Blackwell (sm_100+)"
     if os.environ.get("NCCL_CFT_ENABLE", "1") == "0":
@@ -1795,9 +1808,6 @@ def requires_cft_support() -> Callable[[Callable[_P, _T]], Callable[_P, _T]]:
     return decorator
 
 
-@skip_but_pass_in_sandcastle_if(
-    TEST_WITH_ROCM, "Host-side CFT is not supported on ROCm"
-)
 class SymmMemCftHandleTest(MultiProcessTestCase):
     """Host-side NCCL CFT logical-endpoint handles exposed on _SymmetricMemory.
 
@@ -1824,15 +1834,19 @@ class SymmMemCftHandleTest(MultiProcessTestCase):
 
     @property
     def device(self) -> torch.device:
-        return torch.device("cuda", self.rank)
+        return torch.device("cuda", self.local_rank)
 
     def _init_process(self):
         if not PLATFORM_SUPPORTS_SYMM_MEM:
             raise SkipTest("Test requires SymmMem support")
+        lws = self.local_world_size
         for peer in range(self.world_size):
             if peer == self.rank:
                 continue
-            if not torch._C._cuda_canDeviceAccessPeer(self.rank, peer):
+            if peer // lws != self.rank // lws:
+                # cross-node peers reach each other over the fabric, not CUDA p2p.
+                continue
+            if not torch._C._cuda_canDeviceAccessPeer(self.local_rank, peer % lws):
                 raise SkipTest("Test requires p2p access")
 
         torch.cuda.set_device(self.device)
@@ -1929,7 +1943,7 @@ class NCCLSymmetricMemoryLifecycleTest(MultiProcessTestCase):
 
     @property
     def device(self) -> torch.device:
-        return torch.device("cuda", self.rank)
+        return torch.device("cuda", self.local_rank)
 
     def _init_process_group(self, store_suffix: str, **kwargs) -> None:
         if not PLATFORM_SUPPORTS_SYMM_MEM:
@@ -2158,7 +2172,7 @@ class NCCLSymmetricMemoryCapabilityGateTest(MultiProcessTestCase):
 
     @property
     def device(self) -> torch.device:
-        return torch.device("cuda", self.rank)
+        return torch.device("cuda", self.local_rank)
 
     def _init_process_group(self) -> None:
         if not PLATFORM_SUPPORTS_SYMM_MEM:
@@ -2257,7 +2271,7 @@ class NCCLSymmetricMemorySubgroupTest(MultiProcessTestCase):
 
     @property
     def device(self) -> torch.device:
-        return torch.device("cuda", self.rank)
+        return torch.device("cuda", self.local_rank)
 
     @skip_if_lt_x_gpu(2)
     def test_first_rendezvous_on_subgroup(self) -> None:
@@ -2317,7 +2331,7 @@ class NCCLOneSidedOpHandleTypeTest(MultiProcessTestCase):
 
     @property
     def device(self) -> torch.device:
-        return torch.device("cuda", self.rank)
+        return torch.device("cuda", self.local_rank)
 
     @skip_if_lt_x_gpu(2)
     @lazy_skip_if(
@@ -2358,17 +2372,17 @@ class NCCLOneSidedOpHandleTypeTest(MultiProcessTestCase):
 class NCCLSymmetricMemoryRestartTest(MultiProcContinuousTest):
     @property
     def device(self) -> torch.device:
-        return torch.device("cuda", self.rank)
+        return torch.device("cuda", self.local_rank)
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
         if rdvz_file is None:
             raise AssertionError("Expected rdvz_file to not be None")
         cls.rdvz_file = rdvz_file
-        os.environ["LOCAL_RANK"] = str(rank)
+        os.environ["LOCAL_RANK"] = str(cls.local_rank)
         os.environ["NCCL_CUMEM_ENABLE"] = "1"
         os.environ["NCCL_WIN_ENABLE"] = "1"
-        device = torch.device("cuda", rank)
+        device = torch.device("cuda", cls.local_rank)
         torch.cuda.set_device(device)
         store = c10d.FileStore(rdvz_file, world_size)
         c10d.init_process_group(
