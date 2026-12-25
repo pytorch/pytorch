@@ -34,14 +34,10 @@ from torch.testing._internal.common_utils import TestCase, skipIfTorchDynamo
 
 # Reference method for fake quantize
 # Note: because scale/zero_point are left as float in the actual kernel, this mimics how fake_quant works for float16/64
-def _fake_quantize_per_tensor_affine_reference(
-        X, scale, zero_point, quant_min, quant_max, *, round_before_zero_point=False):
+def _fake_quantize_per_tensor_affine_reference(X, scale, zero_point, quant_min, quant_max):
     scaled = X.float() * (1.0 / scale)
-    if round_before_zero_point:
-        # An odd zero point changes which way a half-integer rounds to even.
-        q = torch.round(scaled) + zero_point
-    else:
-        q = torch.round(scaled + zero_point)
+    # An odd zero point changes which way a half-integer rounds to even.
+    q = torch.round(scaled) + zero_point
     return ((q.clamp(quant_min, quant_max) - zero_point) * scale).to(X.dtype)
 
 # Reference method for the gradient of the fake quantize operator
@@ -204,8 +200,9 @@ def _get_tensor_min_max(
             return current
         delta = current - previous
         if X.is_cuda and torch.version.hip:
-            # HIP contracts the multiply-add. Keep the rounded coefficient and
-            # delta, but use wider arithmetic to avoid rounding the product.
+            # Match the contracted multiply-add observed on ROCm. Keep the
+            # coefficient and delta in the input precision and widen the
+            # intermediate arithmetic to avoid rounding the product separately.
             acc_dtype = torch.float64 if dtype == torch.float32 else torch.float32
             return (previous.to(acc_dtype) + averaging_const_tensor * delta.to(acc_dtype)).to(dtype)
         return previous + averaging_const_tensor * delta
@@ -1113,7 +1110,7 @@ class TestFusedObsFakeQuant(TestCase):
         self._check_moving_avg(inputs, device, dtype, symmetric_quant, use_bool)
 
     @unittest.skipUnless(TEST_CUDA and torch.version.hip, "requires ROCm")
-    def test_fused_obs_fake_quant_rounding(self):
+    def test_fused_obs_fake_quant_contraction(self):
         # Initialize the observer with a fixed range, then update it on the
         # first fake-quantized batch. A one-ULP change can move the zero point.
         cases = [
@@ -1121,26 +1118,38 @@ class TestFusedObsFakeQuant(TestCase):
             (torch.bfloat16, -1.0, 2.25, 1.46875, 79),
             # FP32: contraction changes the zero point from 71 to 70.
             (torch.float32, -0.6415386199951172, 1.6796901226043701, 1.6027107238769531, 70),
-            # The stored scale is slightly larger than 2/255.
-            (torch.float32, -1.0, 1.0, 1.0, 127),
-            # At scale 1, round(0.5) + 1 differs from round(0.5 + 1).
-            (torch.float32, -1.0, 254.0, 254.0, 1),
         ]
         for dtype, low, previous, current, expected_zp in cases:
             with self.subTest(dtype=dtype, low=low, previous=previous):
                 initial = torch.tensor([low, 0.5, previous], dtype=dtype, device="cuda")
                 update = torch.tensor([low, 0.5, current], dtype=dtype, device="cuda")
-                out, zp = self._check_moving_avg(
+                _, zp = self._check_moving_avg(
                     [initial] * 5 + [update], "cuda", dtype, symmetric_quant=False, use_bool=False
                 )
                 self.assertEqual(zp, expected_zp)
-                if expected_zp == 1:
-                    self.assertEqual(out[1], 0.0)
+
+    @unittest.skipUnless(TEST_CUDA, "requires CUDA or ROCm")
+    def test_fused_obs_fake_quant_scale_precision(self):
+        # The stored FP32 scale is slightly larger than 2/255, so the
+        # zero point rounds down to 127 instead of tying at 127.5.
+        x = torch.tensor([-1.0, 1.0], dtype=torch.float32, device="cuda")
+        _, zp = self._check_moving_avg(
+            [x] * 6, "cuda", x.dtype, symmetric_quant=False, use_bool=False
+        )
+        self.assertEqual(zp, 127)
+
+    def test_fused_obs_fake_quant_round_before_zero_point(self):
+        # At scale 1, round(0.5) + 1 differs from round(0.5 + 1).
+        for device in ["cpu", "cuda"] if TEST_CUDA else ["cpu"]:
+            with self.subTest(device=device):
+                x = torch.tensor([-1.0, 0.5, 254.0], dtype=torch.float32, device=device)
+                out, zp = self._check_moving_avg(
+                    [x] * 6, device, x.dtype, symmetric_quant=False, use_bool=False
+                )
+                self.assertEqual(zp, 1)
+                self.assertEqual(out[1], 0.0)
 
     def _check_moving_avg(self, inputs, device, dtype, symmetric_quant, use_bool):
-        # Limit the reference changes to the HIP path where these rounding
-        # differences were observed.
-        is_hip = device == "cuda" and torch.version.hip is not None
         in_running_min_ref = out_running_min_ref = torch.tensor(float("inf"), dtype=dtype)
         in_running_min_op = torch.tensor(float("inf"), dtype=dtype, device=device)
         in_running_max_ref = out_running_max_ref = torch.tensor(float("-inf"), dtype=dtype)
@@ -1190,10 +1199,10 @@ class TestFusedObsFakeQuant(TestCase):
                     in_running_max_ref,
                     torch.quint8,
                     preserve_sparsity=symmetric_quant,
-                    store_scale_as_float32=is_hip,
+                    store_scale_as_float32=device == "cuda",
                 )
                 x_in = _fake_quantize_per_tensor_affine_reference(
-                    x, x_scale, x_zero_point, 0, 255, round_before_zero_point=is_hip
+                    x, x_scale, x_zero_point, 0, 255
                 )
                 self.assertEqual(scale, x_scale)
                 self.assertEqual(zero_point, x_zero_point)
