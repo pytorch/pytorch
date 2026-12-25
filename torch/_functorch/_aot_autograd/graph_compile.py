@@ -3338,9 +3338,13 @@ def _aot_stage2b_compile_forward_or_inference(
             ]
             adjusted_flat_args.extend(rng_states)  # type: ignore[arg-type]
 
-        functionalized_rng_wrapper.pre_compile(
-            fw_module, adjusted_flat_args, aot_config, fw_metadata=fw_metadata
-        )
+        # On inference paths, create_functionalized_rng_ops_wrapper already
+        # appended (fwd_seed, fwd_base_offset) to updated_flat_args during
+        # Stage 1 tracing; calling pre_compile again would double-append them.
+        if not is_inference:
+            functionalized_rng_wrapper.pre_compile(
+                fw_module, adjusted_flat_args, aot_config, fw_metadata=fw_metadata
+            )
 
         # Set tracing context
         tracing_context = torch._guards.TracingContext.try_get()
