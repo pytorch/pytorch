@@ -3,7 +3,8 @@
 GENERATED_SHIMS_VERSION: Ensures that newly added entries (vN variants and
 "since_by_device" entries too) in torchgen/aoti/fallback_ops.py carry a "since"
 version set to the current TORCH_VERSION, and that "since" values on
-already-shipped entries are not modified.
+already-shipped entries are not modified. A "since_by_device" entry is also
+rejected for a device whose shim header already declares the op.
 """
 
 from __future__ import annotations
@@ -30,6 +31,8 @@ from tools.linter.adapters._stable_shim_utils import (
 
 
 LINTER_CODE = "GENERATED_SHIMS_VERSION"
+
+SHIM_HEADER = "torch/csrc/inductor/aoti_torch/generated/c_shim_{device}.h"
 
 _TORCH_VERSION_PATTERN = re.compile(r"^TORCH_VERSION_\d+_\d+_\d+$")
 
@@ -127,6 +130,19 @@ def _read_at_merge_base(filename: str) -> str | None:
     return read_file_at_revision(merge_base, filename, cwd=REPO_ROOT)
 
 
+def _is_shim_shipped(op_name: str, device: str) -> bool:
+    """
+    Whether `device`'s shim header at the merge-base already declares the op's shim.
+
+    Example: "aten.mm.dtype_out" on "cuda" looks for "aoti_torch_cuda_mm_dtype_out("
+    in c_shim_cuda.h; "aten.cat.default" on "cpu" looks for "aoti_torch_cpu_cat(".
+    """
+    _, name, overload = op_name.split(".")
+    base_name = name if overload == "default" else f"{name}_{overload}"
+    header = _read_at_merge_base(SHIM_HEADER.format(device=device))
+    return header is not None and f" aoti_torch_{device}_{base_name}(" in header
+
+
 def _msg(filename: str, line: int, name: str, description: str) -> LintMessage:
     return LintMessage(
         path=filename,
@@ -170,7 +186,19 @@ def _check_one_dict(
 
             if prev is None:
                 # Newly added op (version_key == 1), vN variant or since_by_device entry.
-                if since is None:
+                if isinstance(version_key, str) and _is_shim_shipped(
+                    op_name, version_key
+                ):
+                    messages.append(
+                        _msg(
+                            filename,
+                            lineno,
+                            "since-by-device-on-shipped-shim",
+                            f"{label} already has a shim, so a 'since_by_device' "
+                            f"entry would raise the version of a shipped function.",
+                        )
+                    )
+                elif since is None:
                     messages.append(
                         _msg(
                             filename,

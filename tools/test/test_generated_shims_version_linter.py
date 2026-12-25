@@ -71,7 +71,9 @@ inductor_fallback_ops = {}
 aten_shimified_ops = {}
 """
 
-    def _check(self, current_src, base_src, current_version=(2, 13, 0)):
+    def _check(
+        self, current_src, base_src, current_version=(2, 13, 0), base_header=None
+    ):
         """Helper: write current_src to a temp file, run check_file with mocks."""
         with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
             f.write(current_src)
@@ -80,7 +82,9 @@ aten_shimified_ops = {}
 
         with patch(
             "tools.linter.adapters.generated_shims_version_linter._read_at_merge_base",
-            return_value=base_src,
+            side_effect=lambda filename: (
+                base_header if filename.endswith(".h") else base_src
+            ),
         ):
             with patch(
                 "tools.linter.adapters.generated_shims_version_linter.get_current_version",
@@ -255,6 +259,32 @@ aten_shimified_ops = {}
         self.assertEqual(len(msgs), 1)
         self.assertEqual(msgs[0].name, "op-version-modified")
         self.assertIn("'aten.shipped.default' on cpu", msgs[0].description)
+
+    def test_since_by_device_on_shipped_shim(self):
+        # Both headers mocked with the cuda shim: 2.13 on cuda would hide it from 2.11.
+        base = """
+inductor_fallback_ops = {
+    "aten.mm.dtype_out": {"since": "TORCH_VERSION_2_11_0"},
+}
+aten_shimified_ops = {}
+"""
+        current = """
+inductor_fallback_ops = {
+    "aten.mm.dtype_out": {
+        "since": "TORCH_VERSION_2_11_0",
+        "since_by_device": {
+            "cpu": "TORCH_VERSION_2_13_0",
+            "cuda": "TORCH_VERSION_2_13_0",
+        },
+    },
+}
+aten_shimified_ops = {}
+"""
+        header = "AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cuda_mm_dtype_out(AtenTensorHandle out);"
+        msgs = self._check(current, base, base_header=header)
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0].name, "since-by-device-on-shipped-shim")
+        self.assertIn("'aten.mm.dtype_out' on cuda", msgs[0].description)
 
     def test_since_by_device_entry_removed(self):
         # Removing a shipped device entry would move its shims back to the op's 2.11 guard.

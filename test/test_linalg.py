@@ -7509,6 +7509,12 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         self._call_matmul(name, *inputs, out_dtype=out_dtype, out=out)
         self.assertEqual(out, result)
 
+        # An empty out= grows to the result's shape. CUDA's addmm and baddbmm need a full-size out=.
+        if name in ("mm", "bmm"):
+            empty_out = torch.empty(0, dtype=out_dtype, device=device)
+            self._call_matmul(name, *inputs, out_dtype=out_dtype, out=empty_out)
+            self.assertEqual(empty_out, result)
+
         # Strided mat1 and transposed out= exercise layout handling and CPU upcasting.
         strided_inputs = list(inputs)
         strided_mat1 = torch.empty((*inputs[-2].shape[:-1], inputs[-2].shape[-1] * 2), dtype=dtype, device=device)
