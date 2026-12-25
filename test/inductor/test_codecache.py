@@ -7684,7 +7684,8 @@ class TestAutotuneCacheClusterShape(TestCase):
         plain = Config({"XBLOCK": 128}, num_warps=4, num_stages=1)
         clustered = Config({"XBLOCK": 128}, num_warps=4, num_stages=1)
         clustered.ctas_per_cga = [2, 1, 1]
-        return [plain, clustered]
+        two_cta = Config({"XBLOCK": 128}, num_warps=4, num_stages=1, num_ctas=2)
+        return [plain, clustered, two_cta]
 
     @staticmethod
     def _cache(configs, directory, coordinate_descent_tuning=False):
@@ -7702,7 +7703,7 @@ class TestAutotuneCacheClusterShape(TestCase):
         return cache, inductor_meta
 
     @requires_triton()
-    @parametrize("winner", [0, 1])
+    @parametrize("winner", [0, 1, 2])
     def test_cache_hit_matches_ctas_per_cga(self, winner):
         configs = self._configs()
         with tempfile.TemporaryDirectory() as directory:
@@ -7730,6 +7731,8 @@ class TestAutotuneCacheClusterShape(TestCase):
             saved.append(backend.put.call_args[0][1])
         self.assertNotIn("ctas_per_cga", saved[0])
         self.assertEqual(saved[1]["ctas_per_cga"], [2, 1, 1])
+        self.assertNotIn("num_ctas", saved[0])
+        self.assertEqual(saved[2]["num_ctas"], 2)
 
     @requires_triton()
     def test_coordesc_cache_hit_keeps_ctas_per_cga(self):
@@ -7747,6 +7750,17 @@ class TestAutotuneCacheClusterShape(TestCase):
         self.assertEqual(result.ctas_per_cga, (2, 1, 1))
 
     @requires_triton()
+    def test_coordesc_cache_hit_keeps_num_ctas(self):
+        configs = self._configs()
+        with tempfile.TemporaryDirectory() as directory:
+            cache, inductor_meta = self._cache(configs, directory, True)
+            self.assertIsNotNone(cache)
+            cache.save(configs[2], time_taken_ns=1000, found_by_coordesc=True)
+            result = cache.read_best(inductor_meta, configs)
+        self.assertTrue(result.found_by_coordesc)
+        self.assertEqual(result.num_ctas, 2)
+
+    @requires_triton()
     def test_configs_differing_in_ctas_per_cga_or_maxnreg_stay_distinct(self):
         from triton import Config
 
@@ -7755,12 +7769,11 @@ class TestAutotuneCacheClusterShape(TestCase):
             unique_configs,
         )
 
-        plain, clustered = self._configs()
         capped = Config({"XBLOCK": 128}, num_warps=4, num_stages=1)
         capped.maxnreg = 64
-        configs = [plain, clustered, capped]
+        configs = [*self._configs(), capped]
         self.assertEqual(unique_configs(configs), configs)
-        self.assertEqual(len({hash_configs([cfg]) for cfg in configs}), 3)
+        self.assertEqual(len({hash_configs([cfg]) for cfg in configs}), 4)
 
 
 if __name__ == "__main__":

@@ -172,6 +172,20 @@ _CONFIG_COMPILE_ERRORS = (OutOfResources, PTXASError, IntelGPUError)
 _OUT_OF_RESOURCES_ERRORS = (OutOfResources, torch.cuda.OutOfMemoryError)
 
 
+def kernel_dsl_name(fn) -> str:
+    """Name of the DSL a kernel is written in, for diagnostics.
+
+    Gluon kernels compile through Triton and share this autotuning
+    path, but reporting them as Triton kernels misdirects debugging.
+    Matched by class name to avoid importing triton.experimental.
+    """
+    return (
+        "gluon"
+        if any(cls.__name__ == "GluonJITFunction" for cls in type(fn).__mro__)
+        else "triton"
+    )
+
+
 def _should_enable_triton_debug_asserts(inductor_meta: InductorMeta) -> bool:
     """
     Enable Triton debug asserts whenever indirect indexing asserts are on,
@@ -1185,8 +1199,9 @@ class CachingAutotuner(KernelInterface):
             return
         if self.launchers:
             raise AssertionError("launchers already populated before precompile")
+        dsl = kernel_dsl_name(self.fn)
         if not self.configs:
-            raise NoTritonConfigsError("No triton configs are available")
+            raise NoTritonConfigsError(f"No {dsl} configs are available")
         if self.inductor_meta.get("compile_on_first_launch", False):
             # The int64 version of a dual kernel compiles here, in this process, on
             # its first launch, not in a compile worker: point Triton at the ptxas and
@@ -1222,7 +1237,7 @@ class CachingAutotuner(KernelInterface):
             except _CONFIG_COMPILE_ERRORS as e:
                 exc_msg = f"{type(e).__name__}: {e}"
         if len(compile_results) == 0:
-            raise NoTritonConfigsError(f"No valid triton configs. {exc_msg}")
+            raise NoTritonConfigsError(f"No valid {dsl} configs. {exc_msg}")
         self.compile_results = compile_results
         self.configs = None
 
@@ -1551,7 +1566,8 @@ class CachingAutotuner(KernelInterface):
                         self.launchers = [launcher]
                         return
                     raise NoTritonLaunchersError(
-                        f"No valid triton configs. {type(exc).__name__}: {exc}"
+                        f"No valid {kernel_dsl_name(self.fn)} configs. "
+                        f"{type(exc).__name__}: {exc}"
                     )
             self.launchers = launchers
         finally:
@@ -1743,6 +1759,7 @@ class CachingAutotuner(KernelInterface):
         )
         compile_meta["num_warps"] = cfg.num_warps
         compile_meta["num_stages"] = cfg.num_stages
+        compile_meta["num_ctas"] = getattr(cfg, "num_ctas", 1)
 
         cfg_kwargs = {**cfg.kwargs}
         if self.device_props.type == "hip":
@@ -1860,6 +1877,7 @@ class CachingAutotuner(KernelInterface):
         options = {
             "num_warps": compile_meta["num_warps"],
             "num_stages": compile_meta["num_stages"],
+            "num_ctas": compile_meta["num_ctas"],
             "debug": compile_meta["debug"],
             "sanitize_overflow": False,  # turn off additional asserts added for overflow checks
         }
@@ -1924,8 +1942,15 @@ class CachingAutotuner(KernelInterface):
         if not ASTSource:
             raise RuntimeError("Installed triton version too old, please upgrade")
 
+        # Gluon needs its own ASTSource for the extended IR builder.
+        ast_source_class = ASTSource
+        if kernel_dsl_name(self.fn) == "gluon":
+            from triton.experimental.gluon._runtime import GluonASTSource
+
+            ast_source_class = GluonASTSource
+
         compile_args = (
-            ASTSource(
+            ast_source_class(
                 self.fn,
                 compile_meta["signature"],
                 compile_meta["constants"],
@@ -2735,10 +2760,6 @@ class CachingAutotuner(KernelInterface):
 
         # Prefer Level 0 launch metadata schema (versioned, stable contract)
         # over hasattr probing of CompiledKernel internals.
-        # TODO: When the AOTI C++ launch path gains cuLaunchKernelEx support for
-        # CTA clusters, add num_ctas/cluster_dims here from the schema.
-        # Currently num_ctas is already captured via config_to_dict(launcher.config)
-        # for scratch space scaling, but is not used in the actual kernel launch.
         binary_metadata = binary.metadata
         triton_meta = self.triton_meta
         compiled_signature = getattr(launcher, "signature", None)
@@ -4425,6 +4446,8 @@ def hash_configs(configs: list[Config]):
             hasher.update(f"maxnreg={maxnreg}\n".encode())
         if (ctas_per_cga := config_ctas_per_cga(cfg)) is not None:
             hasher.update(f"ctas_per_cga={ctas_per_cga}\n".encode())
+        if (num_ctas := getattr(cfg, "num_ctas", 1)) != 1:
+            hasher.update(f"num_ctas={num_ctas}\n".encode())
         if num_cpu_threads := getattr(cfg, "num_cpu_threads", None):
             hasher.update(f"num_cpu_threads={num_cpu_threads}\n".encode())
         if extra_options := getattr(cfg, "extra_options", None):
@@ -6411,6 +6434,7 @@ def template(
     triton_meta: TritonMeta,
     num_consumer_groups=0,
     num_buffers_warp_spec=0,
+    num_ctas=1,
     filename=None,
     inductor_meta: InductorMeta | None = None,
     **kwargs,
@@ -6422,6 +6446,7 @@ def template(
     config_args = {
         "num_stages": num_stages,
         "num_warps": num_warps,
+        "num_ctas": num_ctas,
     }
     config_kwargs = {}
 
@@ -6493,6 +6518,8 @@ def config_to_dict(config: Config) -> dict[str, Any]:
         config_dict["ctas_per_cga"] = ctas_per_cga
     if num_cpu_threads := getattr(config, "num_cpu_threads", None):
         config_dict["num_cpu_threads"] = num_cpu_threads
+    if getattr(config, "num_ctas", 1) != 1:
+        config_dict["num_ctas"] = config.num_ctas
     if HAS_WARP_SPEC:
         config_dict.update(
             {
