@@ -73,9 +73,11 @@ def _deepcopy_instructions(instructions: list[Instruction]) -> list[Instruction]
         new = copy.copy(inst)
         memo[id(inst)] = new
         copies.append(new)
+    # The other fields hold immutable values, which the shallow copies can share.
     for inst, new in zip(instructions, copies):
-        for field in dataclasses.fields(inst):
-            setattr(new, field.name, copy.deepcopy(getattr(inst, field.name), memo))
+        new.argval = copy.deepcopy(inst.argval, memo)
+        new.target = copy.deepcopy(inst.target, memo)
+        new.exn_tab_entry = copy.deepcopy(inst.exn_tab_entry, memo)
     return copies
 
 

@@ -4768,6 +4768,18 @@ class TestUnbacked(TestCase):
         # empty dict
         self.assertEqual(list(_iterate_exprs({})), [])
 
+    def test_maybe_as_int_after_learning_the_value(self):
+        shape_env = ShapeEnv()
+        u0, u1 = (shape_env.create_unbacked_symint() for _ in range(2))
+        total = u0 + u1
+        for s in (u0, u1, total):
+            self.assertIsNone(s.node.maybe_as_int())
+        torch._check(u0 == 3)
+        self.assertEqual(u0.node.maybe_as_int(), 3)
+        self.assertIsNone(total.node.maybe_as_int())
+        torch._check(u1 == 4)
+        self.assertEqual(total.node.maybe_as_int(), 7)
+
     def test_iterate_exprs_sequence(self):
         a, b = sympy.symbols("a b")
         nested = [1, a, (2, b, True), 2.5, None, "s", torch.Size([3, 4]), [a + b, 0]]

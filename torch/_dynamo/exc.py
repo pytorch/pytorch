@@ -62,6 +62,7 @@ import typing
 from dataclasses import dataclass
 from enum import auto, Enum
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 from traceback import format_exc, format_list, FrameSummary, StackSummary
 from typing import Any, NoReturn, TYPE_CHECKING
@@ -1017,10 +1018,12 @@ def _extract_stack_with_positions() -> StackSummary:
         kwargs: dict[str, Any] = {}
         lineno = frame.f_lineno
         if frame.f_lasti >= 0:
-            positions = list(code.co_positions())
+            # Take the one entry instead of listing them all: this runs for every
+            # frame of the stack, and long functions have thousands of entries.
             idx = frame.f_lasti // 2
-            if idx < len(positions):
-                start_lineno, end_lineno, colno, end_colno = positions[idx]
+            position = next(islice(code.co_positions(), idx, None), None)
+            if position is not None:
+                start_lineno, end_lineno, colno, end_colno = position
                 if start_lineno is not None:
                     lineno = start_lineno
                 kwargs["end_lineno"] = end_lineno
