@@ -2007,13 +2007,18 @@ class TestForeachDevice(TestCase):
         name_fn=lambda f: f.__name__,
     )
     @parametrize("scalar_list", [False, True])
-    def test_minimum_maximum_scalar_jvp(self, device, op, scalar_list):
+    @parametrize("inplace", [False, True])
+    def test_minimum_maximum_scalar_jvp(self, device, op, scalar_list, inplace):
         x = torch.tensor([1.0, 2.0, 3.0], device=device, dtype=torch.double)
         tangent = torch.tensor([3.0, 4.0, 5.0], device=device, dtype=torch.double)
         bounds = [2.0, -2.0] if scalar_list else 2.0
         ref = torch.minimum if op is torch._foreach_minimum else torch.maximum
 
         def foreach(a, b):
+            if inplace:
+                inputs = (a.clone(), b.clone())
+                getattr(torch, op.__name__ + "_")(inputs, bounds)
+                return inputs
             return op([a, b], bounds)
 
         def reference(a, b):
@@ -2255,11 +2260,6 @@ def check_autodiff_sample(op, sample, dtype, is_inplace):
                 False,
                 "result type ComplexDouble can't be cast to the desired output type Double",
             )
-    if is_inplace and op.name in ("_foreach_minimum", "_foreach_maximum"):
-        # Only the TensorList overload supports forward AD in place.
-        rhs = sample.args[0]
-        if isinstance(rhs, Number) or isinstance(rhs[0], Number):
-            return False, f"Trying to use forward AD with {op.name}_"
     return True, ""
 
 

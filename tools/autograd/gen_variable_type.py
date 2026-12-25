@@ -1113,6 +1113,12 @@ def emit_body(
         refargname2inplace_foreacharg: dict[str, Argument] = {}
         base_name_and_overload_name = (f.func.name.name.base, f.func.name.overload_name)
         if info is None:
+            # JVPs borrowed directly from the functional foreach overload
+            # already use the foreach argument names and scalar-list indexing.
+            if fw_derivatives:
+                refargname2inplace_foreacharg = {
+                    arg.name: arg for arg in f.func.arguments.flat_non_out
+                }
             if (
                 base_name_and_overload_name
                 not in _foreach_ops_without_differentiability_info
@@ -1227,7 +1233,7 @@ def emit_body(
             f"ERROR: derivative ignored for {name} -- specified an autograd function without derivative"
         )
 
-    # note(crcrpar): In-place foreach functions do not support forward AD
+    # In-place foreach functions mutate self and have no explicit returns.
     if requires_derivative and len(fw_derivatives) > 0 and not is_inplace_foreach:
         num_fw_derivative_var_names = sum(
             len(derivative.var_names) for derivative in fw_derivatives
