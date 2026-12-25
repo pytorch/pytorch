@@ -732,7 +732,7 @@ class DynamicInt(_DynamicScalar, int):
 
 
 # TODO: this probably needs the sizes-strides eval functions
-METHOD_TO_OPERATOR = {
+METHOD_TO_OPERATOR: dict[str, Callable[..., Any]] = {
     "pos": operator.pos,
     "abs": operator.abs,
     "add": operator.add,
@@ -1509,21 +1509,18 @@ def _make_node_magic(method: str, func: Callable[..., sympy.Basic]) -> None:
 
     @capture_provenance
     def binary_magic_impl(self: SymNode, other: SymNode) -> SymNode:
-        from torch.fx.experimental.proxy_tensor import (
-            get_proxy_mode,
-            handle_sym_dispatch,
-        )
-
-        op = method_to_operator(method)
+        # This runs for every symbolic operation, so avoid an import statement here
+        # and the calls behind self.hint and method_to_operator().
+        proxy_tensor = torch.fx.experimental.proxy_tensor
+        op = METHOD_TO_OPERATOR[method]
 
         out_hint: object = _NO_HINT
-        if self.hint is not None and other.hint is not None:
-            out_hint = op(self.hint, other.hint)
+        if self._hint is not None and other._hint is not None:
+            out_hint = op(self._hint, other._hint)
 
-        if get_proxy_mode():
-            return to_node(
-                self, handle_sym_dispatch(op, (wrap_node(self), wrap_node(other)), {})
-            )
+        if proxy_tensor.get_proxy_mode():
+            args = (wrap_node(self), wrap_node(other))
+            return to_node(self, proxy_tensor.handle_sym_dispatch(op, args, {}))
         if not isinstance(other, SymNode):
             raise AssertionError(f"Expected SymNode, got {type(other)}")
 
