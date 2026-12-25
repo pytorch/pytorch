@@ -772,10 +772,8 @@ class FunctionalTensorMode(TorchDispatchMode):
         # in normal torch.compile IR, we only decompose an op if autograd
         # would have decomposed it (NB: autograd may have been skipped if
         # we are in inference mode)
-        # TODO: the flatten here can potentially be deduped with the
-        # unwrapping pytree_map later
-        flat_args_kwargs, _ = pytree.tree_flatten((args, kwargs))
-        return autograd_would_have_decomposed(func, flat_args_kwargs)
+        # It only looks for the first tensor, so don't flatten everything.
+        return autograd_would_have_decomposed(func, pytree.tree_iter((args, kwargs)))
 
     @classmethod
     def is_infra_mode(cls) -> bool:

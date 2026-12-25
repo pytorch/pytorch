@@ -1858,7 +1858,11 @@ class TestCxxPytree(TestCase):
             deque([GlobalDummyType(1, None)], maxlen=2),
             GlobalPoint(GlobalDummyType(1, None), 2),
             GlobalDummyType([GlobalDummyType(1, None)], {"a": GlobalDummyType(2, 3)}),
-            getattr(builtins, "frozendict", dict)(b=[1, 2], a=GlobalDummyType(3, None)),
+            *(
+                [torch._frozendict(b=[1, 2], a=GlobalDummyType(3, None))]
+                if torch._has_frozendict
+                else []
+            ),
         ],
     )
     def test_nested_custom_spec_polyfill(self, tree):
@@ -1917,7 +1921,7 @@ parametrize_matching_dict_type = parametrize(
         dict,
         OrderedDict,
         functools.partial(defaultdict, None),
-        getattr(builtins, "frozendict", dict),
+        *([torch._frozendict] if torch._has_frozendict else []),
     ],
 )
 
