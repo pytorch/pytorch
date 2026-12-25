@@ -38,7 +38,13 @@ import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.nvgpu import cpasync, tcgen05
+from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
+
+import torch
+from torch._native.cutedsl.dtypes import torch2cute
+from torch._native.cutedsl.launch import compile_kernel, fake_compact, sym
+from torch._native.instrumentation import instrumented_cutedsl_cache
 
 from ._clc_scheduler import (
     cancel_phantom_clusters,
@@ -2198,6 +2204,114 @@ class Sm100GroupedBlockScaledGemmKernel:
     bytes_per_tensormap = 128
     num_tensormaps = 5
     tensor_memory_management_bytes = 12
+
+
+@instrumented_cutedsl_cache("aten::_scaled_grouped_mm_v2")
+def _compile_scaled_grouped_mm_blockscaled(
+    uniform_mn_groups: bool,
+    mma_tile_mn: tuple[int, int],
+    cluster_shape_mn: tuple[int, int],
+    transpose_ab: bool,
+    ab_dtype: torch.dtype,
+    scale_ab_dtype: torch.dtype,
+    scale_ab_vec_size: int,
+    arch: tuple[int, int],
+):
+    # The compiled function checks these constraints at call time, natively:
+    # shared sizes, unit strides (layout), divisibility (16-byte rows and sizes,
+    # as ATen requires) and 16-byte data alignment.
+    cute_ab_dtype = torch2cute[ab_dtype]
+    cute_scale_ab_dtype = torch2cute[scale_ab_dtype]
+    c_dtype = torch2cute[torch.bfloat16]
+    ab_16_bytes = 128 // cute_ab_dtype.width
+    m = sym()
+    n = sym(16)
+    k = sym(32)
+    g = sym()
+
+    fake_a = make_fake_tensor(
+        cute_ab_dtype, (m, k, 1), stride=(sym(ab_16_bytes), 1, 0), assumed_align=16
+    )
+    if uniform_mn_groups:
+        b_shape, b_stride = (n, k, 1), (sym(ab_16_bytes), 1, 0)
+    else:
+        b_shape, b_stride = (n, k, g), (sym(ab_16_bytes), 1, sym(ab_16_bytes))
+    fake_b = make_fake_tensor(cute_ab_dtype, b_shape, stride=b_stride, assumed_align=16)
+    c_stride_0 = sym(128 // c_dtype.width)
+    if transpose_ab:
+        # In transpose mode, C is passed as (N, M, 1) with transpose strides.
+        fake_c = make_fake_tensor(
+            c_dtype, (n, m, 1), stride=(1, c_stride_0, 0), assumed_align=16
+        )
+    else:
+        fake_c = make_fake_tensor(
+            c_dtype, (m, n, 1), stride=(c_stride_0, 1, 0), assumed_align=16
+        )
+    fake_scale_a = make_fake_tensor(
+        cute_scale_ab_dtype,
+        (sym(), sym(), 1),
+        stride=(sym(), sym(), 0),
+        assumed_align=16,
+    )
+    fake_scale_b = make_fake_tensor(
+        cute_scale_ab_dtype,
+        (sym() if uniform_mn_groups else g, sym(), 1),
+        stride=(sym(), sym(), 0),
+        assumed_align=16,
+    )
+
+    fake_problem = fake_compact(cutlass.Int32, (g, 4), stride_order=(1, 0))
+    fake_total_clusters = fake_compact(cutlass.Int32, (1,))
+    fake_tensormap = fake_compact(
+        cutlass.Int64,
+        (
+            g,
+            Sm100GroupedBlockScaledGemmKernel.num_tensormaps,
+            Sm100GroupedBlockScaledGemmKernel.bytes_per_tensormap // 8,
+        ),
+        stride_order=(2, 1, 0),
+    )
+    fake_offs = fake_compact(cutlass.Int32, (g,))
+    fake_group_offsets = fake_compact(cutlass.Int32, (g, 2), stride_order=(1, 0))
+
+    grouped_gemm = Sm100GroupedBlockScaledGemmKernel(
+        sf_vec_size=scale_ab_vec_size,
+        mma_tiler_mn=mma_tile_mn,
+        cluster_shape_mn=cluster_shape_mn,
+        transpose_ab=transpose_ab,
+        uniform_mn_groups=uniform_mn_groups,
+    )
+
+    group_count = 0
+    estimate_total_num_clusters = cutlass.Int32(1)
+    sf_act_rows = cutlass.Int32(1)
+    dims_mnk = tuple(cute.sym_int(32) for _ in range(3))
+    base_ptrs = tuple(cute.sym_int(64) for _ in range(7))
+    strides = tuple(
+        tuple(cute.sym_int(64) for _ in range(rank)) for rank in (2, 3, 2, 3, 2, 2, 2)
+    )
+    return compile_kernel(
+        grouped_gemm,
+        fake_a,
+        fake_b,
+        fake_c,
+        fake_scale_a,
+        fake_scale_b,
+        group_count,
+        fake_problem,
+        estimate_total_num_clusters,
+        fake_total_clusters,
+        fake_tensormap,
+        fake_offs,
+        fake_group_offsets,
+        sf_act_rows,
+        dims_mnk,
+        base_ptrs,
+        strides,
+        make_fake_stream(),
+        # tcgen05 instructions exist only in the arch-specific "a" targets.
+        options=f"--enable-assertions --gpu-arch=sm_{arch[0]}{arch[1]}a",
+    )
 
 
 __all__ = ["Sm100GroupedBlockScaledGemmKernel"]

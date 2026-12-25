@@ -574,10 +574,12 @@ def benchmark_scaled_grouped_mm(
                 )
 
             setattr(sgmm_mod, select_name, _select_override)
+            sgmm_mod._select_launch.cache_clear()
             try:
                 return fn()
             finally:
                 setattr(sgmm_mod, select_name, old_select)
+                sgmm_mod._select_launch.cache_clear()
 
         return _call_with_override
 

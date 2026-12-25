@@ -4,7 +4,7 @@ from typing import cast, NamedTuple
 
 import torch
 from torch import Tensor
-from torch._native.instrumentation import instrumented_cutedsl_cache
+from torch._meta_registrations import ceil_div, round_up
 from torch._native.utils.capability import device_ok, is_traced, on_current_device
 from torch._native.utils.tensor import const_data_ptr
 from torch.nn.functional import ScalingType, SwizzleType
@@ -18,14 +18,6 @@ from .scaled_grouped_mm_blockscaled_heuristics import (
 
 # CUDA's limit for the y and z grid dimensions.
 _MAX_GRID_DIM_YZ = 65535
-
-
-def _ceil_div(a: int, b: int) -> int:
-    return (a + b - 1) // b
-
-
-def _round_up(a: int, b: int) -> int:
-    return _ceil_div(a, b) * b
 
 
 class _BlockScaledFormat(NamedTuple):
@@ -114,127 +106,10 @@ def _output_size_stride(
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     # Same layout as ATen's compute_grouped_gemm_output_size_stride for bf16.
     M, N = mat_a.size(0), mat_b.size(-1)
-    N_padded = _round_up(N, 8)
+    N_padded = round_up(N, 8)
     if mat_b.dim() == 2:
-        return (ngroups, M, N), (M * N_padded, N_padded, 1)
-    return (M, N), (N_padded, 1)
-
-
-@instrumented_cutedsl_cache("aten::_scaled_grouped_mm_v2")
-def _compile_scaled_grouped_mm_blockscaled(
-    uniform_mn_groups: bool,
-    mma_tile_mn: tuple[int, int],
-    cluster_shape_mn: tuple[int, int],
-    transpose_ab: bool,
-    ab_dtype: torch.dtype,
-    scale_ab_dtype: torch.dtype,
-    scale_ab_vec_size: int,
-    arch: tuple[int, int],
-):
-    import cutlass
-    import cutlass.cute as cute
-    from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
-
-    from torch._native.cutedsl.dtypes import torch2cute
-    from torch._native.cutedsl.launch import compile_kernel, fake_compact, sym
-
-    from .scaled_grouped_mm_blockscaled_kernel import Sm100GroupedBlockScaledGemmKernel
-
-    # The compiled function checks these constraints at call time, natively:
-    # shared sizes, unit strides (layout), divisibility (16-byte rows and sizes,
-    # as ATen requires) and 16-byte data alignment.
-    cute_ab_dtype = torch2cute[ab_dtype]
-    cute_scale_ab_dtype = torch2cute[scale_ab_dtype]
-    c_dtype = torch2cute[torch.bfloat16]
-    ab_16_bytes = 128 // cute_ab_dtype.width
-    m = sym()
-    n = sym(16)
-    k = sym(32)
-    g = sym()
-
-    fake_a = make_fake_tensor(
-        cute_ab_dtype, (m, k, 1), stride=(sym(ab_16_bytes), 1, 0), assumed_align=16
-    )
-    if uniform_mn_groups:
-        b_shape, b_stride = (n, k, 1), (sym(ab_16_bytes), 1, 0)
-    else:
-        b_shape, b_stride = (n, k, g), (sym(ab_16_bytes), 1, sym(ab_16_bytes))
-    fake_b = make_fake_tensor(cute_ab_dtype, b_shape, stride=b_stride, assumed_align=16)
-    c_stride_0 = sym(128 // c_dtype.width)
-    if transpose_ab:
-        # In transpose mode, C is passed as (N, M, 1) with transpose strides.
-        fake_c = make_fake_tensor(
-            c_dtype, (n, m, 1), stride=(1, c_stride_0, 0), assumed_align=16
-        )
-    else:
-        fake_c = make_fake_tensor(
-            c_dtype, (m, n, 1), stride=(c_stride_0, 1, 0), assumed_align=16
-        )
-    fake_scale_a = make_fake_tensor(
-        cute_scale_ab_dtype,
-        (sym(), sym(), 1),
-        stride=(sym(), sym(), 0),
-        assumed_align=16,
-    )
-    fake_scale_b = make_fake_tensor(
-        cute_scale_ab_dtype,
-        (sym() if uniform_mn_groups else g, sym(), 1),
-        stride=(sym(), sym(), 0),
-        assumed_align=16,
-    )
-
-    fake_problem = fake_compact(cutlass.Int32, (g, 4), stride_order=(1, 0))
-    fake_total_clusters = fake_compact(cutlass.Int32, (1,))
-    fake_tensormap = fake_compact(
-        cutlass.Int64,
-        (
-            g,
-            Sm100GroupedBlockScaledGemmKernel.num_tensormaps,
-            Sm100GroupedBlockScaledGemmKernel.bytes_per_tensormap // 8,
-        ),
-        stride_order=(2, 1, 0),
-    )
-    fake_offs = fake_compact(cutlass.Int32, (g,))
-    fake_group_offsets = fake_compact(cutlass.Int32, (g, 2), stride_order=(1, 0))
-
-    grouped_gemm = Sm100GroupedBlockScaledGemmKernel(
-        sf_vec_size=scale_ab_vec_size,
-        mma_tiler_mn=mma_tile_mn,
-        cluster_shape_mn=cluster_shape_mn,
-        transpose_ab=transpose_ab,
-        uniform_mn_groups=uniform_mn_groups,
-    )
-
-    group_count = 0
-    estimate_total_num_clusters = cutlass.Int32(1)
-    sf_act_rows = cutlass.Int32(1)
-    dims_mnk = tuple(cute.sym_int(32) for _ in range(3))
-    base_ptrs = tuple(cute.sym_int(64) for _ in range(7))
-    strides = tuple(
-        tuple(cute.sym_int(64) for _ in range(rank)) for rank in (2, 3, 2, 3, 2, 2, 2)
-    )
-    return compile_kernel(
-        grouped_gemm,
-        fake_a,
-        fake_b,
-        fake_c,
-        fake_scale_a,
-        fake_scale_b,
-        group_count,
-        fake_problem,
-        estimate_total_num_clusters,
-        fake_total_clusters,
-        fake_tensormap,
-        fake_offs,
-        fake_group_offsets,
-        sf_act_rows,
-        dims_mnk,
-        base_ptrs,
-        strides,
-        make_fake_stream(),
-        # tcgen05 instructions exist only in the arch-specific "a" targets.
-        options=f"--enable-assertions --gpu-arch=sm_{arch[0]}{arch[1]}a",
-    )
+        return (ngroups, M, N), (max(M, 1) * max(N_padded, 1), max(N_padded, 1), 1)
+    return (M, N), (max(N_padded, 1), 1)
 
 
 def _with_l_dim(t: Tensor) -> Tensor:
@@ -267,15 +142,15 @@ def _select_launch(
     )
     if b_is_2d:
         rows, cols = (N, M) if config.transpose_ab else (M, N)
-        clusters_m = _ceil_div(rows, cluster_tile_m)
-        clusters_n = _ceil_div(cols, cluster_tile_n)
+        clusters_m = ceil_div(rows, cluster_tile_m)
+        clusters_n = ceil_div(cols, cluster_tile_n)
         return config, (clusters_m * cluster_m, clusters_n * cluster_n, ngroups)
 
     # Upper bound over the group splits of M, as offs is on the device.
     m_tile, n_tile = cluster_tile_m, cluster_tile_n
     if config.transpose_ab:
         m_tile, n_tile = cluster_tile_n, cluster_tile_m
-    num_clusters = (_ceil_div(M, m_tile) + ngroups - 1) * _ceil_div(N, n_tile)
+    num_clusters = (ceil_div(M, m_tile) + ngroups - 1) * ceil_div(N, n_tile)
     return config, (cluster_m, cluster_n, num_clusters)
 
 
@@ -319,6 +194,10 @@ def scaled_grouped_mm_blockscaled(
     from torch._native.cutedsl.hw_caps import caps
     from torch._native.cutedsl.launch import read_only, stream
 
+    from .scaled_grouped_mm_blockscaled_kernel import (
+        _compile_scaled_grouped_mm_blockscaled,
+    )
+
     b_is_2d = mat_b.dim() == 2
     fmt = _validated_blockscaled_format(mat_a, scale_a)
 
@@ -331,10 +210,6 @@ def scaled_grouped_mm_blockscaled(
     scale_b0 = scale_b[0]
     global_scale_ptrs = (0, 0)
     if fmt.name == "nvfp4":
-        if any(scale[1].numel() not in (1, ngroups) for scale in (scale_a, scale_b)):
-            raise ValueError(
-                "NVFP4 global scales must have one element or offs.numel() elements"
-            )
         global_scale_a = scale_a[1].reshape(-1).expand(ngroups).contiguous()
         global_scale_b = scale_b[1].reshape(-1).expand(ngroups).contiguous()
         global_scale_ptrs = (
@@ -368,7 +243,7 @@ def scaled_grouped_mm_blockscaled(
         ngroups, device
     )
 
-    scale_cols = _round_up(logical_k_a // fmt.scale_ab_vec_size, 4)
+    scale_cols = round_up(logical_k_a // fmt.scale_ab_vec_size, 4)
     # Whole 128-row blocks only: the scale layout rounds rows up to them.
     sf_act_rows = scale_a0.numel() // scale_cols // 128 * 128
 
@@ -529,13 +404,16 @@ def _should_use_cutedsl_scaled_grouped_mm_blockscaled(
         return False
     if scales[0].size(0) < mat_a.size(0):
         return False
+    global_scales = (*scale_a[1:], *scale_b[1:])
+    if any(scale.numel() not in (1, offs.size(0)) for scale in global_scales):
+        return False
     if mat_b.dim() == 2:
         if scales[1].size(0) < mat_b.size(-1):
             return False
     else:
         logical_k = mat_a.size(-1) * fmt.logical_vals_per_elem
-        scale_cols = _round_up(logical_k // fmt.scale_ab_vec_size, 4)
-        scale_b_shape = (offs.size(0), scale_cols * _round_up(mat_b.size(-1), 128))
+        scale_cols = round_up(logical_k // fmt.scale_ab_vec_size, 4)
+        scale_b_shape = (offs.size(0), scale_cols * round_up(mat_b.size(-1), 128))
         if mat_b.size(0) != offs.size(0) or tuple(scales[1].shape) != scale_b_shape:
             return False
     # The kernel assumes packed layouts, and ATen's MSLK path rejects others.

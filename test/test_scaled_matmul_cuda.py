@@ -4243,6 +4243,9 @@ scaled_grouped_mm(
         with self._assert_runs_cutedsl():
             out = _mxfp8_scaled_grouped_mm(*make_inputs(G, M, N, 512, device))
         self.assertEqual(out.shape, (G, M, N) if layout == "2d_2d" else (M, N))
+        # ATen's strides, which treat empty dimensions as 1.
+        strides = (max(M, 1) * max(N, 1), max(N, 1), 1)
+        self.assertEqual(out.stride(), strides if layout == "2d_2d" else strides[1:])
 
     @skipIfNoCuteDSLScaledGroupedMM
     @parametrize("empty", ["M", "N", "K"])
@@ -4298,17 +4301,30 @@ scaled_grouped_mm(
         self.assertEqual(out, expected)
 
     @skipIfNoCuteDSLScaledGroupedMM
-    @parametrize("layout,G,M,N,grid", [
-        ("2d_3d", 1024, 32768, 4096, (2, 1, 24560)),
-        ("2d_3d", 1024, 32768, 16384, (2, 1, 98240)),
-        ("2d_2d", 1, 144, 2**24 - 256, (2, 65535, 1)),
-        ("2d_2d", 1, 144, 2**24, (2, 65536, 1)),
+    @parametrize("layout,G,M,N,fits", [
+        ("2d_3d", 1024, 32768, 4096, True),
+        ("2d_3d", 1024, 32768, 16384, False),
+        ("2d_2d", 1, 144, 2**24 - 256, True),
+        ("2d_2d", 1, 144, 2**24, False),
     ])
-    def test_scaled_grouped_mm_mx_launch_grid(self, layout, G, M, N, grid, device):
-        # The condition declines grids over CUDA's limit of 65535 in y and z.
+    def test_scaled_grouped_mm_mx_launch_grid(self, layout, G, M, N, fits, device):
         module = importlib.import_module("torch._native.ops.scaled_grouped_mm.scaled_grouped_mm_blockscaled")
         fmt = module._BLOCKSCALED_FORMATS["mxfp8"]
-        self.assertEqual(module._select_launch(fmt, M, N, 128, G, layout == "2d_2d")[1], grid)
+        _, grid = module._select_launch(fmt, M, N, 128, G, layout == "2d_2d")
+        self.assertEqual(max(grid[1:]) <= module._MAX_GRID_DIM_YZ, fits)
+
+    @skipIfNoCuteDSLScaledGroupedMM
+    @parametrize("layout", ["2d_2d", "2d_3d"])
+    def test_scaled_grouped_mm_mx_declines_large_grid(self, layout, device):
+        # A lower limit stands in for inputs too large to allocate here.
+        module = importlib.import_module("torch._native.ops.scaled_grouped_mm.scaled_grouped_mm_blockscaled")
+        make_inputs = _zero_mxfp8_2d_2d_inputs if layout == "2d_2d" else _zero_mxfp8_2d_3d_inputs
+        xq, wq, xs, ws, offs = make_inputs(1, 256, 1024, 256, device)
+        recipe, swizzle = [ScalingType.BlockWise1x32.value], [SwizzleType.SWIZZLE_32_4_4.value]
+        args = (xq, wq.transpose(-2, -1), [xs], recipe, swizzle, [ws], recipe, swizzle, offs, None, None, (), False)
+        self.assertTrue(module._should_use_cutedsl_scaled_grouped_mm_blockscaled(*args))
+        with unittest.mock.patch.object(module, "_MAX_GRID_DIM_YZ", 0):
+            self.assertFalse(module._should_use_cutedsl_scaled_grouped_mm_blockscaled(*args))
 
     @skipIfNoCuteDSLScaledGroupedMM
     @parametrize("shared", ["a", "b"])
