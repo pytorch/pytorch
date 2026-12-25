@@ -457,5 +457,87 @@ class DDP_TP_Test(InductorTestCase):
         #     self.assertEqual(p1.grad, p2.grad)
 
 
+class DDPFusionKeyTest(InductorTestCase):
+    """Regression tests for #210155.
+
+    _fuse_ddp_communication grouped all_reduce blocks only by collective
+    config, so sum+max (or different process groups) silently fused under
+    the last block's reduce_op/group. Blocks may only fuse when op,
+    reduce_op, group, dtype and config all match.
+    """
+
+    def _build_graph(self, ops):
+        from torch import fx
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.passes.shape_prop import TensorMetadata
+
+        graph = fx.Graph()
+        outs = []
+        tm = TensorMetadata(
+            shape=torch.Size([2]),
+            dtype=torch.float32,
+            requires_grad=False,
+            stride=(1,),
+            memory_format=None,
+            is_quantized=False,
+            qparams={},
+        )
+        with FakeTensorMode() as fake_mode:
+            fake_tensor = torch.empty(2)
+        self._fake_mode = fake_mode
+        for name, reduce_op, group in ops:
+            inp = graph.placeholder(name)
+            div = graph.call_function(torch.ops.aten.div.Tensor, (inp, 2))
+            ar = graph.call_function(
+                torch.ops._c10d_functional.all_reduce.default,
+                (div, reduce_op, group),
+            )
+            ar.kwargs = {"config": None}
+            wait = graph.call_function(
+                torch.ops._c10d_functional.wait_tensor.default, (ar,)
+            )
+            outs.append(wait)
+            for node in (inp, div, ar, wait):
+                node.meta["tensor_meta"] = tm
+                node.meta["val"] = fake_tensor
+        graph.output(tuple(outs))
+        return graph
+
+    def _fused_ops(self, ops, fuse_fn):
+        from torch._inductor.virtualized import V
+
+        graph = self._build_graph(ops)
+        with V.set_fake_mode(self._fake_mode):
+            fuse_fn(graph, 25)
+        return [
+            (node.args[1], node.args[2])
+            for node in graph.nodes
+            if "all_reduce" in str(node.target)
+        ]
+
+    def test_no_fusion_across_reduce_op_or_group(self):
+        from torch._inductor.fx_passes.ddp_fusion import (
+            fuse_ddp_with_coalesced_op,
+            fuse_ddp_with_concat_op,
+        )
+
+        if not dist.is_initialized():
+            dist.init_process_group(backend="fake", rank=0, world_size=2)
+            self.addCleanup(dist.destroy_process_group)
+        for fuse_fn in (fuse_ddp_with_concat_op, fuse_ddp_with_coalesced_op):
+            self.assertEqual(
+                sorted(self._fused_ops([("x", "sum", "0"), ("y", "max", "0")], fuse_fn)),
+                [("max", "0"), ("sum", "0")],
+            )
+            self.assertEqual(
+                sorted(self._fused_ops([("x", "sum", "0"), ("y", "sum", "1")], fuse_fn)),
+                [("sum", "0"), ("sum", "1")],
+            )
+            self.assertEqual(
+                self._fused_ops([("x", "sum", "0"), ("y", "sum", "0")], fuse_fn),
+                [("sum", "0")],
+            )
+
+
 if __name__ == "__main__":
     run_tests()
