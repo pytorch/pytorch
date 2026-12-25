@@ -1736,10 +1736,11 @@ Tensor masked_softmax_cuda(const Tensor& input_, const Tensor& mask_, const std:
   // Persistent softmax is only supported when all of the conditions are held:
   //     1) softmax_elements <= 1024
   //     2) softmax_elements * input.element_size() <= 4096
-  //     3) mask.is_contiguous()
+  //     3) input.is_contiguous() && mask.is_contiguous()
   //     4) dim == input.dim() - 1
   // Otherwise, we fallback to vanilla softmax (where we do not support transformer_mask since converting the mask is expensive)
-  if (softmax_elements > 1024 || softmax_elements * input.element_size() > 4096 || !mask.is_contiguous() || dim < input.dim()-1) {
+  if (softmax_elements > 1024 || softmax_elements * input.element_size() > 4096 ||
+      !input.is_contiguous() || !mask.is_contiguous() || dim < input.dim()-1) {
     if (is_BxT_mask) {
       mask = mask.view({mask_.size(0), 1, 1, mask_.size(1)}).expand(input.sizes());
     }

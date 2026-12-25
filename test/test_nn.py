@@ -11368,6 +11368,25 @@ class TestNNDeviceType(NNTestCase):
                     exact_dtype=True
                 )
 
+    @onlyNativeDeviceTypes
+    @skipMPS
+    def test_masked_softmax_noncontiguous(self, device):
+        x = torch.randn(2, 4, 5, 5, device=device).transpose(-1, -2)
+        self.assertFalse(x.is_contiguous())
+        for mask_type in (0, 1, 2):
+            if mask_type == 0:
+                mask = torch.zeros(5, 5, dtype=torch.bool, device=device)
+                expanded = mask.view(1, 1, 5, 5).expand_as(x)
+            elif mask_type == 1:
+                mask = torch.zeros(2, 5, dtype=torch.bool, device=device)
+                expanded = mask.view(2, 1, 1, 5).expand_as(x)
+            else:
+                mask = torch.zeros(x.shape, dtype=torch.bool, device=device)
+                expanded = mask
+            mask[..., 0] = True
+            expected = torch.softmax(x.masked_fill(expanded, float("-inf")), dim=-1)
+            self.assertEqual(torch._masked_softmax(x, mask, 3, mask_type), expected)
+
     @dtypes(torch.bfloat16, torch.half)
     @precisionOverride({torch.bfloat16: 2e-2, torch.half: 3e-3})
     def test_masked_softmax_lowp(self, dtype):
