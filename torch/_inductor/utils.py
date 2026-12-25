@@ -3571,7 +3571,7 @@ def _use_cutlass_for_op(op_name: str) -> bool:
 _IntLike: TypeAlias = int | sympy.Expr
 
 
-# Not cached: for a dynamic K this installs a guard on the current graph.
+# Not cached: the result depends on the hints, the config and V.graph.
 def use_decompose_k_choice(
     m: _IntLike, n: _IntLike, k: _IntLike, threshold_multiple: int = 1
 ) -> bool:
@@ -3591,11 +3591,17 @@ def use_decompose_k_choice(
         or not get_k_splits(m, n, k)
     ):
         return False
-    if sizevars.statically_known_true(large_k):
+    if not isinstance(k, sympy.Expr) or k.is_number:
+        return sizevars.statically_known_true(large_k)
+    divisible = any(
+        sizevars.statically_known_multiple_of(k, s) for s in get_k_splits(m, n, k)
+    )
+    # A dynamic K with a dividing split that is already known to clear the
+    # threshold needs no guard and no leftover MM.
+    if divisible and sizevars.statically_known_true(large_k):
         return True
-    # An opt-in backed dynamic K is decided on the hints, like other max-autotune
-    # choices: decomposeK is correct for any K, and a per-mm threshold guard
-    # recompiled the graph each time K crossed one mm's threshold.
+    # The opt-in checks also apply to a statically large K without a dividing
+    # split, which needs decomposeK's leftover MM.
     aten_bmm = "ATEN" in (
         b.strip().upper() for b in config.triton.decompose_k_bmm_backends.split(",")
     )
@@ -3603,19 +3609,26 @@ def use_decompose_k_choice(
         not config.triton.decompose_k_dynamic_k
         or not aten_bmm
         or threshold_multiple != 1
-        or not isinstance(k, sympy.Expr)
-        or k.is_number
         or has_free_unbacked_symbols(large_k)
+        # A declared range is skipped so the leftover path's K guard can't narrow it.
         or has_strict_constraint((m, n, k))
     ):
         return False
-    divisible = any(
-        sizevars.statically_known_multiple_of(k, s) for s in get_k_splits(m, n, k)
-    )
-    if not divisible:
-        return False
+    # Decided on the hints, like other max-autotune choices: decomposeK is correct
+    # for any K, and a per-mm threshold guard recompiled the graph each time K
+    # crossed one mm's threshold.
     m_hint, n_hint, k_hint = (sizevars.optimization_hint(x) for x in (m, n, k))
-    return k_hint >= decompose_k_threshold * max(m_hint, n_hint)
+    if k_hint < decompose_k_threshold * max(m_hint, n_hint):
+        return False
+    if divisible:
+        return True
+    # Without a dividing split, decomposeK runs the leftover K rows as an extra
+    # MM, which only beat mm on B200 from M * N * K ~ 2**33.
+    if m_hint * n_hint * k_hint < 2**33:
+        return False
+    # The leftover MM takes k_split to 2 * k_split - 1 rows, so K needs at least
+    # 2 * k_split; this guard depends only on K, so mms sharing K agree on it.
+    return sizevars.guard_or_false(sympy.Ge(k, 2 * max(get_k_splits(m, n, k))))
 
 
 @functools.cache
