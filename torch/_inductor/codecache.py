@@ -96,6 +96,7 @@ from torch._inductor.cpp_builder import (
     CppTorchDeviceOptions,
     get_compiler_version_info,
     get_cpp_compiler,
+    get_fbcode_sleef_pic_archive,
     get_ld_and_objcopy,
     get_name_and_dir_from_output_file_path,
     normalize_path_separator,
@@ -3005,32 +3006,54 @@ class CpuTritonKernelCache:
     def set(
         cls,
         key: str,
-        kernel_bytes: bytes,
-        launcher_bytes: bytes,
+        kernel_bytes: bytes | None,
+        launcher_bytes: bytes | None,
         kernel_symbol: str,
         signature: dict[str, Any],
         def_args: list[str],
         kernel_config: dict[str, Any],
         inductor_meta: dict[str, Any],
         num_cpu_threads: int = 1,
+        kernel_asm: str | None = None,
+        constant_names: list[str] | None = None,
     ) -> None:
-        out_dir = split_aot_inductor_output_path(config.aot_inductor.output_path)[0]
-        _, kernel_so_path = write(
-            kernel_bytes, "so", hash_type="code", specified_dir=out_dir
-        )
-        _, launcher_so_path = write(
-            launcher_bytes, "so", hash_type="code", specified_dir=out_dir
-        )
         cls.cache[key] = {
-            "kernel_so_path": kernel_so_path,
-            "launcher_so_path": launcher_so_path,
+            "kernel_bytes": kernel_bytes,
+            "launcher_bytes": launcher_bytes,
+            "kernel_so_path": None,
+            "launcher_so_path": None,
+            "kernel_asm": kernel_asm,
             "kernel_symbol": kernel_symbol,
             "signature": signature,
+            "constant_names": list(constant_names) if constant_names else [],
             "num_cpu_threads": num_cpu_threads,
             "def_args": def_args,
             "config": kernel_config,
             "inductor_meta": inductor_meta,
         }
+
+    @classmethod
+    def ensure_so_paths(cls, key: str) -> tuple[str, str]:
+        """Materialize sidecar `.so` files on disk for dynamic `dlopen` mode."""
+        info = cls.cache.get(key)
+        if info is None:
+            raise KeyError(f"CpuTritonKernelCache missing key '{key}'")
+        if info["kernel_so_path"] is None or info["launcher_so_path"] is None:
+            kernel_bytes = info.get("kernel_bytes")
+            launcher_bytes = info.get("launcher_bytes")
+            if kernel_bytes is None or launcher_bytes is None:
+                raise RuntimeError(
+                    f"Dynamic CPU Triton AOTI requires kernel and launcher `.so` "
+                    f"bytes for '{key}'."
+                )
+            out_dir = split_aot_inductor_output_path(config.aot_inductor.output_path)[0]
+            _, info["kernel_so_path"] = write(
+                kernel_bytes, "so", hash_type="code", specified_dir=out_dir
+            )
+            _, info["launcher_so_path"] = write(
+                launcher_bytes, "so", hash_type="code", specified_dir=out_dir
+            )
+        return info["kernel_so_path"], info["launcher_so_path"]
 
     @classmethod
     def get(cls, key: str) -> dict[str, Any] | None:
@@ -3939,12 +3962,96 @@ end
                                 )
                             )
 
+            cpu_triton_kernels_o: list[str] = []
+            cpu_triton_needs_sleef = False
+            cpu_triton_needs_mvec = False
+            embedded_cpu_triton: dict[str, tuple[str, str, str]] = {}
+            for wrapper_code_obj in (
+                V.graph.wrapper_code,
+                V.graph.const_module.wrapper_code if V.graph.const_module else None,
+            ):
+                if wrapper_code_obj is not None:
+                    embedded_cpu_triton.update(
+                        getattr(wrapper_code_obj, "_embedded_cpu_triton_kernels", {})
+                    )
+            if (
+                device_type == "cpu"
+                and embedded_cpu_triton
+                and not config.aot_inductor.package_cpp_only
+            ):
+                _, objcopy = get_ld_and_objcopy(use_relative_path)
+                asm_build_options = CppTorchDeviceOptions(
+                    device_type=device_type,
+                    aot_mode=graph.aot_mode,
+                    compile_only=True,
+                    use_relative_path=use_relative_path,
+                )
+                for kname, kernel in embedded_cpu_triton.items():
+                    unique_sym, orig_sym, kernel_asm = kernel
+                    if "Sleef_" in kernel_asm:
+                        cpu_triton_needs_sleef = True
+                    if "_ZGV" in kernel_asm:
+                        cpu_triton_needs_mvec = True
+                    asm_path = Path(specified_sub_dir) / f"{kname}.s"
+                    asm_path.write_text(kernel_asm)
+                    asm_builder = CppBuilder(
+                        name=kname,
+                        sources=str(asm_path),
+                        output_dir=str(specified_sub_dir),
+                        BuildOption=asm_build_options,
+                    )
+                    asm_o = asm_builder.get_target_file_path()
+                    asm_builder.build()
+                    if orig_sym != unique_sym:
+                        subprocess.run(
+                            [
+                                objcopy,
+                                "--redefine-sym",
+                                f"{orig_sym}={unique_sym}",
+                                asm_o,
+                            ],
+                            capture_output=True,
+                            text=True,
+                            check=True,
+                        )
+                    os.remove(asm_path)
+                    cpu_triton_kernels_o.append(asm_o)
+
             output_name, output_dir = get_name_and_dir_from_output_file_path(output_so)
+            cpu_triton_link_flags: list[str] = []
+            if cpu_triton_kernels_o:
+                if cpu_triton_needs_sleef:
+                    sleef_pic_a = get_fbcode_sleef_pic_archive()
+                    if sleef_pic_a is None:
+                        raise RuntimeError(
+                            "Embedded CPU Triton kernel references Sleef_* symbols "
+                            "but no static PIC SLEEF archive (libsleef_pic.a) is available."
+                        )
+                    # Link after all .o inputs (extra_flags lands in passthrough_args
+                    # after sources) and hide Sleef* symbols to avoid ODR clashes.
+                    cpu_triton_link_flags.extend(
+                        [
+                            sleef_pic_a,
+                            f"-Wl,--exclude-libs,{os.path.basename(sleef_pic_a)}",
+                        ]
+                    )
+                if (
+                    cpu_triton_needs_mvec
+                    and sys.platform == "linux"
+                    and platform.machine() == "x86_64"
+                ):
+                    # Scope --as-needed to -lmvec only so later libraries (e.g.
+                    # libtorch or custom-op libs with static initializers) are unaffected.
+                    cpu_triton_link_flags.extend(
+                        ["-Wl,--push-state,--as-needed", "-lmvec", "-Wl,--pop-state"]
+                    )
+
             so_build_options = CppTorchDeviceOptions(
                 vec_isa=picked_vec_isa,
                 device_type=device_type,
                 aot_mode=graph.aot_mode,
                 use_relative_path=use_relative_path,
+                extra_flags=cpu_triton_link_flags,
             )
 
             if gpu_kernels_o and device_type == "xpu":
@@ -3967,7 +4074,14 @@ end
                     ],
                 )
 
-            obj_srcs = [wrapper_o, kernel_o, consts_o, *gpu_kernels_o, *cubins_o]
+            obj_srcs = [
+                wrapper_o,
+                kernel_o,
+                consts_o,
+                *gpu_kernels_o,
+                *cubins_o,
+                *cpu_triton_kernels_o,
+            ]
             so_builder = CppBuilder(
                 name=output_name,
                 sources=obj_srcs,
@@ -3988,6 +4102,7 @@ end
                     consts_o,
                     *gpu_kernels_o,
                     *cubins_o,
+                    *cpu_triton_kernels_o,
                 ]
                 abicompat_so_build_options = CppTorchDeviceOptions(
                     vec_isa=picked_vec_isa,
@@ -3995,6 +4110,7 @@ end
                     aot_mode=graph.aot_mode,
                     use_relative_path=use_relative_path,
                     cpp_stdlib="libc++",
+                    extra_flags=cpu_triton_link_flags,
                 )
                 abicompat_so_builder = CppBuilder(
                     name=f"{output_name}_abicompat",
