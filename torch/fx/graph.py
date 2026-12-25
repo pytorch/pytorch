@@ -1387,6 +1387,11 @@ class _FindNodesLookupTable:
     def remove(self, node: Node) -> None:
         self.table[self._key(node)].pop(node)
 
+    def move_to_end(self, node: Node) -> None:
+        nodes = self.table[self._key(node)]
+        if node in nodes:
+            nodes[node] = nodes.pop(node)
+
     # TODO: should return list[Node], see _node_list.__iter__ comment
     def find_nodes(self, *, op: str, target: Target | None = None) -> list[Any]:
         if op == "call_function":
