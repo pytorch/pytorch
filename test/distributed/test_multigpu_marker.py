@@ -4,11 +4,12 @@
 Tests the collection-time GPU requirement resolver and MultiGpuMinFilterPlugin
 used by --multigpu-min-gpus.
 
-The requirement comes only from decorator stamps (including through
-__wrapped__). Class world_size is not a GPU requirement: on a 4-GPU runner a
-literal 4 is indistinguishable from capacity-scaled NUM_DEVICES/DEVICE_COUNT
-values that still run on 2 GPUs. distributed_4gpu relies on decorator stamps:
---multigpu-min-gpus 3 keeps tests that declare >= 3 GPUs and drops the rest.
+The requirement comes only from decorator stamps on the test or its class
+(including through __wrapped__). Class world_size is not a GPU requirement: on
+a 4-GPU runner a literal 4 is indistinguishable from capacity-scaled
+NUM_DEVICES/DEVICE_COUNT values that still run on 2 GPUs. distributed_4gpu
+relies on decorator stamps: --multigpu-min-gpus 3 keeps tests that declare
+>= 3 GPUs and drops the rest.
 
 TestSkippedReason covers the `_skipped_reason` stamps that let launchers skip
 before spawning ranks.
@@ -139,6 +140,48 @@ class TestMultiGpuMarker(TestCase):
         scaled.cls = Scaled
         self.assertEqual(_resolve_gpu_requirement(scaled), 0)
         self.assertEqual(calls, [])
+
+    def test_class_decorator_requirement(self):
+        @skip_if_lt_x_gpu(3)
+        class Needs3:
+            def test_plain(self):
+                pass
+
+            @skip_if_lt_x_gpu(4)
+            def test_needs4(self):
+                pass
+
+        plain = _fake_item(Needs3.test_plain)
+        plain.cls = Needs3
+        self.assertEqual(_resolve_gpu_requirement(plain), 3)
+
+        needs4 = _fake_item(Needs3.test_needs4)
+        needs4.cls = Needs3
+        self.assertEqual(_resolve_gpu_requirement(needs4), 4)
+
+    def test_real_fault_tolerance_classes(self):
+        from distributed.test_c10d_fault_tolerance import (
+            GlooFaultToleranceTest,
+            Nccl2FaultToleranceTest,
+            Nccl2ShrinkGrowFaultToleranceTest,
+        )
+
+        for cls, expected in (
+            (Nccl2FaultToleranceTest, 3),
+            (Nccl2ShrinkGrowFaultToleranceTest, 3),
+            (GlooFaultToleranceTest, 0),
+        ):
+            item = _fake_item(cls.test_reconfigure_basic)
+            item.cls = cls
+            self.assertEqual(_resolve_gpu_requirement(item), expected, cls.__name__)
+
+    def test_real_checkpoint_world_size_4(self):
+        from distributed.checkpoint.test_checkpoint import TestDistributedFailure
+
+        for name in ("test_dummy_reader_works", "test_dummy_writer_works"):
+            item = _fake_item(getattr(TestDistributedFailure, name))
+            item.cls = TestDistributedFailure
+            self.assertEqual(_resolve_gpu_requirement(item), 4, name)
 
     def test_skip_unless_torch_gpu_stamps_floor_not_capacity(self):
         from torch.testing._internal.distributed._tensor import common_dtensor

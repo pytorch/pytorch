@@ -17,11 +17,13 @@ if not dist.is_available():
 
 import torch.distributed.distributed_c10d as c10d
 from torch._C._distributed_c10d import HookOpName, NanCheckHook, WorkResult
-from torch.testing._internal.common_distributed import MultiProcessTestCase
+from torch.testing._internal.common_distributed import (
+    MultiProcessTestCase,
+    skip_if_lt_x_gpu,
+)
 from torch.testing._internal.common_utils import (
     get_cycles_per_ms,
     run_tests,
-    TEST_CUDA,
     TEST_WITH_ROCM,
     TestCase,
 )
@@ -666,10 +668,7 @@ def _make_fault_tolerance_test_class(backend):
         f"{backend.name} backend is not available",
     )(FaultToleranceTest)
     if backend.device_type == "cuda":
-        cls = unittest.skipIf(
-            not TEST_CUDA or torch.cuda.device_count() < 3,
-            "fault tolerance CUDA tests require at least 3 GPUs",
-        )(cls)
+        cls = skip_if_lt_x_gpu(3)(cls)
     if backend.name == "nccl2" and TEST_WITH_ROCM and dist.is_nccl_available():
         cls = unittest.skipIf(
             torch.cuda.nccl.version() < (2, 30, 7),

@@ -28,6 +28,7 @@ if not dist.is_available():
 from torch.testing._internal.common_distributed import (
     DistributedTestBase,
     MultiThreadedTestCase,
+    skip_if_lt_x_gpu,
     TEST_SKIPS,
 )
 from torch.testing._internal.common_utils import (
@@ -720,6 +721,7 @@ class TestDistributedBackendCollectivesWithWorldSize4(
         return 4
 
     @with_comms()
+    @skip_if_lt_x_gpu(4)
     def test_permute_tensor_with_sub_group(self, device):
         exit_if_lt_x_accelerators(self.world_size)
         mesh_dim_names = ["dp", "tp"]

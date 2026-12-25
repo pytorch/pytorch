@@ -246,7 +246,7 @@ class TestDistributedFailure(ShardedTensorTestBase):
         )
 
     @with_comms(init_rpc=False, backend=backend)
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu(4)
     @requires_accelerator_dist_backend()
     def test_dummy_writer_works(self) -> None:
         state_dict = {
@@ -258,7 +258,7 @@ class TestDistributedFailure(ShardedTensorTestBase):
         save_state_dict(state_dict, FaultyStorageWriter({}))
 
     @with_comms(init_rpc=False, backend=backend)
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu(4)
     @requires_accelerator_dist_backend()
     def test_dummy_reader_works(self) -> None:
         state_dict = {
