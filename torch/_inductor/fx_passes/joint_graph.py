@@ -1292,8 +1292,8 @@ def scatter_upon_const_tensor_extra_check(m: Match) -> bool:
     selector = m.kwargs["selector"]
     selector_ft = selector.meta["val"]
 
-    # Tensor-src rewrites are GPU-only: on CPU, the gather's bounds check breaks
-    # inner-loop vectorization.
+    # TODO: allow CPU. The rewrite matches eager there and fused losses get faster, but
+    # an unfused one gets slower; it needs its own benchmarks and tests.
     if is_tensor_src and not is_gpu(selector_ft.device.type):
         return False
 
@@ -1322,8 +1322,8 @@ def scatter_upon_const_tensor_extra_check(m: Match) -> bool:
         if not statically_known_true(sym_eq(src_ft.shape, selector_ft.shape)):
             return False
 
-    # Reject one-sided dynamic/static dims before guard_or_false so a rejected
-    # multi-dim match leaves no shape guard behind (and avoids pinning mark_dynamic).
+    # Reject dims that are dynamic on one side only before guard_or_false: its guard
+    # would pin them, which raises under mark_dynamic. Two dynamic sizes still guard.
     for idx, select_sz, full_sz in zip(
         itertools.count(), selector_ft.shape, full_shape
     ):
@@ -1372,12 +1372,14 @@ def scatter_upon_const_tensor(
         view_shape[dim] = length
         positions = torch.arange(length, device=selector.device, dtype=torch.int64)
         positions = positions.view(*view_shape)
-        background = torch.full(
-            (), background_val, dtype=out_dtype, device=selector.device
+        # scalar_tensor rounds the fill to out_dtype, like eager's full. A 0-D full
+        # would add bf16 0.1 as 0.1, not as 0.10009765625.
+        background = torch.scalar_tensor(
+            background_val, dtype=out_dtype, device=selector.device
         )
 
         if op is aten.scatter.value:
-            value = torch.full((), val, dtype=out_dtype, device=selector.device)
+            value = torch.scalar_tensor(val, dtype=out_dtype, device=selector.device)
             return torch.where(selector.expand(shape) == positions, value, background)
 
         # Gathering selector from positions returns the same values while keeping

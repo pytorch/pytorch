@@ -334,6 +334,23 @@ class TestScatterOpt(TestCase):
             self.assertEqual(torch.compile(f_src)(idx, src), f_src(idx, src))
             self.check_metric()
 
+        # 0.1 is not a bf16 or fp16 value: eager rounds the fill, then adds.
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(case="fill_rounding", dtype=dtype), fresh_cache():
+                torch._dynamo.reset()
+                metrics.reset()
+
+                def f_rounded_fill(idx, src):
+                    fill = torch.full((64, 128), 0.1, dtype=dtype)
+                    return fill.scatter_add(-1, idx, src)
+
+                lowp_src = src.to(dtype)
+                actual = torch.compile(f_rounded_fill)(idx, lowp_src)
+
+                expected = f_rounded_fill(idx, lowp_src)
+                self.assertEqual(actual, expected, atol=0, rtol=0)
+                self.check_metric()
+
         with self.subTest(case="scatter_src_wider_src_not_matched"), fresh_cache():
             torch._dynamo.reset()
             metrics.reset()
@@ -595,7 +612,8 @@ class TestScatterOpt(TestCase):
     def test_scatter_value_keeps_dtype_precision(self):
         for dtype, bg_val, sc_val in (
             (torch.float64, 0.1, 0.3),
-            (torch.int64, (1 << 40) + 1, 5),
+            # A float value: fp32 can't hold the fill.
+            (torch.int64, (1 << 40) + 1, 5.0),
         ):
             with self.subTest(dtype=dtype), fresh_cache():
                 torch._dynamo.reset()
