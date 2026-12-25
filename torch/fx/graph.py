@@ -1387,6 +1387,11 @@ class _FindNodesLookupTable:
     def remove(self, node: Node) -> None:
         self.table[self._key(node)].pop(node)
 
+    def move_to_end(self, node: Node) -> None:
+        nodes = self.table[self._key(node)]
+        if node in nodes:
+            nodes[node] = nodes.pop(node)
+
     # TODO: should return list[Node], see _node_list.__iter__ comment
     def find_nodes(self, *, op: str, target: Target | None = None) -> list[Any]:
         if op == "call_function":
@@ -2761,7 +2766,7 @@ class Graph:
         # the removed node.
         removed_nodes = set()
         for node in reversed(self.nodes):
-            if not has_side_effect(node) and len(node.users) == 0:
+            if len(node.users) == 0 and not has_side_effect(node):
                 self.erase_node(node)
                 removed_nodes.add(node.name)
 
