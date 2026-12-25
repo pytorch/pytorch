@@ -4559,6 +4559,38 @@ def forward(self, primals_1):
     return (as_strided_scatter, add_1)""",
         )
 
+    def test_synthetic_base_output_view_of_merged_input(self):
+        # Two interleaved slices of one tensor are merged into a synthetic
+        # base. The output is a view of the slice that is not mutated, so it
+        # must be regenerated from the synthetic base with that slice's own
+        # stride and offset, not by replaying only the output's view chain.
+        def f_2d(a, b):
+            a.mul_(2)
+            return b.t()
+
+        def f_1d(a, b):
+            a.mul_(2)
+            return b[:6]
+
+        def inp_2d(req_grad):
+            base = torch.arange(48.0).reshape(4, 12).requires_grad_(req_grad)
+            x = base.clone()
+            return [base], [x[:, 0::2], x[:, 1::2]]
+
+        def inp_1d(req_grad):
+            base = torch.arange(12.0).requires_grad_(req_grad)
+            x = base.clone()
+            return [base], [x[0::2], x[1::2]]
+
+        # f_2d used to fail with a shape mismatch after replaying the view
+        # chain, and f_1d used to return the wrong elements.
+        for f, inp in ((f_2d, inp_2d), (f_1d, inp_1d)):
+            for req_grad in (False, True):
+                with self.subTest(f=f.__name__, req_grad=req_grad):
+                    self.verify_aot_autograd(
+                        f, partial(inp, req_grad=req_grad), test_mutation=True
+                    )
+
     def test_input_mutation_aliases_other_input_no_grad(self):
         def f(a, b):
             with torch.no_grad():
