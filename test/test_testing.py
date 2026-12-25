@@ -2212,6 +2212,40 @@ class TestAssertCloseQuantized(TestCase):
             fn()
 
 
+class TestInstantiateDeviceTypeTests(TestCase):
+    def test_instantiate_device_type_should_return_default_scope(self):
+
+        class TestFoo(TestCase):
+            def test_dummy(self, device):
+                self.assertTrue(True)
+
+        scope = dict(locals())
+        instantiate_device_type_tests(TestFoo, "TestFoo", scope)
+        self.assertIn("TestFooCPU", scope)
+        self.assertNotIn("TestFooXPU", scope)
+        self.assertNotIn("TestFooMPS", scope)
+        self.assertTrue(hasattr(scope["TestFooCPU"], "test_dummy_cpu"))
+
+    def test_instantiate_device_type_with_only_for_device_should_automatic_enabled(self):
+
+        class TestFoo(TestCase):
+            def test_dummy(self, device):
+                self.assertTrue(True)
+
+        scope = dict(locals())
+        instantiate_device_type_tests(TestFoo, scope, only_for=("cpu", "xpu", "mps"))
+        self.assertIn("TestFooCPU", scope)
+        self.assertIn("TestFooXPU", scope)
+        self.assertIn("TestFooMPS", scope)
+        self.assertTrue(hasattr(scope["TestFooCPU"], "test_dummy_cpu"))
+        self.assertTrue(hasattr(scope["TestFooXPU"], "test_dummy_xpu"))
+        self.assertTrue(hasattr(scope["TestFooMPS"], "test_dummy_mps"))
+
+        allowed_scope = dict(locals())
+        instantiate_device_type_tests(TestFoo, allowed_scope, only_for=("cpu", "xpu", "mps"), allow_xpu=True, allow_mps=True)
+        self.assertEqual(set(allowed_scope.keys()), set(scope.keys()))
+
+
 class TestMakeTensor(TestCase):
     supported_dtypes = dtypes(
         torch.bool,
