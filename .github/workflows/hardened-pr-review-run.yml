@@ -367,6 +367,11 @@ jobs:
           if [ "$API_HEAD_REPO" = "$REPO" ]; then IS_FORK=false; else IS_FORK=true; fi
           echo "base_sha=$API_BASE" >> "$GITHUB_OUTPUT"
           echo "is_fork=$IS_FORK" >> "$GITHUB_OUTPUT"
+          # Checked in jq, since $(...) would strip a trailing newline before
+          # bash saw it; `route` holds PR_REVIEW_SANDBOX_AUTHORS to the same
+          # pattern. \z, not $, which also matches before a trailing newline.
+          PR_AUTHOR=$(jq -r '(.user.login? | strings | select(test("\\A[A-Za-z0-9-]+(\\[bot\\])?\\z"))) // ""' <<<"$PR_JSON")
+          echo "author=$PR_AUTHOR" >> "$GITHUB_OUTPUT"
 
           # THE MERGE BASE IS RESOLVED HERE, BY THE API, AND NOWHERE ELSE.
           # The review wants the three-dot diff, so it needs the fork point of
@@ -441,16 +446,21 @@ jobs:
           echo "fresh=true" >> "$GITHUB_OUTPUT"
 
       # The sandbox canary. PR_REVIEW_SANDBOX_PERCENT (a repository variable,
-      # 0 when unset) is the share of PRs `review_sandbox` reviews instead of
-      # `review`; setting it to 0 rolls back. The bucket is a hash of the PR
-      # number, so a PR keeps its route across pushes and two of its reviews
-      # stay comparable. A value that is not a whole number from 0 to 100
-      # routes everything hosted.
+      # 0 when unset) is the share of unlisted authors' PRs `review_sandbox`
+      # reviews instead of `review`. The bucket is a hash of the PR number, so a PR keeps its
+      # route across pushes and two of its reviews stay comparable. A value
+      # that is not a whole number from 0 to 100 counts as 0, with a warning.
+      # PR_REVIEW_SANDBOX_AUTHORS, a JSON list of logins, sends those authors'
+      # PRs to the sandbox whatever the percentage; any other value is ignored
+      # with a warning. Rolling back means setting the percentage to 0 AND
+      # clearing the list.
       - name: Choose the review's runner
         id: route
         if: steps.freshness.outputs.eligible == 'true' && steps.freshness.outputs.fresh == 'true' && steps.freshness.outputs.too_large != 'true'
         env:
           PERCENT: ${{ vars.PR_REVIEW_SANDBOX_PERCENT }}
+          AUTHORS: ${{ vars.PR_REVIEW_SANDBOX_AUTHORS }}
+          PR_AUTHOR: ${{ steps.freshness.outputs.author }}
           PR_NUMBER: ${{ steps.coords.outputs.pr_number }}
         run: |
           set -euo pipefail
@@ -461,7 +471,21 @@ jobs:
               ROUTE=sandbox
             fi
           elif [ -n "$PERCENT" ]; then
-            echo "::warning::PR_REVIEW_SANDBOX_PERCENT is not a whole number from 0 to 100; reviewing hosted"
+            echo "::warning::PR_REVIEW_SANDBOX_PERCENT is not a whole number from 0 to 100; ignoring it"
+          fi
+          if [ -n "$AUTHORS" ]; then
+            # --argjson takes one JSON document where stdin would take several,
+            # but jq 1.6 still splits on a raw \x1e, so control characters other
+            # than whitespace are refused first; no list of logins holds one.
+            NONSPACE=${AUTHORS//[$'\t\n\r']/}
+            if [[ ! "$NONSPACE" =~ [[:cntrl:]] ]] && OPTED=$(jq -nr --arg a "$PR_AUTHOR" --argjson l "$AUTHORS" '$l |
+                   if type == "array" and all(.[]; type == "string" and test("\\A[A-Za-z0-9-]+(\\[bot\\])?\\z"))
+                   then $a != "" and any(.[]; ascii_downcase == ($a | ascii_downcase))
+                   else error("not a list of logins") end' 2>/dev/null); then
+              if [ "$OPTED" = "true" ]; then ROUTE=sandbox; fi
+            else
+              echo "::warning::PR_REVIEW_SANDBOX_AUTHORS is not a JSON list of logins; ignoring it"
+            fi
           fi
           echo "route=$ROUTE" >> "$GITHUB_OUTPUT"
 
@@ -1409,7 +1433,7 @@ jobs:
       needs.prepare.outputs.route == 'sandbox'
     # A meta-prod cluster with the sandbox deployed. There is no failover between
     # clusters: if this one's dispatcher is down, its PRs' reviews fail until
-    # the percent is set to 0 or the variable moves the canary to another
+    # the canary is rolled back (see `route`) or the variable moves it to another
     # (meta-prod-aws-ue2, meta-prod-aws-uw2).
     # The label lint.yml's jobs use; this job only fetches, diffs and waits.
     runs-on:
