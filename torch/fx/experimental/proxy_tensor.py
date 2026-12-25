@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import contextvars
 import functools
-import importlib
 import inspect
 import logging
 import math
@@ -78,7 +77,6 @@ from torch._subclasses.functional_tensor import FunctionalTensor
 from torch._subclasses.meta_utils import is_sparse_any
 from torch.cuda.graph_annotations import mark_kernels
 from torch.fx import GraphModule, Proxy, Tracer
-from torch.fx._symbolic_trace import _orig_module_call, _orig_module_getattr
 from torch.fx.experimental.dynamic_spec import (
     _coerce_to_shapes_spec,
     IntVar,
@@ -1782,23 +1780,6 @@ class PythonKeyTracer(Tracer):
         self, attr: str, attr_val: object, parameter_proxy_cache: dict[str, Proxy]
     ) -> object:
         return attr_val
-
-    def _needs_module_patches(self) -> bool:
-        # Assigning to nn.Module.__call__ makes CPython update every nn.Module
-        # subclass, and each GraphModule instance has its own. The two methods above
-        # don't need the patches, unless something else relies on them: an override,
-        # the scan of the called module's globals, or an enclosing trace, whose
-        # patches they hide.
-        return (
-            getattr(self.call_module, "__func__", None)
-            is not PythonKeyTracer.call_module
-            or getattr(self.getattr, "__func__", None) is not PythonKeyTracer.getattr
-            or bool(self._autowrap_function_ids)
-            or self.wrap_aliases
-            or hasattr(importlib, "is_lazy_import")
-            or Module.__call__ is not _orig_module_call
-            or Module.__getattr__ is not _orig_module_getattr
-        )
 
     def create_arg(self, a: object) -> fx.node.Node:
         # The checks below don't apply to these types; see _create_arg_common.
