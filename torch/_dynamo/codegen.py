@@ -101,6 +101,8 @@ def _needs_runtime_reconstruction(
         # Folding a tuple of frozen keys would capture the first call's objects.
         elif members and vt.source is not None and vt.source in members:
             found = True
+        elif output.frozendict_key_sources and vt in output.frozendict_key_sources:
+            found = True
 
     VariableTracker.visit(check, value, side_effects=output.side_effects)
     return found
@@ -381,8 +383,11 @@ class PyCodegen:
             )
 
         # Dynamo normally prefers codegen from source to account for aliasing.
+        source = value.source
+        if source is None and self.tx.output.frozendict_key_sources:
+            source = self.tx.output.frozendict_key_sources.get(value)
         if (
-            value.source is not None
+            source is not None
             and allow_cache
             and not (
                 value.is_realized() and isinstance(value, LocalGeneratorObjectVariable)
@@ -410,7 +415,7 @@ class PyCodegen:
                 # Unrealized lazy constants have no graph value for export to capture
                 or (isinstance(value, LazyConstantVariable) and not value.is_realized())
             ):
-                return self(value.source)
+                return self(source)
 
         if isinstance(value, ComputedLazyConstantVariable) and (
             not value.is_realized()
