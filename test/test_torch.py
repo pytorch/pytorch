@@ -2415,6 +2415,32 @@ class TestTorchDeviceType(TestCase):
                 for correction, fw, aw in product([0, 1, 2], [None, fweights], [None, aweights]):
                     check(x, correction, fw, aw)
 
+    @dtypes(torch.int, torch.float, torch.cfloat)
+    def test_cov_weighted_single_observation_no_mutation(self, device, dtype):
+        fweights = torch.tensor([2], device=device)
+        aweights = torch.tensor([1.5], device=device)
+        for fw, aw in product([None, fweights], [None, aweights]):
+            base = torch.tensor([[1, 2, 3], [4, 5, 6]], device=device, dtype=dtype)
+            x = base[:, :1]
+            original = base.clone()
+            version = base._version
+            result = torch.cov(x, correction=0, fweights=fw, aweights=aw)
+            self.assertEqual(result, torch.zeros_like(result))
+            self.assertEqual(base, original)
+            self.assertEqual(base._version, version)
+
+    @dtypes(torch.float, torch.double)
+    def test_cov_weighted_single_observation_grad(self, device, dtype):
+        for kwargs in (
+            {"fweights": torch.tensor([2], device=device)},
+            {"aweights": torch.tensor([1.5], device=device, dtype=dtype)},
+        ):
+            x = torch.tensor([[1.0], [2.0]], device=device, dtype=dtype, requires_grad=True)
+            result = torch.cov(x, correction=0, **kwargs)
+            self.assertEqual(result, torch.zeros_like(result))
+            result.sum().backward()
+            self.assertEqual(x.grad, torch.zeros_like(x))
+
     @skipIfNoSciPy
     @dtypes(*floating_types_and(torch.half, torch.bfloat16))
     def test_uniform_kstest(self, device, dtype):
