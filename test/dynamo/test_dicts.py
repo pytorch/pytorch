@@ -2160,6 +2160,97 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(fn_del(b, x), x + 2)
         self.assertEqual(cnts.frame_count, 2)
 
+    def test_dunder_dict_writes_do_not_guard_on_key_set(self):
+        # Writes through obj.__dict__ are replayed one key at a time, so
+        # other keys on the input should not cause a recompile.
+        class Foo:
+            pass
+
+        cnts = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnts, fullgraph=True)
+        def fn_set(obj, x):
+            obj.__dict__["k"] = 1
+            return x + 1
+
+        @torch.compile(backend=cnts, fullgraph=True)
+        def fn_update(obj, x):
+            obj.__dict__.update({"k": 2})
+            return x + 1
+
+        x = torch.zeros(1)
+        for fn, expected in ((fn_set, 1), (fn_update, 2)):
+            cnts.clear()
+            a, b = Foo(), Foo()
+            b.other = 0
+            self.assertEqual(fn(a, x), x + 1)
+            self.assertEqual(fn(b, x), x + 1)
+            self.assertEqual(cnts.frame_count, 1)
+            self.assertEqual(a.k, expected)
+            self.assertEqual(b.k, expected)
+            self.assertEqual(b.other, 0)
+
+    def test_dunder_dict_del_and_setdefault_guard_on_key(self):
+        # del and setdefault act on whether the key is there, so they
+        # recompile when that changes, and only then.
+        class Foo:
+            pass
+
+        cnts = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnts, fullgraph=True)
+        def fn_setdefault(obj, x):
+            return x + obj.__dict__.setdefault("k", 5)
+
+        x = torch.zeros(1)
+        a, b, c = Foo(), Foo(), Foo()
+        b.other = 0
+        c.k = 7
+        self.assertEqual(fn_setdefault(a, x), x + 5)
+        self.assertEqual(fn_setdefault(b, x), x + 5)
+        self.assertEqual(cnts.frame_count, 1)
+        self.assertEqual(fn_setdefault(c, x), x + 7)
+        self.assertEqual(cnts.frame_count, 2)
+        self.assertEqual((a.k, b.k, c.k), (5, 5, 7))
+
+        @torch.compile(backend=cnts, fullgraph=True)
+        def fn_del(obj, x):
+            del obj.__dict__["k"]
+            return x + 1
+
+        cnts.clear()
+        a, b = Foo(), Foo()
+        a.k = 1
+        b.k = 1
+        b.other = 0
+        self.assertEqual(fn_del(a, x), x + 1)
+        self.assertEqual(fn_del(b, x), x + 1)
+        self.assertEqual(cnts.frame_count, 1)
+        self.assertNotIn("k", vars(a))
+        self.assertNotIn("k", vars(b))
+        self.assertEqual(b.other, 0)
+
+    def test_dunder_dict_contains_on_assume_constant_result(self):
+        # An object from assume_constant_result has a constant source, which
+        # cannot carry a guard.
+        class Foo:
+            def __init__(self):
+                self.k = 1
+
+        foo = Foo()
+
+        @torch._dynamo.assume_constant_result
+        def get_foo():
+            return foo
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x):
+            obj = get_foo()
+            return x + 1 if "k" in obj.__dict__ else x
+
+        x = torch.zeros(1)
+        self.assertEqual(fn(x), x + 1)
+
     def test_len_dunder_dict_after_delete(self):
         # After deleting an attribute during tracing, len(obj.__dict__) must
         # reflect the deletion. The bug: SideEffectsProxyDict.__len__ returned

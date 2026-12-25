@@ -685,7 +685,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         #   DICT_NOT_CONTAINS guard because our guard are represented via trees.
         #   Be conservative and add DICT_KEYS_MATCH guard.
 
-        if not self.source:
+        if not self.source or is_constant_source(self.source):
             return
 
         if tx.output.side_effects.is_modified(self):
@@ -2490,9 +2490,74 @@ class DunderDictVariable(ConstDictVariable):
             source=None,
         )
 
+    # Writes through __dict__ are replayed one key at a time by side effects,
+    # so they do not depend on the input's full key set. While one runs,
+    # skip DICT_KEYS_MATCH; reads (len, iteration, keys) still install it.
+    _in_write = False
+
+    def install_dict_keys_match_guard(
+        self, *, recompile_hint: str | None = None
+    ) -> None:
+        if self._in_write:
+            return
+        super().install_dict_keys_match_guard(recompile_hint=recompile_hint)
+
+    def _call_write(
+        self, write: Callable[[], VariableTracker | None]
+    ) -> VariableTracker | None:
+        self._in_write = True
+        try:
+            return write()
+        finally:
+            self._in_write = False
+
+    def _guard_write_key(
+        self, tx: "InstructionTranslatorBase", key: VariableTracker
+    ) -> None:
+        # del and setdefault behave differently when the key is missing, so
+        # guard on whether the input has this key.
+        if key.is_python_constant():
+            self.install_dict_contains_guard(tx, HashableTracker(key))
+
+    def mp_ass_subscript_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        key: VariableTracker,
+        value: VariableTracker | None,
+    ) -> VariableTracker:
+        if value is None:
+            self._guard_write_key(tx, key)
+        result = self._call_write(
+            lambda: super(DunderDictVariable, self).mp_ass_subscript_impl(
+                tx, key, value
+            )
+        )
+        assert result is not None
+        return result
+
+    def dunder_dict_update(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        return self._call_write(lambda: self.dict_update(tx, args, kwargs))
+
+    def dunder_dict_setdefault(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        if args:
+            self._guard_write_key(tx, args[0])
+        return self._call_write(lambda: self.dict_setdefault(tx, args, kwargs))
+
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/dictobject.c#L5252-L5273
     tp_methods = {
         "copy": Method(dict_copy),
+        "update": Method(dunder_dict_update),
+        "setdefault": Method(dunder_dict_setdefault),
     }
 
     def install_dict_contains_guard(
