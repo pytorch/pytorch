@@ -4383,9 +4383,6 @@ class TestBlackwellBMMTemplate(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
-    @mock.patch(
-        "torch._inductor.kernel.bmm._output_feeds_reduction", new=lambda *_, **__: True
-    )
     def test_tuned_baddbmm_blackwell_bmm_beta_zero_ignores_nonfinite_bias(self):
         alpha = 2
         bsz, m, k, n = 4, 256, 256, 128
@@ -4417,9 +4414,6 @@ class TestBlackwellBMMTemplate(TestCase):
         "Need Blackwell with device-side TMA support in Triton",
     )
     @parametrize("sliced", (True, False))
-    @mock.patch(
-        "torch._inductor.kernel.bmm._output_feeds_reduction", new=lambda *_, **__: True
-    )
     def test_tuned_baddbmm_blackwell_bmm_bias_aliases_operand(self, sliced: bool):
         # One kernel arg cannot carry both A's host descriptor and the bias pointer.
         # Unsliced, the bias is the same node as A, which needs N == K.
@@ -4587,8 +4581,8 @@ class TestBlackwellBMMTemplate(TestCase):
         self.assertEqual(actual, fn(x, w1, w2, b), atol=0, rtol=0)
 
     def test_bmm_output_feeds_reduction(self):
-        """tuned_bmm/tuned_baddbmm offer the Blackwell WS BMM template only for a
-        bmm whose output reaches a fusable reduction through views and pointwise."""
+        """tuned_bmm offers the Blackwell WS BMM template only for a bmm whose
+        output reaches a fusable reduction through views and pointwise."""
         from torch._inductor.kernel.bmm import _output_feeds_reduction
         from torch.fx.experimental.proxy_tensor import make_fx
 

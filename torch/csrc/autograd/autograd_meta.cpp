@@ -271,8 +271,9 @@ void AutogradMeta::set_fw_grad(
 const Variable& AutogradMeta::fw_grad(
     uint64_t level,
     const at::TensorBase& self) const {
-  // TLS that disables forward AD.
-  if (!c10::AutogradState::get_tls_state().get_fw_grad_mode()) {
+  // With no active level, skip the metadata lock and the view's base lookup.
+  if (!ForwardADLevel::has_any_level() ||
+      !c10::AutogradState::get_tls_state().get_fw_grad_mode()) {
     return ForwardGrad::undef_grad();
   }
 
