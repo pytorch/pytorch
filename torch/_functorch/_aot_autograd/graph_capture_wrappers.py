@@ -1339,9 +1339,68 @@ def aot_dispatch_subclass(
     # directly on the joint, but this would hurt compile time (adding yet another pass through the joint).
     subclass_meta = SubclassMeta()
 
+    def _unwrap_fw_outs(
+        wrapped_fw_outs: list[FxValue],
+        wrapped_fw_descs: list[AOTOutput],
+        *,
+        record_counts: bool,
+    ) -> tuple[list[FxValue], list[AOTOutput]]:
+        if not record_counts:
+            return unwrap_tensor_subclasses(
+                wrapped_fw_outs, wrapped_fw_descs, append_symints=True
+            )
+        # Inside aot_dispatch_subclass, handle_effect_tokens_fn wraps outside
+        # while create_functionalized_fn (+ RNG wrapper) wraps inside, so outer
+        # forward outputs are [mutated_inputs, user_outputs, intermediate_bases,
+        # rng_offset]. Unwrap each slice once to record exact traced inner counts.
+        n_mut = meta.num_mutated_inp_runtime_indices
+        n_out = meta.num_outputs
+        n_ib = meta.num_intermediate_bases
+        n_rng = meta.num_outputs_rng_offset if meta.is_rng_op_functionalized else 0
+        if len(wrapped_fw_outs) != n_mut + n_out + n_ib + n_rng or len(
+            wrapped_fw_descs
+        ) != len(wrapped_fw_outs):
+            return unwrap_tensor_subclasses(
+                wrapped_fw_outs, wrapped_fw_descs, append_symints=True
+            )
+        s_out = n_mut
+        s_ib = s_out + n_out
+        s_rng = s_ib + n_ib
+        mut_v, mut_d = unwrap_tensor_subclasses(
+            list(wrapped_fw_outs[:s_out]),
+            wrapped_fw_descs[:s_out],
+            append_symints=True,
+        )
+        out_v, out_d = unwrap_tensor_subclasses(
+            list(wrapped_fw_outs[s_out:s_ib]),
+            wrapped_fw_descs[s_out:s_ib],
+            append_symints=True,
+        )
+        ib_v, ib_d = unwrap_tensor_subclasses(
+            list(wrapped_fw_outs[s_ib:s_rng]),
+            wrapped_fw_descs[s_ib:s_rng],
+            append_symints=True,
+        )
+        rng_v, rng_d = unwrap_tensor_subclasses(
+            list(wrapped_fw_outs[s_rng:]),
+            wrapped_fw_descs[s_rng:],
+            append_symints=True,
+        )
+        subclass_meta.inner_fw_raw_return_counts = (len(mut_v), len(out_v), len(ib_v))
+        return (
+            mut_v + out_v + ib_v + rng_v,
+            mut_d + out_d + ib_d + rng_d,
+        )
+
     # NB: doesn't take descs, this is going from the NEW flat_args to the
     # subclasses, we don't need to do bookkeeping here
-    def inner_fn(fn: Callable[..., Any], args: Any, *, use_trace_joint: bool) -> Any:
+    def inner_fn(
+        fn: Callable[..., Any],
+        args: Any,
+        *,
+        use_trace_joint: bool,
+        record_fw_counts: bool = False,
+    ) -> Any:
         # Step 1: wrap tensor inputs into subclasses if necessary
         all_args = wrap_tensor_subclasses_maybe_joint(
             args, is_joint_structure=use_trace_joint, meta=meta
@@ -1364,10 +1423,10 @@ def aot_dispatch_subclass(
 
             # Add extra symints as outputs to the forward/backward graphs
             # ignore nested ints here
-            forward_outs, forward_outs_descs = unwrap_tensor_subclasses(
+            forward_outs, forward_outs_descs = _unwrap_fw_outs(
                 wrapped_outs[0],
                 wrapped_outs_descs[0],
-                append_symints=True,
+                record_counts=record_fw_counts,
             )
             # ignore nested ints here
             backward_outs, backward_outs_descs = unwrap_tensor_subclasses(
@@ -1381,8 +1440,8 @@ def aot_dispatch_subclass(
             )
 
         # Step 3: Unwrap any subclass outputs back into dense tensors
-        return unwrap_tensor_subclasses(
-            wrapped_outs, wrapped_outs_descs, append_symints=True
+        return _unwrap_fw_outs(
+            wrapped_outs, wrapped_outs_descs, record_counts=record_fw_counts
         )
 
     def joint_fn(
@@ -1392,19 +1451,29 @@ def aot_dispatch_subclass(
     ]:
         with maybe_enable_thunkify():
             return inner_fn(
-                flat_fn_maybe_joint, (primals, tangents), use_trace_joint=True
+                flat_fn_maybe_joint,
+                (primals, tangents),
+                use_trace_joint=True,
+                record_fw_counts=True,
             )
 
     def fw_fn(*primals: FxValue) -> tuple[list[FxValue], list[AOTOutput]]:
         with maybe_enable_thunkify():
-            return inner_fn(flat_fn_maybe_joint, primals, use_trace_joint=False)
+            return inner_fn(
+                flat_fn_maybe_joint,
+                primals,
+                use_trace_joint=False,
+                record_fw_counts=True,
+            )
 
     def metadata_fn(*primals: FxValue) -> tuple[list[FxValue], list[AOTOutput]]:
         @simple_wraps(fw_only)
         def inner_fw_only(*args: Any) -> Any:
             return call_and_expect_output_descs(fw_only, args)
 
-        return inner_fn(inner_fw_only, primals, use_trace_joint=False)
+        return inner_fn(
+            inner_fw_only, primals, use_trace_joint=False, record_fw_counts=False
+        )
 
     if is_joint_structure:
         primals_wrapped: list[FxValue] = typing.cast(list[FxValue], args[0])
