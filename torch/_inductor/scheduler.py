@@ -8951,6 +8951,34 @@ class Scheduler:
 
             deferred_ms: dict[frozenset[str], float] = {}
 
+            def benchmark_epilogue_tma_plans(
+                choice: torch._inductor.select_algorithm.TritonTemplateCaller,
+            ) -> tuple[ir.ChoiceCaller, float]:
+                """The faster of choice's all-TMA and no-TMA extra-output variants, with
+                its fused time (choice and inf if both fail)."""
+                best: tuple[ir.ChoiceCaller, float] = (choice, float("inf"))
+                template = multi_node
+                if not isinstance(template, ir.MultiTemplateBuffer) or device is None:
+                    raise AssertionError("expected a multi-template on a device")
+                for plan in ("plain", "all"):
+                    variant = choice.with_epilogue_tma_plan(plan)
+                    try:
+                        with template.swap_as_triton_caller(variant):
+                            future, mod = self.compile_kernel(
+                                node_list_fused, hint_override=variant.hint_override
+                            )
+                            if future is not None:
+                                future.result()
+                            ms, _ = self.benchmark_codegened_module(mod, device)
+                    except Exception as e:
+                        fusion_log.debug(
+                            "Exception in %s epilogue TMA plan: %s", plan, e
+                        )
+                        continue
+                    if ms < best[1]:
+                        best = (variant, ms)
+                return best
+
             def deferred_epilogue_ms(tile: tuple[int, int, int] | None) -> float:
                 # Epilogue nodes reading reduction partials run after the
                 # wrapper finishes them, as separate kernels.
@@ -9040,6 +9068,19 @@ class Scheduler:
                                 # pyrefly: ignore [bad-argument-type]
                                 device,
                             )
+                            if (
+                                ms_fused == float("inf")
+                                and reduction_epilogue
+                                and consumer_fusion
+                                and isinstance(
+                                    choice,
+                                    torch._inductor.select_algorithm.TritonTemplateCaller,
+                                )
+                                and choice.epilogue_tma
+                            ):
+                                # Keeping only the extra outputs that fit on TMA can
+                                # spill registers where all or none of them doesn't.
+                                choice, ms_fused = benchmark_epilogue_tma_plans(choice)
                             if consumer_fusion and isinstance(
                                 choice, TritonTemplateCallerBase
                             ):
