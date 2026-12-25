@@ -18,7 +18,7 @@ import threading
 import time
 import traceback
 from collections import defaultdict
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager, nullcontext
 from typing import Any
 
@@ -68,12 +68,35 @@ from .autograd_cache import (
     should_use_remote_autograd_cache,
 )
 from .codegen import aggregate_runtime_wrapper_sources
-from .descriptors import AOTInput, AOTOutput, ForwardTokenAOTInput, PlainAOTOutput
+from .descriptors import (
+    AOTInput,
+    AOTOutput,
+    DummyAOTOutput,
+    ForwardTokenAOTInput,
+    ForwardTokenAOTOutput,
+    InputMutationAOTOutput,
+    IntermediateBaseAOTOutput,
+    MetadataMutationAOTOutput,
+    PhiloxUpdatedForwardOffsetAOTOutput,
+    PlainAOTOutput,
+    SavedForBackwardsAOTOutput,
+    SavedForBackwardsNoVcCheckAOTOutput,
+    SubclassGetAttrAOTOutput,
+    SubclassSizeAOTOutput,
+    SubclassStrideAOTOutput,
+)
 from .graph_capture import aot_dispatch_autograd_graph, aot_dispatch_base_graph
 from .input_output_analysis import (
     _storage_overlap_partition,
     _use_storage_overlap_partition_guard,
     storage_overlap_partition_guard,
+)
+from .layouts import (
+    BwOut,
+    compiled_bw_in_layout,
+    compiled_bw_out_layout,
+    compiled_fw_out_layout,
+    FwOut,
 )
 from .logging_utils import get_aot_graph_name, track_graph_compiling
 from .runtime_wrappers import (
@@ -108,10 +131,7 @@ from .schemas import (
     ViewAndMutationMeta,
 )
 from .streams import _SYNC_OPS, get_stream
-from .subclass_utils import (
-    compute_inner_input_info_from_subclass_meta,
-    compute_inner_mutated_inp_indices_from_subclass_meta,
-)
+from .subclass_utils import compute_inner_input_info_from_subclass_meta
 from .utils import (
     _get_inner_meta,
     _is_primal,
@@ -840,6 +860,8 @@ def collect_bw_donated_buffer_idxs(
     fw_module: torch.fx.GraphModule,
     bw_module: torch.fx.GraphModule,
     fw_metadata: ViewAndMutationMeta,
+    maybe_subclass_meta: SubclassMeta | None = None,
+    saved_counts: tuple[int, int, int, int] | None = None,
 ) -> list[int]:
     """
     Collects backward donated buffer indexes from fw_module and bw_module.
@@ -879,8 +901,20 @@ def collect_bw_donated_buffer_idxs(
         for n in bw_outs
     ]
 
-    user_fw_outs = fw_outs[: fw_metadata.num_forward]
-    saved_tensors = fw_outs[fw_metadata.tensors_saved_for_backwards_slice]
+    fw_layout = compiled_fw_out_layout(
+        fw_metadata,
+        maybe_subclass_meta,
+        include_saved=True,
+        saved_counts=saved_counts,
+    )
+    bw_layout = compiled_bw_in_layout(
+        fw_metadata,
+        maybe_subclass_meta,
+        saved_counts=saved_counts,
+    )
+    fw_saved_tensors = fw_layout.saved_tensors()
+    saved_tensors = list(fw_layout.extract(fw_saved_tensors, fw_outs))
+    user_fw_outs = fw_outs[: fw_saved_tensors.start]
 
     fw_donated_buffer = collect_fw_donated_buffer_idxs(
         fw_ins,
@@ -889,9 +923,8 @@ def collect_bw_donated_buffer_idxs(
         saved_tensors,
     )
 
-    if fw_metadata.num_symints_saved_for_bw is None:
-        raise AssertionError("fw_metadata.num_symints_saved_for_bw must not be None")
-    return [fw_metadata.num_symints_saved_for_bw + i for i in fw_donated_buffer]
+    bw_saved_tensors = bw_layout.saved_tensors()
+    return [bw_saved_tensors.index(i) for i in fw_donated_buffer]
 
 
 @dataclasses.dataclass
@@ -1676,6 +1709,29 @@ def _first_use(
     return min(uses, key=order.__getitem__) if uses else None
 
 
+def _scan_saved_for_bw_counts(
+    fw_outs_saved_for_bw: Sequence[Any],
+) -> tuple[int, int, int, int]:
+    """Classify saved-for-backward forward outputs into (vc, no_vc, opaque, symints)."""
+    num_vc = 0
+    num_no_vc = 0
+    num_opaque = 0
+    num_symints = 0
+    for n in fw_outs_saved_for_bw:
+        if isinstance(n, torch.fx.Node):
+            if is_sym_node(n):
+                num_symints += 1
+                continue
+            if is_opaque_node(n):
+                num_opaque += 1
+                continue
+            if n.meta.get("saved_tensor_with_no_vc_check", False):
+                num_no_vc += 1
+                continue
+        num_vc += 1
+    return (num_vc, num_no_vc, num_opaque, num_symints)
+
+
 # Inline Autograd saved_tensors_hooks into the forward and backward graphs:
 # each pack right after the last forward use of its saved tensor's storage,
 # each unpack right before the first backward use of its result.
@@ -1687,9 +1743,10 @@ def maybe_inline_graph_saved_tensors_hooks(
     fw_module: torch.fx.GraphModule,
     bw_module: torch.fx.GraphModule,
     num_inner_fwd_outputs: int,
-    inner_meta: ViewAndMutationMeta,
+    fw_metadata: ViewAndMutationMeta,
     aot_config: AOTConfig,
     static_input_indices: list[int],
+    maybe_subclass_meta: SubclassMeta | None = None,
 ) -> None:
     if torch._dynamo.compiled_autograd.in_compiled_autograd_region:
         return
@@ -1758,28 +1815,21 @@ def maybe_inline_graph_saved_tensors_hooks(
     exclude_set = None
 
     if mode == "donated":
-        # collect_bw_donated_buffer_idxs requires inner_meta to have num_symints_saved_for_bw
-        inner_meta.num_symints_saved_for_bw = len(
-            [n for n in fw_outs_saved_for_bw if is_sym_node(n)]  # type: ignore[arg-type]
-        )
-        # Count tensors with no version counter check (used in tensors_saved_for_backwards_slice)
-        inner_meta.num_tensors_saved_with_no_vc_check = len(
-            [
-                n
-                # pyrefly: ignore [not-iterable]
-                for n in fw_outs_saved_for_bw
-                if isinstance(n, torch.fx.Node)
-                and n.meta.get("saved_tensor_with_no_vc_check", False)
-            ]
-        )
+        saved_counts = _scan_saved_for_bw_counts(fw_outs_saved_for_bw)  # type: ignore[arg-type]
         bw_donated_idxs = collect_bw_donated_buffer_idxs(
             fw_module,
             bw_module,
-            inner_meta,
+            fw_metadata,
+            maybe_subclass_meta=maybe_subclass_meta,
+            saved_counts=saved_counts,
         )
-        fw_donated_idxs = [
-            i - inner_meta.num_symints_saved_for_bw for i in bw_donated_idxs
-        ]
+        bw_layout = compiled_bw_in_layout(
+            fw_metadata,
+            maybe_subclass_meta,
+            saved_counts=saved_counts,
+        )
+        bw_saved_start = bw_layout.saved_tensors().start
+        fw_donated_idxs = [i - bw_saved_start for i in bw_donated_idxs]
         allow_set = {fw_outs_saved_for_bw[i].name for i in fw_donated_idxs}  # type: ignore[union-attr]
     elif mode == "no_static":
         fw_g_inputs = fw_g.find_nodes(op="placeholder")
@@ -2288,20 +2338,17 @@ def _partition_joint_graph_into_fw_bw(
     aot_config: AOTConfig,
     # pyrefly: ignore [implicit-any]
     partition_fn: Callable,
+    maybe_subclass_meta: SubclassMeta | None = None,
 ) -> tuple[torch.fx.GraphModule, torch.fx.GraphModule, int]:
+    if _get_inner_meta(maybe_subclass_meta, fw_metadata) is not inner_meta:
+        raise AssertionError(
+            "inner_meta does not match _get_inner_meta(maybe_subclass_meta, fw_metadata)"
+        )
     # See Note: [Partitioner handling for Subclasses, Part 1]
     # See Note: [Recomputing subclass mutation handling]
-    mutated_inp_runtime_indices = compute_inner_mutated_inp_indices_from_subclass_meta(
-        fw_metadata, inner_meta
-    )
-    num_tokens = len(fw_metadata.tokens)
-    num_inner_fwd_outputs = (
-        len(mutated_inp_runtime_indices)
-        + inner_meta.num_outputs
-        + inner_meta.num_intermediate_bases
-        + inner_meta.num_outputs_rng_offset
-        + num_tokens  # See Note [Side-Effectful Tokens in AOTAutograd]
-    )
+    num_inner_fwd_outputs = compiled_fw_out_layout(
+        fw_metadata, maybe_subclass_meta, include_saved=False
+    ).total
 
     fx_g = run_joint_graph_passes_on_hops(
         fx_g, joint_inputs, aot_config, default_partition_fn=partition_fn
@@ -2394,13 +2441,66 @@ def _maybe_unlift_partitioned_effect_tokens(
     return num_inner_fwd_outputs, joint_inputs
 
 
+_SUBCLASS_OUTPUT_WRAPPERS = (
+    SubclassGetAttrAOTOutput,
+    SubclassSizeAOTOutput,
+    SubclassStrideAOTOutput,
+)
+
+_FW_OUT_EXPECTED_DESCS: dict[FwOut, tuple[type[AOTOutput], ...]] = {
+    FwOut.FW_TOKENS: (ForwardTokenAOTOutput, DummyAOTOutput),
+    FwOut.MUTATED_INPUTS: (InputMutationAOTOutput, DummyAOTOutput),
+    FwOut.USER_OUTPUTS: (PlainAOTOutput, MetadataMutationAOTOutput, DummyAOTOutput),
+    FwOut.INTERMEDIATE_BASES: (IntermediateBaseAOTOutput, DummyAOTOutput),
+    FwOut.RNG_OFFSET: (PhiloxUpdatedForwardOffsetAOTOutput, DummyAOTOutput),
+    FwOut.SAVED_TENSORS_VC: (SavedForBackwardsAOTOutput, DummyAOTOutput),
+    FwOut.SAVED_TENSORS_NO_VC: (SavedForBackwardsNoVcCheckAOTOutput, DummyAOTOutput),
+    FwOut.SAVED_OPAQUE: (SavedForBackwardsAOTOutput, DummyAOTOutput),
+    FwOut.SAVED_SYMINTS: (SavedForBackwardsAOTOutput, DummyAOTOutput),
+}
+
+
+def _debug_validate_fw_output_descriptors(
+    fw_module: torch.fx.GraphModule,
+    fw_metadata: ViewAndMutationMeta,
+    maybe_subclass_meta: SubclassMeta | None,
+) -> None:
+    fw_layout = compiled_fw_out_layout(
+        fw_metadata, maybe_subclass_meta, include_saved=True
+    )
+    output_node = next(reversed(fw_module.graph.find_nodes(op="output")))
+    outputs = output_node.args[0]
+    fw_layout.check_len(outputs)
+    descs = output_node.meta.get("desc")
+    if not isinstance(descs, (list, tuple)) or len(descs) != len(outputs):
+        return
+    for seg in fw_layout.segments:
+        expected = _FW_OUT_EXPECTED_DESCS[seg]
+        for desc in fw_layout.extract(seg, descs):
+            if desc is None:
+                continue
+            unwrapped = desc
+            while isinstance(unwrapped, _SUBCLASS_OUTPUT_WRAPPERS):
+                unwrapped = unwrapped.base
+            if not isinstance(unwrapped, expected):
+                raise AssertionError(
+                    f"Descriptor {desc!r} (unwrapped: {unwrapped!r}) in "
+                    f"FwOut.{seg.name} does not match expected {expected}"
+                )
+
+
 def _categorize_saved_tensors_for_backward(
     fw_module: torch.fx.GraphModule,
     bw_module: torch.fx.GraphModule,
     inner_meta: ViewAndMutationMeta,
     fw_metadata: ViewAndMutationMeta,
     num_inner_fwd_outputs: int,
+    maybe_subclass_meta: SubclassMeta | None = None,
 ) -> tuple[int, int]:
+    if _get_inner_meta(maybe_subclass_meta, fw_metadata) is not inner_meta:
+        raise AssertionError(
+            "inner_meta does not match _get_inner_meta(maybe_subclass_meta, fw_metadata)"
+        )
     fw_outs = next(iter(fw_module.graph.find_nodes(op="output"))).args[0]
     # we only need to bookkeep the symints that are saved for bw, not any symints
     # the user forward might have returned in its own output
@@ -2447,6 +2547,10 @@ def _categorize_saved_tensors_for_backward(
         elif is_opaque_node(node):
             num_opaque_objects_saved_for_bw += 1
         else:
+            # See Note [Activations with no version counter checks in eager]
+            # Count tensors saved with no version counter check (stashed on ctx
+            # rather than via save_for_backward); mutually exclusive with symints
+            # and opaque objects.
             if isinstance(node, torch.fx.Node) and node.meta.get(
                 "saved_tensor_with_no_vc_check", False
             ):
@@ -2497,17 +2601,20 @@ def _categorize_saved_tensors_for_backward(
     inner_meta.saved_tensor_is_graph_input = saved_tensor_is_graph_input
     inner_meta.saved_tensor_inputs_mutated_in_bw = saved_tensor_inputs_mutated_in_bw
 
-    # See Note [Activations with no version counter checks in eager]
-    # Tensors stashed on ctx (e.g., ctx.x = x) rather than via save_for_backward
-    # in an autograd.Function are sorted to the end of saved_values by the partitioner.
     fw_metadata.num_tensors_saved_with_no_vc_check = num_tensors_saved_with_no_vc_check
     inner_meta.num_tensors_saved_with_no_vc_check = num_tensors_saved_with_no_vc_check
+
+    if config.debug_assert:
+        _debug_validate_fw_output_descriptors(
+            fw_module, fw_metadata, maybe_subclass_meta
+        )
 
     if torch._functorch.config.donated_buffer:
         fw_metadata.bw_donated_idxs = collect_bw_donated_buffer_idxs(
             fw_module,
             bw_module,
-            inner_meta,
+            fw_metadata,
+            maybe_subclass_meta=maybe_subclass_meta,
         )
         inner_meta.bw_donated_idxs = fw_metadata.bw_donated_idxs
 
@@ -2570,7 +2677,6 @@ def _categorize_saved_tensors_for_backward(
 def _compute_indices_of_inps_to_detach(
     bw_module: torch.fx.GraphModule,
     maybe_subclass_meta: SubclassMeta | None,
-    inner_meta: ViewAndMutationMeta,
     fw_metadata: ViewAndMutationMeta,
 ) -> list[int]:
     # TODO: we should apply the below "detach inputs if their gradients are statically known to be None"
@@ -2580,7 +2686,8 @@ def _compute_indices_of_inps_to_detach(
     # (a) we need to make sure that we call .detach() on the input subclasses, since autograd sees subclasses.
     # (b) The grad_outputs that we AOT computed in our backward graph are the desugared tensor tensors,
     #     so we need to figure out which subclass fw inputs they map to.
-    if maybe_subclass_meta is not None:
+    bw_out_layout = compiled_bw_out_layout(fw_metadata, maybe_subclass_meta)
+    if bw_out_layout is None:
         return []
 
     indices_of_inps_to_detach: list[int] = []
@@ -2588,28 +2695,7 @@ def _compute_indices_of_inps_to_detach(
     # reversed() since we expect output at end of graph
     bw_output = next(reversed(bw_module.graph.find_nodes(op="output")))
     bw_outs = bw_output.args[0]
-
-    num_backward_tokens = inner_meta.num_backward_tokens
-    expected_bw_outs = (
-        len(fw_metadata.input_info)
-        + inner_meta.num_outputs_rng_offset
-        + num_backward_tokens
-    )
-    if len(bw_outs) != expected_bw_outs:
-        raise AssertionError(
-            f"expected len(bw_outs) == {expected_bw_outs}, got {len(bw_outs)}"
-        )
-
-    bw_outs_no_rng_no_tokens = bw_outs
-    if (inner_meta.num_outputs_rng_offset + num_backward_tokens) > 0:
-        bw_outs_no_rng_no_tokens = bw_outs[
-            : -(inner_meta.num_outputs_rng_offset + num_backward_tokens)
-        ]
-    if len(bw_outs_no_rng_no_tokens) != len(fw_metadata.input_info):
-        raise AssertionError(
-            f"expected len(bw_outs_no_rng_no_tokens) == {len(fw_metadata.input_info)}, "
-            f"got {len(bw_outs_no_rng_no_tokens)}"
-        )
+    bw_outs_no_rng_no_tokens = bw_out_layout.extract(BwOut.GRAD_INPUTS, bw_outs)
 
     for i, bw_out in enumerate(bw_outs_no_rng_no_tokens):
         # If our input experiences a metadata mutation inside the graph (e.g. set_()),
@@ -2658,6 +2744,7 @@ def _aot_stage2a_partition(
                     fw_metadata,
                     aot_config,
                     partition_fn,
+                    maybe_subclass_meta=maybe_subclass_meta,
                 )
             )
             num_inner_fwd_outputs, joint_inputs = (
@@ -2679,9 +2766,10 @@ def _aot_stage2a_partition(
                 fw_module,
                 bw_module,
                 num_inner_fwd_outputs,
-                inner_meta,
+                fw_metadata,
                 aot_config,
                 inner_meta.static_input_indices,
+                maybe_subclass_meta=maybe_subclass_meta,
             )
             num_fw_outs_saved_for_bw, num_symints_saved_for_bw = (
                 _categorize_saved_tensors_for_backward(
@@ -2690,13 +2778,13 @@ def _aot_stage2a_partition(
                     inner_meta,
                     fw_metadata,
                     num_inner_fwd_outputs,
+                    maybe_subclass_meta=maybe_subclass_meta,
                 )
             )
 
         _indices_of_inps_to_detach = _compute_indices_of_inps_to_detach(
             bw_module,
             maybe_subclass_meta,
-            inner_meta,
             fw_metadata,
         )
 
@@ -2756,69 +2844,67 @@ def _aot_stage2b_bw_compile(
         with track_graph_compiling(aot_config, "backward"), torch._C._DisableAutocast():
             placeholder_list = fx_placeholder_vals(bw_module)
 
-            forward_saved_for_backwards_strides = None
-            if fwd_output_strides is not None:
-                inner_meta = _get_inner_meta(maybe_subclass_meta, fw_metadata)
-                forward_saved_for_backwards_strides = fwd_output_strides[
-                    inner_meta.tensors_saved_for_backwards_slice
-                ]
-
             # saved activations can have different stride to eager if
             # the compiler does layout optimization. We should restride the
             # tensor passed in for compiling the backward graph using the
             # saved tensor's stride.
-            for i in range(len(placeholder_list)):
-                ph_arg = placeholder_list[i]
-                if not isinstance(ph_arg, torch.Tensor):
-                    continue
-
-                if forward_saved_for_backwards_strides is None:
-                    continue
-
-                inductor_stride = None
-                # Per all_args calling convention
-                j = i - num_symints_saved_for_bw
-                if 0 <= j < len(forward_saved_for_backwards_strides):
-                    inductor_stride = forward_saved_for_backwards_strides[j]
-                if inductor_stride is None:
-                    continue
-
-                # Inductor can choose a different layout for a saved activation
-                # than the backward graph's placeholder has. This comparison must
-                # not specialize ph_arg's dynamic dims, which is why it is
-                # proof-only: statically_known_true consults the shape env's
-                # replacements and value ranges, and uses hints only to
-                # disprove, so it installs no guard and an incidental match at
-                # the current sizes is not mistaken for equality. A stride
-                # inductor genuinely specialized still compares equal, while
-                # s1 vs align(s1) correctly does not. inductor_stride may be
-                # symbolic, see set_tracing_context_output_strides.
-                stride_different = any(
-                    not statically_known_true(ph_stride == inductor_stride[k])
-                    for k, ph_stride in enumerate(ph_arg.stride())
+            # Guard on truthiness (not `is not None`): TracingContext.report_output_strides()
+            # yields [] on non-Inductor backends.
+            if fwd_output_strides:
+                inner_fw_layout = compiled_fw_out_layout(
+                    fw_metadata, maybe_subclass_meta, include_saved=True
                 )
+                inner_bw_layout = compiled_bw_in_layout(
+                    fw_metadata, maybe_subclass_meta
+                )
+                saved_strides = inner_fw_layout.extract(
+                    inner_fw_layout.saved_tensors(), fwd_output_strides
+                )
+                for i, inductor_stride in zip(
+                    inner_bw_layout.saved_tensors().indices(), saved_strides
+                ):
+                    ph_arg = placeholder_list[i]
+                    if not isinstance(ph_arg, torch.Tensor) or inductor_stride is None:
+                        continue
 
-                if stride_different:
-                    # Note that here we use the stride inductor chose to restride
-                    # a FakeTensor. Under dynamic shapes that stride can be
-                    # symbolic, since config.pad_dynamic_shapes lets inductor pad
-                    # a symbolically-shaped buffer. It has to stay symbolic here:
-                    # resolving it against the current hint bakes that constant
-                    # into the backward graph and breaks every later call whose
-                    # dynamic size differs.
-                    #
-                    # A solution that decide stride order based on inductor's
-                    # stride and then apply that stride order to
-                    # the FakeTensor does not work smoothly since some
-                    # tensor's layout is not 'dense'. E.g. mixnet_l has a
-                    # tensor with size [8, 64, 112, 112] and strides
-                    # (2408448, 1, 21504, 192). The solution mentioned will
-                    # decide a stride of (802816, 1, 7168, 64) for this
-                    # tensor which is wrong.
+                    # Inductor can choose a different layout for a saved activation
+                    # than the backward graph's placeholder has. This comparison must
+                    # not specialize ph_arg's dynamic dims, which is why it is
+                    # proof-only: statically_known_true consults the shape env's
+                    # replacements and value ranges, and uses hints only to
+                    # disprove, so it installs no guard and an incidental match at
+                    # the current sizes is not mistaken for equality. A stride
+                    # inductor genuinely specialized still compares equal, while
+                    # s1 vs align(s1) correctly does not. inductor_stride may be
+                    # symbolic, see set_tracing_context_output_strides.
+                    stride_different = any(
+                        not statically_known_true(ph_stride == inductor_stride[k])
+                        for k, ph_stride in enumerate(ph_arg.stride())
+                    )
 
-                    ph_size = ph_arg.size()
+                    if stride_different:
+                        # Note that here we use the stride inductor chose to restride
+                        # a FakeTensor. Under dynamic shapes that stride can be
+                        # symbolic, since config.pad_dynamic_shapes lets inductor pad
+                        # a symbolically-shaped buffer. It has to stay symbolic here:
+                        # resolving it against the current hint bakes that constant
+                        # into the backward graph and breaks every later call whose
+                        # dynamic size differs.
+                        #
+                        # A solution that decide stride order based on inductor's
+                        # stride and then apply that stride order to
+                        # the FakeTensor does not work smoothly since some
+                        # tensor's layout is not 'dense'. E.g. mixnet_l has a
+                        # tensor with size [8, 64, 112, 112] and strides
+                        # (2408448, 1, 21504, 192). The solution mentioned will
+                        # decide a stride of (802816, 1, 7168, 64) for this
+                        # tensor which is wrong.
 
-                    placeholder_list[i] = ph_arg.as_strided(ph_size, inductor_stride)
+                        ph_size = ph_arg.size()
+
+                        placeholder_list[i] = ph_arg.as_strided(
+                            ph_size, inductor_stride
+                        )
             compiled_bw_func = None
             graph_name = get_aot_graph_name()
             if (
