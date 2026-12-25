@@ -91,6 +91,7 @@ from torch.fx.experimental.symbolic_shapes import (
     free_symbols,
     free_unbacked_symbols,
     GuardOnDataDependentSymNode,
+    has_free_unbacked_symbols,
     IterateExprs,
     ShapeEnv,
 )
@@ -1576,7 +1577,7 @@ def get_kernel_metadata(
                 if layout is None:
                     return ""
                 shape_annotation = f"{stringify_shape(layout.size)}"
-                stride_annotation = f"{stringify_shape(layout.stride)}"
+                stride_annotation = f"{stringify_shape(layout.stride_hint())}"
                 # Under compile-on-one-rank, render the bare device type so this kernel
                 # provenance comment is byte-identical across ranks.
                 from torch.fx.experimental.proxy_tensor import _coor_enabled
@@ -3570,27 +3571,51 @@ def _use_cutlass_for_op(op_name: str) -> bool:
 _IntLike: TypeAlias = int | sympy.Expr
 
 
-@functools.cache
+# Not cached: for a dynamic K this installs a guard on the current graph.
 def use_decompose_k_choice(
     m: _IntLike, n: _IntLike, k: _IntLike, threshold_multiple: int = 1
 ) -> bool:
     from torch._inductor.virtualized import V
 
     decompose_k_threshold = config.triton.decompose_k_threshold * threshold_multiple
-
-    return (
-        V.graph.sizevars.statically_known_true(
-            sympy.And(
-                sympy.Ge(k, decompose_k_threshold * m),
-                sympy.Ge(k, decompose_k_threshold * n),
-            )
-        )
-        and not V.graph.aot_mode  # TODO: Support AOTI for decomposeK
-        and not V.graph.cpp_wrapper
-        and config.triton.num_decompose_k_splits > 0
-        # Callers rely on False to retain the regular MM fallback.
-        and bool(get_k_splits(m, n, k))
+    large_k = sympy.And(
+        sympy.Ge(k, decompose_k_threshold * m),
+        sympy.Ge(k, decompose_k_threshold * n),
     )
+    sizevars = V.graph.sizevars
+    if (
+        V.graph.aot_mode  # TODO: Support AOTI for decomposeK
+        or V.graph.cpp_wrapper
+        or config.triton.num_decompose_k_splits <= 0
+        # Callers rely on False to retain the regular MM fallback.
+        or not get_k_splits(m, n, k)
+    ):
+        return False
+    if sizevars.statically_known_true(large_k):
+        return True
+    # An opt-in backed dynamic K is decided on the hints, like other max-autotune
+    # choices: decomposeK is correct for any K, and a per-mm threshold guard
+    # recompiled the graph each time K crossed one mm's threshold.
+    aten_bmm = "ATEN" in (
+        b.strip().upper() for b in config.triton.decompose_k_bmm_backends.split(",")
+    )
+    if (
+        not config.triton.decompose_k_dynamic_k
+        or not aten_bmm
+        or threshold_multiple != 1
+        or not isinstance(k, sympy.Expr)
+        or k.is_number
+        or has_free_unbacked_symbols(large_k)
+        or has_strict_constraint((m, n, k))
+    ):
+        return False
+    divisible = any(
+        sizevars.statically_known_multiple_of(k, s) for s in get_k_splits(m, n, k)
+    )
+    if not divisible:
+        return False
+    m_hint, n_hint, k_hint = (sizevars.optimization_hint(x) for x in (m, n, k))
+    return k_hint >= decompose_k_threshold * max(m_hint, n_hint)
 
 
 @functools.cache
@@ -3963,7 +3988,7 @@ def run_and_get_kernels(
 
     def load(key: str, *load_args: Any, **load_kwargs: Any) -> Any:
         if kernel_sources := load_kwargs.get("kernel_sources"):
-            module_level[key] = [src.strip() for _, src in kernel_sources.values()]
+            module_level[key] = [entry[1].strip() for entry in kernel_sources.values()]
         return orig_load(key, *load_args, **load_kwargs)
 
     with mock.patch.object(PyCodeCache, "load_by_key_path", load):
@@ -4452,7 +4477,7 @@ def is_dynamic(*args: object) -> bool:
             t, (ir.TensorBox, ir.StorageBox, ir.BaseView, ir.ComputedBuffer, ir.Buffer)
         ):
             if has_free_symbols(t.maybe_get_size() or ()) or has_free_symbols(
-                t.maybe_get_stride() or ()
+                t.maybe_get_stride_hint() or ()
             ):
                 return True
         elif not isinstance(t, ir.IRNode):
@@ -5076,6 +5101,17 @@ def strict_constraint_symbols(shape_env: ShapeEnv) -> OrderedSet[sympy.Symbol]:
             if (sym := shape_env.source_to_var.get(name)) is not None:
                 syms.update(shape_env.replace(sym).free_symbols)
     return syms
+
+
+def has_strict_constraint(dims: Sequence[Any]) -> bool:
+    """Whether any of dims depends on an input dim under a user min/max."""
+    from torch._inductor.virtualized import V
+
+    shape_env = V.graph.sizevars.shape_env
+    free = OrderedSet(
+        s for d in dims for s in shape_env.replace(sympy.sympify(d)).free_symbols
+    )
+    return bool(free) and any(s in free for s in strict_constraint_symbols(shape_env))
 
 
 def shape_env_from_inputs(inputs: Sequence[InputType]) -> ShapeEnv | None:
@@ -6239,9 +6275,11 @@ def forwarded_cuda_compile_options() -> list[str]:
     """CUDA Triton compile options forwarded from kernel configs.
 
     ``ctas_per_cga`` is also set by Meta autoWS 2CTA templates, so it must be
-    forwarded even when TLX is off.
+    forwarded even when TLX is off. ``maxnreg`` lets template kernel_options
+    cap registers, as a user triton.Config can. Templates forward these keys on
+    every device; backends without the option drop it in ``parse_options``.
     """
-    return list(dict.fromkeys(["ctas_per_cga", *tlx_only_cuda_options()]))
+    return list(dict.fromkeys(["ctas_per_cga", "maxnreg", *tlx_only_cuda_options()]))
 
 
 def tlx_only_hip_options() -> list[str]:

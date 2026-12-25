@@ -2,6 +2,7 @@
 # ruff: noqa: F841
 import contextlib
 import copy
+import functools
 import itertools
 import math
 import operator
@@ -28,6 +29,7 @@ from torch.fx.experimental._size_hinting import consistent_hints, ConsistentHint
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.sym_node import method_to_operator, SymNode, to_node
 from torch.fx.experimental.symbolic_shapes import (
+    _axiom_free_symbols,
     _constrain_range_for_size,
     _iterate_exprs,
     canonicalize_bool_expr,
@@ -4766,6 +4768,14 @@ class TestUnbacked(TestCase):
         # empty dict
         self.assertEqual(list(_iterate_exprs({})), [])
 
+    def test_iterate_exprs_sequence(self):
+        a, b = sympy.symbols("a b")
+        nested = [1, a, (2, b, True), 2.5, None, "s", torch.Size([3, 4]), [a + b, 0]]
+        self.assertEqual(list(_iterate_exprs(nested)), [a, b, a + b])
+        self.assertEqual(list(_iterate_exprs((3, 4))), [])
+        with self.assertRaisesRegex(AssertionError, "cannot extract sympy expressions"):
+            list(_iterate_exprs([1, object()]))
+
     @skipIfTorchDynamo("https://github.com/pytorch/pytorch/issues/156135")
     @torch._dynamo.config.patch("capture_scalar_outputs", True)
     @parametrize("backend", ["inductor", "eager"])
@@ -7924,6 +7934,18 @@ instantiate_parametrized_tests(ShapeEnvReplacementCacheTest)
 
 class ShapeEnvAxiomCacheInvalidationTest(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_explicit_axioms_free_symbols_computed_once(self):
+        shape_env = ShapeEnv()
+        a, b, c = (create_symint(shape_env, v, duck=False).node.expr for v in (8, 5, 9))
+        axioms = (sympy.Ge(a, b), sympy.Ge(c, b))
+        evaluate = functools.partial(shape_env._maybe_evaluate_static, axioms=axioms)
+        _axiom_free_symbols.cache_clear()
+        self.assertEqual(evaluate(sympy.Ge(a, b)), sympy.true)
+        self.assertEqual(evaluate(sympy.Ge(c, b)), sympy.true)
+        self.assertIsNone(evaluate(sympy.Ge(a, c)))
+        info = _axiom_free_symbols.cache_info()
+        self.assertEqual((info.misses, info.hits), (2, 4))
 
     def test_explicit_axioms_preserve_pending_floor_div_resimplification(self):
         for axioms in ((), (sympy.true,)):
