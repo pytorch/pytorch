@@ -296,6 +296,15 @@ def _tensorify_impl(
         if orig_float_syms and (orig_float_syms & _get_guarded_float_symbols()):
             raise NotImplementedError("float symbol already guarded in ShapeEnv")
 
+        # An aot_function graph can use a size that no node of the graph computes.
+        undefined_symbols = (
+            sym_val.node.expr.free_symbols
+            - expr_to_sym_proxy.keys()
+            - expr_to_tensor_proxy.keys()
+        )
+        if undefined_symbols:
+            raise NotImplementedError(f"no node computes {undefined_symbols}")
+
         try:
             proxy = _sympy_interp(sym_val.node.expr)
         except AttributeError as exc:
