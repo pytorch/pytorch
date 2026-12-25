@@ -22,7 +22,10 @@ kernel void sort_block_topk(
       ELEMS_PER_TG <= 65534, "ushort index requires ELEMS_PER_TG <= 65534");
   threadgroup T tgv[ELEMS_PER_TG];
   threadgroup ushort tgi[ELEMS_PER_TG];
-  sort_block_body<T, TPTG, TN, /*STABLE=*/false>(
+  // Keep STABLE=true so single-block integer median selection preserves CPU's
+  // index tie-breaking on duplicate keys (float topk/kthvalue uses
+  // sort_block_fkey).
+  sort_block_body<T, TPTG, TN, /*STABLE=*/true>(
       inp, tgv, tgi, size, strides.x, strides.y, desc, tid.y, lid.x);
   const int offset = sel.x;
   const int count = sel.y;

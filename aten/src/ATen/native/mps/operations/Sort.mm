@@ -572,7 +572,8 @@ static void median_sort_gather(const Tensor& in_l, const Tensor& out_vals, const
   const int64_t n_rows = in_l.numel() / sort_size;
   auto sorted_vals = at::empty(in_l.sizes(), in_l.options());
   auto sorted_idxs = at::empty(in_l.sizes(), in_l.options().dtype(kLong));
-  sort_out_mps_impl(in_l, /*stable=*/false, in_l.dim() - 1, /*descending=*/false, sorted_vals, sorted_idxs);
+  // Stable sort preserves first-NaN and duplicate-median indices matching CPU.
+  sort_out_mps_impl(in_l, /*stable=*/true, in_l.dim() - 1, /*descending=*/false, sorted_vals, sorted_idxs);
 
   MPSStream* mpsStream = getCurrentMPSStream();
   dispatch_sync_with_rethrow(mpsStream->queue(), ^() {
@@ -628,9 +629,10 @@ static std::tuple<Tensor&, Tensor&> median_with_indices_impl_mps(Tensor& values,
   Tensor inds = keepdim ? indices : indices.unsqueeze(dim);
 
   if (!self.is_floating_point()) {
-    // no NaNs possible: select rank (n-1)/2 directly, like kthvalue
+    // No NaNs possible: select rank (n-1)/2 directly; stable=true matches CPU's
+    // index tie-breaking on duplicate median values.
     const auto k = static_cast<int>((self.size(dim) - 1) / 2);
-    sort_out_mps_impl(self, /*stable=*/false, dim, /*descending=*/false, vals, inds, TopKParams{k, 1});
+    sort_out_mps_impl(self, /*stable=*/true, dim, /*descending=*/false, vals, inds, TopKParams{k, 1});
   } else {
     const bool direct = vals.is_contiguous() && inds.is_contiguous();
     Tensor mv = direct ? vals : at::empty(vals.sizes(), vals.options());
