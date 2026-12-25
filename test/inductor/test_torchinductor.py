@@ -23029,7 +23029,15 @@ if RUN_GPU or HAS_MPS:
             def fn(value):
                 return torch.full((16,), value, dtype=torch.float16, device=self.device)
 
-            self._check_fill_overflow(fn, torch.tensor(3.0), 70000.0)
+            compiled = torch.compile(fn, fullgraph=True)
+            value = torch.tensor(3.0)
+            for v in (3.0, 4.0, 5.0):  # warmup, capture, replay
+                value.fill_(v)
+                self.assertEqual(
+                    compiled(value), fn(value), exact_device=True, atol=0, rtol=0
+                )
+            value.fill_(70000.0)
+            self._assert_fill_overflow(fn, compiled, value)
 
         def test_full_cross_device_scalar_cpu_constructor(self):
             def fn():
@@ -23067,6 +23075,19 @@ if RUN_GPU or HAS_MPS:
                 return torch.full((0,), value, dtype=torch.float16, device=self.device)
 
             self._check_fill_overflow(fn, torch.tensor(3.0), 70000.0)
+
+            def inplace(value):
+                return dst.fill_(value)
+
+            def with_out(value):
+                return torch.full(dst.shape, value, out=dst)
+
+            for src, target in (("cpu", self.device), (self.device, "cpu")):
+                dst = torch.empty(0, dtype=torch.float16, device=target)
+                for op in (inplace, with_out):
+                    with self.subTest(op=op.__name__, src=src):
+                        value = torch.tensor(3.0, device=src)
+                        self._check_fill_overflow(op, value, 70000.0)
 
         def test_full_cross_device_scalar_overflow(self):
             def fn(value):

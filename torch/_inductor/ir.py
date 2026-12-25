@@ -10750,6 +10750,10 @@ class FallbackKernel(ExternKernelAlloc):
     def has_side_effects(self) -> bool:
         from torch._library.utils import is_impure
 
+        # An empty copy_ drops its source, but cross-device fill still checks overflow.
+        if self.op_overload is aten.fill.Tensor and self.is_zero_elements():
+            return True
+
         # Note: We don't pass args/kwargs here because they're IRNodes, not actual values
         # The check is done on the op_overload itself
         return is_impure(self.op_overload)  # pyrefly: ignore[bad-argument-type]
