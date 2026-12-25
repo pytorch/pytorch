@@ -3861,6 +3861,10 @@ def meta_adaptive_avg_pool2d(self, output_size):
         self.ndim == 3 or self.ndim == 4,
         lambda: f"Expected 3D or 4D tensor, but got {self.shape}",
     )
+    torch._check_value(
+        len(output_size) == 2,
+        lambda: "adaptive_avg_pool2d: output_size must be 2",
+    )
     output_shape = self.shape[:-2] + tuple(output_size)
     memory_format = utils.suggest_memory_format(self)
     # need to set memory_format to preserve the memory format of the input
@@ -3878,6 +3882,10 @@ def meta_adaptive_avg_pool3d(self, output_size):
     torch._check_value(
         self.ndim == 4 or self.ndim == 5,
         lambda: f"Expected 4D or 5D tensor, but got {self.shape}",
+    )
+    torch._check_value(
+        len(output_size) == 3,
+        lambda: "adaptive_avg_pool3d: output_size must be 3",
     )
     return self.new_empty(self.shape[:-3] + tuple(output_size))
 

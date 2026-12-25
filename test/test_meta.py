@@ -2914,6 +2914,22 @@ class TestMetaKernelRegistrations(TestCase):
             torch.ops.aten._adaptive_avg_pool2d_backward(grad_output.to("meta"), x.to("meta"))
 
     @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
+    def test_adaptive_avg_pool2d_output_size_rank(self):
+        x = torch.empty(1, 2, 4, 4)
+        with self.assertRaisesRegex(ValueError, "adaptive_avg_pool2d: output_size must be 2"):
+            torch.ops.aten._adaptive_avg_pool2d(x, [1])
+        with self.assertRaisesRegex(ValueError, "adaptive_avg_pool2d: output_size must be 2"):
+            torch.ops.aten._adaptive_avg_pool2d(x.to("meta"), [1])
+
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
+    def test_adaptive_avg_pool3d_output_size_rank(self):
+        x = torch.empty(1, 2, 4, 4, 4)
+        with self.assertRaisesRegex(ValueError, "adaptive_avg_pool3d: output_size must be 3"):
+            torch.ops.aten._adaptive_avg_pool3d(x, [1])
+        with self.assertRaisesRegex(ValueError, "adaptive_avg_pool3d: output_size must be 3"):
+            torch.ops.aten._adaptive_avg_pool3d(x.to("meta"), [1])
+
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
     def test_fill_tensor_dim_check(self):
         x_cpu = torch.randn(3, 4)
         value_cpu = torch.randn(2, 3)
