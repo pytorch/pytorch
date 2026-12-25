@@ -617,6 +617,45 @@ class MicroPipelineTPTest(TestCase):
         self.assertNotIn("reduce_scatter_tensor", str(gm.graph))
 
     @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @parametrize("use_split", [False, True])
+    @parametrize(
+        "bounds,should_fuse",
+        [
+            ([(0, 8), (8, 16)], True),
+            ([(8, 16), (0, 8)], False),  # reversed
+            ([(0, 4), (4, 8), (8, 12), (12, 16)], False),  # two chunks per rank
+            ([(0, 4), (4, 8)], False),  # does not cover the matmul output
+            ([(0, 8), (0, 8)], False),  # repeated
+        ],
+        name_fn=lambda bounds, _: "_".join(f"{start}to{end}" for start, end in bounds),
+    )
+    @fresh_cache()
+    def test_fuse_matmul_reduce_scatter_cat_order(self, use_split, bounds, should_fuse):
+        group = dist.group.WORLD
+        chunk_size = bounds[0][1] - bounds[0][0]
+
+        def func(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+            C = A @ B
+            if use_split:
+                splits = C.split(chunk_size, dim=1)
+                pieces = [splits[start // chunk_size] for start, _ in bounds]
+            else:
+                pieces = [C[:, start:end] for start, end in bounds]
+            return reduce_scatter_single(torch.cat(pieces, dim=0), "avg", 0, group)
+
+        A = torch.ones(64, 32, device=device_type)
+        # Column j of A @ B is filled with j.
+        B = torch.arange(16.0, device=device_type).repeat(32, 1) / 32
+
+        gm = _make_post_grad_fx(func, A, B)
+        with _test_mode():
+            micro_pipeline_tp_pass(gm.graph)
+        self.assertEqual("fused_matmul_reduce_scatter" in str(gm.graph), should_fuse)
+
+        with _test_mode():
+            self.assertEqual(torch.compile(func)(A, B), func(A, B))
+
+    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, "Test requires FP8 support")
     @parametrize("A_dims", [2, 3])
     @parametrize("scatter_dim", [0, 1, 2])
