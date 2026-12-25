@@ -823,11 +823,6 @@ class Tracer(TracerBase):
             return flatten_fn, flat_args
         return root_fn, args
 
-    def _needs_module_patches(self) -> bool:
-        """Whether trace() has to route nn.Module calls and attribute reads through
-        call_module() and getattr()."""
-        return True
-
     @compatibility(is_backward_compatible=True)
     def trace(
         self,
@@ -962,20 +957,19 @@ class Tracer(TracerBase):
                 # Resolve fn's lazy globals before patching, so a torch.fx.wrap their
                 # module bodies call applies to this trace.
                 _resolve_lazy_imports(patcher, fn_globals)
-                if self._needs_module_patches():
-                    # allow duplicate patches to support the case of nested calls
-                    patcher.patch_method(
-                        torch.nn.Module,
-                        "__getattr__",
-                        module_getattr_wrapper,
-                        deduplicate=False,
-                    )
-                    patcher.patch_method(
-                        torch.nn.Module,
-                        "__call__",
-                        module_call_wrapper,
-                        deduplicate=False,
-                    )
+                # allow duplicate patches to support the case of nested calls
+                patcher.patch_method(
+                    torch.nn.Module,
+                    "__getattr__",
+                    module_getattr_wrapper,
+                    deduplicate=False,
+                )
+                patcher.patch_method(
+                    torch.nn.Module,
+                    "__call__",
+                    module_call_wrapper,
+                    deduplicate=False,
+                )
                 _patch_wrapped_functions(patcher, aliases=self.wrap_aliases)
                 _autowrap_check(
                     patcher,
