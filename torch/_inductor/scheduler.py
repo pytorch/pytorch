@@ -12268,6 +12268,38 @@ class Scheduler:
 
         return True
 
+    @staticmethod
+    def _write_is_injective(write: MemoryDep) -> bool:
+        """Prove that distinct loop iterations write distinct memory locations."""
+        # Indirect/indexed writes (scatter/index_put, etc.) are not proven
+        # injective from the dependency alone.
+        if write.is_indirect() or free_symbol_is_type(write.index, SymT.TMP):
+            return False
+        # Every iteration variable must be represented in the index.
+        if not (OrderedSet(write.var_names) <= write.index.free_symbols):
+            return False
+        # The index must range over the whole iteration domain.
+        sizevars = V.graph.sizevars
+        if not sizevars.statically_known_equals(
+            write.get_numel(), sympy_product(write.size)
+        ):
+            return False
+        # Direct contiguous store (index is a bijection of the loop domain).
+        if write.is_contiguous():
+            return True
+        # Conservative disjoint affine proof (positive-stride non-overlapping).
+        # Rejects c0//2, c0%2, and conservatively non-affine or negative-stride
+        # permutations such as n - 1 - c0.
+        if write.is_non_overlapping():
+            return True
+        # Strided writes with symbolic strides can defeat the hint-ordered
+        # disjointness proof even when loop normalization proves the write is a
+        # contiguous bijection over the merged iteration domain.
+        return (
+            write.normalize().is_contiguous()
+            or write.normalize_with_stride_order().is_contiguous()
+        )
+
     def fusable_weak_dep(
         self, weak_dep: WeakDep, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
@@ -12295,6 +12327,9 @@ class Scheduler:
         # Non-injective scatter: range vars absent from write index mean
         # multiple iterations hit the same location. Can't fuse the reader
         # in or it will see partially-written state between iterations.
+        if not self._write_is_injective(write):
+            return False
+
         # Compare against the writer's ranges, since trailing unused vars are
         # dropped from write.var_names
         writer = self.name_to_buf[weak_dep.mutating_buf].defining_op
@@ -12365,6 +12400,9 @@ class Scheduler:
             if self.mode_requires_synchronization(write.mode):
                 return False
 
+            if not self._write_is_injective(write):
+                return False
+
             # Preserve exact dependencies, including gapped layouts, before
             # optional loop normalization.
             if self._same_index_with_prefix_size(read, write):
@@ -12376,6 +12414,8 @@ class Scheduler:
                 # nodes.
                 read = read.normalize()
                 write = write.normalize()
+                if not self._write_is_injective(write):
+                    return False
 
             # Re-check dependencies that become exact after loop vars merge.
             if self._same_index_with_prefix_size(read, write):
@@ -12409,7 +12449,7 @@ class Scheduler:
             and not free_symbol_is_type(read.index, SymT.TMP)
             and not free_symbol_is_type(write.index, SymT.TMP)
             and not self.mode_requires_synchronization(write.mode)
-            and OrderedSet(write.var_names) <= write.index.free_symbols
+            and self._write_is_injective(write)
             and (
                 write.normalize().is_contiguous()
                 or write.normalize_with_stride_order().is_contiguous()
