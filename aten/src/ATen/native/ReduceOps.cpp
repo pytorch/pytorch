@@ -1955,6 +1955,17 @@ static Tensor& std_var_out(
   TORCH_CHECK_NOT_IMPLEMENTED(at::isFloatingType(self.scalar_type()) || at::isComplexType(self.scalar_type()),
               "std and var only support floating point and complex dtypes");
 
+  // Compute in the input's native result dtype, then cast only the result.
+  const auto native_dtype = c10::toRealValueType(self.scalar_type());
+  if (at::isFloatingType(result.scalar_type()) &&
+      result.scalar_type() != native_dtype) {
+    TORCH_CHECK(self.device() == result.device(), fname, ": output must be on the same device as input");
+    auto tmp = at::empty({0}, self.options().dtype(native_dtype));
+    std_var_out(fname, tmp, self, dim, correction_opt, keepdim, take_sqrt);
+    at::native::resize_output(result, tmp.sizes());
+    return result.copy_(tmp);
+  }
+
   if (at::isComplexType(self.scalar_type())) {
     // For complex, calculate variance of real and imaginary components
     // separately then add to get overall variance.
