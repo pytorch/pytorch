@@ -612,13 +612,7 @@ def _extract_graph_with_inputs_outputs(
                     env[node] = InvalidNode  # type: ignore[assignment]
                 continue
 
-            all_args = pytree.arg_tree_leaves(*node.args, **node.kwargs)
-            all_args = [
-                isinstance(env[x], InvalidNodeBase)
-                for x in all_args
-                if isinstance(x, fx.Node)
-            ]
-            if any(all_args):
+            if any(isinstance(env[x], InvalidNodeBase) for x in node.all_input_nodes):
                 if node.target is control_deps_hop:
                     # During backward extraction, eliminate forward sync
                     # control_deps entirely -- their subgraphs reference
