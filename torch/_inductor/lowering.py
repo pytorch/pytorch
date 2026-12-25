@@ -9768,14 +9768,7 @@ for method in magic_methods:
     op = method_to_operator(method)
     register_lowering(op, symint_args=True)(op)
 
-
-@register_lowering(torch.sym_sum)
-def sym_sum(*args):
-    # sym_sum can be called as sym_sum([a, b]) or sym_sum(a, b).
-    # Normalize to a flat list before summing.
-    if len(args) == 1 and isinstance(args[0], (list, tuple)):
-        args = args[0]
-    return sympy.Add(*args)
+register_lowering(torch.sym_sum, symint_args=True)(torch.sym_sum)
 
 
 @register_lowering(aten._foobar)
