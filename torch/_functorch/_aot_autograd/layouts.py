@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 
 __all__ = [
+    "PARTITIONER_SAVED_COUNTS_META_KEY",
     "FwIn",
     "FwOut",
     "BwIn",
@@ -44,6 +45,10 @@ __all__ = [
     "bw_out_trailing_counts",
 ]
 
+
+# Key on ``fwd_module.meta`` where built-in partitioners store
+# ``(num_vc, num_no_vc, num_opaque, num_symints)`` for debug cross-validation.
+PARTITIONER_SAVED_COUNTS_META_KEY = "aot_partitioner_saved_counts"
 
 S = TypeVar("S", bound=Enum)
 T = TypeVar("T")

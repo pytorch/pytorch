@@ -14,6 +14,7 @@ import functools
 import itertools
 import logging
 import operator
+import sys
 import threading
 import time
 import traceback
@@ -99,6 +100,7 @@ from .layouts import (
     compiled_fw_out_layout,
     ForwardOutputLayout,
     FwOut,
+    PARTITIONER_SAVED_COUNTS_META_KEY,
 )
 from .logging_utils import get_aot_graph_name, track_graph_compiling
 from .runtime_wrappers import (
@@ -1702,6 +1704,40 @@ def _first_use(
     return min(uses, key=order.__getitem__) if uses else None
 
 
+def _is_builtin_partitioner(partition_fn: Callable[..., Any]) -> bool:
+    is_partial = type(partition_fn) is functools.partial
+    base_fn = partition_fn.func if is_partial else partition_fn
+    if (
+        base_fn is torch._functorch.partitioners.default_partition
+        or base_fn is torch._functorch.partitioners.min_cut_rematerialization_partition
+    ):
+        return True
+    # Recognize Inductor's default partition_fn wrapper by object identity
+    # (rejecting @functools.wraps wrappers and monkeypatches) unless a custom
+    # partitioner override or custom_partitioner_fn is configured.
+    compile_fx_mod = sys.modules.get("torch._inductor.compile_fx")
+    if (
+        compile_fx_mod is not None
+        and base_fn is getattr(compile_fx_mod, "partition_fn", None)
+        and getattr(base_fn, "__module__", None) == "torch._inductor.compile_fx"
+        and getattr(base_fn, "__qualname__", None) == "partition_fn"
+        and not hasattr(base_fn, "__wrapped__")
+    ):
+        if is_partial:
+            override = partition_fn.keywords.get("partitioner_fn_override")
+            if override is not None:
+                return _is_builtin_partitioner(override)
+        from torch._inductor import config as inductor_config
+
+        min_cut = getattr(compile_fx_mod, "min_cut_rematerialization_partition", None)
+        return (
+            inductor_config.custom_partitioner_fn is None
+            and min_cut is not None
+            and _is_builtin_partitioner(min_cut)
+        )
+    return False
+
+
 def _scan_saved_for_bw_counts(
     fw_outs_saved_for_bw: Sequence[Any],
 ) -> tuple[int, int, int, int]:
@@ -2118,6 +2154,7 @@ def maybe_inline_graph_saved_tensors_hooks(
     fw_out_n.args = (tuple(fw_new_outs),)
     fw_out_n.meta.pop("desc", None)
     fw_out_n.meta.pop("output_stack_traces", None)
+    fw_module.meta.pop(PARTITIONER_SAVED_COUNTS_META_KEY, None)
 
     # Assert that saved tensors and symints in forward outputs are aligned with backward inputs
     _fw_n = num_inner_fwd_outputs
@@ -2489,6 +2526,8 @@ def _categorize_saved_tensors_for_backward(
     fw_metadata: ViewAndMutationMeta,
     num_inner_fwd_outputs: int,
     maybe_subclass_meta: SubclassMeta | None = None,
+    *,
+    is_builtin_partitioner: bool = False,
 ) -> tuple[int, int]:
     if _get_inner_meta(maybe_subclass_meta, fw_metadata) is not inner_meta:
         raise AssertionError(
@@ -2602,6 +2641,26 @@ def _categorize_saved_tensors_for_backward(
     inner_meta.num_tensors_saved_with_no_vc_check = num_tensors_saved_with_no_vc_check
 
     if config.debug_assert:
+        if (
+            is_builtin_partitioner
+            and (
+                partitioner_counts := fw_module.meta.get(
+                    PARTITIONER_SAVED_COUNTS_META_KEY
+                )
+            )
+            is not None
+        ):
+            scanned_counts = (
+                num_tensors_saved_for_bw - num_tensors_saved_with_no_vc_check,
+                num_tensors_saved_with_no_vc_check,
+                num_opaque_objects_saved_for_bw,
+                num_symints_saved_for_bw,
+            )
+            if partitioner_counts != scanned_counts:
+                raise AssertionError(
+                    f"partitioner saved counts {partitioner_counts} != "
+                    f"categorized saved counts {scanned_counts}"
+                )
         _debug_validate_fw_output_descriptors(
             fw_module, fw_metadata, maybe_subclass_meta
         )
@@ -2776,6 +2835,7 @@ def _aot_stage2a_partition(
                     fw_metadata,
                     num_inner_fwd_outputs,
                     maybe_subclass_meta=maybe_subclass_meta,
+                    is_builtin_partitioner=_is_builtin_partitioner(partition_fn),
                 )
             )
 
