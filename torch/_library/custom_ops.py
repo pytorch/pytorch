@@ -257,21 +257,11 @@ def custom_op(
             schema_str = _resolve_opaque_type_names_in_schema(schema)
 
         namespace, opname = name.split("::")
-        opdef_cls = CustomOpDef
-        if _ops._has_script_object_arg(_C.parse_schema(opname + schema_str)):
-            opdef_cls = _TorchBindCustomOpDef
-        result = opdef_cls(
-            namespace,
-            opname,
-            schema_str,
-            fn,
-            normalized_tags,
-            _stacklevel=stacklevel,
-        )
+        cpp_schema = _C.parse_schema(opname + schema_str)
         if schema is not None:
             # Check that schema's alias annotations match those of `mutates_args`.
             expected = set()
-            for arg in result._opoverload._schema.arguments:
+            for arg in cpp_schema.arguments:
                 if arg.alias_info is not None and arg.alias_info.is_write:
                     expected.add(arg.name)
             if expected != set(mutates_args):
@@ -281,13 +271,30 @@ def custom_op(
                     f"which is different from what was provided to us in `mutates_args`. "
                     f"Please make these consistent."
                 )
-        result.register_kernel(device_types)(fn)
-        # The op's own kernel, not one the module running custom_op overrides it with.
-        if isinstance(module := getattr(fn, "__module__", None), str):
-            result._backend_fn_callers = dict.fromkeys(
-                result._backend_fn_callers, module
-            )
-        result._opoverload._enable_pyobj_dispatch(True)
+        opdef_cls = (
+            _TorchBindCustomOpDef
+            if _ops._has_script_object_arg(cpp_schema)
+            else CustomOpDef
+        )
+        result = opdef_cls(
+            namespace,
+            opname,
+            schema_str,
+            fn,
+            normalized_tags,
+            _stacklevel=stacklevel,
+        )
+        try:
+            result.register_kernel(device_types)(fn)
+            # The op's own kernel, not one the module running custom_op overrides it with.
+            if isinstance(module := getattr(fn, "__module__", None), str):
+                result._backend_fn_callers = dict.fromkeys(
+                    result._backend_fn_callers, module
+                )
+            result._opoverload._enable_pyobj_dispatch(True)
+        except Exception:
+            result._rollback_registration()
+            raise
         return result
 
     if fn is None:
@@ -365,10 +372,41 @@ class CustomOpDef:
             cpp_schema, qualname=self._qualname, stacklevel=_stacklevel + 1
         )
         self._lib = get_library_allowing_overwrite(self._namespace, self._name)
-        self._register_to_dispatcher(self._tags, cpp_schema=cpp_schema)
+        try:
+            self._register_to_dispatcher(schema_str, self._tags, cpp_schema=cpp_schema)
+        except Exception:
+            self._rollback_registration()
+            raise
         self._disabled_kernel: set = set()
         self._used_triton_kernels: list[Any] = list()
         OPDEFS[self._qualname] = self
+        # Rebind any live CustomOpDefs previously created for this qualname so
+        # callers still holding them use the new OpOverload instead of one
+        # whose OperatorDef was destroyed by get_library_allowing_overwrite.
+        all_opdefs = _ALL_OPDEFS.setdefault(self._qualname, weakref.WeakSet())
+        for old in list(all_opdefs):
+            old._opoverload = self._opoverload
+            if (
+                type(old) is not type(self)
+                and type(old) in (CustomOpDef, _TorchBindCustomOpDef)
+                and type(self) in (CustomOpDef, _TorchBindCustomOpDef)
+            ):
+                old.__class__ = type(self)
+        all_opdefs.add(self)
+
+    def _rollback_registration(self) -> None:
+        self._lib._destroy()
+        if OPDEF_TO_LIB.get(self._qualname) is self._lib:
+            del OPDEF_TO_LIB[self._qualname]
+        OPDEFS.pop(self._qualname, None)
+        existing = _ALL_OPDEFS.get(self._qualname)
+        if existing is not None:
+            existing.discard(self)
+            destroyed = _DestroyedOpOverload(self._qualname)
+            for old in list(existing):
+                old._opoverload = destroyed  # type: ignore[assignment]
+            if not existing:
+                _ALL_OPDEFS.pop(self._qualname, None)
 
     @property
     def _qualname(self) -> str:
@@ -830,14 +868,11 @@ class CustomOpDef:
 
     def _register_to_dispatcher(
         self,
+        schema_str: str,
         tags: Sequence[_C.Tag],
         *,
-        cpp_schema: _C.FunctionSchema | None = None,
+        cpp_schema: _C.FunctionSchema,
     ) -> None:
-        schema_str = self._name + self._schema
-        if cpp_schema is None:
-            cpp_schema = _C.parse_schema(schema_str)
-            self._validate_schema(cpp_schema, schema_str)
         self._define_dispatcher_op(schema_str, tags, cpp_schema=cpp_schema)
         self._is_inplace = utils.is_inplace(self._opoverload)
         self._is_out = utils.is_out(self._opoverload)
@@ -911,12 +946,7 @@ class CustomOpDef:
         if not schema._is_view_op():
             # Bumps the version of each mutated argument, then redispatches
             # past ADInplaceOrView, in C++.
-            mutated_args = [
-                i
-                for i, a in enumerate(schema.arguments)
-                if a.alias_info is not None and a.alias_info.is_write
-            ]
-            self._lib.m.register_mutation_version_bump(self._name, mutated_args)  # type: ignore[union-attr]
+            self._lib.m.register_mutation_version_bump(self._name)  # type: ignore[union-attr]
             return
 
         self._lib.m.register_ad_inplace_or_view_fallback(self._name)  # type: ignore[union-attr]
@@ -1178,6 +1208,18 @@ class CustomOpDef:
         return kernel
 
 
+class _DestroyedOpOverload:
+    def __init__(self, qualname: str) -> None:
+        self._qualname = qualname
+
+    def _op(self, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError(
+            f"Operator '{self._qualname}' doesn't have a schema registered"
+        )
+
+    __call__ = _op
+
+
 class _TorchBindCustomOpDef(CustomOpDef):
     # An op with a torchbind object argument has a TorchBindOpOverload, whose
     # __call__ dispatches FakeScriptObject arguments in Python; the C++
@@ -1242,6 +1284,7 @@ def increment_version(val: Any) -> None:
 
 OPDEF_TO_LIB: dict[str, "torch.library.Library"] = {}
 OPDEFS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+_ALL_OPDEFS: dict[str, weakref.WeakSet["CustomOpDef"]] = {}
 
 
 def get_library_allowing_overwrite(

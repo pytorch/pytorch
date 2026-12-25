@@ -714,6 +714,15 @@ autotune_cudagraph_benchmarking_iters: int = int(
     os.environ.get("TORCHINDUCTOR_AUTOTUNE_CUDAGRAPH_BENCHMARKING_ITERS", "1")
 )
 
+# Device-side sleep (us) InductorBenchmarker enqueues between each L2 flush and the
+# start event on NVIDIA GPUs whenever max_autotune(_gemm) is set at benchmark time
+# (including Triton configs autotuned at first run), so host launch latency isn't
+# timed as kernel time. Timed runs stretch it to the estimated runtime, keeping long
+# kernels under the power cap. Off (0) by default since it adds compile time; 100 works.
+benchmark_pre_start_sleep_us: float = float(
+    os.environ.get("TORCHINDUCTOR_BENCHMARK_PRE_START_SLEEP_US", "0")
+)
+
 
 # Modifies the number of autotuning choices displayed, set to None for all
 def _autotune_num_choices_displayed_default() -> int | None:
@@ -890,6 +899,14 @@ max_autotune_conv_bwd_input_backends = os.environ.get(
 # power-capped serving.
 max_autotune_extern_gemm_preference: float = 1.0
 
+# When V.choices.extern_choice_preference (pref) is > 1.0 and the best extern is
+# slower than the best other choice by about pref (within min(pref, 1.05) of it),
+# re-benchmark both this many times, keeping each one's min, before the preference
+# decides. Collectives and prescreening skip it. 0 disables.
+max_autotune_near_tie_rebenchmark_reps: int = int(
+    os.environ.get("TORCHINDUCTOR_MAX_AUTOTUNE_NEAR_TIE_REBENCHMARK_REPS", "3")
+)
+
 # Specify the size of the search space for GEMM autotuning.
 # DEFAULT     - balance between compile time overhead and performance
 # EXHAUSTIVE  - maximize performance
@@ -1014,6 +1031,12 @@ coordinate_descent_check_all_directions = (
 )
 coordinate_descent_search_radius = int(
     os.environ.get("TORCHINDUCTOR_COORDINATE_DESCENT_RADIUS", "1")
+)
+# Compile the configs that coordinate descent is about to time in the compile workers, a
+# batch at a time, when their process pool is ready. Off by default: it saves compile time
+# on some kernels but not on all.
+coordinate_descent_compile_ahead = (
+    os.environ.get("TORCHINDUCTOR_COORDINATE_DESCENT_COMPILE_AHEAD") == "1"
 )
 
 # AutoHeuristic is a framework that allows one to collect data from autotuning, use the data to learn a heuristic, and
@@ -1488,12 +1511,9 @@ debug_index_asserts = False
 is_nightly_or_source = "dev" in torch.__version__ or "git" in torch.__version__
 developer_warnings = is_fbcode() or is_nightly_or_source
 
-# This pattern matches a special usage of scatter
-# 1. It's applied to a constant tensor
-# 2. The index tensor has size 1 in the scatter dimension
-# Such pattern generates a sparse matrix when the const tensor is all-zero.
-# We can lower this pattern to a pointwise kernel for more fusion opportunities
-# and saving memory footprint.
+# Rewrite full(c) + scatter (scatter.value, plus GPU-only scatter.src and
+# scatter_add such as gather backward) with a size-1 index along dim into a
+# pointwise where kernel for better fusion and lower peak memory.
 optimize_scatter_upon_const_tensor = (
     os.environ.get("TORCHINDUCTOR_OPTIMIZE_SCATTER_UPON_CONST_TENSOR", "1") == "1"
 )
@@ -2102,23 +2122,35 @@ assume_32bit_indexing: bool = False
 # no guard: one variant that serves every size, at the cost of 64-bit index math.
 avoid_32bit_indexing_guards: bool = False
 
-# When the sizes of a kernel cannot be proven to fit in int32, compile it with both
+# When the sizes of a kernel cannot be proven to fit in int32, generate it with both
 # 32-bit and 64-bit indexing and have the wrapper launch the 32-bit kernel whenever every
-# size fits, instead of guarding on the sizes. Costs a second compile of each covered
-# kernel (of every variant, with triton.multi_kernel). The 64-bit kernel is generated
-# with hints past int32 (codegen/simd.py _int64_kernel_hint_overrides): its size_hints,
-# from which its autotuning configs are generated, and the other hint-based choices
-# made while generating it. Choices made before that keep the example's hints, e.g.
+# size fits, instead of guarding on the sizes. Costs a second codegen of each covered
+# kernel (of every variant, with triton.multi_kernel); Triton compiles the 64-bit kernel
+# only on its first launch, when a size first passes int32, or with the graph in a
+# compile with torch._functorch.config.bundled_autograd_cache, which saves it into an
+# artifact; see Kernel.compile_on_first_launch. The 64-bit
+# kernel is generated with hints past int32, see codegen/simd.py
+# _int64_kernel_hint_overrides: its size_hints, from which its autotuning configs are
+# generated, and the other hint-based choices made while generating it. Choices made
+# before that keep the example's hints, e.g.
 # Reduction.num_splits at lowering and the memory-coalescing analysis that ranks
 # tilings. If the example inputs already exceed int32, only the 64-bit kernel is built,
 # as without this flag. Unbacked sizes, which have no hint to guard on, already get one
-# 64-bit kernel with no guard; for them, this adds the second compile to get 32-bit
+# 64-bit kernel with no guard; for them, this adds the second codegen to get 32-bit
 # speed when the sizes fit.
 # So far covers Triton pointwise and reduction kernels from the main SIMD codegen path.
 # Takes precedence over avoid_32bit_indexing_guards for the kernels it covers;
 # assume_32bit_indexing takes precedence over it. Not applied with the cpp or FX
 # wrapper or triton.autotune_at_compile_time.
 dual_index_dtype_kernels: bool = False
+
+# With dual_index_dtype_kernels, generate a kernel's body once, with placeholders for
+# the index dtype, and make its int32 and int64 versions as copies of that kernel,
+# instead of generating the body twice from the nodes. This covers most kernels, not
+# all: when the body depends on the index dtype in another way, the int64 version is
+# generated from the nodes. See
+# Note [Shared body for the int32 and int64 versions] in codegen/simd.py.
+dual_index_dtype_shared_body: bool = True
 
 # For the user-written Triton kernels compiled with the model, ignore the unsupported
 # arguments passed to the @triton.autotune in the user's code; this is unsafe, as
@@ -2459,6 +2491,11 @@ class triton:
     Config specific to codegen/triton.py
     """
 
+    # Emit reductions reading the kernel module's REDUCTION_ORDER global
+    # (default None, inheriting Triton's default) so a plugin can pick per kernel.
+    per_kernel_reduction_order: bool = (
+        os.environ.get("TORCHINDUCTOR_PER_KERNEL_REDUCTION_ORDER", "0") == "1"
+    )
     # torchTLX enablement. None (off) means TLX is never considered (standard
     # Inductor behavior); "allow" lets TLX compete via autotuning; "force"
     # uses only TLX templates plus forced epilogue fusion. Also a no-op
@@ -2850,7 +2887,7 @@ class triton:
     enable_persistent_tma_matmul = (
         os.environ.get("ENABLE_PERSISTENT_TMA_MATMUL", "0") == "1"
     )
-    # Intel XPU mm templates (mm_xpu_persistent, mm_xpu_non_persistent) for BF16/FP16.
+    # Intel XPU mm/bmm descriptor templates (mm_xpu_*, bmm_xpu_*) for BF16/FP16.
     enable_xpu_mm_templates = os.environ.get("ENABLE_XPU_MM_TEMPLATES", "1") == "1"
     # Try fusing row reductions of a Triton template's output into its epilogue,
     # for template configs whose output tile spans full rows. A fusion is kept
@@ -2905,6 +2942,12 @@ class triton:
     # it as an autotuning choice for all matmuls
     decompose_k_threshold = int(
         os.environ.get("TORCHINDUCTOR_DECOMPOSE_K_THRESHOLD", "32")
+    )
+
+    # Offer ATen decompose_k for a backed dynamic K when the hints clear the
+    # threshold (not guarded); dims under a strict user min/max are skipped.
+    decompose_k_dynamic_k = (
+        os.environ.get("TORCHINDUCTOR_DECOMPOSE_K_DYNAMIC_K", "0") == "1"
     )
 
     # Skip decompose_k splits whose chunk (K // split) exceeds this: fp32 accumulation
@@ -3927,6 +3970,13 @@ class lookup_table:
 
 class test_configs:
     force_extern_kernel_in_multi_template: bool = False
+
+    # Raise on reads of an unfrozen FlexibleLayout's strides; see
+    # Note [FlexibleLayout strides] in ir.py. Off in production; inductor tests opt in
+    # via torch/_inductor/test_case.py.
+    strict_flexible_layout_strides = (
+        os.environ.get("TORCHINDUCTOR_STRICT_FLEXIBLE_LAYOUT_STRIDES", "0") == "1"
+    )
 
     # Force custom op autotuning choice selection:
     # - None: normal autotuning (default)
