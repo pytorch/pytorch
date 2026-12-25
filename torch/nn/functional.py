@@ -7912,6 +7912,9 @@ def scaled_grouped_mm(
     the flattened group scales in offset order, covering only the groups selected by ``offs``. M and N must be multiples
     of 4. These recipes support bfloat16, float16, and float32 outputs and require
     ``use_fast_accum=False``. Swizzle metadata must be omitted or ``NO_SWIZZLE``.
+    On earlier CUDA versions, these recipes run on SM9.x if a supported ``nvidia-cutlass-dsl``
+    is installed. K and N must then be multiples of 16, and only bfloat16 output is supported.
+    Setting ``TORCH_DISABLE_NATIVE_JIT=1`` turns this off.
 
     Packed MNxK4 scaling uses the recipes, byte order, element count, and alignment
     described in :func:`scaled_mm`, independently for each group. A 3D operand uses
