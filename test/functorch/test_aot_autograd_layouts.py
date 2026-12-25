@@ -39,7 +39,13 @@ from torch._functorch._aot_autograd.layouts import (
     SegmentNotInLayoutError,
     SegmentSlice,
 )
+from torch._functorch._aot_autograd.runtime_wrappers import (
+    apply_fw_post_compile_wrappers,
+    apply_outer_post_compile_wrappers,
+    FunctionalizedRngRuntimeWrapper,
+)
 from torch._functorch._aot_autograd.schemas import (
+    AOTConfig,
     InputAliasInfo,
     MutationType,
     OutputAliasInfo,
@@ -1178,6 +1184,270 @@ class TestAOTAutogradLayouts(TestCase):
                     is_inference=False,
                 )
             self.assertEqual(seen_const_visible, [[0, 1]])
+
+    def test_layout_transitions_strip_prefix_without_and_saved_outputs(self):
+        meta = _make_meta(
+            num_inputs=2,
+            num_mutated=1,
+            num_outputs=2,
+            num_intermediate_bases=1,
+            num_tokens=2,
+            is_rng_op_functionalized=True,
+            saved_counts=(3, 1, 2, 4),
+        )
+        compiled = compiled_fw_out_layout(meta, include_saved=True)
+        self.assertEqual(
+            compiled.saved_outputs(),
+            SegmentSlice(
+                (
+                    FwOut.SAVED_TENSORS_VC,
+                    FwOut.SAVED_TENSORS_NO_VC,
+                    FwOut.SAVED_OPAQUE,
+                    FwOut.SAVED_SYMINTS,
+                ),
+                7,
+                17,
+            ),
+        )
+
+        # strip_prefix shifts offsets and rejects non-leading or wrong-enum segments
+        no_tokens = compiled.strip_prefix(FwOut.FW_TOKENS)
+        self.assertEqual(no_tokens, runtime_fw_out_layout(meta, include_saved=True))
+        self.assertEqual(
+            no_tokens.mutated_inputs(), SegmentSlice((FwOut.MUTATED_INPUTS,), 0, 1)
+        )
+        self.assertEqual(
+            no_tokens.saved_outputs(),
+            SegmentSlice(
+                (
+                    FwOut.SAVED_TENSORS_VC,
+                    FwOut.SAVED_TENSORS_NO_VC,
+                    FwOut.SAVED_OPAQUE,
+                    FwOut.SAVED_SYMINTS,
+                ),
+                5,
+                15,
+            ),
+        )
+        with self.assertRaises(ValueError):
+            no_tokens.strip_prefix(FwOut.USER_OUTPUTS)
+        with self.assertRaises(TypeError):
+            no_tokens.strip_prefix(BwOut.RNG_OFFSET)  # type: ignore[arg-type]
+
+        # without removes non-leading segment and shifts trailing offsets
+        no_rng_tr = no_tokens.without(FwOut.RNG_OFFSET)
+        self.assertEqual(
+            no_rng_tr.saved_outputs(),
+            SegmentSlice(
+                (
+                    FwOut.SAVED_TENSORS_VC,
+                    FwOut.SAVED_TENSORS_NO_VC,
+                    FwOut.SAVED_OPAQUE,
+                    FwOut.SAVED_SYMINTS,
+                ),
+                4,
+                14,
+            ),
+        )
+        inf_compiled = compiled_fw_out_layout(meta, include_saved=False)
+        inf_no_tokens = inf_compiled.strip_prefix(FwOut.FW_TOKENS)
+        inf_final = inf_no_tokens.without(FwOut.RNG_OFFSET)
+        self.assertEqual(inf_final, raw_returns_layout(meta))
+        with self.assertRaises(SegmentNotInLayoutError):
+            inf_final.without(FwOut.RNG_OFFSET)
+        with self.assertRaises(SegmentNotInLayoutError):
+            inf_final.saved_outputs()
+        with self.assertRaises(TypeError):
+            inf_final.without(BwIn.TANGENTS)  # type: ignore[arg-type]
+
+    def test_post_compile_wrapper_builders_layout_transitions_and_guards(self):
+        aot_config = AOTConfig(
+            fw_compiler=lambda gm, _: gm,
+            bw_compiler=lambda gm, _: gm,
+            partition_fn=lambda gm, _: (gm, gm),
+            decompositions={},
+            num_params_buffers=0,
+            aot_id=0,
+            keep_inference_input_mutations=False,
+        )
+        dummy_fn = lambda args: args  # noqa: E731
+
+        # Inference with tokens + functionalized RNG -> raw_returns_layout
+        inf_meta = _make_meta(
+            num_inputs=2,
+            num_mutated=1,
+            num_outputs=2,
+            num_intermediate_bases=1,
+            num_tokens=1,
+            is_rng_op_functionalized=True,
+        )
+        _, inf_layout = apply_fw_post_compile_wrappers(
+            dummy_fn,
+            aot_config,
+            fw_metadata=inf_meta,
+            maybe_subclass_meta=None,
+            is_inference=True,
+        )
+        self.assertEqual(inf_layout, raw_returns_layout(inf_meta))
+
+        # Autograd with saved outputs -> runtime_fw_out_layout(include_saved=True)
+        bw_meta = _make_meta(
+            num_inputs=2,
+            num_mutated=1,
+            num_outputs=1,
+            is_rng_op_functionalized=True,
+            saved_counts=(2, 1, 0, 1),
+        )
+        with functorch_config.patch(debug_assert=True):
+            _, bw_layout = apply_fw_post_compile_wrappers(
+                dummy_fn,
+                aot_config,
+                fw_metadata=bw_meta,
+                maybe_subclass_meta=None,
+                is_inference=False,
+                num_fw_outs_saved_for_bw=4,
+            )
+            self.assertEqual(
+                bw_layout, runtime_fw_out_layout(bw_meta, include_saved=True)
+            )
+
+            # Mismatched num_fw_outs_saved_for_bw fails loudly under debug_assert
+            with self.assertRaises(AssertionError):
+                apply_fw_post_compile_wrappers(
+                    dummy_fn,
+                    aot_config,
+                    fw_metadata=bw_meta,
+                    maybe_subclass_meta=None,
+                    is_inference=False,
+                    num_fw_outs_saved_for_bw=3,
+                )
+
+            # Misconfigured return_new_outs=False on inference fails in outer builder
+            _, bad_inf_layout = apply_fw_post_compile_wrappers(
+                dummy_fn,
+                aot_config,
+                fw_metadata=bw_meta,
+                maybe_subclass_meta=None,
+                is_inference=True,
+                functionalized_rng_wrapper=FunctionalizedRngRuntimeWrapper(
+                    return_new_outs=False
+                ),
+            )
+            with self.assertRaises(AssertionError):
+                apply_outer_post_compile_wrappers(
+                    dummy_fn,
+                    [],
+                    aot_config,
+                    fw_metadata=bw_meta,
+                    fw_out_layout=bad_inf_layout,
+                )
+
+            # Mismatched autograd_compile_spec fields fail loudly under debug_assert
+            spec = SimpleNamespace(
+                compiled_fw_func=dummy_fn,
+                fw_metadata=bw_meta,
+                aot_config=aot_config,
+                indices_of_inps_to_detach=[0],
+                disable_amp=False,
+            )
+            other_fn = lambda *args: args  # noqa: E731
+            other_meta = _make_meta(num_inputs=1, num_mutated=0, num_outputs=1)
+            other_cfg = AOTConfig(
+                fw_compiler=lambda gm, _: gm,
+                bw_compiler=lambda gm, _: gm,
+                partition_fn=lambda gm, _: (gm, gm),
+                decompositions={},
+                num_params_buffers=0,
+                aot_id=1,
+                keep_inference_input_mutations=False,
+            )
+            bad_spec_kwargs = [
+                {"compiled_fw_func": other_fn},
+                {"fw_metadata": other_meta},
+                {"aot_config": other_cfg},
+                {"indices_of_inps_to_detach": [1]},
+                {"disable_amp": True},
+            ]
+            for overrides in bad_spec_kwargs:
+                kw = {
+                    "compiled_fw_func": dummy_fn,
+                    "fw_metadata": bw_meta,
+                    "aot_config": aot_config,
+                    "indices_of_inps_to_detach": [0],
+                    "disable_amp": False,
+                }
+                kw.update(overrides)
+                with self.assertRaises(AssertionError):
+                    apply_outer_post_compile_wrappers(
+                        kw["compiled_fw_func"],  # type: ignore[arg-type]
+                        [],
+                        kw["aot_config"],  # type: ignore[arg-type]
+                        fw_metadata=kw["fw_metadata"],  # type: ignore[arg-type]
+                        autograd_compile_spec=spec,  # type: ignore[arg-type]
+                        indices_of_inps_to_detach=kw["indices_of_inps_to_detach"],  # type: ignore[arg-type]
+                        disable_amp=kw["disable_amp"],  # type: ignore[arg-type]
+                    )
+
+        # Verify cached graphs with lifted effect tokens (unlift_effect_tokens=False)
+        # hit the cache and run cleanly via EffectTokensWrapper for both inference
+        # and training (forward + backward effect tokens).
+        from torch._dynamo.utils import counters
+        from torch._higher_order_ops.effects import _EffectType, _register_effectful_op
+        from torch._inductor.utils import fresh_cache
+
+        @torch.library.custom_op("layout_test::effectful_inc", mutates_args=())
+        def effectful_inc(x: torch.Tensor) -> torch.Tensor:
+            return x + 1
+
+        @effectful_inc.register_fake
+        def _(x: torch.Tensor) -> torch.Tensor:
+            return torch.empty_like(x)
+
+        effectful_inc.register_autograd(
+            lambda ctx, grad: torch.ops.layout_test.effectful_inc(grad)
+        )
+
+        eff_handle = _register_effectful_op(
+            torch.ops.layout_test.effectful_inc.default, _EffectType.ORDERED
+        )
+        self.addCleanup(eff_handle.destroy)
+        with (
+            fresh_cache(),
+            functorch_config.patch(
+                enable_autograd_cache=True,
+                force_autograd_cache=True,
+                bundled_autograd_cache=True,
+                unlift_effect_tokens=False,
+                debug_assert=True,
+            ),
+            torch._inductor.config.patch(fx_graph_cache=True),
+        ):
+            counters.clear()
+            fn_eff = torch.compile(
+                lambda x: torch.ops.layout_test.effectful_inc(x) * 2,
+                backend="aot_eager",
+            )
+            inp = torch.randn(4)
+            out1 = fn_eff(inp)
+            torch._dynamo.reset()
+            out2 = fn_eff(inp)
+            self.assertEqual(out1, (inp + 1) * 2)
+            self.assertEqual(out2, out1)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 1)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_bypass"], 0)
+
+            # Training (forward + backward effect tokens)
+            counters.clear()
+            x1 = torch.randn(4, requires_grad=True)
+            fn_eff(x1).sum().backward()
+            torch._dynamo.reset()
+            x2 = x1.detach().clone().requires_grad_(True)
+            fn_eff(x2).sum().backward()
+            self.assertEqual(x2.grad, x1.grad)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 1)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_bypass"], 0)
 
 
 if __name__ == "__main__":

@@ -82,6 +82,7 @@ from .input_output_analysis import (
 )
 from .layouts import (
     bw_out_trailing_counts,
+    compiled_fw_out_layout,
     ForwardOutputLayout,
     FwOut,
     raw_returns_layout,
@@ -1303,7 +1304,14 @@ class FunctionalizedRngRuntimeWrapper(InductorWrapper):
 
         from .codegen import PySourceBuilder
 
-        offset_index = runtime_metadata.num_forward_returns
+        if isinstance(runtime_metadata, ViewAndMutationMeta):
+            offset_index = (
+                runtime_fw_out_layout(runtime_metadata, include_saved=False)
+                .rng_offset()
+                .single_index()
+            )
+        else:
+            offset_index = runtime_metadata.num_forward_returns
         buf = PySourceBuilder(
             "_functionalized_rng_wrapper",
             args="runtime_args",
@@ -4124,6 +4132,187 @@ def post_compile(
             compiled_fn, aot_config, runtime_metadata=runtime_metadata
         )
     return compiled_fn, runtime_metadata
+
+
+def apply_fw_post_compile_wrappers(
+    compiled_fw_func: Callable[..., Any],
+    aot_config: AOTConfig,
+    *,
+    fw_metadata: ViewAndMutationMeta,
+    maybe_subclass_meta: SubclassMeta | None,
+    is_inference: bool,
+    num_fw_outs_saved_for_bw: int | None = None,
+    functionalized_rng_wrapper: FunctionalizedRngRuntimeWrapper | None = None,
+    fakified_out_wrapper: FakifiedOutWrapper | None = None,
+) -> tuple[Callable[..., Any], ForwardOutputLayout]:
+    """Apply the inner forward/inference post-compile wrapper stack shared by live
+    compilation and AOTAutogradCache loads, returning the wrapped callable and its
+    resulting ForwardOutputLayout.
+    """
+    fw_out_layout = compiled_fw_out_layout(
+        fw_metadata, maybe_subclass_meta, include_saved=not is_inference
+    )
+    if (
+        config.debug_assert
+        and not is_inference
+        and num_fw_outs_saved_for_bw is not None
+    ):
+        expected_saved = len(fw_out_layout.saved_outputs())
+        if expected_saved != num_fw_outs_saved_for_bw:
+            raise AssertionError(
+                f"num_fw_outs_saved_for_bw ({num_fw_outs_saved_for_bw}) != "
+                f"layout saved_outputs length ({expected_saved})"
+            )
+
+    # Zero-cost no-op when len(fw_metadata.tokens) == 0; also handles cached
+    # graphs saved with lifted effect tokens (unlift_effect_tokens=False).
+    compiled_fw_func = EffectTokensWrapper().post_compile(
+        compiled_fw_func,
+        aot_config,
+        runtime_metadata=fw_metadata,
+    )
+    fw_out_layout = fw_out_layout.strip_prefix(FwOut.FW_TOKENS)
+
+    # Only post_compile is invoked here (trace_joint is pre_compile-only).
+    compiled_fw_func = AOTDispatchSubclassWrapper(
+        fw_only=None,
+        trace_joint=not is_inference,
+        maybe_subclass_meta=maybe_subclass_meta,
+        num_fw_outs_saved_for_bw=num_fw_outs_saved_for_bw,
+    ).post_compile(
+        compiled_fw_func,
+        aot_config,
+        runtime_metadata=fw_metadata,
+    )
+    outer_fw_layout = runtime_fw_out_layout(fw_metadata, include_saved=not is_inference)
+    if config.debug_assert:
+        if maybe_subclass_meta is None:
+            if fw_out_layout != outer_fw_layout:
+                raise AssertionError(
+                    f"post-token layout mismatch: {fw_out_layout} != {outer_fw_layout}"
+                )
+        elif fw_metadata.subclass_fw_graph_out_meta:
+            raw_returns_len = len(outer_fw_layout.raw_returns())
+            if len(fw_metadata.subclass_fw_graph_out_meta) != raw_returns_len:
+                raise AssertionError(
+                    f"subclass_fw_graph_out_meta length "
+                    f"({len(fw_metadata.subclass_fw_graph_out_meta)}) != "
+                    f"raw_returns length ({raw_returns_len})"
+                )
+    fw_out_layout = outer_fw_layout
+
+    if functionalized_rng_wrapper is None:
+        functionalized_rng_wrapper = FunctionalizedRngRuntimeWrapper(
+            return_new_outs=is_inference
+        )
+    compiled_fw_func = functionalized_rng_wrapper.post_compile(
+        compiled_fw_func,
+        aot_config,
+        runtime_metadata=fw_metadata,
+    )
+    if functionalized_rng_wrapper.return_new_outs:
+        fw_out_layout = fw_out_layout.without(FwOut.RNG_OFFSET)
+
+    if fakified_out_wrapper is not None:
+        compiled_fw_func = fakified_out_wrapper.post_compile(
+            compiled_fw_func,
+            aot_config,
+            runtime_metadata=fw_metadata,
+        )
+
+    return compiled_fw_func, fw_out_layout
+
+
+def apply_outer_post_compile_wrappers(
+    compiled_fw_func: Callable[..., Any],
+    dispatch_wrappers: list[CompilerWrapper],
+    aot_config: AOTConfig,
+    *,
+    fw_metadata: ViewAndMutationMeta,
+    autograd_compile_spec: AOTDispatchAutogradCompileSpec | None = None,
+    indices_of_inps_to_detach: Sequence[int] | None = None,
+    disable_amp: bool | None = None,
+    serializable_entry: Any | None = None,
+    debug_assert_wrapper: DebugAssertWrapper | None = None,
+    fw_out_layout: ForwardOutputLayout | None = None,
+) -> tuple[Callable[..., Any], ViewAndMutationMeta]:
+    """Apply the outer Stage 2c post-compile wrapper stack (AOTDispatchAutograd or
+    RuntimeWrapper, optional SerializableCompiledFunction and DebugAssertWrapper,
+    then dispatch_wrappers).
+    """
+    if config.debug_assert and fw_out_layout is not None:
+        expected_layout = (
+            raw_returns_layout(fw_metadata)
+            if autograd_compile_spec is None
+            else runtime_fw_out_layout(fw_metadata, include_saved=True)
+        )
+        if fw_out_layout != expected_layout:
+            raise AssertionError(
+                f"forward output layout entering outer runtime wrapper "
+                f"({fw_out_layout}) != expected ({expected_layout})"
+            )
+
+    if autograd_compile_spec is not None:
+        if config.debug_assert:
+            mismatches = [
+                name
+                for name, got, expected in (
+                    (
+                        "compiled_fw_func",
+                        compiled_fw_func,
+                        autograd_compile_spec.compiled_fw_func,
+                    ),
+                    ("fw_metadata", fw_metadata, autograd_compile_spec.fw_metadata),
+                    ("aot_config", aot_config, autograd_compile_spec.aot_config),
+                )
+                if got is not expected
+            ]
+            if indices_of_inps_to_detach is not None and list(
+                indices_of_inps_to_detach
+            ) != list(autograd_compile_spec.indices_of_inps_to_detach):
+                mismatches.append("indices_of_inps_to_detach")
+            if (
+                disable_amp is not None
+                and disable_amp != autograd_compile_spec.disable_amp
+            ):
+                mismatches.append("disable_amp")
+            if mismatches:
+                raise AssertionError(
+                    f"arguments disagree with autograd_compile_spec: {', '.join(mismatches)}"
+                )
+        compiled_fn = AOTDispatchAutograd.post_compile(autograd_compile_spec)
+        if serializable_entry is not None:
+            compiled_fn = SerializableCompiledFunction(
+                compiled_fn, lambda: serializable_entry
+            )
+    else:
+        if serializable_entry is not None:
+            compiled_fw_func = SerializableCompiledFunction(
+                compiled_fw_func, lambda: serializable_entry
+            )
+        if disable_amp is None:
+            disable_amp = torch._C._is_any_autocast_enabled()
+        compiled_fn = RuntimeWrapper(
+            indices_of_inps_to_detach=list(indices_of_inps_to_detach or ()),
+            trace_joint=False,
+            disable_amp=disable_amp,
+        ).post_compile(
+            compiled_fw_func,
+            aot_config,
+            runtime_metadata=fw_metadata,
+        )
+
+    if debug_assert_wrapper is not None:
+        compiled_fn = debug_assert_wrapper.post_compile(
+            compiled_fn, aot_config, runtime_metadata=fw_metadata
+        )
+
+    return post_compile(
+        dispatch_wrappers,
+        compiled_fn,
+        aot_config,
+        runtime_metadata=fw_metadata,
+    )
 
 
 def make_runtime_safe(
