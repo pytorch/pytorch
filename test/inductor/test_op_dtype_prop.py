@@ -498,7 +498,7 @@ class TestCase(InductorTestCase):
     def test_unbacked_float_uses_fp64_signature(self):
         """
         Test that unbacked float scalars from .item() use fp64 in kernel signature
-        and are cast down to fp32 when used with fp32 tensors.
+        and are cast down to fp32 when used with bf16 tensors.
 
         This verifies the fix for precision loss when Python floats or unbacked
         float symbols were hardcoded to fp32 in Triton kernel signatures.
@@ -509,7 +509,8 @@ class TestCase(InductorTestCase):
             val = scalar_tensor.item()
             return torch._foreach_mul(inputs, val)
 
-        inputs = [torch.randn(8, device=GPU_TYPE, dtype=torch.float32)]
+        # An fp32 entry would load the scalar as a 0-d fp64 tensor instead.
+        inputs = [torch.randn(8, device=GPU_TYPE, dtype=torch.bfloat16)]
         scalar = torch.tensor(
             0.333333333333333333, device=GPU_TYPE, dtype=torch.float64
         )
@@ -518,7 +519,7 @@ class TestCase(InductorTestCase):
         code = run_and_get_triton_code(compiled, inputs, scalar)
 
         # The unbacked float should be passed as fp64 ('ks0': 'fp64' in signature)
-        # and cast down to fp32 for use with the fp32 tensor
+        # and cast down to fp32, in which bf16 is computed
         self.assertIn("'ks0': 'fp64'", code)
         self.assertIn(".to(tl.float32)", code)
 
