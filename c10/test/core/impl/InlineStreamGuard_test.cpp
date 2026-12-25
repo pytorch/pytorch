@@ -21,6 +21,34 @@ static Stream stream(DeviceIndex index, StreamId sid) {
   return Stream(Stream::UNSAFE, dev(index), sid);
 }
 
+// The stream accessors are noexcept, so a device index without a slot in
+// current_streams must not throw or index out of bounds: -1 resolves to the
+// current device, and an index >= kFakeGuardImplMaxDevices sees the default
+// stream and leaves every slot untouched.
+TEST(FakeGuardImpl, UnpinnedDeviceIndex) {
+  TestGuardImpl impl;
+  TestGuardImpl::setDeviceIndex(1);
+  TestGuardImpl::resetStreams();
+  ASSERT_EQ(impl.getStream(dev(-1)), stream(-1, 0));
+  ASSERT_EQ(impl.exchangeStream(stream(-1, 2)), stream(-1, 0));
+  ASSERT_EQ(TestGuardImpl::getCurrentStreamIdFor(0), 0);
+  ASSERT_EQ(TestGuardImpl::getCurrentStreamIdFor(1), 2);
+  ASSERT_EQ(impl.getStream(dev(-1)), stream(-1, 2));
+}
+
+TEST(FakeGuardImpl, OutOfRangeDeviceIndex) {
+  TestGuardImpl impl;
+  TestGuardImpl::setDeviceIndex(0);
+  TestGuardImpl::resetStreams();
+  constexpr DeviceIndex index = kFakeGuardImplMaxDevices;
+  ASSERT_EQ(impl.getStream(dev(index)), stream(index, 0));
+  ASSERT_EQ(impl.exchangeStream(stream(index, 2)), stream(index, 0));
+  ASSERT_EQ(impl.getStream(dev(index)), stream(index, 0));
+  for (DeviceIndex i = 0; i < kFakeGuardImplMaxDevices; i++) {
+    ASSERT_EQ(TestGuardImpl::getCurrentStreamIdFor(i), 0);
+  }
+}
+
 // -- InlineStreamGuard -------------------------------------------------------
 
 using TestGuard = InlineStreamGuard<TestGuardImpl>;

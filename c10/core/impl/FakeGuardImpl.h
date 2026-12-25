@@ -69,12 +69,16 @@ struct FakeGuardImpl final : public DeviceGuardImplInterface {
     state().current_device = d.index();
   }
   Stream getStream(Device d) const noexcept override {
-    return Stream(Stream::UNSAFE, d, state().current_streams[d.index()]);
+    const StreamId* stream_id = streamSlot(d.index());
+    return Stream(Stream::UNSAFE, d, stream_id ? *stream_id : 0);
   }
   Stream exchangeStream(Stream s) const noexcept override {
-    auto& stream_id = state().current_streams[s.device_index()];
-    auto old_id = stream_id;
-    stream_id = s.id();
+    StreamId* stream_id = streamSlot(s.device_index());
+    if (!stream_id) {
+      return Stream(Stream::UNSAFE, s.device(), 0);
+    }
+    auto old_id = *stream_id;
+    *stream_id = s.id();
     return Stream(Stream::UNSAFE, s.device(), old_id);
   }
   DeviceIndex deviceCount() const noexcept override {
@@ -113,6 +117,21 @@ struct FakeGuardImpl final : public DeviceGuardImplInterface {
  private:
   static detail::FakeGuardState& state() {
     return detail::getFakeGuardState(T);
+  }
+
+  // The stream accessors are noexcept and must not index current_streams out
+  // of bounds: a fake tensor on an unpinned device type keeps index -1, which
+  // means the current device like getCurrentCUDAStream, and nothing rejects a
+  // fake device index >= kFakeGuardImplMaxDevices before the stream is read.
+  // Such indices have no slot and always see the default stream (id 0).
+  static StreamId* streamSlot(DeviceIndex index) noexcept {
+    if (index < 0) {
+      index = state().current_device;
+    }
+    if (index < 0 || index >= kFakeGuardImplMaxDevices) {
+      return nullptr;
+    }
+    return &state().current_streams[index];
   }
 };
 
