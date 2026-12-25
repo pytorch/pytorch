@@ -8832,6 +8832,10 @@ SavedForBackwardsAOTOutput(idx=5)""",
         expected = torch.nn.functional.one_hot(a, 3)
         self.assertEqual(one_hot(a, 3), expected)
 
+        # num_classes=0 is invalid for any input, so it is caught while tracing
+        with self.assertRaisesRegex(RuntimeError, "num_classes should be positive"):
+            one_hot(a, 0)
+
     def test_issue183886_istft_length_pads_in_fake_tensor(self):
         n_fft = 64
         hop_length = 32

@@ -6564,6 +6564,9 @@ register_inplace(aten.silu_, aten.silu)
 def one_hot(self: Tensor, num_classes: int = -1) -> Tensor:
     if num_classes == -1:
         num_classes = int(self.max().item()) + 1
+    else:
+        # torch.compile traces through this decomposition, not the C++ kernel
+        torch._check(num_classes > 0, lambda: "num_classes should be positive")
     # _assert_async is side-effectful and won't be DCE'd
     aten._assert_async.msg(
         torch.all(self >= 0),

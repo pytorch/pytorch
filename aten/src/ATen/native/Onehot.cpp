@@ -25,6 +25,10 @@ Tensor one_hot(const Tensor &self, int64_t num_classes) {
         // functional version that torch.compiles better and works with dynamic shapes
         if (num_classes == -1) {
           num_classes = self.max().item().toLong() + 1;
+        } else {
+          // No input, empty or not, is valid here, so this check does not
+          // depend on the values of `self` and is safe to run under compile.
+          TORCH_CHECK(num_classes > 0, "num_classes should be positive");
         }
         {
           // If `self` is a DTensor, then allow implicit replication
