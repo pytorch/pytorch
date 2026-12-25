@@ -52,12 +52,12 @@ from ...utils import (
     get_num_sms,
     get_tma_workspace_arg,
     has_free_symbols,
+    has_strict_constraint,
     is_gfx1250_arch,
     kpack_supported,
     mfma_kdim,
     mfma_supported,
     rocm_gfx_arch,
-    strict_constraint_symbols,
     tdm_descriptor_row_major,
     TMA_ALIGNMENT,
     TMA_DESCRIPTOR_SIZE,
@@ -2958,15 +2958,6 @@ def _bounded_range_spans(dim: Any, threshold: int) -> bool:
     return vr.upper not in (int_oo, sympy.oo) and vr.lower < threshold <= vr.upper
 
 
-def _has_strict_constraint(dims: Sequence[Any]) -> bool:
-    """Whether any of dims depends on an input dim under a user min/max."""
-    shape_env = V.graph.sizevars.shape_env
-    free = OrderedSet(
-        s for d in dims for s in shape_env.replace(sympy.sympify(d)).free_symbols
-    )
-    return bool(free) and any(s in free for s in strict_constraint_symbols(shape_env))
-
-
 def _cuda_tf32_major(device: torch.device) -> int | None:
     """Compute capability major of device if it supports TF32, else None.
 
@@ -2988,8 +2979,13 @@ def mm_allow_tf32(
     k: Any,
     device: torch.device | str | None,
     dtype: torch.dtype | None = None,
+    *,
+    batched: bool = False,
 ) -> bool:
-    """Whether a Triton GEMM template should use TF32, matching eager matmul."""
+    """Whether a Triton GEMM template should use TF32, matching eager matmul.
+
+    ``batched`` selects the bmm/baddbmm thresholds.
+    """
     if isinstance(device, str):
         device = torch.device(device)
     device_type = device.type if device is not None else None
@@ -3002,23 +2998,48 @@ def mm_allow_tf32(
         else:
             allow_tf32 = bool(iface.allow_tf32())
     if device_type == "cuda" and allow_tf32:
-        # Match when cuBLAS uses TF32 (reverse engineered on H100, CUDA 12.8).
+        # Match when cuBLAS uses TF32. SM10x, measured on B200 with cuBLAS 12.8.5.5
+        # and 13.1.1.3 (no version gate): M >= 17 and min(N, K) >= 16 (64 for
+        # batched GEMMs, whose cuBLAS choice depends on layout), or M == 16 and
+        # min(N, K) >= 512, kept from H100 though cuBLAS runs a few such M == 16
+        # layouts in fp32. Other GPUs, including the unmeasured SM11x/SM12x, keep
+        # the H100-derived rule.
         # Only fp32 dots read ALLOW_TF32. Backed dynamic dims follow their hint
         # and get a guard; unbacked dims, AOT mode (no runtime guard check),
         # dims whose bounded range spans a threshold, and dims under a user
         # min/max (a guard would narrow the user's range) need a proof.
-        thresholds = [(m, 16), (n, 512), (k, 512)]
-        size_threshold = sympy.And(*(sympy.Ge(d, t) for d, t in thresholds))
-        fp32_tf32 = (
-            dtype == torch.float32
-            and device is not None
-            and _cuda_tf32_major(device) is not None
+        tf32_major = (
+            _cuda_tf32_major(device)
+            if dtype == torch.float32 and device is not None
+            else None
         )
+        fp32_tf32 = tf32_major is not None
+        if not torch.version.hip and tf32_major == 10:
+            min_nk = 64 if batched else 16
+            thresholds = [
+                (m, 16),
+                (m, 17),
+                (n, min_nk),
+                (k, min_nk),
+                (n, 512),
+                (k, 512),
+            ]
+            size_threshold = sympy.And(
+                sympy.Ge(m, 16),
+                sympy.Ge(n, min_nk),
+                sympy.Ge(k, min_nk),
+                sympy.Or(
+                    sympy.Ge(m, 17), sympy.And(sympy.Ge(n, 512), sympy.Ge(k, 512))
+                ),
+            )
+        else:
+            thresholds = [(m, 16), (n, 512), (k, 512)]
+            size_threshold = sympy.And(*(sympy.Ge(d, t) for d, t in thresholds))
         if (
             not fp32_tf32
             or V.graph.aot_mode
             or any(_bounded_range_spans(d, t) for d, t in thresholds)
-            or _has_strict_constraint([d for d, _ in thresholds])
+            or has_strict_constraint([d for d, _ in thresholds])
         ):
             return V.graph.sizevars.statically_known_true(size_threshold)
         return bool(V.graph.sizevars.guard_or_false(size_threshold))
@@ -3078,14 +3099,15 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
     # kernels are unaffected.
     ascending_k: bool = False
 
-    def _allow_tf32(self, kernel_inputs: KernelInputs) -> bool:
+    def _allow_tf32(self, kernel_inputs: KernelInputs, op_name: str) -> bool:
         if not isinstance(kernel_inputs, MMKernelInputs):
             raise AssertionError(f"Expected MMKernelInputs, got {type(kernel_inputs)}")
         m, n, k = kernel_inputs.mnk_symbolic()
         dtype = kernel_inputs.mat1mat2()[0].get_dtype()
         # Skip the gate (and its guard) when this template yields no configs.
+        batched = op_name in ("bmm", "baddbmm")
         return self.should_run(kernel_inputs) and mm_allow_tf32(
-            m, n, k, kernel_inputs.device(), dtype
+            m, n, k, kernel_inputs.device(), dtype, batched=batched
         )
 
     def get_extra_kwargs(
@@ -3094,7 +3116,7 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         op_name: str,
     ) -> dict[str, Any]:
         extra_kwargs = {
-            "ALLOW_TF32": self._allow_tf32(kernel_inputs),
+            "ALLOW_TF32": self._allow_tf32(kernel_inputs, op_name),
         }
         # Scoped to XPU (self.ascending_k) and to the templates that reference
         # the key. The mm/addmm/... ops via mm_template are excluded because
@@ -3753,7 +3775,7 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
             raise AssertionError("Blackwell GEMM requires MMKernelInputs")
         _, mat2 = kernel_inputs.mat1mat2()
         element_size = mat2.get_dtype().itemsize
-        allow_tf32 = self._allow_tf32(kernel_inputs)
+        allow_tf32 = self._allow_tf32(kernel_inputs, op_name)
 
         # Get base template configs from superclass
         for template_kwargs in super()._get_template_configs_impl(

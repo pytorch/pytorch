@@ -16152,13 +16152,8 @@ class MockFXGraphCache:
 
 
 # The following tests fail in strict caching mode (i.e. they bypass or
-# cache miss instead of cache hitting). They will be fixed in the PRs above this.
+# cache miss instead of cache hitting).
 FAILING_CACHE_TESTS = (
-    # BypassAOTAutogradCache: unsupported nodes
-    "test_backward_mutation_data",  # Custom Autograd Function
-    # "test_backward_mutation_metadata",  # Custom Autograd Function
-    "test_input_output_aliase_custom_autograd_function",
-    "test_view_of_custom_autograd_function_output_aliasing_input",
     # Not a bypass: effect tokens fail under the cache, even without aliased
     # inputs.
     "test_input_mutation_aliases_other_input_effect_tokens",
