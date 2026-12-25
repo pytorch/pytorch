@@ -1644,6 +1644,30 @@ class TpRichcompareTests(torch._dynamo.test_case.TestCase):
     # NaN identity in containers (followups)
     # =====================================================================
 
+    def test_identity_of_constant_subclass(self):
+        class Index(int):
+            pass
+
+        def fn(x, value):
+            return x + (value is value)
+
+        x = torch.ones(1)
+        item = Index(5)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, item), fn(x, item))
+
+    def test_nan_identity_changes(self):
+        def fn(x, a, b):
+            return x + 1 if a is b else x - 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        a, b = float("nan"), float("nan")
+        for left, right in ((a, a), (a, b), (b, b)):
+            self.assertEqual(compiled(x, left, right), fn(x, left, right))
+        self.assertEqual(counter.frame_count, 2)
+
     def test_list_nan_identity(self):
         """NaN element identity: [nan] == [nan] is True, [nan] <= [nan] is True."""
         nan = float("nan")

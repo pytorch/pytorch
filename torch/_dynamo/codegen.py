@@ -41,8 +41,9 @@ from .bytecode_transformation import (
 )
 from .exc import unimplemented
 from .source import AttrSource, ChainedSource, DictGetItemSource, Source
-from .utils import is_safe_constant
+from .utils import is_nan_literal, is_safe_constant
 from .variables.base import ValueMutationExisting, VariableTracker
+from .variables.constant import ConstantVariable
 from .variables.functions import (
     ContextlibContextManagerLocalGeneratorObjectVariable,
     LocalGeneratorObjectVariable,
@@ -62,7 +63,6 @@ from .variables.torch_function import TensorWithTFOverrideVariable
 if TYPE_CHECKING:
     from torch._dynamo.variables.builder import GraphArg
 
-    from .side_effects import SideEffects
     from .symbolic_convert import InstructionTranslatorBase
 
 
@@ -83,23 +83,6 @@ def _pregraph_marker_enter_template(is_profiler_enabled, utils_module):
 def _pregraph_marker_exit_template(cm, utils_module):
     if cm is not None:
         utils_module.record_pregraph_bytecode_exit(cm)
-
-
-def _contains_unrealized_lazy_constant(
-    value: VariableTracker, side_effects: "SideEffects"
-) -> bool:
-    found = False
-
-    def check(vt: VariableTracker) -> None:
-        nonlocal found
-        if (
-            isinstance(vt, (LazyConstantVariable, ComputedLazyConstantVariable))
-            and not vt.is_realized()
-        ):
-            found = True
-
-    VariableTracker.visit(check, value, side_effects=side_effects)
-    return found
 
 
 @dataclasses.dataclass
@@ -155,6 +138,28 @@ class PyCodegen:
             if isinstance(a, VariableTracker):
                 a.realize()
         self.pycodes.append(pycode.format(*[a.reconstruct_pycode(self) for a in args]))
+
+    def _requires_runtime_reconstruction(self, value: VariableTracker) -> bool:
+        found = False
+
+        def check(vt: VariableTracker) -> None:
+            nonlocal found
+            if (
+                isinstance(vt, (LazyConstantVariable, ComputedLazyConstantVariable))
+                and not vt.is_realized()
+            ):
+                found = True
+            elif (
+                self.value_from_source
+                and ConstantVariable.is_constant_vt(vt)
+                and vt.source is not None
+                and is_nan_literal(vt.value)
+            ):
+                # LOAD_CONST would replay the tracing frame's NaN inside the key.
+                found = True
+
+        VariableTracker.visit(check, value, side_effects=self.tx.output.side_effects)
+        return found
 
     def restore_stack(
         self,
@@ -429,9 +434,7 @@ class PyCodegen:
             # is_python_constant() would realize (and value-guard) lazy constants
             # that can be reloaded or recomputed instead
             value is not self.eager_resume_args
-            and not _contains_unrealized_lazy_constant(
-                value, self.tx.output.side_effects
-            )
+            and not self._requires_runtime_reconstruction(value)
             and value.is_python_constant()
             and is_safe_constant(value.as_python_constant())
         ):

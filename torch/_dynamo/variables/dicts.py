@@ -27,7 +27,7 @@ from collections.abc import Callable, Iterator
 from typing import Any, cast, NoReturn, TYPE_CHECKING, Union
 
 from torch._guards import ReconstructionStatus
-from torch.utils._pytree import MappingKey
+from torch.utils._pytree import MappingKey, tree_map_only
 
 from .. import graph_break_hints, polyfills, utils, variables
 from ..bytecode_transformation import (
@@ -45,16 +45,28 @@ from ..exc import (
     Unsupported,
     UserError,
 )
-from ..guards import GuardBuilder, install_guard, strip_local_scope
+from ..guards import (
+    _materialize_key,
+    GuardBuilder,
+    install_guard,
+    KeyConstructor,
+    strip_local_scope,
+)
 from ..source import (
     AttrSource,
+    ConstDictKeySource,
     DictGetItemSource,
     is_constant_source,
     is_from_local_source,
     TypeDictSource,
 )
 from ..utils import (
+    _can_replay_key,
+    _contains_nan,
+    _inherits_key_methods,
+    _is_immutable_key,
     _item_debug_repr,
+    _KEY_ENTRY_FIELDS,
     check_positional,
     cmp_name_to_op_mapping,
     dict_items,
@@ -95,6 +107,7 @@ from .object_protocol import (
     generic_richcompare_bool,
     generic_setitem,
     generic_str,
+    mro_attr_source,
     mro_lookup,
     pydict_check,
     pysequence_contains,
@@ -127,24 +140,208 @@ def _get_literal_key(key: VariableTracker) -> Any:
     return value if ConstantVariable.is_literal(value) else NO_SUCH_SUBOBJ
 
 
-def _contains_nan(value: Any) -> bool:
-    if type(value) in (tuple, frozenset):
-        return any(_contains_nan(item) for item in value)
-    return type(value) in (float, complex) and value != value
+def _read_key(
+    tx: "InstructionTranslatorBase",
+    container: VariableTracker,
+    key: VariableTracker,
+) -> HashableTracker:
+    # Alias guards matter for inserted keys. For reads, replaying the lookup
+    # already checks each probe independently, so hash it without sources.
+    if (
+        type(key)
+        in (
+            variables.TupleVariable,
+            variables.NamedTupleVariable,
+            variables.UserDefinedTupleVariable,
+            variables.FrozenDataClassVariable,
+        )
+        and not key.source
+        and container.source
+        and container.source in tx.output.replayable_key_sources
+        and not is_constant_source(container.source)
+        and not tx.output.side_effects.is_modified(container)
+    ):
+        value = _lookup_probe(tx, key, literal=True)
+        if value is not NO_SUCH_SUBOBJ:
+            return HashableTracker(key, hash_as=ConstantVariable.create(value))
+    return HashableTracker(key)
+
+
+def _guard_composite_lookup(
+    tx: "InstructionTranslatorBase",
+    container: VariableTracker,
+    key: VariableTracker,
+    present: bool,
+    *,
+    selected: VariableTracker | None = None,
+) -> bool:
+    # A constructed key has no source. Guard the membership result using its
+    # inputs so different misses can reuse the same graph.
+    key = key.unwrap()
+    if (
+        not container.source
+        or type(key)
+        not in (
+            variables.TupleVariable,
+            variables.NamedTupleVariable,
+            variables.UserDefinedTupleVariable,
+            variables.FrozensetVariable,
+            variables.FrozenDataClassVariable,
+            ConstantVariable,
+        )
+        or is_constant_source(container.source)
+        or tx.output.side_effects.is_modified(container)
+    ):
+        return False
+
+    if key.source:
+        if is_constant_source(key.source):
+            return False
+        value = _get_literal_key(key)
+        if value is NO_SUCH_SUBOBJ:
+            return False
+        if _is_immutable_key(value):
+            if not _contains_nan(value):
+                return False
+        elif not _can_replay_key(value):
+            return False
+        probe = key.source
+    else:
+        probe = _lookup_probe(tx, key, select_value=selected is not None)
+    if probe is NO_SUCH_SUBOBJ:
+        return False
+    access = selected.source if selected is not None else None
+    if not (
+        type(access) is DictGetItemSource
+        and access.base == container.source
+        and type(access.index) is not ConstDictKeySource
+    ):
+        access = None
+    guard = functools.partial(
+        GuardBuilder.COMPOSITE_KEY_CONTAINS, probe=probe, present=present, access=access
+    )
+    tx.output.current_tracer.traced_sources.add(container.source)
+    install_guard(container.make_guard(guard))
+    return True
+
+
+def _lookup_probe(
+    tx: "InstructionTranslatorBase",
+    key: VariableTracker,
+    /,
+    *,
+    select_value: bool = False,
+    literal: bool = False,
+) -> object:
+    """Build a literal key for hashing or a source-backed probe for replay."""
+    nan_inputs: list[VariableTracker] = []
+    supported = True
+    has_entry = False
+
+    def probe(vt: VariableTracker) -> object:
+        nonlocal has_entry, supported
+        vt = vt.unwrap()
+        if literal:
+            # A previous field may raise before Python hashes this one.
+            if not supported:
+                return NO_SUCH_SUBOBJ
+            if isinstance(vt, variables.LazyVariableTracker):
+                if not ConstantVariable.is_literal(vt.original_value()):
+                    supported = False
+                    return NO_SUCH_SUBOBJ
+                vt = vt.realize()
+        if isinstance(vt, variables.TupleVariable):
+            cls = vt.python_type()
+            if cls is not tuple and not _inherits_key_methods(cls, tuple):
+                supported = False
+            elif isinstance(vt, variables.UserDefinedTupleVariable):
+                if not vt.cls_source or is_constant_source(vt.cls_source):
+                    supported = False
+                elif not literal:
+                    for slot in ("__hash__", "__eq__"):
+                        source = mro_attr_source(tx, cls, vt.cls_source, slot)
+                        if source:
+                            install_guard(source.make_guard(GuardBuilder.ID_MATCH))
+            return tuple(map(probe, vt.items))
+        if type(vt) is variables.FrozensetVariable:
+            parts = tuple(probe(item.vt) for item in vt.items)
+            if not literal and vt.source and not is_constant_source(vt.source):
+                return vt.source
+            return KeyConstructor(frozenset, (parts,))
+        if type(vt) is variables.FrozenDataClassVariable:
+            cls = type(vt.value)
+            if type(cls) is type and cls in _KEY_ENTRY_FIELDS:
+                has_entry = True
+                field = vt._get_field_vt(_KEY_ENTRY_FIELDS[cls])
+                return KeyConstructor(cls, (probe(field),))
+        if type(vt) is variables.SymNodeVariable:
+            return vt
+        if literal and not ConstantVariable.is_constant_vt(vt):
+            supported = False
+            return NO_SUCH_SUBOBJ
+        value = _get_literal_key(vt)
+        if value is NO_SUCH_SUBOBJ:
+            supported = False
+            return value
+        mutable = not _is_immutable_key(value)
+        if mutable:
+            if not _can_replay_key(value):
+                supported = False
+                return value
+            has_entry = True
+        has_nan = _contains_nan(value)
+        if has_nan:
+            nan_inputs.append(vt)
+        if (
+            not literal
+            and (has_nan or mutable)
+            and vt.source
+            and not is_constant_source(vt.source)
+        ):
+            return vt.source
+        return value
+
+    result = probe(key)
+    if literal:
+        if not supported or not nan_inputs:
+            return NO_SUCH_SUBOBJ
+        return _materialize_key(
+            result,
+            lambda v: v.evaluate_expr() if type(v) is variables.SymNodeVariable else v,
+        )
+    if not (nan_inputs or has_entry):
+        return NO_SUCH_SUBOBJ
+    # An opaque component cannot be replayed safely in a guard.
+    if select_value or not supported:
+        for item in nan_inputs:
+            _guard_nan_key(item)
+    if not supported:
+        return NO_SUCH_SUBOBJ
+    return tree_map_only(variables.SymNodeVariable, lambda v: v.evaluate_expr(), result)
 
 
 def _guard_nan_key(key: VariableTracker, *, site_orig: str | None = None) -> None:
-    # CONSTANT_MATCH accepts distinct NaNs, but dictionary lookups depend
-    # on their identity, including NaNs nested inside tuple keys.
-    if key.source and _contains_nan(_get_literal_key(key)):
-        install_guard(
-            key.make_guard(GuardBuilder.ID_MATCH),
-            recompile_hint=(
-                f"`{site_orig or key.source.name}` requires a recompile: "
-                "the NaN-containing key changed identity. Distinct NaN instances can "
-                "hash differently because CPython uses object identity."
-            ),
-        )
+    source = key.source
+    if not source or is_constant_source(source):
+        return
+    if not key.is_realized() and not _contains_nan(_get_literal_key(key)):
+        return
+    key = key.realize()
+    if isinstance(key, variables.TupleVariable):
+        for item in key.items:
+            _guard_nan_key(item, site_orig=site_orig)
+        return
+    # Container equality already checks NaN identity.
+    if not ConstantVariable.is_constant_vt(key) or not utils.is_nan_literal(key.value):
+        return
+    install_guard(
+        source.make_guard(GuardBuilder.ID_MATCH),
+        recompile_hint=(
+            f"`{site_orig or source.name}` requires a recompile: "
+            "the NaN-containing key changed identity. Distinct NaN instances can "
+            "hash differently because CPython uses object identity."
+        ),
+    )
 
 
 def _resolve_last_flag(tx: "InstructionTranslatorBase", flag: VariableTracker) -> bool:
@@ -575,20 +772,29 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             raise NotImplementedError
         return f"{{{', '.join(f'{k.vt.reconstruct_pycode(codegen)}: {v.reconstruct_pycode(codegen)}' for k, v in self.items.items())}}}"
 
+    def _read_item(
+        self, tx: "InstructionTranslatorBase", key: HashableTracker
+    ) -> VariableTracker | None:
+        value = self.items.get(key)
+        if value is None or type(value) is variables.DeletedVariable:
+            return None
+        _guard_composite_lookup(tx, self, key.vt, True, selected=value)
+        return value
+
     def getitem_const_raise_exception_if_absent(
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
     ) -> VariableTracker:
         key = self._lookup_key(
             tx,
             arg,
+            read=True,
             site_orig=(
                 f"{self.source.name if self.source else 'dict'}["
                 f"{arg.source.name if arg.source else 'key'}]"
             ),
         )
-        value = self.items.get(key)
-        # The deletion marker is explicit; `isinstance` would realize lazy values.
-        if value is None or type(value) is variables.DeletedVariable:
+        value = self._read_item(tx, key)
+        if value is None:
             self.install_dict_contains_guard(
                 tx,
                 key,
@@ -670,6 +876,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         key: HashableTracker,
         *,
         key_present: bool | None = None,
+        selected: VariableTracker | None = None,
         recompile_hint: str | None = None,
     ) -> None:
         # Key guarding - These are the cases to consider
@@ -699,6 +906,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             key_present = (
                 value is not None and type(value) is not variables.DeletedVariable
             )
+        if _guard_composite_lookup(tx, self, arg, key_present, selected=selected):
+            return
         if _get_literal_key(arg) is not NO_SUCH_SUBOBJ or (
             arg.source is None and arg.is_python_constant()
         ):
@@ -737,10 +946,12 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         key: VariableTracker,
         *,
         site_orig: str | None = None,
+        read: bool = False,
     ) -> HashableTracker:
-        _guard_nan_key(key, site_orig=site_orig)
         try:
-            return HashableTracker(key)
+            hashed = _read_key(tx, self, key) if read else HashableTracker(key)
+            _guard_nan_key(key, site_orig=site_orig)
+            return hashed
         except ObservedTypeError:
             if sys.version_info < (3, 14):
                 raise
@@ -761,9 +972,9 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         # Unhashable key check happens inside HashableTracker (tp_hash_impl → TypeError).
         if not hasattr(self.python_type(), "__missing__"):
             return self.getitem_const_raise_exception_if_absent(tx, key)
-        hashed = self._lookup_key(tx, key)
-        value = self.items.get(hashed)
-        if value is None or istype(value, variables.DeletedVariable):
+        hashed = self._lookup_key(tx, key, read=True)
+        value = self._read_item(tx, hashed)
+        if value is None:
             self.install_dict_contains_guard(tx, hashed, key_present=False)
             return self.call_method(tx, "__missing__", [key], {})
         return value
@@ -777,6 +988,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         key = self._lookup_key(
             tx,
             item,
+            read=True,
             site_orig=(
                 f"{item.source.name if item.source else 'key'} in "
                 f"{self.source.name if self.source else 'dict'}"
@@ -923,14 +1135,15 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         key = self._lookup_key(
             tx,
             args[0],
+            read=True,
             site_orig=(
                 f"{self.source.name if self.source else 'dict'}.get("
                 f"{args[0].source.name if args[0].source else 'key'}"
                 f"{', default' if len(args) == 2 else ''})"
             ),
         )
-        value = self.items.get(key)
-        if value is None or type(value) is variables.DeletedVariable:
+        value = self._read_item(tx, key)
+        if value is None:
             self.install_dict_contains_guard(
                 tx,
                 key,
@@ -946,7 +1159,6 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 # if default is not given, return None
                 return ConstantVariable.create(None)
             return args[1]
-        # Key guarding - Nothing to do.
         return value
 
     def dict_pop(
@@ -1020,6 +1232,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 # if default is not given, raise KeyError
                 raise_observed_exception(KeyError, tx, args=[args[0]])
             return args[1]
+        _guard_composite_lookup(tx, self, key.vt, True, selected=value)
         self.should_reconstruct_all = True
         tx.output.side_effects.mutation(self)
         if is_proxy:
@@ -1846,6 +2059,7 @@ class NNModuleHooksDictVariable(OrderedDictVariable):
         key: HashableTracker,
         *,
         key_present: bool | None = None,
+        selected: VariableTracker | None = None,
         recompile_hint: str | None = None,
     ) -> None:
         pass
@@ -2164,6 +2378,7 @@ class DictItemsVariable(DictViewSetSlots, BaseDictViewVariable):
         key_ht = self.dv_dict._lookup_key(
             tx,
             key,
+            read=True,
             site_orig=(
                 f"({key.source.name if key.source else 'key'}, value) in "
                 f"{self.dv_dict.source.name if self.dv_dict.source else 'dict'}.items()"
@@ -2171,7 +2386,9 @@ class DictItemsVariable(DictViewSetSlots, BaseDictViewVariable):
         )
         stored = self.dv_dict.items.get(key_ht)
         present = stored is not None and type(stored) is not variables.DeletedVariable
-        self.dv_dict.install_dict_contains_guard(tx, key_ht, key_present=present)
+        self.dv_dict.install_dict_contains_guard(
+            tx, key_ht, key_present=present, selected=stored if present else None
+        )
         if not present:
             return ConstantVariable.create(False)
         return generic_richcompare_bool(tx, stored, val, "__eq__")
@@ -2506,6 +2723,7 @@ class DunderDictVariable(ConstDictVariable):
         key: HashableTracker,
         *,
         key_present: bool | None = None,
+        selected: VariableTracker | None = None,
         recompile_hint: str | None = None,
     ) -> None:
         pass

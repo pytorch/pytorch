@@ -16,6 +16,7 @@ import torch
 import torch._higher_order_ops
 from torch._dynamo import graph_break_hints
 from torch._dynamo._guard_check_specs import (
+    DISABLE_REUSE,
     extract_tensor_metadata,
     GuardCheckSpec,
     SKIP_GUARD,
@@ -599,6 +600,9 @@ def build_reuse_condition(
         type_str = guard.create_fn_name()
         handler = GUARD_VALUE_DISPATCH.get(type_str)
 
+        if handler is DISABLE_REUSE:
+            hc_log.debug("subgraph_reuse: cannot check %s across sources", type_str)
+            return None
         if handler is SKIP_GUARD:
             continue
 

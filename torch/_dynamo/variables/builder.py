@@ -110,6 +110,7 @@ from torch.utils._python_dispatch import (
     is_traceable_wrapper_subclass_type,
     TraceableWrapperSubclass,
 )
+from torch.utils._pytree import MappingKey
 from torch.utils.weak import TensorWeakRef
 
 from .. import config, graph_break_hints, mutation_guard, replay_record, trace_rules
@@ -137,6 +138,7 @@ from ..source import (
     ChainedSource,
     ConstDictKeySource,
     ConvertIntSource,
+    DequeGetItemSource,
     DictGetItemSource,
     DictSubclassGetItemSource,
     DynamicScalarSource,
@@ -164,6 +166,7 @@ from ..source import (
     SkipGuardSource,
     Source,
     SubclassAttrListSource,
+    TupleGetItemSource,
     TupleIteratorGetItemSource,
     TypeDictSource,
     TypeMROSource,
@@ -172,7 +175,11 @@ from ..source import (
     UnwrapCollectiveTensorSource,
 )
 from ..utils import (
+    _can_replay_key,
+    _contains_nan,
     _extract_tensor_dict,
+    _inherits_key_methods,
+    _key_needs_binding,
     build_checkpoint_variable,
     build_invoke_subgraph_variable,
     bytecode_tracing_timed,
@@ -200,7 +207,6 @@ from ..utils import (
     is_utils_checkpoint,
     is_wrapper_or_member_descriptor,
     istype,
-    iter_mro_static_attrs,
     list_reverseiterator,
     list_reverseiterator_backing_list,
     list_reverseiterator_len,
@@ -249,6 +255,7 @@ from .descriptors import (
     WrapperDescriptorVariable,
 )
 from .dicts import (
+    _guard_nan_key,
     ConstDictVariable,
     DictKeysVariable,
     MappingProxyVariable,
@@ -706,6 +713,11 @@ def _dict_input_snapshot(value: dict[Any, Any]) -> list[tuple[int, Any, Any]]:
         )
 
 
+def _is_literal_key(key: object) -> bool:
+    # A PyTree entry can be a constant even when its payload has custom equality.
+    return ConstantVariable.is_literal(key) and _can_replay_key(key)
+
+
 def _safe_ordered_dict_key(key: object) -> bool:
     kind = type(key)
     if type(key) is tuple or type(key) is frozenset or type(key) is torch.Size:
@@ -727,11 +739,7 @@ def _safe_ordered_dict_key(key: object) -> bool:
         )
     ):
         return True
-    return kind is torch.Tensor or (
-        type(kind) is type
-        and next(iter_mro_static_attrs(kind, "__hash__"), None) is object.__hash__
-        and next(iter_mro_static_attrs(kind, "__eq__"), None) is object.__eq__
-    )
+    return kind is torch.Tensor or _inherits_key_methods(kind, object)
 
 
 def _dict_items_and_order(
@@ -1336,7 +1344,9 @@ class VariableBuilder:
         elif istype(value, (dict, collections.defaultdict, collections.OrderedDict)):
             self.install_guards(GuardBuilder.TYPE_MATCH)
             snapshot, reordered = _dict_items_and_order(value, self.get_source())
-            all_const = all(ConstantVariable.is_literal(k) for _, k, _ in snapshot)
+            all_const = all(_is_literal_key(k) for _, k, _ in snapshot)
+            if all_const or all(_can_replay_key(k) for _, k, _ in snapshot):
+                self.tx.output.replayable_key_sources.add(self.source)
 
             # For all_const, we don't have to guard on anything yet. We guard on
             # keys lazily by adding a dict_getitem entry for each accessed key.
@@ -1373,7 +1383,11 @@ class VariableBuilder:
                 else:
                     source_key = ConstDictKeySource(base, i)
                     key = LazyVariableTracker.create(k, source_key, tx=self.tx)
-                source_value = DictGetItemSource(base, source_key)
+                name = None
+                if all_const and _key_needs_binding(k):
+                    ids = self.tx.output.dict_key_ids
+                    name = f"___dict_key_{ids.setdefault(base, len(ids))}_{i}"
+                source_value = DictGetItemSource(base, source_key, name)
                 res_value = LazyVariableTracker.create(v, source_value, tx=self.tx)
 
                 return key, res_value
@@ -1409,7 +1423,13 @@ class VariableBuilder:
             return self.tx.output.side_effects.track_mutable(value, result)
         elif isinstance(value, torch.nn.Module):
             return self.wrap_module(value)
-        elif ConstantVariable.is_literal(value):  # non-atomic literals
+        elif (
+            all(map(_is_literal_key, value))
+            if istype(value, (set, frozenset))
+            else ConstantVariable.is_literal(value)
+        ):
+            if istype(value, (set, frozenset)):
+                self.tx.output.replayable_key_sources.add(self.source)
             return self.wrap_literal(value)
         elif isinstance(value, torch.overrides.TorchFunctionMode):
             var = TorchFunctionModeVariable(value, source=self.source)
@@ -1457,6 +1477,8 @@ class VariableBuilder:
                 )
                 for i, v in enumerate(L)
             ]
+            if set_var_cls is SetVariable and all(map(_can_replay_key, L)):
+                self.tx.output.replayable_key_sources.add(self.source)
             result = set_var_cls(items, source=self.source)
             # Value mutation, like the literal-set path through wrap_literal:
             # track_object_existing would give AttributeMutationExisting, which
@@ -2478,6 +2500,8 @@ class VariableBuilder:
 
             snapshot, reordered = _dict_items_and_order(value, self.get_source())
             kv_items = _build_dict_items(snapshot, build_key_value, reordered=reordered)
+            if all(_can_replay_key(k) for _, k, _ in snapshot):
+                self.tx.output.replayable_key_sources.add(self.source)
 
             if issubclass(type(value), collections.defaultdict):
                 factory_source = AttrSource(self.source, "default_factory")
@@ -2508,7 +2532,7 @@ class VariableBuilder:
             output = [
                 LazyVariableTracker.create(
                     tuple.__getitem__(value, i),
-                    source=GetItemSource(self.get_source(), i),
+                    source=TupleGetItemSource(self.get_source(), i),
                     tx=self.tx,
                 )
                 for i in range(tuple.__len__(value))
@@ -2555,7 +2579,7 @@ class VariableBuilder:
             output = [
                 LazyVariableTracker.create(
                     collections.deque.__getitem__(value, i),
-                    source=GetItemSource(self.get_source(), i),
+                    source=DequeGetItemSource(self.get_source(), i),
                     tx=self.tx,
                 )
                 for i in range(collections.deque.__len__(value))
@@ -2574,6 +2598,8 @@ class VariableBuilder:
             self.install_guards(GuardBuilder.SEQUENCE_LENGTH)
 
             L = list(set_base_iter(value))
+            if all(map(_can_replay_key, L)):
+                self.tx.output.replayable_key_sources.add(self.source)
             output = [
                 LazyVariableTracker.create(
                     list.__getitem__(L, i),
@@ -3140,26 +3166,23 @@ class VariableBuilder:
                         f"{int_spec!r} (expected int, IntVar, or None)"
                     )
 
+            name = _shape_source_name(self.source)
             # Precedence, highest first: static-sources, dynamic-sources,
             # unbacked-sources, dynamic-values.
-            if is_static_source(self.source.name):
-                log.debug("%s marked static via static-sources list", self.source.name)
+            if is_static_source(name):
+                log.debug("%s marked static via static-sources list", name)
                 self.install_guards(GuardBuilder.CONSTANT_MATCH)
                 return ConstantVariable.create(value=value, source=self.source)
-            elif is_dynamic_source(self.source.name):
-                log.debug(
-                    "%s marked dynamic via dynamic-sources list", self.source.name
-                )
+            elif is_dynamic_source(name):
+                log.debug("%s marked dynamic via dynamic-sources list", name)
                 return self.wrap_symint(value, dynamism=DimDynamic.DYNAMIC)
-            elif is_unbacked_source(self.source.name):
-                log.debug(
-                    "%s marked unbacked via unbacked-sources list", self.source.name
-                )
+            elif is_unbacked_source(name):
+                log.debug("%s marked unbacked via unbacked-sources list", name)
                 return self.wrap_symint(value, dynamism=DimDynamic.UNBACKED)
             elif is_dynamic_value(value):
                 log.debug(
                     "%s marked dynamic via dynamic-values list (value=%s)",
-                    self.source.name,
+                    name,
                     value,
                 )
                 return self.wrap_symint(value, dynamism=DimDynamic.DYNAMIC)
@@ -3187,7 +3210,7 @@ class VariableBuilder:
 
                     process_automatic_dynamic(
                         self.tx,
-                        self.source.name,
+                        name,
                         FrameStateSizeEntry.make_scalar(value),
                         is_unspecialized_nn_module=self.source.guard_source.is_unspecialized_nn_module(),
                     )
@@ -3215,6 +3238,11 @@ class VariableBuilder:
         else:
             self.install_guards(GuardBuilder.CONSTANT_MATCH)
             result = ConstantVariable.create(value=value, source=self.source)
+            if type(value) is MappingKey and _contains_nan(value.key):
+                field = VariableTracker.build(
+                    self.tx, value.key, AttrSource(self.source, "key")
+                )
+                _guard_nan_key(field)
             if isinstance(value, (list, set)):
                 return self.tx.output.side_effects.track_mutable(value, result)
             return result
@@ -3756,7 +3784,7 @@ class VariableBuilder:
                 self.install_guards(GuardBuilder.CONSTANT_MATCH)
                 return ConstantVariable.create(value=value, source=self.source)
 
-            name = self.source.name
+            name = _shape_source_name(self.source)
 
             frame_state_entry = process_automatic_dynamic(
                 self.tx,
@@ -3769,7 +3797,7 @@ class VariableBuilder:
             # know if bare integers are actually going to be sizevars
             # and it is inappropriate to eagerly duck size them with
             # real sizevars
-            normalized_source_name = normalize_source_name(self.source.name)
+            normalized_source_name = normalize_source_name(name)
 
             if dynamism is not None:
                 dynamic_dim = dynamism
@@ -3871,7 +3899,7 @@ class VariableBuilder:
 
         frame_state_entry = process_automatic_dynamic(
             self.tx,
-            self.source.name,
+            _shape_source_name(self.source),
             # type: ignore[arg-type]
             FrameStateSizeEntry.make_scalar(value),
             is_unspecialized_nn_module=self.source.guard_source.is_unspecialized_nn_module(),
@@ -4789,6 +4817,23 @@ _DYNAMIC_SOURCES_CONFIG_HASH: int | None = None
 _DIM_SUFFIX_RE: re.Pattern[str] = re.compile(r"^(.+):(\d+)$")
 
 
+def _shape_source_name(source: Source) -> str:
+    # Shape policies describe user inputs, independent of how guards read them.
+    def normalize(s: Source) -> Source:
+        if isinstance(s, (TupleGetItemSource, DequeGetItemSource)):
+            return GetItemSource(s.base, s.index)
+        if isinstance(s, DictGetItemSource) and s.key_name:
+            return DictGetItemSource(s.base, s.index)
+        return s
+
+    current = source
+    while isinstance(current, ChainedSource):
+        if normalize(current) is not current:
+            return source.clone(normalize).name
+        current = current.base
+    return source.name
+
+
 def _parse_source_entry(entry: str) -> tuple[str, int | None]:
     """Parse a source list entry into (pattern, dim).
 
@@ -5035,7 +5080,7 @@ def _automatic_dynamic(
             hints=[],
         )
 
-    name = source.name
+    name = _shape_source_name(source)
     prior_policy = tx.output.tracing_context.tensor_to_context.get(e, None)
     shape_env_to_source_to_symbol_cache = (
         prior_policy.shape_env_to_source_to_symbol_cache if prior_policy else {}
@@ -5204,7 +5249,7 @@ def _automatic_dynamic(
         # Reflect the user directive in the frame_state
         # For dynamic, apply None always
 
-        normalized_source_name = normalize_source_name(source.name)
+        normalized_source_name = normalize_source_name(name)
 
         if marked_dynamic or (
             _is_dim_dynamic_from_source_dynamism(source, normalized_source_name, i)

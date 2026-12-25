@@ -3,7 +3,7 @@ Trace-time guard checks for reusing a traced subgraph.
 
 Each ``GuardBuilder`` guard method (``torch/_dynamo/guards.py``) carries a
 ``GuardCheckSpec``, attached by ``register_guard_check_spec``,
-``skip_guard_check_spec`` or ``unsupported_guard_check_spec``, that
+``skip_guard_check_spec``, ``disable_subgraph_reuse`` or ``unsupported_guard_check_spec``, that
 ``invoke_subgraph`` evaluates mid-trace against a new value. The ``extract_*`` /
 ``check_*`` pairs are the metadata capture and comparison those specs use.
 """
@@ -61,6 +61,7 @@ class GuardCheckSpec(NamedTuple):
 
 
 SKIP_GUARD = object()
+DISABLE_REUSE = object()
 
 
 # Used by TENSOR_MATCH guard check spec
@@ -208,6 +209,12 @@ def register_guard_check_spec(
 def skip_guard_check_spec(fn):
     """Mark a guard method as skipped during auto-cache dispatch."""
     fn.guard_check_spec = SKIP_GUARD
+    return fn
+
+
+def disable_subgraph_reuse(fn):
+    """Decline subgraph reuse when a guard needs multiple runtime sources."""
+    fn.guard_check_spec = DISABLE_REUSE
     return fn
 
 

@@ -10,7 +10,7 @@ from typing import Any, TYPE_CHECKING
 from torch._guards import ReconstructionStatus
 
 from .. import config
-from ..utils import is_function_or_wrapper
+from ..utils import _can_replay_key, is_function_or_wrapper
 from .base import SourceLocation, VariableTracker, VariableTrackerMeta
 
 
@@ -128,7 +128,7 @@ class ComputedLazyCache:
                 tx, realized_args, {}
             )
         else:
-            self.vt = ConstantVariable.create(self.value)
+            self.vt = ConstantVariable.create_folded(self.value, self.args)
 
         if self.name_hint is not None:
             self.vt.set_name_hint(self.name_hint)
@@ -355,6 +355,20 @@ class LazyVariableTracker(VariableTracker, metaclass=VariableTrackerMeta):
         cache[idx] = (result, value)
         return result
 
+    def is_opaque_stored_key(self) -> bool:
+        # A stored PyTree key was already hashed. Trace its comparison only on a collision.
+        from ..source import ConstDictKeySource, NonSerializableSetGetItemSource
+        from .constant import ConstantVariable
+
+        if (
+            type(self.source)
+            not in (ConstDictKeySource, NonSerializableSetGetItemSource)
+            or self.is_realized()
+        ):
+            return False
+        value = self.original_value()
+        return ConstantVariable.is_literal(value) and not _can_replay_key(value)
+
     def is_hashable_lazy(self) -> bool:
         # Checks that the underlying value is hashable without realizing the VT.
         # This is used by the is_hashable() function in hashable.py as a fast
@@ -371,6 +385,8 @@ class LazyVariableTracker(VariableTracker, metaclass=VariableTrackerMeta):
             raise AssertionError(
                 "is_hashable() called on an already realized LazyVariableTracker"
             )
+        if self.is_opaque_stored_key():
+            return True
         value = self._cache.value
         if isinstance(value, tuple):
             return all(_helper(v) for v in value)

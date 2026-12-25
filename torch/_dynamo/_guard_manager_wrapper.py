@@ -107,6 +107,7 @@ class GuardManagerWrapper:
         # Set when the guard manager is cached, to find its cache entry.
         self.code_ref: ReferenceType[types.CodeType] | None = None
         self.id_matched_objs: dict[str, ReferenceType[object]] = {}
+        self.invalidation_refs: dict[int, ReferenceType[object]] = {}
         self.no_tensor_aliasing_sources: list[Source] = []
 
         # A relational guard spanning several inputs is attached to each of
