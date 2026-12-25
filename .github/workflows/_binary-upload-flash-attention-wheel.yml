@@ -76,6 +76,7 @@ jobs:
           folders_of() {
             case "$1" in
               flash-attn-3-wheel-cu126-*) echo "cu126 cu128 cu129" ;;
+              flash-attn-3-wheel-cu130-windows_amd64) echo "cu130 cu132 cu134 cu135" ;;
               flash-attn-3-wheel-cu130-*) echo "cu130 cu132 cu134" ;;
               *) echo "" ;;
             esac
@@ -250,7 +251,7 @@ jobs:
       matrix:
         include:
           - build_cuda_short: "130"
-            upload_subfolders: "cu130 cu132 cu134"
+            upload_subfolders: "cu130 cu132 cu134 cu135"
     permissions:
       id-token: write
       contents: read
