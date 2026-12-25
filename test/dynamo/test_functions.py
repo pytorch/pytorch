@@ -10615,10 +10615,11 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
                 self.assertEqual(result, expected)
                 self.assertEqual(result.dtype, expected.dtype)
 
-    def test_full_with_meta_tensor_fill_value_raises(self):
+    @parametrize("device", (None, "meta"))
+    def test_full_with_meta_tensor_fill_value_raises(self, device):
         def func(fill_value, x):
             try:
-                torch.full((2,), fill_value)
+                torch.full((2,), fill_value, device=device)
             except RuntimeError as exc:
                 return x + 1, str(exc)
             return x - 1, ""

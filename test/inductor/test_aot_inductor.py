@@ -6499,7 +6499,7 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             torch.empty(16, dtype=torch.float16, device=self.device),
             torch.tensor(1.5),
         )
-        _, code = run_and_get_cpp_code(AOTIRunnerUtil.compile, Model(), inputs)
+        _, code = run_and_get_cpp_code(self.check_model, Model(), inputs)
         self.assertIn(f"aoti_torch_{self.device}_fill_Tensor(", code)
         self.assertNotIn("aoti_torch_proxy_executor_call_function(", code)
 

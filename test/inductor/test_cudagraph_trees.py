@@ -6520,6 +6520,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 ref.value.fill_(v)
                 scalar.fill_(v)
                 self.assertEqual(compiled(x, scalar), ref(x, scalar), atol=0, rtol=0)
+                self.assertEqual(mod.value, ref.value)
+
+            if case == "add_first":
+                # The fill broadcast can still replay when the add runs outside capture.
+                self.assertIs(self.get_manager().path_state, ExecutionState.EXECUTION)
 
         @torch._inductor.config.patch("graph_partition", True)
         def test_graph_partition_cpu_scalar1(self, device):
