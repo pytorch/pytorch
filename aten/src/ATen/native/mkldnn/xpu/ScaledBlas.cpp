@@ -847,8 +847,8 @@ Tensor& _scaled_block128x128_block1x128(
   // oneDNN does not support src scales grouped along both M and K, so we
   // have to compute out^T = mat_b^T @ mat_a^T. scale_b [N, K//128] and
   // scale_a [K//128, M//128] are then the src and weight scales as-is.
-  auto src_scale = scale_b.is_contiguous() ? scale_b : scale_b.contiguous();
-  auto wei_scale = scale_a.is_contiguous() ? scale_a : scale_a.contiguous();
+  auto src_scale = scale_b.contiguous();
+  auto wei_scale = scale_a.contiguous();
   Tensor out_t = out.t();
   std::optional<Tensor> bias_t;
   if (bias) {
