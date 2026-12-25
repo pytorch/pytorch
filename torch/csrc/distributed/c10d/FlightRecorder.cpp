@@ -65,6 +65,19 @@ DebugInfoWriter& DebugInfoWriter::getWriter(int rank) {
     std::string fileNamePrefix = getCvarString(
         {"TORCH_FR_DUMP_TEMP_FILE", "TORCH_NCCL_DEBUG_INFO_TEMP_FILE"},
         defaultLocation.string().c_str());
+    // torchelastic restarts the workers with the same file names, so a later
+    // attempt's dumps would overwrite the first attempt's, and a directory
+    // could mix the two. Attempt n > 0 writes restart<n>.<name><rank> next to
+    // them instead; fr_trace analyzes one attempt.
+    const auto restart = getCvarString({"TORCHELASTIC_RESTART_COUNT"}, "0");
+    if (restart.find_first_not_of("0123456789") == std::string::npos &&
+        restart.find_first_not_of('0') != std::string::npos) {
+      const std::filesystem::path path(fileNamePrefix);
+      fileNamePrefix =
+          (path.parent_path() /
+           c10::str("restart", restart, ".", path.filename().string()))
+              .string();
+    }
     bool useDynamicFileName =
         getCvarBool({"TORCH_FR_DUMP_DYNAMIC_FILE_NAME"}, false);
     // Using std::unique_ptr here to auto-delete the writer object
