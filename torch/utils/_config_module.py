@@ -1183,8 +1183,10 @@ class ConfigModule(ModuleType):
 
                 warn_once(f"key {k} with value {v} is not understood by this config")
 
-    def get_config_copy(self) -> dict[str, Any]:
-        return self._get_dict()
+    def get_config_copy(self, *, readonly_values: bool = False) -> dict[str, Any]:
+        """If ``readonly_values``, reuse the values of earlier calls. The caller must
+        not modify them."""
+        return self._get_dict(readonly_values=readonly_values)
 
     def _save_user_overrides(self) -> dict[str, Any]:
         saved = {}
@@ -1201,8 +1203,13 @@ class ConfigModule(ModuleType):
         for k, v in saved.items():
             self._config[k].user_override.set(v)
 
-    def get_serializable_config_copy(self) -> dict[str, Any]:
-        return self._get_dict(ignored_keys=getattr(self, "_save_config_ignore", []))
+    def get_serializable_config_copy(
+        self, *, readonly_values: bool = False
+    ) -> dict[str, Any]:
+        return self._get_dict(
+            ignored_keys=getattr(self, "_save_config_ignore", []),
+            readonly_values=readonly_values,
+        )
 
     def patch(
         self,
