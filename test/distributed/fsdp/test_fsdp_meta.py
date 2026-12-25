@@ -14,10 +14,7 @@ from torch.distributed.fsdp.wrap import (
     ModuleWrapPolicy,
     wrap,
 )
-from torch.testing._internal.common_device_type import (
-    instantiate_device_type_tests,
-    onlyAccelerator,
-)
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTestContinuous
 from torch.testing._internal.common_utils import (
@@ -202,7 +199,6 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
         regular_opt.step()
         self._compare_fsdp(fsdp_meta, fsdp_regular)
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     def test_simple_model_with_meta_device_reset_params(self, device):
         device = torch.device(device).type
@@ -214,7 +210,6 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
             device, meta_module_fn, partial(_init_with_reset_params, device=device)
         )
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     def test_simple_model_with_meta_device_default_init(self, device):
         device = torch.device(device).type
@@ -224,7 +219,6 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
 
         self._test_simple_model_with_meta_device(device, meta_module_fn)
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @skip_but_pass_in_sandcastle_if(
         not _TORCHDISTX_AVAIL,
@@ -238,7 +232,6 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
 
         self._test_simple_model_with_meta_device(device, meta_module_fn)
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @skip_but_pass_in_sandcastle_if(
         not _TORCHDISTX_AVAIL,
@@ -306,7 +299,6 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
         regular_opt.step()
         self._compare_fsdp(fsdp_meta, fsdp_regular)
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @parametrize("auto_wrap", [True, False])
     def test_nested_model_with_meta_device_reset_params(self, device, auto_wrap):
@@ -322,7 +314,6 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
             init_fn=partial(_init_with_reset_params, device=device),
         )
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @parametrize("auto_wrap", [True, False])
     def test_nested_model_with_meta_device_default_init(self, device, auto_wrap):
@@ -337,7 +328,6 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
             meta_module_fn=meta_module_fn,
         )
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @skip_but_pass_in_sandcastle_if(
         not _TORCHDISTX_AVAIL,
@@ -354,7 +344,6 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
             device=device, auto_wrap=auto_wrap, meta_module_fn=meta_module_fn
         )
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @skip_but_pass_in_sandcastle_if(
         not _TORCHDISTX_AVAIL,
@@ -379,7 +368,6 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
         with self.assertRaisesRegex(ValueError, "to be callable"):
             FSDP(mod, param_init_fn=42)
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @skip_but_pass_in_sandcastle_if(
         not _TORCHDISTX_AVAIL,
@@ -393,7 +381,6 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
 
         self._test_bad_arg(meta_module_fn)
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     def test_bad_arg_meta(self, device):
         # With all parameters on meta, FSDP infers the current accelerator.
@@ -406,7 +393,6 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
 
         self._test_bad_arg(meta_module_fn)
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     def test_meta_device_with_mixed_precision(self, device):
         """
