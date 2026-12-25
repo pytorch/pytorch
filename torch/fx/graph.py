@@ -2766,7 +2766,7 @@ class Graph:
         # the removed node.
         removed_nodes = set()
         for node in reversed(self.nodes):
-            if not has_side_effect(node) and len(node.users) == 0:
+            if len(node.users) == 0 and not has_side_effect(node):
                 self.erase_node(node)
                 removed_nodes.add(node.name)
 
