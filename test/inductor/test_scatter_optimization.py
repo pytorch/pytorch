@@ -416,12 +416,14 @@ class TestScatterOpt(TestCase):
             metrics.reset()
 
             def f_neg0(idx, src):
-                return torch.full((4, 5), -0.0).scatter_add(1, idx, src)
+                fill = torch.full((4, 5), -0.0, device=idx.device)
+                return fill.scatter_add(1, idx, src)
 
             idx = torch.randint(0, 5, (4, 1))
             src = torch.tensor([[1.0], [0.0], [-0.0], [2.0]])
             out = torch.compile(f_neg0)(idx, src)
-            ref = f_neg0(idx, src)
+            # CPU reference: eager on ROCm turns -0.0 + -0.0 into 0.0.
+            ref = f_neg0(idx.cpu(), src.cpu())
             self.assertEqual(out.view(torch.int32), ref.view(torch.int32))
             self.check_metric()
 
