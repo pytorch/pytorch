@@ -773,6 +773,14 @@ torch.testing._internal.fake_config_module3.e_func = _warnings.warn""",
         d2 = config._get_dict(readonly_values=True)
         self.assertEqual(d1, d2)
 
+    def test_config_copy_readonly_values(self):
+        """The cached copies match the uncached ones, also after a config changed."""
+        for copy in (config.get_config_copy, config.get_serializable_config_copy):
+            for value in (1, 42):
+                config.e_int = value
+                self.assertEqual(copy(readonly_values=True), copy())
+                self.assertEqual(copy(readonly_values=True)["e_int"], value)
+
     def test_get_dict_readonly_values_cache_invalidation(self):
         """Mutating a config key should be reflected in subsequent cached calls."""
         d1 = config._get_dict(readonly_values=True)
