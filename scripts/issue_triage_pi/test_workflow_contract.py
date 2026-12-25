@@ -143,8 +143,22 @@ class TriageWorkflowContract(unittest.TestCase):
         self.assertNotIn("id-token", apply["permissions"])
         self.assertEqual(
             apply["environment"],
-            "${{ github.ref == 'refs/heads/main' && 'issue-triage-read' || '' }}",
+            "${{ github.ref == 'refs/heads/main' && 'triage-apply' || '' }}",
         )
+
+    def test_write_app_key_reaches_only_the_apply_job(self):
+        for name, job in JOBS.items():
+            if name != "apply":
+                leaked = "TRIAGE_APPLY_" in yaml.safe_dump(job)
+                self.assertFalse(leaked, f"{name} references the write App")
+        apply = JOBS["apply"]
+        mint = step(apply, lambda s: "create-github-app-token" in s.get("uses", ""))
+        scopes = {k: v for k, v in mint["with"].items() if k.startswith("permission-")}
+        self.assertEqual(scopes, {"permission-issues": "write"})
+        self.assertIs(mint.get("continue-on-error"), True)
+        write = step(apply, lambda s: s.get("name") == "Apply plan")
+        token = "${{ steps.write-token.outputs.token || github.token }}"
+        self.assertEqual(write["env"]["GH_TOKEN"], token)
 
     def test_apply_serializes_by_issue_without_cancelling_writes(self):
         concurrency = JOBS["apply"]["concurrency"]

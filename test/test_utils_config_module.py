@@ -527,6 +527,22 @@ torch.testing._internal.fake_config_module3.e_func = _warnings.warn""",
         revert()
         self.assertTrue(config.e_bool)
 
+    def test_make_closure_patcher_is_reusable(self):
+        change_fn = config._make_closure_patcher(e_bool=False, e_int=42)
+        for before in (1, 2):
+            config.e_int = before
+            revert_outer = change_fn()
+            config.e_int = 7
+            revert_inner = change_fn()
+            self.assertEqual((config.e_bool, config.e_int), (False, 42))
+            revert_inner()
+            self.assertEqual((config.e_bool, config.e_int), (False, 7))
+            revert_outer()
+            self.assertEqual((config.e_bool, config.e_int), (True, before))
+            self.assertTrue(config._is_default("e_bool"))
+        with self.assertRaises(KeyError):
+            config._make_closure_patcher(does_not_exist=True)()
+
     def test_unittest_patch(self):
         with patch("torch.testing._internal.fake_config_module.e_bool", False):
             with patch("torch.testing._internal.fake_config_module.e_bool", False):

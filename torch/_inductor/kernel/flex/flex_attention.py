@@ -48,6 +48,7 @@ from .common import (
     _flex_kernel_tuning_options,
     build_subgraph_buffer,
     can_skip_boundary_checks,
+    contiguous_last_dim,
     create_indices_fake,
     create_num_blocks_fake_generator,
     create_placeholder,
@@ -467,6 +468,11 @@ def flex_attention(
             full_q_indices,
         ]
     )
+    kv_num_blocks = contiguous_last_dim(kv_num_blocks)
+    kv_indices = contiguous_last_dim(kv_indices)
+    if full_kv_num_blocks is not None:
+        full_kv_num_blocks = contiguous_last_dim(full_kv_num_blocks)
+        full_kv_indices = contiguous_last_dim(full_kv_indices)
 
     if _use_flex_flash_attention(
         subgraph,
@@ -1072,6 +1078,16 @@ def flex_attention_backward(
             dq_kv_order,
         ]
     )
+    kv_num_blocks = contiguous_last_dim(kv_num_blocks)
+    kv_indices = contiguous_last_dim(kv_indices)
+    if full_kv_num_blocks is not None:
+        full_kv_num_blocks = contiguous_last_dim(full_kv_num_blocks)
+        full_kv_indices = contiguous_last_dim(full_kv_indices)
+    q_num_blocks = contiguous_last_dim(q_num_blocks)
+    q_indices = contiguous_last_dim(q_indices)
+    if full_q_num_blocks is not None:
+        full_q_num_blocks = contiguous_last_dim(full_q_num_blocks)
+        full_q_indices = contiguous_last_dim(full_q_indices)
 
     device = query.get_device()
     dtype = query.get_dtype()

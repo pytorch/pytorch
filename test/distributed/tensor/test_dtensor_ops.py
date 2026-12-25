@@ -20,6 +20,7 @@ from torch.distributed.tensor import (
     Replicate,
     Shard,
 )
+from torch.distributed.tensor._op_schema import OpSchema
 from torch.distributed.tensor._ops.single_dim_strategy import _ShardingPlaceholder
 from torch.overrides import resolve_name
 from torch.testing._internal.common_device_type import (
@@ -34,6 +35,7 @@ from torch.testing._internal.common_ops_unbacked import ops_dde_xfail, ops_unbac
 from torch.testing._internal.common_utils import (
     freeze_rng_state,
     np,
+    parametrize,
     run_tests,
     SEED,
     suppress_warnings,
@@ -681,6 +683,51 @@ class DTensorOpsMixin:
 class TestMultiThreadedDTensorOps(DTensorOpTestBase, DTensorOpsMixin):
     _op_db = repurpose_ops(op_db, "TestDTensorOps", "TestMultiThreadedDTensorOps")
     _op_db_sample_lock = threading.Lock()
+
+    @parametrize("op_name", ["__lshift__", "__rshift__"])
+    def test_shift_dunder(self, device, op_name):
+        mesh = self.build_device_mesh()
+        value = torch.arange(-8, 9, device=device, dtype=torch.int32)
+        dt = distribute_tensor(value.clone(), mesh, [Shard(0)])
+        expected = getattr(value, op_name)(2)
+
+        result = getattr(dt, op_name)(2)
+
+        self.assertIsNot(result, dt)
+        self.assertEqual(result.full_tensor(), expected)
+        self.assertEqual(dt.full_tensor(), value)
+
+        out_op = getattr(torch.ops.aten, op_name).Scalar_out
+        schema = OpSchema(out_op, (), {})
+        self.assertFalse(schema.is_inplace_op())
+        self.assertTrue(schema.is_out_variant_op())
+
+        output = distribute_tensor(torch.empty_like(value), mesh, [Shard(0)])
+        result = out_op(dt, 2, out=output)
+        self.assertIs(result, output)
+        self.assertEqual(output.full_tensor(), expected)
+        self.assertEqual(dt.full_tensor(), value)
+
+        result = getattr(dt, "__i" + op_name[2:])(2)
+        self.assertIs(result, dt)
+        self.assertEqual(dt.full_tensor(), expected)
+
+    def test_shift_dunder_broadcast(self, device):
+        mesh = self.build_device_mesh()
+        value = torch.arange(-8, 9, device=device, dtype=torch.int32)
+        shifts = torch.arange(34, device=device, dtype=torch.int32).reshape(2, 17) % 4
+        dt = distribute_tensor(value.clone(), mesh, [Shard(0)])
+        rhs = distribute_tensor(shifts.clone(), mesh, [Replicate()])
+
+        result = dt << rhs
+
+        self.assertIsNot(result, dt)
+        self.assertEqual(result.placements, (Shard(1),))
+        self.assertEqual(result.full_tensor(), value << shifts)
+        self.assertEqual(dt.placements, (Shard(0),))
+        self.assertEqual(dt.full_tensor(), value)
+        self.assertEqual(rhs.placements, (Replicate(),))
+        self.assertEqual(rhs.full_tensor(), shifts)
 
     @suppress_warnings
     @ops(_op_db, allowed_dtypes=(torch.float,))
