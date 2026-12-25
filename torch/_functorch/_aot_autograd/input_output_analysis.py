@@ -339,6 +339,7 @@ def create_synthetic_base_metadata(
             # leave it alone. See OutputAliasInfo.base_idx.
             new_base_idx = o.base_idx
             new_output_type = o.output_type
+            new_view_meta_sequence = o.view_meta_sequence
         else:
             synthetic_base_info_for_output = synthetic_base_info[o.base_idx]
             # If the original input was merged into a synthetic base, then an
@@ -354,6 +355,9 @@ def create_synthetic_base_metadata(
                 if o.output_type == OutputType.is_input and input_merged
                 else o.output_type
             )
+            # o.view_meta_sequence was recorded against the pre-merge input, not
+            # the synthetic base, so clear it when the input is merged.
+            new_view_meta_sequence = None if input_merged else o.view_meta_sequence
         existing_output_infos.append(
             OutputAliasInfo(
                 output_type=new_output_type,
@@ -363,7 +367,7 @@ def create_synthetic_base_metadata(
                 base_idx=new_base_idx,  # type: ignore[arg-type]
                 requires_grad=o.requires_grad,
                 requires_grad_for_backward=o.requires_grad_for_backward,
-                view_meta_sequence=o.view_meta_sequence,
+                view_meta_sequence=new_view_meta_sequence,
                 replay_under_no_grad=o.replay_under_no_grad,
                 detach_in_forward=o.detach_in_forward,
             )
