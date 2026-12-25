@@ -3,6 +3,7 @@
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 #include <ATen/native/LossMulti.h>
+#include <limits>
 #include <c10/util/irange.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -118,6 +119,11 @@ void multi_margin_loss_out_cpu_template(
     output.resize_({});
   }
   if (input.numel() == 0) {
+    if (reduction == Reduction::Mean) {
+      output.fill_(std::numeric_limits<double>::quiet_NaN());
+    } else if (reduction == Reduction::Sum) {
+      output.zero_();
+    }
     return;
   }
 

@@ -3,6 +3,7 @@
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 #include <ATen/native/LossMulti.h>
+#include <limits>
 #include <ATen/native/Resize.h>
 #include <c10/cuda/CUDAStream.h>
 #include <c10/cuda/CUDAException.h>
@@ -148,6 +149,11 @@ Tensor& multi_margin_loss_cuda_out(
     resize_output(out_, {});
   }
   if (input_.numel() == 0) {
+    if (reduction == Reduction::Mean) {
+      out_.fill_(std::numeric_limits<double>::quiet_NaN());
+    } else if (reduction == Reduction::Sum) {
+      out_.zero_();
+    }
     return out_;
   }
 
