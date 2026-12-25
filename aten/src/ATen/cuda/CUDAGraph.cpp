@@ -549,13 +549,13 @@ void CUDAGraph::reset() {
   if (!conditional_node_streams_.empty()) {
     // Popping CUDAStreamGuard restores the parent capture stream; preserve the
     // caller's current device and capture_dev_'s stream so eager work does not
-    // get routed into an abandoned capture.
-    const auto saved_device = c10::cuda::current_device();
-    const bool has_capture_dev =
-        capture_dev_ != UNDEFINED_DEVICE &&
-        capture_dev_ < c10::cuda::device_count();
+    // get routed into an abandoned capture. Use non-throwing CUDA runtime calls
+    // because reset() also runs from ~CUDAGraph().
+    int saved_device = -1;
+    const bool has_saved_device = (cudaGetDevice(&saved_device) == cudaSuccess);
     std::optional<at::cuda::CUDAStream> saved_capture_dev_stream;
-    if (has_capture_dev) {
+    if (capture_dev_ != UNDEFINED_DEVICE &&
+        capture_dev_ < c10::cuda::device_count()) {
       saved_capture_dev_stream = at::cuda::getCurrentCUDAStream(capture_dev_);
     }
     while (!conditional_node_streams_.empty()) {
@@ -564,7 +564,9 @@ void CUDAGraph::reset() {
     if (saved_capture_dev_stream.has_value()) {
       at::cuda::setCurrentCUDAStream(*saved_capture_dev_stream);
     }
-    c10::cuda::set_device(saved_device);
+    if (has_saved_device) {
+      C10_CUDA_CHECK_WARN(cudaSetDevice(saved_device));
+    }
   }
   while (!conditional_graph_capture_ids_.empty()) {
     conditional_graph_capture_ids_.pop();
@@ -769,12 +771,26 @@ getCurrentCUDAStream(), &cond_node, nullptr, 1, cudaStreamSetCaptureDependencies
   conditional_node_handles_.push(handle);
   struct RollbackGuard {
     CUDAGraph* self;
+    bool rerouted = false;
+    bool child_capture_started = false;
     bool committed = false;
     ~RollbackGuard() {
       if (!committed) {
+        if (rerouted) {
+          c10::cuda::CUDACachingAllocator::endAllocateToPool(
+              self->capture_dev_, self->mempool_id_);
+          at::getHostAllocator(at::kCUDA)->end_allocate_to_pool(
+              self->mempool_id_);
+        }
         self->conditional_node_handles_.pop();
         self->conditional_graph_capture_ids_.pop();
         self->conditional_node_raw_streams_.pop();
+        if (rerouted) {
+          self->route_pool_to_innermost_capture();
+        }
+        if (child_capture_started) {
+          self->abandoned_parent_capture_ = true;
+        }
       }
     }
   } rollback{this};
@@ -782,6 +798,7 @@ getCurrentCUDAStream(), &cond_node, nullptr, 1, cudaStreamSetCaptureDependencies
   c10::cuda::CUDACachingAllocator::endAllocateToPool(capture_dev_, mempool_id_);
   at::getHostAllocator(at::kCUDA)->end_allocate_to_pool(mempool_id_);
   route_pool_to_innermost_capture();
+  rollback.rerouted = true;
 
   AT_CUDA_CHECK(cudaStreamBeginCaptureToGraph(
       child_stream,
@@ -790,6 +807,7 @@ getCurrentCUDAStream(), &cond_node, nullptr, 1, cudaStreamSetCaptureDependencies
       nullptr,
       0,
       capture_mode_));
+  rollback.child_capture_started = true;
 
   auto child_capture_id_opt = c10::cuda::captureIdMayInitCtx(child_stream);
   TORCH_INTERNAL_ASSERT(child_capture_id_opt.has_value(),

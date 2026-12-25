@@ -253,6 +253,9 @@ struct TORCH_CUDA_CPP_API CUDAGraph {
   };
 
   std::stack<at::cuda::CUDAStreamGuard> conditional_node_streams_;
+  // Set when a parent capture is abandoned with an active child conditional
+  // capture (via reset() or failed child setup) so capture_end_pre() skips
+  // cudaStreamEndCapture on the parent stream; cleared on capture_begin().
   bool abandoned_parent_capture_ = false;
   std::stack<CaptureId_t> conditional_graph_capture_ids_;
   std::stack<OwnedCUDAStream> conditional_node_raw_streams_;

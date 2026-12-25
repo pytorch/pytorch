@@ -1850,13 +1850,15 @@ class graph:
 
     If an exception is raised inside the ``with`` block and ``capture_end()``
     fails during cleanup, ``capture_end_pre()`` is retried on the capture stream
-    (``stream`` if given, otherwise the internal side stream) if the block
-    switched streams. Any secondary ``Exception`` from ``capture_end()`` (or
-    from the ``capture_end_pre()`` retry) is logged on the ``torch.cuda.graphs``
-    logger (at ``WARNING`` if the capture stream is still capturing or its state
-    cannot be queried -- in which case the capture remains active and the graph
-    and capture stream are unusable -- otherwise ``DEBUG``) and the block's
-    exception propagates.
+    (``stream`` if given, otherwise the internal side stream) followed by
+    ``reset()`` if the block switched streams and the capture stream is still
+    capturing. Any secondary ``Exception`` from ``capture_end()`` (or from the
+    ``capture_end_pre()`` retry) is logged on the ``torch.cuda.graphs`` logger
+    (at ``WARNING`` if the capture stream is still capturing -- in which case
+    the capture remains active and the graph and capture stream are unusable --
+    or if its state cannot be queried -- in which case the graph and capture
+    stream may be unusable -- otherwise ``DEBUG``) and the block's exception
+    propagates.
 
     Arguments:
         cuda_graph (torch.cuda.CUDAGraph): Graph object used for capture.
@@ -2187,16 +2189,16 @@ class graph:
                                     "CUDA graph capture_end() failed on switched stream; "
                                     "aborted capture on capture stream"
                                 )
-                                try:
-                                    with torch.cuda.stream(self.capture_stream):
-                                        still_capturing = (
-                                            torch.cuda.is_current_stream_capturing()
-                                        )
-                                        capture_state_known = True
-                                except Exception:
-                                    capture_state_known = False
                             except Exception as retry_exc:
                                 cleanup_exc = retry_exc
+                            try:
+                                with torch.cuda.stream(self.capture_stream):
+                                    still_capturing = (
+                                        torch.cuda.is_current_stream_capturing()
+                                    )
+                                    capture_state_known = True
+                            except Exception:
+                                capture_state_known = False
                         if not capture_state_known:
                             log.warning(
                                 "%s; capture state could not be determined; the graph and capture stream may be unusable",
