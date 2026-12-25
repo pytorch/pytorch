@@ -322,6 +322,26 @@ class BaseSetVariable(VariableTracker):
             # container types, set allows membership testing with a set key, even
             # though it is not hashable.
             item = FrozensetVariable(item.items)  # type: ignore[missing-attribute]
+        # A NaN cannot match a set of builtin scalar literals unless it is
+        # itself a member. Avoid an identity guard when no member is NaN.
+        if (
+            tx.output.frozendict_members
+            and type(self) is FrozensetVariable
+            and self.source is None
+            and isinstance(item, ConstantVariable)
+            and istype(item.value, (float, complex))
+            and item.value != item.value
+            and all(
+                ConstantVariable.is_constant_vt(k.vt)
+                and istype(
+                    k.vt.value,
+                    (int, float, complex, bool, str, bytes, type(None), type(...)),
+                )
+                and k.vt.value == k.vt.value
+                for k in self.items
+            )
+        ):
+            return ConstantVariable.create(False)
         self.install_set_contains_guard(tx, [item])
         contains = item in self
         return VariableTracker.build(tx, contains)
@@ -352,7 +372,14 @@ class BaseSetVariable(VariableTracker):
                     "set operation on a frozendict"
                 )
 
-        VariableTracker.visit(check, ([key.vt for key in keys], args))
+        # Set methods consume only the keys of a dictionary operand.
+        operands = [
+            [key.vt for key in arg.items]
+            if isinstance(arg, variables.ConstDictVariable)
+            else arg
+            for arg in args or ()
+        ]
+        VariableTracker.visit(check, ([key.vt for key in keys], operands))
 
     def _try_fast_set_method(
         self,
