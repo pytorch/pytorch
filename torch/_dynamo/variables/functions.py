@@ -2631,10 +2631,12 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
     def get_code(self) -> types.CodeType:
         return self.code.as_python_constant()
 
-    def lookup_instance_dict(self, tx: "InstructionTranslatorBase", name: str) -> None:
-        # A function created during tracing starts with an empty __dict__.
+    def lookup_instance_dict(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> "VariableTracker | None":
         # generic_getattr already checked pending stores. Rebuilding the
-        # function here would realize its closure even for a __get__ lookup.
+        # function would give us an empty __dict__ while needlessly
+        # realizing closure cells and defaults, even for a __get__ lookup.
         return None
 
     def python_type(self) -> type[types.FunctionType]:

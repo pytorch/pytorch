@@ -38,8 +38,11 @@ from torch.testing._internal.common_utils import (
 
 try:
     from . import test_functions
+    from .utils import make_shape_source_backend
 except ImportError:
     import test_functions
+
+    from utils import make_shape_source_backend
 
 
 _variable = 0
@@ -4191,13 +4194,9 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         layer.register_forward_pre_hook(pick_input)
         sources = set()
 
-        def backend(gm, example_inputs):
-            shape_env = torch._guards.TracingContext.get().fake_mode.shape_env
-            for group in shape_env.var_to_sources.values():
-                sources.update(source.name for source in group)
-            return gm.forward
-
-        @torch.compile(backend=backend, dynamic=True, fullgraph=True)
+        @torch.compile(
+            backend=make_shape_source_backend(sources), dynamic=True, fullgraph=True
+        )
         def model(model_inputs):
             return layer(model_inputs)
 

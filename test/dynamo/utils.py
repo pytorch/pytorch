@@ -43,6 +43,18 @@ def break_it(x):
     return x.sum().item()
 
 
+def make_shape_source_backend(sources):
+    """Record names of sources that contributed shape symbols during tracing."""
+
+    def backend(gm, example_inputs):
+        shape_env = torch._guards.TracingContext.get().fake_mode.shape_env
+        for group in shape_env.var_to_sources.values():
+            sources.update(source.name for source in group)
+        return gm.forward
+
+    return backend
+
+
 def create_dummy_module_and_function():
     module = types.ModuleType("dummy_module")
     module.__spec__ = importlib.machinery.ModuleSpec(
