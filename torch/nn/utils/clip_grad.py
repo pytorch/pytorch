@@ -70,12 +70,12 @@ def _get_total_norm(
             If ``None``, use the foreach implementation for CUDA and CPU native tensors and silently
             fall back to the slow implementation for other device types.
             Default: ``None``
-        dtype (torch.dtype, optional): if set, the per-tensor norms and the norm-of-norms are
-            accumulated in this dtype and the result is returned in it. Otherwise, inputs accumulate
-            in their own dtype by default, which may be undesirable for lower precision inputs
-            (e.g. ``bfloat16``). It must be a floating point dtype that the inputs promote to
-            (``torch.promote_types(input.dtype, dtype) == dtype``) which is a constraint
-            of passing ``dtype`` to :func:`torch.linalg.vector_norm`.
+        dtype (torch.dtype, optional): dtype used to compute each tensor's norm.
+            It must be compatible with the input dtype as specified by
+            :func:`torch.linalg.vector_norm`. For complex inputs, the per-tensor
+            norms and the total norm use the corresponding real dtype.
+            By default, each tensor's norm is computed in its own dtype,
+            which may be undesirable for lower precision inputs (e.g. ``bfloat16``).
             Default: ``None``.
 
     Returns:
@@ -114,7 +114,7 @@ def _get_total_norm(
             )
 
     total_norm = torch.linalg.vector_norm(
-        torch.stack([norm.to(first_device) for norm in norms]), norm_type, dtype=dtype
+        torch.stack([norm.to(first_device) for norm in norms]), norm_type
     )
 
     if error_if_nonfinite and torch.logical_or(total_norm.isnan(), total_norm.isinf()):

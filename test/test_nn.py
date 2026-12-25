@@ -15637,6 +15637,15 @@ class TestNNDeviceType(NNTestCase):
         empty = get_total_norm([], norm_type=norm_type, dtype=torch.float32)
         self.assertEqual(empty.dtype, torch.float32)
 
+    @parametrize_test('foreach', (None, False))
+    def test_get_total_norm_complex_dtype(self, foreach, device):
+        tensors = [
+            torch.tensor([3 + 4j], dtype=torch.complex64, device=device),
+            torch.tensor([12j], dtype=torch.complex64, device=device),
+        ]
+        total = get_total_norm(tensors, foreach=foreach, dtype=torch.complex64)
+        self.assertEqual(total, torch.tensor(13.0, dtype=torch.float32, device=device))
+
     @parametrize_test('foreach', (False, True))
     @parametrize_test('norm_type', (0.5, 1.5, 2, 4, 'inf'))
     @decorateIf(
