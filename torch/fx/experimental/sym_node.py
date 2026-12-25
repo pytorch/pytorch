@@ -132,6 +132,10 @@ class SymNode:
         self._expr_ver = -1
         self._expr_range_ver = -1
         self._expr_cache: object | None = None
+        # Memo for maybe_as_int(), valid while expr is _as_int_expr. is_number walks
+        # the whole expression.
+        self._as_int_expr: object | None = None
+        self._as_int: int | None = None
 
         # What's the difference between hint and constant?
         #
@@ -270,10 +274,11 @@ class SymNode:
         return self._hint is not None
 
     def maybe_as_int(self) -> int | None:
-        if self.expr.is_number:
-            return int(self.expr)
-        else:
-            return None
+        expr = self.expr
+        if expr is not self._as_int_expr:
+            self._as_int = int(expr) if expr.is_number else None
+            self._as_int_expr = expr
+        return self._as_int
 
     # NB: This does conversions, not sure if this is good or not
     def maybe_as_float(self) -> float | None:
