@@ -11419,6 +11419,24 @@ class TestNNDeviceType(NNTestCase):
         for param, param_cpu in zip(lstm.parameters(), lstm_cpu.parameters()):
             self.assertEqual(param.grad, param_cpu.grad, atol=1e-4, rtol=1e-4)
 
+    @onlyAccelerator
+    @dtypes(torch.double)
+    @dtypesIfMPS(torch.float)
+    @parametrize_test("batch_size,hidden_size", [(1, 7), (5, 513)])
+    def test_GRU_batch_and_hidden_sizes(self, device, dtype, batch_size, hidden_size):
+        gru_cpu = nn.GRU(11, hidden_size, num_layers=2, bidirectional=True, dtype=dtype)
+        gru = deepcopy(gru_cpu).to(device)
+        x_cpu = torch.randn(3, batch_size, 11, dtype=dtype, requires_grad=True)
+        x = x_cpu.detach().to(device).requires_grad_()
+        out_cpu, h_cpu = gru_cpu(x_cpu)
+        out, h = gru(x)
+        self.assertEqual(out, out_cpu, atol=1e-4, rtol=1e-4)
+        (out_cpu.sum() + h_cpu.square().sum()).backward()
+        (out.sum() + h.square().sum()).backward()
+        self.assertEqual(x.grad, x_cpu.grad, atol=1e-4, rtol=1e-4)
+        for param, param_cpu in zip(gru.parameters(), gru_cpu.parameters()):
+            self.assertEqual(param.grad, param_cpu.grad, atol=1e-4, rtol=1e-4)
+
     @skipMeta  # GRU cell reuses output which was resized
     @expectedFailureMPS  # TypeError: the MPS framework doesn't support float64
     @dtypes(torch.double)
