@@ -1555,6 +1555,67 @@ class TestTorchDeviceType(MemoryFormatTestHelpers, TestCase):
             'upsample_bilinear2d_backward_out_cuda',
             False)
 
+    @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
+    def test_no_nondeterministic_alert_interpolate_bicubic_aa(self, device):
+        input = torch.randn(2, 3, 8, 8, device=device, requires_grad=True)
+        grad = torch.randn(2, 3, 5, 7, device=device)
+
+        def fn():
+            res = torch.nn.functional.interpolate(
+                input,
+                size=(5, 7),
+                mode='bicubic',
+                align_corners=False,
+                antialias=True)
+            res.backward(grad)
+
+        self.check_nondeterministic_alert(
+            fn,
+            'upsample_bicubic2d_aa_backward_out_cuda',
+            False)
+
+        if torch.device(device).type == 'cuda':
+            for in_shape, out_size in [
+                ((2, 3, 8, 8), (15, 19)),
+                ((2, 3, 16, 20), (5, 7)),
+                ((2, 3, 8, 8), (1, 1)),
+            ]:
+                for align_corners in (False, True):
+                    x_base = torch.randn(in_shape, device=device, dtype=torch.float32)
+                    g_out = torch.randn(
+                        (in_shape[0], in_shape[1], out_size[0], out_size[1]),
+                        device=device,
+                        dtype=torch.float32,
+                    )
+                    with DeterministicGuard(False):
+                        x_nd = x_base.clone().detach().requires_grad_(True)
+                        torch.nn.functional.interpolate(
+                            x_nd,
+                            size=out_size,
+                            mode='bicubic',
+                            align_corners=align_corners,
+                            antialias=True,
+                        ).backward(g_out)
+                    with DeterministicGuard(True):
+                        x_det1 = x_base.clone().detach().requires_grad_(True)
+                        torch.nn.functional.interpolate(
+                            x_det1,
+                            size=out_size,
+                            mode='bicubic',
+                            align_corners=align_corners,
+                            antialias=True,
+                        ).backward(g_out)
+                        x_det2 = x_base.clone().detach().requires_grad_(True)
+                        torch.nn.functional.interpolate(
+                            x_det2,
+                            size=out_size,
+                            mode='bicubic',
+                            align_corners=align_corners,
+                            antialias=True,
+                        ).backward(g_out)
+                    self.assertEqual(x_det1.grad, x_det2.grad, atol=0, rtol=0)
+                    self.assertEqual(x_det1.grad, x_nd.grad, atol=1e-5, rtol=1e-5)
+
     def test_no_nondeterministic_alert_interpolate_trilinear(self, device):
         input = torch.randn(1, 2, 4, 4, 4, device=device, requires_grad=True)
 
