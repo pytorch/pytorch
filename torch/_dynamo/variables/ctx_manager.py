@@ -25,7 +25,7 @@ import types
 import warnings
 from collections.abc import Callable, Sequence, Sized
 from contextlib import AbstractContextManager, ExitStack
-from typing import Any, TYPE_CHECKING
+from typing import Any, NamedTuple, TYPE_CHECKING
 
 import torch._C
 from torch._dynamo import config
@@ -34,7 +34,7 @@ from torch._logging import warning_once
 
 from .. import graph_break_hints, variables
 from ..bytecode_transformation import create_call_function
-from ..exc import unimplemented
+from ..exc import raise_observed_exception, unimplemented, UnspecializeRestartAnalysis
 from ..guards import GuardBuilder, install_guard
 from ..source import AttrSource, GlobalStateSource
 from ..utils import (
@@ -219,6 +219,15 @@ class GenericContextWrappingVariable(UserDefinedObjectVariable):
         return type(self.cm_obj).__name__
 
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        if tx.output.active_privateuse1_autocast_scopes and isinstance(
+            self.cm_obj, torch.amp.autocast_mode.autocast
+        ):
+            # Generic and specialized autocast undo trace-time state differently.
+            tx.speculation_log.force_generic_privateuse1_autocast = True
+            raise UnspecializeRestartAnalysis(
+                restart_reason="Generic autocast inside specialized PrivateUse1 autocast"
+            )
+
         source = None if self.source is None else AttrSource(self.source, "__enter__")
         return self.bind_class_function(
             tx,
@@ -1157,19 +1166,87 @@ class DisabledSavedTensorsHooksVariable(ContextWrappingVariable):
         return contextlib._GeneratorContextManager
 
 
+PrivateUse1AutocastCallSite = tuple[tuple[types.CodeType, int | None], ...]
+
+
+class _PrivateUse1AutocastDefaults(NamedTuple):
+    graph: "torch.fx.Graph"
+    node_names: int
+    dtype: torch.dtype | None
+    cache_enabled: bool | None
+
+
 class AutocastModeVariable(ContextWrappingVariable):
+    _nonvar_fields = {
+        "privateuse1_defaults",
+        "privateuse1_wrapper_type",
+        *ContextWrappingVariable._nonvar_fields,
+    }
+
+    @staticmethod
+    def privateuse1_callsite(
+        tx: "InstructionTranslatorBase",
+    ) -> PrivateUse1AutocastCallSite:
+        frames: list[tuple[types.CodeType, int | None]] = []
+        caller: InstructionTranslatorBase | None = tx
+        while caller is not None:
+            frames.append((caller.f_code, caller.instruction_pointer))
+            caller = caller.parent
+        return tuple(frames)
+
     @staticmethod
     def create(
+        tx: "InstructionTranslatorBase",
         func: torch.amp.autocast_mode.autocast,
         args: Sequence[Any],
         kwargs: dict[str, Any],
+        *,
+        privateuse1_site: PrivateUse1AutocastCallSite | None = None,
     ) -> "AutocastModeVariable":
+        if not (
+            isinstance(func, type)
+            and issubclass(func, torch.amp.autocast_mode.autocast)
+        ):
+            raise AssertionError(f"unexpected autocast function: {func}")
         if func not in [
             torch.amp.autocast_mode.autocast,
             torch.cuda.amp.autocast,
             torch.cpu.amp.autocast,
         ]:
-            raise AssertionError(f"unexpected autocast function: {func}")
+            try:
+                bound_args = inspect.signature(func).bind(*args, **kwargs)
+            except TypeError as e:
+                raise_observed_exception(TypeError, tx, args=list(e.args))
+            bound_args.apply_defaults()
+            arguments = dict(bound_args.arguments)
+            arguments["device_type"] = torch._C._get_privateuse1_backend_name()
+            target_values = []
+            for key in ["device_type", "dtype", "enabled", "cache_enabled"]:
+                arg = arguments[key]
+                if isinstance(arg, VariableTracker):
+                    target_values.append(arg.as_python_constant())
+                else:
+                    target_values.append(arg)
+            device_type, dtype, _, cache_enabled = target_values
+            defaults = None
+            if privateuse1_site is not None and (
+                dtype is None or cache_enabled is None
+            ):
+                graph = tx.output.graph
+                defaults = _PrivateUse1AutocastDefaults(
+                    graph,
+                    graph._num_allocated_node_names(),
+                    torch.get_autocast_dtype(device_type) if dtype is None else None,
+                    torch.is_autocast_cache_enabled()
+                    if cache_enabled is None
+                    else None,
+                )
+            return AutocastModeVariable(
+                target_values,
+                privateuse1_site=privateuse1_site,
+                privateuse1_defaults=defaults,
+                privateuse1_wrapper_type=func,
+            )
         # device_type : str,
         # dtype : Optional[_dtype] = None,
         # enabled : bool = True,
@@ -1177,7 +1254,6 @@ class AutocastModeVariable(ContextWrappingVariable):
         bound_args = inspect.signature(func).bind(*args, **kwargs)
         bound_args.apply_defaults()
         target_values = []
-        kwargs.clear()
 
         for key in ["device_type", "dtype", "enabled", "cache_enabled"]:
             if key == "device_type" and func in [
@@ -1193,18 +1269,54 @@ class AutocastModeVariable(ContextWrappingVariable):
             else:
                 target_values.append(arg)
 
-        var = AutocastModeVariable(target_values, initial_values=None, **kwargs)
+        var = AutocastModeVariable(target_values, initial_values=None)
         return var
 
     def __init__(
         self,
         target_values: Sequence[Any],
         initial_values: Any | None = None,
+        *,
+        privateuse1_site: PrivateUse1AutocastCallSite | None = None,
+        privateuse1_defaults: _PrivateUse1AutocastDefaults | None = None,
+        privateuse1_wrapper_type: type | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(
             target_values=target_values, initial_values=initial_values, **kwargs
         )
+        self.privateuse1_site = privateuse1_site
+        self.privateuse1_defaults = privateuse1_defaults
+        self.privateuse1_wrapper_type = privateuse1_wrapper_type
+
+    def require_python_wrapper(
+        self,
+        tx: "InstructionTranslatorBase",
+        *,
+        reason: str = "PrivateUse1 autocast wrapper is observed",
+    ) -> None:
+        if self.privateuse1_site is None:
+            return
+        log = tx.speculation_log
+        if (
+            tx.output.active_privateuse1_autocast_scopes
+            or log.generic_privateuse1_autocast_site is not None
+        ):
+            # Bound the number of retries even when many call sites need a wrapper.
+            log.force_generic_privateuse1_autocast = True
+        else:
+            log.generic_privateuse1_autocast_site = self.privateuse1_site
+        raise UnspecializeRestartAnalysis(restart_reason=reason)
+
+    def tp_getattro_impl(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> VariableTracker:
+        self.require_python_wrapper(tx)
+        return super().tp_getattro_impl(tx, name)
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        self.require_python_wrapper(codegen.tx)
+        super().reconstruct(codegen)
 
     def exit(
         self, tx: "InstructionTranslatorBase", *args: VariableTracker
@@ -1216,8 +1328,63 @@ class AutocastModeVariable(ContextWrappingVariable):
         return variables.ConstantVariable.create(None)
 
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        if self.privateuse1_site is not None and getattr(self, "cleanup_fn", None):
+            self.require_python_wrapper(
+                tx, reason="PrivateUse1 autocast wrapper is reentered"
+            )
+        if (defaults := self.privateuse1_defaults) is not None:
+            graph = tx.output.graph
+            # Entry can read omitted defaults only if the constructor saw the same state.
+            if (
+                graph is not defaults.graph
+                or graph._num_allocated_node_names() != defaults.node_names
+                or (
+                    defaults.dtype is not None
+                    and torch.get_autocast_dtype(self.target_values[0])
+                    != defaults.dtype
+                )
+                or (
+                    defaults.cache_enabled is not None
+                    and torch.is_autocast_cache_enabled() != defaults.cache_enabled
+                )
+            ):
+                self.require_python_wrapper(
+                    tx, reason="PrivateUse1 autocast defaults may change before entry"
+                )
+        log = tx.speculation_log
+        if (
+            self.privateuse1_site is None
+            and (
+                log.force_generic_privateuse1_autocast
+                or log.generic_privateuse1_autocast_site is not None
+            )
+            and isinstance(device := self.target_values[0], str)
+            and torch.amp.is_autocast_available(device)
+        ):
+            enabled = torch.is_autocast_enabled(device)
+            dtype = torch.get_autocast_dtype(device)
+            cache_enabled = torch.is_autocast_cache_enabled()
+
+            # Generic setters retain their undo hooks even after this scope exits.
+            def restore() -> None:
+                torch.set_autocast_enabled(device, enabled)
+                torch.set_autocast_dtype(device, dtype)
+                torch.set_autocast_cache_enabled(cache_enabled)
+
+            tx.output.add_cleanup_hook(restore)
+
         ctx = torch.amp._enter_autocast(*self.target_values)
-        self.set_cleanup_hook(tx, lambda: torch.amp._exit_autocast(ctx))
+        if self.privateuse1_site is None:
+            self.set_cleanup_hook(tx, lambda: torch.amp._exit_autocast(ctx))
+        else:
+            output = tx.output
+            output.active_privateuse1_autocast_scopes += 1
+
+            def cleanup() -> None:
+                output.active_privateuse1_autocast_scopes -= 1
+                torch.amp._exit_autocast(ctx)
+
+            self.set_cleanup_hook(tx, cleanup)
         self.proxy = tx.output.create_node(
             "call_function", torch.amp._enter_autocast, (*self.target_values,), {}
         )
@@ -1230,6 +1397,8 @@ class AutocastModeVariable(ContextWrappingVariable):
         return "autocast"
 
     def python_type(self) -> type:
+        if self.privateuse1_wrapper_type is not None:
+            return self.privateuse1_wrapper_type
         return torch.amp.autocast_mode.autocast
 
 
