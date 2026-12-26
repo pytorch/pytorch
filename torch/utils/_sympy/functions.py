@@ -240,13 +240,28 @@ def simple_floordiv_gcd(p: sympy.Basic, q: sympy.Basic) -> sympy.Basic:
     gcd: int = math.gcd(integer_factor(p), integer_factor(q))
     p, q = p / gcd, q / gcd  # type: ignore[operator, assignment]  # remove in py3.12
 
-    base_splits: list[tuple[sympy.Basic, ...]] = list(
-        map(sympy.Mul.make_args, sympy.Add.make_args(p))
-    )
-    divisor_split: tuple[sympy.Basic, ...] = sympy.Mul.make_args(q)
-    for x in divisor_split:
-        if all(x in base_split for base_split in base_splits):
-            gcd = gcd * x  # type: ignore[operator]  # remove in py3.12
+    def factor_powers(expr: sympy.Basic) -> dict[sympy.Basic, int]:
+        powers: dict[sympy.Basic, int] = {}
+        for arg in sympy.Mul.make_args(expr):
+            if (
+                isinstance(arg, sympy.Pow)
+                and isinstance(arg.exp, sympy.Integer)
+                and int(arg.exp) >= 1
+            ):
+                powers[arg.base] = powers.get(arg.base, 0) + int(arg.exp)
+            else:
+                powers[arg] = powers.get(arg, 0) + 1
+        return powers
+
+    base_power_maps: list[dict[sympy.Basic, int]] = [
+        factor_powers(term) for term in sympy.Add.make_args(p)
+    ]
+    divisor_powers: dict[sympy.Basic, int] = factor_powers(q)
+    for base, q_exp in divisor_powers.items():
+        if all(base in base_map for base_map in base_power_maps):
+            common_exp = min(q_exp, *(base_map[base] for base_map in base_power_maps))
+            if common_exp >= 1:
+                gcd = gcd * (base**common_exp)  # type: ignore[operator]  # remove in py3.12
     return gcd  # type: ignore[return-value]  # remove in py3.12
 
 
