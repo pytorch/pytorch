@@ -307,6 +307,13 @@ class FileStoreTest(TestCase, StoreTestBase):
         store.set_timeout(timedelta(seconds=300))
         return store
 
+    def test_list_keys(self):
+        store = self._create_store()
+        self.assertEqual(store.list_keys(), [])
+        store.set("foo", "bar")
+        store.set("baz", "qux")
+        self.assertEqual(sorted(store.list_keys()), ["baz", "foo"])
+
     def test_init_pg_and_rpc_with_same_file(self):
         with tempfile.NamedTemporaryFile(delete=False) as file:
             # Init RPC using file
