@@ -102,6 +102,7 @@ from .lists import (
     BaseListVariable,
     DequeVariable,
     ListVariable,
+    RangeVariable,
     TupleIteratorVariable,
     TupleVariable,
 )
@@ -1266,6 +1267,7 @@ class BuiltinVariable(TypeVariable):
                     BaseListVariable,
                     TupleVariable,
                     DequeVariable,
+                    RangeVariable,
                     UserDefinedVariable,
                     BaseUserFunctionVariable,
                     ConstDictVariable,
