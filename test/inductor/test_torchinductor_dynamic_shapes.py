@@ -1507,19 +1507,19 @@ class TestInductorDynamic(DynamicShapesTestCase):
         self.assertFalse(rebuilt)
         call = code[code.index("def call(") :]
         before_if = call[: call.index(" <= ")]
-        y_before_if = "buf0 = empty_strided_cuda((s77, 512)" in before_if
+        y_before_if = f"buf0 = empty_strided_{self.device_type}((s77, 512)" in before_if
         self.assertEqual(y_before_if, persistent_version == "int64", before_if)
         if persistent_version == "int32":
             self.assertExpectedInline(
                 _dispatch_block(code),
-                """\
-buf3 = empty_strided_cuda((s77, ), (1, ), torch.float32)
-buf2 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
+                f"""\
+buf3 = empty_strided_{self.device_type}((s77, ), (1, ), torch.float32)
+buf2 = empty_strided_{self.device_type}((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
     triton_per_fused_add_amax_mul_sin_sub_sum_i32_0.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
 else:
-    buf0 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
+    buf0 = empty_strided_{self.device_type}((s77, 512), (512, 1), torch.float32)
     raw_stream0 = get_raw_stream(0)
     triton_red_fused_add_amax_mul_sin_sub_sum_i64_1.run(arg0_1, buf0, buf3, buf2, s77, 512, stream=raw_stream0)
     del buf0
@@ -1528,10 +1528,10 @@ else:
         else:
             self.assertExpectedInline(
                 _dispatch_block(code),
-                """\
-buf0 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
-buf3 = empty_strided_cuda((s77, ), (1, ), torch.float32)
-buf2 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
+                f"""\
+buf0 = empty_strided_{self.device_type}((s77, 512), (512, 1), torch.float32)
+buf3 = empty_strided_{self.device_type}((s77, ), (1, ), torch.float32)
+buf2 = empty_strided_{self.device_type}((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
     triton_red_fused_add_amax_mul_sin_sub_sum_i32_0.run(arg0_1, buf0, buf3, buf2, s77, 512, stream=raw_stream0)
@@ -1598,9 +1598,9 @@ else:
         self.assertTrue(rebuilt)
         self.assertExpectedInline(
             _dispatch_block(code),
-            """\
-buf3 = empty_strided_cuda((s77, ), (1, ), torch.float32)
-buf2 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
+            f"""\
+buf3 = empty_strided_{self.device_type}((s77, ), (1, ), torch.float32)
+buf2 = empty_strided_{self.device_type}((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
     triton_per_fused_add_amax_mul_sin_sub_sum_i32_0.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
@@ -1694,10 +1694,10 @@ else:
         if persistent_version == "int32":
             self.assertExpectedInline(
                 block,
-                """\
+                f"""\
 buf1 = buf0; del buf0  # reuse
-buf4 = empty_strided_cuda((s77, ), (1, ), torch.float32)
-buf3 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
+buf4 = empty_strided_{self.device_type}((s77, ), (1, ), torch.float32)
+buf3 = empty_strided_{self.device_type}((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
     triton_per_fused_add_amax_mul_sin_sub_sum_i32_0.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
@@ -1709,10 +1709,10 @@ else:
         else:
             self.assertExpectedInline(
                 block,
-                """\
+                f"""\
 buf1 = buf0; del buf0  # reuse
-buf4 = empty_strided_cuda((s77, ), (1, ), torch.float32)
-buf3 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
+buf4 = empty_strided_{self.device_type}((s77, ), (1, ), torch.float32)
+buf3 = empty_strided_{self.device_type}((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
     triton_red_fused_add_amax_mul_sin_sub_sum_i32_0.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
@@ -1786,14 +1786,14 @@ else:
         if cooperative_version == "int32":
             self.assertExpectedInline(
                 _dispatch_block(code),
-                """\
-buf0 = empty_strided_cuda((s77, ), (1, ), torch.float32)
-semaphores_cuda_0 = empty_strided_cuda((s77, ), (1, ), torch.uint32)
-semaphores_cuda_0.zero_()
-workspace_0 = empty_strided_cuda((256*s77, ), (1, ), torch.uint8)
+                f"""\
+buf0 = empty_strided_{self.device_type}((s77, ), (1, ), torch.float32)
+semaphores_{self.device_type}_0 = empty_strided_{self.device_type}((s77, ), (1, ), torch.uint32)
+semaphores_{self.device_type}_0.zero_()
+workspace_0 = empty_strided_{self.device_type}((256*s77, ), (1, ), torch.uint8)
 if s27*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_unk_fused_sum_i32_0.run(arg0_1, buf0, s27, semaphores_cuda_0, workspace_0, s77, s27, stream=raw_stream0)
+    triton_unk_fused_sum_i32_0.run(arg0_1, buf0, s27, semaphores_{self.device_type}_0, workspace_0, s77, s27, stream=raw_stream0)
 else:
     raw_stream0 = get_raw_stream(0)
     triton_red_fused_sum_i64_1.run(arg0_1, buf0, s27, s77, s27, stream=raw_stream0)
@@ -1802,18 +1802,18 @@ else:
         else:
             self.assertExpectedInline(
                 _dispatch_block(code),
-                """\
-buf0 = empty_strided_cuda((s77, ), (1, ), torch.float32)
+                f"""\
+buf0 = empty_strided_{self.device_type}((s77, ), (1, ), torch.float32)
 if s27*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
     triton_red_fused_sum_i32_0.run(arg0_1, buf0, s27, s77, s27, stream=raw_stream0)
 else:
-    semaphores_cuda_0 = empty_strided_cuda((s77, ), (1, ), torch.uint32)
-    semaphores_cuda_0.zero_()
-    workspace_0 = empty_strided_cuda((256*s77, ), (1, ), torch.uint8)
+    semaphores_{self.device_type}_0 = empty_strided_{self.device_type}((s77, ), (1, ), torch.uint32)
+    semaphores_{self.device_type}_0.zero_()
+    workspace_0 = empty_strided_{self.device_type}((256*s77, ), (1, ), torch.uint8)
     raw_stream0 = get_raw_stream(0)
-    triton_unk_fused_sum_i64_1.run(arg0_1, buf0, s27, semaphores_cuda_0, workspace_0, s77, s27, stream=raw_stream0)
-    del semaphores_cuda_0, workspace_0
+    triton_unk_fused_sum_i64_1.run(arg0_1, buf0, s27, semaphores_{self.device_type}_0, workspace_0, s77, s27, stream=raw_stream0)
+    del semaphores_{self.device_type}_0, workspace_0
 """,
             )
 
