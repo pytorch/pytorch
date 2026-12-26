@@ -23,7 +23,7 @@ import torch.optim as optim
 from torch import nn
 from torch._C import FileCheck
 from torch._dynamo import config
-from torch._dynamo.backends.distributed import Bucket, DDPOptimizer
+from torch._dynamo.backends.distributed import DDPOptimizer
 from torch._dynamo.comptime import comptime
 from torch._dynamo.device_interface import CudaInterface, DeviceGuard, XpuInterface
 from torch._dynamo.testing import collect_results, CompileCounter
@@ -391,19 +391,51 @@ def run_hf_bert_ddp(self, model, inputs, backend):
 
 
 class TestFakeDistributedSingleProc(torch._dynamo.test_case.TestCase):
+    @patch.object(config, "optimize_ddp", True)
+    @patch.object(dist, "_DEFAULT_FIRST_BUCKET_BYTES", 1024 * 1024)
     def test_ddp_optimizer_parameter_view_size(self):
-        flat = torch.randn(4, 256, 256)
-        optimizer = DDPOptimizer(1024 * 1024, lambda gm, inputs: gm)
+        class Model(nn.Module):
+            def __init__(self, sliced_storage):
+                super().__init__()
+                flat = torch.randn(4, 256, 256, dtype=torch.float32)
+                self.weights = nn.ParameterList(
+                    nn.Parameter(view if sliced_storage else view.clone())
+                    for view in flat.unbind()
+                )
+
+            def forward(self, x):
+                for weight in self.weights:
+                    x = x @ weight
+                return x
+
+        x = torch.randn(2, 256)
         for sliced_storage in (False, True):
             with self.subTest(sliced_storage=sliced_storage):
-                params = [
-                    nn.Parameter(flat[i] if sliced_storage else flat[i].clone())
-                    for i in range(4)
-                ]
-                bucket = Bucket()
-                for i, param in enumerate(params):
-                    optimizer.add_param(bucket, param, str(i))
-                self.assertEqual(bucket.size, flat.numel() * flat.element_size())
+                torch._dynamo.reset()
+                model = FakeDDP(Model(sliced_storage), bucket_cap_mb=1)
+                compiler = CheckSplitsCompiler()
+                compiled = torch.compile(model, backend=compiler.compile_fn)
+                self.assertEqual(compiled(x), model(x))
+                self.assertEqual(compiler.compiler_called, 1)
+
+    @patch.object(config, "optimize_ddp", True)
+    @patch.object(dist, "_DEFAULT_FIRST_BUCKET_BYTES", 1024 * 1024)
+    def test_ddp_optimizer_zero_element_parameter_view(self):
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.empty = nn.Parameter(torch.randn(4)[:0])
+                self.weight = nn.Parameter(torch.randn(512, 512, dtype=torch.float32))
+
+            def forward(self, x):
+                return (x * (1 + torch.sum(self.empty))) @ self.weight
+
+        x = torch.randn(2, 512)
+        model = FakeDDP(Model(), bucket_cap_mb=1)
+        compiler = CheckSplitsCompiler()
+        compiled = torch.compile(model, backend=compiler.compile_fn)
+        self.assertEqual(compiled(x), model(x))
+        self.assertEqual(compiler.compiler_called, 1)
 
     @_expectedFailureIf_transformers_ge_5_2
     @requires_gpu_and_triton
