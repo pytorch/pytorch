@@ -10,10 +10,14 @@ from torch._functorch import config as functorch_config
 from torch._inductor import config as inductor_config
 from torch._inductor.test_case import TestCase
 from torch.testing._internal.common_cuda import tf32_on_and_off
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    skipCPUIf,
+    skipIf,
+)
 from torch.testing._internal.common_utils import HardwareClassification, parametrize
 from torch.testing._internal.inductor_utils import HAS_CPU
-from torch.utils._triton import has_triton, has_triton_for_device
+from torch.utils._triton import has_triton
 
 
 importlib.import_module("functorch")
@@ -88,14 +92,13 @@ class MultiUserConvOp(nn.Module):
 class EfficientConvBNEvalTests(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    def setUp(self):
-        if self.device_type == "cpu":
-            if not HAS_CPU:
-                self.skipTest("requires C++ compiler")
-        elif not has_triton_for_device(self.device_type):
-            self.skipTest(f"requires Triton on {self.device_type}")
-        super().setUp()
-
+    @skipCPUIf(
+        not HAS_CPU or torch.backends.mps.is_available(),
+        "need cpu support for inductor in not MPS env",
+    )
+    @skipIf(
+        not has_triton(), "need triton for cuda and xpu", device_type=("cuda", "xpu")
+    )
     @tf32_on_and_off(0.003)
     @inductor_config.patch({"efficient_conv_bn_eval_fx_passes": True})
     def test_functional_batch_norm_defaults(self, device):
@@ -116,6 +119,13 @@ class EfficientConvBNEvalTests(TestCase):
         opt = torch.compile(mod, backend="inductor")
         opt(x, mean, var)
 
+    @skipCPUIf(
+        not HAS_CPU or torch.backends.mps.is_available(),
+        "need cpu support for inductor in not MPS env",
+    )
+    @skipIf(
+        not has_triton(), "need triton for cuda and xpu", device_type=("cuda", "xpu")
+    )
     @tf32_on_and_off(0.003)
     @inductor_config.patch({"efficient_conv_bn_eval_fx_passes": True})
     def test_fx_graph_batch_norm_defaults(self, device):
@@ -157,6 +167,13 @@ class EfficientConvBNEvalTests(TestCase):
         expected = gm(inp_tensor, mean_tensor, var_tensor)
         self.assertEqual(out, expected)
 
+    @skipCPUIf(
+        not HAS_CPU or torch.backends.mps.is_available(),
+        "need cpu support for inductor in not MPS env",
+    )
+    @skipIf(
+        not has_triton(), "need triton for cuda and xpu", device_type=("cuda", "xpu")
+    )
     @tf32_on_and_off(0.02)
     @inductor_config.patch(
         {"efficient_conv_bn_eval_fx_passes": True, "freezing": False}
@@ -208,6 +225,13 @@ class EfficientConvBNEvalTests(TestCase):
         with torch.no_grad():
             self.assertEqual(gm(x), expected)
 
+    @skipCPUIf(
+        not HAS_CPU or torch.backends.mps.is_available(),
+        "need cpu support for inductor in not MPS env",
+    )
+    @skipIf(
+        not has_triton(), "need triton for cuda and xpu", device_type=("cuda", "xpu")
+    )
     @tf32_on_and_off(0.003)
     @inductor_config.patch({"efficient_conv_bn_eval_fx_passes": True})
     @functorch_config.patch({"enable_autograd_cache": False})
@@ -320,7 +344,6 @@ instantiate_device_type_tests(
     EfficientConvBNEvalTests,
     globals(),
     allow_xpu=True,
-    except_for="cpu" if torch.backends.mps.is_available() else None,
 )
 
 if __name__ == "__main__":
