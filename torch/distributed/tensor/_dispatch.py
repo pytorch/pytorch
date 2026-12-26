@@ -385,7 +385,8 @@ class OpDispatcher:
             # run local op computation with potentially modified args/kwargs
             local_tensor_args = cast(tuple[object, ...], local_tensor_args)
             if op_call in self._random_ops:
-                if not random._rng_tracker and is_rng_supported_mesh(mesh):
+                tracker = random._get_rng_tracker(mesh)
+                if tracker is None and is_rng_supported_mesh(mesh):
                     # Default to `OffsetBasedRNGTracker` if the parallelism API did not already construct one
                     # Skip RNG state sync during tracing to avoid lazily initializing real RNG state under fake mode.
                     run_state_sync = not _are_we_tracing()
@@ -397,9 +398,7 @@ class OpDispatcher:
                             "the same seed on all ranks before compiling DTensor random ops.",
                             stacklevel=2,
                         )
-                    random._rng_tracker = random.OffsetBasedRNGTracker(
-                        mesh, run_state_sync
-                    )
+                    tracker = random._get_or_create_rng_tracker(mesh, run_state_sync)
 
                 # Offsets must follow the spec the local op runs on: e.g. multinomial
                 # redistributes a Shard(-1) input to Replicate before sampling.
@@ -423,9 +422,9 @@ class OpDispatcher:
                     raise AssertionError
 
                 if (
-                    random._rng_tracker
+                    tracker is not None
                     and not first_local_arg.is_meta
-                    and random._rng_tracker.distribute_region_enabled
+                    and tracker.distribute_region_enabled
                 ):
                     accelerator = torch.accelerator.current_accelerator()
                     if (
@@ -437,7 +436,7 @@ class OpDispatcher:
                             and type(first_local_arg) is not torch.Tensor
                         )
                     ):
-                        with random._rng_tracker._distribute_region(
+                        with tracker._distribute_region(
                             first_spec, generator=maybe_user_generator
                         ):
                             with _ignore_fresh_unbacked_symbols_for_dtensor_tracing(
@@ -448,12 +447,10 @@ class OpDispatcher:
                                 )
                     else:
                         # Accelerator device without user generator, use HOP for traceability
-                        if not isinstance(
-                            random._rng_tracker, random.OffsetBasedRNGTracker
-                        ):
+                        if not isinstance(tracker, random.OffsetBasedRNGTracker):
                             raise AssertionError
                         start_offset_incr, end_offset_incr = (
-                            random._rng_tracker._compute_rng_offsets(first_spec)
+                            tracker._compute_rng_offsets(first_spec)
                         )
                         with _ignore_fresh_unbacked_symbols_for_dtensor_tracing(
                             output_sharding.output_spec

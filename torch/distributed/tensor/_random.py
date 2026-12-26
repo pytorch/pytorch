@@ -2,7 +2,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
 import contextlib
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from logging import getLogger
 from typing import Optional
 
@@ -22,7 +22,81 @@ __all__ = [
     "OffsetBasedRNGTracker",
 ]
 
-_rng_tracker: Optional["_RNGStateTracker"] = None
+_rng_tracker: Optional["OffsetBasedRNGTracker"] = None
+
+# Registry of RNG tracker factories per device type, populated by third-party
+# backends via ``register_rng_tracker``. Devices without an entry keep the
+# default ``OffsetBasedRNGTracker`` behavior. Factories must produce
+# ``OffsetBasedRNGTracker`` instances: random ops without an explicit
+# generator on the accelerator device go through the higher-order-op path in
+# ``_dispatch.py``, which relies on offset-based RNG semantics.
+RNGTrackerFactory = Callable[[DeviceMesh, bool], "OffsetBasedRNGTracker"]
+_RNG_TRACKER_REGISTRY: dict[str, RNGTrackerFactory] = {}
+
+
+def register_rng_tracker(device_type: str, factory: RNGTrackerFactory) -> None:
+    """Register a factory that builds the DTensor RNG tracker for ``device_type``.
+
+    This is a private extension hook without backward compatibility guarantees.
+
+    Backends with different RNG offset computations can register a factory.
+    Registration does not enable RNG support: the device module must already
+    provide ``set_rng_state``. The factory is called as
+    ``factory(device_mesh, run_state_sync)`` whenever a new tracker is
+    needed, including after an explicit reset. ``run_state_sync`` requests
+    synchronization from rank 0. ``manual_seed`` and random-op dispatch
+    during tracing pass False; DTensor random initialization and regular
+    eager dispatch pass True.
+
+    The factory must return an :class:`OffsetBasedRNGTracker` (subclass):
+    both RNG paths use the existing Philox seed/offset state layout. Override
+    ``_compute_rng_offsets`` to customize the offset calculation. Accelerator
+    random ops without an explicit generator can use the higher-order op in
+    both eager and compiled execution. Only the paths that call
+    ``_distribute_region`` (such as random initialization, explicit generators,
+    and eager LocalTensor dispatch) use overrides of that method.
+
+    Only one tracker is active at a time. Unregistered devices keep the
+    historical active-tracker reuse. Register factories before using DTensor
+    RNG: replacing an active tracker can reset its settings and resynchronize
+    state. Registering the same factory again is a no-op.
+    """
+    global _rng_tracker
+    if _RNG_TRACKER_REGISTRY.get(device_type) is factory:
+        return
+    _RNG_TRACKER_REGISTRY[device_type] = factory
+    device = getattr(_rng_tracker, "_device", None)
+    if _rng_tracker is not None and (device is None or device.type == device_type):
+        _rng_tracker = None
+
+
+def _get_rng_tracker(device_mesh: DeviceMesh) -> "OffsetBasedRNGTracker | None":
+    if device_mesh.device_type in _RNG_TRACKER_REGISTRY:
+        device = getattr(_rng_tracker, "_device", None)
+        if device is not None and device.type != device_mesh.device_type:
+            return None
+    return _rng_tracker
+
+
+def _get_or_create_rng_tracker(
+    device_mesh: DeviceMesh, run_state_sync: bool
+) -> "OffsetBasedRNGTracker":
+    """Return the active tracker for the mesh device type, creating one if needed."""
+    global _rng_tracker
+    if (tracker := _get_rng_tracker(device_mesh)) is None:
+        factory = _RNG_TRACKER_REGISTRY.get(device_mesh.device_type, OffsetBasedRNGTracker)
+        tracker = factory(device_mesh, run_state_sync)
+        if not isinstance(tracker, OffsetBasedRNGTracker):
+            raise TypeError(
+                "register_rng_tracker factories must produce "
+                f"OffsetBasedRNGTracker instances for {device_mesh.device_type!r}, "
+                f"got {type(tracker).__name__}. "
+                "The DTensor RNG higher-order-op path requires offset-based "
+                "RNG semantics; subclass OffsetBasedRNGTracker and override "
+                "_compute_rng_offsets instead."
+            )
+        _rng_tracker = tracker
+    return tracker
 
 
 def is_rng_supported_mesh(device_mesh: DeviceMesh) -> bool:
@@ -90,10 +164,9 @@ def manual_seed(seed: int, device_mesh: DeviceMesh) -> None:
     # Note: we still need to ensure setting `run_state_sync=False` to support the pp case
 
     # instantiate a RNG tracker if haven't. By default DTensor uses an
-    # OffsetBasedRNGTracker to perform random operators.
-    global _rng_tracker
-    if not _rng_tracker:
-        _rng_tracker = OffsetBasedRNGTracker(device_mesh, run_state_sync=False)
+    # OffsetBasedRNGTracker to perform random operators, unless the device
+    # type has a tracker registered via ``register_rng_tracker``.
+    _get_or_create_rng_tracker(device_mesh, run_state_sync=False)
 
     if device_mesh.get_coordinate() is None:
         raise RuntimeError(
