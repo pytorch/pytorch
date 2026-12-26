@@ -11,6 +11,7 @@ from torch._custom_class_base import CustomClassBase
 from torch._higher_order_ops.utils import register_fake
 from torch._library.opaque_object import register_custom_class
 from torch._ops import HigherOrderOperator
+from torch.amp.autocast_mode import _get_autocast_dtypes, _preserve_autocast_dtypes
 from torch.autograd.graph import get_gradient_edge
 from torch.fx.experimental.proxy_tensor import ProxyTorchDispatchMode, track_tensor_tree
 from torch.nn.utils.stateless import _reparametrize_module
@@ -448,6 +449,7 @@ def _make_forward(
     fn: Callable,
     include_keys: DispatchKeySet,
     exclude_keys: DispatchKeySet,
+    fw_autocast_dtypes: dict[str, torch.dtype] | None = None,
 ) -> tuple[Callable, dict[str, Any]]:
     state: dict[str, Any] = {"inputs": None, "outputs": None}
 
@@ -461,7 +463,15 @@ def _make_forward(
             effective_keys = effective_keys.remove(DispatchKey.Python)
         if effective_keys.has(DispatchKey.Fake):
             effective_keys = effective_keys.remove(DispatchKey.Fake)
-        with torch._C._ForceDispatchKeyGuard(effective_keys, exclude_keys):
+        with (
+            torch._C._ForceDispatchKeyGuard(effective_keys, exclude_keys),
+            _preserve_autocast_dtypes()
+            if fw_autocast_dtypes is not None
+            else contextlib.nullcontext(),
+        ):
+            if fw_autocast_dtypes is not None:
+                for device, dtype in fw_autocast_dtypes.items():
+                    torch.set_autocast_dtype(device, dtype)
             with torch.enable_grad():
                 outputs = fn(*args, **kwargs)
 
@@ -656,6 +666,7 @@ class InvokeLeafFunctionAutogradOp(torch.autograd.Function):
     ):
         include_keys = torch._C._dispatch_tls_local_include_set()
         exclude_keys = torch._C._dispatch_tls_local_exclude_set()
+        fw_autocast_dtypes = _get_autocast_dtypes()
 
         requires_grad_indices = ",".join(
             str(i)
@@ -664,7 +675,7 @@ class InvokeLeafFunctionAutogradOp(torch.autograd.Function):
         )
 
         real_forward, real_state = _make_forward(
-            real_fn_callable, include_keys, exclude_keys
+            real_fn_callable, include_keys, exclude_keys, fw_autocast_dtypes
         )
 
         def real_backward(*grads):

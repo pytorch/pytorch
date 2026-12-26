@@ -41,7 +41,10 @@ from torch._subclasses.functional_tensor import (
     PythonFunctionalizeAPI,
 )
 from torch.fx.graph import _BoxedCodeGen
-from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FLASH_ATTENTION
+from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_FLASH_ATTENTION,
+    TEST_CUDA,
+)
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -52,7 +55,7 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_CROSSREF,
     TestCase,
 )
-from torch.testing._internal.inductor_utils import HAS_GPU
+from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON, HAS_GPU
 from torch.testing._internal.triton_utils import (
     requires_cuda_and_triton,
     requires_gpu_and_triton,
@@ -3469,6 +3472,51 @@ class <lambda>(torch.nn.Module):
                 res = torch.compile(fn, backend="aot_eager", fullgraph=True)(x)
                 self.assertEqual(res, fn(x))
 
+    def test_autocast_non_default_dtype_backward(self):
+        # Regression test for #209770: lazy joint tracing in backward must
+        # restore the forward's per-device autocast dtypes, not just the
+        # Autocast* dispatch key bits (otherwise CPU falls back to bfloat16).
+        @nested_compile_region
+        def mm_block(x, w):
+            return x @ w
+
+        @nested_compile_region
+        def block(x, w):
+            return (x @ w).float() + x * 0.1
+
+        # Use distinct inputs and call the region twice so it stays an
+        # invoke_subgraph HOP and triggers lazy joint tracing in backward.
+        def run_case(region, expected_dtype):
+            torch._dynamo.reset()
+
+            def fn(x, w):
+                with torch.amp.autocast("cpu", dtype=torch.float16):
+                    return region(x, w) + region(x * 1.0, w)
+
+            x_ref = torch.randn(8, 8, requires_grad=True)
+            w_ref = torch.randn(8, 8, requires_grad=True)
+            x_opt = x_ref.detach().clone().requires_grad_(True)
+            w_opt = w_ref.detach().clone().requires_grad_(True)
+
+            ref = fn(x_ref, w_ref)
+            ref.sum().backward()
+
+            opt_fn = torch.compile(fn, backend="aot_eager", fullgraph=True)
+            res = opt_fn(x_opt, w_opt)
+            res.sum().backward()
+
+            self.assertEqual(ref.dtype, expected_dtype)
+            self.assertEqual(res.dtype, expected_dtype)
+            self.assertEqual(res, ref)
+            self.assertEqual(x_opt.grad, x_ref.grad)
+            self.assertEqual(w_opt.grad, w_ref.grad)
+            self.assertEqual(torch.get_autocast_dtype("cpu"), torch.bfloat16)
+
+        with self.subTest("mm_block"):
+            run_case(mm_block, torch.float16)
+        with self.subTest("mixed_cast_block"):
+            run_case(block, torch.float32)
+
 
 _reuse_test_global = None
 
@@ -3870,6 +3918,53 @@ class TestInvokeSubgraphCompileCUDA(TestCase):
 
         res = opt_fn(q, k, v)
         res.sum().backward()
+
+    @unittest.skipIf(
+        not TEST_CUDA or not torch.cuda.is_bf16_supported(),
+        "Requires CUDA with bfloat16 support",
+    )
+    def test_autocast_bfloat16_no_fp16_overflow(self):
+        # Regression test for #209770: under CUDA bfloat16 autocast, lazy joint
+        # tracing previously restored the AutocastCUDA key bit without the
+        # bfloat16 dtype, compiling the subgraph with default float16 and
+        # overflowing values > 65504 to Inf.
+        @nested_compile_region
+        def block(x, w):
+            return (x @ w).float() + x * 0.1
+
+        def fn(x, w):
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                return block(x, w) + block(x, w)
+
+        torch.manual_seed(0)
+        x_base = torch.randn(16, 16, device="cuda") + 300.0
+        w_base = torch.randn(16, 16, device="cuda") + 100.0
+
+        backends = ["aot_eager"]
+        if HAS_CUDA_AND_TRITON:
+            backends.append("inductor")
+
+        for backend in backends:
+            with self.subTest(backend=backend):
+                torch._dynamo.reset()
+                x_ref = x_base.clone().requires_grad_(True)
+                w_ref = w_base.clone().requires_grad_(True)
+                x_opt = x_base.clone().requires_grad_(True)
+                w_opt = w_base.clone().requires_grad_(True)
+
+                ref = fn(x_ref, w_ref)
+                ref.sum().backward()
+
+                opt_fn = torch.compile(fn, backend=backend, fullgraph=True)
+                res = opt_fn(x_opt, w_opt)
+                res.sum().backward()
+
+                self.assertTrue(torch.isfinite(res).all())
+                self.assertTrue(torch.isfinite(x_opt.grad).all())
+                self.assertTrue(torch.isfinite(w_opt.grad).all())
+                self.assertEqual(res, ref)
+                self.assertEqual(x_opt.grad, x_ref.grad)
+                self.assertEqual(w_opt.grad, w_ref.grad)
 
 
 @skipIfTorchDynamo("Not a torch._dynamo test")

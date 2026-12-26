@@ -33,7 +33,11 @@ from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class
 from torch._ops import HigherOrderOperator
 from torch._subclasses.functional_tensor import disable_functional_mode
-from torch.amp.autocast_mode import _autocast_state
+from torch.amp.autocast_mode import (
+    _autocast_state,
+    _get_autocast_dtypes,
+    _preserve_autocast_dtypes,
+)
 from torch.fx.experimental.proxy_tensor import (
     disable_proxy_modes_tracing,
     ProxyTorchDispatchMode,
@@ -803,7 +807,12 @@ def _get_output_metadata_by_execution(subgraph, *operands):
 
 
 def trace_joint_graph_as_bwd(
-    subgraph, num_primals, joint_operands, include_key_set, exclude_key_set
+    subgraph,
+    num_primals,
+    joint_operands,
+    include_key_set,
+    exclude_key_set,
+    fw_autocast_dtypes: dict[str, torch.dtype] | None = None,
 ):
     """
     Naively trace out a joint graph. This simplifies the reconstruction of joint
@@ -861,6 +870,10 @@ def trace_joint_graph_as_bwd(
                 stack.enter_context(
                     torch._C._ForceDispatchKeyGuard(include_key_set, exclude_key_set),
                 )
+                if fw_autocast_dtypes is not None:
+                    stack.enter_context(_preserve_autocast_dtypes())
+                    for device, dtype in fw_autocast_dtypes.items():
+                        torch.set_autocast_dtype(device, dtype)
                 stack.enter_context(
                     torch._functorch.config.patch(
                         backward_pass_autocast=backward_pass_autocast
@@ -939,6 +952,7 @@ class InvokeSubgraphAutogradOp(torch.autograd.Function):
         # the bw_graph in backward.
         ctx._fw_include_key_set = torch._C._dispatch_tls_local_include_set()
         ctx._fw_exclude_key_set = torch._C._dispatch_tls_local_exclude_set()
+        ctx._fw_autocast_dtypes = _get_autocast_dtypes()
 
         save_values_for_backward(ctx, operands)
 
@@ -1081,6 +1095,7 @@ class InvokeSubgraphAutogradOp(torch.autograd.Function):
                     primals_and_tangents,
                     ctx._fw_include_key_set,
                     ctx._fw_exclude_key_set,
+                    ctx._fw_autocast_dtypes,
                 )
                 if (
                     hasattr(subgraph, "meta")
