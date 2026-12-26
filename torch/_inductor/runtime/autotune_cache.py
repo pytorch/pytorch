@@ -24,6 +24,7 @@ expensive autotuning operations when the same kernels are compiled multiple time
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
 import os
@@ -31,11 +32,11 @@ import os.path
 import re
 import threading
 import weakref
-from typing import Any
+from typing import Any, TYPE_CHECKING
 from typing_extensions import override
 
 import torch
-from torch._guards import CompileContext
+from torch._guards import compile_context, CompileContext
 from torch._inductor.runtime.runtime_utils import (
     cache_dir,
     config_ctas_per_cga,
@@ -60,6 +61,10 @@ from ..remote_cache import (
 )
 from .hints import InductorMeta, KERNEL_CONFIGS_NAME
 from .triton_compat import Config, HAS_WARP_SPEC
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 log = logging.getLogger(__name__)
@@ -504,13 +509,20 @@ class _AutotuneCacheBundlerImpl:
         return backend_hash
 
 
+class _CollectingBundler(threading.local):
+    bundler: _AutotuneCacheBundlerImpl | None = None
+    ctx: CompileContext | None = None
+
+
 class AutotuneCacheBundler:
-    """Manages one bundled autotune cache write scope for a compile context."""
+    """Tracks the pending bundled autotune cache write scope of a compile
+    context; each compiled graph takes its scope and collects its first call."""
 
     _context_bundlers: weakref.WeakKeyDictionary[
         CompileContext, AutotuneCacheBundler
     ] = weakref.WeakKeyDictionary()
     _context_bundlers_lock = threading.Lock()
+    _collecting = _CollectingBundler()
 
     def __init__(self) -> None:
         self._bundler: _AutotuneCacheBundlerImpl | None = None
@@ -537,9 +549,40 @@ class AutotuneCacheBundler:
             return bundler
 
     @classmethod
-    def has_active_compile(cls, compile_context: CompileContext | None) -> bool:
-        context_bundler = cls._get_context_bundler(compile_context, create=False)
-        return context_bundler is not None and context_bundler._bundler is not None
+    def pending(cls, ctx: CompileContext | None) -> _AutotuneCacheBundlerImpl | None:
+        context_bundler = cls._get_context_bundler(ctx, create=False)
+        return context_bundler._bundler if context_bundler is not None else None
+
+    @classmethod
+    def take(cls, ctx: CompileContext | None) -> _AutotuneCacheBundlerImpl | None:
+        if (context_bundler := cls._get_context_bundler(ctx, create=False)) is None:
+            return None
+        bundler, context_bundler._bundler = context_bundler._bundler, None
+        return bundler
+
+    @classmethod
+    @contextlib.contextmanager
+    def collect(
+        cls, bundler: _AutotuneCacheBundlerImpl, ctx: CompileContext | None
+    ) -> Iterator[None]:
+        """Route this thread's autotune results to bundler, then write the bundle."""
+        collecting = cls._collecting
+        previous = (collecting.bundler, collecting.ctx)
+        collecting.bundler, collecting.ctx = bundler, ctx
+        try:
+            with compile_context(ctx):
+                yield
+        finally:
+            collecting.bundler, collecting.ctx = previous
+            bundler.end_compile()
+
+    @classmethod
+    def _current(cls) -> _AutotuneCacheBundlerImpl | None:
+        ctx = CompileContext.try_get()
+        if (bundler := cls.pending(ctx)) is not None:
+            return bundler
+        collecting = cls._collecting
+        return collecting.bundler if collecting.ctx is ctx else None
 
     # Call this before we start any autotune computation for an inductor python
     # file. On a cache hit it copies the individual results into the local
@@ -572,10 +615,7 @@ class AutotuneCacheBundler:
                 "Skipping bundled autotune cache because compile_context is not set"
             )
             return
-        if context_bundler._bundler is not None:
-            raise AssertionError(
-                "begin_compile called while a bundler is already active"
-            )
+        context_bundler._bundler = None
 
         cache = create_cache(
             "bundled-autotune-v1",
@@ -627,24 +667,12 @@ class AutotuneCacheBundler:
 
     @classmethod
     def sync(cls) -> None:
-        if not (
-            context_bundler := cls._get_context_bundler(
-                CompileContext.try_get(), create=False
-            )
-        ):
-            return
-        if bundler := context_bundler._bundler:
+        if bundler := cls._current():
             bundler.sync()
 
     @classmethod
     def put(cls, filename: str, data: JsonDataTy) -> None:
-        if not (
-            context_bundler := cls._get_context_bundler(
-                CompileContext.try_get(), create=False
-            )
-        ):
-            return
-        if bundler := context_bundler._bundler:
+        if bundler := cls._current():
             # The filename comes in as something like
             # "/tmp/tmp{random}/{aa}/{basename}.py" (where aa is
             # basename[1:3]). Strip it down and make sure that it looks like a path

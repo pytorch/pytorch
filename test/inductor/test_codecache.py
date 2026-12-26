@@ -6372,6 +6372,209 @@ class TestAutotuneCache(TestCase):
         self.assertEqual(cache.puts[0][1], {"entry.best_config": {"ctx": "saved"}})
         self.assertIsNone(graph._compile_context)
 
+    class _BundledCache:
+        def __init__(self):
+            self.gets = []
+            self.puts = []
+
+        def get(self, key):
+            self.gets.append(key)
+            return None
+
+        def put(self, key, data):
+            self.puts.append((key, dict(data)))
+
+        def runs(self):
+            return [sorted(e["run"] for e in data.values()) for _, data in self.puts]
+
+    def _put_autotune_entry(self, name):
+        from torch._inductor.runtime.autotune_cache import AutotuneCacheBundler
+
+        AutotuneCacheBundler.put(f"/tmp/cache/aa/{name}.best_config", {"run": name})
+
+    def _running(self, name):
+        return lambda inputs: self._put_autotune_entry(name) or inputs
+
+    def _bundled_graph(self, body, code_hash):
+        from torch._inductor.output_code import CompiledFxGraph
+        from torch._inductor.runtime.autotune_cache import AutotuneCacheBundler
+
+        cache = self._BundledCache()
+        inductor_meta = {
+            "autotune_local_cache": True,
+            "backend_hash": "backend",
+            "bundled_autotune_remote_cache": True,
+            "is_fbcode": False,
+        }
+        graph = CompiledFxGraph.__new__(CompiledFxGraph)
+        graph.fx_kwargs = {}
+        graph.compiled_fn_runner = None
+        graph.current_callable = body
+        with mock.patch(
+            "torch._inductor.runtime.autotune_cache.create_cache", return_value=cache
+        ):
+            AutotuneCacheBundler.begin_compile(inductor_meta, code_hash=code_hash)
+        self._put_autotune_entry(f"{code_hash}_load")
+        graph._set_compile_context_for_autotune_cache()
+        return graph, cache
+
+    @config.patch({"bundled_autotune_remote_cache": True})
+    def test_autotune_cache_bundler_is_graph_scoped(self):
+        from torch._guards import compile_context, CompileContext
+        from torch._inductor.runtime.autotune_cache import AutotuneCacheBundler
+
+        ctx = CompileContext(None)
+        with compile_context(ctx):
+            graph0, cache0 = self._bundled_graph(self._running("run0"), "code0")
+            graph1, cache1 = self._bundled_graph(self._running("run1"), "code1")
+
+        self.assertEqual(graph1(["result1"]), ["result1"])
+        self.assertEqual(graph0(["result0"]), ["result0"])
+
+        self.assertNotEqual(cache0.puts[0][0], cache1.puts[0][0])
+        self.assertEqual(cache0.runs(), [["code0_load", "run0"]])
+        self.assertEqual(cache1.runs(), [["code1_load", "run1"]])
+        self.assertIsNone(AutotuneCacheBundler.pending(ctx))
+
+    @config.patch({"bundled_autotune_remote_cache": True})
+    def test_autotune_cache_bundler_is_not_captured_by_next_graph(self):
+        from torch._guards import compile_context, CompileContext
+        from torch._inductor.output_code import CompiledFxGraph
+
+        with compile_context(CompileContext(None)):
+            graph0, cache0 = self._bundled_graph(self._running("run0"), "code0")
+            graph1 = CompiledFxGraph.__new__(CompiledFxGraph)
+            graph1.fx_kwargs = {}
+            graph1.compiled_fn_runner = None
+            graph1.current_callable = self._running("run1")
+            graph1._set_compile_context_for_autotune_cache()
+
+        self.assertEqual(graph1(["result1"]), ["result1"])
+        self.assertEqual(graph0(["result0"]), ["result0"])
+        self.assertEqual(cache0.runs(), [["code0_load", "run0"]])
+
+    @config.patch({"bundled_autotune_remote_cache": True})
+    def test_autotune_cache_bundler_overlapping_first_calls(self):
+        from torch._guards import compile_context, CompileContext
+
+        graph0_started = threading.Event()
+        graph1_started = threading.Event()
+        graph1_done = threading.Event()
+        graph1_saw_graph0_start = []
+
+        def body0(inputs):
+            self._put_autotune_entry("run0_before")
+            graph0_started.set()
+            self.assertTrue(graph1_done.wait(10))
+            self._put_autotune_entry("run0_after")
+            return inputs
+
+        def body1(inputs):
+            self._put_autotune_entry("run1")
+            graph1_started.set()
+            graph1_saw_graph0_start.append(graph0_started.wait(10))
+            return inputs
+
+        with compile_context(CompileContext(None)):
+            graph0, cache0 = self._bundled_graph(body0, "code0")
+            graph1, cache1 = self._bundled_graph(body1, "code1")
+
+        def run_graph1():
+            graph1(["result1"])
+            graph1_done.set()
+
+        thread = threading.Thread(target=run_graph1)
+        thread.start()
+        self.assertTrue(graph1_started.wait(10))
+        self.assertEqual(graph0(["result0"]), ["result0"])
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+
+        self.assertEqual(graph1_saw_graph0_start, [True])
+        self.assertEqual(cache0.runs(), [["code0_load", "run0_after", "run0_before"]])
+        self.assertEqual(cache1.runs(), [["code1_load", "run1"]])
+
+    @config.patch({"bundled_autotune_remote_cache": True})
+    def test_autotune_cache_bundler_nested_compile_keeps_own_bundle(self):
+        from torch._guards import compile_context, CompileContext
+
+        nested = []
+
+        def body0(inputs):
+            with compile_context(CompileContext(None)):
+                nested.append(self._bundled_graph(self._running("nested"), "nested"))
+            self._put_autotune_entry("run0")
+            return inputs
+
+        with compile_context(CompileContext(None)):
+            graph0, cache0 = self._bundled_graph(body0, "code0")
+
+        self.assertEqual(graph0(["result0"]), ["result0"])
+        ((nested_graph, nested_cache),) = nested
+        self.assertEqual(nested_graph(["nested"]), ["nested"])
+
+        self.assertEqual(cache0.runs(), [["code0_load", "run0"]])
+        self.assertEqual(nested_cache.runs(), [["nested", "nested_load"]])
+
+    @config.patch({"bundled_autotune_remote_cache": True})
+    def test_autotune_cache_bundler_same_context_nested_compile(self):
+        from torch._guards import compile_context, CompileContext
+
+        nested = []
+
+        def body0(inputs):
+            self._put_autotune_entry("run0_before")
+            nested.append(self._bundled_graph(self._running("nested"), "nested"))
+            self._put_autotune_entry("run0_after")
+            return inputs
+
+        with compile_context(CompileContext(None)):
+            graph0, cache0 = self._bundled_graph(body0, "code0")
+
+        self.assertEqual(graph0(["result0"]), ["result0"])
+        ((nested_graph, nested_cache),) = nested
+        self.assertEqual(nested_graph(["nested"]), ["nested"])
+
+        self.assertEqual(cache0.runs(), [["code0_load", "run0_after", "run0_before"]])
+        self.assertEqual(nested_cache.runs(), [["nested", "nested_load"]])
+
+    @config.patch(
+        {
+            "fx_graph_cache": True,
+            "fx_graph_remote_cache": False,
+            "autotune_local_cache": True,
+            "autotune_remote_cache": False,
+            "bundled_autotune_remote_cache": True,
+        }
+    )
+    @functorch_config.patch({"enable_autograd_cache": True})
+    def test_bundled_autotune_cache_fx_graph_cache_hit_with_backward(self):
+        from torch._inductor.runtime.autotune_cache import _AutotuneCacheBundlerImpl
+
+        def fn(x):
+            return (x.sin() * 2).sum()
+
+        x = torch.randn(8, requires_grad=True)
+        cache = self._BundledCache()
+        with (
+            fresh_cache(),
+            mock.patch(
+                "torch._inductor.runtime.autotune_cache.create_cache",
+                return_value=cache,
+            ),
+            mock.patch.object(
+                _AutotuneCacheBundlerImpl, "_get_backend_hash", return_value="backend"
+            ),
+        ):
+            for _ in range(2):
+                self.reset()
+                x.grad = None
+                torch.compile(fn)(x).backward()
+
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+        self.assertEqual(len(set(cache.gets)), 2)
+        self.assertEqual(x.grad, 2 * x.detach().cos())
+
     @requires_gpu_and_triton
     @unittest.skipIf(
         not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
