@@ -77,6 +77,9 @@ C10_METAL_CONSTEXPR uint32_t DOT_MAX_TGS = 2048;
 // segment_reduce reduces a segment with an INNER_TG_SIZE threadgroup once every
 // lane has an element to read; shorter segments get one thread each.
 C10_METAL_CONSTEXPR uint32_t SEGMENT_PARALLEL_MIN_LEN = INNER_TG_SIZE;
+// Conservative backward crossover for sum/mean with many segments.
+C10_METAL_CONSTEXPR uint32_t SEGMENT_BACKWARD_PARALLEL_MIN_LEN =
+    2 * INNER_TG_SIZE;
 
 template <typename index_t = int64_t>
 struct DotParams {
