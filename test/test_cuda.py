@@ -4327,7 +4327,8 @@ print(json.dumps({"result": result, "frees_during": during, "frees_after": frees
         self.assertEqual([r.levelno for r in logs.records], [logging.DEBUG])
         self.assertIn("aborted capture on capture stream", "\n".join(logs.output))
         with self.assertRaisesRegex(
-            RuntimeError, r"capture_end\(\) must have been called before calling instantiate"
+            RuntimeError,
+            r"capture_end\(\) must have been called before calling instantiate",
         ):
             g.replay()
         self.assertEqual(torch.cuda.current_stream(), caller_stream)
