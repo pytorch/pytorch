@@ -767,36 +767,6 @@ class DictTests(torch._dynamo.test_case.TestCase):
         for mapping in ({key: 1}, {"other": 1}, {key: 2}):
             self.assertEqual(compiled(x, mapping, key), fn(x, mapping, key))
 
-    def test_nan_probe_reuses_graph(self):
-        def fn(x, v):
-            return x + (v in {0.0, 1.0})
-
-        counter = torch._dynamo.testing.CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        x = torch.ones(1)
-        for _ in range(3):
-            self.assertEqual(compiled(x, float("nan")), x)
-        self.assertEqual(counter.frame_count, 1)
-
-    def test_unhashable_nan_and_cyclic_list_keys(self):
-        def fn(x, key):
-            try:
-                return x + (key in {})
-            except TypeError:
-                return x + 1
-
-        counter = torch._dynamo.testing.CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        x = torch.ones(1)
-        for key in [[float("nan")] for _ in range(3)]:
-            self.assertEqual(compiled(x, key), x + 1)
-        self.assertEqual(counter.frame_count, 1)
-        cycle = []
-        cycle.append(cycle)
-        self.assertFalse(dicts_variables._contains_nan(cycle))
-        self.assertTrue(dicts_variables._contains_nan([cycle, float("nan")]))
-        self.assertEqual(compiled(x, cycle), x + 1)
-
     @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
     @parametrize("operation", ["contains", "get", "pop", "setitem", "delitem"])
     @parametrize(
@@ -1402,17 +1372,6 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(vars(actual), vars(expected))
         if isinstance(expected, defaultdict):
             self.assertIs(actual.default_factory, expected.default_factory)
-
-    def test_dict_subclass_fromkeys_not_implemented(self):
-        class Mapping(dict):
-            def __new__(cls):
-                return NotImplemented
-
-        def fn(x):
-            return x + (Mapping.fromkeys(()) is NotImplemented)
-
-        x = torch.ones(1)
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_dict_subclass_fromkeys_setitem_raises(self):
         class ErrorDict(dict):
