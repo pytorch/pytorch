@@ -638,7 +638,10 @@ class TestSerialFileXdistWorkers(TestCase):
                     torch.cuda, "get_device_properties", lambda _: properties
                 )
             )
-            stack.enter_context(unittest.mock.patch.dict(os.environ, env or {}))
+            # Ignore the caller's PYTORCH_TEST_RUN_EVERYTHING_IN_SERIAL (set by
+            # some CI jobs) unless the test passes it explicitly in env.
+            env = {"PYTORCH_TEST_RUN_EVERYTHING_IN_SERIAL": "0", **(env or {})}
+            stack.enter_context(unittest.mock.patch.dict(os.environ, env))
             return run_test_module.serial_file_xdist_workers(file, options, 3)
 
     def test_listed_file_on_cuda_and_cpu(self) -> None:

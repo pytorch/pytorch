@@ -23,7 +23,7 @@ namespace KINETO_NAMESPACE {
 
 class RocmActivityProfiler : public GenericActivityProfiler {
  public:
-  RocmActivityProfiler(RocprofActivityApi& rocprof, bool cpuOnly);
+  RocmActivityProfiler(RocprofActivityApi& rocprof, bool hasDeviceToTrace);
   RocmActivityProfiler(const RocmActivityProfiler&) = delete;
   RocmActivityProfiler& operator=(const RocmActivityProfiler&) = delete;
   ~RocmActivityProfiler() override = default;

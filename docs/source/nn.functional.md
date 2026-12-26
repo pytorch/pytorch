@@ -250,3 +250,22 @@ scaled_dot_product_attention.
     scaled_addmm_
     scaled_grouped_mm
 ```
+
+## FlexGEMM functions
+
+```{eval-rst}
+.. autosummary::
+    :toctree: generated
+    :nosignatures:
+
+    flex_mm
+    flex_bmm
+    flex_scaled_mm
+    flex_grouped_mm
+```
+
+```{eval-rst}
+.. autoclass:: FlexGemmKernelOptions
+    :members:
+    :undoc-members:
+```

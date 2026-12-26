@@ -25,6 +25,8 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, cast, Optional, TYPE_CHECKING
 
+from torch._C._dynamo.eval_frame import py_opcode_caches
+
 from . import config
 from .bytecode_analysis import (
     get_indexof,
@@ -67,7 +69,8 @@ class InstructionExnTabEntry:
         )
 
 
-@dataclasses.dataclass(slots=True)
+# eq=False keeps the default __eq__ and __hash__, which compare by identity.
+@dataclasses.dataclass(slots=True, eq=False)
 class Instruction:
     """A mutable version of dis.Instruction"""
 
@@ -84,12 +87,6 @@ class Instruction:
     target: Optional["Instruction"] = None
     exn_tab_entry: InstructionExnTabEntry | None = None
     argrepr: str | None = None
-
-    def __hash__(self) -> int:
-        return id(self)
-
-    def __eq__(self, other: object) -> bool:
-        return id(self) == id(other)
 
     def short_inst_repr(self) -> str:
         return f"Instruction(opname={self.opname}, offset={self.offset})"
@@ -1422,10 +1419,12 @@ def fix_extended_args(instructions: list[Instruction]) -> int:
     return added
 
 
-def instruction_size(inst: Instruction) -> int:
-    import torch
+# Bytes taken by an instruction and its inline cache entries, by opcode.
+_INSTRUCTION_SIZES = [2 * (n + 1) for n in py_opcode_caches]
 
-    return 2 * (torch._C._dynamo.eval_frame.py_opcode_caches[inst.opcode] + 1)
+
+def instruction_size(inst: Instruction) -> int:
+    return _INSTRUCTION_SIZES[inst.opcode]
 
 
 def check_offsets(instructions: Sequence[Instruction]) -> None:

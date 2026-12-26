@@ -37,6 +37,8 @@ class TestDTensorLogging(TestCase):
 
     def test_sharding_prop_cache_logging(self, device):
         device_type = torch.device(device).type
+        if device_type not in dist.Backend.backend_capability[dist.Backend.FAKE]:
+            self.skipTest(f"Fake backend does not support all_gather on {device_type}")
         mesh = DeviceMesh(device_type, list(range(self.world_size)))
 
         log_records = []
@@ -139,7 +141,7 @@ sharding_prop python cache HIT: aten.add.Tensor(Spec(f32[4, 4](S(0))), Spec(f32[
 instantiate_device_type_tests(
     TestDTensorLogging,
     globals(),
-    except_for=["cpu", "privateuse1"],
+    except_for=["cpu"],
     allow_xpu=True,
 )
 
