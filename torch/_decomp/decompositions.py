@@ -6560,8 +6560,7 @@ register_inplace(aten.scatter_reduce_, aten.scatter_reduce)
 register_inplace(aten.silu_, aten.silu)
 
 
-@aten.one_hot.default.py_impl(DispatchKey.CompositeImplicitAutograd)
-def one_hot(self: Tensor, num_classes: int = -1) -> Tensor:
+def _one_hot(self: Tensor, num_classes: int, dtype: torch.dtype) -> Tensor:
     if num_classes == -1:
         num_classes = int(self.max().item()) + 1
     # _assert_async is side-effectful and won't be DCE'd
@@ -6576,4 +6575,14 @@ def one_hot(self: Tensor, num_classes: int = -1) -> Tensor:
     return (
         self.unsqueeze(-1)
         == torch.arange(num_classes, dtype=self.dtype, device=self.device)
-    ).to(torch.int64)
+    ).to(dtype)
+
+
+@aten.one_hot.default.py_impl(DispatchKey.CompositeImplicitAutograd)
+def one_hot(self: Tensor, num_classes: int = -1) -> Tensor:
+    return _one_hot(self, num_classes, torch.int64)
+
+
+@aten.one_hot.dtype.py_impl(DispatchKey.CompositeImplicitAutograd)
+def one_hot_dtype(self: Tensor, num_classes: int, *, dtype: torch.dtype) -> Tensor:
+    return _one_hot(self, num_classes, dtype)
