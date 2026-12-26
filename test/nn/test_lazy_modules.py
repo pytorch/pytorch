@@ -142,10 +142,8 @@ class TestLazyModules(TestCase):
         module = nn.Linear(5, 10)
         lazy_module = nn.LazyLinear(10)
         lazy_module.load_state_dict(module.state_dict())
-        # Parameters have been initialized but the module won't become a full
-        # Linear one until the first iteration. This is due to
-        # limitations on the state_dict loading logic
-        self.assertFalse(lazy_module.has_uninitialized_params())
+        self.assertIs(type(lazy_module), nn.Linear)
+        self.assertEqual(lazy_module.in_features, 5)
         self.assertTrue(lazy_module.weight.shape == (10, 5))
         self.assertTrue(lazy_module.bias.shape == (10,))
 
@@ -159,16 +157,58 @@ class TestLazyModules(TestCase):
         module = nn.Linear(5, 10)
         lazy_module = nn.LazyLinear(10)
         lazy_module.load_state_dict(module.state_dict())
-        # Parameters have been initialized but the module won't become a full
-        # Linear one until the first iteration. This is due to
-        # limitations on the state_dict loading logic
-        self.assertFalse(lazy_module.has_uninitialized_params())
-        self.assertTrue(isinstance(lazy_module, nn.LazyLinear))
+        self.assertIs(type(lazy_module), nn.Linear)
 
         input = torch.randn(5, 5)
         lazy_module(input)
         self.assertFalse(isinstance(lazy_module, nn.LazyLinear))
         self.assertTrue(lazy_module.in_features == 5)
+
+    @suppress_warnings
+    def test_load_state_dict_grouped_conv(self):
+        for cls, lazy_cls in (
+            (nn.Conv2d, nn.LazyConv2d),
+            (nn.ConvTranspose2d, nn.LazyConvTranspose2d),
+        ):
+            module = cls(4, 6, 3, groups=2)
+            lazy_module = lazy_cls(6, 3, groups=2)
+            lazy_module.load_state_dict(module.state_dict())
+            self.assertIs(type(lazy_module), cls)
+            self.assertEqual(lazy_module.in_channels, 4)
+            input = torch.randn(1, 4, 5, 5)
+            self.assertEqual(lazy_module(input), module(input))
+
+    @suppress_warnings
+    def test_load_state_dict_stays_lazy(self):
+        state_dict = nn.Linear(5, 10).state_dict()
+
+        # Not all of the parameters are loaded
+        lazy_module = nn.LazyLinear(10)
+        lazy_module.load_state_dict({"weight": state_dict["weight"]}, strict=False)
+        self.assertIs(type(lazy_module), nn.LazyLinear)
+
+        # A parameter fails to load
+        bad_state_dict = {"weight": torch.ones(10, 3), "bias": state_dict["bias"]}
+        with self.assertRaisesRegex(RuntimeError, "size mismatch for weight"):
+            lazy_module.load_state_dict(bad_state_dict)
+        self.assertIs(type(lazy_module), nn.LazyLinear)
+
+        lazy_module.load_state_dict(state_dict)
+        self.assertIs(type(lazy_module), nn.Linear)
+
+    @suppress_warnings
+    def test_load_state_dict_custom_initialize_parameters(self):
+        class CustomLazyLinear(nn.LazyLinear):
+            def initialize_parameters(self, input):
+                super().initialize_parameters(input)
+                self.input_ndim = input.ndim
+
+        module = nn.Linear(5, 10)
+        lazy_module = CustomLazyLinear(10)
+        lazy_module.load_state_dict(module.state_dict())
+        input = torch.randn(2, 5)
+        self.assertEqual(lazy_module(input), module(input))
+        self.assertEqual(lazy_module.input_ndim, 2)
 
     def _check_lazy_conv(
         self,
@@ -231,10 +271,8 @@ class TestLazyModules(TestCase):
         module = gen_module()
         lazy_module = gen_lazy_module()
         lazy_module.load_state_dict(module.state_dict())
-        # Parameters have been initialized but the module won't become a full
-        # Conv one until the first iteration. This is due to
-        # limitations on the state_dict loading logic
-        self.assertFalse(lazy_module.has_uninitialized_params())
+        self.assertIs(type(lazy_module), type(module))
+        self.assertEqual(lazy_module.in_channels, module.in_channels)
         self.assertEqual(lazy_module.weight.shape, expected_weight_shape)
         if lazy_module.bias is not None:
             self.assertEqual(lazy_module.bias.shape, expected_bias_shape)
@@ -591,10 +629,8 @@ class TestLazyModules(TestCase):
         module = cls(10)
         lazy_module = lazy_cls(affine=True, track_running_stats=True)
         lazy_module.load_state_dict(module.state_dict())
-        # Parameters have been initialized but the module won't become a full
-        # Conv one until the first iteration. This is due to
-        # limitations on the state_dict loading logic
-        self.assertFalse(lazy_module.has_uninitialized_params())
+        self.assertIs(type(lazy_module), cls)
+        self.assertEqual(lazy_module.num_features, 10)
         self.assertEqual(lazy_module.weight.shape, (10,))
         self.assertEqual(lazy_module.bias.shape, (10,))
         self.assertEqual(lazy_module.running_mean.shape, (10,))
@@ -613,10 +649,12 @@ class TestLazyModules(TestCase):
                     affine=affine, track_running_stats=track_running_stats
                 )
                 lazy_module.load_state_dict(module.state_dict())
-                # Parameters have been initialized but the module won't become a full
-                # InstanceNorm one until the first iteration. This is due to
-                # limitations on the state_dict loading logic
-                self.assertFalse(lazy_module.has_uninitialized_params())
+                if affine or track_running_stats:
+                    self.assertIs(type(lazy_module), cls)
+                    self.assertEqual(lazy_module.num_features, 10)
+                else:
+                    # There is no parameter or buffer to infer num_features from
+                    self.assertIs(type(lazy_module), lazy_cls)
                 if affine:
                     self.assertEqual(lazy_module.weight.shape, (10,))
                     self.assertEqual(lazy_module.bias.shape, (10,))

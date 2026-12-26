@@ -334,5 +334,9 @@ class LazyLinear(LazyModuleMixin, Linear):
                 )
             self.in_features = input.shape[-1]
 
+    def _infer_attributes_from_params(self) -> bool:
+        self.in_features = self.weight.shape[1]
+        return True
+
 
 # TODO: PartialLinear - maybe in sparse?

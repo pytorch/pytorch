@@ -132,7 +132,9 @@ class LazyModuleMixin:
                  'fc2.bias': <UninitializedParameter>})
 
     Lazy modules can load regular :class:`torch.nn.Parameter` s (i.e. you can serialize/deserialize
-    initialized LazyModules and they will remain initialized)
+    initialized LazyModules and they will remain initialized). The lazy modules provided by
+    :mod:`torch.nn` become regular modules once all of their parameters are loaded, without
+    requiring a "dry run".
 
 
     >>> full_mlp = LazyMLP()
@@ -225,6 +227,49 @@ class LazyModuleMixin:
                     if not is_lazy(input_param):
                         with torch.no_grad():
                             param.materialize(input_param.shape)
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ) -> None:
+        num_errors = len(error_msgs)
+        super()._load_from_state_dict(  # type: ignore[misc]
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        # Only classes that declare ``cls_to_become`` themselves are finalized here.
+        # A user subclass of e.g. LazyLinear may override ``initialize_parameters`` to
+        # derive more state from the input, so it still has to see the first forward.
+        if (
+            "cls_to_become" in type(self).__dict__
+            and len(error_msgs) == num_errors
+            and not self.has_uninitialized_params()  # type: ignore[misc]
+            and self._infer_attributes_from_params()
+        ):
+            self._initialize_hook.remove()
+            self._load_hook.remove()
+            del self._initialize_hook
+            del self._load_hook
+            self.__class__ = self.cls_to_become  # type: ignore[assignment]
+
+    def _infer_attributes_from_params(self) -> bool:
+        r"""Set input-dependent attributes, e.g. ``in_features``, from the loaded parameters.
+
+        Returns ``False`` if they can't be inferred, in which case the module stays lazy
+        until the first forward.
+        """
+        return False
 
     def initialize_parameters(self: _LazyProtocol, *args, **kwargs):
         r"""Initialize parameters according to the input batch properties.

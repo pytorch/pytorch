@@ -1469,6 +1469,13 @@ class _LazyConvXdMixin(LazyModuleMixin):
                 self.bias.materialize((self.out_channels,))
             self.reset_parameters()
 
+    def _infer_attributes_from_params(self) -> bool:
+        if self.transposed:
+            self.in_channels = self.weight.shape[0]
+        else:
+            self.in_channels = self.weight.shape[1] * self.groups
+        return True
+
     # Function to extract in_channels from first input.
     def _get_in_channels(self, input: Tensor) -> int:
         num_spatial_dims = self._get_num_spatial_dims()

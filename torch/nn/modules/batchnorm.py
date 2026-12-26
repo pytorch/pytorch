@@ -302,6 +302,15 @@ class _LazyNormBase(LazyModuleMixin, _NormBase):
                 )
             self.reset_parameters()
 
+    def _infer_attributes_from_params(self) -> bool:
+        if self.affine:
+            self.num_features = self.weight.shape[0]
+        elif self.track_running_stats:
+            self.num_features = self.running_mean.shape[0]  # type: ignore[union-attr]
+        else:
+            return False
+        return True
+
 
 class BatchNorm1d(_BatchNorm):
     r"""Applies Batch Normalization over a 2D or 3D input.
