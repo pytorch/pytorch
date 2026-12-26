@@ -24,9 +24,9 @@ from optree import (
     structseq_fields,
 )
 
+import torch
 import torch.utils._cxx_pytree as cxx_pytree  # noqa: F401  # load the C++ extension module
 import torch.utils._pytree as python_pytree
-from torch.utils._pytree import BUILTIN_TYPES, STANDARD_DICT_TYPES
 
 from ..decorators import substitute_in_graph
 
@@ -64,6 +64,15 @@ __all__ = [
 _T = TypeVar("_T")
 _KT = TypeVar("_KT")
 _VT = TypeVar("_VT")
+
+
+BUILTIN_TYPES = python_pytree.BUILTIN_TYPES
+if torch._has_frozendict:
+    # Optree builds without the native node use a custom registration.
+    handler = optree.register_pytree_node.get(torch._frozendict)
+    if handler is None or handler.kind == optree.PyTreeKind.CUSTOM:
+        BUILTIN_TYPES = BUILTIN_TYPES - {torch._frozendict}
+STANDARD_DICT_TYPES = python_pytree.STANDARD_DICT_TYPES & BUILTIN_TYPES
 
 
 @substitute_in_graph(
