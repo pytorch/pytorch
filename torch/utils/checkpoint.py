@@ -1604,6 +1604,92 @@ def _sac_storage_key(func, args):
     return func
 
 
+def _is_rng_op(op) -> bool:
+    """Return whether an op draws from the default RNG stream.
+
+    Random ATen ops carry the ``nondeterministic_seeded`` tag; the compiled
+    SAC partitioner uses the same check (see ``is_rng_op`` in
+    ``torch/_functorch/partitioners.py``).
+    """
+    return hasattr(op, "tags") and torch.Tag.nondeterministic_seeded in op.tags
+
+
+class _SACRngState:
+    """RNG state recorded before a random op that SAC will recompute.
+
+    Recomputation restores the RNG state to the start of the checkpointed
+    region, so a random op that was saved in forward (and therefore not
+    re-run during recomputation) would otherwise shift the random numbers
+    seen by every later random op. Recording the state just before each
+    recomputed random op lets recomputation restore exactly the state that
+    op saw in forward, regardless of which earlier random ops were saved.
+    """
+
+    def __init__(self, cpu_state, device_states) -> None:
+        self.cpu_state = cpu_state
+        # (device type, device index, RNG state) per non-CPU device the op
+        # draws from.
+        self.device_states = device_states
+
+    def restore(self) -> None:
+        torch.set_rng_state(self.cpu_state)
+        for device_type, device_index, state in self.device_states:
+            device_module = _get_device_module(device_type)
+            set_state = getattr(device_module, "set_rng_state", None)
+            device_ctx = getattr(device_module, "device", None)
+            if set_state is None or device_ctx is None:
+                continue
+            with device_ctx(device_index):
+                set_state(state)
+
+
+def _capture_sac_rng_state(args, kwargs):
+    """Snapshot the RNG state(s) a random op is about to draw from."""
+    cpu_state = torch.get_rng_state()
+    device_states = []
+    seen = set()
+
+    def add_device(device):
+        if device is None or device.type in ("cpu", "meta"):
+            return
+        key = (device.type, device.index)
+        if key in seen:
+            return
+        seen.add(key)
+        try:
+            device_module = _get_device_module(device.type)
+        except AttributeError:
+            return
+        get_state = getattr(device_module, "get_rng_state", None)
+        device_ctx = getattr(device_module, "device", None)
+        if get_state is None or device_ctx is None:
+            return
+        index = device.index
+        if index is None:
+            current_device = getattr(device_module, "current_device", None)
+            index = current_device() if current_device is not None else None
+        with device_ctx(index):
+            device_states.append((device.type, index, get_state()))
+
+    def collect(arg):
+        if isinstance(arg, torch.Tensor):
+            add_device(arg.device)
+        return arg
+
+    tree_map(collect, args)
+    # Factory random ops (e.g. torch.randn(..., device="cuda")) carry their
+    # device in kwargs instead of in a tensor argument.
+    device_kwarg = kwargs.get("device") if kwargs else None
+    if isinstance(device_kwarg, torch.device):
+        add_device(device_kwarg)
+    elif isinstance(device_kwarg, str):
+        try:
+            add_device(torch.device(device_kwarg))
+        except (RuntimeError, ValueError):
+            pass
+    return _SACRngState(cpu_state, device_states)
+
+
 class _CachingTorchDispatchMode(TorchDispatchMode):
     @classmethod
     def ignore_compile_internals(cls):
@@ -1620,6 +1706,11 @@ class _CachingTorchDispatchMode(TorchDispatchMode):
         # in scope, since the default is about to flip; True/False: opt into
         # the new/old behavior explicitly.
         self.respect_saved_tensors_hooks: bool | None = None
+        # Whether checkpoint() preserves RNG state across recomputation, set
+        # by checkpoint() after this mode is constructed (like
+        # respect_saved_tensors_hooks). When False, no per-op RNG state is
+        # recorded, so recomputation behaves exactly as it did before.
+        self.preserve_rng_state: bool = True
         self.func_counter: Dict[Any, int] = defaultdict(int)
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
@@ -1640,6 +1731,16 @@ class _CachingTorchDispatchMode(TorchDispatchMode):
             proxy_mode = get_proxy_mode()
             if proxy_mode is not None:
                 graph_len_before = len(proxy_mode.tracer.graph.nodes)
+
+        # Record the RNG state a random op is about to draw from, so that a
+        # later recomputation can restore it even if an earlier random op was
+        # saved instead of recomputed (gh-208691). Only needed when the op
+        # will be recomputed; the state is discarded for saved ops below.
+        # Skipped under compile, where the AOT partitioner handles RNG state
+        # for recomputed random ops itself.
+        rng_state = None
+        if not is_compiling and self.preserve_rng_state and _is_rng_op(func):
+            rng_state = _capture_sac_rng_state(args, kwargs)
 
         out = func(*args, **kwargs)
 
@@ -1709,6 +1810,10 @@ class _CachingTorchDispatchMode(TorchDispatchMode):
                 return _VersionWrapper(x)
 
             self.storage[key][idx] = tree_map(wrap, out)
+        elif rng_state is not None:
+            # The op will be recomputed: remember the RNG state it drew from
+            # in forward so recomputation can restore it (gh-208691).
+            self.storage[key][idx] = rng_state
         else:
             self.storage[key][idx] = _RECOMPUTE
         return out
@@ -1765,8 +1870,16 @@ class _CachedTorchDispatchMode(TorchDispatchMode):
                 "Trying to backward an extra time. You are only allowed to backward once "
                 "on any region computed under selective activation checkpoint."
             )
-        elif entry is _RECOMPUTE:
+        elif entry is _RECOMPUTE or isinstance(entry, _SACRngState):
             kwargs = {} if kwargs is None else kwargs
+            if isinstance(entry, _SACRngState) and not _is_compiling(
+                func, args, kwargs
+            ):
+                # Restore the RNG state this random op drew from in forward.
+                # An earlier random op may have been saved (and so not
+                # re-run), which would otherwise shift the numbers this op
+                # draws (gh-208691).
+                entry.restore()
             return func(*args, **kwargs)
         else:
             func_storage[idx] = _CONSUMED
@@ -1981,6 +2094,7 @@ def _checkpoint_without_reentrant_generator_impl(
     # for context_fns that are not SAC (e.g. the default), which cache nothing.
     if isinstance(forward_context, _CachingTorchDispatchMode):
         forward_context.respect_saved_tensors_hooks = respect_saved_tensors_hooks
+        forward_context.preserve_rng_state = preserve_rng_state
     if _is_compiling(fn, args, kwargs) and context_fn is not noop_context_fn:
         if (
             not isinstance(forward_context, TorchDispatchMode)
