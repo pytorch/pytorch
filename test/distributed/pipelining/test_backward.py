@@ -1,6 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
 # Owner(s): ["oncall: distributed"]
 import copy
+import gc
 import weakref
 from contextlib import nullcontext
 
@@ -471,6 +472,153 @@ class StageBackwardTests(TestCase):
                 input_values=[x],
                 weights=mod.parameters(),
             )
+
+    def test_stage_backward_split_with_checkpoint(self, device):
+        """Recompute each checkpointed block once in I and once in W across param_groups."""
+
+        class CheckpointedBlock(torch.nn.Module):
+            def __init__(self, dim: int):
+                super().__init__()
+                self.w1 = torch.nn.Linear(dim, dim, bias=False)
+                self.w2 = torch.nn.Linear(dim, dim, bias=False)
+                self.w3 = torch.nn.Linear(dim, dim, bias=False)
+                self.forward_calls = 0
+
+            def _body(self, x):
+                self.forward_calls += 1
+                return self.w3(torch.relu(self.w2(torch.relu(self.w1(x)))))
+
+            def forward(self, x, *, use_ckpt: bool = True):
+                if use_ckpt:
+                    return torch.utils.checkpoint.checkpoint(
+                        self._body, x, use_reentrant=False
+                    )
+                return self._body(x)
+
+        with DeterministicGuard(True) if self.device_type == "xpu" else nullcontext():
+            dim = 16
+            mod = CheckpointedBlock(dim).to(device)
+            ref_mod = copy.deepcopy(mod).to(device)
+
+            # Interleave 2 microbatches: F0, F1, I0, I1, W0, W1.
+            xs = [
+                torch.randn(4, dim, device=device, requires_grad=True) for _ in range(2)
+            ]
+            ys = [mod(x, use_ckpt=True) for x in xs]
+            g_outs = [torch.randn_like(y) for y in ys]
+
+            ref_xs = [x.detach().clone().requires_grad_(True) for x in xs]
+            for rx, go in zip(ref_xs, g_outs, strict=True):
+                ref_mod(rx, use_ckpt=False).backward(go)
+
+            grads_in = []
+            param_groups_list = []
+            for x, y, go in zip(xs, ys, g_outs, strict=True):
+                gi, param_groups = stage_backward_input(
+                    stage_outputs_or_loss=(y,),
+                    output_grads=[go],
+                    input_values=[x],
+                    weights=mod.parameters(),
+                )
+                self.assertGreaterEqual(len(param_groups), 2)
+                grads_in.append(gi[0])
+                param_groups_list.append(param_groups)
+
+            # 2 forwards + 2 input-pass recomputes.
+            self.assertEqual(mod.forward_calls, 4)
+
+            for param_groups in param_groups_list:
+                stage_backward_weight(mod.parameters(), param_groups)
+
+            # Only 1 recompute per microbatch in W (not 1 per param_group).
+            self.assertEqual(mod.forward_calls, 6)
+
+            for gi, rx in zip(grads_in, ref_xs, strict=True):
+                torch.testing.assert_close(gi, rx.grad)
+            for p, p_ref in zip(mod.parameters(), ref_mod.parameters(), strict=True):
+                torch.testing.assert_close(p.grad, p_ref.grad)
+
+    def test_stage_backward_input_releases_checkpoint_recomputed_activations(
+        self, device
+    ):
+        """dW-only activations recomputed during I must be freed before W runs."""
+
+        class TwoLinearCkpt(torch.nn.Module):
+            def __init__(self, dim: int):
+                super().__init__()
+                self.w1 = torch.nn.Parameter(torch.randn(dim, dim))
+                self.w2 = torch.nn.Parameter(torch.randn(dim, dim))
+                self.calls = 0
+                self.recomputed_h_refs: list[weakref.ReferenceType[torch.Tensor]] = []
+
+            def _body(self, x):
+                self.calls += 1
+                # Linear-only path: `h` is saved solely for dW2, never unpacked in dX.
+                h = x @ self.w1
+                if self.calls > 1:
+                    self.recomputed_h_refs.append(weakref.ref(h))
+                return h @ self.w2
+
+            def forward(self, x):
+                return torch.utils.checkpoint.checkpoint(
+                    self._body, x, use_reentrant=False
+                )
+
+        dim = 16
+        mod = TwoLinearCkpt(dim).to(device)
+        ref_mod = copy.deepcopy(mod).to(device)
+
+        x = torch.randn(4, dim, device=device, requires_grad=True)
+        grad_out = torch.randn(4, dim, device=device)
+
+        x_ref = x.detach().clone().requires_grad_(True)
+        ((x_ref @ ref_mod.w1) @ ref_mod.w2).backward(grad_out)
+
+        y = mod(x)
+        dinputs, param_groups = stage_backward_input(
+            stage_outputs_or_loss=(y,),
+            output_grads=[grad_out],
+            input_values=[x],
+            weights=mod.parameters(),
+        )
+        gc.collect()
+        self.assertEqual(len(mod.recomputed_h_refs), 1)
+        self.assertIsNone(mod.recomputed_h_refs[0]())
+
+        stage_backward_weight(mod.parameters(), param_groups)
+        gc.collect()
+        self.assertEqual(len(mod.recomputed_h_refs), 2)
+        self.assertIsNone(mod.recomputed_h_refs[1]())
+
+        torch.testing.assert_close(dinputs[0], x_ref.grad)
+        for p, p_ref in zip(mod.parameters(), ref_mod.parameters(), strict=True):
+            torch.testing.assert_close(p.grad, p_ref.grad)
+
+    def test_stage_backward_split_respects_outer_graph_exec_group(self, device):
+        """Calling stage_backward_input/weight inside an outer GraphExecGroup must not raise."""
+        dim = 16
+        mod = MLPModule(dim).to(device)
+        ref_mod = copy.deepcopy(mod).to(device)
+
+        x = torch.randn(4, dim, device=device, requires_grad=True)
+        grad_out = torch.randn(4, dim, device=device)
+        x_ref = x.detach().clone().requires_grad_(True)
+        ref_mod(x_ref).backward(grad_out)
+
+        y = torch.utils.checkpoint.checkpoint(mod, x, use_reentrant=False)
+        with torch.utils.checkpoint.GraphExecGroup():
+            dinputs, param_groups = stage_backward_input(
+                stage_outputs_or_loss=(y,),
+                output_grads=[grad_out],
+                input_values=[x],
+                weights=mod.parameters(),
+            )
+        with torch.utils.checkpoint.GraphExecGroup():
+            stage_backward_weight(mod.parameters(), param_groups)
+
+        torch.testing.assert_close(dinputs[0], x_ref.grad)
+        for p, p_ref in zip(mod.parameters(), ref_mod.parameters(), strict=True):
+            torch.testing.assert_close(p.grad, p_ref.grad)
 
 
 instantiate_device_type_tests(StageBackwardTests, globals(), allow_xpu=True)
