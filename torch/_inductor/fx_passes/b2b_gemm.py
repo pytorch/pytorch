@@ -595,8 +595,9 @@ def tuned_b2b_gemm(
     M, N = A.get_size()
     O, P = C.get_size()
     device_type = A.get_device_or_error().type
-    # Follow the mm templates' TF32 policy, including CUDA's shape threshold, so
-    # each tuple is that GEMM's (m, n, k). A disallowed GEMM requests
+    # Gate each GEMM's (m, n, k) with mm_allow_tf32. Without a dtype this is the
+    # proof-only H100-derived rule on every GPU, stricter than the mm templates on
+    # SM10x. A disallowed GEMM requests
     # input_precision="ieee" explicitly, which TRITON_F32_DEFAULT cannot
     # override; an allowed one keeps Triton's default. The allow_tf32 field of
     # the autotune log reads ALLOW_TF32 and does not cover these kwargs.
