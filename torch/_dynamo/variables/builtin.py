@@ -658,9 +658,7 @@ class TypeVariable(VariableTracker):
                 AttributeError,
                 tx,
                 args=list(e.args),
-                kwargs={"name": ConstantVariable.create(e.name), "obj": self}
-                if e.obj is fn
-                else None,
+                kwargs={"name": ConstantVariable.create(name), "obj": self},
             )
         if is_torch_class(fn):
             # Torch types keep their trace-rule path through GetAttrVariable.
@@ -1254,6 +1252,7 @@ class BuiltinVariable(TypeVariable):
                     # Equality guards on frozen keys and values do not imply identity.
                     if (
                         a is not b
+                        and torch._has_frozendict
                         and variables.FrozenDictVariable.has_member(tx, (a, b))
                         and a.python_type() is b.python_type()
                         and a.python_type() in (int, str, float, bytes, complex)
@@ -1549,6 +1548,7 @@ class BuiltinVariable(TypeVariable):
             ) -> VariableTracker | None:
                 if not kwargs and not (
                     (fn is min or fn is max)
+                    and torch._has_frozendict
                     and variables.FrozenDictVariable.has_member(tx, args)
                 ):
                     result = _try_computed_lazy_constant(fn, args)
@@ -2309,7 +2309,11 @@ class BuiltinVariable(TypeVariable):
                 return default
             raise_value_error(tx, f"{name}() iterable argument is empty")
 
-        if len(items) > 1 and variables.FrozenDictVariable.has_member(tx, items):
+        if (
+            len(items) > 1
+            and torch._has_frozendict
+            and variables.FrozenDictVariable.has_member(tx, items)
+        ):
             # Elementwise min/max and constant folding both lose the winning object.
             if any(item.is_tensor() for item in items):
                 variables.FrozenDictVariable.unsupported("frozendict tensor comparison")
@@ -3544,37 +3548,38 @@ class DictBuiltinVariable(TypeVariable):
             [user_cls, *args],
             kwargs,
         )
-        if isinstance(result, variables.FrozenDictVariable):
+        if torch._has_frozendict and isinstance(result, variables.FrozenDictVariable):
             variables.FrozenDictVariable.unsupported("frozen dict.fromkeys result")
         return result
 
 
-class FrozenDictBuiltinVariable(TypeVariable):
-    if torch._has_frozendict:
+if torch._has_frozendict:
+
+    class FrozenDictBuiltinVariable(TypeVariable):
         _fn = torch._frozendict
 
-    def call_function(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        return variables.FrozenDictVariable.construct(tx, args, kwargs)
+        def call_function(
+            self,
+            tx: "InstructionTranslatorBase",
+            args: list[VariableTracker],
+            kwargs: dict[str, VariableTracker],
+        ) -> VariableTracker:
+            return variables.FrozenDictVariable.construct(tx, args, kwargs)
 
-    tp_methods = {
-        "fromkeys": Method(
-            lambda *_: variables.FrozenDictVariable.unsupported("fromkeys")
-        )
-    }
+        tp_methods = {
+            "fromkeys": Method(
+                lambda *_: variables.FrozenDictVariable.unsupported("fromkeys")
+            )
+        }
 
-    def tp_new_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        # Unlike frozendict(d), an explicit __new__ allocates a fresh object.
-        variables.FrozenDictVariable.unsupported("frozendict.__new__")
+        def tp_new_impl(
+            self,
+            tx: "InstructionTranslatorBase",
+            args: list[VariableTracker],
+            kwargs: dict[str, VariableTracker],
+        ) -> VariableTracker:
+            # Unlike frozendict(d), an explicit __new__ allocates a fresh object.
+            variables.FrozenDictVariable.unsupported("frozendict.__new__")
 
 
 class IterBuiltinVariable(BuiltinVariable):
@@ -3912,6 +3917,7 @@ def _constant_fold_on_unsupported(
         if (
             len(args) == 1
             and not kwargs
+            and torch._has_frozendict
             and variables.FrozenDictVariable.has_member(tx, args)
             and args[0].python_type() is self._fn
         ):
@@ -4266,7 +4272,8 @@ class FrozenSetBuiltinVariable(TypeVariable):
         if len(args) == 0:
             return variables.FrozensetVariable(set(), mutation_type=ValueMutationNew())
 
-        variables.FrozenDictVariable.check_set_operand(args[0])
+        if torch._has_frozendict:
+            variables.FrozenDictVariable.check_set_operand(args[0])
         if istype(args[0], variables.FrozensetVariable):
             # CPython: frozenset(existing_frozenset) returns the same object.
             return args[0]
