@@ -449,6 +449,14 @@ void TensorImpl::throw_storage_access_error() const {
     TORCH_CHECK(false, *extra_meta_->custom_storage_error_msg_);
   }
   TORCH_CHECK_NOT_IMPLEMENTED(
+      !key_set_.has(DispatchKey::FuncTorchGradWrapper),
+      "Cannot access storage of ",
+      tensorimpl_type_name(),
+      ". Inside torch.func transforms (grad, vjp, jvp, jacrev, jacfwd, "
+      "hessian), tensors have no storage of their own. Move code that needs "
+      "storage, such as copy.deepcopy or torch.save, outside the transformed "
+      "function.");
+  TORCH_CHECK_NOT_IMPLEMENTED(
       false, "Cannot access storage of ", tensorimpl_type_name());
 }
 

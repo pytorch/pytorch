@@ -2031,6 +2031,29 @@ class TestJacDevice(VmapTearDownMixin, TestCase):
         if not torch.allclose(y, expected):
             raise AssertionError("torch.allclose failed: y and expected differ")
 
+    @skipIfTorchDynamo("Dynamo re-raises this as InternalTorchDynamoError")
+    @parametrize(
+        "transform",
+        [
+            subtest(torch.func.grad, name="grad"),
+            subtest(torch.func.jacrev, name="jacrev"),
+            subtest(torch.func.jacfwd, name="jacfwd"),
+        ],
+    )
+    @parametrize("method", ["storage", "untyped_storage"])
+    def test_storage_access_error(self, device, transform, method):
+        def f(x):
+            getattr(x, method)()
+            return x.sin().sum()
+
+        x = torch.randn(3, device=device)
+        with self.assertRaisesRegex(
+            NotImplementedError,
+            r"Cannot access storage of TensorWrapper.*torch\.func.*"
+            r"outside the transformed function",
+        ):
+            transform(f)(x)
+
     @jacrev_and_jacfwd
     def test_simple_not_flat(self, device, jacapi):
         x = torch.randn(2, 3, device=device)
