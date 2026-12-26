@@ -3,6 +3,9 @@
 import copy
 import itertools
 import math
+import os
+import subprocess
+import sys
 import unittest
 from itertools import product
 from typing import NamedTuple
@@ -1325,6 +1328,128 @@ class TestConvolutionNNDeviceType(NNTestCase):
             ("grad_input", "grad_weight", "grad_bias"), grads, ref_grads
         ):
             self.assertEqual(got, expected, exact_dtype=False, msg=name)
+
+    @dtypes(torch.float, torch.half)
+    def test_conv_size_one_dim_noncanonical_strides(self, device, dtype):
+        def assert_conv2d_matches_cpu(inp, weight, **kwargs):
+            out = F.conv2d(inp, weight, **kwargs)
+            ref = F.conv2d(
+                inp.detach().cpu().double(),
+                weight.detach().cpu().double(),
+                **kwargs,
+            ).to(dtype)
+            self.assertEqual(out.cpu(), ref)
+
+        # Inductor emits stride 0 on size-1 kernel dims for 1x1 conv weights.
+        x = torch.randn(4, 16, 6, 6, device=device, dtype=dtype).to(
+            memory_format=torch.channels_last
+        )
+        w_ref = torch.randn(32, 16, 1, 1, device=device, dtype=dtype).contiguous()
+        w_zero = w_ref.as_strided((32, 16, 1, 1), (16, 1, 0, 0))
+        assert_conv2d_matches_cpu(x, w_zero)
+
+        # Single-sided size-1 NHWC input with stride 0 on H.
+        x_h1_ref = torch.randn(2, 16, 1, 6, device=device, dtype=dtype).to(
+            memory_format=torch.channels_last
+        )
+        x_h1_zero = x_h1_ref.as_strided((2, 16, 1, 6), (96, 1, 0, 16))
+        w_h1 = torch.randn(32, 16, 1, 3, device=device, dtype=dtype).to(
+            memory_format=torch.channels_last
+        )
+        assert_conv2d_matches_cpu(x_h1_zero, w_h1)
+
+        # Grouped 1x1 conv with stride 0 on size-1 kernel dims.
+        w_grp_ref = torch.randn(32, 4, 1, 1, device=device, dtype=dtype).contiguous()
+        w_grp_zero = w_grp_ref.as_strided((32, 4, 1, 1), (4, 1, 0, 0))
+        assert_conv2d_matches_cpu(x, w_grp_zero, groups=4)
+
+        # Transposed conv with channels-last 1x3 weight (non-contiguous transposed view).
+        w_deconv = torch.randn(16, 8, 1, 3, device=device, dtype=dtype).to(
+            memory_format=torch.channels_last
+        )
+        out_deconv = F.conv_transpose2d(x, w_deconv)
+        ref_deconv = F.conv_transpose2d(
+            x.detach().cpu().double(), w_deconv.detach().cpu().double()
+        ).to(dtype)
+        self.assertEqual(out_deconv.cpu(), ref_deconv)
+
+        # Non-zero non-canonical strides on size-1 dims.
+        x_unusual = torch.randn(32, device=device, dtype=dtype).as_strided(
+            (2, 1, 4, 4), (16, 2, 4, 1)
+        )
+        x_contig = x_unusual.clone(memory_format=torch.contiguous_format)
+        self.assertNotEqual(x_contig.stride(), x_unusual.stride())
+        w_small = torch.randn(4, 1, 1, 1, device=device, dtype=dtype)
+        assert_conv2d_matches_cpu(x_unusual, w_small)
+
+        x_ok = torch.randn(2, 4, 4, 4, device=device, dtype=dtype)
+        w_unusual = torch.empty_strided(
+            (8, 4, 1, 1), (4, 1, 2, 3), device=device, dtype=dtype
+        ).normal_()
+        w_contig = w_unusual.clone(memory_format=torch.contiguous_format)
+        self.assertNotEqual(w_contig.stride(), w_unusual.stride())
+        assert_conv2d_matches_cpu(x_ok, w_unusual)
+
+    @dtypes(torch.half)
+    def test_conv_size_one_dim_stride_zero_onednn_layout(self, device, dtype):
+        # Numerical checks alone cannot detect the slow non-canonical kernel fallback
+        # (blocked:cdab:*x0x0) for Inductor's stride-0 1x1 conv weights, so verify the
+        # exact dense oneDNN weight descriptor tags via ONEDNN_VERBOSE in a subprocess.
+        dt_tag = {
+            torch.float16: "f16",
+            torch.bfloat16: "bf16",
+            torch.float32: "f32",
+        }[dtype]
+        dtype_name = str(dtype).split(".")[-1]
+        env = os.environ.copy()
+        env["ONEDNN_VERBOSE"] = "1"
+        env.pop("DNNL_VERBOSE", None)
+        code = (
+            "import sys, torch, torch.nn.functional as F; "
+            "dev = torch.device(sys.argv[1]); "
+            "dt = getattr(torch, sys.argv[2]); "
+            "x_nchw = torch.randn(4, 16, 6, 6, device=dev, dtype=dt); "
+            "x_nhwc = x_nchw.to(memory_format=torch.channels_last); "
+            "cases = ["
+            "(x_nchw, torch.randn(32, 16, 1, 1, device=dev, dtype=dt).contiguous()), "
+            "(x_nhwc, torch.randn(36, 16, 1, 1, device=dev, dtype=dt).to(memory_format=torch.channels_last)), "
+            "(x_nchw, torch.randn(40, 16, 1, 1, device=dev, dtype=dt).contiguous().as_strided((40, 16, 1, 1), (16, 1, 0, 0))), "
+            "(x_nhwc, torch.randn(44, 16, 1, 1, device=dev, dtype=dt).contiguous().as_strided((44, 16, 1, 1), (16, 1, 0, 0))), "
+            "]; "
+            "[F.conv2d(x, w) for x, w in cases]; "
+            "torch.xpu.synchronize(dev)"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code, str(device), dtype_name],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, msg=output)
+        conv_lines = [
+            line
+            for line in output.splitlines()
+            if "onednn_verbose" in line and ",convolution," in line
+        ]
+        self.assertTrue(conv_lines, f"No oneDNN conv verbose line found:\n{output}")
+        expected_cases = [
+            ("nchw_contig", "oc32_", f"wei:{dt_tag}::blocked:abcd::"),
+            ("nhwc_cl", "oc36_", f"wei:{dt_tag}::blocked:acdb::"),
+            ("nchw_zero", "oc40_", f"wei:{dt_tag}::blocked:abcd::"),
+            ("nhwc_zero", "oc44_", f"wei:{dt_tag}::blocked:abcd::"),
+        ]
+        for name, oc_marker, expected_tag in expected_cases:
+            case_lines = [line for line in conv_lines if oc_marker in line]
+            self.assertTrue(
+                case_lines, f"Missing verbose line for {name} ({oc_marker}):\n{output}"
+            )
+            self.assertTrue(
+                any(expected_tag in line for line in case_lines),
+                f"Unexpected weight layout for {name}: expected {expected_tag!r}, got:\n{case_lines}",
+            )
 
     @dtypes(torch.float)
     def test_conv2d_no_grad(self, device, dtype):
