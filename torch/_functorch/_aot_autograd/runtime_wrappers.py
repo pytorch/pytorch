@@ -2215,6 +2215,15 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                         )
                     for alias_i, traced_off, desc in rebuild_aliases:
                         buf.writeline(f"_alias = args[{alias_i}]")
+                        buf.writeline("if _sb.requires_grad or _alias.requires_grad:")
+                        with buf.indent():
+                            msg = buf.bind_value(
+                                f"_rg_err_{alias_i}",
+                                f"aot_autograd() {desc} or its shared base requires "
+                                "grad; mixed ._base rebuild is inference-only. "
+                                "Clone the input or keep requires_grad=False.",
+                            )
+                            buf.writeline(f"raise RuntimeError({msg})")
                         buf.writeline(
                             "if _alias.is_conj() != _sb.is_conj() or "
                             "_alias.is_neg() != _sb.is_neg():"
@@ -2335,10 +2344,11 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
 #     //     base = torch.Tensor(a.storage())
 #     // (3) inference graph where some aliases have a ._base and others have
 #     //     ._base=None (e.g. an Inductor expand next to a no-op view that kept
-#     //     ._base, #205159). If the shared ._base is contiguous, at storage
-#     //     offset 0, contains the alias, and matches conj/neg, use it as the
-#     //     base; otherwise raise. The synthetic-base wrapper re-checks base
-#     //     geometry / conj / extent at runtime (._base is not Dynamo-guarded).
+#     //     ._base, #205159), and neither the base nor any alias requires grad.
+#     //     If the shared ._base is contiguous, at storage offset 0, contains
+#     //     the alias, and matches conj/neg, use it as the base; otherwise
+#     //     raise. The synthetic-base wrapper re-checks base geometry / conj /
+#     //     extent / requires_grad at runtime (._base is not Dynamo-guarded).
 #     //     Input storage_offset is guarded by #206608 under torch.compile;
 #     //     direct aot_function still re-checks rebuilt-alias offsets at runtime.
 #     a_updated, out = traced_forward(base)
@@ -2474,16 +2484,24 @@ def merge_view_inputs(
                 )
         # Inference: a ._base=None alias can be rebuilt from the shared ._base
         # when that base is contiguous, at storage offset 0, contains the alias,
-        # and matches conj/neg (#205159). Otherwise raise with the failing alias.
+        # matches conj/neg, and no aliased input / base requires grad (#205159).
+        # requires_grad must be rejected even under is_inference=True: AOTAutograd
+        # can set needs_autograd=False when mutations run under no_grad, and
+        # remapping output_info.base_idx onto the synthetic base would then send
+        # gradients to the wrong tensor.
+        any_requires_grad = base.requires_grad or any(
+            fwd_inputs[idx].requires_grad for idx in aliased_input_indices
+        )
         for k in aliased_input_indices:
             alias = fwd_inputs[k]
             if alias._base is not None or alias is base:
                 continue
-            reason = (
-                _rebuild_from_base_failure(alias, base)
-                if is_inference
-                else "mixed ._base states are not supported when tracing the joint"
-            )
+            if not is_inference:
+                reason = "mixed ._base states are not supported when tracing the joint"
+            elif any_requires_grad:
+                reason = "alias or synthetic base requires grad"
+            else:
+                reason = _rebuild_from_base_failure(alias, base)
             if reason is None:
                 continue
             return (

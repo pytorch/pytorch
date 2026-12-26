@@ -722,6 +722,90 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
 
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    def test_aliased_input_base_states_cache_key(self):
+        # rebuild_check_groups depends on aliased inputs' ._base state, which is
+        # not in TensorMetadata. Mixed-state, storage-only, swapped roles, and
+        # base-plus-view must get distinct AOTAutogradCache entries (#205159).
+        # Dynamo does not guard ._base, so reset it between patterns while
+        # keeping AOTAutogradCache so each pattern is keyed independently.
+        def f(a, b):
+            a.add_(1)
+            return a.sum() + b.sum()
+
+        def mixed():
+            x = torch.tensor([1.0, 2.0, 3.0, 4.0])
+            return x[0:2], x[0:2].detach()
+
+        def storage_only():
+            x = torch.tensor([1.0, 2.0, 3.0, 4.0])
+            return x[0:2].detach(), x[0:2].detach()
+
+        def mixed_swapped():
+            x = torch.tensor([1.0, 2.0, 3.0, 4.0])
+            return x[0:2].detach(), x[0:2]
+
+        def base_plus_view():
+            x = torch.tensor([1.0, 2.0, 3.0, 4.0])
+            return x, x[0:2]
+
+        compiled_fn = torch.compile(f, backend="inductor")
+
+        def check(make_args):
+            eager_args, compiled_args = make_args(), make_args()
+            self.assertEqual(f(*eager_args), compiled_fn(*compiled_args))
+            self.assertEqual(eager_args, compiled_args)
+
+        patterns = (mixed, storage_only, mixed_swapped, base_plus_view)
+        for i, make_args in enumerate(patterns):
+            if i:
+                self._clear_dynamo_and_codecache()
+            check(make_args)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 4)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+
+        for make_args in patterns:
+            self._clear_dynamo_and_codecache()
+            check(make_args)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 4)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 4)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    def test_aliased_input_base_states_neg_mixed_vs_storage_only(self):
+        # Without ._base state in the cache key, a mixed-state neg compile's
+        # rebuild_check_groups entry is reused by a later storage-only compile
+        # and raises RuntimeError: conj/neg bits differ.
+        def f(a, b):
+            a.mul_(2)
+            return a.abs() + b.abs()
+
+        def mixed():
+            base = torch._neg_view(torch.tensor([1.0, 2.0, 3.0, 4.0])).detach()
+            return base[0:2], base[0:2].detach()
+
+        def storage_only():
+            base = torch._neg_view(torch.tensor([1.0, 2.0, 3.0, 4.0])).detach()
+            return base[0:2].detach(), base[0:2].detach()
+
+        compiled_fn = torch.compile(f, backend="inductor")
+
+        def check(make_args):
+            eager_args, compiled_args = make_args(), make_args()
+            self.assertEqual(f(*eager_args), compiled_fn(*compiled_args))
+            self.assertEqual(eager_args, compiled_args)
+
+        check(mixed)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+
+        self._clear_dynamo_and_codecache()
+        check(storage_only)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch(
         {
             "enable_autograd_cache": True,

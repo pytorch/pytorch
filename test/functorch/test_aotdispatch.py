@@ -4416,6 +4416,70 @@ def forward(self, arg0_1, arg1_1):
             """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: input 1 (b) has ._base=None and cannot be rebuilt from the shared synthetic base (alias and synthetic base have mismatched conj/neg bits).""",
         )
 
+    def test_merge_view_inputs_mixed_base_states_requires_grad(self):
+        # needs_autograd can still be False when mutations run under no_grad;
+        # remapping output_info.base_idx onto the synthetic base would then send
+        # gradients to the wrong tensor. Reject rebuild whenever any alias or
+        # the shared ._base requires grad.
+        def f(v, a):
+            with torch.no_grad():
+                v.add_(1)
+            return a.view(-1)
+
+        def make_inputs():
+            x = torch.arange(4.0, requires_grad=True)
+            with torch.no_grad():
+                v = x.view(-1)
+            a = x.detach().requires_grad_(True)
+            return [v, a]
+
+        self._check_merge_view_inputs_error(
+            f,
+            make_inputs,
+            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: input 1 (a) has ._base=None and cannot be rebuilt from the shared synthetic base (alias or synthetic base requires grad).""",
+        )
+
+    def test_merge_view_inputs_mixed_base_states_requires_grad_detached_alias(self):
+        # Only the ._base=None alias requires grad; still reject.
+        def f(v, a):
+            with torch.no_grad():
+                v.add_(1)
+            return a.view(-1)
+
+        def make_inputs():
+            x = torch.arange(4.0)
+            v = x.view(-1)
+            a = x.detach().requires_grad_(True)
+            return [v, a]
+
+        self._check_merge_view_inputs_error(
+            f,
+            make_inputs,
+            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: input 1 (a) has ._base=None and cannot be rebuilt from the shared synthetic base (alias or synthetic base requires grad).""",
+        )
+
+    def test_merge_view_inputs_mixed_base_states_requires_grad_base_only(self):
+        # Shared ._base requires grad while both aliases are non-grad leaves
+        # under no_grad; create_synthetic_base_metadata would otherwise hit
+        # any_leaf != all_leaf. Reject via the requires_grad check instead.
+        def f(v, a):
+            with torch.no_grad():
+                v.add_(1)
+            return a.clone()
+
+        def make_inputs():
+            x = torch.arange(4.0, requires_grad=True)
+            with torch.no_grad():
+                v = x.view(-1)
+                a = x.detach()
+            return [v, a]
+
+        self._check_merge_view_inputs_error(
+            f,
+            make_inputs,
+            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: input 1 (a) has ._base=None and cannot be rebuilt from the shared synthetic base (alias or synthetic base requires grad).""",
+        )
+
     def test_merge_view_inputs_mixed_base_states_runtime_offset_check(self):
         # #206608 guards each input's storage_offset under torch.compile, so both
         # inputs stay at offset 0 while ._base has a nonzero offset. The wrapper
