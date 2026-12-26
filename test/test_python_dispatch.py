@@ -518,6 +518,7 @@ class TestPythonRegistration(TestCase):
 
         _collect_all_valid_cia_ops_for_namespace(namespace)
 
+    @skipIfTorchDynamo("isinstance(m, _OpNamespace) is False in compiled code")
     def test_collect_all_valid_cia_ops(self):
         from torch._export import utils
 
