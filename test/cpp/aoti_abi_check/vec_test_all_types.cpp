@@ -1702,6 +1702,62 @@ TYPED_TEST(FunctionalTests, Map) {
   }
   cmp(y, ref_y);
 }
+
+TEST(FunctionalTests, ReduceFloat) {
+  constexpr auto width = vfloat::size();
+  constexpr auto n = 2 * width + 2;
+  CACHE_ALIGN float data[n];
+  auto add = [](vfloat a, vfloat b) { return a + b; };
+  auto min_op = [](vfloat a, vfloat b) { return test_vec::minimum(a, b); };
+  auto max_op = [](vfloat a, vfloat b) { return test_vec::maximum(a, b); };
+
+  // Small integers keep the sum exact regardless of reduction order.
+  float sum = 0;
+  float lo = std::numeric_limits<float>::infinity();
+  float hi = -lo;
+  for (int64_t len = 1; len <= n; ++len) {
+    SCOPED_TRACE(len);
+    const float x = static_cast<float>(len % 2 ? len : -len);
+    data[len - 1] = x;
+    sum += x;
+    lo = std::min(lo, x);
+    hi = std::max(hi, x);
+    EXPECT_EQ(test_vec::reduce_all(add, data, len), sum);
+    EXPECT_EQ(test_vec::reduce_all(min_op, data, len), lo);
+    EXPECT_EQ(test_vec::reduce_all(max_op, data, len), hi);
+    if (len == width) {
+      const auto v = vfloat::loadu(data);
+      EXPECT_EQ(at::vec::vec_reduce_all(add, v), sum);
+      EXPECT_EQ(at::vec::vec_reduce_all(min_op, v), lo);
+      EXPECT_EQ(at::vec::vec_reduce_all(max_op, v), hi);
+    }
+  }
+
+  const float inf = std::numeric_limits<float>::infinity();
+  std::fill_n(data, width, 0.0f);
+  data[0] = -inf;
+  data[width - 1] = inf;
+  EXPECT_EQ(test_vec::reduce_all(min_op, data, width), -inf);
+  EXPECT_EQ(test_vec::reduce_all(max_op, data, width), inf);
+  data[width / 2] = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_TRUE(std::isnan(test_vec::reduce_all(min_op, data, width)));
+  EXPECT_TRUE(std::isnan(test_vec::reduce_all(max_op, data, width)));
+}
+
+#if defined(_MSC_VER) && \
+    (defined(CPU_CAPABILITY_AVX2) || defined(CPU_CAPABILITY_AVX512))
+TEST(FunctionalTests, ReduceFloatSIMD) {
+  // Detect a scalar fallback without relying on floating-point rounding.
+  int calls = 0;
+  auto add = [&](vfloat a, vfloat b) {
+    ++calls;
+    return a + b;
+  };
+  EXPECT_EQ(at::vec::vec_reduce_all(add, vfloat(1.0f)), vfloat::size());
+  EXPECT_LT(calls, vfloat::size() - 1);
+}
+#endif
+
 TYPED_TEST(FunctionalTestsReducedFloat, Reduce) {
   using vec = TypeParam;
   // Can't use ValueType<TypeParam> here:
