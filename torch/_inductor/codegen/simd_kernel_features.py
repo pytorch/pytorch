@@ -373,6 +373,16 @@ class SIMDKernelFeatures:
             else:
                 reduction_hint_val = ReductionHint.DEFAULT
 
+            # Under batch_invariant, return the reduction nodes' hint. The checks below
+            # read the whole kernel, which differs between graphs of one function: a grad
+            # graph stores values saved for backward, and a 1-row graph has no x tiling score.
+            # TODO: has_loadstore_with_contiguous_rdim still inspects the whole kernel
+            # (triton_heuristics._nonpromising_xblock_1), so a grad graph with an extra
+            # saved-tensor store can still pick a different config than no_grad. Left
+            # separate: gating it needs auditing XBLOCK=1 filtering on outer reductions.
+            if config.batch_invariant:
+                return reduction_hint_val
+
             if (
                 reduction_hint_val == ReductionHint.INNER
                 and self.has_non_contiguous_pw_in_reduction_kernel()
@@ -443,9 +453,19 @@ class SIMDKernelFeatures:
     def reduction_hint(node: Any) -> ReductionHint:
         if not node.is_reduction():
             raise AssertionError("expected node to be a reduction")
-        if node.node.data.reduction_hint != ReductionHint.INNER and all(
-            dep.is_contiguous()
-            for dep in itertools.chain(node.read_writes.reads, node.read_writes.writes)
+
+        # Under batch_invariant, keep the IR hint: whether every access is contiguous
+        # differs between graphs of one function. A 1-row graph drops the row stride,
+        # and a grad graph can read a contiguous buffer saved for backward.
+        if (
+            not config.batch_invariant
+            and node.node.data.reduction_hint != ReductionHint.INNER
+            and all(
+                dep.is_contiguous()
+                for dep in itertools.chain(
+                    node.read_writes.reads, node.read_writes.writes
+                )
+            )
         ):
             return ReductionHint.INNER
         else:
