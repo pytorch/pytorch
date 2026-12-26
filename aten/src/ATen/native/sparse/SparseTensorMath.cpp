@@ -720,7 +720,10 @@ Tensor& add_out_dense_sparse_cpu(Tensor& r, const Tensor& dense, const SparseTen
   int64_t sparse_dim = sparse_.sparse_dim();
   Tensor resultBuffer = r;
   if (r.scalar_type() != commonDtype) {
-    resultBuffer = dense.to(commonDtype);
+    // Tensor::to returns `dense` itself when the dtype already matches, and a
+    // view keeps its storage offset. Accumulate into a fresh contiguous copy so
+    // the dense input is left unchanged and the worker indexes from offset 0.
+    resultBuffer = dense.to(commonDtype).clone();
   } else if (!is_same_tensor(r, dense)) {
     resultBuffer.copy_(dense);
   }

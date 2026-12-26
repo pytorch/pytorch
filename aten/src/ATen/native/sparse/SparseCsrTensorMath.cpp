@@ -881,12 +881,19 @@ static void add_out_dense_sparse_compressed_cpu(
   Tensor resultBuffer = out;
 
   if (out.scalar_type() != commonDtype) {
-    resultBuffer = dense.to(commonDtype);
+    // Tensor::to aliases `dense` when the dtype already matches, and a view
+    // keeps its storage offset. Write into a fresh contiguous copy instead.
+    resultBuffer = dense.to(commonDtype).clone();
   } else if (!is_same_tensor(out, dense)) {
     resultBuffer.copy_(dense);
   }
 
   if (src._nnz() == 0) {
+    // A different-dtype out is not the accumulation buffer, so the converted
+    // dense values still have to be written back when there is nothing to add.
+    if (out.scalar_type() != commonDtype) {
+      out.copy_(resultBuffer);
+    }
     return;
   }
 
@@ -971,7 +978,8 @@ static void add_out_dense_sparse_compressed_cpu(
             });
       });
   if (out.scalar_type() != commonDtype) {
-    out.copy_(resultBuffer);
+    // The accumulation buffer was viewed as [batch, rows, cols] above.
+    out.copy_(resultBuffer.reshape(out.sizes()));
   }
 }
 
