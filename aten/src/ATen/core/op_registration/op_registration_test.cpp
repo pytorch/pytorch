@@ -108,6 +108,42 @@ TEST(OperatorRegistrationTest, whenCallingOpWithWrongDispatchKey_thenFails) {
   " backend.");
 }
 
+template <typename TensorList>
+void expectDispatchOnOptionalTensorList(TensorList cuda_tensors) {
+  using OptionalTensorList = std::optional<TensorList>;
+  auto m = MAKE_TORCH_LIBRARY(_test);
+  m.def("optional_tensor_list(Tensor x, Tensor[]? ys) -> int");
+  m.impl(
+      "optional_tensor_list",
+      torch::dispatch(
+          DispatchKey::CPU,
+          [](const Tensor&, const OptionalTensorList&) -> int64_t { return 0; }));
+  m.impl(
+      "optional_tensor_list",
+      torch::dispatch(
+          DispatchKey::CUDA,
+          [](const Tensor&, const OptionalTensorList&) -> int64_t { return 1; }));
+
+  auto op = Dispatcher::singleton().findSchemaOrThrow(
+      "_test::optional_tensor_list", "");
+  auto typed = op.typed<int64_t(const Tensor&, const OptionalTensorList&)>();
+  auto x = dummyTensor(DispatchKey::CPU);
+  OptionalTensorList ys;
+  EXPECT_EQ(typed.call(x, ys), 0);
+  ys.emplace();
+  EXPECT_EQ(typed.call(x, ys), 0);
+  ys = cuda_tensors;
+  EXPECT_EQ(typed.call(x, ys), 1);
+  EXPECT_EQ(callOp(op, x, ys).at(0).toInt(), 1);
+}
+
+TEST(OperatorRegistrationTest, dispatchesOnOptionalTensorList) {
+  const auto cuda_tensor = dummyTensor(DispatchKey::CUDA);
+  expectDispatchOnOptionalTensorList(c10::List<Tensor>{cuda_tensor});
+  expectDispatchOnOptionalTensorList(at::TensorList(cuda_tensor));
+  expectDispatchOnOptionalTensorList(std::vector<Tensor>{cuda_tensor});
+}
+
 TEST(OperatorRegistrationTest, givenOpWithCatchallKernel_whenCallingOp_thenCallsCatchallKernel) {
   bool called = false;
   auto registrar = c10::RegisterOperators().op("_test::dummy(Tensor dummy) -> ()", c10::RegisterOperators::options().catchAllKernel<MockKernel>(&called));

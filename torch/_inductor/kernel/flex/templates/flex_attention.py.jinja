@@ -114,11 +114,15 @@
     SPARSE_Q_MULTIPLE: tl.constexpr = (SPARSE_Q_BLOCK_SIZE // BLOCK_M)
     SPARSE_KV_MULTIPLE: tl.constexpr = (SPARSE_KV_BLOCK_SIZE // BLOCK_N)
 
+    stride_kv_num_blks_z = {{stride("KV_NUM_BLKS", 0)}}
     stride_kv_num_blks_h = {{stride("KV_NUM_BLKS", 1)}}
+    stride_kv_idx_z = {{stride("KV_IDX", 0)}}
     stride_kv_idx_h = {{stride("KV_IDX", 1)}}
     stride_kv_idx_m = {{stride("KV_IDX", 2)}}
     {%- if HAS_FULL_BLOCKS %}
+    stride_full_kv_num_blks_z = {{stride("FULL_KV_NUM_BLKS", 0)}}
     stride_full_kv_num_blks_h = {{stride("FULL_KV_NUM_BLKS", 1)}}
+    stride_full_kv_idx_z = {{stride("FULL_KV_IDX", 0)}}
     stride_full_kv_idx_h = {{stride("FULL_KV_IDX", 1)}}
     stride_full_kv_idx_m = {{stride("FULL_KV_IDX", 2)}}
     {%- endif %}
@@ -130,13 +134,13 @@
 
     offs_m = q_start * BLOCK_M + tl.arange(0, BLOCK_M)
 
-    # KV_IDX and KV_NUM_BLKS are always contiguous.
-    sparse_hz_offset = sparse_idx_z * SPARSE_HQ + sparse_idx_hq
-    sparse_kv_num_blks_offset = sparse_hz_offset * stride_kv_num_blks_h + q_start // SPARSE_Q_MULTIPLE
-    sparse_kv_idx_offset = sparse_hz_offset * stride_kv_idx_h + (q_start // SPARSE_Q_MULTIPLE) * stride_kv_idx_m  # noqa: B950
+    # KV_IDX and KV_NUM_BLKS have a contiguous last dimension.
+    sparse_q_block = q_start // SPARSE_Q_MULTIPLE
+    sparse_kv_num_blks_offset = sparse_idx_z * stride_kv_num_blks_z + sparse_idx_hq * stride_kv_num_blks_h + sparse_q_block
+    sparse_kv_idx_offset = sparse_idx_z * stride_kv_idx_z + sparse_idx_hq * stride_kv_idx_h + sparse_q_block * stride_kv_idx_m
     {%- if HAS_FULL_BLOCKS %}
-    sparse_full_kv_num_blks_offset = sparse_hz_offset * stride_full_kv_num_blks_h + q_start // SPARSE_Q_MULTIPLE
-    sparse_full_kv_idx_offset = sparse_hz_offset * stride_full_kv_idx_h + (q_start // SPARSE_Q_MULTIPLE) * stride_full_kv_idx_m  # noqa: B950
+    sparse_full_kv_num_blks_offset = sparse_idx_z * stride_full_kv_num_blks_z + sparse_idx_hq * stride_full_kv_num_blks_h + sparse_q_block
+    sparse_full_kv_idx_offset = sparse_idx_z * stride_full_kv_idx_z + sparse_idx_hq * stride_full_kv_idx_h + sparse_q_block * stride_full_kv_idx_m
     {%- endif %}
 
     {%- if USE_TMA %}
@@ -182,7 +186,7 @@
     # We know these blocks are guaranteed to be "full", so we don't need to
     # apply mask_mod to them - only score_mod
     if HAS_FULL_BLOCKS:
-        # FULL_KV_IDX and FULL_KV_NUM_BLKS are always contiguous.
+        # FULL_KV_IDX and FULL_KV_NUM_BLKS have a contiguous last dimension.
         kv_indices = FULL_KV_IDX + sparse_full_kv_idx_offset
         kv_start = tl.load(kv_indices) * SPARSE_KV_BLOCK_SIZE # first kv block we're loading
         kv_num_blocks = tl.load(FULL_KV_NUM_BLKS + sparse_full_kv_num_blks_offset)

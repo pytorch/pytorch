@@ -23,6 +23,7 @@ C10_DIAGNOSTIC_POP()
 #include <c10/cuda/CUDAException.h>
 #include <c10/util/env.h>
 
+#include <algorithm>
 #include <list>
 #include <unordered_map>
 
@@ -166,6 +167,8 @@ void filterEngineConfigs(
 
 struct CacheKey {
   ConvolutionParams params;
+  // cuDNN's y is the forward output or grad_output in backward operations.
+  int64_t output_strides[2 + max_dim];
   cudnnBackendDescriptorType_t operation;
   uint8_t x_alignment;
   uint8_t w_alignment;
@@ -196,8 +199,8 @@ struct CacheKeyWrapper : ParamsWrapper<CacheKey> {
       const IntArrayRef dilation,
       int64_t groups,
       bool deterministic,
-      bool allow_tf32) {
-    at::MemoryFormat memory_format = cudnn_conv_suggest_memory_format(x, w);
+      bool allow_tf32,
+      at::MemoryFormat memory_format) {
     setConvolutionParams(
         &(this->pod.params),
         x,
@@ -210,6 +213,13 @@ struct CacheKeyWrapper : ParamsWrapper<CacheKey> {
         allow_tf32,
         memory_format);
     this->pod.operation = operation;
+    const auto dim = y.dim();
+    TORCH_INTERNAL_ASSERT(dim >= 3 && dim <= 2 + max_dim);
+    std::copy(y.strides().begin(), y.strides().end(), this->pod.output_strides);
+    const bool nhwc = memory_format == at::MemoryFormat::ChannelsLast ||
+        memory_format == at::MemoryFormat::ChannelsLast3d;
+    fixSizeOneDimStride<int64_t>(
+        dim, y.sizes().data(), this->pod.output_strides, nhwc);
     this->pod.x_alignment = getAlignment(x);
     this->pod.y_alignment = getAlignment(y);
     this->pod.w_alignment = getAlignment(w);
@@ -229,8 +239,8 @@ struct CacheKeyFusedWrapper : ParamsWrapper<CacheKeyFused> {
       const IntArrayRef dilation,
       int64_t groups,
       bool deterministic,
-      bool allow_tf32) {
-    at::MemoryFormat memory_format = cudnn_conv_suggest_memory_format(x, w);
+      bool allow_tf32,
+      at::MemoryFormat memory_format) {
     setConvolutionParams(
         &(this->pod).params,
         x,
@@ -1172,7 +1182,8 @@ void run_single_conv(
     const int64_t groups,
     const bool benchmark,
     const bool deterministic,
-    const bool allow_tf32) {
+    const bool allow_tf32,
+    at::MemoryFormat memory_format) {
   cudnnHandle_t handle = getCudnnHandle();
   CacheKeyWrapper key(
       operation,
@@ -1184,7 +1195,8 @@ void run_single_conv(
       dilation,
       groups,
       deterministic,
-      allow_tf32);
+      allow_tf32,
+      memory_format);
   // TODO: is this thread safe if cache is updated? is pointer stale?
   auto search = _get_benchmark_cache()->find(key);
   if (search) {
@@ -1325,7 +1337,8 @@ void run_fused_conv(
     int64_t groups,
     const bool benchmark,
     const bool deterministic,
-    const bool allow_tf32) {
+    const bool allow_tf32,
+    at::MemoryFormat memory_format) {
   cudnnHandle_t handle = getCudnnHandle();
 
   CacheKeyFusedWrapper key(
@@ -1340,7 +1353,8 @@ void run_fused_conv(
       dilation,
       groups,
       deterministic,
-      allow_tf32);
+      allow_tf32,
+      memory_format);
   auto search = _get_benchmark_cache_fused()->find(key);
   if (search) {
     try {
@@ -1483,7 +1497,8 @@ void raw_cudnn_convolution_forward_out(
     const int64_t groups,
     const bool benchmark,
     const bool deterministic,
-    const bool allow_tf32) {
+    const bool allow_tf32,
+    at::MemoryFormat memory_format) {
   if (output.numel() == 0) {
     return;
   }
@@ -1502,7 +1517,8 @@ void raw_cudnn_convolution_forward_out(
         groups,
         benchmark,
         deterministic,
-        allow_tf32);
+        allow_tf32,
+        memory_format);
   } else {
     raw_cudnn_convolution_forward_out_v7(
         output,
@@ -1514,7 +1530,8 @@ void raw_cudnn_convolution_forward_out(
         groups,
         benchmark,
         deterministic,
-        allow_tf32);
+        allow_tf32,
+        memory_format);
   }
 }
 
@@ -1528,7 +1545,8 @@ void raw_cudnn_convolution_backward_input_out(
     const int64_t groups,
     const bool benchmark,
     const bool deterministic,
-    const bool allow_tf32) {
+    const bool allow_tf32,
+    at::MemoryFormat memory_format) {
   if (grad_input.numel() == 0) {
     return;
   }
@@ -1544,7 +1562,8 @@ void raw_cudnn_convolution_backward_input_out(
         groups,
         benchmark,
         deterministic,
-        allow_tf32);
+        allow_tf32,
+        memory_format);
   } else {
     raw_cudnn_convolution_backward_input_out_v7(
         grad_input,
@@ -1556,7 +1575,8 @@ void raw_cudnn_convolution_backward_input_out(
         groups,
         benchmark,
         deterministic,
-        allow_tf32);
+        allow_tf32,
+        memory_format);
   }
 }
 
@@ -1570,7 +1590,8 @@ void raw_cudnn_convolution_backward_weight_out(
     const int64_t groups,
     const bool benchmark,
     const bool deterministic,
-    const bool allow_tf32) {
+    const bool allow_tf32,
+    at::MemoryFormat memory_format) {
   if (grad_weight.numel() == 0) {
     return;
   }
@@ -1586,7 +1607,8 @@ void raw_cudnn_convolution_backward_weight_out(
         groups,
         benchmark,
         deterministic,
-        allow_tf32);
+        allow_tf32,
+        memory_format);
   } else {
     raw_cudnn_convolution_backward_weight_out_v7(
         grad_weight,
@@ -1598,7 +1620,8 @@ void raw_cudnn_convolution_backward_weight_out(
         groups,
         benchmark,
         deterministic,
-        allow_tf32);
+        allow_tf32,
+        memory_format);
   }
 }
 
@@ -1615,7 +1638,8 @@ void raw_cudnn_convolution_add_relu_out(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   if (output.numel() == 0) {
     return;
   }
@@ -1636,7 +1660,8 @@ void raw_cudnn_convolution_add_relu_out(
         groups,
         benchmark,
         deterministic,
-        allow_tf32);
+        allow_tf32,
+        memory_format);
   } else {
     raw_cudnn_convolution_add_relu_out_v7(
         output,
@@ -1651,7 +1676,8 @@ void raw_cudnn_convolution_add_relu_out(
         groups,
         benchmark,
         deterministic,
-        allow_tf32);
+        allow_tf32,
+        memory_format);
   }
 }
 
