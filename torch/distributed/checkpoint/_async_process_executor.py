@@ -131,8 +131,10 @@ class _AsyncCheckpointProcess:
         child_end.close()
 
         # Wait for the checkpoint background process to initialize.
-        # Using default GLOO init timeout.
-        response = self._wait_for_response(timeout=1800)
+        # Match the default GLOO process group timeout.
+        response = self._wait_for_response(
+            timeout=dist.default_pg_timeout.total_seconds()
+        )
         if not response == _CheckpointSaveProcessControlOpts.INIT_COMPLETE:
             raise AssertionError(f"Expected INIT_COMPLETE response, got {response}")
 
