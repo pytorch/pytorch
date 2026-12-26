@@ -53,6 +53,7 @@ from torch.testing._internal.common_utils import (
     TEST_XPU,
     TestCase,
 )
+from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_leaves, tree_map_only
 
 
@@ -498,6 +499,57 @@ class TestOptimRenewed(TestCase):
                 self.assertEqual(weight, weight_c)
                 if optim_cls.__name__ != "Muon":
                     self.assertEqual(bias, bias_c)
+
+    @parametrize("foreach", [False, True])
+    def test_sgd_capturable_tensor_lr_no_host_sync(self, device, foreach):
+        # Reading a Tensor lr on the host (.item()) syncs the device, which
+        # CUDA graph capture does not allow, so capturable=True must avoid it.
+        class HostReadCounter(TorchDispatchMode):
+            def __init__(self):
+                super().__init__()
+                self.count = 0
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func is torch.ops.aten._local_scalar_dense.default:
+                    self.count += 1
+                return func(*args, **(kwargs or {}))
+
+        for kwargs in (
+            {"momentum": 0.9},
+            {"momentum": 0.9, "dampening": 0.5},
+            {"momentum": 0.9, "nesterov": True, "weight_decay": 0.1},
+            {"weight_decay": 0.1, "maximize": True},
+        ):
+            with self.subTest(**kwargs):
+                params = [
+                    torch.randn(3, 2, device=device, requires_grad=True)
+                    for _ in range(2)
+                ]
+                params_ref = [p.detach().clone().requires_grad_() for p in params]
+                lr = torch.tensor(0.1, device=device)
+                optimizer = SGD(
+                    params, lr=lr, foreach=foreach, capturable=True, **kwargs
+                )
+                optimizer_ref = SGD(params_ref, lr=0.1, foreach=foreach, **kwargs)
+                for _ in range(3):
+                    for p, p_ref in zip(params, params_ref, strict=True):
+                        p.grad = torch.randn_like(p)
+                        p_ref.grad = p.grad.clone()
+                    with HostReadCounter() as counter:
+                        optimizer.step()
+                    optimizer_ref.step()
+                    self.assertEqual(counter.count, 0)
+                self.assertEqual(params, params_ref)
+
+    def test_sgd_capturable_tensor_lr_add_param_group(self, device):
+        if _get_device_type(device) == "cpu":
+            self.skipTest("Test needs params on another device than a CPU lr")
+        lr = torch.tensor(0.1, device=device)
+        params = [torch.zeros(2, device=device, requires_grad=True) for _ in range(2)]
+        optimizer = SGD(params[:1], lr=lr, capturable=True)
+        with self.assertRaisesRegex(ValueError, "lr is on cpu and a param is on"):
+            optimizer.add_param_group({"params": params[1:], "lr": lr.cpu()})
+        self.assertEqual(len(optimizer.param_groups), 1)
 
     @parametrize("with_lrsched", [True, False])
     @optims(
@@ -1527,7 +1579,7 @@ class TestOptimRenewed(TestCase):
     )
     @decorateIf(
         unittest.skip("Optimizer does not support this device or implementation"),
-        lambda p: p["optim_info"].optim_cls.__name__ in ("SGD", "Adagrad")
+        lambda p: p["optim_info"].optim_cls.__name__ == "Adagrad"
         and p["impl"] == "capturable",
     )
     @decorateIf(
@@ -1547,8 +1599,8 @@ class TestOptimRenewed(TestCase):
         # would look like, which is basically CPU tensors with fused/capturable flag = True.
         optim_cls = optim_info.optim_cls
         opt_name = optim_cls.__name__
-        if opt_name in ("SGD", "Adagrad") and impl == "capturable":
-            # Capturable SGD/Adagrad does not exist
+        if opt_name == "Adagrad" and impl == "capturable":
+            # Capturable Adagrad does not exist
             self.skipTest(f"{opt_name} does not currently support capturable")
         if _get_device_type(device) == "cpu":
             self.skipTest("Test is only for non-cpu devices")
@@ -1571,9 +1623,23 @@ class TestOptimRenewed(TestCase):
 
             # load
             optim_input.kwargs[impl] = True
+            lr = optim_input.kwargs.get("lr")
+            sgd_capturable_tensor_lr = (
+                opt_name == "SGD"
+                and impl == "capturable"
+                and isinstance(lr, torch.Tensor)
+            )
+            if sgd_capturable_tensor_lr:
+                # SGD requires a capturable Tensor lr on the params' device
+                optim_input.kwargs["lr"] = lr.to(device)
             param_device = param.detach().clone().to(device=device)
             optimizer_device = optim_cls([param_device], **optim_input.kwargs)
             optimizer_device.load_state_dict(optim_state_dict_cpu)
+            if sgd_capturable_tensor_lr:
+                # load_state_dict moves the saved CPU lr to the params' device
+                self.assertEqual(
+                    optimizer_device.param_groups[0]["lr"].device, param_device.device
+                )
             optimizer_device.zero_grad()
             param_device.grad = torch.rand_like(param_device)
             optimizer_device.step()
