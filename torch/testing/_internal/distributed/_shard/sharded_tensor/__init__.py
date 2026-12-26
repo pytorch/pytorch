@@ -24,7 +24,22 @@ class ShardedTensorTestBase(MultiProcessTestCase):
     def backend(self, device) -> str:
         return dist.get_default_backend_for_device(device)
 
-    def init_pg(self, backend="nccl"):
+    def init_pg(self, backend=None):
+        # Resolve the backend from the instantiated device type unless the caller
+        # passed one explicitly. Callers without a device_type (legacy tests used
+        # to call self.init_pg() directly) keep the historical nccl default.
+        if backend is None:
+            device_type = getattr(self, "device_type", None)
+            if device_type is None:
+                backend = "nccl"
+            else:
+                try:
+                    backend = self.backend(device_type)
+                except ValueError:
+                    raise RuntimeError(
+                        f"No default backend for device {device_type}!"
+                    ) from None
+
         # Ask the distributed framework rather than matching a fixed list, so a
         # backend registered by an out-of-tree device is accepted the same way
         # the built-in ones are.
@@ -41,8 +56,18 @@ class ShardedTensorTestBase(MultiProcessTestCase):
         # Bind the per-rank device for accelerator backends. gloo is excluded: it
         # is the default backend for cpu and mps, which have no per-rank
         # accelerator device index.
-        if torch.accelerator.is_available() and backend != dist.Backend.GLOO:
-            torch.accelerator.set_device_index(self.rank)
+        if backend != dist.Backend.GLOO:
+            device_type = getattr(self, "device_type", None)
+            # Bind on the device type the test was instantiated for:
+            # torch.accelerator is the process-wide default accelerator, which is
+            # a different type on a host that registers more than one.
+            if device_type is None:
+                if torch.accelerator.is_available():
+                    torch.accelerator.set_device_index(self.rank)
+            else:
+                device_mod = torch.get_device_module(device_type)
+                if device_mod.is_available():
+                    device_mod.set_device(self.rank)
 
     def init_rpc(self):
         rpc_backend_options = rpc.TensorPipeRpcBackendOptions(
@@ -61,7 +86,7 @@ class ShardedTensorTestBase(MultiProcessTestCase):
             rpc_backend_options=rpc_backend_options,
         )
 
-    def init_comms(self, init_rpc=True, backend="nccl"):
+    def init_comms(self, init_rpc=True, backend=None):
         if init_rpc:
             self.init_rpc()
         self.init_pg(backend=backend)
@@ -95,7 +120,7 @@ class ShardedTensorTestBase(MultiProcessTestCase):
 
 
 # wrapper to initialize comms (processgroup + rpc)
-def with_comms(func=None, init_rpc=True, backend="nccl"):
+def with_comms(func=None, init_rpc=True, backend=None):
     if func is None:
         return partial(
             with_comms,
@@ -105,14 +130,33 @@ def with_comms(func=None, init_rpc=True, backend="nccl"):
 
     @wraps(func)
     def wrapper(self, *args, **kwargs):
-        # Skip test if backend requires accelerator but not enough devices available
         device_type = getattr(self, "device_type", None)
-        # Avoid shadowing the outer backend parameter used by legacy callers.
-        backend_name = self.backend(device_type) if device_type is not None else backend
+        backend_name = backend
+        # For a per-device variant an explicit backend wins; otherwise resolve the
+        # variant's default backend. Callers without a device_type keep the
+        # backend they passed, which is their admission contract.
+        if device_type is not None:
+            if backend_name is None:
+                try:
+                    backend_name = self.backend(device_type)
+                except ValueError:
+                    sys.exit(TEST_SKIPS["backend_unavailable"].exit_code)
+            # The mapped backend may also be missing from this build. Check it here
+            # rather than in init_pg so the variant is skipped.
+            if not dist.is_backend_available(backend_name):
+                sys.exit(TEST_SKIPS["backend_unavailable"].exit_code)
         if backend_name != dist.Backend.GLOO:
+            # Count the devices of the test's own type: torch.accelerator reports
+            # PrivateUse1 whenever it is registered, which is the wrong count for
+            # a CUDA or XPU variant on a host that registers both.
+            device_mod = (
+                torch.get_device_module(device_type)
+                if device_type is not None
+                else torch.accelerator
+            )
             if (
-                not torch.accelerator.is_available()
-                or torch.accelerator.device_count() < self.world_size
+                not device_mod.is_available()
+                or device_mod.device_count() < self.world_size
             ):
                 sys.exit(TEST_SKIPS[f"multi-device-{self.world_size}"].exit_code)
         self.init_comms(init_rpc=init_rpc, backend=backend_name)
