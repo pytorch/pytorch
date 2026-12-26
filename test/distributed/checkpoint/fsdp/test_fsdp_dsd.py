@@ -25,17 +25,17 @@ from torch.distributed.tensor.parallel import (
     parallelize_module,
     RowwiseParallel,
 )
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTestContinuous, MLP
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_utils import HardwareClassification, run_tests
 from torch.testing._internal.distributed.checkpoint_utils import with_temp_dir
 from torch.utils._pytree import tree_all_only
 
 
-device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
-
-
 class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return min(4, torch.accelerator.device_count())
@@ -49,13 +49,14 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
         return base_model
 
     @skip_if_lt_x_gpu(2)
-    def test_1d_fsdp_get_model_state_dict(self):
+    def test_1d_fsdp_get_model_state_dict(self, device):
         self.run_subtests(
             {"mlp_dim": [2, 3, 4, 5]},
             self._test_1d_fsdp_get_model_state_dict,
+            device=device,
         )
 
-    def _test_1d_fsdp_get_model_state_dict(self, mlp_dim: int):
+    def _test_1d_fsdp_get_model_state_dict(self, device, mlp_dim: int):
         """
         Test model.state_dict() and distributed_state_dict parity.
         """
@@ -76,7 +77,7 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
         for module in model2:
             fully_shard(module, reshard_after_forward=False)
         fully_shard(model2, reshard_after_forward=False)
-        inp = torch.randn((2, mlp_dim), device=device_type)
+        inp = torch.randn((2, mlp_dim), device=torch.device(device).type)
         model2(inp)  # parameters are not resharded after this forward
         # Check that state dict hooks reshard
         osd_2 = model2.state_dict()
@@ -84,12 +85,12 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
         self.assertEqual(osd_2, dsd_2)
 
     @skip_if_lt_x_gpu(2)
-    def test_1d_fsdp_cpu_offload_full_model_state_dict(self):
+    def test_1d_fsdp_cpu_offload_full_model_state_dict(self, device):
         """
         Test full_state_dict and cpu_offload works for FSDP2 state_dict.
         """
         orig_model = self._get_base_model()
-        fsdp_model = copy.deepcopy(orig_model)
+        fsdp_model = copy.deepcopy(orig_model).to(torch.device(device).type)
         for module in fsdp_model:
             fully_shard(module)
         fully_shard(fsdp_model)
@@ -114,7 +115,7 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
             self.assertEqual(dsd, {})
 
     @skip_if_lt_x_gpu(2)
-    def test_save_with_fsdp1_and_load_with_fsdp2(self):
+    def test_save_with_fsdp1_and_load_with_fsdp2(self, device):
         self.run_subtests(
             {
                 "state_dict_type": [
@@ -123,15 +124,19 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
                 ]
             },
             self._test_save_with_fsdp1_and_load_with_fsdp2,
+            device=device,
         )
 
     @skip_if_lt_x_gpu(2)
     @with_temp_dir
-    def _test_save_with_fsdp1_and_load_with_fsdp2(self, state_dict_type: StateDictType):
+    def _test_save_with_fsdp1_and_load_with_fsdp2(
+        self, device, state_dict_type: StateDictType
+    ):
         """
         Test that we can save a model with FSDP1 and load it with FSDP2.
         """
 
+        device_type = torch.device(device).type
         # Save state dict with model wrapped with FSDP1
         fsdp1_model = FSDP(
             self._get_base_model().to(device_type),
@@ -198,7 +203,7 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(4)
     @with_temp_dir
-    def test_save_with_fsdp1_and_load_with_fsdp2_tp(self):
+    def test_save_with_fsdp1_and_load_with_fsdp2_tp(self, device):
         """
         Test that we can save a model with FSDP1 and load it with FSDP2 + TP on 2d mesh.
         """
@@ -207,6 +212,7 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
             base_model = nn.Sequential(MLP(mlp_dim), MLP(mlp_dim), MLP(mlp_dim))
             return base_model
 
+        device_type = torch.device(device).type
         # init device mesh
         dp_size = 2
         global_mesh = init_device_mesh(
@@ -323,7 +329,7 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(4)
     @with_temp_dir
-    def test_save_with_tp_and_load_with_fsdp2_tp(self):
+    def test_save_with_tp_and_load_with_fsdp2_tp(self, device):
         """
         Test that we can save a model with TP and load it with FSDP2 + TP on 2d mesh.
         """
@@ -341,6 +347,7 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
             "2.out_proj": RowwiseParallel(),
         }
 
+        device_type = torch.device(device).type
         # init device mesh
         dp_size = 2
         global_mesh_1d = init_device_mesh(
@@ -450,16 +457,17 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
             self.assertEqual(base_osd, fsdp2_tp_full_osd)
 
     @skip_if_lt_x_gpu(4)
-    def test_save_with_fsdp2_tp_and_load_with_tp(self):
+    def test_save_with_fsdp2_tp_and_load_with_tp(self, device):
         self.run_subtests(
             {"allow_implicit_replication": [True, False]},
             self._test_save_with_fsdp2_tp_and_load_with_tp,
+            device=device,
         )
 
     @skip_if_lt_x_gpu(4)
     @with_temp_dir
     def _test_save_with_fsdp2_tp_and_load_with_tp(
-        self, allow_implicit_replication: bool
+        self, device, allow_implicit_replication: bool
     ):
         """
         Test that we can save a model with FSDP2 + TP on 2d mesh and load it with TP.
@@ -497,6 +505,7 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
             tp_parallelize_plan.pop("0.out_proj")
 
         with cm:
+            device_type = torch.device(device).type
             # init device mesh
             dp_size = 2
             global_mesh_1d = init_device_mesh(
@@ -600,6 +609,14 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
                 self.assertEqual(base_osd, tp_full_osd)
                 self.assertEqual(fsdp2_tp_full_msd, tp_full_msd)
                 self.assertEqual(fsdp2_tp_full_osd, tp_full_osd)
+
+
+instantiate_device_type_tests(
+    TestFullyShardWithDistributedStateDict,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
 
 
 if __name__ == "__main__":
