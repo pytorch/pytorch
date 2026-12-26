@@ -506,15 +506,33 @@ class ViewMetaSequence:
         return self.metadata == other.metadata
 
     @classmethod
+    def from_relative(
+        cls, tensor: FunctionalTensor, base: FunctionalTensor
+    ) -> ViewMetaSequence | None:
+        if not torch._is_functional_tensor(tensor.elem):
+            raise AssertionError("expected tensor.elem to be a functional tensor")
+        if not torch._is_functional_tensor(base.elem):
+            raise AssertionError("expected base.elem to be a functional tensor")
+        # Keep both sequences alive while comparing so pybind11 returns the
+        # same Python wrapper for identical underlying shared_ptr<ViewMeta>s.
+        base_seq = _functionalization.get_view_meta_sequence(base.elem)
+        out_seq = _functionalization.get_view_meta_sequence(tensor.elem)
+        if len(base_seq) > len(out_seq) or any(
+            b is not o for b, o in zip(base_seq, out_seq)
+        ):
+            return None
+        return cls._from_parts(out_seq[len(base_seq) :], MetadataKey.make(tensor))
+
+    @classmethod
     def _from_parts(
         cls, sequence: list[_functionalization.ViewMeta], metadata: MetadataKey
     ) -> ViewMetaSequence:
         # Rebuild a ViewMetaSequence directly from its parts, bypassing the
         # FunctionalTensor-based __init__. This lets the recipe be reconstructed from
         # plain values rather than from a live FunctionalTensor or an embedded pickle.
-        # Sole caller: torch._functorch._aot_autograd.source_emit, when baking a
-        # ViewMetaSequence into standalone source; keep the attributes set here in sync
-        # with __init__ (sequence, metadata) or the reconstructed object diverges.
+        # Keep the attributes set here in sync with __init__ (sequence, metadata) or
+        # the reconstructed object diverges. Used by from_relative and
+        # torch._functorch._aot_autograd.source_emit.
         self = cls.__new__(cls)
         self.sequence = sequence
         self.metadata = metadata

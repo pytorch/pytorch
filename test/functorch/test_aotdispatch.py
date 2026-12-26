@@ -13989,6 +13989,235 @@ metadata incorrectly.
             self.assertEqual(ref_out1.requires_grad, out1.requires_grad)
             self.assertEqual(ref_out2.requires_grad, out2.requires_grad)
 
+    def test_intermediate_metadata_mutation_aliased_outputs(self):
+        # https://github.com/pytorch/pytorch/issues/211046
+        def f_t_inplace(x):
+            c = x.clone()
+            c.t_()
+            c.add_(2)
+            return c, c.t()
+
+        def f_t_inplace_two_views(x):
+            c = x.clone()
+            c.t_()
+            return c.t(), c[0]
+
+        def f_view_before_t_inplace(x):
+            c = x.clone()
+            v = c.t()
+            c.t_()
+            return c, v
+
+        def f_unsqueeze_inplace(x):
+            c = x.clone()
+            c.unsqueeze_(0)
+            return c, c.squeeze(0)
+
+        def f_view_and_detach(x):
+            a = x.clone()
+            b = a.t()
+            return b, b.detach()
+
+        def f_double_t_inplace(x):
+            c = x.clone()
+            c.t_()
+            c.t_()
+            return c, c.view(-1)
+
+        def f_unsafe_view_base(x):
+            w = torch.arange(1, 21, dtype=x.dtype, device=x.device).view(4, 5)
+            h = x.view(2, 2, 4) @ w
+            return h, h.view(-1, 5)
+
+        with functorch_config.patch(view_replay_for_aliased_outputs=True):
+            for fn in (
+                f_t_inplace,
+                f_t_inplace_two_views,
+                f_view_before_t_inplace,
+                f_unsqueeze_inplace,
+                f_view_and_detach,
+                f_double_t_inplace,
+                f_unsafe_view_base,
+            ):
+                for backend in ("aot_eager", "inductor"):
+                    with self.subTest(fn=fn.__name__, backend=backend):
+                        torch._dynamo.reset()
+                        xe = (
+                            (torch.arange(1, 17, dtype=torch.float32) % 7 - 3)
+                            .view(4, 4)
+                            .requires_grad_(True)
+                        )
+                        xc = xe.detach().clone().requires_grad_(True)
+
+                        e_outs = fn(xe)
+                        c_outs = torch.compile(fn, backend=backend, fullgraph=True)(xc)
+
+                        for e_out, c_out in zip(e_outs, c_outs):
+                            self.assertEqual(e_out, c_out)
+                            self.assertEqual(e_out.stride(), c_out.stride())
+                            self.assertEqual(
+                                e_out.storage_offset(), c_out.storage_offset()
+                            )
+                            self.assertEqual(e_out.requires_grad, c_out.requires_grad)
+
+                        self.assertEqual(
+                            e_outs[0].untyped_storage().data_ptr()
+                            == e_outs[1].untyped_storage().data_ptr(),
+                            c_outs[0].untyped_storage().data_ptr()
+                            == c_outs[1].untyped_storage().data_ptr(),
+                        )
+
+                        weights = [
+                            torch.arange(1, t.numel() + 1, dtype=t.dtype).view_as(t)
+                            for t in e_outs
+                        ]
+                        e_loss = sum(
+                            (t * w).sum()
+                            for t, w in zip(e_outs, weights)
+                            if t.requires_grad
+                        )
+                        c_loss = sum(
+                            (t * w).sum()
+                            for t, w in zip(c_outs, weights)
+                            if t.requires_grad
+                        )
+                        e_loss.backward()
+                        c_loss.backward()
+                        self.assertEqual(xe.grad, xc.grad)
+
+    def test_intermediate_metadata_mutation_view_meta_sequence(self):
+        # https://github.com/pytorch/pytorch/issues/211046
+        from torch._functorch._aot_autograd.collect_metadata_analysis import (
+            run_functionalized_fw_and_collect_metadata,
+        )
+        from torch._functorch._aot_autograd.descriptors import PlainAOTInput
+        from torch._functorch._aot_autograd.schemas import OutputType
+
+        def collect(fn):
+            with FakeTensorMode():
+                fake_x = torch.randn(4, 4, requires_grad=True)
+                return run_functionalized_fw_and_collect_metadata(
+                    fn,
+                    flat_args_descs=[PlainAOTInput(0)],
+                    static_input_indices=[],
+                    keep_input_mutations=False,
+                )(fake_x)
+
+        def f_plain_alias(x):
+            c = x.clone()
+            return c, c.t()
+
+        def f_t_inplace(x):
+            c = x.clone()
+            c.t_()
+            c.add_(2)
+            return c, c.t()
+
+        def f_t_inplace_two_views(x):
+            c = x.clone()
+            c.t_()
+            return c.t(), c[0]
+
+        def f_unsafe_view_base(x):
+            h = x.view(2, 2, 4) @ torch.ones(4, 5)
+            return h, h.view(-1, 5)
+
+        def f_view_before_t_inplace(x):
+            c = x.clone()
+            v = c.t()
+            c.t_()
+            return c, v
+
+        def f_view_and_detach(x):
+            a = x.clone()
+            b = a.t()
+            return b, b.detach()
+
+        def f_separate_views_and_detach(x):
+            a = x.clone()
+            b1 = a.t()
+            b2 = a.t()
+            return b1, b2.detach()
+
+        cases = [
+            (
+                "plain_alias",
+                f_plain_alias,
+                1,
+                OutputType.alias_of_intermediate_base_is_user_output,
+                0,
+                "ViewMetaSequence(t)",
+            ),
+            (
+                "t_inplace",
+                f_t_inplace,
+                1,
+                OutputType.alias_of_intermediate_base_is_user_output,
+                0,
+                "ViewMetaSequence(t)",
+            ),
+            (
+                "t_inplace_two_views_out0",
+                f_t_inplace_two_views,
+                0,
+                OutputType.alias_of_intermediate_save_as_output,
+                0,
+                "ViewMetaSequence(t)",
+            ),
+            (
+                "t_inplace_two_views_out1",
+                f_t_inplace_two_views,
+                1,
+                OutputType.alias_of_intermediate,
+                0,
+                "ViewMetaSequence(select_int)",
+            ),
+            (
+                "unsafe_view_base",
+                f_unsafe_view_base,
+                1,
+                OutputType.alias_of_intermediate_base_is_user_output,
+                0,
+                "ViewMetaSequence(view)",
+            ),
+            (
+                "view_before_t_inplace",
+                f_view_before_t_inplace,
+                1,
+                OutputType.alias_of_intermediate_base_is_user_output,
+                0,
+                None,
+            ),
+            (
+                "view_and_detach",
+                f_view_and_detach,
+                1,
+                OutputType.alias_of_intermediate_base_is_user_output,
+                0,
+                "ViewMetaSequence(detach)",
+            ),
+            (
+                "separate_views_and_detach",
+                f_separate_views_and_detach,
+                1,
+                OutputType.alias_of_intermediate_base_is_user_output,
+                0,
+                None,
+            ),
+        ]
+
+        for name, fn, out_idx, expected_type, expected_base_idx, expected_vms in cases:
+            with self.subTest(name=name):
+                meta = collect(fn)
+                out_info = meta.output_info[out_idx]
+                self.assertEqual(out_info.output_type, expected_type)
+                self.assertEqual(out_info.base_idx, expected_base_idx)
+                if expected_vms is None:
+                    self.assertIsNone(out_info.view_meta_sequence)
+                else:
+                    self.assertIsNotNone(out_info.view_meta_sequence)
+                    self.assertEqual(repr(out_info.view_meta_sequence), expected_vms)
+
 
 class GradsNoForceContiguousContextManager(ContextDecorator):
     def __enter__(self):
