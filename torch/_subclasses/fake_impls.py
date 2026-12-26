@@ -1510,8 +1510,8 @@ def _use_cudnn_ctc_loss(
     return (
         _cudnn_ctc_eligible(log_probs, targets, blank)
         and targets.device.type == "cpu"
-        and all(il == log_probs.size(0) for il in input_lengths)
         and _cudnn_ctc_lengths_ok(input_lengths, target_lengths)
+        and all(il == log_probs.size(0) for il in input_lengths)
     )
 
 
@@ -1543,8 +1543,12 @@ def _use_cudnn_ctc_loss_tensor(
 def _use_miopen_ctc_loss(
     fake_mode: FakeTensorMode, func: OpOverload, *args: Any, **kwargs: Any
 ) -> bool:
-    # eager returns False on non-ROCm builds
-    return False if torch.version.hip is None else NotImplemented
+    # eager returns False on non-ROCm builds or when cuDNN is disabled
+    return (
+        False
+        if torch.version.hip is None or not torch._C._get_cudnn_enabled()
+        else NotImplemented
+    )
 
 
 @register_op_impl(aten._cudnn_ctc_loss.default)
