@@ -1,6 +1,12 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
 
-from .streams import Stream
+
+if TYPE_CHECKING:
+    from .streams import Stream
 
 
 __all__ = [
@@ -11,8 +17,9 @@ __all__ = [
 class Event:
     r"""Wrapper around an MPS event.
 
-    MPS events are synchronization markers that can be used to monitor the
-    device's progress, to accurately measure timing, and to synchronize MPS streams.
+    MPS events can monitor device progress, measure elapsed time, and synchronize
+    MPS streams. With ``enable_timing=True``, each :meth:`record` inserts a small
+    GPU memory fill and synchronization barriers into the stream.
 
     Args:
         enable_timing (bool, optional): indicates if the event should measure time
@@ -61,8 +68,16 @@ class Event:
         """
         torch._C._mps_synchronizeEvent(self.__eventId)
 
-    def elapsed_time(self, end_event: "Event") -> float:
-        r"""Returns the time elapsed in milliseconds after the event was
-        recorded and before the end_event was recorded.
+    def elapsed_time(self, end_event: Event) -> float:
+        r"""Returns the elapsed time in milliseconds between this event and ``end_event``.
+
+        If MPS cannot encode a timing marker, the event still supports
+        synchronization, but this method raises :class:`RuntimeError`.
+
+        .. note::
+            Recording timing events adds GPU work that can dominate short intervals.
+            After warming up, run the workload several times between two events and
+            divide the elapsed time by the iteration count. This estimates average
+            time per iteration, not isolated kernel latency.
         """
         return torch._C._mps_elapsedTimeOfEvents(self.__eventId, end_event.__eventId)

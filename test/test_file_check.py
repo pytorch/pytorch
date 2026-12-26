@@ -59,6 +59,20 @@ del file_check
             "1 3 2"
         )
 
+    def test_regex_position_is_absolute(self):
+        text = "2 2 2 marker aa 2"
+        FileCheck().check("marker").check_regex("a+").check_count(
+            "2", 1, exactly=True
+        ).run(text)
+
+    def test_regex_consumes_only_the_match(self):
+        FileCheck().check("marker").check_regex("ab|xyz123456789").check_same("c").run(
+            "marker ab c"
+        )
+
+    def test_empty_check_does_not_rewind(self):
+        FileCheck().check("zzz").check("").check_not("x").run("x zzz")
+
     def test_all_python_api(self):
         test_string = """
 check check_same

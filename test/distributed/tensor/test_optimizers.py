@@ -12,9 +12,9 @@ from torch.distributed.tensor import (
     Replicate,
     Shard,
 )
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     HardwareClassification,
-    instantiate_parametrized_tests,
     parametrize,
     run_tests,
     TestCase,
@@ -66,7 +66,7 @@ class TestDTensorOptimizerGeneric(TestCase):
         self.assertTrue(DTensor in _foreach_supported_types)
 
 
-class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
+class TestDTensorOptimizer(DTensorContinuousTestBase):
     world_size = NUM_DEVICES
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -104,7 +104,8 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
                 self.assertEqual(p1, p2, atol=atol, rtol=rtol)
 
     @with_comms
-    def test_adam_1d_sharding(self):
+    def test_adam_1d_sharding(self, device):
+        device_type = torch.device(device).type
         mesh = self.build_device_mesh()
 
         # lr as a Tensor is not supported for capturable=False and foreach=True
@@ -149,7 +150,7 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
         ]
 
         for config in adam_configs:
-            mod = MLPModule(self.device_type)
+            mod = MLPModule(device_type)
             opt = torch.optim.Adam(mod.parameters(), **config)
 
             dist_mod = distribute_module(
@@ -159,11 +160,12 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
 
             # use ones to make sure the single machine model have the same input
             # on different ranks
-            inp = torch.ones(8, 10, device=self.device_type)
+            inp = torch.ones(8, 10, device=device_type)
             self._assert_optimizer(mesh, mod, opt, dist_mod, dist_opt, inp)
 
     @with_comms
-    def test_adamw_1d_sharding(self):
+    def test_adamw_1d_sharding(self, device):
+        device_type = torch.device(device).type
         mesh = self.build_device_mesh()
 
         # lr as a Tensor is not supported for capturable=False and foreach=True
@@ -225,7 +227,7 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
         ]
 
         for config in adamw_configs:
-            mod = MLPModule(self.device_type)
+            mod = MLPModule(device_type)
             opt = torch.optim.AdamW(mod.parameters(), **config)
 
             dist_mod = distribute_module(
@@ -235,11 +237,12 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
 
             # use ones to make sure the single machine model have the same input
             # on different ranks
-            inp = torch.ones(8, 10, device=self.device_type)
+            inp = torch.ones(8, 10, device=device_type)
             self._assert_optimizer(mesh, mod, opt, dist_mod, dist_opt, inp)
 
     @with_comms
-    def test_sgd_1d_sharding(self):
+    def test_sgd_1d_sharding(self, device):
+        device_type = torch.device(device).type
         mesh = self.build_device_mesh()
 
         sgd_configs = [
@@ -265,7 +268,7 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
         ]
 
         for config in sgd_configs:
-            mod = MLPModule(self.device_type)
+            mod = MLPModule(device_type)
             opt = torch.optim.SGD(mod.parameters(), **config)
 
             dist_mod = distribute_module(
@@ -275,11 +278,12 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
 
             # use ones to make sure the single machine model have the same input
             # on different ranks
-            inp = torch.ones(8, 10, device=self.device_type)
+            inp = torch.ones(8, 10, device=device_type)
             self._assert_optimizer(mesh, mod, opt, dist_mod, dist_opt, inp)
 
     @with_comms
-    def test_adagrad_1d_sharding(self):
+    def test_adagrad_1d_sharding(self, device):
+        device_type = torch.device(device).type
         mesh = self.build_device_mesh()
 
         adagrad_configs = [
@@ -321,7 +325,7 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
         ]
 
         for config in adagrad_configs:
-            mod = MLPModule(self.device_type)
+            mod = MLPModule(device_type)
             opt = torch.optim.Adagrad(mod.parameters(), **config)
 
             dist_mod = distribute_module(
@@ -331,11 +335,12 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
 
             # use ones to make sure the single machine model have the same input
             # on different ranks
-            inp = torch.ones(8, 10, device=self.device_type)
+            inp = torch.ones(8, 10, device=device_type)
             self._assert_optimizer(mesh, mod, opt, dist_mod, dist_opt, inp)
 
     @with_comms
-    def test_RMSprop_1d_sharding(self):
+    def test_RMSprop_1d_sharding(self, device):
+        device_type = torch.device(device).type
         mesh = self.build_device_mesh()
 
         RMSprop_configs = [
@@ -388,7 +393,7 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
         ]
 
         for config in RMSprop_configs:
-            mod = MLPModule(self.device_type)
+            mod = MLPModule(device_type)
             opt = torch.optim.RMSprop(mod.parameters(), **config)
 
             dist_mod = distribute_module(
@@ -398,11 +403,12 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
 
             # use ones to make sure the single machine model have the same input
             # on different ranks
-            inp = torch.ones(8, 10, device=self.device_type)
+            inp = torch.ones(8, 10, device=device_type)
             self._assert_optimizer(mesh, mod, opt, dist_mod, dist_opt, inp)
 
     @with_comms
-    def test_adadelta_1d_sharding(self):
+    def test_adadelta_1d_sharding(self, device):
+        device_type = torch.device(device).type
         mesh = self.build_device_mesh()
 
         adadelta_configs = [
@@ -432,7 +438,7 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
         ]
 
         for config in adadelta_configs:
-            mod = MLPModule(self.device_type)
+            mod = MLPModule(device_type)
             opt = torch.optim.Adadelta(mod.parameters(), **config)
 
             dist_mod = distribute_module(
@@ -442,11 +448,12 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
 
             # use ones to make sure the single machine model have the same input
             # on different ranks
-            inp = torch.ones(8, 10, device=self.device_type)
+            inp = torch.ones(8, 10, device=device_type)
             self._assert_optimizer(mesh, mod, opt, dist_mod, dist_opt, inp)
 
     @with_comms
-    def test_nadam_1d_sharding(self):
+    def test_nadam_1d_sharding(self, device):
+        device_type = torch.device(device).type
         mesh = self.build_device_mesh()
 
         nadam_configs = [
@@ -469,7 +476,7 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
         ]
 
         for config in nadam_configs:
-            mod = MLPModule(self.device_type)
+            mod = MLPModule(device_type)
             opt = torch.optim.NAdam(mod.parameters(), **config)
 
             dist_mod = distribute_module(
@@ -479,11 +486,12 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
 
             # use ones to make sure the single machine model have the same input
             # on different ranks
-            inp = torch.ones(8, 10, device=self.device_type)
+            inp = torch.ones(8, 10, device=device_type)
             self._assert_optimizer(mesh, mod, opt, dist_mod, dist_opt, inp)
 
     @with_comms
-    def test_radam_1d_sharding(self):
+    def test_radam_1d_sharding(self, device):
+        device_type = torch.device(device).type
         mesh = self.build_device_mesh()
 
         radam_configs = [
@@ -509,7 +517,7 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
         ]
 
         for config in radam_configs:
-            mod = MLPModule(self.device_type)
+            mod = MLPModule(device_type)
             opt = torch.optim.RAdam(mod.parameters(), **config)
 
             dist_mod = distribute_module(
@@ -519,11 +527,12 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
 
             # use ones to make sure the single machine model have the same input
             # on different ranks
-            inp = torch.ones(8, 10, device=self.device_type)
+            inp = torch.ones(8, 10, device=device_type)
             self._assert_optimizer(mesh, mod, opt, dist_mod, dist_opt, inp)
 
     @with_comms
-    def test_adamax_1d_sharding(self):
+    def test_adamax_1d_sharding(self, device):
+        device_type = torch.device(device).type
         mesh = self.build_device_mesh()
 
         adamax_configs = [
@@ -553,7 +562,7 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
         ]
 
         for config in adamax_configs:
-            mod = MLPModule(self.device_type)
+            mod = MLPModule(device_type)
             opt = torch.optim.Adamax(mod.parameters(), **config)
 
             dist_mod = distribute_module(
@@ -563,11 +572,12 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
 
             # use ones to make sure the single machine model have the same input
             # on different ranks
-            inp = torch.ones(8, 10, device=self.device_type)
+            inp = torch.ones(8, 10, device=device_type)
             self._assert_optimizer(mesh, mod, opt, dist_mod, dist_opt, inp)
 
     @with_comms
-    def test_asgd_1d_sharding(self):
+    def test_asgd_1d_sharding(self, device):
+        device_type = torch.device(device).type
         mesh = self.build_device_mesh()
 
         asgd_configs = [
@@ -603,7 +613,7 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
         ]
 
         for config in asgd_configs:
-            mod = MLPModule(self.device_type)
+            mod = MLPModule(device_type)
             opt = torch.optim.ASGD(mod.parameters(), **config)
 
             dist_mod = distribute_module(
@@ -613,7 +623,7 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
 
             # use ones to make sure the single machine model have the same input
             # on different ranks
-            inp = torch.ones(8, 10, device=self.device_type)
+            inp = torch.ones(8, 10, device=device_type)
 
             # TODO: We want to keep a unit test for ASGD optimizer for the time being, but we need to look into why
             # when using ASGD we need higher atol and rtol when comparing model parameters.
@@ -624,11 +634,10 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
             )
 
     @with_comms
-    def test_admaw_fused_across_meshes(self):
+    def test_admaw_fused_across_meshes(self, device):
+        device_type = torch.device(device).type
         mesh_shape = (2, self.world_size // 2)
-        mesh_2d = init_device_mesh(
-            self.device_type, mesh_shape, mesh_dim_names=("x", "y")
-        )
+        mesh_2d = init_device_mesh(device_type, mesh_shape, mesh_dim_names=("x", "y"))
         mesh_flatten = mesh_2d[("x", "y")]._flatten(mesh_dim_name="mesh_flatten")
 
         # lr as a Tensor is not supported for capturable=False and foreach=True
@@ -713,7 +722,7 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
             return dist_inp
 
         for config in adamw_configs:
-            mod = MLPModule(self.device_type)
+            mod = MLPModule(device_type)
             opt = torch.optim.AdamW(mod.parameters(), **config)
 
             mod_copy = deepcopy(mod)
@@ -729,20 +738,21 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
 
             # use ones to make sure the single machine model have the same input
             # on different ranks
-            inp = torch.ones(8, 10, device=self.device_type)
+            inp = torch.ones(8, 10, device=device_type)
             self._assert_optimizer(None, mod, opt, mod_copy, dist_opt, inp)
 
     @with_comms
     @parametrize("foreach", [True, False])
-    def test_adamw_sharding_cache_no_leak(self, foreach):
+    def test_adamw_sharding_cache_no_leak(self, device, foreach):
         """Step-varying scalar args (like AdamW's bias corrections) must not
         cause unbounded growth of the DTensor sharding propagation cache.
 
         foreach=True exercises the ScalarList-in-list path (_foreach_addcdiv_),
         foreach=False exercises the scalar-kwarg path (addcdiv_ value=...).
         """
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
-        model = MLPModule(self.device_type)
+        device_type = torch.device(device).type
+        mesh = self.build_device_mesh()
+        model = MLPModule(device_type)
         for name, param in model.named_parameters():
             dist_param = nn.Parameter(distribute_tensor(param, mesh, [Shard(0)]))
             dist_param.register_hook(
@@ -759,7 +769,7 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
 
         def run_step():
             inp = distribute_tensor(
-                torch.randn(8, 10, device=self.device_type), mesh, [Shard(0)]
+                torch.randn(8, 10, device=device_type), mesh, [Shard(0)]
             )
             out = model(inp)
             out.sum().backward()
@@ -787,10 +797,15 @@ class TestDTensorOptimizerAccelerator(DTensorContinuousTestBase):
         )
 
 
-instantiate_parametrized_tests(TestDTensorOptimizerAccelerator)
 TestDTensorOptimizerWithLocalTensor = create_local_tensor_test_class(
-    TestDTensorOptimizerAccelerator,
+    TestDTensorOptimizer,
     base_class=LocalDTensorContinuousTestBase,
+)
+
+
+instantiate_device_type_tests(TestDTensorOptimizer, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestDTensorOptimizerWithLocalTensor, globals(), allow_xpu=True
 )
 
 

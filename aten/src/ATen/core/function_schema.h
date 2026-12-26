@@ -2,6 +2,7 @@
 
 #include <c10/util/StringUtil.h>
 #include <c10/util/irange.h>
+#include <c10/util/safe_conv.h>
 #include <ATen/core/jit_type.h>
 #include <ATen/core/symbol.h>
 #include <ATen/core/ivalue.h>
@@ -433,7 +434,7 @@ struct TORCH_API FunctionSchema {
   std::optional<int> argumentIndexWithName(std::string_view name) const {
     for (const auto i : c10::irange(arguments().size())) {
       if(name == arguments()[i].name())
-        return i;
+        return c10::safe_conv<int>(i, "int");
     }
     return std::nullopt;
   }

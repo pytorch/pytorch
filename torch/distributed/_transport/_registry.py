@@ -106,7 +106,7 @@ def new_transport(
             target = replica.register_memory(received)
             descriptor = target.to_remote_buffer()
             # Exchange these bytes through the application control plane.
-            remote = type(descriptor).deserialize(descriptor.serialize())
+            remote = trainer.deserialize_remote_buffer(descriptor.serialize())
             work = trainer.write(source.to_view(), remote, async_op=True)
             work.wait()
             torch.testing.assert_close(received, weights)

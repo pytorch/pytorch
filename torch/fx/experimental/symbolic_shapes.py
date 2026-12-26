@@ -1049,7 +1049,9 @@ def _iterate_exprs(val: IterateExprs) -> Iterator[sympy.Basic]:
         pass
     elif isinstance(val, (tuple, list)):
         for s in val:
-            yield from _iterate_exprs(s)
+            # Most sizes and strides are ints, which have no expressions.
+            if type(s) is not int:
+                yield from _iterate_exprs(s)
     elif isinstance(val, dict):
         for s in itertools.chain(val.keys(), val.values()):
             yield from _iterate_exprs(s)
@@ -2567,6 +2569,13 @@ def safe_expand(r: _SympyT) -> _SympyT:
             return r
     else:
         return r
+
+
+# sympy doesn't cache free_symbols and axioms can be deep FloorDiv/Mod trees, so
+# recomputing them on every _maybe_evaluate_static call dominates compile time
+@lru_cache(4096)
+def _axiom_free_symbols(axiom: SympyBoolean) -> frozenset[sympy.Symbol]:
+    return frozenset(axiom.free_symbols)
 
 
 class _SymbolInfo(NamedTuple):
@@ -5357,18 +5366,18 @@ class ShapeEnv:
         dynamic_sizes = symbolic_context.dynamic_sizes  # type: ignore[attr-defined]
         dynamic_strides = symbolic_context.dynamic_strides  # type: ignore[attr-defined]
 
-        # TODO: make this configurable from outside symbolic_context; we made a symbolic_context
-        # decision here where if all sizes are static, we are going to
-        # specialize all of the inner strides/offset too. We don't have to
-        # do this, and arguably we should ALWAYS allow for dynamic offset,
-        # this is cheap.
-        # TODO: This should be DYNAMIC, using DUCK for BC
+        # If all sizes are static, the offset is specialized too. Otherwise a
+        # zero offset stays static so Inductor can prove the input aligned (see
+        # Note: [Input Alignment handling in Inductor]), and any other offset
+        # gets its own [0, inf] symbol: offset 1 has no special meaning and
+        # offsets are unrelated to sizes, so specializing on 1 or duck sizing
+        # would only add recompiles.
+        are_sizes_static = all(r == DimDynamic.STATIC for r in dynamic_sizes)
         dynamic_offset = (
             DimDynamic.STATIC
-            if all(r == DimDynamic.STATIC for r in dynamic_sizes)
-            else DimDynamic.DUCK
+            if ex_storage_offset == 0 or are_sizes_static
+            else DimDynamic.DYNAMIC
         )
-        are_sizes_static = all(r == DimDynamic.STATIC for r in dynamic_sizes)
 
         if len(dynamic_sizes) != dim:
             raise AssertionError(f"{len(dynamic_sizes)} != {dim}")
@@ -5428,14 +5437,15 @@ class ShapeEnv:
                     source=TensorPropertySource(source, TensorProperty.STRIDE, i),
                 )
             )
+        offset_expr = self.create_unspecified_symbol(
+            ex_storage_offset,
+            TensorPropertySource(source, TensorProperty.STORAGE_OFFSET),
+            dynamic_dim=dynamic_offset,
+            symbolic_context=symbolic_context,
+        )
+        self._constrain_range(offset_expr, 0, int_oo)
         sym_storage_offset = self.create_symintnode(
-            self.create_symbol(
-                ex_storage_offset,
-                TensorPropertySource(source, TensorProperty.STORAGE_OFFSET),
-                dynamic_dim=dynamic_offset,
-                constraint_dim=None,
-                symbolic_context=symbolic_context,
-            ),
+            offset_expr,
             hint=ex_storage_offset,
             source=TensorPropertySource(source, TensorProperty.STORAGE_OFFSET),
         )
@@ -5472,10 +5482,20 @@ class ShapeEnv:
                 i != len(ex_stride) - 1
                 and ex_stride[i] == ex_size[i + 1] * ex_stride[i + 1]
             )
-            if val in (0, 1) and not contiguous_stride:
+            dynamic_stride = dynamic_strides[i]
+            size_one_dynamic = dynamic_stride == DimDynamic.DYNAMIC and ex_size[i] == 1
+            if size_one_dynamic:
+                out_stride = self.create_unspecified_symbol(
+                    val,
+                    TensorPropertySource(source, TensorProperty.STRIDE, i),
+                    dynamic_dim=DimDynamic.DYNAMIC,
+                    constraint_dim=constraint_strides[i],
+                    symbolic_context=symbolic_context,
+                )
+                self._constrain_range(out_stride, 0, int_oo)
+            elif val in (0, 1) and not contiguous_stride:
                 out_stride = sympy.Integer(val)
             else:
-                dynamic_stride = dynamic_strides[i]
                 if dynamic_stride == DimDynamic.INFER_STRIDE and val in candidates:
                     # Set stride to a candidate only for DimDynamic.INFER_STRIDE
                     out_stride = candidates[val]
@@ -7530,7 +7550,7 @@ class ShapeEnv:
             subst = {}
             expr_free_symbols = expr.free_symbols
             for e in axioms:
-                if e.free_symbols.issubset(expr_free_symbols):
+                if _axiom_free_symbols(e).issubset(expr_free_symbols):
                     subst.update(dict(self.get_implications(self.simplify(e))))
 
             if self._resimplify_floor_div_axioms:
@@ -8126,7 +8146,12 @@ class ShapeEnv:
             if not tgt_bound.issubset(src_bound) and len(tgt.free_symbols) == 1:
                 b = next(iter(tgt.free_symbols))
                 # Try to invert the equality
-                r = try_solve(sympy.Eq(a, tgt), b, floordiv_inequality=False)
+                r = try_solve(
+                    sympy.Eq(a, tgt),
+                    b,
+                    floordiv_inequality=False,
+                    bounds=self.bound_sympy,
+                )
                 if r is not None:
                     self.log.debug(
                         "set_replacement: solve for %s in %s == %s gives %s",
@@ -8379,7 +8404,12 @@ class ShapeEnv:
                 elif trivial_solve(rhs, lhs):
                     self._set_replacement(rhs, self._find(lhs), "trivial_rhs")
                 else:
-                    r = try_solve(expr, free[0], floordiv_inequality=False)
+                    r = try_solve(
+                        expr,
+                        free[0],
+                        floordiv_inequality=False,
+                        bounds=self.bound_sympy,
+                    )
                     if r is not None and all(
                         t.is_integer for t in sympy.preorder_traversal(r[1])
                     ):
@@ -9319,7 +9349,7 @@ class ShapeEnv:
                 # for jagged layout NestedTensors today
                 continue
 
-            r = try_solve(expr, symbol)
+            r = try_solve(expr, symbol, bounds=self.bound_sympy)
 
             if r is None or not (symbol.is_integer and r[1].is_integer):
                 # Range refinement only supports integer symbols for now.

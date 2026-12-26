@@ -1072,10 +1072,10 @@ class CodeGen:
         if record_func:
             body.append("_rf.__exit__(None, None, None)\n")
 
-        if len(body) == 0:
+        if all(_counter_regexp.match(line) for line in body):
             # If the Graph has no non-placeholder nodes, no lines for the body
-            # have been emitted. To continue to have valid Python code, emit a
-            # single pass statement
+            # have been emitted (placeholders only leave a counter comment). To
+            # continue to have valid Python code, emit a single pass statement
             body.append("pass\n")
 
         if len(wrapped_fns) > 0:
@@ -1387,6 +1387,11 @@ class _FindNodesLookupTable:
     def remove(self, node: Node) -> None:
         self.table[self._key(node)].pop(node)
 
+    def move_to_end(self, node: Node) -> None:
+        nodes = self.table[self._key(node)]
+        if node in nodes:
+            nodes[node] = nodes.pop(node)
+
     # TODO: should return list[Node], see _node_list.__iter__ comment
     def find_nodes(self, *, op: str, target: Target | None = None) -> list[Any]:
         if op == "call_function":
@@ -1639,7 +1644,9 @@ class Graph:
         # TODO: Generalize this invariant to all FX node args once the broader
         # FX argument contract no longer permits raw symbolic leaves.
         if op in ("call_function", "call_method", "call_module") and (args or kwargs):
-            for val in pytree.tree_iter((args, kwargs)):
+            # Most arguments are Nodes, which need no pytree walk.
+            others = [a for a in (*args, *kwargs.values()) if not isinstance(a, Node)]
+            for val in pytree.tree_iter(others) if others else ():
                 if isinstance(val, (torch.SymInt, torch.SymFloat, torch.SymBool)):
                     warnings.warn(
                         f"Raw {type(val).__name__} value ({val}) passed as argument to "
@@ -2759,7 +2766,7 @@ class Graph:
         # the removed node.
         removed_nodes = set()
         for node in reversed(self.nodes):
-            if not has_side_effect(node) and len(node.users) == 0:
+            if len(node.users) == 0 and not has_side_effect(node):
                 self.erase_node(node)
                 removed_nodes.add(node.name)
 

@@ -95,13 +95,15 @@ If a human has already applied labels (especially `ci: sev`, severity labels, or
 
 ### 0) Already Routed — SKIP
 
-**If an issue already has ANY `oncall:` label, SKIP IT entirely.** Do not:
+**If an issue already has any `oncall:` label other than `oncall: pt2` or `oncall: export`, SKIP IT entirely.** Do not:
 - Add any labels
 - Add `triaged`
 - Leave comments
 - Do any triage work
 
 That issue belongs to the sub-oncall team. They own their queue.
+
+**Exception — `oncall: pt2` and `oncall: export`:** Do **not** skip an issue solely because it already has `oncall: pt2` or `oncall: export` (for example, from `.github/ISSUE_TEMPLATE/pt2-bug-report.yml`, `label_to_label.yml`, or `@pytorchbot`). As in Step 2.5, PT2 and export issues still need full triage (`module:` labels, `triaged`, Step 5 escalation, or redirect to `oncall: cpu inductor` or a distributed sub-queue if appropriate). Skip only if another `oncall:` label is also present.
 
 ### 0.5) Related Issues and Umbrella Context
 
@@ -182,16 +184,18 @@ Ask: "Where would the fix need to be made?" That determines the label.
 **Action:**
 - These patterns warrant investigation, not dismissal. Use `module: edge cases` only when
   inputs or usage justify it; add `topic: fuzzer` for fuzzing. Neither label justifies closing.
-- Use `decision: "triage_review"` plus component labels for substantive evidence needing numerical
-  judgment: controlled reference/backend/layout comparisons, unstable formulations, accuracy-contract concerns,
-  concrete non-rounding mechanisms, or meaningful model/training impact. Weigh evidence and
-  feature importance, not length or keywords. Plausible rounding amplification does not settle
-  a strong comparative study; review does not assert a proven bug or high priority.
+- Use `decision: "label"` (keep open, let apply mark `triaged`) with component labels
+  (`module: numerical-stability`, `module: NaNs and Infs`, `module: edge cases`) for
+  substantive numerical reports that warrant owner investigation without meeting Step 5a.
+  Escalate to `triage review` only when the report demonstrates meaningful impact on real data,
+  models, or training workloads (or a clear regression / silent corruption on normal finite
+  inputs in widely used ops) — not solely because a synthetic repro compares two backends or
+  reference formulas.
 - Use `close_expected_behavior` with `numerical_accuracy` only when clearly documented behavior
-  explains the report, with no unresolved evidence or impact needing review. Explain the
-  mechanism and why the evidence fits in the plan reasoning. A simple bitwise CPU/GPU equality
-  question can qualify; a controlled study of substantial training divergence needs review.
-  When uncertain, leave it open for review.
+  explains the report, with no unresolved evidence or impact. Explain the mechanism and why the
+  evidence fits in the plan reasoning. A simple bitwise CPU/GPU equality question can qualify;
+  a controlled study of substantial training divergence should stay open (and escalate under
+  Step 5a if it affects real workloads). When uncertain, leave it open with `decision: "label"`.
 - Never send the numerical template to review-worthy reports or request normal-range inputs
   when an adequate reproduction or control already exists.
 
@@ -201,9 +205,11 @@ If the issue belongs in another repo (vision/text/audio/RL/ExecuTorch/etc.), use
 
 ### 2.5) PT2 Issues — Special Handling
 
-**PT2 is NOT a redirect.** `oncall: pt2` is not like the other oncall labels in Step 3. PT2 issues continue through Steps 4–7 for full triage — add `oncall: pt2`, then proceed to label with `module:` labels, mark `triaged`, etc.
+**PT2 and export are NOT redirects.** `oncall: pt2` and `oncall: export` are not like the other oncall labels in Step 3 (export oncall is merged into PT2 oncall). PT2 and `torch.export` / AOTInductor issues continue through Steps 4–7 for full triage — add `oncall: pt2` and/or `oncall: export` (if not already present), then proceed to label with `module:` labels, mark `triaged`, etc.
 
-**Every `oncall: pt2` issue MUST have at least one `module:` label.** The PT2 oncall queue is too broad without a module label — the team needs to know which component is affected (e.g., `module: dynamo`, `module: inductor`, `module: helion`, `module: dynamic shapes`). If you cannot determine the specific module, use `module: compile ux` as a fallback, but always try to be specific first. See [pt2-triage-rubric.md](pt2-triage-rubric.md) for detailed guidance.
+**Every `oncall: pt2` issue MUST have at least one `module:` label (or `oncall: export` for pure `torch.export` issues).** The PT2 oncall queue is too broad without a component label — the team needs to know which component is affected (e.g., `module: dynamo`, `module: inductor`, `module: helion`, `module: dynamic shapes`, `module: aotinductor`, `oncall: export`). For `torch.export` / AOTInductor issues, apply `oncall: export` plus any specific module labels (`module: aotinductor`, `module: nativert`, `module: dynamic shapes`, `module: dynamo`, etc.). For non-export PT2 issues where you cannot determine the specific module, use `module: compile ux` as a fallback, but always try to be specific first. See [pt2-triage-rubric.md](pt2-triage-rubric.md) for detailed guidance.
+
+For `module: inductor` issues, also consider an Inductor topic label (section 12 of [pt2-triage-rubric.md](pt2-triage-rubric.md)); add one (two at most) only with concrete evidence.
 
 ### 3) Redirect to Secondary Oncall
 
@@ -220,7 +226,6 @@ The sub-oncall team will handle their own triage. Your job is only to route it t
 |-------|-------------|
 | `oncall: jit` | TorchScript issues |
 | `oncall: distributed` | Distributed training (DDP, FSDP, RPC, c10d, DTensor, DeviceMesh, symmetric memory, context parallel, pipelining). **Not a plain redirect:** route to a sub-queue in Step 3.1. |
-| `oncall: export` | torch.export issues |
 | `oncall: quantization` | Quantization issues |
 | `oncall: mobile` | Mobile (iOS/Android), excludes ExecuTorch |
 | `oncall: profiler` | Profiler issues (CPU, GPU, Kineto) |
@@ -310,13 +315,32 @@ both labels, one, or neither.
 
 Do NOT directly add `high priority` without human confirmation.
 
-High priority criteria:
+High priority criteria (on supported public APIs with real user or workload impact):
 - Crash / segfault / illegal memory access
-- Silent correctness issue (wrong results without error)
+- Silent correctness issue (wrong results without error on ordinary finite inputs)
 - Regression from a prior version
-- Internal assert failure
+- Internal assert failure reachable from normal public usage
 - Many users affected
 - Core component or popular model impact
+
+Do **not** add `triage review` on its own for any of the following (use `decision: "label"`
+with component labels so the apply step marks them `triaged`):
+
+| Situation | Why not |
+|---|---|
+| Missing argument/range validation or Python type coercion with no memory fault (`module: error checking`) | Validation backlog, not silent tensor corruption or a crash. |
+| Non-finite (`NaN`/`Inf`) *input* propagation parity, extreme or degenerate parameters (`finfo.max`, `1e160`, `scale <= 0`), or empty-tensor metadata quirks when ordinary finite inputs work | Edge-case semantics for component owners; escalate only if normal finite data or real workloads break. |
+| Telemetry, FLOP-counter, or runtime-estimator inaccuracies | Accounting metrics only; no wrong tensor computation. |
+| Performance optimization requests, single-shape kernel comparisons, or build-variant speed differences without a measured version regression | Route to `module: performance` + component owner; escalate only for clear regressions or material workload impact. |
+| Partial state mutation left behind after a visible exception is already raised | Caller already received an error; route to component owner. |
+| Private, internal, or experimental APIs (`torch._*`, `torch._C.*`, `torch.fx.experimental.*`, direct `torch.ops.aten.*` internal calls, prototype namespaces) or test-harness/test-oracle-only bugs | Outside supported public runtime paths; escalate only if a standard public API or widespread CI breakage is demonstrated. |
+
+`triage review` feeds a short human meeting list; when unsure whether an issue is truly high
+priority, label it and let apply mark it `triaged` instead of escalating, and set
+`borderline_priority: true` in your plan (logged to S3 telemetry only; adds no GitHub labels). The apply step also
+suppresses discretionary `triage review` (and marks `triaged`) for `module: flop counter`,
+`module: lazy`, `module: masked operators`, `module: nestedtensor`, `module: onnx`, and
+`module: sparse` (`NO_TRIAGE_REVIEW_MODULES` in `scripts/issue_triage_pi/labels.py`).
 
 #### 5b) release triage — Confirmed on the Latest Release
 
@@ -384,7 +408,6 @@ review, or awaiting information/reproduction. Other decisions do not receive aut
 
 **DO:**
 - Close clear usage questions and point to discuss.pytorch.org (per step 1)
-- Be conservative - when in doubt, add `triage review` for human attention
 - Add `release triage` only when the issue is confirmed on the most recent released minor, or already carries `high priority` (step 5b); when unsure, leave it off
 - Apply type labels (`feature`, `enhancement`, `function request`) when confident
 - Add `triaged` label when classification is complete

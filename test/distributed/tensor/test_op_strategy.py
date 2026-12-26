@@ -41,7 +41,6 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import (
-    build_mesh_for_fake_pg,
     create_local_tensor_test_class,
     DTensorContinuousTestBase,
     DTensorOpTestBase,
@@ -126,57 +125,49 @@ class TestEinsumDims(TestCase):
         self.assertEqual(edims.rhs_out_only_dims, ["f"])
 
 
-class TestEinsumStrategies(TestCase):
+class TestEinsumStrategies(DTensorOpTestBase):
     hw_classification = HardwareClassification.GENERIC
-    world_size = 4
 
-    def setUp(self):
-        super().setUp()
-        store = FakeStore()
-        torch.distributed.init_process_group(
-            backend="fake", rank=0, world_size=self.world_size, store=store
-        )
-
-    def tearDown(self):
-        super().tearDown()
-        torch.distributed.destroy_process_group()
+    @property
+    def world_size(self) -> int:
+        return 4
 
     def test_mm_1d_mesh(self):
-        mesh = build_mesh_for_fake_pg(torch.arange(self.world_size))
+        mesh = self.build_device_mesh()
 
         all_strats = gen_einsum_strategies("mk,kn->mn", mesh)
         self.assertEqual(len(all_strats.strategies), 4)
 
     def test_mm_2d_mesh(self):
-        mesh = build_mesh_for_fake_pg(torch.arange(self.world_size).reshape(2, 2))
+        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size).reshape(2, 2))
 
         all_strats = gen_einsum_strategies("mk,kn->mn", mesh)
         self.assertEqual(len(all_strats.strategies), 16)
 
     def test_bmm_1d_mesh(self):
-        mesh = build_mesh_for_fake_pg(torch.arange(self.world_size))
+        mesh = self.build_device_mesh()
 
         all_strats = gen_einsum_strategies("bmk,bkn->bmn", mesh)
         self.assertEqual(len(all_strats.strategies), 5)
 
     def test_bmm_diffinndim_2d_mesh(self):
-        mesh = build_mesh_for_fake_pg(torch.arange(self.world_size).reshape(2, 2))
+        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size).reshape(2, 2))
         all_strats = gen_einsum_strategies("bmk,kn->bmn", mesh)
         self.assertEqual(len(all_strats.strategies), 25)
 
     def test_bmm_diffoutndim_2d_mesh(self):
-        mesh = build_mesh_for_fake_pg(torch.arange(self.world_size).reshape(2, 2))
+        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size).reshape(2, 2))
         all_strats = gen_einsum_strategies("bmk,k->bm", mesh)
         self.assertEqual(len(all_strats.strategies), 16)
 
     def test_bmm_2d_mesh(self):
-        mesh = build_mesh_for_fake_pg(torch.arange(self.world_size).reshape(2, 2))
+        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size).reshape(2, 2))
 
         all_strats = gen_einsum_strategies("bmk,bkn->bmn", mesh)
         self.assertEqual(len(all_strats.strategies), 25)
 
     def test_pointwise_1d_mesh(self):
-        mesh = build_mesh_for_fake_pg(torch.arange(self.world_size))
+        mesh = self.build_device_mesh()
 
         simple_strats = gen_einsum_strategies("abcd,abcd->abcd", mesh)
         self.assertEqual(len(simple_strats.strategies), 5)
@@ -185,29 +176,21 @@ class TestEinsumStrategies(TestCase):
         self.assertEqual(len(broadcast_strats.strategies), 5)
 
     def test_linearity_1d_mesh(self):
-        mesh = build_mesh_for_fake_pg(torch.arange(self.world_size))
+        mesh = self.build_device_mesh()
 
         all_strats = gen_einsum_strategies("abcd,abcd->abcd", mesh, linearity=True)
         self.assertEqual(len(all_strats.strategies), 6)
 
 
-class TestCostModel(TestCase):
+class TestCostModel(DTensorOpTestBase):
     hw_classification = HardwareClassification.GENERIC
-    world_size = 4
 
-    def setUp(self):
-        super().setUp()
-        store = FakeStore()
-        torch.distributed.init_process_group(
-            backend="fake", rank=0, world_size=self.world_size, store=store
-        )
-
-    def tearDown(self):
-        super().tearDown()
-        torch.distributed.destroy_process_group()
+    @property
+    def world_size(self) -> int:
+        return 4
 
     def test_redistribute_cost_mesh_1d(self):
-        mesh_1d = DeviceMesh("cpu", torch.arange(self.world_size))
+        mesh_1d = self.build_device_mesh()
         shard_placement = (Shard(0),)
         replica_placement = (Replicate(),)
         partial_placement = (Partial(),)
@@ -241,7 +224,7 @@ class TestCostModel(TestCase):
 
     def test_redistribute_cost_strided_shard(self):
         """_StridedShard specs get inf cost (shard_order is None bail-out)."""
-        mesh_1d = DeviceMesh("cpu", torch.arange(self.world_size))
+        mesh_1d = self.build_device_mesh()
 
         global_tensor_meta = extract_tensor_meta(torch.randn(10, 10))
 
@@ -259,7 +242,9 @@ class TestCostModel(TestCase):
         self.assertEqual(redistribute_cost(replica_spec, strided_shard_spec), 0.0)
 
     def test_redistribute_cost_mesh_2d(self):
-        mesh_2d = DeviceMesh("cpu", torch.arange(self.world_size).reshape(2, 2))
+        mesh_2d = DeviceMesh(
+            self.device_type, torch.arange(self.world_size).reshape(2, 2)
+        )
         shard_placement = (Shard(0), Shard(0))
         replica_placement = (Replicate(), Replicate())
         partial_placement = (Partial(), Partial())
@@ -289,7 +274,7 @@ class TestCostModel(TestCase):
         self.assertTrue(allreduce_cost > reduce_scatter_cost)
 
     def test_mm_strategies(self):
-        mesh = DeviceMesh("cpu", torch.arange(self.world_size))
+        mesh = self.build_device_mesh()
         lhs_tensor = torch.randn(6, 8)
         rhs_tensor = torch.randn(8, 12)
         lhs_tensor_meta = extract_tensor_meta(lhs_tensor)
@@ -369,7 +354,7 @@ class TestCostModel(TestCase):
         )
 
     def test_bmm_strategies(self):
-        mesh = DeviceMesh("cpu", torch.arange(self.world_size))
+        mesh = self.build_device_mesh()
         lhs_tensor = torch.randn(8, 6, 8)
         rhs_tensor = torch.randn(8, 8, 12)
         lhs_tensor_meta = extract_tensor_meta(lhs_tensor)
@@ -403,7 +388,7 @@ class TestCostModel(TestCase):
         Converting between different Partial types (e.g., sum -> avg) is not supported,
         so the redistribute cost should be infinite to prevent this strategy from being chosen.
         """
-        mesh_1d = DeviceMesh("cpu", torch.arange(self.world_size))
+        mesh_1d = self.build_device_mesh()
         global_tensor = torch.randn(10, 10)
         global_tensor_meta = extract_tensor_meta(global_tensor)
 
@@ -415,7 +400,9 @@ class TestCostModel(TestCase):
         self.assertEqual(cost, float("inf"))
 
     def test_redistribute_cost_with_order(self):
-        mesh_2d = DeviceMesh("cpu", torch.arange(self.world_size).reshape(2, 2))
+        mesh_2d = DeviceMesh(
+            self.device_type, torch.arange(self.world_size).reshape(2, 2)
+        )
 
         # Source: Shard on dim 0 across all three mesh dimensions
         source_placement = (Shard(0), Shard(0))
@@ -522,6 +509,62 @@ class TestReductionStrategy(TestCase):
             sharded_reduction_spec.output_spec.placements,
             (Partial("sum"), Shard(0)),
         )
+
+
+class TestEmptyChannelShardStrategy(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def setUp(self):
+        super().setUp()
+        torch.distributed.init_process_group(
+            backend="fake", rank=0, world_size=3, store=FakeStore()
+        )
+
+    def tearDown(self):
+        super().tearDown()
+        torch.distributed.destroy_process_group()
+
+    def test_pooling_and_upsampling_ops_share_one_filter(self):
+        # Every pooling, max_unpool and upsampling op with a single-dim strategy,
+        # forward and backward, checks its inputs for empty non-batch shards.
+        from torch.distributed.tensor._ops._math_ops import (
+            _pool_full_mesh_strategy_filter,
+        )
+
+        propagator = DTensor._op_dispatcher.sharding_propagator
+        ops = [
+            op
+            for op in propagator.op_single_dim_strategy_funcs
+            if op._overloadname == "default"
+            and ("pool" in op._opname or "upsample" in op._opname)
+        ]
+        self.assertIn(torch.ops.aten._adaptive_avg_pool2d.default, ops)
+        self.assertIn(torch.ops.aten.upsample_nearest2d_backward.default, ops)
+        for op in ops:
+            info = propagator.op_single_dim_strategy_funcs[op]
+            self.assertIs(
+                info.full_mesh_strategy_filter,
+                _pool_full_mesh_strategy_filter,
+                msg=str(op),
+            )
+
+    def test_adaptive_avg_pool2d_backward(self):
+        # The filter does not depend on the device: on CPU and CUDA meshes
+        # alike, the 4 channels of 3 ranks, which leave the last rank none, are
+        # gathered, even though the CUDA kernel accepts an empty grad_input.
+        op = torch.ops.aten._adaptive_avg_pool2d_backward.default
+        propagator = DTensor._op_dispatcher.sharding_propagator
+        for device_type in ("cpu", "cuda"):
+            mesh = DeviceMesh(device_type, torch.arange(3), _init_backend=False)
+            specs = []
+            for shape in [(2, 4, 2, 2), (2, 4, 8, 8)]:
+                t = torch.empty(shape, device="meta")
+                meta = TensorMeta(t.shape, t.stride(), t.dtype)
+                specs.append(DTensorSpec(mesh, (Shard(1),), tensor_meta=meta))
+            schema = OpSchema(op, tuple(specs), {})
+            out = propagator.propagate_op_sharding_non_cached(schema)
+            self.assertEqual(out.output_spec.placements, (Replicate(),))
+            self.assertTrue(out.needs_redistribute)
 
 
 # -------------Test op strategy registration-------------
@@ -787,7 +830,6 @@ instantiate_device_type_tests(
 instantiate_device_type_tests(
     TestStrategyOperation,
     globals(),
-    except_for=["cpu"],
     allow_xpu=True,
 )
 
@@ -806,25 +848,21 @@ TestStrategyHashingWithLocalTensor = create_local_tensor_test_class(
 instantiate_device_type_tests(
     DistTensorReplicateStrategyRegistrationTest,
     globals(),
-    except_for=["cpu"],
     allow_xpu=True,
 )
 instantiate_device_type_tests(
     DistTensorReplicateStrategyRegistrationTestWithLocalTensor,
     globals(),
-    except_for=["cpu"],
     allow_xpu=True,
 )
 instantiate_device_type_tests(
     TestStrategyHashing,
     globals(),
-    except_for=["cpu"],
     allow_xpu=True,
 )
 instantiate_device_type_tests(
     TestStrategyHashingWithLocalTensor,
     globals(),
-    except_for=["cpu"],
     allow_xpu=True,
 )
 
@@ -1065,7 +1103,7 @@ class TestOpSchemaMetaProperties(TestCase):
         bool_meta = TensorMeta(
             shape=torch.Size([8, 4]), stride=(4, 1), dtype=torch.bool
         )
-        # aten reductions read dim=[] as every dim; any/all and prims as no dim.
+        # ATen and prims.sum/var read dim=[] as every dim; any/all keep every dim.
         cases = [
             (
                 linear_reduction_single_dim_strategy,
@@ -1077,7 +1115,13 @@ class TestOpSchemaMetaProperties(TestCase):
                 linear_reduction_single_dim_strategy,
                 torch.ops.prims.sum.default,
                 (meta, []),
-                [[0, 0], [1, 1], [Partial("sum")] * 2],
+                [[Partial("sum"), 0], [Partial("sum"), 1], [Partial("sum")] * 2],
+            ),
+            (
+                linear_reduction_single_dim_strategy,
+                torch.ops.prims.prod.default,
+                (meta, []),
+                [[0, 0], [1, 1], [Partial("product")] * 2],
             ),
             (
                 std_var_single_dim_strategy,
@@ -1089,7 +1133,7 @@ class TestOpSchemaMetaProperties(TestCase):
                 std_var_single_dim_strategy,
                 torch.ops.prims.var.default,
                 (meta, [], 1.0),
-                [[0, 0], [1, 1]],
+                [],
             ),
             (
                 bool_reduction_single_dim_strategy,
@@ -1698,6 +1742,41 @@ class TestOpSchemaMetaProperties(TestCase):
         )
         shard_dims = {s[0].dim for s in strategies if hasattr(s[0], "dim")}
         self.assertNotIn(1, shard_dims, "Should not shard on padded dim")
+
+    def test_fft_single_dim_strategy_partials(self):
+        """The DFT is linear, so only Partial("sum"/"avg") pass through FFTs.
+
+        roll and flip, which share the same helpers, only move elements and
+        keep all four reductions.
+        """
+        from torch.distributed.tensor._ops._tensor_ops import (
+            fft_single_dim_strategy,
+            flip_single_dim_strategy,
+            roll_single_dim_strategy,
+        )
+
+        aten = torch.ops.aten
+        shape, stride = torch.Size([8, 4]), (4, 1)
+        real = TensorMeta(shape, stride, torch.float32)
+        cplx = TensorMeta(shape, stride, torch.complex64)
+
+        def partial_rows(strategies):
+            return {tuple(s) for s in strategies if isinstance(s[0], Partial)}
+
+        linear = {(Partial(r), Partial(r)) for r in ("sum", "avg")}
+        for op, args in [
+            (aten._fft_r2c.default, (real, [1], 0, True)),
+            (aten._fft_c2c.default, (cplx, [1], 0, True)),
+            (aten._fft_c2r.default, (cplx, [1], 0, 6)),
+        ]:
+            strategies = fft_single_dim_strategy(op, args, {})
+            self.assertEqual(partial_rows(strategies), linear)
+
+        every = {(Partial(r), Partial(r)) for r in ("sum", "avg", "max", "min")}
+        roll = roll_single_dim_strategy(aten.roll.default, (real, [1], [1]), {})
+        flip = flip_single_dim_strategy(aten.flip.default, (real, [1]), {})
+        self.assertEqual(partial_rows(roll), every)
+        self.assertEqual(partial_rows(flip), every)
 
 
 class TestOpSpecMesh(TestCase):

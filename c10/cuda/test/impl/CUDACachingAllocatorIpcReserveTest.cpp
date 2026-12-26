@@ -49,12 +49,12 @@ TEST(ExpandableSegmentIpcReserveTest, ImportReservesOnlyWhatWasShared) {
   auto block = c10::cuda::CUDACachingAllocator::get()->allocate(
       kSharedSegments * segment_size);
   const auto shareable =
-      c10::cuda::CUDACachingAllocator::shareIpcHandle(block.get());
+      c10::getDeviceAllocator(c10::kCUDA)->getShareIpcHandle(block.get());
 
   const size_t before =
       c10::cuda::CUDACachingAllocator::getExpandableSegmentsReservedBytes();
   const auto imported =
-      c10::cuda::CUDACachingAllocator::getIpcDevPtr(shareable.handle);
+      c10::getDeviceAllocator(c10::kCUDA)->getIpcDevPtr(shareable.handle);
   ASSERT_NE(imported, nullptr);
   const size_t reserved =
       c10::cuda::CUDACachingAllocator::getExpandableSegmentsReservedBytes() -
