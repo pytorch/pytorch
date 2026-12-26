@@ -7201,6 +7201,16 @@
       ]
     }
   ],
+  "GB0417": [
+    {
+      "Gb_type": "torch.scan: unbacked symbol escapes combine_fn output",
+      "Context": "str(leaked)",
+      "Explanation": "Unbacked symints {leaked} created inside scan combine_fn cannot escape into carry or output metadata.",
+      "Hints": [
+        "Your code may result in an error when running in eager. Please double check that your code doesn't contain a similar error when actually running eager/uncompiled. You can do this by removing the `torch.compile` call, or by using `torch.compiler.set_stance(\"force_eager\")`. "
+      ]
+    }
+  ],
   "GB0360": [
     {
       "Gb_type": "torch.fx.experimental.symbolic_shapes.guard_scalar branch not supported",

@@ -11565,6 +11565,16 @@ def forward(self, L_init_ : torch.Tensor, L_xs_ : torch.Tensor, L_add_closure_0_
         self.assertEqual(eager_out, exp_out)
         self.assertEqual(compiled_out, exp_out)
 
+    def test_scan_shared_init(self):
+        class M(torch.nn.Module):
+            def forward(self, x, xs):
+                def body(c, y):
+                    return (c[0] + x * y, c[1] * y), c[0] - c[1]
+
+                return scan(body, (x, x), xs)
+
+        self._check_export(M(), (torch.randn(3), torch.randn(10)))
+
     @torch._functorch.config.patch(fake_tensor_propagate_real_tensors=True)
     def test_scan_in_vmap_output_drops_traced_step(self):
         # Tracing runs the combine function for one step. Inside vmap, the

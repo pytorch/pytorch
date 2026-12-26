@@ -3264,8 +3264,13 @@ class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        from torch._higher_order_ops.scan import _extract_carry_and_out
+        from torch._higher_order_ops.scan import (
+            _extract_carry_and_out,
+            _fresh_unbacked_symbols_since,
+            _maybe_bump_epoch_for_leaked_memos,
+        )
         from torch._higher_order_ops.utils import first_slice_copy
+        from torch.fx.experimental.proxy_tensor import _unwrap_functorch
 
         self.supports_input_mutation = not torch.is_grad_enabled()
 
@@ -3372,6 +3377,8 @@ class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
         _check_all_tensorvariable(xs_vars)
         _check_all_tensorvariable(additional_inputs_vars)
 
+        from torch._subclasses.fake_tensor import maybe_clear_fake_constant
+
         with discard_graph_changes(tx):
             sub_args_init = [
                 ini.call_method(tx, "clone", args=[], kwargs={}) for ini in init_vars
@@ -3379,6 +3386,12 @@ class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
             # The sub_args_inp is a slice of original input, e.g. if input.size is (3, 4), and scan dim=0
             # the sub_args_inp shape will be (4, ).
             sub_args_inp = [_make_inlined(tx, first_slice_copy)(inp) for inp in xs_vars]
+            # See NOTE [unspecialize constant tensor carry]: init and xs slices
+            # vary across scan iterations, so clear fake constants before tracing.
+            for sub_arg in (*sub_args_init, *sub_args_inp):
+                val = sub_arg.as_proxy().node.meta["example_value"]
+                if isinstance(val, torch.Tensor):
+                    maybe_clear_fake_constant(_unwrap_functorch(val))
             sub_args_additional_inputs = [
                 t.call_method(tx, "clone", args=[], kwargs={})
                 for t in additional_inputs_vars
@@ -3387,6 +3400,9 @@ class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
         sub_args = sub_args_init + sub_args_inp + sub_args_additional_inputs
         if self._HOP_NAME is None:
             raise AssertionError("_HOP_NAME must be set")
+        if tx.fake_mode is None:
+            raise AssertionError("tx.fake_mode must not be None")
+        before_len = len(tx.output.shape_env.name_to_symbol)
         (
             (combine_result, _combine_spec),
             combine_graph,
@@ -3402,6 +3418,12 @@ class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
             supports_input_mutation=self.supports_input_mutation,
             supports_aliasing=self.supports_aliasing,
             supports_input_input_aliasing=True,
+        )
+        fresh_symbols = _fresh_unbacked_symbols_since(tx.output.shape_env, before_len)
+        _maybe_bump_epoch_for_leaked_memos(
+            tx.fake_mode,
+            [p.node.meta.get("example_value") for p in combine_lifted_freevars],
+            fresh_symbols,
         )
 
         combine_mutated_inputs = set(
@@ -3466,6 +3488,40 @@ class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
             "carry",
             include_contiguity=False,
         )
+
+        if fresh_symbols:
+            from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+
+            escaping_targets: list[Any] = []
+            for v in carry_vars:
+                if isinstance(v, SymNodeVariable):
+                    escaping_targets.append(v.sym_num)
+                elif v.is_tensor():
+                    val = v.as_proxy().node.meta.get("example_value")
+                    escaping_targets.append(
+                        _unwrap_functorch(val) if isinstance(val, torch.Tensor) else val
+                    )
+            for v in out_vars:
+                if isinstance(v, SymNodeVariable):
+                    escaping_targets.append(v.sym_num)
+                elif v.is_tensor():
+                    val = v.as_proxy().node.meta.get("example_value")
+                    if isinstance(val, torch.Tensor):
+                        escaping_targets.append(_unwrap_functorch(val).size())
+            if leaked := sorted(
+                free_unbacked_symbols(escaping_targets) & fresh_symbols, key=str
+            ):
+                unimplemented(
+                    gb_type="torch.scan: unbacked symbol escapes combine_fn output",
+                    context=str(leaked),
+                    explanation=(
+                        f"Unbacked symints {leaked} created inside "
+                        "scan combine_fn cannot escape into carry or output metadata."
+                    ),
+                    hints=[
+                        *graph_break_hints.USER_ERROR,
+                    ],
+                )
 
         xs_proxy = xs.as_proxy()
         init_proxy = init.as_proxy()
