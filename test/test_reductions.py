@@ -1513,6 +1513,56 @@ class TestReductionsDevice(TestCase):
         torch.sum(x, (2, 1), out=res2)
         self.assertEqual(res1, res2)
 
+    @onlyNativeDeviceTypes
+    def test_reduction_out_overlaps_input(self, device):
+        # https://github.com/pytorch/pytorch/issues/205616
+        def check(op, x, out, **kwargs):
+            expected = x.clone()
+            with self.assertRaisesRegex(RuntimeError, "unsupported operation: some elements of the input tensor"):
+                op(x, out=out, **kwargs)
+            self.assertEqual(x, expected)
+
+        ops = [torch.amax, torch.amin, torch.mean, torch.nanmean, torch.nansum, torch.sum, torch.prod, torch.linalg.vector_norm]
+        # std.correction_out and var.correction_out have no MPS kernel
+        if torch.device(device).type != "mps":
+            ops += [torch.std, torch.var]
+        for op in ops:
+            with self.subTest(op=op.__name__):
+                x = torch.tensor(3.0, device=device)
+                check(op, x, x, dim=0)
+                check(op, x, x.view_as(x), dim=0)
+                x = torch.tensor([[3.0], [5.0]], device=device)
+                check(op, x, x, dim=1, keepdim=True)
+                x = torch.arange(1.0, 25.0, device=device).view(8, 3)
+                check(op, x, x[0], dim=0)
+                # out would have to be resized, which would clobber the input
+                check(op, x, x, dim=0)
+
+        x = torch.arange(24, device=device).view(8, 3)
+        for op in (torch.sum, torch.prod, torch.argmax, torch.argmin):
+            with self.subTest(op=op.__name__):
+                check(op, x, x[0], dim=0)
+                check(op, x, x, dim=0)
+        idx = torch.empty(3, dtype=torch.long, device=device)
+        for op in (torch.max, torch.min):
+            with self.subTest(op=op.__name__):
+                check(op, x, (x[0], idx), dim=0)
+                check(op, x, (idx, x[0]), dim=0)
+        check(torch.aminmax, x, (x[0], idx), dim=0)
+        check(torch.aminmax, x, (idx, x[0]), dim=0)
+
+        x = torch.arange(24, device=device).view(8, 3) % 2 == 0
+        for op in (torch.all, torch.any):
+            with self.subTest(op=op.__name__):
+                check(op, x, x[0], dim=0)
+                check(op, x, x, dim=0)
+
+        # Disjoint views of one storage do not overlap and stay allowed.
+        buf = torch.arange(24.0, device=device).view(4, 6)
+        x = buf[:, 0::2]
+        expected = x.clone().sum(0)
+        self.assertEqual(torch.sum(x, 0, out=buf[0, 1::2]), expected)
+
     @onlyAccelerator
     @skipIfMPS
     @dtypes(torch.float16, torch.float32)
