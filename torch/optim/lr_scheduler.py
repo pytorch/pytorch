@@ -2177,6 +2177,10 @@ class CosineAnnealingWarmRestarts(LRScheduler):
         self.T_mult = T_mult
         self.eta_min = eta_min
         self.T_cur = last_epoch
+        # Restore the current cycle before the initial step advances it.
+        while self.T_mult > 1 and self.T_cur >= self.T_i:
+            self.T_cur -= self.T_i
+            self.T_i *= self.T_mult
         super().__init__(optimizer, last_epoch)
 
     @override
