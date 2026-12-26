@@ -2,6 +2,8 @@
 
 import copy
 import functools
+import operator
+import random
 import sys
 import warnings
 from typing import Any, TYPE_CHECKING
@@ -1861,9 +1863,8 @@ class TestRegionalOutputCode(torch._inductor.test_case.TestCase):
 class RegionalInductorPartitionTests(torch._inductor.test_case.TestCase):
     """Tests for _RegionScooper partitioning behavior.
 
-    Uses CapabilityBasedPartitioner per region ID. Nodes with the same region ID
-    are merged as aggressively as possible (only cycles prevent merging). Nodes
-    with different region IDs are never merged.
+    Nodes with the same region ID are merged greedily while avoiding dependency
+    cycles. Nodes with different region IDs are never merged.
     """
 
     def _make_tag_node(self, g, inp, scalar, tagged):
@@ -2003,6 +2004,78 @@ class RegionalInductorPartitionTests(torch._inductor.test_case.TestCase):
         g.output(tagged_c)
         gm = torch.fx.GraphModule(torch.nn.Module(), g)
         self.assertEqual(self._scoop_and_count(gm), 1)
+
+    def test_cross_region_cycle_not_formed(self):
+        """Region 0 nodes a0, a1 and region 1 nodes b0, b1 are pairwise independent,
+        but fusing [a0, a1] and [b0, b1] would form a cycle: a0 -> b0, b1 -> a1.
+        """
+        g = torch.fx.Graph()
+        x = g.placeholder("x")
+        a0 = self._make_tag_node(g, x, 2.0, tagged=True)
+        b1 = self._make_tag_node(g, x, 3.0, tagged=True)
+        b0 = self._make_tag_node(g, a0, 4.0, tagged=True)
+        a1 = self._make_tag_node(g, b1, 5.0, tagged=True)
+        for node, region in ((a0, 0), (a1, 0), (b0, 1), (b1, 1)):
+            node.meta["custom"] = {"compile_with_inductor": {"inductor_region": region}}
+        g.output((b0, a1))
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        self.assertEqual(self._scoop_and_count(gm), 3)
+
+    def test_unrelated_same_region_nodes_merged(self):
+        """u and v (region 0) merge: no path joins them, though v feeds a chain of
+        other regions (v -> e (region 1) -> f (region 2)).
+        """
+        g = torch.fx.Graph()
+        x = g.placeholder("x")
+        u = self._make_tag_node(g, x, 2.0, tagged=True)
+        v = self._make_tag_node(g, x, 3.0, tagged=True)
+        e = self._make_tag_node(g, v, 4.0, tagged=True)
+        f = self._make_tag_node(g, e, 5.0, tagged=True)
+        for node, region in ((u, 0), (v, 0), (e, 1), (f, 2)):
+            node.meta["custom"] = {"compile_with_inductor": {"inductor_region": region}}
+        g.output((u, f))
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        self.assertEqual(self._scoop_and_count(gm), 3)
+
+    def test_getitems_join_producer_partition(self):
+        """Unmarked getitems of a marked multi-output node join its partition."""
+        from torch.fx.passes.regional_inductor import _RegionScooper
+
+        g = torch.fx.Graph()
+        x = g.placeholder("x")
+        split = g.call_function(torch.ops.aten.split.Tensor, (x, 5))
+        split.meta["custom"] = {"compile_with_inductor": True}
+        first = g.call_function(operator.getitem, (split, 0))
+        second = g.call_function(operator.getitem, (split, 1))
+        g.output(g.call_function(torch.ops.aten.add.Tensor, (first, second)))
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        with torch.fx.traceback.preserve_node_meta(enable=False):
+            gm = _RegionScooper.scoop_regions(gm)
+        submod = gm.get_submodule("__marked_inductor_submod0")
+        self.assertEqual(
+            [n.target for n in submod.graph.nodes if n.op == "call_function"],
+            [torch.ops.aten.split.Tensor, operator.getitem, operator.getitem],
+        )
+
+    def test_random_graphs_fuse_without_cycles(self):
+        """fuse_by_partitions raises on any cyclic partition, so scooping must never raise."""
+        rng = random.Random(0)
+        for case in range(300):
+            g = torch.fx.Graph()
+            pool = [g.placeholder("x")]
+            for _ in range(rng.randint(4, 40)):
+                inputs = tuple(
+                    pool[rng.randrange(max(0, len(pool) - 8), len(pool))]
+                    for _ in range(2)
+                )
+                node = g.call_function(torch.ops.aten.add.Tensor, inputs)
+                if rng.random() < 0.7:
+                    region = {"inductor_region": rng.randrange(3)}
+                    node.meta["custom"] = {"compile_with_inductor": region}
+                pool.append(node)
+            g.output(tuple(pool[-3:]))
+            with self.subTest(case=case):
+                self._scoop_and_count(torch.fx.GraphModule(torch.nn.Module(), g))
 
 
 if __name__ == "__main__":
