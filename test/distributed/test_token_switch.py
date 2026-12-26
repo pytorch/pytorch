@@ -5,6 +5,7 @@ import copy
 import gc
 import importlib.util
 import logging
+import os
 import subprocess
 import sys
 import unittest
@@ -1953,9 +1954,154 @@ class TestRoutingUpdate(TestCase):
         self.assertNotEqual(nccl_routing, updated)
         self.assertIsInstance(hash(nccl_routing), int)
 
+    def test_quantized_ops_normalize_and_validate_inputs(self):
+        native = Mock()
+        seen = []
+        native._nccl_ep_dispatch_quantized.side_effect = (
+            lambda h, tok, sc, wt, *out: seen.extend([tok, wt])
+        )
+        native._nccl_ep_combine_quantized.side_effect = lambda h, tok, out: seen.append(
+            tok
+        )
+        native._nccl_ep_dispatch_backward_quantized.side_effect = (
+            lambda h, tok, sc, *out: seen.append(tok)
+        )
+        native._nccl_ep_combine_backward_quantized.side_effect = (
+            lambda h, tok, wt, *out: seen.extend([tok, wt])
+        )
+        with patch(
+            "torch.distributed._token_switch._import_nccl_ep", return_value=native
+        ):
+            switch = TokenSwitchNCCL(Mock(), 2, 4, 8, 1024)
+            routing = switch.create_routing(
+                torch.zeros(4, 2, dtype=torch.int64), layout="flat"
+            )
+            em_r = switch.create_routing(
+                torch.zeros(4, 2, dtype=torch.int64), layout="expert_major"
+            )
+            nc_fp8 = (
+                torch.arange(4 * 512, dtype=torch.uint8)
+                .view(512, 4)
+                .t()
+                .view(torch.float8_e4m3fn)
+            )
+            nc_bf16 = torch.arange(4 * 512, dtype=torch.bfloat16).view(512, 4).t()
+            nc_wt = torch.arange(8, dtype=torch.float32).view(2, 4).t()
+            nc_slot_wt = torch.arange(8, dtype=torch.float32)[::2]
+            scales = torch.ones(4, 16, dtype=torch.uint8)
+            switch.dispatch_quantized(routing, nc_fp8, scales, nc_wt, 8)
+            switch.combine_quantized(em_r, nc_bf16)
+            switch.dispatch_backward_quantized(routing, nc_fp8, scales, 8)
+            switch.combine_backward_quantized(em_r, nc_bf16, nc_slot_wt)
+            for tensor, exp in zip(
+                seen, [nc_fp8, nc_wt, nc_bf16, nc_fp8, nc_bf16, nc_slot_wt], strict=True
+            ):
+                self.assertTrue(tensor.is_contiguous())
+                self.assertEqual(tensor, exp, rtol=0, atol=0)
+
+            tokens = torch.zeros(4, 512, dtype=torch.float8_e4m3fn)
+            weights = torch.ones(4, 2, dtype=torch.float32)
+            ok_bf16 = torch.zeros(8, 512, dtype=torch.bfloat16)
+            dq, dbq = switch.dispatch_quantized, switch.dispatch_backward_quantized
+            cq, cbq = switch.combine_quantized, switch.combine_backward_quantized
+
+            def z(*s, d=torch.uint8):
+                return torch.zeros(*s, dtype=d)
+
+            f8, bf, f32 = torch.float8_e4m3fn, torch.bfloat16, torch.float32
+            nc_sc = z(16, 4).t()
+            invalid = [
+                (
+                    "max_recv_tokens_per_rank",
+                    lambda: dq(routing, tokens, scales, weights, 4),
+                ),
+                ("max_recv_tokens_per_rank", lambda: dbq(routing, tokens, scales, 4)),
+                (
+                    "tokens must be 2D",
+                    lambda: dq(routing, z(4, d=f8), scales, weights, 8),
+                ),
+                ("scales must be 2D", lambda: dq(routing, tokens, z(4), weights, 8)),
+                (
+                    "one row per token row",
+                    lambda: dq(routing, tokens, z(3, 16), weights, 8),
+                ),
+                (
+                    r"\.view\(torch\.uint8\)",
+                    lambda: dq(
+                        routing, tokens, z(4, 16, d=torch.float8_e8m0fnu), weights, 8
+                    ),
+                ),
+                (
+                    "unsupported scale dtype",
+                    lambda: dq(routing, tokens, z(4, 16, d=torch.bool), weights, 8),
+                ),
+                (
+                    "scales must be contiguous",
+                    lambda: dq(routing, tokens, nc_sc, weights, 8),
+                ),
+                ("scales must be contiguous", lambda: dbq(routing, tokens, nc_sc, 8)),
+                (
+                    "positive multiple of 16 bytes",
+                    lambda: dq(routing, tokens, z(4, 8), weights, 8),
+                ),
+                ("2D BF16 tokens", lambda: cq(routing, z(8, 512, d=torch.float16))),
+                ("2D BF16 tokens", lambda: cq(routing, z(512, d=bf))),
+                ("positive multiple of 512", lambda: cq(routing, z(8, 256, d=bf))),
+                ("positive multiple of 512", lambda: cq(routing, z(8, 0, d=bf))),
+                (
+                    "1056 bytes, above max_token_bytes",
+                    lambda: cq(routing, z(8, 1024, d=bf)),
+                ),
+                (
+                    "1056 bytes, above max_token_bytes",
+                    lambda: cbq(routing, z(8, 1024, d=bf), z(8, 2, d=f32)),
+                ),
+                ("float32", lambda: cbq(em_r, ok_bf16, z(8, d=bf))),
+                ("expert_major routing", lambda: cbq(routing, ok_bf16, z(8, 2, d=f32))),
+                (r"1D \[slots\]", lambda: cbq(em_r, ok_bf16, z(8, 2, d=f32))),
+                (r"1D \[slots\]", lambda: cbq(em_r, ok_bf16, z(7, d=f32))),
+            ]
+            seen.clear()
+            for regex, fn in invalid:
+                with self.assertRaisesRegex(ValueError, regex):
+                    fn()
+            self.assertEqual(seen, [])
+
 
 def _source_rows(rank):
     return torch.arange(16, device="cuda") + 16 * rank + 1
+
+
+def _quantized_rows(rank, variant=0):
+    # Vary exact FP8 values (including negative signs) across columns and
+    # distinct E8M0 exponents across all 16 scale blocks per row. Every block
+    # spans magnitudes 1..7 so MXFP8 combine roundtrips bit-exactly in BF16.
+    row = torch.arange(16, device="cuda")[:, None]
+    col = torch.arange(512, device="cuda")[None, :]
+    in_block = col % 32
+    mag = ((row + in_block + variant) % 7 + 1).float()
+    sign = torch.where(((row + col + variant) % 2) == 0, 1.0, -1.0)
+    payload = (sign * mag).to(torch.float8_e4m3fn)
+    block = torch.arange(16, device="cuda")[None, :]
+    scales = (127 + ((rank * 4 + row // 4 + block + variant * 3) % 16) - 8).to(
+        torch.uint8
+    )
+    # Encode a unique (rank, row, variant) fingerprint into column 0 and block 0.
+    scales = scales.clone()
+    scales[:, 0] = (120 + (rank * 2 + variant) * 2 + (row[:, 0] // 8)).to(torch.uint8)
+    payload = payload.clone()
+    payload[:, 0] = ((row[:, 0] % 7) + 1).float().to(torch.float8_e4m3fn)
+    return payload.contiguous(), scales.contiguous()
+
+
+def _sorted_quantized_rows(payload, scales):
+    p = payload.view(torch.uint8)
+    active = (scales.int().sum(dim=1) + p.int().sum(dim=1)) != 0
+    p, scales = p[active], scales[active]
+    key = scales[:, 0].to(torch.int64) * 256 + p[:, 0].to(torch.int64)
+    key = key * 256 + scales[:, 7].to(torch.int64)
+    key = key * 256 + p[:, 33].to(torch.int64)
+    return torch.cat((p, scales), dim=1)[key.argsort()]
 
 
 @requires_nccl_ep()
@@ -1966,12 +2112,27 @@ class TokenSwitchRoutingTest(MultiProcContinuousTest):
     def backend_str(cls, device):
         return "nccl"
 
-    def _switch(self, max_token_bytes=128, max_recv_tokens_per_rank=None, **kwargs):
+    @classmethod
+    def _init_pg(cls, rank, world_size, rdvz_file):
+        if symm_mem.get_backend(torch.device("cuda", rank)) != "NCCL":
+            symm_mem.set_backend("NCCL")
+        super()._init_pg(rank, world_size, rdvz_file)
+
+    def _switch(
+        self,
+        max_token_bytes=128,
+        max_recv_tokens_per_rank=None,
+        *,
+        group=None,
+        **kwargs,
+    ):
         torch.cuda.set_device(self.rank)
         if max_recv_tokens_per_rank is None:
             max_recv_tokens_per_rank = self.world_size * 16
+        if group is None:
+            group = dist.distributed_c10d._get_default_group()
         switch = TokenSwitchNCCL(
-            dist.distributed_c10d._get_default_group(),
+            group,
             self.world_size * NCCL_EXPERTS_PER_RANK,
             16,
             max_recv_tokens_per_rank,
@@ -2156,6 +2317,308 @@ class TokenSwitchRoutingTest(MultiProcContinuousTest):
             torch._dynamo.reset()
             gc.collect()
             switch.close()
+
+    @skip_if_lt_x_gpu(2)
+    def test_quantized_fullgraph_changing_routes(self):
+        torch._dynamo.reset()
+        device = torch.device("cuda", self.rank)
+        torch.cuda.set_device(device)
+        options = dist.ProcessGroupNCCL2.Options()
+        options.config.blocking = 1
+        group = dist.new_group(backend="nccl2", pg_options=options, device_id=device)
+        capacity = ((self.world_size * 16 + 31) // 32) * 32
+        # The explicit SDK flow must override the environment's incompatible flow.
+        with patch.dict(os.environ, {"NCCL_EP_HT_PULL_PUSH": "1"}):
+            switch = self._switch(
+                1024,
+                max_recv_tokens_per_rank=capacity,
+                group=group,
+                ht_flow="push_pull",
+            )
+        # Run these before the switch cleanup, including after a failed assertion.
+        self.addCleanup(gc.collect)
+        self.addCleanup(torch._dynamo.reset)
+        ids, counts, routing = self._routing(
+            switch, torch.int32, layout="expert_major", alignment=32
+        )
+        payload, scales = _quantized_rows(self.rank, variant=0)
+        bwd_payload, bwd_scales = _quantized_rows(self.rank, variant=1)
+        if self.rank == 0:
+            # Rank-local symmetric allocation must not trigger rendezvous.
+            scales = symm_mem.empty(
+                *scales.shape, dtype=scales.dtype, device=device
+            ).copy_(scales)
+            bwd_scales = symm_mem.empty(
+                *bwd_scales.shape, dtype=bwd_scales.dtype, device=device
+            ).copy_(bwd_scales)
+            payload = symm_mem.empty(
+                *payload.shape, dtype=payload.dtype, device=device
+            ).copy_(payload)
+            bwd_payload = symm_mem.empty(
+                *bwd_payload.shape, dtype=bwd_payload.dtype, device=device
+            ).copy_(bwd_payload)
+        weights = torch.arange(16, device="cuda", dtype=torch.float32).reshape(16, 1)
+        weights = weights / 1000 + self.rank / 17
+
+        def decode(data, scale):
+            factors = torch.exp2(scale.float() - 127).repeat_interleave(32, dim=1)
+            return (data.float() * factors).bfloat16()
+
+        expected_fwd = decode(payload, scales)
+        expected_bwd = decode(bwd_payload, bwd_scales)
+        expected_score_grads = weights * 2 + 0.25
+
+        # Verify MXFP8 combine and combine_backward overwrite every source
+        # token row and score-grad slot (including -1 routes) even when
+        # new_empty returns NaN-poisoned storage.
+        orig_new_empty = torch.Tensor.new_empty
+
+        def nan_new_empty(tensor, *shape, **kwargs):
+            out = orig_new_empty(tensor, *shape, **kwargs)
+            if out.is_floating_point():
+                out.fill_(float("nan"))
+            return out
+
+        def check_poisoned_outputs(routing, weights):
+            with patch.object(torch.Tensor, "new_empty", nan_new_empty):
+                received, scores, _, received_scales = switch.dispatch_quantized(
+                    routing, payload, scales, weights, capacity
+                )
+                decoded = decode(received, received_scales)
+                if self.rank == 0:
+                    decoded = symm_mem.empty(
+                        *decoded.shape, dtype=decoded.dtype, device=device
+                    ).copy_(decoded)
+                combined = switch.combine_quantized(routing, decoded)
+                token_grads, score_grads = switch.combine_backward_quantized(
+                    routing, decoded, scores * 2 + 0.25
+                )
+            unrouted = routing.topk_idx == -1
+            expected_tokens = expected_fwd.masked_fill(unrouted.all(1, keepdim=True), 0)
+            expected_scores = (weights * 2 + 0.25).masked_fill(unrouted, 0)
+            self.assertEqual(combined, expected_tokens, rtol=0, atol=0)
+            self.assertEqual(token_grads, expected_tokens, rtol=0, atol=0)
+            self.assertEqual(score_grads, expected_scores, rtol=0, atol=0)
+
+        nan_ids = ids.clone()
+        nan_ids[0, 0] = -1
+        routing = switch.update_routing(routing, nan_ids, counts)
+        check_poisoned_outputs(routing, weights)
+
+        # Leave one row unrouted and alternate the valid top-k slot on
+        # the other rows so both zeroing and slot order are observable.
+        partial_ids = ids.new_full((16, 2), -1)
+        remote_expert = (self.rank + 1) % self.world_size * NCCL_EXPERTS_PER_RANK
+        partial_ids[1::2, 0] = remote_expert
+        partial_ids[2::2, 1] = remote_expert
+        partial_routing = switch.create_routing(
+            partial_ids, torch.empty_like(counts), layout="expert_major", alignment=32
+        )
+        check_poisoned_outputs(
+            partial_routing, torch.cat((weights, weights + 0.125), 1)
+        )
+
+        def protocol(payload, scales, bwd_payload, bwd_scales, weights, ids):
+            updated = switch.update_routing(routing, ids, counts)
+            received, scores, _, received_scales = switch.dispatch_quantized(
+                updated, payload, scales, weights, capacity
+            )
+            decoded = decode(received, received_scales)
+            combined = switch.combine_quantized(updated, decoded)
+            grad_data, grad_scales = switch.dispatch_backward_quantized(
+                updated, bwd_payload, bwd_scales, capacity
+            )
+            grad_scores = scores * 2 + 0.25
+            token_grads, score_grads = switch.combine_backward_quantized(
+                updated, decode(grad_data, grad_scales), grad_scores
+            )
+            return (
+                combined,
+                token_grads,
+                score_grads,
+                decoded,
+                received,
+                received_scales,
+                grad_data,
+                grad_scales,
+            )
+
+        compiled = torch.compile(protocol, fullgraph=True)
+        self._warmup(
+            lambda: compiled(payload, scales, bwd_payload, bwd_scales, weights, ids)
+        )
+        graph = torch.cuda.CUDAGraph()
+        self.addCleanup(graph.reset)
+        with torch.cuda.graph(graph):
+            outputs = compiled(payload, scales, bwd_payload, bwd_scales, weights, ids)
+        for phase in range(self.world_size + 2):
+            ids.fill_(self._phase_destination(phase) * NCCL_EXPERTS_PER_RANK)
+            outputs[0].zero_()
+            outputs[1].zero_()
+            outputs[2].zero_()
+            graph.replay()
+            (
+                combined,
+                token_grads,
+                score_grads,
+                decoded,
+                received,
+                received_scales,
+                grad_data,
+                grad_scales,
+            ) = outputs
+            self.assertEqual(combined, expected_fwd, rtol=0, atol=0)
+            self.assertEqual(token_grads, expected_bwd, rtol=0, atol=0)
+            self.assertEqual(score_grads, expected_score_grads, rtol=0, atol=0)
+            sources = self._phase_sources(phase)
+            empty = scales.new_empty(0, payload.shape[1] + scales.shape[1])
+            fwd_rows = [
+                _sorted_quantized_rows(*_quantized_rows(source, variant=0))
+                for source in sources
+            ]
+            bwd_rows = [
+                _sorted_quantized_rows(*_quantized_rows(source, variant=1))
+                for source in sources
+            ]
+            self.assertEqual(
+                _sorted_quantized_rows(received, received_scales),
+                torch.cat([empty, *fwd_rows]),
+            )
+            self.assertEqual(
+                _sorted_quantized_rows(grad_data, grad_scales),
+                torch.cat([empty, *bwd_rows]),
+            )
+            self.assertEqual(
+                decoded.double().sum(),
+                sum(
+                    (
+                        decode(*_quantized_rows(source, variant=0)).double().sum()
+                        for source in sources
+                    ),
+                    torch.zeros((), dtype=torch.float64, device="cuda"),
+                ),
+                rtol=0,
+                atol=0,
+            )
+        graph.reset()
+        del graph, outputs, protocol, partial_routing
+        routing = compiled = None
+        torch._dynamo.reset()
+        gc.collect()
+        switch.close()
+        # As in the worker harness, destroy the process group only on success.
+        dist.destroy_process_group(group)
+
+    @skip_if_lt_x_gpu(2)
+    def test_quantized_cpp_rejects_oversized_and_unaligned_rows(self):
+        switch = self._switch(1024, ht_flow="push_pull")
+        cap = self.world_size * 16
+        _, _, r = self._routing(
+            switch, torch.int64, layout="expert_major", alignment=32
+        )
+        ep, h = switch._ep, r.handle
+        f8, bf, f32 = torch.float8_e4m3fn, torch.bfloat16, torch.float32
+
+        def z(*s, d=torch.uint8):
+            return torch.zeros(*s, device="cuda", dtype=d)
+
+        tok, out, sc = z(16, 512, d=f8), z(cap, 512, d=f8), z(16, 16)
+        wt, owt = torch.ones(16, 1, device="cuda", dtype=f32), z(cap, d=f32)
+        wtok, wout, wsc, wosc = (
+            z(16, 1024, d=f8),
+            z(cap, 1024, d=f8),
+            z(16, 32),
+            z(cap, 32),
+        )
+        exp, ocomb, owg = z(cap, 512, d=bf), z(16, 512, d=bf), z(16, 1, d=f32)
+        mis_exp = z(cap * 512 + 1, d=bf)[1:].view(cap, 512)
+        mis_out = z(16 * 512 + 1, d=bf)[1:].view(16, 512)
+        mis_sc = z(16 * 16 + 1)[1:].view(16, 16)
+        mis_osc = z(cap * 16 + 1)[1:].view(cap, 16)
+        short_gw = z(cap - 1, d=f32)
+
+        def dq(t, s, o, os_):
+            return ep._nccl_ep_dispatch_quantized(h, t, s, wt, o, os_, owt, None)
+
+        def dbq(t, s, o, os_):
+            return ep._nccl_ep_dispatch_backward_quantized(h, t, s, o, os_)
+
+        over = r"1024 \+ 32 bytes, above max_token_bytes"
+        cases = [
+            (over, lambda: switch.dispatch_quantized(r, wtok, wsc, wt, cap)),
+            (over, lambda: switch.dispatch_backward_quantized(r, wtok, wsc, cap)),
+            (over, lambda: dq(wtok, wsc, wout, wosc)),
+            (over, lambda: dbq(wtok, wsc, wout, wosc)),
+            (
+                "unsupported NCCL EP dispatch scale dtype",
+                lambda: dq(tok, z(16, 16, d=torch.bool), out, z(cap, 16, d=torch.bool)),
+            ),
+            ("matching dtype", lambda: dq(tok, sc, out, z(cap, 16, d=f8))),
+            ("matching dtype", lambda: dq(tok, sc, out, z(cap, 32))),
+            ("out_tokens rows", lambda: dq(tok, sc, out, z(cap + 1, 16))),
+            (
+                "positive multiple of 16 bytes",
+                lambda: dq(tok, z(16, 4), out, z(cap, 4)),
+            ),
+            (
+                "positive multiple of 16 bytes",
+                lambda: dbq(tok, z(16, 0), out, z(cap, 0)),
+            ),
+            (
+                "16-byte aligned",
+                lambda: switch.dispatch_quantized(r, tok, mis_sc, wt, cap),
+            ),
+            ("16-byte aligned", lambda: dq(tok, sc, out, mis_osc)),
+            ("16-byte aligned", lambda: switch.combine_quantized(r, mis_exp)),
+            ("16-byte aligned", lambda: ep._nccl_ep_combine_quantized(h, exp, mis_out)),
+            (
+                "same number of rows",
+                lambda: ep._nccl_ep_combine_backward_quantized(
+                    h, exp, short_gw, ocomb, owg
+                ),
+            ),
+            (
+                "same number of rows",
+                lambda: ep._nccl_ep_combine_backward(h, exp, short_gw, ocomb, owg),
+            ),
+        ]
+        for regex, fn in cases:
+            with self.assertRaisesRegex(ValueError, regex):
+                fn()
+
+    @skip_if_lt_x_gpu(2)
+    def test_quantized_combine_rejects_unsupported_routing(self):
+        capacity = ((self.world_size * 16 + 31) // 32) * 32
+        for layout, ht_flow, alignment in (
+            ("flat", "push_pull", 1),
+            ("expert_major", "push_pull", 32),
+            ("expert_major", "pull_push", 32),
+        ):
+            supported = (layout, ht_flow) == ("expert_major", "push_pull")
+            switch = self._switch(
+                1024, max_recv_tokens_per_rank=capacity, ht_flow=ht_flow
+            )
+            _, _, routing = self._routing(
+                switch, torch.int64, layout=layout, alignment=alignment
+            )
+            tokens = torch.ones(16, 512, device="cuda", dtype=torch.bfloat16)
+            weights = torch.ones(16, 1, device="cuda", dtype=torch.float32)
+            received, scores, _ = switch.dispatch(routing, tokens, weights, capacity)
+            if supported:
+                self.assertEqual(
+                    switch.combine_quantized(routing, received), tokens, rtol=0, atol=0
+                )
+                token_grads, score_grads = switch.combine_backward_quantized(
+                    routing, received, scores
+                )
+                self.assertEqual(token_grads, tokens, rtol=0, atol=0)
+                self.assertEqual(score_grads, weights, rtol=0, atol=0)
+            else:
+                with self.assertRaisesRegex(ValueError, "expert_major|pull_push"):
+                    switch.combine_quantized(routing, received)
+                with self.assertRaisesRegex(ValueError, "expert_major|pull_push"):
+                    switch.combine_backward_quantized(routing, received, scores)
+            self.assertEqual(switch.combine(routing, received), tokens, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
