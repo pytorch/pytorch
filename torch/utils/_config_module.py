@@ -577,12 +577,13 @@ class ConfigModule(ModuleType):
             if config.hide:
                 raise AttributeError(f"{self.__name__}.{name} does not exist")
 
-            # Issue deprecation warning on read (once per config)
-            self._warn_if_deprecated(name, config)
+            # Reads are hot, and few configs are deprecated or an alias.
+            if config.deprecated:
+                # Issue deprecation warning on read (once per config)
+                self._warn_if_deprecated(name, config)
 
-            alias_val = self._get_alias_val(config)
-            if alias_val is not _UNSET_SENTINEL:
-                return alias_val
+            if config.alias is not None:
+                return self._get_alias_val(config)
 
             if config.env_value_force is not _UNSET_SENTINEL:
                 return config.env_value_force
@@ -1182,8 +1183,10 @@ class ConfigModule(ModuleType):
 
                 warn_once(f"key {k} with value {v} is not understood by this config")
 
-    def get_config_copy(self) -> dict[str, Any]:
-        return self._get_dict()
+    def get_config_copy(self, *, readonly_values: bool = False) -> dict[str, Any]:
+        """If ``readonly_values``, reuse the values of earlier calls. The caller must
+        not modify them."""
+        return self._get_dict(readonly_values=readonly_values)
 
     def _save_user_overrides(self) -> dict[str, Any]:
         saved = {}
@@ -1200,8 +1203,13 @@ class ConfigModule(ModuleType):
         for k, v in saved.items():
             self._config[k].user_override.set(v)
 
-    def get_serializable_config_copy(self) -> dict[str, Any]:
-        return self._get_dict(ignored_keys=getattr(self, "_save_config_ignore", []))
+    def get_serializable_config_copy(
+        self, *, readonly_values: bool = False
+    ) -> dict[str, Any]:
+        return self._get_dict(
+            ignored_keys=getattr(self, "_save_config_ignore", []),
+            readonly_values=readonly_values,
+        )
 
     def patch(
         self,
@@ -1358,21 +1366,35 @@ class ConfigModule(ModuleType):
 
         """
         config = self._config
+        # A function compiled with torch.compile(dynamic=...) applies and reverts
+        # its patch on every call, and looking these up is much of the cost.
+        hash_dirty_var = self._hash_dirty_var
+        dirty_keys_var = self._get_dict_dirty_keys_var
+        dirty_keys_cap = self._GET_DICT_DIRTY_KEYS_CAP
+
+        def mark_dirty() -> None:
+            # Setting a ContextVar is slow, and this one is usually still set.
+            if not hash_dirty_var.get():
+                hash_dirty_var.set(True)
+            # The same as _mark_get_dict_dirty for every key.
+            dirty_keys = dirty_keys_var.get()
+            if dirty_keys is not None:
+                dirty_keys.update(changes)
+                if len(dirty_keys) > dirty_keys_cap:
+                    dirty_keys_var.set(None)
 
         def change() -> Callable[[], None]:
             prior = {k: config[k].user_override.get() for k in changes}
+            mark_dirty()
             for k, v in changes.items():
                 if k == "_custom_ops_profile":
                     self._enable_cpp_fake_custom_op_profiles(v)
                 config[k].user_override.set(v)
-                self._hash_dirty_var.set(True)
-                self._mark_get_dict_dirty(k)
 
             def revert() -> None:
+                mark_dirty()
                 for k, v in prior.items():
                     config[k].user_override.set(v)
-                    self._hash_dirty_var.set(True)
-                    self._mark_get_dict_dirty(k)
 
             return revert
 

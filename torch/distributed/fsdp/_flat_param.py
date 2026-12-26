@@ -4,6 +4,7 @@ import functools
 import logging
 import os
 import warnings
+import weakref
 from collections.abc import Callable, Generator, Iterator, Sequence
 from enum import auto, Enum
 from itertools import accumulate, chain
@@ -119,15 +120,65 @@ NO_RESHARD_AFTER_FORWARD_HANDLE_STRATEGIES = (
 )
 
 
-class ParamInfo(NamedTuple):
-    """Information for an original parameter."""
+def _deref_module(
+    ref: weakref.ref[nn.Module],
+    param_name: str,
+    module_name: str,
+) -> nn.Module:
+    module = ref()
+    if module is None:
+        raise RuntimeError(
+            f"FSDP: module {module_name!r} owning flattened parameter "
+            f"{param_name!r} was garbage-collected (e.g. deleted or replaced "
+            "after wrapping); modify the model before wrapping with FSDP."
+        )
+    return module
 
-    param_name: str  # unprefixed
-    module: nn.Module
-    module_name: str
+
+class ParamInfo:
+    """
+    Information for an original parameter.
+
+    ``module`` is stored as a ``weakref`` so the ``FlatParameter`` does not
+    pin the parameter-owning ``nn.Module`` alive. Otherwise the chain
+    ``FlatParameter -> ParamInfo.module -> module attribute / _parameters
+    (view of FlatParameter) -> view.grad_fn (ViewBackward) -> Edge ->
+    AccumulateGrad -> variable -> FlatParameter`` forms a Python/C++
+    cross-language cycle that ``gc.collect`` cannot break
+    (``THPCppFunction_traverse`` bails out when an autograd ``Node`` has
+    ``use_count != 1``).
+
+    Because ``module`` is a weak reference, unpickling a standalone
+    ``ParamInfo`` or ``FlatParameter`` without a strong reference to the owning
+    module in the same pickle payload yields a dead weak reference (saving
+    works, and round-tripping alongside the owning module preserves it).
+    """
+
+    __slots__ = ("param_name", "_module_ref", "module_name")
+
+    def __init__(self, param_name: str, module: nn.Module, module_name: str):
+        self.param_name = param_name
+        self._module_ref: weakref.ref[nn.Module] = weakref.ref(module)
+        self.module_name = module_name
+
+    @property
+    def module(self) -> nn.Module:
+        return _deref_module(self._module_ref, self.param_name, self.module_name)
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter((self.param_name, self.module, self.module_name))
+
+    def __reduce__(self) -> tuple[type["ParamInfo"], tuple[str, nn.Module, str]]:
+        return (ParamInfo, (self.param_name, self.module, self.module_name))
+
+    def __repr__(self) -> str:
+        return (
+            f"ParamInfo(param_name={self.param_name!r}, "
+            f"module={self._module_ref()!r}, module_name={self.module_name!r})"
+        )
 
 
-class SharedParamInfo(NamedTuple):
+class SharedParamInfo:
     """
     Additional information for a shared parameter.
 
@@ -135,14 +186,83 @@ class SharedParamInfo(NamedTuple):
     variable to be the primary owner, determined as the first one encountered
     in the parameter walk. These are prefixed with "prim". The primary module
     and parameter do not have their own :class:`SharedParamInfo` instance.
+
+    See :class:`ParamInfo` for why ``module`` and ``prim_module`` are stored
+    as weak references.
     """
 
-    param_name: str  # unprefixed
-    module: nn.Module
-    module_name: str
-    prim_param_name: str  # unprefixed
-    prim_module: nn.Module
-    prim_module_name: str
+    __slots__ = (
+        "param_name",
+        "_module_ref",
+        "module_name",
+        "prim_param_name",
+        "_prim_module_ref",
+        "prim_module_name",
+    )
+
+    def __init__(
+        self,
+        param_name: str,
+        module: nn.Module,
+        module_name: str,
+        prim_param_name: str,
+        prim_module: nn.Module,
+        prim_module_name: str,
+    ):
+        self.param_name = param_name
+        self._module_ref: weakref.ref[nn.Module] = weakref.ref(module)
+        self.module_name = module_name
+        self.prim_param_name = prim_param_name
+        self._prim_module_ref: weakref.ref[nn.Module] = weakref.ref(prim_module)
+        self.prim_module_name = prim_module_name
+
+    @property
+    def module(self) -> nn.Module:
+        return _deref_module(self._module_ref, self.param_name, self.module_name)
+
+    @property
+    def prim_module(self) -> nn.Module:
+        return _deref_module(
+            self._prim_module_ref, self.prim_param_name, self.prim_module_name
+        )
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(
+            (
+                self.param_name,
+                self.module,
+                self.module_name,
+                self.prim_param_name,
+                self.prim_module,
+                self.prim_module_name,
+            )
+        )
+
+    def __reduce__(
+        self,
+    ) -> tuple[
+        type["SharedParamInfo"], tuple[str, nn.Module, str, str, nn.Module, str]
+    ]:
+        return (
+            SharedParamInfo,
+            (
+                self.param_name,
+                self.module,
+                self.module_name,
+                self.prim_param_name,
+                self.prim_module,
+                self.prim_module_name,
+            ),
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"SharedParamInfo(param_name={self.param_name!r}, "
+            f"module={self._module_ref()!r}, module_name={self.module_name!r}, "
+            f"prim_param_name={self.prim_param_name!r}, "
+            f"prim_module={self._prim_module_ref()!r}, "
+            f"prim_module_name={self.prim_module_name!r})"
+        )
 
 
 class _ShardParamInfo(NamedTuple):
@@ -273,8 +393,6 @@ class FlatParameter(nn.Parameter, metaclass=_FlatParameterMeta):
             shard parameter info; see :class:`_ShardParamInfo` for details.
         _shared_param_infos (Tuple[SharedParamInfo, ...]): Shared parameter
             info entries; see :class:`SharedParamInfo` for details.
-        _modules (set[nn.Module]): Modules that contain some original parameter
-            that is flattened into the flat parameter.
 
         _shard_numel_padded (int): Numel padded for this rank's sharded flat
             parameter.
@@ -340,7 +458,6 @@ class FlatParameter(nn.Parameter, metaclass=_FlatParameterMeta):
     _numels: tuple[int, ...]
     _shard_param_infos: tuple[_ShardParamInfo, ...]
     _shared_param_infos: tuple[SharedParamInfo, ...]
-    _modules: set[nn.Module]
     _shard_numel_padded: int
     _local_shard: Tensor
     _full_param_padded: Tensor
@@ -440,9 +557,6 @@ class FlatParameter(nn.Parameter, metaclass=_FlatParameterMeta):
             )
 
         self._shared_param_infos = tuple(shared_param_infos)
-        self._modules = {pi.module for pi in self._param_infos}.union(
-            {spi.module for spi in self._shared_param_infos}
-        )
         if (params is None) != (shared_params is None):
             raise AssertionError(
                 "Expected params and shared_params to both be None or both be not None"
@@ -1865,6 +1979,15 @@ class FlatParamHandle:
                 self._unsharded_flat_param_for_skipped_views = unsharded_flat_param  # type: ignore[possibly-undefined]
             else:
                 self._use_sharded_views()
+                if (
+                    in_forward  # type: ignore[possibly-undefined]
+                    and not torch.is_grad_enabled()
+                    and not self._needs_pre_backward_unshard
+                ):
+                    # No backward is pending for this handle, so drop the saved
+                    # views to avoid pinning `flat_param` via ViewBackward or
+                    # view._base.
+                    self._clear_saved_tensors()
             # For the post-forward reshard, we may try to use sharded gradient
             # views (or unsharded gradient views if a gradient was accumulated
             # in `no_sync()`), but for the post-backward reshard, we delay the
@@ -1876,14 +1999,7 @@ class FlatParamHandle:
                 # may be confusing to the user
                 and not self._skipped_use_sharded_views
             ):
-                # TODO: Change `_unpadded_unsharded_size` if we change the
-                # gradient to be computed directly with padding.
-                accumulated_grad_in_no_sync = (
-                    flat_param.grad is not None
-                    and self.uses_sharded_strategy
-                    and flat_param.grad.shape == flat_param._unpadded_unsharded_size
-                )
-                if accumulated_grad_in_no_sync:
+                if self._has_accumulated_grad_in_no_sync:
                     self._use_unsharded_grad_views()
                 else:
                     self._use_sharded_grad_views()
@@ -2062,7 +2178,8 @@ class FlatParamHandle:
         Unflatten the unsharded flat parameter's gradient.
 
         The original parameter variables' gradients are set to be views into
-        the unsharded flat parameter's gradient.
+        the unsharded flat parameter's gradient, except parameters with
+        ``requires_grad=False``, whose gradients are set to ``None``.
         """
         # Expects the gradient to be in `flat_param.grad`
         if self.flat_param.grad is None:
@@ -2079,6 +2196,9 @@ class FlatParamHandle:
                 f"{self.flat_param._fqns[i]} is missing",
             )
             param = getattr(module, param_name)
+            if not param.requires_grad:
+                param.grad = None
+                continue
             if (
                 param.shape != view.shape
                 or param.dtype != view.dtype
@@ -2113,6 +2233,9 @@ class FlatParamHandle:
             )
             param = getattr(module, param_name)
             prim_param = getattr(prim_module, prim_param_name)
+            if not param.requires_grad or prim_param.grad is None:
+                param.grad = None
+                continue
             if (
                 param.shape != prim_param.grad.shape
                 or param.dtype != prim_param.grad.dtype
@@ -2142,6 +2265,11 @@ class FlatParamHandle:
         finally:
             self._use_unsharded_views(as_params=False)
 
+    def _clear_saved_tensors(self) -> None:
+        if self.flat_param._tensors is not None:
+            for i in range(len(self.flat_param._tensors)):
+                self.flat_param._tensors[i] = None
+
     @no_type_check
     @torch.no_grad()
     def _use_sharded_views(self) -> None:
@@ -2156,6 +2284,11 @@ class FlatParamHandle:
         variables to be passable to an optimizer.
         """
         self._unsharded_flat_param_for_skipped_views = None
+        if self._training_state == HandleTrainingState.BACKWARD_POST:
+            # Clear the saved `Tensor`s since they are unneeded now; do this
+            # before the `NO_SHARD` early return so forward view tensors don't
+            # keep `flat_param` alive via ViewBackward -> AccumulateGrad.
+            self._clear_saved_tensors()
         if not self.uses_sharded_strategy:
             # For `NO_SHARD`, use the *unflattened* unsharded views since we
             # have the unsharded parameter
@@ -2189,10 +2322,6 @@ class FlatParamHandle:
             self._setattr_param(module, param_name, param)
             prim_param = getattr(prim_module, prim_param_name)
             param.data = prim_param  # could be both empty and non-empty
-        if self._training_state == HandleTrainingState.BACKWARD_POST:
-            # Clear the saved `Tensor`s since they are unneeded now
-            for i in range(len(self.flat_param._tensors)):
-                self.flat_param._tensors[i] = None
 
     @no_type_check
     @torch.no_grad()
@@ -2245,9 +2374,11 @@ class FlatParamHandle:
                     param.grad = None
         if flat_param._shared_params is None:
             raise AssertionError("Expected _shared_params to be not None")
-        for param, (_, _, _, prim_param_name, prim_module, _) in zip(
+        for param, spi in zip(
             flat_param._shared_params, flat_param._shared_param_infos
         ):
+            prim_module = spi.prim_module
+            prim_param_name = spi.prim_param_name
             in_sharded_flat_param = hasattr(prim_module, prim_param_name)
             if in_sharded_flat_param and param.requires_grad:
                 prim_param = getattr(prim_module, prim_param_name)
@@ -2259,12 +2390,15 @@ class FlatParamHandle:
     @torch.no_grad()
     def _writeback_orig_params(self) -> bool:
         """
-        Write back any parameters that changed storage to the handle's ``FlatParameter``.
+        Write back any original parameters or gradients that changed storage to the handle's ``FlatParameter``.
 
-        Iterates over the original parameters and writes back any parameters
-        that changed storages (due to a non-inplace operator) to the handle's
-        ``FlatParameter``. This method preserves the ``FlatParameter` 's
-        device even if an original parameter's device changes.
+        Iterates over the original parameters in the local shard and writes back
+        parameters or gradients that changed storage (or trainable gradients set
+        to ``None``) into the handle's ``FlatParameter`` or its gradient,
+        preserving the ``FlatParameter`` 's device. Skips ``None``-gradient
+        zeroing for frozen parameters; when an unsharded gradient is accumulated
+        in ``no_sync()``, zeroes trainable ``None``-gradient slices across all
+        parameters using unsharded offsets.
 
         Raises:
             RuntimeError: If an original parameter or gradient changes storages
@@ -2302,6 +2436,7 @@ class FlatParamHandle:
             if self.uses_sharded_strategy or not self._offload_params
             else flat_param._cpu_grad
         )
+        accumulated_grad_in_no_sync = self._has_accumulated_grad_in_no_sync
         for i, (
             param,
             (in_shard, offset_in_shard, numel_in_shard, _, _),
@@ -2356,11 +2491,21 @@ class FlatParamHandle:
                 # Skip the writeback check because we do not expose gradients
                 # when we skipped using sharded views
                 continue
-            if param.grad is None and flat_param.grad is not None:
+            if (
+                param.grad is None
+                and param.requires_grad
+                and flat_param.grad is not None
+                and not accumulated_grad_in_no_sync
+            ):
+                # Skip frozen parameters (`not param.requires_grad`), whose
+                # `.grad` is set to `None` by FSDP itself, and defer unsharded
+                # `no_sync()` gradients to the full-parameter pass below because
+                # `offset_in_shard` is shard-relative.
                 expected_shape = torch.Size([numel_in_shard])
                 self._writeback_tensor(
                     None, flat_param.grad, i, expected_shape, offset_in_shard, False
                 )
+                wroteback = True
             elif param.grad is not None:
                 # For `NO_SHARD` + CPU offloading, `_cpu_grad` is always in
                 # memory and owns the gradient storage, so it will never
@@ -2394,6 +2539,42 @@ class FlatParamHandle:
                     )
                     flat_param.grad = flat_param_grad
                     flat_param_grad = flat_param.grad
+                    wroteback = True
+
+        if accumulated_grad_in_no_sync and not self._skipped_use_sharded_views:
+            # Every rank holds a full unsharded `flat_param.grad` during
+            # `no_sync()`, so zero any trainable `param.grad is None` slice
+            # across all parameters using unsharded offsets (e.g. after
+            # unfreezing or clearing a parameter's gradient mid-`no_sync()`).
+            unsharded_param_offsets = None
+            for i, (param, (param_name, module, _)) in enumerate(
+                zip(flat_param._params, flat_param._param_infos)
+            ):
+                if (
+                    param.grad is not None
+                    or not param.requires_grad
+                    or not hasattr(module, param_name)
+                ):
+                    continue
+                if unsharded_param_offsets is None:
+                    unsharded_param_offsets = [
+                        (start, end - start + 1)
+                        for (start, end), is_padding in zip(
+                            self._get_flat_param_offsets(),
+                            flat_param._is_padding_mask,
+                        )
+                        if not is_padding
+                    ]
+                offset, numel = unsharded_param_offsets[i]
+                self._writeback_tensor(
+                    None,
+                    flat_param.grad,
+                    i,
+                    torch.Size([numel]),
+                    offset,
+                    False,
+                )
+                wroteback = True
 
         # TODO: If we want to handle shared parameters, we need to re-generate
         # the shared parameter data structures in case sharedness changed.
@@ -2497,9 +2678,9 @@ class FlatParamHandle:
             param_name, module, _ = param_info
             if hasattr(module, param_name):
                 delattr(module, param_name)
-        for param_name, module, _, _, _, _ in self.flat_param._shared_param_infos:
-            if hasattr(module, param_name):
-                delattr(module, param_name)
+        for spi in self.flat_param._shared_param_infos:
+            if hasattr(spi.module, spi.param_name):
+                delattr(spi.module, spi.param_name)
 
     ###########
     # HELPERS #
@@ -2514,12 +2695,6 @@ class FlatParamHandle:
                 self._use_sharded_views()
             else:
                 self._use_unsharded_views(as_params=True)
-
-    def _get_modules(self) -> set[nn.Module]:
-        """Return a :class:`set` of the modules whose parameters are included in this handle's flat parameter."""
-        return {pi.module for pi in self.flat_param._param_infos}.union(
-            {spi.module for spi in self.flat_param._shared_param_infos}
-        )
 
     def is_sharded(self, tensor: Tensor) -> bool:
         """
@@ -2536,35 +2711,25 @@ class FlatParamHandle:
         sharded_size = self.flat_param._sharded_size  # type: ignore[attr-defined]
         return tensor.size() == sharded_size
 
+    @property
+    def _has_accumulated_grad_in_no_sync(self) -> bool:
+        # TODO: Change `_unpadded_unsharded_size` if we change the
+        # gradient to be computed directly with padding.
+        return (
+            self.flat_param.grad is not None
+            and self.uses_sharded_strategy
+            and self.flat_param.grad.shape == self.flat_param._unpadded_unsharded_size
+        )
+
     def param_module_names(self) -> Iterator[tuple[str, str]]:
-        shared_param_infos = [
-            ParamInfo(param_name, module, module_name)
-            for (
-                param_name,
-                module,
-                module_name,
-                _,
-                _,
-                _,
-            ) in self.flat_param._shared_param_infos
-        ]
-        for param_info in chain(self.flat_param._param_infos, shared_param_infos):
-            param_name, _, module_name = param_info  # type: ignore[misc]
-            yield (param_name, module_name)
+        for param_info in chain(
+            self.flat_param._param_infos, self.flat_param._shared_param_infos
+        ):
+            yield (param_info.param_name, param_info.module_name)
 
     def shared_param_module_names(self) -> Iterator[tuple[str, str]]:
-        for param_name, _, module_name in [
-            ParamInfo(param_name, module, module_name)
-            for (
-                param_name,
-                module,
-                module_name,
-                _,
-                _,
-                _,
-            ) in self.flat_param._shared_param_infos
-        ]:
-            yield (param_name, module_name)
+        for shared_param_info in self.flat_param._shared_param_infos:
+            yield (shared_param_info.param_name, shared_param_info.module_name)
 
     @property
     def _fqns_in_shard(self) -> list[str]:
