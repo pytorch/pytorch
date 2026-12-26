@@ -7247,7 +7247,7 @@ from user code:
         data = model._save_aot_compiled_module()
         torch._dynamo.reset()
         self._hide_leaked_dynamo_globals()
-        # The capture's own hook never reaches CleanupManager on this path, so
+        # _hide_leaked_dynamo_globals disowned the capture's hook above, so
         # stand in for a live compile that installed the key.
         hook = CleanupHook.create(globals(), key, _UNNAMED_SCOPE_NS)
         reloaded = AOTCompiledModel.deserialize(UnnamedScopeModule(), data)
@@ -9753,9 +9753,8 @@ from user code:
             # time and strip the name from whoever owns it by then.
             torch._dynamo.reset()
             for name in [k for k in list(g) if k.startswith("__builtins_dict__")]:
-                # Disown before deleting, as the other deleting sites here do:
-                # a capture takes ownership of the name even when, as with
-                # aot_compile, it registers no hook that could fire.
+                # Disown before deleting so any lingering hook cannot later pop
+                # a replacement binding installed under the same name.
                 CleanupHook.disown(g, name)
                 del g[name]
             before = set(CleanupManager.instance.values)
@@ -9765,20 +9764,30 @@ from user code:
                 result = action()
             return result, set(CleanupManager.instance.values) - before
 
-        # aot_compile registers no hook with CleanupManager, so this capture's
-        # ownership of the name can only ever be superseded, never fired.
         compiled_fn, capture_entries = with_a_fresh_counter(
             lambda: torch.compile(
                 target, fullgraph=True, backend="eager", options=options
             ).aot_compile(((x,), {}))
         )
-        self.assertEqual(capture_entries, set())
         guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
         builtins_key = guards_state.output_graph.name_of_builtins_dict_key_in_fglobals
+        capture_hook_names = {
+            h.name for i in capture_entries for h in CleanupManager.instance.values[i]
+        }
+        self.assertIn(builtins_key, capture_hook_names)
+        self.assertFalse(
+            any(
+                bytecode_transformation.is_compiled_fn_name(n)
+                for n in capture_hook_names
+            )
+        )
         kept = [str(guard) for guard in guards_state.output_graph.guards]
         self.assertEqual(any(builtins_key in k for k in kept), guard_reads_builtins)
         compiled_fn.save_compiled_function(self.path())
         del compiled_fn
+        for idx in capture_entries:
+            if idx in CleanupManager.instance.values:
+                CleanupManager.instance._remove_id(idx)
 
         def compile_live():
             live = torch.compile(target, fullgraph=True, backend="eager")
@@ -9813,6 +9822,80 @@ from user code:
                 bytecode_transformation, "_unique_id_counter", itertools.count()
             ):
                 self.assertEqual(compile_live()(x), expected)
+
+    def test_aot_compile_cleanup_lifetime_and_shutdown(self):
+        import subprocess
+        import textwrap
+
+        def fn(x):
+            if isinstance(x, torch.Tensor):
+                return x.sin() + 1
+            return x
+
+        x = torch.ones(3)
+        g = globals()
+
+        def compile_and_check_live():
+            compiled = torch.compile(
+                fn,
+                fullgraph=True,
+                backend="aot_eager",
+                options={"guard_filter_fn": keep_builtin_guards},
+            ).aot_compile(((x,), {}))
+            guards_state = load_guards_state(compiled._artifacts.guards_state)
+            key = guards_state.output_graph.name_of_builtins_dict_key_in_fglobals
+            self.assertIn(key, g)
+            gc.collect()
+            self.assertIn(key, g)
+            self.assertEqual(compiled(x), fn(x))
+            return key
+
+        builtins_key = compile_and_check_live()
+        gc.collect()
+        self.assertNotIn(builtins_key, g)
+
+        # Deterministic check that CleanupHook.__call__ tolerates interpreter
+        # shutdown when _cleanup_owners has already been cleared to None.
+        scope: dict[str, object] = {}
+        hook = CleanupHook.create(scope, "__test_shutdown_global__", object())
+        self.addCleanup(CleanupHook.disown, scope, "__test_shutdown_global__")
+        with patch.object(torch._dynamo.utils, "_cleanup_owners", None):
+            hook()
+
+        # Real interpreter exit with an aot_compile callable kept alive must not
+        # emit an ignored AttributeError from CleanupHook.__call__.
+        script = textwrap.dedent(
+            """
+            import gc
+            import torch
+
+            def fn(x):
+                return x.sin() + 1
+
+            x = torch.ones(3)
+            compiled = torch.compile(
+                fn, fullgraph=True, backend="aot_eager"
+            ).aot_compile(((x,), {}))
+            gc.collect()
+            torch.testing.assert_close(compiled(x), fn(x))
+            """
+        )
+        script_path = self.path() + "_shutdown.py"
+        with open(script_path, "w") as f:
+            f.write(script)
+        result = subprocess.run(
+            [sys.executable, script_path],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+        self.assertNotIn("Exception ignored", result.stderr)
+        self.assertNotIn("AttributeError", result.stderr)
 
     @parametrize("prebound", ("builtins_key", "__builtins__"))
     def test_load_keeps_a_prebound_builtins_scope(self, prebound):
