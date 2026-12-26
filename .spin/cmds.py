@@ -163,6 +163,7 @@ VERY_FAST_LINTERS = {
     "IMPORT_LINTER",
     "INCLUDE",
     "ISINSTANCE_FAKE_TENSOR",
+    "LAMBDA_GUARD",
     "LINTRUNNER_VERSION",
     "MERGE_CONFLICTLESS_CSV",
     "META_NO_CREATE_UNBACKED",
@@ -248,12 +249,10 @@ LINTRUNNER_BASE_CMD = [
 ]
 
 
-def _check_linter_python_versions():
+def _check_linter_python_versions(linters):
     invalid_linters = []
 
-    with Path(".lintrunner.toml").open("rb") as config_file:
-        config = tomllib.load(config_file)
-    for linter in config["linter"]:
+    for linter in linters:
         command = linter.get("command", [])
         if command[:2] != ["uv", "run"] or "--script" not in command:
             continue
@@ -281,7 +280,6 @@ def setup_lint():
 
 
 def _check_linters():
-    _check_linter_python_versions()
     cmd = LINTRUNNER_BASE_CMD + ["list"]
     ret = spin.util.run(cmd, output=False, stderr=subprocess.PIPE)
     linters = {l.strip() for l in ret.stdout.decode().strip().split("\n")[1:]}
@@ -312,8 +310,19 @@ def _check_linters():
         """,
 )
 @click.pass_context
-def lazy_setup_lint(ctx, parent_callback, **kwargs):
-    if hashes := _updated_hashes(*LINTRUNNER_CACHE_INFO):
+def lazy_setup_lint(ctx, parent_callback, take=None, skip=None, **kwargs):
+    with Path(".lintrunner.toml").open("rb") as config_file:
+        linters = tomllib.load(config_file)["linter"]
+    _check_linter_python_versions(linters)
+    needs_init = any(
+        "init_command" in linter
+        and (take is None or linter["code"] in take)
+        and (not skip or linter["code"] not in skip)
+        for linter in linters
+    )
+    if not needs_init:
+        click.echo("Selected linters do not require initialization.")
+    elif hashes := _updated_hashes(*LINTRUNNER_CACHE_INFO):
         click.echo(
             "Changes detected in lint configuration files. Setting up linting tools..."
         )
@@ -428,10 +437,10 @@ def _run_lintrunner(
 @click.pass_context
 def lint(ctx, *, lintrunner_args, apply_patches, **kwargs):
     """Lint all files."""
-    ctx.invoke(lazy_setup_lint)
     lintrunner_args, take, skip, tee_file, has_paths, has_all_files = (
         _process_lintrunner_args(lintrunner_args)
     )
+    ctx.invoke(lazy_setup_lint, take=take, skip=skip)
     all_files = has_all_files or not has_paths
     all_files_linters = VERY_FAST_LINTERS | FAST_LINTERS
     changed_files_linters = SLOW_LINTERS
@@ -479,7 +488,8 @@ def fixlint(ctx, *, lintrunner_args, **kwargs):
 @click.pass_context
 def quicklint(ctx, *, lintrunner_args, apply_patches, **kwargs):
     """Lint changed files."""
-    ctx.invoke(lazy_setup_lint)
+    _, take, skip, *_ = _process_lintrunner_args(lintrunner_args)
+    ctx.invoke(lazy_setup_lint, take=take, skip=skip)
     cmd = LINTRUNNER_BASE_CMD + list(lintrunner_args)
     if apply_patches:
         cmd += ["--apply-patches"]
@@ -491,7 +501,7 @@ def quicklint(ctx, *, lintrunner_args, apply_patches, **kwargs):
 @click.pass_context
 def quickfix(ctx, *, lintrunner_args, **kwargs):
     """Autofix changed files."""
-    ctx.invoke(quicklint, apply_patches=True)
+    ctx.invoke(quicklint, lintrunner_args=lintrunner_args, apply_patches=True)
 
 
 @click.command()
@@ -589,7 +599,8 @@ def develop():
     Runs an editable pip install using uv when available, falling back to
     regular pip.  Build configuration comes from the environment, e.g.
     `BUILD_CONFIG spin develop`.  The build stages are documented at the top of
-    CMakeLists.txt and the supported env vars in cmake/EnvVarForwarding.cmake.
+    CMakeLists.txt and the supported env vars in the "Build environment variable
+    reference" section of CONTRIBUTING.md.
     """
     spin.util.run(_pip_install_cmd(editable=True))
     _native_aot_stage2()
@@ -607,7 +618,8 @@ def install():
     Runs a regular pip install using uv when available, falling back to
     regular pip.  Build configuration comes from the environment, e.g.
     `BUILD_CONFIG spin install`.  The build stages are documented at the top of
-    CMakeLists.txt and the supported env vars in cmake/EnvVarForwarding.cmake.
+    CMakeLists.txt and the supported env vars in the "Build environment variable
+    reference" section of CONTRIBUTING.md.
     """
     spin.util.run(_pip_install_cmd(editable=False))
     _native_aot_stage2()
