@@ -1,5 +1,7 @@
+#include <ATen/core/operator_name.h>
 #include <ATen/cpu/Utils.h>
 #include <ATen/native/CPUBlas.h>
+#include <c10/core/AutogradState.h>
 #include <c10/core/Device.h>
 #include <c10/core/InferenceMode.h>
 #include <c10/core/Stream.h>
@@ -23,6 +25,47 @@
 #include <torch/csrc/shim_conversion_utils.h>
 #include <torch/csrc/shim_exception_state.h>
 #include <torch/csrc/stable/c/shim.h>
+
+#include <cstring>
+#include <iomanip>
+#include <type_traits>
+
+// The stable conversion currently uses c10::SymInt's data_ word directly.
+// A representation change requires translation while preserving the stable ABI.
+static_assert(
+    sizeof(c10::SymInt) == sizeof(StableIValue) &&
+        alignof(c10::SymInt) == alignof(int64_t) &&
+        std::is_standard_layout_v<c10::SymInt>,
+    "Update the stable SymInt conversion when c10::SymInt's layout changes");
+static_assert(c10::SymInt::min_representable_int() == -(INT64_C(1) << 62));
+
+// Transfers value's owned reference into the encoded word.
+static int64_t symint_to_word(c10::SymInt value) {
+  int64_t word;
+  std::memcpy(&word, &value, sizeof(word));
+  if (value.is_heap_allocated()) {
+    std::move(value).release();
+  }
+  return word;
+}
+
+static void check_target_version(
+    uint64_t extension_build_version,
+    uint64_t extension_target_version) {
+  TORCH_CHECK(
+      extension_target_version != 0 &&
+          extension_target_version <= extension_build_version,
+      "extension_target_version must be <= extension_build_version and nonzero",
+      " (target=0x",
+      std::hex,
+      std::setfill('0'),
+      std::setw(16),
+      extension_target_version,
+      ", build=0x",
+      std::setw(16),
+      extension_build_version,
+      ")");
+}
 
 AOTITorchError torch_new_list_reserve_size(size_t size, StableListHandle* ret) {
   auto list_ptr = std::make_unique<std::vector<StableIValue>>();
@@ -80,7 +123,8 @@ torch_delete_list(StableListHandle list_handle) {
 static StableIValue from_ivalue(
     const c10::TypePtr& type,
     const c10::IValue& ivalue,
-    uint64_t extension_build_version) {
+    uint64_t extension_build_version,
+    uint64_t extension_target_version) {
   switch (type->kind()) {
     case c10::TypeKind::TensorType: {
       AtenTensorHandle ath = torch::aot_inductor::new_tensor_handle(
@@ -151,8 +195,11 @@ static StableIValue from_ivalue(
         return torch::stable::detail::_from(
             std::nullopt, extension_build_version);
       }
-      const StableIValue value =
-          from_ivalue(inner_type, ivalue, extension_build_version);
+      const StableIValue value = from_ivalue(
+          inner_type,
+          ivalue,
+          extension_build_version,
+          extension_target_version);
       StableIValue* sivp = nullptr;
       TORCH_ERROR_CODE_CHECK(torch_new_stable_ivalue(&sivp));
       *sivp = value;
@@ -164,8 +211,11 @@ static StableIValue from_ivalue(
       auto stableivalue_list = std::make_unique<std::vector<StableIValue>>();
       stableivalue_list->reserve(ivalue_list.size());
       for (const auto& elem : ivalue_list) {
-        stableivalue_list->emplace_back(
-            from_ivalue(inner_type, elem, extension_build_version));
+        stableivalue_list->emplace_back(from_ivalue(
+            inner_type,
+            elem,
+            extension_build_version,
+            extension_target_version));
       }
       return torch::stable::detail::_from(
           list_pointer_to_list_handle(stableivalue_list.release()),
@@ -176,8 +226,14 @@ static StableIValue from_ivalue(
           ivalue.toStringRef(), extension_build_version);
     }
     case c10::TypeKind::SymIntType: {
-      // Treat SymInt as Int for StableIValue <-> IValue conversion
-      return from_ivalue(c10::IntType::get(), ivalue, extension_build_version);
+      if (extension_target_version < TORCH_VERSION_2_16_0) {
+        return torch::stable::detail::_from(
+            ivalue.toInt(), extension_build_version);
+      }
+      // List elements can alias a native caller's storage; acquire a reference
+      // rather than consuming the borrowed IValue.
+      return torch::stable::detail::_from(
+          symint_to_word(ivalue.toSymInt()), extension_build_version);
     }
     default: {
       TORCH_CHECK(
@@ -191,7 +247,8 @@ static StableIValue from_ivalue(
 static c10::IValue to_ivalue(
     const c10::TypePtr& type,
     const StableIValue stable_ivalue,
-    uint64_t extension_build_version) {
+    uint64_t extension_build_version,
+    uint64_t extension_target_version) {
   switch (type->kind()) {
     case c10::TypeKind::TensorType: {
       // unique_ptr frees the owning handle; we move the Tensor into the IValue
@@ -277,7 +334,8 @@ static c10::IValue to_ivalue(
       }
       StableIValue* sivp = torch::stable::detail::_to<StableIValue*>(
           stable_ivalue, extension_build_version);
-      auto ival = to_ivalue(inner_type, *sivp, extension_build_version);
+      auto ival = to_ivalue(
+          inner_type, *sivp, extension_build_version, extension_target_version);
       TORCH_ERROR_CODE_CHECK(torch_delete_stable_ivalue(sivp));
       return ival;
     }
@@ -290,8 +348,11 @@ static c10::IValue to_ivalue(
       auto ivalue_list = c10::impl::GenericList(inner_type);
       ivalue_list.reserve(stableivalue_list->size());
       for (const auto& elem : *stableivalue_list) {
-        ivalue_list.emplace_back(
-            to_ivalue(inner_type, elem, extension_build_version));
+        ivalue_list.emplace_back(to_ivalue(
+            inner_type,
+            elem,
+            extension_build_version,
+            extension_target_version));
       }
       TORCH_ERROR_CODE_CHECK(torch_delete_list(list_handle));
       return ivalue_list;
@@ -301,9 +362,14 @@ static c10::IValue to_ivalue(
           stable_ivalue, extension_build_version));
     }
     case c10::TypeKind::SymIntType: {
-      // Treat SymInt as Int for StableIValue <-> IValue conversion
-      return to_ivalue(
-          c10::IntType::get(), stable_ivalue, extension_build_version);
+      auto word = torch::stable::detail::_to<int64_t>(
+          stable_ivalue, extension_build_version);
+      if (extension_target_version < TORCH_VERSION_2_16_0) {
+        // Numeric input, not an owning word. IValue's toSymInt uses the
+        // checked constructor, including for integers below -2^62.
+        return c10::IValue(word);
+      }
+      return c10::IValue(c10::SymInt(c10::SymInt::UNCHECKED, word));
     }
     default: {
       TORCH_CHECK(
@@ -318,8 +384,11 @@ class StableIValueBoxedKernel : public c10::OperatorKernel {
  public:
   StableIValueBoxedKernel(
       void (*fn)(StableIValue*, uint64_t, uint64_t),
-      uint64_t extension_build_version)
-      : fn_(fn), extension_build_version_(extension_build_version) {}
+      uint64_t extension_build_version,
+      uint64_t extension_target_version)
+      : fn_(fn),
+        extension_build_version_(extension_build_version),
+        extension_target_version_(extension_target_version) {}
 
   void operator()(
       const c10::OperatorHandle& op,
@@ -337,7 +406,10 @@ class StableIValueBoxedKernel : public c10::OperatorKernel {
       const c10::TypePtr& arg_type =
           schema.arguments()[ministack_idx].real_type();
       ministack[ministack_idx] = from_ivalue(
-          arg_type, torch::jit::pop(stack), extension_build_version_);
+          arg_type,
+          torch::jit::pop(stack),
+          extension_build_version_,
+          extension_target_version_);
     }
 
     // boxed function is going to take a stack of StableIValues, cast them to
@@ -349,13 +421,20 @@ class StableIValueBoxedKernel : public c10::OperatorKernel {
     for (const auto idx : c10::irange(num_returns)) {
       const c10::TypePtr& ret_type = schema.returns()[idx].real_type();
       torch::jit::push(
-          stack, to_ivalue(ret_type, ministack[idx], extension_build_version_));
+          stack,
+          to_ivalue(
+              ret_type,
+              ministack[idx],
+              extension_build_version_,
+              extension_target_version_));
     }
   }
 
  private:
   void (*fn_)(StableIValue*, uint64_t, uint64_t);
   uint64_t extension_build_version_;
+  // Zero denotes an original API without explicit target metadata.
+  uint64_t extension_target_version_;
 };
 
 AOTI_TORCH_EXPORT AOTITorchError aoti_torch_library_impl(
@@ -366,7 +445,8 @@ AOTI_TORCH_EXPORT AOTITorchError aoti_torch_library_impl(
     reinterpret_cast<torch::Library*>(self)->impl(
         name,
         torch::CppFunction::makeFromBoxedFunctor(
-            std::make_unique<StableIValueBoxedKernel>(fn, TORCH_ABI_VERSION)));
+            std::make_unique<StableIValueBoxedKernel>(
+                fn, TORCH_ABI_VERSION, 0)));
   });
 }
 
@@ -395,43 +475,23 @@ AOTI_TORCH_EXPORT AOTITorchError torch_library_impl(
         name,
         torch::CppFunction::makeFromBoxedFunctor(
             std::make_unique<StableIValueBoxedKernel>(
-                fn, extension_build_version)));
+                fn, extension_build_version, 0)));
   });
 }
 
-AOTITorchError aoti_torch_call_dispatcher(
-    const char* opName,
-    const char* overloadName,
-    StableIValue* stack) {
+AOTI_TORCH_EXPORT AOTITorchError torch_library_impl_v2(
+    TorchLibraryHandle self,
+    const char* name,
+    void (*fn)(StableIValue*, uint64_t, uint64_t),
+    uint64_t extension_build_version,
+    uint64_t extension_target_version) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
-    const auto op =
-        c10::Dispatcher::singleton().findSchemaOrThrow(opName, overloadName);
-    const auto& schema = op.schema();
-    const auto num_returns = schema.returns().size();
-    const auto num_arguments = schema.arguments().size();
-
-    torch::jit::Stack ivalue_stack;
-    // we will only need max(num_args, num_returns)
-    ivalue_stack.reserve(std::max(num_arguments, num_returns));
-
-    // convert StableIValue stack to c10::IValue stack
-    for (const auto idx : c10::irange(num_arguments)) {
-      auto stable_ivalue = stack[idx];
-      auto arg_type = schema.arguments()[idx].real_type();
-      torch::jit::push(
-          ivalue_stack, to_ivalue(arg_type, stable_ivalue, TORCH_ABI_VERSION));
-    }
-
-    op.callBoxed(ivalue_stack);
-
-    // there should then be num_returns IValues on the stack, which
-    // we will convert to StableIValue and repopulate user input stack
-    for (const auto idx : c10::irange(num_returns)) {
-      const auto stack_idx = num_returns - idx - 1;
-      const c10::TypePtr& ret_type = schema.returns()[idx].real_type();
-      stack[stack_idx] = from_ivalue(
-          ret_type, torch::jit::pop(ivalue_stack), TORCH_ABI_VERSION);
-    }
+    check_target_version(extension_build_version, extension_target_version);
+    reinterpret_cast<torch::Library*>(self)->impl(
+        name,
+        torch::CppFunction::makeFromBoxedFunctor(
+            std::make_unique<StableIValueBoxedKernel>(
+                fn, extension_build_version, extension_target_version)));
   });
 }
 
@@ -439,17 +499,18 @@ AOTITorchError aoti_torch_call_dispatcher(
 // SchemaAdapterRegistry contains the adapters registered via
 // register_schema_adapter that define how to convert the StableIValue argument
 // stack to an IValue stack when changes are made to the schema of an ATen
-// function. This should only be relevant in the context of calling
-// torch_call_dispatcher.
+// function. Both torch_call_dispatcher and torch_call_dispatcher_v2 use these
+// schema adapters.
 
 // Currently this only adapts the argument stack.
 // C++ default argument resolution will happen at compile time in the
 // torch/csrc/stable/ops.h header, so extensions always pass complete argument
-// lists for the version they build against's schema. As such, this is only
-// needed if a new argument is added to the schema
+// lists for the version they build against's schema. As such, you would need
+// these adapters for when a new argument is added to the schema, the schema
+// is reordered, or an argument changes type.
 //
-// This is not declared in the stable shim.h,
-// so we **do not make any guarantees that the signature of this will not
+// This is not declared in the stable shim.h.
+// Thus, we **do not make any guarantees that the signature of this will not
 // change**. If there is a need to define similar infrastructure for the returns
 // of an aten function we can update this.
 
@@ -457,13 +518,14 @@ namespace {
 using SchemaAdapterFn = std::function<torch::jit::Stack(
     const c10::FunctionSchema& current_schema,
     const StableIValue* extension_stack,
-    uint64_t extension_build_version)>;
+    uint64_t extension_build_version,
+    uint64_t extension_target_version)>;
 
 // Global registry for schema adapters
 class SchemaAdapterRegistry {
  private:
   std::unordered_map<
-      std::string,
+      c10::OperatorName,
       std::vector<std::pair<uint64_t, SchemaAdapterFn>>>
       adapters_;
 
@@ -474,7 +536,7 @@ class SchemaAdapterRegistry {
   }
 
   void register_adapter(
-      const std::string& op_name,
+      const c10::OperatorName& op_name,
       uint64_t
           applies_to_versions_below, // versions below this need the adapter
       SchemaAdapterFn adapter) {
@@ -488,7 +550,7 @@ class SchemaAdapterRegistry {
   }
 
   std::optional<SchemaAdapterFn> get_adapter(
-      const std::string& op_name,
+      const c10::OperatorName& op_name,
       uint64_t extension_version) {
     auto it = adapters_.find(op_name);
     if (it == adapters_.end())
@@ -506,29 +568,37 @@ class SchemaAdapterRegistry {
 
 // Internal API for registering adapters that define how to convert the
 // StableIValue  **argument** stack to an IValue stack when changes are
-// made to the schema of a function. adapter_fn will be used if
-// extension_build_version < applies_to_versions_below.
+// made to the schema of a function. Pass the namespace-qualified op_name
+// without an overload suffix (e.g. "aten::sort") and the overload_name
+// separately (e.g. "stable", or "" for the default).
+// For that exact overload, lookup selects the adapter with the lowest
+// applies_to_versions_below greater than extension_build_version.
 [[maybe_unused]] AOTITorchError register_schema_adapter(
     const char* op_name,
+    const char* overload_name,
     uint64_t applies_to_versions_below,
     SchemaAdapterFn adapter_fn) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     auto& registry = SchemaAdapterRegistry::instance();
     registry.register_adapter(
-        std::string(op_name), applies_to_versions_below, std::move(adapter_fn));
+        {op_name, overload_name},
+        applies_to_versions_below,
+        std::move(adapter_fn));
   });
 }
 
 } // namespace
 
-// Function to register test schema adapters for _test_schema_upgrader
+// Register schema adapters at library load time.
 // This demonstrates the adapter registration pattern (internal use only)
 static AOTITorchError _register_adapters() {
   // ** Schema adapters should be registered here**
-  // Refer to https://github.com/pytorch/pytorch/pull/165284/ for an example.
+  // See https://github.com/pytorch/pytorch/pull/206847 for a worked example of
+  // build-based schema adaptation. Pass the overload separately as shown below.
   //
   // if (auto err = register_schema_adapter(
   //         "aten::your_op",
+  //         "", // default overload
   //         VERSION_FOO, // applies to versions < VERSION_FOO
   //         adapt_v1_to_vfoo)) {
   //   return err;
@@ -536,13 +606,81 @@ static AOTITorchError _register_adapters() {
   return AOTI_TORCH_SUCCESS;
 }
 
-// Static initialization to automatically register test adapters
+// Static initialization to automatically register schema adapters
 static struct AdapterInitializer {
   AdapterInitializer() {
-    // Register the test adapters when the library loads
+    // Register the adapters when the library loads
     _register_adapters();
   }
 } adapter_initializer;
+
+// Original C entrypoints pass 0 for an unknown extension target, preserving
+// their original conversion contract. V2 callers must supply a nonzero target.
+static void call_dispatcher(
+    const char* opName,
+    const char* overloadName,
+    StableIValue* stack,
+    uint64_t extension_build_version,
+    uint64_t extension_target_version,
+    bool use_schema_adapters) {
+  const auto op =
+      c10::Dispatcher::singleton().findSchemaOrThrow(opName, overloadName);
+  const auto& schema = op.schema();
+  const auto num_returns = schema.returns().size();
+  const auto num_arguments = schema.arguments().size();
+
+  torch::jit::Stack ivalue_stack;
+  // Check if we need an adapter for this operation
+  auto adapter = use_schema_adapters
+      ? SchemaAdapterRegistry::instance().get_adapter(
+            op.operator_name(), extension_build_version)
+      : std::nullopt;
+  if (adapter) {
+    // Use adapter to create IValue stack
+    ivalue_stack = (*adapter)(
+        schema, stack, extension_build_version, extension_target_version);
+  } else {
+    // No adapter needed - convert directly using the current schema.
+    // we will only need max(num_args, num_returns)
+    ivalue_stack.reserve(std::max(num_arguments, num_returns));
+
+    // convert StableIValue stack to c10::IValue stack
+    for (const auto idx : c10::irange(num_arguments)) {
+      auto stable_ivalue = stack[idx];
+      auto arg_type = schema.arguments()[idx].real_type();
+      torch::jit::push(
+          ivalue_stack,
+          to_ivalue(
+              arg_type,
+              stable_ivalue,
+              extension_build_version,
+              extension_target_version));
+    }
+  }
+
+  op.callBoxed(ivalue_stack);
+
+  // there should then be num_returns IValues on the stack, which
+  // we will convert to StableIValue and repopulate user input stack
+  for (const auto idx : c10::irange(num_returns)) {
+    const auto stack_idx = num_returns - idx - 1;
+    const c10::TypePtr& ret_type = schema.returns()[idx].real_type();
+    stack[stack_idx] = from_ivalue(
+        ret_type,
+        torch::jit::pop(ivalue_stack),
+        extension_build_version,
+        extension_target_version);
+  }
+}
+
+AOTITorchError aoti_torch_call_dispatcher(
+    const char* opName,
+    const char* overloadName,
+    StableIValue* stack) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    call_dispatcher(opName, overloadName, stack, TORCH_ABI_VERSION, 0, false);
+  });
+}
 
 AOTI_TORCH_EXPORT AOTITorchError torch_call_dispatcher(
     const char* opName,
@@ -552,41 +690,26 @@ AOTI_TORCH_EXPORT AOTITorchError torch_call_dispatcher(
     // applying schema adapters
     uint64_t extension_build_version) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
-    const auto op =
-        c10::Dispatcher::singleton().findSchemaOrThrow(opName, overloadName);
-    const auto& schema = op.schema();
-    const auto num_returns = schema.returns().size();
-    const auto num_arguments = schema.arguments().size();
+    call_dispatcher(
+        opName, overloadName, stack, extension_build_version, 0, true);
+  });
+}
 
-    torch::jit::Stack ivalue_stack;
-    auto& registry = SchemaAdapterRegistry::instance();
-
-    // Check if we need an adapter for this operation
-    if (auto adapter = registry.get_adapter(opName, extension_build_version)) {
-      // Use adapter to create IValue stack
-      ivalue_stack = (*adapter)(schema, stack, extension_build_version);
-    } else {
-      // No adapter needed - implementation matches aoti_torch_call_dispatcher
-      ivalue_stack.reserve(std::max(num_arguments, num_returns));
-      for (const auto idx : c10::irange(num_arguments)) {
-        auto stable_ivalue = stack[idx];
-        auto arg_type = schema.arguments()[idx].real_type();
-        torch::jit::push(
-            ivalue_stack,
-            to_ivalue(arg_type, stable_ivalue, extension_build_version));
-      }
-    }
-
-    op.callBoxed(ivalue_stack);
-
-    // there should then be num_returns IValues on the stack, which
-    // we will convert to StableIValue and repopulate user input stack
-    for (const auto idx : c10::irange(num_returns)) {
-      const auto stack_idx = num_returns - idx - 1;
-      const c10::TypePtr& ret_type = schema.returns()[idx].real_type();
-      stack[stack_idx] = from_ivalue(
-          ret_type, torch::jit::pop(ivalue_stack), extension_build_version);
-    }
+AOTI_TORCH_EXPORT AOTITorchError torch_call_dispatcher_v2(
+    const char* opName,
+    const char* overloadName,
+    StableIValue* stack,
+    uint64_t extension_build_version,
+    uint64_t extension_target_version) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    check_target_version(extension_build_version, extension_target_version);
+    call_dispatcher(
+        opName,
+        overloadName,
+        stack,
+        extension_build_version,
+        extension_target_version,
+        true);
   });
 }
 
@@ -795,6 +918,14 @@ torch_delete_inference_mode_guard(InferenceModeGuardHandle guard) {
 // This reads a thread-local flag and is not expected to throw.
 AOTI_TORCH_EXPORT bool torch_is_inference_mode_enabled() {
   return c10::InferenceMode::is_enabled();
+}
+
+AOTI_TORCH_EXPORT bool torch_is_fw_grad_mode_enabled() {
+  return c10::AutogradState::get_tls_state().get_fw_grad_mode();
+}
+
+AOTI_TORCH_EXPORT void torch_set_fw_grad_mode_enabled(bool enabled) {
+  c10::AutogradState::get_tls_state().set_fw_grad_mode(enabled);
 }
 
 // Python interop conversions. These are the only stable
@@ -1250,6 +1381,59 @@ AOTITorchError torch_delete_stable_ivalue(StableIValue* value) {
     delete value;
     return AOTI_TORCH_SUCCESS;
   }
+}
+
+AOTITorchError torch_symint_from_int(int64_t value, int64_t* ret_word) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
+      { *ret_word = symint_to_word(c10::SymInt(value)); });
+}
+
+// Turn a borrowed word into a temporary owner before calling into the node.
+static c10::SymInt copy_symint_from_word(int64_t word) {
+  auto value = c10::SymInt(c10::SymInt::UNCHECKED, word);
+  if (value.is_heap_allocated()) {
+    c10::raw::intrusive_ptr::incref(value.toSymNodeImplUnowned());
+  }
+  return value;
+}
+
+AOTITorchError torch_symint_guard_int(
+    int64_t word,
+    const char* file,
+    int64_t line,
+    int64_t* ret_value) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
+      { *ret_value = copy_symint_from_word(word).guard_int(file, line); });
+}
+
+AOTITorchError torch_symint_maybe_as_int(
+    int64_t word,
+    int64_t* ret_value,
+    bool* ret_has_value) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    const auto value = copy_symint_from_word(word).maybe_as_int();
+    if (value) {
+      *ret_value = *value;
+    }
+    *ret_has_value = value.has_value();
+  });
+}
+
+AOTITorchError torch_incref_symint(int64_t word) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    auto value = c10::SymInt(c10::SymInt::UNCHECKED, word);
+    if (value.is_heap_allocated()) {
+      c10::raw::intrusive_ptr::incref(std::move(value).release());
+    }
+  });
+}
+
+AOTITorchError torch_decref_symint(int64_t word) {
+  // The local SymInt adopts the word; its destructor releases the owned
+  // reference. Update this shim if the native adoption or destruction behavior
+  // changes.
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
+      { auto value = c10::SymInt(c10::SymInt::UNCHECKED, word); });
 }
 
 AOTITorchError torch_stream_native_handle(

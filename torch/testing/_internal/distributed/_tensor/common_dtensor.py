@@ -902,11 +902,13 @@ def with_comms(
 
             self.init_pg(eager_init, backend)
 
+            # Don't destroy the PG on failure: it blocks while peers wait in a
+            # collective. The failing rank exits and the parent kills the rest.
             try:
                 func(self, *args, **kwargs)  # type: ignore[misc]
-            except Exception as e:
+            except unittest.SkipTest:
                 dist.destroy_process_group()
-                raise e
+                raise
 
             self.destroy_pg()
 
@@ -1124,6 +1126,9 @@ class LocalDTensorOpTestBase(DTensorOpTestBase):
         from torch.distributed.tensor import _random as random
 
         random._rng_tracker = None
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        self._pg = None
         super().tearDown()
         torch.autograd._enable_record_function(True)
 
@@ -1184,6 +1189,9 @@ class LocalDTensorTestBase(DTensorTestBase):
         from torch.distributed.tensor import _random as random
 
         random._rng_tracker = None
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        self._pg = None
         super().tearDown()
         torch.autograd._enable_record_function(True)
 
@@ -1226,7 +1234,7 @@ class LocalDTensorTestBase(DTensorTestBase):
 
 def make_wrapped(fn, ctxs):
     @functools.wraps(fn)
-    def wrapped(self):
+    def wrapped(self, *args, **kwargs):
         torch._dynamo.reset()
         stack = contextlib.ExitStack()
         for ctx in ctxs:
@@ -1235,7 +1243,7 @@ def make_wrapped(fn, ctxs):
             else:
                 stack.enter_context(ctx)
         try:
-            out = fn(self)
+            out = fn(self, *args, **kwargs)
         finally:
             stack.close()
         return out

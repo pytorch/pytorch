@@ -11,7 +11,11 @@ from torch.distributed.tensor.parallel import (
     parallelize_module,
     RowwiseParallel,
 )
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    expectedFailureXPU,
+    instantiate_device_type_tests,
+    onlyAccelerator,
+)
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
@@ -23,6 +27,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     MLPStacked,
     ModelArgs,
     NUM_DEVICES,
+    skip_unless_torch_gpu,
     Transformer,
     with_comms,
 )
@@ -219,10 +224,10 @@ class TestCommModeFeatures(DTensorTestBase):
             1,
         )
 
-
-class TestCommModeTransformerCUDA(DTensorTestBase):
-    hw_classification = HardwareClassification.CUDA
-
+    @onlyAccelerator
+    @skipIfHpu
+    @skip_unless_torch_gpu
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/1555
     @with_comms
     def test_transformer_module_tracing(self, device, is_seq_parallel=False):
         """
@@ -372,17 +377,7 @@ class TestCommModeTransformerCUDA(DTensorTestBase):
         )
 
 
-instantiate_device_type_tests(
-    TestCommModeFeatures,
-    globals(),
-    except_for=["cpu"],
-    allow_xpu=True,
-)
-instantiate_device_type_tests(
-    TestCommModeTransformerCUDA,
-    globals(),
-    only_for=["cuda"],
-)
+instantiate_device_type_tests(TestCommModeFeatures, globals(), allow_xpu=True)
 
 
 if __name__ == "__main__":

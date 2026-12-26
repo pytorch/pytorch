@@ -139,9 +139,15 @@ jobs:
     # Two kinds of run:
     #   1. A review: `in progress` added, or a push etc. while it is on.
     #      `no automated review` opts the PR out entirely: no review on any
-    #      trigger, including a fresh `in progress` label. Stage 2 re-checks it
-    #      against the API, so a label added after this run still stops the
-    #      review.
+    #      trigger, including a fresh `in progress` label. `ready for review`
+    #      also blocks all triggers, including `labeled`: when a maintainer
+    #      requests changes on a ready PR, prStatusBot adds `in progress`
+    #      before removing `ready for review` so the PR always carries a status
+    #      label; skipping here avoids echoing the maintainer's review back on
+    #      the unchanged commit. Subsequent pushes (`synchronize`) and
+    #      `@pytorchbot review` (which only runs once `ready for review` is
+    #      gone) still trigger normally. Stage 2 re-checks both against the
+    #      API, so a label added after this run still stops the review.
     #   2. A withdrawal: `no automated review` added, on a draft too. Stage 2
     #      dismisses the automated change requests still standing.
     if: |
@@ -152,9 +158,9 @@ jobs:
           (
             (github.event.action == 'labeled' && github.event.label.name == 'in progress') ||
             (github.event.action != 'labeled' &&
-             contains(github.event.pull_request.labels.*.name, 'in progress') &&
-             !contains(github.event.pull_request.labels.*.name, 'ready for review'))
+             contains(github.event.pull_request.labels.*.name, 'in progress'))
           ) &&
+          !contains(github.event.pull_request.labels.*.name, 'ready for review') &&
           !contains(github.event.pull_request.labels.*.name, 'no automated review')
         ) ||
         (github.event.action == 'labeled' && github.event.label.name == 'no automated review')

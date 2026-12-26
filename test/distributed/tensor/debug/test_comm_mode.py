@@ -8,10 +8,9 @@ from torch.distributed.tensor import DeviceMesh, DTensor, Shard
 from torch.distributed.tensor._redistribute import use_min_cost_redistribution_plan
 from torch.distributed.tensor.debug import CommDebugMode
 from torch.testing._internal.common_device_type import (
-    DeviceTypeTestBase,
     instantiate_device_type_tests,
+    onlyAccelerator,
 )
-from torch.testing._internal.common_distributed import requires_accelerator_dist_backend
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
@@ -25,9 +24,7 @@ c10d_functional = torch.ops.c10d_functional
 c10d_ops = torch.ops.c10d
 
 
-class TestCommModeGeneric(TestCase):
-    hw_classification = HardwareClassification.GENERIC
-
+class _CommModeTestBase(TestCase):
     def tearDown(self):
         super().tearDown()
         dist.destroy_process_group()
@@ -41,13 +38,17 @@ class TestCommModeGeneric(TestCase):
         )
         self.world_pg = dist.distributed_c10d._get_default_group()
 
+
+class TestCommModeGeneric(_CommModeTestBase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_comm_mode(self):
         world_pg = self.world_pg
 
         class WrapperModel(nn.Module):
-            def __init__(self, device):
+            def __init__(self):
                 super().__init__()
-                self.model = MLPModule(device=device)
+                self.model = MLPModule(device=None)
 
             def forward(self, x):
                 x = funcol.all_gather_single(x, 0, world_pg)
@@ -55,11 +56,11 @@ class TestCommModeGeneric(TestCase):
                 out = self.model(x)
                 return funcol.all_reduce(out, "sum", world_pg)
 
-        model = WrapperModel("cpu")
+        model = WrapperModel()
 
         comm_mode = CommDebugMode()
         with comm_mode:
-            model(torch.randn(20, 10, device="cpu"))
+            model(torch.randn(20, 10))
 
         comm_counts = comm_mode.get_comm_counts()
         self.assertEqual(comm_mode.get_total_counts(), 3)
@@ -71,9 +72,9 @@ class TestCommModeGeneric(TestCase):
         world_pg = self.world_pg
 
         class WrapperModelCoalesced(nn.Module):
-            def __init__(self, device):
+            def __init__(self):
                 super().__init__()
-                self.model = MLPModule(device=device)
+                self.model = MLPModule(device=None)
 
             def forward(self, x):
                 x = funcol.all_gather_single(x, 0, world_pg)
@@ -81,11 +82,11 @@ class TestCommModeGeneric(TestCase):
                 out = self.model(x)
                 return funcol.all_reduce_coalesced([out], "sum", world_pg)
 
-        model = WrapperModelCoalesced("cpu")
+        model = WrapperModelCoalesced()
 
         comm_mode = CommDebugMode()
         with comm_mode:
-            model(torch.randn(20, 10, device="cpu"))
+            model(torch.randn(20, 10))
 
         comm_counts = comm_mode.get_comm_counts()
         self.assertEqual(comm_mode.get_total_counts(), 3)
@@ -94,14 +95,13 @@ class TestCommModeGeneric(TestCase):
         self.assertEqual(comm_counts[c10d_functional.reduce_scatter_tensor], 1)
 
     def test_comm_mode_with_dtensor(self):
-        mesh = DeviceMesh("cpu", list(range(self.world_size)))
-
         def f(x, y):
             return torch.mm(x, y)
 
         comm_mode = CommDebugMode()
         x = torch.randn(4, 8, requires_grad=True)
         y = torch.randn(4, 32, requires_grad=True)
+        mesh = DeviceMesh(x.device.type, list(range(self.world_size)))
         x_dtensor = DTensor.from_local(x, mesh, [Shard(0)], run_check=False)
         y_dtensor = DTensor.from_local(y, mesh, [Shard(0)], run_check=False)
 
@@ -115,21 +115,8 @@ class TestCommModeGeneric(TestCase):
         self.assertEqual(comm_counts[c10d_functional.reduce_scatter_tensor], 0)
 
 
-class TestCommMode(DeviceTypeTestBase):
+class TestCommMode(_CommModeTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
-
-    def tearDown(self):
-        super().tearDown()
-        dist.destroy_process_group()
-
-    def setUp(self):
-        super().setUp()
-        self.world_size = 2
-        store = FakeStore()
-        dist.init_process_group(
-            backend="fake", rank=1, world_size=self.world_size, store=store
-        )
-        self.world_pg = dist.distributed_c10d._get_default_group()
 
     def checksAssert(self, comm_mode, key, expected_value, expected_total_value):
         comm_counts = comm_mode.get_comm_counts()
@@ -138,10 +125,10 @@ class TestCommMode(DeviceTypeTestBase):
 
         return
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
+    @onlyAccelerator
     def test_comm_mode_with_c10d(self, device):
-        if not torch.accelerator.is_available():
-            return
+        if torch.device(device).type not in dist.Backend.backend_capability["fake"]:
+            self.skipTest(f"The fake process group does not support {device}")
 
         inp = torch.rand(2, 8, 16).to(device)
         all_gather_out = inp.new_empty(self.world_size * 2, 8, 16)
@@ -293,12 +280,7 @@ class TestCommModeModuleReuse(TestCase):
         self.assertEqual(len(m.fc2._forward_hooks), 0)
 
 
-instantiate_device_type_tests(
-    TestCommMode,
-    globals(),
-    except_for=["cpu"],
-    allow_xpu=True,
-)
+instantiate_device_type_tests(TestCommMode, globals(), allow_xpu=True)
 
 
 if __name__ == "__main__":

@@ -83,7 +83,7 @@ class GitHub:
             self.comments.append(
                 {
                     "body": args[-1].removeprefix("body="),
-                    "user": {"login": apply_plan.TRIAGE_BOT},
+                    "user": {"login": "github-actions[bot]"},
                 }
             )
         elif args[1:3] == ["POST", source + "/labels"]:
@@ -206,7 +206,6 @@ class UmbrellaPlanTest(unittest.TestCase):
                 self.assertEqual(result.umbrella_action, "link")
                 self.assertFalse(result.close)
                 self.assertIn("remains open", result.comment)
-                self.assertNotIn("umbrella-pt2-close:", result.comment)
                 self.assertNotIn("triaged", result.add_labels)
                 resulting_labels = set(result.add_labels) | set(existing)
                 self.assertEqual("triage review" in resulting_labels, review)
@@ -276,7 +275,9 @@ class UmbrellaPlanTest(unittest.TestCase):
 
     def test_routed_or_nonissue_sources_are_not_mutated(self):
         for source in (
-            issue(SOURCE, labels=["oncall: pt2"]),
+            issue(SOURCE, labels=["oncall: jit"]),
+            issue(SOURCE, labels=["oncall: pt2", "oncall: cpu inductor"]),
+            issue(SOURCE, labels=["oncall: export", "oncall: cpu inductor"]),
             issue(SOURCE, labels=["oncall: distributed", "actionable"]),
             issue(SOURCE, state="closed"),
             issue(SOURCE, pull_request={}),
@@ -328,14 +329,19 @@ class UmbrellaPlanTest(unittest.TestCase):
         self.assertFalse(any(args[1] == "PATCH" for args in api.writes))
 
     def test_close_and_failed_close_retry_with_optional_pt2_routing(self):
-        for labels, failures in (
-            ([], 0),
-            ([], 1),
-            (["oncall: pt2"], 0),
-            (["oncall: pt2"], 1),
+        for existing, labels, failures in (
+            ([], [], 0),
+            ([], [], 1),
+            ([], ["oncall: pt2"], 0),
+            ([], ["oncall: pt2"], 1),
+            (["oncall: pt2"], [], 0),
+            (["oncall: pt2"], ["oncall: pt2"], 1),
+            (["oncall: export"], [], 0),
+            (["oncall: pt2", "oncall: export"], [], 1),
         ):
-            with self.subTest(labels=labels, failures=failures):
-                proposal, api = plan(labels=labels), GitHub(close_failures=failures)
+            with self.subTest(existing=existing, labels=labels, failures=failures):
+                proposal = plan(labels=labels)
+                api = GitHub(labels=existing, close_failures=failures)
                 if failures:
                     with self.assertRaisesRegex(RuntimeError, "close failed"):
                         self.apply(api, proposal)
@@ -347,10 +353,8 @@ class UmbrellaPlanTest(unittest.TestCase):
                 if failures:
                     self.assertEqual(result.comment, "")
                     self.assertEqual(result.add_labels, [])
-                if labels:
-                    self.assertIn({"name": "oncall: pt2"}, api.source["labels"])
-                    receipt = f"<!-- issue-triage-pi:umbrella-pt2-close:{REPO}#{TARGET}:{api.target['id']} -->"  # noqa: B950
-                    self.assertIn(receipt, api.comments[0]["body"].splitlines())
+                for label in existing + labels:
+                    self.assertIn({"name": label}, api.source["labels"])
                 self.assertEqual(
                     [args[1] for args in api.writes],
                     ["POST", "POST", "PATCH"] + ["PATCH"] * failures,
@@ -359,27 +363,15 @@ class UmbrellaPlanTest(unittest.TestCase):
                 self.assertFalse(self.apply(api, proposal).mutates)
                 self.assertEqual(api.writes, [])
 
-    def test_completed_pt2_receipt_does_not_close_a_reopened_issue(self):
-        proposal, api = plan(labels=["oncall: pt2"]), GitHub()
-        self.assertTrue(self.apply(api, proposal).close)
-        api.source.update(state="open", state_reason="reopened")
-        api.writes.clear()
-        self.assertFalse(self.apply(api, proposal).mutates)
-        self.assertEqual(api.source["state"], "open")
-        self.assertEqual(api.writes, [])
-
-    def test_only_bot_close_receipts_can_resume_preexisting_pt2_routing(self):
-        source = issue(SOURCE, labels=["high priority"])
-        link = self.evaluate(plan(), source=source).comment
-        receipt = f"<!-- issue-triage-pi:umbrella-pt2-close:{REPO}#{TARGET}:{issue(TARGET)['id']} -->"  # noqa: B950
-        for comments in (
-            [],
-            [{"body": link, "user": {"login": apply_plan.TRIAGE_BOT}}],
-            [{"body": receipt, "user": {"login": "reporter"}}],
-        ):
-            with self.subTest(comments=comments):
-                api = GitHub(labels=["oncall: pt2"], comments=comments)
-                self.assertFalse(self.apply(api, plan(labels=["oncall: pt2"])).mutates)
+    def test_reopened_issue_is_not_reclosed_by_umbrella(self):
+        for labels in ([], ["oncall: pt2"]):
+            with self.subTest(labels=labels):
+                proposal, api = plan(labels=labels), GitHub()
+                self.assertTrue(self.apply(api, proposal).close)
+                api.source.update(state="open", state_reason="reopened")
+                api.writes.clear()
+                self.assertFalse(self.apply(api, proposal).mutates)
+                self.assertEqual(api.source["state"], "open")
                 self.assertEqual(api.writes, [])
 
     def test_new_human_stops_cancel_close_before_patch(self):
@@ -400,9 +392,9 @@ class UmbrellaPlanTest(unittest.TestCase):
                 self.assertEqual(len(api.comments), 1)
                 self.assertFalse(any(args[1] == "PATCH" for args in api.writes))
 
-    def test_pending_receipt_cannot_override_new_stops_or_changed_intent(self):
+    def test_failed_close_retry_respects_new_stops_and_target_changes(self):
         cases = [
-            ("source", {"labels": [{"name": "oncall: pt2"}, {"name": stop}]}, False)
+            ("add_label", {"name": stop}, False)
             for stop in (
                 "oncall: distributed",
                 "triage review",
@@ -411,15 +403,8 @@ class UmbrellaPlanTest(unittest.TestCase):
             )
         ]
         cases += [
-            ("target", {"id": issue(TARGET)["id"] + 1}, False),
-            ("annotation", {"issue": 198017}, False),
-            ("plan", {"labels": ["module: nn"]}, False),
-            ("plan", {"umbrella": None}, False),
-            ("annotation", {"match": "uncertain"}, False),
-            ("plan", {"decision": "triage_review"}, False),
-            ("plan", {"templates": ["request_more_info"]}, False),
-            ("plan", {"templates": ["request_self_contained_reproduction"]}, False),
             ("source", {"state": "closed"}, False),
+            ("source", {"state_reason": "reopened"}, False),
             ("source", {"pull_request": {}}, False),
             (
                 "source",
@@ -436,13 +421,10 @@ class UmbrellaPlanTest(unittest.TestCase):
                 api = GitHub(close_failures=1)
                 with self.assertRaisesRegex(RuntimeError, "close failed"):
                     self.apply(api, proposal)
-                owners = {
-                    "source": api.source,
-                    "target": api.target,
-                    "plan": proposal,
-                    "annotation": proposal["umbrella"],
-                }
-                owners[owner].update(changes)
+                if owner == "add_label":
+                    api.source["labels"].append(changes)
+                else:
+                    {"source": api.source, "target": api.target}[owner].update(changes)
                 api.writes.clear()
                 result = self.apply(api, proposal)
                 self.assertFalse(result.close)
@@ -453,32 +435,32 @@ class UmbrellaPlanTest(unittest.TestCase):
                     self.assertEqual(api.writes, [])
                 self.assertFalse(any(args[1] == "PATCH" for args in api.writes))
 
-    def test_existing_link_gets_only_a_close_receipt_when_adding_pt2(self):
+    def test_existing_link_is_not_duplicated_when_closing_pt2(self):
         source = issue(SOURCE, labels=["high priority"])
         link = self.evaluate(plan(), source=source).comment
         api = GitHub(
-            comments=[{"body": link, "user": {"login": apply_plan.TRIAGE_BOT}}]
+            labels=["oncall: pt2"],
+            comments=[{"body": link, "user": {"login": "github-actions[bot]"}}],
         )
         proposal = plan(labels=["oncall: pt2"])
         self.assertTrue(self.apply(api, proposal).close)
-        receipt = f"<!-- issue-triage-pi:umbrella-pt2-close:{REPO}#{TARGET}:{api.target['id']} -->"  # noqa: B950
-        self.assertEqual([c["body"] for c in api.comments], [link, receipt])
+        self.assertEqual([c["body"] for c in api.comments], [link])
         api.writes.clear()
         self.assertFalse(self.apply(api, proposal).mutates)
         self.assertEqual(api.writes, [])
 
     def test_link_retries_use_all_pages_and_only_matching_bot_markers(self):
         for author, number, added in (
-            (apply_plan.TRIAGE_BOT, 198017, 0),
+            ("github-actions[bot]", 198017, 0),
             ("reporter", 198017, 1),
-            (apply_plan.TRIAGE_BOT, 197554, 1),
+            ("github-actions[bot]", 197554, 1),
         ):
             with self.subTest(author=author, number=number):
                 marker = f"<!-- issue-triage-pi:umbrella:{REPO}#{number} -->"
                 api = GitHub(
                     198017,
                     comments=[
-                        {"body": "earlier", "user": {"login": apply_plan.TRIAGE_BOT}},
+                        {"body": "earlier", "user": {"login": "github-actions[bot]"}},
                         {"body": marker, "user": {"login": author}},
                     ],
                 )

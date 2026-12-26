@@ -32,7 +32,7 @@ from contextlib import contextmanager, nullcontext
 from typing import Any, NoReturn, TYPE_CHECKING
 
 import torch.nn
-from torch._guards import Source
+from torch._guards import ReconstructionStatus, Source
 
 from .. import graph_break_hints, trace_rules, variables
 from ..exc import (
@@ -83,6 +83,7 @@ from .user_defined import can_guard_class_function_code, UserDefinedObjectVariab
 
 
 if TYPE_CHECKING:
+    from torch._dynamo.codegen import PyCodegen
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
 
@@ -285,6 +286,11 @@ class NNModuleVariable(VariableTracker):
         "nn_module_stack_source",
         *VariableTracker._nonvar_fields,
     }
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        return ReconstructionStatus.UNKNOWN
 
     def __init__(
         self, module_type: type, module_key: str, value: torch.nn.Module, **kwargs: Any
@@ -1636,8 +1642,6 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
     def tp_getattro_impl(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
-        from .builder import _dict_input_snapshot
-
         if (
             tx.output.side_effects.is_attribute_mutation(self)
             and name
@@ -1723,6 +1727,8 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                 source_value = DictGetItemSource(hooks_dict_source, source_key)
                 value = LazyVariableTracker.create(v, source_value, tx=tx)
                 return key, value
+
+            from .builder import _dict_input_snapshot
 
             result = dict(
                 build_key_value(i, k, v) for i, k, v in _dict_input_snapshot(hooks_dict)
