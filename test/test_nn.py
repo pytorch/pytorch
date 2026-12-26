@@ -8553,6 +8553,27 @@ class TestNNDeviceType(NNTestCase):
                 y = torch.ones(10, 0, device=device).type(torch.long)
                 mod(x, y)
 
+    @onlyNativeDeviceTypes
+    @skipMPS
+    @dtypes(torch.float, torch.double)
+    def test_multi_margin_loss_empty_reductions(self, device, dtype):
+        x = torch.empty(0, 3, device=device, dtype=dtype, requires_grad=True)
+        target = torch.empty(0, device=device, dtype=torch.long)
+        for reduction, reduction_id in (("none", 0), ("mean", 1), ("sum", 2)):
+            result = F.multi_margin_loss(x, target, reduction=reduction)
+            if reduction == "none":
+                expected = torch.empty(0, device=device, dtype=dtype)
+            elif reduction == "mean":
+                expected = torch.full((), float("nan"), device=device, dtype=dtype)
+            else:
+                expected = torch.zeros((), device=device, dtype=dtype)
+            self.assertEqual(result, expected)
+            self.assertEqual(torch.autograd.grad(result.sum(), x)[0], torch.zeros_like(x))
+            out = torch.full(expected.shape, 42., device=device, dtype=dtype)
+            torch.ops.aten.multi_margin_loss.out(
+                x.detach(), target, 1, 1, None, reduction_id, out=out)
+            self.assertEqual(out, expected)
+
     @skipMPS  # aten::multi_margin_loss is not implemented for MPS
     @onlyAccelerator
     @dtypes(torch.float, torch.double)
