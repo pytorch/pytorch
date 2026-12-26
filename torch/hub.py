@@ -336,6 +336,20 @@ def _get_cache_or_reload(
         with zipfile.ZipFile(cached_file) as cached_zipfile:
             extraced_repo_name = cached_zipfile.infolist()[0].filename
             extracted_repo = os.path.join(hub_dir, extraced_repo_name)
+            # The first archive entry determines which directory is removed
+            # before extraction. Validate that it resolves to a directory
+            # inside hub_dir first: an entry such as "../my_models/" would
+            # otherwise make _remove_if_exists() delete a directory outside
+            # the cache before _safe_extract_zip() gets to reject it.
+            extracted_repo_path = Path(extracted_repo).resolve(strict=False)
+            hub_dir_path = Path(hub_dir).resolve(strict=False)
+            if not extracted_repo_path.is_relative_to(
+                hub_dir_path
+            ) or extracted_repo_path == hub_dir_path:
+                raise ValueError(
+                    f"Invalid zip entry name {extraced_repo_name!r}: "
+                    "it does not resolve to a directory inside the hub directory"
+                )
             _remove_if_exists(extracted_repo)
             # Unzip the code and rename the base folder using safe extraction
             _safe_extract_zip(cached_zipfile, hub_dir)
