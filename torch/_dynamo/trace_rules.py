@@ -67,7 +67,6 @@ from .variables import (
     ComplexBuiltinVariable,
     DictBuiltinVariable,
     FloatBuiltinVariable,
-    FrozenDictBuiltinVariable,
     FrozenSetBuiltinVariable,
     FunctionalCallVariable,
     FunctorchHigherOrderVariable,
@@ -4267,6 +4266,8 @@ BUILTIN_CALLABLES: dict[Callable[..., Any], type[VariableTracker]] = {
 
 
 if torch._has_frozendict:
+    from .variables import FrozenDictBuiltinVariable
+
     BUILTIN_CALLABLES[torch._frozendict] = FrozenDictBuiltinVariable
 
 

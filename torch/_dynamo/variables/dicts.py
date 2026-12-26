@@ -130,34 +130,16 @@ def _get_literal_key(key: VariableTracker) -> Any:
     return value if ConstantVariable.is_literal(value) else NO_SUCH_SUBOBJ
 
 
-def _contains_nan(value: Any, seen: set[int] | None = None) -> bool:
-    if type(value) in (list, frozenset, dict, slice) or issubclass(type(value), tuple):
-        if seen is None:
-            seen = set()
-        if id(value) in seen:
-            return False
-        seen.add(id(value))
-        if type(value) is dict:
-            return any(
-                _contains_nan(k, seen) or _contains_nan(v, seen)
-                for k, v in value.items()
-            )
-        if type(value) is slice:
-            value = (value.start, value.stop, value.step)
-        elif issubclass(type(value), tuple):
-            value = tuple.__iter__(value)
-        return any(_contains_nan(item, seen) for item in value)
+def _contains_nan(value: Any) -> bool:
+    if type(value) in (tuple, frozenset):
+        return any(_contains_nan(item) for item in value)
     return type(value) in (float, complex) and value != value
 
 
 def _guard_nan_key(key: VariableTracker, *, site_orig: str | None = None) -> None:
     # CONSTANT_MATCH accepts distinct NaNs, but dictionary lookups depend
     # on their identity, including NaNs nested inside tuple keys.
-    if (
-        key.source
-        and _contains_nan(_get_literal_key(key))
-        and not is_constant_source(key.source)
-    ):
+    if key.source and _contains_nan(_get_literal_key(key)):
         install_guard(
             key.make_guard(GuardBuilder.ID_MATCH),
             recompile_hint=(
@@ -759,8 +741,9 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         *,
         site_orig: str | None = None,
     ) -> HashableTracker:
+        _guard_nan_key(key, site_orig=site_orig)
         try:
-            hashed = HashableTracker(key)
+            return HashableTracker(key)
         except ObservedTypeError:
             if sys.version_info < (3, 14):
                 raise
@@ -771,9 +754,6 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 tx,
                 f"cannot use '{key.python_qualified_name()}' as a dict key ({message})",
             )
-
-        _guard_nan_key(key, site_orig=site_orig)
-        return hashed
 
     def mp_subscript_impl(
         self,
@@ -1001,8 +981,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             f"{', default' if len(args) == 2 else ''})"
         )
         if isinstance(self, OrderedDictVariable):
-            key = HashableTracker(args[0])
             _guard_nan_key(args[0], site_orig=site_orig)
+            key = HashableTracker(args[0])
         else:
             key = self._lookup_key(tx, args[0], site_orig=site_orig)
         # A __dict__ deletion marker is already absent; do not record another
@@ -1120,7 +1100,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 )
             )
         check_positional(tx, "update", len(args), 0, 1)
-        if args and isinstance(args[0], FrozenDictVariable):
+        if torch._has_frozendict and args and isinstance(args[0], FrozenDictVariable):
             FrozenDictVariable.unsupported("dict.update")
         if args or kwargs:
             tx.output.side_effects.mutation(self)
@@ -1313,7 +1293,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         reverse: bool = False,
     ) -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/3.13/Objects/dictobject.c#L4643-L4658
-        if isinstance(other, FrozenDictVariable):
+        if torch._has_frozendict and isinstance(other, FrozenDictVariable):
             other.unsupported("dict union")
         self_, other_ = (other, self) if reverse else (self, other)
         if pydict_check(self_) and pydict_check(other_):
@@ -1381,8 +1361,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         )
         site_orig = f"del {site_orig}" if value is None else f"{site_orig} = value"
         if isinstance(self, OrderedDictVariable):
-            hkey = HashableTracker(key)
             _guard_nan_key(key, site_orig=site_orig)
+            hkey = HashableTracker(key)
         else:
             hkey = self._lookup_key(tx, key, site_orig=site_orig)
         tx.output.side_effects.mutation(self)
@@ -1439,7 +1419,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
 
         if op not in ("__eq__", "__ne__"):
             return ConstantVariable.create(NotImplemented)
-        if isinstance(other, FrozenDictVariable):
+        if torch._has_frozendict and isinstance(other, FrozenDictVariable):
             other.unsupported("dict comparison")
         # Unwrap UserDefinedDictVariable to its base ConstDictVariable.
         # This is correct because CPython's dict_equal operates on the
@@ -1684,7 +1664,7 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         # OrderedDict.__or__/__ror__ preserve the OrderedDict type, unlike
         # dict.__or__ which returns a plain dict for a subclass operand.
         # ref: https://github.com/python/cpython/blob/3.13/Lib/collections/__init__.py#L327-L339
-        if isinstance(other, FrozenDictVariable):
+        if torch._has_frozendict and isinstance(other, FrozenDictVariable):
             other.unsupported("OrderedDict union with frozendict")
         if not issubclass(other.python_type(), dict):
             return ConstantVariable.create(NotImplemented)
@@ -1739,388 +1719,366 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         raise NotImplementedError
 
 
-class FrozenDictVariable(VariableTracker):
-    """An exact builtin frozendict. Reuse dict iterators, but never expose dict writes."""
+if torch._has_frozendict:
 
-    if torch._has_frozendict:
+    class FrozenDictVariable(VariableTracker):
+        """An exact builtin frozendict. Reuse dict iterators, but never expose dict writes."""
+
         _cpython_type = torch._frozendict
 
-    def __init__(
-        self,
-        tx: "InstructionTranslatorBase",
-        items: dict[HashableTracker, VariableTracker],
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(**kwargs)
-        if self.source:
-            # Returning an immutable input reloads it directly. Walking its items
-            # during stack restoration would realize unrelated metadata.
-            self._nonvar_fields = self._nonvar_fields | {"items"}
-        if tx.output.frozendict_members is None:
-            tx.output.frozendict_members = set()
-        local_values: set[VariableTracker] = set()
-        for key, value in items.items():
-            value = value.unwrap()
-            self.check_tensor_alias(tx, value)
-            for vt in (key.vt, value):
-                tx.output.frozendict_members.add(vt.source or vt)
-            # Mutable children can alias other inputs. A later call may change
-            # that aliasing without changing the mapping's keys.
-            if type(value) is variables.LazyVariableTracker:
-                kind = value.peek_type()
-                if (
-                    kind is torch.Tensor
-                    or kind is torch.nn.Parameter
-                    or kind is torch._frozendict
-                    or kind is type(None)
-                ):
-                    continue
-                if self.source and self.can_defer_value(kind):
-                    # wrap_frozendict defers the refusal until the value is used.
-                    continue
-            elif isinstance(value, (variables.LazyConstantVariable, ConstantVariable)):
-                if value.source is None:
-                    local_values.add(value)
-                continue
-            elif isinstance(
-                value,
-                (
-                    variables.TensorVariable,
-                    variables.SymNodeVariable,
-                    FrozenDictVariable,
-                ),
-            ):
-                continue
-            self.unsupported("frozendict value")
-        self.check_constants(tx, local_values)
-        self.items = items
-
-    @staticmethod
-    def can_defer_value(kind: type) -> bool:
-        # Avoid invoking custom metaclass equality during input inspection.
-        return type(kind) is type and kind in (
-            list,
-            dict,
-            tuple,
-            torch.dtype,
-            torch.device,
-        )
-
-    @staticmethod
-    def has_member(
-        tx: "InstructionTranslatorBase", items: Iterable[VariableTracker]
-    ) -> bool:
-        members = tx.output.frozendict_members
-        return members is not None and any(
-            (item.source or item) in members for item in items
-        )
-
-    @staticmethod
-    def guard_nan_hash(tx: "InstructionTranslatorBase", key: VariableTracker) -> None:
-        # Hash misses bypass equality. Guard earlier probes as well, but only
-        # once a frozen member actually participates in a NaN hash.
-        if not torch._has_frozendict or key.source is None:
-            return
-        output = tx.output
-        if output.hashed_frozen_nan:
-            _guard_nan_key(key)
-            return
-        if output.pending_nan_hashes is None:
-            output.pending_nan_hashes = set()
-        output.pending_nan_hashes.add(key)
-        if (
-            output.frozendict_members
-            and key.source in output.frozendict_members
-            and _contains_nan(_get_literal_key(key))
-        ):
-            output.hashed_frozen_nan = True
-            for probe in output.pending_nan_hashes:
-                _guard_nan_key(probe)
-            output.pending_nan_hashes = None
-
-    @staticmethod
-    def guard_nan_search(
-        tx: "InstructionTranslatorBase",
-        sequence: VariableTracker | list[VariableTracker],
-        probe: VariableTracker,
-        probe_value: object,
-    ) -> None:
-        # Folding skips generic_richcompare_bool. For composite probes, walk
-        # the tracked leaves even if the wrapper (e.g. a namedtuple) is opaque.
-        members = tx.output.frozendict_members
-        if not members or (
-            isinstance(probe, ConstantVariable) and not _contains_nan(probe_value)
-        ):
-            return
-        operands: list[VariableTracker] = []
-        VariableTracker.visit(operands.append, (sequence, probe))
-        if FrozenDictVariable.has_member(tx, operands):
-            for item in operands:
-                if isinstance(item, ConstantVariable):
-                    _guard_nan_key(item)
-
-    @staticmethod
-    def check_tensor_alias(
-        tx: "InstructionTranslatorBase", value: VariableTracker
-    ) -> None:
-        aliases = tx.output.unguarded_tensor_aliases
-        if aliases and value.source in aliases:
-            FrozenDictVariable.unsupported("frozendict with an unguarded tensor alias")
-
-    @staticmethod
-    def unsupported(context: str) -> NoReturn:
-        # Resume the original frame before consuming iterators or replaying callbacks.
-        unimplemented(
-            gb_type="Unsupported frozendict operation",
-            context=context,
-            explanation="Dynamo cannot trace this frozendict operation while preserving Python semantics.",
-            hints=["Run this operation outside the compiled region."],
-            skip_frame=True,
-            preserve_skip_frame_after_inline=True,
-            apply_to_code=False,
-        )
-
-    @staticmethod
-    def check_key(key: VariableTracker) -> None:
-        # Restrict both the stored keys and the probe. A tensor can collide with an int.
-        if (
-            type(key.unwrap()) is variables.LazyVariableTracker
-            or not isinstance(key, ConstantVariable)
-            or not istype(key.value, (str, int))
-        ):
-            FrozenDictVariable.unsupported("frozendict key")
-
-    @classmethod
-    def snapshot_items(
-        cls, tx: "InstructionTranslatorBase", mapping: ConstDictVariable
-    ) -> dict[HashableTracker, VariableTracker]:
-        for key in mapping.items:
-            cls.check_key(key.vt)
-        source = mapping.source
-        if not source or is_constant_source(source):
-            return mapping.items
-        if tx.output.side_effects.is_modified(mapping):
-            cls.unsupported("modified dictionary")
-        # Equal keys in a subsequent input can be distinct objects.
-        mapping.install_dict_order_guard(tx)
-        # Earlier iterations of mapping may already have exposed the original
-        # sourceless key trackers. Reload those aliases from the same snapshot.
-        if tx.output.frozendict_key_sources is None:
-            tx.output.frozendict_key_sources = {}
-        items = {}
-        for i, (key, value) in enumerate(mapping.items.items()):
-            key_source = DictSnapshotKeySource(source, i)
-            tx.output.frozendict_key_sources[key.vt] = key_source
-            items[HashableTracker(key.vt.clone(source=key_source))] = value
-        return items
-
-    @classmethod
-    def construct(
-        cls,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> "FrozenDictVariable":
-        check_positional(tx, "frozendict", len(args), 0, 1)
-        storage = ConstDictVariable({}, mutation_type=ValueMutationNew())
-        if args:
-            other = args[0]
-            if type(other) is variables.LazyVariableTracker and not other.is_realized():
-                kind = other.peek_type()
-                # Wrapping a dict can inspect or hash a key before check_key runs.
-                if kind is dict and any(
-                    type(k) is not str and type(k) is not int
-                    for k in other.peek_value()
-                ):
-                    cls.unsupported("frozendict key")
-                if not any(kind is t for t in (dict, list, tuple, torch._frozendict)):
-                    cls.unsupported("frozendict iterable")
-            other = other.realize()
-            sequences = (variables.ListVariable, variables.TupleVariable)
-            iterators = (
-                variables.ListIteratorVariable,
-                variables.TupleIteratorVariable,
-            )
-            if isinstance(other, FrozenDictVariable):
-                if not kwargs:
-                    return other
-                storage.items.update(other.items)
-            elif type(other) is ConstDictVariable or (
-                type(other) is OrderedDictVariable and other.source is None
-            ):
-                storage.items.update(cls.snapshot_items(tx, other))
-            elif istype(other, sequences) or (
-                isinstance(other, variables.ZipVariable)
-                and all(istype(it, iterators) for it in other.iterable.items)
-            ):
-                # Validate each key before a strict zip can raise on a later pair.
-                for pair in lazily_unpack(tx, other):
+        def __init__(
+            self,
+            tx: "InstructionTranslatorBase",
+            items: dict[HashableTracker, VariableTracker],
+            **kwargs: Any,
+        ) -> None:
+            super().__init__(**kwargs)
+            if self.source:
+                # Returning an immutable input reloads it directly. Walking its items
+                # during stack restoration would realize unrelated metadata.
+                self._nonvar_fields = self._nonvar_fields | {"items"}
+            if tx.output.frozendict_members is None:
+                tx.output.frozendict_members = set()
+            local_values: set[VariableTracker] = set()
+            for key, value in items.items():
+                value = value.unwrap()
+                self.check_tensor_alias(tx, value)
+                for vt in (key.vt, value):
+                    tx.output.frozendict_members.add(vt.source or vt)
+                # Mutable children can alias other inputs. A later call may change
+                # that aliasing without changing the mapping's keys.
+                if type(value) is variables.LazyVariableTracker:
+                    kind = value.peek_type()
                     if (
-                        type(pair) is variables.LazyVariableTracker
-                        and not pair.is_realized()
-                        and pair.peek_type() is not list
-                        and pair.peek_type() is not tuple
+                        kind is torch.Tensor
+                        or kind is torch.nn.Parameter
+                        or kind is torch._frozendict
+                        or kind is type(None)
                     ):
-                        cls.unsupported("frozendict pair")
-                    pair = pair.realize()
-                    if not istype(pair, sequences) or len(pair.items) != 2:
-                        cls.unsupported("frozendict pair")
-                    key, value = pair.items
-                    cls.check_key(key)
-                    storage.items[HashableTracker(key)] = value
-            else:
-                cls.unsupported("frozendict iterable")
-            if not isinstance(other, FrozenDictVariable):
-                cls.check_key_sources(tx, storage.items)
-        if any(id(name) in tx.output.untracked_keyword_ids for name in kwargs):
-            cls.unsupported("keyword names without a runtime key source")
-        storage.dict_update(tx, [], kwargs)
-        return cls(tx, storage.items)
+                        continue
+                    if self.source and self.can_defer_value(kind):
+                        # wrap_frozendict defers the refusal until the value is used.
+                        continue
+                elif isinstance(
+                    value, (variables.LazyConstantVariable, ConstantVariable)
+                ):
+                    # Equality guards cannot distinguish a fresh NaN from a shared one.
+                    scalar = (
+                        value.peek_value()
+                        if type(value) is variables.LazyConstantVariable
+                        else value.value
+                    )
+                    if _contains_nan(scalar):
+                        self.unsupported("NaN frozendict value")
+                    if value.source is None:
+                        local_values.add(value)
+                    continue
+                elif isinstance(
+                    value,
+                    (
+                        variables.TensorVariable,
+                        FrozenDictVariable,
+                    ),
+                ):
+                    continue
+                elif isinstance(value, variables.SymNodeVariable) and isinstance(
+                    value.sym_num, torch.SymInt
+                ):
+                    continue
+                self.unsupported("frozendict value")
+            self.check_constants(tx, local_values)
+            self.items = items
 
-    @classmethod
-    def check_key_sources(
-        cls,
-        tx: "InstructionTranslatorBase",
-        items: dict[HashableTracker, VariableTracker],
-    ) -> None:
-        # Copies retain the input's key trackers but lose the dictionary source
-        # needed to reconstruct those keys. Local literal keys are safe.
-        local_keys = {key.vt for key in items if key.vt.source is None}
-        if local_keys and any(
-            issubclass(type(d), ConstDictVariable)
-            and d.source
-            and not local_keys.isdisjoint(cast(ConstDictVariable, d).original_items)
-            for d in tx.output.side_effects.id_to_variable.values()
-        ):
-            cls.unsupported("copied input dictionary keys")
-        cls.check_constants(tx, local_keys)
+        @staticmethod
+        def can_defer_value(kind: type) -> bool:
+            # Avoid invoking custom metaclass equality during input inspection.
+            return type(kind) is type and kind in (
+                list,
+                dict,
+                tuple,
+                torch.dtype,
+                torch.device,
+            )
 
-    @classmethod
-    def check_constants(
-        cls, tx: "InstructionTranslatorBase", members: Iterable[VariableTracker]
-    ) -> None:
-        # A folded expression can alias a literal or an interned input on just
-        # the first call. Only LOAD_CONST trackers prove literal provenance.
-        pending = set()
-        for member in members:
-            value = member.as_python_constant()
-            if value is None or type(value) is bool:
-                continue
-            if type(value) is int and 0 <= value < 256:  # LOAD_SMALL_INT
-                continue
-            pending.add(member)
-        frame: InstructionTranslatorBase | None = tx
-        while pending and frame is not None:
-            VariableTracker.visit(pending.discard, frame._constants_cache)
-            frame = frame.parent
-        if pending:
-            cls.unsupported("computed frozendict member")
+        @staticmethod
+        def has_member(
+            tx: "InstructionTranslatorBase", items: Iterable[VariableTracker]
+        ) -> bool:
+            members = tx.output.frozendict_members
+            return members is not None and any(
+                (item.source or item) in members for item in items
+            )
 
-    def python_type(self) -> type:
-        return cast(type, self._cpython_type)
+        @staticmethod
+        def check_tensor_alias(
+            tx: "InstructionTranslatorBase", value: VariableTracker
+        ) -> None:
+            aliases = tx.output.unguarded_tensor_aliases
+            if aliases and value.source in aliases:
+                FrozenDictVariable.unsupported(
+                    "frozendict with an unguarded tensor alias"
+                )
 
-    def call_tree_map_with_path_branch(self, *args: Any, **kwargs: Any) -> NoReturn:
-        # The default fast path treats the entire mapping as one leaf.
-        self.unsupported("tree_map_with_path on frozendict")
+        @staticmethod
+        def unsupported(context: str) -> NoReturn:
+            # Resume the original frame before consuming iterators or replaying callbacks.
+            unimplemented(
+                gb_type="Unsupported frozendict operation",
+                context=context,
+                explanation="Dynamo cannot trace this frozendict operation while preserving Python semantics.",
+                hints=["Run this operation outside the compiled region."],
+                skip_frame=True,
+                preserve_skip_frame_after_inline=True,
+                apply_to_code=False,
+            )
 
-    def call_getattr_fallback(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> NoReturn:
-        raise_observed_exception(
-            AttributeError,
-            tx,
-            args=[f"'frozendict' object has no attribute '{name}'"],
-            kwargs={"name": ConstantVariable.create(name), "obj": self},
-        )
+        @staticmethod
+        def check_key(key: VariableTracker) -> None:
+            # Restrict both the stored keys and the probe. A tensor can collide with an int.
+            if (
+                type(key.unwrap()) is variables.LazyVariableTracker
+                or not isinstance(key, ConstantVariable)
+                or not istype(key.value, (str, int))
+            ):
+                FrozenDictVariable.unsupported("frozendict key")
 
-    def reconstruct(self, codegen: "PyCodegen") -> None:
-        name = codegen.tx.output.install_global_by_id(
-            "__frozendict", self.python_type()
-        )
-        codegen.extend_output(codegen.load_function_name(name, push_null=True))
-        for key, value in self.items.items():
-            codegen(key.vt)
-            codegen(value)
-        codegen.append_output(create_instruction("BUILD_MAP", arg=len(self.items)))
-        codegen.extend_output(create_call_function(1, False))
+        @classmethod
+        def snapshot_items(
+            cls, tx: "InstructionTranslatorBase", mapping: ConstDictVariable
+        ) -> dict[HashableTracker, VariableTracker]:
+            for key in mapping.items:
+                cls.check_key(key.vt)
+            source = mapping.source
+            if not source or is_constant_source(source):
+                return mapping.items
+            if tx.output.side_effects.is_modified(mapping):
+                cls.unsupported("modified dictionary")
+            # Equal keys in a subsequent input can be distinct objects.
+            mapping.install_dict_order_guard(tx)
+            # Earlier iterations of mapping may already have exposed the original
+            # sourceless key trackers. Reload those aliases from the same snapshot.
+            if tx.output.frozendict_key_sources is None:
+                tx.output.frozendict_key_sources = {}
+            items = {}
+            for i, (key, value) in enumerate(mapping.items.items()):
+                key_source = DictSnapshotKeySource(source, i)
+                tx.output.frozendict_key_sources[key.vt] = key_source
+                items[HashableTracker(key.vt.clone(source=key_source))] = value
+            return items
 
-    def unpack_var_sequence(
-        self, tx: "InstructionTranslatorBase"
-    ) -> list[VariableTracker]:
-        return [key.vt for key in self.items]
+        @classmethod
+        def construct(
+            cls,
+            tx: "InstructionTranslatorBase",
+            args: list[VariableTracker],
+            kwargs: dict[str, VariableTracker],
+        ) -> "FrozenDictVariable":
+            check_positional(tx, "frozendict", len(args), 0, 1)
+            items: dict[HashableTracker, VariableTracker] = {}
+            if args:
+                other = args[0]
+                if (
+                    type(other) is variables.LazyVariableTracker
+                    and not other.is_realized()
+                ):
+                    kind = other.peek_type()
+                    # Wrapping a dict can inspect or hash a key before check_key runs.
+                    if kind is dict and any(
+                        type(k) is not str and type(k) is not int
+                        for k in other.peek_value()
+                    ):
+                        cls.unsupported("frozendict key")
+                    if not any(
+                        kind is t for t in (dict, list, tuple, torch._frozendict)
+                    ):
+                        cls.unsupported("frozendict iterable")
+                other = other.realize()
+                sequences = (variables.ListVariable, variables.TupleVariable)
+                iterators = (
+                    variables.ListIteratorVariable,
+                    variables.TupleIteratorVariable,
+                )
+                if isinstance(other, FrozenDictVariable):
+                    if not kwargs:
+                        return other
+                    items.update(other.items)
+                elif type(other) is ConstDictVariable or (
+                    type(other) is OrderedDictVariable and other.source is None
+                ):
+                    items.update(cls.snapshot_items(tx, other))
+                elif istype(other, sequences) or (
+                    isinstance(other, variables.ZipVariable)
+                    and all(istype(it, iterators) for it in other.iterable.items)
+                ):
+                    # Validate each key before a strict zip can raise on a later pair.
+                    for pair in lazily_unpack(tx, other):
+                        if (
+                            type(pair) is variables.LazyVariableTracker
+                            and not pair.is_realized()
+                            and pair.peek_type() is not list
+                            and pair.peek_type() is not tuple
+                        ):
+                            cls.unsupported("frozendict pair")
+                        pair = pair.realize()
+                        if not istype(pair, sequences) or len(pair.items) != 2:
+                            cls.unsupported("frozendict pair")
+                        key, value = pair.items
+                        cls.check_key(key)
+                        items[HashableTracker(key)] = value
+                else:
+                    cls.unsupported("frozendict iterable")
+                if not isinstance(other, FrozenDictVariable):
+                    cls.check_key_sources(tx, items)
+            if any(id(name) in tx.output.untracked_keyword_ids for name in kwargs):
+                cls.unsupported("keyword names without a runtime key source")
+            for name, value in kwargs.items():
+                items[HashableTracker(ConstantVariable.create(name))] = value
+            return cls(tx, items)
 
-    def mp_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        return ConstantVariable.create(len(self.items))
+        @classmethod
+        def check_key_sources(
+            cls,
+            tx: "InstructionTranslatorBase",
+            items: dict[HashableTracker, VariableTracker],
+        ) -> None:
+            # Copies retain the input's key trackers but lose the dictionary source
+            # needed to reconstruct those keys. Local literal keys are safe.
+            local_keys = {key.vt for key in items if key.vt.source is None}
+            if local_keys and any(
+                issubclass(type(d), ConstDictVariable)
+                and d.source
+                and not local_keys.isdisjoint(cast(ConstDictVariable, d).original_items)
+                for d in tx.output.side_effects.id_to_variable.values()
+            ):
+                cls.unsupported("copied input dictionary keys")
+            cls.check_constants(tx, local_keys)
 
-    @staticmethod
-    def check_set_operand(other: VariableTracker) -> None:
-        if isinstance(other, FrozenDictVariable) or (
-            isinstance(other, BaseDictViewVariable)
-            and isinstance(other.dv_dict, FrozenDictVariable)
-        ):
-            FrozenDictVariable.unsupported("set operation on a frozendict")
+        @classmethod
+        def check_constants(
+            cls, tx: "InstructionTranslatorBase", members: Iterable[VariableTracker]
+        ) -> None:
+            # A folded expression can alias a literal or an interned input on just
+            # the first call. Only LOAD_CONST trackers prove literal provenance.
+            pending = set()
+            for member in members:
+                value = member.as_python_constant()
+                if value is None or type(value) is bool:
+                    continue
+                if type(value) is int and 0 <= value < 256:  # LOAD_SMALL_INT
+                    continue
+                pending.add(member)
+            frame: InstructionTranslatorBase | None = tx
+            while pending and frame is not None:
+                VariableTracker.visit(pending.discard, frame._constants_cache)
+                frame = frame.parent
+            if pending:
+                cls.unsupported("computed frozendict member")
 
-    def _lookup(self, key: VariableTracker) -> VariableTracker | None:
-        self.check_key(key)
-        return self.items.get(HashableTracker(key))
+        def python_type(self) -> type:
+            return cast(type, self._cpython_type)
 
-    def mp_subscript_impl(
-        self, tx: "InstructionTranslatorBase", key: VariableTracker
-    ) -> VariableTracker:
-        value = self._lookup(key)
-        if value is None:
-            raise_observed_exception(KeyError, tx, args=[key])
-        return value
+        def call_tree_map_with_path_branch(self, *args: Any, **kwargs: Any) -> NoReturn:
+            # The default fast path treats the entire mapping as one leaf.
+            self.unsupported("tree_map_with_path on frozendict")
 
-    def sq_contains_impl(
-        self, tx: "InstructionTranslatorBase", item: VariableTracker
-    ) -> VariableTracker:
-        return ConstantVariable.create(self._lookup(item) is not None)
+        def call_getattr_fallback(
+            self, tx: "InstructionTranslatorBase", name: str
+        ) -> NoReturn:
+            raise_observed_exception(
+                AttributeError,
+                tx,
+                args=[f"'frozendict' object has no attribute '{name}'"],
+                kwargs={"name": ConstantVariable.create(name), "obj": self},
+            )
 
-    def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        return DictKeysIterator.create(self.items)
+        def reconstruct(self, codegen: "PyCodegen") -> None:
+            name = codegen.tx.output.install_global_by_id(
+                "__frozendict", self.python_type()
+            )
+            codegen.extend_output(codegen.load_function_name(name, push_null=True))
+            for key, value in self.items.items():
+                codegen(key.vt)
+                codegen(value)
+            codegen.append_output(create_instruction("BUILD_MAP", arg=len(self.items)))
+            codegen.extend_output(create_call_function(1, False))
 
-    def get(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        check_positional(tx, "get", len(args), 1, 2)
-        value = self._lookup(args[0])
-        if value is not None:
+        def unpack_var_sequence(
+            self, tx: "InstructionTranslatorBase"
+        ) -> list[VariableTracker]:
+            return [key.vt for key in self.items]
+
+        def mp_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+            return ConstantVariable.create(len(self.items))
+
+        @staticmethod
+        def check_set_operand(other: VariableTracker) -> None:
+            if isinstance(other, FrozenDictVariable) or (
+                isinstance(other, BaseDictViewVariable)
+                and isinstance(other.dv_dict, FrozenDictVariable)
+            ):
+                FrozenDictVariable.unsupported("set operation on a frozendict")
+
+        def _lookup(self, key: VariableTracker) -> VariableTracker | None:
+            self.check_key(key)
+            return self.items.get(HashableTracker(key))
+
+        def mp_subscript_impl(
+            self, tx: "InstructionTranslatorBase", key: VariableTracker
+        ) -> VariableTracker:
+            value = self._lookup(key)
+            if value is None:
+                raise_observed_exception(KeyError, tx, args=[key])
             return value
-        return args[1] if len(args) == 2 else ConstantVariable.create(None)
 
-    tp_methods = {
-        "__contains__": Method.from_slot(sq_contains_impl),
-        "__getitem__": Method.from_slot(mp_subscript_impl),
-        "copy": Method(lambda self, *_: self),
-        "get": Method(get),
-        "keys": Method(lambda self, *_: self.unsupported("keys")),
-        "values": Method(lambda self, *_: self.unsupported("values")),
-        "items": Method(lambda self, *_: self.unsupported("items")),
-        "__reversed__": Method(lambda self, *_: self.unsupported("__reversed__")),
-    }
+        def sq_contains_impl(
+            self, tx: "InstructionTranslatorBase", item: VariableTracker
+        ) -> VariableTracker:
+            return ConstantVariable.create(self._lookup(item) is not None)
 
-    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-        self.unsupported("hash")
+        def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+            return DictKeysIterator.create(self.items)
 
-    def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        self.unsupported("repr")
+        def get(
+            self,
+            tx: "InstructionTranslatorBase",
+            args: list[VariableTracker],
+            kwargs: dict[str, VariableTracker],
+        ) -> VariableTracker:
+            check_positional(tx, "get", len(args), 1, 2)
+            value = self._lookup(args[0])
+            if value is not None:
+                return value
+            return args[1] if len(args) == 2 else ConstantVariable.create(None)
 
-    def tp_richcompare_impl(
-        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
-    ) -> VariableTracker:
-        self.unsupported("comparison")
+        tp_methods = {
+            "__contains__": Method.from_slot(sq_contains_impl),
+            "__getitem__": Method.from_slot(mp_subscript_impl),
+            "copy": Method(lambda self, *_: self),
+            "get": Method(get),
+            "keys": Method(lambda self, *_: self.unsupported("keys")),
+            "values": Method(lambda self, *_: self.unsupported("values")),
+            "items": Method(lambda self, *_: self.unsupported("items")),
+            "__reversed__": Method(lambda self, *_: self.unsupported("__reversed__")),
+        }
 
-    def nb_or_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        reverse: bool = False,
-    ) -> VariableTracker:
-        self.unsupported("union")
+        def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
+            self.unsupported("hash")
+
+        def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+            self.unsupported("repr")
+
+        def tp_richcompare_impl(
+            self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
+        ) -> VariableTracker:
+            self.unsupported("comparison")
+
+        def nb_or_impl(
+            self,
+            tx: "InstructionTranslatorBase",
+            other: VariableTracker,
+            reverse: bool = False,
+        ) -> VariableTracker:
+            self.unsupported("union")
 
 
 class MappingProxyVariable(VariableTracker):  # noqa: RVT001
@@ -2188,7 +2146,7 @@ class MappingProxyVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if isinstance(self.dv_dict, FrozenDictVariable):
+        if torch._has_frozendict and isinstance(self.dv_dict, FrozenDictVariable):
             # Proxy methods validate their own arguments before delegation.
             FrozenDictVariable.unsupported("frozendict proxy method")
         return self.dv_dict.call_method(tx, name, args, kwargs)
@@ -2386,9 +2344,11 @@ class BaseDictViewVariable(VariableTracker):
     ) -> VariableTracker:
         from .builder import SourcelessBuilder
 
-        FrozenDictVariable.check_set_operand(self)
+        if torch._has_frozendict:
+            FrozenDictVariable.check_set_operand(self)
         if args:
-            FrozenDictVariable.check_set_operand(args[0])
+            if torch._has_frozendict:
+                FrozenDictVariable.check_set_operand(args[0])
         return SourcelessBuilder.create(
             tx, polyfills.dictview_isdisjoint
         ).call_function(tx, [self, *args], kwargs)
@@ -2428,8 +2388,10 @@ class DictViewSetSlots(VariableTracker):
     ) -> VariableTracker:
         from .builder import SourcelessBuilder
 
-        FrozenDictVariable.check_set_operand(self)
-        FrozenDictVariable.check_set_operand(other)
+        if torch._has_frozendict:
+            FrozenDictVariable.check_set_operand(self)
+        if torch._has_frozendict:
+            FrozenDictVariable.check_set_operand(other)
         left, right = (other, self) if reverse else (self, other)
         return SourcelessBuilder.create(tx, polyfill).call_function(
             tx, [left, right], {}
@@ -2477,8 +2439,10 @@ class DictViewSetSlots(VariableTracker):
         # PySequence_Contains.
         from .builder import SourcelessBuilder
 
-        FrozenDictVariable.check_set_operand(self)
-        FrozenDictVariable.check_set_operand(other)
+        if torch._has_frozendict:
+            FrozenDictVariable.check_set_operand(self)
+        if torch._has_frozendict:
+            FrozenDictVariable.check_set_operand(other)
         if not _is_set_or_dictview(other):
             return ConstantVariable.create(NotImplemented)
         return SourcelessBuilder.create(
