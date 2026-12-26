@@ -95,6 +95,8 @@ class SymPyOps:
 
     @staticmethod
     def index_expr(value: sympy.Expr | int, dtype: torch.dtype) -> TypedExpr:
+        if dtype == torch.bool and not _is_constant(value):
+            return NotImplemented
         return TypedExpr(value, dtype)
 
     @staticmethod
@@ -110,6 +112,14 @@ class SymPyOps:
     ) -> TypedExpr:
         if not use_compute_types and dtype in (torch.float16, torch.bfloat16):
             # Keep explicit rounding instead of folding it into a compute-type expression.
+            return NotImplemented
+        if (
+            dtype == torch.bool
+            and value.dtype != torch.bool
+            and not value.is_constant()
+        ):
+            # Relabeling a non-constant integer as bool drops the 0 -> false,
+            # nonzero -> true saturation; materialize the conversion instead.
             return NotImplemented
         return TypedExpr(value.expr, dtype)
 

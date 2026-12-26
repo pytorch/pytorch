@@ -5431,6 +5431,37 @@ class CPUReproTests(TestCase):
         x = torch.rand(16)
         self.common(f, (x,))
 
+    def test_bool_index_propagation_saturates(self):
+        # https://github.com/pytorch/pytorch/issues/210468
+        def masked_sum(x):
+            mask = torch.arange(x.shape[0], device=x.device).bool()
+            return (x * mask).sum()
+
+        def shifted_bool(x):
+            return (torch.arange(x.shape[0], device=x.device) - 3).bool()
+
+        def bool_eq(x):
+            a = torch.arange(x.shape[0], device=x.device).bool()
+            return torch.eq(a, True)
+
+        def bool_not_float(x):
+            return (~torch.arange(x.shape[0], device=x.device).bool()).float()
+
+        def dynamic_scalar_bool(x):
+            return torch.tensor(x.shape[0], dtype=torch.bool, device=x.device).int()
+
+        x = torch.ones(8)
+        self.common(masked_sum, (x,))
+        self.common(shifted_bool, (x,))
+        self.common(bool_eq, (x,))
+        self.common(bool_not_float, (x,))
+        compiled = torch.compile(
+            dynamic_scalar_bool, backend="inductor", fullgraph=True, dynamic=True
+        )
+        for n in (5, 8):
+            z = torch.zeros(n)
+            self.assertEqual(compiled(z), dynamic_scalar_bool(z))
+
     def test_constant_store(self):
         # https://github.com/pytorch/pytorch/issues/104515
         def f(a):
