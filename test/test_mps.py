@@ -14871,21 +14871,26 @@ class TestRNNMPS(TestCaseMPS):
         self.assertEqual(run("mps"), run("cpu"))
 
     def test_gru_functional_arguments(self):
-        def run(device, bias_size=18, num_layers=1, num_states=1, hidden=6, state_batch=3):
+        def run(device, weight_size=18, bias_size=18, num_layers=1, num_states=1, hidden=6, state_batch=3):
             torch.manual_seed(0)
-            shapes = [(3 * hidden, 4), (3 * hidden, hidden), (bias_size,), (bias_size,)]
+            shapes = [(weight_size, 4), (weight_size, hidden), (bias_size,), (bias_size,)]
             params = [torch.randn(s).to(device).requires_grad_() for s in shapes]
             x, h = torch.randn(5, 3, 4).to(device), torch.randn(num_states, state_batch, hidden).to(device)
             out = torch.gru(x, h, params, True, num_layers, 0.0, True, False, False)[0]
             return out, *torch.autograd.grad(out.sum(), params)
 
         self.assertEqual(run("mps", bias_size=1), run("cpu", bias_size=1))
-        self.assertEqual(run("mps", bias_size=0, hidden=0), run("cpu", bias_size=0, hidden=0))
+        empty = dict(weight_size=0, bias_size=0, hidden=0)
+        self.assertEqual(run("mps", **empty), run("cpu", **empty))
         with self.assertRaisesRegex(RuntimeError, "expanded size"):
             run("mps", bias_size=5)
-        for num_layers, num_states, state_batch in [(0, 1, 3), (2, 1, 3), (2, 2, 3), (1, 2, 3), (1, 1, 1)]:
-            with self.assertRaisesRegex(ValueError, "Unexpected (hidden state shape|number of GRU parameters)"):
+        for num_layers, num_states, state_batch in [(0, 1, 3), (2, 1, 3), (1, 2, 3), (1, 1, 1)]:
+            with self.assertRaisesRegex(RuntimeError, "Unexpected hidden state shape for GRU"):
                 run("mps", num_layers=num_layers, num_states=num_states, state_batch=state_batch)
+        with self.assertRaisesRegex(RuntimeError, "GRU weights must have 18 rows"):
+            run("mps", weight_size=17)
+        with self.assertRaisesRegex(RuntimeError, "Unexpected number of GRU parameters: 4"):
+            run("mps", num_layers=2, num_states=2)
 
     def test_gru_saves_only_for_backward(self):
         gru = nn.GRU(64, 64).to("mps")
@@ -14935,7 +14940,7 @@ class TestRNNMPS(TestCaseMPS):
                     if grad is not None:
                         self.assertEqual(grad, e)
 
-        # Autograd drops unneeded gradients, so check directly that they are not computed.
+        # Autograd drops unneeded gradients, so check directly that they are not returned.
         # The gradient of h is always computed.
         args = [x, h, [p.detach() for p in gru.parameters()], True, num_layers, 0.0, True, True, True]
         out, _, *saved = torch._gru_mps(*args, save_for_backward=True)
@@ -14958,6 +14963,20 @@ class TestRNNMPS(TestCaseMPS):
                 self.assertEqual(out, expected, exact_dtype=False, atol=tol, rtol=tol)
                 grads = torch.autograd.grad(out.float().sum(), list(gru.parameters()))
                 self.assertTrue(all(g.dtype == torch.float32 for g in grads))
+
+    # Compiled code uses the Python decomposition, which returns the dtype of the inputs, as for the LSTM.
+    def test_gru_autocast_compiled(self):
+        params = list(nn.GRU(4, 6).to("mps").parameters())
+        x, h = torch.randn(5, 3, 4, device="mps"), torch.zeros(1, 3, 6, device="mps")
+
+        def run(x, h):
+            return torch.gru(x, h, params, True, 1, 0.0, True, False, False)
+
+        with torch.autocast("mps", dtype=torch.float16):
+            eager, compiled = run(x, h), torch.compile(run, backend="aot_eager")(x, h)
+        self.assertEqual([t.dtype for t in eager], [torch.float16] * 2)
+        self.assertEqual([t.dtype for t in compiled], [torch.float32] * 2)
+        self.assertEqual(eager, compiled, exact_dtype=False, atol=2e-3, rtol=2e-3)
 
     def test_gru_second_derivative(self):
         gru = nn.GRU(4, 6).to("mps")

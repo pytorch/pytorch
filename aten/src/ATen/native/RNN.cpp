@@ -1301,7 +1301,7 @@ static std::optional<std::tuple<Tensor, Tensor>> try_gru_mps(
   if constexpr (std::is_same_v<CellType, GRUCell<CellParams>>) {
     const auto dtype = input.scalar_type();
     if (input.is_mps() && (dtype == kFloat || dtype == kHalf || dtype == kBFloat16)) {
-      // Decided here because grad mode is already off below autograd.
+      // Decided here because kernels below autograd can't tell whether a backward pass will follow.
       const bool save_for_backward = GradMode::is_enabled() &&
           (input.requires_grad() || hx.requires_grad() ||
            std::any_of(params.begin(), params.end(), [](const Tensor& p) { return p.requires_grad(); }));

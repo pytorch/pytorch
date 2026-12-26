@@ -267,10 +267,10 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor, Tensor> _gru_mps(const Tensor
   const int64_t stride = has_biases ? 4 : 2;
   const int64_t gate_size = kGruGates * hidden;
   TORCH_CHECK(seq_len > 0, "Expected sequence length to be larger than 0 in RNN");
-  TORCH_CHECK_VALUE(num_layers > 0 && hx.size(0) == num_layers * directions && hx.size(1) == batch,
-                    "Unexpected hidden state shape for GRU: ",
-                    hx.sizes());
-  TORCH_CHECK_VALUE(
+  TORCH_CHECK(num_layers > 0 && hx.size(0) == num_layers * directions && hx.size(1) == batch,
+              "Unexpected hidden state shape for GRU: ",
+              hx.sizes());
+  TORCH_CHECK(
       std::ssize(params) == num_layers * directions * stride, "Unexpected number of GRU parameters: ", params.size());
   const bool dropout = train && dropout_p > 0 && num_layers > 1;
   // Without backward, the buffers of a few steps are reused for the whole sequence.
@@ -294,13 +294,13 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor, Tensor> _gru_mps(const Tensor
     outputs.reserve(directions);
     for (const auto direction : c10::irange(directions)) {
       const auto index = layer * directions + direction, param = index * stride;
-      TORCH_CHECK_VALUE(params[param].size(0) == gate_size && params[param + 1].size(0) == gate_size,
-                        "GRU weights must have ",
-                        gate_size,
-                        " rows, got ",
-                        params[param].sizes(),
-                        " and ",
-                        params[param + 1].sizes());
+      TORCH_CHECK(params[param].size(0) == gate_size && params[param + 1].size(0) == gate_size,
+                  "GRU weights must have ",
+                  gate_size,
+                  " rows, got ",
+                  params[param].sizes(),
+                  " and ",
+                  params[param + 1].sizes());
       const auto buffer = save_for_backward ? index : 0;
       const auto z = gates[buffer], n = new_recurrent[buffer];
       const auto h = save_for_backward ? states[index] : at::empty({seq_len + 1, batch, hidden}, input.options());
