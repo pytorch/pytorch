@@ -2,8 +2,10 @@
 
 #include <ATen/ATen.h>
 #include <ATen/FakeTensor.h>
+#include <ATen/SavedTensorHooks.h>
 #include <ATen/SparseCsrTensorImpl.h>
 #include <ATen/SparseTensorImpl.h>
+#include <ATen/TensorIterator.h>
 #include <ATen/ThreadLocalState.h>
 #include <ATen/native/Pool.h>
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -495,6 +497,25 @@ TEST(TestNative, AsStridedPreservesFakeTensorMetadata) {
   EXPECT_EQ(handle, mode);
 }
 
+TEST(TestNative, TensorIteratorOnMetaViewWithCpuKey) {
+  auto mode = make_cpp_fake_mode(
+      /*allow_meta=*/true, /*allow_unsafe_data_ptr_access=*/false);
+  auto input = at::empty({6}, at::device(at::kMeta));
+  at::init_cpp_fake(input.unsafeGetTensorImpl(), c10::Device(c10::kCPU), mode);
+
+  c10::impl::InKernelInvocationGuard in_kernel;
+  auto view = at::native::as_strided_tensorimpl(input, {2, 3}, {3, 1}, 0);
+  ASSERT_TRUE(view.is_meta());
+  ASSERT_TRUE(view.key_set().has(c10::DispatchKey::CPU));
+  ASSERT_FALSE(view.is_fake());
+
+  // Reuse the marked storage as the output so a mutable data access throws.
+  auto unary = at::TensorIterator::unary_op(view, view);
+  auto binary = at::TensorIterator::binary_op(view, view, view);
+  EXPECT_EQ(unary.numel(), 6);
+  EXPECT_EQ(binary.numel(), 6);
+}
+
 TEST(TestNative, InitCppFake) {
   auto mode = make_cpp_fake_mode();
   auto make_fake = [&]() {
@@ -617,6 +638,33 @@ TEST(TestNative, InKernelInvocationReportsMetaDevice) {
       },
       c10::Error);
   EXPECT_FALSE(c10::impl::FakeTensorModeTLS::in_kernel_invocation());
+}
+
+TEST(TestNative, DefaultSavedTensorHooksOnWorker) {
+  const at::ThreadLocalState defaults;
+  std::thread worker([&] {
+    using Hooks = at::SavedTensorDefaultHooks;
+    auto check_guard = [&](const char* state) {
+      SCOPED_TRACE(state);
+      const auto error = Hooks::get_disabled_error_message();
+      const bool tracing = Hooks::get_tls_state().is_tracing;
+      {
+        at::ThreadLocalStateGuard guard(defaults);
+        EXPECT_TRUE(Hooks::is_enabled());
+        EXPECT_FALSE(Hooks::get_tls_state().is_tracing);
+      }
+      EXPECT_EQ(Hooks::get_disabled_error_message(), error);
+      EXPECT_EQ(Hooks::get_tls_state().is_tracing, tracing);
+    };
+
+    Hooks::disable("worker");
+    check_guard("disabled only");
+    Hooks::set_tracing(true);
+    check_guard("disabled and tracing");
+    Hooks::enable();
+    check_guard("tracing only");
+  });
+  worker.join();
 }
 
 TEST(TestNative, NativeTestGPU) {

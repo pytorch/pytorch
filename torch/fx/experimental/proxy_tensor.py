@@ -57,7 +57,7 @@ from torch._library.opaque_object import (
     should_hoist,
 )
 from torch._logging import trace_structured
-from torch._ops import HigherOrderOperator, OperatorBase, OpOverload
+from torch._ops import HigherOrderOperator, OpOverload
 from torch._subclasses.fake_impls import fast_detach
 from torch._subclasses.fake_tensor import (
     CppFakeTensorMode,
@@ -92,6 +92,7 @@ from torch.fx.node import (
     Target,
 )
 from torch.fx.passes.shape_prop import _extract_tensor_metadata
+from torch.fx.proxy import _create_arg_common
 from torch.nn import Module
 from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import (
@@ -137,9 +138,6 @@ __all__ = [
 
 _ProxyTracer = Union["PythonKeyTracer", "_GraphAppendingTracerEx"]
 _TracingMode: TypeAlias = Literal["real", "fake", "symbolic", "cuda_graph"]
-_DecompositionTable: TypeAlias = (
-    Mapping[OperatorBase, Callable[..., Any]] | Mapping[OpOverload, Callable[..., Any]]
-)
 
 _AnyScriptObject = (torch.ScriptObject, FakeScriptObject)
 _AnyScriptObjectType = torch.ScriptObject | FakeScriptObject
@@ -188,8 +186,8 @@ def fake_signature(fn: Callable[_P, R], nargs: int) -> Callable[_P, R]:
 
 @contextmanager
 def decompose(
-    decomposition_table: _DecompositionTable | None,
-) -> Generator[_DecompositionTable, None, None]:
+    decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None,
+) -> Generator[Mapping[OpOverload, Callable[..., Any]], None, None]:
     mode = get_proxy_mode()
     if mode is None:
         raise AssertionError("Expected proxy mode to be set")
@@ -316,7 +314,10 @@ def set_proxy_slot(
         ):
             tracer.tensor_tracker[obj] = proxy
         track_fake_tensor_for_export(obj)
-    elif isinstance(obj, (_AnyScriptObject)) or is_custom_class_obj(obj):
+    # Most other objects are symbolic, and looking up a custom class is slow.
+    elif not isinstance(obj, py_sym_types) and (
+        isinstance(obj, _AnyScriptObject) or is_custom_class_obj(obj)
+    ):
         if not isinstance(proxy, Proxy):
             raise AssertionError(f"Expected Proxy, got {type(proxy)}")
         # ScriptObject (actual C++ torchbind) uses _WeakHashRef-keyed tracker
@@ -486,15 +487,15 @@ def get_proxy_slot(
     tracker: Any
     if isinstance(obj, Tensor):
         tracker = tracer.tensor_tracker
+    elif isinstance(obj, py_sym_types):
+        tracker = tracer.symnode_tracker
     elif isinstance(obj, _AnyScriptObject) or is_custom_class_obj(obj):
         if isinstance(obj, torch.ScriptObject):
             tracker = tracer.script_object_tracker
         else:
             tracker = tracer.opaque_tracker
     else:
-        if not isinstance(obj, py_sym_types):
-            raise AssertionError(f"Expected py_sym_types, got {type(obj)}")
-        tracker = tracer.symnode_tracker
+        raise AssertionError(f"Expected py_sym_types, got {type(obj)}")
 
     # pyrefly: ignore [index-error]
     # pyrefly: ignore [no-matching-overload, bad-argument-type]
@@ -1781,6 +1782,11 @@ class PythonKeyTracer(Tracer):
         return attr_val
 
     def create_arg(self, a: object) -> fx.node.Node:
+        # The checks below don't apply to these types; see _create_arg_common.
+        handler = _create_arg_common.get(type(a))
+        if handler is not None:
+            return handler(self, a)
+
         if isinstance(a, torch.nn.Parameter):
             for n, p in self.root.named_parameters():
                 if a is p:
@@ -2265,7 +2271,7 @@ class ProxyTorchDispatchMode(TorchDispatchMode):
         pre_dispatch: bool = False,
         _allow_fake_constant: bool = False,
         _error_on_data_dependent_ops: bool = True,
-        decomposition_table: _DecompositionTable | None = None,
+        decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None = None,
     ) -> None:
         dk = torch._C.DispatchKey.PreDispatch if pre_dispatch else None
         super().__init__(dk)
@@ -2282,8 +2288,12 @@ class ProxyTorchDispatchMode(TorchDispatchMode):
         # ProxyTorchDispatchMode state was (if there was any).
         # This lets us properly reset the state on exit.
         self.enter_stack: list[ProxyTorchDispatchMode | None] = []
-        self.decomposition_table: _DecompositionTable = decomposition_table or {}
-        self._decomposition_table_stack: list[_DecompositionTable] = []
+        self.decomposition_table: Mapping[OpOverload, Callable[..., Any]] = (
+            decomposition_table or {}
+        )
+        self._decomposition_table_stack: list[
+            Mapping[OpOverload, Callable[..., Any]]
+        ] = []
         self.decomp_layers: int = 0
         # See invoke_subgraph
         self._invoke_subgraph_names: set[str] = set()
@@ -2338,8 +2348,8 @@ class ProxyTorchDispatchMode(TorchDispatchMode):
     @contextmanager
     def enable_decompositions(
         self,
-        decomposition_table: _DecompositionTable | None,
-    ) -> Generator[_DecompositionTable, None, None]:
+        decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None,
+    ) -> Generator[Mapping[OpOverload, Callable[..., Any]], None, None]:
         table = decomposition_table or {}
         self._decomposition_table_stack.append(self.decomposition_table)
         self.decomposition_table = table
@@ -2460,7 +2470,7 @@ class DecompositionInterpreter(fx.Interpreter):
         self,
         module: fx.GraphModule,
         new_graph: fx.Graph,
-        decomposition_table: _DecompositionTable | None = None,
+        decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None = None,
         **kwargs: object,
     ) -> None:
         super().__init__(module, **kwargs)  # type: ignore[arg-type]
@@ -2536,7 +2546,7 @@ class _SelectiveDecomposeInterpreter(fx.Interpreter):
         self,
         module: fx.GraphModule,
         should_decompose: Callable[[fx.Node], bool],
-        decomposition_table: _DecompositionTable | None,
+        decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None,
         **kwargs: object,
     ) -> None:
         """
@@ -2551,7 +2561,7 @@ class _SelectiveDecomposeInterpreter(fx.Interpreter):
     def recursive_wrap(
         gm: fx.GraphModule,
         should_decompose: Callable[[fx.Node], bool],
-        decomposition_table: _DecompositionTable | None,
+        decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None,
         **kwargs: object,
     ) -> _SelectiveDecomposeInterpreter:
         """
@@ -2601,7 +2611,7 @@ class _SelectiveDecomposeInterpreter(fx.Interpreter):
 def selective_decompose(
     joint_gm: fx.GraphModule,
     *args: object,
-    decomposition: _DecompositionTable | None,
+    decomposition: Mapping[OpOverload, Callable[..., Any]] | None,
     should_decompose: Callable[..., bool],
     trace_joint_graph: bool,
 ) -> fx.GraphModule:
@@ -3125,7 +3135,7 @@ def _check_cuda_launches(
 class _MakefxTracer:
     def __init__(
         self,
-        decomposition_table: _DecompositionTable | None,
+        decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None,
         tracing_mode: _TracingMode,
         _allow_non_fake_inputs: bool,
         pre_dispatch: bool,
@@ -3141,8 +3151,8 @@ class _MakefxTracer:
     ) -> None:
         # Configurations that are used to initialize the context managers and their states.
         # Should not modify them during tracing.
-        self.decomposition_table: dict[OperatorBase, Callable[..., Any]] = dict(
-            (decomposition_table or {}).items()
+        self.decomposition_table: dict[OpOverload, Callable[..., Any]] = dict(
+            decomposition_table or {}
         )
         self.decomposition_table.setdefault(
             torch.ops.aten.sym_numel.default, torch._decomp.decompositions.sym_numel
@@ -3605,7 +3615,7 @@ class _MakefxTracer:
 
     def _make_sub_tracer(
         self,
-        decomp_table: _DecompositionTable | None = None,
+        decomp_table: Mapping[OpOverload, Callable[..., Any]] | None = None,
         tracing_mode: _TracingMode = "real",
     ) -> _MakefxTracer:
         return _MakefxTracer(
@@ -3627,7 +3637,7 @@ class _MakefxTracer:
     def trace_subgraph_custom_decomp(
         self,
         f: Callable[..., Any],
-        decomp_table: _DecompositionTable,
+        decomp_table: Mapping[OpOverload, Callable[..., Any]],
         *args: object,
     ) -> GraphModule:
         if not isinstance(decomp_table, Mapping):
@@ -3653,7 +3663,7 @@ def _set_make_fx_tracer(tracer: _MakefxTracer) -> Generator[None, None, None]:
 
 def make_fx(
     f: Callable[..., Any],
-    decomposition_table: _DecompositionTable | None = None,
+    decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None = None,
     tracing_mode: _TracingMode = "real",
     _allow_non_fake_inputs: bool = False,
     *,
@@ -3751,16 +3761,19 @@ def get_innermost_proxy_mode() -> ProxyTorchDispatchMode | None:
     return get_proxy_mode()
 
 
+# Looked up once, because every operation on a SymInt gets the proxy mode.
+_PROXY_KEY = torch._C._TorchDispatchModeKey.PROXY
+_pre_dispatch_modes = torch._ops.mode_stack_state_for_pre_dispatch()
+
+
 def get_proxy_mode() -> ProxyTorchDispatchMode | None:
     """
     Current the currently active proxy tracing mode, or None if
     we are not currently tracing.  This includes pre-dispatch proxy
     tracing.
     """
-    pre_dispatch_mode = torch._ops._get_dispatch_mode_pre_dispatch(
-        torch._C._TorchDispatchModeKey.PROXY
-    )
-    mode = torch._C._get_dispatch_mode(torch._C._TorchDispatchModeKey.PROXY)
+    pre_dispatch_mode = _pre_dispatch_modes.get(0)
+    mode = torch._C._get_dispatch_mode(_PROXY_KEY)
     if not (pre_dispatch_mode is None or mode is None):
         raise AssertionError(f"pre_dispatch_mode={pre_dispatch_mode}, mode={mode}")
     return typing.cast("ProxyTorchDispatchMode | None", pre_dispatch_mode or mode)
@@ -3821,7 +3834,7 @@ def get_isolated_graphmodule(
     args: tuple[object, ...],
     kwargs: dict[str, object],
     tracing_mode: _TracingMode = "real",
-    decomposition_table: _DecompositionTable | None = None,
+    decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None = None,
 ) -> GraphModule:
     """A helper function used to get the GraphModule for the given func.
 
