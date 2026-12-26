@@ -650,6 +650,11 @@ void ProcessGroupWrapper::setTimeout(std::chrono::milliseconds timeout) {
   backend_->setTimeout(timeout);
 }
 
+std::optional<std::chrono::milliseconds> ProcessGroupWrapper::getTimeout()
+    const {
+  return backend_->getTimeout();
+}
+
 c10::intrusive_ptr<Backend::Options> ProcessGroupWrapper::getBackendOptions() {
   return backend_->getBackendOptions();
 }

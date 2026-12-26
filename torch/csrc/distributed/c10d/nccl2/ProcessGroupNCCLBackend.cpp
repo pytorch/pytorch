@@ -229,7 +229,8 @@ ProcessGroupNCCL::ProcessGroupNCCL(
           ::c10d::TORCH_NCCL_ASYNC_ERROR_HANDLING,
           ::c10d::SkipCleanUp))),
       blocking_wait_(getCvarBool(::c10d::TORCH_NCCL_BLOCKING_WAIT, false)),
-      options_c10d_(options ? std::move(options) : Options::create()) {
+      options_c10d_(options ? std::move(options) : Options::create()),
+      timeout_ms_(options_c10d_->timeout.count()) {
   name_ = options_c10d_->group_name.empty() ? std::string(kBackendName)
                                             : options_c10d_->group_name;
 
@@ -321,6 +322,7 @@ MaterializedCollectiveConfig ProcessGroupNCCL::materializeConfig(
 }
 
 void ProcessGroupNCCL::setTimeout(std::chrono::milliseconds timeout) {
+  timeout_ms_.store(timeout.count(), std::memory_order_relaxed);
   options_c10d_->timeout = timeout;
 }
 

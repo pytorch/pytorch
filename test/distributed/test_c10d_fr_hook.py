@@ -827,6 +827,26 @@ class AbstractFlightRecorderHookTest:
         self.assertIn(self._name("all_reduce"), names)
         hook.remove()
 
+    def test_set_timeout_updates_recorded_timeout_ms(self):
+        if self.backend_name == "fake":
+            self.skipTest("fake backend ignores timeouts")
+        pg = self._init_pg()
+        hook = self._fr_hook(pg)
+        try:
+            before = len(self._hook_entries())
+            t = torch.ones(4, device=self.device)
+            dist.all_reduce(t, group=pg)
+            dist.set_timeout(timedelta(seconds=42), pg)
+            dist.all_reduce(t, group=pg)
+            if self.device_type == "cuda":
+                torch.cuda.synchronize()
+            entries = self._hook_entries()[before:]
+            self.assertEqual(
+                [e["timeout_ms"] for e in entries], [60000, 42000], msg=str(entries)
+            )
+        finally:
+            hook.remove()
+
     def test_control_plane_dump_file(self):
         # Over the real control plane rather than _get_handler, because the
         # backend to dump arrives as a query parameter and Python cannot
