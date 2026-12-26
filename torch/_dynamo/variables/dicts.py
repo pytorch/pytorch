@@ -2532,7 +2532,8 @@ class DunderDictVariable(ConstDictVariable):
                 tx, key, value
             )
         )
-        assert result is not None
+        if result is None:
+            raise AssertionError("mp_ass_subscript_impl must return a VariableTracker")
         return result
 
     def dunder_dict_update(
