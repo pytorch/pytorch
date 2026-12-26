@@ -63,7 +63,7 @@ from torch.testing._internal.common_utils import (
     subtest,
     TestCase,
 )
-from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
+from torch.testing._internal.inductor_utils import HAS_GPU_AND_TRITON
 
 
 def mx_e8m0_scale(
@@ -12669,6 +12669,7 @@ class TestFlexGemmPublicAPI(TestCase):
         # unconditionally for _scaled_mm_v2), and TRITON otherwise.
         for op, dev, win, avail, hip, cap, expected in (
             (torch.ops.aten.mm.default, "cpu", False, True, None, (9, 0), "TRITON"),
+            (torch.ops.aten.mm.default, "xpu", False, True, None, (9, 0), "TRITON"),
             (torch.ops.aten.mm.default, "cuda", False, False, None, None, "TRITON"),
             (
                 torch.ops.aten.mm.default,
@@ -12715,7 +12716,7 @@ class TestFlexGemmPublicAPI(TestCase):
                         op, (arg0,), {"backend": "AUTO"}
                     )
                     self.assertEqual(resolved, expected)
-                    if not avail or dev == "cpu":
+                    if not avail or torch.device(dev).type != "cuda":
                         cap_mock.assert_not_called()
 
         # When AUTO resolves to TRITON (e.g. CPU), QUACK-only fast_math
@@ -12843,10 +12844,13 @@ class TestFlexGemmPublicAPI(TestCase):
 
 
 class TestFlexGemmPublicAPIDevice(TestCase):
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "CUDA and Triton required")
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "GPU and Triton required")
     @recover_orig_fp32_precision
     def test_flex_mm_default_quack_and_triton_override(self, device):
-        dtype = torch.bfloat16 if PLATFORM_SUPPORTS_BF16 else torch.float16
+        is_cuda = torch.device(device).type == "cuda"
+        dtype = (
+            torch.bfloat16 if (not is_cuda or PLATFORM_SUPPORTS_BF16) else torch.float16
+        )
         a = torch.randn(128, 64, device=device, dtype=dtype)
         b = torch.randn(64, 128, device=device, dtype=dtype)
         bias = torch.randn(1, 128, device=device, dtype=dtype)
@@ -12855,7 +12859,8 @@ class TestFlexGemmPublicAPIDevice(TestCase):
             return (acc + bias).relu()
 
         expects_quack = (
-            not lowering.is_windows()
+            is_cuda
+            and not lowering.is_windows()
             and torch.version.hip is None
             and torch.cuda.get_device_capability(device) >= (9, 0)
         )
@@ -12917,8 +12922,9 @@ class TestFlexGemmPublicAPIDevice(TestCase):
                     )(a.float(), b.float())
 
 
-instantiate_device_type_tests(TestFlexGemmPublicAPIDevice, globals(), only_for="cuda")
-
+instantiate_device_type_tests(
+    TestFlexGemmPublicAPIDevice, globals(), only_for=("cuda", "xpu"), allow_xpu=True
+)
 
 if __name__ == "__main__":
     run_tests()
