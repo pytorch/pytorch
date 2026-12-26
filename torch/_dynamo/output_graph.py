@@ -3548,8 +3548,7 @@ class OutputGraph(OutputGraphCommon):
                 # are out of sync. This only happens for `get_attr` nodes, so
                 # here we clean up the get_attr nodes that are unused.
                 with dynamo_timed("insert_deferred_runtime_asserts"):
-                    for attr in dir(root):
-                        subgraph = getattr(root, attr)
+                    for _, subgraph in sorted(root._modules.items()):
                         if isinstance(subgraph, fx.GraphModule):
                             insert_deferred_runtime_asserts(
                                 subgraph,
