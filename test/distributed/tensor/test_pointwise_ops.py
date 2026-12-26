@@ -3,11 +3,12 @@
 
 from collections.abc import Callable, Sequence
 from typing import Any
-from unittest import skip
+from unittest import skip, SkipTest
 
 import torch
 import torch.utils._pytree as pytree
 from torch import Tensor
+from torch.distributed._local_tensor import maybe_disable_local_tensor_mode
 from torch.distributed.tensor import (
     DeviceMesh,
     distribute_tensor,
@@ -21,8 +22,12 @@ from torch.distributed.tensor import (
 from torch.distributed.tensor._ops._math_ops import _NormPartial
 from torch.distributed.tensor.debug import _clear_sharding_prop_cache, CommDebugMode
 from torch.distributed.tensor.placement_types import _StridedShard
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+)
 from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
+    HardwareClassification,
     parametrize,
     run_tests,
     TestCase,
@@ -86,6 +91,12 @@ def deepcopy_convert_from_dtensor(val: Any) -> Any:
 
 
 class DistElementwiseOpsTest(DTensorOpTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def _mesh_for_device(self, device):
+        with maybe_disable_local_tensor_mode():
+            return init_device_mesh(torch.device(device).type, (self.world_size,))
+
     def _compare_pairwise_ops(
         self,
         *,
@@ -127,7 +138,6 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
 
         self.assertEqualOnRank(reference_result, collected_result)
 
-    # TODO: We need to add CPU tests for ops in the future.
     def _run_sharded_elementwise_ops(
         self,
         *,
@@ -143,7 +153,7 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
 
         input_tensor = torch.randn(
             *input_size,
-            device=self.device_type,
+            device=device_mesh.device_type,
             requires_grad=True,
         )
 
@@ -158,16 +168,16 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
 
     @with_comms
     @skip("This test will sometimes hang and a timeout error will be thrown")
-    def test_partial_add(self):
-        device_mesh = self.build_device_mesh()
+    def test_partial_add(self, device):
+        device_mesh = self._mesh_for_device(device)
         d_1 = DTensor.from_local(torch.rand(2, 2), device_mesh, [Partial()])
         d_2 = DTensor.from_local(torch.rand(2, 2), device_mesh, [Partial()])
         d_3 = d_1 + d_2
         self.assertTrue(d_3._spec.placements[0].is_partial())
 
     @with_comms
-    def test_partial_replicate_add(self):
-        device_mesh = self.build_device_mesh()
+    def test_partial_replicate_add(self, device):
+        device_mesh = self._mesh_for_device(device)
         comm_mode = CommDebugMode()
 
         for reduce_op in ("sum", "avg"):
@@ -191,8 +201,8 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             self.assertEqual(d_3.full_tensor(), d_1.full_tensor() + d_2.full_tensor())
 
     @with_comms
-    def test_activations(self):
-        device_mesh = self.build_device_mesh()
+    def test_activations(self, device):
+        device_mesh = self._mesh_for_device(device)
         self._run_sharded_elementwise_ops(
             device_mesh=device_mesh,
             placements=[Shard(0)],
@@ -234,8 +244,8 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
     @skip(
         "testing RNG based ops is broken: https://github.com/pytorch/PiPPy/issues/494"
     )
-    def test_dropout(self):
-        device_mesh = self.build_device_mesh()
+    def test_dropout(self, device):
+        device_mesh = self._mesh_for_device(device)
 
         def _reset_random_seed():
             torch.manual_seed(self.rank + 4)
@@ -259,10 +269,11 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             training=True,
         )
 
+    @onlyAccelerator
     @with_comms
     @skip_unless_torch_gpu
-    def test_dropout_backward(self):
-        device_mesh = self.build_device_mesh()
+    def test_dropout_backward(self, device):
+        device_mesh = self._mesh_for_device(device)
         placements = [Shard(0)]
 
         input_size = (8, 5)
@@ -292,11 +303,12 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             ),
         )
 
+    @onlyAccelerator
     @with_comms
     @skip_unless_torch_gpu
-    def test_dropout_partial_redistributes(self):
+    def test_dropout_partial_redistributes(self, device):
         """Dropout on Partial input redistributes to Replicate first (no error)."""
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         input_tensor = torch.randn(8, 5, device=self.device_type)
         dt = DTensor.from_local(input_tensor, device_mesh, [Partial("sum")])
         result = torch.nn.functional.dropout(dt, training=True)
@@ -304,8 +316,8 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(result.placements, (Replicate(),))
 
     @with_comms
-    def test_mul_out(self):
-        device_mesh = self.build_device_mesh()
+    def test_mul_out(self, device):
+        device_mesh = self._mesh_for_device(device)
         torch.manual_seed(self.rank)
         shard_spec = [Shard(0)]
         input_size = (8, 4)
@@ -323,8 +335,8 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(expected, dt.to_local())
 
     @with_comms
-    def test_mul_out_partial(self):
-        device_mesh = self.build_device_mesh()
+    def test_mul_out_partial(self, device):
+        device_mesh = self._mesh_for_device(device)
         input_size = (8, 4)
         # P(sum) * R -> P(sum), with out= kwarg
         partial_tensor = DTensor.from_local(
@@ -348,10 +360,10 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(output_tensor.placements, (Partial("sum"),))
 
     @with_comms
-    def test_mul_partial(self):
+    def test_mul_partial(self, device):
         # we only test the partial behavior for mul op as other placement
         # behaviors should be well tested in test_dtensor_ops.py
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         comm_mode = CommDebugMode()
         # 1. simple test for partial * partial
         d_1 = DTensor.from_local(torch.ones(2, 2), device_mesh, [Partial()])
@@ -405,10 +417,10 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(z.to_local(), input)
 
     @with_comms
-    def test_div_partial(self):
+    def test_div_partial(self, device):
         # we only test the partial behavior for div op as other placement
         # behaviors should be well tested in test_dtensor_ops.py
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         comm_mode = CommDebugMode()
 
         # 1. test the partial input DTensor / scalar/replicate input
@@ -455,9 +467,9 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(z.to_local(), input / 2.0)
 
     @with_comms
-    def test_masked_fill_scalar(self):
+    def test_masked_fill_scalar(self, device):
         """Test masked_fill_ with scalar value."""
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
 
         # Test with deterministic values to avoid random seed issues in threaded tests
         # Test with Shard(0) placement
@@ -510,10 +522,10 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(input_tensor3, dt_input3.full_tensor())
 
     @with_comms
-    def test_inplace_op_partial_to_replicate(self):
+    def test_inplace_op_partial_to_replicate(self, device):
         # test that in-place operations that require redistribution raise an error
         # to preserve aliasing semantics (issue #163374)
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
 
         input_tensor = torch.tensor(64.0, device=self.device_type)
         partial_dt = DTensor.from_local(
@@ -530,11 +542,11 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             partial_dt.clamp_(max=10)
 
     @with_comms
-    def test_threshold_partial(self):
+    def test_threshold_partial(self, device):
         # threshold(x, threshold, value) is non-decreasing only when value <= threshold.
         # When value > threshold, Partial(max)/Partial(min) must not be preserved,
         # and sharding propagation should redistribute to Replicate.
-        mesh = self.build_device_mesh()
+        mesh = self._mesh_for_device(device)
 
         # Test Partial(max) with rank-dependent data where rank 0 has -2.0 (<= threshold)
         # and other ranks have 1.0 (> threshold, < value=5.0).
@@ -616,11 +628,11 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
 
     @with_comms
     @parametrize("placement", [Replicate(), Shard(0)])
-    def test_mul_scalar_complex(self, placement):
+    def test_mul_scalar_complex(self, device, placement):
         # aten.mul.Scalar puts its Scalar argument in the sharding cache key,
         # whose hash used to reject complex values. torch.polar's backward calls
         # aten.mul.Scalar(result, 1j).
-        mesh = self.build_device_mesh()
+        mesh = self._mesh_for_device(device)
         # Take references from the DTensors: ranks may draw different data.
         dt = distribute_tensor(
             torch.randn(8, device=self.device_type), mesh, [placement]
@@ -642,11 +654,11 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(d_angle.grad.full_tensor(), angle.grad)
 
     @with_comms
-    def test_inplace_binary_empty_shard_replicate_rhs(self):
+    def test_inplace_binary_empty_shard_replicate_rhs(self, device):
         # A Shard(0) self with fewer rows than ranks has empty shards. The
         # Replicate RHS must be sharded to match it, since self cannot be
         # redistributed (FSDP2 + Muon on [1, N] params, issue #207121).
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         for rows in (1, self.world_size + 1):
             x = torch.arange(rows * 8, device=self.device_type).view(rows, 8).float()
             y = torch.linspace(-1, 1, rows * 8, device=self.device_type).view(rows, 8)
@@ -667,12 +679,12 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             self.assertEqual(out.full_tensor(), x + y)
 
     @with_comms
-    def test_uneven_peer_layout_only_for_pointwise(self):
+    def test_uneven_peer_layout_only_for_pointwise(self, device):
         # Copying a same-shaped input's uneven layout onto a Replicate input is
         # only accepted for pointwise ops. linalg_cross allows uneven sharding
         # but is not pointwise, so with a Shard(0) input that has empty shards
         # it keeps gathering instead of sharding the Replicate input.
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         a = torch.tensor([[1.0, 2.0, 3.0]], device=self.device_type)
         b = torch.tensor([[-2.0, 0.5, 4.0]], device=self.device_type)
         da = distribute_tensor(a, device_mesh, [Shard(0)])
@@ -682,9 +694,9 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(out.full_tensor(), torch.linalg.cross(a, b, dim=1))
 
     @with_comms
-    def test_mul_div_scalar_partial(self):
+    def test_mul_div_scalar_partial(self, device):
         aten = torch.ops.aten
-        mesh = self.build_device_mesh()
+        mesh = self._mesh_for_device(device)
 
         # regular partial *,/ scalar
         local_tensor = map_local_for_rank(self.rank, lambda rank: torch.tensor([rank]))
@@ -716,8 +728,8 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(res.full_tensor(), expected)
 
     @with_comms
-    def test_mul_div_scalar_norm_partial(self):
-        mesh = self.build_device_mesh()
+    def test_mul_div_scalar_norm_partial(self, device):
+        mesh = self._mesh_for_device(device)
         aten = torch.ops.aten
         local_tensor = torch.tensor([1.0, 1.0, 7.0, 7.0])
         dt = distribute_tensor(local_tensor, mesh, [Shard(0)])
@@ -731,8 +743,8 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(aten.div.Scalar(norm, -2).full_tensor(), -5)
 
     @with_comms
-    def test_add_sub_scalar_partial(self):
-        mesh = self.build_device_mesh()
+    def test_add_sub_scalar_partial(self, device):
+        mesh = self._mesh_for_device(device)
 
         rank = self.rank
 
@@ -781,8 +793,8 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(res.full_tensor(), 0)
 
     @with_comms
-    def test_add_sub_scalar_norm_partial(self):
-        mesh = self.build_device_mesh()
+    def test_add_sub_scalar_norm_partial(self, device):
+        mesh = self._mesh_for_device(device)
 
         # norm partial + scalar
         local_tensor = torch.tensor([1.0, 1.0, 7.0, 7.0])
@@ -806,12 +818,12 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
 
     @with_comms
     @parametrize("op,reduce_op", [(torch.maximum, "max"), (torch.minimum, "min")])
-    def test_two_partial_inputs_reduce_one(self, op, reduce_op):
+    def test_two_partial_inputs_reduce_one(self, device, op, reduce_op):
         # torch.maximum/minimum of two Partial("max"/"min") inputs reduces one
         # input first. Passing both through is not allowed: NCCL's all_reduce
         # MAX/MIN ignores NaN, so a NaN in one input would hide that rank's value
         # of the other input.
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         comm_mode = CommDebugMode()
 
         input1 = torch.rand(8, 8) * self.rank
@@ -832,12 +844,12 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
 
     @with_comms
     @parametrize("reduce_op", ["max", "min"])
-    def test_partial_max_min_with_nan(self, reduce_op):
+    def test_partial_max_min_with_nan(self, device, reduce_op):
         # sign, sgn, nan_to_num, fmax and fmin map NaN to a number, so they must
         # not pass a pending Partial("max"/"min") through: the reduced input is
         # NaN, but applying the op first turns rank 0's NaN into a number that
         # loses the reduction to the other ranks' values.
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         rows = torch.tensor([[5.0, -3.0]], device=self.device_type).repeat(
             self.world_size, 1
         )
@@ -869,11 +881,11 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
 
     @with_comms
     @parametrize("reduce_op", ["max", "min"])
-    def test_inplace_on_partial_max_min_raises(self, reduce_op):
+    def test_inplace_on_partial_max_min_raises(self, device, reduce_op):
         # The out-of-place versions of these ops reduce a pending
         # Partial("max"/"min") input first. An in-place op cannot change its
         # input's placement, so it raises instead.
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         rows = torch.arange(
             2 * self.world_size, dtype=torch.float32, device=self.device_type
         ).reshape(self.world_size, 2)
@@ -905,12 +917,12 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
 
     @with_comms
     @parametrize("reduce_op", ["max", "min"])
-    def test_modified_bessel_i1_partial_max_min_with_inf(self, reduce_op):
+    def test_modified_bessel_i1_partial_max_min_with_inf(self, device, reduce_op):
         # modified_bessel_i1 maps +-inf to NaN, so it must not pass a pending
         # Partial("max"/"min") through: rank 0's -inf (inf for min) loses the
         # reduction, but applying i1 first turns it into a NaN, which wins the
         # NaN-propagating reductions of this test's process groups.
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         rows = torch.full((self.world_size, 1), 5.0, device=self.device_type)
         rows[0] = float("-inf") if reduce_op == "max" else float("inf")
         sharded = distribute_tensor(rows, device_mesh, [Shard(0)])
@@ -920,10 +932,10 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(i1(d_input).full_tensor(), i1(d_input.full_tensor()))
 
     @with_comms
-    def test_neg_partial(self):
+    def test_neg_partial(self, device):
         # test that neg preserves Partial placement without communication
         # math: -(A1 + A2) = -A1 + -A2
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         comm_mode = CommDebugMode()
 
         input = torch.full((8, 8), 2.0, device=self.device_type)
@@ -967,7 +979,7 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(z.placements, (Partial("max"),))
 
     @with_comms
-    def test_linear_ops_integer_partial_avg(self):
+    def test_linear_ops_integer_partial_avg(self, device):
         # An integer Partial("avg") reduces as a wrapped sum followed by a
         # truncating division, so linear ops cannot be deferred through it.
         # With identical uint8 locals [1], avg is 1, but negating first gives
@@ -977,7 +989,7 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             # threaded and Gloo process groups do not implement (NCCL and
             # LocalTensor do).
             self.skipTest("needs an integer AVG all-reduce")
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         u8 = torch.uint8
 
         def partial_avg(value, dtype):
@@ -1014,11 +1026,11 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             self.assertEqual(out.full_tensor().tolist(), [expected], msg=name)
 
     @with_comms
-    def test_linear_ops_float_partial_avg_with_integer_operand(self):
+    def test_linear_ops_float_partial_avg_with_integer_operand(self, device):
         # Only the operands placed at Partial("avg") need a floating dtype: a
         # floating Partial("avg") combined with an integer or bool Replicate
         # tensor computes in floating point, so it still passes through.
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         local = torch.tensor([1.0, 2.0], device=self.device_type)
         int_r = distribute_tensor(
             torch.tensor([2, 3], device=self.device_type), device_mesh, [Replicate()]
@@ -1050,10 +1062,10 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             self.assertEqual(out.full_tensor().tolist(), expected, msg=name)
 
     @with_comms
-    def test_maximum_mixed_partials_redistribution(self):
+    def test_maximum_mixed_partials_redistribution(self, device):
         # Test that mixing Partial("max") with Partial("sum") correctly
         # redistributes the incompatible partial before computing maximum
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         comm_mode = CommDebugMode()
 
         input1 = torch.ones(4, 4) * (self.rank + 1)
@@ -1080,11 +1092,11 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(result.full_tensor()[0, 0].item(), expected_value)
 
     @with_comms
-    def test_add_partial_with_replicate_rules(self):
+    def test_add_partial_with_replicate_rules(self, device):
         # P(avg) + R -> P(avg): adding a replicated constant preserves the
         # average. P(max/min) + R reduces the input first: inf - inf would create
         # a NaN on one rank only, which NCCL's all_reduce MAX/MIN ignores.
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         comm_mode = CommDebugMode()
 
         other_val = 3.0
@@ -1120,9 +1132,9 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             )
 
     @with_comms
-    def test_add_replicate_with_partial_avg(self):
+    def test_add_replicate_with_partial_avg(self, device):
         # R + P(avg) -> P(avg): avg is linear, so this holds for any alpha
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         comm_mode = CommDebugMode()
 
         replicate_val = 3.0
@@ -1149,11 +1161,11 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
 
     @with_comms
     @parametrize("reduce_op", ["sum", "avg", "max", "min"])
-    def test_complex_partial_input(self, reduce_op):
+    def test_complex_partial_input(self, device, reduce_op):
         # complex(re, im) = re + i * im is linear, so pending Partial("sum"/"avg")
         # inputs pass through without communication. Complex numbers are
         # unordered, so Partial("max"/"min") inputs are reduced first.
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         rows = torch.arange(2 * self.world_size, device=self.device_type) % 3 - 1.0
         sharded = distribute_tensor(rows.view(-1, 2), device_mesh, [Shard(0)])
         reduce = {
@@ -1191,14 +1203,14 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             self.assertEqual(result.full_tensor(), want)
 
     @with_comms
-    def test_complex_out_follows_out_placement(self):
+    def test_complex_out_follows_out_placement(self, device):
         # torch.complex(..., out=) takes the destination's placement, also after
         # a call with the same inputs into another destination (the out placement
         # is part of the sharding cache key): a Shard(0) destination receives its
         # shards, and a Partial("sum") destination that a Partial("max") input
         # cannot reach raises instead of being relabeled.
         _clear_sharding_prop_cache()
-        mesh = self.build_device_mesh()
+        mesh = self._mesh_for_device(device)
         n = self.world_size
         real = torch.arange(2 * n, dtype=torch.float32, device=self.device_type)
         real = real.view(n, 2)
@@ -1225,10 +1237,10 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             torch.complex(d_max, d_imag[0], out=out)
 
     @with_comms
-    def test_mul_div_replicate_partial_asymmetry(self):
+    def test_mul_div_replicate_partial_asymmetry(self, device):
         # mul is bilinear: r * (p1 + p2) = r*p1 + r*p2, so R * P(sum) -> P(sum).
         # div is only linear in the numerator: r / (p1 + p2) != r/p1 + r/p2.
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         comm_mode = CommDebugMode()
 
         replicate_val = 3.0
@@ -1278,10 +1290,10 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(div_result.full_tensor(), expected_div)
 
     @with_comms
-    def test_inplace_add_partial_avg_with_replicate(self):
+    def test_inplace_add_partial_avg_with_replicate(self, device):
         # P(avg) += R -> P(avg): self is P(avg), other is R, valid inplace
         # because the rule P(avg)+R->P(avg) keeps output == self placement.
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         comm_mode = CommDebugMode()
 
         self_tensor = torch.ones(8, 8, device=self.device_type) * (self.rank + 1)
@@ -1306,11 +1318,11 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(d_self.full_tensor(), expected)
 
     @with_comms
-    def test_inplace_add_replicate_with_partial_avg_requires_comm(self):
+    def test_inplace_add_replicate_with_partial_avg_requires_comm(self, device):
         # R += P(avg): the out-of-place rule R+P(avg)->P(avg) is valid, but
         # inplace requires output == self == R, so P(avg) output is rejected.
         # The runtime must redistribute P(avg) to R first (communication).
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         comm_mode = CommDebugMode()
 
         self_tensor = torch.full((8, 8), 3.0, device=self.device_type)
@@ -1346,9 +1358,9 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         ],
     )
     def test_foreach_placement_propagation(
-        self, op_fn, second_arg, placement, expected
+        self, device, op_fn, second_arg, placement, expected
     ):
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         comm_mode = CommDebugMode()
 
         shapes = [(8, 8), (4, 4), (2, 6)]
@@ -1402,9 +1414,9 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             self.assertEqual(r.placements, (expected,))
 
     @with_comms
-    def test_foreach_mixed_placements(self):
+    def test_foreach_mixed_placements(self, device):
         """Each element in a foreach list independently preserves its placement."""
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
         comm_mode = CommDebugMode()
 
         dt1 = DTensor.from_local(
@@ -1433,8 +1445,8 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
 
     @with_comms
     @parametrize("placement", [Shard(0), Partial("max"), Partial("min")])
-    def test_foreach_clamp_placements(self, placement):
-        device_mesh = self.build_device_mesh()
+    def test_foreach_clamp_placements(self, device, placement):
+        device_mesh = self._mesh_for_device(device)
         comm_mode = CommDebugMode()
         inputs = [
             torch.linspace(-2.0, 2.0, 32, device=self.device_type).reshape(8, 4),
@@ -1460,8 +1472,8 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             self.assertEqual(inp_mut.full_tensor(), exp)
 
     @with_comms
-    def test_auto_registered_foreach_unary(self):
-        device_mesh = self.build_device_mesh()
+    def test_auto_registered_foreach_unary(self, device):
+        device_mesh = self._mesh_for_device(device)
         inputs = [
             torch.linspace(0.05, 0.95, 32, device=self.device_type).reshape(8, 4),
             torch.linspace(0.1, 0.9, 32, device=self.device_type).reshape(4, 8),
@@ -1490,6 +1502,7 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             self.assertEqual(actual.placements, (Shard(0),))
             self.assertEqual(actual.full_tensor(), expected_tensor)
 
+    @onlyAccelerator
     @with_comms
     @skip_unless_torch_gpu
     @parametrize(
@@ -1504,13 +1517,13 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             ("cross", False),
         ],
     )
-    def test_fused_adam(self, mesh_type, amsgrad):
+    def test_fused_adam(self, device, mesh_type, amsgrad):
         if mesh_type == "same":
-            param_mesh = self.build_device_mesh()
+            param_mesh = self._mesh_for_device(device)
             step_mesh = param_mesh
         else:
             mesh_2d = init_device_mesh(
-                self.device_type,
+                torch.device(device).type,
                 (2, self.world_size // 2),
                 mesh_dim_names=("dp", "tp"),
             )
@@ -1574,13 +1587,14 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(d_params[0].placements, (Shard(0),))
         self.assertEqual(d_params[0].device_mesh, param_mesh)
 
+    @onlyAccelerator
     @with_comms
     @skip_unless_torch_gpu
-    def test_fused_adamw_strided_shard_cross_mesh(self):
+    def test_fused_adamw_strided_shard_cross_mesh(self, device):
         """Reproduce the torchtitan pattern: params with _StridedShard on a 2D
         mesh, state_steps with Replicate on a 1D DP sub-mesh."""
         mesh_2d = init_device_mesh(
-            self.device_type,
+            torch.device(device).type,
             (2, self.world_size // 2),
             mesh_dim_names=("dp", "tp"),
         )
@@ -1649,9 +1663,9 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(d_params[0].device_mesh, mesh_2d)
 
     @with_comms
-    def test_fused_adamw_tensor_lr(self):
+    def test_fused_adamw_tensor_lr(self, device):
         """Test _fused_adamw_ with tensor lr kwarg."""
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._mesh_for_device(device)
 
         d_params = [
             distribute_tensor(
@@ -1707,8 +1721,8 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(d_params[0].placements, (Shard(0),))
 
     @with_comms
-    def test_new_pointwise_ops(self):
-        device_mesh = self.build_device_mesh()
+    def test_new_pointwise_ops(self, device):
+        device_mesh = self._mesh_for_device(device)
         torch.manual_seed(self.rank)
         shard_spec = [Shard(0)]
 
@@ -1740,8 +1754,8 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         )
 
     @with_comms
-    def test_new_special_pointwise_ops(self):
-        device_mesh = self.build_device_mesh()
+    def test_new_special_pointwise_ops(self, device):
+        device_mesh = self._mesh_for_device(device)
         torch.manual_seed(self.rank)
         shard_spec = [Shard(0)]
 
@@ -1777,11 +1791,10 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             self.assertEqual(op(dx, dn).to_local(), op(x, n))
 
 
-instantiate_parametrized_tests(DistElementwiseOpsTest)
-
-
 class TestPointwiseRuleValidation(TestCase):
     """Validate registered partial-placement rules via OpInfo samples."""
+
+    hw_classification = HardwareClassification.GENERIC
 
     world_size = 2
 
@@ -1874,10 +1887,17 @@ DistElementwiseOpsTestWithLocalTensor = create_local_tensor_test_class(
     DistElementwiseOpsTest, base_class=LocalDTensorOpTestBase
 )
 
+instantiate_device_type_tests(DistElementwiseOpsTest, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    DistElementwiseOpsTestWithLocalTensor, globals(), allow_xpu=True
+)
+
 
 class DistPartialNaNInfTest(DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @with_comms
-    def test_partial_input_matches_reducing_first(self):
+    def test_partial_input_matches_reducing_first(self, device):
         # Each case is an input that a removed Partial pass-through rule gets
         # wrong on NCCL: applying the op to each rank's local value and reducing
         # afterwards must match reducing first. Gloo catches only some of these
@@ -1889,7 +1909,8 @@ class DistPartialNaNInfTest(DTensorTestBase):
         # the inf-norm rules, which break on every backend, by
         # test_inf_norm_of_pending_partial in test_math_ops.py.
         nan, inf = float("nan"), float("inf")
-        mesh = self.build_device_mesh()
+        device_type = torch.device(device).type
+        mesh = init_device_mesh(device_type, (self.world_size,))
 
         def pending(reduce_op, rank0, other_ranks, dtype=torch.float32):
             # Pending Partial(reduce_op) whose local value is rank0 on rank 0
@@ -1897,7 +1918,7 @@ class DistPartialNaNInfTest(DTensorTestBase):
             rows = torch.tensor(
                 [rank0] + [other_ranks] * (self.world_size - 1),
                 dtype=dtype,
-                device=self.device_type,
+                device=device_type,
             )
             sharded = distribute_tensor(rows, mesh, [Shard(0)])
             reduce = {"sum": torch.sum, "max": torch.amax, "min": torch.amin}
@@ -1906,7 +1927,7 @@ class DistPartialNaNInfTest(DTensorTestBase):
             return out
 
         def replicate(values, dtype=torch.float32):
-            t = torch.tensor(values, dtype=dtype, device=self.device_type)
+            t = torch.tensor(values, dtype=dtype, device=device_type)
             return distribute_tensor(t, mesh, [Replicate()])
 
         # The op maps rank 0's NaN to a number. The reduction drops the NaN
@@ -1999,15 +2020,26 @@ class DistPartialNaNInfTest(DTensorTestBase):
             self.fail("\n".join(mismatches))
 
 
+instantiate_device_type_tests(DistPartialNaNInfTest, globals(), allow_xpu=True)
+
+
 class DistPartialWriteTest(DTensorContinuousTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     world_size = 4
     _meshes: dict[tuple[object, int], DeviceMesh] = {}
 
-    def _partial_input(self, values, dtype, reduce_op, mesh_ndim):
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type != "cpu" and torch.accelerator.device_count() < cls.world_size:
+            raise SkipTest(f"Requires {cls.world_size} accelerators")
+        return cls.world_size
+
+    def _partial_input(self, device_type, values, dtype, reduce_op, mesh_ndim):
         mesh_shape = (self.world_size,) if mesh_ndim == 1 else (2, 2)
         key = (torch.distributed.group.WORLD, mesh_ndim)
         if key not in self._meshes:
-            self._meshes[key] = init_device_mesh(self.device_type, mesh_shape)
+            self._meshes[key] = init_device_mesh(device_type, mesh_shape)
         mesh = self._meshes[key]
         placements = [Partial(reduce_op)]
         if mesh_ndim == 2:
@@ -2018,7 +2050,7 @@ class DistPartialWriteTest(DTensorContinuousTestBase):
                 (5 if mesh_ndim == 1 else 3 if rank % 2 == 0 else 2,),
                 values[(rank if mesh_ndim == 1 else rank // 2) % 2],
                 dtype=dtype,
-                device=self.device_type,
+                device=device_type,
             ),
         )
         return DTensor.from_local(
@@ -2041,14 +2073,23 @@ class DistPartialWriteTest(DTensorContinuousTestBase):
         ],
     )
     def test_out_partial_dtype_cast(
-        self, reduce_op, mesh_ndim, op, src_dtype, dst_dtype, values, expect_reduce
+        self,
+        device,
+        reduce_op,
+        mesh_ndim,
+        op,
+        src_dtype,
+        dst_dtype,
+        values,
+        expect_reduce,
     ):
         if src_dtype == torch.int16 and not self.is_local_tensor_enabled:
             self.skipTest("int16 reductions are covered with LocalTensor")
-        src = self._partial_input(values, src_dtype, reduce_op, mesh_ndim)
+        device_type = torch.device(device).type
+        src = self._partial_input(device_type, values, src_dtype, reduce_op, mesh_ndim)
         bound = min(values) if op is torch.maximum else max(values)
         other = distribute_tensor(
-            torch.full(src.shape, bound, dtype=src_dtype, device=self.device_type),
+            torch.full(src.shape, bound, dtype=src_dtype, device=device_type),
             src.device_mesh,
             [Replicate()] * mesh_ndim,
         )
@@ -2087,9 +2128,18 @@ class DistPartialWriteTest(DTensorContinuousTestBase):
         ],
     )
     def test_copy_partial_dtype_cast(
-        self, reduce_op, mesh_ndim, op_name, src_dtype, dst_dtype, values, expect_reduce
+        self,
+        device,
+        reduce_op,
+        mesh_ndim,
+        op_name,
+        src_dtype,
+        dst_dtype,
+        values,
+        expect_reduce,
     ):
-        src = self._partial_input(values, src_dtype, reduce_op, mesh_ndim)
+        device_type = torch.device(device).type
+        src = self._partial_input(device_type, values, src_dtype, reduce_op, mesh_ndim)
         dst = DTensor.from_local(
             torch.zeros_like(src.to_local(), dtype=dst_dtype),
             src.device_mesh,
@@ -2115,9 +2165,12 @@ class DistPartialWriteTest(DTensorContinuousTestBase):
         self.assertEqual(src.to_local(), original)
 
 
-instantiate_parametrized_tests(DistPartialWriteTest)
 DistPartialWriteTestWithLocalTensor = create_local_tensor_test_class(
     DistPartialWriteTest, base_class=LocalDTensorContinuousTestBase
+)
+instantiate_device_type_tests(DistPartialWriteTest, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    DistPartialWriteTestWithLocalTensor, globals(), allow_xpu=True
 )
 
 
