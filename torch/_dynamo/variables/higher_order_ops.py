@@ -311,6 +311,15 @@ def add_call_function(
                 "Expected proxy node target to be torch._higher_order_ops.invoke_subgraph"
             )
 
+    if fn is torch._higher_order_ops.invoke_subgraph:
+        subgraph = tx.output.nn_modules.get(args[1])
+        if (
+            isinstance(subgraph, torch.fx.GraphModule)
+            and "captured_mempool" in subgraph.meta
+        ):
+            # See Note [CUDA MemPool inheritance in subgraphs].
+            proxy.node.meta["captured_mempool"] = subgraph.meta["captured_mempool"]
+
     # Store the invocation as a call
     flat_variable = wrap_fx_proxy(
         tx=tx,
