@@ -2247,9 +2247,16 @@ class CudaReproTests(TestCase):
         actual = opt_fn(x)
         self.assertEqual(expected, actual)
 
-    @unittest.skipIf(not TEST_CUDA, "requires CUDA")
+    @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "requires CUDA or XPU")
     @torch._inductor.config.patch(emulate_precision_casts=True)
     def test_emulate_precision_casts_promoted_lowp_cuda(self):
+        if TEST_XPU and not Xe2_Or_Later:
+            raise unittest.SkipTest(
+                "XPU: IGC folds the fp32 -> fp16 -> fp32 cast on non-Xe2 devices "
+                "(PVC LTS driver, no fix planned; intel/intel-xpu-backend-for-triton#7491). "
+                "See https://github.com/intel/torch-xpu-ops/issues/4358"
+            )
+
         def fn(x):
             y = x.to(torch.float16)
             return y + x
