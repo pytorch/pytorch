@@ -256,7 +256,8 @@ class PrecompileSummary:
         capture pinned, so both describe how far a complete capture generalizes
         and the digest reports them on their own.
         """
-        # torch._dynamo.config.allow_empty_graphs is what lets an empty frame count.
+        # A frame Dynamo compiles for its side effects alone has no ops and still
+        # counts as a guarded code.
         return (
             not self.bypassed
             and not self.truncated
