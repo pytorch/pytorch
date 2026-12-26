@@ -25,6 +25,7 @@ from torch._inductor.pattern_matcher import (
 )
 from torch._inductor.utils import get_collective_config
 from torch._logging import trace_structured
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.utils._ordered_set import OrderedSet
 
 
@@ -139,7 +140,17 @@ def _get_dedup_rs_pass() -> PatternMatcherPass:
                 return False
         input_a = match.kwargs["input_a"]
         input_b = match.kwargs["input_b"]
-        if input_a.meta["val"].dtype != input_b.meta["val"].dtype:
+        val_a = input_a.meta["val"]
+        val_b = input_b.meta["val"]
+        if val_a.dtype != val_b.dtype:
+            return False
+        # RS(a) + RS(b) == RS(a + b) requires identical shapes: broadcasting along
+        # the scattered dim 0 fails pre-scatter, differing ranks misalign dim 0
+        # (silently computing the wrong result), and broadcasting on other dims
+        # can inflate the reduce-scatter payload.
+        if len(val_a.shape) != len(val_b.shape) or not all(
+            statically_known_true(a == b) for a, b in zip(val_a.shape, val_b.shape)
+        ):
             return False
         return True
 
