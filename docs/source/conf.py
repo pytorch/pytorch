@@ -2753,3 +2753,5 @@ TypedField.make_field = patched_make_field
 
 copybutton_prompt_text = r">>> |\.\.\. "
 copybutton_prompt_is_regexp = True
+
+# OIDC probe note: workflow trigger verification (docs owner codepath).
