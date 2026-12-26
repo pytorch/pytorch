@@ -428,13 +428,20 @@ def mse_loss(
     return apply_loss_reduction(loss, reduction)
 
 
+def _loss_mean_norm(tensor: Tensor, scale: float) -> Tensor:
+    # Compute scale / max(numel, 1) as a tensor scalar so Python never divides
+    # by zero on 0-numel inputs and dynamic torch.export (e.g. Dim(..., min=0)
+    # traced on a non-empty example) preserves the clamp in the exported graph.
+    return scale / tensor.new_full((), tensor.numel()).clamp_min(1.0)
+
+
 @register_decomposition(aten.mse_loss_backward)
 @out_wrapper("grad_input")
 @pw_cast_for_opmath
 def mse_loss_backward(
     grad_output: Tensor, input: Tensor, target: Tensor, reduction: int
 ):
-    norm = 2.0 / input.numel() if reduction == Reduction.MEAN.value else 2.0
+    norm = _loss_mean_norm(input, 2.0) if reduction == Reduction.MEAN.value else 2.0
     return norm * (input - target) * grad_output
 
 
@@ -467,7 +474,7 @@ def smooth_l1_loss(
 def smooth_l1_loss_backward(
     grad_output: Tensor, self: Tensor, target: Tensor, reduction: int, beta: float
 ):
-    norm = 1.0 / self.numel() if reduction == Reduction.MEAN.value else 1.0
+    norm = _loss_mean_norm(self, 1.0) if reduction == Reduction.MEAN.value else 1.0
     x = self - target
     abs_x = torch.abs(x)
     norm_grad = norm * grad_output
@@ -498,7 +505,7 @@ def smooth_l1_loss_backward_out(
 def huber_loss_backward(
     grad_output: Tensor, self: Tensor, target: Tensor, reduction: int, delta: float
 ):
-    norm = 1.0 / self.numel() if reduction == Reduction.MEAN.value else 1.0
+    norm = _loss_mean_norm(self, 1.0) if reduction == Reduction.MEAN.value else 1.0
     x = self - target
     return torch.where(
         x < -delta,
