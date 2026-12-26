@@ -793,6 +793,36 @@ class TestOptimRenewed(TestCase):
             self.assertTrue(a1_grad_imags.all_popped())
             self.assertTrue(losses.all_popped())
 
+    def test_sgd_fused_momentum_param_gets_first_grad_later(self, device):
+        # A param that gets its first grad after the first step has no momentum
+        # buffer yet. Fused SGD used to pass None to the kernel for it.
+        configs = [
+            {"momentum": 0.9},
+            {"momentum": 0.9, "dampening": 0.5},
+            {"momentum": 0.9, "nesterov": True},
+            {"momentum": 0.9, "weight_decay": 0.1, "maximize": True},
+        ]
+        for kwargs in configs:
+            results = []
+            for fused in (False, True):
+                torch.manual_seed(0)
+                params = [torch.randn(3, device=device, requires_grad=True) for _ in range(3)]
+                opt = SGD(params, lr=0.1, fused=fused, **kwargs)
+                # params[1] gets its first grad on step 2, params[2] on step 3
+                for step in range(3):
+                    for i, p in enumerate(params):
+                        p.grad = (
+                            torch.full_like(p, float(step + i + 1)) if i <= step else None
+                        )
+                    opt.step()
+                results.append(
+                    (
+                        [p.detach().clone() for p in params],
+                        [opt.state[p]["momentum_buffer"].clone() for p in params],
+                    )
+                )
+            self.assertEqual(results[1], results[0], msg=str(kwargs))
+
     def test_adamw_serialization(self, device):
         model = torch.nn.Linear(5, 5).to(device)
         optim = torch.optim.AdamW(model.parameters())
