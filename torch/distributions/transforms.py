@@ -2,6 +2,7 @@
 import functools
 import math
 import operator
+import weakref
 from collections.abc import Sequence
 
 import torch
@@ -96,6 +97,7 @@ class Transform:
     def __init__(self, cache_size: int = 0) -> None:
         self._cache_size = cache_size
         self._inv: Transform | None = None
+        self._inv_ref: weakref.ReferenceType[Transform] | None = None
         if cache_size == 0:
             pass  # default behavior
         elif cache_size == 1:
@@ -107,6 +109,7 @@ class Transform:
     def __getstate__(self):
         state = self.__dict__.copy()
         state["_inv"] = None
+        state["_inv_ref"] = None
         return state
 
     @property
@@ -121,10 +124,12 @@ class Transform:
         Returns the inverse :class:`Transform` of this transform.
         This should satisfy ``t.inv.inv is t``.
         """
-        inv = self._inv
+        if torch.compiler.is_compiling():
+            return _InverseTransform(self)
+        inv = self._inv_ref() if self._inv_ref is not None else self._inv
         if inv is None:
             inv = _InverseTransform(self)
-            self._inv = inv
+            self._inv_ref = weakref.ref(inv)
         return inv
 
     @property
@@ -356,11 +361,13 @@ class ComposeTransform(Transform):
 
     @property
     def inv(self) -> Transform:
-        inv = self._inv
+        if torch.compiler.is_compiling():
+            return ComposeTransform([p.inv for p in reversed(self.parts)])
+        inv = self._inv_ref() if self._inv_ref is not None else self._inv
         if inv is None:
             inv = ComposeTransform([p.inv for p in reversed(self.parts)])
-            self._inv = inv
-            inv._inv = self
+            self._inv_ref = weakref.ref(inv)
+            inv._inv_ref = weakref.ref(self)
         return inv
 
     def with_cache(self, cache_size=1):
