@@ -7983,6 +7983,7 @@ def _make_reduction_inner(
         inner_fn=loader,
         ranges=new_size,
         reduction_ranges=reduced_sizes,
+        is_full_reduction=not kept_sizes,
     )
 
 
@@ -8036,6 +8037,7 @@ def make_arg_with_value_reduction(
             override_return_dtype=x.get_dtype(),
             reduction_type=reduction_type,
         )
+        kwargs.pop("is_full_reduction", None)
         return ir.ArgReduction.create(
             reduction_type=reduction_type, input_node=x, **kwargs
         )

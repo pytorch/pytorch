@@ -456,6 +456,231 @@ class DeterministicTest(TestCase):
                 size //= 2
 
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True, fx_graph_cache=False)
+    def test_non_persistent_reduction_batch_invariance(self):
+        """Inner, outer, dynamic-batch, and cooperative-enabled reductions stay bitwise identical across batch sizes."""
+
+        def _bits(tensor):
+            return tensor.view(
+                torch.int32 if tensor.dtype == torch.float32 else torch.int16
+            )
+
+        torch.manual_seed(0)
+        x_inner = torch.randn(512, 151936, device=GPU_TYPE, dtype=torch.float32)
+        for name, fn in [
+            ("sum_fp32", lambda x: x.sum(dim=-1)),
+            ("sum_r2048_fp32", lambda x: x[:, :2048].sum(dim=-1)),
+            ("log_softmax_fp32", lambda x: torch.log_softmax(x, dim=-1)),
+            ("softmax_bf16", lambda x: torch.softmax(x.to(torch.bfloat16), dim=-1)),
+        ]:
+            torch._dynamo.reset()
+            compiled = torch.compile(fn)
+            ref_full = compiled(x_inner)
+            for batch_size in (1, 16, 256):
+                torch._dynamo.reset()
+                actual = compiled(x_inner[:batch_size].contiguous())
+                self.assertEqual(
+                    _bits(ref_full[:batch_size]),
+                    _bits(actual),
+                    msg=f"{name} diverged at batch_size={batch_size}",
+                )
+
+            # Dynamic batch dim vs static batch dim.
+            torch._dynamo.reset()
+            x_dyn = x_inner[:16].contiguous()
+            torch._dynamo.mark_dynamic(x_dyn, 0)
+            out_dyn = compiled(x_dyn)
+            self.assertEqual(
+                _bits(ref_full[:16]),
+                _bits(out_dyn),
+                msg=f"{name} diverged dynamic-B vs static-B",
+            )
+
+        # Outer reduction: [4096, 128, 16].sum(dim=1) crosses x=36864 (x=65536
+        # at full batch vs x=16 at B=1), pinning _outer_config_opt.
+        x_outer = torch.randn(4096, 128, 16, device=GPU_TYPE, dtype=torch.float32)
+        torch._dynamo.reset()
+        compiled_outer = torch.compile(lambda x: x.sum(dim=1))
+        ref_outer = compiled_outer(x_outer)
+        for batch_size in (1, 16, 256):
+            torch._dynamo.reset()
+            actual = compiled_outer(x_outer[:batch_size].contiguous())
+            self.assertEqual(
+                _bits(ref_outer[:batch_size]),
+                _bits(actual),
+                msg=f"outer sum(dim=1) diverged at batch_size={batch_size}",
+            )
+
+        # Cooperative reductions are disabled under batch_invariant so batch
+        # size cannot toggle cooperative vs non-cooperative reduction trees.
+        x_coop = torch.randn(64, 131072, device=GPU_TYPE, dtype=torch.float32)
+        with inductor_config.patch({"triton.cooperative_reductions": True}):
+            torch._dynamo.reset()
+            compiled_coop = torch.compile(lambda x: x.sum(dim=-1))
+            ref_coop = compiled_coop(x_coop)
+            for batch_size in (1, 4, 16):
+                torch._dynamo.reset()
+                actual = compiled_coop(x_coop[:batch_size].contiguous())
+                self.assertEqual(
+                    _bits(ref_coop[:batch_size]),
+                    _bits(actual),
+                    msg=f"cooperative sum diverged at batch_size={batch_size}",
+                )
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True, fx_graph_cache=False)
+    def test_batch_invariant_one_row_store_and_atomic_masks(self):
+        """B=1 reductions with XBLOCK > 1 keep xmask on both tl.atomic_add and tl.store."""
+        from torch._inductor.utils import run_and_get_code
+
+        indices = torch.zeros(1, device=GPU_TYPE, dtype=torch.int64)
+        out_buf = torch.zeros(4, device=GPU_TYPE, dtype=torch.float32)
+        x_inner = torch.ones(1, 2048, device=GPU_TYPE, dtype=torch.float32)
+        x_outer = torch.ones(1, 2048, 32, device=GPU_TYPE, dtype=torch.float32)
+
+        def inner_atomic(buf, idx, x):
+            return buf.scatter_add(0, idx, x.sum(dim=-1))
+
+        def outer_atomic(buf, idx, x):
+            return buf.scatter_add(0, idx, x[:, :, :1].sum(dim=1).view(-1))
+
+        for fn, x in ((inner_atomic, x_inner), (outer_atomic, x_outer)):
+            torch._dynamo.reset()
+            actual, codes = run_and_get_code(
+                torch.compile(fn), out_buf.clone(), indices, x
+            )
+            expected = fn(out_buf.clone(), indices, x)
+            self.assertEqual(actual, expected)
+            atomics = [
+                line for line in codes[0].splitlines() if "tl.atomic_add(" in line
+            ]
+            self.assertTrue(atomics and all("xmask" in line for line in atomics))
+
+        for fn, x in (
+            (lambda x: x.sum(dim=-1), x_inner),
+            (lambda x: x.amax(dim=-1), x_inner),
+            (lambda x: x[:, :, :1].sum(dim=1), x_outer),
+            (lambda x: x.amax(dim=-1), torch.ones(1, 256, device=GPU_TYPE)),
+        ):
+            torch._dynamo.reset()
+            actual, codes = run_and_get_code(torch.compile(fn), x)
+            self.assertEqual(actual, fn(x))
+            stores = [line for line in codes[0].splitlines() if "tl.store(" in line]
+            self.assertTrue(stores and all("xmask" in line for line in stores))
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True, fx_graph_cache=False)
+    def test_batch_invariant_scalar_reduction_keeps_split(self):
+        """Full reductions (0-D and keepdim=True over all dims) keep 2-stage split reductions."""
+        import re
+
+        from torch._inductor.utils import run_and_get_code
+
+        x_scalar = torch.randn(2048, 4096, device=GPU_TYPE, dtype=torch.float32)
+        for case, fn in (
+            ("0d_sum", lambda x: x.sum()),
+            ("keepdim_amax", lambda x: x.abs().amax(dim=(0, 1), keepdim=True)),
+            ("keepdim_var", lambda x: x.var(dim=None, keepdim=True)),
+            ("1d_softmax", lambda x: torch.softmax(x.reshape(-1), dim=0)),
+        ):
+            with self.subTest(case=case):
+                torch._dynamo.reset()
+                out, codes = run_and_get_code(torch.compile(fn), x_scalar)
+                self.assertEqual(out, fn(x_scalar))
+                reduction_kernels = re.findall(r"def triton_(?:red|per)_", codes[0])
+                self.assertGreaterEqual(len(reduction_kernels), 2)
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True, fx_graph_cache=False)
+    def test_batch_invariant_online_softmax_with_fused_output(self):
+        """Online softmax keeps scalar accumulators even when B=1 fuses an extra [V] output."""
+        from torch._inductor.utils import run_and_get_code
+
+        torch.manual_seed(0)
+        x = torch.randn(8, 32768, device=GPU_TYPE, dtype=torch.float32) * 5
+        bias = torch.randn(32768, device=GPU_TYPE, dtype=torch.float32)
+
+        def fn(x, bias):
+            return torch.log_softmax(x + bias, dim=-1), x.sum(dim=0)
+
+        torch._dynamo.reset()
+        (out_full, _), codes_full = run_and_get_code(torch.compile(fn), x, bias)
+        torch._dynamo.reset()
+        (out_one, _), codes_one = run_and_get_code(
+            torch.compile(fn), x[:1].contiguous(), bias
+        )
+
+        self.assertEqual(out_full[:1].view(torch.int32), out_one.view(torch.int32))
+        if GPU_TYPE == "cuda" and not torch.version.hip:
+            self.assertIn("SCALAR_ACCUMULATORS", codes_full[0])
+            self.assertIn("SCALAR_ACCUMULATORS", codes_one[0])
+
+        # Broadcast non-contiguous operand: B=1, B=2, and B=16 must pick the same
+        # reduction hint (B=2 vs B=16 stays bitwise identical; B=1 hits the
+        # TritonKernel.load 1-row broadcast TODO when XBLOCK > 1).
+        import re
+
+        for r_size in (512, 2048):
+            with self.subTest(case="broadcast_strided_operand", r_size=r_size):
+                x_s = torch.randn(16, r_size, device=GPU_TYPE, dtype=torch.float32)
+                w_big = torch.randn(r_size * 2, device=GPU_TYPE, dtype=torch.float32)
+
+                def strided_fn(inp, w):
+                    return (inp * w[::2]).sum(dim=-1)
+
+                torch._dynamo.reset()
+                y_full, c_full = run_and_get_code(torch.compile(strided_fn), x_s, w_big)
+                torch._dynamo.reset()
+                y_two, c_two = run_and_get_code(
+                    torch.compile(strided_fn), x_s[:2].contiguous(), w_big
+                )
+                torch._dynamo.reset()
+                y_one, c_one = run_and_get_code(
+                    torch.compile(strided_fn), x_s[:1].contiguous(), w_big
+                )
+                self.assertEqual(y_full[:2].view(torch.int32), y_two.view(torch.int32))
+                self.assertEqual(y_full[:1], y_one)
+                h_full = re.findall(r"reduction_hint=ReductionHint\.\w+", c_full[0])
+                h_two = re.findall(r"reduction_hint=ReductionHint\.\w+", c_two[0])
+                h_one = re.findall(r"reduction_hint=ReductionHint\.\w+", c_one[0])
+                self.assertTrue(h_full)
+                self.assertEqual(h_full, h_two)
+                self.assertEqual(h_full, h_one)
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True, fx_graph_cache=False)
+    def test_rms_norm_backward_batch_invariance(self):
+        # At T=1 the weight grad's sum over T becomes pointwise and fuses into the
+        # per-row dx kernel, so that kernel has more loads than at T=7.
+        def fn(x, w):
+            return torch.nn.functional.rms_norm(x, (8192,), w, 1e-6)
+
+        torch.manual_seed(0)
+        x_full = torch.randn(7, 8192, device=GPU_TYPE)
+        w = torch.randn(8192, device=GPU_TYPE)
+        grad_out = torch.randn(7, 8192, device=GPU_TYPE)
+        grad_x = {}
+        for size in (1, 7):
+            torch._dynamo.reset()
+            x = x_full[:size].clone().requires_grad_()
+            torch.compile(fn)(x, w.clone().requires_grad_()).backward(grad_out[:size])
+            grad_x[size] = x.grad
+        self.assertEqual(grad_x[1].view(torch.int32), grad_x[7][:1].view(torch.int32))
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True)
+    @torch.fx.experimental._config.patch(backed_size_oblivious=True)
+    def test_batch_invariant_reduction_on_guarded_one_row(self):
+        # Lowering unsqueeze on a transposed T=1 input adds the guard T == 1, so the
+        # sum's store index x0 folds to 0 while batch_invariant runs XBLOCK > 1.
+        def fn(x):
+            return x.unsqueeze(-1).sum(1)
+
+        x = torch.randn(8, 1, device=GPU_TYPE).t()
+        torch._dynamo.reset()
+        self.assertEqual(torch.compile(fn, dynamic=True)(x), fn(x))
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     def test_cumsum_deterministic(self):
         from torch._inductor.utils import run_and_get_code
 

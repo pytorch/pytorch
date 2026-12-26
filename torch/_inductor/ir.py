@@ -1698,9 +1698,15 @@ class Reduction(Loops):
         reduction_type: ReductionType | Literal["scan"],
         reduction_numel: Expr,
         input_node: IRNode | None = None,
+        *,
+        is_full_reduction: bool = False,
     ) -> tuple[ReductionHint, _IntLike]:
         """
         Choose the reduction hint and split count from shape and input stride information.
+
+        `is_full_reduction`: True when every input dim was reduced (e.g. `keepdim=True`
+        over all dims), so `config.batch_invariant` still allows split reductions even
+        though `ranges` contains unit dims.
         """
         # Use optimization_hint when all unbacked symbols have explicit hints,
         # otherwise fall back conservatively.
@@ -1714,12 +1720,30 @@ class Reduction(Loops):
         # The Triton backend adds REDUCE_TO_SINGLE_ELEMENT unconditionally if the
         # cooperative_reductions feature flag is enabled, but we should still use a
         # split scan if we don't actually do a cooperative reduction.
-        should_reduce_to_single_element = V.graph.has_feature(
-            device, BackendFeature.REDUCE_TO_SINGLE_ELEMENT
-        ) and (
-            not is_triton(device)
-            or V.choices.should_use_cooperative_reduction(
-                device, numel, reduction_numel
+
+        # Under batch_invariant, reductions with output dims must not split or go
+        # cooperative, because both depend on numel_hint. Full reductions (0-D, or
+        # keepdim=True over all dims) have no batch dim and keep split reductions.
+        # TODO: compute a reduction_numel-only split factor (and pin
+        # _multilayer_second_step_hint) so narrow-output outer reductions and
+        # small-B large-R reductions can split without breaking batch invariance.
+        # TODO: scan splits still depend on numel_hint under batch_invariant;
+        # making scans batch-invariant requires a non-split scan path.
+        keep_unsplit_for_batch_invariance = (
+            config.batch_invariant
+            and bool(ranges)
+            and not is_full_reduction
+            and reduction_type != "scan"
+        )
+
+        should_reduce_to_single_element = (
+            not keep_unsplit_for_batch_invariance
+            and V.graph.has_feature(device, BackendFeature.REDUCE_TO_SINGLE_ELEMENT)
+            and (
+                not is_triton(device)
+                or V.choices.should_use_cooperative_reduction(
+                    device, numel, reduction_numel
+                )
             )
         )
         arg_reduction_types = (
@@ -1733,6 +1757,7 @@ class Reduction(Loops):
 
         should_split = reduction_type == "scan" or (
             not should_reduce_to_single_element
+            and not keep_unsplit_for_batch_invariance
             and reduction_type not in arg_reduction_types
             and config.split_reductions
         )
@@ -1762,7 +1787,7 @@ class Reduction(Loops):
             outer_reduction_splits = inner_reduction_splits
 
         # easy cases
-        if numel_hint == 1:
+        if numel_hint == 1 and not keep_unsplit_for_batch_invariance:
             split = inner_reduction_splits(reduction_numel_hint, numel_hint)
             if split == 1:
                 # No need to split.
@@ -1801,9 +1826,8 @@ class Reduction(Loops):
                         # use reduction_sizes of this node or its dependent nodes directly.
                         return ReductionHint.INNER, -1
             return ReductionHint.INNER, split
-        if (
-            reduction_numel_hint <= min_elements_per_thread
-            or numel_hint >= num_sm * 2 * 32
+        if reduction_numel_hint <= min_elements_per_thread or (
+            numel_hint >= num_sm * 2 * 32 and not keep_unsplit_for_batch_invariance
         ):
             return ReductionHint.DEFAULT, 1
 
@@ -1860,7 +1884,16 @@ class Reduction(Loops):
             changed = False
             for md in sorted(read_writes.reads, key=lambda x: x.name):
                 free_symbols = md.index.free_symbols
-                is_full_size_read = all(var in free_symbols for var in range_vars)
+                if keep_unsplit_for_batch_invariance:
+                    # Under batch_invariant, size-1 batch dims are squeezed out of
+                    # range_vars, which would let batch-broadcast reads vote at B=1
+                    # but not at B>1. Vote using reduction vars only so B=1 and B>1
+                    # pick the same hint.
+                    is_full_size_read = bool(reduction_vars) and all(
+                        var in free_symbols for var in reduction_vars
+                    )
+                else:
+                    is_full_size_read = all(var in free_symbols for var in range_vars)
                 # Prefer full-size reads, but fall back to reads that still
                 # vary across the reduction.  Missing reduction vars are
                 # zero-stride broadcasts, not proof of an inner reduction.
@@ -1999,10 +2032,12 @@ class Reduction(Loops):
         *,
         strict_reduction: bool = False,
         allow_split: bool = True,
+        is_full_reduction: bool = False,
     ) -> TensorBox:
         """
         Create a reduction node. May split the reduction to multiple layers to expose
-        more parallelism.
+        more parallelism. `is_full_reduction` marks keepdim reductions over every input
+        dim so `config.batch_invariant` keeps split reductions.
         """
         reduction_numel = V.graph.sizevars.simplify(sympy_product(reduction_ranges))
 
@@ -2170,6 +2205,7 @@ class Reduction(Loops):
                 reduction_type,
                 reduction_numel,
                 input_node,
+                is_full_reduction=is_full_reduction,
             )
         else:
             hint, split = ReductionHint.INNER, strict_split
@@ -3170,6 +3206,8 @@ class OnlineSoftmaxReduction(MultiOutputReduction):
         num_output: int,
         reduction_hint: ReductionHint = ReductionHint.DEFAULT,
         input_node: IRNode | None = None,
+        *,
+        is_full_reduction: bool = False,
     ) -> Sequence[TensorBox]:
         reduction_numel = V.graph.sizevars.simplify(sympy_product(reduction_ranges))
         hint, split = Reduction.num_splits(
@@ -3182,6 +3220,7 @@ class OnlineSoftmaxReduction(MultiOutputReduction):
             reduction_type="online_softmax_reduce",
             reduction_numel=reduction_numel,
             input_node=input_node,
+            is_full_reduction=is_full_reduction,
         )
         if reduction_hint == ReductionHint.DEFAULT:
             reduction_hint = hint
@@ -3350,6 +3389,7 @@ class WelfordReduction(MultiOutputReduction):
         reduction_hint: ReductionHint = ReductionHint.DEFAULT,
         *,
         allow_split: bool = True,
+        is_full_reduction: bool = False,
     ) -> Sequence[TensorBox]:
         if reduction_type not in ("welford_reduce", "welford_combine"):
             raise AssertionError(
@@ -3429,6 +3469,7 @@ class WelfordReduction(MultiOutputReduction):
             reduction_ranges,
             reduction_type=reduction_type,
             reduction_numel=reduction_numel,
+            is_full_reduction=is_full_reduction,
         )
         # intermediate reduction in split can contain complex indexing,
         # and num_splits will fail to correctly set the hint
