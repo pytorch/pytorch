@@ -100,7 +100,7 @@ int device_count_impl(bool fail_if_no_driver) {
           "that might have already set an error? Error ",
           err,
           ": ",
-          cudaGetErrorString(err));
+          c10::cuda::detail::get_cuda_error_string_or_unknown(err));
   }
   return count;
 }

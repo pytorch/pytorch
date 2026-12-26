@@ -52,13 +52,15 @@ class C10_CUDA_API CUDAErrorLogCapture {
 // backwards compat due to hipify v2 changes, for extension projects
 #define C10_HIP_CHECK C10_CUDA_CHECK
 
-#define C10_CUDA_CHECK_WARN(EXPR)                              \
-  do {                                                         \
-    const cudaError_t __err = EXPR;                            \
-    if (C10_UNLIKELY(__err != cudaSuccess)) {                  \
-      [[maybe_unused]] auto error_unused = cudaGetLastError(); \
-      TORCH_WARN("CUDA warning: ", cudaGetErrorString(__err)); \
-    }                                                          \
+#define C10_CUDA_CHECK_WARN(EXPR)                                      \
+  do {                                                                 \
+    const cudaError_t __err = EXPR;                                    \
+    if (C10_UNLIKELY(__err != cudaSuccess)) {                          \
+      [[maybe_unused]] auto error_unused = cudaGetLastError();         \
+      TORCH_WARN(                                                      \
+          "CUDA warning: ",                                            \
+          c10::cuda::detail::get_cuda_error_string_or_unknown(__err)); \
+    }                                                                  \
   } while (0)
 
 // Indicates that a CUDA error is handled in a non-standard way
