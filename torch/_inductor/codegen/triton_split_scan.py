@@ -135,7 +135,7 @@ class TritonSplitScanKernel(TritonKernel):
             f"{scratch_elems_per_block} * {runtime_rblocks}"
         )
 
-        masks = OrderedSet(f"{tree.prefix}mask" for tree in self.range_trees)
+        masks = OrderedSet(tree.mask_name() for tree in self.range_trees)
         self.filter_masks(masks)
         if self._load_mask:
             raise AssertionError("ops.scan not supported inside ops.masked")
@@ -214,13 +214,15 @@ class TritonSplitScanKernel(TritonKernel):
             dtype=dtype,
             shape=scan_shape,
         )
-        return (
-            cse_compute(
-                f"tl.where(roffset == 0, {block_scan}, {combined_result})",
-                dtype=dtype,
-                shape=scan_shape,
-            ),
+        result = cse_compute(
+            f"tl.where(roffset == 0, {block_scan}, {combined_result})",
+            dtype=dtype,
+            shape=scan_shape,
         )
+        if not isinstance(result, TritonCSEVariable):
+            raise AssertionError(f"expected TritonCSEVariable, got {type(result)}")
+        result.mask_vars = masks
+        return (result,)
 
     def _get_heuristic(self):
         return "split_scan"
