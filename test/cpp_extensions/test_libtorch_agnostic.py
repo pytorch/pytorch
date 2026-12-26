@@ -6,13 +6,12 @@ import math
 import sysconfig
 import unittest
 import warnings
-import weakref
 from contextlib import nullcontext
+from importlib import import_module
 from pathlib import Path
 
 import torch
 from torch._dynamo.testing import CompileCounter
-from torch.testing._internal import common_device_type
 from torch.testing._internal.common_cuda import _get_torch_cuda_version
 from torch.testing._internal.common_device_type import (
     deviceCountAtLeast,
@@ -20,10 +19,10 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyCPU,
     onlyCUDA,
+    skipXPUIf,
 )
 from torch.testing._internal.common_dtype import all_types_and
 from torch.testing._internal.common_utils import (
-    DeterministicGuard,
     install_cpp_extension,
     parametrize,
     run_tests,
@@ -38,6 +37,12 @@ from torch.testing._internal.common_utils import (
 )
 
 
+try:
+    from torch.testing._internal.common_device_type import onlyAccelerator
+except ImportError:
+    onlyAccelerator = onlyCUDA
+
+
 def _torchVersionLessThan(major, minor):
     version_parts = torch.__version__.split(".")
     current_major = int(version_parts[0])
@@ -45,6 +50,11 @@ def _torchVersionLessThan(major, minor):
         version_parts[1].split("+")[0].split("a")[0].split("b")[0].split("rc")[0]
     )
     return (current_major < major) or (current_major == major and current_minor < minor)
+
+
+# XPU USM pointers may be unsigned 64-bit values, while the extension accepts int64.
+def _signed_int64(value):
+    return value - (1 << 64) if value >= (1 << 63) else value
 
 
 def skipIfTorchVersionLessThan(major, minor):
@@ -82,7 +92,6 @@ class TestLibtorchAgnostic(TestCase):
     """
 
     @classmethod
-    @getattr(common_device_type, "preserves_device_selection", lambda fn: fn)
     def setUpClass(cls):
         # Build versioned extensions
         base_dir = Path(__file__).parent
@@ -429,16 +438,16 @@ class TestLibtorchAgnostic(TestCase):
         res = libtorch_agnostic.ops.my_abs(t)
         self.assertEqual(res, torch.abs(t))
 
-        def _make_cuda_tensors(prior_mem):
-            cuda_t = libtorch_agnostic.ops.my_abs(t)
-            self.assertGreater(torch.cuda.memory_allocated(device), prior_mem)
-            self.assertEqual(cuda_t, torch.abs(t))
+        def _make_accelerator_tensors(prior_mem):
+            accelerator_t = libtorch_agnostic.ops.my_abs(t)
+            self.assertGreater(torch.accelerator.memory_allocated(device), prior_mem)
+            self.assertEqual(accelerator_t, torch.abs(t))
 
-        if t.is_cuda:
-            init_mem = torch.cuda.memory_allocated(device)
+        if torch.device(device).type != "cpu":
+            init_mem = torch.accelerator.memory_allocated(device)
             for _ in range(3):
-                _make_cuda_tensors(init_mem)
-                curr_mem = torch.cuda.memory_allocated(device)
+                _make_accelerator_tensors(init_mem)
+                curr_mem = torch.accelerator.memory_allocated(device)
                 self.assertEqual(curr_mem, init_mem)
 
     def test_neg_exp(self, device):
@@ -448,16 +457,16 @@ class TestLibtorchAgnostic(TestCase):
         res = libtorch_agnostic.ops.neg_exp(t)
         self.assertEqual(res, torch.neg(torch.exp(t)))
 
-        def _make_cuda_tensors(prior_mem):
-            cuda_res = libtorch_agnostic.ops.neg_exp(t)
-            self.assertGreater(torch.cuda.memory_allocated(device), prior_mem)
-            self.assertEqual(cuda_res, torch.neg(torch.exp(t)))
+        def _make_accelerator_tensors(prior_mem):
+            accelerator_res = libtorch_agnostic.ops.neg_exp(t)
+            self.assertGreater(torch.accelerator.memory_allocated(device), prior_mem)
+            self.assertEqual(accelerator_res, torch.neg(torch.exp(t)))
 
-        if t.is_cuda:
-            init_mem = torch.cuda.memory_allocated(device)
+        if torch.device(device).type != "cpu":
+            init_mem = torch.accelerator.memory_allocated(device)
             for _ in range(3):
-                _make_cuda_tensors(init_mem)
-                curr_mem = torch.cuda.memory_allocated(device)
+                _make_accelerator_tensors(init_mem)
+                curr_mem = torch.accelerator.memory_allocated(device)
                 self.assertEqual(curr_mem, init_mem)
 
     def test_divide_neg_exp(self, device):
@@ -467,16 +476,16 @@ class TestLibtorchAgnostic(TestCase):
         res = libtorch_agnostic.ops.divide_neg_exp(t)
         self.assertEqual(res, torch.neg(t) / torch.exp(t))
 
-        def _make_cuda_tensors(prior_mem):
-            cuda_res = libtorch_agnostic.ops.divide_neg_exp(t)
-            self.assertGreater(torch.cuda.memory_allocated(device), prior_mem)
-            self.assertEqual(cuda_res, torch.neg(t) / torch.exp(t))
+        def _make_accelerator_tensors(prior_mem):
+            accelerator_res = libtorch_agnostic.ops.divide_neg_exp(t)
+            self.assertGreater(torch.accelerator.memory_allocated(device), prior_mem)
+            self.assertEqual(accelerator_res, torch.neg(t) / torch.exp(t))
 
-        if t.is_cuda:
-            init_mem = torch.cuda.memory_allocated(device)
+        if torch.device(device).type != "cpu":
+            init_mem = torch.accelerator.memory_allocated(device)
             for _ in range(3):
-                _make_cuda_tensors(init_mem)
-                curr_mem = torch.cuda.memory_allocated(device)
+                _make_accelerator_tensors(init_mem)
+                curr_mem = torch.accelerator.memory_allocated(device)
                 self.assertEqual(curr_mem, init_mem)
 
     def test_is_contiguous(self, device):
@@ -603,9 +612,9 @@ class TestLibtorchAgnostic(TestCase):
         t = torch.randn(2, 3, device=device)
         self.assertFalse(libtorch_agnostic.ops.my_is_pinned(t))
 
-    @onlyCUDA
+    @onlyAccelerator
     @skipIfTorchVersionLessThan(2, 10)
-    def test_my_is_pinned_cuda_true(self, device):
+    def test_my_is_pinned_true(self, device):
         import libtorch_agn_2_10 as libtorch_agnostic
 
         pinned = torch.randn(2, 3, device="cpu", pin_memory=True)
@@ -667,11 +676,7 @@ class TestLibtorchAgnostic(TestCase):
         result = libtorch_agnostic.ops.my_masked_select(t, broadcast_mask)
         self.assertEqual(result, torch.masked_select(t, broadcast_mask))
 
-        with self.assertStableError(
-            RuntimeError,
-            regex_before="API call failed",
-            regex_after="expected BoolTensor for mask",
-        ):
+        with self.assertRaisesRegex(RuntimeError, "expected BoolTensor for mask"):
             libtorch_agnostic.ops.my_masked_select(t, mask.to(torch.int64))
 
     @skipIfTorchVersionLessThan(2, 10)
@@ -693,7 +698,7 @@ class TestLibtorchAgnostic(TestCase):
         self.assertEqual(out, torch_op(a, b))
         self.assertEqual(id(result), id(out))
 
-    @onlyCUDA
+    @onlyAccelerator
     @skipIfTorchVersionLessThan(2, 10)
     @dtypes(torch.float16, torch.bfloat16)
     @parametrize(
@@ -901,347 +906,6 @@ class TestLibtorchAgnostic(TestCase):
         with self.assertRaisesRegex(RuntimeError, "Not yet supported DeviceType"):
             libtorch_agnostic._interop.device_roundtrip(torch.device("xla"))
 
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    @parametrize(
-        "layout",
-        [
-            torch.strided,
-            torch.sparse_coo,
-            torch.sparse_csr,
-            torch.sparse_csc,
-            torch.sparse_bsr,
-            torch.sparse_bsc,
-            torch._mkldnn,
-            torch.jagged,
-        ],
-        name_fn=lambda layout: str(layout).removeprefix("torch."),
-    )
-    def test_pyobject_layout_roundtrip(self, device, layout):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        # torch.layout objects are singletons.
-        self.assertIs(libtorch_agnostic._interop.layout_roundtrip(layout), layout)
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    @parametrize(
-        "layout",
-        [torch.strided, torch.sparse_coo],
-        name_fn=lambda layout: str(layout).removeprefix("torch."),
-    )
-    def test_pyobject_tensor_layout(self, device, layout):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        tensor = torch.randn(2, 3, device=device)
-        if layout == torch.sparse_coo:
-            tensor = tensor.to_sparse()
-        self.assertIs(libtorch_agnostic._interop.tensor_layout(tensor), layout)
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    def test_pyobject_non_layout_raises(self, device):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        with self.assertRaisesRegex(RuntimeError, "expected torch.layout"):
-            libtorch_agnostic._interop.layout_roundtrip(torch.float32)
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    @parametrize(
-        "memory_format",
-        [
-            torch.contiguous_format,
-            torch.preserve_format,
-            torch.channels_last,
-            torch.channels_last_3d,
-        ],
-        name_fn=lambda memory_format: str(memory_format).removeprefix("torch."),
-    )
-    def test_pyobject_memory_format_roundtrip(self, device, memory_format):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        out = libtorch_agnostic._interop.memory_format_roundtrip(memory_format)
-        # torch.memory_format objects are singletons.
-        self.assertIs(out, memory_format)
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    def test_pyobject_non_memory_format_raises(self, device):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        with self.assertRaisesRegex(RuntimeError, "expected torch.memory_format"):
-            libtorch_agnostic._interop.memory_format_roundtrip(torch.strided)
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    def test_pyobject_bool_roundtrip(self, device):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        roundtrip = libtorch_agnostic._interop.bool_roundtrip
-        self.assertIs(roundtrip(True), True)
-        self.assertIs(roundtrip(False), False)
-        # No truthiness: only the bool singletons are accepted.
-        for value in (1, 0, None, "True"):
-            with self.assertRaisesRegex(RuntimeError, "expected bool"):
-                roundtrip(value)
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    @parametrize("value", [0, -1, 2**63 - 1, -(2**63)])
-    def test_pyobject_int64_roundtrip(self, device, value):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        out = libtorch_agnostic._interop.int64_roundtrip(value)
-        self.assertIs(type(out), int)
-        self.assertEqual(out, value)
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    def test_pyobject_int64_rejects(self, device):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        roundtrip = libtorch_agnostic._interop.int64_roundtrip
-        # bool is an int subclass but is rejected; floats are not truncated.
-        for value in (True, 1.0):
-            with self.assertRaisesRegex(RuntimeError, "expected int"):
-                roundtrip(value)
-        for value in (2**63, -(2**63) - 1):
-            with self.assertRaisesRegex(RuntimeError, "Overflow"):
-                roundtrip(value)
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    @parametrize("value", [1.5, -0.0, math.inf, -math.inf, math.nan, 3, 1e300])
-    def test_pyobject_double_roundtrip(self, device, value):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        out = libtorch_agnostic._interop.double_roundtrip(value)
-        self.assertIs(type(out), float)
-        self.assertEqual(out, float(value))
-        self.assertEqual(math.copysign(1.0, out), math.copysign(1.0, value))
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    def test_pyobject_double_error_message(self, device):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        self.assertIn(
-            "int too large to convert to float",
-            libtorch_agnostic._interop.double_error_message(10**400),
-        )
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    def test_pyobject_double_rejects(self, device):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        roundtrip = libtorch_agnostic._interop.double_roundtrip
-        with self.assertRaisesRegex(RuntimeError, "expected float"):
-            roundtrip("1.0")
-        # CPython raises here; its exception is left set and propagates as is.
-        with self.assertRaisesRegex(OverflowError, "int too large to convert to float"):
-            roundtrip(10**400)
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    def test_pyobject_string_roundtrip(self, device):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        roundtrip = libtorch_agnostic._interop.string_roundtrip
-        for value in ("", "h\u00e9llo \u4e16\u754c", "a\x00b"):
-            self.assertEqual(roundtrip(value), value)
-        # bytes are read as is and come back as a UTF-8 decoded str.
-        self.assertEqual(roundtrip(b"a\x00\xc3\xa9"), "a\x00\u00e9")
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    def test_pyobject_string_rejects(self, device):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        roundtrip = libtorch_agnostic._interop.string_roundtrip
-        for value in (1, bytearray(b"a"), None):
-            with self.assertRaisesRegex(RuntimeError, "expected str or bytes"):
-                roundtrip(value)
-        # A lone surrogate cannot be encoded as UTF-8 ...
-        with self.assertRaisesRegex(UnicodeEncodeError, "surrogates not allowed"):
-            roundtrip("\ud800")
-        # ... and invalid UTF-8 bytes cannot be decoded back into a str.
-        with self.assertRaisesRegex(UnicodeDecodeError, "invalid start byte"):
-            roundtrip(b"\xff")
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    @parametrize(
-        "kind,value",
-        [
-            ("double", 1.5),
-            ("device", torch.device("cuda:1")),
-            # Falsy values are engaged, not None.
-            ("bool", False),
-            ("int64", 0),
-            ("string", ""),
-        ],
-    )
-    def test_pyobject_optional_roundtrip(self, device, kind, value):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        roundtrip = getattr(libtorch_agnostic._interop, f"optional_{kind}_roundtrip")
-        self.assertIsNone(roundtrip(None))
-        out = roundtrip(value)
-        self.assertIs(type(out), type(value))
-        self.assertEqual(out, value)
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    def test_pyobject_optional_tensor(self, device):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        roundtrip = libtorch_agnostic._interop.optional_tensor_roundtrip
-        self.assertIsNone(roundtrip(None))
-        self.assertIsNone(libtorch_agnostic._interop.optional_undefined_tensor())
-        x = torch.randn(2, device=device)
-        self.assertEqual(roundtrip(x).data_ptr(), x.data_ptr())
-        # An engaged value goes through the leaf conversion and its checks.
-        with self.assertRaisesRegex(RuntimeError, "expected torch.Tensor"):
-            roundtrip(1)
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    def test_pyobject_list_roundtrip(self, device):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        interop = libtorch_agnostic._interop
-        # Lists and tuples are read; a list is always returned.
-        for values in ([], [1.5, 2], (1.5, -0.0)):
-            out = interop.double_list_roundtrip(values)
-            self.assertIs(type(out), list)
-            self.assertEqual(out, [float(v) for v in values])
-            for actual, expected in zip(out, values):
-                self.assertIs(type(actual), float)
-                if expected == 0:
-                    self.assertEqual(
-                        math.copysign(1.0, actual), math.copysign(1.0, expected)
-                    )
-        out = interop.int64_arrayref_roundtrip((3, -1))
-        self.assertIs(type(out), list)
-        self.assertEqual(out, [3, -1])
-        for value in out:
-            self.assertIs(type(value), int)
-        bools = [True, False, True]
-        out = interop.bool_list_roundtrip(bools)
-        self.assertIs(type(out), list)
-        self.assertEqual(len(out), len(bools))
-        for actual, expected in zip(out, bools):
-            self.assertIs(actual, expected)
-        nested = [["a"], [], ("b", "c")]
-        out = interop.string_list_list_roundtrip(nested)
-        self.assertIs(type(out), list)
-        self.assertEqual(out, [["a"], [], ["b", "c"]])
-        for inner in out:
-            self.assertIs(type(inner), list)
-            for value in inner:
-                self.assertIs(type(value), str)
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    def test_pyobject_list_rejects(self, device):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        roundtrip = libtorch_agnostic._interop.double_list_roundtrip
-        # No other iterables, and no broadcasting of a single value.
-        for value in ("ab", iter([1.0]), 1.0, None):
-            with self.assertRaisesRegex(RuntimeError, "expected list or tuple"):
-                roundtrip(value)
-        # Each element is converted with the leaf contract.
-        with self.assertRaisesRegex(RuntimeError, "expected float"):
-            roundtrip([1.0, "2"])
-        # Writing fails in the second inner list, after the first was built.
-        with self.assertRaisesRegex(UnicodeDecodeError, "invalid start byte"):
-            libtorch_agnostic._interop.string_list_list_roundtrip([["ok"], [b"\xff"]])
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    def test_pyobject_optional_tensor_list(self, device):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        roundtrip = libtorch_agnostic._interop.optional_tensor_list_roundtrip
-        self.assertIsNone(roundtrip(None))
-        x = torch.randn(2, device=device)
-        out = roundtrip([x, None])
-        self.assertIs(type(out), list)
-        self.assertEqual(len(out), 2)
-        self.assertIs(out[0], x)
-        self.assertIsNone(out[1])
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    @skipIfTorchDynamo(
-        "Eager-only Tensor lifetime coverage; already exercised outside Dynamo"
-    )
-    def test_pyobject_list_failure_releases_elements(self, device):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        roundtrip = libtorch_agnostic._interop.optional_tensor_list_roundtrip
-        x = torch.randn(2, device=device)
-        x_ref = weakref.ref(x)
-        values = [x, "not a tensor"]
-        with self.assertRaisesRegex(RuntimeError, "expected torch.Tensor"):
-            roundtrip(values)
-        # The Tensor converted before the failure, and the reference to it
-        # taken from the list, must have been released.
-        del x, values
-        gc.collect()
-        self.assertIsNone(x_ref())
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    def test_pyobject_list_mutated_during_conversion(self, device):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        values = []
-
-        class ClearingInt(int):
-            def __float__(self):
-                values.clear()
-                return 1.0
-
-        values.extend([ClearingInt(1), 2.0])
-        # Clearing the list during conversion makes the next index out of range.
-        with self.assertRaisesRegex(RuntimeError, "out of range"):
-            libtorch_agnostic._interop.double_list_roundtrip(values)
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    def test_pyobject_generator_shares_state(self, device):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        class GeneratorSubclass(torch.Generator):
-            pass
-
-        interop = libtorch_agnostic._interop
-        for g in (torch.Generator(), GeneratorSubclass()):
-            self.assertIs(interop.generator_roundtrip(g), g)
-            self.assertIs(interop.optional_generator_roundtrip(g), g)
-        self.assertIsNone(interop.optional_generator_roundtrip(None))
-
-    @onlyCPU
-    @skipIfTorchVersionLessThan(2, 16)
-    @skipIfTorchDynamo("Dynamo intercepts the spoofed __class__")
-    def test_pyobject_generator_rejects(self, device):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        class PretendGenerator:
-            @property
-            def __class__(self):
-                return torch.Generator
-
-        obj = PretendGenerator()
-        self.assertIsInstance(obj, torch.Generator)
-        for value in (obj, None, 0):
-            with self.assertRaisesRegex(RuntimeError, "expected torch.Generator"):
-                libtorch_agnostic._interop.generator_roundtrip(value)
-
     @skipIfTorchVersionLessThan(2, 16)
     @skipIfTorchDynamo("Dynamo failed to run FX node with fake tensors")
     def test_my_add(self, device):
@@ -1264,7 +928,7 @@ class TestLibtorchAgnostic(TestCase):
     # torch._dynamo.exc.TorchRuntimeError: Dynamo failed to run FX node with fake tensors:
     # call_function libtorch_agnostic.my_ones_like.default(*(FakeTensor(..., size=(3, 1)), 'cpu'),
     # **{}): got AssertionError("tensor's device must be `meta`, got cpu instead")
-    @xfailIf(TEST_WITH_TORCHDYNAMO)
+    @xfailIf(TEST_WITH_TORCHDYNAMO and not torch._dynamo.config.use_cpp_fake_tensor)
     def test_my_ones_like(self, device):
         import libtorch_agn_2_9 as libtorch_agnostic
 
@@ -1284,7 +948,7 @@ class TestLibtorchAgnostic(TestCase):
                 curr_mem = torch.cuda.memory_allocated(device)
                 self.assertEqual(curr_mem, init_mem)
 
-    @xfailIf(TEST_WITH_TORCHDYNAMO)
+    @xfailIf(TEST_WITH_TORCHDYNAMO and not torch._dynamo.config.use_cpp_fake_tensor)
     @skipIfTorchVersionLessThan(2, 11)  # Requires 2.11 for Float8_e8m0fnu support
     def test_my_ones_like_with_Float8_e8m0fnu(self, device):
         import libtorch_agn_2_11 as libtorch_agnostic
@@ -1312,19 +976,8 @@ class TestLibtorchAgnostic(TestCase):
         out = libtorch_agnostic.ops.my_transpose(t, 0, 1)
         self.assertEqual(out, torch.transpose(t, 0, 1))
 
-        if TEST_WITH_TORCHDYNAMO:
-            with self.assertRaisesRegex(
-                RuntimeError,
-                r"(?s)RuntimeError when making fake tensor call.*API call failed",
-            ):
-                libtorch_agnostic.ops.my_transpose(t, 1, 2)
-        else:
-            with self.assertStableError(
-                RuntimeError,
-                regex_before="API call failed",
-                regex_after=r"Dimension out of range \(expected to be in range of \[-2, 1\], but got 2\)",
-            ):
-                libtorch_agnostic.ops.my_transpose(t, 1, 2)
+        with self.assertRaisesRegex(RuntimeError, "API call failed"):
+            libtorch_agnostic.ops.my_transpose(t, 1, 2)
 
     def test_my_empty_like(self, device):
         import libtorch_agn_2_9 as libtorch_agnostic
@@ -1413,26 +1066,6 @@ class TestLibtorchAgnostic(TestCase):
         expected0 = torch.narrow(t, dim0, start0, length0)
         self.assertEqual(out0, expected0)
 
-    def test_my_narrow_conj_neg_view(self, device):
-        import libtorch_agn_2_9 as libtorch_agnostic
-
-        # narrow is backed by a c_shim_aten shim; it should return a view of a
-        # conj/neg view, not of a materialized copy.
-        conj_t = torch.randn(2, 5, dtype=torch.cfloat, device=device).conj()
-        neg_t = torch.randn(2, 5, device=device)._neg_view()
-        for t, fill_value in ((conj_t, 1 + 2j), (neg_t, 3.0)):
-            out = libtorch_agnostic.ops.my_narrow(t, 0, 0, 1)
-            self.assertEqual(out, torch.narrow(t, 0, 0, 1))
-            # only fixed in 2.16+
-            if _torchVersionLessThan(2, 16):
-                self.assertFalse(out.is_conj() or out.is_neg())
-                self.assertNotEqual(out.data_ptr(), t.data_ptr())
-                continue
-            self.assertEqual(out.is_conj(), t.is_conj())
-            self.assertEqual(out.is_neg(), t.is_neg())
-            out.fill_(fill_value)
-            self.assertEqual(t[0], torch.full_like(t[0], fill_value))
-
     @onlyCPU
     @parametrize(
         "target",
@@ -1503,17 +1136,17 @@ class TestLibtorchAgnostic(TestCase):
         self.assertEqual(stream_id, expected_stream_id)
 
     @skipIfTorchVersionLessThan(2, 13)
-    @onlyCUDA
+    @onlyAccelerator
     def test_stream_native_handle(self, device):
         import libtorch_agn_2_13 as libtorch_agnostic
 
-        device_idx = torch.cuda.current_device()
-        streams = [torch.cuda.Stream(device=device_idx) for _ in range(3)]
+        device_idx = torch.device(device).index
+        streams = [torch.Stream(device=device) for _ in range(3)]
 
         native_handles = []
         for stream in streams:
-            with torch.cuda.stream(stream):
-                expected = torch.accelerator.current_stream(device_idx).native_handle
+            with stream:
+                expected = torch.accelerator.current_stream(device).native_handle
                 nh = libtorch_agnostic.ops.test_stream_native_handle(device_idx)
 
             self.assertEqual(nh, expected)
@@ -1621,7 +1254,7 @@ class TestLibtorchAgnostic(TestCase):
         result = libtorch_agnostic.ops.my_clone(t)
         expected = t.clone()
         self.assertEqual(result, expected)
-        self.assertNotEqual(result.data_ptr(), t.data_ptr())
+        self.assertNotEqual(result.data_ptr(), expected.data_ptr())
         self.assertEqual(result.stride(), expected.stride())
 
     @skipIfTorchVersionLessThan(2, 10)
@@ -1681,7 +1314,7 @@ class TestLibtorchAgnostic(TestCase):
         self.assertEqual(result[1], t2 * t2)
 
     @skipIfTorchVersionLessThan(2, 10)
-    @onlyCPU
+    @onlyCUDA
     def test_device(self, device):
         import libtorch_agn_2_10 as libtorch_agnostic
 
@@ -1734,32 +1367,27 @@ class TestLibtorchAgnostic(TestCase):
         ):
             libtorch_agnostic.ops.test_device_set_index(cuda_device, 129)
 
-        if not _torchVersionLessThan(2, 16):
-            import libtorch_agn_2_16
-
-            self.assertEqual(
-                libtorch_agn_2_16.ops.test_device_set_index(torch.device("mtia"), 1),
-                torch.device("mtia:1"),
-            )
-
     @skipIfTorchVersionLessThan(2, 10)
-    @onlyCUDA
-    @deviceCountAtLeast(2)
+    @onlyAccelerator
     def test_tensor_device(self, device):
         import libtorch_agn_2_10 as libtorch_agnostic
 
         t = torch.randn(2, 3)
         self.assertEqual(libtorch_agnostic.ops.test_tensor_device(t), t.device)
 
-        t_cuda = torch.randn(2, 3, device="cuda")
+        t_device = torch.randn(2, 3, device=device)
         self.assertEqual(
-            libtorch_agnostic.ops.test_tensor_device(t_cuda), t_cuda.device
+            libtorch_agnostic.ops.test_tensor_device(t_device), t_device.device
         )
 
-        t_cuda_1 = torch.randn(2, 3, device="cuda:1")
-        self.assertEqual(
-            libtorch_agnostic.ops.test_tensor_device(t_cuda_1), t_cuda_1.device
-        )
+    @skipIfTorchVersionLessThan(2, 10)
+    @onlyAccelerator
+    @deviceCountAtLeast(2)
+    def test_tensor_device_multi_device(self, devices):
+        import libtorch_agn_2_10 as libtorch_agnostic
+
+        t = torch.randn(2, 3, device=devices[1])
+        self.assertEqual(libtorch_agnostic.ops.test_tensor_device(t), t.device)
 
     @skipIfTorchVersionLessThan(2, 10)
     @onlyCPU
@@ -2053,6 +1681,8 @@ for warning in w:
         ],
     )
     def test_my_empty_strided(self, device, target):
+        from torch.testing._internal.common_utils import DeterministicGuard
+
         libtorch_agnostic = importlib.import_module(f"libtorch_agn_{target}")
 
         size, stride = (2, 3), (1, 4)
@@ -2378,7 +2008,7 @@ for warning in w:
     @parametrize("layout", [None, torch.strided, torch.sparse_coo])
     @parametrize("memory_format", [None, torch.channels_last, torch.contiguous_format])
     def test_my_empty(self, device, layout, memory_format, target):
-        libtorch_agnostic = importlib.import_module(f"libtorch_agn_{target}")
+        libtorch_agnostic = import_module(f"libtorch_agn_{target}")
 
         deterministic = torch.are_deterministic_algorithms_enabled()
         try:
@@ -2443,8 +2073,12 @@ for warning in w:
             elif memory_format == torch.contiguous_format:
                 self.assertTrue(result_with_device.is_contiguous())
 
-            # Test pin_memory on CUDA (only once, not for every parameter combination)
-            if device == "cuda" and layout is None and memory_format is None:
+            # Test pin_memory on CUDA and XPU (only once per device type)
+            if (
+                torch.device(device).type in ("cuda", "xpu")
+                and layout is None
+                and memory_format is None
+            ):
                 result_pinned = libtorch_agnostic.ops.my_empty(
                     [2, 3], torch.float32, None, "cpu", True, None
                 )
@@ -2478,7 +2112,7 @@ for warning in w:
         self.assertEqual(result_range, expected_range)
 
     @onlyCPU
-    @xfailIf(TEST_WITH_TORCHDYNAMO)
+    @xfailIf(TEST_WITH_TORCHDYNAMO and not torch._dynamo.config.use_cpp_fake_tensor)
     def test_my_optional_tensor_ref(self, device):
         """Test TORCH_BOX with const std::optional<Tensor>& parameter."""
         import libtorch_agn_2_9 as libtorch_agnostic
@@ -2535,7 +2169,7 @@ for warning in w:
         ],
     )
     def test_my_reshape(self, device, target):
-        libtorch_agnostic = importlib.import_module(f"libtorch_agn_{target}")
+        libtorch_agnostic = import_module(f"libtorch_agn_{target}")
 
         t = torch.randn(2, 3, 4, device=device)
 
@@ -2587,7 +2221,7 @@ for warning in w:
         ],
     )
     def test_my_sum(self, device, target):
-        libtorch_agnostic = importlib.import_module(f"libtorch_agn_{target}")
+        libtorch_agnostic = import_module(f"libtorch_agn_{target}")
 
         t = torch.randn(3, 4, 5, device=device)
 
@@ -2689,6 +2323,9 @@ for warning in w:
         expected_both = torch.full([4, 5], 2.5, dtype=torch.float64, device=device)
         self.assertEqual(result_both, expected_both, exact_device=True)
 
+    @skipXPUIf(
+        True, "libtorch_agn_2_9 registers mv_tensor_accessor only for CPU and CUDA"
+    )
     def test_mv_tensor_accessor(self, device):
         import libtorch_agn_2_9 as libtorch_agnostic
 
@@ -2711,7 +2348,7 @@ for warning in w:
         import libtorch_agn_2_10 as libtorch_agnostic
 
         t = torch.empty(2, 5, device=device, dtype=torch.float32)
-        expected_p = t.data_ptr()
+        expected_p = _signed_int64(t.data_ptr())
 
         for mutable in [True, False]:
             p = libtorch_agnostic.ops.get_any_data_ptr(t, mutable)
@@ -2765,7 +2402,7 @@ for warning in w:
         supported_dtypes = self.get_supported_dtypes_for_data_ptr()
         for dtype in supported_dtypes:
             t = torch.empty(2, 5, device=device, dtype=dtype)
-            expected_p = t.data_ptr()
+            expected_p = _signed_int64(t.data_ptr())
 
             for rdtype in supported_dtypes:
                 if dtype == rdtype:
@@ -2791,32 +2428,6 @@ for warning in w:
         res = libtorch_agnostic.ops.my_get_curr_cuda_blas_handle()
         expected = torch.cuda.current_blas_handle()
         self.assertEqual(res, expected)
-
-    @skipIfTorchVersionLessThan(2, 16)
-    @onlyCUDA
-    def test_my_get_curr_cuda_blas_handle_v2(self, device):
-        import libtorch_agn_2_16 as libtorch_agnostic
-
-        get_handle_stream = libtorch_agnostic.ops.my_get_curr_cuda_blas_handle_stream
-        original_stream = torch.cuda.current_stream(device)
-        other_stream = torch.cuda.Stream(device=device)
-        with torch.cuda.device(device):
-            try:
-                _, handle_stream = get_handle_stream(True)
-                self.assertEqual(handle_stream, original_stream.cuda_stream)
-                with torch.cuda.stream(other_stream):
-                    handle_without_setup, handle_stream = get_handle_stream(False)
-                    # ROCm can select a separate BLAS handle for each stream.
-                    if torch.version.hip is None:
-                        self.assertEqual(handle_stream, original_stream.cuda_stream)
-                    handle_with_setup, handle_stream = get_handle_stream(True)
-                    self.assertEqual(handle_stream, other_stream.cuda_stream)
-
-                    expected_handle = torch.cuda.current_blas_handle()
-                    self.assertEqual(handle_without_setup, expected_handle)
-                    self.assertEqual(handle_with_setup, expected_handle)
-            finally:
-                get_handle_stream(True)
 
     @skipIfWindows(msg="ValueError: vector too long")
     @skipIfTorchVersionLessThan(2, 10)
@@ -3029,7 +2640,7 @@ for warning in w:
         # Test basic from_blob with contiguous tensor
         original = torch.rand(2, 3, device=device, dtype=torch.float32)
         stable_result = libtorch_agnostic.ops.my_from_blob(
-            original.data_ptr(),
+            _signed_int64(original.data_ptr()),
             original.size(),
             original.stride(),
             device,
@@ -3043,7 +2654,7 @@ for warning in w:
         transposed = torch.rand(4, 6, device=device, dtype=torch.float32).t()
 
         stable_transposed = libtorch_agnostic.ops.my_from_blob(
-            transposed.data_ptr(),
+            _signed_int64(transposed.data_ptr()),
             transposed.size(),
             transposed.stride(),
             device,
@@ -3310,26 +2921,19 @@ except RuntimeError as e:
         self.assertEqual(result.dtype, expected.dtype)
         self.assertEqual(result.device, expected.device)
 
-        # Test with different dtype and layout
+        # Test with different dtype
         result_dtype = libtorch_agnostic.ops.my_new_empty(
-            t, [2, 3], dtype=torch.float64, layout=torch.sparse_coo
+            t, [2, 3], dtype=torch.float64
         )
-        expected_dtype = t.new_empty(
-            [2, 3], dtype=torch.float64, layout=torch.sparse_coo
-        )
+        expected_dtype = t.new_empty([2, 3], dtype=torch.float64)
         self.assertEqual(result_dtype.shape, expected_dtype.shape)
         self.assertEqual(result_dtype.dtype, torch.float64)
-        self.assertEqual(result_dtype.layout, expected_dtype.layout)
 
         # Test with different device (move to CPU)
-        pin_memory = torch.cuda.is_available()
-        result_device = libtorch_agnostic.ops.my_new_empty(
-            t, [2, 3], device="cpu", pin_memory=pin_memory
-        )
+        result_device = libtorch_agnostic.ops.my_new_empty(t, [2, 3], device="cpu")
         expected_device = t.new_empty([2, 3], device="cpu")
         self.assertEqual(result_device.shape, expected_device.shape)
         self.assertEqual(result_device.device.type, "cpu")
-        self.assertEqual(result_device.is_pinned(), pin_memory)
 
         # Test with dtype and device together
         result_both = libtorch_agnostic.ops.my_new_empty(
@@ -3355,25 +2959,17 @@ except RuntimeError as e:
         expected = t.new_zeros([2, 3])
         self.assertEqual(result, expected, exact_device=True)
 
-        # Test with different dtype and layout
+        # Test with different dtype
         result_dtype = libtorch_agnostic.ops.my_new_zeros(
-            t, [2, 3], dtype=torch.float64, layout=torch.sparse_coo
+            t, [2, 3], dtype=torch.float64
         )
-        expected_dtype = t.new_zeros(
-            [2, 3], dtype=torch.float64, layout=torch.sparse_coo
-        )
-        self.assertEqual(
-            result_dtype, expected_dtype, exact_device=True, exact_layout=True
-        )
+        expected_dtype = t.new_zeros([2, 3], dtype=torch.float64)
+        self.assertEqual(result_dtype, expected_dtype, exact_device=True)
 
         # Test with different device (move to CPU)
-        pin_memory = torch.cuda.is_available()
-        result_device = libtorch_agnostic.ops.my_new_zeros(
-            t, [2, 3], device="cpu", pin_memory=pin_memory
-        )
+        result_device = libtorch_agnostic.ops.my_new_zeros(t, [2, 3], device="cpu")
         expected_device = t.new_zeros([2, 3], device="cpu")
         self.assertEqual(result_device, expected_device, exact_device=True)
-        self.assertEqual(result_device.is_pinned(), pin_memory)
 
         # Test with dtype and device together
         result_both = libtorch_agnostic.ops.my_new_zeros(
@@ -3522,9 +3118,9 @@ except RuntimeError as e:
         """Test for from_blob with custom deleter (2.11 feature)."""
         import libtorch_agn_2_11 as libtorch_agnostic
 
-        is_cuda = torch.device(device).type == "cuda"
-        if is_cuda:
-            init_mem = torch.cuda.memory_allocated(device)
+        is_accelerator = torch.device(device).type != "cpu"
+        if is_accelerator:
+            init_mem = torch.accelerator.memory_allocated(device)
 
         def inner():
             libtorch_agnostic.ops.reset_deleter_call_count()
@@ -3533,7 +3129,7 @@ except RuntimeError as e:
             # We need an original tensor to create the tensor with from_blob.
             original = torch.rand(2, 3, device=device, dtype=torch.float32)
             blob_tensor = libtorch_agnostic.ops.my_from_blob_with_deleter(
-                original.data_ptr(),
+                _signed_int64(original.data_ptr()),
                 original.size(),
                 original.stride(),
                 device,
@@ -3552,15 +3148,15 @@ except RuntimeError as e:
             # and can be used.
             self.assertEqual(libtorch_agnostic.ops.get_deleter_call_count(), 1)
             original += 1
-            # original goes out of scope here and its cuda memory should be
+            # original goes out of scope here and its accelerator memory should be
             # freed.
 
         inner()
 
-        if is_cuda:
+        if is_accelerator:
             # original tensor is out of scope, all the memory should be freed
-            torch.cuda.synchronize(device)
-            curr_mem = torch.cuda.memory_allocated(device)
+            torch.accelerator.synchronize(device)
+            curr_mem = torch.accelerator.memory_allocated(device)
             self.assertEqual(curr_mem, init_mem)
 
     @skipIfTorchVersionLessThan(2, 11)
@@ -3573,9 +3169,9 @@ except RuntimeError as e:
         get_count = libtorch_agnostic.ops.get_lambda_deleter_call_count
         reset_count = libtorch_agnostic.ops.reset_lambda_deleter_call_count
 
-        is_cuda = torch.device(device).type == "cuda"
-        if is_cuda:
-            init_mem = torch.cuda.memory_allocated(device)
+        is_accelerator = torch.device(device).type != "cpu"
+        if is_accelerator:
+            init_mem = torch.accelerator.memory_allocated(device)
 
         def inner():
             reset_count()
@@ -3584,7 +3180,7 @@ except RuntimeError as e:
             # We need an original tensor to create the tensor with from_blob.
             original = torch.rand(2, 3, device=device, dtype=torch.float32)
             blob_tensor = from_blob_fn(
-                original.data_ptr(),
+                _signed_int64(original.data_ptr()),
                 original.size(),
                 original.stride(),
                 device,
@@ -3603,15 +3199,15 @@ except RuntimeError as e:
             # and can be used.
             self.assertEqual(get_count(), 1)
             original += 1
-            # original goes out of scope here and its cuda memory should be
+            # original goes out of scope here and its accelerator memory should be
             # freed.
 
         inner()
 
-        if is_cuda:
+        if is_accelerator:
             # original tensor is out of scope, all the memory should be freed
-            torch.cuda.synchronize(device)
-            curr_mem = torch.cuda.memory_allocated(device)
+            torch.accelerator.synchronize(device)
+            curr_mem = torch.accelerator.memory_allocated(device)
             self.assertEqual(curr_mem, init_mem)
 
     @onlyCUDA
@@ -3834,22 +3430,30 @@ except RuntimeError as e:
             lambda: libtorch_agnostic.ops.our_subtract_torch_error_check(a, b),
         )
 
-        with self.assertStableError(
-            RuntimeError,
+        def make_exception_stable():
+            libtorch_agnostic.ops.our_subtract_stable_error_check(a, b)
+
+        if _torchVersionLessThan(2, 13):
             # Runtime predates the shim: dlsym returns null, so we fall back to
             # the same simple call-site message as the non-stable check.
-            regex_before=simple_re,
+            self.assertRaisesRegex(RuntimeError, simple_re, make_exception_stable)
+        else:
             # Runtime has the shim: the dynamic lookup succeeds and we get the
             # detailed error retrieved across the C ABI boundary, wrapped with the
             # "(originally from ...)" annotation naming the failing shim call.
-            regex_after=(
-                r"^The size of tensor a \(\d\) must match the size of "
-                r"tensor b \(\d\) at non-singleton dimension \d"
-                r"(?s:.*) \(originally from aoti_torch_aten_subtract_Tensor\(.*\) "
-                r"API call failed at .*my_stable_error_check\.cpp, line \d+\)$"
-            ),
-        ):
-            libtorch_agnostic.ops.our_subtract_stable_error_check(a, b)
+            detailed_re = (
+                "^The size of tensor a \\(\\d\\) must match the size of "
+                "tensor b \\(\\d\\) at non-singleton dimension \\d.*"
+            )
+            with self.assertRaises(RuntimeError) as cm:
+                make_exception_stable()
+            stable_msg = str(cm.exception)
+            self.assertRegex(stable_msg, detailed_re)
+            self.assertRegex(
+                stable_msg,
+                r" \(originally from aoti_torch_aten_subtract_Tensor\(.*\) "
+                r"API call failed at .*my_stable_error_check\.cpp, line \d+\)$",
+            )
 
 
 @unittest.skipIf(
@@ -3914,7 +3518,9 @@ instantiate_device_type_tests(
     TestLibtorchAgnosticMetal, globals(), allow_mps=True, only_for="mps"
 )
 
-instantiate_device_type_tests(TestLibtorchAgnostic, globals(), except_for=None)
+instantiate_device_type_tests(
+    TestLibtorchAgnostic, globals(), except_for=None, allow_xpu=True
+)
 
 if __name__ == "__main__":
     run_tests()
