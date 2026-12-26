@@ -1292,6 +1292,10 @@ def pairwise_distance(
 )
 def pdist(a: TensorLikeType, p: float = 2) -> TensorLikeType:
     torch._check(a.ndim == 2, lambda: f"pdist only supports 2D tensors, got: {a.ndim}D")
+    torch._check(
+        utils.is_float_dtype(a.dtype),
+        lambda: "pdist only supports floating-point dtypes",
+    )
     torch._check(p >= 0, lambda: "pdist only supports non-negative p values")
     # For p == 2 we can use an efficient implementation, but other values of p
     # require creating a much bigger tensor for an intermediate step
