@@ -1111,7 +1111,6 @@ class TestTensorCreation(TestCase):
     # nondeterministically fails, warning "invalid value encountered in cast"
     @skipCUDAIf(True, "CUDA diverges on most dtypes, often dramatically.")
     @skipXPU
-    @unittest.skipIf(IS_S390X, "Test fails for int16 on s390x. Needs investigation.")
     @dtypes(torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
     def test_float_to_int_conversion_nonfinite(self, device, dtype):
         vals = (float('-inf'), float('inf'), float('nan'))
@@ -1120,6 +1119,10 @@ class TestTensorCreation(TestCase):
             refs = (True, True, True)
         elif IS_ARM64:
             refs = (torch.iinfo(dtype).min, torch.iinfo(dtype).max, 0)
+            if dtype in (torch.int8, torch.int16):
+                refs = (0, -1, 0)
+        elif IS_S390X:
+            refs = (torch.iinfo(dtype).min, torch.iinfo(dtype).max, torch.iinfo(dtype).min)
             if dtype in (torch.int8, torch.int16):
                 refs = (0, -1, 0)
         else:
