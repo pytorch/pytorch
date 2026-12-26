@@ -10361,6 +10361,14 @@ class TestTorch(TestCase):
                     t.dim_order(ambiguity_check=True)
                     t.dim_order(ambiguity_check=[torch.contiguous_format, torch.channels_last])
 
+        # zero-size dims make the dim order ambiguous
+        empty_cl = torch.empty((0, 3, 4, 5), memory_format=torch.channels_last)
+        for t in (torch.empty(0, 3), torch.empty(0, 3).t(), empty_cl):
+            with self.assertRaises(RuntimeError):
+                t.dim_order(ambiguity_check=True)
+        with self.assertRaises(RuntimeError):
+            empty_cl.dim_order(ambiguity_check=[torch.contiguous_format, torch.channels_last])
+
         with self.assertRaises(TypeError):
             torch.empty((1, 2, 3, 4)).dim_order(ambiguity_check="ILLEGAL_STR")
 
