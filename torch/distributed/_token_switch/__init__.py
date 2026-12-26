@@ -507,6 +507,317 @@ for _op in (
     _op.register_effect(torch.library.EffectType.ORDERED)
 
 
+_QUANTIZED_SCALE_DTYPES = (
+    torch.uint8,
+    torch.float32,
+    torch.float16,
+    torch.bfloat16,
+    torch.float8_e4m3fn,
+    torch.float8_e5m2,
+)
+
+
+def _validate_quantized_scales(
+    tokens: torch.Tensor,
+    scales: torch.Tensor,
+    max_token_bytes: int | None = None,
+) -> None:
+    compiling = torch.compiler.is_compiling()
+    torch._check_value(
+        tokens.ndim == 2,
+        "tokens must be 2D"
+        if compiling
+        else lambda: f"tokens must be 2D, got {tuple(tokens.shape)}",
+    )
+    torch._check_value(
+        scales.ndim == 2,
+        "scales must be 2D"
+        if compiling
+        else lambda: f"scales must be 2D, got {tuple(scales.shape)}",
+    )
+    torch._check_value(
+        scales.shape[0] == tokens.shape[0],
+        "scales must have one row per token row"
+        if compiling
+        else lambda: (
+            f"scales must have one row per token row, got tokens "
+            f"{tuple(tokens.shape)} and scales {tuple(scales.shape)}"
+        ),
+    )
+    if scales.dtype not in _QUANTIZED_SCALE_DTYPES:
+        hint = (
+            " (pass E8M0 scales via .view(torch.uint8))"
+            if scales.dtype == torch.float8_e8m0fnu
+            else ""
+        )
+        raise ValueError(
+            f"unsupported scale dtype {scales.dtype}{hint}; expected one of "
+            f"{_QUANTIZED_SCALE_DTYPES}"
+        )
+    scale_row_bytes = scales.shape[1] * scales.element_size()
+    torch._check_value(
+        scales.is_contiguous(),
+        "scales must be contiguous"
+        if compiling
+        else lambda: f"scales must be contiguous, got strides {tuple(scales.stride())}",
+    )
+    torch._check_value(
+        scale_row_bytes > 0,
+        "scale rows must be a positive multiple of 16 bytes"
+        if compiling
+        else lambda: (
+            f"scale rows must be a positive multiple of 16 bytes, got {scale_row_bytes}"
+        ),
+    )
+    torch._check_value(
+        scale_row_bytes % 16 == 0,
+        "scale rows must be a positive multiple of 16 bytes"
+        if compiling
+        else lambda: (
+            f"scale rows must be a positive multiple of 16 bytes, got {scale_row_bytes}"
+        ),
+    )
+    if max_token_bytes is not None:
+        token_row_bytes = tokens.shape[1] * tokens.element_size()
+        torch._check_value(
+            token_row_bytes + scale_row_bytes <= max_token_bytes,
+            "quantized dispatch rows exceed max_token_bytes"
+            if compiling
+            else lambda: (
+                f"quantized dispatch rows are {token_row_bytes} + {scale_row_bytes} "
+                f"bytes, above max_token_bytes ({max_token_bytes})"
+            ),
+        )
+
+
+def _validate_combine_quantized_tokens(
+    tokens: torch.Tensor,
+    max_token_bytes: int | None = None,
+) -> None:
+    compiling = torch.compiler.is_compiling()
+    torch._check_value(
+        tokens.ndim == 2,
+        "MXFP8 combine requires 2D BF16 tokens"
+        if compiling
+        else lambda: (
+            f"MXFP8 combine requires 2D BF16 tokens, got "
+            f"{tokens.dtype} {tuple(tokens.shape)}"
+        ),
+    )
+    torch._check_value(
+        tokens.dtype == torch.bfloat16,
+        "MXFP8 combine requires 2D BF16 tokens"
+        if compiling
+        else lambda: (
+            f"MXFP8 combine requires 2D BF16 tokens, got "
+            f"{tokens.dtype} {tuple(tokens.shape)}"
+        ),
+    )
+    hidden_size = tokens.shape[1]
+    torch._check_value(
+        hidden_size > 0,
+        "MXFP8 combine hidden size must be a positive multiple of 512"
+        if compiling
+        else lambda: (
+            f"MXFP8 combine hidden size must be a positive multiple of 512, "
+            f"got {hidden_size}"
+        ),
+    )
+    torch._check_value(
+        hidden_size % 512 == 0,
+        "MXFP8 combine hidden size must be a positive multiple of 512"
+        if compiling
+        else lambda: (
+            f"MXFP8 combine hidden size must be a positive multiple of 512, "
+            f"got {hidden_size}"
+        ),
+    )
+    if max_token_bytes is not None:
+        row_bytes = hidden_size + hidden_size // 32
+        torch._check_value(
+            row_bytes <= max_token_bytes,
+            "MXFP8 combine rows exceed max_token_bytes"
+            if compiling
+            else lambda: (
+                f"MXFP8 combine rows are {row_bytes} bytes, above "
+                f"max_token_bytes ({max_token_bytes})"
+            ),
+        )
+
+
+@torch.library.custom_op(
+    "_nccl_ep::dispatch_quantized",
+    mutates_args=(),
+    schema=(
+        "(torch.distributed._token_switch._NCCLEPObject handle, Tensor tokens, "
+        "Tensor scales, Tensor topk_weights, SymInt capacity, str layout) -> "
+        "(Tensor, Tensor, Tensor?, Tensor)"
+    ),
+)
+def _dispatch_quantized_sync_op(
+    handle: _NCCLEPObject,
+    tokens: torch.Tensor,
+    scales: torch.Tensor,
+    topk_weights: torch.Tensor,
+    capacity: int,
+    layout: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    outputs = _dispatch_quantized_sync_fake(
+        handle, tokens, scales, topk_weights, capacity, layout
+    )
+    received, weights, ids, received_scales = outputs
+    _import_nccl_ep()._nccl_ep_dispatch_quantized(
+        handle.native(),
+        tokens.contiguous(),
+        scales,
+        topk_weights.contiguous(),
+        received,
+        received_scales,
+        weights,
+        ids,
+    )
+    return outputs
+
+
+@_dispatch_quantized_sync_op.register_fake
+def _dispatch_quantized_sync_fake(
+    handle, tokens, scales, topk_weights, capacity, layout, *, initialize_tokens=True
+):
+    _validate_quantized_scales(tokens, scales)
+    if layout not in ("flat", "expert_major"):
+        raise ValueError(f"Unsupported NCCL EP dispatch layout: {layout}")
+    weights_shape = (
+        (capacity,) if layout == "expert_major" else (capacity, topk_weights.shape[1])
+    )
+    # Native dispatch writes routed rows; callers own unused receive rows.
+    allocate_tokens = tokens.new_zeros if initialize_tokens else tokens.new_empty
+    return (
+        allocate_tokens(capacity, tokens.shape[1]),
+        topk_weights.new_zeros(weights_shape),
+        tokens.new_full((capacity, topk_weights.shape[1]), -1, dtype=torch.int64)
+        if layout == "flat"
+        else None,
+        scales.new_zeros(capacity, scales.shape[1]),
+    )
+
+
+@torch.library.custom_op("_nccl_ep::combine_quantized", mutates_args=())
+def _combine_quantized_sync_op(
+    handle: _NCCLEPObject,
+    expert_tokens: torch.Tensor,
+    num_tokens: int,
+) -> torch.Tensor:
+    output = _combine_quantized_sync_fake(handle, expert_tokens, num_tokens)
+    _import_nccl_ep()._nccl_ep_combine_quantized(
+        handle.native(), expert_tokens.contiguous(), output
+    )
+    return output
+
+
+@_combine_quantized_sync_op.register_fake
+def _combine_quantized_sync_fake(handle, expert_tokens, num_tokens):
+    _validate_combine_quantized_tokens(expert_tokens)
+    # Native MXFP8 combine writes every source row, including zero-contribution rows.
+    return expert_tokens.new_empty(num_tokens, expert_tokens.shape[1])
+
+
+@torch.library.custom_op("_nccl_ep::dispatch_backward_quantized", mutates_args=())
+def _dispatch_backward_quantized_sync_op(
+    handle: _NCCLEPObject,
+    grad_tokens: torch.Tensor,
+    scales: torch.Tensor,
+    capacity: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    outputs = _dispatch_backward_quantized_sync_fake(
+        handle, grad_tokens, scales, capacity
+    )
+    _import_nccl_ep()._nccl_ep_dispatch_backward_quantized(
+        handle.native(), grad_tokens.contiguous(), scales, *outputs
+    )
+    return outputs
+
+
+@_dispatch_backward_quantized_sync_op.register_fake
+def _dispatch_backward_quantized_sync_fake(handle, grad_tokens, scales, capacity):
+    # Reuse the scale contract without allocating or communicating score rows.
+    _validate_quantized_scales(grad_tokens, scales)
+    return (
+        grad_tokens.new_zeros(capacity, grad_tokens.shape[1]),
+        scales.new_zeros(capacity, scales.shape[1]),
+    )
+
+
+@torch.library.custom_op("_nccl_ep::combine_backward_quantized", mutates_args=())
+def _combine_backward_quantized_sync_op(
+    handle: _NCCLEPObject,
+    grad_tokens: torch.Tensor,
+    grad_topk_weights: torch.Tensor,
+    num_tokens: int,
+    top_k: int,
+    layout: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    outputs = _combine_backward_quantized_sync_fake(
+        handle, grad_tokens, grad_topk_weights, num_tokens, top_k, layout
+    )
+    _import_nccl_ep()._nccl_ep_combine_backward_quantized(
+        handle.native(),
+        grad_tokens.contiguous(),
+        grad_topk_weights.contiguous(),
+        *outputs,
+    )
+    return outputs
+
+
+@_combine_backward_quantized_sync_op.register_fake
+def _combine_backward_quantized_sync_fake(
+    handle, grad_tokens, grad_topk_weights, num_tokens, top_k, layout
+):
+    output = _combine_quantized_sync_fake(handle, grad_tokens, num_tokens)
+    if layout != "expert_major":
+        raise ValueError(f"MXFP8 combine requires expert_major routing, got {layout}")
+    compiling = torch.compiler.is_compiling()
+    torch._check_value(
+        grad_topk_weights.dtype == torch.float32,
+        "routing-score gradients must use float32"
+        if compiling
+        else lambda: (
+            f"routing-score gradients must use float32, got {grad_topk_weights.dtype}"
+        ),
+    )
+    torch._check_value(
+        grad_topk_weights.ndim == 1,
+        "grad_topk_weights must be 1D [slots] for expert_major layout"
+        if compiling
+        else lambda: (
+            f"grad_topk_weights must be 1D [slots] matching grad_tokens "
+            f"({grad_tokens.shape[0]} rows) for expert_major layout, got "
+            f"{tuple(grad_topk_weights.shape)}"
+        ),
+    )
+    torch._check_value(
+        grad_topk_weights.shape[0] == grad_tokens.shape[0],
+        "grad_topk_weights must match grad_tokens rows"
+        if compiling
+        else lambda: (
+            f"grad_topk_weights must be 1D [slots] matching grad_tokens "
+            f"({grad_tokens.shape[0]} rows) for expert_major layout, got "
+            f"{tuple(grad_topk_weights.shape)}"
+        ),
+    )
+    # Native MXFP8 combine_backward overwrites every source score-grad entry,
+    # including zero-contribution (-1) slots.
+    return output, grad_topk_weights.new_empty(num_tokens, top_k)
+
+
+for _op in (
+    _dispatch_quantized_sync_op,
+    _combine_quantized_sync_op,
+    _dispatch_backward_quantized_sync_op,
+    _combine_backward_quantized_sync_op,
+):
+    _op.register_effect(torch.library.EffectType.ORDERED)
+
+
 class _DispatchAutograd(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -825,6 +1136,8 @@ class TokenSwitchNCCL(TokenSwitch):
         }
 
         self._max_recv_tokens_per_rank = max_recv_tokens_per_rank
+        self._max_token_bytes = max_token_bytes
+        self._ht_flow = ht_flow
         self._group = ep._NcclEpGroup.create(
             process_group,
             num_experts,
@@ -1071,6 +1384,138 @@ class TokenSwitchNCCL(TokenSwitch):
             expert_tokens,
             routing.topk_idx.shape[0],
             self._max_recv_tokens_per_rank,
+        )
+
+    def dispatch_quantized(
+        self,
+        routing: Routing,
+        tokens: torch.Tensor,
+        scales: torch.Tensor,
+        topk_weights: torch.Tensor,
+        max_recv_tokens: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        """Forward physical token and scale rows without converting their values.
+
+        Returns ``(received, weights, ids, received_scales)``. ``tokens`` and
+        ``scales`` must be 2D with matching row counts, and ``max_recv_tokens``
+        must be at least ``max_recv_tokens_per_rank``. ``scales`` must be
+        contiguous, 16-byte row-aligned with a 16-byte aligned data pointer, and
+        have a supported scale dtype (``uint8``, ``float32``, ``float16``,
+        ``bfloat16``, ``float8_e4m3fn``, or ``float8_e5m2``; pass E8M0 via
+        ``.view(torch.uint8)``); its width may carry arbitrary aligned sideband
+        bytes provided ``token_row_bytes + scale_row_bytes <= max_token_bytes``.
+        This raw transport has no autograd formula: a logical quantized training
+        layer must define its own surrogate derivative and choose forward and
+        backward transport independently.
+        """
+        torch._check_value(
+            max_recv_tokens >= self._max_recv_tokens_per_rank,
+            (
+                "NCCL EP dispatch outputs require at least max_recv_tokens_per_rank rows"
+                if torch.compiler.is_compiling()
+                else lambda: (
+                    f"NCCL EP dispatch outputs require at least "
+                    f"{self._max_recv_tokens_per_rank} rows (max_recv_tokens_per_rank), "
+                    f"got {max_recv_tokens}"
+                )
+            ),
+        )
+        _validate_quantized_scales(tokens, scales, self._max_token_bytes)
+        return _dispatch_quantized_sync_op(
+            _nccl_opaque_handle(routing),
+            tokens,
+            scales,
+            topk_weights,
+            max_recv_tokens,
+            routing.layout,
+        )
+
+    def combine_quantized(
+        self,
+        routing: Routing,
+        expert_tokens: torch.Tensor,
+    ) -> torch.Tensor:
+        """Combine BF16 rows using native MXFP8 communication.
+
+        Requires expert-major routing and 2D BF16 ``expert_tokens`` with
+        ``H % 512 == 0`` and ``H + H // 32 <= max_token_bytes``. The native
+        expert-major local-permute path quantizes internally and returns BF16.
+        This raw operation has no implicit autograd formula.
+
+        Raises :class:`ValueError` for a flat routing or ``ht_flow="pull_push"``.
+        An incompatible mode that NCCL EP selects from its environment, such as
+        ``NCCL_EP_HT_PULL_PUSH=1`` with ``ht_flow="auto"`` or an EM duplication
+        override (``NCCL_EP_HT_EM_LOCAL_DUP``, ``NCCL_EP_HT_EM_NVLINK_DUP``), is
+        rejected by the native NCCL EP library.
+        """
+        if self._ht_flow == "pull_push":
+            raise ValueError('MXFP8 combine is incompatible with ht_flow="pull_push"')
+        _validate_combine_quantized_tokens(expert_tokens, self._max_token_bytes)
+        return _combine_quantized_sync_op(
+            _nccl_opaque_handle(routing),
+            expert_tokens,
+            routing.topk_idx.shape[0],
+        )
+
+    def dispatch_backward_quantized(
+        self,
+        routing: Routing,
+        grad_tokens: torch.Tensor,
+        scales: torch.Tensor,
+        max_recv_tokens: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Reverse :meth:`combine_quantized` using quantized dispatch transport.
+
+        Redispatches raw token-gradient and scale rows without score metadata,
+        returning ``(grad_data, grad_scales)``. ``grad_tokens`` and ``scales``
+        must be 2D with matching row counts, ``scales`` must be contiguous,
+        16-byte row-aligned, and have a supported scale dtype (pass E8M0 via
+        ``.view(torch.uint8)``), ``token_row_bytes + scale_row_bytes <=
+        max_token_bytes``, and ``max_recv_tokens >= max_recv_tokens_per_rank``.
+        """
+        torch._check_value(
+            max_recv_tokens >= self._max_recv_tokens_per_rank,
+            (
+                "NCCL EP dispatch outputs require at least max_recv_tokens_per_rank rows"
+                if torch.compiler.is_compiling()
+                else lambda: (
+                    f"NCCL EP dispatch outputs require at least "
+                    f"{self._max_recv_tokens_per_rank} rows (max_recv_tokens_per_rank), "
+                    f"got {max_recv_tokens}"
+                )
+            ),
+        )
+        _validate_quantized_scales(grad_tokens, scales, self._max_token_bytes)
+        return _dispatch_backward_quantized_sync_op(
+            _nccl_opaque_handle(routing), grad_tokens, scales, max_recv_tokens
+        )
+
+    def combine_backward_quantized(
+        self,
+        routing: Routing,
+        grad_tokens: torch.Tensor,
+        grad_topk_weights: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Reverse :meth:`dispatch_quantized` using MXFP8 combine transport.
+
+        Returns BF16 token gradients and FP32 routing-score gradients in one
+        MXFP8 combine. Requires expert-major routing, 2D BF16 ``grad_tokens`` with ``H % 512 == 0``
+        and ``H + H // 32 <= max_token_bytes``, and FP32 ``grad_topk_weights``
+        shaped ``[slots]`` matching ``grad_tokens.shape[0]``. Raises
+        :class:`ValueError` for a flat routing or ``ht_flow="pull_push"``; an
+        incompatible mode selected by the environment raises a native error,
+        as described in :meth:`combine_quantized`.
+        """
+        if self._ht_flow == "pull_push":
+            raise ValueError('MXFP8 combine is incompatible with ht_flow="pull_push"')
+        _validate_combine_quantized_tokens(grad_tokens, self._max_token_bytes)
+        return _combine_backward_quantized_sync_op(
+            _nccl_opaque_handle(routing),
+            grad_tokens,
+            grad_topk_weights,
+            routing.topk_idx.shape[0],
+            routing.topk_idx.shape[1],
+            routing.layout,
         )
 
 

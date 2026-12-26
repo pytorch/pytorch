@@ -30,6 +30,37 @@ class TestTokenSwitchAllocations(TestCase):
         dirty_empty.start()
         self.addCleanup(dirty_empty.stop)
 
+    @parametrize("layout", ["flat", "expert_major"])
+    def test_receive_token_initialization_preserves_metadata(self, layout):
+        tokens = torch.ones(4, 512, dtype=torch.bfloat16)
+        scales = torch.ones(4, 16, dtype=torch.uint8)
+        weights = torch.ones(4, 2, dtype=torch.float32)
+        received, scores, ids, metadata = token_switch._dispatch_quantized_sync_fake(
+            None,
+            tokens,
+            scales,
+            weights,
+            16,
+            layout,
+        )
+        self.assertEqual(received.shape, (16, 512))
+        expected_scores_shape = (16,) if layout == "expert_major" else (16, 2)
+        self.assertEqual(scores.shape, expected_scores_shape)
+        self.assertEqual(metadata.shape, (16, 16))
+        self.assertEqual(torch.count_nonzero(received), 0)
+        self.assertEqual(torch.count_nonzero(scores), 0)
+        self.assertEqual(torch.count_nonzero(metadata), 0)
+        if layout == "flat":
+            self.assertEqual(ids.shape, (16, 2))
+            self.assertEqual(ids, torch.full((16, 2), -1, dtype=torch.int64))
+        else:
+            self.assertIsNone(ids)
+        uninitialized = token_switch._dispatch_quantized_sync_fake(
+            None, tokens, scales, weights, 16, layout, initialize_tokens=False
+        )
+        self.assertTrue(torch.isnan(uninitialized[0]).all())
+        self.assertEqual(uninitialized[1:], (scores, ids, metadata))
+
     @parametrize("initialize_tokens", [True, False])
     def test_backward_receive_token_initialization(self, initialize_tokens):
         tokens = torch.ones(4, 512, dtype=torch.bfloat16)
@@ -49,12 +80,19 @@ class TestTokenSwitchAllocations(TestCase):
         token_grads, score_grads = token_switch._combine_backward_sync_fake(
             None, tokens, scores, 4, 2
         )
-        self.assertEqual(output.shape, (4, 512))
-        self.assertEqual(token_grads.shape, (4, 512))
-        self.assertTrue(torch.isnan(output).all())
-        self.assertTrue(torch.isnan(token_grads).all())
+        q_output = token_switch._combine_quantized_sync_fake(None, tokens, 4)
+        q_token_grads, q_score_grads = (
+            token_switch._combine_backward_quantized_sync_fake(
+                None, tokens, scores, 4, 2, "expert_major"
+            )
+        )
+        for buf in (output, token_grads, q_output, q_token_grads):
+            self.assertEqual(buf.shape, (4, 512))
+            self.assertTrue(torch.isnan(buf).all())
         self.assertEqual(score_grads.shape, (4, 2))
         self.assertEqual(torch.count_nonzero(score_grads), 0)
+        self.assertEqual(q_score_grads.shape, (4, 2))
+        self.assertTrue(torch.isnan(q_score_grads).all())
 
     def test_receive_initialization_schema_defaults_to_safe_padding(self):
         schema = torch.ops._nccl_ep.dispatch_backward.default._schema
