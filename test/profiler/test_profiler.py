@@ -592,6 +592,46 @@ class TestProfilerITT(TestCase):
 class TestProfiler(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    @skipIfTorchDynamo("profiler gets ignored if dynamo activated")
+    @parametrize("transform", ["jvp", "grad", "vmap", "functionalize"])
+    def test_profile_memory_releases_wrapped_tensors(self, transform):
+        # Regression test for https://github.com/pytorch/pytorch/issues/174273.
+        # With record_shapes=True and profile_memory=True, the profiler keeps a
+        # weak ref to every op input until it exits. When a wrapper's strong
+        # refcount hits zero while that weak ref exists, only
+        # release_resources() runs, so the wrapper must drop its inner tensor
+        # there or the inner storage stays alive for the whole session.
+        # See Note [release_resources in tensor wrappers].
+        # Runs on CPU; checks the storage refcount, not allocator stats.
+        x = torch.randn(8, 8)
+        t = torch.randn_like(x)
+        if transform == "functionalize":
+            unwrap = torch._from_functional_tensor
+        else:
+            unwrap = torch._C._functorch.get_unwrapped
+        inner_storages = []
+
+        def f(a):
+            mid = a * 2  # wrapper that feeds the next op, so it is recorded
+            inner_storages.append(unwrap(mid).untyped_storage())
+            return mid * 3
+
+        runners = {
+            "jvp": lambda: torch.func.jvp(f, (x,), (t,)),
+            "grad": lambda: torch.func.grad(lambda a: f(a).sum())(x),
+            "vmap": lambda: torch.func.vmap(f)(x),
+            "functionalize": lambda: torch.func.functionalize(f)(x),
+        }
+        with profile(
+            activities=[ProfilerActivity.CPU],
+            record_shapes=True,
+            profile_memory=True,
+        ):
+            out = runners[transform]()
+            del out
+            # Only our Python handle should still own the inner storage.
+            self.assertEqual(torch._C._storage_Use_Count(inner_storages[0]._cdata), 1)
+
     @unittest.skipIf(
         TEST_WITH_CROSSREF, "crossref intercepts calls and changes the callsite."
     )
