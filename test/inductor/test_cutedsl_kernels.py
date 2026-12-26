@@ -877,8 +877,8 @@ class CuteDSLHOPTests(TestCase):
 
     @unittest.skipUnless(torch.cuda.device_count() >= 2, "requires two CUDA devices")
     def test_launch_on_a_device_that_is_not_current(self):
-        # DLPack only exports tensors of the current device, so the launch switches
-        # to the tensors' device first; tensors on two devices are refused.
+        # The launcher switches to the tensors' device and rejects tensors
+        # spanning multiple devices.
         torch.empty(1, device="cuda:0")  # a context on the current device
         x, y = _rand(1000).to("cuda:1"), _rand(1000).to("cuda:1")
         out = torch.empty_like(x)
