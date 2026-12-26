@@ -4,9 +4,11 @@
 #include <torch/csrc/autograd/edge.h>
 #include <torch/csrc/autograd/function.h>
 #include <torch/csrc/autograd/functions/accumulate_grad.h>
+#include <torch/csrc/autograd/functions/basic_ops.h>
 #include <torch/csrc/autograd/functions/tensor.h>
 #include <torch/csrc/autograd/generated/Functions.h>
 #include <torch/csrc/autograd/generated/ViewFuncs.h>
+#include <torch/csrc/autograd/grad_mode.h>
 #include <torch/csrc/autograd/utils/error_messages.h>
 
 #include <ATen/ATen.h>
@@ -14,6 +16,7 @@
 #include <ATen/FuncTorchTLS.h>
 #include <ATen/FunctionalTensorWrapper.h>
 #include <ATen/MemoryOverlap.h>
+#include <c10/core/InferenceMode.h>
 #include <c10/core/impl/FakeTensorModeTLS.h>
 #include <c10/core/impl/LocalDispatchKeySet.h>
 #include <c10/util/Exception.h>
@@ -150,6 +153,8 @@ namespace {
 
 at::Tensor singleton_undefined_tensor;
 
+struct SetHistory final : Identity {};
+
 struct ConcreteAutogradMetaFactory : public c10::impl::AutogradMetaFactory {
   std::unique_ptr<c10::AutogradMetaInterface> make() const override {
     return std::make_unique<AutogradMeta>();
@@ -182,7 +187,8 @@ AutogradMeta* materialize_autograd_meta(const at::TensorBase& self) {
 static void update_tensor_hooks_on_new_gradfn(
     const at::TensorBase& self,
     const c10::intrusive_ptr<torch::autograd::Node>& old_fn,
-    const c10::intrusive_ptr<torch::autograd::Node>& new_fn) {
+    const c10::intrusive_ptr<torch::autograd::Node>& new_fn,
+    std::optional<uint32_t> old_output_nr = std::nullopt) {
   // This function is called whenever the grad_fn of the tensor is
   // changed. We assume here that new_fn does not yet have hooks of
   // its own.
@@ -205,9 +211,16 @@ static void update_tensor_hooks_on_new_gradfn(
   }
   if (self.retains_grad()) {
     TORCH_INTERNAL_ASSERT(old_fn);
-    auto out = old_fn->pop_retains_grad_hook(self.output_nr());
+    const auto output_nr = self.output_nr();
+    auto out = old_fn->pop_retains_grad_hook(old_output_nr.value_or(output_nr));
     TORCH_INTERNAL_ASSERT(out != nullptr);
-    new_fn->add_retains_grad_hook(std::move(out), self.output_nr());
+    if (old_output_nr && *old_output_nr != output_nr) {
+      // A retain_grad hook captures the output index it reads.
+      meta->retains_grad_ = false;
+      self.retain_grad();
+    } else {
+      new_fn->add_retains_grad_hook(std::move(out), output_nr);
+    }
   }
 }
 
@@ -247,11 +260,47 @@ c10::intrusive_ptr<Node> rebase_history(
   }
 
   auto fn = gradient_edge.function;
+  const auto old_output_nr = meta ? meta->output_nr_ : 0;
   set_gradient_edge(self, std::move(gradient_edge));
   // Pass both self and its grad_fn to avoid calling into grad_fn reentrantly
   torch::autograd::impl::update_tensor_hooks_on_new_gradfn(
-      self, old_fn, self.grad_fn());
+      self, old_fn, self.grad_fn(), old_output_nr);
   return fn;
+}
+
+void reset_gradient_edge_after_set(const Variable& self) {
+  auto* meta = get_autograd_meta(self);
+  if (!meta) {
+    return;
+  }
+  meta->grad_accumulator_.reset();
+  if (!meta->grad_fn_ ||
+      (GradMode::is_enabled() && !c10::InferenceMode::is_enabled())) {
+    return;
+  }
+  // Backward views refresh their history from the version counter.
+  auto* view = get_view_autograd_meta(self);
+  if (view && view->has_bw_view()) {
+    return;
+  }
+  const auto& metadata = meta->grad_fn_->input_metadata(meta->output_nr_);
+  const bool same_shape = metadata.is_cpp_nested_tensor()
+      ? metadata.is_same_shape(self)
+      : TORCH_GUARD_OR_FALSE(
+            c10::sym_equals(metadata.shape_as_dim_vector(), self.sym_sizes()));
+  if (same_shape) {
+    return;
+  }
+  // A saved edge or an earlier consumer may still need the old shape.
+  auto grad_fn = c10::make_intrusive<SetHistory>();
+  // Successive storage bindings share the same producer. Chaining their
+  // edges would validate a gradient against an intervening storage's shape.
+  auto* previous_set = dynamic_cast<SetHistory*>(meta->grad_fn_.get());
+  grad_fn->add_next_edge(
+      previous_set ? previous_set->next_edge(0) : gradient_edge(self));
+  const auto output_nr = grad_fn->add_input_metadata(self);
+  fire_node_creation_hooks(
+      rebase_history(self, {std::move(grad_fn), output_nr}));
 }
 
 void create_cpp_hook(

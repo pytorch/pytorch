@@ -172,6 +172,9 @@ TORCH_API c10::intrusive_ptr<Node> rebase_history(
     const Variable& /*self*/,
     Edge gradient_edge);
 
+/// Refreshes the gradient edge after set_ has rebound a tensor to storage.
+TORCH_API void reset_gradient_edge_after_set(const Variable& self);
+
 /// Gets the raw gradient function pointer, whatever it currently is.
 TORCH_API Node* grad_fn_unsafe(const Variable& /*self*/);
 
