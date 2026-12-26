@@ -446,6 +446,19 @@ class TestNestedTensor(NestedTensorTestCase):
         )
         self.assertRaises(TypeError, lambda: torch.nested.nested_tensor(4.0))
 
+    def test_empty_list_jagged(self):
+        for constructor in (torch.nested.nested_tensor, torch.nested.as_nested_tensor):
+            default = constructor([], layout=torch.jagged)
+            self.assertEqual(default.values(), torch.empty(0), exact_device=True)
+        for empty in (torch.empty(0, 5, 3), np.empty((0, 5, 3))):
+            with self.assertRaisesRegex(
+                TypeError, "Expected a list or tuple of tensors"
+            ):
+                torch.nested.nested_tensor(empty, layout=torch.jagged)
+        nt = torch.nested.nested_tensor(torch.randn(2, 3, 4), layout=torch.jagged)
+        self.assertEqual(nt.dim(), 3)
+        self.assertEqual(nt.size(0), 2)
+
     @torch.inference_mode()
     def test_nested_tensor_matching_dim(self):
         self.assertRaisesRegex(
@@ -2094,11 +2107,9 @@ class TestNestedTensorDeviceType(NestedTensorTestCase):
     @parametrize("layout", [torch.strided, torch.jagged], name_fn=layout_name)
     def test_dropout(self, device, dtype, layout):
         # edge case: empty nested tensor
-        # TODO: support empty NT in jagged layout
-        if layout == torch.strided:
-            nt0 = torch.nested.nested_tensor([], layout=layout)
-            y = torch.nn.functional.dropout(nt0, 0.5)
-            self.assertEqual(nt0, y)
+        nt0 = torch.nested.nested_tensor([], layout=layout, device=device, dtype=dtype)
+        y = torch.nn.functional.dropout(nt0, 0.5)
+        self.assertEqual(nt0, y)
         # normal nested tensor
         ntensors = 4
         if layout == torch.jagged:
@@ -6192,6 +6203,29 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
             (nt * 2).backward(torch.ones_like(nt))
             self.assertEqual(orig_t.grad, torch.ones_like(orig_t) * 2)
 
+    @dtypes(torch.float64)
+    @parametrize("offset_dtype", [torch.int32, torch.int64])
+    def test_empty_batch_contiguous(self, device, dtype, offset_dtype):
+        values = torch.randn(4, 3, device=device, dtype=dtype)
+        offsets = torch.zeros(1, device=device, dtype=offset_dtype)
+        nt = torch.nested.nested_tensor_from_jagged(
+            values, offsets, lengths=offsets[:0]
+        )
+        self.assertFalse(nt.is_contiguous())
+        result = nt.contiguous()
+        self.assertTrue(result.is_contiguous())
+        self.assertIsNone(result.lengths())
+        self.assertEqual(result.values(), values[:0], exact_device=True)
+        self.assertEqual(result.offsets(), offsets.long(), exact_device=True)
+        self.assertEqual(result.unbind(), ())
+
+    @parametrize("offset_dtype", [torch.int32, torch.int64])
+    def test_empty_list_with_offsets(self, device, offset_dtype):
+        offsets = torch.zeros(1, device=device, dtype=offset_dtype)
+        result, returned_offsets = jagged_from_list([], offsets, device=device)
+        self.assertIs(returned_offsets, offsets)
+        self.assertEqual(result.offsets(), offsets)
+
     @dtypes(torch.float32)
     def test_construction_from_list(self, device, dtype):
         from torch.fx.experimental.symbolic_shapes import is_nested_int
@@ -6217,11 +6251,34 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
                 for d in range(nt_dim):
                     self.assertEqual(d == ragged_dim, is_nested_int(nt.shape[d]))
 
-        # error case: empty list
-        with self.assertRaisesRegex(
-            RuntimeError, "Cannot construct a nested tensor from an empty tensor list"
-        ):
-            torch.nested.nested_tensor([], layout=torch.jagged)
+        for constructor in (torch.nested.nested_tensor, torch.nested.as_nested_tensor):
+            one = constructor(
+                [torch.empty(0, device=device, dtype=dtype)], layout=torch.jagged
+            )
+            self.assertEqual(one.size(0), 1)
+            empty = constructor(
+                [], layout=torch.jagged, device=device, dtype=torch.float64
+            )
+            self.assertEqual(empty.layout, torch.jagged)
+            self.assertEqual(empty.device, torch.empty(0, device=device).device)
+            self.assertEqual(empty.dtype, torch.float64)
+            self.assertEqual(empty.dim(), 2)
+            self.assertEqual(empty.size(0), 0)
+            self.assertEqual(
+                empty.values(), torch.empty(0, device=device, dtype=torch.float64)
+            )
+            self.assertEqual(
+                empty.offsets(),
+                torch.zeros(1, device=device, dtype=torch.int64),
+                exact_device=True,
+            )
+            self.assertEqual(empty.unbind(), ())
+
+        leaf = torch.nested.nested_tensor(
+            [], layout=torch.jagged, device=device, requires_grad=True
+        )
+        self.assertTrue(leaf.requires_grad)
+        self.assertTrue(leaf.is_leaf)
 
         # error case: list of zero-dim tensors
         with self.assertRaisesRegex(
