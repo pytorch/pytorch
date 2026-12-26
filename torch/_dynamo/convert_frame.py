@@ -2360,10 +2360,11 @@ def replay(filename: str) -> None:
 
 
 def first_real_inst_idx(code: CodeType) -> int:
-    for inst in dis.get_instructions(code):
-        if inst.opname == "RESUME":
-            return inst.offset // 2
-    raise RuntimeError("RESUME instruction not found in code")
+    # co_code is a sequence of (opcode, arg) byte pairs
+    idx = code.co_code[::2].find(dis.opmap["RESUME"])
+    if idx == -1:
+        raise RuntimeError("RESUME instruction not found in code")
+    return idx
 
 
 class ConvertFrameProtocol(typing.Protocol):
