@@ -23218,6 +23218,28 @@ if RUN_GPU or HAS_MPS:
                 self.common(fn, (x,), check_lowp=False)
 
         @requires_cuda_and_triton
+        def test_signbit_copysign_negative_zero_cuda(self):
+            def fn(x, y):
+                return torch.signbit(torch.copysign(x, y))
+
+            dtypes = [torch.float16, torch.float32, torch.float64]
+            if PLATFORM_SUPPORTS_BF16:
+                dtypes.append(torch.bfloat16)
+
+            for dtype in dtypes:
+                x = torch.tensor(
+                    [[0.0, 0.0, -0.0, 1.0], [-1.0, 0.0, 2.5, -2.5]],
+                    device=self.device,
+                    dtype=dtype,
+                )
+                y = torch.tensor(
+                    [[-1.0, 1.0, -1.0, -1.0], [1.0, -0.0, 1.0, -1.0]],
+                    device=self.device,
+                    dtype=dtype,
+                )
+                self.common(fn, (x, y), check_lowp=False)
+
+        @requires_cuda_and_triton
         def test_modified_bessel_i_inf_matches_eager(self):
             ops = (
                 ("i0", torch.special.i0),
