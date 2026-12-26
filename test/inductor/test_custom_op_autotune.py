@@ -599,6 +599,41 @@ class TestCustomOpAutoTune(TestCase):
             print("[Dynamic] No dispatch logic found (unexpected for dynamic shapes)")
         self.assertTrue(dispatch_dynamic, "Dynamic shapes should have dispatch logic")
 
+    @parametrize("use_input_gen_fn", (False, True))
+    def test_range_based_dispatch_on_integer_tensor(self, use_input_gen_fn):
+        """Range-based benchmark inputs support non-floating-point dispatch tensors."""
+        test_op_name = f"test_lib::gather_rows_{use_input_gen_fn}_{id(self)}"
+
+        def decomposition(x: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+            return x[idx]
+
+        @torch.library.custom_op(test_op_name, mutates_args=())
+        def gather_rows_op(x: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+            return x.index_select(0, idx)
+
+        @gather_rows_op.register_fake
+        def _(x: torch.Tensor, idx: torch.Tensor):
+            return x.new_empty(idx.shape[0], x.shape[1])
+
+        def gen_idx(fake: torch.Tensor) -> torch.Tensor:
+            return torch.randint(0, 128, fake.shape, device=self.device)
+
+        input_gen_fns = {"idx": gen_idx} if use_input_gen_fn else None
+
+        register_custom_op_autotuning(
+            gather_rows_op,
+            configs=[CustomOpConfig(decomposition)],
+            dispatch_on={"tensor_name": "idx", "dim": 0},
+            split_points=[64],
+            input_gen_fns=input_gen_fns,
+        )
+
+        x = torch.randn(128, 16, device=self.device, dtype=self.dtype)
+        idx = torch.randint(0, 128, (100,), device=self.device)
+        torch._dynamo.mark_dynamic(idx, 0)
+        result = torch.compile(gather_rows_op)(x, idx)
+        self.assertEqual(result, x[idx])
+
     @skipIfXpu
     def test_benchmark_with_cudagraphs_uses_cuda_graph_benchmarking(self):
         """Test that benchmark_with_cudagraphs flag causes CUDA graph benchmarking to be used."""

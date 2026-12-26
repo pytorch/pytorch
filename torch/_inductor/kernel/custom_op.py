@@ -9,6 +9,7 @@ from typing import Any, cast, NotRequired, Protocol, TypeAlias
 from typing_extensions import TypedDict
 
 import torch
+from torch._dynamo.testing import rand_strided
 from torch._dynamo.utils import counters
 from torch._inductor.codegen.subgraph import SubgraphTemplate
 from torch._inductor.ir import (
@@ -28,6 +29,7 @@ from torch._inductor.select_algorithm import (
 )
 from torch._inductor.utils import convert_symint_to_expr
 from torch._inductor.virtualized import V
+from torch._prims_common import make_contiguous_strides_for
 
 
 log = logging.getLogger(__name__)
@@ -425,18 +427,19 @@ def _create_range_input_gen_fn(
         # TODO: Refine this to a better way to more directly preserve strides
         fill_order = get_fill_order(result.stride(), shape_env=None)
         new_stride = construct_strides(shape, fill_order)
-
-        storage_size = sum((s - 1) * st for s, st in zip(shape, new_stride)) + 1
-        storage = torch.randn(storage_size, dtype=result.dtype, device=result.device)
-        return storage.as_strided(shape, tuple(new_stride))
+        return rand_strided(shape, new_stride, dtype=result.dtype, device=result.device)
 
     return constrained_gen_fn
 
 
 def _default_input_gen_fn(fake_tensor: torch.Tensor) -> torch.Tensor:
     """Default input generator that creates a real tensor matching the fake tensor's shape."""
-    return torch.randn(
-        fake_tensor.shape, dtype=fake_tensor.dtype, device=fake_tensor.device
+    shape = fake_tensor.shape
+    return rand_strided(
+        shape,
+        make_contiguous_strides_for(shape),
+        dtype=fake_tensor.dtype,
+        device=fake_tensor.device,
     )
 
 
