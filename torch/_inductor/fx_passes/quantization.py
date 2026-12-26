@@ -1289,6 +1289,19 @@ def _register_woq_lowering(pattern, computation_woq, computation_reshape):
     return woq_int8
 
 
+def _register_woq_mul_lowerings(pattern):
+    # pattern is mul(<int8 weight-only mm>, scales). scales * F.linear(x, w)
+    # traces to the same mul with its operands swapped, so register that
+    # order too.
+    mm, scales = pattern.args
+    for args in ((mm, scales), (scales, mm)):
+        _register_woq_lowering(
+            CallFunction(aten.mul.Tensor, *args),
+            aten._weight_int8pack_mm.default,
+            aten.reshape,
+        )
+
+
 def _register_woq_mm_int8_pattern1():
     # F.linear(x, weight.to(dtype=x.dtype)) * scales
     # case of dispatching to mm, with x reshape
@@ -1311,7 +1324,7 @@ def _register_woq_mm_int8_pattern1():
         ),
         KeywordArg("scales"),
     )
-    _register_woq_lowering(_woq_pattern, aten._weight_int8pack_mm.default, aten.reshape)
+    _register_woq_mul_lowerings(_woq_pattern)
 
 
 def _register_woq_mm_int8_pattern2():
@@ -1336,7 +1349,7 @@ def _register_woq_mm_int8_pattern2():
         ),
         KeywordArg("scales"),
     )
-    _register_woq_lowering(_woq_pattern, aten._weight_int8pack_mm.default, aten.reshape)
+    _register_woq_mul_lowerings(_woq_pattern)
 
 
 def _register_woq_mm_int8_pattern3():
@@ -1361,7 +1374,7 @@ def _register_woq_mm_int8_pattern3():
         ),
         KeywordArg("scales"),
     )
-    _register_woq_lowering(_woq_pattern, aten._weight_int8pack_mm.default, aten.reshape)
+    _register_woq_mul_lowerings(_woq_pattern)
 
 
 def _register_woq_mm_int8_pattern4():
@@ -1382,7 +1395,7 @@ def _register_woq_mm_int8_pattern4():
         ),
         KeywordArg("scales"),
     )
-    _register_woq_lowering(_woq_pattern, aten._weight_int8pack_mm.default, aten.reshape)
+    _register_woq_mul_lowerings(_woq_pattern)
 
 
 def _register_int8_woq_concat_linear_pattern():
