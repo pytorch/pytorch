@@ -12,16 +12,27 @@ from torch.nn.functional import ScalingType, SwizzleType
 from torch.utils._triton import has_triton
 
 from ..codegen.wrapper import PythonWrapperCodegen
-from ..ir import ChoiceCaller, FlexibleLayout, is_unaligned, Layout, TensorBox
+from ..ir import (
+    ChoiceCaller,
+    FixedLayout,
+    FlexibleLayout,
+    is_unaligned,
+    Layout,
+    TensorBox,
+)
 from ..kernel_inputs import GroupedMMKernelInputs
 from ..lowering import fallback_handler, register_lowering
 from ..select_algorithm import (
     autotune_select_algorithm,
     ExternKernelChoice,
     realize_inputs,
+    SymbolicGridFn,
     TritonTemplate,
 )
 from ..utils import (
+    _descriptor_max_offset,
+    _descriptor_shapes_fit_in_int32,
+    _use_xpu_descriptor_template_for_layout,
     flydsl_device_properties,
     flydsl_xcc_count,
     GPU_ALIGN_BYTES,
@@ -55,6 +66,26 @@ triton_scaled_grouped_mm_template = TritonTemplate(
     name="scaled_grouped_mm",
     grid=persistent_grouped_mm_grid,
     source=load_kernel_template("triton_mm_grouped"),
+)
+
+
+@SymbolicGridFn
+def xpu_grouped_mm_grid(g, m, n, meta, *, cdiv):
+    """One program per output tile. Group sizes are only known on device, so a ragged
+    M or N launches an upper bound in which every group adds at most one partial tile."""
+    m_tiles = cdiv(m, meta["BLOCK_M"])
+    n_tiles = cdiv(n, meta["BLOCK_N"])
+    if meta["A_IS_2D"] and not meta["B_IS_2D"]:
+        return ((m_tiles + g) * n_tiles, 1, 1)
+    if meta["B_IS_2D"] and not meta["A_IS_2D"]:
+        return (m_tiles * (n_tiles + g), 1, 1)
+    return (g * m_tiles * n_tiles, 1, 1)
+
+
+triton_xpu_grouped_mm_template = TritonTemplate(
+    name="grouped_mm_xpu",
+    grid=xpu_grouped_mm_grid,
+    source=load_kernel_template("triton_mm_grouped_xpu"),
 )
 
 cutedsl_grouped_mm_template = CuteDSLTemplate(
@@ -190,7 +221,26 @@ def get_flydsl_grouped_mm_template_kwargs(
     ]
 
 
-def has_grouped_mm_triton_support() -> bool:
+def _xpu_grouped_mm_operands_compatible(mat_a: TensorBox, mat_b: TensorBox) -> bool:
+    # The XPU template only loads through tensor descriptors. Triton does not check
+    # a descriptor's base, and an unaligned one silently loads wrong data. One range
+    # check installs at most one guard, and none if it fails. Under AOTI the range
+    # must hold without a guard, since AOTI does not check Inductor's guards at runtime.
+    if is_unaligned(mat_a) or is_unaligned(mat_b):
+        return False
+    operands = [(mat.get_size(), mat.get_stride()) for mat in (mat_a, mat_b)]
+    return _descriptor_shapes_fit_in_int32(
+        [[*size, _descriptor_max_offset(size, stride)] for size, stride in operands],
+        add_guards=not V.graph.aot_mode,
+    )
+
+
+def has_grouped_mm_triton_support(
+    device: torch.device | None = None, dtype: torch.dtype = torch.bfloat16
+) -> bool:
+    if device is not None and device.type == "xpu":
+        # The XPU gate takes a layout but reads only its device and dtype.
+        return _use_xpu_descriptor_template_for_layout(FixedLayout(device, dtype, [1]))
     if not torch.cuda.is_available():
         return False
     if torch.version.hip:
@@ -330,7 +380,9 @@ def can_use_triton_kernel(
     bias: TensorBox | None,
     scale_result: TensorBox | None,
 ) -> bool:
-    if not has_grouped_mm_triton_support():
+    device = mat_a.get_device_or_error()
+    # Grouped mm outputs mat_a's dtype.
+    if not has_grouped_mm_triton_support(device, mat_a.get_dtype()):
         return False
     if not has_triton():
         return False
@@ -485,7 +537,21 @@ def _tuned_grouped_mm_common(
 
     scaled = scale_a is not None
 
-    if (
+    if layout.device.type == "xpu":
+        if (
+            is_nonzero
+            and not scaled
+            and use_triton_template(layout)
+            and can_use_triton_kernel(mat_a, mat_b, offs, bias, scale_result)
+            and _xpu_grouped_mm_operands_compatible(mat_a, mat_b)
+        ):
+            kernel_inputs = GroupedMMKernelInputs(input_nodes, layout, g)
+            choices.extend(
+                V.choices.get_template_configs(
+                    kernel_inputs, [triton_xpu_grouped_mm_template], algorithm_name
+                )
+            )
+    elif (
         is_nonzero
         and use_triton_template(layout)
         and can_use_triton_kernel(mat_a, mat_b, offs, bias, scale_result)
