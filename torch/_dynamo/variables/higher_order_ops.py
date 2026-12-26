@@ -148,8 +148,12 @@ class SubgraphTracingInfo:
     # User code stack at the point where the first externally-visible side
     # effect was detected.  None means no side effect was observed.
     side_effect_stack: traceback.StackSummary | None = None
-    # All sources accessed via VariableBuilder during the subgraph trace.
+    # All sources accessed during the subgraph trace (via VariableBuilder,
+    # variable_tracker_cache / LazyVariableTracker hits, SideEffects reads,
+    # and nested subtracers / cached inner subgraphs).
     traced_sources: OrderedSet[Any] = field(default_factory=OrderedSet)
+    # True if the subgraph read an outer-scope sourceless mutable object.
+    has_sourceless_mutable_read: bool = False
 
 
 # This function is a syntax sugar for creating a dummy new subtracer so that
@@ -2034,6 +2038,10 @@ def speculate_subgraph_with_auto_output_flattening(
             tracing_info = SubgraphTracingInfo(
                 side_effect_stack=subtracer.side_effect_stack,
                 traced_sources=subtracer.traced_sources,
+                has_sourceless_mutable_read=(
+                    subtracer.min_sourceless_mutable_read_scope is not None
+                    and subtracer.min_sourceless_mutable_read_scope < subtracer.scope_id
+                ),
             )
 
             return (

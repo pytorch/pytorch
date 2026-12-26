@@ -5586,6 +5586,10 @@ class InstructionTranslator(InstructionTranslatorBase):
     def current_tx() -> InstructionTranslator:
         return tls.current_tx
 
+    @staticmethod
+    def try_current_tx() -> InstructionTranslator | None:
+        return getattr(tls, "current_tx", None)
+
     @contextlib.contextmanager
     def set_current_tx(self) -> Any:
         prior = getattr(tls, "current_tx", None)
