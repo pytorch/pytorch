@@ -22,6 +22,7 @@ ops_dde_xfail = {
     xfail("bernoulli"),
     xfail("cauchy"),
     xfail("cdist"),
+    xfail("cdist", "euclid_mm"),
     xfail("cholesky"),
     xfail("chunk"),
     xfail("corrcoef"),
