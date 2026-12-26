@@ -3228,6 +3228,15 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
             self.assertEqual(out.device.type, self.device_type)
             self.assertTrue(is_fake_tensor(out))
 
+    def test_complex_expanded_input_stride(self, device):
+        real = torch.arange(5.0, device=device).expand(3, 5)
+        imag = torch.arange(15.0, device=device).view(5, 3).t()
+        expected = torch.complex(real, imag)
+        with FakeTensorMode() as mode:
+            actual = torch.complex(mode.from_tensor(real), mode.from_tensor(imag))
+        self.assertEqual(actual.stride(), expected.stride())
+        self.assertEqual(actual.dtype, expected.dtype)
+
     def test_setitem(self, device):
         for dev in ("cpu", device):
             with FakeTensorMode():
@@ -5108,6 +5117,16 @@ class TestFakeTensorProp(TestCase):
         r = torch.ones(5).nonzero()
 
         self.assertEqual(fake_r.T.is_contiguous(), r.T.is_contiguous())
+
+    def test_complex_expanded_input_contiguity(self):
+        def fn(real, imag):
+            real, imag = torch.broadcast_tensors(real, imag)
+            return imag + 1 if torch.complex(real, imag).is_contiguous() else imag - 1
+
+        real = torch.arange(5.0)
+        imag = torch.arange(15.0).view(5, 3).t()
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(real, imag), fn(real, imag))
 
     def test_masked_select_broadcast_mask(self):
         # https://github.com/pytorch/pytorch/issues/207888
