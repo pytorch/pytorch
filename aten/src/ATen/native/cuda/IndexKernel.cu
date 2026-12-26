@@ -5,6 +5,7 @@
 #include <array>
 #include <type_traits>
 #include <ATen/core/TensorBase.h>
+#include <ATen/ceil_div.h>
 #include <ATen/Dispatch.h>
 #include <ATen/Dispatch_v2.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -143,6 +144,142 @@ void gpu_index_kernel(TensorIteratorBase& iter, const IntArrayRef index_size, co
 // size to avoid redundant kernels for different types of the same size.
 template <int N> struct alignas(N) OpaqueType { char data[N]; };
 
+static constexpr int vectorized_index_fill_threads = 256;
+
+template <typename scalar_t, int vec_size>
+C10_LAUNCH_BOUNDS_1(vectorized_index_fill_threads)
+__global__ void vectorized_index_fill_2d_kernel(
+    char* const __restrict__ self_ptr,
+    const char* const __restrict__ idx_ptr,
+    const int64_t num_indices,
+    const int64_t row_size,
+    const int64_t self_dim_size,
+    const int64_t self_dim_stride_bytes,
+    const int64_t idx_stride_bytes,
+    const scalar_t fill_val) {
+  using vector_t = memory::aligned_vector<scalar_t, vec_size>;
+  vector_t vec_fill;
+#pragma unroll
+  for (int k = 0; k < vec_size; ++k) {
+    vec_fill.val[k] = fill_val;
+  }
+
+  const int64_t row_vecs = at::ceil_div<int64_t>(row_size, vec_size);
+
+  for (int64_t row_i = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+       row_i < num_indices;
+       row_i += static_cast<int64_t>(gridDim.y) * blockDim.y) {
+    int64_t idx =
+        *reinterpret_cast<const int64_t*>(idx_ptr + row_i * idx_stride_bytes);
+    CUDA_KERNEL_ASSERT(
+        idx >= -self_dim_size && idx < self_dim_size && "index out of bounds");
+    if (idx < 0) {
+      idx += self_dim_size;
+    }
+
+    char* const row_base = self_ptr + idx * self_dim_stride_bytes;
+    for (int64_t col_vec = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         col_vec < row_vecs;
+         col_vec += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+      const int64_t col_start = col_vec * vec_size;
+      if (col_start + vec_size <= row_size) {
+        reinterpret_cast<vector_t*>(row_base)[col_vec] = vec_fill;
+      } else {
+        auto* const dst = reinterpret_cast<scalar_t*>(row_base);
+        for (int64_t col = col_start; col < row_size; ++col) {
+          dst[col] = fill_val;
+        }
+      }
+    }
+  }
+}
+
+// Vectorized 128-bit fast path for contiguous 2D+ row fills. Returns true if
+// launched; otherwise the caller falls back to the general TensorIterator path.
+// Note [TensorIterator 2D row fill layout]: index_fill_ slices `dim` to size 1
+// (stride 0 on self) and broadcasts `index` everywhere else (stride 0 on index),
+// so coalesced 2D row fills have one axis with self stride == sizeof(scalar_t)
+// and index stride == 0, and the other axis with self stride == 0.
+template <typename scalar_t>
+bool try_launch_vectorized_index_fill_2d(
+    TensorIterator& iter,
+    const int64_t self_dim_size,
+    const int64_t self_dim_stride,
+    const scalar_t fill_val) {
+  if constexpr (16 % sizeof(scalar_t) != 0 || sizeof(scalar_t) >= 16) {
+    return false;
+  } else {
+    if (iter.ndim() != 2) {
+      return false;
+    }
+
+    int row_dim = -1;
+    int index_dim = -1;
+    if (iter.strides(0)[0] == static_cast<int64_t>(sizeof(scalar_t)) &&
+        iter.strides(0)[1] == 0 && iter.strides(1)[0] == 0) {
+      row_dim = 0;
+      index_dim = 1;
+    } else if (
+        iter.strides(0)[1] == static_cast<int64_t>(sizeof(scalar_t)) &&
+        iter.strides(0)[0] == 0 && iter.strides(1)[1] == 0) {
+      row_dim = 1;
+      index_dim = 0;
+    } else {
+      return false;
+    }
+
+    constexpr int vec_size = 16 / sizeof(scalar_t);
+    char* const self_ptr = reinterpret_cast<char*>(iter.data_ptr(0));
+    const int64_t row_size = iter.shape()[row_dim];
+    const int64_t num_indices = iter.shape()[index_dim];
+    const int64_t self_dim_stride_bytes =
+        self_dim_stride * static_cast<int64_t>(sizeof(scalar_t));
+    const int64_t idx_stride_bytes = iter.strides(1)[index_dim];
+
+    if (row_size < vec_size ||
+        reinterpret_cast<uintptr_t>(self_ptr) % 16 != 0 ||
+        self_dim_stride_bytes % 16 != 0) {
+      return false;
+    }
+
+    // Pack multiple narrow rows per block via blockDim.y to keep SM occupancy;
+    // wide rows use vectorized_index_fill_threads along x.
+    const int64_t row_vecs = at::ceil_div<int64_t>(row_size, vec_size);
+    const auto* props = at::cuda::getCurrentDeviceProperties();
+    const int64_t warp_size = props->warpSize;
+    const int64_t threads_x = row_vecs < warp_size
+        ? row_vecs
+        : std::min<int64_t>(
+              vectorized_index_fill_threads,
+              at::round_up(row_vecs, warp_size));
+    const int64_t threads_y = vectorized_index_fill_threads / threads_x;
+    const uint32_t grid_x = static_cast<uint32_t>(std::min<int64_t>(
+        at::ceil_div(row_vecs, threads_x), props->maxGridSize[0]));
+    const uint32_t grid_y = static_cast<uint32_t>(std::min<int64_t>(
+        at::ceil_div(num_indices, threads_y), props->maxGridSize[1]));
+    dim3 grid(grid_x, grid_y, 1);
+    dim3 block(
+        static_cast<uint32_t>(threads_x),
+        static_cast<uint32_t>(threads_y),
+        1);
+
+    const char* const idx_ptr =
+        reinterpret_cast<const char*>(iter.data_ptr(1));
+    vectorized_index_fill_2d_kernel<scalar_t, vec_size>
+        <<<grid, block, 0, at::cuda::getCurrentCUDAStream()>>>(
+            self_ptr,
+            idx_ptr,
+            num_indices,
+            row_size,
+            self_dim_size,
+            self_dim_stride_bytes,
+            idx_stride_bytes,
+            fill_val);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return true;
+  }
+}
+
 template <typename scalar_t>
 void index_fill_kernel_impl(
   TensorIterator& iter,
@@ -151,6 +288,11 @@ void index_fill_kernel_impl(
   const int64_t self_dim_stride,
   const scalar_t fill_val) {
   if (0 == iter.numel()) {
+    return;
+  }
+
+  if (try_launch_vectorized_index_fill_2d(
+          iter, self_dim_size, self_dim_stride, fill_val)) {
     return;
   }
 
