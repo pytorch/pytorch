@@ -1,6 +1,7 @@
 # mypy: allow-untyped-defs
 import contextlib
 import functools
+import operator
 from collections.abc import Callable
 
 import torch
@@ -15,6 +16,7 @@ from torch._higher_order_ops.utils import (
     _check_alias_and_mutation,
     _fake_mode_handler,
     _find_or_create_fake_mode,
+    _maybe_fake_tracing,
     _maybe_run_with_interpreter,
     autograd_not_implemented,
     check_meta_consistency,
@@ -26,6 +28,7 @@ from torch._higher_order_ops.utils import (
     reenter_make_fx,
     validate_subgraph_args_types,
 )
+from torch._library.effects import EffectType
 from torch._ops import HigherOrderOperator
 from torch._subclasses.fake_tensor import (
     CppFakeTensorMode,
@@ -37,6 +40,56 @@ from torch.fx.experimental.proxy_tensor import (
     ProxyTorchDispatchMode,
     track_tensor_tree,
 )
+
+
+def _graph_has_effects(gm):
+    from torch._higher_order_ops.effects import has_effects, with_effects
+
+    for submodule in gm.modules():
+        if not isinstance(submodule, torch.fx.GraphModule):
+            continue
+        for node in submodule.graph.nodes:
+            if node.op != "call_function":
+                continue
+            if node.target is with_effects or has_effects(node.target):
+                return True
+    return False
+
+
+def _can_thread_ordered_token(ctx, mode):
+    # A cond/map/scan subgraph can inherit another tracer's token. A preceding
+    # effect gives its result a proxy here even if the original token was
+    # captured as a constant, so check the start of the chain.
+    from torch._higher_order_ops.effects import with_effects
+    from torch.fx.experimental.proxy_tensor import get_proxy_mode, get_proxy_slot
+
+    proxy_mode = get_proxy_mode()
+    if proxy_mode is None:
+        return True
+    token = mode._tokens.get(EffectType.ORDERED)
+    if token is None:
+        return False
+    node = get_proxy_slot(
+        ctx.unwrap_tensors(token),
+        proxy_mode.tracer,
+        None,
+        lambda t: t.proxy.node,
+    )
+    # Each op that threads a token takes it as an input and returns the new
+    # one as output 0.
+    while isinstance(node, torch.fx.Node) and node.target is operator.getitem:
+        src, idx = node.args[0], node.args[1]
+        if idx != 0 or not isinstance(src, torch.fx.Node):
+            break
+        if src.target is with_effects:
+            node = src.args[0]
+        elif src.target is torch.ops.higher_order.invoke_subgraph:
+            node = src.args[2]
+        else:
+            break
+    return isinstance(node, torch.fx.Node) and (
+        node.op == "placeholder" or node.target is torch.ops.prims._make_token.default
+    )
 
 
 class WhileLoopOp(HigherOrderOperator):
@@ -372,6 +425,8 @@ def while_loop_tracing(
     additional_inputs,
     stack_output=False,
     mutated_arg_indices="",
+    *,
+    with_effects_prefix=(),
 ):
     op = while_loop_stack_output_op if stack_output else while_loop_op
 
@@ -479,18 +534,30 @@ def while_loop_tracing(
         proxy_mode.tracer.root.register_module(cond_graph_name, cond_graph)
         proxy_mode.tracer.root.register_module(body_graph_name, body_graph)
 
-        args = (cond_graph, body_graph, carried_inputs, additional_inputs)
         kwargs = {}
         if not stack_output and mutated_arg_indices:
             kwargs["mutated_arg_indices"] = mutated_arg_indices
 
-        proxy_args = pytree.tree_map(proxy_mode.tracer.unwrap_proxy, args)
+        # A lifted token may be None at runtime. The wrapper prefix still
+        # has two entries and never becomes part of the loop's carries.
+        if with_effects_prefix:
+            from torch._higher_order_ops.effects import with_effects
 
+            op = with_effects
+
+        args = (
+            *with_effects_prefix,
+            cond_graph,
+            body_graph,
+            carried_inputs,
+            additional_inputs,
+        )
+        proxy_args = pytree.tree_map(proxy_mode.tracer.unwrap_proxy, args)
         out_proxy = proxy_mode.tracer.create_proxy(
             "call_function", op, proxy_args, kwargs, name=op._name
         )
-
         out = op(
+            *with_effects_prefix,
             cond_graph,
             body_graph,
             unspecialized_carried_inputs,
@@ -603,6 +670,60 @@ def while_loop_fake_tensor_mode(
 while_loop_op.py_impl(DispatchKey.Fake)(_fake_mode_handler(while_loop_fake_tensor_mode))
 
 
+def _while_loop_with_effects(ctx, cond_fn, body_fn, carried_inputs, additional_inputs):
+    from torch._functorch import config
+    from torch._higher_order_ops.effects import new_token_tensor, with_effects
+
+    mode = ctx.mode
+    outer_tokens = mode._tokens
+    ordered = EffectType.ORDERED
+
+    def local_body(*args):
+        # Each iteration orders its own effects. Restore the enclosing state
+        # even if tracing fails or recursively functionalizes another loop.
+        token = torch.ops.prims._make_token.default()
+        mode._tokens = {ordered: ctx.wrap_tensors((token,))[0]}
+        try:
+            outputs = body_fn(*args)
+            if not _can_thread_ordered_token(ctx, mode):
+                # Sinking a captured constant would silently drop the effect.
+                raise NotImplementedError(
+                    "effects inside a nested higher-order op (such as "
+                    "torch.cond) in a torch.while_loop body are unsupported"
+                )
+            final = ctx.unwrap_tensors(mode._tokens[ordered])
+            torch.ops.prims._sink_tokens.default([final])
+            return outputs
+        finally:
+            mode._tokens = outer_tokens
+
+    # In a branch that does not take a token input, keep the wrapper's
+    # token local as well. Unlifting requires a graph input it can remove.
+    local_token = not _can_thread_ordered_token(ctx, mode)
+    if local_token:
+        if config.unlift_effect_tokens:
+            raise NotImplementedError(
+                "effectful torch.while_loop inside another higher-order op "
+                "is unsupported when unlifting effect tokens"
+            )
+        token = torch.ops.prims._make_token.default()
+    else:
+        if ordered not in outer_tokens:
+            if not mode._allow_token_discovery:
+                raise NotImplementedError("Missing ordered effect token")
+            outer_tokens[ordered] = new_token_tensor()
+        token = ctx.unwrap_tensors(outer_tokens[ordered])
+
+    updated, *outputs = with_effects(
+        token, while_loop_op, cond_fn, local_body, carried_inputs, additional_inputs
+    )
+    if local_token:
+        torch.ops.prims._sink_tokens.default([updated])
+    else:
+        outer_tokens[ordered] = ctx.wrap_tensors((updated,))[0]
+    return ctx.wrap_tensors(tuple(outputs))
+
+
 @while_loop_op.py_functionalize_impl
 def while_loop_func(
     ctx,
@@ -614,9 +735,16 @@ def while_loop_func(
     mutated_arg_indices="",
 ):
     op = while_loop_stack_output_op if stack_output else while_loop_op
+    mode = ctx.mode if hasattr(ctx, "mode") else None
+
+    unwrapped_carried_inputs = ctx.unwrap_tensors(carried_inputs)
+    unwrapped_additional_inputs = ctx.unwrap_tensors(additional_inputs)
+    unwrapped_inputs = unwrapped_carried_inputs + unwrapped_additional_inputs
+    pre_dispatch = mode is not None and mode.pre_dispatch
+
     # For now, we only support auto-functionalization for while_loop when using python
     # functionalization mode
-    if not stack_output and hasattr(ctx, "mode"):
+    if not stack_output and mode is not None:
         hop_instance = HopInstance.create(
             op,
             cond_fn,
@@ -626,8 +754,17 @@ def while_loop_func(
             mutated_arg_indices=mutated_arg_indices,
         )
         if can_auto_functionalize(hop_instance):
+            # Auto-functionalization does not thread effect tokens, and Dynamo
+            # allows input mutation in the loop under no_grad.
+            with ctx.redispatch_to_next():
+                cond_gm = _maybe_fake_tracing(cond_fn, unwrapped_inputs, pre_dispatch)
+                body_gm = _maybe_fake_tracing(body_fn, unwrapped_inputs, pre_dispatch)
+            if _graph_has_effects(cond_gm) or _graph_has_effects(body_gm):
+                raise NotImplementedError(
+                    "while_loop effects with mutation are unsupported"
+                )
             return do_auto_functionalize_v2(
-                ctx.mode,
+                mode,
                 hop_instance,
                 tuple(
                     pytree.tree_flatten(
@@ -637,18 +774,42 @@ def while_loop_func(
                 {},
             )
 
-    unwrapped_carried_inputs = ctx.unwrap_tensors(carried_inputs)
-    unwrapped_additional_inputs = ctx.unwrap_tensors(additional_inputs)
-    unwrapped_inputs = unwrapped_carried_inputs + unwrapped_additional_inputs
     with ctx.redispatch_to_next():
         functional_cond_fn = ctx.functionalize(_maybe_run_with_interpreter(cond_fn))
         functional_body_fn = ctx.functionalize(_maybe_run_with_interpreter(body_fn))
-        pre_dispatch = hasattr(ctx, "mode") and ctx.mode.pre_dispatch
-        for fn, fn_name in [
-            (cond_fn, "cond_fn"),
-            (body_fn, "body_fn"),
-        ]:
-            _check_alias_and_mutation(fn, unwrapped_inputs, fn_name, pre_dispatch)
+        cond_gm = _check_alias_and_mutation(
+            cond_fn, unwrapped_inputs, "cond_fn", pre_dispatch
+        )
+        body_gm = _check_alias_and_mutation(
+            body_fn, unwrapped_inputs, "body_fn", pre_dispatch
+        )
+
+        # Only Python functionalization tracks ordered effects.
+        if mode is not None and _graph_has_effects(cond_gm):
+            raise NotImplementedError(
+                "effects in torch.while_loop cond_fn are not supported"
+            )
+        if mode is not None and _graph_has_effects(body_gm):
+            if stack_output:
+                raise NotImplementedError(
+                    "effects in torch.while_loop are not supported with autograd"
+                )
+            if mutated_arg_indices:
+                raise NotImplementedError(
+                    "while_loop effects with mutation are unsupported"
+                )
+            if torch.compiler.is_exporting():
+                raise NotImplementedError(
+                    "effects in while_loop are unsupported during export"
+                )
+            return _while_loop_with_effects(
+                ctx,
+                functional_cond_fn,
+                functional_body_fn,
+                unwrapped_carried_inputs,
+                unwrapped_additional_inputs,
+            )
+
         op_kwargs = {}
         if not stack_output and mutated_arg_indices:
             op_kwargs["mutated_arg_indices"] = mutated_arg_indices
