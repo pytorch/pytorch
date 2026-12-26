@@ -52,6 +52,7 @@ except ImportError:
 _initialized = False
 _tls = threading.local()
 _initialization_lock = threading.Lock()
+_pending_rng_states: dict[int, list[tuple[torch.Generator, torch.Tensor]]] = {}
 _queued_calls: list[
     tuple[Callable[[], None], list[str]]
 ] = []  # don't invoke these until initialization occurs
@@ -635,6 +636,9 @@ def _lazy_init():
                         f"CUDA call was originally invoked at:\n\n{''.join(orig_traceback)}"
                     )
                     raise DeferredCudaCallError(msg) from e
+            # Publish after queued seeds, before the first accelerator operation.
+            for states in _pending_rng_states.values():
+                states.extend((gen, gen.get_state()) for gen in default_generators)
         finally:
             delattr(_tls, "is_initializing")
         _initialized = True
