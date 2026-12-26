@@ -480,9 +480,6 @@ class BaseListVariable(VariableTracker):
             items = [item.as_python_constant() for item in self.items]
             const_args = [arg.as_python_constant() for arg in args]
             const_kwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
-            variables.FrozenDictVariable.guard_nan_search(
-                tx, self, args[0], const_args[0]
-            )
             try:
                 return VariableTracker.build(
                     tx, items.index(*const_args, **const_kwargs)
@@ -3581,19 +3578,10 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
         return sys.version_info >= (3, 12)
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-        from .dicts import _contains_nan
-
         if sys.version_info < (3, 12):
             raise_type_error(tx, "unhashable type: 'slice'")
         # CPython slicehash: https://github.com/python/cpython/blob/e76aa128fe/Objects/sliceobject.c#L667
         s = self.as_python_constant()
-        # Hashing a slice bypasses the component trackers' hash slots. The
-        # probe may be hashed before the mapping it will be compared with.
-        if _contains_nan(s):
-            VariableTracker.visit(
-                lambda item: variables.FrozenDictVariable.guard_nan_hash(tx, item),
-                self.items,
-            )
         try:
             h = hash(s)
         except TypeError as e:
