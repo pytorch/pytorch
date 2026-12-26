@@ -515,7 +515,6 @@
       "test/mobile/test_bytecode.py",
       "test/mobile/test_upgrader_codegen.py",
       "test/test_bundled_images.py",
-      "test/test_determination.py",
       "test/test_file_check.py",
       "test/test_hub.py",
       "test/test_jiterator.py",
