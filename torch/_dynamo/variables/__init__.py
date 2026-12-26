@@ -111,6 +111,7 @@ from .functions import (
     LocalGeneratorFunctionVariable,
     LocalGeneratorObjectVariable,
     LruCacheWrapperVariable,
+    MethodTypeVariable,
     NestedUserFunctionVariable,
     PolyfilledFunctionVariable,
     PyTreeGetNodeTypeFunctionVariable,

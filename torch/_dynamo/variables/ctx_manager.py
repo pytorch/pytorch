@@ -44,7 +44,7 @@ from ..utils import (
     is_safe_constant,
     warn_once,
 )
-from .base import VariableTracker
+from .base import Method, VariableTracker
 from .descriptors import MethodDescriptorVariable
 from .functions import (
     NestedUserFunctionVariable,
@@ -90,6 +90,11 @@ class ContextWrappingVariable(VariableTracker):
                 "ContextWrappingVariable.target_values must be None or a "
                 f"Sequence, got {type(target_values).__name__}"
             )
+
+    tp_methods = {
+        "__enter__": Method(lambda self, tx, args, kwargs: self.enter(tx)),
+        "__exit__": Method(lambda self, tx, args, kwargs: self.exit(tx, *args)),
+    }
 
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         if hasattr(self, "_call_func"):

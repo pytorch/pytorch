@@ -72,6 +72,13 @@ def run_isort(content: str, path: Path) -> str:
     if not is_this_file:
         content = re.sub(r"(#.*\b)usort:\s*skip\b", r"\g<1>isort: split", content)
 
+    # isort compares resolved paths with Git's file list, which omits the
+    # extended-length prefix that lintrunner supplies on Windows.
+    if IS_WINDOWS:
+        if path.drive.startswith("\\\\?\\UNC\\"):
+            path = Path("\\\\" + str(path).removeprefix("\\\\?\\UNC\\"))
+        elif path.drive.startswith("\\\\?\\") and path.drive.endswith(":"):
+            path = Path(str(path).removeprefix("\\\\?\\"))
     content = isort.code(content, config=isort_config, file_path=path)
 
     if not is_this_file:
