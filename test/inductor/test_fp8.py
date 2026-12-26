@@ -674,6 +674,108 @@ class TestFP8Types(TestCase):
         self.assertEqual(expected, actual, rtol=5e-2, atol=0.07)
 
 
+    @onlyCUDA
+    @skipIfRocm
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    def test_fp8_silu_backward_no_nan_grad(self, device):
+        fp8_max = torch.finfo(torch.float8_e4m3fn).max
+
+        def to_fp8(x, fp8_dtype):
+            amax = x.float().abs().max()
+            scale = (fp8_max / amax.double().clamp(min=1e-12)).float()
+            clamped = (x.float() * scale).clamp(-fp8_max, fp8_max)
+            return clamped.to(fp8_dtype), scale.reciprocal()
+
+        def to_col_major(x):
+            return x.t().contiguous().t()
+
+        @torch._dynamo.allow_in_graph
+        class Fp8Matmul(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, w):
+                x_fp8, x_inv = to_fp8(x, torch.float8_e4m3fn)
+                w_fp8, w_inv = to_fp8(w, torch.float8_e4m3fn)
+                ctx.save_for_backward(x_fp8, x_inv, w_fp8, w_inv)
+                return torch._scaled_mm(
+                    x_fp8,
+                    w_fp8.t(),
+                    scale_a=x_inv,
+                    scale_b=w_inv,
+                    out_dtype=x.dtype,
+                    use_fast_accum=True,
+                )
+
+            @staticmethod
+            def backward(ctx, grad_out):
+                x_fp8, x_inv, w_fp8, w_inv = ctx.saved_tensors
+                go_fp8, go_inv = to_fp8(grad_out, torch.float8_e5m2)
+                grad_x = torch._scaled_mm(
+                    go_fp8,
+                    to_col_major(w_fp8),
+                    scale_a=go_inv,
+                    scale_b=w_inv,
+                    out_dtype=grad_out.dtype,
+                    use_fast_accum=False,
+                )
+                grad_w = torch._scaled_mm(
+                    go_fp8.t().contiguous(),
+                    to_col_major(x_fp8),
+                    scale_a=go_inv,
+                    scale_b=x_inv,
+                    out_dtype=grad_out.dtype,
+                    use_fast_accum=False,
+                )
+                return grad_x, grad_w
+
+        class Fp8Linear(torch.nn.Linear):
+            def forward(self, x):
+                x = x.to(torch.bfloat16)
+                shape = x.shape
+                out = Fp8Matmul.apply(x.reshape(-1, shape[-1]), self.weight)
+                return out.reshape(*shape[:-1], self.weight.shape[0])
+
+        class Mlp(torch.nn.Module):
+            def __init__(self, dim):
+                super().__init__()
+                self.fc1 = Fp8Linear(dim, dim * 2, bias=False)
+                self.fc2 = Fp8Linear(dim * 2, dim, bias=False)
+
+            def forward(self, x):
+                return self.fc2(torch.nn.functional.silu(self.fc1(x)))
+
+        def run(backend):
+            torch.manual_seed(0)
+            model = Mlp(256).to(device=device, dtype=torch.bfloat16)
+            torch.manual_seed(1)
+            x = torch.randn(
+                1, 16, 256, device=device, dtype=torch.bfloat16, requires_grad=True
+            )
+            fn = (
+                model
+                if backend == "eager"
+                else torch.compile(model, backend=backend, dynamic=False)
+            )
+            loss = (fn(x).float() ** 2).mean()
+            loss.backward()
+            return loss.detach(), {
+                name: param.grad.detach().float()
+                for name, param in model.named_parameters()
+                if param.grad is not None
+            }
+
+        eager_loss, eager_grads = run("eager")
+        compiled_loss, compiled_grads = run("inductor")
+        self.assertEqual(eager_loss, compiled_loss, atol=1e-3, rtol=1e-3)
+        self.assertEqual(eager_grads.keys(), compiled_grads.keys())
+        for name, eager_grad in eager_grads.items():
+            compiled_grad = compiled_grads[name]
+            self.assertTrue(
+                torch.isfinite(compiled_grad).all().item(),
+                msg=f"non-finite gradient for {name}",
+            )
+            self.assertEqual(compiled_grad, eager_grad, atol=1e-3, rtol=1e-2)
+
+
 class TestScaledMMNativeChoice(TestCase):
     def test_v2_native_choice_schema(self):
         a, b, sa, sb, out = (object() for _ in range(5))
