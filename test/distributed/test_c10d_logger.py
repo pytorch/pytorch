@@ -54,42 +54,31 @@ class _C10dErrorLoggerTestBase(DistributedTestBase):
             return min(4, max(2, torch.accelerator.device_count()))
         return 2
 
-    @property
-    def process_group(self):
-        return dist.group.WORLD
-
     @_exception_logger
-    def _failed_broadcast_raise_exception(self, rank_device):
-        tensor = torch.arange(2, dtype=torch.int64, device=rank_device)
+    def _failed_broadcast_raise_exception(self):
+        tensor = torch.arange(2, dtype=torch.int64)
         dist.broadcast(tensor, self.world_size + 1)
 
     @_exception_logger
-    def _failed_broadcast_not_raise_exception(self, rank_device):
+    def _failed_broadcast_not_raise_exception(self):
         try:
-            tensor = torch.arange(2, dtype=torch.int64, device=rank_device)
+            tensor = torch.arange(2, dtype=torch.int64)
             dist.broadcast(tensor, self.world_size + 1)
         except Exception:
             pass
 
     @with_comms
-    def _check_exception_logger(self, device) -> None:
-        device_type = torch.device(device).type
-        rank_device = (
-            torch.device("cpu")
-            if device_type == "cpu"
-            else torch.device(device_type, self.rank)
-        )
-
+    def _check_exception_logger(self, device, get_nccl_version=None) -> None:
         with self.assertRaises(Exception):
-            self._failed_broadcast_raise_exception(rank_device)
+            self._failed_broadcast_raise_exception()
 
         with self.assertLogs(_c10d_logger, level="DEBUG") as captured:
-            self._failed_broadcast_not_raise_exception(rank_device)
+            self._failed_broadcast_not_raise_exception()
             error_msg_dict = json.loads(
                 re.search("({.+})", captured.output[0]).group(0).replace("'", '"')
             )
 
-            expected_backend = self.backend(device_type)
+            expected_backend = self.backend(device)
             self.assertIn("pg_name", error_msg_dict.keys())
             self.assertEqual("None", error_msg_dict["pg_name"])
 
@@ -113,12 +102,19 @@ class _C10dErrorLoggerTestBase(DistributedTestBase):
             self.assertIn("local_rank", error_msg_dict.keys())
             self.assertIn(str(dist.get_rank()), error_msg_dict["local_rank"])
 
-        self._check_backend_fields(error_msg_dict)
+        if expected_backend == dist.Backend.NCCL:
+            self.assertEqual(len(error_msg_dict), 9)
+            self.assertIn("nccl_version", error_msg_dict)
+            self.assertIsNotNone(get_nccl_version)
+            nccl_ver = get_nccl_version()
+            self.assertEqual(
+                ".".join(str(v) for v in nccl_ver), error_msg_dict["nccl_version"]
+            )
+        else:
+            self.assertEqual(len(error_msg_dict), 8)
+
         # Wait for all ranks to finish the assertions before teardown.
         dist.barrier()
-
-    def _check_backend_fields(self, error_msg_dict):
-        self.assertEqual(len(error_msg_dict), 8)
 
 
 class C10dErrorLoggerTestDevice(_C10dErrorLoggerTestBase):
@@ -138,14 +134,8 @@ class C10dErrorLoggerTestCUDA(_C10dErrorLoggerTestBase):
 
     @requires_nccl()
     def test_exception_logger(self) -> None:
-        self._check_exception_logger(device="cuda")
-
-    def _check_backend_fields(self, error_msg_dict):
-        self.assertEqual(len(error_msg_dict), 9)
-        self.assertIn("nccl_version", error_msg_dict)
-        nccl_ver = torch.cuda.nccl.version()
-        self.assertEqual(
-            ".".join(str(v) for v in nccl_ver), error_msg_dict["nccl_version"]
+        self._check_exception_logger(
+            device="cuda", get_nccl_version=torch.cuda.nccl.version
         )
 
 
