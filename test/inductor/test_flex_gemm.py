@@ -63,7 +63,7 @@ from torch.testing._internal.common_utils import (
     subtest,
     TestCase,
 )
-from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
+from torch.testing._internal.inductor_utils import HAS_GPU_AND_TRITON
 
 
 def mx_e8m0_scale(
@@ -12665,10 +12665,11 @@ class TestFlexGemmPublicAPI(TestCase):
                     {"backend": "AUTO", "config": {"tile_m": 128}},
                 )
 
-        # AUTO resolves to QUACK on non-Windows Hopper+ NVIDIA CUDA (and
-        # unconditionally for _scaled_mm_v2), and TRITON otherwise.
+        # AUTO resolves to QUACK on non-Windows Hopper+ NVIDIA CUDA (and for
+        # non-XPU _scaled_mm_v2), and TRITON otherwise.
         for op, dev, win, avail, hip, cap, expected in (
             (torch.ops.aten.mm.default, "cpu", False, True, None, (9, 0), "TRITON"),
+            (torch.ops.aten.mm.default, "xpu", False, True, None, (9, 0), "TRITON"),
             (torch.ops.aten.mm.default, "cuda", False, False, None, None, "TRITON"),
             (
                 torch.ops.aten.mm.default,
@@ -12691,6 +12692,15 @@ class TestFlexGemmPublicAPI(TestCase):
                 None,
                 None,
                 "QUACK",
+            ),
+            (
+                torch.ops.aten._scaled_mm_v2.default,
+                "xpu",
+                False,
+                True,
+                None,
+                (9, 0),
+                "TRITON",
             ),
         ):
             with self.subTest(op=op, dev=dev, win=win, avail=avail, hip=hip, cap=cap):
@@ -12715,7 +12725,7 @@ class TestFlexGemmPublicAPI(TestCase):
                         op, (arg0,), {"backend": "AUTO"}
                     )
                     self.assertEqual(resolved, expected)
-                    if not avail or dev == "cpu":
+                    if not avail or torch.device(dev).type != "cuda":
                         cap_mock.assert_not_called()
 
         # When AUTO resolves to TRITON (e.g. CPU), QUACK-only fast_math
@@ -12843,10 +12853,13 @@ class TestFlexGemmPublicAPI(TestCase):
 
 
 class TestFlexGemmPublicAPIDevice(TestCase):
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "CUDA and Triton required")
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "GPU and Triton required")
     @recover_orig_fp32_precision
     def test_flex_mm_default_quack_and_triton_override(self, device):
-        dtype = torch.bfloat16 if PLATFORM_SUPPORTS_BF16 else torch.float16
+        is_cuda = torch.device(device).type == "cuda"
+        dtype = (
+            torch.bfloat16 if (not is_cuda or PLATFORM_SUPPORTS_BF16) else torch.float16
+        )
         a = torch.randn(128, 64, device=device, dtype=dtype)
         b = torch.randn(64, 128, device=device, dtype=dtype)
         bias = torch.randn(1, 128, device=device, dtype=dtype)
@@ -12855,7 +12868,8 @@ class TestFlexGemmPublicAPIDevice(TestCase):
             return (acc + bias).relu()
 
         expects_quack = (
-            not lowering.is_windows()
+            is_cuda
+            and not lowering.is_windows()
             and torch.version.hip is None
             and torch.cuda.get_device_capability(device) >= (9, 0)
         )
@@ -12916,9 +12930,142 @@ class TestFlexGemmPublicAPIDevice(TestCase):
                         fullgraph=True,
                     )(a.float(), b.float())
 
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "GPU and Triton required")
+    def test_flex_grouped_mm_triton_fusion(self, device):
+        from torch._inductor.kernel.mm_grouped import has_grouped_mm_triton_support
 
-instantiate_device_type_tests(TestFlexGemmPublicAPIDevice, globals(), only_for="cuda")
+        if not has_grouped_mm_triton_support():
+            self.skipTest("grouped_mm Triton template not supported on this device")
+        is_cuda = torch.device(device).type == "cuda"
+        dtype = (
+            torch.bfloat16 if (not is_cuda or PLATFORM_SUPPORTS_BF16) else torch.float16
+        )
+        g, m, k, n = 4, 256, 128, 128
+        a = torch.randn(m, k, device=device, dtype=dtype)
+        b = torch.randn(g, n, k, device=device, dtype=dtype).transpose(-2, -1)
+        offs = torch.tensor([64, 128, 192, 256], device=device, dtype=torch.int32)
+        bias = torch.randn(1, n, device=device, dtype=dtype)
 
+        def epilogue_fn(acc):
+            return F.silu(acc + bias)
+
+        torch._dynamo.reset()
+        with inductor_config.patch(
+            {
+                "max_autotune": True,
+                "max_autotune_gemm_backends": "TRITON",
+                "fx_graph_cache": False,
+            }
+        ):
+            compiled = torch.compile(
+                lambda x, y, o: F.flex_grouped_mm(
+                    x,
+                    y,
+                    offs=o,
+                    epilogue_fn=epilogue_fn,
+                    kernel_options={"backend": "TRITON"},
+                ),
+                backend="inductor",
+                fullgraph=True,
+            )
+            actual, (code,) = run_and_get_code(compiled, a, b, offs)
+        expected = epilogue_fn(F.grouped_mm(a, b, offs=offs))
+        self.assertEqual(actual, expected, rtol=0.03, atol=0.03)
+        self.assertIn("triton_tem", code)
+        self.assertNotIn("extern_kernels", code)
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "GPU and Triton required")
+    def test_flex_scaled_mm_xpu_no_swizzle(self, device):
+        if torch.device(device).type != "xpu":
+            self.skipTest("XPU-only NO_SWIZZLE scaled_mm test")
+        m, k, n = 128, 128, 128
+        a = torch.randn(m, k, device=device, dtype=torch.bfloat16).to(
+            torch.float8_e4m3fn
+        )
+        b = (
+            torch.randn(n, k, device=device, dtype=torch.bfloat16)
+            .to(torch.float8_e4m3fn)
+            .t()
+        )
+        scale_a = torch.full((m, k // 32), 1.0, device=device, dtype=torch.float32).to(
+            torch.float8_e8m0fnu
+        )
+        scale_b = torch.full((n, k // 32), 1.0, device=device, dtype=torch.float32).to(
+            torch.float8_e8m0fnu
+        )
+        expected = F.relu(
+            F.scaled_mm(
+                a,
+                b,
+                scale_a,
+                F.ScalingType.BlockWise1x32,
+                scale_b,
+                F.ScalingType.BlockWise1x32,
+            )
+        )
+        for swizzle in (None, F.SwizzleType.NO_SWIZZLE):
+            eager_out = F.flex_scaled_mm(
+                a,
+                b,
+                scale_a,
+                F.ScalingType.BlockWise1x32,
+                scale_b,
+                F.ScalingType.BlockWise1x32,
+                swizzle,
+                swizzle,
+                epilogue_fn=F.relu,
+            )
+            self.assertEqual(eager_out, expected, rtol=0.02, atol=0.02)
+
+        for kernel_options in (None, {"backend": "TRITON"}):
+            torch._dynamo.reset()
+
+            def fn(x, y, sa, sb, ko=kernel_options):
+                return F.flex_scaled_mm(
+                    x,
+                    y,
+                    sa,
+                    F.ScalingType.BlockWise1x32,
+                    sb,
+                    F.ScalingType.BlockWise1x32,
+                    F.SwizzleType.NO_SWIZZLE,
+                    F.SwizzleType.NO_SWIZZLE,
+                    epilogue_fn=F.relu,
+                    kernel_options=ko,
+                )
+
+            compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+            actual = compiled(a, b, scale_a, scale_b)
+            self.assertEqual(actual, expected, rtol=0.02, atol=0.02)
+
+        with self.assertRaisesRegex(NotImplementedError, "NO_SWIZZLE"):
+            F.flex_scaled_mm(
+                a,
+                b,
+                scale_a,
+                F.ScalingType.BlockWise1x32,
+                scale_b,
+                F.ScalingType.BlockWise1x32,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                epilogue_fn=F.relu,
+            )
+        with self.assertRaisesRegex(NotImplementedError, "backend='TRITON'"):
+            F.flex_scaled_mm(
+                a,
+                b,
+                scale_a,
+                F.ScalingType.BlockWise1x32,
+                scale_b,
+                F.ScalingType.BlockWise1x32,
+                epilogue_fn=F.relu,
+                kernel_options={"backend": "QUACK"},
+            )
+
+
+instantiate_device_type_tests(
+    TestFlexGemmPublicAPIDevice, globals(), only_for=("cuda", "xpu"), allow_xpu=True
+)
 
 if __name__ == "__main__":
     run_tests()
