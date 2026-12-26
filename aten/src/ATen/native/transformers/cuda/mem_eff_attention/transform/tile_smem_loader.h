@@ -24,8 +24,12 @@ template <
     int ElementsPerAccess> // thread access width in elements
 class TileSmemLoader {
  public:
+  // Pad each row by 16B to avoid shared-memory bank conflicts when reading bias tiles.
+  static constexpr int kSmemPad = 128 / cutlass::sizeof_bits<scalar_t>::value;
+  static constexpr int kSmemStride = ThreadblockTileShape::kColumn + kSmemPad;
+
   using SmemTile =
-      cutlass::AlignedBuffer<scalar_t, ThreadblockTileShape::kCount>;
+      cutlass::AlignedBuffer<scalar_t, ThreadblockTileShape::kRow * kSmemStride>;
 
   using ThreadMap = cutlass::transform::PitchLinearStripminedThreadMap<
       cutlass::layout::PitchLinearShape<
