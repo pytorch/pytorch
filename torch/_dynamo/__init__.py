@@ -181,11 +181,15 @@ def _reset(*, reset_side_tables: bool) -> None:
         # Graphs and exported programs captured earlier in the process hold indices
         # into these tables, so strict export keeps them (reset_side_tables=False).
         if reset_side_tables:
+            from torch._higher_order_ops.compiled_kernel_wrap import (
+                compiled_kernel_side_table,
+            )
             from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
             from torch._higher_order_ops.wrap import inductor_code_side_table
 
             kernel_side_table.reset_table()
             inductor_code_side_table.reset_table()
+            compiled_kernel_side_table.reset_table()
             # CuTeDSL's table too, as Triton's, if anything has loaded it: importing
             # it here would register the cutedsl user-kernel DSL.
             cutedsl = sys.modules.get("torch._higher_order_ops.cutedsl_kernel_wrap")

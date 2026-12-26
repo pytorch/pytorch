@@ -16,6 +16,7 @@ from torch._export.passes._node_metadata_hook import (
     _node_metadata_hook,
     _set_node_metadata_hook,
 )
+from torch._higher_order_ops.compiled_kernel_wrap import compiled_kernel_side_table
 from torch._higher_order_ops.triton_kernel_wrap import (
     TraceableTritonKernelWrapper,
     tracing_triton_hopifier_singleton,
@@ -334,35 +335,10 @@ class FxConverter:
             str | None, torch.fx.Node
         ] = {}  # Symbol table for codegen.
         self.kernels: dict[str, TritonKernel] = {}  # Table to store Triton kernels.
+        self.compiled_kernels: dict[str, int] = {}  # Name to side-table index.
         self._unique_symbol_ids: Counter[str] = Counter()
         self.tracer = torch.fx.proxy.GraphAppendingTracer(graph)
         self.expr_to_proxy: dict[sympy.Expr, torch.fx.Proxy] = {}
-
-    def _import_kernel(self, code: str, kernel_name: str) -> CachingAutotuner:
-        """
-        Imports a kernel from source, possibly autotuning block parameters.
-        """
-        module_code = "\n".join([self.prologue, code])
-        mod = PyCodeCache.load(module_code)
-        kernel = getattr(mod, kernel_name)
-
-        if isinstance(kernel, LambdaFuture):
-            kernel = kernel.result()
-
-        if not isinstance(kernel, CachingAutotuner):
-            raise NotImplementedError(
-                textwrap.dedent(f"""
-                Unsupported type for kernel {kernel_name}: {type(kernel)}.
-                FX conversion only supports Triton kernels.
-            """)
-            )
-
-        # Parallel compile workers strip the Python function from the pickled
-        # JITFunction. FXIR stores the JITFunction in the Triton HOP side table,
-        # so reload it in the parent before runtime execution can need it.
-        kernel._ensure_kernel_loaded()
-
-        return kernel
 
     def _create_as_strided(
         self,
@@ -694,6 +670,14 @@ class FxConverter:
         """
         Main entrypoint for FX codegen.
         """
+        for line in self.lines:
+            if isinstance(line, KernelCallLine) and not line.triton:
+                if line.fx_kernel is None:
+                    raise NotImplementedError(
+                        f"FX conversion requires an FxKernelBackend on the call line of "
+                        f"non-Triton kernel {line.kernel_name} on {line.device}"
+                    )
+
         self._generate_graph_inputs()
         self._generate_graph_constants()
         self._generate_subgm_getattrs()
@@ -1462,24 +1446,45 @@ class FxConverter:
     def _generate_kernel_call(self, line: WrapperLine) -> None:
         if not isinstance(line, KernelCallLine):
             raise AssertionError(f"expected KernelCallLine, got {type(line)}")
-        if not line.triton:
-            raise NotImplementedError("FX conversion only supports Triton kernels.")
-
-        self._generate_triton_call(line)
+        if line.triton:
+            self._generate_triton_call(line)
+        elif line.fx_kernel is not None:
+            line.fx_kernel.make_fx_kernel(self, line)
+        else:
+            # generate() rejects non-Triton call lines without one up front.
+            raise AssertionError(f"expected an FxKernelBackend for {line.kernel_name}")
 
     def _generate_kernel_definition(self, line: WrapperLine) -> None:
         if not isinstance(line, KernelDefinitionLine):
             raise AssertionError(f"expected KernelDefinitionLine, got {type(line)}")
 
-        # Generate code for the kernel.
         kernel_code = PythonWrapperCodegen._format_kernel_definition(
-            line.kernel_name, line.kernel_body, metadata=line.metadata
+            line.kernel_name,
+            line.kernel_body,
+            metadata=line.metadata,
+            standalone=line.standalone,
         )
+        mod = PyCodeCache.load("\n".join([self.prologue, kernel_code]))
+        kernel = getattr(mod, line.kernel_name)
+        if isinstance(kernel, LambdaFuture):
+            kernel = kernel.result()
 
-        # Import the module and store the JIT kernel.
-        tuner = self._import_kernel(kernel_code, line.kernel_name)
-        wrapped = wrap_triton(tuner.fn)
-        self.kernels[line.kernel_name] = TritonKernel(tuner, wrapped)
+        if isinstance(kernel, CachingAutotuner):
+            # Parallel compile workers strip the Python function from the JITFunction.
+            kernel._ensure_kernel_loaded()
+            self.kernels[line.kernel_name] = TritonKernel(
+                kernel, wrap_triton(kernel.fn)
+            )
+        elif line.fx_kernel is not None:
+            kernel = line.fx_kernel._get_callable(kernel)
+            if not callable(kernel):
+                raise NotImplementedError(
+                    f"FX conversion requires a Triton kernel or callable for {line.kernel_name}, "
+                    f"got {type(kernel)}"
+                )
+            self.compiled_kernels[line.kernel_name] = (
+                compiled_kernel_side_table.add_kernel(kernel)
+            )
 
     def _generate_symbolic_call_arg(self, line: WrapperLine) -> None:
         if not isinstance(line, SymbolicCallArgLine):
