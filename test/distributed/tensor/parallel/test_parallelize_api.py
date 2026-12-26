@@ -1,6 +1,7 @@
 # Owner(s): ["oncall: distributed"]
 from collections import OrderedDict
 from copy import deepcopy
+from unittest import SkipTest
 
 import torch
 from torch.distributed.tensor import DeviceMesh, DTensor, Replicate, Shard
@@ -13,7 +14,8 @@ from torch.distributed.tensor.parallel.style import (
     PrepareModuleOutput,
     RowwiseParallel,
 )
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_utils import HardwareClassification, run_tests
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
     DTensorContinuousTestBase,
@@ -34,8 +36,16 @@ class DummyModule(torch.nn.Module):
 
 
 class TensorParallelAPITests(DTensorContinuousTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     _gpu_num = torch.accelerator.device_count()
     world_size = _gpu_num if _gpu_num % 2 == 0 and _gpu_num > 4 else 4
+
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type != "cpu" and torch.accelerator.device_count() < cls.world_size:
+            raise SkipTest(f"Requires {cls.world_size} accelerators")
+        return cls.world_size
 
     def _compare_params(
         self,
@@ -106,13 +116,14 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
         self._compare_params(local_module, dist_module, rank0_only, rowwise)
 
     @with_comms
-    def test_parallelize_mlp_with_module_api(self):
+    def test_parallelize_mlp_with_module_api(self, device):
+        device_type = torch.device(device).type
         inp_size = [12, 10]
-        model = MLPModule(self.device_type)
+        model = MLPModule(device_type)
         model_tp = deepcopy(model)
 
         # Parallelize module.
-        device_mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        device_mesh = DeviceMesh(device_type, torch.arange(self.world_size))
         model_tp = parallelize_module(
             model_tp,
             device_mesh,
@@ -124,15 +135,16 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
         self._compare_module(model, model_tp, inp_size, rank0_only=False)
 
     @with_comms
-    def test_parallelize_mlp_with_module_api_nested(self):
+    def test_parallelize_mlp_with_module_api_nested(self, device):
+        device_type = torch.device(device).type
         inp_size = [12, 10]
         model = torch.nn.Sequential(
-            OrderedDict([("dummy_encoder", MLPModule(self.device_type))])
+            OrderedDict([("dummy_encoder", MLPModule(device_type))])
         )
         model_tp = deepcopy(model)
 
         # Parallelize module.
-        device_mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        device_mesh = DeviceMesh(device_type, torch.arange(self.world_size))
         model_tp = parallelize_module(
             model_tp,
             device_mesh,
@@ -144,17 +156,18 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
         self._compare_module(model, model_tp, inp_size, rank0_only=False)
 
     @with_comms
-    def test_linear_row_wise_parallel(self):
+    def test_linear_row_wise_parallel(self, device):
         # test RowwiseParallel
+        device_type = torch.device(device).type
         inp_size = [9, 16]
         rowwise = RowwiseParallel()
 
         torch.manual_seed(5)
-        model = torch.nn.Linear(16, 10, device=self.device_type)
+        model = torch.nn.Linear(16, 10, device=device_type)
         model_tp = deepcopy(model)
 
         # parallelize model_tp
-        device_mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
+        device_mesh = DeviceMesh(device_type, list(range(self.world_size)))
         model_tp = parallelize_module(model_tp, device_mesh, rowwise)
 
         # let each rank generate unique local input
@@ -162,25 +175,27 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
         self._compare_module(model, model_tp, inp_size, rowwise=True)
 
     @with_comms
-    def test_linear_col_wise_parallel(self):
+    def test_linear_col_wise_parallel(self, device):
         # test ColwiseParallel
+        device_type = torch.device(device).type
         inp_size = [8, 10]
         colwise = ColwiseParallel(output_layouts=Replicate())
 
         torch.manual_seed(5)
-        model = torch.nn.Linear(10, 16, device=self.device_type)
+        model = torch.nn.Linear(10, 16, device=device_type)
         model_tp = deepcopy(model)
 
         # parallelize model_tp
-        device_mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
+        device_mesh = DeviceMesh(device_type, list(range(self.world_size)))
         model_tp = parallelize_module(model_tp, device_mesh, colwise)
 
         self._compare_module(model, model_tp, inp_size)
 
     @with_comms
-    def test_prepare_module_input(self):
+    def test_prepare_module_input(self, device):
+        device_type = torch.device(device).type
         module = DummyModule()
-        device_mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
+        device_mesh = DeviceMesh(device_type, list(range(self.world_size)))
         parallelize_module(
             module,
             device_mesh,
@@ -188,14 +203,15 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
                 input_layouts=Shard(0), desired_input_layouts=Replicate()
             ),
         )
-        inp = torch.rand(5, 7, device=self.device_type)
+        inp = torch.rand(5, 7, device=device_type)
         output = module(inp).redistribute(device_mesh, [Shard(0)]).to_local()
         self.assertEqual(inp, output)
 
     @with_comms
-    def test_prepare_module_output(self):
+    def test_prepare_module_output(self, device):
+        device_type = torch.device(device).type
         module = DummyModule()
-        device_mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
+        device_mesh = DeviceMesh(device_type, list(range(self.world_size)))
         parallelize_module(
             module,
             device_mesh,
@@ -204,16 +220,17 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
             ),
         )
         torch.manual_seed(15)
-        inp = torch.rand(16, 7, device=self.device_type)
+        inp = torch.rand(16, 7, device=device_type)
         dtensor = DTensor.from_local(inp, device_mesh, [Replicate()], run_check=False)
         output = module(dtensor)
         inp = dtensor.redistribute(device_mesh, [Shard(0)]).to_local()
         self.assertEqual(inp, output)
 
     @with_comms
-    def test_prepare_module_input_output(self):
+    def test_prepare_module_input_output(self, device):
+        device_type = torch.device(device).type
         module = DummyModule()
-        device_mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
+        device_mesh = DeviceMesh(device_type, list(range(self.world_size)))
         parallelize_module(
             module,
             device_mesh,
@@ -224,7 +241,7 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
                 desired_output_layouts=Shard(1),
             ),
         )
-        inp = torch.rand(5, 7, device=self.device_type)
+        inp = torch.rand(5, 7, device=device_type)
         output = module(inp)
         inp = (
             DTensor.from_local(inp, device_mesh, [Shard(0)], run_check=False)
@@ -234,10 +251,11 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
         self.assertEqual(inp, output)
 
     @with_comms
-    def test_parallelize_module_with_star(self):
+    def test_parallelize_module_with_star(self, device):
+        device_type = torch.device(device).type
         inp_size = [12, 10]
-        model = MLPModule(self.device_type)
-        device_mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        model = MLPModule(device_type)
+        device_mesh = DeviceMesh(device_type, torch.arange(self.world_size))
 
         model_tp = deepcopy(model)
         model_tp = parallelize_module(
@@ -250,11 +268,12 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
         self._compare_module(model, model_tp, inp_size, rank0_only=False)
 
     @with_comms
-    def test_parallelize_module_src_data_rank(self):
+    def test_parallelize_module_src_data_rank(self, device):
         # set seed different for each rank
+        device_type = torch.device(device).type
         torch.manual_seed(self.rank)
-        model = MLPModule(self.device_type)
-        device_mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        model = MLPModule(device_type)
+        device_mesh = DeviceMesh(device_type, torch.arange(self.world_size))
 
         comm_mode = CommDebugMode()
 
@@ -292,10 +311,11 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
             self.assertEqual(comm_mode.get_total_counts(), 0)
 
     @with_comms
-    def test_parallelize_module_with_question(self):
+    def test_parallelize_module_with_question(self, device):
+        device_type = torch.device(device).type
         inp_size = [12, 10]
-        model = MLPModule(self.device_type)
-        device_mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        model = MLPModule(device_type)
+        device_mesh = DeviceMesh(device_type, torch.arange(self.world_size))
 
         model_tp = deepcopy(model)
         model_tp = parallelize_module(
@@ -308,10 +328,11 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
         self._compare_module(model, model_tp, inp_size, rank0_only=False)
 
     @with_comms
-    def test_parallelize_module_with_digit(self):
+    def test_parallelize_module_with_digit(self, device):
+        device_type = torch.device(device).type
         inp_size = [12, 10]
-        model = MLPModule(self.device_type)
-        device_mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        model = MLPModule(device_type)
+        device_mesh = DeviceMesh(device_type, torch.arange(self.world_size))
 
         model_tp = deepcopy(model)
         model_tp = parallelize_module(
@@ -324,10 +345,11 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
         self._compare_module(model, model_tp, inp_size, rank0_only=False)
 
     @with_comms
-    def test_parallelize_module_multi_wildcard(self):
+    def test_parallelize_module_multi_wildcard(self, device):
+        device_type = torch.device(device).type
         inp_size = [12, 10]
-        model = MLPStacked(self.device_type, n_layers=2)
-        device_mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        model = MLPStacked(device_type, n_layers=2)
+        device_mesh = DeviceMesh(device_type, torch.arange(self.world_size))
 
         model_tp = deepcopy(model)
         model_tp = parallelize_module(
@@ -341,10 +363,11 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
         self._compare_module(model, model_tp, inp_size, rank0_only=False)
 
     @with_comms
-    def test_parallelize_module_with_root_module(self):
+    def test_parallelize_module_with_root_module(self, device):
+        device_type = torch.device(device).type
         inp_size = [16, 10]
-        model = MLPModule(self.device_type)
-        device_mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        model = MLPModule(device_type)
+        device_mesh = DeviceMesh(device_type, torch.arange(self.world_size))
 
         model_tp = deepcopy(model)
         model_tp = parallelize_module(
@@ -364,10 +387,11 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
         self._compare_module(model, model_tp, inp_size, rank0_only=False)
 
     @with_comms
-    def test_parallelize_module_with_no_match(self):
+    def test_parallelize_module_with_no_match(self, device):
+        device_type = torch.device(device).type
         inp_size = [16, 10]
-        model = MLPModule(self.device_type)
-        device_mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        model = MLPModule(device_type)
+        device_mesh = DeviceMesh(device_type, torch.arange(self.world_size))
 
         model_tp = deepcopy(model)
         with self.assertWarns(UserWarning):
@@ -384,30 +408,32 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
         self._compare_module(model, model_tp, inp_size, rank0_only=False)
 
     @with_comms
-    def test_under_devicemesh_context(self):
+    def test_under_devicemesh_context(self, device):
         # test ColwiseParallel
+        device_type = torch.device(device).type
         inp_size = [8, 10]
         colwise = ColwiseParallel(output_layouts=Replicate())
 
         torch.manual_seed(5)
-        model = torch.nn.Linear(10, 16, device=self.device_type)
+        model = torch.nn.Linear(10, 16, device=device_type)
         model_tp = deepcopy(model)
 
         # Call parallelize_module under DeviceMesh context.
-        device_mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
+        device_mesh = DeviceMesh(device_type, list(range(self.world_size)))
         with device_mesh:
             model_tp = parallelize_module(model_tp, parallelize_plan=colwise)
 
         self._compare_module(model, model_tp, inp_size)
 
     @with_comms
-    def test_empty_plan(self):
+    def test_empty_plan(self, device):
+        device_type = torch.device(device).type
         torch.manual_seed(5)
-        model = torch.nn.Linear(10, 16, device=self.device_type)
+        model = torch.nn.Linear(10, 16, device=device_type)
 
         # Call parallelize_module with empty plan.
         # Goal is not to crash.
-        device_mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
+        device_mesh = DeviceMesh(device_type, list(range(self.world_size)))
         with self.assertWarns(UserWarning):
             parallelize_module(model, device_mesh)
 
@@ -419,6 +445,10 @@ TensorParallelAPITestsWithLocalTensor = create_local_tensor_test_class(
         # Uses mesh_scatter that has local rank dependent logic
         "test_parallelize_module_src_data_rank",
     ],
+)
+instantiate_device_type_tests(TensorParallelAPITests, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TensorParallelAPITestsWithLocalTensor, globals(), allow_xpu=True
 )
 
 
