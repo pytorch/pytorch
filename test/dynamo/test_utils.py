@@ -1645,6 +1645,29 @@ class TestDynamoTimed(TestCase):
         self.assertEqual(compilation_events[0].param_count, 3)
 
 
+class TestChunkRmse(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_chunk_rmse_matches_rmse(self, device):
+        torch.manual_seed(0)
+        ref = torch.randn(4, 11, dtype=torch.float64, device=device)
+        res = torch.randn(4, 11, dtype=torch.bfloat16, device=device)
+        expected = torch.sqrt(torch.mean(torch.square(ref - res)))
+        actual = utils.chunk_rmse(ref, res, chunk_size=7)
+        self.assertEqual(actual, expected, atol=1e-6, rtol=1e-6)
+
+        rmse = utils.rmse(ref.clone().requires_grad_(), res)
+        self.assertEqual(rmse, expected, atol=1e-6, rtol=1e-6)
+        self.assertFalse(rmse.requires_grad)
+
+        for invalid_chunk_size in (0, -1):
+            with self.assertRaisesRegex(ValueError, "chunk_size must be positive"):
+                utils.chunk_rmse(ref, res, chunk_size=invalid_chunk_size)
+
+
+instantiate_device_type_tests(TestChunkRmse, globals(), allow_xpu=True)
+
+
 class TestTimedSync(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
     setUp = preserves_device_selection(TestCase.setUp)
