@@ -236,6 +236,8 @@ def custom_op(
 
     """
 
+    stacklevel = 2 if fn is None else 3
+
     def inner(fn: Callable[..., object]) -> CustomOpDef:
         import torch
 
@@ -274,7 +276,14 @@ def custom_op(
             if _ops._has_script_object_arg(cpp_schema)
             else CustomOpDef
         )
-        result = opdef_cls(namespace, opname, schema_str, fn, normalized_tags)
+        result = opdef_cls(
+            namespace,
+            opname,
+            schema_str,
+            fn,
+            normalized_tags,
+            _stacklevel=stacklevel,
+        )
         try:
             result.register_kernel(device_types)(fn)
             # The op's own kernel, not one the module running custom_op overrides it with.
@@ -319,6 +328,8 @@ class CustomOpDef:
         schema: str,
         fn: Callable,
         tags: tags_t = None,
+        *,
+        _stacklevel: int = 1,
     ) -> None:
         # Fields used to interface with the PyTorch dispatcher
         self._namespace = namespace
@@ -357,9 +368,12 @@ class CustomOpDef:
         schema_str = self._name + self._schema
         cpp_schema = _C.parse_schema(schema_str)
         self._validate_schema(cpp_schema, schema_str)
+        utils.warn_unsupported_schema_types(
+            cpp_schema, qualname=self._qualname, stacklevel=_stacklevel + 1
+        )
         self._lib = get_library_allowing_overwrite(self._namespace, self._name)
         try:
-            self._register_to_dispatcher(schema_str, self._tags)
+            self._register_to_dispatcher(schema_str, self._tags, cpp_schema=cpp_schema)
         except Exception:
             self._rollback_registration()
             raise
@@ -852,8 +866,14 @@ class CustomOpDef:
         self._backward_fn = backward
         self._setup_context_fn = setup_context
 
-    def _register_to_dispatcher(self, schema_str: str, tags: Sequence[_C.Tag]) -> None:
-        self._define_dispatcher_op(schema_str, tags)
+    def _register_to_dispatcher(
+        self,
+        schema_str: str,
+        tags: Sequence[_C.Tag],
+        *,
+        cpp_schema: _C.FunctionSchema,
+    ) -> None:
+        self._define_dispatcher_op(schema_str, tags, cpp_schema=cpp_schema)
         self._is_inplace = utils.is_inplace(self._opoverload)
         self._is_out = utils.is_out(self._opoverload)
         if self._is_out:
@@ -873,10 +893,18 @@ class CustomOpDef:
                 f"tensors not kwarg-only. Got: {schema_str}"
             )
 
-    def _define_dispatcher_op(self, schema_str: str, tags: Sequence[_C.Tag]) -> None:
-        self._lib.define(
+    def _define_dispatcher_op(
+        self,
+        schema_str: str,
+        tags: Sequence[_C.Tag],
+        *,
+        cpp_schema: _C.FunctionSchema | None = None,
+    ) -> None:
+        self._lib._define(
             schema_str,
             tags=_with_pt2_compliant_tag(tags),
+            _warn_unsupported_types=False,
+            _parsed_schema=cpp_schema,
         )
         self._opoverload = utils.lookup_op(self._qualname)
 
