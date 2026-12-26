@@ -47,11 +47,13 @@ def observe_garbage(observer):
                         # report all of what we found, _then_ we can free it up.
                         if info['generation'] != 2:
                             gc.collect()
-                        observer(gc.garbage)
-                        gc.garbage.clear()
-                        # we have to re-run GC to clean up the cycles
-                        # we saved from before.
-                        gc.set_debug(0)
+                        try:
+                            observer(gc.garbage)
+                        finally:
+                            gc.garbage.clear()
+                            # we have to re-run GC to clean up the cycles
+                            # we saved from before.
+                            gc.set_debug(0)
                         before = torch.cuda.memory_allocated()
                         gc.collect()
                         after = torch.cuda.memory_allocated()

@@ -190,8 +190,27 @@ class TorchDispatchMode:
         set_is_in_mode_without_ignore_compile_internals(
             _is_in_any_mode_without_ignore_compile_internals
         )
-        _push_mode(self)
+        try:
+            _push_mode(self)
+        except BaseException:
+            # __exit__ is not called when __enter__ raises, so undo the flags here
+            self._restore_dispatch_mode_flags()
+            raise
         return self
+
+    def _restore_dispatch_mode_flags(self):
+        global _is_in_non_infra_torch_dispatch_mode
+        global _is_in_any_mode_without_ignore_compile_internals
+        _set_in_torch_dispatch_mode(self.old_dispatch_mode_flags.pop())
+        _is_in_non_infra_torch_dispatch_mode = (
+            self.old_non_infra_dispatch_mode_flags.pop()
+        )
+        _is_in_any_mode_without_ignore_compile_internals = (
+            self.old_without_ignore_compile_internals_dispatch_mode_flags.pop()
+        )
+        set_is_in_mode_without_ignore_compile_internals(
+            _is_in_any_mode_without_ignore_compile_internals
+        )
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         mb_dk_or_mode_key = self.__dict__.get("_dispatch_key", None)
@@ -199,18 +218,7 @@ class TorchDispatchMode:
             # Today, mode keys are not used at all in the per-dispatch-key-mode logic (for pre-dispatch)
             # We should probably revisit this.
             mb_dk_or_mode_key = self.__dict__.get("_mode_key", None)
-        _set_in_torch_dispatch_mode(self.old_dispatch_mode_flags.pop())
-        global _is_in_non_infra_torch_dispatch_mode
-        _is_in_non_infra_torch_dispatch_mode = (
-            self.old_non_infra_dispatch_mode_flags.pop()
-        )
-        global _is_in_any_mode_without_ignore_compile_internals
-        _is_in_any_mode_without_ignore_compile_internals = (
-            self.old_without_ignore_compile_internals_dispatch_mode_flags.pop()
-        )
-        set_is_in_mode_without_ignore_compile_internals(
-            _is_in_any_mode_without_ignore_compile_internals
-        )
+        self._restore_dispatch_mode_flags()
         _pop_mode(mb_dk_or_mode_key)
 
     @classmethod
