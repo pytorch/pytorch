@@ -256,6 +256,19 @@ class TestPrimsDevice(TestCase):
                     fn(t, start, end)
 
 
+    def test_collapse_view_across_singletons(self, device):
+        x = torch.arange(16, device=device).reshape(2, 4, 1, 2)
+        x = x.contiguous(memory_format=torch.channels_last)
+        with self.assertRaisesRegex(RuntimeError, "no such view exists"):
+            prims.collapse_view(x, 1, 3)
+        self.assertEqual(refs.flatten(x, 1, 3), x.flatten(1, 3))
+
+        # The stride of the trailing singleton cannot determine the view stride.
+        x = torch.arange(12, device=device).as_strided((2, 3, 1), (6, 2, 1))
+        collapsed = prims.collapse_view(x, 0, 2)
+        self.assertEqual(collapsed, x.view(6))
+        self.assertEqual(collapsed.stride(), x.view(6).stride())
+
     def test_aten_overload_to_prims(self, device):
         # This test is to ensure that the torch.ops.aten calls are replaced with refs
         from torch.fx.experimental.proxy_tensor import make_fx
