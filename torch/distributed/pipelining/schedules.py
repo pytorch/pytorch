@@ -9,7 +9,7 @@ import logging
 import re
 from abc import ABC, abstractmethod
 from collections import Counter, defaultdict, deque, OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import lru_cache, partial
@@ -2021,24 +2021,134 @@ def _merge_bw(
     return merged_actions
 
 
+def _topological_order(
+    successors: Mapping[tuple[int, int], Collection[tuple[int, int]]],
+) -> list[tuple[int, int]]:
+    """Order (rank, action index) pairs by their execution dependencies."""
+    in_degree = dict.fromkeys(successors, 0)
+    for targets in successors.values():
+        for target in targets:
+            in_degree[target] += 1
+    ready = deque(node for node in successors if in_degree[node] == 0)
+    ordered = []
+    while ready:
+        node = ready.popleft()
+        ordered.append(node)
+        for target in successors[node]:
+            in_degree[target] -= 1
+            if in_degree[target] == 0:
+                ready.append(target)
+    if len(ordered) != len(successors):
+        rank, index = next(node for node, degree in in_degree.items() if degree)
+        raise ValueError(
+            f"Pipeline dependency cycle blocks rank {rank}, action {index}"
+        )
+    return ordered
+
+
+def _backward_send_wait_positions(
+    comm_actions: dict[int, list[_Action]],
+) -> dict[tuple[int, int], list[_Action]]:
+    """Find local actions that prove a backward send has been consumed.
+
+    Rank-local order and send-to-consumer edges describe execution dependencies.
+    A receive only posts asynchronous work; its corresponding F/B/I action waits
+    for that work. Use the consumer, rather than the receive, to prove completion.
+    Reverse topological propagation finds the first reachable action on each rank
+    in O(actions * ranks), without a graph search for each send.
+    """
+    nodes = [
+        (rank, i) for rank, actions in comm_actions.items() for i in range(len(actions))
+    ]
+    successors: dict[tuple[int, int], list[tuple[int, int]]] = {
+        node: [] for node in nodes
+    }
+    consumers = {}
+    sends = []
+    for rank, actions in comm_actions.items():
+        for i, action in enumerate(actions):
+            node = (rank, i)
+            if i + 1 < len(actions):
+                successors[node].append((rank, i + 1))
+            for part in action.sub_actions or (action,):
+                if part.computation_type in (F, B, I):
+                    direction = SEND_F if part.computation_type == F else SEND_B
+                    consumers[(direction, part.stage_index, part.microbatch_index)] = (
+                        node
+                    )
+            if action.computation_type in (SEND_F, SEND_B):
+                sends.append((node, action))
+
+    send_consumers = {}
+    for node, action in sends:
+        offset = 1 if action.computation_type == SEND_F else -1
+        consumer = consumers.get(
+            (
+                action.computation_type,
+                action.stage_index + offset,
+                action.microbatch_index,
+            )
+        )
+        if consumer is not None:
+            successors[node].append(consumer)
+            send_consumers[node] = consumer
+
+    reverse_order = [
+        (node, send_consumers.get(node))
+        for node in reversed(_topological_order(successors))
+    ]
+    waits: dict[tuple[int, int], list[_Action]] = defaultdict(list)
+    # Only the sender's column is needed for each wait. Compute one column
+    # at a time to keep temporary storage linear in the number of actions.
+    for rank, actions in comm_actions.items():
+        end = len(actions)
+        first_reachable = {
+            owner: [end] * (len(ops) + 1) for owner, ops in comm_actions.items()
+        }
+        for (owner, index), consumer in reverse_order:
+            first = first_reachable[owner]
+            if owner == rank:
+                first[index] = index
+                continue
+            # Follow local order and, for sends, the edge to the peer's compute.
+            first[index] = first[index + 1]
+            if consumer is not None:
+                peer, compute = consumer
+                first[index] = min(first[index], first_reachable[peer][compute])
+
+        for i, action in enumerate(actions):
+            if action.computation_type != SEND_B:
+                continue
+            consumer = send_consumers.get((rank, i))
+            if consumer is None:
+                continue
+            peer, compute = consumer
+            after = first_reachable[peer][compute]
+            if i < after < end:
+                waits[(rank, after)].append(
+                    _Action(action.stage_index, WAIT_SEND_B, action.microbatch_index)
+                )
+    return waits
+
+
 def _add_wait_send(
     comm_actions: dict[int, list[_Action]],
 ) -> dict[int, list[_Action]]:
     """Add one explicit wait for every pipeline send.
 
-    A forward send waits after its matching local backward. Backward sends and
-    forward sends without a matching backward wait at schedule end. The local
-    backward proves that the peer consumed the forward activation, so its wait
-    should not stall.
+    A forward send waits after its matching local backward. A backward send
+    waits after a local action that depends on its peer's backward computation.
+    Sends without such a completion proof wait at schedule end.
     """
     backward_types = (FULL_BACKWARD, BACKWARD_INPUT)
     actions_with_waits: dict[int, list[_Action]] = {}
+    backward_waits = _backward_send_wait_positions(comm_actions)
 
     for rank, actions in comm_actions.items():
         pending: dict[_SendKey, _Action] = {}
         rank_actions_with_waits: list[_Action] = []
 
-        for action in actions:
+        for action_index, action in enumerate(actions):
             rank_actions_with_waits.append(action)
             if action.computation_type in (SEND_F, SEND_B):
                 if action.microbatch_index is None:
@@ -2067,6 +2177,12 @@ def _add_wait_send(
                         _Action(part.stage_index, WAIT_SEND_F, part.microbatch_index)
                     )
                     del pending[key]
+
+            for wait in backward_waits.get((rank, action_index), ()):
+                if wait.microbatch_index is None:
+                    raise AssertionError(f"Wait action {wait} has no microbatch index")
+                rank_actions_with_waits.append(wait)
+                del pending[(SEND_B, wait.stage_index, wait.microbatch_index)]
 
         for send_type, stage_index, microbatch_index in pending:
             wait_type = WAIT_SEND_F if send_type == SEND_F else WAIT_SEND_B
@@ -2147,7 +2263,6 @@ def _add_wait_send_budget(
     send_types = {SEND_F: (1, RECV_F), SEND_B: (-1, RECV_B)}
     wait_types = {WAIT_SEND_F: SEND_F, WAIT_SEND_B: SEND_B}
     node_actions: dict[tuple[int, int], _Action] = {}
-    action_nodes: dict[tuple[int, int], tuple[int, int]] = {}
     rank_nodes: dict[int, list[tuple[int, int]]] = {}
 
     # Waits are movable constraints, so they are not fixed-action nodes.
@@ -2156,10 +2271,9 @@ def _add_wait_send_budget(
         for action_index, action in enumerate(comm_actions[rank]):
             if action.computation_type in wait_types:
                 continue
-            node = (rank, len(rank_nodes[rank]))
+            node = (rank, action_index)
             rank_nodes[rank].append(node)
             node_actions[node] = action
-            action_nodes[(rank, action_index)] = node
 
     send_nodes: dict[_SendKey, tuple[int, int]] = {}
     recv_nodes: dict[tuple[int, _ComputationType, int, int], tuple[int, int]] = {}
@@ -2204,7 +2318,7 @@ def _add_wait_send_budget(
         for action_index in reversed(range(len(comm_actions[rank]))):
             action = comm_actions[rank][action_index]
             if action.computation_type not in wait_types:
-                next_node = action_nodes[(rank, action_index)]
+                next_node = (rank, action_index)
                 continue
             if action.microbatch_index is None:
                 raise AssertionError(f"Wait action {action} has no microbatch index")
@@ -2216,9 +2330,8 @@ def _add_wait_send_budget(
                 )
             ] = next_node
 
-    nodes = list(node_actions)
     edges: dict[tuple[int, int], Counter[tuple[int, int]]] = {
-        node: Counter() for node in nodes
+        node: Counter() for node in node_actions
     }
 
     def add_edge(source: tuple[int, int], target: tuple[int, int]) -> None:
@@ -2229,21 +2342,6 @@ def _add_wait_send_budget(
         if not edges[source][target]:
             del edges[source][target]
 
-    def is_reachable(source: tuple[int, int], target: tuple[int, int]) -> bool:
-        """Return whether the current dependency graph has a path to target."""
-        if source == target:
-            return True
-        pending = list(edges[source])
-        visited = {source}
-        while pending:
-            node = pending.pop()
-            if node == target:
-                return True
-            if node not in visited:
-                visited.add(node)
-                pending.extend(edges[node])
-        return False
-
     for rank in ranks:
         for source, target in zip(rank_nodes[rank], rank_nodes[rank][1:]):
             add_edge(source, target)
@@ -2253,21 +2351,27 @@ def _add_wait_send_budget(
         if before_node is not None:
             add_edge(matching_recv[send_key], before_node)
 
-    in_degree = dict.fromkeys(nodes, 0)
-    for successors in edges.values():
-        for successor in successors:
-            in_degree[successor] += 1
-    queue = deque(node for node in nodes if in_degree[node] == 0)
-    num_walked = 0
-    while queue:
-        node = queue.popleft()
-        num_walked += 1
+    # Rank-local actions are totally ordered. Each clock records the latest
+    # action on every rank that must precede this node, including itself.
+    rank_columns = {rank: i for i, rank in enumerate(ranks)}
+    clocks = {node: [-1] * len(ranks) for node in node_actions}
+
+    def update_clock(source: tuple[int, int], target: tuple[int, int]) -> bool:
+        previous = clocks[target]
+        updated = [max(a, b) for a, b in zip(previous, clocks[source])]
+        if updated == previous:
+            return False
+        clocks[target] = updated
+        return True
+
+    for node in _topological_order(edges):
+        rank, index = node
+        clocks[node][rank_columns[rank]] = index
         for successor in edges[node]:
-            in_degree[successor] -= 1
-            if in_degree[successor] == 0:
-                queue.append(successor)
-    if num_walked != len(nodes):
-        raise ValueError("Pipeline sends, receives, and waits form a cycle")
+            update_clock(node, successor)
+
+    def is_reachable(source: tuple[int, int], target: tuple[int, int]) -> bool:
+        return clocks[target][rank_columns[source[0]]] >= source[1]
 
     moved_waits: set[_SendKey] = set()
     moved_counts = {rank: Counter() for rank in ranks}
@@ -2280,13 +2384,10 @@ def _add_wait_send_budget(
     ) -> tuple[bool, bool]:
         """Return whether moving this wait is safe and non-stalling."""
         recv_node = matching_recv[send_key]
-        old_before_node = wait_before[send_key]
-        if old_before_node is not None:
-            remove_edge(recv_node, old_before_node)
+        # The old wait is later on the same rank. Its edge cannot contribute
+        # to either path queried here without forming a cycle.
         unsafe = is_reachable(before_node, recv_node)
         non_stalling = not unsafe and is_reachable(recv_node, before_node)
-        if old_before_node is not None:
-            add_edge(recv_node, old_before_node)
         return not unsafe, non_stalling
 
     def move_wait(send_key: _SendKey, before_node: tuple[int, int]) -> None:
@@ -2295,6 +2396,13 @@ def _add_wait_send_budget(
         if old_before_node is not None:
             remove_edge(recv_node, old_before_node)
         add_edge(recv_node, before_node)
+        # The earlier wait still implies the old dependency through local
+        # order. Only propagate increases caused by the new edge.
+        pending = deque([(recv_node, before_node)])
+        while pending:
+            source, target = pending.popleft()
+            if update_clock(source, target):
+                pending.extend((target, successor) for successor in edges[target])
         wait_before[send_key] = before_node
         moved_waits.add(send_key)
 
@@ -2302,7 +2410,7 @@ def _add_wait_send_budget(
         pending_sends: dict[_SendKey, _Action] = {}
         for action_index, action in enumerate(comm_actions[rank]):
             if action.computation_type in send_types:
-                before_node = action_nodes[(rank, action_index)]
+                before_node = (rank, action_index)
                 while len(pending_sends) >= max_outstanding_sends:
                     non_stalling = []
                     may_stall = []
@@ -2519,7 +2627,8 @@ def _defer_recv_ops(
 
     This function defers each RECV to as late as possible, subject to:
       1. A RECV must appear before the compute op that consumes its data.
-      2. Deadlock avoidance via rank-parity ordering (see pytorch/pytorch#172668):
+      2. Receives from the same peer must retain their original order.
+      3. Deadlock avoidance via rank-parity ordering (see pytorch/pytorch#172668):
          - When current rank > peer rank: SEND before RECV is safe, so deferred
            RECVs from that peer are NOT flushed before SENDs to that peer.
          - When current rank < peer rank: RECV before SEND is required, so
@@ -2548,7 +2657,11 @@ def _defer_recv_ops(
     result: dict[int, list[_Action]] = {}
     for rank, action_list in actions.items():
         new_actions: list[_Action] = []
-        deferred: dict[tuple[int, _ComputationType, int | None], _Action] = {}
+        # NCCL matches messages in posting order, including forward and backward
+        # messages from the same peer. Never move a receive past a later one.
+        deferred: dict[
+            int, OrderedDict[tuple[int, _ComputationType, int | None], _Action]
+        ] = defaultdict(OrderedDict)
 
         for action in action_list:
             if action.computation_type in (RECV_F, RECV_B):
@@ -2557,19 +2670,15 @@ def _defer_recv_ops(
                     action.computation_type,
                     action.microbatch_index,
                 )
-                deferred[key] = action
+                deferred[_recv_peer_rank(action)][key] = action
                 continue
 
             if action.computation_type in (SEND_F, SEND_B):
                 peer = _send_peer_rank(action)
                 # Rank-parity rule: only flush RECVs when rank < peer
                 # (lower rank does RECV before SEND)
-                if rank < peer:
-                    to_flush = [
-                        k for k, v in deferred.items() if _recv_peer_rank(v) == peer
-                    ]
-                    for key in to_flush:
-                        new_actions.append(deferred.pop(key))
+                if rank < peer and peer in deferred:
+                    new_actions.extend(deferred.pop(peer).values())
 
             # Constraint 1: before a compute op, flush the RECV it consumes
             consumers = (
@@ -2578,19 +2687,27 @@ def _defer_recv_ops(
             for sub in consumers:
                 if sub.computation_type == FORWARD:
                     key = (sub.stage_index, RECV_F, sub.microbatch_index)
-                    if key in deferred:
-                        new_actions.append(deferred.pop(key))
                 elif sub.computation_type in (FULL_BACKWARD, BACKWARD_INPUT):
                     key = (sub.stage_index, RECV_B, sub.microbatch_index)
-                    if key in deferred:
-                        new_actions.append(deferred.pop(key))
+                else:
+                    continue
+                for pending in deferred.values():
+                    if key not in pending:
+                        continue
+                    while pending:
+                        recv_key, recv = pending.popitem(last=False)
+                        new_actions.append(recv)
+                        if recv_key == key:
+                            break
+                    break
 
             new_actions.append(action)
 
-        if deferred:
+        remaining = [r for queue in deferred.values() for r in queue.values()]
+        if remaining:
             raise AssertionError(
                 f"Malformed input schedule on rank {rank}: leftover RECV ops "
-                f"with no consumer found: {list(deferred.values())}. "
+                f"with no consumer found: {remaining}. "
                 "Every RECV must be consumed by a downstream compute op."
             )
 
@@ -3286,7 +3403,8 @@ class _PipelineScheduleRuntime(PipelineScheduleMulti):
     Instantiate this class directly and call :meth:`_load_csv`, or subclass it
     and construct the schedule IR in the subclass.
 
-    ``defer_pp_recv`` moves each receive next to its consuming compute action.
+    ``defer_pp_recv`` moves receives closer to their consumers while preserving
+    message order for each peer.
     ``max_active_stages`` controls FSDP parameter residency, while
     ``unshard_lookahead`` independently controls all-gather issue distance; see
     :func:`_resolve_unshard_lookahead` for its policies.
