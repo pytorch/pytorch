@@ -216,6 +216,7 @@ class StaticallyLaunchedTritonKernel:
         self.name = kernel.src.fn.__name__
         # pyrefly: ignore [missing-attribute]
         self.cubin_path = kernel._cubin_path
+        self._loaded_cubin_path: str | None = None
         self.cubin_filename = os.path.basename(self.cubin_path)
 
         # Used by torch.compile to filter constants in older triton versions
@@ -367,7 +368,9 @@ class StaticallyLaunchedTritonKernel:
         (self.module, self.function, self.n_regs, self.n_spills) = (
             self.C_impl._load_kernel(self.cubin_path, self.name, self.shared, device)
         )
-        # Don't need the cubin path anymore now that we've loaded
+        # Retain the loaded path for same-process recovery (e.g. precompile export
+        # after TRITON_CACHE_DIR changes), while clearing cubin_path and cubin_raw.
+        self._loaded_cubin_path = self.cubin_path
         self.cubin_path = None
         self.cubin_raw = None
 
@@ -518,7 +521,19 @@ class StaticallyLaunchedTritonKernel:
         # Cubin paths aren't consistent across processes, so we clear
         # and reload them.
         state["cubin_path"] = None
+        state["_loaded_cubin_path"] = None
         return state
+
+    def __copy__(self) -> "StaticallyLaunchedTritonKernel":
+        # Preserve filesystem paths for same-process copies (e.g. precompile
+        # export), while dropping loaded driver handles so GC of the copy cannot
+        # unload the live kernel's modules.
+        state = self.__getstate__()
+        state["cubin_path"] = getattr(self, "cubin_path", None)
+        state["_loaded_cubin_path"] = getattr(self, "_loaded_cubin_path", None)
+        copied = self.__class__.__new__(self.__class__)
+        copied.__dict__.update(state)
+        return copied
 
     def _expand_tma_args(self, args: tuple[object, ...]) -> tuple[object, ...]:
         """Fallback expansion of host-side TMA TensorDescriptor args into the
@@ -708,6 +723,7 @@ class StaticallyLaunchedXpuKernel(StaticallyLaunchedTritonKernel):
             self.cubin_path, self.name, self.shared, device
         )
         self.module = None
+        self._loaded_cubin_path = self.cubin_path
         self.cubin_path = None
         self.cubin_raw = None
 

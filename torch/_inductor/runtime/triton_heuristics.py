@@ -3922,6 +3922,14 @@ class StaticTritonCompileResult(CompileResult[_T]):
             if self.kernel.cubin_raw is not None:
                 # We saved the raw cubin, so write it to he appropriate location
                 self.kernel.reload_cubin_from_raw(cubin_location)
+            elif (
+                fallback_path := (
+                    getattr(self.kernel, "cubin_path", None)
+                    or getattr(self.kernel, "_loaded_cubin_path", None)
+                )
+            ) is not None and os.path.exists(fallback_path):
+                self.kernel.cubin_path = fallback_path
+                return
             else:
                 raise RuntimeError(
                     "Cubin file saved by TritonBundler not found at %s", cubin_location
