@@ -5722,6 +5722,10 @@ class NativeCachingAllocator : public CUDAAllocator {
   ShareableHandle getShareIpcHandle(void* ptr) override {
     Block* block = get_allocated_block(ptr);
     if (!block) {
+      TORCH_CHECK(
+          isEnabled(),
+          "Cannot share this CUDA tensor between processes because memory caching is disabled. "
+          "Enable CUDA memory caching before allocating the tensor.");
       TORCH_CHECK(false, "invalid device pointer: ", ptr);
     }
     return device_allocator[block->device]->shareIpcHandle(block);
