@@ -2415,6 +2415,27 @@ def forward(self, primals_1, primals_2):
         # by the time it becomes a graph input. Good to test both cases.
         self.verify_aot_autograd(f, inp, test_mutation=True)
 
+    def test_input_mutation_requires_grad_detach_view_of_leaf(self):
+        # Like test_input_mutation_requires_grad_detach, but the graph input
+        # is a view of a leaf that requires grad. Autograd refuses an in-place
+        # copy_() on such a view, so the hidden mutation has to be written
+        # back through a detached alias too.
+        def f(a):
+            a.detach().add_(1)
+            return a * 2
+
+        def inp_slice():
+            base = torch.arange(6.0, requires_grad=True)
+            return [base], [base[1:4]]
+
+        def inp_view_of_view():
+            base = torch.arange(12.0, requires_grad=True)
+            return [base], [base.view(3, 4)[1]]
+
+        for inp in (inp_slice, inp_view_of_view):
+            with self.subTest(inp=inp.__name__):
+                self.verify_aot_autograd(f, inp, test_mutation=True)
+
     def test_input_mutation_hidden_from_autograd_aliasing(self):
         def f(a):
             a_alias = a.view(-1)
