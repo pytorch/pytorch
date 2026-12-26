@@ -2216,6 +2216,47 @@ class GraphModule(torch.nn.Module):
                 f"foreach kernel must run on the side stream, got: {ctx}",
             )
 
+    @unittest.skipUnless(TEST_CUDA, "requires CUDA")
+    @xfailIfNoAcceleratorTriton
+    def test_custom_autograd_function_side_stream_backward(self):
+        s1 = device_module.Stream()
+
+        class ScaleFn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.save_for_backward(x)
+                return x * 2.0 + 1.0
+
+            @staticmethod
+            def backward(ctx, g):
+                (x,) = ctx.saved_tensors
+                return g * 2.0 + x * 0.0
+
+        def fn(x):
+            ev = device_module.Event()
+            ev.record()
+            with device_module.stream(s1):
+                s1.wait_event(ev)
+                b = ScaleFn.apply(x + 1.0)
+                ev2 = device_module.Event()
+                ev2.record()
+            a = torch.sin(x)
+            device_module.current_stream().wait_event(ev2)
+            return (a + b).sum()
+
+        x0 = torch.randn(32, 32, device=GPU_TYPE)
+        x_eager = x0.clone().requires_grad_(True)
+        out_eager = fn(x_eager)
+        out_eager.backward()
+
+        for backend in ("aot_eager", "inductor"):
+            torch._dynamo.reset()
+            x_comp = x0.clone().requires_grad_(True)
+            out_comp = torch.compile(fn, backend=backend)(x_comp)
+            out_comp.backward()
+            torch.testing.assert_close(out_comp, out_eager, atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(x_comp.grad, x_eager.grad, atol=1e-4, rtol=1e-4)
+
 
 @unittest.skipUnless(TEST_CUDA, "requires CUDA")
 @xfailIfNoAcceleratorTriton

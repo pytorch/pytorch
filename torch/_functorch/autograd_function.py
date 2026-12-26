@@ -876,6 +876,29 @@ class AutogradFunctionApply(HigherOrderOperator):
 
                 if saved_values is None:
                     raise AssertionError("saved_values must not be None")
+
+                import contextlib
+                from torch.fx import traceback as fx_traceback
+
+                # fx_traceback.set_current_meta replaces current_meta with each
+                # subgraph node's meta, which would drop AOTAutograd's outer
+                # partitioner_tag ("is_backward") needed by downstream passes
+                # such as compiled streams sync_deallocations.
+                outer_partitioner_tag = fx_traceback.get_current_meta().get(
+                    "partitioner_tag"
+                )
+                if outer_partitioner_tag is not None:
+
+                    class _BackwardInterpreter(torch.fx.Interpreter):
+                        @contextlib.contextmanager
+                        def _set_current_node(self, node: torch.fx.Node):
+                            with super()._set_current_node(node):
+                                fx_traceback.get_current_meta().setdefault(
+                                    "partitioner_tag", outer_partitioner_tag
+                                )
+                                yield
+
+                    return _BackwardInterpreter(bwd).run(*grad, *saved_values)
                 return torch.fx.Interpreter(bwd).run(*grad, *saved_values)
 
         return ApplyTemplate.apply(*fwd_args)
