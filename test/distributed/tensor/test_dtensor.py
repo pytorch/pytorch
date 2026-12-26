@@ -16,6 +16,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed._functional_collectives import AsyncCollectiveTensor
+from torch.distributed._local_tensor import maybe_disable_local_tensor_mode
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import (
     DeviceMesh,
@@ -42,7 +43,9 @@ from torch.distributed.tensor.parallel import (
 )
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.testing import make_tensor
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_FBCODE,
     parametrize,
@@ -66,6 +69,11 @@ from torch.testing._internal.distributed.fake_pg import FakeStore
 c10d_functional = torch.ops.c10d_functional
 
 
+def _build_mesh(device, world_size):
+    with maybe_disable_local_tensor_mode():
+        return init_device_mesh(torch.device(device).type, (world_size,))
+
+
 class DummyMLP(torch.nn.Module):
     def __init__(self, device):
         super().__init__()
@@ -84,16 +92,26 @@ class DummyMLP(torch.nn.Module):
             self.net2.bias.fill_(1.2)
 
 
-class DTensorTest(DTensorContinuousTestBase):
+class _DTensorTestBase(DTensorContinuousTestBase):
     world_size = NUM_DEVICES
 
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type != "cpu" and torch.accelerator.device_count() < cls.world_size:
+            raise unittest.SkipTest(f"Requires {cls.world_size} accelerators")
+        return cls.world_size
+
+
+class DTensorTest(_DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @with_comms
-    def test_custom_op_handler_fallthrough(self):
+    def test_custom_op_handler_fallthrough(self, device):
         # A custom op handler that returns NotImplemented has its op dispatched as if
         # it had no handler, while any other result is returned as is. This one
         # re-dispatches the call once and declines the nested call, as handlers that
         # rewrite some calls do.
-        mesh = self.build_device_mesh()
+        mesh = _build_mesh(device, self.world_size)
         x = distribute_tensor(
             torch.randn(8, 4, device=self.device_type), mesh, [Shard(0)]
         )
@@ -116,8 +134,8 @@ class DTensorTest(DTensorContinuousTestBase):
         self.assertEqual(out.full_tensor(), torch.sin(x.full_tensor()))
 
     @with_comms
-    def test_dtensor_constructor(self):
-        device_mesh = self.build_device_mesh()
+    def test_dtensor_constructor(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
         placements = [Shard(0)]
         local_tensor = torch.randn(3, 3, requires_grad=True)
 
@@ -146,8 +164,8 @@ class DTensorTest(DTensorContinuousTestBase):
             )
 
     @with_comms
-    def test_meta_dtensor(self):
-        device_mesh = self.build_device_mesh()
+    def test_meta_dtensor(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
         dist_specs = [[Shard(0)], [Replicate()]]
         meta_tensor = torch.randn(1024, 2048, device="meta")
         for dist_spec in dist_specs:
@@ -169,9 +187,9 @@ class DTensorTest(DTensorContinuousTestBase):
             self.assertEqual(meta_dtensor.to_local(), value_tensor)
 
     @with_comms
-    def test_modules_w_meta_dtensor(self):
+    def test_modules_w_meta_dtensor(self, device):
         model = DummyMLP("meta")
-        device_mesh = self.build_device_mesh()
+        device_mesh = _build_mesh(device, self.world_size)
         parallelize_plan = {
             "net1": ColwiseParallel(),
             "net2": RowwiseParallel(),
@@ -204,8 +222,8 @@ class DTensorTest(DTensorContinuousTestBase):
         self.assertEqual(model_tp(inp), model_regular_tp(inp))
 
     @with_comms
-    def test_dtensor_stride(self):
-        device_mesh = self.build_device_mesh()
+    def test_dtensor_stride(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
         shard0_spec = [Shard(0)]
         local_tensor = torch.randn(4, 8)
         dist_tensor = DTensor.from_local(local_tensor, device_mesh, shard0_spec)
@@ -227,8 +245,8 @@ class DTensorTest(DTensorContinuousTestBase):
         self.assertEqual(dist_tensor.stride(), global_stride)
 
     @with_comms
-    def test_from_local(self):
-        device_mesh = self.build_device_mesh()
+    def test_from_local(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
         shard_spec = [Shard(0)]
         local_tensor = torch.randn(3, 3)
         sharded_tensor = DTensor.from_local(local_tensor, device_mesh, shard_spec)
@@ -274,7 +292,7 @@ class DTensorTest(DTensorContinuousTestBase):
             DTensor.from_local(dtensor, device_mesh, shard_spec)
 
     @with_comms
-    def test_from_local_backward(self):
+    def test_from_local_backward(self, device):
         """Test that from_local backward gives the correct gradient placements.
 
         Verifies the gradient placements meet the following guarantees:
@@ -284,7 +302,7 @@ class DTensorTest(DTensorContinuousTestBase):
         - Partial(fwd) - Partial(grad_output) - Replicate(grad_input)
         - Partial(fwd) - Replicate(grad_output) - Replicate(grad_input)
         """
-        device_mesh = self.build_device_mesh()
+        device_mesh = _build_mesh(device, self.world_size)
         comm_mode = CommDebugMode()
 
         # Test 1: Shard(fwd) - Shard(grad_output) - Shard(grad_input): no redistribution needed in backward
@@ -386,7 +404,7 @@ class DTensorTest(DTensorContinuousTestBase):
         self.assertEqual(comm_mode.get_total_counts(), 0)
 
     @with_comms
-    def test_from_local_grad_placements(self):
+    def test_from_local_grad_placements(self, device):
         """Test that from_local with explicit grad_placements overrides the default
         gradient placement normalization in backward.
 
@@ -394,7 +412,7 @@ class DTensorTest(DTensorContinuousTestBase):
         - grad_placements=(Partial(),) with Replicate forward keeps gradient as Partial (no all-reduce)
         - grad_placements=None (default) preserves existing behavior
         """
-        device_mesh = self.build_device_mesh()
+        device_mesh = _build_mesh(device, self.world_size)
 
         # Test 1: Replicate(fwd) with grad_placements=(Partial(),)
         # Default behavior would all-reduce Partial grad to Replicate, but
@@ -442,8 +460,8 @@ class DTensorTest(DTensorContinuousTestBase):
         self.assertEqual(comm_mode.get_comm_counts()[c10d_functional.all_reduce], 1)
 
     @with_comms
-    def test_from_local_uneven_sharding(self):
-        device_mesh = self.build_device_mesh()
+    def test_from_local_uneven_sharding(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
 
         uneven_dim0_size = self.world_size + 1
         global_tensor = torch.randn(uneven_dim0_size, 2)
@@ -467,8 +485,8 @@ class DTensorTest(DTensorContinuousTestBase):
         self.assertEqual(dtensor.stride(), global_tensor.stride())
 
     @with_comms
-    def test_from_local_uneven_sharding_raise_error(self):
-        device_mesh = self.build_device_mesh()
+    def test_from_local_uneven_sharding_raise_error(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
 
         uneven_dim0_size = self.world_size + 1
         global_tensor = torch.randn(uneven_dim0_size, 2)
@@ -501,16 +519,16 @@ class DTensorTest(DTensorContinuousTestBase):
             )
 
     @with_comms
-    def test_from_local_negative_dim(self):
-        device_mesh = self.build_device_mesh()
+    def test_from_local_negative_dim(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
         placements = [Shard(-1)]
         local_tensor = torch.randn(3, 3)
         sharded_tensor = DTensor.from_local(local_tensor, device_mesh, placements)
         self.assertEqual(sharded_tensor.placements[0].dim, 1)
 
     @with_comms
-    def test_to_local(self):
-        device_mesh = self.build_device_mesh()
+    def test_to_local(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
         placements = (Shard(0),)
         local_tensor_with_grad = torch.randn(
             3, 3, device=self.device_type, requires_grad=True
@@ -572,12 +590,12 @@ class DTensorTest(DTensorContinuousTestBase):
                 )
 
     @with_comms
-    def test_to_local_preserves_parameter(self):
+    def test_to_local_preserves_parameter(self, device):
         # Regression test for https://github.com/pytorch/pytorch/issues/166156:
         # nn.Parameter wrapping a DTensor must remain isinstance(nn.Parameter)
         # after calling .to_local() (both with and without grad enabled), and
         # autograd must continue to flow back into the DTensor parameter.
-        device_mesh = self.build_device_mesh()
+        device_mesh = _build_mesh(device, self.world_size)
         global_tensor = torch.randn(4 * self.world_size, 3, requires_grad=True)
         dtensor_param = nn.Parameter(
             distribute_tensor(global_tensor, device_mesh, [Shard(0)])
@@ -606,8 +624,8 @@ class DTensorTest(DTensorContinuousTestBase):
         self.assertFalse(isinstance(plain.to_local(), nn.Parameter))
 
     @with_comms
-    def test_to_local_grad_hint(self):
-        device_mesh = self.build_device_mesh()
+    def test_to_local_grad_hint(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
         placements = (Shard(0),)
         global_tensor = torch.ones(8, 3, requires_grad=True)
 
@@ -631,8 +649,8 @@ class DTensorTest(DTensorContinuousTestBase):
         self.assertEqual(replica_grad, global_tensor * self.world_size)
 
     @with_comms
-    def test_full_tensor_sync(self):
-        device_mesh = self.build_device_mesh()
+    def test_full_tensor_sync(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
         placements = (Shard(0),)
         global_tensor = torch.ones(8, 3, requires_grad=True)
 
@@ -642,8 +660,8 @@ class DTensorTest(DTensorContinuousTestBase):
         self.assertEqual(full_out, global_tensor)
 
     @with_comms
-    def test_full_tensor_grad_hint(self):
-        device_mesh = self.build_device_mesh()
+    def test_full_tensor_grad_hint(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
         placements = (Shard(0),)
         global_tensor = torch.ones(8, 3, requires_grad=True)
 
@@ -655,13 +673,13 @@ class DTensorTest(DTensorContinuousTestBase):
         self.assertEqual(replica_grad, global_tensor * self.world_size)
 
     @with_comms
-    def test_to_local_from_local_backward(self):
+    def test_to_local_from_local_backward(self, device):
         """
         Test that to_local() followed by from_local() with Partial placement
         produces correct gradients. This validates the gradient placement mapping:
         Partial forward → Replicate gradient (see DTensor.from_local docstring).
         """
-        device_mesh = self.build_device_mesh()
+        device_mesh = _build_mesh(device, self.world_size)
 
         # Create a sharded tensor [1., 2., ...] across ranks
         # rank 0 gets [1.], rank 1 gets [2.], etc.
@@ -693,8 +711,8 @@ class DTensorTest(DTensorContinuousTestBase):
         self.assertEqual(actual_grad, expected_grad)
 
     @with_comms
-    def test_dtensor_new_empty_strided(self):
-        device_mesh = self.build_device_mesh()
+    def test_dtensor_new_empty_strided(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
         local_tensor = torch.randn(8, 8, requires_grad=True, device=self.device_type)
         my_dtensor = distribute_tensor(local_tensor, device_mesh, [Shard(0)])
         new_strided_dtensor = my_dtensor.new_empty_strided(
@@ -718,11 +736,11 @@ class DTensorTest(DTensorContinuousTestBase):
         )
 
     @with_comms
-    def test_dtensor_async_output(self):
+    def test_dtensor_async_output(self, device):
         # Tests that if the output of some dtensor operations  isn't used in any compute,
         # the output should be an AsyncCollectiveTensor (representing the fact that
         # we haven't synced the collective yet).
-        mesh = self.build_device_mesh()
+        mesh = _build_mesh(device, self.world_size)
 
         def fn(dt):
             dt_out_redistribute = dt.redistribute(mesh, [Replicate()], async_op=True)
@@ -760,9 +778,9 @@ class DTensorTest(DTensorContinuousTestBase):
         self.assertEqual(sync_out.to_local(), x)
 
     @with_comms
-    def test_from_local_then_to_local(self):
+    def test_from_local_then_to_local(self, device):
         # this test ensure end to end from torch.Tensor -> dist tensor -> torch.Tensor works
-        device_mesh = self.build_device_mesh()
+        device_mesh = _build_mesh(device, self.world_size)
         placements = [Shard(0)]
 
         # step 1. construct from construct local tensor
@@ -793,8 +811,8 @@ class DTensorTest(DTensorContinuousTestBase):
         self.assertEqual(local_tensor_with_grad.grad, expected_grad)
 
     @with_comms
-    def test_dtensor_spec_read_only_after_set(self):
-        device_mesh = self.build_device_mesh()
+    def test_dtensor_spec_read_only_after_set(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
         placements = [Shard(0)]
         local_tensor = torch.randn(3, 3)
         sharded_tensor = DTensor.from_local(local_tensor, device_mesh, placements)
@@ -805,8 +823,8 @@ class DTensorTest(DTensorContinuousTestBase):
         self.assertNotEqual(sharded_tensor.placements, placements)
 
     @with_comms
-    def test_dtensor_spec_hash(self):
-        device_mesh = self.build_device_mesh()
+    def test_dtensor_spec_hash(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
         placements = [Shard(0)]
         local_tensor = torch.randn(3, 3)
         local_tensor2 = torch.randn(3, 3)
@@ -825,18 +843,18 @@ class DTensorTest(DTensorContinuousTestBase):
         self.assertNotEqual(hash(sharded_tensor._spec), hash(replica_tensor._spec))
 
     @with_comms
-    def test_dtensor_properties(self):
-        device_mesh = self.build_device_mesh()
+    def test_dtensor_properties(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
         placements = [Shard(0)]
         local_tensor = torch.randn(3, 3)
         sharded_tensor = DTensor.from_local(local_tensor, device_mesh, placements)
         self.assertEqual(sharded_tensor.device.type, self.device_type)
 
     @with_comms
-    def test_dtensor_save_load(self):
+    def test_dtensor_save_load(self, device):
         import io
 
-        device_mesh = self.build_device_mesh()
+        device_mesh = _build_mesh(device, self.world_size)
         placements = [Shard(0)]
         local_tensor = torch.randn(3, 3)
         sharded_tensor = DTensor.from_local(local_tensor, device_mesh, placements)
@@ -855,9 +873,9 @@ class DTensorTest(DTensorContinuousTestBase):
         IS_FBCODE,
         "subprocess import torch fails with ModuleNotFoundError: No module named 'torch' in fbcode",
     )
-    def test_dtensor_save_load_import(self):
+    def test_dtensor_save_load_import(self, device):
         for should_import in [True, False]:
-            device_mesh = self.build_device_mesh()
+            device_mesh = _build_mesh(device, self.world_size)
             placements = [Shard(0)]
             local_tensor = torch.randn(3, 3)
             sharded_tensor = DTensor.from_local(local_tensor, device_mesh, placements)
@@ -880,9 +898,9 @@ class DTensorTest(DTensorContinuousTestBase):
                 self._attempt_load_from_subprocess(filename, import_string, err_msg)
 
     @with_comms
-    def test_shard_tensor(self):
+    def test_shard_tensor(self, device):
         ws = self.world_size
-        device_mesh = self.build_device_mesh()
+        device_mesh = _build_mesh(device, self.world_size)
         full_tensor = torch.arange(ws * ws).reshape(ws, ws)
 
         # Shard by row
@@ -915,10 +933,10 @@ class DTensorTest(DTensorContinuousTestBase):
         self.assertEqual(full_tensor, torch.arange(ws * ws).reshape(ws, ws))
 
     @with_comms
-    def test_shard_tensor_2d(self):
+    def test_shard_tensor_2d(self, device):
         ws = self.world_size
         full_tensor = torch.arange(ws).reshape(2, ws // 2)
-        device_mesh = DeviceMesh(self.device_type, full_tensor)
+        device_mesh = DeviceMesh(torch.device(device).type, full_tensor)
 
         # Shard by row and column
         placements = [Shard(0), Shard(1)]
@@ -929,11 +947,11 @@ class DTensorTest(DTensorContinuousTestBase):
         self.assertEqual(local_tensor.item(), self.rank)
 
     @with_comms
-    def test_ops_zero_size_shards(self):
+    def test_ops_zero_size_shards(self, device):
         # Adding this test to ensure sharding works when tensor size < mesh size.
         # Tests pointwise & reduction with world size = 4, tensor dim size = 2,
         # ranks 2 & 3 have empty local shards.
-        mesh = self.build_device_mesh()
+        mesh = _build_mesh(device, self.world_size)
 
         full_tensor = torch.randn(2, 8, device=self.device_type)
         dt = distribute_tensor(full_tensor, mesh, [Shard(0)])
@@ -966,8 +984,8 @@ class DTensorTest(DTensorContinuousTestBase):
         self.assertEqual(out_t.full_tensor(), dt.full_tensor().T)
 
     @with_comms
-    def test_autograd_function_without_materialize_grads(self):
-        device_mesh = self.build_device_mesh()
+    def test_autograd_function_without_materialize_grads(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
 
         class MultiOutputFunc(torch.autograd.Function):
             @staticmethod
@@ -992,8 +1010,8 @@ class DTensorTest(DTensorContinuousTestBase):
         loss.backward()
 
     @with_comms
-    def test_assert_equal_dtensor(self):
-        mesh = self.build_device_mesh()
+    def test_assert_equal_dtensor(self, device):
+        mesh = _build_mesh(device, self.world_size)
         local = torch.randn(4, 4, device=self.device_type)
 
         dt1 = DTensor.from_local(local.clone(), mesh, [Replicate()])
@@ -1050,8 +1068,8 @@ DTensorTestWithLocalTensor = create_local_tensor_test_class(
 )
 
 
-class DTensorSubclassTest(DTensorContinuousTestBase):
-    world_size = NUM_DEVICES
+class DTensorSubclassTest(_DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
     def _make_dtensor(self, cls, mesh):
         base = DTensor.from_local(
@@ -1060,9 +1078,9 @@ class DTensorSubclassTest(DTensorContinuousTestBase):
         return cls(base._local_tensor, base._spec, requires_grad=False)
 
     @with_comms
-    def test_subclass_custom_dispatch(self):
+    def test_subclass_custom_dispatch(self, device):
         """Subclass handles the entire dispatch, never calling DTensor dispatch."""
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         called = False
 
         class MyDTensor(DTensor):
@@ -1081,9 +1099,9 @@ class DTensorSubclassTest(DTensorContinuousTestBase):
         self.assertTrue(called, "MyDTensor.__torch_dispatch__ was not called")
 
     @with_comms
-    def test_subclass_no_override(self):
+    def test_subclass_no_override(self, device):
         """Subclass without __torch_dispatch__ override uses C++ fast path."""
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
 
         class MyDTensor(DTensor):
             pass
@@ -1093,9 +1111,9 @@ class DTensorSubclassTest(DTensorContinuousTestBase):
         self.assertIsInstance(result, DTensor)
 
     @with_comms
-    def test_subclass_conditional_dispatch(self):
+    def test_subclass_conditional_dispatch(self, device):
         """Subclass handles some ops itself, delegates others to DTensor."""
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         custom_ops: list[torch._ops.OpOverload] = []
 
         class MyDTensor(DTensor):
@@ -1932,6 +1950,8 @@ TestDTensorSpecWithLocalTensor = create_local_tensor_test_class(
 class TestMixedPartialTypes(TestCase):
     """Test that mixed Partial reduce types are rejected by all DTensor APIs."""
 
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         dist.init_process_group(backend="fake", rank=0, world_size=8, store=FakeStore())
@@ -1987,6 +2007,8 @@ class TestMixedPartialTypes(TestCase):
 
 
 class DTensorStorageOffsetTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         dist.init_process_group(backend="fake", rank=0, world_size=1, store=FakeStore())
@@ -2030,6 +2052,9 @@ class DTensorStorageOffsetTest(TestCase):
 
 
 instantiate_parametrized_tests(DTensorStorageOffsetTest)
+instantiate_device_type_tests(DTensorTest, globals(), allow_xpu=True)
+instantiate_device_type_tests(DTensorTestWithLocalTensor, globals(), allow_xpu=True)
+instantiate_device_type_tests(DTensorSubclassTest, globals(), allow_xpu=True)
 
 
 if __name__ == "__main__":
