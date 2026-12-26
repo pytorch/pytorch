@@ -126,10 +126,10 @@ Whether a value is static or dynamic depends on its type:
     a [dynamic shape](https://pytorch.org/docs/main/export.html#expressing-dynamism)
     for it.
 
-- For Python *standard containers* (`list`, `tuple`, `dict`, `namedtuple`):
+- For Python *standard containers* (`list`, `tuple`, `dict`, `namedtuple`, and the Python 3.15 builtin `frozendict`):
 
   - The structure (i.e., length for `list` and `tuple` values, and key
-    sequence for `dict` and `namedtuple` values) is static.
+    sequence for `dict`, `frozendict`, and `namedtuple` values) is static.
   - The contained elements have these rules applied to them recursively
     (basically the
     [PyTree](https://jax.readthedocs.io/en/latest/pytrees.html) scheme)
@@ -153,7 +153,14 @@ By default, the types of inputs you can use for your program are:
 
 - Tensor
 - Python primitives (`int`, `float`, `bool`, `str`, `None`)
-- Python standard containers (`list`, `tuple`, `dict`, `namedtuple`)
+- Python standard containers (`list`, `tuple`, `dict`, `namedtuple`, and `frozendict` on Python 3.15 and later)
+
+PyTree flattens a builtin `frozendict` in insertion order and reconstructs it
+as a `frozendict`. You can use a plain `dict` with the same keys in
+`dynamic_shapes`. For example, for one positional input `frozendict(x=tensor)`,
+use `dynamic_shapes=({"x": {0: batch}},)` to make the leading dimension
+dynamic, where `batch = torch.export.Dim("batch")`. Register `frozendict`
+subclasses separately to treat them as containers.
 
 ### Custom Input Types (PyTree)
 
