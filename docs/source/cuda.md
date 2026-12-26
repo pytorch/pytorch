@@ -603,6 +603,128 @@ both are needed. Use the allocator only on its owning device, and keep contexts,
 pools, and tensors alive until their GPU work completes. The allocator API docs
 cover ownership and cleanup behavior.
 
+### Automatic localization of modules
+
+```{warning}
+`torch.cuda.localize` is experimental. It currently only localizes
+`torch.nn.Linear` layers, supports exactly two locality domains, and supports
+inference only. Whether it speeds up a model depends on the workload (see
+Limitations below). Training with localization enabled is unsupported.
+```
+
+`torch.cuda.localize` applies the primitives above to a network. By default it
+replaces the parameters of every supported layer (`torch.nn.Linear` by default)
+with tensors split across the device's locality domains. Each forward call then
+runs once per domain on that domain's green-context stream, reading weights from
+that domain's memory.
+
+Data and compute placement must agree for this to help. A kernel running on one
+domain's SMs that reads memory from another domain still succeeds, but every such
+read crosses domains and is slower. Localization is analogous to NUMA (non-uniform
+memory access).
+
+```python
+import torch
+
+mod = torch.nn.Linear(256, 256, device="cuda").eval()
+x = torch.randn(8, 256, device="cuda")
+
+with torch.inference_mode():
+    mod = torch.cuda.localize(mod)
+    compiled_mod = torch.compile(mod, mode="reduce-overhead")
+    out = compiled_mod(x)
+```
+
+Localization and subsequent forward calls must run inside
+`torch.inference_mode()`, and `TORCH_CUBLAS_WORKSPACE_CACHE` must not be set to
+`1`. See {func}`torch.cuda.localize` for the full list of restrictions, including
+that localized parameters are read-only.
+Compiling the localized module with `mode="reduce-overhead"`, as shown above, is
+strongly recommended.
+
+#### How it works
+
+`torch.cuda.localize` walks the module tree for module types registered as
+localizable (`torch.nn.Linear` by default). For each match, it swaps the
+parameters named by the registered op's localized argument positions (`weight`
+and `bias` for a linear) with a `torch.Tensor` subclass. That subclass turns every
+localizable op into a fork/join:
+
+1. The weights are pre-split into per-domain allocations.
+2. The op runs once per domain on a green-context stream.
+3. The outputs are concatenated into a single non-localized tensor, so downstream
+   ops are unaffected.
+
+The internal `_register_localizable_op` helper can register custom operations
+before calling `torch.cuda.localize`; it is not a public API. Registering a
+`module_type` alongside the op lets `torch.cuda.localize` rewrite that module's
+parameters when it walks a model, the same way it handles `torch.nn.Linear`.
+
+#### Limitations
+
+**CUDA graphs are necessary to reduce overhead.** For every localizable op,
+localization does additional work:
+
+* An event is enqueued in the caller stream.
+* Two green streams each wait on that caller event.
+* Two kernel launches run instead of one.
+* Each green stream records an event on itself.
+* The caller stream waits on both green events.
+* A concatenate operation produces a non-localized tensor.
+* The green streams wait for the caller to finish consuming their outputs before
+  reusing the branch buffers.
+
+This adds latency per localizable op and can dominate performance for small ops.
+`torch.cuda.localize` itself is also slower than a plain weight copy, because it
+reallocates weights through the localized allocator.
+
+CUDA graphs reduce CPU launch overhead by replaying the captured work.
+Inductor can capture localized modules when CUDA Graph Trees are enabled,
+for example with `torch.compile(..., mode="reduce-overhead")`. With
+`backend="cudagraphs"`, localized modules run without CUDA graphs.
+
+**Reading localized parameters.** Using a localized parameter in operations
+other than `F.linear` can cause a graph break in `torch.compile`, even if the
+parameter is not shared across modules. Examples include embedding lookups,
+`weight.sum()`, and `x @ weight.t()`. With `fullgraph=True`, a graph break
+causes compilation to fail.
+
+**No cost model.** Localization can speed up some layers and slow down others.
+Use `filter_fn` to select layers by module or fully qualified name. For example,
+`torch.cuda.localize(model, filter_fn=lambda mod, fqn: fqn != "lm_head")`
+skips the top-level `lm_head` layer. Layers that share a parameter must agree
+on whether to localize it when both are candidates for localization.
+
+**Numerics change.** For linear operations, localization splits output channels.
+Each branch computes complete output elements, and concatenation joins them
+without additional arithmetic. Different GEMM shapes and execution resources can
+change kernel selection and floating-point rounding, so results may differ
+numerically.
+
+**Single-threaded use.** Call `torch.cuda.localize` and run all localized
+models on the same host thread, even across CUDA devices. The first call
+binds localization to that thread for the lifetime of the process, even
+if all parameters are skipped or parameter validation fails. Calls from
+other threads raise a `RuntimeError`.
+
+All localized modules on a device share one CUDA stream per
+locality domain. Work from different caller streams can queue behind earlier
+work on the same domain stream.
+
+Each call to `torch.cuda.localize` creates separate weight and temporary
+memory pools per device for the parameters it localizes. Those parameters
+and their detached aliases keep the pools alive.
+
+```{eval-rst}
+.. currentmodule:: torch.cuda
+
+.. autosummary::
+    :toctree: generated
+    :nosignatures:
+
+    localize
+```
+
 ```{eval-rst}
 .. currentmodule:: torch.cuda.green_contexts
 ```

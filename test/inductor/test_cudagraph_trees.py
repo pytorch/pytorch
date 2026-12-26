@@ -8,6 +8,7 @@ import itertools
 import os
 import re
 import sys
+import threading
 import unittest
 import warnings
 import weakref
@@ -45,6 +46,7 @@ from torch._inductor.utils import (
     run_and_get_code,
 )
 from torch._ops import OpOverload
+from torch.cuda.memory import _LocalizationMemPool
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.immutable_collections import immutable_dict
 from torch.nn.attention import sdpa_kernel, SDPBackend
@@ -518,6 +520,328 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         def num_checkpoints(self):
             return self.get_manager().debug_checkpointing_counter
+
+        @staticmethod
+        def _cudagraph_asserts(enabled):
+            return config.patch(
+                {
+                    "triton.slow_path_cudagraph_asserts": enabled,
+                    "triton.fast_path_cudagraph_asserts": enabled,
+                }
+            )
+
+        @staticmethod
+        def _add_one_in_pool(pool, x):
+            with torch.cuda.use_mem_pool(pool):
+                return x + 1
+
+        @onlyCUDA
+        @parametrize("asserts", (False, True))
+        @parametrize("return_pool_tensor", (False, True))
+        def test_managed_mempool(self, asserts, return_pool_tensor):
+            # Allocating from a managed pool inside a captured region, including
+            # a cudagraph output that lives in the pool, keeps cudagraphs enabled.
+            def fn(pool, x):
+                with torch.cuda.use_mem_pool(pool):
+                    y = x + 1
+                return y if return_pool_tensor else y + 1
+
+            pool = _LocalizationMemPool()
+            with self._cudagraph_asserts(asserts):
+                opt = torch.compile(fn, mode="reduce-overhead", fullgraph=True)
+                with mock.patch(
+                    "torch._inductor.cudagraph_trees.gc", wraps=gc
+                ) as graph_gc:
+                    for i in range(3):
+                        torch.compiler.cudagraph_mark_step_begin()
+                        x = torch.full((16,), float(i), device="cuda")
+                        expected = x + 1 if return_pool_tensor else x + 2
+                        self.assertEqual(opt(pool, x), expected)
+                # Checking an output in the managed pool takes the GC slow path.
+                if asserts:
+                    self.assertEqual(graph_gc.collect.called, return_pool_tensor)
+            self.assertIs(
+                self.get_manager().external_pools[None],
+                pool.cudagraph_pool,
+            )
+
+        @onlyCUDA
+        def test_managed_mempool_untracked_allocation(self):
+            from torch._inductor.cudagraph_trees import (
+                check_memory_pool,
+                StorageWeakRefWrapper,
+            )
+
+            private, empty, external = (torch.cuda.MemPool() for _ in range(3))
+            with torch.cuda.use_mem_pool(private):
+                output = torch.ones(32, device="cuda")
+            tracked = [StorageWeakRefWrapper(output.untyped_storage())]
+            pools = [private.id, empty.id, external.id]
+            check_memory_pool(self.device_idx, pools, tracked)
+
+            with torch.cuda.use_mem_pool(external):
+                extra = torch.ones(32, device="cuda")
+            with self.assertRaisesRegex(RuntimeError, "not tracked as outputs"):
+                check_memory_pool(self.device_idx, pools, tracked)
+
+            tracked.append(StorageWeakRefWrapper(extra.untyped_storage()))
+            check_memory_pool(self.device_idx, pools, tracked)
+
+        @onlyCUDA
+        @parametrize("asserts", (False, True))
+        def test_managed_mempool_checkpoint(self, asserts):
+            # Allocations made in the pool outside cudagraph trees never land in its
+            # cudagraph_pool, so the checkpoint restores at tree branches neither
+            # free them nor report them as leaks.
+            pool = _LocalizationMemPool()
+            first = torch.compile(self._add_one_in_pool, mode="reduce-overhead")
+            branches = [
+                torch.compile(lambda y: y * 2, mode="reduce-overhead"),
+                torch.compile(lambda y: y - 1, mode="reduce-overhead"),
+            ]
+            x = torch.ones(5, device="cuda")
+            persistent = []
+            with self._cudagraph_asserts(asserts):
+                for branch, expected in zip(branches, (4.0, 1.0)):
+                    with torch.cuda.use_mem_pool(pool):
+                        persistent.append(torch.ones(8, device="cuda"))
+                    for _ in range(3):
+                        torch.compiler.cudagraph_mark_step_begin()
+                        out = branch(first(pool, x))
+                        self.assertEqual(out, torch.full_like(x, expected))
+                self.assertGreater(self.num_checkpoints(), 0)
+            self.assertEqual(persistent, [torch.ones(8, device="cuda")] * 2)
+            segments = pool.cudagraph_pool.snapshot()
+            self.assertTrue(segments)
+            for t, s in itertools.product(persistent, segments):
+                offset = t.untyped_storage().data_ptr() - s["address"]
+                self.assertFalse(0 <= offset < s["total_size"])
+
+        @onlyCUDA
+        @parametrize("asserts", (False, True))
+        def test_managed_mempool_added_after_recording(self, asserts):
+            # A pool first seen after the tree has recorded nodes holds none of its
+            # blocks when the manager returns to those nodes.
+            pool = _LocalizationMemPool()
+            f = torch.compile(lambda x: x.sin(), mode="reduce-overhead")
+            g = torch.compile(self._add_one_in_pool, mode="reduce-overhead")
+            x = torch.randn(16, device="cuda")
+            with self._cudagraph_asserts(asserts):
+                for _ in range(3):
+                    torch.compiler.cudagraph_mark_step_begin()
+                    f(x)
+                manager = self.get_manager()
+                self.assertEqual(manager.external_pools, {})
+                apply = type(manager).apply_checkpoint_execution_state_in_allocator
+                baseline_restores = 0
+
+                def counting_apply(manager):
+                    nonlocal baseline_restores
+                    states = manager.current_node.checkpointed_caching_states
+                    restores_baseline = pool.cudagraph_pool.id not in states
+                    apply(manager)
+                    if restores_baseline:
+                        # No tensor on the path of a node recorded before g lives in
+                        # the pool, so returning to it must leave none of g's blocks.
+                        baseline_restores += 1
+                        segments = pool.cudagraph_pool.snapshot()
+                        blocks = [b["state"] for s in segments for b in s["blocks"]]
+                        self.assertNotIn("active_allocated", blocks)
+
+                with mock.patch.object(
+                    type(manager),
+                    "apply_checkpoint_execution_state_in_allocator",
+                    counting_apply,
+                ):
+                    for i in range(6):
+                        torch.compiler.cudagraph_mark_step_begin()
+                        if i % 2:
+                            a, b = f(x), g(pool, x)
+                        else:
+                            b, a = g(pool, x), f(x)
+                        self.assertEqual(a, x.sin())
+                        self.assertEqual(b, x + 1)
+            self.assertIn(pool.cudagraph_pool, manager.external_pools.values())
+            self.assertGreater(baseline_restores, 0)
+
+        @onlyCUDA
+        @parametrize("skip_warmup", (False, True))
+        def test_managed_mempool_replay_skips_binding(self, skip_warmup):
+            pool = _LocalizationMemPool()
+            x = torch.ones(16, device="cuda")
+            with config.patch({"triton.skip_cudagraph_warmup": skip_warmup}):
+                f = torch.compile(self._add_one_in_pool, mode="reduce-overhead")
+                for _ in range(2 if skip_warmup else 3):
+                    torch.compiler.cudagraph_mark_step_begin()
+                    self.assertEqual(f(pool, x), x + 1)
+                manager = self.get_manager()
+                self.assertEqual(manager.path_state, ExecutionState.EXECUTION)
+                self.assertIn(
+                    pool.cudagraph_pool.id, manager.current_node.managed_pools
+                )
+                with mock.patch.object(
+                    _LocalizationMemPool, "_bind_to_manager"
+                ) as bind:
+                    torch.compiler.cudagraph_mark_step_begin()
+                    self.assertEqual(f(pool, x + 1), x + 2)
+                    self.assertEqual(manager.path_state, ExecutionState.EXECUTION)
+                    bind.assert_not_called()
+
+        @onlyCUDA
+        def test_managed_mempool_shared_domain_live_output(self):
+            a, b = _LocalizationMemPool(), _LocalizationMemPool()
+            f = torch.compile(self._add_one_in_pool, mode="reduce-overhead")
+            x = torch.ones(16, device="cuda")
+            y = torch.zeros_like(x)
+            with self._cudagraph_asserts(True):
+                for _ in range(4):
+                    torch.compiler.cudagraph_mark_step_begin()
+                    first = f(a, x)
+                    second = f(b, y)
+                    self.assertEqual(first, x + 1)
+                    self.assertEqual(second, y + 1)
+                    del first, second
+            self.assertIs(a.cudagraph_pool, b.cudagraph_pool)
+            self.assertEqual(self.get_manager().path_state, ExecutionState.EXECUTION)
+            graph_pool = weakref.ref(a.cudagraph_pool)
+            torch._inductor.cudagraph_trees.reset_cudagraph_trees()
+            gc.collect()
+            self.assertIsNone(graph_pool())
+
+        @onlyCUDA
+        def test_managed_mempool_outlives_manager(self):
+            # A new manager first seeing a pool that still holds an output of a
+            # reset manager must not keep that block once the output dies.
+            pool = _LocalizationMemPool()
+            x = torch.ones(1024, device="cuda")
+            y = torch.compile(self._add_one_in_pool, mode="reduce-overhead")(pool, x)
+            torch._inductor.cudagraph_trees.reset_cudagraph_trees()
+            torch._dynamo.reset()
+
+            f = torch.compile(lambda t: t.sin(), mode="reduce-overhead")
+            g = torch.compile(self._add_one_in_pool, mode="reduce-overhead")
+            for _ in range(3):
+                torch.compiler.cudagraph_mark_step_begin()
+                f(x)
+            torch.compiler.cudagraph_mark_step_begin()
+            g(pool, x)
+            del y
+            for _ in range(3):
+                torch.compiler.cudagraph_mark_step_begin()
+                # Holding f's output records g under f's node, whose checkpoint
+                # predates the pool.
+                a = f(x)
+                self.assertEqual(g(pool, x), x + 1)
+            del a
+            segments = pool.cudagraph_pool.snapshot()
+            blocks = [b["state"] for s in segments for b in s["blocks"]]
+            self.assertNotIn("active_allocated", blocks)
+
+        @onlyCUDA
+        def test_managed_mempool_renewed_for_new_manager(self):
+            # An output of a reset manager that dies after a new manager checkpointed
+            # must not leave its block allocated when the checkpoint is restored.
+            pool = _LocalizationMemPool()
+            x = torch.ones(1024, device="cuda")
+            y = torch.compile(self._add_one_in_pool, mode="reduce-overhead")(pool, x)
+            old_pool = pool.cudagraph_pool
+            torch._inductor.cudagraph_trees.reset_cudagraph_trees()
+            torch._dynamo.reset()
+
+            g = torch.compile(self._add_one_in_pool, mode="reduce-overhead")
+            fns = [
+                torch.compile(lambda t: t.sin(), mode="reduce-overhead"),
+                torch.compile(lambda t: t.cos(), mode="reduce-overhead"),
+            ]
+            with self._cudagraph_asserts(True):
+                for i in range(8):
+                    torch.compiler.cudagraph_mark_step_begin()
+                    b = g(pool, x)
+                    if i == 1:
+                        self.assertEqual(y, x + 1)
+                        del y
+                    c = fns[i % 2](x)
+                    self.assertEqual(b, x + 1)
+                self.assertIsNot(pool.cudagraph_pool, old_pool)
+                del b, c
+                gc.collect()
+                for p in (old_pool, pool.cudagraph_pool):
+                    blocks = [b["state"] for s in p.snapshot() for b in s["blocks"]]
+                    self.assertNotIn("active_allocated", blocks)
+
+        @onlyCUDA
+        def test_managed_mempool_cudagraphs_backend(self):
+            # Only Inductor hands a graph's pools to cudagraph trees, so the
+            # cudagraphs backend runs a graph using a localization pool eagerly.
+            pool = _LocalizationMemPool()
+            x = torch.ones(16, device="cuda")
+            counters.clear()
+            opt = torch.compile(self._add_one_in_pool, backend="cudagraphs")
+            for _ in range(3):
+                self.assertEqual(opt(pool, x), x + 1)
+            self.assertEqual(counters["inductor"]["cudagraph_skips"], 1)
+            self.assertIsNone(self.get_manager())
+
+        @onlyCUDA
+        @config.patch({"fx_graph_cache": True, "force_disable_caches": False})
+        def test_managed_mempool_cache_hit(self):
+            # A cached graph is the same whatever the pool types, so whether
+            # cudagraphs can manage the pools is decided again on a cache hit.
+            x = torch.ones(16, device="cuda")
+            pools = (torch.cuda.MemPool(), _LocalizationMemPool(), torch.cuda.MemPool())
+            for i, pool in enumerate(pools):
+                torch._dynamo.reset()
+                counters.clear()
+                opt = torch.compile(self._add_one_in_pool, mode="reduce-overhead")
+                for _ in range(3):
+                    torch.compiler.cudagraph_mark_step_begin()
+                    self.assertEqual(opt(pool, x), x + 1)
+                managed = isinstance(pool, _LocalizationMemPool)
+                self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], int(i > 0))
+                self.assertEqual(
+                    counters["inductor"]["cudagraph_skips"], int(not managed)
+                )
+                manager = self.get_manager()
+                if managed:
+                    self.assertIsNotNone(manager)
+                    self.assertIn(pool.cudagraph_pool, manager.external_pools.values())
+                    self.assertEqual(manager.path_state, ExecutionState.EXECUTION)
+                else:
+                    self.assertIsNone(manager)
+
+        @onlyCUDA
+        def test_managed_mempool_single_thread(self):
+            # Only the manager whose graphs use a pool manages it, so another
+            # thread's tree is untouched, and that thread cannot use the pool.
+            pool = _LocalizationMemPool()
+            g = torch.compile(self._add_one_in_pool, mode="reduce-overhead")
+            x = torch.ones(16, device="cuda")
+            for _ in range(3):
+                torch.compiler.cudagraph_mark_step_begin()
+                self.assertEqual(g(pool, x), x + 1)
+
+            f = torch.compile(lambda t: t.cos(), mode="reduce-overhead")
+            other_pools, errors = [], []
+
+            def worker():
+                for _ in range(3):
+                    torch.compiler.cudagraph_mark_step_begin()
+                    f(x)
+                other_pools.append(dict(self.get_manager().external_pools))
+                try:
+                    g(pool, x)
+                except RuntimeError as e:
+                    errors.append(str(e))
+
+            thread = threading.Thread(target=worker)
+            thread.start()
+            thread.join()
+            self.assertEqual(other_pools, [{}])
+            self.assertEqual(len(errors), 1)
+            self.assertIn("from a single thread only", errors[0])
+            self.assertIn(
+                pool.cudagraph_pool, self.get_manager().external_pools.values()
+            )
 
         def test_run_simple(self, device):
             def foo(x):

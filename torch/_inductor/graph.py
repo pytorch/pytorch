@@ -632,6 +632,8 @@ class GraphLowering(torch.fx.Interpreter):
         # aot_inductor.cudagraphs rejects such graphs.
         self.input_as_strided_node: torch.fx.Node | None = None
         self.kernel_free_cudagraph: bool = False
+        # External object indices of the user MemPools the graph allocates from.
+        self.cudagraph_mempool_indices: OrderedSet[int] = OrderedSet()
         # How this compile is split into partitions, and what for. Without a
         # plan it follows config.graph_partition, which is patched off during
         # cpp_wrapper/fx_wrapper/AOT lowering (maybe_disable_graph_partition).
@@ -2125,13 +2127,11 @@ class GraphLowering(torch.fx.Interpreter):
             origins |= gather_origins(args, kwargs)
             self._realize_inputs_at_context_boundaries(n)
         node_mempool = self._get_node_mempool(n)
-        if node_mempool is not None and self.disable_cudagraphs_reason is None:
-            # User MemPool regions must route allocations to the explicit pool.
-            # CUDA graphs use a private capture pool, so capture would violate
-            # that routing and trip cudagraph memory-pool assertions.
-            self.disable_cudagraphs_reason = (
-                "user CUDA MemPool contexts are not compatible with CUDA graphs"
-            )
+        if node_mempool is not None:
+            # Capture allocates from the private pool, which breaks routing to an
+            # explicit user pool unless cudagraph trees manage that pool; see
+            # _get_mempool_cudagraph_fail_reason.
+            self.cudagraph_mempool_indices.add(node_mempool[0])
         # Populate fx_fqn_map for n itself if it has nn_module_stack.
         # Every FX node is processed by run_node exactly once, so iterating
         # over n (not the accumulated origins) gives us a complete map by the

@@ -199,6 +199,7 @@ class WrappedFunction:
     user_visible_output_idxs: frozenset[int] = dataclasses.field(
         default_factory=frozenset
     )
+    mempool_indices: Sequence[int] = ()
 
 
 def get_mutating_use_stack_trace_from_node(

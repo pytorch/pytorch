@@ -275,9 +275,47 @@ def prepare_cudagraph_post_compile(
         boxed_forward_device_index.set(compiled_graph.device_index())
 
 
+def _get_mempool_cudagraph_fail_reason(compiled_graph: CompiledFxGraph) -> str | None:
+    """Only cudagraph trees can manage the MemPools a graph allocates from, and only
+    localization pools. Decided on every post_compile rather than in lowering, as an
+    FX graph cache entry is the same whatever the types of its pools.
+    """
+    indices = compiled_graph.cudagraph_mempool_indices
+    if not indices:
+        return None
+    from torch._dynamo.graph_bytecode_inputs import (
+        get_external_object_by_index,
+        install_active_registry,
+    )
+    from torch.cuda.memory import _LocalizationMemPool
+
+    if config.triton.cudagraph_trees and config.cudagraph_policy is None:
+        install_active_registry()
+        try:
+            pools = [get_external_object_by_index(i) for i in indices]
+        except AssertionError:
+            # Not compiled within its trace, e.g. a lazily compiled backward.
+            pools = []
+        if pools and all(isinstance(p, _LocalizationMemPool) for p in pools):
+            # TODO: Remove the non-current device restriction once this is fixed:
+            # https://github.com/pytorch/pytorch/issues/209871
+            # Capture replaces only CURRENT_STREAM_INDEX. A non-current device's
+            # caller stream has a separate binding, leaving branch work uncaptured.
+            if compiled_graph.device_index() != torch.cuda.current_device():
+                return format_default_skip_message(
+                    "localization on a non-current CUDA device"
+                )
+            return None
+    return format_default_skip_message(
+        "user CUDA MemPool contexts are not compatible with CUDA graphs"
+    )
+
+
 def _get_runtime_cudagraph_fail_reason(
     compiled_graph: CompiledFxGraph,
 ) -> str | None:
+    if reason := _get_mempool_cudagraph_fail_reason(compiled_graph):
+        return reason
     if config.cudagraph_policy is not None:
         return None
 
@@ -378,6 +416,7 @@ def cudagraph_post_compile(
             mutated_input_idxs=tuple(compiled_graph.mutated_input_idxs),
             kernel_free_cudagraph=compiled_graph.kernel_free_cudagraph,
             user_visible_output_idxs=tuple(user_visible_output_idxs),
+            mempool_indices=compiled_graph.cudagraph_mempool_indices,
         )
 
         policy = config.cudagraph_policy
@@ -510,6 +549,7 @@ def cudagraph_partition_post_compile(
             mutated_input_idxs=tuple(partition_metadata.mutated_input_idxs),
             kernel_free_cudagraph=compiled_graph.kernel_free_cudagraph,
             user_visible_output_idxs=tuple(partition_metadata.user_visible_output_idxs),
+            mempool_indices=compiled_graph.cudagraph_mempool_indices,
         )
         cudagraphify_fns.append(cudagraphify_fn)
 
@@ -641,6 +681,7 @@ class CompiledFxGraph(OutputCode):
     inductor_provenance_mapping_str: str | None
     inductor_provenance_stack_traces_str: str | None
     kernel_free_cudagraph: bool
+    cudagraph_mempool_indices: tuple[int, ...]
 
     cudagraph_info: CudagraphCachedInfo | None
     cudagraphs_requested: bool
@@ -739,6 +780,7 @@ class CompiledFxGraph(OutputCode):
         self.output_strides = output_strides
         self.disabled_cudagraphs_reason = disabled_cudagraphs_reason
         self.kernel_free_cudagraph = graph.kernel_free_cudagraph
+        self.cudagraph_mempool_indices = tuple(graph.cudagraph_mempool_indices)
         self.metrics_deltas = metrics_deltas
         self.counter_deltas = counter_deltas
         self.guards_expr = None
