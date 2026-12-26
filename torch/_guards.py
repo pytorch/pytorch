@@ -302,7 +302,7 @@ class Guard:
             self._hash = hash((self.name, self.source, id(self.create_fn)))
         return self._hash
 
-    def sort_key(self) -> tuple[bool, int, int, str, int]:
+    def sort_key(self) -> tuple[bool, int, int, str, int, bool]:
         # Put the duplicate input guards at the end. The duplicate guards have
         # two sources while guard.name only considers one source.
 
@@ -316,6 +316,10 @@ class Guard:
             len(self.name),
             self.name,
             self.inner_create_fn().__code__.co_firstlineno,
+            # The guard manager keeps only the first leaf of a type on a source
+            # (SKIP_IF_GUARD_ALREADY_PRESENT), so among duplicates from the same
+            # builder, the hinted guard sorts first and its message survives.
+            self.recompile_hint is None,
         )
 
     def __lt__(self, other: Guard) -> bool:
