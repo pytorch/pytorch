@@ -3672,6 +3672,23 @@ if torch.distributed.is_available():
 # internal operations are not worth compiling as separate NGB subgraphs.
 NGB_SUPPRESS_MODULES: set[str] = set()
 
+# Modules in MOD_INLINELIST where nested graph breaks should be suppressed only
+# on specific device types. Keys are torch device types (e.g. "xpu").
+#
+# TODO(#6755): This is the first device-scoped tracing rule in Dynamo. It is a
+# workaround for an XPU Inductor numerics drift (intel/torch-xpu-ops#6755):
+# under NGB, resuming the QAT fused ConvBn frame compiles its scaled-weight
+# conv + batch-norm body into separate Inductor graphs whose low-precision
+# numerics differ from eager on XPU. Remove this once the XPU lowering matches
+# eager numerics.
+NGB_SUPPRESS_MODULES_BY_DEVICE: dict[str, set[str]] = {
+    # QAT fused ConvBn modules call a Dynamo-skipped fake-quant function. Keep
+    # the body eager on XPU, matching pre-NGB behavior.
+    "xpu": {
+        "torch.ao.nn.intrinsic.qat.modules.conv_fused",
+    },
+}
+
 # NGB-only module/qualname matching avoids importing test-only modules.
 NGB_SUPPRESS_FUNCTION_NAMES: dict[str, set[str]] = {
     "torch._prims_common.wrappers": {"_maybe_resize_out"},
@@ -3684,11 +3701,22 @@ NGB_SUPPRESS_FUNCTION_NAMES: dict[str, set[str]] = {
 if torch.distributed.is_available():
     NGB_SUPPRESS_MODULES.add("torch.distributed")
 
-if not NGB_SUPPRESS_MODULES <= MOD_INLINELIST:
+def _covered_by_inlinelist(modules: set[str]) -> bool:
+    """Whether each module is covered by a MOD_INLINELIST prefix entry."""
+    return all(any(m.startswith(p) for p in MOD_INLINELIST) for m in modules)
+
+
+if not _covered_by_inlinelist(NGB_SUPPRESS_MODULES):
     raise AssertionError(
         "NGB_SUPPRESS_MODULES entries must also be in MOD_INLINELIST: "
         f"{NGB_SUPPRESS_MODULES - MOD_INLINELIST}"
     )
+for _device_type, _device_modules in NGB_SUPPRESS_MODULES_BY_DEVICE.items():
+    if not _covered_by_inlinelist(_device_modules):
+        raise AssertionError(
+            f"NGB_SUPPRESS_MODULES_BY_DEVICE[{_device_type!r}] entries must also "
+            f"be in MOD_INLINELIST: {_device_modules - MOD_INLINELIST}"
+        )
 
 
 # By default, all functions under these modules are skipped.
@@ -4211,19 +4239,59 @@ def _is_builtin_inline_when_called(filename: str, prefixes: tuple[str, ...]) -> 
 
 @functools.cache
 def get_ngb_suppress_module_paths() -> set[str]:
-    torch_dir = _module_dir(torch)
-    if torch_dir is None:
-        return set()
-    return {
-        _as_posix_path(torch_dir + m[len("torch.") :].replace(".", "/"))
-        for m in NGB_SUPPRESS_MODULES
-    }
+    return _to_ngb_module_paths(NGB_SUPPRESS_MODULES)
 
 
 @functools.cache
 def is_ngb_suppressed_module(filename: str) -> bool:
     filename = normalize_path_separator(filename)
     return filename.startswith(tuple(get_ngb_suppress_module_paths()))
+
+
+def _to_ngb_module_paths(modules: set[str]) -> set[str]:
+    torch_dir = _module_dir(torch)
+    if torch_dir is None:
+        return set()
+    return {
+        _as_posix_path(torch_dir + m[len("torch.") :].replace(".", "/"))
+        for m in modules
+    }
+
+
+def get_ngb_suppress_module_paths_by_device(device_type: str) -> set[str]:
+    """Not cached: ``NGB_SUPPRESS_MODULES_BY_DEVICE`` is mutable (tests patch
+    it), so path sets must be derived from the live mapping. Path construction
+    is cheap and only reached after the filename gate matches.
+    """
+    return _to_ngb_module_paths(NGB_SUPPRESS_MODULES_BY_DEVICE.get(device_type, set()))
+
+
+def is_ngb_suppress_module_candidate(filename: str) -> bool:
+    """Cheap filename gate: whether any device-scoped suppression path matches.
+
+    Callers check this before computing the device type of the module being
+    inlined, so non-suppressed files skip the device lookup entirely. Not
+    cached: ``NGB_SUPPRESS_MODULES_BY_DEVICE`` is mutable (tests patch it), so
+    this must follow the live mapping.
+    """
+    filename = normalize_path_separator(filename)
+    for device_type in NGB_SUPPRESS_MODULES_BY_DEVICE:
+        paths = get_ngb_suppress_module_paths_by_device(device_type)
+        if paths and filename.startswith(tuple(paths)):
+            return True
+    return False
+
+
+def is_ngb_suppressed_module_on_device(
+    filename: str, device_type: str | None
+) -> bool:
+    if device_type is None:
+        return False
+    paths = get_ngb_suppress_module_paths_by_device(device_type)
+    if not paths:
+        return False
+    filename = normalize_path_separator(filename)
+    return filename.startswith(tuple(paths))
 
 
 @functools.cache

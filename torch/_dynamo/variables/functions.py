@@ -123,6 +123,61 @@ except ModuleNotFoundError:
     _fsdp_param_group = None  # type: ignore[assignment]
 
 
+def _get_module_device_type(module: Any) -> str | None:
+    """Return the device type of the nn.Module ``module``.
+
+    Used for device-scoped NGB suppression: the decision must come from the
+    module being inlined (its parameters/buffers), not from the traced frame's
+    graph inputs, which may be on unrelated devices (e.g. a CPU step counter or
+    a symfloat lifted as a CPU tensor).
+    """
+    if not isinstance(module, torch.nn.Module):
+        return None
+    for name in ("weight", "bias"):
+        tensor = getattr(module, name, None)
+        if isinstance(tensor, torch.Tensor):
+            return tensor.device.type
+    for tensor in itertools.chain(module.parameters(), module.buffers()):
+        if isinstance(tensor, torch.Tensor):
+            return tensor.device.type
+    return None
+
+
+def _get_inlined_module(fn: types.FunctionType, tx: Any) -> Any:
+    """Return the nn.Module this inlined frame is a method of, if any.
+
+    Dynamo decomposes method calls into plain function calls with ``self`` as
+    the first argument, so a module's ``forward`` frame has the module in its
+    ``symbolic_locals``. Returns None for plain functions (no ``self``) or
+    frames whose ``self`` is not an nn.Module.
+    """
+    bound = getattr(fn, "__self__", None)
+    if bound is not None:
+        return bound
+    if tx is None:
+        return None
+    try:
+        code = fn.__code__
+        if not code.co_varnames or code.co_varnames[0] != "self":
+            return None
+        return getattr(tx.symbolic_locals.get("self"), "value", None)
+    except AttributeError:
+        return None
+
+
+def _is_ngb_suppressed_on_device(
+    filename: str, fn: types.FunctionType, tx: Any
+) -> bool:
+    """Whether ``filename`` is device-suppressed for the module of ``fn``."""
+    trace_rules = torch._dynamo.trace_rules
+    if not trace_rules.is_ngb_suppress_module_candidate(filename):
+        return False
+    module = _get_inlined_module(fn, tx)
+    return trace_rules.is_ngb_suppressed_module_on_device(
+        filename, _get_module_device_type(module)
+    )
+
+
 if TYPE_CHECKING:
     from torch._dynamo.codegen import PyCodegen
     from torch._dynamo.symbolic_convert import (
@@ -620,7 +675,7 @@ class BaseUserFunctionVariable(VariableTracker):
     # Override to set whether or not nested graph breaks should be allowed
     # if we create an inlining tx for this BaseUserFunctionVariable.
     # See symbolic_convert.py for where this function is called.
-    def should_allow_nested_graph_breaks(self) -> bool:
+    def should_allow_nested_graph_breaks(self, tx: Any = None) -> bool:
         return True
 
     def is_dynamo_polyfill(self) -> bool:
@@ -740,7 +795,7 @@ class UserFunctionVariable(BaseUserFunctionVariable):
     def get_globals(self) -> dict[str, Any]:
         return self.fn.__globals__
 
-    def should_allow_nested_graph_breaks(self) -> bool:
+    def should_allow_nested_graph_breaks(self, tx: Any = None) -> bool:
         trace_rules = torch._dynamo.trace_rules
         filename = self.get_filename()
         if trace_rules._is_builtin_inline_when_called(
@@ -748,6 +803,11 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         ):
             return False
         if trace_rules.is_ngb_suppressed_module(filename):
+            return False
+        # Device-scoped suppression: decide from the module this frame is a
+        # method of (its parameters/buffers), not from the frame's graph
+        # inputs, which may be on unrelated devices.
+        if _is_ngb_suppressed_on_device(filename, self.fn, tx):
             return False
         module = self.fn.__module__
         if type(module) is str:
@@ -1589,7 +1649,7 @@ class LocalGeneratorObjectVariable(VariableTracker):
         return self
 
     # no nested graph breaks in generators
-    def should_allow_nested_graph_breaks(self) -> Literal[False]:
+    def should_allow_nested_graph_breaks(self, tx: Any = None) -> Literal[False]:
         return False
 
     def _setup_exception(
@@ -2006,8 +2066,8 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
     ) -> dict[str, VariableTracker]:
         return self.im_func.bind_args(parent, args, kwargs)
 
-    def should_allow_nested_graph_breaks(self) -> bool:
-        return self.im_func.should_allow_nested_graph_breaks()
+    def should_allow_nested_graph_breaks(self, tx: Any = None) -> bool:
+        return self.im_func.should_allow_nested_graph_breaks(tx)
 
     @property
     def is_constant(self) -> bool:
