@@ -2896,6 +2896,119 @@ class TestBinaryUfuncsDevice(TestCase):
             ).tangent
         self.assertEqual(tangent, [1.0, float("nan"), float("nan"), 1.0])
 
+    def test_tensor_clamp_subgradient_mixed_bounds(self, device):
+        # All gradients must compare in result_type(self, min, max), like the forward.
+        f32 = partial(torch.tensor, device=device, dtype=torch.float32)
+
+        def grads(lo, hi, inplace=False):
+            x = torch.tensor(
+                [0.5, 0.5], device=device, dtype=torch.float16, requires_grad=True
+            )
+            lo, hi = lo.requires_grad_(), hi.requires_grad_()
+            y = x.clone().clamp_(lo, hi) if inplace else torch.clamp(x, lo, hi)
+            y.sum().backward()
+            return [x.grad.tolist(), lo.grad.tolist(), hi.grad.tolist()]
+
+        def tangent(lo, hi):
+            x = torch.tensor([0.5, 0.5], device=device, dtype=torch.float16)
+            with fwAD.dual_level():
+                return fwAD.unpack_dual(
+                    torch.clamp(
+                        fwAD.make_dual(x, torch.ones_like(x)),
+                        fwAD.make_dual(lo, torch.full_like(lo, 10.0)),
+                        fwAD.make_dual(hi, torch.full_like(hi, 100.0)),
+                    )
+                ).tangent.tolist()
+
+        cases = [
+            # lo, hi, [x.grad, lo.grad, hi.grad], tangent
+            (
+                [0.50001, 0.5],
+                [1.0, 1.0],
+                [[0.0, 0.5], [1.0, 0.5], [0.0, 0.0]],
+                [10.0, 5.5],
+            ),
+            (0.50001, [1.0, 1.0], [[0.0, 0.0], 2.0, [0.0, 0.0]], [10.0, 10.0]),
+            (0.50001, 1.0, [[0.5, 0.5], 1.0, 0.0], [5.5, 5.5]),
+        ]
+        for lo, hi, expected_grads, expected_tangent in cases:
+            self.assertEqual(grads(f32(lo), f32(hi)), expected_grads)
+            self.assertEqual(grads(f32(lo), f32(hi), inplace=True), expected_grads)
+            self.assertEqual(tangent(f32(lo), f32(hi)), expected_tangent)
+
+    @dtypes(*floating_types_and(torch.half, torch.bfloat16))
+    def test_clamp_tensor_backward_matches_decomposition(self, device, dtype):
+        from torch._decomp import decomposition_table
+
+        op = torch.ops.aten._clamp_tensor_backward
+        decomp = decomposition_table[op.default]
+        make = partial(make_tensor, device=device, low=-2, high=2)
+        x = make((5, 6), dtype=dtype)
+        x[0, :3] = -1
+        x[1, :3] = 1
+        x[2, 0] = nan
+        g = make((5, 6), dtype=dtype)
+        lo = torch.full((6,), -1.0, device=device, dtype=dtype)
+        hi = torch.full((5, 1), 1.0, device=device, dtype=dtype)
+        lo_nan = lo.clone()
+        lo_nan[1] = nan
+        cases = [
+            (g, x, lo, hi),
+            (g, x, hi, lo),
+            (g, x, lo_nan, hi),
+            (g, x, lo.float(), hi.double()),
+            (g, x, torch.tensor(-1.0, device=device, dtype=torch.float64), hi),
+            (g, x, torch.tensor(-1.0, device=device), torch.tensor(1.0, device=device)),
+            (
+                make((5, 6), dtype=dtype, noncontiguous=True),
+                make((5, 6), dtype=dtype, noncontiguous=True),
+                lo,
+                hi,
+            ),
+        ]
+        for args in cases:
+            expected = decomp(*args)
+            self.assertEqual(op(*args), expected, atol=0, rtol=0)
+            out = torch.empty(0, device=device, dtype=expected.dtype)
+            op.grad_input(*args, grad_input=out)
+            self.assertEqual(out, expected, atol=0, rtol=0)
+        # out wider than the common dtype: computed in dtype, cast into out
+        if dtype != torch.float64:
+            out = torch.empty(0, device=device, dtype=torch.float64)
+            op.grad_input(g, x, lo, hi, grad_input=out)
+            expected = decomp(g, x, lo, hi).double()
+            self.assertEqual(out, expected, atol=0, rtol=0)
+            # lo rounds to 0.5 in dtype but not in float64: a tie, so g / 2
+            x_tie = torch.full((6,), 0.5, device=device, dtype=dtype)
+            lo_tie = torch.tensor(
+                0.5 + torch.finfo(dtype).eps / 8, device=device, dtype=torch.float64
+            )
+            hi_tie = torch.ones(6, device=device, dtype=dtype)
+            out = torch.empty(0, device=device, dtype=torch.float64)
+            op.grad_input(g[0], x_tie, lo_tie, hi_tie, grad_input=out)
+            self.assertEqual(out, (g[0] / 2).double(), atol=0, rtol=0)
+
+    def test_clamp_tensor_backward_errors(self, device):
+        from torch._decomp import decomposition_table
+
+        op = torch.ops.aten._clamp_tensor_backward
+        for dev in (device, "meta"):
+            args = [torch.tensor([1, 2, 3], device=dev) for _ in range(4)]
+            for fn in (op, decomposition_table[op.default]):
+                with self.assertRaisesRegex(NotImplementedError, "floating point"):
+                    fn(*args)
+            # Float8 is floating but has no kernel: rejected the same way
+            f8 = [torch.zeros(3, device=dev).to(torch.float8_e4m3fn) for _ in range(4)]
+            for fn in (op, decomposition_table[op.default]):
+                with self.assertRaisesRegex(NotImplementedError, "floating point"):
+                    fn(*f8)
+        if torch.device(device).type != "cpu":
+            args = [torch.randn(3, device=device) for _ in range(4)]
+            with self.assertRaisesRegex(
+                RuntimeError, r"same device|expected grad_input on"
+            ):
+                op.grad_input(*args, grad_input=torch.empty(3))
+
     @dtypes(torch.float, torch.double)
     def test_min_max_nan_gradients(self, device, dtype):
         for op, a_values in (

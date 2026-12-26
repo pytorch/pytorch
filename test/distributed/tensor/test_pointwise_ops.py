@@ -510,6 +510,40 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(input_tensor3, dt_input3.full_tensor())
 
     @with_comms
+    def test_clamp_tensor_backward(self):
+        """Two-sided clamp with tensor bounds backpropagates through DTensor."""
+        device_mesh = self.build_device_mesh()
+        x = torch.arange(32, dtype=torch.float32, device=self.device_type)
+        x = (x / 8 - 2).reshape(8, 4)
+        lo = torch.full_like(x, -1.0)
+        hi = torch.full_like(x, 1.0)
+
+        # Deterministic: ranks must agree on g, a random g differs per rank.
+        g = torch.linspace(-1.5, 2.0, x.numel(), device=self.device_type).reshape_as(x)
+        op = torch.ops.aten._clamp_tensor_backward
+        ref = x.clone().requires_grad_()
+        torch.clamp(ref, lo, hi).sum().backward()
+        ref_op = op(g, x, lo, hi)
+
+        for placements in ([Shard(0)], [Shard(1)], [Replicate()]):
+            dx = distribute_tensor(x, device_mesh, placements).requires_grad_()
+            dlo = distribute_tensor(lo, device_mesh, placements)
+            dhi = distribute_tensor(hi, device_mesh, placements)
+            torch.clamp(dx, dlo, dhi).sum().backward()
+            self.assertEqual(dx.grad.full_tensor(), ref.grad)
+
+            dg = distribute_tensor(g, device_mesh, placements)
+            out = distribute_tensor(torch.empty_like(x), device_mesh, placements)
+            comm_mode = CommDebugMode()
+            with comm_mode:
+                result = op(dg, dx.detach(), dlo, dhi)
+                op.grad_input(dg, dx.detach(), dlo, dhi, grad_input=out)
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            for t in (result, out):
+                self.assertEqual(t.placements, tuple(placements))
+                self.assertEqual(t.full_tensor(), ref_op)
+
+    @with_comms
     def test_inplace_op_partial_to_replicate(self):
         # test that in-place operations that require redistribution raise an error
         # to preserve aliasing semantics (issue #163374)
