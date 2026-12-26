@@ -1520,6 +1520,27 @@ class TestOptimRenewed(TestCase):
                         )
                 self.assertEqual(params, params_c)
 
+    @optims(
+        [optim for optim in optim_db if "fused" in optim.supported_impls],
+        dtypes=[torch.float32],
+    )
+    def test_fused_step_bumps_version_counters(self, device, dtype, optim_info):
+        if _get_device_type(device) not in optim_info.supports_fused_on:
+            self.skipTest(
+                f"{device} is not supported for fused on {optim_info.optim_cls.__name__}"
+            )
+        # gh-211156: fused steps mutate parameters in place and must bump the
+        # version counter so a later backward on a saved graph raises.
+        param = torch.tensor([2.0], device=device, dtype=dtype, requires_grad=True)
+        optimizer = optim_info.optim_cls([param], fused=True)
+        loss = param.sin().sum()
+        loss.backward(retain_graph=True)
+        version_before = param._version
+        optimizer.step()
+        self.assertGreater(param._version, version_before)
+        with self.assertRaisesRegex(RuntimeError, "modified by an inplace operation"):
+            loss.backward()
+
     @parametrize("impl", ["fused", "capturable"])
     @optims(
         [optim for optim in optim_db if "fused" in optim.supported_impls],
