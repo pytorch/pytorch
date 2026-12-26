@@ -1462,24 +1462,40 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
             Href = torch.autograd.functional.hessian(torch.linalg.det, M)
             self.assertEqual(H, Href, atol=1e-9, rtol=1e-7)
 
+    # Regression test for https://github.com/pytorch/pytorch/issues/198017: the JVP of
+    # the eigenvectors was right, but backpropagating through it always gave NaN.
+    def _test_eigenvectors_reverse_over_forward(self, eigenvectors, device, dtype):
+        gen = torch.Generator(device=device).manual_seed(0)
+        A = torch.diag(torch.arange(1., 5., device=device)).to(dtype)
+        A = A + 0.1 * torch.randn(4, 4, generator=gen, device=device, dtype=dtype)
+        dA = torch.randn(4, 4, generator=gen, device=device, dtype=dtype)
+
+        def jvp(A, dA):
+            with fwAD.dual_level():
+                # abs() removes the sign or phase, which is arbitrary for an eigenvector
+                V = eigenvectors(fwAD.make_dual(A, dA)).abs()
+                return fwAD.unpack_dual(V).tangent
+
+        self.assertTrue(torch.autograd.gradcheck(jvp, (A.requires_grad_(), dA.requires_grad_())))
+
+    @skipIfTorchDynamo("compiled autograd does not support the Identity node of forward-mode AD")
+    @skipCPUIfNoLapack
+    @skipCUDAIf(
+        not TEST_WITH_ROCM and _get_torch_cuda_version() < (12, 8) and not torch.cuda.has_magma,
+        "torch.linalg.eig requires MAGMA for CUDA versions < 12.8",
+    )
+    @dtypes(torch.double, torch.cdouble)
+    def test_eig_reverse_over_forward(self, device, dtype):
+        self._test_eigenvectors_reverse_over_forward(
+            lambda A: torch.linalg.eig(A).eigenvectors, device, dtype)
+
+    @skipIfTorchDynamo("compiled autograd does not support the Identity node of forward-mode AD")
     @skipCUDAIfNoCusolver
     @skipCPUIfNoLapack
     @dtypes(torch.double, torch.cdouble)
-    def test_eig_eigh_reverse_over_forward(self, device, dtype):
-        # The JVP of the eigenvectors divided by L_i - L_i = 0 on the diagonal and then
-        # zeroed the result, so its value was right but its backward was always NaN.
-        A = torch.diag(torch.arange(1., 5., device=device)).to(dtype)
-        A = (A + 0.1 * torch.randn_like(A)).requires_grad_()
-        dA = torch.randn_like(A).requires_grad_()
-
-        # abs() removes the sign or phase, which is arbitrary for an eigenvector
-        for fn in (lambda X: torch.linalg.eigh(X + X.mH).eigenvectors.abs(),
-                   lambda X: torch.linalg.eig(X).eigenvectors.abs()):
-            def jvp(X, dX):
-                with fwAD.dual_level():
-                    return fwAD.unpack_dual(fn(fwAD.make_dual(X, dX))).tangent
-
-            self.assertTrue(torch.autograd.gradcheck(jvp, (A, dA)))
+    def test_eigh_reverse_over_forward(self, device, dtype):
+        self._test_eigenvectors_reverse_over_forward(
+            lambda A: torch.linalg.eigh(A + A.mH).eigenvectors, device, dtype)
 
     @skipCPUIfNoLapack
     @dtypes(*floating_and_complex_types())

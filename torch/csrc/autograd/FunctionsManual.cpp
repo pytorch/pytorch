@@ -4194,11 +4194,12 @@ std::tuple<Tensor, Tensor> linalg_eig_jvp(
                                             : dP.diagonal(0, -2, -1);
   auto dV = [&dP, &V, &L, is_hermitian] {
     auto dX = [&] {
-      // Divide by 1 on the diagonal, and not by L_i - L_i = 0. Zeroing the
-      // result below hides the 0 division from the value, but not from the
-      // backward of this formula, where it turns every gradient into NaN.
-      auto E = L.unsqueeze(-2) - L.unsqueeze(-1);
-      E.diagonal(0, -2, -1).fill_(1.);
+      const auto E = [&L] {
+        auto ret = L.unsqueeze(-2) - L.unsqueeze(-1);
+        // Without this, the backward of this formula is NaN
+        ret.diagonal(0, -2, -1).fill_(1.);
+        return ret;
+      }();
       auto ret = dP / E;
       ret.diagonal(0, -2, -1).zero_();
       return at::matmul(V, ret);
