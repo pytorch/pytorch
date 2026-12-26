@@ -2822,6 +2822,51 @@ def forward(self, x_1):
             self.assertEqual(fake_inverse.dtype, real_inverse.dtype)
             self.assertEqual(fake_counts.dtype, real_counts.dtype)
 
+    @parametrize(
+        "op", [torch.unique, torch.unique_consecutive], name_fn=lambda op: op.__name__
+    )
+    @parametrize(
+        "shape,dim",
+        [((3,), 0), ((2, 3), 0), ((2, 3), 1), ((2, 3, 4), 1), ((0,), 0)],
+    )
+    @parametrize("negative_dim", [False, True])
+    def test_unique_dim_output_shape(self, op, shape, dim, negative_dim):
+        with FakeTensorMode(shape_env=ShapeEnv()):
+            x = torch.empty(shape)
+            unique, inverse, counts = op(
+                x,
+                dim=dim - x.ndim if negative_dim else dim,
+                return_inverse=True,
+                return_counts=True,
+            )
+
+        self.assertEqual(unique.ndim, x.ndim)
+        self.assertEqual(unique.shape[:dim], x.shape[:dim])
+        self.assertEqual(unique.shape[dim + 1 :], x.shape[dim + 1 :])
+        self.assertEqual(inverse.shape, (x.shape[dim],))
+        self.assertEqual(counts.shape, (unique.shape[dim],))
+
+    @parametrize(
+        "op", [torch.unique, torch.unique_consecutive], name_fn=lambda op: op.__name__
+    )
+    @parametrize("shape,dim", [((2, 3), -3), ((2, 3), 2), ((), -1), ((), 0)])
+    @parametrize("allow_dynamic_output_shape_ops", [False, True])
+    def test_unique_dim_out_of_range(
+        self, op, shape, dim, allow_dynamic_output_shape_ops
+    ):
+        x = torch.empty(shape)
+        message = "Dimension out of range" if shape else "tensor has no dimensions"
+        with self.assertRaisesRegex(IndexError, message):
+            op(x, dim=dim)
+
+        shape_env = ShapeEnv(
+            allow_dynamic_output_shape_ops=allow_dynamic_output_shape_ops
+        )
+        with FakeTensorMode(shape_env=shape_env) as mode:
+            fake_x = mode.from_tensor(x)
+            with self.assertRaisesRegex(IndexError, message):
+                op(fake_x, dim=dim)
+
     def test_assert_tensor_metadata_with_list(self):
         with FakeTensorMode():
             x = torch.empty(10)
