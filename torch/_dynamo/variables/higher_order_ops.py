@@ -37,7 +37,10 @@ import torch.nn
 from torch._dispatch.python import enable_python_dispatcher
 from torch._dynamo.utils import constants_identical, get_fake_value
 from torch._dynamo.variables.constant import ConstantVariable
-from torch._dynamo.variables.ctx_manager import RepararametrizeModuleContextVariable
+from torch._dynamo.variables.ctx_manager import (
+    AutocastModeVariable,
+    RepararametrizeModuleContextVariable,
+)
 from torch._dynamo.variables.functions import UserFunctionVariable, UserMethodVariable
 from torch._dynamo.variables.nn_module import UnspecializedNNModuleVariable
 from torch._dynamo.variables.script_object import CustomClassObjectVariable
@@ -125,6 +128,9 @@ class OutputSpec:
     const_values: list[Any] | None = None
     # Number of intermediate nodes that are also made subgraph outputs.
     num_intermediate_nodes_as_outputs: int = 0
+    autocast_initializations: dict[Source, tuple[Any, ...]] = field(
+        default_factory=dict
+    )
 
     def __post_init__(self) -> None:
         if (
@@ -2242,6 +2248,7 @@ def speculate_subgraph(
                             masks_to_filter_const_values,
                             const_values,
                             num_intermediate_nodes_as_outputs,
+                            subtracer.autocast_initializations,
                         ),
                     ),
                     graph,
@@ -2454,6 +2461,54 @@ class CustomFunctionHigherOrderOperatorVariable(TorchHigherOrderOperatorVariable
         ).call_function(tx, args, kwargs)
 
 
+def _merge_autocast_initializations(
+    tx: "InstructionTranslatorBase", specs: Sequence[OutputSpec]
+) -> None:
+    # Only writes common to every branch can escape speculation.
+    for source, prev in specs[0].autocast_initializations.items():
+        if all(spec.autocast_initializations.get(source) == prev for spec in specs[1:]):
+            obj = tx.output.resolve_source_value(source)
+            ctx = VariableTracker.build(tx, obj, source, realize=True)
+            if obj not in tx.output.side_effects:
+                tx.output.side_effects.track_object_existing(obj, ctx)
+            cast(AutocastModeVariable, ctx).store_saved_state(tx, prev)
+
+
+def _wrap_autocast_regions(
+    tx: "InstructionTranslatorBase", body_gmod: GraphModule
+) -> GraphModule:
+    # Export doesn't lift symbolic sizes into branch inputs. Its own autocast
+    # pass runs after tracing, when the graph is ready to be partitioned.
+    if (
+        tx.output.export
+        or torch.compiler.is_exporting()
+        or not any(
+            node.meta.get("sourced_autocast")
+            for m in body_gmod.modules()
+            if isinstance(m, GraphModule)
+            for node in m.graph.find_nodes(
+                op="call_function", target=torch.amp._enter_autocast
+            )
+        )
+    ):
+        return body_gmod
+
+    from torch._export.passes.replace_autocast_with_hop_pass import (
+        replace_autocast_with_hop_pass,
+    )
+
+    # The export pass reads val; Dynamo records example_value instead.
+    for module in body_gmod.modules():
+        if isinstance(module, GraphModule):
+            for node in module.graph.nodes:
+                if "example_value" in node.meta:
+                    node.meta.setdefault("val", node.meta["example_value"])
+    # Autocast HOPs unwind state if forward or recomputation raises.
+    safe_gmod, _ = replace_autocast_with_hop_pass(body_gmod, None)
+    safe_gmod.meta.update(body_gmod.meta)
+    return safe_gmod
+
+
 class CondHigherOrderVariable(TorchHigherOrderOperatorVariable):
     _HOP_NAME = "torch.cond"
     _ALLOW_FALLBACK_TO_EAGER = False
@@ -2633,6 +2688,7 @@ class CondHigherOrderVariable(TorchHigherOrderOperatorVariable):
         ) = speculate_branch(False)
         false_nn_modules = dict(tx.output.nn_modules)
 
+        _merge_autocast_initializations(tx, (true_spec, false_spec))
         same_spec = _make_inlined(tx, pytree.TreeSpec.__eq__)(
             true_spec.treespec, false_spec.treespec
         ).as_python_constant()
@@ -2655,11 +2711,11 @@ class CondHigherOrderVariable(TorchHigherOrderOperatorVariable):
 
         true_name = tx.output.install_subgraph(
             "cond_true",
-            torch.fx.GraphModule(true_nn_modules, true_graph),
+            _wrap_autocast_regions(tx, GraphModule(true_nn_modules, true_graph)),
         )
         false_name = tx.output.install_subgraph(
             "cond_false",
-            torch.fx.GraphModule(false_nn_modules, false_graph),
+            _wrap_autocast_regions(tx, GraphModule(false_nn_modules, false_graph)),
         )
 
         true_node = make_attr(tx, true_name)
@@ -2858,6 +2914,7 @@ class SwitchHigherOrderVariable(TorchHigherOrderOperatorVariable):
             *branch_states
         )
 
+        _merge_autocast_initializations(tx, branch_specs)
         for i, (spec_a, spec_b) in enumerate(itertools.pairwise(branch_specs)):
             same_spec = _make_inlined(tx, pytree.TreeSpec.__eq__)(
                 spec_a.treespec, spec_b.treespec
@@ -2886,7 +2943,7 @@ class SwitchHigherOrderVariable(TorchHigherOrderOperatorVariable):
         branch_names = [
             tx.output.install_subgraph(
                 f"switch_branch{i}",
-                GraphModule(branch_nn_modules[i], graph),
+                _wrap_autocast_regions(tx, GraphModule(branch_nn_modules[i], graph)),
             )
             for i, graph in enumerate(branch_graphs)
         ]
@@ -3979,6 +4036,8 @@ class WrapHigherOrderVariable(TorchHigherOrderOperatorVariable):
         )
 
         body_gmod = torch.fx.GraphModule(tx.output.nn_modules, body_graph)
+        if isinstance(self, CheckpointHigherOrderVariable):
+            body_gmod = _wrap_autocast_regions(tx, body_gmod)
         body_name = self.install_subgraph_in_output_graph(
             tx,
             fn_vt,
