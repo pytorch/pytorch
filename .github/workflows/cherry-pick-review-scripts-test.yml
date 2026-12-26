@@ -1,0 +1,40 @@
+# Owner(s): ["module: ci"]
+name: "Cherry-pick review scripts: test"
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/cherry_pick_review/**"
+      - "scripts/pr_review/extract_verdict.py"
+      - ".github/workflows/cherry-pick-review.yml"
+      - ".github/workflows/cherry-pick-review-scripts-test.yml"
+  pull_request:
+    paths:
+      - "scripts/cherry_pick_review/**"
+      - "scripts/pr_review/extract_verdict.py"
+      - ".github/workflows/cherry-pick-review.yml"
+      - ".github/workflows/cherry-pick-review-scripts-test.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name == 'workflow_dispatch' }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    if: github.repository_owner == 'pytorch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/cherry_pick_review
+            scripts/pr_review
+      - name: Run the tests
+        run: python3 -m unittest -v scripts.cherry_pick_review.test_cherry_pick_review

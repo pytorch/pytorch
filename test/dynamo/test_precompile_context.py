@@ -9,14 +9,14 @@ from torch._functorch._aot_autograd.autograd_cache import (
     BundledAOTAutogradCacheArtifact,
 )
 from torch._inductor.test_case import TestCase as InductorTestCase
-from torch.testing._internal.inductor_utils import GPU_TYPE, requires_triton
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.inductor_utils import requires_triton
 
 
-@functorch_config.patch({"enable_autograd_cache": True})
-@torch._dynamo.config.patch(
-    {"caching_precompile": True}
-)  # Requires bundledaotautograd cache for now
 class PrecompileContextTests(InductorTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def setUp(self):
         """
         Reset all counters and caches before each unit test
@@ -24,9 +24,18 @@ class PrecompileContextTests(InductorTestCase):
         super().setUp()
         # Clear PrecompileContext cache artifacts
         PrecompileContext.clear()
+        self._functorch_patch = functorch_config.patch({"enable_autograd_cache": True})
+        self._dynamo_patch = torch._dynamo.config.patch({"caching_precompile": True})
+        self._functorch_patch.__enter__()
+        self._dynamo_patch.__enter__()
+
+    def tearDown(self):
+        self._dynamo_patch.__exit__(None, None, None)
+        self._functorch_patch.__exit__(None, None, None)
+        super().tearDown()
 
     @requires_triton()
-    def test_basic(self):
+    def test_basic(self, device):
         """
         Test that after torch.compile, PrecompileContext._new_cache_artifacts length is 1
         """
@@ -37,7 +46,7 @@ class PrecompileContextTests(InductorTestCase):
         compiled_fn = torch.compile(simple_function)  # noqa: UNSPECIFIED_BACKEND
 
         # Run the compiled function
-        x = torch.randn(10, device=GPU_TYPE, requires_grad=True)
+        x = torch.randn(10, device=device, requires_grad=True)
         result = compiled_fn(x)
         result.sum().backward()
         self.assertEqual(len(PrecompileContext._dynamo_cache_entries), 1)
@@ -46,14 +55,14 @@ class PrecompileContextTests(InductorTestCase):
         self.assertEqual(len(cache_entries), 1)
 
     @requires_triton()
-    def test_serialize_by_key(self):
+    def test_serialize_by_key(self, device):
         def simple_function(x):
             return x.sin() + x.cos()
 
         compiled_fn = torch.compile(simple_function)  # noqa: UNSPECIFIED_BACKEND
 
         # Run the compiled function
-        x = torch.randn(10, device=GPU_TYPE, requires_grad=True)
+        x = torch.randn(10, device=device, requires_grad=True)
         result = compiled_fn(x)
         result.sum().backward()
         self.assertEqual(len(PrecompileContext._dynamo_cache_entries), 1)
@@ -72,7 +81,7 @@ class PrecompileContextTests(InductorTestCase):
             raise AssertionError(f"Expected len(result) == 1, got {len(result)}")
 
     @requires_triton()
-    def test_editable(self):
+    def test_editable(self, device):
         """
         Test that after torch.compile, PrecompileContext._new_cache_artifacts length is 1
         """
@@ -83,7 +92,7 @@ class PrecompileContextTests(InductorTestCase):
         compiled_fn = torch.compile(simple_function)  # noqa: UNSPECIFIED_BACKEND
 
         # Run the compiled function
-        x = torch.randn(10, device=GPU_TYPE, requires_grad=True)
+        x = torch.randn(10, device=device, requires_grad=True)
         result = compiled_fn(x)
         result.sum().backward()
         self.assertEqual(len(PrecompileContext._dynamo_cache_entries), 1)
@@ -114,6 +123,11 @@ class PrecompileContextTests(InductorTestCase):
             )
         entry = next(iter(aot_autograd_artifacts.values())).content
         self.assertEqual(entry._my_private_field, 42)
+
+
+instantiate_device_type_tests(
+    PrecompileContextTests, globals(), except_for="cpu", allow_xpu=True
+)
 
 
 if __name__ == "__main__":

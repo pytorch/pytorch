@@ -9,29 +9,45 @@
 #include <ATen/FunctionalTensorWrapper.h>
 #include <ATen/DTensorState.h>
 #include <c10/core/impl/FakeTensorModeTLS.h>
-#include <c10/util/irange.h>
 
 namespace at {
+
+namespace {
+
+bool isDefaultSavedTensorHooks(const impl::SavedTensorDefaultHooksTLS& hooks) {
+  return hooks.stack.empty() && !hooks.disabled_error_message && !hooks.is_tracing;
+}
+
+std::optional<impl::SavedTensorDefaultHooksTLS> captureSavedTensorHooks() {
+  const auto& hooks = SavedTensorDefaultHooks::get_tls_state();
+  // Copying even an empty std::deque can allocate on every backward node.
+  if (isDefaultSavedTensorHooks(hooks)) {
+    return std::nullopt;
+  }
+  return hooks;
+}
+
+} // namespace
 
 ThreadLocalState::ThreadLocalState()
     : dispatch_key_(c10::impl::tls_local_dispatch_key_set()),
       fake_tensor_mode_state_(c10::impl::FakeTensorModeTLS::get_state()),
       in_kernel_invocation_state_(c10::impl::FakeTensorModeTLS::in_kernel_invocation()),
       debug_info_(c10::ThreadLocalDebugInfo::current()),
+      tunableop_binding_(GetTunableOpBinding()),
       rf_tls_(at::get_record_function_tls_()), functorch_tls_(functorch::getCopyOfFuncTorchTLS()),
       autograd_tls_(c10::AutogradState::get_tls_state()),
       graph_exec_group_state_(c10::GraphExecGroupState::get_tls_state()),
       torch_dispatch_mode_state_(c10::impl::TorchDispatchModeTLS::get_state()), python_dispatcher_state_(c10::impl::PythonDispatcherTLS::get_state()),
       python_torch_function_state_(at::impl::PythonTorchFunctionTLS::get_state()),
-      saved_tensors_default_hooks_state_(at::SavedTensorDefaultHooks::get_tls_state()),
+      saved_tensors_default_hooks_state_(captureSavedTensorHooks()),
       node_creation_hooks_state_(at::impl::NodeCreationHooks::get_tls_state()),
       functionalization_reapply_views_state_(at::functionalization::impl::getFunctionalizationReapplyViewsTLS()),
       dtensor_allow_implicit_replication_(at::get_dtensor_allow_implicit_replication()),
+      deterministic_algorithms_override_(at::getDeterministicAlgorithmsOverride()),
       saved_objects_(at::impl::ThreadLocalPythonObjects::get_state()) {
 #if !defined(CAFFE2_IS_XPLAT_BUILD) && !defined(C10_MOBILE) && !defined(BUILD_LITE_INTERPRETER)
-  for(size_t i=0; i<autocast_dtypes_.size(); i++) {
-     autocast_dtypes_[i] = at::autocast::get_autocast_dtype(static_cast<at::DeviceType>(i));
-  }
+  autocast_dtypes_ = at::autocast::detail::get_autocast_dtypes();
 #endif
 }
 
@@ -61,7 +77,11 @@ void ThreadLocalState::setThreadLocalState(
 
   at::set_record_function_tls_(state.rf_tls_);
 
-  at::SavedTensorDefaultHooks::set_tls_state(state.saved_tensors_default_hooks_state_);
+  if (const auto& hooks = state.saved_tensors_default_hooks_state_) {
+    SavedTensorDefaultHooks::set_tls_state(*hooks);
+  } else if (!isDefaultSavedTensorHooks(SavedTensorDefaultHooks::get_tls_state())) {
+    SavedTensorDefaultHooks::set_tls_state({});
+  }
 
   at::impl::NodeCreationHooks::set_tls_state(state.node_creation_hooks_state_);
 
@@ -74,7 +94,10 @@ void ThreadLocalState::setThreadLocalState(
 
   at::set_dtensor_allow_implicit_replication(state.dtensor_allow_implicit_replication_);
 
+  at::setDeterministicAlgorithmsOverride(state.deterministic_algorithms_override_);
+
   c10::ThreadLocalDebugInfo::_forceCurrentDebugInfo(state.debug_info_);
+  SetTunableOpBinding(state.tunableop_binding_);
 
   c10::impl::_force_tls_local_dispatch_key_set(state.dispatch_key_);
 
@@ -84,9 +107,7 @@ void ThreadLocalState::setThreadLocalState(
 
   at::impl::ThreadLocalPythonObjects::set_state(state.saved_objects_);
 #if !defined(CAFFE2_IS_XPLAT_BUILD) && !defined(C10_MOBILE) && !defined(BUILD_LITE_INTERPRETER)
-  for(const auto i : c10::irange(state.autocast_dtypes_.size())) {
-     at::autocast::set_autocast_dtype(static_cast<at::DeviceType>(i), state.autocast_dtypes_[i]);
-  }
+  at::autocast::detail::set_autocast_dtypes(state.autocast_dtypes_);
 #endif
 }
 
