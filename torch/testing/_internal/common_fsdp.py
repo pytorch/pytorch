@@ -1600,15 +1600,15 @@ class FSDPTestContinuous(FSDPTestMixin, MultiProcContinuousTest):
     Use this for tests that don't require fresh process state between tests.
     """
 
-    world_size: int = DEVICE_COUNT
-
-    @classmethod
-    def backend_str(cls, device) -> str:
-        return DISTRIBUTED_BACKEND
-
     @property
     def device_type(self) -> str:
         return DEVICE_TYPE
+
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type == "cpu" and cls.world_size == -2:
+            return DEVICE_COUNT
+        return super()._get_world_size(device_type)
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
@@ -1617,16 +1617,38 @@ class FSDPTestContinuous(FSDPTestMixin, MultiProcContinuousTest):
         # https://github.com/pytorch/pytorch/issues/90848
         os.environ["TORCH_NCCL_DESYNC_DEBUG"] = "0"
 
-        if torch.accelerator.device_count() < world_size:
-            sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
-
-        device_id = rank % DEVICE_COUNT
-        if torch.accelerator.is_available():
-            torch.accelerator.set_device_index(device_id)
+        device_type = cls.device_type
+        if isinstance(device_type, property):
+            device_type = device_type.fget(cls)
+        if device_type != "cpu":
+            device_module = torch.get_device_module(device_type)
+            if device_module.device_count() < world_size:
+                sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
+            device_module.set_device(rank)
+        elif DEVICE_TYPE == "cpu":
+            # Preserve the legacy CPU-only skip and MPS fallback.
+            if torch.accelerator.device_count() < world_size:
+                sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
+            if torch.accelerator.is_available():
+                torch.accelerator.set_device_index(rank % DEVICE_COUNT)
 
         super()._init_pg(rank, world_size, rdvz_file)
+        if device_type not in ("cpu", DEVICE_TYPE) and dist.get_backend(cls.pg) not in (
+            "gloo",
+            "mpi",
+        ):
+            # No-argument barriers must use the selected accelerator.
+            cls.pg.bound_device_id = torch.device(device_type, rank)
 
     def setUp(self):
+        method = getattr(self, self._testMethodName)
+        required = getattr(method, "_min_gpus_required", 0)
+        if (
+            required
+            and self.device_type != "cpu"
+            and torch.get_device_module(self.device_type).device_count() < required
+        ):
+            self.skipTest(f"requires at least {required} {self.device_type} devices")
         super().setUp()
         # Barrier to synchronize workers before test, similar to FSDPTest._run().
         # This ensures all workers start the test together and prevents NCCL
