@@ -3991,6 +3991,25 @@ class TestReductionsCudaOnly(TestCase):
 class TestReductionsCpuOnly(TestCase):
     hw_classification = HardwareClassification.CPU
 
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_prod_low_precision_accumulation(self, device, dtype):
+        # 3**8 fits exactly in float32. Rounding 3**7 before the final
+        # multiply changes the result in both float16 and bfloat16.
+        # Use an odd width for vectorized columns and a scalar tail.
+        x = torch.full((8, 129), 3, device=device, dtype=dtype)
+        x[-1, 1::2] = -3
+        for view in (x, x[:, :1].expand_as(x), x[:, ::2], x.T.contiguous().T):
+            expected = view.float().prod(0).to(dtype)
+            self.assertEqual(view.prod(0), expected, atol=0, rtol=0)
+
+        # Above the parallel grain size, the first seven factors and the
+        # last can land in different chunks. The result must not depend
+        # on how the work is split.
+        z = torch.ones(1 << 16, device=device, dtype=dtype)
+        z[:7] = 3
+        z[-1] = 3
+        self.assertEqual(z.prod(), z.float().prod().to(dtype), atol=0, rtol=0)
+
     # The CPU kernel scans a non-innermost dim of a contiguous tensor row by
     # row; each column must still add up exactly as in a last-dim scan.
     @dtypes(*all_types_and_complex_and(torch.half, torch.bfloat16, torch.bool))

@@ -216,6 +216,133 @@ void std_var_kernel_impl(TensorIterator& iter, double correction, bool take_sqrt
   });
 }
 
+// Reduce a nonempty slice. Strides here and in outer_prod are in elements.
+template <typename scalar_t>
+at::acc_type<scalar_t, false> inner_prod(
+    const scalar_t* input,
+    int64_t size,
+    int64_t stride) {
+  using acc_t = at::acc_type<scalar_t, false>;
+  using Vec = Vectorized<at::opmath_type<scalar_t>>;
+  if (stride == 1 && size >= Vectorized<scalar_t>::size()) {
+    return vec::reduce_all<scalar_t>(
+        [](Vec a, Vec b) { return a * b; }, input, size);
+  }
+  acc_t product = 1;
+  for (const auto i : c10::irange(size)) {
+    product *= static_cast<acc_t>(input[i * stride]);
+  }
+  return product;
+}
+
+// Reduce rows > 0 over contiguous input columns. Each worker owns whole
+// columns, so only the final store to the strided output needs to narrow.
+template <typename scalar_t>
+void outer_prod(
+    const scalar_t* input,
+    scalar_t* output,
+    int64_t rows,
+    int64_t cols,
+    int64_t row_stride,
+    int64_t out_stride) {
+  using acc_t = at::acc_type<scalar_t, false>;
+  using Vec = Vectorized<scalar_t>;
+  using Acc = Vectorized<acc_t>;
+  // Bound scratch to 1 KiB. Work on 32 rows at a time to reuse adjacent
+  // cache lines and keep four widened vector pairs in registers.
+  constexpr int64_t kBlock = 256;
+  constexpr int64_t kRows = 32;
+  constexpr int64_t kGroup = 4;
+  alignas(64) std::array<acc_t, kBlock> partial;
+  for (int64_t offset = 0; offset < cols; offset += kBlock) {
+    const auto n = std::min(kBlock, cols - offset);
+    std::fill_n(partial.begin(), n, acc_t(1));
+    for (int64_t row = 0; row < rows; row += kRows) {
+      const auto limit = std::min(row + kRows, rows);
+      int64_t j = 0;
+      auto accumulate = [&]<int64_t N>() {
+        for (; j + N * Vec::size() <= n; j += N * Vec::size()) {
+          std::array<Acc, 2 * N> acc;
+          for (const auto k : c10::irange(2 * N)) {
+            acc[k] = Acc::loadu(partial.data() + j + k * Acc::size());
+          }
+          for (const auto i : c10::irange(row, limit)) {
+            const auto* p = input + i * row_stride + offset + j;
+            for (const auto k : c10::irange(N)) {
+              auto [lo, hi] = convert_to_float<scalar_t>(
+                  Vec::loadu(p + k * Vec::size()));
+              acc[2 * k] = acc[2 * k] * lo;
+              acc[2 * k + 1] = acc[2 * k + 1] * hi;
+            }
+          }
+          for (const auto k : c10::irange(2 * N)) {
+            acc[k].store(partial.data() + j + k * Acc::size());
+          }
+        }
+      };
+      accumulate.template operator()<kGroup>();
+      accumulate.template operator()<1>();
+      for (const auto i : c10::irange(row, limit)) {
+        const auto* p = input + i * row_stride + offset;
+        for (const auto k : c10::irange(j, n)) {
+          partial[k] *= static_cast<acc_t>(p[k]);
+        }
+      }
+    }
+    for (const auto j : c10::irange(n)) {
+      output[(offset + j) * out_stride] = scalar_t(partial[j]);
+    }
+  }
+}
+
+template <typename scalar_t>
+void prod_reduced_precision(TensorIterator& iter) {
+  using acc_t = at::acc_type<scalar_t, false>;
+  constexpr int64_t kBytes = sizeof(scalar_t);
+  const auto outputs = iter.output().numel();
+  if (iter.numel() == outputs) {
+    iter.output().copy_(iter.input());
+    return;
+  }
+  // TensorIterator's two-pass reduction would store thread-local products
+  // in the output dtype. Combine in the accumulator type instead.
+  if (outputs == 1) {
+    auto chunk = [&](int64_t begin, int64_t end, acc_t acc) {
+      iter.serial_for_each(
+          [&](char** data, const int64_t* strides, int64_t size) {
+            const auto* input = reinterpret_cast<const scalar_t*>(data[1]);
+            acc *= inner_prod(input, size, strides[1] / kBytes);
+          },
+          {begin, end});
+      return acc;
+    };
+    auto product = at::parallel_reduce(
+        0, iter.numel(), at::internal::GRAIN_SIZE, acc_t(1), chunk,
+        std::multiplies<acc_t>());
+    *static_cast<scalar_t*>(iter.data_ptr(0)) = scalar_t(product);
+    return;
+  }
+
+  // prod(dim) reduces one axis. TensorIterator puts that axis first and
+  // partitions independent outputs, including batches, across workers.
+  iter.parallel_reduce([](char** data, const int64_t* strides,
+                          int64_t rows, int64_t cols) {
+    const auto* input = reinterpret_cast<const scalar_t*>(data[1]);
+    auto* output = reinterpret_cast<scalar_t*>(data[0]);
+    const auto row_stride = strides[1] / kBytes;
+    const auto out_stride = strides[2] / kBytes;
+    const auto col_stride = strides[3] / kBytes;
+    if (col_stride == 1 && cols >= Vectorized<scalar_t>::size()) {
+      outer_prod(input, output, rows, cols, row_stride, out_stride);
+    } else {
+      for (const auto j : c10::irange(cols)) {
+        output[j * out_stride] =
+            scalar_t(inner_prod(input + j * col_stride, rows, row_stride));
+      }
+    }
+  });
+}
+
 void prod_kernel_impl(TensorIterator& iter) {
   // Workaround for the error: '*' in boolean context, suggest '&&' instead
   if (iter.dtype() == ScalarType::Bool) {
@@ -229,13 +356,17 @@ void prod_kernel_impl(TensorIterator& iter) {
         /*ident=*/1);
   } else {
     AT_DISPATCH_ALL_TYPES_AND_COMPLEX_AND2(kBFloat16, kHalf, iter.dtype(), "prod_out_cpu", [&] {
-      binary_kernel_reduce_vec(
-          iter,
-          [=](scalar_t a, scalar_t b)
-              -> scalar_t { return a * b; },
-          [=](Vectorized<scalar_t> a, Vectorized<scalar_t> b)
-              { return a * b; },
-          /*ident=*/1);
+      if constexpr (is_reduced_floating_point_v<scalar_t>) {
+        prod_reduced_precision<scalar_t>(iter);
+      } else {
+        binary_kernel_reduce_vec(
+            iter,
+            [=](scalar_t a, scalar_t b)
+                -> scalar_t { return a * b; },
+            [=](Vectorized<scalar_t> a, Vectorized<scalar_t> b)
+                { return a * b; },
+            /*ident=*/1);
+      }
     });
   }
 }
