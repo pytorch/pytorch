@@ -114,6 +114,40 @@ class TestSliceScatterChunking(TestCase):
         self.assertEqual(gm(*args), fn(*args))
         self.assertEqual(gm(*args).stride(), fn(*args).stride())
 
+    def test_chain_feeding_another_chain(self, device):
+        def fn(a, b, c, d, w):
+            out = torch.empty((2, 6), device=a.device, dtype=a.dtype)
+            out = aten.slice_scatter.default(out, a @ b, 1, 0, 3)
+            out = aten.slice_scatter.default(out, c @ d, 1, 3, 6)
+            out2 = torch.empty((2, 6), device=a.device, dtype=a.dtype)
+            out2 = aten.slice_scatter.default(out2, out @ w, 1, 0, 3)
+            return aten.slice_scatter.default(out2, c @ d, 1, 3, 6)
+
+        args = tuple(
+            torch.randn(shape, device=device)
+            for shape in ((2, 4), (4, 3), (2, 4), (4, 3), (6, 3))
+        )
+        gm = make_fx(fn, tracing_mode="fake")(*args)
+        fake_tensor_updater = FakeTensorUpdater(gm)
+        fake_mode = detect_fake_mode([node.meta.get("val") for node in gm.graph.nodes])
+        with V.set_fake_mode(fake_mode):
+            slice_scatter_chunking.slice_scatter_chunking_pass(gm.graph)
+            # Checked before the updater runs, since it fills in missing values.
+            new_nodes = gm.graph.find_nodes(
+                op="call_function", target=aten.slice.Tensor
+            ) + gm.graph.find_nodes(op="call_function", target=aten.copy_.default)
+            self.assertEqual(len(new_nodes), 8)
+            for node in new_nodes:
+                self.assertIn("val", node.meta)
+            fake_tensor_updater.incremental_update()
+        gm.graph.lint()
+        gm.recompile()
+
+        self.assertFalse(
+            gm.graph.find_nodes(op="call_function", target=aten.slice_scatter.default)
+        )
+        self.assertEqual(gm(*args), fn(*args))
+
     def test_nested_region_output_fusibility(self, device):
         graph = torch.fx.Graph()
         region = graph.call_function(

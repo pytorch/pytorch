@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from typing import cast, TypedDict
 
 import torch
+from torch._inductor.fx_passes.reinplace import graph_call_function
 from torch._inductor.fx_utils import get_node_storage, is_node_realized
 from torch._inductor.pattern_matcher import (
     CallFunctionVarArgs,
@@ -402,19 +403,20 @@ def _replace_with_inplace_copies(match: Match, chain: _SliceScatterChain) -> Non
         chain.slice_scatters, chain.sources, chain.non_blocking, strict=True
     ):
         args = _normalize_slice_scatter_args(slice_scatter)
+        # The FakeTensorUpdater run after this pass can evaluate these nodes as users
+        # of a chunk it refreshes, so they need fake values.
         with graph.inserting_before(slice_scatter):
-            dst = graph.call_function(
+            dst = graph_call_function(
+                graph,
                 aten.slice.Tensor,
-                args=(
-                    chain.base,
-                    chain.dim,
-                    args["start"],
-                    args["end"],
-                    args["step"],
-                ),
+                chain.base,
+                chain.dim,
+                args["start"],
+                args["end"],
+                args["step"],
             )
-            copy = graph.call_function(
-                aten.copy_.default, args=(dst, source, non_blocking)
+            copy = graph_call_function(
+                graph, aten.copy_.default, dst, source, non_blocking
             )
         if custom := slice_scatter.meta.get("custom"):
             dst.meta["custom"] = custom.copy()
