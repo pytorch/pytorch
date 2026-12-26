@@ -59,8 +59,10 @@ import sys
 import textwrap
 import types
 import typing
+from dataclasses import dataclass
 from enum import auto, Enum
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 from traceback import format_exc, format_list, FrameSummary, StackSummary
 from typing import Any, NoReturn, TYPE_CHECKING
@@ -69,14 +71,15 @@ import torch._guards
 from torch._utils_internal import get_file_path_2
 
 from . import config
-from .utils import counters, format_source_range
+from ._source_range_format import format_source_range
+from .utils import counters
 
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from torch._dynamo.variables import VariableTracker
-    from torch._guards import CompileId
+    from torch._guards import CompileId, Guard, Source
 
     from .output_graph import DynamoTracerOutput
     from .symbolic_convert import InstructionTranslatorBase
@@ -100,6 +103,7 @@ _EXCEPTION_STATE_ATTRS_TO_DROP = frozenset(
         "_torch_dynamo_tracer_output",
         "first_useful_frame",
         "frame_exec_strategy",
+        "input_realization_failure",
     )
 )
 
@@ -309,12 +313,21 @@ class BackendCompilerFailed(ShortenTraceback):
         super().__init__(msg, first_useful_frame=first_useful_frame)
 
 
+@dataclass(frozen=True)
+class InputRealizationFailure:
+    source: Source
+    value: object
+    guards: tuple[Guard, ...]
+
+
 # NOTE: important invariant! Almost any exception handler that handles Unsupported
 # should NOT suppress the exception if skip_frame is set!
 # skip_frame is used by symbolic_convert.py to bubble up Unsupported exceptions to convert_frame to cause
 # a frame skip. Once the Unsupported exn is in convert_frame, we will always skip, so skip_frame
 # won't be checked
 class Unsupported(TorchDynamoException):
+    input_realization_failure: InputRealizationFailure | None = None
+
     def __init__(
         self,
         msg: str,
@@ -326,6 +339,7 @@ class Unsupported(TorchDynamoException):
         real_stack: StackSummary | None = None,
         preserve_skip_frame_after_inline: bool = False,
         apply_to_code: bool = True,
+        input_realization_failure: InputRealizationFailure | None = None,
     ) -> None:
         super().__init__(msg)
         if not real_stack:
@@ -335,6 +349,7 @@ class Unsupported(TorchDynamoException):
         self.skip_frame = skip_frame
         self.preserve_skip_frame_after_inline = preserve_skip_frame_after_inline
         self.apply_to_code = apply_to_code
+        self.input_realization_failure = input_realization_failure
         self.category: str | None = None
         self.add_to_stats()
         self.gb_type: str | None = gb_type
@@ -798,6 +813,7 @@ def unimplemented(
     skip_frame: bool = False,
     preserve_skip_frame_after_inline: bool = False,
     apply_to_code: bool = True,
+    input_realization_failure: InputRealizationFailure | None = None,
 ) -> NoReturn:
     """
     Called within dynamo to cause a graph break.
@@ -819,6 +835,7 @@ def unimplemented(
     options: dict[str, Any] = {
         "preserve_skip_frame_after_inline": preserve_skip_frame_after_inline,
         "apply_to_code": apply_to_code,
+        "input_realization_failure": input_realization_failure,
     }
     if from_exc is not _NOTHING:
         past_real_stack = None
@@ -994,17 +1011,28 @@ def _extract_stack_with_positions() -> StackSummary:
     # f_lasti + co_positions(). This means traceback.format_list() never
     # renders caret annotations for stacks captured this way. We do it
     # manually here so that "stack above dynamo" frames get carets.
-    stack = StackSummary()
+    frames: list[types.FrameType] = []
     frame = sys._getframe(1)
     while frame is not None:
+        # filter_stack would drop this frame and all those it called.
+        if "convert_frame" in frame.f_code.co_filename:
+            frames.clear()
+        else:
+            frames.append(frame)
+        frame = frame.f_back
+
+    stack = StackSummary()
+    for frame in reversed(frames):
         code = frame.f_code
         kwargs: dict[str, Any] = {}
         lineno = frame.f_lineno
         if frame.f_lasti >= 0:
-            positions = list(code.co_positions())
+            # Take the one entry instead of listing them all: this runs for every
+            # frame of the stack, and long functions have thousands of entries.
             idx = frame.f_lasti // 2
-            if idx < len(positions):
-                start_lineno, end_lineno, colno, end_colno = positions[idx]
+            position = next(islice(code.co_positions(), idx, None), None)
+            if position is not None:
+                start_lineno, end_lineno, colno, end_colno = position
                 if start_lineno is not None:
                     lineno = start_lineno
                 kwargs["end_lineno"] = end_lineno
@@ -1019,8 +1047,6 @@ def _extract_stack_with_positions() -> StackSummary:
                 **kwargs,
             )
         )
-        frame = frame.f_back
-    stack.reverse()
     return stack
 
 

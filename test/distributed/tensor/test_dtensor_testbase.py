@@ -1,6 +1,11 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
 # Owner(s): ["oncall: distributed"]
 
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
 from unittest.mock import patch
 
 import numpy as np
@@ -8,9 +13,13 @@ import numpy as np
 import torch
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import MultiProcContinuousTest
+from torch.testing._internal.common_distributed import (
+    MultiProcContinuousTest,
+    skip_if_lt_x_gpu,
+)
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    requires_multigpu,
     run_tests,
     TestCase,
 )
@@ -23,6 +32,8 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 
 
 class DTensorContinuousTestBaseTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_device_selection_matches_instance_property(self):
         class Fixture(DTensorContinuousTestBase):
             world_size = 4
@@ -80,6 +91,10 @@ class DTensorTestBaseUtilCPUTest(DTensorTestBase):
         return "gloo"
 
     @property
+    def device_type(self) -> str:
+        return "cpu"
+
+    @property
     def world_size(self):
         return np.prod(list(self.mesh_dim_sizes.values())).item()
 
@@ -88,24 +103,94 @@ class DTensorTestBaseUtilCPUTest(DTensorTestBase):
         """Mapping from mesh dimension names to sizes."""
         return {"data": 2, "fsdp": 3, "tensor": 5}
 
-    def _build_device_mesh(self, device_type: str) -> DeviceMesh:
+    def build_device_mesh(self) -> DeviceMesh:
         return init_device_mesh(
-            device_type,
+            self.device_type,
             mesh_shape=tuple(self.mesh_dim_sizes.values()),
             mesh_dim_names=tuple(self.mesh_dim_sizes.keys()),
         )
 
     @with_comms
-    def test_dtensor_testbase_destroy_pg(self, device):
+    def test_dtensor_testbase_destroy_pg(self):
         # This tests destroy_pg() correctly finishes.
-        device_type = torch.device(device).type
-        device_mesh = self._build_device_mesh(device_type)  # noqa: F841
+        device_mesh = self.build_device_mesh()  # noqa: F841
+
+
+class DTensorTestBaseWithCommsTest(TestCase):
+    """
+    A failing rank under with_comms must fail the run promptly, not hang
+    peers in a collective until the distributed test timeout. The failing
+    test must also keep its error message in the output. A second test in
+    the same run must still execute and pass after the first one fails, and
+    a skipped test must still be reported as skipped.
+    """
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @requires_multigpu
+    @skip_if_lt_x_gpu(2)
+    def test_with_comms_rank0_failure_fails_fast(self, device):
+        script = textwrap.dedent(
+            """
+            import os
+            import unittest
+
+            import torch.distributed as dist
+            from torch.testing._internal.common_utils import run_tests
+            from torch.testing._internal.distributed._tensor.common_dtensor import (
+                DTensorTestBase,
+                with_comms,
+            )
+
+            class _TestFailFast(DTensorTestBase):
+                device_type = os.environ["DTENSOR_TEST_DEVICE_TYPE"]
+
+                @property
+                def world_size(self) -> int:
+                    return 2
+
+                @with_comms
+                def test_1_rank0_fails(self) -> None:
+                    if self.rank == 0:
+                        raise AssertionError("rank 0 failed")
+                    dist.barrier()
+
+                @with_comms
+                def test_2_runs_after_failure(self) -> None:
+                    dist.barrier()
+
+                @with_comms
+                def test_3_skipped(self) -> None:
+                    raise unittest.SkipTest("skipped on purpose")
+
+            if __name__ == "__main__":
+                run_tests()
+            """
+        )
+        env = os.environ.copy()
+        env["DTENSOR_TEST_DEVICE_TYPE"] = torch.device(device).type
+        env["DISTRIBUTED_TESTS_DEFAULT_TIMEOUT"] = "60"
+        with tempfile.NamedTemporaryFile("w", suffix=".py") as f:
+            f.write(script)
+            f.flush()
+            proc = subprocess.run(
+                [sys.executable, f.name],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+        output = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("AssertionError: rank 0 failed", output)
+        self.assertNotIn("terminated or timed out", output)
+        self.assertIn("Ran 3 tests", output)
+        self.assertIn("FAILED (errors=1, skipped=1)", output)
 
 
 instantiate_device_type_tests(
-    DTensorTestBaseUtilCPUTest,
-    globals(),
-    only_for=["cpu"],
+    DTensorTestBaseWithCommsTest, globals(), except_for=["cpu"], allow_xpu=True
 )
 
 

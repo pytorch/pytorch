@@ -20,6 +20,7 @@ from torch.distributed.tensor import (
     Replicate,
     Shard,
 )
+from torch.distributed.tensor._op_schema import OpSchema
 from torch.distributed.tensor._ops.single_dim_strategy import _ShardingPlaceholder
 from torch.overrides import resolve_name
 from torch.testing._internal.common_device_type import (
@@ -35,6 +36,7 @@ from torch.testing._internal.common_utils import (
     freeze_rng_state,
     HardwareClassification,
     np,
+    parametrize,
     run_tests,
     SEED,
     suppress_warnings,
@@ -146,16 +148,6 @@ dtensor_fails = {
     xfail("linalg.lstsq", "grad_oriented"),
     xfail("masked_select"),
     xfail("nn.functional.ctc_loss"),
-    # 0-dim tensor edge cases: strategies don't handle scalar tensors
-    xfail("transpose"),
-    xfail("polar"),
-    # conv stride+padding: TP convolution rejects stride != 1 with padding
-    xfail("nn.functional.conv1d"),
-    xfail("nn.functional.conv2d"),
-    xfail("nn.functional.conv3d"),
-    xfail("nn.functional.conv_transpose1d"),
-    xfail("nn.functional.conv_transpose2d"),
-    xfail("nn.functional.conv_transpose3d"),
     # "cannot resize variables that require grad" from test harness
     xfail("resize_"),
     xfail("resize_as_"),
@@ -229,16 +221,12 @@ dtensor_multi_threaded_fails = {
 # Ops that fail to compile with DTensor + torch.compile(fullgraph=True).
 # These are compile-time failures, NOT numeric correctness issues.
 dtensor_compiled_fails = {
-    xfail("cartesian_prod"),
     xfail("flatten"),
-    xfail("kron"),
     xfail("ravel"),
     xfail("reshape"),
     xfail("reshape_as"),
     xfail("view"),
     xfail("view_as"),
-    # No sharding strategy for aten.transpose_copy.int on 0-d inputs.
-    xfail("transpose_copy"),
     # View-type ops that decompose into as_strided (at autograd level).
     # DTensor only answers as_strided when it is a permutation of the base
     # dims, which these are not.
@@ -296,7 +284,6 @@ if not torch._dynamo.config.use_cpp_fake_tensor:
         # FakeTensor dispatches prim::device into PlacementTrackingMode, where
         # sharding propagation fails. C++ FakeTensor answers it from the
         # TensorImpl without dispatching.
-        xfail("nn.functional.binary_cross_entropy_with_logits"),
         xfail("nn.functional.logsigmoid"),
         xfail("nn.functional.multilabel_soft_margin_loss"),
     }
@@ -354,7 +341,6 @@ dtensor_fails_no_strategy = {
     xfail("as_strided_scatter"),
     xfail("block_diag"),
     xfail("cdist"),
-    xfail("complex"),
     xfail("exponential"),
     xfail("fft.ihfft2"),
     xfail("fft.ihfftn"),
@@ -413,7 +399,9 @@ skip_bw = [
 
 
 OP_DB_WORLD_SIZE = 4
+# DEVICE_TYPE = "cuda" if torch.cuda.is_available() and torch.cuda.device_count() >= OP_DB_WORLD_SIZE else "cpu"
 # TODO: debug cuda illegal memory access issue and re-enable cuda tests
+DEVICE_TYPE = "cpu"
 
 
 def _generate_samples_under_lock(lock, make_samples):
@@ -444,13 +432,14 @@ def _generate_samples_under_lock(lock, make_samples):
 
 
 class DTensorOpsMixin:
+    hw_classification = HardwareClassification.CPU
+
     @property
     def world_size(self) -> int:
         return OP_DB_WORLD_SIZE
 
     def iter_valid_samples(
         self,
-        device,
         op,
         dtype,
         requires_grad=False,
@@ -468,7 +457,7 @@ class DTensorOpsMixin:
             needs_deepcopy: If True, yields deepcopied args/kwargs and skips
                             samples that can't be deepcopied
         """
-        samples = op.sample_inputs(device, dtype, requires_grad=requires_grad)
+        samples = op.sample_inputs(DEVICE_TYPE, dtype, requires_grad=requires_grad)
         for sample in samples:
             args = [sample.input] + list(sample.args)
             kwargs = sample.kwargs
@@ -486,19 +475,12 @@ class DTensorOpsMixin:
             yield args, kwargs
 
     def run_opinfo_test(
-        self,
-        device,
-        dtype,
-        op,
-        requires_grad=True,
-        sample_filter=None,
-        sample_lock=None,
+        self, dtype, op, requires_grad=True, sample_filter=None, sample_lock=None
     ):
-        self.mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
+        self.mesh = init_device_mesh(DEVICE_TYPE, (self.world_size,))
 
         def valid_samples():
             return self.iter_valid_samples(
-                device,
                 op,
                 dtype,
                 requires_grad=requires_grad,
@@ -635,28 +617,27 @@ class DTensorOpsMixin:
                 else:
                     print(f"xfail('{opinfo.name}'),")
 
-    def run_one_hot(self, device):
+    def run_one_hot(self):
         ops = [op for op in op_db if op.name == "nn.functional.one_hot"]
         if len(ops) != 1:
             raise AssertionError(f"Expected 1 op, got {len(ops)}")
         op = ops[0]
         # num_classes = -1 appears to have a bug with dtensor.max().item()
         self.run_opinfo_test(
-            device,
             torch.int64,
             op,
             requires_grad=False,
             sample_filter=lambda args, kwargs: kwargs.get("num_classes") != -1,
         )
 
-    def run_mean(self, device):
-        self.mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
+    def run_mean(self):
+        self.mesh = init_device_mesh(DEVICE_TYPE, (self.world_size,))
 
         shape = [2 * self.world_size + 1, 2 * self.world_size]
         tensor = (
             torch.arange(shape[0] * shape[1], dtype=torch.float32)
             .reshape(shape)
-            .to(device)
+            .to(DEVICE_TYPE)
         )
 
         for is_evenly_shardable in [True, False]:
@@ -679,18 +660,16 @@ class DTensorOpsMixin:
             else:
                 self.assertTrue("S(0)->R" in debug_mode.debug_string())
 
-    def _test_embedding_error_msg(self, device):
+    def test_embedding_error_msg(self):
         self.mesh_2d = init_device_mesh(
-            torch.device(device).type,
-            (2, self.world_size // 2),
-            mesh_dim_names=("dp", "tp"),
+            DEVICE_TYPE, (2, self.world_size // 2), mesh_dim_names=("dp", "tp")
         )
         self.mesh_1d = self.mesh_2d["tp"]
 
-        weight_global = torch.randn(2048, 256, device=device)
+        weight_global = torch.randn(2048, 256, device=DEVICE_TYPE)
         weight_dtensor = distribute_tensor(weight_global, self.mesh_1d, [Shard(0)])
 
-        input_global = torch.randint(0, 2048, (16, 2048), device=device)
+        input_global = torch.randint(0, 2048, (16, 2048), device=DEVICE_TYPE)
         input_dtensor = distribute_tensor(
             input_global, self.mesh_2d, [Shard(0), Replicate()]
         )
@@ -706,31 +685,73 @@ class DTensorOpsMixin:
 
 class TestMultiThreadedDTensorOps(DTensorOpTestBase, DTensorOpsMixin):
     hw_classification = HardwareClassification.CPU
+
     _op_db = repurpose_ops(op_db, "TestDTensorOps", "TestMultiThreadedDTensorOps")
     _op_db_sample_lock = threading.Lock()
+
+    @parametrize("op_name", ["__lshift__", "__rshift__"])
+    def test_shift_dunder(self, device, op_name):
+        mesh = self.build_device_mesh()
+        value = torch.arange(-8, 9, device=device, dtype=torch.int32)
+        dt = distribute_tensor(value.clone(), mesh, [Shard(0)])
+        expected = getattr(value, op_name)(2)
+
+        result = getattr(dt, op_name)(2)
+
+        self.assertIsNot(result, dt)
+        self.assertEqual(result.full_tensor(), expected)
+        self.assertEqual(dt.full_tensor(), value)
+
+        out_op = getattr(torch.ops.aten, op_name).Scalar_out
+        schema = OpSchema(out_op, (), {})
+        self.assertFalse(schema.is_inplace_op())
+        self.assertTrue(schema.is_out_variant_op())
+
+        output = distribute_tensor(torch.empty_like(value), mesh, [Shard(0)])
+        result = out_op(dt, 2, out=output)
+        self.assertIs(result, output)
+        self.assertEqual(output.full_tensor(), expected)
+        self.assertEqual(dt.full_tensor(), value)
+
+        result = getattr(dt, "__i" + op_name[2:])(2)
+        self.assertIs(result, dt)
+        self.assertEqual(dt.full_tensor(), expected)
+
+    def test_shift_dunder_broadcast(self, device):
+        mesh = self.build_device_mesh()
+        value = torch.arange(-8, 9, device=device, dtype=torch.int32)
+        shifts = torch.arange(34, device=device, dtype=torch.int32).reshape(2, 17) % 4
+        dt = distribute_tensor(value.clone(), mesh, [Shard(0)])
+        rhs = distribute_tensor(shifts.clone(), mesh, [Replicate()])
+
+        result = dt << rhs
+
+        self.assertIsNot(result, dt)
+        self.assertEqual(result.placements, (Shard(1),))
+        self.assertEqual(result.full_tensor(), value << shifts)
+        self.assertEqual(dt.placements, (Shard(0),))
+        self.assertEqual(dt.full_tensor(), value)
+        self.assertEqual(rhs.placements, (Replicate(),))
+        self.assertEqual(rhs.full_tensor(), shifts)
 
     @suppress_warnings
     @ops(_op_db, allowed_dtypes=(torch.float,))
     @skipOps(
         dtensor_fails | dtensor_multi_threaded_fails | dtensor_fails_no_strategy,
     )
-    def test_dtensor_op_db(self, device, dtype, op):
-        self.run_opinfo_test(
-            device, dtype, op, sample_lock=self.__class__._op_db_sample_lock
-        )
+    def test_dtensor_op_db(self, dtype, op):
+        self.run_opinfo_test(dtype, op, sample_lock=self.__class__._op_db_sample_lock)
 
-    def test_mean(self, device):
-        self.run_mean(device)
+    def test_mean(self):
+        self.run_mean()
 
-    def test_one_hot(self, device):
-        self.run_one_hot(device)
-
-    def test_embedding_error_msg(self, device):
-        self._test_embedding_error_msg(device)
+    def test_one_hot(self):
+        self.run_one_hot()
 
 
 class TestLocalDTensorOps(DTensorOpsMixin, TestCase):
     hw_classification = HardwareClassification.CPU
+
     _op_db = repurpose_ops(op_db, "TestDTensorOps", "TestLocalDTensorOps")
 
     def setUp(self) -> None:
@@ -755,24 +776,19 @@ class TestLocalDTensorOps(DTensorOpsMixin, TestCase):
     @skipOps(
         dtensor_fails | dtensor_fails_no_strategy,
     )
-    def test_dtensor_op_db(self, device, dtype, op):
-        self.run_opinfo_test(device, dtype, op)
+    def test_dtensor_op_db(self, dtype, op):
+        self.run_opinfo_test(dtype, op)
 
-    def test_mean(self, device):
+    def test_mean(self):
         with LocalTensorMode(frozenset(range(self.world_size))):
-            self.run_mean(device)
+            self.run_mean()
 
-    def test_one_hot(self, device):
-        self.run_one_hot(device)
+    def test_one_hot(self):
+        self.run_one_hot()
 
-    def test_embedding_error_msg(self, device):
-        self._test_embedding_error_msg(device)
-
-    def run_opinfo_test(
-        self, device, dtype, op, requires_grad=True, sample_filter=None
-    ):
+    def run_opinfo_test(self, dtype, op, requires_grad=True, sample_filter=None):
         with LocalTensorMode(frozenset(range(self.world_size))):
-            super().run_opinfo_test(device, dtype, op, requires_grad, sample_filter)
+            super().run_opinfo_test(dtype, op, requires_grad, sample_filter)
 
     def assertEqualOnRank(self, x, y, msg=None, *, rank=0):
         self.assertEqual(x, y, msg)
@@ -789,11 +805,6 @@ ops_unbacked_dtensor_dde = {
     xfail("_segment_reduce", "offsets"),
     xfail("_native_batch_norm_legit"),
     xfail("_unsafe_masked_index"),
-    xfail("addmm"),
-    xfail("addmm", "decomposed"),
-    xfail("addr"),
-    xfail("alias_copy"),
-    xfail("aminmax"),
     xfail("argsort"),
     xfail("argwhere"),
     xfail("as_strided"),
@@ -808,8 +819,6 @@ ops_unbacked_dtensor_dde = {
     xfail("constant_pad_nd"),
     xfail("cumprod"),
     xfail("diagonal_scatter"),
-    xfail("dist"),
-    xfail("fill"),
     xfail("flatten"),
     xfail("flip"),
     xfail("fliplr"),
@@ -830,7 +839,6 @@ ops_unbacked_dtensor_dde = {
     xfail("linalg.lu_factor"),
     xfail("linalg.lu_factor_ex"),
     xfail("lu"),
-    xfail("masked_fill"),
     xfail("masked_scatter"),
     xfail("masked_select"),
     xfail("matmul"),
@@ -839,9 +847,7 @@ ops_unbacked_dtensor_dde = {
     xfail("min", "reduction_with_dim"),
     xfail("mode"),
     xfail("msort"),
-    xfail("mv"),
     xfail("narrow"),
-    xfail("narrow_copy"),
     xfail("new_empty"),
     xfail("new_empty_strided"),
     xfail("new_full"),
@@ -856,7 +862,6 @@ ops_unbacked_dtensor_dde = {
     xfail("nn.functional.conv_transpose2d"),
     xfail("nn.functional.conv_transpose3d"),
     xfail("nn.functional.cosine_embedding_loss"),
-    xfail("nn.functional.glu"),
     xfail("nn.functional.hinge_embedding_loss"),
     xfail("nn.functional.interpolate", "nearest"),
     xfail("nn.functional.interpolate", "nearest-exact"),
@@ -866,30 +871,19 @@ ops_unbacked_dtensor_dde = {
     xfail("nn.functional.multilabel_soft_margin_loss"),
     xfail("nn.functional.pad", "constant"),
     xfail("nn.functional.poisson_nll_loss"),
-    xfail("nn.functional.soft_margin_loss"),
-    xfail("nn.functional.triplet_margin_loss"),
-    xfail("nn.functional.triplet_margin_with_distance_loss"),
     xfail("nn.functional.upsample_nearest"),
     xfail("nonzero_static"),
-    xfail("permute_copy"),
     xfail("prod"),
     xfail("quantile"),
     xfail("ravel"),
     xfail("reshape"),
     xfail("reshape_as"),
-    xfail("rsub"),
-    xfail("rot90"),
     xfail("scatter"),
     xfail("scatter_add"),
     xfail("select_scatter"),
     xfail("sort"),
-    xfail("squeeze_copy"),
-    xfail("std_mean"),
     xfail("topk"),
-    xfail("transpose_copy"),
     xfail("unflatten"),
-    xfail("unsqueeze_copy"),
-    xfail("vdot"),
     xfail("view"),
     xfail("view_as"),
     xfail("view_as_complex"),
@@ -1005,21 +999,17 @@ class TestUnbackedDTensorOps(DTensorOpsMixin, TestCase):
     @skipOps(
         ops_dde_xfail
         | ops_unbacked_dtensor_dde
-        | dtensor_fails_no_strategy
+        | (dtensor_fails_no_strategy - {xfail("squeeze_copy")})
         | ops_unbacked_skip,
     )
-    def test_unbacked_dtensor_op_db(self, device, dtype, op):
+    def test_unbacked_dtensor_op_db(self, dtype, op):
         # Filter to samples with valid unbacked dimensions
         self.run_opinfo_test(
-            device,
             dtype,
             op,
             requires_grad=False,
             sample_filter=self._sample_has_valid_unbacked_dims,
         )
-
-    def test_embedding_error_msg(self, device):
-        self._test_embedding_error_msg(device)
 
 
 class TestSingleDimStrategies(DTensorOpTestBase):
@@ -1058,13 +1048,13 @@ class TestSingleDimStrategies(DTensorOpTestBase):
             skip("uniform"),
         },
     )
-    def test_single_dim_strategy(self, device, dtype, op):
-        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
+    def test_single_dim_strategy(self, dtype, op):
+        mesh = init_device_mesh(DEVICE_TYPE, (self.world_size,))
         sharding_prop = DTensor._op_dispatcher.sharding_propagator
 
         try:
             lock = self.__class__._sample_lock
-            make_samples = partial(op.sample_inputs, device, dtype)
+            make_samples = partial(op.sample_inputs, DEVICE_TYPE, dtype)
             samples = _generate_samples_under_lock(lock, make_samples)
         except Exception:
             self.skipTest(f"Failed to get sample inputs for {op.name}")
@@ -1248,23 +1238,28 @@ class TestCompiledDTensorOps(DTensorOpsMixin, TestCase):
         )
         - dtensor_numeric_only_fails,
     )
-    def test_compiled_dtensor_op_db(self, device, dtype, op):
-        self.run_opinfo_test(device, dtype, op, requires_grad=False)
-
-    def test_embedding_error_msg(self, device):
-        self._test_embedding_error_msg(device)
+    def test_compiled_dtensor_op_db(self, dtype, op):
+        self.run_opinfo_test(dtype, op, requires_grad=False)
 
 
-# Only instantiate the CPU tests while CUDA OpInfo coverage is disabled above.
-instantiate_device_type_tests(TestMultiThreadedDTensorOps, globals(), only_for=("cpu",))
+# only instantiate tests for DEVICE_TYPE alone (i.e. either CPU or GPU)
+instantiate_device_type_tests(
+    TestMultiThreadedDTensorOps, globals(), only_for=(DEVICE_TYPE,)
+)
 
-instantiate_device_type_tests(TestLocalDTensorOps, globals(), only_for=("cpu",))
+instantiate_device_type_tests(TestLocalDTensorOps, globals(), only_for=(DEVICE_TYPE,))
 
-instantiate_device_type_tests(TestUnbackedDTensorOps, globals(), only_for=("cpu",))
+instantiate_device_type_tests(
+    TestUnbackedDTensorOps, globals(), only_for=(DEVICE_TYPE,)
+)
 
-instantiate_device_type_tests(TestSingleDimStrategies, globals(), only_for=("cpu",))
+instantiate_device_type_tests(
+    TestSingleDimStrategies, globals(), only_for=(DEVICE_TYPE,)
+)
 
-instantiate_device_type_tests(TestCompiledDTensorOps, globals(), only_for=("cpu",))
+instantiate_device_type_tests(
+    TestCompiledDTensorOps, globals(), only_for=(DEVICE_TYPE,)
+)
 
 if __name__ == "__main__":
     run_tests()

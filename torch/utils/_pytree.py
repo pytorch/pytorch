@@ -1166,7 +1166,11 @@ def tree_is_leaf(
     """
     if is_leaf is not None and is_leaf(tree):
         return True
-    return _get_node_type(tree) not in SUPPORTED_NODES
+    node_type = type(tree)
+    if node_type in SUPPORTED_NODES:
+        return False
+    # Every namedtuple type is a node; see _get_node_type.
+    return not (issubclass(node_type, tuple) and is_namedtuple_class(node_type))
 
 
 @deprecated(
@@ -1546,11 +1550,16 @@ def tree_flatten(
         children, context = flatten_fn(node)
 
         # Recursively flatten the children
+        # pyrefly: ignore [not-callable]
         subspecs = [helper(child, leaves) for child in children]
         return TreeSpec(node_type, context, subspecs)
 
     leaves: list[Any] = []
-    treespec = helper(tree, leaves)
+    try:
+        treespec = helper(tree, leaves)
+    finally:
+        # Clear the recursive closure's cell to avoid a reference cycle.
+        helper = None  # type: ignore[assignment]
     return leaves, treespec
 
 
@@ -1819,6 +1828,13 @@ def tree_map_only(
     tree: PyTree,
     is_leaf: Callable[[PyTree], bool] | None = None,
 ) -> PyTree:
+    if isinstance(type_or_types_or_pred, (type, tuple, types.UnionType)):
+        # Not map_only(), which spends time making its wrapper look like func.
+        return tree_map(
+            lambda x: func(x) if isinstance(x, type_or_types_or_pred) else x,
+            tree,
+            is_leaf=is_leaf,
+        )
     return tree_map(map_only(type_or_types_or_pred)(func), tree, is_leaf=is_leaf)
 
 

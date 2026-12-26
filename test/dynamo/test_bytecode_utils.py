@@ -29,6 +29,18 @@ def coalesced_co_lines(code):
 
 
 class BytecodeTests(torch._dynamo.test_case.TestCase):
+    def test_instruction_compares_by_identity(self):
+        a, b = (
+            bytecode_transformation.create_instruction("LOAD_CONST", argval=1)
+            for _ in range(2)
+        )
+        self.assertEqual(a, a)
+        self.assertNotEqual(a, b)
+        index = {a: 0, b: 1}
+        a.argval = 2
+        self.assertEqual((index[a], index[b]), (0, 1))
+        self.assertEqual([a, b].index(b), 1)
+
     def test_get_const_index_uses_identity(self):
         first = []
         equal_but_distinct = []
@@ -618,6 +630,38 @@ def fn():
         self.assertEqual(tab[0].start, 2)
         self.assertEqual(tab[0].end, 4)
         self.assertEqual(tab[0].target, 6)
+
+    def test_livevars_analysis_walks_instructions_once(self):
+        class CountingList(list):
+            reads = 0
+
+            def __getitem__(self, i):
+                self.reads += 1
+                return super().__getitem__(i)
+
+        branches = "".join(f"    if k == {i}: x = x * {i} + k\n" for i in range(100))
+        namespace = {}
+        exec(f"def fn(x, k, unused):\n{branches}    return x\n", namespace)
+        insts = CountingList(
+            bytecode_transformation.cleaned_instructions(namespace["fn"].__code__)
+        )
+        live = bytecode_analysis.livevars_analysis(insts, insts[0])
+        self.assertEqual(live, {"x", "k"})
+        # At most once for the code before the first jump and once for the rest.
+        self.assertLessEqual(insts.reads, 2 * len(insts))
+
+    def test_livevars_analysis_exception_table(self):
+        def fn(a, b, c, d, unused):
+            e = a
+            try:
+                f = e + b
+            except ValueError:
+                return e + c
+            return f + d
+
+        insts = bytecode_transformation.cleaned_instructions(fn.__code__)
+        live = bytecode_analysis.livevars_analysis(insts, insts[0])
+        self.assertEqual(live - {"e", "f"}, {"a", "b", "c", "d"})
 
     def test_bytecode_from_template(self):
         def fn(d1):

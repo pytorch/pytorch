@@ -5,11 +5,48 @@
 
 {%- set timeout_minutes = 280 -%}
 {%- set timeout_minutes_windows_binary = 360 -%}
+{#- One runner builds every CPython of an (arch, CUDA) group: the first full
+    build (~315 min for CUDA) plus a libtorch_python/_C rebuild per extra
+    Python. 1440 is the most a job can use: its GITHUB_TOKEN expires after
+    24 hours. -#}
+{%- set timeout_minutes_windows_binary_unified = 1440 -%}
 
 {%- macro concurrency(build_environment) -%}
 concurrency:
   group: !{{ build_environment }}-${{ github.event.pull_request.number || github.ref_name }}-${{ github.ref_type == 'branch' && github.sha }}-${{ github.event_name == 'workflow_dispatch' }}
   cancel-in-progress: true
+{%- endmacro -%}
+
+{#- Tail of the wheel workflows on nightly branch pushes and RC tag pushes: once
+    every wheel upload has succeeded, refresh the indexes (a called
+    update-s3-html.yml updates whl/test and whl/nightly, S3 only) and validate
+    the new wheels through test-infra, instead of waiting for the hourly index
+    cron and a manual validate-binaries.yml dispatch. RC validation checks torch
+    against CURRENT_CANDIDATE_VERSION in test-infra's
+    generate_binary_build_matrix.py, so bump that before the RC tag. Only
+    used where validate-binaries.yml has a lane (`validate_os`); s390x and
+    windows-arm64 wheels reach the index through the hourly cron. -#}
+{%- macro update_index_and_validate(upload_jobs, validate_os) -%}
+update-index:
+    # Same gate as the real uploads in _binary-upload.yml: other events dry-run them.
+    if: ${{ !cancelled() && !failure() && github.repository_owner == 'pytorch' && github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || startsWith(github.ref, 'refs/tags/v')) }}
+    needs: [!{{ upload_jobs | join(', ') }}]
+    permissions:
+      id-token: write
+      contents: read
+    uses: pytorch/test-infra/.github/workflows/update-s3-html.yml@main
+
+  validate:
+    if: ${{ !cancelled() && needs.update-index.result == 'success' }}
+    needs: update-index
+    permissions:
+      id-token: write
+      contents: read
+    uses: pytorch/test-infra/.github/workflows/validate-binaries.yml@main
+    with:
+      os: !{{ validate_os }}
+      channel: ${{ startsWith(github.ref, 'refs/tags/v') && 'test' || 'nightly' }}
+      torchonly: true
 {%- endmacro -%}
 
 {%- macro display_ec2_information() -%}
