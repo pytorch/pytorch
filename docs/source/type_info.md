@@ -48,7 +48,7 @@ A {class}`torch.finfo` provides the following attributes:
 .. class:: torch.iinfo
 ```
 
-A {class}`torch.iinfo` is an object that represents the numerical properties of a integer
+A {class}`torch.iinfo` is an object that represents the numerical properties of an integer
 {class}`torch.dtype` (i.e. ``torch.uint8``, ``torch.int8``, ``torch.int16``, ``torch.int32``, and ``torch.int64``).
 This is similar to [numpy.iinfo](https://numpy.org/doc/stable/reference/generated/numpy.iinfo.html).
 
