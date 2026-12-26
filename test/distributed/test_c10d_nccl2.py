@@ -2004,6 +2004,33 @@ class ProcessGroupNCCLLazyTimingTest(ProcessGroupNCCL2TimingTest):
         return "nccl-lazy"
 
 
+class ProcessGroupNCCL2UntimedWorkTest(_ProcessGroupNCCL2OptionsTest):
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_untimed_work_has_no_duration(self) -> None:
+        torch.cuda.set_device(self.device)
+        pg = dist.distributed_c10d._get_default_group()
+        tensor = torch.ones(4, device=self.device)
+        untimed = dist.all_reduce(tensor, async_op=True)
+        untimed.wait()
+        torch.cuda.synchronize(self.device)
+        self.assertTrue(untimed.is_completed())
+        with self.assertRaises(RuntimeError):
+            untimed._get_duration()
+
+        # A window is timed from its first op, which here predates timing.
+        pg._start_coalescing(self.device)
+        dist.all_reduce(tensor, async_op=True)
+        pg._enable_collectives_timing()
+        dist.all_reduce(tensor, async_op=True)
+        window = pg._end_coalescing(self.device)
+        window.wait()
+        torch.cuda.synchronize(self.device)
+        self.assertTrue(window.is_completed())
+        with self.assertRaises(ValueError):
+            window._get_duration()
+
+
 class ProcessGroupNCCL2NonblockingOptionPrecedenceTest(_ProcessGroupNCCL2OptionsTest):
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file) -> None:

@@ -72,7 +72,7 @@ struct WorkNCCL::Events {
   Events(const std::shared_ptr<NCCLEventPool>& eventPool, bool timing_enabled)
       : eventPool(eventPool),
         timingEnabled(timing_enabled),
-        start(eventPool->getEvent(timing_enabled)),
+        start(timing_enabled ? eventPool->getEvent(timing_enabled) : nullptr),
         end(eventPool->getEvent(timing_enabled)) {}
 
   Events(const Events&) = delete;
@@ -82,13 +82,18 @@ struct WorkNCCL::Events {
 
   ~Events() {
     if (auto pool = eventPool.lock()) {
-      pool->returnEvent(std::move(start), timingEnabled);
+      if (start) {
+        pool->returnEvent(std::move(start), timingEnabled);
+      }
       pool->returnEvent(std::move(end), timingEnabled);
     }
   }
 
   std::weak_ptr<NCCLEventPool> eventPool;
   bool timingEnabled;
+  // Only getDuration() reads the start event, so as in the legacy
+  // ProcessGroupNCCL it exists only when timing is on: recording it puts one
+  // more marker on the collective's stream in front of every NCCL kernel.
   std::unique_ptr<at::cuda::CUDAEvent> start;
   std::unique_ptr<at::cuda::CUDAEvent> end;
 };
@@ -179,7 +184,9 @@ void WorkNCCL::recordStart(
     std::string_view coll_name,
     at::ArrayRef<at::Tensor> inputs) {
   recordFunctionStart(coll_name, inputs);
-  state_->events->start->record(state_->stream);
+  if (state_->events->start) {
+    state_->events->start->record(state_->stream);
+  }
 }
 
 void WorkNCCL::recordEnd() {
@@ -342,7 +349,8 @@ WorkNCCL::WorkStatus WorkNCCL::State::checkStatus(
 
   if (current == WorkStatus::NOT_STARTED) {
     try {
-      if (events->start->query()) {
+      // Untimed work has no start event; its end event alone decides.
+      if (!events->start || events->start->query()) {
         WorkStatus expected = WorkStatus::NOT_STARTED;
         workStatus.compare_exchange_strong(
             expected, WorkStatus::INPROGRESS, std::memory_order_relaxed);
@@ -513,6 +521,10 @@ float WorkNCCL::State::getDuration() {
     std::lock_guard<std::mutex> lock(durationMutex);
     start_events = durationStartEvents;
   }
+  // A window's first op may predate _enable_collectives_timing.
+  TORCH_CHECK_VALUE(
+      start_events->start,
+      "getDuration requires the window's first collective to have been timed");
   return start_events->start->elapsed_time(*events->end);
 }
 
