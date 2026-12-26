@@ -83,17 +83,44 @@ ExtraState* get_or_init_extra_state(PyCodeObject* code) {
   return extra_state;
 }
 
-// The region's own bucket, then the default bucket, matching lookup order.
-template <typename Fn>
-void for_each_bucket(
+CacheRegions* find_regions(ExtraState* extra_state, PyObject* shapes_spec) {
+  if (shapes_spec == nullptr) {
+    return &extra_state->unscoped;
+  }
+  const auto& caches = extra_state->shapes_spec_caches;
+  if (!caches) {
+    return nullptr;
+  }
+  const auto it = caches->find(shapes_spec);
+  return it == caches->end() ? nullptr : &it->second.regions;
+}
+
+CacheRegions& get_or_create_regions(
     ExtraState* extra_state,
-    int64_t isolate_recompiles_id,
-    Fn&& fn) {
-  int64_t ids_to_search[] = {isolate_recompiles_id, -1};
-  int num_ids = (isolate_recompiles_id >= 0) ? 2 : 1;
+    PyObject* shapes_spec) {
+  if (shapes_spec == nullptr) {
+    return extra_state->unscoped;
+  }
+  auto& caches = extra_state->shapes_spec_caches;
+  if (!caches) {
+    caches = std::make_unique<ExtraState::ShapesSpecCaches>();
+  }
+  return caches->try_emplace(shapes_spec, shapes_spec).first->second.regions;
+}
+
+// Only unscoped isolated regions fall back to the unscoped default bucket.
+template <typename Fn>
+void for_each_bucket(ExtraState* extra_state, FrameCacheKey key, Fn&& fn) {
+  auto* regions = find_regions(extra_state, key.shapes_spec);
+  if (regions == nullptr) {
+    return;
+  }
+  int64_t ids_to_search[] = {key.isolate_recompiles_id, -1};
+  int num_ids =
+      key.shapes_spec == nullptr && key.isolate_recompiles_id >= 0 ? 2 : 1;
   for (int i = 0; i < num_ids; i++) {
-    auto it = extra_state->cache_entry_map.find(ids_to_search[i]);
-    if (it != extra_state->cache_entry_map.end()) {
+    auto it = regions->cache_entry_map.find(ids_to_search[i]);
+    if (it != regions->cache_entry_map.end()) {
       fn(ids_to_search[i], it->second);
     }
   }
@@ -104,8 +131,12 @@ void for_each_bucket(
 CacheEntry* find_entry(
     ExtraState* extra_state,
     const CacheCandidate& candidate) {
-  auto it = extra_state->cache_entry_map.find(candidate.isolate_recompiles_id);
-  if (it == extra_state->cache_entry_map.end()) {
+  auto* regions = find_regions(extra_state, candidate.key.shapes_spec);
+  if (regions == nullptr) {
+    return nullptr;
+  }
+  auto it = regions->cache_entry_map.find(candidate.key.isolate_recompiles_id);
+  if (it == regions->cache_entry_map.end()) {
     return nullptr;
   }
   for (CacheEntry& entry : it->second) {
@@ -118,21 +149,27 @@ CacheEntry* find_entry(
 
 FrameExecStrategy get_region_exec_strategy(
     ExtraState* extra_state,
-    int64_t isolate_recompiles_id) {
-  if (isolate_recompiles_id < 0) {
-    return extra_state->strategy;
+    FrameCacheKey key) {
+  if (key.shapes_spec == nullptr && key.isolate_recompiles_id < 0) {
+    return extra_state->unscoped.strategy;
   }
   FrameExecStrategy result{DEFAULT, DEFAULT};
-  auto it = extra_state->region_strategy_map.find(isolate_recompiles_id);
-  if (it != extra_state->region_strategy_map.end()) {
-    result = it->second;
+  if (auto* regions = find_regions(extra_state, key.shapes_spec)) {
+    if (key.isolate_recompiles_id < 0) {
+      result = regions->strategy;
+    } else {
+      auto it = regions->region_strategy_map.find(key.isolate_recompiles_id);
+      if (it != regions->region_strategy_map.end()) {
+        result = it->second;
+      }
+    }
   }
   // Isolated regions inherit SKIP from the global strategy (deliberate
   // "do not trace" marks from skip_code / @torch._dynamo.skip / FX
   // plumbing / TorchScript __init__ / etc.) but do NOT inherit
   // RUN_ONLY, which can only come from a prior non-isolated
   // recompile-limit hit and would otherwise poison every new region.
-  FrameExecStrategy global = extra_state->strategy;
+  FrameExecStrategy global = extra_state->unscoped.strategy;
   if (global.cur_action == FrameAction::SKIP) {
     result.cur_action = FrameAction::SKIP;
   }
@@ -143,13 +180,13 @@ FrameExecStrategy get_region_exec_strategy(
 }
 
 void set_region_exec_strategy(
-    ExtraState* extra_state,
+    CacheRegions& regions,
     int64_t isolate_recompiles_id,
     FrameExecStrategy strategy) {
   if (isolate_recompiles_id < 0) {
-    extra_state->strategy = strategy;
+    regions.strategy = strategy;
   } else {
-    extra_state->region_strategy_map[isolate_recompiles_id] = strategy;
+    regions.region_strategy_map[isolate_recompiles_id] = strategy;
   }
 }
 
@@ -231,8 +268,7 @@ bool commit_hit(
     return false;
   }
   if (use_lru) {
-    extra_state->move_to_front(
-        entry, extra_state->cache_entry_list(candidate.isolate_recompiles_id));
+    extra_state->move_to_front(entry);
   }
   result->code = entry->code;
   result->trace_annotation = entry->trace_annotation;
@@ -261,11 +297,19 @@ std::vector<CacheEntry*> find_entries(
   if (extra_state == nullptr) {
     return found;
   }
-  for (auto& bucket : extra_state->cache_entry_map) {
-    for (CacheEntry& entry : bucket.second) {
-      if (entry.guard_manager.ptr() == guard_manager) {
-        found.push_back(&entry);
+  auto collect = [&](CacheRegions& regions) {
+    for (auto& bucket : regions.cache_entry_map) {
+      for (CacheEntry& entry : bucket.second) {
+        if (entry.guard_manager.ptr() == guard_manager) {
+          found.push_back(&entry);
+        }
       }
+    }
+  };
+  collect(extra_state->unscoped);
+  if (extra_state->shapes_spec_caches) {
+    for (auto& kv : *extra_state->shapes_spec_caches) {
+      collect(kv.second.regions);
     }
   }
   return found;
@@ -275,27 +319,20 @@ std::vector<CacheEntry*> find_entries(
 
 Py_ssize_t extra_index = -1;
 
-std::list<CacheEntry>& ExtraState::cache_entry_list(
-    int64_t isolate_recompiles_id) {
-  return this->cache_entry_map[isolate_recompiles_id];
-}
+ShapesSpecCache::ShapesSpecCache(PyObject* spec)
+    : spec(py::reinterpret_borrow<py::object>(spec)) {}
 
-bool ExtraState::has_any_cache_entries() const {
-  return this->total_cache_entry_count > 0;
-}
-
-void ExtraState::move_to_front(
-    CacheEntry* cache_entry,
-    std::list<CacheEntry>& entries) {
+void ExtraState::move_to_front(CacheEntry* cache_entry) {
   CHECK(cache_entry->_owner == this);
   CHECK(cache_entry == &*cache_entry->_owner_loc);
+  auto& entries = *cache_entry->_owner_list;
   entries.splice(entries.begin(), entries, cache_entry->_owner_loc);
 }
 
 void ExtraState::move_to_back(CacheEntry* cache_entry) {
   CHECK(cache_entry->_owner == this);
   CHECK(cache_entry == &*cache_entry->_owner_loc);
-  auto& list = this->cache_entry_map[cache_entry->_isolate_recompiles_id];
+  auto& list = *cache_entry->_owner_list;
   list.splice(list.end(), list, cache_entry->_owner_loc);
 }
 
@@ -364,7 +401,7 @@ void set_extra_state(PyCodeObject* code, ExtraState* extra_state) {
 
 bool get_frame_exec_strategy(
     PyCodeObject* code,
-    int64_t isolate_recompiles_id,
+    FrameCacheKey key,
     bool create,
     FrameExecStrategy* strategy) {
   CodeLock lock(code);
@@ -373,18 +410,18 @@ bool get_frame_exec_strategy(
   if (extra_state == nullptr) {
     return false;
   }
-  *strategy = get_region_exec_strategy(extra_state, isolate_recompiles_id);
+  *strategy = get_region_exec_strategy(extra_state, key);
   return true;
 }
 
 void set_code_exec_strategy(PyCodeObject* code, FrameExecStrategy strategy) {
   CodeLock lock(code);
-  get_or_init_extra_state(code)->strategy = strategy;
+  get_or_init_extra_state(code)->unscoped.strategy = strategy;
 }
 
 CacheSnapshot snapshot_cache(
     PyCodeObject* code,
-    int64_t isolate_recompiles_id,
+    FrameCacheKey key,
     PyObject* backend,
     bool is_skip_guard_eval_unsafe) {
   CacheSnapshot snapshot;
@@ -393,14 +430,14 @@ CacheSnapshot snapshot_cache(
   if (extra_state == nullptr) {
     return snapshot;
   }
-  for (const PrecompileEntry& entry : extra_state->precompile_entries) {
-    snapshot.precompile_entries.push_back(
-        PrecompileCandidate{entry.guard_manager, entry.code, entry.root_mgr});
+  if (key.shapes_spec == nullptr) {
+    for (const PrecompileEntry& entry : extra_state->precompile_entries) {
+      snapshot.precompile_entries.push_back(
+          PrecompileCandidate{entry.guard_manager, entry.code, entry.root_mgr});
+    }
   }
   for_each_bucket(
-      extra_state,
-      isolate_recompiles_id,
-      [&](int64_t id, std::list<CacheEntry>& entries) {
+      extra_state, key, [&](int64_t id, std::list<CacheEntry>& entries) {
         snapshot.has_relevant_entries = true;
         size_t index = 0;
         for (const CacheEntry& entry : entries) {
@@ -417,7 +454,7 @@ CacheSnapshot snapshot_cache(
             candidate.backend = entry.backend;
           }
           candidate.code = entry.code;
-          candidate.isolate_recompiles_id = id;
+          candidate.key = {id, key.shapes_spec};
           candidate.serial = entry.serial;
           candidate.index = index++;
           candidate.bucket_size = entries.size();
@@ -498,9 +535,7 @@ void lookup(
   result->code = py::none();
 }
 
-CompileInputs get_compile_inputs(
-    PyCodeObject* code,
-    int64_t isolate_recompiles_id) {
+CompileInputs get_compile_inputs(PyCodeObject* code, FrameCacheKey key) {
   CompileInputs inputs;
   // Wrapped for Python after the lock, as allocating can run Python.
   std::optional<CacheEntry> cache_entry;
@@ -508,12 +543,9 @@ CompileInputs get_compile_inputs(
     CodeLock lock(code);
     ExtraState* extra_state = get_or_init_extra_state(code);
     inputs.frame_state = extra_state->frame_state;
-    // Search own bucket first, then fall back to default bucket (-1),
-    // matching lookup() behavior.
+    // Match the lookup order, including any permitted fallback.
     for_each_bucket(
-        extra_state,
-        isolate_recompiles_id,
-        [&](int64_t, std::list<CacheEntry>& entries) {
+        extra_state, key, [&](int64_t, std::list<CacheEntry>& entries) {
           if (!cache_entry && !entries.empty()) {
             cache_entry = entries.front().copy_for_python();
           }
@@ -528,7 +560,7 @@ CompileInputs get_compile_inputs(
 
 CacheLookupResult record_compile_result(
     PyCodeObject* code,
-    int64_t isolate_recompiles_id,
+    FrameCacheKey key,
     bool apply_to_code,
     FrameExecStrategy new_strategy,
     PyObject* guarded_code,
@@ -544,18 +576,23 @@ CacheLookupResult record_compile_result(
     result.trace_annotation = entry.trace_annotation;
   }
 
-  int64_t id = get_current_isolate_recompiles_id();
   CodeLock lock(code);
   ExtraState* extra_state = get_or_init_extra_state(code);
+  if (!apply_to_code && pending.empty()) {
+    return result;
+  }
+  auto& regions = get_or_create_regions(extra_state, key.shapes_spec);
+  const int64_t id = key.isolate_recompiles_id;
   if (apply_to_code) {
-    set_region_exec_strategy(extra_state, isolate_recompiles_id, new_strategy);
+    set_region_exec_strategy(regions, id, new_strategy);
   }
   if (!pending.empty()) {
-    auto& entries = extra_state->cache_entry_list(id);
+    auto& entries = regions.cache_entry_map[id];
     auto new_iter = pending.begin();
     entries.splice(
         use_lru ? entries.begin() : entries.end(), pending, new_iter);
     new_iter->_owner = extra_state;
+    new_iter->_owner_list = &entries;
     new_iter->_owner_loc = new_iter;
     new_iter->_isolate_recompiles_id = id;
     extra_state->total_cache_entry_count++;
@@ -588,16 +625,24 @@ py::list _debug_get_cache_entry_list(const py::handle& code_obj) {
     CodeLock lock(code);
     ExtraState* extra = get_extra_state(code);
     if (extra != nullptr) {
-      // Sort by isolate_recompiles_id for deterministic iteration order.
-      std::vector<int64_t> ids;
-      ids.reserve(extra->cache_entry_map.size());
-      for (auto& kv : extra->cache_entry_map) {
-        ids.push_back(kv.first);
-      }
-      std::sort(ids.begin(), ids.end());
-      for (int64_t id : ids) {
-        for (const CacheEntry& e : extra->cache_entry_map[id]) {
-          copies.push_back(e.copy_for_python());
+      auto collect = [&](const CacheRegions& regions) {
+        // Keep the debug entries ordered by isolation ID within each scope.
+        std::vector<int64_t> ids;
+        ids.reserve(regions.cache_entry_map.size());
+        for (const auto& kv : regions.cache_entry_map) {
+          ids.push_back(kv.first);
+        }
+        std::sort(ids.begin(), ids.end());
+        for (int64_t id : ids) {
+          for (const CacheEntry& e : regions.cache_entry_map.at(id)) {
+            copies.push_back(e.copy_for_python());
+          }
+        }
+      };
+      collect(extra->unscoped);
+      if (extra->shapes_spec_caches) {
+        for (const auto& kv : *extra->shapes_spec_caches) {
+          collect(kv.second.regions);
         }
       }
     }
@@ -607,7 +652,8 @@ py::list _debug_get_cache_entry_list(const py::handle& code_obj) {
 
 py::list _get_cache_entries_for_region(
     const py::handle& code_obj,
-    int64_t isolate_recompiles_id) {
+    int64_t isolate_recompiles_id,
+    const py::handle& shapes_spec) {
   TORCH_CHECK(
       py::isinstance(code_obj, py::module::import("types").attr("CodeType")),
       "expected a code object!");
@@ -617,10 +663,14 @@ py::list _get_cache_entries_for_region(
     CodeLock lock(code);
     ExtraState* extra = get_extra_state(code);
     if (extra != nullptr) {
-      auto it = extra->cache_entry_map.find(isolate_recompiles_id);
-      if (it != extra->cache_entry_map.end()) {
-        for (const CacheEntry& e : it->second) {
-          copies.push_back(e.copy_for_python());
+      auto* regions = find_regions(
+          extra, shapes_spec.is_none() ? nullptr : shapes_spec.ptr());
+      if (regions != nullptr) {
+        auto it = regions->cache_entry_map.find(isolate_recompiles_id);
+        if (it != regions->cache_entry_map.end()) {
+          for (const CacheEntry& e : it->second) {
+            copies.push_back(e.copy_for_python());
+          }
         }
       }
     }

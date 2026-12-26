@@ -8,9 +8,11 @@ from __future__ import annotations
 import itertools
 import logging
 import threading
+from copy import copy
 from typing import Any, cast, TYPE_CHECKING, TypeAlias
 
 from torch import SymBool, SymInt
+from torch.fx.immutable_collections import immutable_dict
 
 
 log = logging.getLogger(__name__)
@@ -133,8 +135,25 @@ def _get_spec_shape_env() -> ShapeEnv:
         return _SPEC_SHAPE_ENV
 
 
-class IntVar(SymInt):
+class _ImmutableSpec:
+    _frozen = False
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if self._frozen:
+            raise AttributeError(f"{type(self).__name__} is immutable")
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"{type(self).__name__} is immutable")
+
+    def _freeze(self) -> None:
+        self._frozen = True
+
+
+class IntVar(_ImmutableSpec, SymInt):
     """Indicates that a scalar integer argument is dynamic (no implicit range).
+
+    Bounds and optimization hints are fixed when the variable is constructed.
 
     Unbacked dynamic shapes will represent the underlying value in the
     compiled graph.
@@ -200,6 +219,7 @@ class IntVar(SymInt):
             min if min is not None else -int_oo,
             max if max is not None else int_oo,
         )
+        self._freeze()
 
     def __repr__(self) -> str:
         # Always include uid so two same-named (or anonymous) instances
@@ -245,6 +265,25 @@ def _validate_spec_sym(v: Any, *, where: str) -> None:
         )
 
 
+class _SpecSymInt(_ImmutableSpec, SymInt):
+    def __init__(self, value: SymInt) -> None:
+        super().__init__(copy(value.node))
+        self._freeze()
+
+
+class _SpecSymBool(_ImmutableSpec, SymBool):
+    def __init__(self, value: SymBool) -> None:
+        super().__init__(copy(value.node))
+        self._freeze()
+
+
+def _freeze_spec_value(value: IntermediateSpec) -> IntermediateSpec:
+    # Derived SymInts are regular SymInts, so take a snapshot of their node.
+    if isinstance(value, SymInt) and not isinstance(value, _ImmutableSpec):
+        return _SpecSymInt(value)
+    return value
+
+
 class ShapeVar(IntVar):
     """Indicates that a dimension size is dynamic and is >= 0.
 
@@ -273,7 +312,7 @@ class ShapeVar(IntVar):
         super().__init__(name, min=min, max=max, optimization_hint=optimization_hint)
 
 
-class TensorSpec:
+class TensorSpec(_ImmutableSpec):
     """Per-dimension shape specification for a tensor.
 
     A list-like container of ``LeafIntSpec`` with length
@@ -295,7 +334,8 @@ class TensorSpec:
                     f"{type(d).__name__}: {d!r}"
                 )
             _validate_spec_sym(d, where=f"TensorSpec dim {i}")
-        self._specs: list[LeafIntSpec] = list(dims)
+        self._specs = tuple(cast(LeafIntSpec, _freeze_spec_value(dim)) for dim in dims)
+        self._freeze()
 
     def __getitem__(self, index: int) -> LeafIntSpec:
         return self._specs[index]
@@ -322,7 +362,7 @@ class TensorSpec:
         }
 
 
-class ObjectSpec:
+class ObjectSpec(_ImmutableSpec):
     """Spec for any Python object's attributes.
 
     Constructor::
@@ -339,7 +379,10 @@ class ObjectSpec:
     """
 
     def __init__(self, fields: dict[str, IntermediateSpec] | None = None) -> None:
-        self._fields: dict[str, IntermediateSpec] = dict(fields) if fields else {}
+        self._fields = immutable_dict(
+            (name, _freeze_spec_value(spec)) for name, spec in (fields or {}).items()
+        )
+        self._freeze()
 
     def __contains__(self, name: object) -> bool:
         return name in self._fields
@@ -375,7 +418,7 @@ class ObjectSpec:
         }
 
 
-class DictSpec:
+class DictSpec(_ImmutableSpec):
     """Spec for a Python ``dict``-typed value.
 
     Constructor::
@@ -394,14 +437,15 @@ class DictSpec:
     def __init__(
         self, entries: dict[str | int, IntermediateSpec] | None = None
     ) -> None:
-        self._entries: dict[str | int, IntermediateSpec] = (
-            dict(entries) if entries else {}
-        )
-        for k in self._entries:
+        for k in entries or {}:
             if not isinstance(k, (str, int)):
                 raise TypeError(
                     f"DictSpec entries must have str or int keys, got {type(k).__name__}: {k!r}"
                 )
+        self._entries = immutable_dict(
+            (key, _freeze_spec_value(spec)) for key, spec in (entries or {}).items()
+        )
+        self._freeze()
 
     def __contains__(self, key: object) -> bool:
         return key in self._entries
@@ -437,7 +481,7 @@ class DictSpec:
         }
 
 
-class SeqSpec:
+class SeqSpec(_ImmutableSpec):
     """Spec for a Python ``list``- or ``tuple``-typed value.
 
     Per-position. The spec list may be shorter than the runtime sequence;
@@ -455,7 +499,8 @@ class SeqSpec:
     """
 
     def __init__(self, entries: Sequence[IntermediateSpec]) -> None:
-        self._entries: list[IntermediateSpec] = list(entries)
+        self._entries = tuple(_freeze_spec_value(spec) for spec in entries)
+        self._freeze()
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -509,7 +554,7 @@ ParamsSpecValue: TypeAlias = (
 )
 
 
-class ParamsSpec:
+class ParamsSpec(_ImmutableSpec):
     """Specification for the arguments of a compiled function.
 
     Describes the dynamic shape behavior for named arguments, ``*args``,
@@ -542,12 +587,10 @@ class ParamsSpec:
         self,
         params: dict[str, ParamsSpecValue] | None = None,
     ) -> None:
-        self._named_args: dict[str, IntermediateSpec] = {}
-        self._varargs: list[IntermediateSpec] | None = None
-        self._varkw: dict[str, IntermediateSpec] | None = None
-        if params is None:
-            return
-        for key, value in params.items():
+        named_args: dict[str, IntermediateSpec] = {}
+        self._varargs: tuple[IntermediateSpec, ...] | None = None
+        self._varkw: immutable_dict[str, IntermediateSpec] | None = None
+        for key, value in (params or {}).items():
             if key == self._VARARGS_KEY:
                 if not isinstance(value, list):
                     raise ValueError(
@@ -556,7 +599,7 @@ class ParamsSpec:
                     )
                 for i, v in enumerate(value):
                     _validate_spec_sym(v, where=f"ParamsSpec '{key}'[{i}]")
-                self._varargs = list(value)
+                self._varargs = tuple(_freeze_spec_value(v) for v in value)
             elif key == self._VARKW_KEY:
                 if not isinstance(value, dict):
                     raise ValueError(
@@ -565,7 +608,9 @@ class ParamsSpec:
                     )
                 for k, v in value.items():
                     _validate_spec_sym(v, where=f"ParamsSpec '{key}'[{k!r}]")
-                self._varkw = dict(value)
+                self._varkw = immutable_dict(
+                    (k, _freeze_spec_value(v)) for k, v in value.items()
+                )
             elif key.startswith("*"):
                 raise ValueError(
                     f"Unknown sentinel key {key!r} in ParamsSpec; only "
@@ -573,7 +618,9 @@ class ParamsSpec:
                 )
             else:
                 _validate_spec_sym(value, where=f"ParamsSpec[{key!r}]")
-                self._named_args[key] = cast(IntermediateSpec, value)
+                named_args[key] = _freeze_spec_value(cast(IntermediateSpec, value))
+        self._named_args = immutable_dict(named_args)
+        self._freeze()
 
     def __repr__(self) -> str:
         def _indent_lines(text: str, prefix: str = _INDENT) -> str:
@@ -617,8 +664,11 @@ class ParamsSpec:
         }
 
 
-class ShapesSpec:
+class ShapesSpec(_ImmutableSpec):
     """Top-level shape specification for a ``torch.compile`` call.
+
+    Shape specifications and their nested declarations are immutable. Create a
+    new specification to change a constraint or hint.
 
     ``params`` describes the arguments of the compiled callable — for a raw
     function this is the function's parameters, for an ``nn.Module`` this
@@ -663,11 +713,6 @@ class ShapesSpec:
         globals: Any = None,
         assumptions: Sequence[SymBool] | None = None,
     ) -> None:
-        # Normalize attributes up front so partially-constructed instances
-        # (e.g. when a later check raises) still have a stable shape.
-        self._params: ParamsSpec | None = None
-        self._assumptions: list[SymBool] = []
-
         if globals is not None:
             raise NotImplementedError("ShapesSpec.globals is not supported yet")
         # Auto-wrap a bare dict so callers can write
@@ -682,15 +727,17 @@ class ShapesSpec:
             )
         self._params = params
 
-        if assumptions is not None:
-            for i, a in enumerate(assumptions):
-                if not isinstance(a, SymBool):
-                    raise TypeError(
-                        f"ShapesSpec.assumptions[{i}]: expected SymBool, "
-                        f"got {type(a).__name__}: {a!r}"
-                    )
-                _validate_spec_sym(a, where=f"ShapesSpec.assumptions[{i}]")
-                self._assumptions.append(a)
+        frozen_assumptions = []
+        for i, a in enumerate(assumptions or ()):
+            if not isinstance(a, SymBool):
+                raise TypeError(
+                    f"ShapesSpec.assumptions[{i}]: expected SymBool, "
+                    f"got {type(a).__name__}: {a!r}"
+                )
+            _validate_spec_sym(a, where=f"ShapesSpec.assumptions[{i}]")
+            frozen_assumptions.append(_SpecSymBool(a))
+        self._assumptions = tuple(frozen_assumptions)
+        self._freeze()
 
     @property
     def assumptions(self) -> list[SymBool]:

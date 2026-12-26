@@ -550,7 +550,12 @@ void initDynamoBindings(PyObject* torch) {
   });
 
   m.def("_debug_get_cache_entry_list", &_debug_get_cache_entry_list);
-  m.def("_get_cache_entries_for_region", &_get_cache_entries_for_region);
+  m.def(
+      "_get_cache_entries_for_region",
+      &_get_cache_entries_for_region,
+      py::arg("code_obj"),
+      py::arg("isolate_recompiles_id"),
+      py::arg("shapes_spec") = py::none());
   m.def("_get_total_cache_entry_count", &_get_total_cache_entry_count);
   m.def("_reset_precompile_entries", &_reset_precompile_entries);
   m.def("_load_precompile_entry", &_load_precompile_entry);

@@ -104,6 +104,7 @@ from .eval_frame import (
     Constraint,
     dynamo_tls,
     get_eval_frame_isolate_recompiles_id,
+    get_eval_frame_shapes_spec,
     innermost_backend,
 )
 from .exc import (
@@ -393,11 +394,13 @@ class ConvertFrameAssert:
         code = frame.f_code
 
         isolate_recompiles_id = get_eval_frame_isolate_recompiles_id()
-        cache_entries = _get_cache_entries_for_region(code, isolate_recompiles_id)
-        # For recompile-reason logging: lookup() also checks the default (-1)
-        # bucket for isolated regions, so include those entries here to avoid
-        # dropping their guard-failure reasons.
-        if isolate_recompiles_id >= 0:
+        shapes_spec = get_eval_frame_shapes_spec()
+        cache_entries = _get_cache_entries_for_region(
+            code, isolate_recompiles_id, shapes_spec
+        )
+        # Unscoped isolated lookups also check the default (-1) bucket. Include
+        # those entries here to retain their guard-failure reasons.
+        if isolate_recompiles_id >= 0 and shapes_spec is None:
             cache_entries_for_reasons = cache_entries + _get_cache_entries_for_region(
                 code, -1
             )
@@ -509,6 +512,9 @@ class ConvertFrameAssert:
 
         try:
             compile_ctx = compile_context(CompileContext(compile_id))
+            # A ShapesSpec identity is process-local. Keep these entries in the
+            # frame cache instead of persisting them in a compile package.
+            package = self._package if shapes_spec is None else None
             # When recompile_limit is set, temporarily override the global
             # config so the existing exceeds_recompile_limit check uses it.
             recompile_ctx = (
@@ -516,7 +522,14 @@ class ConvertFrameAssert:
                 if self._recompile_limit is not None
                 else contextlib.nullcontext()
             )
-            with compile_ctx, recompile_ctx:
+            # The callback may run inside a different Python Context. Trace
+            # with the spec of the C++ bucket where the result will be stored.
+            shapes_ctx = (
+                config.patch(_dynamic_shapes_spec=shapes_spec)
+                if config._dynamic_shapes_spec is not shapes_spec
+                else contextlib.nullcontext()
+            )
+            with compile_ctx, recompile_ctx, shapes_ctx:
                 result = _compile(
                     frame.f_code,
                     frame.f_globals,
@@ -536,18 +549,18 @@ class ConvertFrameAssert:
                     frame_state=frame_state,
                     compile_id=compile_id,
                     skip=skip + 1,
-                    package=self._package,
+                    package=package,
                     convert_frame_box=self._box,
                 )
         finally:
             # Restore the previous initial_global_state for nested compilation handling
             initial_global_state = prev_initial_global_state
 
-        if config.caching_precompile and self._package is not None:
+        if config.caching_precompile and package is not None:
             from .package import DynamoCache
 
             # Record that the dynamo package has changed
-            DynamoCache.record_package(self._package)
+            DynamoCache.record_package(package)
         return result
 
 
