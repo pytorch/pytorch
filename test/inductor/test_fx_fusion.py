@@ -15,7 +15,11 @@ from torch._inductor.fx_passes.pre_grad import (
 )
 from torch._inductor.test_case import run_tests, TestCase
 from torch.fx.passes.shape_prop import ShapeProp
-from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+)
 
 
 PassFunc = Callable[[torch.fx.GraphModule, Any], torch.fx.GraphModule]
@@ -46,6 +50,7 @@ def count_call_method(module: torch.fx.GraphModule, target_op: Any) -> int:
     return count_call(module, "call_method", target_op)
 
 
+@instantiate_parametrized_tests
 class TestFxFusion(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -187,6 +192,33 @@ class TestFxFusion(TestCase):
         self.assertEqual(num_transpose_matmul, 1)
 
         torch.testing.assert_close(module(input), traced(input))
+
+    @parametrize("op", ["bmm", "matmul"])
+    @parametrize("permute_side", ("left", "right"))
+    def test_permute_matmul_fusion_kwargs(self, op, permute_side):
+        op = getattr(torch, op)
+
+        def fn(a, b):
+            if permute_side == "left":
+                a = a.permute(0, 2, 1)
+            else:
+                b = b.permute(0, 2, 1)
+            if op is torch.bmm:
+                return torch.bmm(input=a, mat2=b)
+            return torch.matmul(input=a, other=b)
+
+        if permute_side == "left":
+            a = torch.randn(2, 3, 4)
+            b = torch.randn(2, 3, 5)
+        else:
+            a = torch.randn(2, 4, 3)
+            b = torch.randn(2, 5, 3)
+        trace_func = chain_passes(torch.fx.symbolic_trace, permute_matmul_fusion)
+        traced = trace_func(fn, [a, b])
+
+        self.assertEqual(count_call_function(traced, op), 0)
+        self.assertEqual(count_call_function(traced, transpose_matmul), 1)
+        self.assertEqual(fn(a, b), traced(a, b))
 
     def test_remove_identity_shared_instance(self):
         # One nn.Identity reachable under two attribute names, each with
