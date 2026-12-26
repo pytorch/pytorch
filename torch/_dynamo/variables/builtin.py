@@ -1240,11 +1240,30 @@ class BuiltinVariable(TypeVariable):
                 result.append(((VariableTracker, VariableTracker), handler))
                 return result
 
-            result = [((ConstantVariable, ConstantVariable), compare_by_value)]
-
             if op in supported_const_comparison_ops.values() and op.__name__.startswith(
                 "is_"
             ):
+
+                def compare_identity(
+                    tx: "InstructionTranslatorBase",
+                    a: VariableTracker,
+                    b: VariableTracker,
+                ) -> VariableTracker | None:
+                    # Equality guards on frozen keys and values do not imply identity.
+                    if (
+                        a is not b
+                        and torch._has_frozendict
+                        and variables.FrozenDictVariable.has_member(tx, (a, b))
+                        and a.python_type() is b.python_type()
+                        and a.python_type() in (int, str, float, bytes, complex)
+                    ):
+                        variables.FrozenDictVariable.unsupported("scalar identity")
+                    if isinstance(a, SymNodeVariable) or isinstance(b, SymNodeVariable):
+                        return None
+                    return compare_by_value(tx, a, b)
+
+                scalars = (ConstantVariable, SymNodeVariable)
+                result = [((scalars, scalars), compare_identity)]
                 # Tensor is None, List is not None, etc
                 none_result = op(object(), None)
 
@@ -1527,7 +1546,11 @@ class BuiltinVariable(TypeVariable):
                 args: list[VariableTracker],
                 kwargs: dict[str, VariableTracker],
             ) -> VariableTracker | None:
-                if not kwargs:
+                if not kwargs and not (
+                    (fn is min or fn is max)
+                    and torch._has_frozendict
+                    and variables.FrozenDictVariable.has_member(tx, args)
+                ):
                     result = _try_computed_lazy_constant(fn, args)
                     if result is not None:
                         return result
@@ -2286,16 +2309,15 @@ class BuiltinVariable(TypeVariable):
                 return default
             raise_value_error(tx, f"{name}() iterable argument is empty")
 
-        # Tensor minimum/maximum are elementwise and do not select an input object.
-        members = tx.output.frozendict_members
         if (
-            members
-            and len(items) > 1
-            and any(
-                (item.source or item) in members and item.is_tensor() for item in items
-            )
+            len(items) > 1
+            and torch._has_frozendict
+            and variables.FrozenDictVariable.has_member(tx, items)
         ):
-            variables.FrozenDictVariable.unsupported("frozendict tensor comparison")
+            # Elementwise min/max and constant folding both lose the winning object.
+            if any(item.is_tensor() for item in items):
+                variables.FrozenDictVariable.unsupported("frozendict tensor comparison")
+            return self._call_min_max_richcompare(tx, items, key)
 
         if key is not None or not all(
             i.is_tensor() or isinstance(i, (SymNodeVariable, ConstantVariable))
@@ -3891,6 +3913,15 @@ def _constant_fold_on_unsupported(
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        # int, float and str return their exact input unchanged.
+        if (
+            len(args) == 1
+            and not kwargs
+            and torch._has_frozendict
+            and variables.FrozenDictVariable.has_member(tx, args)
+            and args[0].python_type() is self._fn
+        ):
+            return args[0]
         try:
             return call_function(self, tx, args, kwargs)
         except Unsupported as exc:
@@ -4241,6 +4272,8 @@ class FrozenSetBuiltinVariable(TypeVariable):
         if len(args) == 0:
             return variables.FrozensetVariable(set(), mutation_type=ValueMutationNew())
 
+        if torch._has_frozendict:
+            variables.FrozenDictVariable.check_set_operand(args[0])
         if istype(args[0], variables.FrozensetVariable):
             # CPython: frozenset(existing_frozenset) returns the same object.
             return args[0]
