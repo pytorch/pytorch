@@ -1814,6 +1814,7 @@ class FxGraphHashDetails:
             triton_kernel_wrapper_mutation,
         )
         from torch._inductor.codegen.wrapper import (
+            user_defined_triton_kernel_autotuner_metadata,
             user_defined_triton_kernel_specialization,
             user_defined_triton_kernel_transitive_closure_source_code,
         )
@@ -1836,15 +1837,10 @@ class FxGraphHashDetails:
                     from triton.runtime.autotuner import Autotuner
 
                     kernel = kernel_side_table.get_kernel(node.kwargs["kernel_idx"])
-                    configs = None
+                    configs, restore_value, reset_to_zero = (
+                        user_defined_triton_kernel_autotuner_metadata(kernel)
+                    )
                     if isinstance(kernel, Autotuner):
-                        if kernel.configs:
-                            configs = str(
-                                sorted(
-                                    sorted(str(kv) for kv in c.all_kwargs().items())
-                                    for c in kernel.configs
-                                )
-                            )
                         kernel = kernel.fn
 
                     kernel_source = (
@@ -1865,6 +1861,8 @@ class FxGraphHashDetails:
                             alignment_exclusions,
                             constant_args,
                             configs,
+                            restore_value,
+                            reset_to_zero,
                         )
                     )
 
