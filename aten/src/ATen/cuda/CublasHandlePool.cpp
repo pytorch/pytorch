@@ -21,6 +21,8 @@
 
 #if defined(USE_ROCM)
 #include <ATen/cuda/MemPool.h>
+#include <ATen/detail/CUDAHooksInterface.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/util/ScopeExit.h>
 #include <rocblas/rocblas.h>
@@ -1045,6 +1047,39 @@ void ensureCublasLtHandlesAvailable(size_t n) {
   c10::DeviceIndex device = 0;
   AT_CUDA_CHECK(c10::cuda::GetDevice(&device));
   getCuBlasLtPool()->ensureAvailable(device, n);
+}
+
+void prepareCublasLtHandlesForCapture(c10::ArrayRef<c10::Stream> side_streams) {
+  const auto capture = c10::cuda::getCurrentCUDAStream();
+  const auto device = capture.device_index();
+  // Use the pool's native stream key so external aliases count only once.
+  std::map<cudaStream_t, c10::cuda::CUDAStream> streams;
+  streams.emplace(capture.stream(), capture);
+  for (const auto& side : side_streams) {
+    TORCH_CHECK(
+        side.device() == capture.device(),
+        "hipblaslt_streams must be on the capture device ",
+        capture.device(),
+        ", got ",
+        side.device());
+    const c10::cuda::CUDAStream stream(side);
+    streams.emplace(stream.stream(), stream);
+  }
+  TORCH_CHECK(
+      !streams.count(nullptr) && !streams.count(hipStreamPerThread),
+      "hipblaslt_streams and the capture stream must be non-default streams");
+
+  const auto& hooks = at::detail::getCUDAHooks();
+  if (!at::globalContext().hasCuBLASLt() ||
+      !hooks.isGPUArch(hooks.getHipblasltSupportedArchs(), device)) {
+    return;
+  }
+  for (const auto& entry : streams) {
+    c10::cuda::CUDAStreamGuard guard(entry.second);
+    (void)getCurrentCUDABlasLtHandle();
+  }
+  // Bind the forward handles first so they cannot consume the worker's spares.
+  ensureCublasLtHandlesAvailable(streams.size());
 }
 
 void prepareCaptureCublasHandles() {
