@@ -8495,6 +8495,35 @@ def mul(a, b):
 register_pointwise_op("mul")
 
 
+def amax_mask_mul(a, b):
+    return aten.mul.Tensor(a, b)
+
+
+@register_lowering(amax_mask_mul, broadcast=True)
+def lower_amax_mask_mul(a, b):
+    # The reduction and equality can otherwise contract different products.
+    # Check the promoted IR type, including Triton's upcast of half inputs.
+    tensor = a if isinstance(a, IRNode) else b
+    if isinstance(tensor, IRNode) and (
+        tensor.get_dtype() == torch.float32
+        or (
+            config.triton.codegen_upcast_to_fp32
+            and tensor.get_dtype() in (torch.float16, torch.bfloat16)
+        )
+    ):
+        device = tensor.get_device()
+        if device is not None and device.type == "cuda" and is_triton(device):
+            # tl.fma preserves subnormals that libdevice.mul_rn flushes.
+            # A fixed positive zero would lose the sign of a shared -0.
+            def product(x, y):
+                zero = ops.constant(0.0, torch.float32)
+                signed_zero = ops.copysign(zero, ops.mul(x, y))
+                return ops.fma(x, y, signed_zero)
+
+            return make_pointwise(product)(a, b)
+    return mul(a, b)
+
+
 def get_constant_value(x: ir.IRNode) -> ir.Constant | None:
     """Try convert an arbitrary IR node into an ir.Constant value"""
 
