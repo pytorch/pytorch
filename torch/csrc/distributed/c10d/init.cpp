@@ -8,6 +8,7 @@
 #include <torch/csrc/distributed/c10d/GroupRegistry.hpp>
 #include <torch/csrc/distributed/c10d/TCPStore.hpp>
 #include <torch/csrc/distributed/c10d/Utils.hpp>
+#include <torch/csrc/distributed/c10d/checkpoint/ReshardPlanner.hpp>
 #include <torch/csrc/distributed/c10d/control_plane/WorkerServer.hpp>
 #include <torch/csrc/distributed/c10d/hooks/FlightRecorderHook.hpp>
 #include <torch/csrc/distributed/c10d/hooks/HealthCheckHook.hpp>
@@ -596,6 +597,23 @@ PyObject* c10d_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       torch_C_m.def_submodule("_distributed_c10d", "distributed c10d bindings");
 
   auto module = py::handle(m).cast<py::module>();
+
+  using ::c10d::checkpoint::ReshardReadCursor;
+  py::class_<ReshardReadCursor>(module, "_CheckpointReadCursor")
+      .def(
+          "next_batch",
+          &ReshardReadCursor::next,
+          py::arg("max_records"),
+          py::call_guard<py::gil_scoped_release>());
+  module.def(
+      "_plan_checkpoint_tensor_reads",
+      [](const std::vector<::c10d::checkpoint::Chunk>& saved,
+         const std::vector<::c10d::checkpoint::Chunk>& requested) {
+        return ReshardReadCursor::create(saved, requested);
+      },
+      py::arg("saved"),
+      py::arg("requested"),
+      py::call_guard<py::gil_scoped_release>());
 
   module
       .def(
