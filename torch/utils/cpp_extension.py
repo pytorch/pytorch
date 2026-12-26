@@ -3512,9 +3512,13 @@ e.
     if with_cuda:
         cuda_compile_rule = ['rule cuda_compile']
         nvcc_gendeps = ''
-        # -MD is not supported by ROCm
+        # Keep dependency files that the caller requests explicitly.
+        hip_gendeps = IS_HIP_EXTENSION and not any(
+            flag in ('-MD', '-MMD') or flag.startswith('-MF')
+            for flag in cuda_cflags + cuda_post_cflags
+        )
         # Nvcc flag `-MD` is not supported by sccache, which may increase build time.
-        if torch.version.cuda is not None and os.getenv('TORCH_EXTENSION_SKIP_NVCC_GEN_DEPENDENCIES', '0') != '1':
+        if (torch.version.cuda is not None or hip_gendeps) and os.getenv('TORCH_EXTENSION_SKIP_NVCC_GEN_DEPENDENCIES', '0') != '1':
             cuda_compile_rule.append('  depfile = $out.d')
             cuda_compile_rule.append('  deps = gcc')
             # Note: non-system deps with nvcc are only supported
