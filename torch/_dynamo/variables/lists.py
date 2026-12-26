@@ -121,7 +121,7 @@ def _cpython_has_simple_slice_bug() -> bool:
     return False
 
 
-# Shared by BaseListVariable and TupleVariable (which is not a BaseListVariable).
+# Shared by the sequence VTs, which have no common base class.
 
 
 def _seq_tree_map_branch(
@@ -216,7 +216,7 @@ def _seq_tree_map_with_path_branch(
 
 
 def _seq_richcompare(
-    self: "BaseListVariable | TupleVariable",
+    self: "BaseListVariable | TupleVariable | DequeVariable",
     tx: "InstructionTranslatorBase",
     other: VariableTracker,
     op: str,
@@ -303,7 +303,7 @@ def _seq_richcompare(
 
 
 def _seq_index_or_raise(
-    self: "BaseListVariable | TupleVariable",
+    self: "BaseListVariable | TupleVariable | DequeVariable",
     tx: "InstructionTranslatorBase",
     args: list[VariableTracker],
     kwargs: dict[str, VariableTracker],
@@ -1467,7 +1467,7 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
     }
 
 
-class DequeVariable(BaseListVariable):  # noqa: RVT001
+class DequeVariable(VariableTracker):  # noqa: RVT001
     # deque_spec: https://github.com/python/cpython/blob/v3.13.0/Modules/_collectionsmodule.c#L1866
     # tp_hash = PyObject_HashNotImplemented (unhashable)
     _cpython_type = collections.deque
@@ -1484,7 +1484,8 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
 
     _nonvar_fields = {
         "state",
-        *BaseListVariable._nonvar_fields,
+        "_checking_python_constant",
+        *VariableTracker._nonvar_fields,
     }
 
     def _rotate(
@@ -1521,7 +1522,7 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         other: VariableTracker,
         op: str,
     ) -> VariableTracker:
-        return self._seq_richcompare(tx, other, op, collections.deque)
+        return _seq_richcompare(self, tx, other, op, collections.deque)
 
     def is_hashable(self) -> bool:
         return False
@@ -1565,7 +1566,13 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         if maxlen_val is not None:
             # maxlen == 0 must empty the deque; items[-0:] would keep everything.
             items = items[-maxlen_val:] if maxlen_val != 0 else items[:0]
-        super().__init__(items, **kwargs)
+        kwargs.pop("_checking_python_constant", None)
+        super().__init__(**kwargs)
+        if not all(isinstance(x, VariableTracker) for x in items):
+            raise AssertionError("all items must be VariableTracker instances")
+        self.items: list[VariableTracker] = items
+        # re-entrancy guard for is_python_constant against a self-referential deque.
+        self._checking_python_constant = False
         # Mirrors CPython deque->state: bumped on every structural mutation so
         # deque iterators can detect mutation during iteration.
         self.state = 0
@@ -1573,21 +1580,40 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
     def python_type(self) -> type:
         return collections.deque
 
-    def _new_list(
-        self,
-        items: list[VariableTracker],
-        mutation_type: MutationType | None = None,
-    ) -> "DequeVariable":
-        # deque repeat (sq_repeat) is the only caller; deque has no slicing.
-        # CPython returns a fresh mutable deque that copies maxlen from the
-        # left operand (__init__ truncates to the last maxlen items). Return a
-        # base deque, matching sq_concat_impl, rather than type(self)(items),
-        # which would misfire on a subclass VT's (value, items) constructor.
-        return DequeVariable(
-            items,
-            maxlen=self.maxlen,
-            mutation_type=ValueMutationNew(),
-        )
+    def _as_proxy(self) -> list[Any]:
+        return [x.as_proxy() for x in self.items]
+
+    def as_proxy(self) -> Any:
+        return self.python_type()(self._as_proxy())
+
+    def debug_repr_helper(self, prefix: str, suffix: str) -> str:
+        return prefix + ", ".join(i.debug_repr() for i in self.items) + suffix
+
+    def unpack_var_sequence(
+        self, tx: "InstructionTranslatorBase"
+    ) -> list[VariableTracker]:
+        return list(self.items)
+
+    def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        return VariableTracker.build(tx, len(self.items))
+
+    def sq_contains_impl(
+        self, tx: "InstructionTranslatorBase", item: VariableTracker
+    ) -> VariableTracker:
+        # deque_contains: https://github.com/python/cpython/blob/v3.13.0/Modules/_collectionsmodule.c#L1131
+        # TODO(dynamo-team): Replace iter_contains by a proper impl. once we
+        # implement PyObject_RichCompare
+        return iter_contains(self.items, item, tx)
+
+    def getitem_const(
+        self, tx: "InstructionTranslatorBase", arg: VariableTracker
+    ) -> VariableTracker:
+        # deque has no mp_subscript: d[i] is PySequence_GetItem, which adds
+        # the length to a negative index before deque_item.
+        index = pynumber_as_ssize_t(tx, arg).as_python_constant()
+        if index < 0:
+            index += len(self.items)
+        return self.sq_item_impl(tx, ConstantVariable.create(index))
 
     def sq_item_impl(
         self,
@@ -1740,7 +1766,14 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         )
 
     def is_python_constant(self) -> bool:
-        return super().is_python_constant() and self.maxlen.is_python_constant()
+        if self._checking_python_constant:
+            return False
+        self._checking_python_constant = True
+        try:
+            items_const = all(x.is_python_constant() for x in self.items)
+        finally:
+            self._checking_python_constant = False
+        return items_const and self.maxlen.is_python_constant()
 
     def can_reconstruct(
         self, codegen: "PyCodegen", *, visiting: set[int]
@@ -1801,12 +1834,14 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
-        result = BaseListVariable.list_append(self, tx, args, kwargs)
-        if result is None:
+        if not self.is_mutable():
             return None
+        (arg,) = args
+        tx.output.side_effects.mutation(self)
+        self.items.append(arg)
         self._clamp_maxlen("right")
         self.state += 1
-        return result
+        return ConstantVariable.create(None)
 
     def extend(
         self,
@@ -1889,10 +1924,10 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
             raise_observed_exception(
                 IndexError, tx, args=["deque already at its maximum size"]
             )
-        const_idx = ConstantVariable.create(idx)
-        result = BaseListVariable.list_insert(self, tx, [const_idx, args[1]], kwargs)
+        tx.output.side_effects.mutation(self)
+        self.items.insert(idx, args[1])
         self.state += 1
-        return result
+        return ConstantVariable.create(None)
 
     def copy(
         self,
@@ -1913,13 +1948,12 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
-        # list_pop raises the list message ("pop from empty list"); deque uses
-        # its own, so check emptiness here before delegating.
-        if self.is_mutable() and not self.items:
-            raise_observed_exception(IndexError, tx, args=["pop from an empty deque"])
-        result = BaseListVariable.list_pop(self, tx, args, kwargs)
-        if result is None:
+        if not self.is_mutable():
             return None
+        if not self.items:
+            raise_observed_exception(IndexError, tx, args=["pop from an empty deque"])
+        tx.output.side_effects.mutation(self)
+        result = self.items.pop()
         self.state += 1
         return result
 
@@ -1929,11 +1963,12 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
-        result = BaseListVariable.list_clear(self, tx, args, kwargs)
-        if result is None:
+        if not self.is_mutable():
             return None
+        tx.output.side_effects.mutation(self)
+        self.items.clear()
         self.state += 1
-        return result
+        return ConstantVariable.create(None)
 
     def remove(
         self,
@@ -1942,11 +1977,46 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
         # deque_remove deletes through deque_del_item, which bumps state.
-        result = BaseListVariable.list_remove(self, tx, args, kwargs)
-        if result is None:
+        if not self.is_mutable():
             return None
+        idx = _seq_index_or_raise(self, tx, args, kwargs, self._remove_not_found_msg)
+        tx.output.side_effects.mutation(self)
+        del self.items[idx.as_python_constant()]
         self.state += 1
-        return result
+        return ConstantVariable.create(None)
+
+    def deque_reverse(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        if not self.is_mutable():
+            return None
+        self.items.reverse()
+        tx.output.side_effects.mutation(self)
+        return ConstantVariable.create(None)
+
+    def deque_index(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        check_positional(tx, "index", len(args), 1, 3)
+        return _seq_index_or_raise(self, tx, args, kwargs, self._index_not_found_msg)
+
+    def deque_count(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return VariableTracker.build(tx, operator.countOf).call_function(
+            tx,
+            [self, args[0]],
+            kwargs,
+        )
 
     def deque_reversed(
         self,
@@ -2005,7 +2075,9 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Modules/_collectionsmodule.c#L1838-L1860
     tp_methods = {
         # append/extend clamp right; appendleft/extendleft clamp left; the rest
-        # are the shared list handlers (they don't grow, so need no clamp).
+        # don't grow, so need no clamp.
+        "index": Method(deque_index),
+        "count": Method(deque_count),
         "append": Method(append),
         "extend": Method(extend),
         "appendleft": Method(appendleft),
@@ -2015,7 +2087,7 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         "popleft": Method(popleft),
         "clear": Method(clear),
         "rotate": Method(_rotate),
-        "reverse": Method(BaseListVariable.list_reverse),
+        "reverse": Method(deque_reverse),
         "remove": Method(remove),
         "copy": Method(copy),
         "__copy__": Method(copy),
