@@ -535,7 +535,11 @@ def _maybe_broadcast(*args, preserve_cpu_scalar_tensors=True):
 
 
 # Utilities should come BEFORE this import
-from torch._decomp import register_decomposition
+# See Note [Proxy-only decompositions].
+from torch._decomp import (
+    _register_proxy_only_cia_impl,
+    _register_proxy_only_decomposition as register_decomposition,
+)
 
 
 #
@@ -3050,7 +3054,7 @@ def broadcast_shapes(*shapes) -> ShapeType:
     return torch.Size(_broadcast_shapes(*shapes))
 
 
-@aten.broadcast_tensors.default.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.broadcast_tensors.default)
 @aten.broadcast_tensors.default.py_impl(DispatchKey.Meta)
 def broadcast_tensors(*tensors) -> list[TensorLikeType]:
     if len(tensors) == 1 and not isinstance(tensors[0], Tensor):
@@ -3868,7 +3872,7 @@ def renorm(
 
 
 # CompositeImplicitAutograd - don't register decomp
-@aten.stft.center.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.stft.center)
 def stft(
     input: Tensor,
     n_fft: int,
@@ -3985,7 +3989,7 @@ def stft(
 
 
 # CompositeImplicitAutograd - don't register decomp
-@aten.istft.default.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.istft.default)
 def istft(
     input: Tensor,
     n_fft: int,
@@ -5609,7 +5613,7 @@ def new_full(
     )
 
 
-@aten.empty.out.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.empty.out)
 def empty_out(
     size: ShapeType,
     out: TensorLikeType,

@@ -5,7 +5,9 @@ from typing import Literal, NamedTuple
 import torch
 import torch._prims as prims
 import torch._prims_common as utils
-from torch._decomp import register_decomposition
+from torch._decomp import (  # See Note [Proxy-only decompositions].
+    _register_proxy_only_decomposition as register_decomposition,
+)
 from torch._prims_common import DimsType, ShapeType, TensorLikeType
 from torch._prims_common.wrappers import _maybe_convert_to_dtype, out_wrapper
 

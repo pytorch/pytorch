@@ -169,7 +169,8 @@ def register_decomposition(
     for op in ops if isinstance(ops, list) else [ops]:
         if op in decompositions:
             log.warning("duplicate decomp: %s", ops)
-    return decomp.register_decomposition(ops, decompositions)
+    # See Note [Proxy-only decompositions].
+    return decomp._register_proxy_only_decomposition(ops, decompositions)
 
 
 @register_decomposition(aten.topk.default)
@@ -1088,22 +1089,26 @@ def _rand_like(
     return result.permute(permutation).clone()
 
 
-@decomp.register_decomposition([aten.rand_like], extra_random_decomps)
+@decomp._register_proxy_only_decomposition([aten.rand_like], extra_random_decomps)
 def rand_like(self: torch.Tensor, **kwargs: Any) -> torch.Tensor:
     return _rand_like(torch.rand, self, **kwargs)
 
 
-@decomp.register_decomposition([aten.randn_like], extra_random_decomps)
+@decomp._register_proxy_only_decomposition([aten.randn_like], extra_random_decomps)
 def randn_like(self: torch.Tensor, **kwargs: Any) -> torch.Tensor:
     return _rand_like(torch.randn, self, **kwargs)
 
 
-@decomp.register_decomposition([aten.randint_like.default], extra_random_decomps)
+@decomp._register_proxy_only_decomposition(
+    [aten.randint_like.default], extra_random_decomps
+)
 def randint_like(self: torch.Tensor, high: int, **kwargs: Any) -> torch.Tensor:
     return _rand_like(functools.partial(aten.randint.low, 0, high), self, **kwargs)
 
 
-@decomp.register_decomposition([aten.randint_like.low_dtype], extra_random_decomps)
+@decomp._register_proxy_only_decomposition(
+    [aten.randint_like.low_dtype], extra_random_decomps
+)
 def randint_like_low(
     self: torch.Tensor, low: int, high: int, **kwargs: Any
 ) -> torch.Tensor:
@@ -1603,7 +1608,9 @@ def bucketize_scalar(
     ).squeeze(0)
 
 
-@decomp.register_decomposition(aten.rrelu_with_noise_functional, extra_random_decomps)
+@decomp._register_proxy_only_decomposition(
+    aten.rrelu_with_noise_functional, extra_random_decomps
+)
 def rrelu_with_noise_functional(
     self: torch.Tensor,
     noise: torch.Tensor,
