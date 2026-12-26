@@ -517,6 +517,7 @@ void foreach_tensor_zero_cuda_(TensorList tensors) {
                 /* r_args_depth */ 1,
                 /* res_arg_index */ 0>());
       });
+  increment_version(tensors);
 }
 
 std::vector<Tensor> foreach_tensor_clone_cuda(
