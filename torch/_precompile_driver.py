@@ -51,9 +51,15 @@ if TYPE_CHECKING:
     _PACKAGE: str = ""
     # False as emitted; load(allow_serve_time_compiles=True) flips it to True.
     _ALLOW_SERVE_TIME_COMPILES: bool = False
-    # The capture's normalized mode/options, which a serve-time compile uses;
-    # None when they have no literal form.
-    INDUCTOR_OPTIONS: dict[str, object] | None = {}
+    # Per backend id, the Inductor config that backend is post-compiled under:
+    # CUDA graphs on if one of its graphs compiled with them asked for, and the
+    # capture's cudagraph_trees. A backend other than Inductor has no entry:
+    # its subgraphs have none.
+    CUDAGRAPH_CONFIG: dict[str, dict[str, bool]] = {}
+    # What a serve-time compile gives BACKEND: Inductor's normalized mode/options
+    # and the CUDA graph settings it resolved at capture(), or another backend's
+    # options; None when the options have no literal form.
+    BACKEND_OPTIONS: dict[str, object] | None = {}
     BACKEND: str = ""
     FN_NAME: str = ""
     ENTRY_MODULE: str = ""
@@ -636,10 +642,13 @@ def _build_multigraph_forward():
     frames = pickle.loads(base64.b64decode(_FRAMES))
     backends = pickle.loads(base64.b64decode(_BACKENDS))
     entry_binding = pickle.loads(base64.b64decode(_ENTRY_BINDING))
-    compiled = {
-        _backend_id: torch._dynamo.disable(_artifact.after_deserialization())
-        for _backend_id, _artifact in backends.items()
-    }
+    # Post-compile decides CUDA graph wrapping by the Inductor config, so each
+    # backend is post-compiled under its own record.
+    compiled = {}
+    for _backend_id, _artifact in backends.items():
+        with torch._inductor.config.patch(CUDAGRAPH_CONFIG.get(_backend_id, {})):
+            _backend = _artifact.after_deserialization()
+        compiled[_backend_id] = torch._dynamo.disable(_backend)
     # Resume names come from a per-process counter (backend ids carry a uuid), so
     # another artifact or a live compile can hold one this artifact mints; the
     # tag hashes both channels so two artifacts of one capture differ.
@@ -910,12 +919,13 @@ def _build_installed_forward():
 
     import torch
     from torch._C._dynamo.eval_frame import _debug_get_cache_entry_list
+    from torch._dynamo._code_source import _lookup_code
     from torch._dynamo.eval_frame import (
         _RecompileRefusedError,
         _RefuseRecompileCallback,
         OptimizeContext,
     )
-    from torch._dynamo.package import _lookup_code, CompilePackage
+    from torch._dynamo.package import CompilePackage
     from torch._precompile import PrecompileError as _PrecompileError
 
     if tuple(_DYNAMO_PYTHON_VERSION) != _sys.version_info[:2]:
@@ -953,6 +963,18 @@ def _build_installed_forward():
         # Section 0 also lists them in case they register its ops; their failure
         # fails the load, so it is not warned about as a custom op module's.
         _import_custom_op_modules(SERVED_MODULES, _import_served)
+
+    class _Backend:
+        # Post-compile decides CUDA graph wrapping by the Inductor config, so
+        # install() post-compiles each backend under its own record.
+        def __init__(self, backend_id, artifact):
+            self.config = CUDAGRAPH_CONFIG.get(backend_id, {})
+            self.artifact = artifact
+
+        def after_deserialization(self):
+            with torch._inductor.config.patch(self.config):
+                return self.artifact.after_deserialization()
+
     package_state = pickle.loads(base64.b64decode(_PACKAGE))
     dynamo = package_state["dynamo"]
     module_name = dynamo.codes[0].python_module
@@ -990,9 +1012,16 @@ def _build_installed_forward():
         # A serve-time compile is not part of the artifact: record it nowhere.
         # caching_precompile would make optimize(package=None) create its own
         # package, which context(fn) fills from the on-disk Dynamo cache.
-        backend: object = BACKEND
-        if _ALLOW_SERVE_TIME_COMPILES and INDUCTOR_OPTIONS:
-            backend = torch._TorchCompileInductorWrapper(None, INDUCTOR_OPTIONS, None)
+        if not _ALLOW_SERVE_TIME_COMPILES:
+            # Nothing compiles, so nothing calls the stand-in: BACKEND may not
+            # be registered here, and looking it up would run its setup.
+            backend: object = "eager"
+        elif not BACKEND_OPTIONS:
+            backend = BACKEND
+        elif BACKEND == "inductor":
+            backend = torch._TorchCompileInductorWrapper(None, BACKEND_OPTIONS, None)
+        else:
+            backend = torch._TorchCompileWrapper(BACKEND, None, BACKEND_OPTIONS, None)
         with torch._dynamo.config.patch(caching_precompile=False):
             context = torch._dynamo.optimize(
                 backend, package=None if _ALLOW_SERVE_TIME_COMPILES else package
@@ -1011,7 +1040,8 @@ def _build_installed_forward():
                 eager = [t for t, f in zip(targets, flagged) if f]
                 context.callback = _RefuseRecompileCallback(context.callback, eager)
             compiled = context(fn)
-        package.install(package_state["backends"])
+        backends = package_state["backends"]
+        package.install({k: _Backend(k, v) for k, v in backends.items()})
     except _PrecompileError:
         raise
     except Exception as _e:

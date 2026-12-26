@@ -117,13 +117,14 @@ class WorkflowCheckState:
         self.jobs: JobNameToStateDict = {}
 
 
+# No bodyText: GitHub renders it per review, and on PRs with many long bot
+# reviews rendering 100 of them exceeds GraphQL's ~10s limit (HTTP 502/504).
 GH_PR_REVIEWS_FRAGMENT = """
 fragment PRReviews on PullRequestReviewConnection {
   nodes {
     author {
       login
     }
-    bodyText
     createdAt
     authorAssociation
     editor {
@@ -1470,7 +1471,7 @@ class GitHubPR:
     def _comment_from_node(node: Any) -> GitHubComment:
         editor = node["editor"]
         return GitHubComment(
-            body_text=node["bodyText"],
+            body_text=node.get("bodyText"),
             created_at=node.get("createdAt", ""),
             author_login=node["author"]["login"],
             author_url=node["author"].get("url", None),
@@ -1521,7 +1522,7 @@ class GitHubPR:
         # (This is generally done to trigger the merge right when a comment is left)
         # Check those review comments to see if one of those was the comment in question.
         for node in self.info["reviews"]["nodes"]:
-            # These review comments contain all the fields regular comments need
+            # Review nodes select no bodyText or author url, so both stay None
             comment = self._comment_from_node(node)
             if comment.database_id == database_id:
                 return comment

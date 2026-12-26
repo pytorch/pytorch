@@ -1,6 +1,7 @@
 # mypy: allow-untyped-defs
 from __future__ import annotations
 
+import ast
 import atexit
 import functools
 import json
@@ -61,6 +62,7 @@ from torch._inductor.runtime.compile_tasks import (
 from torch._inductor.runtime.runtime_utils import triton_cache_dir
 from torch._inductor.utils import clear_on_fresh_cache
 from torch._inductor.virtualized import V
+from torch._utils import IS_WINDOWS
 from torch._utils_internal import log_triton_builds
 from torch.hub import _Faketqdm, tqdm
 from torch.utils._ordered_set import OrderedSet
@@ -96,6 +98,29 @@ def _pycodecache_kernel_compile_env() -> dict[str, str | None]:
         "TORCHINDUCTOR_CACHE_DIR",
         "TRITON_CACHE_DIR",
         "TORCHINDUCTOR_CUTLASS_DIR",
+    ]
+    return {v: os.environ.get(v) for v in env_vars}
+
+
+def _prepare_triton_compile_env() -> dict[str, str | None]:
+    """Set this process's libdevice and ptxas paths, as the compile workers set theirs,
+    and return the env vars to send them, so both compute the same Triton cache key.
+
+    Example:
+
+        extra_env = _prepare_triton_compile_env()
+        # extra_env: TORCHINDUCTOR_CACHE_DIR, TRITON_CACHE_DIR, TRITON_LIBDEVICE_PATH
+        # os.environ: TRITON_PTXAS_PATH is set when torch ships its own ptxas
+    """
+    _set_triton_libdevice_path()
+    _set_triton_ptxas_path()
+
+    # We want to support changing these env vars after (and while) the
+    # process pool is running, so pass them to the subprocess to reset.
+    env_vars = [
+        "TORCHINDUCTOR_CACHE_DIR",
+        "TRITON_CACHE_DIR",
+        "TRITON_LIBDEVICE_PATH",
     ]
     return {v: os.environ.get(v) for v in env_vars}
 
@@ -339,6 +364,12 @@ class AsyncCompile:
                 "(or TORCHINDUCTOR_WORKER_START=subprocess) to use the "
                 "SubprocPool path, which is not affected by the daemon restriction."
             )
+        if IS_WINDOWS and config.worker_start_method == "fork":
+            raise RuntimeError(
+                "torch._inductor.config.worker_start_method='fork' is not supported "
+                "on Windows, which has no fork(). Use 'subprocess' (the default) or "
+                "'spawn'."
+            )
         AsyncCompile._ready_future = None
         log.info(
             "Creating '%s' pool with %d workers",
@@ -468,6 +499,21 @@ class AsyncCompile:
         return cls._ready_future.done()
 
     @classmethod
+    def is_process_pool_ready(cls) -> bool:
+        """Return True if a compile-worker process pool is already running and ready.
+
+        Unlike `use_process_pool()`, never starts a new pool (safe at kernel runtime
+        and after `shutdown_compile_workers()`).
+        """
+        if get_compile_threads() <= 1 or not _process_pool_allowed():
+            return False
+
+        if config.triton.proton_profiling:
+            return False
+
+        return cls._ready_future is not None and cls._ready_future.done()
+
+    @classmethod
     def wait_process_pool_ready(cls, timeout: float = 120) -> bool:
         """Block (up to ``timeout`` s) until the process pool is ready, returning
         whether it's usable.
@@ -513,7 +559,14 @@ class AsyncCompile:
         if isinstance(pool, SubprocPool):
             pool.wakeup()
 
-    def triton(self, kernel_name: str, source_code: str, device_str: str = "cuda"):
+    def triton(
+        self,
+        kernel_name: str,
+        source_code: str,
+        device_str: str = "cuda",
+        optional: bool = False,
+        compile_on_first_launch: bool = False,
+    ):
         """
         Async_compile.triton is more complicated than the other backends because
         we're trying to optimize compile time as much as possible for this hot callsite.
@@ -534,7 +587,21 @@ class AsyncCompile:
           in the parent lazily when we require it.
         - The AutotuneCache, if enabled, is constructed on each worker per triton config
           and pickled to us via `CachingAutotuner.save_cache_hook`.
+
+        An optional kernel that fails to compile comes back as its exception, which MultiKernelCall drops.
+
+        A compile_on_first_launch kernel comes back built but not compiled: its first
+        launch compiles it (CachingAutotuner.run). Its source must say so too
+        (`'compile_on_first_launch': True` in inductor_meta, which
+        Kernel.compile_on_first_launch writes), so that AsyncCompile.wait and
+        CachingAutotuner.precompile treat it as such. It cannot be optional: an optional
+        kernel's compile failure is returned here for MultiKernelCall to drop, and
+        nothing drops one that happens at a launch.
         """
+        if optional and compile_on_first_launch:
+            raise AssertionError(
+                f"{kernel_name}: an optional kernel cannot be compiled on its first launch"
+            )
         load_kernel = functools.partial(
             _load_triton_kernel_from_source, kernel_name, source_code
         )
@@ -558,6 +625,27 @@ class AsyncCompile:
             check_compilation_allowed,
             is_compilation_forbidden,
         )
+
+        optional_errors: tuple[type[Exception], ...] = ()
+        if optional:
+            from torch._inductor.runtime.triton_compat import OutOfResources, PTXASError
+            from torch._inductor.runtime.triton_heuristics import (
+                NoTritonConfigsError,
+                NoTritonLaunchersError,
+            )
+
+            optional_errors = (
+                NoTritonConfigsError,
+                NoTritonLaunchersError,
+                OutOfResources,
+                PTXASError,
+            )
+            try:
+                from triton.compiler.errors import CompilationError
+
+                optional_errors += (CompilationError,)
+            except ImportError:
+                pass
         from torch.compiler._runtime_cache import (
             load_triton_kernel,
             record_triton_kernel,
@@ -584,13 +672,38 @@ class AsyncCompile:
                 # Remove the future now that we've cache hit
                 CompiledTritonKernels.remove_future(source_code)
                 future.reload_kernel_from_src = reload_kernel_in_parent
+                if optional:
+                    # The FX graph cache bundles dropped kernels too; loading one here lets its failure be returned.
+                    try:
+                        kernel = future.result()
+                    except optional_errors as e:
+                        return e.with_traceback(None)
+                    record_triton_kernel(source_key, kernel)
+                    return kernel
                 record_triton_kernel(source_key, future.static_autotuner)
             if is_parallel:
                 return future
             else:
                 return future.result()
 
+        if compile_on_first_launch:
+            kernel = load_kernel()
+            if not kernel.inductor_meta.get("compile_on_first_launch", False):
+                raise AssertionError(
+                    f"{kernel_name}: compile_on_first_launch=True, but its inductor_meta "
+                    "does not have 'compile_on_first_launch': True"
+                )
+            kernel.set_compile_info(compile_id, is_backward)
+            return kernel
+
         # Cache miss
+        if optional and is_compilation_forbidden():
+            from torch._precompile import PrecompileError
+
+            # An artifact holds no kernel for an optional choice its build dropped, so serving drops it too.
+            return PrecompileError(
+                f"no_compilation() holds no kernel for the optional {kernel_name}"
+            )
         check_compilation_allowed(
             "Triton kernel cache miss",
             "no_compilation() only serves Triton kernels already in Inductor's "
@@ -599,8 +712,6 @@ class AsyncCompile:
             "Triton's on-disk cache, counts as compilation.",
         )
         if is_parallel:
-            # Ensure libdevice path is set in os.environ before passing to workers
-            _set_triton_libdevice_path()
             # A GPU kernel without a device index (compile_on_one_rank) defaults
             # TRITON_CACHE_DIR from the current device, which a compile worker forked
             # after CUDA initialization can't query. Set it in this process, not only
@@ -614,14 +725,7 @@ class AsyncCompile:
 
                 if (device := _resolve_load_device(None, m.group(1))) is not None:
                     os.environ["TRITON_CACHE_DIR"] = triton_cache_dir(device)
-            # We want to support changing these env vars after (and while) the
-            # process pool is running, so pass them to the subprocess to reset.
-            env_vars = [
-                "TORCHINDUCTOR_CACHE_DIR",
-                "TRITON_CACHE_DIR",
-                "TRITON_LIBDEVICE_PATH",
-            ]
-            extra_env = {v: os.environ.get(v) for v in env_vars}
+            extra_env = _prepare_triton_compile_env()
             extra_config = {
                 "use_static_triton_launcher": torch._inductor.config.use_static_triton_launcher,
                 "static_launch_user_defined_triton_kernels": (
@@ -636,7 +740,24 @@ class AsyncCompile:
                 else:
                     size_hints_str = str(None)
 
-                triton_src = source_code.split("@triton.jit\n")[1]
+                # Match the worker-side JITFunction source without decorators or
+                # other helpers in the generated module.
+                kernel_node = next(
+                    (
+                        node
+                        for node in ast.parse(source_code).body
+                        if isinstance(node, ast.FunctionDef)
+                        and node.name == kernel_name
+                    ),
+                    None,
+                )
+                if kernel_node is None:
+                    triton_src = source_code
+                else:
+                    source_lines = source_code.splitlines(keepends=True)
+                    triton_src = "".join(
+                        source_lines[kernel_node.lineno - 1 : kernel_node.end_lineno]
+                    )
                 from torch._inductor.runtime.triton_heuristics import (
                     generate_lookup_hash_from_source_code,
                 )
@@ -665,11 +786,15 @@ class AsyncCompile:
                 extra_config,
             )
 
-            def get_result() -> CachingAutotuner:
+            def get_result() -> CachingAutotuner | Exception:
                 try:
                     kernel, elapsed_us = task.result()
                 except SubprocException as e:
+                    if optional:
+                        return e.with_name(kernel_name).with_traceback(None)
                     raise e.with_name(kernel_name) from e
+                except optional_errors as e:
+                    return e.with_traceback(None)
 
                 # Now that we've compiled, we should clear the future
                 # so it can't be used again
@@ -681,16 +806,20 @@ class AsyncCompile:
                 if not self.should_use_thread_workers():
                     kernel.restore_after_unpickle(old_values=None)
 
-                kernel.precompile(
-                    warm_cache_only=False,
-                    reload_kernel=reload_kernel_in_parent,
-                    static_triton_bundle_key=CompiledTritonKernels.key(source_code),
-                )
+                try:
+                    kernel.precompile(
+                        warm_cache_only=False,
+                        reload_kernel=reload_kernel_in_parent,
+                        static_triton_bundle_key=CompiledTritonKernels.key(source_code),
+                    )
+                except optional_errors as e:
+                    return e.with_traceback(None)
                 record_triton_kernel(source_key, kernel)
                 _emit_triton_kernel_compile_metric(kernel, kernel_name, elapsed_us)
                 return kernel
 
-            future = LambdaFuture(get_result, future=task)
+            # A multi-kernel and wait() can resolve the same future; precompile each kernel once.
+            future = LambdaFuture(functools.cache(get_result), future=task)
             CompiledTritonKernels.save(source_code, future)
             return future
         else:
@@ -718,6 +847,8 @@ class AsyncCompile:
                     return kernel
                 except Exception as e:
                     fail = str(e)
+                    if optional and isinstance(e, optional_errors):
+                        return e.with_traceback(None)
                     raise
                 finally:
                     log_triton_builds(fail=fail)
@@ -1135,6 +1266,9 @@ class AsyncCompile:
             if isinstance(value, CachingAutotuner)
             and not value.compile_results
             and not value.launchers
+            # Except the int64 version of a dual kernel: it is compiled by its first
+            # launch, once a size passes int32 (Kernel.compile_on_first_launch).
+            and not value.inductor_meta.get("compile_on_first_launch", False)
         }
         if not pending:
             return

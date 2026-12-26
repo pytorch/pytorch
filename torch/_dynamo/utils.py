@@ -28,7 +28,6 @@ import importlib
 import inspect
 import itertools
 import json
-import linecache
 import logging
 import math
 import operator
@@ -36,13 +35,10 @@ import os
 import re
 import struct
 import sys
-import textwrap
 import threading
 import time
-import traceback
 import types
 import typing
-import unicodedata
 import uuid
 import warnings
 import weakref
@@ -114,7 +110,6 @@ if typing.TYPE_CHECKING:
         ValuesView,
     )
 
-    from torch._dynamo.bytecode_transformation import Instruction
     from torch._dynamo.replay_record import ExecutionRecord
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
     from torch._dynamo.variables.base import VariableTracker
@@ -756,6 +751,38 @@ def deferred_full_gc() -> Generator[None, None, None]:
             if _gc_threshold_depth == 0 and _gc_threshold_saved is not None:
                 gc.set_threshold(*_gc_threshold_saved)
                 _gc_threshold_saved = None
+
+
+def bytecode_tracing_timed(
+    name: str,
+    *,
+    exclusive: bool = False,
+    name_inside: dict[str, str] | None = None,
+) -> Callable[[Callable[_P, T]], Callable[_P, T]]:
+    """
+    Add the wall time of every call to the decorated function to the timer
+    ``name`` of the frame whose bytecode Dynamo is tracing. The totals go to
+    compilation_time_metrics when bytecode tracing stops, one entry per tracing
+    pass. Calls made while Dynamo is not tracing bytecode are not timed.
+
+    Unlike dynamo_timed, this is cheap enough for functions called thousands of
+    times per frame: the wrapper is implemented in C
+    (torch/csrc/dynamo/bytecode_tracing_timed.cpp) and adds ~60 ns per call,
+    with no chromium event and no record_function per call.
+
+    exclusive: leave out the time of timed calls nested inside this one.
+    name_inside: {enclosing timer: name}. When the call is nested inside one of
+        these timers, record it under the given name instead, so that it
+        doesn't overlap a sibling of the enclosing timer.
+    """
+
+    def decorator(fn: Callable[_P, T]) -> Callable[_P, T]:
+        timed = torch._C._dynamo.bytecode_tracing_timed.Timed(
+            fn, name, exclusive=exclusive, name_inside=name_inside
+        )
+        return cast("Callable[_P, T]", functools.update_wrapper(timed, fn))
+
+    return decorator
 
 
 @contextmanager
@@ -1430,8 +1457,7 @@ def lazily_unpack(
     tx: InstructionTranslatorBase,
     iterable: VariableTracker,
 ):
-    from .exc import handle_observed_exception, ObservedUserStopIteration
-    from .variables.object_protocol import generic_getiter, pyiter_next
+    from .variables.object_protocol import generic_getiter, pyiter_next_or_none
 
     iterable = iterable.realize()
     if istype(iterable, _unpack_fast_types()):
@@ -1441,15 +1467,13 @@ def lazily_unpack(
     iterator = generic_getiter(tx, iterable)  # type: ignore[bad-argument-type]
     disable_ngb = config.patch(nested_graph_breaks=False)
     while True:
-        try:
-            # This host-side iteration has no resumable frame. Compute the item
-            # before yielding so the config patch does not leak to the caller.
-            with disable_ngb:
-                item = pyiter_next(tx, iterator)  # type: ignore[bad-argument-type]
-            yield item
-        except ObservedUserStopIteration:
-            handle_observed_exception(tx)
+        # This host-side iteration has no resumable frame. Compute the item
+        # before yielding so the config patch does not leak to the caller.
+        with disable_ngb:
+            item = pyiter_next_or_none(tx, iterator)  # type: ignore[bad-argument-type]
+        if item is None:
             break
+        yield item
 
 
 @overload
@@ -1506,8 +1530,9 @@ def is_function_or_wrapper(
 def is_function(
     value: object,
 ) -> TypeIs[_FuncTypes]:
-    return isinstance(
-        value,
+    # Classify the actual type without invoking an instance's __class__ property.
+    return issubclass(
+        type(value),
         (
             types.FunctionType,
             types.BuiltinFunctionType,
@@ -1931,6 +1956,27 @@ def add_compilation_metrics_to_chromium(c: CompilationMetrics) -> None:
     )
 
 
+# The last snapshot of each config, and the JSON made from it.
+_logged_configs: dict[str, tuple[dict[str, Any], str]] = {}
+
+
+def _config_to_json(
+    name: str, snapshot: dict[str, Any], to_json: Callable[[dict[str, Any]], str]
+) -> str:
+    last = _logged_configs.get(name)
+    # Snapshots share the values of options that didn't change. Don't compare with ==,
+    # which doesn't tell True from 1.
+    if (
+        last is not None
+        and last[0].keys() == snapshot.keys()
+        and all(last[0][key] is value for key, value in snapshot.items())
+    ):
+        return last[1]
+    result = to_json(dict(snapshot))
+    _logged_configs[name] = snapshot, result
+    return result
+
+
 def _get_dynamo_config_for_logging() -> str | None:
     def clean_for_json(d: dict[str, Any]) -> dict[str, Any]:
         blocklist = {
@@ -1969,8 +2015,11 @@ def _get_dynamo_config_for_logging() -> str | None:
             if key not in blocklist
         }
 
-    config_dict = clean_for_json(config.get_config_copy())
-    return json.dumps(config_dict, sort_keys=True)
+    return _config_to_json(
+        "dynamo",
+        config.get_config_copy(readonly_values=True),
+        lambda d: json.dumps(clean_for_json(d), sort_keys=True),
+    )
 
 
 def _compiler_config_for_logging() -> str | None:
@@ -1989,12 +2038,17 @@ def _compiler_config_for_logging() -> str | None:
         return None
 
     try:
-        compiler_config_copy = torch.compiler.config.get_config_copy()  # type: ignore[attr-defined]
+        compiler_config_copy = torch.compiler.config.get_config_copy(  # type: ignore[attr-defined]
+            readonly_values=True
+        )
     except (TypeError, AttributeError):
         return "Compiler Config cannot be pickled"
 
-    config_dict = clean_for_json(compiler_config_copy)
-    return json.dumps(config_dict, sort_keys=True)
+    return _config_to_json(
+        "compiler",
+        compiler_config_copy,
+        lambda d: json.dumps(clean_for_json(d), sort_keys=True),
+    )
 
 
 def _scrubbed_inductor_config_for_logging() -> str | None:
@@ -2002,16 +2056,34 @@ def _scrubbed_inductor_config_for_logging() -> str | None:
     Method to parse and scrub uninteresting configs from inductor config
     """
 
-    # TypeSafeSerializer for json.dumps()
-    # Skips complex types as values in config dict
-    class TypeSafeSerializer(json.JSONEncoder):
-        def default(self, o: Any) -> Any:
-            try:
-                return super().default(o)
-            except Exception:
-                return "Value is not JSON serializable"
+    def to_json(inductor_config_copy: dict[str, Any]) -> str:
+        # TypeSafeSerializer for json.dumps()
+        # Skips complex types as values in config dict
+        class TypeSafeSerializer(json.JSONEncoder):
+            def default(self, o: Any) -> Any:
+                try:
+                    return super().default(o)
+                except Exception:
+                    return "Value is not JSON serializable"
 
-    keys_to_scrub: set[Any] = set()
+        keys_to_scrub: set[Any] = set()
+        for key, val in inductor_config_copy.items():
+            if not isinstance(key, str):
+                keys_to_scrub.add(key)
+            # Convert set() to list for json.dumps()
+            if isinstance(val, set):
+                inductor_config_copy[key] = list(val)
+        # Evict unwanted keys
+        for key in keys_to_scrub:
+            del inductor_config_copy[key]
+        # Stringify Inductor config
+        return json.dumps(
+            inductor_config_copy,
+            cls=TypeSafeSerializer,
+            skipkeys=True,
+            sort_keys=True,
+        )
+
     inductor_conf_str = None
     inductor_config_copy = None
 
@@ -2019,27 +2091,16 @@ def _scrubbed_inductor_config_for_logging() -> str | None:
         try:
             # Skips entries excluded from saved configs, such as custom passes,
             # which can hold arbitrary objects.
-            inductor_config_copy = torch._inductor.config.get_serializable_config_copy()
+            inductor_config_copy = torch._inductor.config.get_serializable_config_copy(
+                readonly_values=True
+            )
         except (TypeError, AttributeError, RuntimeError, AssertionError):
             inductor_conf_str = "Inductor Config cannot be pickled"
 
     if inductor_config_copy is not None:
         try:
-            for key, val in inductor_config_copy.items():
-                if not isinstance(key, str):
-                    keys_to_scrub.add(key)
-                # Convert set() to list for json.dumps()
-                if isinstance(val, set):
-                    inductor_config_copy[key] = list(val)
-            # Evict unwanted keys
-            for key in keys_to_scrub:
-                del inductor_config_copy[key]
-            # Stringify Inductor config
-            inductor_conf_str = json.dumps(
-                inductor_config_copy,
-                cls=TypeSafeSerializer,
-                skipkeys=True,
-                sort_keys=True,
+            inductor_conf_str = _config_to_json(
+                "inductor", inductor_config_copy, to_json
             )
         except Exception:
             # Don't crash because of runtime logging errors
@@ -2053,7 +2114,9 @@ def _functorch_config_for_logging() -> str | None:
         return None
 
     try:
-        functorch_config_copy = torch._functorch.config.get_serializable_config_copy()
+        functorch_config_copy = torch._functorch.config.get_serializable_config_copy(
+            readonly_values=True
+        )
     except (TypeError, AttributeError, RuntimeError, AssertionError):
         return None
 
@@ -3051,6 +3114,7 @@ common_constant_types: set[type] = {
     torch.iinfo,
     torch.nn.attention.SDPBackend,
     torch.cuda._CudaDeviceProperties,
+    torch.xpu._XpuDeviceProperties,
     # Pytree key types (frozen dataclasses used in tree_map_with_path)
     torch.utils._pytree.SequenceKey,
     torch.utils._pytree.MappingKey,
@@ -3086,6 +3150,32 @@ def is_safe_constant(v: object) -> bool:
         v,
         common_constant_types | {slice},
     )
+
+
+def is_safe_constant_for_reconstruction(value: object) -> bool:
+    """Check constant metadata without invoking value or metaclass hooks."""
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        cls = type(current)
+        if cls is tuple or cls is frozenset:
+            pending.extend(cast(tuple[object, ...] | frozenset[object], current))
+        elif not (
+            any(cls is literal for literal in common_constant_types)
+            or any(
+                cls is literal
+                for literal in (
+                    slice,
+                    type,
+                    torch.Size,
+                    typing._GenericAlias,  # type: ignore[attr-defined]
+                    types.GenericAlias,
+                )
+            )
+            or (type(cls) is enum.EnumType and type.__subclasscheck__(enum.Enum, cls))
+        ):
+            return False
+    return True
 
 
 @functools.cache
@@ -3264,6 +3354,7 @@ deque_methods = {
 str_methods = {method for method in str.__dict__.values() if callable(method)}
 int_methods = {method for method in int.__dict__.values() if callable(method)}
 float_methods = {method for method in float.__dict__.values() if callable(method)}
+complex_methods = {method for method in complex.__dict__.values() if callable(method)}
 
 # EnumType is the metaclass for Enum classes
 enum_type_methods = {
@@ -4291,19 +4382,33 @@ def _record_graph_break_op(
         log.debug("precompile: dropped a graph-break op record", exc_info=True)
 
 
+def _is_subclass_data_ptr_error_in_custom_op(
+    node: torch.fx.Node, cause: BaseException, args: Any, kwargs: Any
+) -> bool:
+    from torch._library.utils import parse_namespace
+    from torch._subclasses.fake_impls import _is_builtin_namespaces
+
+    target = node.target
+    if isinstance(target, torch._ops.OpOverloadPacket):
+        namespace = parse_namespace(target._qualified_op_name)[0]
+    elif isinstance(target, torch._ops.OpOverload):
+        namespace = target.namespace
+    else:
+        return False
+    return (
+        node.op == "call_function"
+        and namespace not in _is_builtin_namespaces
+        # Message from throwNullDataPtrError in c10/core/StorageImpl.cpp. The
+        # "(e.g." suffix excludes the "doesn't have storage" variant.
+        and str(cause).startswith("Cannot access data pointer of Tensor (e.g.")
+        and any(
+            is_traceable_wrapper_subclass(t) for t in pytree.tree_leaves((args, kwargs))
+        )
+    )
+
+
+@bytecode_tracing_timed("get_fake_value")
 def get_fake_value(
-    node: torch.fx.Node,
-    tx: InstructionTranslatorBase,
-    allow_non_graph_fake: bool = False,
-) -> Any:
-    _t0 = time.time_ns()
-    try:
-        return _get_fake_value_impl(node, tx, allow_non_graph_fake)
-    finally:
-        tx.output.bytecode_tracing_timings.get_fake_value_ns += time.time_ns() - _t0
-
-
-def _get_fake_value_impl(
     node: torch.fx.Node,
     tx: InstructionTranslatorBase,
     allow_non_graph_fake: bool = False,
@@ -4331,10 +4436,7 @@ def _get_fake_value_impl(
         tx, (node.args, node.kwargs), allow_non_graph_fake
     )
 
-    if (
-        torch._dynamo.config.use_graph_deduplication
-        or torch._dynamo.config.track_nodes_for_deduplication
-    ):
+    if tx.output.track_nodes_for_deduplication:
         flat_args_kwargs = get_fake_values_from_nodes(
             tx, _get_flat_args(node, {}), allow_non_graph_fake
         )
@@ -4557,6 +4659,26 @@ def _get_fake_value_impl(
                 hints=[*graph_break_hints.SUPPORTABLE],
                 from_exc=cause,
             )
+        elif _is_subclass_data_ptr_error_in_custom_op(node, cause, args, kwargs):
+            # Stay a hard error: the data pointer may have been read by the
+            # op's own fake impl, which an eager fallback would hide.
+            _wrap_graph_break_with_torch_runtime_err(
+                lambda: unimplemented(
+                    gb_type="Custom op accessed a data pointer with a Tensor subclass input",
+                    context=f"{node.target}",
+                    explanation="A custom op accessed a data pointer while one of its inputs is a Tensor subclass wrapping FakeTensors. "
+                    "Either the subclass's `__torch_dispatch__` passed the op through, so the op's own implementation ran on fake data "
+                    "instead of its registered fake implementation, or the fake implementation itself accessed a data pointer. "
+                    "Tensor subclasses are desugared into plain tensors only in the compiled graph, not while Dynamo traces the op.",
+                    hints=[
+                        "Register a rule for this op and subclass with `torch.library.register_torch_dispatch` that unwraps the subclass, so the fake implementation runs. The rule also runs in eager mode. Rewrap outputs if needed.",
+                        "Alternatively, make the subclass's `__torch_dispatch__` unwrap its inputs for this op.",
+                        "If the fake implementation accesses a data pointer, remove that access: fake implementations must not read data.",
+                    ],
+                    from_exc=cause,
+                )
+            )
+            raise AssertionError("should not be reachable") from None
         msg = get_concrete_sizes_from_symints(str(e), fake_mode)
         from .exc import (
             FakeTensorObservedException,
@@ -4578,10 +4700,7 @@ def _get_fake_value_impl(
             ret_val,  # type: ignore[unbound-name]
         )
 
-    if (
-        torch._dynamo.config.use_graph_deduplication
-        or torch._dynamo.config.track_nodes_for_deduplication
-    ):
+    if tx.output.track_nodes_for_deduplication:
         tx.output.region_tracker.track_node_mutations(
             node,
             flat_args_kwargs,
@@ -4799,11 +4918,9 @@ def object_has_getattribute(value: object) -> bool:
     return class_has_getattribute(type(value))
 
 
-def object_setattr_ignore_descriptor(obj: Any, name: str, value: Any) -> None:
-    # Mirror the instance-dict update path in _PyObject_GenericSetAttrWithDict:
-    # https://github.com/python/cpython/blob/v3.13.0/Objects/object.c#L1679-L1741
+def object_get_dict(obj: Any) -> dict[str, Any]:
     try:
-        d = object.__getattribute__(obj, "__dict__")
+        return object.__getattribute__(obj, "__dict__")
     except AttributeError:
         if not isinstance(obj, threading.local):
             raise
@@ -4811,20 +4928,19 @@ def object_setattr_ignore_descriptor(obj: Any, name: str, value: Any) -> None:
         # object.__getattribute__ cannot see. CPython passes that dict directly
         # to _PyObject_GenericSetAttrWithDict:
         # https://github.com/python/cpython/blob/v3.13.0/Modules/_threadmodule.c#L1707-L1730
-        d = threading.local.__getattribute__(obj, "__dict__")
-    d[name] = value
+        return threading.local.__getattribute__(obj, "__dict__")
+
+
+def object_setattr_ignore_descriptor(obj: Any, name: str, value: Any) -> None:
+    # Mirror the instance-dict update path in _PyObject_GenericSetAttrWithDict:
+    # https://github.com/python/cpython/blob/v3.13.0/Objects/object.c#L1679-L1741
+    object_get_dict(obj)[name] = value
 
 
 def object_delattr_ignore_descriptor(obj: Any, name: str) -> None:
     # Same path as object_setattr_ignore_descriptor with a NULL value.
     # https://github.com/python/cpython/blob/v3.13.0/Objects/object.c#L1679-L1741
-    try:
-        d = object.__getattribute__(obj, "__dict__")
-    except AttributeError:
-        if not isinstance(obj, threading.local):
-            raise
-        d = threading.local.__getattribute__(obj, "__dict__")
-    del d[name]
+    del object_get_dict(obj)[name]
 
 
 def class_has_getattribute(cls: type) -> bool:
@@ -5265,384 +5381,6 @@ def is_compile_supported(device_type: DeviceLikeType) -> Any:
 
 
 is_compile_supported._dynamo_marked_constant = True  # type: ignore[attr-defined]
-
-
-# The following 3.11 source code functions are adapted from
-# https://github.com/python/cpython/blob/v3.11.4/Lib/traceback.py
-# in order to output source code corresponding to bytecode in 3.11+.
-# We need our own versions since we want to support multiline expressions.
-def _fix_offset(str: str, offset: int) -> int:
-    """
-    Convert byte offset `offset` of `str` into character offset.
-    Byte offset is used for 3.11+ instruction column data.
-    Takes things like unicode characters into consideration.
-
-    Unchanged from CPython implementation.
-    """
-    as_utf8 = str.encode("utf-8")
-    return len(as_utf8[:offset].decode("utf-8", errors="replace"))
-
-
-def _expand_source_and_marker(source: str, marker: str) -> tuple[str, str]:
-    expanded_source: list[str] = []
-    expanded_marker: list[str] = []
-    column = 0
-    for index, char in enumerate(source):
-        if char == "\t":
-            width = 8 - column % 8
-            expanded_source.append(" " * width)
-        elif unicodedata.category(char) in {"Mn", "Me", "Cf"}:
-            # Combining marks, variation selectors, and format characters
-            # render in zero columns.
-            width = 0
-            expanded_source.append(char)
-        else:
-            width = 2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1
-            expanded_source.append(char)
-        if index < len(marker):
-            expanded_marker.append(marker[index] * width)
-        column += width
-    return "".join(expanded_source), "".join(expanded_marker)
-
-
-@dataclasses.dataclass
-class _Anchors:
-    # inclusive
-    left_end_lineno: int
-    left_end_offset: int
-    right_start_lineno: int
-    # exclusive
-    right_start_offset: int
-
-
-def _extract_anchors_from_expr(segment: str) -> _Anchors | None:
-    """
-    Given source code `segment` corresponding to a bytecode
-    instruction, determine:
-        - for binary ops, the location of the binary op
-        - for indexing, the location of the brackets.
-    `segment` is expected to be a valid Python expression
-    """
-    import ast
-
-    tree: Any | None = None
-    try:
-        # Without brackets, `segment` is parsed as a statement.
-        # We expect an expression, so wrap `segment` in
-        # brackets to handle multi-line expressions.
-        tree = ast.parse("(\n" + segment + "\n)")
-    except SyntaxError:
-        return None
-    if tree is None:
-        raise AssertionError("ast.parse returned None unexpectedly")
-
-    if len(tree.body) != 1:
-        return None
-
-    lines = segment.split("\n")
-
-    # get character index given byte offset
-    def normalize(lineno: int, offset: int) -> int:
-        return _fix_offset(lines[lineno], offset)
-
-    # Gets the next valid character index in `lines`, if
-    # the current location is not valid. Handles empty lines.
-    def next_valid_char(lineno: int, col: int) -> tuple[int, int]:
-        while lineno < len(lines) and col >= len(lines[lineno]):
-            col = 0
-            lineno += 1
-        if lineno >= len(lines):
-            raise AssertionError(
-                f"lineno {lineno} out of range (len(lines)={len(lines)})"
-            )
-        if col >= len(lines[lineno]):
-            raise AssertionError(
-                f"col {col} out of range (len(lines[{lineno}])={len(lines[lineno])})"
-            )
-        return lineno, col
-
-    # Get the next valid character index in `lines`.
-    def increment(lineno: int, col: int) -> tuple[int, int]:
-        col += 1
-        lineno, col = next_valid_char(lineno, col)
-        if lineno >= len(lines):
-            raise AssertionError(
-                f"lineno {lineno} out of range (len(lines)={len(lines)})"
-            )
-        if col >= len(lines[lineno]):
-            raise AssertionError(
-                f"col {col} out of range (len(lines[{lineno}])={len(lines[lineno])})"
-            )
-        return lineno, col
-
-    # Get the next valid character at least on the next line
-    def nextline(lineno: int, col: int) -> tuple[int, int]:
-        col = 0
-        lineno += 1
-        lineno, col = next_valid_char(lineno, col)
-        if lineno >= len(lines):
-            raise AssertionError(
-                f"lineno {lineno} out of range (len(lines)={len(lines)})"
-            )
-        if col >= len(lines[lineno]):
-            raise AssertionError(
-                f"col {col} out of range (len(lines[{lineno}])={len(lines[lineno])})"
-            )
-        return lineno, col
-
-    statement = tree.body[0]
-    if isinstance(statement, ast.Expr):
-        expr = statement.value
-        if isinstance(expr, ast.BinOp):
-            # ast gives locations for BinOp subexpressions, e.g.
-            # ( left_expr ) + ( right_expr )
-            #   left^^^^^       right^^^^^
-            # -2 since end_lineno is 1-indexed and because we added an extra
-            # bracket to `segment` when calling ast.parse
-            cur_lineno = cast(int, expr.left.end_lineno) - 2
-            if expr.left.end_col_offset is None:
-                raise AssertionError("expr.left.end_col_offset must not be None")
-            cur_col = normalize(cur_lineno, expr.left.end_col_offset)
-            cur_lineno, cur_col = next_valid_char(cur_lineno, cur_col)
-
-            # Heuristic to find the operator character.
-            # The original CPython implementation did not look for ), \, or #,
-            # leading to incorrect anchor location, e.g.
-            # (x) + (y)
-            # ~~^~~~~~~
-            while (ch := lines[cur_lineno][cur_col]).isspace() or ch in ")\\#":
-                if ch in "\\#":
-                    cur_lineno, cur_col = nextline(cur_lineno, cur_col)
-                else:
-                    cur_lineno, cur_col = increment(cur_lineno, cur_col)
-
-            # binary op is 1 or 2 characters long, on the same line
-            right_col = cur_col + 1
-            if (
-                right_col < len(lines[cur_lineno])
-                and not (ch := lines[cur_lineno][right_col]).isspace()
-                and ch not in "\\#"
-            ):
-                right_col += 1
-            # right_col can be invalid since it is exclusive
-
-            return _Anchors(cur_lineno, cur_col, cur_lineno, right_col)
-        elif isinstance(expr, ast.Subscript):
-            # ast gives locations for value and slice subexpressions, e.g.
-            # ( value_expr ) [ slice_expr ]
-            #   value^^^^^     slice^^^^^
-            # subscript^^^^^^^^^^^^^^^^^^^^
-            # find left bracket (first '[' after value)
-            left_lineno = cast(int, expr.value.end_lineno) - 2
-            if expr.value.end_col_offset is None:
-                raise AssertionError("expr.value.end_col_offset must not be None")
-            left_col = normalize(left_lineno, expr.value.end_col_offset)
-            left_lineno, left_col = next_valid_char(left_lineno, left_col)
-            while lines[left_lineno][left_col] != "[":
-                left_lineno, left_col = increment(left_lineno, left_col)
-            # find right bracket (final character of expression)
-            right_lineno = cast(int, expr.end_lineno) - 2
-            if expr.end_col_offset is None:
-                raise AssertionError("expr.end_col_offset must not be None")
-            right_col = normalize(right_lineno, expr.end_col_offset)
-            return _Anchors(left_lineno, left_col, right_lineno, right_col)
-        elif isinstance(expr, ast.Call):
-            # ( func_expr ) (args, kwargs)
-            #   func^^^^^
-            # call^^^^^^^^^^^^^^^^^^^^^^^^
-            # find left bracket (first '(' after func)
-            left_lineno = cast(int, expr.func.end_lineno) - 2
-            if expr.func.end_col_offset is None:
-                raise AssertionError("expr.func.end_col_offset must not be None")
-            left_col = normalize(left_lineno, expr.func.end_col_offset)
-            left_lineno, left_col = next_valid_char(left_lineno, left_col)
-            while lines[left_lineno][left_col] != "(":
-                left_lineno, left_col = increment(left_lineno, left_col)
-            # find right bracket (final character of expression)
-            right_lineno = cast(int, expr.end_lineno) - 2
-            if expr.end_col_offset is None:
-                raise AssertionError("expr.end_col_offset must not be None")
-            right_col = normalize(right_lineno, expr.end_col_offset)
-            return _Anchors(left_lineno, left_col, right_lineno, right_col)
-
-    return None
-
-
-def _is_expression_range(
-    source_lines: list[str], col_offset: int, end_col_offset: int
-) -> bool:
-    import ast
-
-    first = source_lines[0][_fix_offset(source_lines[0], col_offset) :]
-    last = source_lines[-1][: _fix_offset(source_lines[-1], end_col_offset)]
-    # Wrap in parentheses so continuation lines, comments, and indentation
-    # inside a multiline expression do not trip the parser.
-    segment = "\n".join([first, *source_lines[1:-1], last])
-    try:
-        ast.parse(f"({segment}\n)", mode="eval")
-    except SyntaxError:
-        return False
-    return True
-
-
-def format_source_range(
-    filename: str,
-    lineno: int | None,
-    end_lineno: int | None = None,
-    col_offset: int | None = None,
-    end_col_offset: int | None = None,
-    *,
-    function_name: str = "<unknown>",
-) -> str:
-    if lineno is None:
-        return ""
-
-    last_lineno = end_lineno if end_lineno is not None else lineno
-    source_lines = [
-        linecache.getline(filename, current_lineno).rstrip()
-        for current_lineno in range(lineno, last_lineno + 1)
-    ]
-    if not any(source_lines):
-        return ""
-
-    if (
-        end_lineno is not None
-        and end_lineno != lineno
-        and col_offset is not None
-        and end_col_offset is not None
-        and not _is_expression_range(source_lines, col_offset, end_col_offset)
-    ):
-        # Python 3.11 gives statement-level instructions such as FOR_ITER a
-        # range spanning the whole statement body. Only multiline expressions
-        # are rendered as ranges.
-        return source_lines[0]
-
-    if (
-        sys.version_info >= (3, 13)
-        and end_lineno is not None
-        and end_lineno != lineno
-        and col_offset is not None
-        and end_col_offset is not None
-        and not any("\t" in line for line in source_lines)
-    ):
-        # Keep single-line ranges on Dynamo's manual path. The stdlib traceback
-        # formatter is useful for multiline spans on 3.13+, but for single-line
-        # spans it can emit version-specific mixed `~`/`^` markers or omit the
-        # marker line entirely for comments.
-        frame_summary = traceback.FrameSummary(
-            filename,
-            lineno,
-            function_name,
-            end_lineno=end_lineno,
-            colno=col_offset,
-            end_colno=end_col_offset,
-        )
-        result = traceback.format_list([frame_summary])[0]
-        result = "\n".join(result.splitlines()[1:])
-        source_lines_dedent = textwrap.dedent("\n".join(source_lines)).splitlines()
-        if not source_lines_dedent:
-            return result
-        indent_len = len(source_lines[0]) - len(source_lines_dedent[0])
-        indent = source_lines[0][:indent_len]
-        return textwrap.indent(textwrap.dedent(result), indent)
-
-    first_line = source_lines[0]
-    if end_lineno is None or col_offset is None or end_col_offset is None:
-        return first_line
-
-    start_offset = _fix_offset(first_line, col_offset)
-    segment = ""
-    markers: list[str] = []
-
-    if end_lineno == lineno:
-        end_offset = _fix_offset(first_line, end_col_offset)
-        segment = first_line[start_offset:end_offset]
-        markers.append(" " * start_offset + "~" * (end_offset - start_offset))
-    else:
-        segment = first_line[start_offset:] + "\n"
-        markers.append(" " * start_offset + "~" * (len(first_line) - start_offset))
-        last_line = source_lines[-1]
-        end_offset = _fix_offset(last_line, end_col_offset)
-        for line in source_lines[1:-1]:
-            segment += line + "\n"
-            num_spaces = len(line) - len(line.lstrip())
-            markers.append(" " * num_spaces + "~" * (len(line) - num_spaces))
-        segment += last_line[:end_offset]
-        num_spaces = len(last_line) - len(last_line.lstrip())
-        markers.append(" " * num_spaces + "~" * (end_offset - num_spaces))
-
-    anchors: _Anchors | None = None
-    try:
-        anchors = _extract_anchors_from_expr(segment)
-    except AssertionError:
-        pass
-
-    if anchors is None:
-        markers = [marker.replace("~", "^") for marker in markers]
-    else:
-        mutable_markers: list[list[str]] = [list(marker) for marker in markers]
-
-        if anchors.left_end_lineno == 0:
-            anchors.left_end_offset += start_offset
-        if anchors.right_start_lineno == 0:
-            anchors.right_start_offset += start_offset
-
-        for marker_lineno in range(len(markers)):
-            for col in range(len(mutable_markers[marker_lineno])):
-                if marker_lineno < anchors.left_end_lineno:
-                    continue
-                if (
-                    marker_lineno == anchors.left_end_lineno
-                    and col < anchors.left_end_offset
-                ):
-                    continue
-                if (
-                    marker_lineno == anchors.right_start_lineno
-                    and col >= anchors.right_start_offset
-                ):
-                    continue
-                if marker_lineno > anchors.right_start_lineno:
-                    continue
-                if mutable_markers[marker_lineno][col] == "~":
-                    mutable_markers[marker_lineno][col] = "^"
-
-        markers = ["".join(marker) for marker in mutable_markers]
-
-    result = ""
-    for line, marker in zip(source_lines, markers):
-        line, marker = _expand_source_and_marker(line, marker)
-        result += line + "\n"
-        result += marker + "\n"
-    return result
-
-
-def get_instruction_source_311(code: types.CodeType, inst: Instruction) -> str:
-    """
-    Python 3.11+ only. Returns lines of source code (from code object `code`)
-    corresponding to `inst`'s location data, and underlines relevant code to `inst`.
-
-    Example: CALL on `g`:
-    f(g(
-      ^^
-        h(x)))
-        ^^^^^
-
-    We need our own implementation in < 3.13 since `format_frame_summary` in
-    Python's `traceback` module doesn't handle multi-line expressions
-    (and their anchor extraction code is not completely correct).
-    """
-    if not hasattr(inst, "positions"):
-        raise AssertionError("inst must have a 'positions' attribute")
-    if inst.positions is None:
-        raise AssertionError("inst.positions must not be None")
-    return format_source_range(
-        code.co_filename,
-        inst.positions.lineno,
-        inst.positions.end_lineno,
-        inst.positions.col_offset,
-        inst.positions.end_col_offset,
-        function_name=code.co_name,
-    )
 
 
 # The two flavors of mark_static_address: "guarded" recompiles when the data_ptr
