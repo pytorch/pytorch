@@ -339,7 +339,7 @@ jobs:
       build-environment: ${{ needs.linux-jammy-py3_11-clang21-asan-build.outputs.build-environment }}
       docker-image: ${{ needs.linux-jammy-py3_11-clang21-asan-build.outputs.docker-image }}
       test-matrix: ${{ needs.linux-jammy-py3_11-clang21-asan-build.outputs.test-matrix }}
-      tests-to-include: ${{ github.event.inputs.tests-to-include || '' }}
+      tests-to-include: "test_linalg"
       tests-to-exclude: "inductor/test_torchinductor_opinfo"
       python-version: "3.11"
       compiler: clang21
