@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <c10/core/Event.h>
+#include <c10/xpu/XPUEvent.h>
 #include <c10/xpu/XPUException.h>
 #include <c10/xpu/XPUStream.h>
 
@@ -77,9 +79,8 @@ TEST(XPUExceptionTest, AsyncStreamErrorTranslation) {
     // @allow-raw-throw: Inject a SYCL failure to test the async handler.
     handler.host_task([original] { throw original; });
   });
-  const auto line = __LINE__ + 2;
   try {
-    C10_XPU_CHECK(stream.synchronize());
+    stream.synchronize();
     FAIL() << "Expected AcceleratorError";
   } catch (const c10::AcceleratorError& error) {
     EXPECT_EQ(error.get_error_code(), code.value());
@@ -88,8 +89,7 @@ TEST(XPUExceptionTest, AsyncStreamErrorTranslation) {
         "SYCL exception: 1 asynchronous SYCL errors were reported. "
         "See preceding warnings for details.");
     EXPECT_NE(
-        std::string(error.what()).find(c10::str(__FILE__, ':', line)),
-        std::string::npos);
+        std::string(error.what()).find("XPUStream.h:"), std::string::npos);
   }
   EXPECT_NO_THROW(stream.synchronize());
   ASSERT_EQ(warning_collector.messages.size(), 1);

@@ -152,11 +152,11 @@ void initSingleStreamOnce(
     static_assert(
         std::tuple_size_v<decltype(properties)> ==
         max_compile_time_stream_priorities);
-    stream = std::make_unique<sycl::queue>(
+    stream = C10_XPU_CHECK(std::make_unique<sycl::queue>(
         c10::xpu::get_device_context(),
         c10::xpu::get_raw_device(device_index),
         c10::xpu::asyncHandler,
-        properties[p]);
+        properties[p]));
     created = true;
   });
   if (!created) {
@@ -388,7 +388,8 @@ void syncStreamsOnDevice(DeviceIndex device) {
 #ifdef _WIN32
   namespace syclex = sycl::ext::oneapi::experimental;
   use_device_wide_wait &=
-      raw_device.get_info<syclex::info::device::architecture>() >=
+      C10_XPU_CHECK(
+          raw_device.get_info<syclex::info::device::architecture>()) >=
       syclex::architecture::intel_gpu_bmg_g21;
 #endif
 
@@ -399,7 +400,7 @@ void syncStreamsOnDevice(DeviceIndex device) {
     for (const auto p : c10::irange(max_compile_time_stream_priorities)) {
       for (const auto i : c10::irange(kStreamsPerPool)) {
         if (stream_flags[device][p][i].test_once()) {
-          streams[device][p][i]->wait_and_throw();
+          C10_XPU_CHECK(streams[device][p][i]->wait_and_throw());
         }
       }
     }
