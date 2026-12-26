@@ -598,10 +598,10 @@ class Tensor(torch._C.TensorBase):
 
         .. note::
 
-            When ``inputs`` are provided and a given input is not a leaf,
-            the current implementation will call its grad_fn (though it is not strictly needed to get this gradients).
-            It is an implementation detail on which the user should not rely.
-            See https://github.com/pytorch/pytorch/pull/60521#issuecomment-867061780 for more details.
+            When a non-leaf Tensor is passed in ``inputs``, backward runs its
+            ``grad_fn`` only if another requested gradient needs it. Hooks on
+            that node run only when it executes. Hooks registered on the
+            Tensor run when its gradient is computed.
 
         Args:
             gradient (Tensor, optional): The gradient of the function
@@ -609,8 +609,12 @@ class Tensor(torch._C.TensorBase):
                 This argument can be omitted if ``self`` is a scalar. Defaults to ``None``.
             retain_graph (bool, optional): If ``False``, the graph used to compute the grads will be freed;
                 If ``True``, it will be retained. The default is ``None``, in which case the value is inferred from ``create_graph``
-                (i.e., the graph is retained only when higher-order derivative tracking is requested). Note that in nearly all cases
-                setting this option to True is not needed and often can be worked around in a much more efficient way.
+                (i.e., the graph is retained only when higher-order derivative tracking
+                is requested). When a non-leaf input's ``grad_fn`` is skipped,
+                ``retain_graph=False`` does not free its saved tensors; they are kept
+                alive until that node is no longer referenced.
+                Note that in nearly all cases setting this option to True is not needed and often can be worked around in a much
+                more efficient way.
             create_graph (bool, optional): If ``True``, graph of the derivative will
                 be constructed, allowing to compute higher order derivative
                 products. Defaults to ``False``.

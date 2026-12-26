@@ -105,8 +105,9 @@ class Node(abc.ABC):
     def register_hook(self, fn: Callable[..., Any]) -> RemovableHandle:
         r"""Register a backward hook.
 
-        The hook will be called every time a gradient with respect to the
-        Node is computed. The hook should have the following signature::
+        The hook will be called every time the Node is executed to compute
+        gradients (it runs only when the Node executes). The hook should have
+        the following signature::
 
             hook(grad_inputs: Tuple[Tensor], grad_outputs: Tuple[Tensor]) -> Tuple[Tensor] or None
 
@@ -150,8 +151,9 @@ class Node(abc.ABC):
     def register_prehook(self, fn: Callable[..., Any]) -> RemovableHandle:
         r"""Register a backward pre-hook.
 
-        The hook will be called every time a gradient with respect to the
-        Node is computed. The hook should have the following signature::
+        The hook will be called every time the Node is executed to compute
+        gradients (it runs only when the Node executes). The hook should have
+        the following signature::
 
             hook(grad_outputs: Tuple[Tensor]) -> Tuple[Tensor] or None
 

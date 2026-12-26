@@ -1014,8 +1014,8 @@ pre-hooks registered to Node via {meth}`torch.autograd.graph.Node.register_preho
 Hooks registered to a Tensor via {meth}`torch.Tensor.register_hook`
 are executed when gradients are being computed for that Tensor. (Note that this does not require
 the Tensor's grad_fn to be executed. For example, if the Tensor is passed
-as part of the ``inputs`` argument to {func}`torch.autograd.grad`,
-the Tensor's grad_fn may not be executed, but the hook register to that Tensor will always be executed.)
+as part of the ``inputs`` argument to {func}`torch.autograd.backward` or {func}`torch.autograd.grad`,
+the Tensor's grad_fn may not be executed, but the hook registered to that Tensor will always be executed.)
 
 Hooks registered to a Tensor via {meth}`torch.Tensor.register_post_accumulate_grad_hook`
 are executed after the gradients have been accumulated for that Tensor, meaning the
@@ -1031,23 +1031,12 @@ Hooks registered to {class}`torch.autograd.graph.Node` using
 {meth}`torch.autograd.graph.Node.register_prehook` are only fired if
 the Node it was registered to is executed.
 
-Whether a particular Node is executed may depend on whether the backward pass was called with
-{func}`torch.autograd.grad` or {func}`torch.autograd.backward`.
-Specifically, you should be aware of these differences when you register a hook on a
-Node corresponding to a Tensor that you are passing to {func}`torch.autograd.grad` or
-{func}`torch.autograd.backward` as part of the ``inputs`` argument.
-
-If you are using {func}`torch.autograd.backward`, all of the above mentioned hooks will be executed,
-whether or not you specified the ``inputs`` argument. This is because `.backward()` executes all
-Nodes, even if they correspond to a Tensor specified as an input.
-(Note that the execution of this additional Node corresponding to Tensors passed as  ``inputs``
-is usually unnecessary, but done anyway. This behavior is subject to change;
-you should not depend on it.)
-
-On the other hand, if you are using {func}`torch.autograd.grad`, the backward hooks registered
-to Nodes that correspond to the Tensors passed to ``input`` may not be executed, because
-those Nodes will not be executed unless there is another input that depends on the gradient
-result of this Node.
+When you pass a non-leaf Tensor in ``inputs`` to {func}`torch.autograd.backward`
+or {func}`torch.autograd.grad`, its grad_fn runs only if another requested
+gradient needs it. For example, if `y = x.sin()` and `loss = y.sum()`, calling
+`loss.backward(inputs=[y])` populates `y.grad` without running the backward for
+`sin`. If you also request the gradient for `x`, the backward for `sin` runs
+and its Node hooks fire.
 
 ### The order in which the different hooks are fired
 
@@ -1078,6 +1067,13 @@ to the inputs and outputs of the module. Because a module may take multiple inpu
 multiple outputs, a dummy custom autograd Function is first applied to the inputs of the module
 before forward and the outputs of the module before the output of forward is returned to ensure
 that those Tensors share a single grad_fn, which we can then attach our hooks to.
+
+Because these module backward hooks run as Node hooks on
+`BackwardHookFunctionBackward` (pre-hooks use the output-side node, while full
+hooks use the input-side node when a module input requires grad), passing a
+module output in ``inputs`` to {func}`torch.autograd.backward` or
+{func}`torch.autograd.grad` skips that Node and its module hooks unless another
+requested gradient flows through that `BackwardHookFunctionBackward` node.
 
 ### Behavior of Tensor hooks when Tensor is modified in-place
 
