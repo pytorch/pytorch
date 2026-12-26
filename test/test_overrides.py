@@ -1579,6 +1579,17 @@ class TestTestingOverrides(TestCase):
             torch.Tensor.resize_: "(self, *sizes, memory_format=torch.contiguous_format)",
             torch.Tensor.sum_to_size: "(self, *size)",
             torch.Tensor.view: "(self, *shape)",
+            torch.add: "(input, other, *, alpha=1, out=None)",
+            torch.sub: "(input, other, *, alpha=1, out=None)",
+            torch.subtract: "(input, other, *, alpha=1, out=None)",
+            torch.index_add: "(input, dim, index, source, *, alpha=1, out=None)",
+            torch.diag_embed: "(input, offset=0, dim1=-2, dim2=-1)",
+            torch.repeat_interleave: "(input, repeats=None, dim=None, *, output_size=None)",
+            torch.topk: "(input, k, dim=-1, largest=True, sorted=True, *, out=None)",
+            torch.Tensor.as_strided: "(self, size, stride, storage_offset=None)",
+            torch.Tensor.as_strided_: "(self, size, stride, storage_offset=None)",
+            torch.Tensor.fill_diagonal_: "(self, fill_value, wrap=False)",
+            torch.Tensor.normal_: "(self, mean=0, std=1, *, generator=None)",
         }
         for func, signature in expected.items():
             self.assertEqual(str(inspect.signature(overrides[func])), signature)
