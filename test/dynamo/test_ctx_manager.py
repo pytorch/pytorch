@@ -2019,6 +2019,20 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(cnts.frame_count, 2)
         self.assertEqual(torch.backends.cudnn.enabled, orig)
 
+    def test_cudnn_flags_ctx_manager_non_constant_arg(self):
+        def f(x, limit):
+            with torch.backends.cudnn.flags(benchmark_limit=limit):
+                return x + 1
+
+        x = torch.randn(4)
+        opt_f = torch.compile(f, backend="eager", dynamic=True, fullgraph=True)
+        unsupported = torch._dynamo.exc.Unsupported
+        with self.assertRaisesRegex(unsupported, "non-constant argument"):
+            opt_f(x, 3)
+        torch._dynamo.reset()
+        opt_f = torch.compile(f, backend="eager", dynamic=True)
+        self.assertEqual(opt_f(x, 3), f(x, 3))
+
     def test_cudnn_flags_ctx_manager_restores_runtime_state(self):
         # cudnn flags are not guarded: a flag changed after compiling must be
         # restored to its runtime value, not the value seen while tracing.
@@ -2090,6 +2104,24 @@ class GraphModule(torch.nn.Module):
         ops = [str(n.target) for n in backend.fw_graphs[0].graph.nodes]
         self.assertIn("aten._ctc_loss.Tensor", ops)
         self.assertFalse(any("cudnn_ctc_loss" in op for op in ops))
+
+    @unittest.skipIf(not TEST_CUDNN, "requires cuDNN")
+    @skipIfRocm
+    def test_cudnn_flags_ctx_manager_ctc_loss_selects_cudnn(self):
+        T, N, C, S = 10, 2, 5, 4
+        log_probs = torch.randn(T, N, C, device="cuda").log_softmax(-1)
+        targets = torch.randint(1, C, (N * S,), dtype=torch.int32)
+
+        def f(log_probs, targets):
+            with torch.backends.cudnn.flags(enabled=True):
+                return F.ctc_loss(log_probs, targets, [T] * N, [S] * N, reduction="sum")
+
+        backend = torch._dynamo.testing.AotEagerAndRecordGraphs()
+        with torch.backends.cudnn.flags(enabled=False):
+            out = torch.compile(f, backend=backend, fullgraph=True)(log_probs, targets)
+            self.assertEqual(out, f(log_probs, targets))
+        ops = [str(n.target) for n in backend.fw_graphs[0].graph.nodes]
+        self.assertIn("aten._cudnn_ctc_loss.default", ops)
 
     # test sdpa_kernel graph break with 2 arguments
     def test_sdpa_kernel_ctx_manager3(self):

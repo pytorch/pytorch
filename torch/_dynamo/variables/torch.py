@@ -862,6 +862,13 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
             return SDPAKernelVariable.create(tx, backends, set_priority)
         elif self.value is torch.backends.cudnn.flags.__wrapped__:  # type: ignore[attr-defined]
             bound = bind_args_cached(self, self.value, tx, self.source, args, kwargs)
+            if not all(v.is_python_constant() for v in bound.values()):
+                unimplemented(
+                    gb_type="non-constant argument to torch.backends.cudnn.flags",
+                    context=str(bound),
+                    explanation="Dynamo sets the cuDNN flags while tracing, so their values must be constants.",
+                    hints=["Pass constant values to torch.backends.cudnn.flags."],
+                )
             return CudnnFlagsVariable.create(
                 [v.as_python_constant() for v in bound.values()]
             )
