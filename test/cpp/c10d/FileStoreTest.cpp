@@ -157,3 +157,25 @@ TEST_F(FileStoreTest, testStressStore) {
 TEST_F(FileStoreTest, testStressStoreWithPrefix) {
   stressTestStore(path_, "testPrefix");
 }
+
+TEST_F(FileStoreTest, testSubSecondTimeout) {
+  auto fileStore = c10::make_intrusive<c10d::FileStore>(path_, 1);
+  const auto timeout = std::chrono::milliseconds(100);
+  // Wide enough for slow CI hosts, still strictly below the old 1s truncation.
+  const auto maxAllowed = std::chrono::milliseconds(800);
+
+  auto start = std::chrono::steady_clock::now();
+  EXPECT_THROW(fileStore->wait({"missing_key"}, timeout), std::exception);
+  auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - start);
+  EXPECT_GE(elapsed, timeout);
+  EXPECT_LT(elapsed, maxAllowed);
+
+  fileStore->setTimeout(timeout);
+  start = std::chrono::steady_clock::now();
+  EXPECT_THROW(fileStore->get("missing_key"), std::exception);
+  elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - start);
+  EXPECT_GE(elapsed, timeout);
+  EXPECT_LT(elapsed, maxAllowed);
+}
