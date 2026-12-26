@@ -24,11 +24,17 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <pti/pti_view.h>
+
+// Declared so that the plugin can test whether this PTI defines it: the v3
+// peer-to-peer copy record also names the device that ran the copy. The PTI
+// version does not tell, since PTI reported 1.3.0 before the record existed.
+struct pti_view_record_memory_copy_p2p_v3;
 
 namespace KINETO_NAMESPACE {
 
@@ -36,12 +42,20 @@ class XpuptiActivityApi;
 
 using DeviceUUIDsT = std::array<unsigned char, 16>;
 
+template <typename T>
+concept IsCompletePtiRecord = requires { sizeof(T); };
+
 // Device activity record versions this plugin consumes: the v2 records carry
 // the hardware engine an operation ran on. Declared here rather than inside
 // the session so the plugin tests build the same records it consumes.
 using pti_view_record_kernel_t = pti_view_record_kernel_v2;
 using pti_view_record_memcpy_t = pti_view_record_memory_copy_v2;
-using pti_view_record_memcpy_p2p_t = pti_view_record_memory_copy_p2p_v2;
+inline constexpr bool kHasPeerCopyV3Record =
+    IsCompletePtiRecord<pti_view_record_memory_copy_p2p_v3>;
+using pti_view_record_memcpy_p2p_t = std::conditional_t<
+    kHasPeerCopyV3Record,
+    pti_view_record_memory_copy_p2p_v3,
+    pti_view_record_memory_copy_p2p_v2>;
 using pti_view_record_memfill_t = pti_view_record_memory_fill_v2;
 
 class XpuptiActivityProfilerSession
@@ -82,6 +96,12 @@ class XpuptiActivityProfilerSession
   void popCorrelationId() override;
   void pushUserCorrelationId(uint64_t id) override;
   void popUserCorrelationId() override;
+
+  // Whether peer-to-peer copy records name the device that ran the copy: the
+  // headers define the v3 record and the PTI library loaded at run time, which
+  // can be older than the headers, is 1.3 or newer. Development builds of PTI
+  // that report 1.3.0 without writing the v3 record are not supported.
+  static bool reportsCopyExecutingDevice();
 
  private:
   void checkTimestampOrder(const ITraceActivity* act1);
