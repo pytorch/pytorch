@@ -2735,6 +2735,22 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
         loaded = pickle.loads(pickled)
         self.assertEqual(loaded(input), gm(input))
 
+    def test_pickle_torch_custom_ops_proxy_after_int_in_list(self):
+        # Re-tracing on unpickle runs the input-free arange for real, so expand
+        # sees a real tensor and a Proxy only as the second element of its size list.
+        aten = torch.ops.aten
+        g = torch.fx.Graph()
+        x = g.placeholder("x")
+        n = g.call_function(aten.sym_size.int, (x, 0))
+        ar = g.call_function(aten.arange.default, (3,))
+        r = g.call_function(aten.reshape.default, (ar, [3, 1]))
+        g.output(g.call_function(aten.expand.default, (r, [3, n])))
+        gm = GraphModule(torch.nn.Module(), g)
+        loaded = pickle.loads(pickle.dumps(gm))
+        for size in (4, 5):
+            input = torch.zeros(size)
+            self.assertEqual(loaded(input), gm(input))
+
     def test_pretty_print(self):
         st = SimpleTest()
         traced = symbolic_trace(st)
