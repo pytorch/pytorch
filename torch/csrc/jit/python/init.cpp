@@ -108,6 +108,7 @@
 #include <pybind11/functional.h>
 #include <pybind11/iostream.h>
 #include <pybind11/operators.h>
+#include <pybind11/stl/filesystem.h>
 
 #include <torch/csrc/jit/runtime/profiling_graph_executor_impl.h>
 #include <memory>
@@ -1288,6 +1289,18 @@ void initJITBindings(PyObject* module) {
           "fallback", [](GraphExecutorState& s) { return s.fallback; });
 
   py::class_<PyTorchStreamWriter>(m, "PyTorchFileWriter")
+#ifdef _WIN32
+      // Register py::str before std::string, which also accepts Python str
+      // but converts it to UTF-8 rather than a native Windows path.
+      .def(
+          py::init([](const py::str& name, bool crc, uint64_t alignment) {
+            return std::make_unique<PyTorchStreamWriter>(
+                name.cast<std::filesystem::path>(), crc, alignment);
+          }),
+          py::arg("file_name"),
+          py::arg("compute_crc32") = true,
+          py::arg("storage_alignment") = 64)
+#endif
       .def(
           py::init<std::string, bool, uint64_t>(),
           py::arg("file_name"),
@@ -1477,6 +1490,12 @@ void initJITBindings(PyObject* module) {
 
   py::class_<PyTorchStreamReader, std::shared_ptr<PyTorchStreamReader>>(
       m, "PyTorchFileReader")
+#ifdef _WIN32
+      .def(py::init([](const py::str& name) {
+        return std::make_shared<PyTorchStreamReader>(
+            name.cast<std::filesystem::path>());
+      }))
+#endif
       .def(py::init<std::string>())
       .def(py::init([](const py::object& buffer) {
         auto adapter = std::make_unique<BufferAdapter>(buffer);

@@ -171,6 +171,30 @@ TORCH_API void ExportModule(
 
 TORCH_API void ExportModule(
     const Module& module,
+    const std::filesystem::path& filename,
+    const ExtraFilesMap& metadata = ExtraFilesMap(),
+    bool bytecode_format = false,
+    bool save_mobile_debug_info = false,
+    bool use_flatbuffer = false);
+
+inline void ExportModule(
+    const Module& module,
+    const char* filename,
+    const ExtraFilesMap& metadata = ExtraFilesMap(),
+    bool bytecode_format = false,
+    bool save_mobile_debug_info = false,
+    bool use_flatbuffer = false) {
+  ExportModule(
+      module,
+      std::string(filename),
+      metadata,
+      bytecode_format,
+      save_mobile_debug_info,
+      use_flatbuffer);
+}
+
+TORCH_API void ExportModule(
+    const Module& module,
     const std::function<size_t(const void*, size_t)>& writer_func,
     const ExtraFilesMap& metadata = ExtraFilesMap(),
     bool bytecode_format = false,
@@ -256,6 +280,18 @@ TORCH_API void save_jit_module(
     const Module& module,
     const std::string& filename,
     const ExtraFilesMap& extra_files = ExtraFilesMap());
+
+TORCH_API void save_jit_module(
+    const Module& module,
+    const std::filesystem::path& filename,
+    const ExtraFilesMap& extra_files = ExtraFilesMap());
+
+inline void save_jit_module(
+    const Module& module,
+    const char* filename,
+    const ExtraFilesMap& extra_files = ExtraFilesMap()) {
+  save_jit_module(module, std::string(filename), extra_files);
+}
 
 TORCH_API DetachedBuffer::UniqueDetachedBuffer save_jit_module_to_bytes(
     const Module& module,

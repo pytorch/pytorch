@@ -16,6 +16,7 @@
 #include <torch/csrc/jit/runtime/instruction.h>
 #include <torch/csrc/jit/serialization/callstack_debug_info_serialization.h>
 #include <torch/csrc/jit/serialization/export_bytecode.h>
+#include <torch/csrc/jit/serialization/flatbuffer_file.h>
 #include <torch/csrc/jit/serialization/flatbuffer_serializer.h>
 #include <torch/csrc/jit/serialization/import_export_constants.h>
 #include <torch/csrc/jit/serialization/import_export_functions.h>
@@ -25,6 +26,7 @@
 #include <torch/csrc/jit/serialization/source_range_serialization.h>
 #include <torch/csrc/jit/serialization/type_name_uniquer.h>
 
+#include <caffe2/serialize/file_path.h>
 #include <caffe2/serialize/inline_container.h>
 
 #include <ATen/ATen.h>
@@ -848,9 +850,10 @@ void ExportModule(
       use_flatbuffer);
 }
 
-void ExportModule(
+template <typename Path>
+static void exportModuleToFile(
     const Module& module,
-    const std::string& filename,
+    const Path& filename,
     const ExtraFilesMap& extra_files,
     bool bytecode_format,
     bool save_mobile_debug_info,
@@ -868,7 +871,9 @@ void ExportModule(
   if (ofile.fail()) {
     std::stringstream message;
     if (errno == ENOENT) {
-      message << "Parent directory of " << filename << " does not exist.\n";
+      message << "Parent directory of "
+              << caffe2::serialize::detail::filenameString(filename)
+              << " does not exist.\n";
     } else {
       message << "Error while opening file: " << errno << '\n';
     }
@@ -883,16 +888,52 @@ void ExportModule(
       use_flatbuffer);
 }
 
+void ExportModule(
+    const Module& module,
+    const std::string& filename,
+    const ExtraFilesMap& extra_files,
+    bool bytecode_format,
+    bool save_mobile_debug_info,
+    bool use_flatbuffer) {
+  exportModuleToFile(
+      module,
+      filename,
+      extra_files,
+      bytecode_format,
+      save_mobile_debug_info,
+      use_flatbuffer);
+}
+
+void ExportModule(
+    const Module& module,
+    const std::filesystem::path& filename,
+    const ExtraFilesMap& extra_files,
+    bool bytecode_format,
+    bool save_mobile_debug_info,
+    bool use_flatbuffer) {
+  exportModuleToFile(
+      module,
+      filename,
+      extra_files,
+      bytecode_format,
+      save_mobile_debug_info,
+      use_flatbuffer);
+}
+
 void save_jit_module(
     const Module& module,
     const std::string& filename,
     const ExtraFilesMap& extra_files) {
-  auto buffer = save_jit_module_to_bytes(module, extra_files);
-  std::fstream ofile(filename, std::ios::binary | std::ios::out);
-  ofile.write(
-      reinterpret_cast<char*>(buffer->data()),
-      static_cast<std::streamsize>(buffer->size()));
-  ofile.close();
+  detail::writeFlatbuffer(
+      filename, *save_jit_module_to_bytes(module, extra_files));
+}
+
+void save_jit_module(
+    const Module& module,
+    const std::filesystem::path& filename,
+    const ExtraFilesMap& extra_files) {
+  detail::writeFlatbuffer(
+      filename, *save_jit_module_to_bytes(module, extra_files));
 }
 
 DetachedBuffer::UniqueDetachedBuffer save_jit_module_to_bytes(

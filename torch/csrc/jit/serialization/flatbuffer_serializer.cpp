@@ -4,7 +4,6 @@
 #error "flatbuffer_serializer.h must not include any flatbuffers headers"
 #endif // FLATBUFFERS_VERSION_MAJOR
 
-#include <fstream>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -20,6 +19,7 @@
 #include <torch/csrc/jit/mobile/train/export_data.h>
 #include <torch/csrc/jit/passes/inliner.h>
 #include <torch/csrc/jit/runtime/instruction.h>
+#include <torch/csrc/jit/serialization/flatbuffer_file.h>
 
 #if defined(FB_XPLAT_BUILD) || defined(FBCODE_CAFFE2)
 #include <torch/csrc/jit/serialization/mobile_bytecode_generated_fbsource.h> // NOLINT
@@ -804,13 +804,22 @@ void save_mobile_module(
     const ExtraFilesMap& extra_files,
     const ExtraFilesMap& jit_sources,
     const std::vector<IValue>& jit_constants) {
-  auto buffer = save_mobile_module_to_bytes(
-      module, extra_files, jit_sources, jit_constants);
-  std::fstream ofile(filename, std::ios::binary | std::ios::out);
-  ofile.write(
-      reinterpret_cast<char*>(buffer->data()),
-      static_cast<std::streamsize>(buffer->size()));
-  ofile.close();
+  detail::writeFlatbuffer(
+      filename,
+      *save_mobile_module_to_bytes(
+          module, extra_files, jit_sources, jit_constants));
+}
+
+void save_mobile_module(
+    const mobile::Module& module,
+    const std::filesystem::path& filename,
+    const ExtraFilesMap& extra_files,
+    const ExtraFilesMap& jit_sources,
+    const std::vector<IValue>& jit_constants) {
+  detail::writeFlatbuffer(
+      filename,
+      *save_mobile_module_to_bytes(
+          module, extra_files, jit_sources, jit_constants));
 }
 
 /// Deletes a DetachedBuffer, along with the internal

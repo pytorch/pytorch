@@ -453,9 +453,10 @@ Module import_ir_module(
       std::move(cu), filename, device, extra_files, load_debug_files);
 }
 
-Module import_ir_module(
+template <typename Path>
+static Module importModuleFromFile(
     std::shared_ptr<CompilationUnit> cu,
-    const std::string& filename,
+    const Path& filename,
     std::optional<at::Device> device,
     ExtraFilesMap& extra_files,
     bool load_debug_files,
@@ -471,6 +472,38 @@ Module import_ir_module(
   auto [data, size] = get_file_content(filename.c_str());
   return _load_jit_module_from_bytes(
       data, size, cu, device, extra_files, restore_shapes);
+}
+
+Module import_ir_module(
+    std::shared_ptr<CompilationUnit> cu,
+    const std::string& filename,
+    std::optional<at::Device> device,
+    ExtraFilesMap& extra_files,
+    bool load_debug_files,
+    bool restore_shapes) {
+  return importModuleFromFile(
+      std::move(cu),
+      filename,
+      device,
+      extra_files,
+      load_debug_files,
+      restore_shapes);
+}
+
+Module import_ir_module(
+    std::shared_ptr<CompilationUnit> cu,
+    const std::filesystem::path& filename,
+    std::optional<at::Device> device,
+    ExtraFilesMap& extra_files,
+    bool load_debug_files,
+    bool restore_shapes) {
+  return importModuleFromFile(
+      std::move(cu),
+      filename,
+      device,
+      extra_files,
+      load_debug_files,
+      restore_shapes);
 }
 
 Module import_ir_module(
