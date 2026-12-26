@@ -4,11 +4,13 @@
 import contextlib
 import itertools
 import math
+import unittest
 from typing import cast
 
 import torch
 import torch.distributed as dist
 from torch import rand, randn, Tensor
+from torch.distributed._local_tensor import maybe_disable_local_tensor_mode
 from torch.distributed.tensor import (
     DeviceMesh,
     distribute_tensor,
@@ -38,6 +40,7 @@ from torch.testing._internal.common_device_type import (
     skipGPUIf,
 )
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
@@ -58,6 +61,7 @@ aten = torch.ops.aten
 
 
 class DTensorInplaceViewTest(DTensorContinuousTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
     world_size = 4
 
     @skipGPUIf(torch.accelerator.device_count() < 4, "requires four devices")
@@ -122,6 +126,8 @@ instantiate_device_type_tests(DTensorInplaceViewTest, globals())
 
 @instantiate_parametrized_tests
 class TestFlattenShardingPropagation(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @parametrize(
         "shape,out_shape,mesh_shape,placements,expected",
         [
@@ -192,6 +198,7 @@ class TestFlattenShardingPropagation(TestCase):
 
 
 class DTensorStrictFlattenTest(DTensorContinuousTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
     world_size = 6
 
     @skipGPUIf(torch.accelerator.device_count() < 6, "requires six devices")
@@ -290,33 +297,8 @@ class DTensorStrictFlattenTest(DTensorContinuousTestBase):
 instantiate_device_type_tests(DTensorStrictFlattenTest, globals())
 
 
-class TestViewOps(DTensorContinuousTestBase):
-    world_size = 6
-
-    @staticmethod
-    def _get_all_factorizations(n):
-        """Return all ways to factor n into a sorted tuple of integers > 1.
-
-        Each factorization has length >= 2 (non-trivial unflatten).
-        Only sorted (non-decreasing) factorizations are returned since permutations
-        exercise the same split_factor logic with different constants.
-
-        Examples:
-            12 -> [(2, 6), (3, 4), (2, 2, 3)]
-            36 -> [(2, 18), (3, 12), (4, 9), (6, 6), (2, 2, 9), (2, 3, 6), (3, 3, 4), (2, 2, 3, 3)]
-        """
-
-        def get_sorted_factorizations(remaining, min_factor=2):
-            if remaining == 1:
-                return [()]
-            result = []
-            for f in range(min_factor, remaining + 1):
-                if remaining % f == 0:
-                    for sub in get_sorted_factorizations(remaining // f, f):
-                        result.append((f,) + sub)
-            return result
-
-        return [f for f in get_sorted_factorizations(n) if len(f) >= 2]
+class TestViewRules(TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_view_groups(self):
         self.assertEqual(
@@ -413,6 +395,140 @@ class TestViewOps(DTensorContinuousTestBase):
             view_groups([2, 3, 4], [2, -1, 4]),
             (InputDim(0), InputDim(1), InputDim(2)),
         )
+
+    def test_split_flatten_non_first_shard_falls_back_to_replicate(self):
+        rule = view_groups((32, 4), (4, 32))
+        input_tgt, output = propagate_shape_and_sharding(
+            [Shard(1)],
+            (32, 4),
+            rule,
+            (4,),
+            strict_view=True,
+        )
+        self.assertEqual(input_tgt, [Replicate()])
+        self.assertEqual(output, [Replicate()])
+
+    def test_broadcast_dim_shard_falls_back_to_replicate(self):
+        rule = dim_maps[torch.broadcast_to](torch.empty(3, 1), (2, 3, 4))
+        for src, mesh_sizes, expected_tgt, expected_out in (
+            ([Shard(1)], (2,), [Replicate()], [Replicate()]),
+            ([Shard(0)], (2,), [Shard(0)], [Shard(1)]),
+            (
+                [Shard(0), Shard(1)],
+                (2, 2),
+                [Shard(0), Replicate()],
+                [Shard(1), Replicate()],
+            ),
+        ):
+            with self.subTest(src=src):
+                input_tgt, output = propagate_shape_and_sharding(
+                    src, (3, 1), rule, mesh_sizes
+                )
+                self.assertEqual(input_tgt, expected_tgt)
+                self.assertEqual(output, expected_out)
+
+    def test_double_shard_split_validation(self):
+        """[Shard(0), Shard(0)] through Split correctly validates divisibility."""
+        # Compatible: reshape (24,) -> (6,4) with [Shard(0), Shard(0)] on mesh (2,3)
+        # submesh_size = 2*3 = 6, split_id=0 out_size=6, 6%6==0 -> passes
+        result = propagate_shape_and_sharding(
+            [Shard(0), Shard(0)],
+            (24,),
+            dim_maps[torch.Tensor.view](torch.empty(24), [6, 4]),
+            (2, 3),
+        )
+        self.assertEqual(len(result), 2)
+        input_tgt, output = result
+        self.assertEqual(list(input_tgt), [Shard(0), Shard(0)])
+        self.assertEqual(list(output), [Shard(0), Shard(0)])
+
+        # Incompatible: reshape (12,) -> (3,4) with [Shard(0), Shard(0)] on mesh (2,3)
+        # out_size=3 is not divisible by mesh dim 0 size=2 -> error
+        with self.assertRaisesRegex(
+            RuntimeError, "not evenly divisible by mesh dimension"
+        ):
+            propagate_shape_and_sharding(
+                [Shard(0), Shard(0)],
+                (12,),
+                dim_maps[torch.Tensor.view](torch.empty(12), [3, 4]),
+                (2, 3),
+                strict_view=True,
+            )
+
+    def test_view_groups_empty(self):
+        # The grouping loop matches running products of sizes; a zero-size dim
+        # used to make it loop forever (e.g. (6, 0) -> (0, 2, 3)) or divide by
+        # zero (e.g. (2, 0, 4) -> (4, 0)).
+        shapes = [
+            (0,), (0, 4), (4, 0), (2, 0), (6, 0), (0, 2, 3), (2, 0, 4),
+            (0, 2, 2), (3, 0, 2), (0, 1), (1, 0), (2, 3, 0),
+        ]  # fmt: skip
+        for from_size, to_size in itertools.product(shapes, shapes):
+            dim_map = view_groups(from_size, to_size)
+            self.assertEqual(len(dim_map), len(to_size))
+        # Leading dims that match are forwarded, the rest form one group.
+        self.assertEqual(
+            view_groups([4, 0, 2], [4, 2, 0]),
+            (
+                InputDim(0),
+                Split(InputDim(2), (2, 0), 0),
+                Split(InputDim(2), (2, 0), 1),
+            ),
+        )
+
+    def test_squeeze_dim_map_keeps_zero_size_dims(self):
+        squeeze = dim_maps[torch.squeeze]
+        x = torch.empty(1, 0, 0, 6)
+        self.assertEqual(squeeze(x), tuple(map(InputDim, (1, 2, 3))))
+        self.assertEqual(squeeze(x, 1), tuple(map(InputDim, range(4))))
+        self.assertEqual(squeeze(x, (0, 1)), tuple(map(InputDim, (1, 2, 3))))
+
+
+class _ViewOpsTestBase(DTensorContinuousTestBase):
+    world_size = 6
+
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type != "cpu" and torch.accelerator.device_count() < cls.world_size:
+            raise unittest.SkipTest(f"Requires {cls.world_size} accelerators")
+        return cls.world_size
+
+    def _get_mesh(self, device, shape=None, mesh_dim_names=None):
+        with maybe_disable_local_tensor_mode():
+            return init_device_mesh(
+                torch.device(device).type,
+                shape or (self.world_size,),
+                mesh_dim_names=mesh_dim_names,
+            )
+
+
+class TestViewOps(DTensorContinuousTestBase):
+    world_size = 6
+
+    @staticmethod
+    def _get_all_factorizations(n):
+        """Return all ways to factor n into a sorted tuple of integers > 1.
+
+        Each factorization has length >= 2 (non-trivial unflatten).
+        Only sorted (non-decreasing) factorizations are returned since permutations
+        exercise the same split_factor logic with different constants.
+
+        Examples:
+            12 -> [(2, 6), (3, 4), (2, 2, 3)]
+            36 -> [(2, 18), (3, 12), (4, 9), (6, 6), (2, 2, 9), (2, 3, 6), (3, 3, 4), (2, 2, 3, 3)]
+        """
+
+        def get_sorted_factorizations(remaining, min_factor=2):
+            if remaining == 1:
+                return [()]
+            result = []
+            for f in range(min_factor, remaining + 1):
+                if remaining % f == 0:
+                    for sub in get_sorted_factorizations(remaining // f, f):
+                        result.append((f,) + sub)
+            return result
+
+        return [f for f in get_sorted_factorizations(n) if len(f) >= 2]
 
     def call_dt_test(self, op, args, kwargs, device_mesh: DeviceMesh):
         dim_map = dim_maps[op]
@@ -528,37 +644,6 @@ class TestViewOps(DTensorContinuousTestBase):
         with self.assertRaisesRegex(RuntimeError, "Sharding propagation failed"):
             shard.view(8, 2, -1)
 
-    def test_split_flatten_non_first_shard_falls_back_to_replicate(self):
-        rule = view_groups((32, 4), (4, 32))
-        input_tgt, output = propagate_shape_and_sharding(
-            [Shard(1)],
-            (32, 4),
-            rule,
-            (4,),
-            strict_view=True,
-        )
-        self.assertEqual(input_tgt, [Replicate()])
-        self.assertEqual(output, [Replicate()])
-
-    def test_broadcast_dim_shard_falls_back_to_replicate(self):
-        rule = dim_maps[torch.broadcast_to](torch.empty(3, 1), (2, 3, 4))
-        for src, mesh_sizes, expected_tgt, expected_out in (
-            ([Shard(1)], (2,), [Replicate()], [Replicate()]),
-            ([Shard(0)], (2,), [Shard(0)], [Shard(1)]),
-            (
-                [Shard(0), Shard(1)],
-                (2, 2),
-                [Shard(0), Replicate()],
-                [Shard(1), Replicate()],
-            ),
-        ):
-            with self.subTest(src=src):
-                input_tgt, output = propagate_shape_and_sharding(
-                    src, (3, 1), rule, mesh_sizes
-                )
-                self.assertEqual(input_tgt, expected_tgt)
-                self.assertEqual(output, expected_out)
-
     def test_expand_shard_on_broadcast_dim(self):
         x = torch.arange(3.0, device=self.device_type).reshape(3, 1)
         ops = {
@@ -578,34 +663,6 @@ class TestViewOps(DTensorContinuousTestBase):
         result = distribute_tensor(x, mesh_2d, [Shard(0), Shard(1)]).expand(6, 4)
         self.assertEqual(result.placements, (Shard(0), Replicate()))
         self.assertEqual(result.full_tensor(), x.expand(6, 4))
-
-    def test_double_shard_split_validation(self):
-        """[Shard(0), Shard(0)] through Split correctly validates divisibility."""
-        # Compatible: reshape (24,)→(6,4) with [Shard(0), Shard(0)] on mesh (2,3)
-        # submesh_size = 2*3 = 6, split_id=0 out_size=6, 6%6==0 → passes
-        result = propagate_shape_and_sharding(
-            [Shard(0), Shard(0)],
-            (24,),
-            dim_maps[torch.Tensor.view](torch.empty(24), [6, 4]),
-            (2, 3),
-        )
-        self.assertEqual(len(result), 2)
-        input_tgt, output = result
-        self.assertEqual(list(input_tgt), [Shard(0), Shard(0)])
-        self.assertEqual(list(output), [Shard(0), Shard(0)])
-
-        # Incompatible: reshape (12,)→(3,4) with [Shard(0), Shard(0)] on mesh (2,3)
-        # out_size=3 is not divisible by mesh dim 0 size=2 → error
-        with self.assertRaisesRegex(
-            RuntimeError, "not evenly divisible by mesh dimension"
-        ):
-            propagate_shape_and_sharding(
-                [Shard(0), Shard(0)],
-                (12,),
-                dim_maps[torch.Tensor.view](torch.empty(12), [3, 4]),
-                (2, 3),
-                strict_view=True,
-            )
 
     def test_view_ops(self):
         mesh_shape = (dist.get_world_size() // 2, 2)
@@ -973,27 +1030,6 @@ class TestViewOps(DTensorContinuousTestBase):
         result_pmax = torch.view_as_complex(inp_dt_pmax)
         # P(max) should NOT propagate - output should be Replicate
         self.assertIsInstance(result_pmax.placements[0], Replicate)
-
-    def test_view_groups_empty(self):
-        # The grouping loop matches running products of sizes; a zero-size dim
-        # used to make it loop forever (e.g. (6, 0) -> (0, 2, 3)) or divide by
-        # zero (e.g. (2, 0, 4) -> (4, 0)).
-        shapes = [
-            (0,), (0, 4), (4, 0), (2, 0), (6, 0), (0, 2, 3), (2, 0, 4),
-            (0, 2, 2), (3, 0, 2), (0, 1), (1, 0), (2, 3, 0),
-        ]  # fmt: skip
-        for from_size, to_size in itertools.product(shapes, shapes):
-            dim_map = view_groups(from_size, to_size)
-            self.assertEqual(len(dim_map), len(to_size))
-        # Leading dims that match are forwarded, the rest form one group.
-        self.assertEqual(
-            view_groups([4, 0, 2], [4, 2, 0]),
-            (
-                InputDim(0),
-                Split(InputDim(2), (2, 0), 0),
-                Split(InputDim(2), (2, 0), 1),
-            ),
-        )
 
     def test_dtensor_view_empty(self):
         mesh = init_device_mesh(self.device_type, (self.world_size,))
@@ -3126,13 +3162,6 @@ class TestViewOps(DTensorContinuousTestBase):
         self.assertEqual(result3.placements, (Shard(0), Shard(1)))
         self.assertEqual(result3.full_tensor(), x3.squeeze(0))
 
-    def test_squeeze_dim_map_keeps_zero_size_dims(self):
-        squeeze = dim_maps[torch.squeeze]
-        x = torch.empty(1, 0, 0, 6)
-        self.assertEqual(squeeze(x), tuple(map(InputDim, (1, 2, 3))))
-        self.assertEqual(squeeze(x, 1), tuple(map(InputDim, range(4))))
-        self.assertEqual(squeeze(x, (0, 1)), tuple(map(InputDim, (1, 2, 3))))
-
     @parametrize(
         "shape,shard_dim,dims,expected_dim",
         [
@@ -3251,6 +3280,10 @@ class TestViewOps(DTensorContinuousTestBase):
         # Verify the values are correct
         expected = tensor[2:, :]
         self.assertEqual(sliced_dtensor.full_tensor(), expected)
+
+
+class TestSymbolicViewRules(TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_view_groups_unbacked_symint(self):
         from torch.fx.experimental.symbolic_shapes import ShapeEnv
@@ -3475,14 +3508,18 @@ class TestViewOps(DTensorContinuousTestBase):
         with self.assertRaisesRegex(TypeError, "Did you mean to use .input_dim"):
             _ = 0 == dim
 
+
+class TestStridedShardPropagation(_ViewOpsTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def _assert_strided_shard_flag(self, dt, expected_flag):
         """Assert use_strided_shard_as_shard_order matches expected_flag."""
         self.assertEqual(dt._spec.use_strided_shard_as_shard_order, expected_flag)
 
-    def test_strided_shard_propagates_through_chained_ops(self):
+    def test_strided_shard_propagates_through_chained_ops(self, device):
         """Verify use_strided_shard_as_shard_order=False propagates through
         chained pointwise ops after flatten produces _StridedShard."""
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         torch.manual_seed(42)
         B, num_heads, S, head_dim = 2, 6, 4, 8
         full = torch.randn(B, num_heads, S, head_dim, device=self.device_type)
@@ -3510,10 +3547,10 @@ class TestViewOps(DTensorContinuousTestBase):
         expected = full.flatten(0, 1).relu().add(1.0).mul(0.5).abs()
         self.assertEqual(result.full_tensor(), expected)
 
-    def test_strided_shard_propagates_through_reduction(self):
+    def test_strided_shard_propagates_through_reduction(self, device):
         """Verify use_strided_shard_as_shard_order=False propagates through
         reduction ops that don't reduce the _StridedShard dim."""
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         torch.manual_seed(42)
         # shape: (2, 6, 4, 8), shard on dim 1
         B, num_heads, S, head_dim = 2, 6, 4, 8
@@ -3532,10 +3569,10 @@ class TestViewOps(DTensorContinuousTestBase):
         expected = full.flatten(0, 1).sum(dim=-1)
         self.assertEqual(reduced.full_tensor(), expected)
 
-    def test_strided_shard_propagates_through_matmul(self):
+    def test_strided_shard_propagates_through_matmul(self, device):
         """Verify use_strided_shard_as_shard_order=False propagates when a
         _StridedShard tensor participates in matmul."""
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = self._get_mesh(device)
         torch.manual_seed(42)
         B, num_heads, S, head_dim = 2, 6, 4, 8
         full = torch.randn(B, num_heads, S, head_dim, device=self.device_type)
@@ -3555,9 +3592,9 @@ class TestViewOps(DTensorContinuousTestBase):
         expected = torch.matmul(full.flatten(0, 1), weight)
         self.assertEqual(result.full_tensor(), expected)
 
-    def test_strided_shard_propagates_2d_mesh(self):
+    def test_strided_shard_propagates_2d_mesh(self, device):
         """Verify use_strided_shard_as_shard_order=False propagates on a 2D mesh."""
-        mesh = init_device_mesh(self.device_type, (self.world_size // 2, 2))
+        mesh = self._get_mesh(device, (self.world_size // 2, 2))
         torch.manual_seed(42)
         # shape: (3, 4, 8), shard dim 0 on mesh dim 0, replicate on mesh dim 1
         full = torch.randn(3, 4, 8, device=self.device_type)
@@ -3580,16 +3617,19 @@ TestViewOpsWithLocalTensor = create_local_tensor_test_class(
     skipped_tests=[
         # Comparing data pointers is not supported for local tensor
         "test_dtensor_view_op_uneven",
-        # These tests use ShapeEnv directly, not local tensor tests
-        "test_view_groups_unbacked_symint",
-        "test_view_groups_unbacked_sharding_propagation",
         # Too many test cases for LocalTensorMode dispatch overhead
-        "test_dtensor_flatten_1d",
-        "test_dtensor_flatten_2d",
         "test_dtensor_flatten_multi_mesh",
         "test_dtensor_flatten_split_multi_mesh",
     ],
     base_class=LocalDTensorContinuousTestBase,
+)
+
+TestStridedShardPropagationWithLocalTensor = create_local_tensor_test_class(
+    TestStridedShardPropagation, base_class=LocalDTensorContinuousTestBase
+)
+instantiate_device_type_tests(TestStridedShardPropagation, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestStridedShardPropagationWithLocalTensor, globals(), allow_xpu=True
 )
 
 
