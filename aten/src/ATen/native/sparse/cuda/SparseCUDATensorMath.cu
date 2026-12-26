@@ -357,13 +357,18 @@ Tensor& add_out_dense_sparse_cuda(Tensor& r_, const Tensor& dense, const SparseT
       view_columns *= r.size(i);
     }
 
+    if (!r.is_contiguous()) {
+      r = r.contiguous();
+    }
     Tensor r_view = r.view({view_rows, view_columns});
     values = values.reshape({nnz, view_columns});
     r_view.index_add_(0, indices1D, values, value);
   }
   AT_CUDA_CHECK(cudaGetLastError());
 
-  r_.copy_(r);
+  if (!is_same_tensor(r_, r)) {
+    r_.copy_(r);
+  }
   return r_;
 }
 

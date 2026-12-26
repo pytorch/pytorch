@@ -37,7 +37,7 @@ __device__ void applyOp3(
   }
 }
 
-// Assume both dense and values are contiguous.
+// Assume values is contiguous.
 // Currently only used in add_out_dense_sparse_cuda: add(dense, sparse, scalar).
 template <typename Op, typename IndexType, typename Real>
 C10_LAUNCH_BOUNDS_2(cuda::getApplyBlockSize(), cuda::getApplyBlocksPerSM())
@@ -50,22 +50,29 @@ __global__ void sparseElementwiseKernel(
   IndexType ind_skip = indices.strides[0];
   IndexType ind_nnz_skip = indices.strides[1];
   IndexType value_size = values.strides[0];  // numel of each slice in values
+  IndexType sparse_dim = indices.sizes[0];
   for (IndexType linearId = blockIdx.x;
        linearId < nnz;
        linearId += gridDim.x) {
-    IndexType index = 0;
-    for (IndexType d = 0; d < indices.sizes[0]; d++) {
-      index = dense.sizes[d] * index + indices.data[d * ind_skip + linearId * ind_nnz_skip];
+    IndexType base_offset = 0;
+    for (IndexType d = 0; d < sparse_dim; d++) {
+      base_offset += static_cast<IndexType>(indices.data[d * ind_skip + linearId * ind_nnz_skip]) * dense.strides[d];
     }
-    Real *dst = dense.data + index * value_size;
     Real *src = values.data + linearId * value_size;
     for (IndexType linearId2 = threadIdx.x; linearId2 < value_size; linearId2 += blockDim.x) {
-      op(dst + linearId2, src + linearId2);
+      IndexType rem = linearId2;
+      IndexType dense_offset = 0;
+      for (int d = dense.dims - 1; d > static_cast<int>(sparse_dim); --d) {
+        IndexType size_d = dense.sizes[d];
+        dense_offset += (rem % size_d) * dense.strides[d];
+        rem /= size_d;
+      }
+      dense_offset += rem * dense.strides[sparse_dim];
+      op(dense.data + base_offset + dense_offset, src + linearId2);
     }
   }
 }
 
-// Assume dense is contiguous.
 // Currently only used in add_out_dense_sparse_cuda: add(dense, sparse, scalar).
 template <typename Op, typename IndexType, typename Real>
 C10_LAUNCH_BOUNDS_2(cuda::getApplyBlockSize(), cuda::getApplyBlocksPerSM())
@@ -81,11 +88,11 @@ __global__ void sparseElementwiseKernelScalar(
   for (IndexType linearId = blockIdx.x * blockDim.x + threadIdx.x;
        linearId < nnz;
        linearId += gridDim.x * blockDim.x) {
-    IndexType index = 0;
+    IndexType offset = 0;
     for (IndexType d = 0; d < indices.sizes[0]; d++) {
-      index = dense.sizes[d] * index + indices.data[d * ind_skip + linearId * ind_nnz_skip];
+      offset += static_cast<IndexType>(indices.data[d * ind_skip + linearId * ind_nnz_skip]) * dense.strides[d];
     }
-    op(dense.data + index, values.data + linearId * value_skip);
+    op(dense.data + offset, values.data + linearId * value_skip);
   }
 }
 

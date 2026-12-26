@@ -2263,6 +2263,93 @@ class TestSparse(TestSparseBase):
         _test_spadd_hybrid()
 
     @coalescedonoff
+    @dtypes(torch.float32, torch.double)
+    @dtypesIfMPS(torch.float32)
+    def test_add_dense_sparse_noncontiguous_dest(self, device, dtype, coalesced):
+        # Regression test for https://github.com/pytorch/pytorch/issues/210172
+        # 1. Hybrid sparse (sparse_dim=1, dense_dim=1): transposed and sliced destination
+        s = self.sparse_tensor(
+            self.index_tensor([[0, 2]], device=device),
+            torch.ones(2, 5, dtype=dtype, device=device),
+            torch.Size([3, 5]),
+            dtype=dtype,
+            device=device,
+        )
+        if coalesced:
+            s = s.coalesce()
+        s_dense = self.safeToDense(s)
+
+        x = torch.zeros(5, 3, dtype=dtype, device=device).t()
+        x.add_(s)
+        self.assertEqual(x, s_dense)
+
+        buf = torch.zeros(3, 7, dtype=dtype, device=device)
+        buf[:, 1:6].add_(s)
+        expected_buf = torch.zeros(3, 7, dtype=dtype, device=device)
+        expected_buf[:, 1:6] = s_dense
+        self.assertEqual(buf, expected_buf)
+
+        # 2. Non-hybrid sparse (sparse_dim=2, dense_dim=0): transposed and strided destination
+        s2 = self.sparse_tensor(
+            self.index_tensor([[0, 2, 0], [1, 3, 1]], device=device),
+            torch.tensor([1.5, 2.5, 0.5], dtype=dtype, device=device),
+            torch.Size([3, 5]),
+            dtype=dtype,
+            device=device,
+        )
+        if coalesced:
+            s2 = s2.coalesce()
+        s2_dense = self.safeToDense(s2)
+
+        x2 = torch.zeros(5, 3, dtype=dtype, device=device).t()
+        x2.add_(s2, alpha=2.0)
+        self.assertEqual(x2, 2.0 * s2_dense)
+
+        buf2 = torch.zeros(7, 11, dtype=dtype, device=device)
+        buf2[1:7:2, 2:12:2].add_(s2, alpha=2.0)
+        expected_buf2 = torch.zeros(7, 11, dtype=dtype, device=device)
+        expected_buf2[1:7:2, 2:12:2] = 2.0 * s2_dense
+        self.assertEqual(buf2, expected_buf2)
+
+        # 3. Multi-dim dense_dim (sparse_dim=1, dense_dim=2): permuted and strided destination
+        vals3 = torch.arange(1, 13, dtype=dtype, device=device).reshape(2, 2, 3)
+        s3 = self.sparse_tensor(
+            self.index_tensor([[0, 2]], device=device),
+            vals3,
+            torch.Size([3, 2, 3]),
+            dtype=dtype,
+            device=device,
+        )
+        if coalesced:
+            s3 = s3.coalesce()
+        s3_dense = self.safeToDense(s3)
+
+        x3 = torch.zeros(2, 3, 3, dtype=dtype, device=device).permute(1, 0, 2)
+        x3.add_(s3, alpha=-0.5)
+        self.assertEqual(x3, -0.5 * s3_dense)
+
+        # 4. Out-of-place add with non-contiguous out= tensor
+        base = torch.randn(3, 2, 3, dtype=dtype, device=device)
+        out = torch.empty(3, 3, 2, dtype=dtype, device=device).transpose(1, 2)
+        torch.add(base, s3, alpha=1.5, out=out)
+        self.assertEqual(out, base + 1.5 * s3_dense)
+
+        # 5. Adagrad with sparse gradient on a non-contiguous parameter
+        if coalesced and dtype == torch.float32:
+            w_sparse = torch.nn.Parameter(torch.zeros(5, 3, dtype=dtype, device=device).t())
+            w_dense = torch.nn.Parameter(torch.zeros(5, 3, dtype=dtype, device=device).t())
+            opt_sparse = torch.optim.Adagrad([w_sparse], lr=0.1)
+            opt_dense = torch.optim.Adagrad([w_dense], lr=0.1)
+            grad = torch.sparse_coo_tensor(
+                [[1]], torch.ones(1, 5, dtype=dtype, device=device), (3, 5), device=device
+            )
+            w_sparse.grad = grad
+            w_dense.grad = grad.to_dense()
+            opt_sparse.step()
+            opt_dense.step()
+            self.assertEqual(w_sparse.detach(), w_dense.detach())
+
+    @coalescedonoff
     @dtypes(torch.float)
     def test_sparse_add_out_bfloat16(self, device, dtype, coalesced):
         # fp32
