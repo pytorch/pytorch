@@ -1359,6 +1359,91 @@ class DynamoExporterTest(common_utils.TestCase, _WithExport):
             ["QuantizeLinear"], [node.op_type for node in onnx_program.model.graph]
         )
 
+    @common_utils.parametrize(
+        "fn",
+        [
+            common_utils.subtest(torch.log1p, name="log1p"),
+            common_utils.subtest(torch.expm1, name="expm1"),
+            common_utils.subtest(torch.special.expm1, name="special_expm1"),
+        ],
+    )
+    @common_utils.parametrize(
+        "dtype",
+        [
+            common_utils.subtest(torch.float32, name="float32"),
+            common_utils.subtest(torch.float64, name="float64"),
+            common_utils.subtest(torch.float16, name="float16"),
+        ],
+    )
+    def test_log1p_expm1_numerical_stability(self, fn, dtype):
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return fn(x)
+
+        if dtype == torch.float16:
+            # Include 2**-24 (smallest fp16 subnormal) so cancellation triggers
+            # even when ORT evaluates fp16 elementwise ops internally in fp32.
+            small = torch.tensor(
+                [2**-24, 1e-4, 1e-3, 1e-2, 1e-1, -(2**-24), -1e-4, -1e-3, -1e-2, -1e-1],
+                dtype=dtype,
+            )
+            rtol = 5e-3
+        elif dtype == torch.float32:
+            small = torch.tensor(
+                [1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, -1e-8, -1e-7, -1e-6, -1e-5],
+                dtype=dtype,
+            )
+            rtol = 1e-5
+        else:
+            small = torch.tensor(
+                [1e-15, 1e-12, 1e-8, 1e-5, -1e-15, -1e-12, -1e-8, -1e-5],
+                dtype=dtype,
+            )
+            rtol = 1e-12
+
+        onnx_program = self.export(Model(), (small,), opset_version=18)
+        onnx.checker.check_model(onnx_program.model_proto, full_check=True)
+        # atol=0 ensures tiny inputs like 1e-8 cannot silently round to 0.
+        onnx_testing.assert_onnx_program(onnx_program, args=(small,), rtol=rtol, atol=0)
+
+        # Verify boundary and special values (0, -0, +/-0.5, -1, -2, large, +/-inf, nan).
+        # Note: ORT CPU's Where kernel normalizes -0.0 to +0.0; signed-zero preservation
+        # of the exported ONNX graph itself is checked below via ReferenceEvaluator.
+        special = torch.tensor(
+            [
+                0.0,
+                -0.0,
+                -0.5,
+                0.5,
+                1.0,
+                -1.0,
+                -2.0,
+                20.0,
+                -20.0,
+                float("inf"),
+                float("-inf"),
+                float("nan"),
+            ],
+            dtype=dtype,
+        )
+        onnx_program_special = self.export(Model(), (special,), opset_version=18)
+        onnx.checker.check_model(onnx_program_special.model_proto, full_check=True)
+        (got_special,) = onnx_program_special(special)
+        ref_special = fn(special)
+        torch.testing.assert_close(
+            got_special, ref_special, rtol=rtol, atol=0, equal_nan=True
+        )
+
+        # Confirm the exported graph preserves signed zero (-0.0) under ONNX ReferenceEvaluator.
+        zeros = torch.tensor([0.0, -0.0], dtype=dtype)
+        ref_eval = onnx.reference.ReferenceEvaluator(onnx_program_special.model_proto)
+        input_name = onnx_program_special.model_proto.graph.input[0].name
+        (ref_out,) = ref_eval.run(None, {input_name: zeros.numpy()})
+        self.assertEqual(
+            torch.signbit(torch.from_numpy(ref_out.copy())),
+            torch.signbit(fn(zeros)),
+        )
+
 
 @common_utils.instantiate_parametrized_tests
 class DynamoExporterNewOpsetsTest(common_utils.TestCase, _WithExport):
