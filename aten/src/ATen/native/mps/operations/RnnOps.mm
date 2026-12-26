@@ -16,6 +16,7 @@
 #include <ATen/ops/cat.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/empty_like.h>
+#include <ATen/ops/gru_mps_backward_native.h>
 #include <ATen/ops/lstm_mps_backward_native.h>
 #include <ATen/ops/mm.h>
 #include <ATen/ops/zeros.h>
@@ -54,6 +55,25 @@ void lstm_mm(Tensor& out, const Tensor& a, const Tensor& b) {
 // Without MPP, the Metal kernels are slower for the GRU than at::mm_out.
 void gru_mm(Tensor& out, const Tensor& a, const Tensor& b) {
   rnn_mm(out, a, b, /*prefer_metal=*/at::mps::has_mpp());
+}
+
+// Rows (steps * batch) per block of the backward pass, to limit memory.
+constexpr int64_t kGruBackwardRows = 2048;
+
+void add_to(Tensor& sum, const Tensor& part) {
+  sum = sum.defined() ? sum.add_(part) : part;
+}
+
+void gru_add_weight_grad(Tensor& grad, const Tensor& grad_gates, const Tensor& x) {
+  int64_t start = 0;
+  do {
+    // A single step can have more rows than a block.
+    const auto count = std::min(kGruBackwardRows, x.size(0) - start);
+    auto part = at::empty({grad_gates.size(1), x.size(1)}, x.options());
+    gru_mm(part, grad_gates.narrow(0, start, count).t(), x.narrow(0, start, count));
+    add_to(grad, part);
+    start += count;
+  } while (start < x.size(0));
 }
 
 template <typename... Args>
@@ -333,5 +353,110 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor, Tensor> _gru_mps(const Tensor
           std::move(new_recurrent),
           std::move(states),
           std::move(layers)};
+}
+
+std::tuple<Tensor, Tensor, std::vector<Tensor>> gru_mps_backward(const std::optional<Tensor>& grad_y_opt,
+                                                                 const std::optional<Tensor>& grad_hy_opt,
+                                                                 const Tensor& gates,
+                                                                 const Tensor& new_recurrent,
+                                                                 const Tensor& states,
+                                                                 const Tensor& layer_outputs,
+                                                                 const Tensor& input,
+                                                                 const Tensor& hx,
+                                                                 TensorList params,
+                                                                 bool has_biases,
+                                                                 int64_t num_layers,
+                                                                 double dropout_p,
+                                                                 bool train,
+                                                                 bool bidirectional,
+                                                                 bool batch_first,
+                                                                 std::array<bool, 3> output_mask) {
+  // gates: activated reset, update and new gates, [layers * directions, seq_len, batch, gate_size].
+  // states: hidden with the initial state, [layers * directions, seq_len + 1, batch, hidden].
+  TORCH_CHECK(states.size(0) > 0, "GRU backward on MPS needs a forward pass with save_for_backward=True");
+  auto x = (batch_first ? input.transpose(0, 1) : input).contiguous();
+  const auto seq_len = x.size(0), batch = x.size(1), hidden = hx.size(2);
+  const int64_t directions = bidirectional ? 2 : 1;
+  const int64_t stride = has_biases ? 4 : 2;
+  const int64_t gate_size = kGruGates * hidden;
+  const bool dropout = train && dropout_p > 0 && num_layers > 1;
+  auto grad_y = grad_y_opt.value_or(Tensor());
+  grad_y = grad_y.defined() ? (batch_first ? grad_y.transpose(0, 1) : grad_y)
+                            : at::zeros({seq_len, batch, directions * hidden}, input.options());
+  auto grad_h = grad_hy_opt.value_or(Tensor());
+  grad_h = grad_h.defined() ? grad_h.clone(MemoryFormat::Contiguous) : at::zeros(hx.sizes(), input.options());
+  const bool needs_input = output_mask[0], needs_params = output_mask[2];
+  std::vector<Tensor> grad_params(needs_params ? params.size() : 0);
+  // A cell step indexes batch rows of gate_size gates.
+  auto pso = lib.getPipelineStateForFunc(fmt::format(
+      "gru_cell_backward_{}{}", scalarToMetalTypeString(input), mtlIdxSuffix(offsetsFitIn<uint32_t>(gates[0][0]))));
+  const auto block_steps = std::clamp<int64_t>(kGruBackwardRows / std::max<int64_t>(batch, 1), 1, seq_len);
+  const auto dg_block = at::empty({block_steps, batch, gate_size}, input.options());
+  const auto dg_new_block = at::empty({block_steps, batch, hidden}, input.options());
+  for (int64_t layer = num_layers - 1; layer >= 0; --layer) {
+    const auto layer_input = layer == 0 ? x : layer_outputs[layer - 1];
+    const auto input_size = layer_input.size(2);
+    auto grad_input = layer > 0 || needs_input ? at::zeros_like(layer_input) : Tensor();
+    for (const auto direction : c10::irange(directions)) {
+      const auto index = layer * directions + direction, param = index * stride;
+      const auto h = states[index], z = gates[index], n = new_recurrent[index];
+      auto dh = grad_h[index];
+      auto dh_recurrent = at::zeros_like(dh);
+      const auto recurrent_weight = params[param + 1].contiguous();
+      for (int64_t end = seq_len; end > 0; end -= block_steps) {
+        const auto start = std::max<int64_t>(end - block_steps, 0), steps = end - start, rows = steps * batch;
+        // The second direction reads the input backwards.
+        const auto input_start = direction ? seq_len - end : start;
+        auto dy = grad_y.narrow(0, input_start, steps).narrow(-1, direction * hidden, hidden);
+        dy = direction ? dy.flip({0}).contiguous() : dy.contiguous();
+        const auto dg = dg_block.narrow(0, 0, steps), dg_new = dg_new_block.narrow(0, 0, steps);
+        for (int64_t i = steps - 1; i >= 0; --i) {
+          const auto step = start + i;
+          rnn_cell("gru_cell", pso, dh, z[step], n[step], h[step], dy[i], dh_recurrent, dh, dg[i], dg_new[i]);
+          gru_mm(dh_recurrent, dg[i], recurrent_weight);
+        }
+        auto dg_flat = dg.view({rows, gate_size});
+        if (needs_params) {
+          gru_add_weight_grad(grad_params[param + 1], dg_flat, h.narrow(0, start, steps).reshape({rows, hidden}));
+          if (has_biases) {
+            add_to(grad_params[param + 3], dg_flat.sum(0));
+          }
+        }
+        // From here on dg holds the gradients of the input gates.
+        dg.narrow(-1, 2 * hidden, hidden).copy_(dg_new);
+        if (direction) {
+          dg_flat = dg.flip({0}).view({rows, gate_size});
+        }
+        if (needs_params) {
+          const auto x_flat = layer_input.narrow(0, input_start, steps).reshape({rows, input_size});
+          gru_add_weight_grad(grad_params[param], dg_flat, x_flat);
+          if (has_biases) {
+            add_to(grad_params[param + 2], dg_flat.sum(0));
+          }
+        }
+        if (grad_input.defined()) {
+          auto grad_input_flat = grad_input.narrow(0, input_start, steps).view({rows, input_size});
+          if (isTooLargeForMPSGraph(grad_input_flat) || isTooLargeForMPSGraph(params[param])) {
+            // at::addmm_out can use MPSGraph, which rejects blocks of such large tensors.
+            auto part = at::empty({rows, input_size}, input.options());
+            gru_mm(part, dg_flat, params[param]);
+            grad_input_flat.add_(part);
+          } else {
+            // grad_input starts at zero, so the first direction doesn't need to read it.
+            at::addmm_out(grad_input_flat, grad_input_flat, dg_flat, params[param], direction ? 1 : 0);
+          }
+        }
+      }
+      dh.add_(dh_recurrent);
+    }
+    if (dropout && layer > 0) {
+      grad_input.mul_(layer_outputs[num_layers - 1 + layer - 1]);
+    }
+    grad_y = std::move(grad_input);
+  }
+  if (batch_first && needs_input) {
+    grad_y = grad_y.transpose(0, 1).contiguous();
+  }
+  return {std::move(grad_y), std::move(grad_h), std::move(grad_params)};
 }
 } // namespace at::native

@@ -882,6 +882,8 @@ aten::grid_sampler_3d
 aten::grid_sampler_3d.out
 aten::grid_sampler_3d_backward
 aten::grid_sampler_3d_backward.out
+aten::gru_mps_backward
+aten::gru_mps_backward.out
 aten::hamming_window
 aten::hamming_window.out
 aten::hamming_window.periodic
