@@ -1733,6 +1733,19 @@ class DecompOneOffTests(TestCase):
 
     @onlyNativeDeviceTypes
     @skipIfCrossRef
+    def test_adaptive_avg_pool2d_zero_output_size(self, device):
+        # An output size with a 0 gives an empty tensor, like eager (gh-210768).
+        for shape in ((2, 5, 7), (1, 2, 5, 7)):
+            input = torch.randn(shape, device=device)
+            for output_size in ([0, 0], [0, 3], [2, 0]):
+                ref = torch.ops.aten._adaptive_avg_pool2d(input, output_size)
+                res = torch._decomp.decompositions.adaptive_avg_pool2d(
+                    input, output_size
+                )
+                self.assertEqual(ref, res)
+
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
     def test_threshold_backward_dtype(self, device):
         grad = torch.randint(10, (4,), device=device)
         input_tensor = torch.randint(10, (4,), device=device)

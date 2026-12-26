@@ -2916,6 +2916,11 @@ def adaptive_avg_pool2d(input: Tensor, output_size: tuple[int, int]):
             f"non-batch dimensions, but input has shape {tuple(shape)}.",
         )
 
+    # An output size of 0 gives an empty result, like the eager kernel,
+    # and would otherwise divide by zero below.
+    if output_size[-2] == 0 or output_size[-1] == 0:
+        return input.new_empty((*shape[:-2], *output_size))
+
     # Optimisation (we should also do this in the kernel implementation)
     if shape[-2] % output_size[-2] == 0 and shape[-1] % output_size[-1] == 0:
         stride = tuple(i // o for i, o in zip(shape[-2:], output_size))
