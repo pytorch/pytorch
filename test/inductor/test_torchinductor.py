@@ -411,6 +411,24 @@ def get_post_grad_graph(f, inputs):
 
 
 class TestCase(InductorTestCase):
+    def test_native_dropout_p_one_preserves_nonfinite_values(self):
+        def direct_dropout(x):
+            return torch.nn.functional.dropout(x, p=1.0, training=True)
+
+        def generated_nan_dropout(x):
+            return torch.nn.functional.dropout(x / x, p=1.0, training=True)
+
+        for fn, input_tensor in (
+            (
+                direct_dropout,
+                torch.tensor([float("nan"), float("inf"), float("-inf"), 1.0]),
+            ),
+            (generated_nan_dropout, torch.tensor([0.0, 1.0])),
+        ):
+            eager = fn(input_tensor)
+            compiled = torch.compile(fn, backend="inductor")(input_tensor)
+            self.assertEqual(compiled, eager, equal_nan=True)
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
