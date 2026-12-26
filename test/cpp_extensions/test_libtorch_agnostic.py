@@ -2373,6 +2373,7 @@ for warning in w:
         [
             subtest("2_10"),
             subtest("2_16", decorators=[skipIfTorchVersionLessThan(2, 16)]),
+            subtest("2_17", decorators=[skipIfTorchVersionLessThan(2, 17)]),
         ],
     )
     @parametrize("layout", [None, torch.strided, torch.sparse_coo])
@@ -2444,7 +2445,11 @@ for warning in w:
                 self.assertTrue(result_with_device.is_contiguous())
 
             # Test pin_memory on CUDA (only once, not for every parameter combination)
-            if device == "cuda" and layout is None and memory_format is None:
+            if (
+                torch.device(device).type == "cuda"
+                and layout is None
+                and memory_format is None
+            ):
                 result_pinned = libtorch_agnostic.ops.my_empty(
                     [2, 3], torch.float32, None, "cpu", True, None
                 )
