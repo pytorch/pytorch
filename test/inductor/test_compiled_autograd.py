@@ -5533,6 +5533,7 @@ known_graph_breaks_tests = {
     "test_saved_tensors_hook_version_counter_not_shared",  # assertEqual
     "test_post_accumulate_grad_hook_returns_not_None",  # throws
     "test_custom_function_cycle",  # assertEqual
+    "test_custom_function_double_backward_saved_intermediate_allowed",  # assertIsNone
     "test_mark_non_differentiable_mixed",  # assertTrue
     "test_materialize_grads",  # assertEqual
     "test_return_leaf",  # assertEqual
@@ -5682,6 +5683,8 @@ xfail_by_backend = {
         "test_return_duplicate",  # batched gradients
         "test_return_duplicate_inplace",  # batched gradients
         "test_naughty_autograd_function_stashing_ctx",  # error not raised
+        "test_custom_function_double_backward_through_saved_intermediate",  # error not raised
+        "test_custom_function_double_backward_through_saved_view",  # error not raised
         "test_unrelated_inputs",  # batched gradients
         "test_nested_checkpoint_early_stop_False",  # unpack hook grad_fn semantics
         "test_nested_checkpoint_early_stop_True",  # unpack hook grad_fn semantics
@@ -5699,6 +5702,7 @@ xfail_by_backend = {
         "test_custom_function_exception",  # torch.no_grad(), torch._dynamo.exc.Unsupported: missing: WITH_EXCEPT_START
         "test_to_sparse_backward",  # Out of bounds: frame_state_entry.stride[i] is None
         "test_custom_function_non_tensor_inputs_outputs",  # gradient batching rule not implemented for aten::sym_size.int
+        "test_custom_function_saved_intermediate_keeps_subclass",  # saved tensor is unpacked as a plain Tensor
         "test_setitem",  # CopySlices accuracy error
         "test_checkpointing_without_reentrant_saved_object_identity",  # same as https://github.com/pytorch/pytorch/issues/136193
         "test_node_creation_hook_checkpoint_recompute",  # checkpoint unpack_hook is in dynamo MOD_SKIPLIST
@@ -5722,7 +5726,10 @@ xfail_by_backend = {
         "test_grad",  # AOT backward higher order gradients
         "test_grad_materialize_grads",  # AOT backward higher order gradients
     },
-    "inductor": {},  # will be run with torch.compile(backend="aot_eager")
+    "inductor": {  # will be run with torch.compile(backend="aot_eager")
+        "test_custom_function_double_backward_saved_intermediate_allowed": None,  # batched gradients
+        "test_custom_function_saved_constant_forward_over_reverse": None,  # forward AD
+    },
     # tests not present in this dict will be run with torch.compile(backend="inductor")
 }
 

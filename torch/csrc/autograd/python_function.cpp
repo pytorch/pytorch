@@ -1,5 +1,6 @@
 #include <torch/csrc/autograd/python_function.h>
 
+#include <algorithm>
 #include <atomic>
 
 #include <ATen/ATen.h>
@@ -106,6 +107,53 @@ PyObject* materialize_needs_input_grad(THPFunction* self) {
   return Py_NewRef(self->needs_input_grad);
 }
 
+static bool are_functorch_transforms_active() {
+  auto include_set = c10::impl::tls_local_dispatch_key_set().included_;
+  return include_set.has(c10::DispatchKey::FuncTorchDynamicLayerFrontMode) ||
+      include_set.has(c10::DispatchKey::FuncTorchDynamicLayerBackMode);
+}
+
+// Unlike requires_grad(), this is false for a view that forward created from an
+// input or an output: such a view reports the requires_grad of its base.
+static bool has_gradient_edge(const Variable& var) {
+  const auto* meta = torch::autograd::impl::get_autograd_meta(var);
+  return meta && (meta->grad_fn_ || meta->requires_grad_);
+}
+
+// Note [Double backward through saved intermediates]
+// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+// forward runs with grad mode disabled, so a tensor that is computed in forward
+// and saved for backward, but is not an output, has no history: autograd does
+// not know how it depends on the inputs. If backward is itself differentiated,
+// that contribution would be silently dropped. So when backward unpacks such a
+// tensor with grad mode enabled, we return an alias whose grad_fn raises. The
+// edges of that grad_fn are the ones of the custom Function, so it only runs
+// when the derivative with respect to something the inputs depend on is
+// requested. Reading saved_tensors outside of backward returns the tensor as it
+// was saved.
+//
+// This is not done under functorch transforms. The grad_fn would belong to the
+// current level only, and outer levels would not see it. Compiled autograd does
+// not set the current node, so it is not done there either.
+static Variable error_on_double_backward(
+    const Variable& intermediate,
+    c10::intrusive_ptr<Node> error_fn) {
+  auto alias = intermediate.detach();
+  create_gradient_edge(alias, std::move(error_fn));
+  // detach() drops the forward grad
+  const auto& fw_grad = intermediate._fw_grad(/* level */ 0);
+  if (fw_grad.defined()) {
+    alias._set_fw_grad(fw_grad, /* level */ 0, /* is_inplace_op */ false);
+  }
+  // and the type of a subclass that does not define __torch_dispatch__
+  THPObjectPtr obj(THPVariable_Wrap(intermediate));
+  if (!THPVariable_CheckExact(obj.get()) &&
+      !alias.unsafeGetTensorImpl()->is_python_dispatch()) {
+    Py_DECREF(THPVariable_Wrap(alias, Py_TYPE(obj.get())));
+  }
+  return alias;
+}
+
 static PyObject* unpack_saved_variables(
     THPFunction* self,
     const std::function<PyObject*(const Variable&)>& unpack_fn) {
@@ -128,8 +176,30 @@ static PyObject* unpack_saved_variables(
   // because we will never hit this line of code if the buffers are freed--
   // and in any case saved_for will be non-NULL.)
   TORCH_INTERNAL_ASSERT(saved_for);
+  const bool guard_intermediates = GradMode::is_enabled() &&
+      get_current_node() == saved_for && !are_functorch_transforms_active();
+  c10::intrusive_ptr<Node> error_fn;
   for (const auto i : c10::irange(num_saved)) {
     auto unpacked_var = saved_variables[i].unpack(saved_for);
+    // With hooks, unpack() returns a view as a leaf that requires grad.
+    if (guard_intermediates && self->is_saved_intermediate[i] &&
+        (saved_variables[i].has_hooks() || !has_gradient_edge(unpacked_var))) {
+      if (!error_fn) {
+        error_fn = c10::make_intrusive<Error>(
+            saved_for->name() +
+                ": cannot differentiate through backward, because it uses a "
+                "tensor that was saved with save_for_backward but is neither "
+                "an input nor an output of forward. Autograd does not know how "
+                "this tensor depends on the inputs. To support double "
+                "backward, recompute the tensor from the inputs in backward, "
+                "or return it as an output of forward. If the tensor does not "
+                "depend on the inputs, call .detach() on it in backward. If "
+                "backward is not meant to be differentiated, decorate it with "
+                "@once_differentiable.",
+            edge_list(saved_for->next_edges()));
+      }
+      unpacked_var = error_on_double_backward(unpacked_var, error_fn);
+    }
     THPObjectPtr value;
     if (!unpacked_var.defined()) {
       value = Py_NewRef(Py_None);
@@ -592,6 +662,7 @@ static void THPFunction_dealloc(THPFunction* self) {
   self->output_info.~vector();
   self->input_info.~vector();
   self->saved_variables.~vector();
+  self->is_saved_intermediate.~vector();
   self->is_variable_input.~vector();
   std::destroy_at(&self->needs_input_grad_bits);
   if (self->cdata) {
@@ -618,6 +689,7 @@ static PyObject* THPFunction_new(
   new (&self->output_info) std::vector<VariableInfo>();
   new (&self->input_info) std::vector<VariableInfo>();
   new (&self->saved_variables) std::vector<SavedVariable>();
+  new (&self->is_saved_intermediate) std::vector<bool>();
   new (&self->is_variable_input) std::vector<bool>();
   new (&self->needs_input_grad_bits)
       std::optional<c10::SmallVector<bool, 24>>();
@@ -971,6 +1043,7 @@ static void _get_tensors_to_save(
 static void _save_variables(
     const std::vector<std::optional<at::Tensor>>& tensors_to_save,
     THPFunction* self,
+    at::ArrayRef<const Variable*> input_vars,
     PyObject* outputs,
     int64_t num_outputs) {
   if (tensors_to_save.empty())
@@ -978,6 +1051,7 @@ static void _save_variables(
   size_t num_saved = tensors_to_save.size();
   self->saved_variables.clear();
   self->saved_variables.reserve(num_saved);
+  self->is_saved_intermediate.assign(num_saved, false);
 
   std::unordered_set<at::TensorImpl*> output_impls{};
   output_impls.reserve(num_outputs);
@@ -989,13 +1063,29 @@ static void _save_variables(
     }
   }
 
-  for (const auto& opt_tensor : tensors_to_save) {
+  // Sorted, which is cheaper than a hash set to build and to search
+  c10::SmallVector<at::TensorImpl*, 16> input_impls;
+  input_impls.reserve(input_vars.size());
+  for (const auto* input : input_vars) {
+    input_impls.push_back(input->unsafeGetTensorImpl());
+  }
+  std::sort(input_impls.begin(), input_impls.end());
+
+  for (const auto i : c10::irange(num_saved)) {
+    const auto& opt_tensor = tensors_to_save[i];
     if (!opt_tensor.has_value()) {
       self->saved_variables.emplace_back();
     } else {
-      bool is_output =
-          output_impls.count(opt_tensor.value().unsafeGetTensorImpl()) > 0;
-      self->saved_variables.emplace_back(opt_tensor.value(), is_output);
+      const auto& tensor = opt_tensor.value();
+      bool is_output = output_impls.count(tensor.unsafeGetTensorImpl()) > 0;
+      self->is_saved_intermediate[i] = !is_output &&
+          isDifferentiableType(tensor.scalar_type()) &&
+          !has_gradient_edge(tensor) &&
+          !std::binary_search(
+              input_impls.begin(),
+              input_impls.end(),
+              tensor.unsafeGetTensorImpl());
+      self->saved_variables.emplace_back(tensor, is_output);
     }
   }
 }
@@ -1323,7 +1413,12 @@ PyObject* process_outputs(
   // wrapping as the outputs must have their grad_fn/fw_grad properly set before
   // we save them.
   if (is_executable) {
-    _save_variables(tensors_to_save, grad_fn, outputs.get(), num_outputs);
+    _save_variables(
+        tensors_to_save,
+        grad_fn,
+        unpacked.input_vars,
+        outputs.get(),
+        num_outputs);
     // Fire only after saved variables are stored on the node.
     if (attached_node) {
       fire_node_creation_hooks(attached_node);
@@ -1731,12 +1826,6 @@ static PyObject* resolve_kwargs_to_positional(
   }
 
   return result.release();
-}
-
-static bool are_functorch_transforms_active() {
-  auto include_set = c10::impl::tls_local_dispatch_key_set().included_;
-  return include_set.has(c10::DispatchKey::FuncTorchDynamicLayerFrontMode) ||
-      include_set.has(c10::DispatchKey::FuncTorchDynamicLayerBackMode);
 }
 
 PyObject* THPFunction_apply(

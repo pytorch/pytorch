@@ -272,14 +272,10 @@ class LOBPCGAutogradFunction(torch.autograd.Function):
     ) -> tuple[Tensor, Tensor]:
         # makes sure that input is contiguous for efficiency.
         # Note: autograd does not support dense gradients for sparse input yet.
-        A = A.contiguous() if (not A.is_sparse) else A
-        if B is not None:
-            B = B.contiguous() if (not B.is_sparse) else B
-
         D, U = _lobpcg(
-            A,
+            A.contiguous() if not A.is_sparse else A,
             k,
-            B,
+            B.contiguous() if B is not None and not B.is_sparse else B,
             X,
             n,
             iK,
@@ -293,6 +289,7 @@ class LOBPCGAutogradFunction(torch.autograd.Function):
             ortho_bparams,
         )
 
+        # Save A itself and not its contiguous copy, for double backward.
         ctx.save_for_backward(A, B, D, U)
         ctx.largest = largest
 
