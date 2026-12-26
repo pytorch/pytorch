@@ -2061,6 +2061,196 @@ class DictTests(torch._dynamo.test_case.TestCase):
         res = opt_fn(x)
         self.assertEqual(ref, res)
 
+    def test_dunder_dict_key_reads_guard_on_input_keys(self):
+        # Reading obj.__dict__ / vars(obj) depends on which keys the input
+        # has, so a later call with a different key set must not reuse it.
+        class Foo:
+            pass
+
+        def make(*names):
+            obj = Foo()
+            for name in names:
+                setattr(obj, name, 1)
+            return obj
+
+        def fn_in(obj, x):
+            return x + 1 if "k" in obj.__dict__ else x
+
+        def fn_vars_in(obj, x):
+            return x + 1 if "k" in vars(obj) else x
+
+        def fn_get(obj, x):
+            return x + obj.__dict__.get("k", 5)
+
+        def fn_pop(obj, x):
+            return x + obj.__dict__.pop("k", 7)
+
+        def fn_len(obj, x):
+            return x + len(obj.__dict__)
+
+        def fn_iter(obj, x):
+            total = 0
+            for _ in obj.__dict__:
+                total += 1
+            return x + total
+
+        def fn_bool(obj, x):
+            return x + 1 if obj.__dict__ else x
+
+        cases = [
+            (fn_in, ("a",), ("a", "k")),
+            (fn_vars_in, ("a",), ("a", "k")),
+            (fn_get, ("a",), ("a", "k")),
+            (fn_pop, ("a",), ("a", "k")),
+            (fn_len, ("a",), ("a", "k")),
+            (fn_iter, ("a",), ("a", "k")),
+            (fn_bool, (), ("a",)),
+        ]
+        x = torch.zeros(1)
+        for fn, first, second in cases:
+            with self.subTest(fn=fn.__name__):
+                torch._dynamo.reset()
+                opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+                for names in (first, second, first):
+                    self.assertEqual(opt_fn(make(*names), x), fn(make(*names), x))
+
+    def test_dunder_dict_contains_guard_module(self):
+        class MyModule(torch.nn.Module):
+            def forward(self, x):
+                if "scale" in self.__dict__:
+                    return x * self.scale
+                return x
+
+        mod = MyModule()
+        x = torch.ones(3)
+        opt_mod = torch.compile(mod, backend="eager", fullgraph=True)
+        self.assertEqual(opt_mod(x), x)
+        mod.scale = 2
+        self.assertEqual(opt_mod(x), x * 2)
+
+    def test_dunder_dict_no_guard_on_keys_set_or_deleted_first(self):
+        # A key the traced code sets or deletes before reading it does not
+        # depend on the input, so it should not cause a recompile.
+        class Foo:
+            pass
+
+        cnts = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnts, fullgraph=True)
+        def fn_set(obj, x):
+            obj.k = 3
+            return x + 1 if "k" in obj.__dict__ else x
+
+        @torch.compile(backend=cnts, fullgraph=True)
+        def fn_del(obj, x):
+            obj.k = 1
+            del obj.k
+            return x + 1 if "k" in obj.__dict__ else x + 2
+
+        x = torch.zeros(1)
+        a, b = Foo(), Foo()
+        b.k = 1
+        self.assertEqual(fn_set(a, x), x + 1)
+        self.assertEqual(fn_set(b, x), x + 1)
+        self.assertEqual(cnts.frame_count, 1)
+
+        a, b = Foo(), Foo()
+        b.k = 1
+        self.assertEqual(fn_del(a, x), x + 2)
+        self.assertEqual(fn_del(b, x), x + 2)
+        self.assertEqual(cnts.frame_count, 2)
+
+    def test_dunder_dict_writes_do_not_guard_on_key_set(self):
+        # Writes through obj.__dict__ are replayed one key at a time, so
+        # other keys on the input should not cause a recompile.
+        class Foo:
+            pass
+
+        cnts = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnts, fullgraph=True)
+        def fn_set(obj, x):
+            obj.__dict__["k"] = 1
+            return x + 1
+
+        @torch.compile(backend=cnts, fullgraph=True)
+        def fn_update(obj, x):
+            obj.__dict__.update({"k": 2})
+            return x + 1
+
+        x = torch.zeros(1)
+        for fn, expected in ((fn_set, 1), (fn_update, 2)):
+            cnts.clear()
+            a, b = Foo(), Foo()
+            b.other = 0
+            self.assertEqual(fn(a, x), x + 1)
+            self.assertEqual(fn(b, x), x + 1)
+            self.assertEqual(cnts.frame_count, 1)
+            self.assertEqual(a.k, expected)
+            self.assertEqual(b.k, expected)
+            self.assertEqual(b.other, 0)
+
+    def test_dunder_dict_del_and_setdefault_guard_on_key(self):
+        # del and setdefault act on whether the key is there, so they
+        # recompile when that changes, and only then.
+        class Foo:
+            pass
+
+        cnts = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnts, fullgraph=True)
+        def fn_setdefault(obj, x):
+            return x + obj.__dict__.setdefault("k", 5)
+
+        x = torch.zeros(1)
+        a, b, c = Foo(), Foo(), Foo()
+        b.other = 0
+        c.k = 7
+        self.assertEqual(fn_setdefault(a, x), x + 5)
+        self.assertEqual(fn_setdefault(b, x), x + 5)
+        self.assertEqual(cnts.frame_count, 1)
+        self.assertEqual(fn_setdefault(c, x), x + 7)
+        self.assertEqual(cnts.frame_count, 2)
+        self.assertEqual((a.k, b.k, c.k), (5, 5, 7))
+
+        @torch.compile(backend=cnts, fullgraph=True)
+        def fn_del(obj, x):
+            del obj.__dict__["k"]
+            return x + 1
+
+        cnts.clear()
+        a, b = Foo(), Foo()
+        a.k = 1
+        b.k = 1
+        b.other = 0
+        self.assertEqual(fn_del(a, x), x + 1)
+        self.assertEqual(fn_del(b, x), x + 1)
+        self.assertEqual(cnts.frame_count, 1)
+        self.assertNotIn("k", vars(a))
+        self.assertNotIn("k", vars(b))
+        self.assertEqual(b.other, 0)
+
+    def test_dunder_dict_contains_on_assume_constant_result(self):
+        # An object from assume_constant_result has a constant source, which
+        # cannot carry a guard.
+        class Foo:
+            def __init__(self):
+                self.k = 1
+
+        foo = Foo()
+
+        @torch._dynamo.assume_constant_result
+        def get_foo():
+            return foo
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x):
+            obj = get_foo()
+            return x + 1 if "k" in obj.__dict__ else x
+
+        x = torch.zeros(1)
+        self.assertEqual(fn(x), x + 1)
+
     def test_len_dunder_dict_after_delete(self):
         # After deleting an attribute during tracing, len(obj.__dict__) must
         # reflect the deletion. The bug: SideEffectsProxyDict.__len__ returned
@@ -6089,12 +6279,9 @@ class DunderDictVariableTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(got, (10, 20, 30))
         self.assertEqual(d, {1: 10, (3, 4): 30})
 
-    def test_dunder_dict_iteration_no_recompile_on_mutation(self):
-        # DunderDictVariable.install_dict_keys_match_guard() is a deliberate
-        # no-op: __dict__ mutations are already tracked via side effects, so
-        # guarding on its keys would cause needless recompiles. tp_iter_impl
-        # must route through that overridable hook (not install the guard
-        # directly) so plain `for k in obj.__dict__` iteration respects it too.
+    def test_dunder_dict_iteration_sees_new_keys(self):
+        # Iterating obj.__dict__ reads the input's key set, so adding an
+        # attribute between calls has to be reflected in the result.
         class Foo:
             pass
 
@@ -6111,18 +6298,12 @@ class DunderDictVariableTests(torch._dynamo.test_case.TestCase):
         f.a, f.b = 1, 2
         x = torch.zeros(1)
         self.assertEqual(fn(f, x), x + 2)
-        self.assertEqual(cnts.frame_count, 1)
 
-        # Mutating __dict__'s shape between calls must not trigger a
-        # recompile: DunderDictVariable deliberately suppresses
-        # DICT_KEYS_MATCH, so the guard tree must stay unaffected by this.
         f.c = 3
-        fn(f, x)
-        self.assertEqual(cnts.frame_count, 1)
+        self.assertEqual(fn(f, x), x + 3)
 
         f.d, f.e = 4, 5
-        fn(f, x)
-        self.assertEqual(cnts.frame_count, 1)
+        self.assertEqual(fn(f, x), x + 5)
 
     def test_dunder_dict_reconstruct_preserves_identity_across_graph_break(self):
         class Foo:
