@@ -4,12 +4,14 @@
 import copy
 import functools
 import itertools
+import unittest
 from pprint import pformat
 from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
 from torch._decomp import decomposition_table, register_decomposition
+from torch.distributed._local_tensor import maybe_disable_local_tensor_mode
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import (
     DeviceMesh,
@@ -33,6 +35,7 @@ from torch.distributed.tensor.placement_types import _StridedShard
 from torch.overrides import TorchFunctionMode
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
+    onlyAccelerator,
     ops,
     skipGPUIf,
 )
@@ -569,6 +572,7 @@ class DTensorBoolReduction2DMeshTest(_DTensorBoolReductionTestBase):
 
 
 class DTensorLogsumexpTest(DTensorContinuousTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
     world_size = 2
 
     @with_comms
@@ -602,8 +606,40 @@ class DTensorLogsumexpTest(DTensorContinuousTestBase):
         self.assertEqual(dt.grad.full_tensor(), inp.grad)
 
 
-class DistMathOpsTest(DTensorContinuousTestBase):
+class _DistMathOpsTestBase(DTensorContinuousTestBase):
     world_size = NUM_DEVICES
+
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type != "cpu" and torch.accelerator.device_count() < cls.world_size:
+            raise unittest.SkipTest(f"Requires {cls.world_size} accelerators")
+        return cls.world_size
+
+    def _get_mesh(self, device):
+        with maybe_disable_local_tensor_mode():
+            return init_device_mesh(torch.device(device).type, (self.world_size,))
+
+
+class DistMathOpsCPUTest(_DistMathOpsTestBase):
+    hw_classification = HardwareClassification.CPU
+
+    @with_comms
+    def test_binary_cross_entropy_domain_check(self, device):
+        device_mesh = self._get_mesh(device)
+        x = torch.rand(2 * self.world_size, 3, device=self.device_type)
+        target = torch.rand(2 * self.world_size, 3, device=self.device_type)
+        # The kernel checks the range on each rank's own shard, so put an
+        # out-of-range value in every shard: a rank that did not raise would
+        # otherwise block in the next collective.
+        x[:, 0] = 1.5
+        dist_x = distribute_tensor(x, device_mesh, [Shard(0)])
+        dist_target = distribute_tensor(target, device_mesh, [Shard(0)])
+        with self.assertRaisesRegex(RuntimeError, "between 0 and 1"):
+            torch.nn.functional.binary_cross_entropy(dist_x, dist_target)
+
+
+class DistReductionOpsTest(_DistMathOpsTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
     def _check_module(self, m1, m2, check_grad=False):
         named_parameters = dict(m1.named_parameters())
@@ -620,8 +656,8 @@ class DistMathOpsTest(DTensorContinuousTestBase):
                 ).to_local()
             self.assertEqual(param_m2, param_m1)
 
-    def linear_op_reductions(self, op_str):
-        device_mesh = self.build_device_mesh()
+    def linear_op_reductions(self, device, op_str):
+        device_mesh = self._get_mesh(device)
         shard_spec = [Shard(0)]
 
         tensor = torch.randn(12, 8, 8)
@@ -653,7 +689,7 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(dt_full_reduced, full_reduced_tensor)
 
     @with_comms
-    def test_linear_op_reductions(self):
+    def test_linear_op_reductions(self, device):
         for op_str in (
             "all",
             "sum",
@@ -667,11 +703,11 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             "std",
             "nansum",
         ):
-            self.linear_op_reductions(op_str)
+            self.linear_op_reductions(device, op_str)
 
     @with_comms
-    def test_nansum_with_nan(self):
-        device_mesh = self.build_device_mesh()
+    def test_nansum_with_nan(self, device):
+        device_mesh = self._get_mesh(device)
         # Tensor with NaN values sharded across the reduction dim
         tensor = torch.tensor(
             [[1.0, float("nan"), 3.0], [float("nan"), 5.0, 6.0]],
@@ -705,9 +741,9 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(partial.nansum().full_tensor(), partial.full_tensor().nansum())
 
     @with_comms
-    def test_integer_partial_sum_promotion(self):
+    def test_integer_partial_sum_promotion(self, device):
         # Integer pieces wrap in their dtype, so promoting ops must reduce first.
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._get_mesh(device)
         ws = self.world_size
         rows = torch.zeros(ws, 2, dtype=torch.int8, device=self.device_type)
         rows[0] = torch.tensor([100, 1])
@@ -758,8 +794,8 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         ],
     )
     @parametrize("shard_dim", [0, 1])
-    def test_reduction_empty_dim(self, op_str, shard_dim):
-        device_mesh = self.build_device_mesh()
+    def test_reduction_empty_dim(self, device, op_str, shard_dim):
+        device_mesh = self._get_mesh(device)
         # 3 * world_size - 1 columns: uneven shards, none of them empty.
         tensor = torch.randn(
             2 * self.world_size, 3 * self.world_size - 1, device=self.device_type
@@ -793,8 +829,8 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertEqual(grad_dt.grad.full_tensor(), ref.grad)
 
     @with_comms
-    def test_bool_reduction_empty_dim(self):
-        device_mesh = self.build_device_mesh()
+    def test_bool_reduction_empty_dim(self, device):
+        device_mesh = self._get_mesh(device)
         tensor = torch.randn(2 * self.world_size, 3, device=self.device_type) > 0
         dtensor = distribute_tensor(tensor, device_mesh, [Shard(0)])
         # any/all read dim=[] as no reduction.
@@ -814,8 +850,8 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         ]
         + [("var", torch.complex64)],
     )
-    def test_prims_empty_dims_matches_eager(self, op, dtype):
-        mesh = self.build_device_mesh()
+    def test_prims_empty_dims_matches_eager(self, device, op, dtype):
+        mesh = self._get_mesh(device)
         tensor = torch.arange(40, device=self.device_type).reshape(8, 5).to(dtype)
         dtensor = distribute_tensor(tensor, mesh, [Shard(0)])
         prim = getattr(torch.ops.prims, op).default
@@ -838,8 +874,8 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertEqual(result.to_local().shape, ())
 
     @with_comms
-    def test_prims_amax_amin(self):
-        device_mesh = self.build_device_mesh()
+    def test_prims_amax_amin(self, device):
+        device_mesh = self._get_mesh(device)
         tensor = torch.randn(12, 8, 8, device=self.device_type)
         dtensor = distribute_tensor(tensor, device_mesh, [Shard(0)])
 
@@ -861,15 +897,15 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertTrue(dt_full.placements[0].is_partial())
 
     @with_comms
-    @skip_unless_torch_gpu
-    def test_mean(self):
-        self.linear_op_reductions("mean")
+    @onlyAccelerator
+    def test_mean(self, device):
+        self.linear_op_reductions(device, "mean")
 
     @with_comms
-    def test_mean_dtype_out_uneven_shards(self):
+    def test_mean_dtype_out_uneven_shards(self, device):
         if self.world_size < 2:
             self.skipTest("Uneven sharding requires at least two ranks")
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._get_mesh(device)
         size = 2 * self.world_size - 1
         x = torch.randn(size, size, device=self.device_type)
         dx = distribute_tensor(x, device_mesh, [Shard(0)])
@@ -884,8 +920,8 @@ class DistMathOpsTest(DTensorContinuousTestBase):
 
     # TODO: forward test can be removed once test_softmax_with_bwd passes on CPU
     @with_comms
-    def test_softmax_fwd(self):
-        device_mesh = self.build_device_mesh()
+    def test_softmax_fwd(self, device):
+        device_mesh = self._get_mesh(device)
 
         x = torch.rand(8, 12, 16, device=self.device_type)
         dims = range(3)  # used to convert -1 to the actual dim
@@ -913,9 +949,9 @@ class DistMathOpsTest(DTensorContinuousTestBase):
     # DTensor's _softmax_backward_data produces wrong result on CPU on certain dimension.
     # fail_on_cpu_list = [(0, -1), (1, -1)]
     @with_comms
-    @skip_unless_torch_gpu
-    def test_softmax_with_bwd(self):
-        device_mesh = self.build_device_mesh()
+    @onlyAccelerator
+    def test_softmax_with_bwd(self, device):
+        device_mesh = self._get_mesh(device)
 
         dims = range(3)  # used to convert -1 to the actual dim
         softmax_dims = [-1, 0, 1, 2]
@@ -967,8 +1003,8 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             "soft_margin_loss",
         ],
     )
-    def test_pointwise_loss_on_sharded_input(self, loss_name):
-        device_mesh = self.build_device_mesh()
+    def test_pointwise_loss_on_sharded_input(self, device, loss_name):
+        device_mesh = self._get_mesh(device)
         loss_fn = getattr(torch.nn.functional, loss_name)
         for rows in (2 * self.world_size, 3 * self.world_size - 1):
             x = torch.randn(rows, 3, device=self.device_type, dtype=torch.float64)
@@ -1022,11 +1058,11 @@ class DistMathOpsTest(DTensorContinuousTestBase):
                 self.assertEqual(comm_mode.get_total_counts(), 0, msg=msg)
 
     @with_comms
-    def test_pointwise_loss_uneven_2d_mesh(self):
+    def test_pointwise_loss_uneven_2d_mesh(self, device):
         # The Partial("avg") filter must count the shards of all mesh dims.
         if self.world_size != 4:
             self.skipTest("needs a 2x2 mesh")
-        device_mesh = init_device_mesh(self.device_type, (2, 2))
+        device_mesh = init_device_mesh(torch.device(device).type, (2, 2))
         cases = [
             ((6, 3), [Shard(0), Shard(0)]),
             ((4, 7), [Shard(0), Shard(1)]),
@@ -1058,8 +1094,8 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(out.full_tensor(), torch.nn.functional.mse_loss(x, target))
 
     @with_comms
-    def test_pointwise_loss_out_variants(self):
-        device_mesh = self.build_device_mesh()
+    def test_pointwise_loss_out_variants(self, device):
+        device_mesh = self._get_mesh(device)
         x = torch.randn(2 * self.world_size, 3, device=self.device_type)
         target = torch.randn(2 * self.world_size, 3, device=self.device_type)
         dist_x = distribute_tensor(x, device_mesh, [Shard(0)])
@@ -1125,11 +1161,11 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             )
 
     @with_comms
-    def test_binary_cross_entropy_squeezed_shapes(self):
+    def test_binary_cross_entropy_squeezed_shapes(self, device):
         # The BCE kernels squeeze their inputs instead of broadcasting them, so an
         # input and target that differ only in size-1 dims are valid and have to
         # run replicated rather than through the elementwise rule.
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._get_mesh(device)
         x = torch.rand(2 * self.world_size, 1, device=self.device_type)
         target = torch.rand(2 * self.world_size, device=self.device_type)
         dist_x = distribute_tensor(x, device_mesh, [Shard(0)])
@@ -1149,25 +1185,9 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertEqual(grad_input.full_tensor(), ref_grad)
 
     @with_comms
-    def test_binary_cross_entropy_domain_check(self):
-        if self.device_type != "cpu":
-            self.skipTest("only the CPU kernel raises a catchable range error")
-        device_mesh = self.build_device_mesh()
-        x = torch.rand(2 * self.world_size, 3, device=self.device_type)
-        target = torch.rand(2 * self.world_size, 3, device=self.device_type)
-        # The kernel checks the range on each rank's own shard, so put an
-        # out-of-range value in every shard: a rank that did not raise would
-        # otherwise block in the next collective.
-        x[:, 0] = 1.5
-        dist_x = distribute_tensor(x, device_mesh, [Shard(0)])
-        dist_target = distribute_tensor(target, device_mesh, [Shard(0)])
-        with self.assertRaisesRegex(RuntimeError, "between 0 and 1"):
-            torch.nn.functional.binary_cross_entropy(dist_x, dist_target)
-
-    @with_comms
-    @skip_unless_torch_gpu
-    def test_nll_loss_and_cross_entropy(self):
-        device_mesh = self.build_device_mesh()
+    @onlyAccelerator
+    def test_nll_loss_and_cross_entropy(self, device):
+        device_mesh = self._get_mesh(device)
         comm_mode = CommDebugMode()
 
         channel_size, channel_dim = 16, 1
@@ -1235,12 +1255,12 @@ class DistMathOpsTest(DTensorContinuousTestBase):
                     x.grad.zero_()
 
     @with_comms
-    @skip_unless_torch_gpu
-    def test_nll_loss_weighted_mean_with_even_target_counts(self):
+    @onlyAccelerator
+    def test_nll_loss_weighted_mean_with_even_target_counts(self, device):
         if self.world_size < 2:
             self.skipTest("requires at least 2 ranks")
 
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._get_mesh(device)
         samples_per_rank = 2
         batch = self.world_size * samples_per_rank
         x = torch.zeros(batch, 2, device=self.device_type)
@@ -1274,10 +1294,10 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(dist_y.to_local(), y)
 
     @with_comms
-    def test_shard_math_ops(self):
+    def test_shard_math_ops(self, device):
         mesh_shape = (2, self.world_size // 2)
         mesh = DeviceMesh(
-            self.device_type,
+            torch.device(device).type,
             torch.arange(self.world_size).reshape(*mesh_shape),
         )
         global_tensor = torch.ones(4, 4)
@@ -1298,8 +1318,8 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertEqual(fully_shard_full_tensor, expect_rs)
 
     @with_comms
-    def test_layer_norm_fwd(self):
-        device_mesh = self.build_device_mesh()
+    def test_layer_norm_fwd(self, device):
+        device_mesh = self._get_mesh(device)
 
         # NLP example from pytorch docs
         # https://pytorch.org/docs/stable/generated/torch.nn.LayerNorm.html
@@ -1367,8 +1387,8 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertEqual(y_local, y_dist.full_tensor())
 
     @with_comms
-    def test_layer_norm_bwd(self):
-        device_mesh = self.build_device_mesh()
+    def test_layer_norm_bwd(self, device):
+        device_mesh = self._get_mesh(device)
 
         # NLP example from pytorch docs
         # https://pytorch.org/docs/stable/generated/torch.nn.LayerNorm.html
@@ -1489,8 +1509,8 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertEqual(x_local.grad, x_dist.grad.full_tensor())
 
     @with_comms
-    def test_layer_norm_bwd_req_grad(self):
-        device_mesh = self.build_device_mesh()
+    def test_layer_norm_bwd_req_grad(self, device):
+        device_mesh = self._get_mesh(device)
         batch, seq_len, embedding_dim, vocab_size = 8, 8, 10, 32
 
         # Test both LayerNorm and RMSNorm (if on an accelerator)
@@ -1661,8 +1681,8 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             )
 
     @with_comms
-    def test_topk(self):
-        device_mesh = self.build_device_mesh()
+    def test_topk(self, device):
+        device_mesh = self._get_mesh(device)
         placement_combs = [Shard(0), Shard(1), Shard(2), Replicate()]
 
         comm_mode = CommDebugMode()
@@ -1684,8 +1704,8 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertEqual(global_topk.values, out_full_values)
 
     @with_comms
-    def test_topk_backward(self):
-        device_mesh = self.build_device_mesh()
+    def test_topk_backward(self, device):
+        device_mesh = self._get_mesh(device)
         # Test backward for topk with various shard_dim / topk_dim combinations.
         # The fix in value_selecting_reduction_backward ensures that the zeros
         # tensor created during backward is properly dispatched through DTensor
@@ -1720,8 +1740,8 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             x.grad.zero_()
 
     @with_comms
-    def test_shard0_svd(self):
-        device_mesh = self.build_device_mesh()
+    def test_shard0_svd(self, device):
+        device_mesh = self._get_mesh(device)
         torch.manual_seed(42)
         replicated_x = torch.randn((8, 8), device=self.device_type)
         sharded_x = distribute_tensor(replicated_x, device_mesh, (Shard(0),))
@@ -1750,9 +1770,9 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         return A, tols
 
     @with_comms
-    def test_linalg_pinv_batched_tolerance(self):
+    def test_linalg_pinv_batched_tolerance(self, device):
         # atol/rtol broadcast against A's batch dims, so they shard along with it.
-        mesh = self.build_device_mesh()
+        mesh = self._get_mesh(device)
         A, tols = self._pinv_inputs(2 * self.world_size)
         for name, tol in tols.items():
             # The second case takes its output batch dim from the tolerance alone.
@@ -1767,10 +1787,10 @@ class DistMathOpsTest(DTensorContinuousTestBase):
                 self.assertEqual(out.full_tensor(), ref)
 
     @with_comms
-    def test_linalg_pinv_redistributes_tolerance(self):
+    def test_linalg_pinv_redistributes_tolerance(self, device):
         # atol/rtol are keyword-only inputs: they must be redistributed to the
         # placements the strategy picks, like positional args.
-        mesh = self.build_device_mesh()
+        mesh = self._get_mesh(device)
         A, tols = self._pinv_inputs(2 * self.world_size)
 
         def partial(t):
@@ -1803,8 +1823,8 @@ class DistMathOpsTest(DTensorContinuousTestBase):
                     self.assertEqual(out.full_tensor(), ref)
 
     @with_comms
-    def test_vector_norm(self):
-        device_mesh = self.build_device_mesh()
+    def test_vector_norm(self, device):
+        device_mesh = self._get_mesh(device)
 
         grad = torch.randn(12, 8)
 
@@ -1819,8 +1839,8 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(sharded_out.full_tensor(), out)
 
     @with_comms
-    def test_vector_norm_partial(self):
-        device_mesh = self.build_device_mesh()
+    def test_vector_norm_partial(self, device):
+        device_mesh = self._get_mesh(device)
 
         all_ranks = list(range(self.world_size))
 
@@ -1839,10 +1859,10 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(partial_out.full_tensor(), out)
 
     @with_comms
-    def test_vector_norm_low_precision(self):
+    def test_vector_norm_low_precision(self, device):
         # A shard norm of 256 squares past the fp16 max of 65504, so the
         # partial norm must be reduced in fp32 and cast back.
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._get_mesh(device)
         n = 2 * self.world_size
         inputs = {
             "one 256": lambda dtype: torch.tensor(
@@ -1880,8 +1900,8 @@ class DistMathOpsTest(DTensorContinuousTestBase):
                     self.assertEqual(param.grad.full_tensor(), ref.grad)
 
     @with_comms
-    def test_foreach_norm(self):
-        device_mesh = self.build_device_mesh()
+    def test_foreach_norm(self, device):
+        device_mesh = self._get_mesh(device)
 
         # dtype is _foreach_norm.Scalar's third argument: (self, ord, dtype).
         for input_dtype, dtype in (
@@ -1908,8 +1928,8 @@ class DistMathOpsTest(DTensorContinuousTestBase):
                     self.assertEqual(so.full_tensor(), o)
 
     @with_comms
-    def test_foreach_max_sharded(self):
-        device_mesh = self.build_device_mesh()
+    def test_foreach_max_sharded(self, device):
+        device_mesh = self._get_mesh(device)
 
         torch.manual_seed(42)
         tensors = [
@@ -1928,8 +1948,8 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertEqual(actual_max.full_tensor(), expected_max)
 
     @with_comms
-    def test_foreach_norm_partial(self):
-        device_mesh = self.build_device_mesh()
+    def test_foreach_norm_partial(self, device):
+        device_mesh = self._get_mesh(device)
 
         all_ranks = list(range(self.world_size))
 
@@ -1958,9 +1978,9 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertEqual(po.full_tensor(), o)
 
     @with_comms
-    def test_powsum_sharded(self):
+    def test_powsum_sharded(self, device):
         """Test that linalg__powsum produces Partial(sum) placement for sharded input."""
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._get_mesh(device)
 
         torch.manual_seed(42)
         grad = torch.randn(12, 8)
@@ -1979,9 +1999,9 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertEqual(sharded_out.full_tensor(), expected)
 
     @with_comms
-    def test_vector_norm_special_norms_placement(self):
+    def test_vector_norm_special_norms_placement(self, device):
         """Test that inf/-inf/0/1 norms produce correct Partial placements."""
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._get_mesh(device)
 
         torch.manual_seed(42)
         grad = torch.randn(12, 8).abs() + 0.1  # Ensure positive for proper test
@@ -2012,13 +2032,13 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(out_0.placements[0].reduce_op, "sum")
 
     @with_comms
-    def test_inf_norm_of_pending_partial(self):
+    def test_inf_norm_of_pending_partial(self, device):
         # inf/-inf norms reduce a pending Partial("max"/"min") input first: abs
         # is not monotone, so norms of the local values can disagree with the
         # norm of the reduced input. E.g. Partial("max") with local values
         # [-9, 1] on rank 0 and [1, 2] on the other ranks: the input is [1, 2]
         # and its inf-norm is 2, but max(norm([-9, 1]), norm([1, 2])) = 9.
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._get_mesh(device)
         inf = float("inf")
         rows = torch.tensor([[1.0, 2.0]], device=self.device_type).repeat(
             self.world_size, 1
@@ -2049,13 +2069,13 @@ class DistMathOpsTest(DTensorContinuousTestBase):
 
     @with_comms
     @parametrize("ord", [-1, -2.5, float("-inf"), float("inf")])
-    def test_norm_without_identity_empty_shard(self, ord):
+    def test_norm_without_identity_empty_shard(self, device, ord):
         # The norm kernels raise on an empty reduced dim for ord = inf and every
         # negative ord: these norms have no identity. Shard splits like
         # torch.chunk, so 2 * world_size - 2 rows leave the last rank none (6
         # rows on 4 ranks are split 2, 2, 2, 0). Such shards are gathered
         # first, while a reduction over the other dim stays sharded.
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._get_mesh(device)
         ws = self.world_size
         torch.manual_seed(0)
         x = torch.randn(2 * ws - 2 if ws > 2 else 1, 5, device=self.device_type)
@@ -2083,9 +2103,9 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(out.full_tensor(), torch.linalg.vector_norm(y, ord))
 
     @with_comms
-    def test_foreach_powsum_sharded(self):
+    def test_foreach_powsum_sharded(self, device):
         """Test that _foreach_powsum produces correct values and placements for sharded input."""
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._get_mesh(device)
 
         torch.manual_seed(42)
         grad0 = torch.randn(12, 8)
@@ -2125,9 +2145,9 @@ class DistMathOpsTest(DTensorContinuousTestBase):
 
     @with_comms
     @parametrize("p", [1, 2, 3])
-    def test_powsum_of_pending_partial(self, p):
+    def test_powsum_of_pending_partial(self, device, p):
         # |x|^p is not additive, pending Partial("sum") must be reduced first.
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._get_mesh(device)
         rows = torch.zeros(self.world_size, 4, device=self.device_type)
         rows[0] = torch.tensor([1.0, -2.0, 3.0, 0.5])
         rows[1] = torch.tensor([-1.0, 4.0, -3.0, 2.0])
@@ -2144,10 +2164,10 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(got.full_tensor(), want)
 
     @with_comms
-    def test_foreach_norm_different_mesh(self):
+    def test_foreach_norm_different_mesh(self, device):
         mesh_shape = (2, self.world_size // 2)
         mesh_2d = init_device_mesh(
-            self.device_type, mesh_shape, mesh_dim_names=("x", "y")
+            torch.device(device).type, mesh_shape, mesh_dim_names=("x", "y")
         )
 
         mesh_x = mesh_2d["x"]
@@ -2170,9 +2190,9 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(grad1_norm.device_mesh, mesh_y)
 
     @with_comms
-    def test_norm_0_on_psum(self):
+    def test_norm_0_on_psum(self, device):
         # L0 norm on P(sum) should not propagate -> P(sum), should replicate
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._get_mesh(device)
         t = torch.tensor([0, 1, 0, 3, 0, 5], device=self.device_type).float()
         dt = distribute_tensor(t, device_mesh, [Partial()])
         out = torch.ops.aten.linalg_vector_norm(dt, 0)
@@ -2180,9 +2200,9 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(out.placements, (Replicate(),))
 
     @with_comms
-    def test_max_min_dim_sharded(self):
+    def test_max_min_dim_sharded(self, device):
         """max.dim/min.dim on sharded tensors produce correct values and indices."""
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._get_mesh(device)
         t = torch.randn(128, 64, device=self.device_type)
 
         for op in [torch.max, torch.min]:
@@ -2207,11 +2227,12 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertEqual(dt_idx.full_tensor(), expected_idx)
 
     @with_comms
+    @onlyAccelerator
     @skip_if_lt_x_gpu(4)
-    def test_foreach_add_different_mesh(self):
+    def test_foreach_add_different_mesh(self, device):
         mesh_shape = (2, self.world_size // 2)
         mesh_2d = init_device_mesh(
-            self.device_type, mesh_shape, mesh_dim_names=("x", "y")
+            torch.device(device).type, mesh_shape, mesh_dim_names=("x", "y")
         )
 
         mesh_x = mesh_2d["x"]
@@ -2242,9 +2263,9 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             )
 
     @with_comms
-    def test_foreach_compose(self):
+    def test_foreach_compose(self, device):
         """Test composing multiple foreach operations."""
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._get_mesh(device)
         local_shards = tuple(torch.randn(4, 8) for _ in range(3))
         dt_inputs = tuple(
             distribute_tensor(shard, device_mesh, [Shard(0)]) for shard in local_shards
@@ -2259,9 +2280,9 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertEqual(max_val.full_tensor(), expected)
 
     @with_comms
-    def test_linalg_eigh(self):
+    def test_linalg_eigh(self, device):
         A = torch.randn(2, 2, dtype=torch.float64)
-        mesh = self.build_device_mesh()
+        mesh = self._get_mesh(device)
         dtensor_A = distribute_tensor(A, device_mesh=mesh, placements=[Replicate()])
         dtensor_A = dtensor_A + dtensor_A.mT
         dtensor_L, dtensor_Q = torch.linalg.eigh(dtensor_A)
@@ -2275,6 +2296,10 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         )
         distance = torch.dist(local_Q @ torch.diag(local_L) @ local_Q.mT, local_A)
         self.assertEqual(distance.item(), 0.0)
+
+
+class DistMathOpsTest(DTensorContinuousTestBase):
+    world_size = NUM_DEVICES
 
     @with_comms
     def test_upsampling(self):
@@ -3966,6 +3991,23 @@ class TestPointwiseLossRegistration(TestCase):
 instantiate_device_type_tests(DTensorBoolReductionTest, globals())
 instantiate_device_type_tests(DTensorBoolReduction2DMeshTest, globals())
 instantiate_device_type_tests(DTensorLogsumexpTest, globals())
+
+DistMathOpsCPUTestWithLocalTensor = create_local_tensor_test_class(
+    DistMathOpsCPUTest, base_class=LocalDTensorContinuousTestBase
+)
+instantiate_device_type_tests(DistMathOpsCPUTest, globals(), only_for=["cpu"])
+instantiate_device_type_tests(
+    DistMathOpsCPUTestWithLocalTensor, globals(), only_for=["cpu"]
+)
+
+DistReductionOpsTestWithLocalTensor = create_local_tensor_test_class(
+    DistReductionOpsTest, base_class=LocalDTensorContinuousTestBase
+)
+instantiate_device_type_tests(DistReductionOpsTest, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    DistReductionOpsTestWithLocalTensor, globals(), allow_xpu=True
+)
+
 instantiate_parametrized_tests(DistMathOpsTest)
 DistMathOpsTestWithLocalTensor = create_local_tensor_test_class(
     DistMathOpsTest, base_class=LocalDTensorContinuousTestBase
