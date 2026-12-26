@@ -42,7 +42,6 @@ class CuteDSLTemplate(KernelTemplate):
         self.source = source
         self.subgraph_fn = subgraph_fn
         self.mask_fn = mask_fn
-        self.template = CuteDSLTemplate._template_from_string(source)
         # A module that registers templates can be initialized more than once in
         # a single process (e.g. a double-import path). Tolerate re-registration
         # under an existing name as long as the template source matches, but
@@ -51,6 +50,10 @@ class CuteDSLTemplate(KernelTemplate):
         if existing is not None and existing.source != self.source:
             raise AssertionError(f"duplicate template name, {name}")
         CuteDSLTemplate.all_templates[name] = self
+
+    @functools.cached_property
+    def template(self) -> Any:
+        return self._template_from_string(self.source)
 
     @staticmethod
     @functools.lru_cache(None)

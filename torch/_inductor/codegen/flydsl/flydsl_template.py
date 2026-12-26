@@ -32,11 +32,14 @@ class FlyDSLTemplate(KernelTemplate):
     def __init__(self, name: str, source: str) -> None:
         super().__init__(name)
         self.source = source
-        self.template = FlyDSLTemplate._template_from_string(source)
         existing = self.all_templates.get(name)
         if existing is not None and existing.source != source:
             raise AssertionError(f"duplicate template name, {name}")
         FlyDSLTemplate.all_templates[name] = self
+
+    @functools.cached_property
+    def template(self) -> Any:
+        return self._template_from_string(self.source)
 
     @staticmethod
     @functools.lru_cache(None)
