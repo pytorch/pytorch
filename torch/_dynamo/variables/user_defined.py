@@ -4175,8 +4175,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if name == "__class__" and self._class_is_object_getset():
             return self._class_vt(tx)
 
-        from ..mutation_guard import unpatched_nn_module_init
-
         # ---- CPython attribute lookup algorithm ----
         # Mirror object.__getattribute__ (PyObject_GenericGetAttr):
         #   1. type_attr = lookup name in type(obj).__mro__
@@ -4196,6 +4194,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # Dynamo patches nn.Module.__init__ at import time to inject tracing
         # hooks.  Undo that here so the unpatched original is traced instead.
         if type_attr is torch.nn.Module.__init__:
+            from ..mutation_guard import unpatched_nn_module_init
+
             type_attr = unpatched_nn_module_init
 
         try:
@@ -4280,9 +4280,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     def tp_getattro_impl(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
-        from .builder import VariableBuilder
-
         if self._object_has_getattribute:
+            from .builder import VariableBuilder
+
             getattribute_fn = inspect.getattr_static(
                 type(self.value), "__getattribute__"
             )
