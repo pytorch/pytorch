@@ -7,6 +7,7 @@ import json
 import math
 import os
 import pickle
+import re
 import sys
 import tempfile
 import types
@@ -2866,6 +2867,176 @@ class TestTritonHeuristics(TestCase):
                 self.assertEqual(
                     configs_for("gfx1250-strict", get_configs),
                     configs_for("gfx1250", get_configs),
+                )
+
+    @runOnRocm
+    @skipUnless(HAS_GPU_AND_TRITON, "requires gpu and triton")
+    def test_gfx942_flex_fwd_defaults(self):
+        """Without max-autotune, flex forward on MI300X (gfx942) uses these
+        (BLOCK_M, BLOCK_N, num_stages, num_warps) defaults for bf16/fp16.
+
+        The previous defaults ((64, 64, 2, 8), (64, 32, 1, 8), (32, 64, 2, 8),
+        (32, 32, 1, 8)) measured 2.0-8.3x slower on dense and causal problems
+        (4.05-5.25x for bf16 head_dim 128 on the problems in the commit
+        message). A flex call also gets this default when Dynamo inlines it
+        into a default-mode graph, where an inner
+        torch.compile(mode="max-autotune") no longer applies.
+        """
+        from torch._inductor.heuristics.template.triton import ROCmConfigHeuristic
+
+        expected = {
+            (torch.bfloat16, 64): (128, 64, 1, 4),
+            (torch.bfloat16, 128): (128, 128, 1, 4),
+            (torch.bfloat16, 256): (128, 128, 1, 4),
+            (torch.float16, 64): (128, 64, 1, 4),
+            (torch.float16, 128): (128, 32, 1, 4),
+            (torch.float16, 256): (128, 128, 1, 4),
+        }
+        heuristic = ROCmConfigHeuristic()
+        for (dtype, head_dim), tile in expected.items():
+            with (
+                self.subTest(dtype=dtype, head_dim=head_dim),
+                patch(
+                    "torch._inductor.heuristics.template.triton.rocm_gfx_arch",
+                    lambda: "gfx942",
+                ),
+                patch(
+                    "torch._inductor.heuristics.template.triton.using_rocm_rdna3",
+                    lambda: False,
+                ),
+                config.patch(max_autotune=False),
+            ):
+                configs = heuristic.get_flex_attn_fwd_configs(
+                    head_dim, sympy.Integer(4096), dtype
+                )
+                self.assertEqual(len(configs), 1)
+                (default,) = configs
+                self.assertEqual(
+                    (
+                        default.block_m,
+                        default.block_n,
+                        default.num_stages,
+                        default.num_warps,
+                    ),
+                    tile,
+                )
+
+    def test_flex_default_tile_fits_sparse_block_size(self):
+        """An unpinned flex forward tile shrinks to a power of two (>= 16) that
+        divides the block mask's sparse block size; it is unchanged where it
+        already divides, and left alone (so the lowering errors) where nothing
+        does."""
+        from torch._inductor.kernel.flex.flex_attention import _fit_default_tile
+
+        cases = {
+            (128, 128): 128,
+            (128, 256): 128,
+            (128, 192): 64,
+            (128, 64): 64,
+            (128, 32): 32,
+            (128, 96): 32,
+            (128, 48): 16,
+            (64, 192): 64,
+            (128, 8): 128,
+        }
+        for (tile, sparse_block_size), expected in cases.items():
+            self.assertEqual(
+                _fit_default_tile(tile, sparse_block_size),
+                expected,
+                msg=(tile, sparse_block_size),
+            )
+
+    @runOnRocm
+    @skipUnless(HAS_GPU_AND_TRITON, "requires gpu and triton")
+    def test_gfx942_flex_default_with_192_block_mask(self):
+        """Default-mode flex forward with the gfx942 bf16 head_dim 128 default:
+        a 128 mask block keeps the (128, 128) tile; a 192 block, which 128 does
+        not divide, falls back to a 64 tile instead of raising. A pinned tile
+        that does not divide the block still raises."""
+        from torch._inductor.utils import run_and_get_kernels
+        from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+
+        def flex_template_meta(kernels):
+            # (BLOCK_M, BLOCK_N, num_stages, num_warps) of the flex forward
+            # template: the one Triton template kernel that reads the block mask
+            flex = [
+                src
+                for src in kernels
+                if "@triton_heuristics.template(" in src
+                and "SPARSE_KV_BLOCK_SIZE" in src
+            ]
+            self.assertEqual(len(flex), 1)
+            (src,) = flex
+            tiles = [
+                re.search(rf"\b{name} : tl.constexpr = (\d+)", src)
+                for name in ("BLOCK_M", "BLOCK_N")
+            ]
+            launch = re.search(
+                r"@triton_heuristics\.template\(\s*num_stages=(\d+),\s*num_warps=(\d+)",
+                src,
+            )
+            self.assertTrue(all(tiles) and launch is not None)
+            return tuple(int(m.group(1)) for m in tiles) + (
+                int(launch.group(1)),
+                int(launch.group(2)),
+            )
+
+        def causal_mask(block_size):
+            return create_block_mask(
+                lambda b, h, q_idx, kv_idx: kv_idx <= q_idx,
+                None,
+                None,
+                L,
+                L,
+                device=GPU_TYPE,
+                BLOCK_SIZE=block_size,
+            )
+
+        L = 768  # a multiple of both 128 and 192
+        q, k, v = (
+            torch.randn(1, 2, L, 128, device=GPU_TYPE, dtype=torch.bfloat16)
+            for _ in range(3)
+        )
+        triton_only = {"BACKEND": "TRITON"}
+        with (
+            patch(
+                "torch._inductor.heuristics.template.triton.rocm_gfx_arch",
+                lambda: "gfx942",
+            ),
+            patch(
+                "torch._inductor.heuristics.template.triton.using_rocm_rdna3",
+                lambda: False,
+            ),
+            config.patch(max_autotune=False, force_disable_caches=True),
+        ):
+            for block_size, expected in (
+                ((128, 128), (128, 128, 1, 4)),
+                ((192, 192), (64, 64, 1, 4)),
+                ((128, 192), (128, 64, 1, 4)),
+                ((192, 128), (64, 128, 1, 4)),
+            ):
+                with self.subTest(block_size=block_size):
+                    torch._dynamo.reset()
+                    out, kernels = run_and_get_kernels(
+                        torch.compile(flex_attention, fullgraph=True),
+                        q,
+                        k,
+                        v,
+                        block_mask=causal_mask(block_size),
+                        kernel_options=triton_only,
+                    )
+                    self.assertEqual(flex_template_meta(kernels), expected)
+                    self.assertTrue(torch.isfinite(out).all())
+            torch._dynamo.reset()
+            with self.assertRaisesRegex(
+                Exception, "must be divisible by the selected tile sizes"
+            ):
+                torch.compile(flex_attention, fullgraph=True)(
+                    q,
+                    k,
+                    v,
+                    block_mask=causal_mask((192, 192)),
+                    kernel_options={**triton_only, "BLOCK_M": 128, "BLOCK_N": 128},
                 )
 
     @unittest.skipIf(not torch.version.hip, "ROCm-specific MFMA config pruning")

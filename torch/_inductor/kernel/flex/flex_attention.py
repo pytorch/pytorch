@@ -170,6 +170,17 @@ def flex_attention_grid(batch_size, q_heads, num_queries, d_model, meta, *, cdiv
 _XCC_REMAP_ARCHS = ("gfx942", "gfx950")
 
 
+def _fit_default_tile(tile: int, sparse_block_size: int) -> int:
+    """The default forward tile for one dimension, shrunk to divide the sparse
+    block size: `tile` when it divides, else the largest power of two below it,
+    and at least 16, that does (32 for a 32 block, 64 for 192). Returns `tile`
+    unchanged when none does, so the lowering reports the mismatch."""
+    fit = tile
+    while sparse_block_size % fit and fit > 16:
+        fit //= 2
+    return fit if sparse_block_size % fit == 0 else tile
+
+
 def _default_num_xccs(device: torch.device) -> int | None:
     if torch.version.hip is None or device.type != "cuda":
         return None
@@ -651,15 +662,13 @@ def flex_attention(
                 "num_buffers_warp_spec", num_buffers_warp_spec
             )
 
-        # Shrink default tiles to fit smaller pow2 sparse block sizes;
-        # user-pinned tiles and non-pow2 sparse sizes still error out below.
+        # Shrink default tiles to fit the sparse block sizes (see
+        # _fit_default_tile); user-pinned tiles, and sparse sizes no power of two
+        # >= 16 divides, still error out below.
         block_m, block_n = conf.block_m, conf.block_n
-        if len(configs) == 1 and all(
-            is_power_of_2(s) and s >= 16
-            for s in (SPARSE_Q_BLOCK_SIZE, SPARSE_KV_BLOCK_SIZE)
-        ):
-            block_m = min(block_m, SPARSE_Q_BLOCK_SIZE)
-            block_n = min(block_n, SPARSE_KV_BLOCK_SIZE)
+        if len(configs) == 1:
+            block_m = _fit_default_tile(block_m, SPARSE_Q_BLOCK_SIZE)
+            block_n = _fit_default_tile(block_n, SPARSE_KV_BLOCK_SIZE)
         cur_kernel_options.setdefault("BLOCK_M", block_m)
         cur_kernel_options.setdefault("BLOCK_N", block_n)
 
