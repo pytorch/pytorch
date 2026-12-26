@@ -272,6 +272,41 @@ class TestFqnAnnotationCodegen(TestCase):
         self.assertIn("triton_tem_", code)
         self.assertEqual(self._unannotated_calls(code, r"triton_tem_\w*\.run\("), [])
 
+    def test_combo_kernel_annotated(self):
+        # Horizontal fusion merges independent pointwise ops from different
+        # modules into one combo kernel; its launch must carry all their FQNs.
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = nn.ReLU()
+                self.b = nn.Sigmoid()
+                self.c = nn.Tanh()
+
+            def forward(self, a, b, c):
+                return self.a(a), self.b(b), self.c(c)
+
+        inputs = [
+            torch.rand(10, 10, device="cuda"),
+            torch.rand(20, 20, device="cuda"),
+            torch.rand(10, 10, device="cuda"),
+        ]
+        with config.patch(
+            {
+                "combo_kernels": True,
+                "benchmark_combo_kernel": False,
+                "combo_kernel_max_distance": -1,
+                "combo_kernel_peak_memory_increase_gb": None,
+                "combo_kernel_peak_memory_pct_threshold": None,
+            }
+        ):
+            code = self._wrapper_code(Model(), *inputs)
+        self.assertEqual(self._unannotated_calls(code, r"\.run\("), [])
+        all_strs = re.findall(r"mark_kernels\(\{'module_name': '([^']*)'\}\)", code)
+        self.assertTrue(
+            any(all(f"L.{m}." in s for m in "abc") for s in all_strs),
+            f"no combo kernel annotation covering a, b and c; saw {all_strs}",
+        )
+
     def test_no_annotations_when_flag_off(self):
         model = OuterModel(dim=64, num_layers=2).cuda()
         x = torch.randn(1, 64, device="cuda")
