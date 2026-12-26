@@ -279,11 +279,6 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
     freeze_irnodes(score_mod_other_buffers)
     freeze_irnodes(mask_mod_other_buffers)
 
-    choices: list[Any] = []
-    dtype = key.get_dtype()
-    head_dim = V.graph.sizevars.guard_int(key.get_size()[-1])
-    configs = V.choices.get_flex_decode_configs(head_dim, dtype, device.type)
-
     # TODO: fix autotuning.
 
     kernel_options.setdefault("SM_SCALE", scale)
@@ -342,6 +337,24 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
             )
         ),
     )
+
+    choices: list[Any] = []
+    dtype = key.get_dtype()
+    head_dim = V.graph.sizevars.guard_int(key.get_size()[-1])
+    unrefined_configs = V.choices.get_flex_decode_configs(head_dim, dtype, device.type)
+    # Not a top-level import: the heuristics module imports kernel templates,
+    # and importing the kernel package imports this module.
+    from ...heuristics.template.triton import FlexDecodeConfigContext
+
+    context = FlexDecodeConfigContext(
+        qk_head_dim=kernel_options["QK_HEAD_DIM_ROUNDED"],
+        v_head_dim=kernel_options["V_HEAD_DIM_ROUNDED"],
+        dtype=dtype,
+        float32_precision=kernel_options["FLOAT32_PRECISION"],
+        block_m=kernel_options.get("fwd_BLOCK_M", kernel_options["BLOCK_M"]),
+        device=device,
+    )
+    configs = V.choices.refine_flex_decode_configs(unrefined_configs, context)
 
     query = ir.ExternKernel.realize_input(query)
     # Decide the layout before reading strides: the as_strided view below bakes them in.

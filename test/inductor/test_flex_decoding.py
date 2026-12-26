@@ -10,10 +10,17 @@ from unittest.mock import patch
 
 import torch
 from torch._dynamo.device_interface import CudaInterface
+from torch._inductor.choices import InductorChoices
 from torch._inductor.exc import InductorError
+from torch._inductor.heuristics.template.triton import (
+    CUDAConfigHeuristic,
+    FlexDecodeConfig,
+    FlexDecodeConfigContext,
+)
 from torch._inductor.kernel.flex.flex_decoding import get_split_k
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
+from torch._inductor.virtualized import V
 from torch.nn.attention.flex_attention import (
     _create_empty_block_mask,
     _identity,
@@ -1879,6 +1886,48 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         torch.testing.assert_close(eager, out, atol=5e-3, rtol=5e-3)
 
     @supported_platform
+    @skip_on_cpu
+    @skip_on_xpu
+    @unittest.skipIf(torch.version.hip, "ROCm keeps its own decode config")
+    @with_tf32_off
+    @common_utils.parametrize(
+        "q_seq_len,head_dim,dtype,block_n,num_warps",
+        [
+            # One query per KV head: a 16-row tile fits in two warps.
+            (1, 64, torch.bfloat16, 64, 2),
+            # 256-wide heads need four warps in bf16. fp32 runs on FMA, where
+            # every warp rereads K from shared memory: two warps where the tile
+            # fits, more only as the P rows and V columns outgrow the registers.
+            (1, 256, torch.bfloat16, 64, 4),
+            (1, 64, torch.float32, 32, 2),
+            (1, 256, torch.float32, 32, 8),
+            # 16 queries x 8 shared heads = 128 rows need eight warps,
+            (16, 128, torch.bfloat16, 64, 8),
+            # and in fp32 the narrowest K/V tile.
+            (16, 128, torch.float32, 16, 8),
+        ],
+    )
+    def test_default_config_keeps_tile_in_registers(
+        self, q_seq_len, head_dim, dtype, block_n, num_warps, device
+    ):
+        # A tile that spills to local memory runs 10-60x slower (#203041).
+        num_q_heads, num_kv_heads, kv_seq_len = 32, 4, 1024
+        q = torch.randn(1, num_q_heads, q_seq_len, head_dim, device=device, dtype=dtype)
+        k = torch.randn(
+            1, num_kv_heads, kv_seq_len, head_dim, device=device, dtype=dtype
+        )
+        v = torch.randn_like(k)
+        golden = flex_attention(q.double(), k.double(), v.double(), enable_gqa=True)
+        out, code = run_and_get_code(
+            torch.compile(flex_attention), q, k, v, enable_gqa=True
+        )
+        FileCheck().check(f"num_warps={num_warps}").check("BLOCK_M_PER_HQ").check(
+            f"BLOCK_N : tl.constexpr = {block_n}"
+        ).run(code[0])
+        tolerance = 2e-2 if dtype == torch.bfloat16 else 5e-3
+        torch.testing.assert_close(out.double(), golden, atol=tolerance, rtol=tolerance)
+
+    @supported_platform
     @parametrize_device_dtype("dtypes_fast")
     def test_larger_block_mask_bug(self, device, dtype):
         def mask_mod(b, h, q_idx, kv_idx):
@@ -1921,6 +1970,56 @@ class TestGetSplitKDeviceRouting(common_utils.TestCase):
 
         self.assertEqual(calls, [torch.device("cuda", 1)])
         self.assertEqual(split_k, 80 // (2 * 4) * 2)
+
+
+class TestFlexDecodeDefaultConfig(common_utils.TestCase):
+    def refine(
+        self, pool, dtype, block_m, qk_head_dim, v_head_dim=None, precision="ieee"
+    ):
+        context = FlexDecodeConfigContext(
+            qk_head_dim,
+            v_head_dim or qk_head_dim,
+            dtype,
+            repr(precision),
+            block_m,
+            torch.device("cuda"),
+        )
+        return CUDAConfigHeuristic().refine_flex_decode_configs(pool, context)
+
+    def test_overridden_pool_is_not_refined(self):
+        class Choices(InductorChoices):
+            def get_flex_decode_configs(self, head_dim, dtype, device_type="cuda"):
+                return [FlexDecodeConfig(16, 1, 2)]
+
+        pool = [FlexDecodeConfig(16, 1, 2)]
+        context = FlexDecodeConfigContext(
+            64, 64, torch.bfloat16, repr("ieee"), 16, torch.device("cuda")
+        )
+        with V.set_choices_handler(Choices()):
+            self.assertIs(V.choices.refine_flex_decode_configs(pool, context), pool)
+
+    def test_stages_are_kept(self):
+        config = self.refine([FlexDecodeConfig(16, 3, 2)], torch.bfloat16, 128, 128)
+        self.assertEqual(config, [FlexDecodeConfig(64, 3, 8)])
+
+    def test_fp32_takes_the_fewest_warps_that_hold_the_tile(self):
+        config = self.refine([FlexDecodeConfig(64, 1, 2)], torch.float32, 16, 64)
+        self.assertEqual(config, [FlexDecodeConfig(32, 1, 2)])
+
+    def test_wide_fp32_heads_need_more_warps(self):
+        config = self.refine([FlexDecodeConfig(64, 1, 2)], torch.float32, 16, 256)
+        self.assertEqual(config, [FlexDecodeConfig(32, 1, 8)])
+
+    def test_tf32_fits_like_mma(self):
+        # TF32 dots run on mma, like bf16, with 4-byte operands.
+        pool = [FlexDecodeConfig(64, 1, 2)]
+        config = self.refine(pool, torch.float32, 16, 64, precision="tf32")
+        self.assertEqual(config, [FlexDecodeConfig(64, 1, 2)])
+
+    def test_v_head_dim_sizes_the_accumulator(self):
+        pool = [FlexDecodeConfig(64, 1, 2)]
+        config = self.refine(pool, torch.bfloat16, 128, 64, v_head_dim=256)
+        self.assertEqual(config, self.refine(pool, torch.bfloat16, 128, 256))
 
 
 instantiate_device_type_tests(
