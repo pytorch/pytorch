@@ -186,7 +186,8 @@ void sdpa(
     const Tensor& logsumexp,
     float dropout_probability,
     const Tensor& philox_seed,
-    const Tensor& philox_offset);
+    const Tensor& philox_offset,
+    bool deterministic = false);
 
 void sdpa_backward(
     int batch_size,
@@ -210,7 +211,8 @@ void sdpa_backward(
     Tensor& grad_value,
     float dropout_probability,
     const Tensor& philox_seed,
-    const Tensor& philox_offset);
+    const Tensor& philox_offset,
+    bool deterministic = false);
 
 sycl::event scaled_matmul(
     const Tensor& mat1,
