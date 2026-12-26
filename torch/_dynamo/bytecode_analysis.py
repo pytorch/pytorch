@@ -167,11 +167,11 @@ def livevars_analysis(
     # Nested walks are yielded to the loop below instead of recursing, so long
     # functions with many exception-table entries stay within the recursion limit.
     def walk(state: ReadsWrites, start: int) -> Iterator[tuple[ReadsWrites, int]]:
-        if start in state.visited:
-            return
-        state.visited.add(start)
-
         for i in range(start, len(instructions)):
+            # A second visit can't add reads: must.writes only grows.
+            if i in state.visited:
+                return
+            state.visited.add(i)
             inst = instructions[i]
             if inst.opcode in HASLOCAL or inst.opcode in HASFREE:
                 if "LOAD" in inst.opname or "DELETE" in inst.opname:

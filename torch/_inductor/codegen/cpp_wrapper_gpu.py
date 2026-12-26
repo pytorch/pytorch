@@ -559,11 +559,8 @@ class DeferredTritonCallWrapper:
     ) -> str:
         """Get the C++ parameter declaration for a given arg type."""
         if isinstance(arg_type, (torch_dtype, UnwrapUnspecArg)):
-            # Each formal TMA argument needs its own copy: the same descriptor
-            # may be passed to multiple formals whose compiler-selected metadata
-            # differs, and each copy is initialized immediately before launch.
             if signature and signature_is_tma_desc(signature.get(name)):
-                return f"{name}_type_ {name}"
+                return f"const {name}_type_& {name}_arg_"
             return f"const {name}_type_& {name}"
         elif issubclass(arg_type, (SymbolicCallArg, sympy.Expr, int)):
             return f"int64_t {name}"
@@ -629,6 +626,19 @@ class DeferredTritonCallWrapper:
             emit(prefix.writeline_jit, [*shared_params, cubin_dir_param])
             emit(prefix.writeline_aot, [*shared_params, kernels_param, cubin_dir_param])
         prefix.writeline("){")
+
+        # Each formal TMA argument needs its own copy: the same descriptor
+        # may be passed to multiple formals whose compiler-selected metadata
+        # differs, and each copy is initialized immediately before launch.
+        with prefix.indent():
+            for name, arg_type in zip(arg_names, arg_types):
+                if (
+                    name not in tma_tensor_formals
+                    and isinstance(arg_type, (torch_dtype, UnwrapUnspecArg))
+                    and signature
+                    and signature_is_tma_desc(signature.get(name))
+                ):
+                    prefix.writeline(f"auto {name} = {name}_arg_;")
 
     def generate(self, wrapper: CppWrapperGpu):
         """
@@ -1188,8 +1198,7 @@ class DeferredTritonCallWrapper:
             # In AOTI mode on CUDA/HIP, pass the loaded_modules_ vector so
             # CUmodule handles are tracked and can be unloaded on destruction,
             # preventing GPU code object leaks. XPU is excluded because its
-            # loadKernel returns std::unique_ptr<sycl::kernel> and manages
-            # cleanup via RAII.
+            # loadKernel returns a std::unique_ptr and manages cleanup via RAII.
             if V.graph.aot_mode and V.graph.device_type != "xpu":
                 load_kernel_args = load_kernel_args + ["&kernels_.loaded_modules_"]
 

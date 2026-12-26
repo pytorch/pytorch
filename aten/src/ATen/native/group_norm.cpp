@@ -26,9 +26,11 @@
 
 namespace at::native {
 
+// Keep in sync with native_group_norm in torch/_refs/__init__.py and
+// native_group_norm_backward in torch/_decomp/decompositions.py
 static MemoryFormat group_norm_memory_format(const Tensor& input) {
   return (input.device().is_cpu() || input.device().is_cuda() ||
-          input.device().is_privateuseone())
+          input.device().is_xpu() || input.device().is_privateuseone())
       ? input.suggest_memory_format()
       : MemoryFormat::Contiguous;
 }

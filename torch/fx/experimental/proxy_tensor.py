@@ -92,6 +92,7 @@ from torch.fx.node import (
     Target,
 )
 from torch.fx.passes.shape_prop import _extract_tensor_metadata
+from torch.fx.proxy import _create_arg_common
 from torch.nn import Module
 from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import (
@@ -313,7 +314,10 @@ def set_proxy_slot(
         ):
             tracer.tensor_tracker[obj] = proxy
         track_fake_tensor_for_export(obj)
-    elif isinstance(obj, (_AnyScriptObject)) or is_custom_class_obj(obj):
+    # Most other objects are symbolic, and looking up a custom class is slow.
+    elif not isinstance(obj, py_sym_types) and (
+        isinstance(obj, _AnyScriptObject) or is_custom_class_obj(obj)
+    ):
         if not isinstance(proxy, Proxy):
             raise AssertionError(f"Expected Proxy, got {type(proxy)}")
         # ScriptObject (actual C++ torchbind) uses _WeakHashRef-keyed tracker
@@ -483,15 +487,15 @@ def get_proxy_slot(
     tracker: Any
     if isinstance(obj, Tensor):
         tracker = tracer.tensor_tracker
+    elif isinstance(obj, py_sym_types):
+        tracker = tracer.symnode_tracker
     elif isinstance(obj, _AnyScriptObject) or is_custom_class_obj(obj):
         if isinstance(obj, torch.ScriptObject):
             tracker = tracer.script_object_tracker
         else:
             tracker = tracer.opaque_tracker
     else:
-        if not isinstance(obj, py_sym_types):
-            raise AssertionError(f"Expected py_sym_types, got {type(obj)}")
-        tracker = tracer.symnode_tracker
+        raise AssertionError(f"Expected py_sym_types, got {type(obj)}")
 
     # pyrefly: ignore [index-error]
     # pyrefly: ignore [no-matching-overload, bad-argument-type]
@@ -937,6 +941,14 @@ def track_tensor(
         if not callable(proxy_callable):
             raise AssertionError("proxy_callable must be callable")
         if isinstance(outer_s, SymInt):
+            existing = _lookup_sympy_expr(tracer, outer_s.node.expr)
+            if existing is not None:
+                # Don't go through set_proxy_slot: a sympy_expr_tracker entry
+                # for outer_s would not be skipped while existing's own lazy
+                # proxy is being forced, so that proxy would resolve to itself.
+                if outer_s not in tracer.symnode_tracker:
+                    tracer.symnode_tracker[outer_s] = existing.proxy
+                return
             with _enable_thunkify(tracer):
                 set_proxy_slot(
                     outer_s,
@@ -1770,6 +1782,11 @@ class PythonKeyTracer(Tracer):
         return attr_val
 
     def create_arg(self, a: object) -> fx.node.Node:
+        # The checks below don't apply to these types; see _create_arg_common.
+        handler = _create_arg_common.get(type(a))
+        if handler is not None:
+            return handler(self, a)
+
         if isinstance(a, torch.nn.Parameter):
             for n, p in self.root.named_parameters():
                 if a is p:
@@ -3744,16 +3761,19 @@ def get_innermost_proxy_mode() -> ProxyTorchDispatchMode | None:
     return get_proxy_mode()
 
 
+# Looked up once, because every operation on a SymInt gets the proxy mode.
+_PROXY_KEY = torch._C._TorchDispatchModeKey.PROXY
+_pre_dispatch_modes = torch._ops.mode_stack_state_for_pre_dispatch()
+
+
 def get_proxy_mode() -> ProxyTorchDispatchMode | None:
     """
     Current the currently active proxy tracing mode, or None if
     we are not currently tracing.  This includes pre-dispatch proxy
     tracing.
     """
-    pre_dispatch_mode = torch._ops._get_dispatch_mode_pre_dispatch(
-        torch._C._TorchDispatchModeKey.PROXY
-    )
-    mode = torch._C._get_dispatch_mode(torch._C._TorchDispatchModeKey.PROXY)
+    pre_dispatch_mode = _pre_dispatch_modes.get(0)
+    mode = torch._C._get_dispatch_mode(_PROXY_KEY)
     if not (pre_dispatch_mode is None or mode is None):
         raise AssertionError(f"pre_dispatch_mode={pre_dispatch_mode}, mode={mode}")
     return typing.cast("ProxyTorchDispatchMode | None", pre_dispatch_mode or mode)

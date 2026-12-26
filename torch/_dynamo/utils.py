@@ -1956,6 +1956,27 @@ def add_compilation_metrics_to_chromium(c: CompilationMetrics) -> None:
     )
 
 
+# The last snapshot of each config, and the JSON made from it.
+_logged_configs: dict[str, tuple[dict[str, Any], str]] = {}
+
+
+def _config_to_json(
+    name: str, snapshot: dict[str, Any], to_json: Callable[[dict[str, Any]], str]
+) -> str:
+    last = _logged_configs.get(name)
+    # Snapshots share the values of options that didn't change. Don't compare with ==,
+    # which doesn't tell True from 1.
+    if (
+        last is not None
+        and last[0].keys() == snapshot.keys()
+        and all(last[0][key] is value for key, value in snapshot.items())
+    ):
+        return last[1]
+    result = to_json(dict(snapshot))
+    _logged_configs[name] = snapshot, result
+    return result
+
+
 def _get_dynamo_config_for_logging() -> str | None:
     def clean_for_json(d: dict[str, Any]) -> dict[str, Any]:
         blocklist = {
@@ -1994,8 +2015,11 @@ def _get_dynamo_config_for_logging() -> str | None:
             if key not in blocklist
         }
 
-    config_dict = clean_for_json(config.get_config_copy())
-    return json.dumps(config_dict, sort_keys=True)
+    return _config_to_json(
+        "dynamo",
+        config.get_config_copy(readonly_values=True),
+        lambda d: json.dumps(clean_for_json(d), sort_keys=True),
+    )
 
 
 def _compiler_config_for_logging() -> str | None:
@@ -2014,12 +2038,17 @@ def _compiler_config_for_logging() -> str | None:
         return None
 
     try:
-        compiler_config_copy = torch.compiler.config.get_config_copy()  # type: ignore[attr-defined]
+        compiler_config_copy = torch.compiler.config.get_config_copy(  # type: ignore[attr-defined]
+            readonly_values=True
+        )
     except (TypeError, AttributeError):
         return "Compiler Config cannot be pickled"
 
-    config_dict = clean_for_json(compiler_config_copy)
-    return json.dumps(config_dict, sort_keys=True)
+    return _config_to_json(
+        "compiler",
+        compiler_config_copy,
+        lambda d: json.dumps(clean_for_json(d), sort_keys=True),
+    )
 
 
 def _scrubbed_inductor_config_for_logging() -> str | None:
@@ -2027,16 +2056,34 @@ def _scrubbed_inductor_config_for_logging() -> str | None:
     Method to parse and scrub uninteresting configs from inductor config
     """
 
-    # TypeSafeSerializer for json.dumps()
-    # Skips complex types as values in config dict
-    class TypeSafeSerializer(json.JSONEncoder):
-        def default(self, o: Any) -> Any:
-            try:
-                return super().default(o)
-            except Exception:
-                return "Value is not JSON serializable"
+    def to_json(inductor_config_copy: dict[str, Any]) -> str:
+        # TypeSafeSerializer for json.dumps()
+        # Skips complex types as values in config dict
+        class TypeSafeSerializer(json.JSONEncoder):
+            def default(self, o: Any) -> Any:
+                try:
+                    return super().default(o)
+                except Exception:
+                    return "Value is not JSON serializable"
 
-    keys_to_scrub: set[Any] = set()
+        keys_to_scrub: set[Any] = set()
+        for key, val in inductor_config_copy.items():
+            if not isinstance(key, str):
+                keys_to_scrub.add(key)
+            # Convert set() to list for json.dumps()
+            if isinstance(val, set):
+                inductor_config_copy[key] = list(val)
+        # Evict unwanted keys
+        for key in keys_to_scrub:
+            del inductor_config_copy[key]
+        # Stringify Inductor config
+        return json.dumps(
+            inductor_config_copy,
+            cls=TypeSafeSerializer,
+            skipkeys=True,
+            sort_keys=True,
+        )
+
     inductor_conf_str = None
     inductor_config_copy = None
 
@@ -2044,27 +2091,16 @@ def _scrubbed_inductor_config_for_logging() -> str | None:
         try:
             # Skips entries excluded from saved configs, such as custom passes,
             # which can hold arbitrary objects.
-            inductor_config_copy = torch._inductor.config.get_serializable_config_copy()
+            inductor_config_copy = torch._inductor.config.get_serializable_config_copy(
+                readonly_values=True
+            )
         except (TypeError, AttributeError, RuntimeError, AssertionError):
             inductor_conf_str = "Inductor Config cannot be pickled"
 
     if inductor_config_copy is not None:
         try:
-            for key, val in inductor_config_copy.items():
-                if not isinstance(key, str):
-                    keys_to_scrub.add(key)
-                # Convert set() to list for json.dumps()
-                if isinstance(val, set):
-                    inductor_config_copy[key] = list(val)
-            # Evict unwanted keys
-            for key in keys_to_scrub:
-                del inductor_config_copy[key]
-            # Stringify Inductor config
-            inductor_conf_str = json.dumps(
-                inductor_config_copy,
-                cls=TypeSafeSerializer,
-                skipkeys=True,
-                sort_keys=True,
+            inductor_conf_str = _config_to_json(
+                "inductor", inductor_config_copy, to_json
             )
         except Exception:
             # Don't crash because of runtime logging errors
@@ -2078,7 +2114,9 @@ def _functorch_config_for_logging() -> str | None:
         return None
 
     try:
-        functorch_config_copy = torch._functorch.config.get_serializable_config_copy()
+        functorch_config_copy = torch._functorch.config.get_serializable_config_copy(
+            readonly_values=True
+        )
     except (TypeError, AttributeError, RuntimeError, AssertionError):
         return None
 
@@ -3112,6 +3150,32 @@ def is_safe_constant(v: object) -> bool:
         v,
         common_constant_types | {slice},
     )
+
+
+def is_safe_constant_for_reconstruction(value: object) -> bool:
+    """Check constant metadata without invoking value or metaclass hooks."""
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        cls = type(current)
+        if cls is tuple or cls is frozenset:
+            pending.extend(cast(tuple[object, ...] | frozenset[object], current))
+        elif not (
+            any(cls is literal for literal in common_constant_types)
+            or any(
+                cls is literal
+                for literal in (
+                    slice,
+                    type,
+                    torch.Size,
+                    typing._GenericAlias,  # type: ignore[attr-defined]
+                    types.GenericAlias,
+                )
+            )
+            or (type(cls) is enum.EnumType and type.__subclasscheck__(enum.Enum, cls))
+        ):
+            return False
+    return True
 
 
 @functools.cache
@@ -4318,6 +4382,31 @@ def _record_graph_break_op(
         log.debug("precompile: dropped a graph-break op record", exc_info=True)
 
 
+def _is_subclass_data_ptr_error_in_custom_op(
+    node: torch.fx.Node, cause: BaseException, args: Any, kwargs: Any
+) -> bool:
+    from torch._library.utils import parse_namespace
+    from torch._subclasses.fake_impls import _is_builtin_namespaces
+
+    target = node.target
+    if isinstance(target, torch._ops.OpOverloadPacket):
+        namespace = parse_namespace(target._qualified_op_name)[0]
+    elif isinstance(target, torch._ops.OpOverload):
+        namespace = target.namespace
+    else:
+        return False
+    return (
+        node.op == "call_function"
+        and namespace not in _is_builtin_namespaces
+        # Message from throwNullDataPtrError in c10/core/StorageImpl.cpp. The
+        # "(e.g." suffix excludes the "doesn't have storage" variant.
+        and str(cause).startswith("Cannot access data pointer of Tensor (e.g.")
+        and any(
+            is_traceable_wrapper_subclass(t) for t in pytree.tree_leaves((args, kwargs))
+        )
+    )
+
+
 @bytecode_tracing_timed("get_fake_value")
 def get_fake_value(
     node: torch.fx.Node,
@@ -4573,6 +4662,26 @@ def get_fake_value(
                 hints=[*graph_break_hints.SUPPORTABLE],
                 from_exc=cause,
             )
+        elif _is_subclass_data_ptr_error_in_custom_op(node, cause, args, kwargs):
+            # Stay a hard error: the data pointer may have been read by the
+            # op's own fake impl, which an eager fallback would hide.
+            _wrap_graph_break_with_torch_runtime_err(
+                lambda: unimplemented(
+                    gb_type="Custom op accessed a data pointer with a Tensor subclass input",
+                    context=f"{node.target}",
+                    explanation="A custom op accessed a data pointer while one of its inputs is a Tensor subclass wrapping FakeTensors. "
+                    "Either the subclass's `__torch_dispatch__` passed the op through, so the op's own implementation ran on fake data "
+                    "instead of its registered fake implementation, or the fake implementation itself accessed a data pointer. "
+                    "Tensor subclasses are desugared into plain tensors only in the compiled graph, not while Dynamo traces the op.",
+                    hints=[
+                        "Register a rule for this op and subclass with `torch.library.register_torch_dispatch` that unwraps the subclass, so the fake implementation runs. The rule also runs in eager mode. Rewrap outputs if needed.",
+                        "Alternatively, make the subclass's `__torch_dispatch__` unwrap its inputs for this op.",
+                        "If the fake implementation accesses a data pointer, remove that access: fake implementations must not read data.",
+                    ],
+                    from_exc=cause,
+                )
+            )
+            raise AssertionError("should not be reachable") from None
         msg = get_concrete_sizes_from_symints(str(e), fake_mode)
         from .exc import (
             FakeTensorObservedException,
@@ -4815,11 +4924,9 @@ def object_has_getattribute(value: object) -> bool:
     return class_has_getattribute(type(value))
 
 
-def object_setattr_ignore_descriptor(obj: Any, name: str, value: Any) -> None:
-    # Mirror the instance-dict update path in _PyObject_GenericSetAttrWithDict:
-    # https://github.com/python/cpython/blob/v3.13.0/Objects/object.c#L1679-L1741
+def object_get_dict(obj: Any) -> dict[str, Any]:
     try:
-        d = object.__getattribute__(obj, "__dict__")
+        return object.__getattribute__(obj, "__dict__")
     except AttributeError:
         if not isinstance(obj, threading.local):
             raise
@@ -4827,20 +4934,19 @@ def object_setattr_ignore_descriptor(obj: Any, name: str, value: Any) -> None:
         # object.__getattribute__ cannot see. CPython passes that dict directly
         # to _PyObject_GenericSetAttrWithDict:
         # https://github.com/python/cpython/blob/v3.13.0/Modules/_threadmodule.c#L1707-L1730
-        d = threading.local.__getattribute__(obj, "__dict__")
-    d[name] = value
+        return threading.local.__getattribute__(obj, "__dict__")
+
+
+def object_setattr_ignore_descriptor(obj: Any, name: str, value: Any) -> None:
+    # Mirror the instance-dict update path in _PyObject_GenericSetAttrWithDict:
+    # https://github.com/python/cpython/blob/v3.13.0/Objects/object.c#L1679-L1741
+    object_get_dict(obj)[name] = value
 
 
 def object_delattr_ignore_descriptor(obj: Any, name: str) -> None:
     # Same path as object_setattr_ignore_descriptor with a NULL value.
     # https://github.com/python/cpython/blob/v3.13.0/Objects/object.c#L1679-L1741
-    try:
-        d = object.__getattribute__(obj, "__dict__")
-    except AttributeError:
-        if not isinstance(obj, threading.local):
-            raise
-        d = threading.local.__getattribute__(obj, "__dict__")
-    del d[name]
+    del object_get_dict(obj)[name]
 
 
 def class_has_getattribute(cls: type) -> bool:

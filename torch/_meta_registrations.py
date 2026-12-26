@@ -43,13 +43,14 @@ from torch._prims_common.wrappers import (
     _safe_copy_out,
     out_wrapper,
 )
-from torch._refs import _broadcast_shapes, _maybe_broadcast
+from torch._refs import _broadcast_shapes, _check_to_dtype_rounded, _maybe_broadcast
 from torch.fx.experimental import _config as exp_config
 from torch.utils import _pytree as pytree
 from torch.utils._quantize_tensor_validation import (
     _get_quant_format,
     _quantize_tensor_dual_validate_inputs,
     _quantize_tensor_validate_inputs,
+    _validate_precalculated_scales,
 )
 
 
@@ -203,6 +204,30 @@ def meta__standard_gamma(self, generator=None):
     return torch.empty_like(self)
 
 
+# The C++ meta kernel uses TensorIterator, which does not support symbolic
+# shapes.
+@register_meta(aten._to_dtype_rounded.default)
+def meta__to_dtype_rounded(self, dtype, round, *, memory_format=None):
+    _check_to_dtype_rounded(self, dtype, round)
+    return torch.empty_like(
+        self, dtype=dtype, memory_format=memory_format or torch.preserve_format
+    )
+
+
+@register_meta(aten._to_dtype_rounded.out)
+def meta__to_dtype_rounded_out(self, dtype, round, *, memory_format=None, out):
+    _check_to_dtype_rounded(self, dtype, round)
+    torch._check(
+        out.dtype == dtype,
+        lambda: f"_to_dtype_rounded: expected out to have dtype {dtype}, but got {out.dtype}",
+    )
+    # Like TensorIterator, give a resized out the stride order of self.
+    if _resize_output_check(out, self.shape):
+        out.resize_(self.shape)
+        out.as_strided_(self.shape, utils.compute_elementwise_output_strides(self))
+    return out
+
+
 @register_meta(
     [
         aten._transformer_encoder_layer_fwd.default,
@@ -314,6 +339,38 @@ def logcumsumexp(self, dim):
     # Checks that dim is within bounds
     maybe_wrap_dim(dim, self.ndim)
     return torch.empty_like(self, memory_format=torch.contiguous_format)
+
+
+# Functional and inplace variants use SymInt-aware C++ Meta kernels in
+# ReduceOps.cpp (via cpp_meta_supports_symint_ops); torchgen forbids explicit
+# Meta dispatch overrides on structured .out functions, so keep a direct meta
+# here to avoid falling back to the quadratic _cumsumprod_common decomposition.
+@register_meta([aten.cumsum.out, aten.cumprod.out])
+def meta_cumsum_cumprod_out(
+    self: Tensor,
+    dim: int,
+    *,
+    dtype: torch.dtype | None = None,
+    out: Tensor,
+) -> Tensor:
+    maybe_wrap_dim(dim, self.ndim)
+    out_dtype = out.dtype if dtype is None else dtype
+    torch._check(
+        out_dtype == out.dtype,
+        lambda: (
+            f"Expected out tensor to have dtype {out_dtype}, "
+            f"but got {out.dtype} instead"
+        ),
+    )
+    torch._check(
+        out.device == self.device,
+        lambda: (
+            f"Expected out tensor to have device {self.device}, "
+            f"but got {out.device} instead"
+        ),
+    )
+    _maybe_resize_out(out, self.shape, torch.contiguous_format)
+    return out
 
 
 # Stride-related code from _exec_fft in aten/src/ATen/native/mkl/SpectralOps.cpp
@@ -792,6 +849,14 @@ def meta_philox_uniform_tensor_(self, key, low, high):
 def meta_philox_normal_tensor_(self, key, mean, std):
     _check_philox_distribution_args("_philox_normal_", self, key, mean=mean, std=std)
     return self
+
+
+@register_meta(aten._philox_dropout.default)
+def meta_philox_dropout(self, key, p):
+    result = torch.empty_like(self)
+    _check_philox_distribution_args("_philox_dropout", result, key)
+    torch._check(0 <= p <= 1, lambda: f"_philox_dropout: p must be in [0, 1], got {p}")
+    return result
 
 
 @register_meta([aten._fft_c2r.default, aten._fft_c2r.out])
@@ -7699,6 +7764,7 @@ def meta_quantize_tensor(
     scaling_algorithm: int,
     swizzle_type: int,
     scaling_type_use_square_block_size: bool = False,
+    precalculated_scale: list[torch.Tensor] | None = None,
 ) -> list[torch.Tensor]:
     from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (
         _get_quant_block_size,
@@ -7719,6 +7785,8 @@ def meta_quantize_tensor(
     axes = _quantize_tensor_validate_inputs(
         quant_format, input, dim, swizzle_type, scaling_type_use_square_block_size
     )
+    _validate_precalculated_scales(quant_format, input, axes, precalculated_scale)
+
     return infer_blockscaled_tma_outputs(
         input,
         axes,
@@ -7726,6 +7794,7 @@ def meta_quantize_tensor(
         swizzle_type == SwizzleType.SWIZZLE_32_4_4.value,
         False,
         quant_block_size=quant_block_size,
+        qdata_dtype=qdata_dtype,
     )
 
 
@@ -7738,6 +7807,8 @@ def meta_quantize_tensor_dual(
     scaling_algorithm: int,
     swizzle_type: int,
     scaling_type_use_square_block_size: bool = False,
+    precalculated_scale: list[torch.Tensor] | None = None,
+    precalculated_scale_reverse: list[torch.Tensor] | None = None,
 ) -> list[torch.Tensor]:
     from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (
         _get_quant_block_size,
@@ -7757,8 +7828,29 @@ def meta_quantize_tensor_dual(
     axes = _quantize_tensor_dual_validate_inputs(
         quant_format, input, dim, swizzle_type, scaling_type_use_square_block_size
     )
+    _validate_precalculated_scales(
+        quant_format,
+        input,
+        axes,
+        precalculated_scale,
+        name="precalculated_scale for the first output",
+    )
+    _validate_precalculated_scales(
+        quant_format,
+        input,
+        axes,
+        precalculated_scale_reverse,
+        name="precalculated_scale for the reverse output",
+    )
+
     return infer_blockscaled_tma_outputs(
-        input, axes, False, True, True, quant_block_size=quant_block_size
+        input,
+        axes,
+        scaling_type_use_square_block_size,
+        True,
+        True,
+        quant_block_size=quant_block_size,
+        qdata_dtype=qdata_dtype,
     )
 
 
@@ -9792,6 +9884,10 @@ cpp_meta_supports_symint_ops = {
     aten.le.Scalar,
     aten.eq.Tensor,
     aten.ne.Scalar,
+    aten.cumsum.default,
+    aten.cumsum_.default,
+    aten.cumprod.default,
+    aten.cumprod_.default,
 }
 
 
