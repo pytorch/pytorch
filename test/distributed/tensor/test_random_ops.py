@@ -7,7 +7,11 @@ import itertools
 import torch
 import torch.distributed._functional_collectives as funcol
 import torch.distributed.tensor._random as random
-from torch.distributed._local_tensor import LocalTensor, maybe_run_for_local_tensor
+from torch.distributed._local_tensor import (
+    LocalTensor,
+    maybe_disable_local_tensor_mode,
+    maybe_run_for_local_tensor,
+)
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import (
@@ -25,12 +29,19 @@ from torch.distributed.tensor._random import (
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 from torch.distributed.tensor.debug import CommDebugMode
 from torch.distributed.tensor.parallel import ColwiseParallel, parallelize_module
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+)
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TestCase,
+)
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
     DTensorTestBase,
     skip_if_lt_x_gpu,
-    skip_unless_torch_gpu,
     with_comms,
 )
 from torch.utils._typing_utils import not_none
@@ -48,9 +59,16 @@ def get_generator_seed_for_device_type(device_type: str):
     return _get_seed(device_type)
 
 
+def _build_mesh(device, world_size):
+    with maybe_disable_local_tensor_mode():
+        return init_device_mesh(torch.device(device).type, (world_size,))
+
+
 class DistTensorRandomInitTest(DTensorTestBase):
-    def _run_init_op(self, init_op, *args, **kwargs):
-        device_mesh = self.build_device_mesh()
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def _run_init_op(self, device, init_op, *args, **kwargs):
+        device_mesh = _build_mesh(device, self.world_size)
         shard_spec = [Shard(0)]
         input_size = (8, 4)
 
@@ -84,28 +102,29 @@ class DistTensorRandomInitTest(DTensorTestBase):
             check_shards_differ(dtensor.full_tensor())
 
     @with_comms
-    def test_init_ops(self):
+    def test_init_ops(self, device):
         self._run_init_op(
+            device,
             torch.nn.init.kaiming_uniform_,
             a=0,
             mode="fan_in",
             nonlinearity="leaky_relu",
         )
-        self._run_init_op(torch.nn.init.normal_, mean=1.5, std=0.8)
-        self._run_init_op(torch.nn.init.uniform_, a=0, b=1.2)
-        self._run_init_op(torch.Tensor.log_normal_)
-        self._run_init_op(torch.Tensor.exponential_)
-        self._run_init_op(torch.Tensor.geometric_, p=0.3)
+        self._run_init_op(device, torch.nn.init.normal_, mean=1.5, std=0.8)
+        self._run_init_op(device, torch.nn.init.uniform_, a=0, b=1.2)
+        self._run_init_op(device, torch.Tensor.log_normal_)
+        self._run_init_op(device, torch.Tensor.exponential_)
+        self._run_init_op(device, torch.Tensor.geometric_, p=0.3)
 
         for dtype in (torch.float32, torch.float16):
-            self._run_init_op(torch.rand_like, dtype=dtype)
-            self._run_init_op(torch.randn_like, dtype=dtype)
-            self._run_init_op(torch.randint_like, low=0, high=100, dtype=dtype)
+            self._run_init_op(device, torch.rand_like, dtype=dtype)
+            self._run_init_op(device, torch.randn_like, dtype=dtype)
+            self._run_init_op(device, torch.randint_like, low=0, high=100, dtype=dtype)
 
     @with_comms
-    def test_multinomial_sharded(self):
+    def test_multinomial_sharded(self, device):
         """Test multinomial with sharded batch dimension."""
-        device_mesh = self.build_device_mesh()
+        device_mesh = _build_mesh(device, self.world_size)
         # Create a probability tensor with shape [8, 4] (batch_size=8, categories=4)
         probs = torch.rand(8, 4, device=self.device_type)
         probs = probs / probs.sum(dim=-1, keepdim=True)  # normalize to valid probs
@@ -132,9 +151,10 @@ class DistTensorRandomInitTest(DTensorTestBase):
         self.assertEqual(result_last.placements, (Replicate(),))
 
     @with_comms
+    @onlyAccelerator
     @skip_if_lt_x_gpu(4)
-    def test_init_with_user_generator(self):
-        device_mesh = self.build_device_mesh()
+    def test_init_with_user_generator(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
         torch.manual_seed(42)
         rng = torch.Generator(device=self.device_type).manual_seed(42)
         t1 = torch.distributed.tensor.empty(
@@ -161,14 +181,16 @@ class DistTensorRandomInitTest(DTensorTestBase):
         self.assertEqual(t1.full_tensor(), t2.full_tensor())
 
     @with_comms
+    @onlyAccelerator
     @skip_if_lt_x_gpu(4)
-    def test_meta_tensor_init(self):
+    def test_meta_tensor_init(self, device):
         # test suite sets each rank's seed to the same value.
         # The DTensor random ops will use the same generator as the default one on the device.
 
         # Note: this behavior changed, and now the guideline is to set the same RNG seed on all SPMD ranks.
         torch.get_device_module(self.device_type).manual_seed(0)
-        device_mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        device_type = torch.device(device).type
+        device_mesh = DeviceMesh(device_type, torch.arange(self.world_size))
         size = [1024, 2048]
         meta_dtensor = distribute_tensor(
             torch.empty(*size, device="meta"), device_mesh, [Replicate()]
@@ -222,10 +244,11 @@ class DistTensorRandomInitTest(DTensorTestBase):
         compute_rankwise_if_local_tensor(local_tensor.wait(), self.rank)
 
     @with_comms
-    @skip_unless_torch_gpu
-    def test_tp_model_meta_init(self):
+    @onlyAccelerator
+    def test_tp_model_meta_init(self, device):
         # initialize the 1-d device mesh for TP
-        tp_mesh = init_device_mesh(self.device_type, mesh_shape=(self.world_size,))
+        device_type = torch.device(device).type
+        tp_mesh = init_device_mesh(device_type, mesh_shape=(self.world_size,))
 
         # model meta init
         with torch.device("meta"):
@@ -239,7 +262,7 @@ class DistTensorRandomInitTest(DTensorTestBase):
 
         # actual initialization
         device = torch.device(
-            self.device_type, torch.get_device_module(self.device_type).current_device()
+            device_type, torch.get_device_module(device_type).current_device()
         )
         model.to_empty(device=device)
         model.reset_parameters()
@@ -277,11 +300,13 @@ class DistTensorRandomInitTest(DTensorTestBase):
         compute_rankwise_if_local_tensor(weight_local, weight_gather.wait(), self.rank)
 
     @with_comms
+    @onlyAccelerator
     @skip_if_lt_x_gpu(4)
-    def test_fsdp_tp_model_meta_init(self):
+    def test_fsdp_tp_model_meta_init(self, device):
         # initialize the 2-d device mesh
+        device_type = torch.device(device).type
         global_mesh = init_device_mesh(
-            self.device_type,
+            device_type,
             mesh_shape=(self.world_size // 2, 2),
             mesh_dim_names=("dp", "tp"),
         )
@@ -300,7 +325,7 @@ class DistTensorRandomInitTest(DTensorTestBase):
 
         # actual initialization
         device = torch.device(
-            self.device_type, torch.get_device_module(self.device_type).current_device()
+            device_type, torch.get_device_module(device_type).current_device()
         )
         model.to_empty(device=device)
         model.reset_parameters()
@@ -338,12 +363,14 @@ class DistTensorRandomInitTest(DTensorTestBase):
         compute_rankwise_if_local_tensor(weight_local, weight_gather.wait(), self.rank)
 
     @with_comms
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_dtensor_init_helper_tensor_meta_strides(self):
+    def test_dtensor_init_helper_tensor_meta_strides(self, device):
         """Test that DTensorSpec.tensor_meta has correct strides in _distribute_region."""
         import torch.distributed.tensor._random as random_module
 
-        device_mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        device_type = torch.device(device).type
+        device_mesh = DeviceMesh(device_type, torch.arange(self.world_size))
         captured_specs = []
 
         class SpecCapturingTracker:
@@ -375,9 +402,10 @@ class DistTensorRandomInitTest(DTensorTestBase):
 
 
 class DistTensorRandomOpTest(DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @with_comms
-    @skip_unless_torch_gpu
-    def test_rng_tracker_init(self):
+    def test_rng_tracker_init(self, device):
         torch.manual_seed(self.rank)
         seed_local = (
             torch.zeros_like(torch.empty(1), device=self.device_type)
@@ -388,7 +416,8 @@ class DistTensorRandomOpTest(DTensorTestBase):
         # since all virtual ranks should have rank 0's initial_seed()
         seed_from_rank_0 = seed_local
 
-        device_mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        device_type = torch.device(device).type
+        device_mesh = DeviceMesh(device_type, torch.arange(self.world_size))
         # seed synchronization now does NOT happen after the first `distribute_tensor`
         # call
         dt = distribute_tensor(
@@ -408,9 +437,9 @@ class DistTensorRandomOpTest(DTensorTestBase):
         )
 
     @with_comms
-    @skip_unless_torch_gpu
-    def test_manual_seed(self):
-        device_mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+    def test_manual_seed(self, device):
+        device_type = torch.device(device).type
+        device_mesh = DeviceMesh(device_type, torch.arange(self.world_size))
 
         # in the case of calling ``torch.distributed.tensor._random.manual_seed``,
         # no seed synchronization should happen since we fully trust the users' input
@@ -435,13 +464,14 @@ class DistTensorRandomOpTest(DTensorTestBase):
         self.assertEqual(comm_mode.get_total_counts(), 0)
 
     @with_comms
-    @skip_unless_torch_gpu
-    def test_manual_seed_submesh(self):
+    def test_manual_seed_submesh(self, device):
+        device_type = torch.device(device).type
+
         @maybe_run_for_local_tensor
         def compute_rankwise_if_local_tensor(rank):
             # the current rank is not a part of the mesh
             single_rank_device_mesh = DeviceMesh(
-                self.device_type, [(rank + 1) % self.world_size], _rank=rank
+                device_type, [(rank + 1) % self.world_size], _rank=rank
             )
             with self.assertRaisesRegex(
                 RuntimeError,
@@ -452,12 +482,12 @@ class DistTensorRandomOpTest(DTensorTestBase):
         compute_rankwise_if_local_tensor(self.rank)
 
     @with_comms
-    @skip_unless_torch_gpu
-    def test_pipeline_parallel_manual_seed(self):
+    def test_pipeline_parallel_manual_seed(self, device):
         # This test is to verify the `manual_seed` API works as expected in the
         # pipeline parallel setting.
+        device_type = torch.device(device).type
         world_mesh = init_device_mesh(
-            self.device_type,
+            device_type,
             (self.world_size // 2, 2),
             mesh_dim_names=("pp", "spmd"),
         )
@@ -468,9 +498,7 @@ class DistTensorRandomOpTest(DTensorTestBase):
         # set the seed for each pipeline stage to 123 + pp_rank
         manual_seed(123 + pp_rank, spmd_mesh)
         # dtensor no longer stores a copy of the seed, but it mutates the device's generator so we can check that
-        self.assertEqual(
-            123 + pp_rank, get_generator_seed_for_device_type(self.device_type)
-        )
+        self.assertEqual(123 + pp_rank, get_generator_seed_for_device_type(device_type))
 
         # mimic initializing a model weight sharded on the SPMD mesh
         spmd_dtensor = torch.distributed.tensor.ones(
@@ -495,15 +523,15 @@ class DistTensorRandomOpTest(DTensorTestBase):
                 )
 
     @with_comms
-    @skip_unless_torch_gpu
-    def test_deterministic_dropout_1d(self):
+    def test_deterministic_dropout_1d(self, device):
         # test suite sets each rank's seed to the same value but in actual
         # execution the default random seed will be different (a random value).
         # The DTensor random ops will use the same random seed even though the
         # torch random generator keeps different seeds on ranks.
         torch.manual_seed(self.rank)
         # TODO: add test before/after enabling distribute region
-        device_mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        device_type = torch.device(device).type
+        device_mesh = DeviceMesh(device_type, torch.arange(self.world_size))
         size = [4, 4]
 
         dtensor = distribute_tensor(
@@ -540,9 +568,9 @@ class DistTensorRandomOpTest(DTensorTestBase):
         compute_rankwise_if_local_tensor(local_tensor, self.rank)
 
     @with_comms
-    @skip_unless_torch_gpu
-    def test_deterministic_rand_1d(self):
-        device_mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+    def test_deterministic_rand_1d(self, device):
+        device_type = torch.device(device).type
+        device_mesh = DeviceMesh(device_type, torch.arange(self.world_size))
         size = [4, 4 * self.world_size]
 
         for fn in [
@@ -592,9 +620,9 @@ class DistTensorRandomOpTest(DTensorTestBase):
             compute_rankwise_if_local_tensor(local_tensor, self.rank)
 
     @with_comms
-    @skip_unless_torch_gpu
-    def test_deterministic_multinomial_1d(self):
-        device_mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+    def test_deterministic_multinomial_1d(self, device):
+        device_type = torch.device(device).type
+        device_mesh = DeviceMesh(device_type, torch.arange(self.world_size))
         probs = torch.ones(self.world_size, 64, device=self.device_type)
 
         @maybe_run_for_local_tensor
@@ -622,9 +650,9 @@ class DistTensorRandomOpTest(DTensorTestBase):
 
     @with_comms
     @skip_if_lt_x_gpu(4)
-    def test_deterministic_uniform_2d(self):
+    def test_deterministic_uniform_2d(self, device):
         mesh = torch.arange(self.world_size).reshape(2, 2)
-        device_mesh = DeviceMesh(self.device_type, mesh)
+        device_mesh = DeviceMesh(torch.device(device).type, mesh)
         dtensor = distribute_tensor(
             torch.empty(
                 *[self.world_size for _ in mesh.size()], device=self.device_type
@@ -743,7 +771,28 @@ class DistTensorRandomOpTest(DTensorTestBase):
 
             blockwise_iter_if_localtensor(local_tensor, local_shard_offset)
 
-    def test_philox_state_seed_roundtrip(self):
+    def test_run_dtensor_rng_op_on_accelerator(self, device):
+        """run_dtensor_rng_op runs on the accelerator and advances the offset."""
+        device_type = torch.device(device).type
+        from torch._prims.rng_prims import run_dtensor_rng_op
+        from torch.distributed.tensor._random import _PhiloxState
+
+        device_mod = torch.get_device_module(device_type)
+        device_mod.manual_seed(0)
+        x = torch.empty(8, device=device_type)
+        offset_before = _PhiloxState(device_mod.get_rng_state()).offset.clone()
+
+        out = run_dtensor_rng_op(0, 4, torch.ops.aten.rand_like.default, x)
+
+        offset_after = _PhiloxState(device_mod.get_rng_state()).offset
+        self.assertEqual(out.device.type, device_type)
+        self.assertEqual(offset_after, offset_before + 4)
+
+
+class TestPhiloxState(TestCase):
+    hw_classification = HardwareClassification.CPU
+
+    def test_philox_state_seed_roundtrip(self, device):
         """
         Test that _PhiloxState seed can be read and re-set without error.
 
@@ -756,14 +805,18 @@ class DistTensorRandomOpTest(DTensorTestBase):
         """
         from torch.distributed.tensor._random import _PhiloxState
 
-        state = torch.zeros(16, dtype=torch.uint8, device="cpu")
+        state = torch.zeros(16, dtype=torch.uint8, device=device)
         philox = _PhiloxState(state)
         # Create a seed with the sign bit set (valid uint64, negative as int64)
         test_seed = torch.tensor([2**63 + 42], dtype=torch.uint64)
         philox.seed = test_seed
         philox.seed = philox.seed.clone()
 
-    def test_run_dtensor_rng_op_rejects_non_accelerator(self):
+
+class TestDTensorRandomCPU(TestCase):
+    hw_classification = HardwareClassification.CPU
+
+    def test_run_dtensor_rng_op_rejects_non_accelerator(self, device):
         """run_dtensor_rng_op only supports the current accelerator device."""
         from torch._prims.rng_prims import run_dtensor_rng_op
 
@@ -771,28 +824,13 @@ class DistTensorRandomOpTest(DTensorTestBase):
             RuntimeError, "run_dtensor_rng_op only supports the current accelerator"
         ):
             run_dtensor_rng_op(
-                0, 4, torch.ops.aten.rand_like.default, torch.empty(8, device="cpu")
+                0, 4, torch.ops.aten.rand_like.default, torch.empty(8, device=device)
             )
-
-    @skip_unless_torch_gpu
-    def test_run_dtensor_rng_op_on_accelerator(self):
-        """run_dtensor_rng_op runs on the accelerator and advances the offset."""
-        from torch._prims.rng_prims import run_dtensor_rng_op
-        from torch.distributed.tensor._random import _PhiloxState
-
-        device_mod = torch.get_device_module(self.device_type)
-        device_mod.manual_seed(0)
-        x = torch.empty(8, device=self.device_type)
-        offset_before = _PhiloxState(device_mod.get_rng_state()).offset.clone()
-
-        out = run_dtensor_rng_op(0, 4, torch.ops.aten.rand_like.default, x)
-
-        offset_after = _PhiloxState(device_mod.get_rng_state()).offset
-        self.assertEqual(out.device.type, self.device_type)
-        self.assertEqual(offset_after, offset_before + 4)
 
 
 class DistTensorRandomOpCompileTest(DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def _run_with_seed(self, fn, create_input, num_runs):
         """Run fn num_runs times after resetting RNG, returning results and states."""
         device_mod = torch.get_device_module(self.device_type)
@@ -898,9 +936,8 @@ class DistTensorRandomOpCompileTest(DTensorTestBase):
         )
 
     @with_comms
-    @skip_unless_torch_gpu
-    def test_compile_native_dropout(self):
-        device_mesh = self.build_device_mesh()
+    def test_compile_native_dropout(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
 
         def fn(x):
             return torch.nn.functional.dropout(x, p=0.5, training=True)
@@ -909,9 +946,8 @@ class DistTensorRandomOpCompileTest(DTensorTestBase):
             self._test_compile_random_op(fn, device_mesh, placements=placements)
 
     @with_comms
-    @skip_unless_torch_gpu
-    def test_compile_normal_(self):
-        device_mesh = self.build_device_mesh()
+    def test_compile_normal_(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
 
         def fn(x):
             return x.normal_()
@@ -920,9 +956,8 @@ class DistTensorRandomOpCompileTest(DTensorTestBase):
             self._test_compile_random_op(fn, device_mesh, placements=placements)
 
     @with_comms
-    @skip_unless_torch_gpu
-    def test_compile_rand_like(self):
-        device_mesh = self.build_device_mesh()
+    def test_compile_rand_like(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
 
         def fn(x):
             return torch.rand_like(x)
@@ -931,9 +966,8 @@ class DistTensorRandomOpCompileTest(DTensorTestBase):
             self._test_compile_random_op(fn, device_mesh, placements=placements)
 
     @with_comms
-    @skip_unless_torch_gpu
-    def test_compile_randn_like(self):
-        device_mesh = self.build_device_mesh()
+    def test_compile_randn_like(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
 
         def fn(x):
             return torch.randn_like(x)
@@ -942,9 +976,8 @@ class DistTensorRandomOpCompileTest(DTensorTestBase):
             self._test_compile_random_op(fn, device_mesh, placements=placements)
 
     @with_comms
-    @skip_unless_torch_gpu
-    def test_compile_randint_like(self):
-        device_mesh = self.build_device_mesh()
+    def test_compile_randint_like(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
 
         def fn(x):
             return torch.randint_like(x, 0, 10)
@@ -953,9 +986,8 @@ class DistTensorRandomOpCompileTest(DTensorTestBase):
             self._test_compile_random_op(fn, device_mesh, placements=placements)
 
     @with_comms
-    @skip_unless_torch_gpu
-    def test_compile_uniform_(self):
-        device_mesh = self.build_device_mesh()
+    def test_compile_uniform_(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
 
         def fn(x):
             return x.uniform_(0.0, 1.0)
@@ -964,13 +996,12 @@ class DistTensorRandomOpCompileTest(DTensorTestBase):
             self._test_compile_random_op(fn, device_mesh, placements=placements)
 
     @with_comms
-    @skip_unless_torch_gpu
-    def test_compile_dropout_under_checkpoint(self):
+    def test_compile_dropout_under_checkpoint(self, device):
         # The backward needs the forward's dropout mask. Rerunning the DTensor
         # random op there would draw again from wherever the generator is by
         # then, so the result is saved instead. A replicated result must also
         # agree across ranks, whatever else each rank has drawn.
-        device_mesh = self.build_device_mesh()
+        device_mesh = _build_mesh(device, self.world_size)
         p = 0.5
 
         def dropout(y):
@@ -994,8 +1025,8 @@ class DistTensorRandomOpCompileTest(DTensorTestBase):
 
                 torch._dynamo.reset()
                 torch.manual_seed(0)
-                x_full = torch.randn(16, 16, device=self.device_type)
-                w_full = torch.randn(16, 16, device=self.device_type)
+                x_full = torch.randn(16, 16, device=device_mesh.device_type)
+                w_full = torch.randn(16, 16, device=device_mesh.device_type)
                 x = distribute_tensor(x_full, device_mesh, [placement])
                 w = distribute_tensor(w_full, device_mesh, [Replicate()])
                 x.requires_grad_()
@@ -1034,9 +1065,8 @@ class DistTensorRandomOpCompileTest(DTensorTestBase):
             compiled(x, w)
 
     @with_comms
-    @skip_unless_torch_gpu
-    def test_compile_bernoulli(self):
-        device_mesh = self.build_device_mesh()
+    def test_compile_bernoulli(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
 
         def fn(x):
             return torch.bernoulli(x)
@@ -1055,9 +1085,8 @@ class DistTensorRandomOpCompileTest(DTensorTestBase):
             )
 
     @with_comms
-    @skip_unless_torch_gpu
-    def test_compile_bernoulli_float(self):
-        device_mesh = self.build_device_mesh()
+    def test_compile_bernoulli_float(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
 
         def fn(x):
             return x.bernoulli_(0.5)
@@ -1066,9 +1095,8 @@ class DistTensorRandomOpCompileTest(DTensorTestBase):
             self._test_compile_random_op(fn, device_mesh, placements=placements)
 
     @with_comms
-    @skip_unless_torch_gpu
-    def test_compile_multiple_random_ops(self):
-        device_mesh = self.build_device_mesh()
+    def test_compile_multiple_random_ops(self, device):
+        device_mesh = _build_mesh(device, self.world_size)
 
         def fn(x):
             x = x.uniform_(0, 1)
@@ -1080,16 +1108,19 @@ class DistTensorRandomOpCompileTest(DTensorTestBase):
 
 
 class DistTensorRandomOpsTest3D(DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self):
         return 8
 
     @skip_if_lt_x_gpu(8)
     @with_comms
-    def test_hsdp_tp_model_meta_init(self):
+    def test_hsdp_tp_model_meta_init(self, device):
         # initialize the 3-d device mesh
+        device_type = torch.device(device).type
         global_mesh = init_device_mesh(
-            self.device_type,
+            device_type,
             mesh_shape=(self.world_size // 4, 2, 2),
             mesh_dim_names=("dp_replicate", "dp_shard", "tp"),
         )
@@ -1109,7 +1140,7 @@ class DistTensorRandomOpsTest3D(DTensorTestBase):
 
         # actual initialization
         device = torch.device(
-            self.device_type, torch.get_device_module(self.device_type).current_device()
+            device_type, torch.get_device_module(device_type).current_device()
         )
         model.to_empty(device=device)
         model.reset_parameters()
@@ -1173,7 +1204,6 @@ DistTensorRandomOpTestWithLocalTensor = create_local_tensor_test_class(
         # cross-pp-stage seeding is not simulated in local tensor mode
         "test_pipeline_parallel_manual_seed",
         # LocalTensorMode has no rule for the run_dtensor_rng_op HigherOrderOperator
-        "test_run_dtensor_rng_op_rejects_non_accelerator",
         "test_run_dtensor_rng_op_on_accelerator",
     ],
 )
@@ -1181,6 +1211,32 @@ DistTensorRandomOpTestWithLocalTensor = create_local_tensor_test_class(
 DistTensorRandomOpsTest3DWithLocalTensor = create_local_tensor_test_class(
     DistTensorRandomOpsTest3D,
 )
+
+instantiate_device_type_tests(DistTensorRandomInitTest, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    DistTensorRandomInitTestWithLocalTensor, globals(), allow_xpu=True
+)
+instantiate_device_type_tests(
+    DistTensorRandomOpTest, globals(), except_for=["cpu"], allow_xpu=True
+)
+instantiate_device_type_tests(
+    DistTensorRandomOpTestWithLocalTensor, globals(), except_for=["cpu"], allow_xpu=True
+)
+instantiate_device_type_tests(
+    DistTensorRandomOpCompileTest, globals(), except_for=["cpu"], allow_xpu=True
+)
+instantiate_device_type_tests(
+    DistTensorRandomOpsTest3D, globals(), except_for=["cpu"], allow_xpu=True
+)
+instantiate_device_type_tests(
+    DistTensorRandomOpsTest3DWithLocalTensor,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
+instantiate_device_type_tests(TestPhiloxState, globals(), only_for=["cpu"])
+instantiate_device_type_tests(TestDTensorRandomCPU, globals(), only_for=["cpu"])
+
 
 if __name__ == "__main__":
     run_tests()
