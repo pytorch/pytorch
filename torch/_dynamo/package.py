@@ -343,7 +343,7 @@ class _DynamoCodeCacheEntry:
 @dataclasses.dataclass(frozen=True)
 class SystemInfo:
     """
-    System information including Python, PyTorch, and GPU details.
+    System information including Python, PyTorch, and accelerator details.
     This information is used to ensure compiled artifacts can only be loaded
     with compatible system configurations.
     """
@@ -360,37 +360,39 @@ class SystemInfo:
     # written before they were recorded, where the GPU name is compared instead.
     gpu_arch: int | str | None = None
     gpu_sm_count: int | None = None
-    CHECK_GPUS = ("cuda", "xpu")
 
     @classmethod
     def current(cls) -> "SystemInfo":
         """Create a SystemInfo instance with current system information."""
+        # Record the name and toolkit version of the current accelerator, if
+        # one is available. The accelerator is resolved through
+        # torch.accelerator so out-of-tree backends are covered as well.
         from torch.utils._triton import get_triton_version
 
         from .device_interface import get_interface_for_device
 
         gpu_name, toolkit_version = None, None
         gpu_arch, gpu_sm_count = None, None
-        for device_type in cls.CHECK_GPUS:
-            device_module = getattr(torch, device_type)
-            if not device_module.is_available():
-                continue
-            try:
-                gpu_name = device_module.get_device_name()
-                toolkit_version = getattr(torch.version, device_type)
-                if device_type == "cuda":
-                    interface = get_interface_for_device(device_type)
-                    gpu_arch, gpu_sm_count = (
-                        interface.get_compute_capability(),
-                        interface.get_multi_processor_count(),
+        accelerator = torch.accelerator.current_accelerator(check_available=True)
+        if accelerator is not None:
+            device_type = accelerator.type
+            device_module = getattr(torch, device_type, None)
+            if device_module is not None:
+                try:
+                    gpu_name = device_module.get_device_name()
+                    toolkit_version = getattr(torch.version, device_type, None)
+                    if device_type == "cuda":
+                        interface = get_interface_for_device(device_type)
+                        gpu_arch, gpu_sm_count = (
+                            interface.get_compute_capability(),
+                            interface.get_multi_processor_count(),
+                        )
+                except Exception:
+                    logger.debug(
+                        "Could not read the %s device's info for SystemInfo",
+                        device_type,
+                        exc_info=True,
                     )
-                break
-            except Exception:
-                logger.debug(
-                    "Could not read the %s device's info for SystemInfo",
-                    device_type,
-                    exc_info=True,
-                )
 
         return cls(
             python_version=platform.python_version(),
@@ -425,13 +427,22 @@ class SystemInfo:
             raise RuntimeError(
                 f"Compile package was created with a different PyTorch version: {self.torch_version}"
             )
-        if device_type in self.CHECK_GPUS:
+        # The hardware checks apply to any accelerator the artifact was
+        # compiled for. Device types without a corresponding
+        # ``torch.<device_type>`` module (e.g. "meta") keep the old skip
+        # behavior.
+        device_module = getattr(torch, device_type, None)
+        if (
+            device_type != "cpu"
+            and device_module is not None
+            and hasattr(device_module, "is_available")
+        ):
             self._check_accelerator(current, device_type)
 
     def _check_accelerator(self, current: "SystemInfo", device_type: str) -> None:
         """
-        The part of check_compatibility for a package recorded on one of
-        CHECK_GPUS: the device must be available, and the toolkit, Triton and
+        The part of check_compatibility for a package recorded on an
+        accelerator: the device must be available, and the toolkit, Triton and
         GPU must match.
         """
         if not getattr(torch, device_type).is_available():
@@ -465,7 +476,6 @@ class SystemInfo:
                 f"cached={self.gpu_name}, current={current.gpu_name}"
             )
 
-
 def _bytecode_version(python_version: str) -> str:
     """Code objects change between minor releases, and between pre-releases."""
     parts = python_version.split(".")
@@ -476,15 +486,12 @@ def _bytecode_version(python_version: str) -> str:
 
 def _collapse_device_types(device_types: frozenset[str]) -> str:
     """The single device type a package or an AOT artifact records: an
-    accelerator wins over cpu, and naming no device reads as cpu. Among several
-    accelerators one in `SystemInfo.CHECK_GPUS` wins, since any other name skips
-    the load check; the rest tie alphabetically. One string cannot say that a
-    graph needs two accelerators: it records the preferred one, and the load
-    check is for that one.
+    accelerator wins over cpu, and naming no device reads as cpu. Several
+    accelerators tie alphabetically: the load check runs for every accelerator,
+    so none needs to be preferred. One string cannot say that a graph needs two
+    accelerators: it records the preferred one, and the load check is for that
+    one.
     """
-    for device_type in SystemInfo.CHECK_GPUS:
-        if device_type in device_types:
-            return device_type
     return next((d for d in sorted(device_types) if d != "cpu"), "cpu")
 
 
