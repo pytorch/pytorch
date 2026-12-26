@@ -902,6 +902,35 @@ as an alternative to specifying `init_method`.) There are 3 choices for
 Key-Value Stores: {class}`~torch.distributed.TCPStore`,
 {class}`~torch.distributed.FileStore`, and {class}`~torch.distributed.HashStore`.
 
+For worker coordination, TCPStore can issue renewable leases. Call
+`acquire_lease(name, request_id, ttl)` with a unique request ID to get a fencing
+token, or `None` when the lease is held by another request. Retrying the same
+request ID while the lease is live returns its token without extending it.
+Use `renew_lease(name, token, ttl)` to extend the lease and
+`release_lease(name, token)` to give it up. Both return `False` for stale tokens.
+
+The server measures expiry with its monotonic clock. If a worker can update a
+resource after losing its lease, the resource must reject stale fencing tokens
+before applying writes. Tokens increase within one TCPStore server lifetime.
+A server restart clears leases and resets token generation.
+
+For values stored in TCPStore, `fenced_set(name, token, key, value)` checks the
+lease and writes the value in one server operation. All participants must use
+fenced writes for keys protected by a lease. Ordinary Store writes do not
+check leases.
+
+```python
+from datetime import timedelta
+from uuid import uuid4
+
+token = store.acquire_lease("checkpoint-publisher", str(uuid4()), timedelta(seconds=30))
+if token is not None:
+    try:
+        published = store.fenced_set("checkpoint-publisher", token, "latest", b"step-42")
+    finally:
+        store.release_lease("checkpoint-publisher", token)
+```
+
 ```{eval-rst}
 .. autoclass:: Store
     :members:

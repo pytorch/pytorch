@@ -2589,6 +2589,45 @@ Example::
           "port",
           &::c10d::TCPStore::getPort,
           R"(Gets the port number on which the store listens for requests.)")
+      .def(
+          "acquire_lease",
+          &::c10d::TCPStore::acquireLease,
+          py::arg("name"),
+          py::arg("request_id"),
+          py::arg("ttl"),
+          py::call_guard<py::gil_scoped_release>(),
+          "Acquire a lease and return its fencing token, or None if held.")
+      .def(
+          "renew_lease",
+          &::c10d::TCPStore::renewLease,
+          py::arg("name"),
+          py::arg("token"),
+          py::arg("ttl"),
+          py::call_guard<py::gil_scoped_release>(),
+          "Extend an unexpired lease with the matching fencing token.")
+      .def(
+          "release_lease",
+          &::c10d::TCPStore::releaseLease,
+          py::arg("name"),
+          py::arg("token"),
+          py::call_guard<py::gil_scoped_release>(),
+          "Release an unexpired lease with the matching fencing token.")
+      .def(
+          "fenced_set",
+          [](::c10d::TCPStore& store,
+             const std::string& name,
+             uint64_t token,
+             const std::string& key,
+             const std::string& value) {
+            const auto bytes = std::vector<uint8_t>(value.begin(), value.end());
+            return store.fencedSet(name, token, key, bytes);
+          },
+          py::arg("name"),
+          py::arg("token"),
+          py::arg("key"),
+          py::arg("value"),
+          py::call_guard<py::gil_scoped_release>(),
+          "Set a key only while the lease still holds the given token.")
       .def_property_readonly(
           "libuvBackend",
           &::c10d::TCPStore::isLibUvBackend,

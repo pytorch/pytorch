@@ -410,6 +410,25 @@ class TCPStoreTest(TestCase, StoreTestBase):
     def _create_store_with_ws(self, addr, world_size):
         return create_tcp_store(addr, world_size, wait_for_workers=False)
 
+    def test_fenced_leases(self):
+        store = self._create_store()
+        client = dist.TCPStore(store.host, store.port, wait_for_workers=False)
+        ttl = timedelta(seconds=5)
+        token = store.acquire_lease("leader", "worker-1", ttl)
+        assert token is not None
+        self.assertEqual(store.acquire_lease("leader", "worker-1", ttl), token)
+        self.assertIsNone(client.acquire_lease("leader", "worker-2", ttl))
+        self.assertTrue(store.release_lease("leader", token))
+        next_token = client.acquire_lease("leader", "worker-2", ttl)
+        assert next_token is not None
+        self.assertGreater(next_token, token)
+        self.assertFalse(store.renew_lease("leader", token, ttl))
+        self.assertFalse(store.release_lease("leader", token))
+        self.assertTrue(client.fenced_set("leader", next_token, "result", b"new"))
+        self.assertFalse(store.fenced_set("leader", token, "result", b"stale"))
+        self.assertEqual(store.get("result"), b"new")
+        self.assertTrue(client.release_lease("leader", next_token))
+
     def test_address_already_in_use(self):
         addr = DEFAULT_HOSTNAME
         port = common.find_free_port()
