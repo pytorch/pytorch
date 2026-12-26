@@ -814,8 +814,37 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
 
         temp_dict_vt = DictBuiltinVariable.call_custom_dict(tx, dict, *args, **kwargs)
         tx.output.side_effects.mutation(self)
-        self.items.update(temp_dict_vt.items)  # type: ignore[attr-defined]
+        self._merge_dict(tx, cast(ConstDictVariable, temp_dict_vt))
         return ConstantVariable.create(None)
+
+    def _merge_dict(
+        self, tx: "InstructionTranslatorBase", other: "ConstDictVariable"
+    ) -> None:
+        if (
+            tx.output.frozendict_members
+            and (self.source or type(self) is not ConstDictVariable)
+            and FrozenDictVariable.has_member(tx, (key.vt for key in other.items))
+        ):
+            # Only overlapping keys can keep an old identity. Check for overlap
+            # only with builtin keys to avoid invoking user equality twice.
+            if (
+                type(self) is not ConstDictVariable
+                or self.items
+                and (
+                    not all(
+                        isinstance(k.vt, ConstantVariable)
+                        and istype(k.vt.value, (str, int))
+                        for items in (self.items, other.items)
+                        for k in items
+                    )
+                    or not self.items.keys().isdisjoint(other.items)
+                )
+            ):
+                FrozenDictVariable.unsupported("dict merge from frozen keys")
+            self.install_dict_keys_match_guard(
+                recompile_hint="An equal destination key would retain its identity on merge."
+            )
+        self.items.update(other.items)
 
     # NB - Both key and value are LazyVariableTrackers in the beginning. So,
     # we have to insert guards when a dict method is accessed. For this to be
@@ -1100,20 +1129,25 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 )
             )
         check_positional(tx, "update", len(args), 0, 1)
+        if args and isinstance(args[0], (DictItemsVariable, MappingProxyVariable)):
+            # Treat views of a frozen mapping like the mapping itself.
+            owner = args[0].dv_dict
+            while isinstance(owner, MappingProxyVariable):
+                owner = owner.dv_dict
+            if torch._has_frozendict and isinstance(owner, FrozenDictVariable):
+                FrozenDictVariable.unsupported("dict merge from frozen keys")
         if torch._has_frozendict and args and isinstance(args[0], FrozenDictVariable):
             FrozenDictVariable.unsupported("dict.update")
         if args or kwargs:
             tx.output.side_effects.mutation(self)
         if args:
             other = args[0]
-            # An equal destination key can survive the update without a runtime
-            # source, even when the frozen keys passed through a plain dict.
-            members = tx.output.frozendict_members if self.source else None
+            # Only plain dicts replay an empty destination with runtime keys.
+            # For instance dictionaries a key becomes a fixed attribute name.
+            members = tx.output.frozendict_members
+            if type(self) is ConstDictVariable and (not self.source or not self.items):
+                members = None
             if isinstance(other, ConstDictVariable):
-                if members and any(
-                    (k.vt.source or k.vt) in members for k in other.items
-                ):
-                    FrozenDictVariable.unsupported("dict.update from frozen keys")
                 # NB - Guard on all the keys of the other dict to ensure
                 # correctness.
                 other_name = (
@@ -1130,7 +1164,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                         "failure."
                     ),
                 )
-                self.items.update(other.items)
+                self._merge_dict(tx, other)
             elif isinstance(
                 other,
                 (variables.UserDefinedObjectVariable, MappingProxyVariable),
@@ -1138,7 +1172,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 keys = other.call_method(tx, "keys", [], {})
                 for key in unpack_iterable(tx, keys):
                     if members and (key.source or key) in members:
-                        FrozenDictVariable.unsupported("dict.update from frozen keys")
+                        FrozenDictVariable.unsupported("dict merge from frozen keys")
                     self.items[HashableTracker(key)] = generic_getitem(tx, other, key)
             else:
                 for idx, item in enumerate(unpack_iterable(tx, other)):
@@ -1154,7 +1188,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                         )
                     key, value = pair
                     if members and (key.source or key) in members:
-                        FrozenDictVariable.unsupported("dict.update from frozen keys")
+                        FrozenDictVariable.unsupported("dict merge from frozen keys")
                     self.items[HashableTracker(key)] = value
         for k, v in kwargs.items():
             self.items[HashableTracker(VariableTracker.build(tx, k))] = v
@@ -1726,6 +1760,10 @@ if torch._has_frozendict:
 
         _cpython_type = torch._frozendict
 
+        keys_iterator_cls = DictKeysIterator
+        values_iterator_cls = DictValuesIterator
+        items_iterator_cls = DictItemsIterator
+
         def __init__(
             self,
             tx: "InstructionTranslatorBase",
@@ -2036,7 +2074,7 @@ if torch._has_frozendict:
             return ConstantVariable.create(self._lookup(item) is not None)
 
         def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-            return DictKeysIterator.create(self.items)
+            return self.keys_iterator_cls.create(self.items)
 
         def get(
             self,
@@ -2055,9 +2093,9 @@ if torch._has_frozendict:
             "__getitem__": Method.from_slot(mp_subscript_impl),
             "copy": Method(lambda self, *_: self),
             "get": Method(get),
-            "keys": Method(lambda self, *_: self.unsupported("keys")),
-            "values": Method(lambda self, *_: self.unsupported("values")),
-            "items": Method(lambda self, *_: self.unsupported("items")),
+            "keys": Method(lambda self, *_: DictKeysVariable.create(self)),
+            "values": Method(lambda self, *_: DictValuesVariable.create(self)),
+            "items": Method(lambda self, *_: DictItemsVariable.create(self)),
             "__reversed__": Method(lambda self, *_: self.unsupported("__reversed__")),
         }
 
@@ -2251,18 +2289,25 @@ class BaseDictViewVariable(VariableTracker):
 
     kv: str | None = None
 
-    def __init__(self, dv_dict: ConstDictVariable, **kwargs: Any) -> None:
+    def __init__(
+        self, dv_dict: "ConstDictVariable | FrozenDictVariable", **kwargs: Any
+    ) -> None:
         super().__init__(**kwargs)
         if self.kv not in ("keys", "values", "items"):
             raise AssertionError(
                 f"Expected kv to be 'keys', 'values', or 'items', got {self.kv!r}"
             )
-        if not isinstance(dv_dict, ConstDictVariable):
-            raise AssertionError(f"Expected ConstDictVariable, got {type(dv_dict)}")
+        if not (
+            isinstance(dv_dict, ConstDictVariable)
+            or (torch._has_frozendict and isinstance(dv_dict, FrozenDictVariable))
+        ):
+            raise AssertionError(f"Expected dictionary, got {type(dv_dict)}")
         self.dv_dict = dv_dict
 
     @classmethod
-    def create(cls, dv_dict: ConstDictVariable) -> "BaseDictViewVariable":
+    def create(
+        cls, dv_dict: "ConstDictVariable | FrozenDictVariable"
+    ) -> "BaseDictViewVariable":
         return cls(dv_dict)
 
     @property
@@ -2299,6 +2344,9 @@ class BaseDictViewVariable(VariableTracker):
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5741-L5765
+        if torch._has_frozendict and isinstance(self.dv_dict, FrozenDictVariable):
+            # Integer formatting depends on the current decimal digit limit.
+            FrozenDictVariable.unsupported("frozendict view repr")
         with repr_guard(self) as recursive:
             if recursive:
                 return VariableTracker.build(tx, "...")
@@ -2317,7 +2365,11 @@ class BaseDictViewVariable(VariableTracker):
         raise NotImplementedError
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
+        if (
+            isinstance(self.dv_dict, ConstDictVariable)
+            and self.dv_dict.source
+            and not is_constant_source(self.dv_dict.source)
+        ):
             tx.output.guard_on_key_order.add(self.dv_dict.source)
         return self.view_iterator_cls().create(self.dv_dict.items)
 
@@ -2329,6 +2381,8 @@ class BaseDictViewVariable(VariableTracker):
     ) -> VariableTracker:
         # dict_keys/values/items __reversed__: reverse insertion order.
         # Not a C-level slot, so it lives in tp_methods rather than call_method.
+        if torch._has_frozendict and isinstance(self.dv_dict, FrozenDictVariable):
+            FrozenDictVariable.unsupported("reversed frozendict view")
         if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
             tx.output.guard_on_key_order.add(self.dv_dict.source)
         return variables.ListIteratorVariable(
@@ -2492,9 +2546,9 @@ class DictKeysVariable(DictViewSetSlots, BaseDictViewVariable):
     def sq_contains_impl(
         self, tx: "InstructionTranslatorBase", item: VariableTracker
     ) -> VariableTracker:
-        # dictkeys_contains hands dv_dict to PyDict_Contains, a struct lookup,
-        # so a dict subclass's __contains__ never runs -- call the base slot
-        # rather than dispatching on dv_dict's type.
+        if not isinstance(self.dv_dict, ConstDictVariable):
+            return self.dv_dict.sq_contains_impl(tx, item)
+        # dictkeys_contains calls PyDict_Contains, bypassing subclass overrides.
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L5998-L6005
         return ConstDictVariable.sq_contains_impl(self.dv_dict, tx, item)
 
@@ -2569,6 +2623,11 @@ class DictItemsVariable(DictViewSetSlots, BaseDictViewVariable):
         if not isinstance(item, variables.TupleVariable) or len(item.items) != 2:
             return ConstantVariable.create(False)
         key, val = item.items
+        if not isinstance(self.dv_dict, ConstDictVariable):
+            stored = self.dv_dict._lookup(key)
+            if stored is None:
+                return ConstantVariable.create(False)
+            return generic_richcompare_bool(tx, stored, val, "__eq__")
         key_ht = self.dv_dict._lookup_key(
             tx,
             key,

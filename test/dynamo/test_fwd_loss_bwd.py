@@ -165,6 +165,7 @@ class <lambda>(torch.nn.Module):
             OrderedDict,
             functools.partial(defaultdict, None),
             MappingProxyType,
+            *([torch._frozendict] if torch._has_frozendict else []),
         ],
     )
     def test_autograd_grad_dict_inputs(self, mapping_cls):
@@ -174,7 +175,14 @@ class <lambda>(torch.nn.Module):
         def fn(x):
             res = mod(x)
             loss = res.sum()
-            params = mapping_cls(OrderedDict(mod.named_parameters()))
+            # Use literal keys here. Dynamo cannot recover the identity of
+            # computed parameter names when constructing a frozendict.
+            if torch._has_frozendict and mapping_cls is torch._frozendict:
+                params = mapping_cls(
+                    OrderedDict([("weight", mod.weight), ("bias", mod.bias)])
+                )
+            else:
+                params = mapping_cls(OrderedDict(mod.named_parameters()))
             grads = torch.autograd.grad(loss, params)
             return loss.detach(), grads
 
@@ -368,6 +376,7 @@ class <lambda>(torch.nn.Module):
             OrderedDict,
             functools.partial(defaultdict, None),
             MappingProxyType,
+            *([torch._frozendict] if torch._has_frozendict else []),
         ],
     )
     def test_backward_dict_inputs(self, mapping_cls):
@@ -377,7 +386,12 @@ class <lambda>(torch.nn.Module):
         def fn(x):
             res = mod(x)
             loss = res.sum()
-            params = mapping_cls(OrderedDict(mod.named_parameters()))
+            if torch._has_frozendict and mapping_cls is torch._frozendict:
+                params = mapping_cls(
+                    OrderedDict([("weight", mod.weight), ("bias", mod.bias)])
+                )
+            else:
+                params = mapping_cls(OrderedDict(mod.named_parameters()))
             loss.backward(inputs=params)
             return loss.detach(), mod.weight.grad.clone(), mod.bias.grad.clone()
 
