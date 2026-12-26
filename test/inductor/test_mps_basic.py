@@ -217,6 +217,19 @@ class MPSBasicTests(TestCase):
             ):
                 torch.compile(lambda a, b: a + b)(a, a)
 
+    def test_dynamic_negative_index_bounds_check(self):
+        # Wrapped indices print as a ternary under dynamic shapes; it must be
+        # parenthesized or the bounds check mis-parses (`c ? a : b >= size`)
+        def fn(x):
+            idx = torch.arange(x.shape[-1], device=x.device)
+            return x[..., idx - 1]
+
+        compiled = torch.compile(fn)
+        for n in (64, 65):
+            x = torch.randn(4, n, device="mps")
+            self.assertEqual(compiled(x), fn(x))
+        torch.mps.synchronize()
+
     def test_log(self):
         self.common(lambda x: x.log(), (torch.rand(1024),))
 

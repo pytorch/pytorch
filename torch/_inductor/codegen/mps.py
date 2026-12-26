@@ -219,7 +219,9 @@ class MetalExprPrinter(ExprPrinter_):
         c, p, q = (
             self.parenthesize(arg, PRECEDENCE["Atom"] - 0.5) for arg in expr.args
         )
-        return f"{c} ? {p} : {q}"
+        # Parenthesize: `?:` binds looser than comparisons, so a bare ternary breaks
+        # when embedded, e.g. in `check_bounds` (`{expr} >= {size}`)
+        return f"({c} ? {p} : {q})"
 
 
 class MetalOverrides(OpOverrides):
