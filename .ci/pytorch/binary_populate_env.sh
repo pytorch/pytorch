@@ -223,6 +223,12 @@ if [[ "$(uname)" != Darwin ]]; then
   if [[ "$(uname)" == Linux ]]; then
     # Defaults here for **binary** linux builds so they can be changed in one place
     export MAX_JOBS=${MAX_JOBS:-$(( ${NUM_CPUS} > ${MEMORY_LIMIT_MAX_JOBS} ? ${MEMORY_LIMIT_MAX_JOBS} : ${NUM_CPUS} ))}
+  elif [[ "${OS:-}" == "windows-arm64" ]]; then
+    # The GitHub-hosted arm64 runner (8 cores) runs nothing but this build, so
+    # keep one core for the runner agent rather than two. win-arm64-build-test.yml
+    # already builds with MAX_JOBS=8 on the same runner.
+    NUM_CPUS=$(( $(nproc) - 1 ))
+    export MAX_JOBS=$(( ${NUM_CPUS} > ${MEMORY_LIMIT_MAX_JOBS} ? ${MEMORY_LIMIT_MAX_JOBS} : ${NUM_CPUS} ))
   else
     # For other builds
     export MAX_JOBS=${NUM_CPUS}

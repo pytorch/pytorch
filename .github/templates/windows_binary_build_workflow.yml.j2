@@ -196,6 +196,10 @@ jobs:
         run: |
           "${PYTORCH_ROOT}/.ci/pytorch/binary_populate_env.sh"
       - name: Build PyTorch binary
+{%- if os == "windows-arm64" %}
+        {#- Same as the job: 360 min, the most a GitHub-hosted job can run. #}
+        timeout-minutes: !{{ common.timeout_minutes_windows_binary }}
+{%- endif %}
         shell: bash
         run: |
           "${PYTORCH_ROOT}/.ci/pytorch/binary_windows_build.sh"
@@ -203,6 +207,10 @@ jobs:
       # upload matrices below download.
   {%- for config in lane['configs'] %}
       - uses: !{{ common.upload_artifact_action }}
+{%- if os == "windows-arm64" %}
+        # Also after a failed build, to keep the wheels it finished.
+        if: ${{ !cancelled() }}
+{%- endif %}
         with:
           name: !{{ config['build_name'] }}
           retention-days: 14
