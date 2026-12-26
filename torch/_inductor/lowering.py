@@ -1238,7 +1238,7 @@ def _float8_e8m0fnu_to_dtype(x: TensorBox, dtype: torch.dtype) -> TensorBox:
 
 
 @register_lowering(torch._higher_order_ops._foreach_map, type_promotion_kind=None)
-def _foreach_map(subgraph, *args, **kwargs):
+def _foreach_map(subgraph, *args, _debug_assert_fused: bool = False):
     """
     This lowers an invocation of foreach_map
     The way this works is that an arbitrary N-arg func is provided by the user, looped over by the
@@ -1248,14 +1248,21 @@ def _foreach_map(subgraph, *args, **kwargs):
     The graph outputs represent the vertically fused sequence of ops, and then register_operation_list
     below registers the buffers as horizontally fuseable in the scheduler.
     """
-    from .subgraph_lowering import PointwiseSubgraphLowering
+    from .subgraph_lowering import PointwiseSubgraphLowering, SubgraphLoweringException
 
     inputs = args
 
     gm = subgraph.graph_module
     pw_subgraph = PointwiseSubgraphLowering(gm, root_graph_lowering=V.graph)
-    with V.set_graph_handler(pw_subgraph):  # type: ignore[arg-type]
-        pw_subgraph.run(*inputs)
+    try:
+        with V.set_graph_handler(pw_subgraph):  # type: ignore[arg-type]
+            pw_subgraph.run(*inputs)
+    except SubgraphLoweringException as e:
+        if _debug_assert_fused:
+            raise SubgraphLoweringException(
+                f"foreach_map with _debug_assert_fused=True failed during lowering: {e}"
+            ) from e
+        raise
 
     sub_outputs = pw_subgraph.graph_outputs
     # group outputs by device and register as foreach
@@ -1263,8 +1270,32 @@ def _foreach_map(subgraph, *args, **kwargs):
         raise AssertionError("expected: sub_outputs")
     groups = group_foreach_args(sub_outputs)
 
+    assert_multi_output = _debug_assert_fused and len(sub_outputs) > 1
+    asserted_ops: list[str] = []
+    assert_hint: str | None = None
+    if assert_multi_output and len(groups) > 1:
+        group_desc = ", ".join(
+            f"(device={dev}, use_foreach={uf}, count={len(grp)})"
+            for (dev, uf), grp in groups.items()
+        )
+        assert_hint = f"outputs split across multiple lowering groups [{group_desc}]"
+
     outputs = [None] * len(sub_outputs)
     for (device, use_foreach), group in groups.items():
+        has_foreach = V.graph.has_feature(device, BackendFeature.FOREACH)
+        can_foreach = has_foreach and use_foreach
+        if assert_multi_output and assert_hint is None:
+            if not has_foreach:
+                assert_hint = (
+                    f"backend for device {device} does not support horizontal "
+                    f"foreach fusion (BackendFeature.FOREACH)"
+                )
+            elif not use_foreach:
+                assert_hint = (
+                    f"dynamic shapes are not enabled for foreach fusion on device "
+                    f"{device} (config.combo_kernel_foreach_dynamic_shapes=False)"
+                )
+
         operation_list: list[str] = []
         for (
             output_ind,
@@ -1272,12 +1303,23 @@ def _foreach_map(subgraph, *args, **kwargs):
         ) in group:
             outputs[output_ind] = output
 
-            if V.graph.has_feature(device, BackendFeature.FOREACH) and use_foreach:
+            if can_foreach or assert_multi_output:
                 output.realize()
-                operation_list.append(output.get_operation_name())
+                buf_name = output.maybe_get_name()
+                buf = V.graph.try_get_buffer(buf_name) if buf_name is not None else None
+                defining_op = buf.get_defining_op() if buf is not None else None
+                if defining_op is not None:
+                    op_name = defining_op.get_operation_name()
+                    if can_foreach:
+                        operation_list.append(op_name)
+                    if assert_multi_output:
+                        asserted_ops.append(op_name)
 
         if operation_list:
             V.graph.register_operation_list(operation_list)
+
+    if asserted_ops:
+        V.graph.assert_fused_op_groups.append((asserted_ops, assert_hint))
 
     if not (all(x is not None for x in outputs)):
         raise AssertionError("expected: all(x is not None for x in outputs)")
