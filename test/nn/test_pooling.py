@@ -1403,8 +1403,7 @@ torch.{device_type}.synchronize()
         )
         self.assertEqual(y.size(), (1, 1, 3, 4))
 
-    @parametrize_test("ndim", [2, 5])
-    @parametrize_test("output_size", [1, 2])
+    @parametrize_test("ndim,output_size", [(0, 1), (1, 1), (2, 1), (5, 1), (5, (1, 1))])
     def test_adaptive_avg_pool2d_invalid_rank(self, device, ndim, output_size):
         x = torch.empty((3,) * ndim, device=device)
         with self.assertRaisesRegex(ValueError, "Expected 3D or 4D tensor"):
@@ -1439,8 +1438,12 @@ torch.{device_type}.synchronize()
         for mf in (torch.contiguous_format, torch.channels_last, "non_contiguous"):
             helper((2, 3, 6, 6), mf)
 
-        x = torch.randn(3, 6, 6, device=device)
-        self.assertEqual(nn.AdaptiveAvgPool2d(1)(x), x.mean((-2, -1), keepdim=True))
+        x = torch.arange(12, dtype=torch.float, device=device).reshape(2, 2, 3)
+        x.requires_grad_()
+        out = nn.AdaptiveAvgPool2d(1)(x)
+        self.assertEqual(out, x.new_tensor([[[2.5]], [[8.5]]]))
+        out.sum().backward()
+        self.assertEqual(x.grad, torch.full_like(x, 1 / 6))
 
     def test_adaptive_avg_pool2d_size_one_channel_stride(self, device):
         # (B, 1, H, W) is contiguous whatever the stride of the size-1 dim.
