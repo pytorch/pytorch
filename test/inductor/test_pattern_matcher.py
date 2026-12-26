@@ -698,6 +698,62 @@ class TestPatternMatcher(TestCase):
         # the addmm patterns don't declare alpha, so they must not match
         self.assertEqual(counters["inductor"]["pattern_matcher_count"], 0)
 
+    @inductor_config.patch(fx_graph_cache=False, emulate_precision_casts=True)
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_addmm_emulate_precision_casts(self, dtype):
+        # https://github.com/pytorch/pytorch/issues/211171
+        # Under emulate_precision_casts=True, mm + inp must not fuse into
+        # aten.addmm for fp16/bf16 so mm(a, b) + mm(c, d) preserves symmetric
+        # eager rounding on both CPU and GPU.
+        eps = 15.0 if dtype == torch.float16 else 120.0
+
+        def fn(a, b, c, d):
+            return torch.mm(a, b) + torch.mm(c, d)
+
+        num_addmm = 0
+
+        def count_addmm(graph):
+            nonlocal num_addmm
+            num_addmm += sum(n.target is aten.addmm.default for n in graph.nodes)
+
+        devices = ["cpu"]
+        if HAS_GPU and (dtype != torch.bfloat16 or PLATFORM_SUPPORTS_BF16):
+            devices.append(GPU_TYPE)
+
+        for device in devices:
+            a = torch.zeros((32, 32), dtype=dtype, device=device)
+            b = torch.zeros((32, 32), dtype=dtype, device=device)
+            c = torch.zeros((32, 32), dtype=dtype, device=device)
+            d = torch.zeros((32, 32), dtype=dtype, device=device)
+            a[:, 0], a[:, 1] = 32768.0, 1.0
+            b[0, :], b[1, :] = 1.0, eps
+            c[:, 0], c[:, 1] = 32768.0, 1.0
+            d[0, :], d[1, :] = -1.0, -eps
+
+            torch._dynamo.reset()
+            num_addmm = 0
+            compiled = torch.compile(
+                fn, options={"post_grad_custom_post_pass": count_addmm}
+            )
+            torch.testing.assert_close(compiled(a, b, c, d), fn(a, b, c, d))
+            torch.testing.assert_close(compiled(c, d, a, b), fn(c, d, a, b))
+            self.assertEqual(num_addmm, 0)
+
+        # float32 has no low-precision cast to emulate and still fuses.
+        a32, b32, c32 = (
+            torch.randn(16, 16, dtype=torch.float32, device=GPU_TYPE) for _ in range(3)
+        )
+        torch._dynamo.reset()
+        num_addmm = 0
+        compiled_f32 = torch.compile(
+            lambda x, y, z: x + torch.mm(y, z),
+            options={"post_grad_custom_post_pass": count_addmm},
+        )
+        torch.testing.assert_close(
+            compiled_f32(a32, b32, c32), a32 + torch.mm(b32, c32)
+        )
+        self.assertEqual(num_addmm, 1)
+
     def test_undeclared_non_default_kwarg_blocks_match(self):
         add, div = torch.ops.aten.add, torch.ops.aten.div
         undeclared = CallFunction(add, KeywordArg("x"), KeywordArg("y"))

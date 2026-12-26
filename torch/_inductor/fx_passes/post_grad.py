@@ -2968,6 +2968,15 @@ def is_valid_addmm_fusion(match):
     if inp_dtype != mat1.meta["val"].dtype or inp_dtype != mat2.meta["val"].dtype:
         return False
 
+    # Under emulate_precision_casts, eager aten.mm rounds its fp16/bf16 output
+    # before aten.add. Fusing mm + inp into aten.addmm keeps the product in
+    # fp32 accumulation inside addmm, skipping that intermediate cast.
+    if config.emulate_precision_casts and inp_dtype in (
+        torch.float16,
+        torch.bfloat16,
+    ):
+        return False
+
     return not should_prefer_unfused_addmm(match)
 
 
