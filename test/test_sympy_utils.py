@@ -1593,6 +1593,10 @@ class TestIdentity(TestCase):
         self.assertRaises(TypeError, int, tup_I)
         self.assertRaises(TypeError, float, tup_I)
 
+    def test_modular_indexing_folds_constant_identity(self):
+        self.assertEqual(ModularIndexing(Identity(-1, evaluate=False), 1, 2), 1)
+        self.assertEqual(ModularIndexing(Identity(-1, evaluate=False) + 3, 1, 2), 0)
+
 class TestTypedExpr(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
