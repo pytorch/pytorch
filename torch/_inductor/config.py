@@ -301,7 +301,9 @@ allow_buffer_reuse = lite_mode_default(False, True)
 # Enable pooled allocations for non-output tensors
 memory_planning = os.environ.get("TORCHINDUCTOR_MEMORY_PLANNING", "0") == "1"
 
-# Enable to allow using ftz variant of exponenet instruction in triton codegen.
+# Allow fast-math rewrites in Triton codegen: the ftz variant of exp, fast_tanhf
+# on HIP, and on gfx1250 dividing by a per-row divisor as a multiply by its
+# reciprocal.
 use_fast_math = os.environ.get("TORCHINDUCTOR_USE_FAST_MATH") == "1"
 
 # Use slower compare/select reductions for their ordered signed-zero tie behavior.
