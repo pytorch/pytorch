@@ -32,7 +32,7 @@
 set -euo pipefail
 
 UPSTREAM_URL="https://github.com/Dao-AILab/quack.git"
-PINNED_SHA="4709411169dcc3dc4e23f8f32f385eb4b6871d9d"
+PINNED_SHA="10ce505a7ecf68e46753009bd08dcf9bd6c059ee"
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd)
 DEST="$REPO_ROOT/torch/_vendor/quack"

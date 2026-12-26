@@ -9,17 +9,17 @@ index fb26fca..23f904b 100644
 @@ -1168,0 +1171 @@ class EpiMod:
 +                        swap_ab=swap_ab,
 diff --git a/quack/epilogue/ops.py b/quack/epilogue/ops.py
-index ea24697..75f2e18 100644
+index 221fdd3..41fe731 100644
 --- a/quack/epilogue/ops.py
 +++ b/quack/epilogue/ops.py
-@@ -2568 +2568 @@ class GroupedColStatsOut(EpiOp):
+@@ -2592 +2592 @@ class GroupedColStatsOut(EpiOp):
 -    def host_validate(self, value, *, m, n, tile_M, tile_N, batch, varlen_m, epi_args):
 +    def host_validate(self, value, *, m, n, tile_M, tile_N, batch, varlen_m, epi_args, **_):
-@@ -2972 +2972 @@ class ColVecSelect(EpiOp):
+@@ -2986 +2986 @@ class ColVecSelect(EpiOp):
 -    def host_validate(self, value, *, m, n, tile_M, tile_N, batch, varlen_m, epi_args):
 +    def host_validate(self, value, *, m, n, tile_M, tile_N, batch, varlen_m, epi_args, **_):
 diff --git a/quack/gemm_base.py b/quack/gemm_base.py
-index dbc9a17..cb87afc 100644
+index fa59a08..363a311 100644
 --- a/quack/gemm_base.py
 +++ b/quack/gemm_base.py
 @@ -174,0 +175,5 @@ class GemmBase:

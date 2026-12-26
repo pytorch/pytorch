@@ -10,8 +10,8 @@ torch._vendor.quack imports so this copy is independent of any ``quack``
 top-level package that may be installed via pip. Custom op namespaces are
 renamed from ``quack::`` to ``torch_vendor_quack::`` for the same reason.
 """
-__version__ = "0.6.4"
-__upstream_sha__ = "4709411169dcc3dc4e23f8f32f385eb4b6871d9d"
+__version__ = "0.6.5"
+__upstream_sha__ = "10ce505a7ecf68e46753009bd08dcf9bd6c059ee"
 
 # Two CuTeDSL workarounds, both must run before the first cute.compile call:
 #   - cutlass#3161: duplicate .text section flags break MCJIT in multi-process

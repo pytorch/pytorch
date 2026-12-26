@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import importlib.util
 import logging
 from typing import Any, cast, Literal, TYPE_CHECKING
 
@@ -46,7 +45,13 @@ from ...lowering import (
     register_lowering,
     view,
 )
-from ...utils import _IntLike, ceildiv, is_bf16x9_matmul, is_windows
+from ...utils import (
+    _IntLike,
+    ceildiv,
+    ensure_quack_cutedsl_available,
+    is_bf16x9_matmul,
+    is_windows,
+)
 from ..gemm_epilogue_utils import statically_known_equal, statically_known_shape_equal
 from .constraints import (
     aux_output_shape_error,
@@ -152,10 +157,7 @@ def check_quack_sm90_operands(gemm_arg: TensorBox, blockscaled: bool) -> None:
 
 def has_flex_gemm_quack() -> bool:
     """Whether the vendored QuACK backend can import its CuTeDSL dependencies."""
-    return (
-        importlib.util.find_spec("cutlass") is not None
-        and importlib.util.find_spec("tvm_ffi") is not None
-    )
+    return ensure_quack_cutedsl_available()
 
 
 # QuACK aux outputs, local reductions, and 2-D-only capture forms are
@@ -1110,7 +1112,8 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     if not has_flex_gemm_quack():
         raise NotImplementedError(
             "FlexGEMM QUACK backend requires CuTeDSL "
-            f"(install `nvidia-cutlass-dsl` and `apache-tvm-ffi`){triton_hint}."
+            "(install `nvidia-cutlass-dsl` providing `cutlass.experimental` "
+            f"and `apache-tvm-ffi`){triton_hint}."
         )
     check_quack_sm90_operands(gemm_args[mat1_index], blockscaled is not None)
     check_quack_fp32_operand(gemm_args[mat1_index])
