@@ -26,7 +26,7 @@ node {
 node {
   name: "output/output.1"
   op: "IO Node"
-  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[1]/98"
+  input: "OuterNNSquential/42"
   attr {
     key: "_output_shapes"
     value {
