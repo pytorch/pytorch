@@ -58,18 +58,20 @@ class _DistributedAutotuneInfo:
 
 
 def get_autotune_pg() -> dist.ProcessGroup | None:
-    if dist.is_available() and dist.is_initialized():
-        global _AUTOTUNE_PG
-        if _AUTOTUNE_PG is None:
-            autotune_pg = dist.distributed_c10d._new_group_with_tag(
-                pg_tag="pt2_distributed_autotune_pg"
-            )
-            if autotune_pg == dist.GroupMember.NON_GROUP_MEMBER:
-                raise AssertionError("Autotune process group must include all ranks")
-            _AUTOTUNE_PG = autotune_pg
-        return _AUTOTUNE_PG
+    global _AUTOTUNE_PG
+    if not (dist.is_available() and dist.is_initialized()):
+        _AUTOTUNE_PG = None
+        return None
 
-    return None
+    if _AUTOTUNE_PG is None or _AUTOTUNE_PG not in dist.distributed_c10d._world.pg_map:
+        _AUTOTUNE_PG = None
+        autotune_pg = dist.distributed_c10d._new_group_with_tag(
+            pg_tag="pt2_distributed_autotune_pg"
+        )
+        if autotune_pg == dist.GroupMember.NON_GROUP_MEMBER:
+            raise AssertionError("Autotune process group must include all ranks")
+        _AUTOTUNE_PG = autotune_pg
+    return _AUTOTUNE_PG
 
 
 def schedule(scheduler: torch._inductor.scheduler.Scheduler) -> None:
