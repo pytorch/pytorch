@@ -1876,15 +1876,16 @@ def _compile(
                     )
                     raise
 
-        log.debug(
-            "torchdynamo start compiling %s %s:%s, stack (elided %s frames):\n%s",
-            code.co_name,
-            code.co_filename,
-            code.co_firstlineno,
-            skip + 2,
-            # -2: omit current frame, omit contextlib decorator
-            "".join(CapturedTraceback.extract(skip=2 + skip).format()),
-        )
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug(
+                "torchdynamo start compiling %s %s:%s, stack (elided %s frames):\n%s",
+                code.co_name,
+                code.co_filename,
+                code.co_firstlineno,
+                skip + 2,
+                # -2: omit current frame, omit contextlib decorator
+                "".join(CapturedTraceback.extract(skip=2 + skip).format()),
+            )
         # -4: -2 as above, plus trace_structured frames
         #
         # NB: the frame looks like this:
