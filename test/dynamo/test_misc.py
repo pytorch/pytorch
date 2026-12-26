@@ -14207,6 +14207,20 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
 
         self.assertEqual(counter.frame_count, 1)
 
+    @torch.compiler.config.patch(unbacked_sources="L['x']")
+    def test_unbacked_sources_negative_scalar(self):
+        # A plain int marked unbacked is not a size, so negative values
+        # must not be ruled out.
+        counter = CompileCounter()
+
+        @torch.compile(backend=counter, fullgraph=True)
+        def fn(x):
+            return torch.ones(2) * x
+
+        self.assertEqual(fn(-3), torch.ones(2) * -3)
+        self.assertEqual(fn(2), torch.ones(2) * 2)
+        self.assertEqual(counter.frame_count, 1)
+
     @torch.compiler.config.patch(dynamic_sources="L['x']")
     def test_dynamic_sources_graph_break(self):
         counter = CompileCounter()
