@@ -1,4 +1,5 @@
 #include <ATen/DLConvertor.h>
+#include <ATen/DeviceAccelerator.h>
 #include <ATen/detail/PrivateUse1HooksInterface.h>
 #include <memory>
 #include <type_traits>
@@ -409,6 +410,15 @@ ScalarType toScalarType(const DLDataType& dtype) {
 
 namespace {
 
+Tensor toBlob(const Tensor& src) {
+  const auto device_type = src.device().type();
+  if (!at::accelerator::isAccelerator(device_type) ||
+      (device_type == kPrivateUse1 && !isPrivateUse1HooksRegistered())) {
+    return src;
+  }
+  return Tensor(globalContext().getAcceleratorHooksInterface(device_type).toBlob(src));
+}
+
 int64_t toStorageOffset(int64_t byte_offset, ScalarType stype) {
   if (byte_offset == 0) {
     return 0;
@@ -452,9 +462,10 @@ void fillVersion<DLManagedTensorVersioned>(
 // through const_data_ptr() (avoiding a copy-on-write materialization) and the
 // DLPACK_FLAG_BITMASK_READ_ONLY flag is set on the versioned struct.
 template <class T>
-T* toDLPackImpl(const Tensor& src, bool read_only) {
+T* toDLPackImpl(const Tensor& tensor, bool read_only) {
   auto atDLMTensor = std::make_unique<ATenDLMTensor<T>>();
-  atDLMTensor->handle = src;
+  atDLMTensor->handle = toBlob(tensor);
+  const Tensor& src = atDLMTensor->handle;
   atDLMTensor->tensor.manager_ctx = atDLMTensor.get();
   atDLMTensor->tensor.deleter = &deleter<T>;
   // DLTensor::data is a plain void*, so the read-only path const_casts away the
@@ -538,6 +549,10 @@ template at::Tensor fromDLPackImpl<DLManagedTensorVersioned>(DLManagedTensorVers
 } // namespace
 
 void toDLPackNonOwning(const Tensor& src, DLTensor* out, bool read_only) {
+  TORCH_CHECK_BUFFER(
+      toBlob(src).is_same(src),
+      "Non-owning DLPack export of a ", src.device().type(),
+      " tensor needs a converted copy; use an owning export instead");
   // Fill in the pre-allocated DLTensor struct with direct pointers
   // This is a non-owning conversion - the caller owns the tensor
   // and must keep it alive for the duration of DLTensor usage
