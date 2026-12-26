@@ -93,6 +93,11 @@ def _compare_save_plans(plan: SavePlan, other_plan: SavePlan) -> bool:
             if tensor_data.size != other_tensor_data.size:
                 return False
 
+            # Write item tensor_data dtype should be same. The cached global plan
+            # holds the checkpoint metadata, which records the dtype of each tensor.
+            if tensor_data.properties.dtype != other_tensor_data.properties.dtype:
+                return False
+
             # Write item tensor_data chunk should be present in both the write items, if it exists in either of them.
             chunk = tensor_data.chunk
             other_chunk = other_tensor_data.chunk
