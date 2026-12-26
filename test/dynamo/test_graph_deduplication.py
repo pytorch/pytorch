@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 import contextlib
+from enum import Enum
 
 import torch
 import torch.fx
@@ -7,7 +8,12 @@ from torch._dynamo.graph_deduplication import apply_graph_deduplication
 from torch._dynamo.graph_utils import _detect_cycles
 from torch._dynamo.output_graph import FakeRootModule
 from torch._dynamo.test_case import TestCase
-from torch._dynamo.testing import extract_graph, extract_graph_and_tracker, normalize_gm
+from torch._dynamo.testing import (
+    EagerAndRecordGraphs,
+    extract_graph,
+    extract_graph_and_tracker,
+    normalize_gm,
+)
 from torch.compiler import allow_in_graph
 from torch.testing._internal.common_utils import HardwareClassification
 from torch.utils._ordered_set import OrderedSet
@@ -15,6 +21,11 @@ from torch.utils._ordered_set import OrderedSet
 
 def graph_str(gm):
     return normalize_gm(gm.print_readable(print_output=False))
+
+
+class _Mode(Enum):
+    ADD = "add"
+    SUB = "sub"
 
 
 class GraphDededuplicationTests(TestCase):
@@ -46,6 +57,132 @@ class GraphDededuplicationTests(TestCase):
 
         _, _, fw_graphs = self.run_and_return_graphs(fn, x, y)
         return fw_graphs[0]
+
+    def assert_reuses_subgraph(self, gm):
+        subgraph_calls = [
+            node.args[1]
+            for node in gm.graph.nodes
+            if node.target is torch.ops.higher_order.invoke_subgraph
+        ]
+        self.assertEqual(len(subgraph_calls), 2)
+        self.assertEqual(subgraph_calls[0], subgraph_calls[1])
+
+    def test_deduplication_distinguishes_float_kwargs(self):
+        def fn(x, alphas):
+            return tuple(torch.add(x, 1, alpha=alpha) * 2 for alpha in alphas)
+
+        x = torch.tensor([3.0])
+        backend = EagerAndRecordGraphs()
+        compiled = torch.compile(fn, backend=backend, dynamic=False, fullgraph=True)
+        self.assertEqual(compiled(x, (1.0, 2.0)), fn(x, (1.0, 2.0)))
+
+        self.assertEqual(compiled(x, (1.0, 1.0)), fn(x, (1.0, 1.0)))
+        self.assert_reuses_subgraph(backend.graphs[-1])
+
+    def test_deduplication_preserves_ellipsis_slices(self):
+        def rotate_half(x, w):
+            q = x @ w
+            return torch.cat((-q[..., 2:], q[..., :2]), -1)
+
+        def fn(x, weights):
+            return tuple(rotate_half(x, w) for w in weights)
+
+        x = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+        weights = (torch.eye(4), 2 * torch.eye(4))
+        backend = EagerAndRecordGraphs()
+        compiled = torch.compile(fn, backend=backend, fullgraph=True)
+        self.assertEqual(compiled(x, weights), fn(x, weights))
+        self.assert_reuses_subgraph(backend.graphs[-1])
+
+    def test_deduplication_preserves_enum_arguments(self):
+        @allow_in_graph
+        def adjust(x, mode):
+            return x + (1 if mode is _Mode.ADD else -1)
+
+        def fn(x, modes):
+            return tuple(adjust(x, mode) * 2 for mode in modes)
+
+        x = torch.tensor([3.0])
+        backend = EagerAndRecordGraphs()
+        compiled = torch.compile(fn, backend=backend, fullgraph=True)
+        matching = (_Mode.ADD, _Mode.ADD)
+        self.assertEqual(compiled(x, matching), fn(x, matching))
+        self.assert_reuses_subgraph(backend.graphs[-1])
+        different = (_Mode.ADD, _Mode.SUB)
+        self.assertEqual(compiled(x, different), fn(x, different))
+
+    def test_deduplication_skips_unpicklable_arguments(self):
+        # Local enums cannot be pickled, and the exception type varies by Python version.
+        class LocalMode(Enum):
+            ADD = "add"
+            SUB = "sub"
+
+        @allow_in_graph
+        def adjust(x, mode):
+            return x + (1 if mode is LocalMode.ADD else -1)
+
+        def fn(x, modes):
+            return tuple(adjust(x, mode) * 2 for mode in modes)
+
+        x = torch.tensor([3.0])
+        modes = (LocalMode.ADD, LocalMode.SUB)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, modes), fn(x, modes))
+
+    def test_deduplication_distinguishes_call_targets(self):
+        def fn(x, ops):
+            return tuple(op(x, 1) * 2 for op in ops)
+
+        x = torch.tensor([3.0])
+        ops = (torch.add, torch.sub)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, ops), fn(x, ops)
+        )
+
+    def test_deduplication_distinguishes_dict_keys(self):
+        @allow_in_graph
+        def apply(x, kwargs):
+            return x + (1 if "add" in kwargs else -1)
+
+        def fn(x, keys):
+            return tuple(apply(x, {key: 1}) * 2 for key in keys)
+
+        x = torch.tensor([3.0])
+        keys = ("add", "sub")
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, keys), fn(x, keys)
+        )
+
+    def test_deduplication_distinguishes_slices(self):
+        def fn(x, slices):
+            return tuple(x[s].sin() for s in slices)
+
+        x = torch.tensor([2.0, 3.0, 4.0])
+        slices = (slice(0, 2), slice(1, 3))
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, slices),
+            fn(x, slices),
+        )
+
+    def test_deduplication_skips_unsupported_arguments(self):
+        @allow_in_graph
+        def call_op(x, op):
+            return op(x, 2)
+
+        def fn(x, ops):
+            return tuple(call_op(x, op) * 2 for op in ops)
+
+        x = torch.tensor([3.0])
+        ops = (torch.ops.aten.add.Tensor, torch.ops.aten.mul.Tensor)
+        backend = EagerAndRecordGraphs()
+        compiled = torch.compile(fn, backend=backend, fullgraph=True)
+        self.assertEqual(compiled(x, ops), fn(x, ops))
+        self.assertFalse(
+            any(
+                node.target is torch.ops.higher_order.invoke_subgraph
+                for node in backend.graphs[0].graph.nodes
+            )
+        )
 
     def test_single_subgraph(self):
         def inner_fn(x, y):
