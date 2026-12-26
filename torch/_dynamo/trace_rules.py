@@ -4116,10 +4116,18 @@ def check_verbose(
             LocalGeneratorObjectVariable,
         ),
     ):
-        try:
-            py_obj = obj.get_function()
-        except NotImplementedError:
+        # Rebuilding a nested function can realize unused defaults or closure
+        # cells, and the fresh function cannot match an identity-based rule.
+        # On Python 3.11 this also lets all list comprehensions use the
+        # <listcomp> inline rule, even in an otherwise skipped file.
+        func = obj.im_func if isinstance(obj, UserMethodVariable) else obj
+        if isinstance(func, NestedUserFunctionVariable):
             py_obj = None
+        else:
+            try:
+                py_obj = obj.get_function()
+            except NotImplementedError:
+                py_obj = None
         fi = FunctionInfo(py_obj, obj.get_name(), obj.get_filename(), obj.get_code())
     elif isinstance(obj, types.CodeType):
         fi = FunctionInfo(None, obj.co_name, obj.co_filename, obj)

@@ -4702,9 +4702,9 @@ class DictGuardTests(LoggingTestCase):
             self.assertIn(
                 "This guard was installed by internal Dynamo tracing. Please "
                 "see the user stack trace to find the traced user call "
-                "resulting in this guard installation. Dynamo materialized the "
-                "dictionary as a Python constant; a new key could otherwise be "
-                "omitted from the constant or reconstructed dictionary.",
+                "resulting in this guard installation. Dynamo materialized "
+                "this dictionary's keys to select the entries handled by "
+                "compiled code; a new key would be missed.",
                 failures[0],
             )
         else:
