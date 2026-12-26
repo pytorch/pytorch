@@ -390,19 +390,33 @@ def get_pad_cache() -> torch._inductor.codecache.LocalCache:
 
 
 def get_cached_should_pad(key: str) -> bool:
-    return get_pad_cache().lookup(key)  # type: ignore[return-value]
+    value = get_pad_cache().lookup(key)
+    observer = torch._inductor.codecache.profiling_cache_observer.get()
+    if observer is not None:
+        observer.padding_lookup("decision", key, value)
+    return value  # type: ignore[return-value]
 
 
 def set_cached_should_pad(key: str, value: bool) -> None:
-    return get_pad_cache().set_value(key, value=value)
+    get_pad_cache().set_value(key, value=value)
+    observer = torch._inductor.codecache.profiling_cache_observer.get()
+    if observer is not None:
+        observer.padding_write(key)
 
 
 def get_cached_base_mm_benchmark_time(key: str) -> float:
-    return get_pad_cache().lookup(key)  # type: ignore[return-value]
+    value = get_pad_cache().lookup(key)
+    observer = torch._inductor.codecache.profiling_cache_observer.get()
+    if observer is not None:
+        observer.padding_lookup("baseline", key, value)
+    return value  # type: ignore[return-value]
 
 
 def set_cached_base_mm_benchmark_time(key: str, value: float) -> None:
-    return get_pad_cache().set_value(key, value=value)
+    get_pad_cache().set_value(key, value=value)
+    observer = torch._inductor.codecache.profiling_cache_observer.get()
+    if observer is not None:
+        observer.padding_write(key)
 
 
 def _pad_device_key(device: torch.device) -> str:
