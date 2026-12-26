@@ -56,6 +56,7 @@ from ..source import (
     ConstDictKeySource,
     DictGetItemSource,
     FSDPNNModuleSource,
+    get_nn_module_stack_name,
     GetItemSource,
     NNModuleSource,
     UnspecializedNNModuleSource,
@@ -152,7 +153,7 @@ def record_nn_module_stack(
     tx: "InstructionTranslatorBase",
     mod: torch.nn.Module,
 ) -> Any:
-    fully_qualified_name = source.name
+    fully_qualified_name = get_nn_module_stack_name(source)
     # Remove redundant namings
     fully_qualified_name = re.sub(
         r"\._(?:modules|parameters|buffers)\[(['\"])([^'\"\]]+)\1\]",

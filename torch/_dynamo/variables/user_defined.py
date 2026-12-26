@@ -21,6 +21,7 @@ maintaining proper semantics while enabling optimizations where possible.
 """
 
 import _collections  # type: ignore[import-not-found]
+import abc
 import builtins
 import collections
 import contextlib
@@ -35,7 +36,7 @@ import types
 import typing
 import warnings
 import weakref
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from typing import Any, cast, TYPE_CHECKING
 from typing_extensions import is_typeddict
 
@@ -73,6 +74,7 @@ from ..source import (
     AttrSource,
     CallFunctionNoArgsSource,
     DictGetItemSource,
+    GenericAttrSource,
     GetItemSource,
     is_constant_source,
     RandomValueSource,
@@ -432,6 +434,94 @@ KNOWN_DATA_DESCRIPTOR_TYPES: frozenset[type] = frozenset(
 # A metaclass whose MRO resolves __getattribute__ to anything else replaces
 # type_getattro, including one that only inherits the override.
 _type_getattribute = type.__getattribute__
+
+
+def _unsupported_protocol_member(name: str, reason: str) -> typing.NoReturn:
+    unimplemented(
+        gb_type="Cannot guard a runtime Protocol member",
+        context=f"member={name!r}, reason={reason}",
+        explanation="Dynamo cannot safely guard this Protocol member lookup.",
+        hints=[
+            "Move the Protocol check outside the compiled region.",
+            *graph_break_hints.SUPPORTABLE,
+        ],
+    )
+
+
+def _protocol_class_attr(cls: type, name: str) -> object:
+    if sys.version_info < (3, 12) or type(cls) is type:
+        return mro_lookup(cls, name)
+    # inspect.getattr_static skips MRO entries whose metaclass shadows
+    # __dict__. A member on a skipped entry still needs an instance guard.
+    for base, namespace in iter_mro_static_dicts(cls):
+        if (
+            name in namespace
+            and mro_lookup(type(base), "__dict__") is type.__dict__["__dict__"]
+        ):
+            return namespace[name]
+    return NO_SUCH_SUBOBJ
+
+
+def _protocol_data_descriptor(value: object) -> bool:
+    # getattr_static also skips shadowed dictionaries on the descriptor type.
+    cls = type(value)
+    return _protocol_class_attr(cls, "__get__") is not NO_SUCH_SUBOBJ and (
+        _protocol_class_attr(cls, "__set__") is not NO_SUCH_SUBOBJ
+        or _protocol_class_attr(cls, "__delete__") is not NO_SUCH_SUBOBJ
+    )
+
+
+def _protocol_non_methods(proto: type, members: Collection[str]) -> Collection[str]:
+    if sys.version_info >= (3, 12, 2):
+        non_methods = getattr(proto, "__non_callable_proto_members__", None)
+        if non_methods is not None:
+            return non_methods
+
+    # Older typing classifies members lazily. Inspect the Protocol statically
+    # so we do not run a descriptor that its check might never reach.
+    result = set()
+    meta = type(proto)
+    for name in members:
+        raw = mro_lookup(proto, name)
+        meta_attr = mro_lookup(meta, name)
+        if meta_attr is not NO_SUCH_SUBOBJ:
+            if meta_attr is not mro_lookup(type(typing.Protocol), name):
+                _unsupported_protocol_member(name, "custom Protocol metaclass lookup")
+            # type.__call__ loses to the Protocol's own __call__. A native
+            # data descriptor such as type.__name__ takes precedence.
+            if raw is NO_SUCH_SUBOBJ or _protocol_data_descriptor(meta_attr):
+                if not callable(getattr(proto, name, None)):
+                    result.add(name)
+                continue
+        if (
+            raw is NO_SUCH_SUBOBJ
+            and mro_lookup(meta, "__getattr__") is not NO_SUCH_SUBOBJ
+        ):
+            _unsupported_protocol_member(name, "custom Protocol metaclass lookup")
+
+        # Only classify descriptors whose binding behavior is known.
+        kind = type(raw)
+        if type(raw) is staticmethod:
+            raw = raw.__func__
+        elif type(raw) is classmethod and type(raw.__func__) is types.FunctionType:
+            continue
+        elif (
+            type(raw) is functools.partialmethod
+            or type(raw) is functools.singledispatchmethod
+        ) and type(raw.func) is types.FunctionType:
+            continue
+        elif (
+            kind is not types.FunctionType
+            and kind is not property
+            and kind is not functools.cached_property
+            and kind is not types.MethodDescriptorType
+            and kind is not types.WrapperDescriptorType
+            and mro_lookup(kind, "__get__") is not NO_SUCH_SUBOBJ
+        ):
+            _unsupported_protocol_member(name, "custom Protocol descriptor")
+        if raw is NO_SUCH_SUBOBJ or not callable(raw):
+            result.add(name)
+    return result
 
 
 def is_data_descriptor(obj: object) -> bool:
@@ -4711,6 +4801,212 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 source = UnspecializedParamBufferSource(self.source, name)
             source = self._wrap_source(source)
         return source
+
+    def _require_live_protocol_members(
+        self,
+        tx: "InstructionTranslatorBase",
+        proto: type,
+        members: Collection[str],
+        non_methods: Collection[str],
+        instance_dict: dict[str, Any] | None,
+    ) -> None:
+        """Graph break if the frame changed what the real isinstance() would
+        answer, since it only sees the live object."""
+        # typing accepts an explicit subclass whatever its members hold.
+        if proto in type(self.value).__mro__:
+            return
+        # From 3.12 typing cannot see a threading.local's per-thread attributes.
+        if sys.version_info >= (3, 12) and isinstance(self.value, threading.local):
+            return
+        side_effects = tx.output.side_effects
+
+        def store_changes_answer(name: str) -> bool:
+            if not side_effects.has_pending_mutation_of_attr(self, name):
+                return False
+            stored = side_effects.load_attr(self, name, deleted_ok=True)
+            if isinstance(stored, variables.DeletedVariable):
+                return True
+            live = _protocol_class_attr(type(self.value), name)
+            # Before 3.12 hasattr() sees whether a slot is set.
+            if sys.version_info < (3, 12) and isinstance(
+                live, types.MemberDescriptorType
+            ):
+                live = NO_SUCH_SUBOBJ
+            if instance_dict is not None and dict.__contains__(instance_dict, name):
+                live = dict.__getitem__(instance_dict, name)
+            if live is NO_SUCH_SUBOBJ:
+                return True
+            if name in non_methods:
+                return False
+            # None opts a method member out of the Protocol.
+            return stored.is_constant_none() or live is None
+
+        changed = (
+            "__dict__"
+            if side_effects.has_pending_mutation_of_attr(self, "__dict__")
+            else next((name for name in members if store_changes_answer(name)), None)
+        )
+        if changed is not None:
+            unimplemented(
+                gb_type="Protocol isinstance() after an in-frame attribute change",
+                context=f"isinstance({self}, {proto}), changed attribute: {changed}",
+                explanation="The object used for the Protocol check does not yet "
+                "reflect the attribute changes made in this frame.",
+                hints=[
+                    "Move the write or Protocol check outside the compiled region.",
+                    "Consider explicitly subclassing the Protocol.",
+                    *graph_break_hints.SUPPORTABLE,
+                ],
+            )
+
+    def _real_instance_dict(self) -> dict[str, Any] | None:
+        """Read a native instance dictionary without calling a user-defined
+        __dict__ descriptor."""
+        descriptor = self.lookup_class_mro_attr("__dict__")
+        if not isinstance(
+            descriptor, (types.GetSetDescriptorType, types.MemberDescriptorType)
+        ):
+            return None
+        try:
+            instance_dict = object.__getattribute__(self.value, "__dict__")
+        except (AttributeError, TypeError):  # another class's descriptor
+            return None
+        return instance_dict if isinstance(instance_dict, dict) else None
+
+    def _hasattr_runs_user_code(self, name: str) -> bool:
+        attr = self.lookup_class_mro_attr(name)
+        if self._object_has_getattribute:
+            return True
+        # A later object may lack the entry or leave the slot unset and reach the hook.
+        if attr is NO_SUCH_SUBOBJ or isinstance(
+            attr, (types.MemberDescriptorType, types.GetSetDescriptorType)
+        ):
+            hook = self._check_for_getattr()
+            return hook not in (None, unpatched_nn_module_getattr)
+        return hasattr(type(attr), "__get__") and not isinstance(
+            attr, (types.FunctionType, classmethod, staticmethod)
+        )
+
+    def guard_protocol_members(
+        self, tx: "InstructionTranslatorBase", proto: type, members: Collection[str]
+    ) -> None:
+        """Check pending stores and guard the instance state isinstance() reads.
+        From 3.12 the class attributes themselves remain unguarded.
+        """
+        # Member guards cannot predict a custom subclass check's next result.
+        # Looking up the hook dynamically can itself run a descriptor.
+        meta = type(proto)
+        if mro_lookup(meta, "__getattribute__") is not _type_getattribute:
+            _unsupported_protocol_member(
+                "__getattribute__", "custom Protocol metaclass lookup"
+            )
+        if (
+            mro_lookup(meta, "__subclasscheck__")
+            is not type(typing.Protocol).__subclasscheck__
+            or mro_lookup(proto, "__subclasscheck__") is not NO_SUCH_SUBOBJ
+        ):
+            _unsupported_protocol_member(
+                "__subclasscheck__", "custom Protocol subclass check"
+            )
+        value = self.value
+        # Before 3.12 only method-only Protocols can take the class shortcut.
+        # From 3.12 typing performs the ABC check before inspecting members.
+        non_methods = (
+            _protocol_non_methods(proto, members)
+            if sys.version_info < (3, 12)
+            else None
+        )
+        try:
+            if non_methods is None:
+                if abc.ABCMeta.__instancecheck__(proto, value):
+                    return
+            elif not non_methods and issubclass(value.__class__, proto):
+                return
+        except TypeError as e:
+            raise_observed_exception(TypeError, tx, args=list(e.args))
+        if non_methods is None:
+            non_methods = _protocol_non_methods(proto, members)
+        instance_dict = self._real_instance_dict()
+        self._require_live_protocol_members(
+            tx, proto, members, non_methods, instance_dict
+        )
+        if self.source is None or is_constant_source(self.source):
+            return
+        if sys.version_info < (3, 12):
+            # typing reads hasattr() and, for a method member, getattr(). A guard
+            # makes the same read on every call, so where that runs user code this
+            # stays unguarded.
+            dotted = []
+            for name in sorted(members):
+                if self._hasattr_runs_user_code(name):
+                    continue
+                if "." in name:
+                    # AttrSource represents a single path component. Guard a
+                    # literal dotted key through the instance dict below.
+                    if type(instance_dict) is not dict:
+                        _unsupported_protocol_member(
+                            name, "dotted name without a plain instance dict"
+                        )
+                    dotted.append(name)
+                    continue
+                install_guard(
+                    self.source.make_guard(
+                        functools.partial(GuardBuilder.HASATTR, attr=name)
+                    )
+                )
+                if not hasattr(value, name):
+                    return
+                if name not in non_methods:
+                    attr = getattr(value, name)
+                    self._guard_none_or_not(AttrSource(self.source, name), attr)
+                    if attr is None:
+                        return
+            if not dotted:
+                return
+            members = dotted
+        if instance_dict is None:
+            return
+        # object.__getattribute__, as getattr_static reads it. The type check fails a
+        # later object whose __dict__ is a dict subclass before its keys are read.
+        dict_source = GenericAttrSource(self.source, "__dict__")
+        install_guard(dict_source.make_guard(GuardBuilder.TYPE_MATCH))
+        if type(instance_dict) is not dict:
+            return
+        for name in sorted(members):
+            is_method = name not in non_methods
+            class_attr = _protocol_class_attr(type(value), name)
+            # A data member the class provides is present whatever the dict holds,
+            # and getattr_static returns a data descriptor over any dict entry.
+            if class_attr is not NO_SUCH_SUBOBJ and (
+                not is_method or _protocol_data_descriptor(class_attr)
+            ):
+                continue
+            in_dict = name in instance_dict
+            if in_dict and is_method:
+                # The getitem guard also fails if the key disappears.
+                found = instance_dict[name]
+                self._guard_none_or_not(DictGetItemSource(dict_source, name), found)
+                if found is None:
+                    return
+                continue
+            contains = (
+                GuardBuilder.DICT_CONTAINS
+                if in_dict
+                else GuardBuilder.DICT_NOT_CONTAINS
+            )
+            install_guard(dict_source.make_guard(functools.partial(contains, key=name)))
+            if not in_dict and (
+                class_attr is NO_SUCH_SUBOBJ or (is_method and class_attr is None)
+            ):
+                return
+
+    def _guard_none_or_not(self, source: Source, value: object) -> None:
+        # None opts a method member out of a Protocol; nothing else about the value
+        # matters, so distinct values share a graph.
+        guard = (
+            GuardBuilder.NONE_MATCH if value is None else GuardBuilder.NOT_NONE_MATCH
+        )
+        install_guard(source.make_guard(guard))
 
     def is_hashable(self) -> bool:
         # Mirrors the __hash__ is None check in tp_hash_impl's MRO walk.

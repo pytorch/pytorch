@@ -3816,6 +3816,17 @@
       "Hints": []
     }
   ],
+  "GB6119": [
+    {
+      "Gb_type": "Cannot guard a runtime Protocol member",
+      "Context": "member={name}, reason={reason}",
+      "Explanation": "Dynamo cannot safely guard this Protocol member lookup.",
+      "Hints": [
+        "Move the Protocol check outside the compiled region.",
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB6215": [
     {
       "Gb_type": "Unresolved GetAttrVariable comparison",
@@ -3899,6 +3910,18 @@
       "Hints": [
         "Register member '{name}' with MemberType.INLINED in ",
         "register_custom_class({value_type}, members=...)."
+      ]
+    }
+  ],
+  "GB8144": [
+    {
+      "Gb_type": "Protocol isinstance() after an in-frame attribute change",
+      "Context": "isinstance({self}, {proto}), changed attribute: {changed}",
+      "Explanation": "The object used for the Protocol check does not yet reflect the attribute changes made in this frame.",
+      "Hints": [
+        "Move the write or Protocol check outside the compiled region.",
+        "Consider explicitly subclassing the Protocol.",
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }
   ],

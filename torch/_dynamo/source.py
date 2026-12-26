@@ -20,6 +20,7 @@ the code needed to recreate values.
 import dataclasses
 import enum
 import functools
+import keyword
 from collections.abc import Callable
 from typing import Any, TYPE_CHECKING
 
@@ -354,14 +355,14 @@ class AttrSource(ChainedSource):
 
     def reconstruct_pycode(self, codegen: "PyCodegen") -> str:
         base = self.base.reconstruct_pycode(codegen)
-        if self.member.isidentifier():
+        if self.member.isidentifier() and not keyword.iskeyword(self.member):
             return f"{base}.{self.member}"
         else:
             return f"getattr({base}, {self.member!r})"
 
     @functools.cached_property
     def _name_template(self) -> str:
-        if not self.member.isidentifier():
+        if not self.member.isidentifier() or keyword.iskeyword(self.member):
             return f"getattr({{0}}, {_esc_str(self.member, apply_repr=True)})"
         return f"{{0}}.{_esc_str(self.member)}"
 
@@ -1555,6 +1556,16 @@ class BackwardStateSource(Source):
     @property
     def guard_source(self) -> GuardSource:
         return GuardSource.BACKWARD_STATE
+
+
+def get_nn_module_stack_name(source: Source) -> str:
+    """Keep dotted module paths in export metadata, even for Python keywords."""
+    if not isinstance(source, ChainedSource) or "getattr(" not in source.name:
+        return source.name
+    base = get_nn_module_stack_name(source.base)
+    if isinstance(source, AttrSource) and keyword.iskeyword(source.member):
+        return f"{base}.{source.member}"
+    return source._name_template.format(base)
 
 
 @functools.lru_cache
