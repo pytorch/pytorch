@@ -1839,6 +1839,10 @@ def _compute_slice_index(index, size, default=None):
     guard = V.graph.sizevars.guard_or_false
     index = sympy.expand(index)
     size = sympy.expand(size)
+    # Keep in sync with torch/_subclasses/fake_impls.py:_compute_slice_index (#210878).
+    # Use statically_known_equals (not guard) to avoid guarding dynamic dims with hint 0.
+    if V.graph.sizevars.statically_known_equals(size, 0):
+        return 0
     if guard(sympy.And(sympy.Ge(index, 0), sympy.Le(index, size))):
         return index
     elif guard(sympy.And(sympy.Lt(index, 0), sympy.Ge(index, -size))):
