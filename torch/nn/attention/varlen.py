@@ -11,6 +11,7 @@ from typing import Any, NamedTuple
 
 import torch
 from torch._C import _SDPBackend as SDPBackend
+from torch.fx.experimental.symbolic_shapes import has_static_value, statically_known_true
 
 from . import _is_sdp_priority_order_active
 from ._registry import current_flash_attention_impl
@@ -24,6 +25,8 @@ __all__ = ["varlen_attn", "varlen_attn_out", "AuxRequest"]
 # Custom op schemas do not support enum arguments, so pass SDPBackend values as ints.
 _FLASH_ATTENTION_BACKEND = SDPBackend.FLASH_ATTENTION.value
 _CUDNN_ATTENTION_BACKEND = SDPBackend.CUDNN_ATTENTION.value
+_CUDNN_REMAP_MAX_BATCH = 4096
+_CUDA_MAX_GRID_Y = 65535
 _CUDNN_SM100_FORWARD_LARGE_HEAD_DIMS = frozenset(
     {(192, 128), (192, 192), (256, 128), (256, 256)}
 )
@@ -169,6 +172,18 @@ def _cudnn_rejection_reasons(
     return reasons
 
 
+def _cudnn_sequence_limit(
+    query: torch.Tensor, max_q: int, needs_backward: bool
+) -> int | None:
+    # cuDNN >= 9.25 remaps packed batches in backward and long-query forward.
+    # The short-query forward kernel puts the batch in grid.y instead.
+    if (needs_backward or max_q > 128) and _cudnn_version(query) >= 92500:
+        return _CUDNN_REMAP_MAX_BATCH
+    if max_q <= 128:
+        return _CUDA_MAX_GRID_Y
+    return None
+
+
 def _select_backend(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -186,24 +201,6 @@ def _select_backend(
     cudnn_enabled = torch._C._get_cudnn_sdp_enabled()
     flash_enabled = torch._C._get_flash_sdp_enabled()
     needs_backward = torch.is_grad_enabled() and _input_requires_grad(query, key, value)
-    cudnn_reasons = (
-        _cudnn_rejection_reasons(
-            query,
-            key,
-            value,
-            cu_seq_q,
-            cu_seq_k,
-            max_q,
-            window_size,
-            seqused_k,
-            block_table,
-            num_splits,
-            needs_backward,
-        )
-        if cudnn_enabled
-        else []
-    )
-    cudnn_eligible = cudnn_enabled and not cudnn_reasons
     # Only FA4 consumes the gradient of a returned lse, so prefer it over cuDNN
     # unless the user set an explicit priority order.
     prefer_flash = (
@@ -213,11 +210,62 @@ def _select_backend(
         and current_flash_attention_impl() == "FA4"
         and not _is_sdp_priority_order_active()
     )
+    cudnn_reasons = []
     for backend in _get_sdp_priority_order():
-        if backend == _CUDNN_ATTENTION_BACKEND and cudnn_eligible and not prefer_flash:
-            return backend
         if backend == _FLASH_ATTENTION_BACKEND and flash_enabled:
             return backend
+        if backend == _CUDNN_ATTENTION_BACKEND and cudnn_enabled and not prefer_flash:
+            cudnn_reasons = _cudnn_rejection_reasons(
+                query,
+                key,
+                value,
+                cu_seq_q,
+                cu_seq_k,
+                max_q,
+                window_size,
+                seqused_k,
+                block_table,
+                num_splits,
+                needs_backward,
+            )
+            if cudnn_reasons:
+                continue
+            limit = _cudnn_sequence_limit(query, max_q, needs_backward)
+            if limit is None:
+                return backend
+            num_offsets = cu_seq_q.size(0)
+            within_limit = num_offsets <= limit + 1
+            if statically_known_true(within_limit):
+                return backend
+            # Empty inputs return before cuDNN launches the capped kernels.
+            eligible = (
+                within_limit
+                | (query.numel() == 0)
+                | (key.numel() == 0)
+                | (value.numel() == 0)
+            )
+            known = has_static_value(eligible)
+            if known:
+                if eligible:
+                    return backend
+                if flash_enabled:
+                    return _FLASH_ATTENTION_BACKEND
+            elif flash_enabled:
+                # Only a symbolic predicate gives Dynamo a SymInt result.
+                return torch.sym_ite(eligible, backend, _FLASH_ATTENTION_BACKEND)
+
+            if limit == _CUDNN_REMAP_MAX_BATCH:
+                message = (
+                    f"cuDNN >= 9.25 supports at most {limit} sequences for backward "
+                    "or max_q > 128"
+                )
+            else:
+                message = f"cuDNN supports at most {limit} sequences for max_q <= 128"
+            if known:
+                cudnn_reasons.append(f"{message}, got {num_offsets - 1}")
+            else:
+                torch._check(eligible, message)
+                return backend
     if cudnn_enabled:
         constraints = "\n  - ".join(cudnn_reasons)
         raise RuntimeError(
