@@ -103,6 +103,7 @@ from .misc import CellVariable, NullVariable
 from .object_protocol import (
     _is_skipped_constant_property,
     _NO_DEFAULT,
+    _pynumber_index,
     _resolve_descriptor_get,
     binary_iop,
     binary_op,
@@ -163,8 +164,10 @@ from .tensor import (
     UnspecializedPythonVariable,
 )
 from .user_defined import (
+    _CONSTANT_BASE_TYPES,
     is_data_descriptor,
     setattr_hackcheck,
+    UserDefinedConstantVariable,
     UserDefinedObjectVariable,
     UserDefinedVariable,
 )
@@ -543,8 +546,13 @@ class TypeVariable(VariableTracker):
                 f"{fn.__name__}.__new__({cls.__name__}) is not safe, "
                 f"use {base.__name__}.__new__()",
             )
+        init_args = args[1:]
+        if fn in _CONSTANT_BASE_TYPES:
+            # The subtype stores the value T(*args, **kwargs) converts to (via
+            # __str__, __index__, base=, encoding=, ...).
+            init_args = [self.call_function(tx, args[1:], kwargs)]
         return tx.output.side_effects.track_new_user_defined_object(
-            self, args[0], args[1:], tx=tx
+            self, args[0], init_args, tx=tx
         )
 
     # type_as_number.nb_or = _Py_union_type_or, e.g. list | tuple
@@ -1181,9 +1189,23 @@ class BuiltinVariable(TypeVariable):
                 # For constants, speedup the comparison instead of going
                 # through generic_richcompare. Removing this line causes
                 # major regression for pr time benchmark - add_loop_eager.
-                result = [
-                    ((ConstantVariable, ConstantVariable), compare_by_value),
-                ]
+                # Instances of int/str/... subclasses are ConstantVariables
+                # too, but their class may override the dunder, so they take
+                # the generic path below.
+                dunder = _OPERATOR_TO_DUNDER[op]
+
+                def compare_constants(
+                    tx: "InstructionTranslatorBase",
+                    a: VariableTracker,
+                    b: VariableTracker,
+                ) -> VariableTracker:
+                    if isinstance(a, UserDefinedConstantVariable) or isinstance(
+                        b, UserDefinedConstantVariable
+                    ):
+                        return generic_richcompare(tx, a, b, dunder)
+                    return compare_by_value(tx, a, b)
+
+                result = [((ConstantVariable, ConstantVariable), compare_constants)]
 
                 op_var = SourcelessBuilder.create_internal_builtin(op)
                 # Special handling of SymNode variable
@@ -1203,8 +1225,6 @@ class BuiltinVariable(TypeVariable):
                 # COMPARE_OP (a == b) dispatches through generic_richcompare,
                 # which implements do_richcompare via tp_richcompare_impl slots.
                 # See object_protocol.py for details.
-                dunder = _OPERATOR_TO_DUNDER[op]
-
                 def handler(
                     tx: "InstructionTranslatorBase",
                     a: VariableTracker,
@@ -1962,7 +1982,7 @@ class BuiltinVariable(TypeVariable):
             if fn in IN_PLACE_DESUGARING_MAP and isinstance(
                 args[0], variables.ConstantVariable
             ):
-                # In-place operators like += usually mustate tensor
+                # In-place operators like += usually mutate tensor
                 # values, but in the edge case of immutable values they
                 # re-bind the variable.
                 #
@@ -1970,6 +1990,15 @@ class BuiltinVariable(TypeVariable):
                 # scenario is to de-sugar eagerly.
                 fn = IN_PLACE_DESUGARING_MAP[fn]
                 args = [args[0], args[1]]  # type: ignore[assignment]
+
+            # Constants were already desugared above because in-place operators
+            # re-bind immutable values. Remaining in-place operators mutate.
+            if (
+                fn in IN_PLACE_DESUGARING_MAP
+                and tx.output.side_effects.is_reconstructing_generator()
+                and args[0].is_tensor()
+            ):
+                tx.output.side_effects.check_allowed_side_effect(args[0])
 
             if fn is operator.getitem:
                 no_keywords(tx, "_operator.getitem", kwargs)
@@ -2592,7 +2621,7 @@ class BuiltinVariable(TypeVariable):
             # The C entry point takes the default as Py_ssize_t: __index__ is
             # applied and the result must fit an ssize_t before the body runs,
             # even when the default is never used.
-            index = specialize_symnode(pynumber_index(tx, args[1]))
+            index = specialize_symnode(_pynumber_index(tx, args[1]))
             if not index.is_python_constant():
                 unimplemented(
                     gb_type="length_hint with a non-constant default",

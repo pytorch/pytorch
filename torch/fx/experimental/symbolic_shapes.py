@@ -1049,7 +1049,9 @@ def _iterate_exprs(val: IterateExprs) -> Iterator[sympy.Basic]:
         pass
     elif isinstance(val, (tuple, list)):
         for s in val:
-            yield from _iterate_exprs(s)
+            # Most sizes and strides are ints, which have no expressions.
+            if type(s) is not int:
+                yield from _iterate_exprs(s)
     elif isinstance(val, dict):
         for s in itertools.chain(val.keys(), val.values()):
             yield from _iterate_exprs(s)
@@ -2567,6 +2569,13 @@ def safe_expand(r: _SympyT) -> _SympyT:
             return r
     else:
         return r
+
+
+# sympy doesn't cache free_symbols and axioms can be deep FloorDiv/Mod trees, so
+# recomputing them on every _maybe_evaluate_static call dominates compile time
+@lru_cache(4096)
+def _axiom_free_symbols(axiom: SympyBoolean) -> frozenset[sympy.Symbol]:
+    return frozenset(axiom.free_symbols)
 
 
 class _SymbolInfo(NamedTuple):
@@ -5473,10 +5482,20 @@ class ShapeEnv:
                 i != len(ex_stride) - 1
                 and ex_stride[i] == ex_size[i + 1] * ex_stride[i + 1]
             )
-            if val in (0, 1) and not contiguous_stride:
+            dynamic_stride = dynamic_strides[i]
+            size_one_dynamic = dynamic_stride == DimDynamic.DYNAMIC and ex_size[i] == 1
+            if size_one_dynamic:
+                out_stride = self.create_unspecified_symbol(
+                    val,
+                    TensorPropertySource(source, TensorProperty.STRIDE, i),
+                    dynamic_dim=DimDynamic.DYNAMIC,
+                    constraint_dim=constraint_strides[i],
+                    symbolic_context=symbolic_context,
+                )
+                self._constrain_range(out_stride, 0, int_oo)
+            elif val in (0, 1) and not contiguous_stride:
                 out_stride = sympy.Integer(val)
             else:
-                dynamic_stride = dynamic_strides[i]
                 if dynamic_stride == DimDynamic.INFER_STRIDE and val in candidates:
                     # Set stride to a candidate only for DimDynamic.INFER_STRIDE
                     out_stride = candidates[val]
@@ -7531,7 +7550,7 @@ class ShapeEnv:
             subst = {}
             expr_free_symbols = expr.free_symbols
             for e in axioms:
-                if e.free_symbols.issubset(expr_free_symbols):
+                if _axiom_free_symbols(e).issubset(expr_free_symbols):
                     subst.update(dict(self.get_implications(self.simplify(e))))
 
             if self._resimplify_floor_div_axioms:
