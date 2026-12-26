@@ -26,7 +26,6 @@ import copy
 import dataclasses
 import functools
 import importlib
-import inspect
 import linecache
 import operator
 import os
@@ -53,6 +52,7 @@ from torch.utils import _config_module
 from . import config
 from .resume_execution import TORCH_DYNAMO_RESUME_IN_PREFIX
 from .utils import (
+    fast_getattr_static,
     getfile,
     hashable,
     is_lru_cache_wrapped_function,
@@ -3465,7 +3465,7 @@ def is_callable_disallowed(obj: object) -> bool:
 
 def is_forbidden(obj: object) -> bool:
     _maybe_init_lazy_module(obj)
-    return inspect.getattr_static(obj, "_dynamo_forbidden", False)
+    return fast_getattr_static(obj, "_dynamo_forbidden", False)
 
 
 def is_builtin_callable(obj: object) -> bool:
