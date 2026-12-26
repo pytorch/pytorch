@@ -4,6 +4,28 @@
 
 namespace c10::cuda::CUDAGraphMemory {
 
+/*
+Note [Balanced conditional capture teardown]
+
+Before root capture_end() can proceed, end_capture_to_conditional_node() must
+have been called for the root's child (nested conditional) captures.
+
+end_capture_to_conditional_node() corresponds to
+CUDAGraph::end_capture_to_conditional_node() in aten/src/ATen/cuda/CUDAGraph.cpp.
+It calls markCaptureEnd, which forwards to CaptureTracker::captureEnd(child_capture_id)
+for the native caching allocator.
+
+Therefore, by the time CaptureTracker::captureEnd is called for a root capture,
+its children's capture_tree_ and reuse_stream_aliases_ entries have been erased,
+their surviving block_allocation_captures_ entries have been reparented to the root,
+and invalid_capture_free_count from each child has been accumulated to the root's
+invalid_capture_free_count.
+
+If this expectation turns out to be too strict, and we encounter a use case where
+captureEnd on a root capture must also tear down some nested capture metadata,
+we can relax it.
+*/
+
 void CaptureTracker::captureBegin() {
   ++active_captures_;
 }
@@ -62,14 +84,27 @@ size_t CaptureTracker::captureEnd(CaptureId_t capture_id) {
     parent_it->second.invalid_capture_free_count +=
         ended_capture.invalid_capture_free_count;
     reuse_stream_aliases_.erase(ended_capture.primary_stream);
-    capture_tree_.erase(capture_it);
-    captureEnd();
   } else {
-    const int erased_active_captures =
-        eraseCaptureTree(ended_capture.root_capture_id);
-    TORCH_INTERNAL_ASSERT(active_captures_ >= erased_active_captures);
-    active_captures_ -= erased_active_captures;
+    // In this branch, capture_id is a root node.
+    // See Note [Balanced conditional capture teardown] above.
+    for (const auto& [id, node] : capture_tree_) {
+      TORCH_INTERNAL_ASSERT(
+          id == capture_id || node.root_capture_id != capture_id,
+          "Root capture ended with an active conditional capture. "
+          "Call end_capture_to_conditional_node() for each open conditional "
+          "body before calling capture_end() on the parent graph.");
+    }
+    for (auto it = block_allocation_captures_.begin();
+         it != block_allocation_captures_.end();) {
+      if (it->second == capture_id) {
+        it = block_allocation_captures_.erase(it);
+      } else {
+        ++it;
+      }
+    }
   }
+  capture_tree_.erase(capture_it);
+  captureEnd();
   return ended_capture.invalid_capture_free_count;
 }
 
@@ -147,30 +182,6 @@ bool CaptureTracker::isFreeInAllocationCaptureOrAncestor(
     }
     allocation_capture_id = *parent_capture_id;
   }
-}
-
-int CaptureTracker::eraseCaptureTree(CaptureId_t root_capture_id) {
-  int erased_active_captures = 0;
-  ska::flat_hash_set<CaptureId_t> capture_ids;
-  for (auto it = capture_tree_.begin(); it != capture_tree_.end();) {
-    if (it->second.root_capture_id == root_capture_id) {
-      ++erased_active_captures;
-      capture_ids.insert(it->first);
-      reuse_stream_aliases_.erase(it->second.primary_stream);
-      it = capture_tree_.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  for (auto it = block_allocation_captures_.begin();
-       it != block_allocation_captures_.end();) {
-    if (capture_ids.count(it->second)) {
-      it = block_allocation_captures_.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  return erased_active_captures;
 }
 
 } // namespace c10::cuda::CUDAGraphMemory
