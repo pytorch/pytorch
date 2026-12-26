@@ -675,6 +675,29 @@ class TestCustomOp(CustomOpTestCaseBase):
     test_ns = "_test_custom_op"
 
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
+    def test_pyobject_dispatch_skip_preserves_torch_dispatch(self):
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_skip", mutates_args=()
+        )
+        def f(x: Tensor) -> Tensor:
+            return x.clone()
+
+        calls = []
+
+        class Mode(torch.utils._python_dispatch.TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                calls.append(func)
+                return func(*args, **(kwargs or {}))
+
+        op = self.ns().pyobject_dispatch_skip.default
+        self.assertTrue(op._is_pyobj_dispatcher_enabled())
+        x = torch.ones(2)
+        with Mode():
+            result = torch.overrides.redispatch_function(op, (), (x,), {})
+        self.assertEqual(calls, [op])
+        self.assertEqual(result, x)
+
+    @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     def test_library_impl_does_not_enable_pyobject_dispatch_by_default(self):
         lib = self.lib()
         lib.define("pyobject_dispatch_composite(Tensor x) -> Tensor")
