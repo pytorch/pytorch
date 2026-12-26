@@ -30,6 +30,54 @@ try:
     from quantization.core.test_quantized_op import TestQuantizedMaxPool2dPT2EDeviceXPU  # noqa: F401
 except ImportError as e:
     log.warning(e)
+try:
+    from quantization.core.test_quantized_op import TestQuantizedOpsAcceleratorCPU  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.core.test_quantized_op import TestQuantizedOpsAcceleratorCUDA  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.core.test_quantized_op import TestQuantizedOpsAcceleratorPRIVATEUSE1  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.core.test_quantized_op import TestQuantizedOpsAcceleratorHPU  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.core.test_quantized_op import TestQuantizedOpsCUDACUDA  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.core.test_quantized_op import TestQuantizedEmbeddingOpsAcceleratorCPU  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.core.test_quantized_op import TestQuantizedEmbeddingOpsAcceleratorCUDA  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.core.test_quantized_op import TestQuantizedEmbeddingOpsAcceleratorXPU  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.core.test_quantized_op import TestQuantizedEmbeddingOpsAcceleratorPRIVATEUSE1  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.core.test_quantized_op import TestQuantizedEmbeddingOpsAcceleratorHPU  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.core.test_quantized_op import TestQuantizedConvCUDACUDA  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.core.test_quantized_op import TestQuantizedLinearCUDACUDA  # noqa: F401
+except ImportError as e:
+    log.warning(e)
 # 2. Quantized Functional/Workflow Ops
 from quantization.core.test_quantized_functional import TestQuantizedFunctionalOps  # noqa: F401
 from quantization.core.test_workflow_ops import TestFakeQuantizeOps  # noqa: F401
