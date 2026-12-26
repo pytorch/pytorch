@@ -1118,7 +1118,6 @@ void ChromeTraceLogger::finalizeTrace(int64_t endTime) {
     return;
   }
   sanitizeStrForJSON(fileName_);
-  LOG(INFO) << "Chrome Trace written to " << fileName_;
 
   // Note that this call ends the `traceEvents` array opened up in
   // `handleTraceStart.`
@@ -1162,7 +1161,7 @@ void ChromeTraceLogger::finalizeTrace(int64_t endTime) {
     recordWriteError(lastErrorCode());
     PLOG(ERROR) << "Failed to rename " << tempFileName_ << " to " << fileName_;
   } else {
-    LOG(INFO) << "Renamed the trace file to " << fileName_;
+    LOG(INFO) << "Chrome Trace written to " << fileName_;
   }
 }
 
