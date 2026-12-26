@@ -834,6 +834,9 @@ def _unique(
     *,
     unique_consecutive: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if dim is not None:
+        dim = canonicalize_dim(arg.ndim, dim, wrap_scalar=False)
+
     if (
         fake_mode.shape_env is None
         or not fake_mode.shape_env.allow_dynamic_output_shape_ops
@@ -997,16 +1000,7 @@ def unique_dim(
     return_inverse: bool = False,
     return_counts: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    return _unique(
-        fake_mode,
-        func,
-        arg,
-        # normalize dim to be non-negative
-        dim if dim >= 0 else dim % max(arg.ndim, 1),
-        sorted,
-        return_inverse,
-        return_counts,
-    )
+    return _unique(fake_mode, func, arg, dim, sorted, return_inverse, return_counts)
 
 
 @register_op_impl(aten.unique_consecutive.default)
