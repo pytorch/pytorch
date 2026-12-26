@@ -33,8 +33,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - cuda_version: "12.8.1"
-            cuda_short: "128"
+          - cuda_version: "13.2.2"
+            # The runner has no CUDA 13.0 and torch 2.10 has no cu132 wheels.
+            # Build with 13.2 against cu130 torch, relying on CUDA 13 minor
+            # version compatibility for the cu130 runtime and drivers.
+            cuda_short: "130"
             torch_cuda_arch_list: "8.0;8.6;9.0"
             runner: "windows.12xlarge"
             # FA3 is ABI stable after 2.9
@@ -100,8 +103,27 @@ jobs:
       - name: Apply Flash Attention patches for Windows
         run: |
           cd third_party/flash-attention/hopper
-          sed -i 's/bare_metal_version != Version("12.8")/& and not is_offline_build()/' setup.py
-          sed -i '/flags.append(f'"'"'ldflags = /i\    ldflags.remove("/LTCG")' setup.py
+          # CUDA 13 uses the system nvcc. The toolchain download in hopper/setup.py
+          # only runs on CUDA 12, so it no longer needs an offline-build patch.
+          # ldflags is empty when the patched _write_ninja_file compiles objects
+          sed -i '/flags.append(f'"'"'ldflags = /i\    ldflags = [f for f in ldflags if f != "/LTCG"]' setup.py
+          # The CCCL headers of CUDA 13 reject MSVC's traditional preprocessor
+          sed -i 's#"-Xcompiler=/Zc:__cplusplus",#"-Xcompiler=/Zc:preprocessor", &#' setup.py
+          grep -q '"-Xcompiler=/Zc:preprocessor"' setup.py
+          # TODO: Remove this workaround after https://github.com/Dao-AILab/flash-attention/issues/2009
+          # CUDA 13 aligns CUtensorMap to 128 bytes, and MSVC can't pass such a type
+          # by value (C2719). hopper/ comes first in the include path, so put a copy
+          # of cuda.h there with the CUDA 12 alignment for SM8x and SM90 only.
+          sed '/CUtensorMap_st {/,/} CUtensorMap;/s/alignas(128)/alignas(64)/' "${CUDA_HOME}/include/cuda.h" > cuda.h
+          # Verify the type nvcc actually sees in the forward and backward kernels.
+          cat >> flash.h <<'EOF'
+
+          #ifdef __CUDA_ARCH__
+          static_assert(__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ <= 900,
+                        "Revisit the CUtensorMap workaround for new GPU targets");
+          static_assert(alignof(CUtensorMap) == 64, "Expected the patched cuda.h");
+          #endif
+          EOF
 
           sed -i "s/python_requires=\">=3.8\"/python_requires=\">=${PYTHON_VERSION}\"/" setup.py
           sed -i "s/\"torch\",/\"torch>=${PYTORCH_MIN_VERSION}\",/" setup.py
@@ -121,14 +143,48 @@ jobs:
           nvcc --version
           python -m pip install "torch==${PYTORCH_VERSION}" --index-url "https://download.pytorch.org/whl/cu${CUDA_VERSION}"
           python -m pip install "einops==${EINOPS_VERSION}" "ninja==${NINJA_VERSION}" "numpy==${NUMPY_VERSION}" "setuptools<84"
+          # setup-win only puts the conda env root on PATH, not its Scripts dir where
+          # pip puts ninja.exe. Without ninja, BuildExtension falls back to compiling
+          # every file with the same flags, which skips the per-file gencode rules in
+          # hopper/setup.py and leaves the wheel with no sm_80 kernels.
+          PATH="$(cygpath -u "$(python -c 'import sysconfig; print(sysconfig.get_path("scripts"))')"):${PATH}"
+          export PATH
           if [[ "${{ inputs.test }}" == "true" ]]; then
             BUILD_DATE=$(date +%Y%m%d)
             export FLASH_ATTN_LOCAL_VERSION="${BUILD_DATE}.cu${CUDA_VERSION}"
           fi
           cd third_party/flash-attention/hopper
+          # Not from the repo root, where the torch source dir shadows the wheel
+          python -c "from torch.utils.cpp_extension import is_ninja_available; assert is_ninja_available(), 'ninja is not on PATH'"
           python setup.py bdist_wheel -d "${FA_FINAL_PACKAGE_DIR}" -k --plat-name win_amd64
-          echo "Wheel built:"
-          ls -la "${FA_FINAL_PACKAGE_DIR}"/*.whl
+      - name: Check Flash Attention 3 wheel
+        run: |
+          cd "${RUNNER_TEMP}"
+          wheels=(artifacts/*.whl)
+          if [[ "${#wheels[@]}" -ne 1 || ! -f "${wheels[0]}" ]]; then
+            echo "Expected exactly one FA3 wheel in ${RUNNER_TEMP}/artifacts"
+            exit 1
+          fi
+          # Check the installed wheel outside the source tree.
+          check_dir=$(mktemp -d fa3-wheel.XXXXXX)
+          python -m pip install --no-deps --target "${check_dir}" "${wheels[0]}"
+          cd "${check_dir}"
+          python -c "import torch, flash_attn_interface; print(torch.ops.flash_attn_3.fwd, torch.ops.flash_attn_3.bwd)"
+
+          # The scheduler and combine kernels alone can produce cubins for both
+          # architectures. Check the actual attention kernel symbols in each.
+          check_kernels() {
+            local arch="$1" suffix="$2" kernel
+            cuobjdump --gpu-architecture "${arch}" --dump-elf-symbols flash_attn_3/_C.pyd > symbols.txt
+            for kernel in FlashAttnFwd FlashAttnBwd; do
+              if ! grep -Fq "${kernel}${suffix}" symbols.txt; then
+                echo "Missing ${kernel}${suffix} kernels for ${arch}"
+                exit 1
+              fi
+            done
+          }
+          check_kernels sm_80 Sm80
+          check_kernels sm_90a Sm90
       - uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
         with:
           name: flash-attn-3-wheel-cu${{ matrix.cuda_short }}-windows_amd64
