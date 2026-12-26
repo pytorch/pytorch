@@ -1329,5 +1329,14 @@ def bound_sympy(
         expr = _rewrite_for_value_range_analysis(expr, ranges)
 
     return sympy_interp(
-        SymPyValueRangeAnalysis, ranges, expr, missing_handler=_default_symbol_range
+        SymPyValueRangeAnalysis,
+        ranges,
+        expr,
+        missing_handler=_default_symbol_range,
+        # With a plain dict, compute each distinct compound expression's bounds
+        # once per call. The same expression can have different bounds across calls.
+        # Other mappings may return different values on successive lookups or
+        # have side effects, so we still evaluate shared subexpressions once per
+        # path through the expression graph. The number of paths can be exponential.
+        _memo={} if type(ranges) is dict else None,
     )
