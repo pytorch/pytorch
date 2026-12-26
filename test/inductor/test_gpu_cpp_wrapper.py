@@ -25,7 +25,12 @@ from torch._inductor.codegen.mps_device_op_overrides import MPSDeviceOpOverrides
 from torch._inductor.codegen.mtia.device_op_overrides import MTIADeviceOpOverrides
 from torch._inductor.codegen.xpu.device_op_overrides import XPUDeviceOpOverrides
 from torch._inductor.test_case import TestCase as InductorTestCase
-from torch._inductor.utils import DualIndentedBuffer, IndentedBuffer, run_and_get_code
+from torch._inductor.utils import (
+    DualIndentedBuffer,
+    IndentedBuffer,
+    is_big_gpu,
+    run_and_get_code,
+)
 from torch._inductor.virtualized import V
 from torch.testing._internal.common_utils import (
     find_library_location,
@@ -882,6 +887,31 @@ class TestGpuWrapper(InductorTestCase):
 
         for p, e in zip(params, expected):
             self.assertEqual(p, e)
+
+    def test_cpp_wrapper_lazy_launch_skips_empty_grid(self):
+        """A lazily compiled kernel whose grid is empty in y or z is not launched.
+
+        Here a bmm template's grid is (tiles, batch, 1) and the unbacked batch is
+        0 at runtime; launching it failed with "CUDA driver error: invalid argument".
+        """
+        if not RUN_GPU or not is_big_gpu():
+            self.skipTest("Need a big GPU for Triton templates")
+
+        fn = torch.compile(torch.bmm)
+        with config.patch(
+            {
+                "cpp_wrapper": True,
+                "max_autotune": True,
+                "max_autotune_gemm_backends": "TRITON",
+                "test_configs.max_mm_configs": 1,
+            }
+        ):
+            for batch in (64, 0):
+                a = torch.randn(batch, 16, 8, device=self.device)
+                b = torch.randn(batch, 8, 32, device=self.device)
+                torch._dynamo.decorators.mark_unbacked(a, 0)
+                torch._dynamo.decorators.mark_unbacked(b, 0)
+                self.assertEqual(fn(a, b), torch.bmm(a, b))
 
     def test_cpp_wrapper_backward_lazy_compile(self):
         """Test that options={"cpp_wrapper": True} works with backward pass.
