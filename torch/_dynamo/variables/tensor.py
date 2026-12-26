@@ -69,7 +69,7 @@ from ..exc import (
     UserErrorType,
 )
 from ..external_utils import call_hook_from_backward_state
-from ..guards import GuardBuilder, install_guard
+from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import AttrSource, TensorProperty, TensorPropertySource
 from ..utils import (
     cmp_name_to_op_mapping,
@@ -955,10 +955,24 @@ class TensorVariable(VariableTracker):
             ret_val = False
 
         if self.source and self.source.subguards_allowed():
+            # A present attribute is guarded by a C++ getattr accessor whose
+            # failure message cannot carry a hint, so only hint the absent case.
+            hint = None
+            if not ret_val:
+                ref = strip_local_scope(self.source.name)
+                hint = (
+                    f"Dynamo checked whether tensor {ref!r} has attribute "
+                    f"{name!r} (hasattr() or getattr() with a default) and found "
+                    f"none. It guards that {ref!r} still lacks "
+                    f"{name!r} because the compiled code depends on that result, "
+                    f"so setting {name!r} on that tensor, or passing a tensor "
+                    "that has it, recompiles."
+                )
             install_guard(
                 self.source.make_guard(
                     functools.partial(GuardBuilder.HASATTR, attr=name)
-                )
+                ),
+                recompile_hint=hint,
             )
 
         return VariableTracker.build(tx, ret_val)
