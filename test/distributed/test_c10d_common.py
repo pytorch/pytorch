@@ -1916,6 +1916,19 @@ class CommonDistributedDataParallelTest:
                 with self.assertRaisesRegex(RuntimeError, expected_error):
                     ddp_model.finalize_backward()
 
+    def test_python_reducer_rejects_find_unused_parameters(self):
+        process_group = self._get_process_group()
+        with torch._dynamo.config.patch(optimize_ddp="python_reducer"):
+            with self.assertRaisesRegex(
+                ValueError,
+                r"find_unused_parameters=True is not supported with.*python_reducer",
+            ):
+                DistributedDataParallel(
+                    nn.Linear(2, 2),
+                    process_group=process_group,
+                    find_unused_parameters=True,
+                )
+
     @skip_if_lt_x_gpu(2)
     def test_lazy_bucket_allocation_with_gradient_as_bucket_view(self):
         process_group = self._get_process_group()
