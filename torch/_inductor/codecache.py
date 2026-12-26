@@ -5456,6 +5456,7 @@ class PyCodeCache:
         *,
         set_sys_modules: bool | None = None,
         kernel_sources: dict[str, tuple[str, str, bool]] | None = None,
+        module_key_suffix: str = "",
     ) -> ModuleType:
         """kernel_sources maps each module-level Triton kernel def to the (name, source,
         compile_on_first_launch) AsyncCompile builds it from, so the module binds the
@@ -5466,10 +5467,15 @@ class PyCodeCache:
 
         in_toplevel = in_toplevel_process()
         set_sys_modules = in_toplevel if set_sys_modules is None else set_sys_modules
+        memo_key = path
+        if module_key_suffix:
+            # Keep __file__ (the source and on-disk cache identity) stable.
+            key = f"{key}_{module_key_suffix}"
+            memo_key = f"{path}:{module_key_suffix}"
 
         # we only cache when attrs is None
-        if attrs is None and path in cls.modules_no_attr:
-            mod = cls.modules_no_attr[path]
+        if attrs is None and memo_key in cls.modules_no_attr:
+            mod = cls.modules_no_attr[memo_key]
             if set_sys_modules:
                 sys.modules.setdefault(mod.__name__, mod)
             return mod
@@ -5492,7 +5498,7 @@ class PyCodeCache:
         if in_toplevel:
             # we only cache when attrs is None
             if attrs is None:
-                cls.modules_no_attr[path] = mod
+                cls.modules_no_attr[memo_key] = mod
 
             cls.modules.append(mod)
         return mod
