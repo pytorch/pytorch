@@ -13154,6 +13154,93 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
             self.common(bf16_fn, (torch.zeros(1, dtype=torch.bfloat16),))
 
+    @skip_if_halide
+    @skip_if_pallas
+    def test_scatter_repeated_indices_fused_read(self):
+        # https://github.com/pytorch/pytorch/issues/210906
+        # A scatter with duplicate indices must not fuse a later read of the
+        # mutated buffer: the read would observe each iteration's write instead
+        # of the final tensor contents.
+        def fn_floordiv(x):
+            i = torch.arange(4, device=x.device) // 2
+            x.scatter_(0, i, torch.arange(1.0, 5.0, device=x.device))
+            return x[i], x
+
+        def fn_mod(x):
+            i = torch.arange(16, device=x.device) % 8
+            x.scatter_(0, i, torch.arange(1.0, 17.0, device=x.device))
+            return x[i], x
+
+        for fn, n, make_idx in (
+            (fn_floordiv, 4, lambda device: torch.arange(4, device=device) // 2),
+            (fn_mod, 16, lambda device: torch.arange(16, device=device) % 8),
+        ):
+            compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+            x = torch.zeros(n, device=self.device)
+            read, out = compiled(x)
+            idx = make_idx(self.device)
+            self.assertEqual(read, out[idx])
+
+    @skip_if_halide
+    @skip_if_pallas
+    def test_index_copy_repeated_indices_fused_read(self):
+        # https://github.com/pytorch/pytorch/issues/210906
+        def fn(x):
+            i = torch.arange(4, device=x.device) // 2
+            x.index_copy_(0, i, torch.arange(1.0, 5.0, device=x.device))
+            return x[i], x
+
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        x = torch.zeros(4, device=self.device)
+        read, out = compiled(x)
+        idx = torch.arange(4, device=self.device) // 2
+        self.assertEqual(read, out[idx])
+
+    @skip_if_halide
+    @skip_if_pallas
+    def test_index_put_duplicate_indices_fused_read(self):
+        # https://github.com/pytorch/pytorch/issues/210906
+        def fn(x):
+            i = torch.arange(4, device=x.device) // 2
+            x.index_put_(
+                (i,),
+                torch.arange(1.0, 5.0, device=x.device),
+                accumulate=False,
+            )
+            return x[i], x
+
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        x = torch.zeros(4, device=self.device)
+        read, out = compiled(x)
+        idx = torch.arange(4, device=self.device) // 2
+        self.assertEqual(read, out[idx])
+
+    @skip_if_halide
+    @skip_if_pallas
+    def test_index_put_duplicate_indices_from_arange_no_accumulate(self):
+        def fn(x):
+            v = x.view(-1)
+            idx = torch.arange(v.numel(), device=x.device) % 2
+            v[idx] = v[idx] + 1.0
+            return x
+
+        self.common(
+            fn,
+            (torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=self.device),),
+        )
+
+    @skip_if_halide
+    @skip_if_pallas
+    def test_scatter_unique_non_affine_index(self):
+        # Unique non-affine scatter indices may conservatively lose fusion,
+        # but must remain numerically correct.
+        def fn(x):
+            i = 3 - torch.arange(4, device=x.device)
+            x.scatter_(0, i, torch.arange(1.0, 5.0, device=x.device))
+            return x[i], x
+
+        self.common(fn, (torch.zeros(4, device=self.device),))
+
     @skipCPUIf(True, "requires Triton atomic_or on tl.int1")
     @skip_if_pallas
     def test_index_put_bool_accumulate(self):
