@@ -25,7 +25,10 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     parametrize,
     TEST_WITH_ROCM,
+    TEST_XPU,
+    xfailIf,
 )
+from torch.testing._internal.common_xpu import Xe2_Or_Later
 from torch.utils._triton import has_triton, has_triton_for_device
 
 
@@ -478,6 +481,10 @@ class TestNativeMatmulRowReduction(TestCase):
             "local_xindex_mask)"
         ).run(code)
 
+    # https://github.com/intel/torch-xpu-ops/issues/6234
+    # Older IGC (< v2.38.2, PVC LTS driver) folds the fp32 -> fp16 -> fp32 cast
+    # pair to identity; remove when PVC CI upgrades IGC and this reports XPASS.
+    @xfailIf(TEST_XPU and not Xe2_Or_Later)
     def test_matmul_output_precision(self, device):
         def f(x, weight):
             return (x @ weight).sum(-1)
@@ -491,6 +498,10 @@ class TestNativeMatmulRowReduction(TestCase):
             ".to(tl.float16)"
         ).check("tl.sum").run(code)
 
+    # https://github.com/intel/torch-xpu-ops/issues/6234
+    # Older IGC (< v2.38.2, PVC LTS driver) folds the fp32 -> fp16 -> fp32 cast
+    # pair to identity; remove when PVC CI upgrades IGC and this reports XPASS.
+    @xfailIf(TEST_XPU and not Xe2_Or_Later)
     def test_row_reduction_output_precision(self, device):
         def f(x, weight):
             reduced = (x @ weight).sum(-1)
