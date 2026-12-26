@@ -11135,6 +11135,7 @@ class FallbackKernel(ExternKernelAlloc):
         cls, kernel: torch._ops.OpOverload, *args: Any, **kwargs: Any
     ) -> None:
         """Realize symm_mem args as comm buffers based on registry metadata."""
+        # See Note [Custom op registrations in cache keys]
         from torch._library.simple_registry import singleton
 
         qualname = kernel.__qualname__
@@ -11426,17 +11427,12 @@ class FallbackKernel(ExternKernelAlloc):
             and isinstance(example_output, torch.Tensor)
         ):
             from torch._library._out_variant import (
-                _is_functional,
                 get_out_arg_names,
-                lookup_manual_out_variant,
-                to_out_variant,
+                resolve_out_variant,
             )
 
-            out_op = None
-            if _is_functional(kernel._schema):
-                out_op = to_out_variant(kernel)
-            if out_op is None:
-                out_op = lookup_manual_out_variant(kernel)
+            # See Note [Custom op registrations in cache keys]
+            out_op = resolve_out_variant(kernel)
 
             if out_op is not None and len(get_out_arg_names(out_op)) == 1:
                 layout = cls.tensor_to_layout(example_output)
@@ -13042,6 +13038,7 @@ class EffectfulKernel(FallbackKernel):
 
         from torch._higher_order_ops.effects import _get_effect
 
+        # See Note [Custom op registrations in cache keys]
         effect_type = _get_effect(kernel)
         if effect_type is None:
             raise AssertionError("Expected effect_type is not None")
