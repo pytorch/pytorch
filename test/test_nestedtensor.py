@@ -61,6 +61,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     periodic,
     run_tests,
+    runWithoutCompiledAutograd,
     serialTest,
     skipIfCppFakeTensor,
     skipIfSlowGradcheckEnv,
@@ -6332,6 +6333,57 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
                         t.transpose(0, ragged_idx - 1), tensor_list[i]
                     )  # transpose back each element of result
 
+    @parametrize("with_holes", [False, True])
+    @runWithoutCompiledAutograd("Compiled Autograd does not support NestedTensor")
+    def test_slice_transposed_jagged_qkv(self, device, with_holes):
+        values = torch.randn(7, 2, 6, device=device, requires_grad=True)
+        offsets = torch.tensor([0, 3, 7], device=device)
+        lengths = torch.tensor([2, 3], device=device) if with_holes else None
+        nt = torch.nested.nested_tensor_from_jagged(
+            values, offsets, lengths=lengths
+        ).transpose(1, 2)
+        packed = values.transpose(0, 1)
+        self.assertEqual(nt[..., 1::2].values(), packed[..., 1::2])
+        qkv = (nt[..., :2], nt[..., 2:4], nt[..., -2:])
+        for part, expected in zip(qkv, packed.split(2, dim=-1)):
+            self.assertEqual(part.offsets(), offsets)
+            self.assertEqual(part.lengths(), lengths)
+            self.assertEqual(part.values(), expected)
+            grad = torch.randn_like(expected)
+            self.assertEqual(
+                torch.autograd.grad(part.values(), values, grad, retain_graph=True)[0],
+                torch.autograd.grad(expected, values, grad, retain_graph=True)[0],
+            )
+
+    @runWithoutCompiledAutograd("Compiled Autograd does not support NestedTensor")
+    def test_slice_transposed_jagged_gradcheck(self, device):
+        values = torch.randn(
+            5, 2, 4, device=device, dtype=torch.float64, requires_grad=True
+        )
+        offsets = torch.tensor([0, 2, 5], device=device)
+
+        def slice_values(x):
+            nt = torch.nested.nested_tensor_from_jagged(x, offsets).transpose(1, 2)
+            result = torch.ops.aten.slice.Tensor(nt, -1, 1, None, 2)
+            self.assertEqual(result._ragged_idx, nt._ragged_idx)
+            self.assertEqual(result.shape, (*nt.shape[:-1], 2))
+            return result.values()
+
+        # Check the second derivative directly: gradgradcheck through the NJT
+        # constructor would also exercise its unsupported values() double backward.
+        def slice_backward_values(g):
+            grad = torch.nested.nested_tensor_from_jagged(g, offsets).transpose(1, 2)
+            sizes = (*grad.shape[:-1], values.size(-1))
+            return torch.ops.aten.slice_backward.default(
+                grad, sizes, -1, 1, values.size(-1), 2
+            ).values()
+
+        self.assertTrue(gradcheck(slice_values, (values,), check_batched_grad=False))
+        grad_output = torch.randn_like(values[..., 1::2], requires_grad=True)
+        self.assertTrue(
+            gradcheck(slice_backward_values, (grad_output,), check_batched_grad=False)
+        )
+
     def test_unbind_transpose_ragged_idx_last_dim(self, device):
         for tensor_list in self._get_example_tensor_lists():
             nt = torch.nested.nested_tensor(
@@ -8690,6 +8742,7 @@ FORWARD_SKIPS_AND_XFAILS = [
                 "chunk",
                 "narrow",
                 "select",
+                "slice",
                 "split",
             }
         ),
@@ -8712,6 +8765,7 @@ FORWARD_SKIPS_AND_XFAILS = [
             op.full_name
             in {
                 "narrow",
+                "slice",
                 "split",
                 "split_with_sizes",
                 "unsqueeze",
