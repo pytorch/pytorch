@@ -36,12 +36,12 @@ from torch.distributed.tensor.parallel import (
     parallelize_module,
     RowwiseParallel,
 )
-from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FP8
 from torch.testing._internal.common_device_type import (
+    Capability,
     e4m3_type,
     expectedFailureXPU,
     instantiate_device_type_tests,
-    skipCUDAIf,
+    requires_capabilities,
     skipCUDAIfRocm,
 )
 from torch.testing._internal.common_utils import (  # type: ignore[attr-defined]
@@ -77,25 +77,123 @@ def _fp8_all_gather(
     return torch.cat(chunks, dim=gather_dim).view(tensor.dtype)
 
 
-class MicroPipelineTPPatternTest(TestCase):
-    hw_classification = HardwareClassification.GENERIC
+class _MicroPipelineTPTestBase(TestCase):
+    world_size = 2
 
     def setUp(self):
         super().setUp()
-
-        self.rank = 0
-        self.world_size = 2
-
-        store = FakeStore()
         dist.init_process_group(
-            backend="fake",
-            world_size=self.world_size,
-            rank=self.rank,
-            store=store,
+            backend="fake", world_size=self.world_size, rank=0, store=FakeStore()
         )
+        self.addCleanup(dist.destroy_process_group)
 
-    def tearDown(self):
-        dist.destroy_process_group()
+
+class MicroPipelineTPScaleFoldTest(_MicroPipelineTPTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def setUp(self):
+        super().setUp()
+        if not self.get_capabilities().get(Capability.dtype.fp8, False):
+            self.skipTest("NVFP4 scale folding requires FP8 scales")
+
+    def _apply_scaled_mm_output_scale_fold(
+        self, gm: torch.fx.GraphModule, expected_folds: int = 0
+    ) -> None:
+        with torch._inductor.config.patch(
+            max_autotune=True,
+            max_autotune_gemm_backends="NVGEMM",
+        ):
+            pass_patterns[1].apply(gm.graph)
+        marked = [
+            node
+            for node in gm.graph.nodes
+            if node.target is torch.ops.aten._scaled_mm.default
+            and node.meta.get(FOLDED_SCALED_MM_OUTPUT_SCALE, False)
+        ]
+        self.assertEqual(len(marked), expected_folds)
+
+    @staticmethod
+    def _make_nvfp4_inputs(device, a_shape, packed_k):
+        A = torch.randint(0, 256, a_shape, device=device, dtype=torch.uint8).view(
+            torch.float4_e2m1fn_x2
+        )
+        B = (
+            torch.randint(0, 256, (128, packed_k), device=device, dtype=torch.uint8)
+            .view(torch.float4_e2m1fn_x2)
+            .T
+        )
+        scale_numel = 128 * (packed_k // 8)
+        scales = tuple(
+            torch.ones(scale_numel, device=device, dtype=torch.float8_e4m3fn)
+            for _ in range(2)
+        )
+        return A, B, *scales, torch.tensor(2.0, device=device)
+
+    @fresh_cache()
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5966
+    @parametrize("with_reshape", (False, True))
+    def test_scaled_mm_output_scale_folds_before_unfusible_all_gather(
+        self, device, with_reshape
+    ):
+        group = dist.group.WORLD
+
+        def func(A_shard, B, A_scale, B_scale, output_scale):
+            A = _fp8_all_gather(A_shard, 0, group.group_name)
+            if with_reshape:
+                A = A.reshape(-1, A.shape[-1])
+            result = (
+                torch._scaled_mm(A, B, A_scale, B_scale, out_dtype=torch.bfloat16)
+                * output_scale
+            )
+            return result.reshape(4, 16, 128) if with_reshape else result
+
+        packed_k = 256
+        A_shard_shape = (2, 16, packed_k) if with_reshape else (32, packed_k)
+        inputs = self._make_nvfp4_inputs(device, A_shard_shape, packed_k)
+        gm = _make_post_grad_fx(func, *inputs)
+        self._apply_scaled_mm_output_scale_fold(gm, expected_folds=1)
+        with (
+            _test_mode(),
+            mock.patch.object(dist, "is_nccl_available", return_value=True),
+        ):
+            micro_pipeline_tp_pass(gm.graph)
+
+        # The output-scale fold only rewrites NVFP4 _scaled_mm, which the
+        # symm_mem scaled-matmul ops do not support, so folding never preempts
+        # a collective fusion.
+        self.assertNotIn("fused_all_gather_scaled_matmul", str(gm.graph))
+        self.assertIn("all_gather_into_tensor", str(gm.graph))
+
+    @fresh_cache()
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5966
+    def test_scaled_mm_output_scale_folds_before_unmatched_reduce_scatter(self, device):
+        group = dist.group.WORLD
+
+        def func(A, B, A_scale, B_scale, output_scale):
+            C = (
+                torch._scaled_mm(A, B, A_scale, B_scale, out_dtype=torch.bfloat16)
+                * output_scale
+            )
+            return reduce_scatter_single(C, "avg", 0, group)
+
+        packed_k = 256
+        inputs = self._make_nvfp4_inputs(device, (64, packed_k), packed_k)
+        gm = _make_post_grad_fx(func, *inputs)
+        self._apply_scaled_mm_output_scale_fold(gm, expected_folds=1)
+        with (
+            _test_mode(),
+            mock.patch.object(dist, "is_nccl_available", return_value=True),
+        ):
+            micro_pipeline_tp_pass(gm.graph)
+
+        # NVFP4 is not supported by the symm_mem scaled-matmul ops, so the fold
+        # does not preempt a collective fusion.
+        self.assertNotIn("fused_scaled_matmul_reduce_scatter", str(gm.graph))
+        self.assertIn("reduce_scatter_tensor", str(gm.graph))
+
+
+class MicroPipelineTPPatternTest(_MicroPipelineTPTestBase):
+    hw_classification = HardwareClassification.GENERIC
 
     @fresh_cache()
     def test_find_all_gather_patterns(self):
@@ -253,126 +351,21 @@ class MicroPipelineTPPatternTest(TestCase):
         )
 
 
-class _MicroPipelineTPTestBase(TestCase):
-    world_size: int
-
+class _MicroPipelineTPFusionTestBase(_MicroPipelineTPTestBase):
     def setUp(self):
         super().setUp()
+        # Both fusion paths return early without NCCL or XCCL.
+        if not (dist.is_nccl_available() or dist.is_xccl_available()):
+            self.skipTest("micro_pipeline_tp fusion requires NCCL or XCCL")
         device = torch.device(self.get_primary_device())
         if not _triton.has_triton_for_device(device):
             self.skipTest(f"requires Triton on {device}")
-
         self.enterContext(torch.accelerator.device_index(device.index))
         self.enterContext(torch._inductor.config.patch(_micro_pipeline_tp=True))
-        backend = "fake"
-        if device.type not in dist.Backend.backend_capability[backend]:
-            backend = f"cpu:fake,{device.type}:fake"
-        dist.init_process_group(
-            backend=backend, world_size=self.world_size, rank=0, store=FakeStore()
-        )
-        self.addCleanup(dist.destroy_process_group)
 
 
-class MicroPipelineTPTest(_MicroPipelineTPTestBase):
+class MicroPipelineTPTest(_MicroPipelineTPFusionTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
-    world_size = 2
-
-    def _apply_scaled_mm_output_scale_fold(
-        self, gm: torch.fx.GraphModule, expected_folds: int = 0
-    ) -> None:
-        with torch._inductor.config.patch(
-            max_autotune=True,
-            max_autotune_gemm_backends="NVGEMM",
-        ):
-            pass_patterns[1].apply(gm.graph)
-        marked = [
-            node
-            for node in gm.graph.nodes
-            if node.target is torch.ops.aten._scaled_mm.default
-            and node.meta.get(FOLDED_SCALED_MM_OUTPUT_SCALE, False)
-        ]
-        self.assertEqual(len(marked), expected_folds)
-
-    @staticmethod
-    def _make_nvfp4_inputs(device, a_shape, packed_k):
-        A = torch.randint(0, 256, a_shape, device=device, dtype=torch.uint8).view(
-            torch.float4_e2m1fn_x2
-        )
-        B = (
-            torch.randint(0, 256, (128, packed_k), device=device, dtype=torch.uint8)
-            .view(torch.float4_e2m1fn_x2)
-            .T
-        )
-        scale_numel = 128 * (packed_k // 8)
-        scales = tuple(
-            torch.ones(scale_numel, device=device, dtype=torch.float8_e4m3fn)
-            for _ in range(2)
-        )
-        return A, B, *scales, torch.tensor(2.0, device=device)
-
-    @skipCUDAIf(not PLATFORM_SUPPORTS_FP8, "Test requires FP8 support")
-    @fresh_cache()
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5966
-    @parametrize("with_reshape", (False, True))
-    def test_scaled_mm_output_scale_folds_before_unfusible_all_gather(
-        self, device, with_reshape
-    ):
-        group = dist.group.WORLD
-
-        def func(A_shard, B, A_scale, B_scale, output_scale):
-            A = _fp8_all_gather(A_shard, 0, group.group_name)
-            if with_reshape:
-                A = A.reshape(-1, A.shape[-1])
-            result = (
-                torch._scaled_mm(A, B, A_scale, B_scale, out_dtype=torch.bfloat16)
-                * output_scale
-            )
-            return result.reshape(4, 16, 128) if with_reshape else result
-
-        packed_k = 256
-        A_shard_shape = (2, 16, packed_k) if with_reshape else (32, packed_k)
-        inputs = self._make_nvfp4_inputs(device, A_shard_shape, packed_k)
-        gm = _make_post_grad_fx(func, *inputs)
-        self._apply_scaled_mm_output_scale_fold(gm, expected_folds=1)
-        with (
-            _test_mode(),
-            mock.patch.object(dist, "is_nccl_available", return_value=True),
-        ):
-            micro_pipeline_tp_pass(gm.graph)
-
-        # The output-scale fold only rewrites NVFP4 _scaled_mm, which the
-        # symm_mem scaled-matmul ops do not support, so folding never preempts
-        # a collective fusion.
-        self.assertNotIn("fused_all_gather_scaled_matmul", str(gm.graph))
-        self.assertIn("all_gather_into_tensor", str(gm.graph))
-
-    @skipCUDAIf(not PLATFORM_SUPPORTS_FP8, "Test requires FP8 support")
-    @fresh_cache()
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5966
-    def test_scaled_mm_output_scale_folds_before_unmatched_reduce_scatter(self, device):
-        group = dist.group.WORLD
-
-        def func(A, B, A_scale, B_scale, output_scale):
-            C = (
-                torch._scaled_mm(A, B, A_scale, B_scale, out_dtype=torch.bfloat16)
-                * output_scale
-            )
-            return reduce_scatter_single(C, "avg", 0, group)
-
-        packed_k = 256
-        inputs = self._make_nvfp4_inputs(device, (64, packed_k), packed_k)
-        gm = _make_post_grad_fx(func, *inputs)
-        self._apply_scaled_mm_output_scale_fold(gm, expected_folds=1)
-        with (
-            _test_mode(),
-            mock.patch.object(dist, "is_nccl_available", return_value=True),
-        ):
-            micro_pipeline_tp_pass(gm.graph)
-
-        # NVFP4 is not supported by the symm_mem scaled-matmul ops, so the fold
-        # does not preempt a collective fusion.
-        self.assertNotIn("fused_scaled_matmul_reduce_scatter", str(gm.graph))
-        self.assertIn("reduce_scatter_tensor", str(gm.graph))
 
     @parametrize("A_dims", [2, 3])
     @parametrize("gather_dim", [0, 1, 2])
@@ -499,7 +492,7 @@ class MicroPipelineTPTest(_MicroPipelineTPTestBase):
         self.assertIn("fused_all_gather_matmul", str(gm.graph))
         self.assertNotIn("all_gather_into_tensor", str(gm.graph))
 
-    @skipCUDAIf(not PLATFORM_SUPPORTS_FP8, "Test requires FP8 support")
+    @requires_capabilities(Capability.dtype.fp8)
     @parametrize("A_dims", [2, 3])
     @parametrize("gather_dim", [0, 1, 2])
     @parametrize("return_A", [True, False])
@@ -624,7 +617,7 @@ class MicroPipelineTPTest(_MicroPipelineTPTestBase):
         self.assertIn("fused_matmul_reduce_scatter", str(gm.graph))
         self.assertNotIn("reduce_scatter_tensor", str(gm.graph))
 
-    @skipCUDAIf(not PLATFORM_SUPPORTS_FP8, "Test requires FP8 support")
+    @requires_capabilities(Capability.dtype.fp8)
     @parametrize("A_dims", [2, 3])
     @parametrize("scatter_dim", [0, 1, 2])
     @fresh_cache()
@@ -674,7 +667,7 @@ class MicroPipelineTPTest(_MicroPipelineTPTestBase):
         self.assertIn("fused_scaled_matmul_reduce_scatter", code)
         self.assertNotIn("reduce_scatter_tensor", code)
 
-    @skipCUDAIf(not PLATFORM_SUPPORTS_FP8, "Test requires FP8 support")
+    @requires_capabilities(Capability.dtype.fp8)
     @parametrize("scatter_dim", [0, 1])
     @fresh_cache()
     def test_fuse_scaled_matmul_reduce_scatter_rowwise_scales_reshape_mm_reshape(
@@ -772,7 +765,7 @@ class MicroPipelineTPTest(_MicroPipelineTPTestBase):
         self.assertNotIn("reduce_scatter_tensor", code)
 
 
-class MicroPipelineTPFourRankTest(_MicroPipelineTPTestBase):
+class MicroPipelineTPFourRankTest(_MicroPipelineTPFusionTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
     world_size = 4
 
@@ -835,6 +828,9 @@ class MicroPipelineTPFourRankTest(_MicroPipelineTPTestBase):
         self.assertNotIn("reduce_scatter_tensor", str(gm.graph))
 
 
+instantiate_device_type_tests(
+    MicroPipelineTPScaleFoldTest, globals(), except_for=["cpu"], allow_xpu=True
+)
 instantiate_device_type_tests(
     MicroPipelineTPTest, globals(), except_for=["cpu"], allow_xpu=True
 )
