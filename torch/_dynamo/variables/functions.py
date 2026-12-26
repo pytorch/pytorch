@@ -4271,6 +4271,8 @@ class FunctoolsPartialVariable(VariableTracker):
 
     def _get_keywords(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         source = self.source and AttrSource(self.source, "keywords")
+        if torch._has_frozendict and self.keywords:
+            tx.output.untracked_keyword_ids.update(map(id, self.keywords))
         items = {VariableTracker.build(tx, k): v for k, v in self.keywords.items()}
         return variables.ConstDictVariable(items, source=source)
 

@@ -27,6 +27,7 @@ from contextvars import ContextVar
 from enum import Enum, IntFlag
 from typing import Any, NamedTuple, NoReturn, TYPE_CHECKING, TypeAlias
 
+import torch
 from torch._C._dynamo import (
     get_type_slots,
     has_slot,
@@ -917,6 +918,14 @@ def wrap_call(
     args: list[VariableTracker],
     kwargs: dict[str, VariableTracker],
 ) -> VariableTracker:
+    # Explicit type.__call__ bypasses frozendict's vectorcall identity shortcut.
+    if (
+        torch._has_frozendict
+        and type(self) is variables.FrozenDictBuiltinVariable
+        and args
+        and not kwargs
+    ):
+        variables.FrozenDictVariable.unsupported("frozendict.__call__")
     # tp_call via __call__: variadic (kwargs handled by the call_method branch).
     return func(self, tx, args, kwargs)
 
