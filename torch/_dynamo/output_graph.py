@@ -501,6 +501,8 @@ class OutputGraphGuardsState:
     fx_annotation: dict[str, Any] | None = None
     # ___unnamed_scope_* key -> source of the namespace it was minted for
     unnamed_scope_sources: dict[str, Source] = dc_field(default_factory=dict)
+    # A tuple key can distinguish two otherwise interchangeable parameters.
+    tensor_key_sources: set[Source] = dc_field(default_factory=set)
 
     @property
     def shape_env(self) -> ShapeEnv:
@@ -521,6 +523,7 @@ class OutputGraphGuardsState:
             global_scope=self.global_scope,
             torch_function_mode_stack=self.torch_function_mode_stack,
             guard_on_key_order=self.guard_on_key_order,
+            tensor_key_sources=self.tensor_key_sources,
             input_source_to_sizes_strides=self.input_source_to_sizes_strides,
             dual_level=self.dual_level,
             functorch_layers=self.functorch_layers,
@@ -710,6 +713,7 @@ class OutputGraphCommon(OutputGraphGuardsState):
             output_graph_guards_state.compile_on_one_rank,
             fx_annotation=output_graph_guards_state.fx_annotation,
             unnamed_scope_sources=output_graph_guards_state.unnamed_scope_sources,
+            tensor_key_sources=output_graph_guards_state.tensor_key_sources,
         )
 
         self.import_sources = import_sources or {}
@@ -927,6 +931,10 @@ class OutputGraph(OutputGraphCommon):
         # Cached variable trackers. This makes symbolic analysis of LOAD_GLOBAL
         # and LOAD_ATTR for same python objects free.
         self.variable_tracker_cache: dict[Source, VariableTracker] = {}
+        # Preserve aliases between fields of local set keys during reconstruction.
+        self.set_key_field_snapshots: dict[
+            VariableTracker, tuple[tuple[VariableTracker, ...], VariableTracker]
+        ] = {}
         # Cache for sources resolved via MRO walk, keyed by (id(owning class),
         # name). When the same descriptor (e.g. property) is reached from
         # multiple instances or subclasses, we reuse the first source to avoid
@@ -4323,6 +4331,7 @@ class OutputGraph(OutputGraphCommon):
         )
         self.side_effects.clear()
         self.variable_tracker_cache.clear()
+        self.set_key_field_snapshots.clear()
         self.mro_source_cache.clear()
         self.guarded_mro_absent_keys.clear()
         self.signature_cache.clear()

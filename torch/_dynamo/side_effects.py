@@ -25,12 +25,13 @@ import collections
 import contextlib
 import enum
 import inspect
+import itertools
 import logging
 import sys
 import textwrap
 import traceback
 import weakref
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterator
 from types import CellType, SimpleNamespace
 from typing import Any, TYPE_CHECKING
 
@@ -1555,6 +1556,27 @@ class SideEffects:
             ),
         )
 
+    def _replay_order(self) -> Iterator[VariableTracker]:
+        modified = self._get_modified_vars()
+        if len(modified) < 2 or not any(
+            type(var) is variables.SetVariable for var in modified
+        ):
+            yield from modified
+            return
+
+        # Only reorder adjacent set calls. Suffixes execute in reverse, so
+        # prepare later mutations first to read operands before they change.
+        order = {src: i for i, src in enumerate(self.mutated_sources)}
+
+        def replayable(var: VariableTracker) -> bool:
+            return type(var) is variables.SetVariable and bool(var._replay_methods)
+
+        for is_set, group in itertools.groupby(modified, replayable):
+            batch = list(group)
+            if is_set:
+                batch.sort(key=lambda var: order.get(var.source, -1), reverse=True)
+            yield from batch
+
     def codegen_update_mutated(
         self, cg: PyCodegen, log_side_effects: bool = False
     ) -> None:
@@ -1567,7 +1589,8 @@ class SideEffects:
                 side_effect_messages.append(msg)
 
         suffixes: list[list[Instruction]] = []
-        for var in self._get_modified_vars():
+        replayed_later: OrderedSet[VariableTracker] = OrderedSet()
+        for var in self._replay_order():
             # When replay_side_effects=False, only update variables with TempLocalSource
             if not config.replay_side_effects and not isinstance(
                 var.source, TempLocalSource
@@ -1580,11 +1603,14 @@ class SideEffects:
                 var=var,
                 suffixes=suffixes,
                 log=_maybe_log_side_effect,
+                replayed_later=replayed_later,
             )
             handler = _side_effect_replay_registry.lookup_handler(ctx)
             if handler is None:
                 raise AssertionError(type(var))
             handler.codegen(ctx)
+            if type(var) is variables.SetVariable:
+                replayed_later.add(var)
 
         # do all the actual mutations at the very end to handle dependencies
         for suffix in reversed(suffixes):
@@ -1714,6 +1740,41 @@ def _codegen_const_dict_or_set_mutation(ctx: SideEffectReplayContext) -> None:
         ),
     ):
         raise AssertionError(type(var))
+    if type(var) is variables.SetVariable and var.source:
+        var.guard_distinct_inputs(cg.tx.output.side_effects)
+    if type(var) is variables.SetVariable and var.source and var._replay_methods:
+        # pop() and intersection_update() can move the cursor or rebuild the
+        # table without changing the number of members visible to an iterator.
+        ctx.suffixes.append(
+            [
+                *var._set_replay_call(
+                    cg, var.source, private=False, replayed_later=ctx.replayed_later
+                ),
+                create_instruction("POP_TOP"),
+            ]
+        )
+        ctx.log(var)
+        return
+    if (
+        type(var) is variables.SetVariable
+        and (change := var._inplace_removals()) is not None
+    ):
+        removed, finger = change
+        if removed or finger is not None:
+            cg.add_push_null(
+                lambda: cg.load_import_from(
+                    "torch._C._dynamo.guards", "remove_set_members"
+                )
+            )
+            cg(var.source)
+            cg.foreach(key.vt for key in removed)
+            cg.append_output(create_instruction("BUILD_TUPLE", arg=len(removed)))
+            cg.append_output(cg.create_load_const(finger))
+            ctx.suffixes.append(
+                [*create_call_function(3, False), create_instruction("POP_TOP")]
+            )
+            ctx.log(var)
+        return
     # Reconstruct works as follow:
     # (1) Skip codegen if there are no new items
     # (2) codegen(...) each pair of key/value

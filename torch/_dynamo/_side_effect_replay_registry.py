@@ -8,7 +8,7 @@ register themselves with ``register_side_effect_replay_handler``.
 """
 
 import dataclasses
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING
 
 from torch._library.utils import RegistrationHandle
@@ -29,6 +29,8 @@ class SideEffectReplayContext:
     var: VariableTracker
     suffixes: list[list[Instruction]]
     log: Callable[[VariableTracker], None]
+    # Earlier suffixes execute later, after the current mutation.
+    replayed_later: Collection[VariableTracker] = ()
 
 
 SideEffectReplayMatcher = Callable[[SideEffectReplayContext], bool]

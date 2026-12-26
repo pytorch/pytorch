@@ -28,6 +28,19 @@ class ORDERED_DICT_ORDER_MATCH(LeafGuard):
     def __call__(self, value: Any) -> bool: ...
 
 def ordered_dict_keys(value: Any) -> list[Any] | None: ...
+def set_storage_layout(
+    value: set[Any],
+) -> tuple[int, int, tuple[tuple[int, int], ...], tuple[int, ...], int]: ...
+def set_storage_matches(value: object, expected: tuple[Any, ...]) -> bool: ...
+def set_peek_pop(value: set[Any]) -> Any: ...
+def clone_set_with_keys(
+    value: set[Any],
+    replacements: tuple[Any, ...] | None,
+    insertion_hashes: tuple[int | None, ...] | None = None,
+) -> set[Any]: ...
+def remove_set_members(
+    target: set[Any], removed: tuple[Any, ...], finger: int | None = None
+) -> set[Any]: ...
 
 class RelationalGuard: ...
 
@@ -101,6 +114,12 @@ class GuardManager:
     def tuple_getitem_manager(
         self,
         key: Any,
+        source: str,
+        example_value: Any,
+        guard_manager_enum: GuardManagerType,
+    ) -> GuardManager: ...
+    def set_pop_manager(
+        self,
         source: str,
         example_value: Any,
         guard_manager_enum: GuardManagerType,
@@ -373,6 +392,12 @@ class GuardManager:
     def add_dict_version_guard(
         self,
         value: Any,
+        verbose_code_parts: list[str],
+        user_stack: traceback.StackSummary | None,
+    ) -> None: ...
+    def add_set_storage_guard(
+        self,
+        expected: tuple[object, ...],
         verbose_code_parts: list[str],
         user_stack: traceback.StackSummary | None,
     ) -> None: ...

@@ -157,6 +157,7 @@ from ..source import (
     is_from_local_source,
     is_from_nonlocal_source,
     is_from_optimizer_source,
+    is_from_set_member,
     is_from_unspecialized_nn_module_source,
     ListGetItemSource,
     ListReverseIteratorBackingListSource,
@@ -1081,11 +1082,13 @@ class VariableBuilder:
                 self.install_guards(dup_guard)
             elif (
                 is_from_attr_proxy_source(self.source)
+                or (result.source is not None and is_from_set_member(self.source))
                 or isinstance(self.source, MappingProxyMappingSource)
                 or (
                     result.source is not None
                     and (
                         is_from_attr_proxy_source(result.source)
+                        or is_from_set_member(result.source)
                         or isinstance(result.source, MappingProxyMappingSource)
                     )
                 )
@@ -1094,8 +1097,8 @@ class VariableBuilder:
                     raise AssertionError("Tracked alias must have a source")
                 # make_dupe_guard cannot relate local and global sources. Reusing
                 # the tracker still requires both sources to resolve to the same
-                # object (a base module, or the mapping behind a mappingproxy), so
-                # pin each source to its compile-time object.
+                # object, including aliases inside a captured set key. Pin each
+                # source to its compile-time object.
                 install_guard(
                     self.source.make_guard(GuardBuilder.ID_MATCH),
                     result.source.make_guard(GuardBuilder.ID_MATCH),
@@ -1437,7 +1440,7 @@ class VariableBuilder:
             return self.tx.output.side_effects.track_mutable(value, result)
         elif isinstance(value, torch.nn.Module):
             return self.wrap_module(value)
-        elif ConstantVariable.is_literal(value):  # non-atomic literals
+        elif type(value) is not set and ConstantVariable.is_literal(value):
             return self.wrap_literal(value)
         elif isinstance(value, torch.overrides.TorchFunctionMode):
             var = TorchFunctionModeVariable(value, source=self.source)
@@ -1480,12 +1483,18 @@ class VariableBuilder:
             items = [
                 LazyVariableTracker.create(
                     v,
-                    source=NonSerializableSetGetItemSource(self.source, i),
+                    source=NonSerializableSetGetItemSource(
+                        self.source, i, is_exact_set=type(value) is set
+                    ),
                     tx=self.tx,
                 )
                 for i, v in enumerate(L)
             ]
-            result = set_var_cls(items, source=self.source)
+            result = set_var_cls(
+                items,
+                source=self.source,
+                _input_set=value if type(value) is set else None,
+            )
             # Value mutation, like the literal-set path through wrap_literal:
             # track_object_existing would give AttributeMutationExisting, which
             # SideEffects.mutation never flags, so add/discard/|= on a
