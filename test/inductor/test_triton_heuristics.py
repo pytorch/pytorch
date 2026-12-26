@@ -2770,9 +2770,9 @@ class TestTritonHeuristics(TestCase):
         expected_count = 1 if do_pruning else 2
         mm_configs = [
             GemmConfig(32, 32, 32, 1, 8, group_m=8),
-            GemmConfig(
-                128, 128, 128, 100, 8, group_m=4
-            ),  # intentionally large to exceed shared memory limit
+            # Exceeds shared memory even after ROCm overrides num_stages (to 2)
+            # ahead of pruning.
+            GemmConfig(256, 256, 256, 100, 8, group_m=4),
         ]
         with config.patch(
             {"max_autotune_prune_choices_based_on_shared_mem": do_pruning}
@@ -2789,6 +2789,29 @@ class TestTritonHeuristics(TestCase):
                 config_heuristic.get_mm_configs()(3, 3, 3, dtype_size=4, op_name="mm")
             )
             self.assertEqual(len(configs), expected_count)
+
+    @runOnRocm
+    @skipUnless(HAS_GPU_AND_TRITON, "requires gpu and triton")
+    @parametrize(
+        "arch,expected",
+        [
+            ("gfx1250", 166016),
+            ("gfx1250-strict", 166016),
+            ("gfx950", 156800),
+            ("gfx942", 147584),
+        ],
+    )
+    def test_rocm_shared_memory_estimate_lds_padding(self, arch, expected):
+        from torch._inductor.heuristics.template import triton as heuristics
+
+        # The bf16 operand tiles take 73,728 bytes per stage. On gfx950 the
+        # estimate must stay within its 163,840-byte LDS.
+        gemm_config = heuristics.GemmConfig(256, 32, 128, 2, 8, group_m=8)
+        with patch.object(heuristics, "rocm_gfx_arch", return_value=arch):
+            estimate = heuristics.ROCmConfigHeuristic().get_shared_memory_estimation(
+                gemm_config, 2, False, 0
+            )
+        self.assertEqual(estimate, expected)
 
     @runOnRocm
     @skipUnless(HAS_GPU_AND_TRITON, "requires gpu and triton")
