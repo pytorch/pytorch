@@ -556,6 +556,12 @@ uint64_t ProcessGroupWrapper::getSequenceNumberForGroup() {
   return backend_->getSequenceNumberForGroup();
 }
 
+std::optional<uint64_t> ProcessGroupWrapper::getP2PSequenceNumber(
+    int peer,
+    bool isSend) const {
+  return backend_->getP2PSequenceNumber(peer, isSend);
+}
+
 c10::intrusive_ptr<Work> ProcessGroupWrapper::send(
     std::vector<at::Tensor>& tensors,
     int dstRank,

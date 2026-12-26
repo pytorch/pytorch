@@ -100,8 +100,7 @@ def _nccl_collective_metadata(
     """Mirrors the fields ``saveNcclMeta`` writes for a ProcessGroupNCCL
     collective, in the same format except for the collective name (see
     ``_COLLECTIVE_NAMES``), with the group's from ``group_fields``. Split sizes,
-    Comms Id, the p2p Seq and the global rank start/stride aren't available from
-    the hook."""
+    Comms Id, and the global rank start/stride aren't available from the hook."""
     op = args.name
     inputs = args.input_tensors
     outputs = inputs if op in _IN_PLACE_OPS else args.output_tensors
@@ -125,18 +124,27 @@ def _nccl_collective_metadata(
         else "Byte"
     )
     if op in (HookOpName.SEND, HookOpName.RECV):
-        # P2P ops advance a separate counter the group does not expose, so no Seq.
         # Like record_param_comms, "Rank" is the peer's group rank here.
         metadata["Rank"] = args.root
-        key = "Dst Rank" if op == HookOpName.SEND else "Src Rank"
-        metadata[key] = get_global_rank(group, args.root)
+        group_size = group_fields["Group size"]
+        if isinstance(group_size, int) and 0 <= args.root < group_size:
+            key = "Dst Rank" if op == HookOpName.SEND else "Src Rank"
+            metadata[key] = get_global_rank(group, args.root)
+            device = tensors[0].device if tensors else None
+            # Backends with symmetric per-(src, dst) P2P counters expose them
+            # here; the hook fires before the backend bumps its counter.
+            if (
+                p2p_seq := group._get_p2p_sequence_number(
+                    args.root,
+                    is_send=(op == HookOpName.SEND),
+                    device=device,
+                )
+            ) is not None:
+                metadata["Seq"] = p2p_seq + 1
     else:
         metadata["Rank"] = group.rank()
         # The hook fires before the backend bumps its counter.
-        metadata["Seq"] = (
-            group._get_sequence_number_for_group()  # pyrefly: ignore[missing-attribute]
-            + 1
-        )
+        metadata["Seq"] = group._get_sequence_number_for_group() + 1
     return metadata
 
 

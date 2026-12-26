@@ -34,6 +34,10 @@
 // Hooks.hpp). Downstream backends can guard their overrides with #ifdef.
 #define C10D_BACKEND_HAS_HOOKS 1
 
+// Feature macro: when defined, c10d::Backend (and ProcessGroup) expose
+// getP2PSequenceNumber for per-(src, dst) P2P counter queries.
+#define C10D_BACKEND_HAS_GET_P2P_SEQUENCE_NUMBER 1
+
 constexpr auto kBackendDefaultTimeout =
     std::chrono::milliseconds(30 * 60 * 1000);
 
@@ -817,6 +821,18 @@ class TORCH_API Backend : public torch::CustomClassHolder {
         false,
         c10::str(
             "Backend ", getBackendName(), " does not support getMemoryStats"));
+  }
+
+  // Returns the number of P2P ops issued so far for (peer, isSend) on the
+  // communicator that would serve the next P2P op (so the next op's 1-based
+  // sequence number is count + 1), or nullopt if unsupported or out of range.
+  // Backends maintain symmetric per-(src, dst) counters so consumers can pair
+  // P2P ops across ranks by combining (process group, emitting rank, peer,
+  // direction, sequence number) rather than relying on `Comms Id` alone.
+  virtual std::optional<uint64_t> getP2PSequenceNumber(
+      int /* peer */,
+      bool /* isSend */) const {
+    return std::nullopt;
   }
 
   c10::impl::PyObjectSlot* pyobj_slot() {

@@ -802,6 +802,21 @@ void ProcessGroupNCCL::retireComm() {
       getGroupUid(), reinterpret_cast<void*>(nccl_comm_), device_);
 }
 
+namespace {
+
+void checkPeerRank(int peer, int group_size, const char* role) {
+  TORCH_CHECK(
+      peer >= 0 && peer < group_size,
+      "Invalid ",
+      role,
+      " rank ",
+      peer,
+      " for group size ",
+      group_size);
+}
+
+} // namespace
+
 // Point-to-Point Operations
 c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::sendImpl(
     const at::Tensor& tensor,
@@ -812,14 +827,18 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::sendImpl(
   checkAndAbortIfTimedOutOrError();
   ensureTensorContiguous(tensor);
   checkTensorDevice(tensor);
+  checkPeerRank(dst, comm_size_, "destination");
 
+  const ncclDataType_t nccl_dtype = getNcclDataType(tensor);
+  const uint64_t p2p_seq = advanceP2PSequenceNumber(dst, /*isSend=*/true);
   TracingGuard tracingGuard(
-      name_, comm_size_, "send", dst, sequence_number_, tensor, tensor);
+      name_, comm_size_, "send", dst, p2p_seq, tensor, tensor, /*is_p2p=*/true);
 
   c10::cuda::CUDAGuard device_guard(device_);
   cudaStream_t stream = getOperationStream(async_op);
   auto work = async_op ? createWork(stream, timeout, tensor)
                        : createWork(stream, timeout);
+  work->setSequenceNumber(p2p_seq, /*is_p2p=*/true);
 
   // Record start event before NCCL operation
   work->recordStart("send", tensor);
@@ -839,7 +858,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::sendImpl(
         nccl_api_->send(
             tensor.data_ptr(),
             tensor.numel(),
-            getNcclDataType(tensor),
+            nccl_dtype,
             dst,
             nccl_comm_,
             stream),
@@ -871,13 +890,17 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::recvImpl(
   checkAndAbortIfTimedOutOrError();
   ensureTensorContiguous(tensor);
   checkTensorDevice(tensor);
+  checkPeerRank(src, comm_size_, "source");
 
+  const ncclDataType_t nccl_dtype = getNcclDataType(tensor);
+  const uint64_t p2p_seq = advanceP2PSequenceNumber(src, /*isSend=*/false);
   TracingGuard tracingGuard(
-      name_, comm_size_, "recv", src, sequence_number_, tensor, tensor);
+      name_, comm_size_, "recv", src, p2p_seq, tensor, tensor, /*is_p2p=*/true);
 
   c10::cuda::CUDAGuard device_guard(device_);
   cudaStream_t stream = getOperationStream(async_op);
   auto work = createWork(stream, timeout);
+  work->setSequenceNumber(p2p_seq, /*is_p2p=*/true);
 
   // Record start event before NCCL operation
   work->recordStart("recv", tensor);
@@ -893,7 +916,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::recvImpl(
         nccl_api_->recv(
             tensor.data_ptr(),
             tensor.numel(),
-            getNcclDataType(tensor),
+            nccl_dtype,
             src,
             nccl_comm_,
             stream),
@@ -928,9 +951,13 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::batch_op_issue(
   // Collect input and output tensors for work tracking
   std::vector<at::Tensor> input_tensors;
   std::vector<at::Tensor> output_tensors;
+  std::vector<ncclDataType_t> op_dtypes;
+  op_dtypes.reserve(ops.size());
 
   for (const auto& op : ops) {
+    checkPeerRank(op.peer, comm_size_, "peer");
     checkTensorDevice(op.tensor);
+    op_dtypes.push_back(getNcclDataType(op.tensor));
     if (op.type == BatchSendRecv::P2POp::OpType::SEND) {
       at::Tensor tensor = op.tensor;
       ensureTensorContiguous(tensor);
@@ -944,6 +971,16 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::batch_op_issue(
     }
   }
 
+  {
+    std::lock_guard<std::mutex> lk(p2p_sequence_mutex_);
+    for (const auto& op : ops) {
+      ++p2p_sequence_numbers_[p2pPairKey(
+          op.peer, op.type == BatchSendRecv::P2POp::OpType::SEND)];
+    }
+  }
+
+  // A batch can span multiple (peer, direction) pairs so it has no single
+  // per-pair P2P sequence number; keep the group's collective counter here.
   TracingGuard tracingGuard(
       name_,
       comm_size_,
@@ -966,7 +1003,8 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::batch_op_issue(
 
   try {
     // Issue each operation individually
-    for (const auto& op : ops) {
+    for (size_t i = 0; i < ops.size(); ++i) {
+      const auto& op = ops[i];
       if (op.type == BatchSendRecv::P2POp::OpType::SEND) {
         NCCL_CHECK_NONBLOCKING(
             nccl_api_,
@@ -974,7 +1012,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::batch_op_issue(
             nccl_api_->send(
                 op.tensor.data_ptr(),
                 op.tensor.numel(),
-                getNcclDataType(op.tensor),
+                op_dtypes[i],
                 op.peer,
                 nccl_comm_,
                 stream),
@@ -986,7 +1024,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::batch_op_issue(
             nccl_api_->recv(
                 op.tensor.data_ptr(),
                 op.tensor.numel(),
-                getNcclDataType(op.tensor),
+                op_dtypes[i],
                 op.peer,
                 nccl_comm_,
                 stream),

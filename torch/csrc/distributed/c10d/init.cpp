@@ -3251,6 +3251,23 @@ Arguments:
               &::c10d::ProcessGroup::getSequenceNumberForGroup,
               py::call_guard<py::gil_scoped_release>())
           .def(
+              "_get_p2p_sequence_number",
+              [](const c10::intrusive_ptr<::c10d::ProcessGroup>& self,
+                 int peer,
+                 bool is_send,
+                 std::optional<c10::Device> device) {
+                return self->getP2PSequenceNumber(
+                    peer,
+                    is_send,
+                    device ? std::optional<c10::DeviceType>{device->type()}
+                           : std::nullopt);
+              },
+              py::arg("peer"),
+              py::kw_only(),
+              py::arg("is_send"),
+              py::arg("device") = std::nullopt,
+              py::call_guard<py::gil_scoped_release>())
+          .def(
               "monitored_barrier",
               [](const c10::intrusive_ptr<::c10d::ProcessGroup>& self,
                  const std::optional<std::chrono::milliseconds>& timeout,
@@ -4058,6 +4075,13 @@ Args:
           .def(
               "_get_sequence_number_for_group",
               &::c10d::Backend::getSequenceNumberForGroup,
+              py::call_guard<py::gil_scoped_release>())
+          .def(
+              "_get_p2p_sequence_number",
+              &::c10d::Backend::getP2PSequenceNumber,
+              py::arg("peer"),
+              py::kw_only(),
+              py::arg("is_send"),
               py::call_guard<py::gil_scoped_release>())
           .def(
               "monitored_barrier",
@@ -5176,8 +5200,9 @@ such as `dist.all_reduce(tensor, async_op=True)`.
               py::call_guard<py::gil_scoped_release>(),
               R"(
               Returns:
-                  The process group collective sequence number of the
-                  corresponding collective communication.
+                  The sequence number of the corresponding communication (the
+                  process group collective counter, or the per-pair P2P counter
+                  for standalone nccl2 send/recv).
             )")
           .def_property_readonly("timeout", &::c10d::Work::getTimeout)
           .def(

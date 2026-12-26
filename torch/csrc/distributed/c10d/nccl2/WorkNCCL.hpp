@@ -126,9 +126,9 @@ class WorkNCCL : public c10d::Work {
   // Orders this work's stream after the end of each of works issued on
   // another stream.
   void waitFor(const std::vector<c10::intrusive_ptr<WorkNCCL>>& works);
-  // Per-process-group collective counter of the op this work tracks; set by
-  // the backend's createWork().
-  void setSequenceNumber(uint64_t seq);
+  // Per-PG collective counter (when `is_p2p=false`) or per-(peer, isSend)
+  // P2P counter (when `is_p2p=true`) of the op this work tracks.
+  void setSequenceNumber(uint64_t seq, bool is_p2p = false);
   void setOwnedEphemeralTimeout(std::chrono::milliseconds timeout);
   void setHostBlocking(bool host_blocking);
 
@@ -186,6 +186,7 @@ class WorkNCCL : public c10d::Work {
     std::atomic<bool> ephemeralTimeoutReleased{false};
     bool timingEnabled;
     uint64_t seq{0};
+    bool isP2P{false};
     std::shared_ptr<Events> events;
     std::mutex durationMutex;
     std::shared_ptr<Events> durationStartEvents;
