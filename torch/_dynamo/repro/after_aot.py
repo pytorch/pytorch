@@ -539,6 +539,39 @@ def generate_custom_triton_kernel(kernel: Any) -> str:
     return res
 
 
+def _custom_op_diagnostics(gm: torch.fx.GraphModule) -> str:
+    from torch._library.utils import is_builtin
+
+    names = sorted(
+        {
+            node.target.name()
+            for module in gm.modules()
+            if isinstance(module, torch.fx.GraphModule)
+            for node in module.graph.nodes
+            if node.op == "call_function"
+            and isinstance(node.target, OpOverload)
+            and not is_builtin(node.target)
+        }
+    )
+    if not names:
+        return ""
+
+    # A library loaded in the tracing process may be unrelated to this graph.
+    # Report dispatcher names only and let the user choose how to register them.
+    return textwrap.dedent(
+        f"""
+        import warnings as _repro_warnings
+        for _op_name in {names!r}:
+            if not torch._C._dispatch_has_kernel(_op_name):
+                _repro_warnings.warn(
+                    f"Missing custom operator {{_op_name}}. Import its registration "
+                    "module or load its library before running this repro.",
+                    stacklevel=1,
+                )
+        """
+    )
+
+
 def generate_compiler_repro_string(
     gm: torch.fx.GraphModule,
     args: Sequence[Any],
@@ -753,6 +786,7 @@ if "__compile_source__" in globals():
 
     # This string is also emitted as a best-effort trace artifact during
     # normal compilation, so unsupported modules must not mask compile errors.
+    model_str += _custom_op_diagnostics(gm)
     model_str += NNModuleToString.convert(gm, allow_unsafe_repr=True)
 
     writer = InputWriter(save_dir, stable_hash=stable_hash)
