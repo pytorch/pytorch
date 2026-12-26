@@ -13,6 +13,7 @@ import torch
 from torch._utils_internal import signpost_event
 from torch.distributed.elastic.multiprocessing import DefaultLogsSpecs, start_processes
 from torch.distributed.elastic.multiprocessing.api import _wrap
+from torch.numa import get_numa_node
 from torch.numa.binding import (
     _bind_all_threads_in_current_process_to_logical_cpus,
     _get_ranges_str_from_ints,
@@ -691,6 +692,20 @@ class NumaBindingTest(TestCase):
             command_args,
             ("numactl", "--physcpubind=0-1", "echo", "Hello, world!"),
         )
+
+    def test_get_numa_node(self) -> None:
+        self._add_mock_hardware(
+            num_sockets=2,
+            num_numa_nodes_per_socket=2,
+            num_devices_per_numa_node=2,
+            num_l3_caches_per_numa_node=1,
+            num_physical_core_per_l3_cache=1,
+        )
+
+        # There are 2 GPUs per numa node, so GPU 5 is on numa node 5 // 2 = 2.
+        self.assertEqual(get_numa_node(5), 2)
+        with patch("torch.accelerator.current_device_index", return_value=7):
+            self.assertEqual(get_numa_node(), 3)
 
     def test_callable_entrypoint_basic(self) -> None:
         self._add_mock_hardware(
