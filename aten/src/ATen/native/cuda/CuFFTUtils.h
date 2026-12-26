@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/Config.h>
+#include <ATen/core/TensorBase.h>
 
 #include <string>
 #include <stdexcept>
@@ -71,5 +72,11 @@ static inline void CUFFT_CHECK(cufftResult error)
     TORCH_CHECK(false, std::move(ss).str());
   }
 }
+
+// Project C2R DC and even-length Nyquist boundaries onto Hermitian symmetry,
+// either copying into a disjoint contiguous output or updating a private
+// non-overlapping input in place. Only rank-2 in-place inputs may be strided.
+void prepare_c2r_cuda(
+    const TensorBase& input, const TensorBase& output, int64_t lastdim);
 
 }} // at::native
