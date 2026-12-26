@@ -22,6 +22,9 @@ if TYPE_CHECKING:
 inplace_padding = os.environ.get("TORCHINDUCTOR_INPLACE_PADDING", "1") == "1"
 can_inplace_pad_graph_input = False  # ease testing
 
+# Opt in to the static CUDA BF16 three-stream joint training pattern.
+multi_stream_qkv = False
+
 
 def fx_graph_remote_cache_default() -> bool | None:
     return get_tristate_env("TORCHINDUCTOR_FX_GRAPH_REMOTE_CACHE")
