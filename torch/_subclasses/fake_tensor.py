@@ -5,10 +5,12 @@ import atexit
 import contextlib
 import dataclasses
 import functools
+import linecache
 import logging
 import math
 import operator
 import os
+import sys
 import threading
 import traceback
 import types
@@ -2845,8 +2847,14 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
 
         self.shape_env = shape_env
 
-        self._stack_trace = traceback.extract_stack()
-        self._stack = None
+        # For the stack property. Formatting the stack is slow and it is rarely needed.
+        # Only strings are kept, so that the mode doesn't keep user code alive.
+        self._stack_trace: list[tuple[str, int, str, None]] = []
+        for frame, lineno in traceback.walk_stack(sys._getframe()):
+            filename, name = frame.f_code.co_filename, frame.f_code.co_name
+            linecache.lazycache(filename, frame.f_globals)
+            self._stack_trace.append((filename, lineno, name, None))
+        self._stack: str | None = None
 
         # Indicates to our torch_dispatch dispatching infra that
         # this is an "infra" mode with lower dispatching precedence.
@@ -2907,7 +2915,7 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
     @property
     def stack(self) -> str:
         if self._stack is None:
-            self._stack = "".join(traceback.format_list(self._stack_trace))
+            self._stack = "".join(traceback.format_list(self._stack_trace[::-1]))
         return self._stack
 
     @count
