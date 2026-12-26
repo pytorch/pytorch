@@ -865,6 +865,8 @@ class SideEffects:
         variable_cls: type[variables.UserDefinedObjectVariable] = (
             variables.UserDefinedObjectVariable
         )
+        if torch._has_frozendict and issubclass(user_cls, torch._frozendict):
+            variables.FrozenDictVariable.unsupported("frozendict subclass allocation")
         if issubclass(
             user_cls, TorchFunctionMode
         ) and TorchFunctionModeVariable.is_supported_torch_function_mode(user_cls):

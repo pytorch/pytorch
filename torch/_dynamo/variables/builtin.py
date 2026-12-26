@@ -654,7 +654,12 @@ class TypeVariable(VariableTracker):
         try:
             attr = getattr(fn, name)
         except AttributeError as e:
-            raise_observed_exception(AttributeError, tx, args=list(e.args))
+            raise_observed_exception(
+                AttributeError,
+                tx,
+                args=list(e.args),
+                kwargs={"name": ConstantVariable.create(name), "obj": self},
+            )
         if is_torch_class(fn):
             # Torch types keep their trace-rule path through GetAttrVariable.
             return variables.GetAttrVariable(
@@ -2281,6 +2286,17 @@ class BuiltinVariable(TypeVariable):
                 return default
             raise_value_error(tx, f"{name}() iterable argument is empty")
 
+        # Tensor minimum/maximum are elementwise and do not select an input object.
+        members = tx.output.frozendict_members
+        if (
+            members
+            and len(items) > 1
+            and any(
+                (item.source or item) in members and item.is_tensor() for item in items
+            )
+        ):
+            variables.FrozenDictVariable.unsupported("frozendict tensor comparison")
+
         if key is not None or not all(
             i.is_tensor() or isinstance(i, (SymNodeVariable, ConstantVariable))
             for i in items
@@ -3505,11 +3521,43 @@ class DictBuiltinVariable(TypeVariable):
         *args: VariableTracker,
         **kwargs: VariableTracker,
     ) -> VariableTracker:
-        return tx.inline_user_function_return(
+        result = tx.inline_user_function_return(
             VariableTracker.build(tx, polyfills.dict_fromkeys),
             [user_cls, *args],
             kwargs,
         )
+        if torch._has_frozendict and isinstance(result, variables.FrozenDictVariable):
+            variables.FrozenDictVariable.unsupported("frozen dict.fromkeys result")
+        return result
+
+
+if torch._has_frozendict:
+
+    class FrozenDictBuiltinVariable(TypeVariable):
+        _fn = torch._frozendict
+
+        def call_function(
+            self,
+            tx: "InstructionTranslatorBase",
+            args: list[VariableTracker],
+            kwargs: dict[str, VariableTracker],
+        ) -> VariableTracker:
+            return variables.FrozenDictVariable.construct(tx, args, kwargs)
+
+        tp_methods = {
+            "fromkeys": Method(
+                lambda *_: variables.FrozenDictVariable.unsupported("fromkeys")
+            )
+        }
+
+        def tp_new_impl(
+            self,
+            tx: "InstructionTranslatorBase",
+            args: list[VariableTracker],
+            kwargs: dict[str, VariableTracker],
+        ) -> VariableTracker:
+            # Unlike frozendict(d), an explicit __new__ allocates a fresh object.
+            variables.FrozenDictVariable.unsupported("frozendict.__new__")
 
 
 class IterBuiltinVariable(BuiltinVariable):

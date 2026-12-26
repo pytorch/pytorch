@@ -993,6 +993,10 @@ class AutogradFunctionVariable(VariableTracker):
 
         def visit(vt: VariableTracker) -> None:
             nonlocal requires_grad
+            # Function.apply only differentiates direct tensor arguments. Inlining
+            # forward can leak gradients and tangents through frozen values.
+            if torch._has_frozendict and isinstance(vt, variables.FrozenDictVariable):
+                vt.unsupported("autograd.Function.apply with frozendict input")
             if vt.is_tensor():
                 # type: ignore[attr-defined]
                 if vt.requires_grad is not False:
