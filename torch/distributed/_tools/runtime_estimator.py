@@ -249,7 +249,7 @@ class RuntimeEstimator(TorchDispatchMode):
             Tuple[Any, float]: A tuple containing the result of the function and
                 the mean operation time in milliseconds.
         """
-        if not torch.accelerator.is_available():
+        if cls.gpu_type is None and not torch.accelerator.is_available():
             raise AssertionError(
                 "Roofline estimation needs to access CUDA capabilities to make estimations"
             )
