@@ -128,7 +128,6 @@ struct TorchOpBasicFields {
   bool is_async_{false};
   uint64_t record_function_id_{0};
   int64_t debug_handle_{0};
-  std::shared_future<double> device_us_;
   std::string name_;
   std::string overload_name_;
 

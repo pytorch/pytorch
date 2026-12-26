@@ -9,7 +9,6 @@
 #include <array>
 #include <atomic>
 #include <functional>
-#include <future>
 #include <memory>
 #include <string_view>
 #include <variant>
@@ -44,8 +43,6 @@ enum class C10_API_ENUM RecordScope : uint8_t {
   // Scopes for static runtime, a specialized TorchScript interpreter
   STATIC_RUNTIME_OP,
   STATIC_RUNTIME_MODEL,
-  // Device kernel dispatched by an op
-  DEVICE_FUNCTION,
   NUM_SCOPES, // must be the last in the list
 };
 
@@ -491,14 +488,6 @@ struct TORCH_API RecordFunction {
     debug_handle_ = debug_handle;
   }
 
-  const std::shared_future<double>& deviceTimeUs() const {
-    return device_time_us_;
-  }
-
-  void setDeviceTimeUs(std::shared_future<double> device_time_us) {
-    device_time_us_ = std::move(device_time_us);
-  }
-
   void invalidateInputs() {
 #ifndef NDEBUG
     inputs_valid_ = false;
@@ -546,9 +535,6 @@ struct TORCH_API RecordFunction {
   // This is specifically is useful for mobile runtime, where generated
   // debug handles can be lazily symbolicated using debug information
   int64_t debug_handle_{-1};
-
-  // Set by backends that measure device time asynchronously
-  std::shared_future<double> device_time_us_;
 
   // Whether this RecordFunction is used for an out variant run with
   // Static Runtime

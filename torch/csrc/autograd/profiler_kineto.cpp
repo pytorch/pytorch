@@ -798,6 +798,7 @@ void toggleCollectionDynamic(
   }
   for (auto act : activities) {
     if (act == torch::autograd::profiler::ActivityType::CUDA ||
+        act == torch::autograd::profiler::ActivityType::MPS ||
         act == torch::autograd::profiler::ActivityType::XPU) {
       torch::profiler::impl::kineto::toggleCollectionDynamic(enable);
     } else if (act == torch::autograd::profiler::ActivityType::CPU) {
@@ -1359,7 +1360,6 @@ TYPED_ATTR(TorchOp, fwdThreadId, e.sequence_number_ >= 0 ? e.forward_tid_ : 0)
 TYPED_ATTR(TorchOp, scope, static_cast<uint8_t>(e.scope_))
 TYPED_ATTR(TorchOp, hasModuleHierarchy, !e.jit_modules_.empty())
 TYPED_ATTR(TorchOp, isAsync, e.is_async_)
-TYPED_ATTR(TorchOp, deviceTimeUs, e.device_us_.valid() ? e.device_us_.get() : 0)
 
 extra_meta_t KinetoEvent::extraMeta() const {
   extra_meta_t out;

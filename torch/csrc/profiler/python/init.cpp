@@ -362,8 +362,7 @@ void initPythonBindings(PyObject* module) {
       .value("LITE_INTERPRETER", at::RecordScope::LITE_INTERPRETER)
       .value("USER_SCOPE", at::RecordScope::USER_SCOPE)
       .value("STATIC_RUNTIME_OP", at::RecordScope::STATIC_RUNTIME_OP)
-      .value("STATIC_RUNTIME_MODEL", at::RecordScope::STATIC_RUNTIME_MODEL)
-      .value("DEVICE_FUNCTION", at::RecordScope::DEVICE_FUNCTION);
+      .value("STATIC_RUNTIME_MODEL", at::RecordScope::STATIC_RUNTIME_MODEL);
 
   py::enum_<ProfilerState>(m, "ProfilerState")
       .value("Disabled", ProfilerState::Disabled)
@@ -438,6 +437,11 @@ void initPythonBindings(PyObject* module) {
           "current CUDA device. Hardware counter collection requires a "
           "Kineto build with CUPTI PM sampling support.")
       .value("HPU", ActivityType::HPU, "HPU device activity.")
+      .value(
+          "MPS",
+          ActivityType::MPS,
+          "Metal kernel activity. Opt in explicitly because timing requires "
+          "committing command buffers after individual kernels.")
       .value(
           "PrivateUse1",
           ActivityType::PrivateUse1,

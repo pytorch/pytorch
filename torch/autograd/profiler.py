@@ -36,6 +36,7 @@ from torch.autograd import (
 from torch.autograd.profiler_util import (
     _filter_name,
     _filter_stack_entry,
+    _KINETO_KERNEL_DEVICE_TYPES,
     _rewrite_name,
     EventList,
     FunctionEvent,
@@ -136,7 +137,8 @@ class profile:
 
         use_device (str, optional): Enables timing of device events.
             Adds approximately 4us of overhead to each tensor operation when use cuda.
-            The valid devices options are 'cuda', 'xpu', 'mtia' and 'privateuseone'.
+            The valid device options are 'cuda', 'xpu', 'mps', 'mtia', 'hpu' and 'privateuseone'.
+            MPS timing commits a command buffer after each profiled Metal kernel.
 
         record_shapes (bool, optional): If shapes recording is set, information
             about input dimensions will be collected. This allows one to see which
@@ -288,7 +290,7 @@ class profile:
                 )
 
         if self.use_device is not None:
-            VALID_DEVICE_OPTIONS = ["cuda", "xpu", "mtia", "hpu"]
+            VALID_DEVICE_OPTIONS = ["cuda", "xpu", "mps", "mtia", "hpu"]
             if _get_privateuse1_backend_name() != "privateuseone":
                 VALID_DEVICE_OPTIONS.append(_get_privateuse1_backend_name())
             if self.use_device not in VALID_DEVICE_OPTIONS:
@@ -329,6 +331,12 @@ class profile:
                     "Legacy XPU profiling is not supported. Requires use_kineto=True on XPU devices."
                 )
             self.kineto_activities.add(ProfilerActivity.XPU)
+        elif self.use_device == "mps":
+            if ProfilerActivity.MPS not in _supported_activities():
+                raise RuntimeError(
+                    "MPS profiling is unavailable. Check torch.profiler.supported_activities()."
+                )
+            self.kineto_activities.add(ProfilerActivity.MPS)
         elif self.use_device == "mtia":
             if not (use_kineto and ProfilerActivity.MTIA in _supported_activities()):
                 raise AssertionError(
@@ -696,17 +704,10 @@ class profile:
             )
 
         def _device_memory_usage(mem_record):
-            return (
-                mem_record.nbytes()
-                if mem_record.device_type()
-                in [
-                    DeviceType.CUDA,
-                    DeviceType.PrivateUse1,
-                    DeviceType.HIP,
-                    DeviceType.XPU,
-                ]
-                else 0
-            )
+            device = mem_record.device_type()
+            if device in _KINETO_KERNEL_DEVICE_TYPES or device == DeviceType.HIP:
+                return mem_record.nbytes()
+            return 0
 
         # Create and return FunctionEvent list, which contains all function events
         # Here 2 function events are created:
@@ -717,8 +718,6 @@ class profile:
         frontend_function_events = []
         device_corr_map: dict[int, list[FunctionEvent]] = {}
         max_evt_id = 0
-        if not self.use_device and any(e.device_time_us() for e in result_events):
-            self.use_device = "mps"
         for kineto_event in result_events:
             if _check_timeout():
                 break
@@ -803,9 +802,6 @@ class profile:
                     if cuda_time > 0:
                         fe.append_kernel(fe.name, fe.device_index, cuda_time)
                         fe.is_legacy = True
-                elif self.use_device == "mps" and (us := kineto_event.device_time_us()):
-                    fe.append_kernel(fe.name, 0, us)
-                    fe.is_legacy = True
             all_function_events.append(fe)
             corr_id = kineto_event.linked_correlation_id()
             if corr_id > 0:
@@ -831,11 +827,7 @@ class profile:
                 and fe.id in device_corr_map
             ):
                 for f_evt in device_corr_map[fe.id]:
-                    if f_evt.device_type in [
-                        DeviceType.CUDA,
-                        DeviceType.PrivateUse1,
-                        DeviceType.XPU,
-                    ]:
+                    if f_evt.device_type in _KINETO_KERNEL_DEVICE_TYPES:
                         fe.append_kernel(
                             f_evt.name,
                             f_evt.device_index,

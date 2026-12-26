@@ -350,7 +350,8 @@ class MPSProfiler {
 
   void endProfileCopy(uint64_t profileId, SyncType syncType, MPSStream* stream);
   void endProfileCopy(uint64_t profileId, SyncType syncType);
-  // Ends the current encoder while profiling, so fetch it again for each kernel
+  // Profiling may commit the buffer. Reacquire the encoder and command
+  // buffer before encoding the next kernel.
   void endProfileKernel(
       const void* handle,
       MPSStream* stream,
