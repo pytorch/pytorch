@@ -463,7 +463,6 @@
       "test/test_extension_utils.py",
       "test/test_fake_tensor.py",
       "test/test_futures.py",
-      "test/test_gpu_trace.py",
       "test/test_legacy_vmap.py",
       "test/test_linalg.py",
       "test/test_matmul_cuda.py",
