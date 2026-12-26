@@ -620,6 +620,22 @@ def pyobject_length_hint(
     return ConstantVariable.create(val)
 
 
+def _skip_constant_truthiness(obj: VariableTracker) -> bool:
+    """Return True for container VTs whose truthiness should bypass is_python_constant().
+
+    Builtin container truthiness depends only on length/nb_bool, never on
+    element values, while user-defined container subclasses still dispatch to
+    custom ``__bool__``/``__len__`` via ``nb_bool``/``generic_size``. Probing
+    ``is_python_constant()`` on these containers would traverse and realize
+    lazy elements in insertion order.
+    """
+    from .dicts import ConstDictVariable
+    from .lists import BaseListVariable
+    from .sets import BaseSetVariable
+
+    return isinstance(obj, (BaseListVariable, ConstDictVariable, BaseSetVariable))
+
+
 def generic_is_true(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -627,11 +643,12 @@ def generic_is_true(
 
     https://github.com/python/cpython/blob/c09ccd9c429/Objects/object.c#L2135-L2158
 
-    Resolution order: constants → nb_bool → mp_length/sq_length → truthy.
+    Resolution order: non-container constants → nb_bool → mp_length/sq_length → truthy.
     """
     from .constant import ConstantVariable
 
-    if obj.is_python_constant():
+    obj = obj.realize()
+    if not _skip_constant_truthiness(obj) and obj.is_python_constant():
         try:
             return ConstantVariable.create(bool(obj.as_python_constant()))
         except Exception as e:
