@@ -1550,6 +1550,40 @@ class TestReductionsDevice(TestCase):
         res2 = torch.prod(x_ref, 0)
         self.assertEqual(res1, res2.to(dtype=dtype))
 
+        @skipIfMPS
+        def test_prod_fp16_backward_no_overflow(self, device):
+            # https://github.com/pytorch/pytorch/issues/208540
+            xv = [-2.994140625, -4.08984375, -3.115234375]
+            tv = [7680.0, -4096.0, -5632.0]
+            x = torch.tensor(xv, dtype=torch.float16, device=device, requires_grad=True)
+            t = torch.tensor(tv, dtype=torch.float16, device=device)
+            _, jvp = torch.func.jvp(torch.prod, (x,), (t,))
+            x64 = x.detach().double()
+            expected_jvp = (x64.prod() / x64 * t.double()).sum()
+            self.assertTrue(torch.isfinite(jvp))
+            self.assertEqual(jvp.double(), expected_jvp, rtol=1e-2, atol=1e-2)
+            _, jvp_dim = torch.func.jvp(lambda u: torch.prod(u, dim=0), (x,), (t,))
+            self.assertEqual(jvp_dim.double(), expected_jvp, rtol=1e-2, atol=1e-2)
+            vv = [271.75, -0.002765655517578125, 248.625]
+            v = torch.tensor(vv, dtype=torch.float16, device=device, requires_grad=True)
+            cot = torch.tensor(0.5, dtype=torch.float16, device=device)
+            (grad,) = torch.autograd.grad(torch.prod(v), v, grad_outputs=cot)
+            v64 = v.detach().double()
+            expected_grad = 0.5 * v64.prod() / v64
+            self.assertTrue(torch.isfinite(grad).all())
+            self.assertEqual(grad.double(), expected_grad, rtol=1e-2, atol=1e-3)
+            (grad_dim,) = torch.autograd.grad(torch.prod(v, dim=0), v, grad_outputs=cot)
+            self.assertEqual(grad_dim.double(), expected_grad, rtol=1e-2, atol=1e-3)
+            zv = [2.0, 0.0, 4.0]
+            z = torch.tensor(zv, dtype=torch.float16, device=device, requires_grad=True)
+            zt = torch.tensor([1.0, 3.0, 5.0], dtype=torch.float16, device=device)
+            _, jvp_z = torch.func.jvp(torch.prod, (z,), (zt,))
+            exp_z = torch.tensor(24.0, dtype=torch.float16, device=device)
+            self.assertEqual(jvp_z, exp_z)
+            (grad_z,) = torch.autograd.grad(torch.prod(z), z)
+            exp_gz = torch.tensor([0.0, 8.0, 0.0], dtype=torch.float16, device=device)
+            self.assertEqual(grad_z, exp_gz)
+            
     def test_prod_bool(self, device):
         vals = [
             [True, True],
