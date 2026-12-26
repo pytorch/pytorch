@@ -2190,10 +2190,15 @@ def _copy_to_meta(a: TensorLikeType, b: TensorLikeType):
     # if a_typ is not utils.get_higher_type(a_typ, b_typ):
     #     raise RuntimeError(str(b.dtype), " can't be cast safely to ", str(a.dtype), "!")
 
-    # Validates the tensors have the same number of elements
-    if a.numel() != b.numel():
-        msg = f"Attempting to copy {b.numel()} elements to a tensor with {a.numel()} elements!"
-        raise RuntimeError(msg)
+    from torch.fx.experimental.symbolic_shapes import sym_or
+
+    def msg():
+        return f"Attempting to copy a tensor of shape {tuple(b.shape)} to a tensor of shape {tuple(a.shape)}, but the shapes are not broadcastable!"
+
+    # torch._check defers to a runtime assert for unbacked sizes, like aten.copy_'s meta
+    torch._check(b.ndim <= a.ndim, msg)
+    for b_size, a_size in zip(reversed(b.shape), reversed(a.shape)):
+        torch._check(sym_or(b_size == 1, b_size == a_size), msg)
 
     return a
 
