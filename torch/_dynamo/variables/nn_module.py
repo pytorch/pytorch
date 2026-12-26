@@ -1642,8 +1642,6 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
     def tp_getattro_impl(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
-        from .builder import _dict_input_snapshot
-
         if (
             tx.output.side_effects.is_attribute_mutation(self)
             and name
@@ -1729,6 +1727,8 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                 source_value = DictGetItemSource(hooks_dict_source, source_key)
                 value = LazyVariableTracker.create(v, source_value, tx=tx)
                 return key, value
+
+            from .builder import _dict_input_snapshot
 
             result = dict(
                 build_key_value(i, k, v) for i, k, v in _dict_input_snapshot(hooks_dict)
