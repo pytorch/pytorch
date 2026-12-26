@@ -9,4 +9,4 @@ source "$(dirname "${BASH_SOURCE[0]}")/common_utils.sh"
 pip_install \
   cuda-bindings==13.5.0 \
   cupti-python==13.5.0 \
-  nvidia-cuda-cupti==13.5.25
+  nvidia-cuda-cupti==13.5.76

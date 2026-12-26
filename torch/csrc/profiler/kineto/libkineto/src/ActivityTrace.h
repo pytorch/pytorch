@@ -33,12 +33,17 @@ class ActivityTrace : public ActivityTraceInterface {
   }
 
   void save(const std::string& url) override {
+    save(url, TraceFormat::ChromeJson);
+  }
+
+  void save(const std::string& url, TraceFormat format) override {
     std::string prefix;
     // if no protocol is specified, default to file
     if (url.find("://") == url.npos) {
       prefix = "file://";
     }
-    memLogger_->setChromeLogger(loggerFactory_.makeLogger(prefix + url));
+    memLogger_->setChromeLogger(
+        loggerFactory_.makeLogger(prefix + url, format));
     const auto logger = memLogger_->getChromeLogger();
     memLogger_->log(*logger);
     // Logging only reads the buffered trace, so the caller can retry.

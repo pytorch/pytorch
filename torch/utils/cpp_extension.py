@@ -1732,7 +1732,7 @@ def CUDAExtension(name, sources, *args, **kwargs):
             hipify_extra_files_only=True,  # don't hipify everything in includes path
         )
 
-        hipified_sources = set()
+        hipified_sources = {}
         for source in sources:
             s_abs = _canonicalize_hip_source(source, build_dir)
             if s_abs in hipify_result and hipify_result[s_abs].hipified_path is not None:
@@ -1754,7 +1754,7 @@ def CUDAExtension(name, sources, *args, **kwargs):
             except ValueError:
                 # Cross-drive on Windows: no relative path exists; fall back to absolute (#91797).
                 hip_path = hipified_s_abs
-            hipified_sources.add(hip_path)
+            hipified_sources[hip_path] = None
 
         sources = list(hipified_sources)
 
@@ -2570,7 +2570,7 @@ def _jit_compile(name,
                         clean_ctx=clean_ctx
                     )
 
-                    hipified_sources = set()
+                    hipified_sources = {}
                     for source in sources:
                         s_abs = _canonicalize_hip_source(source, build_dir_real)
                         if s_abs in hipify_result and hipify_result[s_abs].hipified_path is not None:
@@ -2584,7 +2584,7 @@ def _jit_compile(name,
                                     "hipify did not process CUDA source '%s'; it will be built "
                                     "as-is, which typically fails under ROCm.", source)
                             hipified_s_abs = s_abs
-                        hipified_sources.add(hipified_s_abs)
+                        hipified_sources[hipified_s_abs] = None
                     sources = list(hipified_sources)
 
                 _write_ninja_file_and_build_library(
@@ -2989,7 +2989,7 @@ def _get_rocm_arch_flags(cflags: list[str] | None = None) -> list[str]:
                 device_arch = (device_properties.gcnArchName).split(":", 1)[0]
                 arch_set.add(device_arch)
 
-        archs = ";".join(arch_set)
+        archs = ";".join(sorted(arch_set))
 
         logger.warning(
             "The environment variable `PYTORCH_ROCM_ARCH` is not set, all archs for visible cards are included for compilation (%s).\n"

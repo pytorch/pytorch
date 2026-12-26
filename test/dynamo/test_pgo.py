@@ -1,16 +1,20 @@
 # Owner(s): ["module: dynamo"]
 
+import base64
 import contextlib
 import importlib.util
 import os
+import pickle
 import re
 import tempfile
+from unittest import mock
 
 import torch._dynamo.config
 import torch._dynamo.test_case
 import torch._inductor.mock_cache as mock_cache
 import torch.compiler.config
 import torch.nested
+from torch._dynamo import pgo
 from torch._dynamo.testing import (
     CompileCounter,
     CompileCounterWithBackend,
@@ -49,6 +53,87 @@ class PgoTest(torch._dynamo.test_case.TestCase):
         torch._dynamo.reset()
         clear_caches()
 
+    def test_put_code_state_shares_serialization(self):
+        traces = []
+        render_state = pgo.render_code_state
+        with (
+            fresh_cache(),
+            mock.patch.object(pgo, "get_remote_cache") as remote,
+            mock.patch.object(torch.compiler.config, "pgo_extra_write_key", "sticky"),
+            mock.patch.object(pgo, "trace_structured_artifact") as trace,
+            mock.patch.object(pgo, "render_code_state", wraps=render_state) as render,
+            mock.patch.object(pgo, "pickle", wraps=pickle) as serializer,
+            mock.patch.object(pgo, "base64", wraps=base64) as encoder,
+        ):
+            remote.return_value.get.return_value = None
+            state = pgo.get_code_state()
+            trace.side_effect = lambda name, fmt, payload: traces.append(payload())
+            for func in (pgo.get_code_state, pgo.put_code_state):
+                state[pgo.CodeId.make(func.__code__, None)] = pgo.CodeState()
+                pgo.put_code_state()
+                key = pgo.format_cache_key(self.id())
+                path = pgo.code_state_path(key)
+                if path is None:
+                    raise AssertionError("Expected local PGO to be enabled")
+                with open(path, "rb") as f:
+                    data = f.read()
+                self.assertEqual(pickle.loads(data), state)
+                encoded = {"data": base64.b64encode(data).decode("ascii")}
+                self.assertEqual(
+                    [call.args for call in remote.return_value.put.call_args_list],
+                    [(key, encoded), (pgo.get_extra_cache_key("sticky"), encoded)],
+                )
+                remote.return_value.put.reset_mock()
+                self.assertEqual(traces, [render_state(state)] * 3)
+                traces.clear()
+            self.assertEqual(serializer.dumps.call_count, 2)
+            self.assertEqual(encoder.b64encode.call_count, 2)
+            self.assertEqual(render.call_count, 2)
+
+    @torch._dynamo.config.patch(
+        automatic_dynamic_shapes=False, automatic_dynamic_remote_pgo=False
+    )
+    def test_put_code_state_skips_unchanged_local_profile(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def f(x):
+            return x * 2
+
+        with fresh_cache():
+            f(torch.randn(3))
+            self.reset()
+            with mock.patch.object(pgo, "write_local_impl") as write:
+                f(torch.randn(3))
+                write.assert_not_called()
+            f(torch.randn(4))
+            self.reset()
+            state = pgo.get_code_state()
+            self.assertIn("L['x']: tensor size=[4]", pgo.render_code_state(state))
+
+    def test_put_code_state_retries_and_follows_new_key(self):
+        with (
+            mock.patch.object(pgo, "get_remote_cache") as remote,
+            mock.patch.object(pgo, "trace_structured_artifact"),
+            mock.patch.object(pgo, "render_code_state") as render,
+            torch._dynamo.config.patch(automatic_dynamic_local_pgo=False),
+            mock.patch.object(torch.compiler.config, "pgo_extra_write_key", None),
+        ):
+            remote.return_value.get.return_value = None
+            state = pgo.get_code_state()
+            state[pgo.CodeId.make(pgo.put_code_state.__code__, None)] = pgo.CodeState()
+            put = remote.return_value.put
+            put.side_effect = [OSError("write failed"), None, None, None]
+            with self.assertRaisesRegex(OSError, "write failed"):
+                pgo.put_code_state()
+            pgo.put_code_state()
+            # A backend can drop a write without raising. Retry on the next compile.
+            pgo.put_code_state()
+            key = pgo.get_cache_key()
+            self.assertEqual([c.args[0] for c in put.call_args_list], [key] * 3)
+            with mock.patch.object(torch.compiler.config, "job_id", "other"):
+                pgo.put_code_state()
+                self.assertEqual(put.call_args.args[0], pgo.format_cache_key("other"))
+            render.assert_not_called()
+
     def test_basic(self):
         cnts = CompileCounter()
 
@@ -66,6 +151,38 @@ class PgoTest(torch._dynamo.test_case.TestCase):
         f(torch.randn(2, 5))
         f(torch.randn(2, 6))
         self.assertEqual(cnts.frame_count, 1)
+
+    def test_nested_resume_sites(self):
+        from torch._dynamo.comptime import comptime
+
+        @torch.compiler.disable
+        def opaque(value):
+            return value
+
+        def inner(x):
+            # These results occupy the same stack slot at different breaks.
+            scale = opaque(2.0)
+            y = opaque(x * scale)
+            comptime.assert_static(y.size(1))
+            return y.sin()
+
+        cnt = CompileCounter()
+
+        @torch.compile(backend=cnt)
+        def f(x):
+            return inner(x + 1) + 2
+
+        f(torch.randn(2, 3))
+        f(torch.randn(4, 3))
+
+        # Each resume should still remember that the batch size changed.
+        self.reset()
+        cnt.clear()
+        f(torch.randn(5, 3))
+        frame_count = cnt.frame_count
+        self.assertGreater(frame_count, 0)
+        f(torch.randn(6, 3))
+        self.assertEqual(cnt.frame_count, frame_count)
 
     @torch._dynamo.config.patch(
         force_parameter_static_shapes=False,
