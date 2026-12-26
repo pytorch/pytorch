@@ -866,10 +866,13 @@ def gather_single_dim_strategy(
     if len(input_shape) > 0 and gather_dim < len(index_shape):
         strategies.append([Shard(gather_dim), Replicate(), Shard(gather_dim)])
 
-    # Any non-gather dimension can be sharded across all tensors.
+    # A non-gather dimension can be sharded across all tensors only when input
+    # and index have the same size on it. gather allows
+    # index.size(d) <= input.size(d), and with different sizes the local
+    # shards of input and index cover different global ranges.
     if len(input_shape) == len(index_shape):
         for d in range(len(input_shape)):
-            if d != gather_dim:
+            if d != gather_dim and input_shape[d] == index_shape[d]:
                 placement = _ShardingPlaceholder(d)
                 strategies.append([placement, placement, placement])
 
