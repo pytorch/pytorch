@@ -110,6 +110,11 @@ from torch.utils._python_dispatch import (
     is_traceable_wrapper_subclass_type,
     TraceableWrapperSubclass,
 )
+from torch.utils._triton import (
+    has_triton,
+    has_triton_experimental_host_tma,
+    has_triton_tensor_descriptor_host_tma,
+)
 from torch.utils.weak import TensorWeakRef
 
 from .. import config, graph_break_hints, mutation_guard, replay_record, trace_rules
@@ -799,6 +804,63 @@ def _tensor_input_realization_failure(
     )
 
 
+# Cached because VariableBuilder needs these for every value it wraps, and
+# creating the placeholder classes is slow.
+@functools.cache
+def _triton_runtime_objects(
+    use_triton: bool, use_experimental_tma: bool, use_tensor_descriptor: bool
+) -> tuple[Any, ...]:
+    # Triton runtime types are shared across backends, including CPU.
+    if use_triton:
+        from triton.runtime.autotuner import Autotuner
+        from triton.runtime.jit import JITFunction
+    else:
+
+        class JITFunction:
+            pass
+
+        class Autotuner:
+            pass
+
+    # default implementations, in case we don't have triton (or the wrong triton version)
+    def create_1d_tma_descriptor() -> None:
+        pass
+
+    def create_2d_tma_descriptor() -> None:
+        pass
+
+    class TensorDescriptor:
+        @staticmethod
+        def from_tensor() -> None:
+            pass
+
+    def set_allocator() -> None:
+        pass
+
+    if use_experimental_tma:
+        from triton.tools.experimental_descriptor import (
+            create_1d_tma_descriptor,
+            create_2d_tma_descriptor,
+        )
+    if use_tensor_descriptor:
+        from triton.tools.tensor_descriptor import TensorDescriptor
+    # The allocator hook is shared across Triton backends, including CPU.
+    if use_triton:
+        import triton as triton_mod
+
+        if hasattr(triton_mod, "set_allocator"):
+            set_allocator = triton_mod.set_allocator
+
+    return (
+        JITFunction,
+        Autotuner,
+        TensorDescriptor,
+        create_1d_tma_descriptor,
+        create_2d_tma_descriptor,
+        set_allocator,
+    )
+
+
 class VariableBuilder:
     """Wrap a python value in a VariableTracker() instance"""
 
@@ -1229,58 +1291,24 @@ class VariableBuilder:
 
     def _wrap(self, value: object) -> VariableTracker:
         # import here to avoid circular dependencies
-        from torch.utils._triton import (
-            has_triton,
-            has_triton_experimental_host_tma,
-            has_triton_tensor_descriptor_host_tma,
-        )
-
         from ..decorators import (
             CudagraphOverrideContextManager,
             DynamoConfigPatchProxy,
             ErrorOnGraphBreakDecoratorContextManager,
         )
 
-        # Triton runtime types are shared across backends, including CPU.
-        if has_triton(include_cpu=True):
-            from triton.runtime.autotuner import Autotuner
-            from triton.runtime.jit import JITFunction
-        else:
-
-            class JITFunction:
-                pass
-
-            class Autotuner:
-                pass
-
-        # default implementations, in case we don't have triton (or the wrong triton version)
-        def create_1d_tma_descriptor() -> None:
-            pass
-
-        def create_2d_tma_descriptor() -> None:
-            pass
-
-        class TensorDescriptor:
-            @staticmethod
-            def from_tensor() -> None:
-                pass
-
-        def set_allocator() -> None:
-            pass
-
-        if has_triton_experimental_host_tma():
-            from triton.tools.experimental_descriptor import (
-                create_1d_tma_descriptor,
-                create_2d_tma_descriptor,
-            )
-        if has_triton_tensor_descriptor_host_tma():
-            from triton.tools.tensor_descriptor import TensorDescriptor
-        # The allocator hook is shared across Triton backends, including CPU.
-        if has_triton(include_cpu=True):
-            import triton as triton_mod
-
-            if hasattr(triton_mod, "set_allocator"):
-                set_allocator = triton_mod.set_allocator
+        (
+            JITFunction,
+            Autotuner,
+            TensorDescriptor,
+            create_1d_tma_descriptor,
+            create_2d_tma_descriptor,
+            set_allocator,
+        ) = _triton_runtime_objects(
+            has_triton(include_cpu=True),
+            has_triton_experimental_host_tma(),
+            has_triton_tensor_descriptor_host_tma(),
+        )
 
         # Handle exact type() match
         type_dispatch = self._type_dispatch().get(type(value))
@@ -1696,7 +1724,7 @@ class VariableBuilder:
             )
         elif (
             isinstance(value, types.MethodType)
-            and value.__name__ in ("shuffle", "sample", "seed")
+            and getattr(value, "__name__", None) in ("shuffle", "sample", "seed")
             and isinstance(value.__self__, random.Random)
             and RandomVariable.is_supported_random_obj(value.__self__)
         ):
@@ -2164,6 +2192,15 @@ class VariableBuilder:
             frame_locals = frame.f_locals
             closure = tuple(types.CellType(frame_locals[n]) for n in code.co_freevars)
             fn = types.FunctionType(code, frame.f_globals, closure=closure)
+            # The generator's names may differ from co_name/co_qualname (its
+            # function was renamed before creating it, or it was renamed).
+            fn.__name__, fn.__qualname__ = value.__name__, value.__qualname__
+            for attr in ("__name__", "__qualname__"):
+                install_guard(
+                    AttrSource(self.source, attr).make_guard(
+                        GuardBuilder.CONSTANT_MATCH
+                    )
+                )
             args = [
                 VariableTracker.build(self.tx, frame_locals[n])
                 for n in code.co_varnames[: code.co_argcount]
@@ -2661,7 +2698,8 @@ class VariableBuilder:
             # guards.
             result = InspectVariable(value, source=SkipGuardSource(self.source))
         elif (
-            isinstance(value, _CONSTANT_BASE_TYPES)
+            # type(), not isinstance(): a __class__ property can claim int.
+            issubclass(type(value), _CONSTANT_BASE_TYPES)
             and type(value) not in common_constant_types
         ):
             self.install_guards(GuardBuilder.CONSTANT_SUBCLASS_MATCH)
@@ -5774,17 +5812,21 @@ class SourcelessBuilder:
             )
         elif isinstance(value, types.MethodType):
             if isinstance(value.__self__, (type, abc.ABCMeta)):
-                # value is a classmethod
-                if getattr(value.__self__, value.__func__.__name__) != value:
-                    raise AssertionError(
-                        f"Classmethod lookup mismatch: {value.__func__.__name__} on {value.__self__}"
-                    )
-                cls_obj_vt = SourcelessBuilder.create(tx, value.__self__)
-                try:
-                    # pyrefly: ignore[bad-argument-type]
-                    return cls_obj_vt.tp_getattro_impl(tx, value.__func__.__name__)
-                except NotImplementedError:
-                    pass  # failthrough to unimplemented branch
+                # value is a classmethod, looked up again on its class by
+                # name. A non-function __func__ may have no __name__ (e.g. a
+                # functools.partial) or one naming another attribute (e.g.
+                # classmethod(len)); both reach the unsupported graph break.
+                func_name = getattr(value.__func__, "__name__", None)
+                if (
+                    func_name is not None
+                    and getattr(value.__self__, func_name, None) == value
+                ):
+                    cls_obj_vt = SourcelessBuilder.create(tx, value.__self__)
+                    try:
+                        # pyrefly: ignore[bad-argument-type]
+                        return cls_obj_vt.tp_getattro_impl(tx, func_name)
+                    except NotImplementedError:
+                        pass  # failthrough to unimplemented branch
             else:
                 # Instance method - look up the VT for __self__ via side
                 # effects. Build a sourceless receiver only for allowlisted

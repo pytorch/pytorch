@@ -260,14 +260,7 @@ class TestMarkKernels(TestCase):
             self.assertIn(tools_id, annotations)
             self.assertEqual(annotations[tools_id], [{"name": "zero"}])
 
-    def test_graph_rewrite_d2d_memcpys_keeps_annotations(self):
-        """``rewrite_d2d_memcpys`` transfers ``mark_kernels`` annotations to the
-        replacement kernel node and clears the old node from ``sourceless_nodes``."""
-        from cuda.bindings import driver, runtime as cuda_runtime
-
-        from torch.cuda import _graph_annotations
-        from torch.cuda._graph_annotations import _get_graph_nodes
-
+    def _require_d2d_memcpy_rewrite_hook(self):
         if (
             torch.version.hip is not None
             or sys.platform == "win32"
@@ -276,6 +269,8 @@ class TestMarkKernels(TestCase):
             self.skipTest(
                 "rewrite_d2d_memcpys needs a Linux CUDA build with cuda-bindings"
             )
+        from cuda.bindings import driver
+
         from torch.cuda._utils import _ensure_cuda_version
 
         try:
@@ -289,7 +284,17 @@ class TestMarkKernels(TestCase):
         )
         if err != driver.CUresult.CUDA_SUCCESS or not supported:
             self.skipTest("rewrite_d2d_memcpys needs DMA-BUF support")
-        hook = torch.cuda.graphs.rewrite_d2d_memcpys()
+        return torch.cuda.graphs.rewrite_d2d_memcpys()
+
+    def test_graph_rewrite_d2d_memcpys_keeps_annotations(self):
+        """``rewrite_d2d_memcpys`` transfers ``mark_kernels`` annotations to the
+        replacement kernel node and clears the old node from ``sourceless_nodes``."""
+        hook = self._require_d2d_memcpy_rewrite_hook()
+        from cuda.bindings import driver, runtime as cuda_runtime
+
+        from torch.cuda import _graph_annotations
+        from torch.cuda._graph_annotations import _get_graph_nodes
+
         memcpy_type = driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY
         srcs = [torch.ones(1024, dtype=torch.uint8, device="cuda") for _ in range(3)]
         dsts = [torch.zeros(1024, dtype=torch.uint8, device="cuda") for _ in range(3)]
@@ -315,6 +320,101 @@ class TestMarkKernels(TestCase):
             rec = _graph_annotations._GRAPH_ANNOTATIONS.get(graph._capture_graph_id)
             self.assertIsNotNone(rec)
             self.assertEqual(rec.sourceless_nodes, set())
+
+    def test_graph_rewrite_d2d_memcpys_batch_keeps_annotations(self):
+        hook = self._require_d2d_memcpy_rewrite_hook()
+        from cuda.bindings import driver, runtime as cuda_runtime
+
+        from torch.cuda import _graph_annotations
+        from torch.cuda._graph_annotations import _get_graph_nodes
+
+        if _check_cuda_bindings(driver.cuDriverGetVersion()) < 13050 or not hasattr(
+            driver.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_MEMCPY_BATCH"
+        ):
+            self.skipTest(
+                "MEMCPY_BATCH rewrite requires CUDA 13.5+ driver and cuda-bindings >= 13.5"
+            )
+
+        batch_type = driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY_BATCH
+        overlap_flag = int(
+            driver.CUmemcpyFlags.CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE
+        )
+
+        def make_attr(flags=0):
+            a = driver.CUmemcpyAttributes()
+            a.srcAccessOrder = (
+                driver.CUmemcpySrcAccessOrder.CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
+            )
+            a.flags = flags
+            return a
+
+        s = torch.cuda.Stream()
+        srcs = [torch.ones(1024, dtype=torch.uint8, device="cuda") for _ in range(3)]
+        dsts = [torch.zeros(1024, dtype=torch.uint8, device="cuda") for _ in range(3)]
+        ann_cfg = {"key_by": "source"} if source_node_ids_available() else None
+
+        # Full batch rewrite (1 MEMCPY_BATCH -> 3 chained kernel nodes).
+        g_full = torch.cuda.CUDAGraph(keep_graph=True)
+        g_full.register_capture_end_hook(hook)
+        with (
+            torch.cuda.graph(
+                g_full, stream=s, enable_annotations=True, annotation_config=ann_cfg
+            ),
+            mark_kernels("batch_copy"),
+        ):
+            _check_cuda_bindings(
+                driver.cuMemcpyBatchAsync(
+                    [driver.CUdeviceptr(d.data_ptr()) for d in dsts],
+                    [driver.CUdeviceptr(x.data_ptr()) for x in srcs],
+                    [1024, 1024, 1024],
+                    3,
+                    [make_attr(0)],
+                    [0],
+                    1,
+                    s.cuda_stream,
+                )
+            )
+        nodes = _get_graph_nodes(g_full.raw_cuda_graph())
+        self.assertEqual(len(nodes), 3)
+        annotations = get_kernel_annotations()
+        for nd in nodes:
+            self.assertNotEqual(_get_node_type(nd), batch_type)
+            tid = _check_cuda_bindings(cuda_runtime.cudaGraphNodeGetToolsId(nd))
+            self.assertEqual(annotations.get(tid), [{"name": "batch_copy"}])
+        if source_node_ids_available():
+            rec = _graph_annotations._GRAPH_ANNOTATIONS.get(g_full._capture_graph_id)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec.sourceless_nodes, set())
+
+        # Mixed batch rewrite (2 local flags=0 + 1 PreferOverlapWithCompute):
+        # annotation copies to the 2 new kernels AND stays on the shrunk batch node.
+        g_mix = torch.cuda.CUDAGraph(keep_graph=True)
+        g_mix.register_capture_end_hook(hook)
+        with (
+            torch.cuda.graph(
+                g_mix, stream=s, enable_annotations=True, annotation_config=ann_cfg
+            ),
+            mark_kernels("mixed_batch"),
+        ):
+            _check_cuda_bindings(
+                driver.cuMemcpyBatchAsync(
+                    [driver.CUdeviceptr(d.data_ptr()) for d in dsts],
+                    [driver.CUdeviceptr(x.data_ptr()) for x in srcs],
+                    [1024, 1024, 1024],
+                    3,
+                    [make_attr(0), make_attr(overlap_flag)],
+                    [0, 2],
+                    2,
+                    s.cuda_stream,
+                )
+            )
+        mix_nodes = _get_graph_nodes(g_mix.raw_cuda_graph())
+        self.assertEqual(len(mix_nodes), 3)
+        self.assertEqual(sum(_get_node_type(nd) == batch_type for nd in mix_nodes), 1)
+        annotations = get_kernel_annotations()
+        for nd in mix_nodes:
+            tid = _check_cuda_bindings(cuda_runtime.cudaGraphNodeGetToolsId(nd))
+            self.assertEqual(annotations.get(tid), [{"name": "mixed_batch"}])
 
     @unittest.skipIf(
         not source_node_ids_available(),
@@ -1655,6 +1755,152 @@ class TestGetGraphData(TestCase):
                 self.assertIn(node["index"], nodes[dep_idx]["dependents"])
             for dep_idx in node["dependents"]:
                 self.assertIn(node["index"], nodes[dep_idx]["dependencies"])
+
+    def test_edges_empty_fanout_and_edge_data(self):
+        from cuda.bindings import driver, runtime
+
+        from torch.cuda._graph_annotations import (
+            _DEPENDENT_NODE_PROBE,
+            _get_graph_nodes,
+        )
+
+        # Empty graph (0 nodes, 0 edges).
+        empty = torch.cuda.CUDAGraph(keep_graph=True)
+        with self.assertWarnsRegex(UserWarning, "empty"):
+            with torch.cuda.graph(empty, capture_error_mode="relaxed"):
+                pass
+        empty.instantiate()
+        empty_data = empty.get_graph_data()
+        self.assertEqual(empty_data["nodes"], [])
+        self.assertEqual(empty_data["edges"], [])
+
+        # Cover out-degree 0, < probe, == probe, > probe, with non-default edge data
+        # on both the == probe (count-only query) and > probe (refetch) paths.
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        x = torch.zeros([2000], device="cuda")
+        with torch.cuda.graph(g, capture_error_mode="relaxed"):
+            x.add_(1)
+            x.mul_(2)
+        raw = g.raw_cuda_graph()
+        kernel_nodes = [
+            n
+            for n in _get_graph_nodes(raw)
+            if _get_node_type(n) == driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+        ]
+        self.assertEqual(len(kernel_nodes), 2)
+        # Identify head (1 existing dependent) and tail (0) without relying on node order.
+        k_exact, k_large = sorted(
+            kernel_nodes,
+            key=lambda n: _check_cuda_bindings(
+                runtime.cudaGraphNodeGetDependentNodes(n, 0)
+            )[2],
+            reverse=True,
+        )
+
+        n_targets = _DEPENDENT_NODE_PROBE + 3
+        fan_small = _check_cuda_bindings(runtime.cudaGraphAddEmptyNode(raw, None, 0))
+        isolated = _check_cuda_bindings(runtime.cudaGraphAddEmptyNode(raw, None, 0))
+        targets = [
+            _check_cuda_bindings(runtime.cudaGraphAddEmptyNode(raw, None, 0))
+            for _ in range(n_targets)
+        ]
+
+        default_edge = runtime.cudaGraphEdgeData()
+        launch_edge = runtime.cudaGraphEdgeData()
+        launch_edge.from_port = runtime.cudaGraphKernelNodePortLaunchCompletion
+
+        # k_exact reaches out-degree == _DEPENDENT_NODE_PROBE (1 existing + probe - 1 added).
+        exact_extra = _DEPENDENT_NODE_PROBE - 1
+        exact_edges = [launch_edge] + [default_edge] * (exact_extra - 1)
+        # k_large reaches out-degree == n_targets > _DEPENDENT_NODE_PROBE, with
+        # launch_edge placed past the probe boundary as well as at index 0.
+        large_edges = [
+            launch_edge if i in (0, _DEPENDENT_NODE_PROBE) else default_edge
+            for i in range(n_targets)
+        ]
+        _check_cuda_bindings(
+            runtime.cudaGraphAddDependencies(
+                raw,
+                [fan_small] + [k_exact] * exact_extra + [k_large] * n_targets,
+                [targets[0]] + targets[:exact_extra] + targets,
+                [default_edge] + exact_edges + large_edges,
+                1 + exact_extra + n_targets,
+            )
+        )
+        g.instantiate()
+        data = g.get_graph_data()
+
+        # Map handles to data["nodes"] indices via tools node_id (order-independent).
+        node_id_to_idx = {n["node_id"]: n["index"] for n in data["nodes"]}
+        handle_to_idx = {
+            int(h): node_id_to_idx[
+                _check_cuda_bindings(runtime.cudaGraphNodeGetToolsId(h)) & 0xFFFFFFFF
+            ]
+            for h in _get_graph_nodes(raw)
+        }
+        _, _, _, n_edges = _check_cuda_bindings(
+            runtime.cudaGraphGetEdges(raw, numEdges=0)
+        )
+        srcs, dsts, eds, _ = _check_cuda_bindings(
+            runtime.cudaGraphGetEdges(raw, numEdges=n_edges)
+        )
+        expected_edges = {
+            (
+                handle_to_idx[int(srcs[i])],
+                handle_to_idx[int(dsts[i])],
+                int(eds[i].from_port),
+                int(eds[i].to_port),
+                int(eds[i].type),
+            )
+            for i in range(n_edges)
+        }
+        actual_edges = {
+            (e["from"], e["to"], e["from_port"], e["to_port"], e["type"])
+            for e in data["edges"]
+        }
+        self.assertEqual(len(data["edges"]), n_edges)
+        self.assertEqual(actual_edges, expected_edges)
+        launch_port = int(runtime.cudaGraphKernelNodePortLaunchCompletion)
+        self.assertIn(
+            (
+                handle_to_idx[int(k_exact)],
+                handle_to_idx[int(targets[0])],
+                launch_port,
+                0,
+                0,
+            ),
+            actual_edges,
+        )
+        self.assertIn(
+            (
+                handle_to_idx[int(k_large)],
+                handle_to_idx[int(targets[_DEPENDENT_NODE_PROBE])],
+                launch_port,
+                0,
+                0,
+            ),
+            actual_edges,
+        )
+        self.assertEqual(
+            len(data["nodes"][handle_to_idx[int(fan_small)]]["dependents"]), 1
+        )
+        self.assertEqual(
+            len(data["nodes"][handle_to_idx[int(k_exact)]]["dependents"]),
+            _DEPENDENT_NODE_PROBE,
+        )
+        self.assertEqual(
+            len(data["nodes"][handle_to_idx[int(k_large)]]["dependents"]),
+            n_targets,
+        )
+        self.assertEqual(data["nodes"][handle_to_idx[int(isolated)]]["dependents"], [])
+        self.assertEqual(
+            set(data["nodes"][handle_to_idx[int(targets[0])]]["dependencies"]),
+            {
+                handle_to_idx[int(fan_small)],
+                handle_to_idx[int(k_exact)],
+                handle_to_idx[int(k_large)],
+            },
+        )
 
     def test_cached_across_instantiate_hooks(self):
         # Within one instantiate(), every post-instantiate hook that calls

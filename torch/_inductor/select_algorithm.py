@@ -68,6 +68,7 @@ from .codegen.simd_kernel_features import SIMDKernelFeatures
 from .codegen.subgraph import SubgraphChoiceCaller, SubgraphCompileError
 from .codegen.triton import (
     BlockDescriptorOptions,
+    reduction_order_module_default,
     texpr,
     TMACompatibilityChecker,
     TritonKernel,
@@ -653,6 +654,7 @@ class TritonTemplateKernel(TritonKernel):
             features=SIMDKernelFeatures([], numel),
             hint_override=hint_override,
         )
+        self._has_reduction_epilogue = False
         if tma_tiled:
             # By default `construct_range_trees` will return the range_trees in the order
             # ["z0_", "y", "x", "r0_", "r1_", "r2_"] using runtime.tiling's
@@ -1065,7 +1067,7 @@ class TritonTemplateKernel(TritonKernel):
         if kpack is not None:
             triton_meta["kpack"] = kpack
 
-        # Forwarded CUDA options (ctas_per_cga, tlx) carry dynamic string keys
+        # Forwarded CUDA options (ctas_per_cga, maxnreg, tlx) carry dynamic string keys
         # outside the TritonMeta schema.
         triton_meta_extra = cast(dict[str, Any], triton_meta)
         for k in forwarded_cuda_compile_options():
@@ -1112,7 +1114,7 @@ class TritonTemplateKernel(TritonKernel):
             num_buffers_warp_spec={self.num_buffers_warp_spec},
         """
 
-        # Forwarded CUDA options (ctas_per_cga, tlx) carry dynamic string keys
+        # Forwarded CUDA options (ctas_per_cga, maxnreg, tlx) carry dynamic string keys
         # outside the TritonMeta schema.
         triton_meta_extra = cast(dict[str, Any], self.triton_meta)
         for k in forwarded_cuda_compile_options():
@@ -1225,6 +1227,8 @@ class TritonTemplateKernel(TritonKernel):
             arg_defs, *_ = self.args.python_argdefs()
             code = IndentedBuffer()
             code.splice(self.gen_common_triton_imports())
+            if self._has_reduction_epilogue:
+                reduction_order_module_default(code)
             code.splice(self.jit_lines())
             code.writeline(
                 f"def {self.kernel_name}({', '.join(x.full_name() for x in arg_defs)}):"
@@ -1694,7 +1698,7 @@ class TritonTemplateKernel(TritonKernel):
             if isinstance(input_node.layout, ir.FlexibleLayout):
                 # This will set a layout constraint on the template
                 self.get_stride_and_maybe_freeze_layout(input_node)
-                with patch.object(ir.FlexibleLayout, "allow_indexing", True):
+                with ir.allow_accessing_flexible_strides():
                     output_index = input_node.make_indexer()(index_symbols)
             else:
                 output_index = input_node.make_indexer()(index_symbols)
@@ -2388,11 +2392,15 @@ class TritonTemplateKernel(TritonKernel):
         pass  # noqa: PIE790
 
     def kernel_benchmark_extra_args(self) -> list[str]:
-        # Grid args are only used for benchmarking, not correctness
+        # The benchmark inputs are sized for hint_override; a grid for any other
+        # size launches blocks past their bounds.
         return [
             str(x)
             for x in self.grid_fn(
-                *V.graph.sizevars.optimization_hints(self.call_sizes), self.meta
+                *V.graph.sizevars.optimization_hints_with_override(
+                    self.call_sizes, self.hint_override
+                ),
+                self.meta,
             )
         ]
 
@@ -2579,6 +2587,7 @@ class TritonTemplateKernel(TritonKernel):
         persistent reduction over the output tile: x spans the tile's rows and
         r0_ its columns, so loads of the output buffer resolve to the
         in-register tile."""
+        self._has_reduction_epilogue = True
         numels = dict(zip(("x", "r0_"), self.output_node.get_size()))
         origin, (rows, cols, _) = self.output_tiles[subgraph_idx]
         with patch.object(self, "persistent_reduction", True):
@@ -4417,6 +4426,25 @@ class ExternKernelCaller(ChoiceCaller):
         return f"extern_{self.choice.name}"
 
 
+def _active_extern_preference(timings: dict[ChoiceCaller, float]) -> float | None:
+    """``V.choices.extern_choice_preference``, or None when it is disabled."""
+    pref = V.choices.extern_choice_preference(timings)
+    return pref if pref > 1.0 else None
+
+
+def _fastest(timings: dict[ChoiceCaller, float], extern: bool) -> ChoiceCaller | None:
+    """Fastest extern (or non-extern) choice with a finite timing."""
+    return min(
+        (
+            c
+            for c, t in timings.items()
+            if isinstance(c, ExternKernelCaller) == extern and math.isfinite(t)
+        ),
+        key=timings.__getitem__,
+        default=None,
+    )
+
+
 def prefer_extern_choice(
     best_choice: ChoiceCaller, timings: dict[ChoiceCaller, float]
 ) -> ChoiceCaller:
@@ -4424,17 +4452,12 @@ def prefer_extern_choice(
     ``V.choices.extern_choice_preference``. Timings stay raw."""
     if isinstance(best_choice, ExternKernelCaller):
         return best_choice
-    pref = V.choices.extern_choice_preference(timings)
-    if not pref > 1.0:
+    pref = _active_extern_preference(timings)
+    if pref is None:
         return best_choice
-    externs = [
-        c
-        for c, t in timings.items()
-        if isinstance(c, ExternKernelCaller) and not math.isinf(t)
-    ]
-    if not externs:
+    extern = _fastest(timings, extern=True)
+    if extern is None:
         return best_choice
-    extern = min(externs, key=timings.__getitem__)
     if timings[extern] < timings[best_choice] * pref:
         log.debug(
             "Extern %s within %.2fx of template %s, keeping the extern",
@@ -4444,6 +4467,45 @@ def prefer_extern_choice(
         )
         return extern
     return best_choice
+
+
+def rebenchmark_near_ties(
+    benchmark_fn: Callable[[list[ChoiceCaller]], dict[ChoiceCaller, float]],
+    timings: dict[ChoiceCaller, float],
+) -> dict[ChoiceCaller, float]:
+    """Re-benchmark ``prefer_extern_choice``'s comparison (best extern vs best
+    other) when it lands near that rule's decision boundary, keeping each one's
+    min over all its samples."""
+    reps = config.max_autotune_near_tie_rebenchmark_reps
+    if reps <= 0:
+        return timings
+    pref = _active_extern_preference(timings)
+    if pref is None:
+        return timings
+    extern, other = _fastest(timings, extern=True), _fastest(timings, extern=False)
+    if extern is None or other is None:
+        return timings
+    # The pick flips at extern / other == pref; timing noise rarely exceeds 5%.
+    tol = min(pref, 1.05)
+    ratio = timings[extern] / timings[other] if timings[other] > 0 else math.inf
+    if not max(1.0, pref / tol) <= ratio <= pref * tol:
+        return timings
+    best = {extern: timings[extern], other: timings[other]}
+    for rep in range(reps):
+        pair = [extern, other] if rep % 2 == 0 else [other, extern]
+        for choice, timing in benchmark_fn(pair).items():
+            if choice in best:
+                best[choice] = min(best[choice], timing)
+    log.debug(
+        "Near tie %s %.4f / %s %.4f ms re-benchmarked to %.4f / %.4f ms",
+        extern.name,
+        timings[extern],
+        other.name,
+        timings[other],
+        best[extern],
+        best[other],
+    )
+    return {**timings, **best}
 
 
 def extern_preference_factor(
@@ -4643,6 +4705,28 @@ def create_benchmark_cache_key(
         cache_key += (
             f":cudagraph_unroll={max(1, config.autotune_cudagraph_benchmarking_iters)}"
         )
+    sleep_us = (
+        config.benchmark_pre_start_sleep_us
+        if device_type == "cuda"
+        and torch.version.hip is None
+        and (config.max_autotune or config.max_autotune_gemm)
+        else 0
+    )
+    from .choices import InductorChoices
+
+    # an overridden preference hook may turn re-benchmarking on at any config value
+    preference_hook = type(V.choices).extern_choice_preference
+    reps = (
+        config.max_autotune_near_tie_rebenchmark_reps
+        if preference_hook is not InductorChoices.extern_choice_preference
+        or config.max_autotune_extern_gemm_preference > 1.0
+        else 0
+    )
+    # only active policies add a suffix, so default keys keep hitting warm caches
+    if sleep_us > 0:
+        cache_key += f":pre_start_sleep_us={sleep_us}"
+    if reps > 0:
+        cache_key += f":near_tie_reps={reps}"
     return cache_key
 
 
@@ -5262,6 +5346,7 @@ class AlgorithmSelectorCache(PersistentCache):
         hint_override: int | None = None,
         is_collective=False,
         precompile_key: str | None = None,
+        rebenchmark: bool = True,
     ):
         counters["inductor"]["select_algorithm_autotune"] += 1
         # TODO(nmacchioni): remove this layer of abstraction
@@ -5277,7 +5362,11 @@ class AlgorithmSelectorCache(PersistentCache):
         # `benchmark_fn(choices)` will execute each choice, and return a dict[choice, timing] which
         # maps each choice to its runtime, calculated by the specified benchmarker, in milliseconds
         try:
-            return benchmark_fn(choices)
+            timings = benchmark_fn(choices)
+            # collectives must benchmark the same choices on every rank
+            if is_collective or not rebenchmark:
+                return timings
+            return rebenchmark_near_ties(benchmark_fn, timings)
         finally:
             # Safety net for failures before individual BenchmarkRequest cleanup
             # can run; request-level cleanup remains the authoritative owner cleanup.
@@ -5313,6 +5402,7 @@ class AlgorithmSelectorCache(PersistentCache):
         hint_override: int | None = None,
         is_collective=False,
         precompile_key: str | None = None,
+        rebenchmark: bool = True,
     ):
         log.debug("Starting autotuning")
 
@@ -5330,6 +5420,7 @@ class AlgorithmSelectorCache(PersistentCache):
                 hint_override=hint_override,
                 is_collective=is_collective,
                 precompile_key=precompile_key,
+                rebenchmark=rebenchmark,
             )
             if config.max_autotune_report_choices_stats:
                 _log_autotune_choices_stats(
@@ -5442,6 +5533,8 @@ class AlgorithmSelectorCache(PersistentCache):
                     input_gen_fns,
                     choices,
                     hint_override=hint_override,
+                    # prescreening only ranks candidates; no preference is decided yet
+                    rebenchmark=False,
                 ),
                 hint_override=hint_override,
             )
@@ -6136,28 +6229,34 @@ class AlgorithmSelectorCache(PersistentCache):
         """
         import torch.distributed as dist
 
-        work = dist.barrier(group=process_group, async_op=True)
-        if not work.wait(timeout):
-            raise TimeoutError("Barrier timeout before benchmarking")
+        device_idx = output.device.index
 
-        torch.accelerator.synchronize()
+        # Scope synchronization and timing events to the collective tensors'
+        # device so ranks whose current device differs from their tensor device
+        # do not record or synchronize events on the wrong device's stream.
+        with torch.accelerator.device_index(device_idx):
+            work = dist.barrier(group=process_group, async_op=True)
+            if not work.wait(timeout):
+                raise TimeoutError("Barrier timeout before benchmarking")
 
-        total_time = 0.0
-
-        for i in range(nruns):
             torch.accelerator.synchronize()
 
-            start_evt = torch.Event(enable_timing=True)
-            end_evt = torch.Event(enable_timing=True)
+            total_time = 0.0
 
-            start_evt.record()
-            choice.benchmark_collective(*inputs, out=output)  # type: ignore[attr-defined]
-            end_evt.record()
-            end_evt.synchronize()
+            for i in range(nruns):
+                torch.accelerator.synchronize()
 
-            total_time += start_evt.elapsed_time(end_evt)
+                start_evt = torch.Event(enable_timing=True)
+                end_evt = torch.Event(enable_timing=True)
 
-        return total_time
+                start_evt.record()
+                choice.benchmark_collective(*inputs, out=output)  # type: ignore[attr-defined]
+                end_evt.record()
+                end_evt.synchronize()
+
+                total_time += start_evt.elapsed_time(end_evt)
+
+            return total_time
 
     @classmethod
     def benchmark_collective_choice(

@@ -91,6 +91,7 @@ from torch.fx.experimental.symbolic_shapes import (
     free_symbols,
     free_unbacked_symbols,
     GuardOnDataDependentSymNode,
+    has_free_unbacked_symbols,
     IterateExprs,
     ShapeEnv,
 )
@@ -1576,7 +1577,7 @@ def get_kernel_metadata(
                 if layout is None:
                     return ""
                 shape_annotation = f"{stringify_shape(layout.size)}"
-                stride_annotation = f"{stringify_shape(layout.stride)}"
+                stride_annotation = f"{stringify_shape(layout.stride_hint())}"
                 # Under compile-on-one-rank, render the bare device type so this kernel
                 # provenance comment is byte-identical across ranks.
                 from torch.fx.experimental.proxy_tensor import _coor_enabled
@@ -2846,15 +2847,16 @@ def _tdm_row_major_from_strides(strides_i: Sequence[sympy.Expr | int]) -> bool |
     return inner_idx == 1
 
 
-def tdm_descriptor_row_major(mat: IRNode) -> bool | None:
-    """Classify a 2D operand by its single statically unit-stride dimension."""
+def tdm_descriptor_row_major(mat: IRNode, rank: int = 2) -> bool | None:
+    """Classify a rank-`rank` operand by the single statically unit-stride
+    dimension of its trailing 2D slice."""
     from .virtualized import V
 
     strides = mat.get_stride()
-    if len(strides) != 2:
+    if len(strides) != rank:
         return None
     strides_i = [
-        V.graph.sizevars.replace_backed_symbols_with_hints(st) for st in strides
+        V.graph.sizevars.replace_backed_symbols_with_hints(st) for st in strides[-2:]
     ]
     return _tdm_row_major_from_strides(strides_i)
 
@@ -3152,12 +3154,17 @@ def _tma_descriptor_max_offset_fits_in_int32(
     )
 
 
-def _xpu_descriptor_operands_compatible(matrices: Sequence[IRNode]) -> bool:
-    """Whether each 2D operand can be loaded through a tensor descriptor with a
-    literal unit inner stride, in either orientation.
+def _xpu_descriptor_operands_compatible(
+    matrices: Sequence[IRNode], rank: int = 2
+) -> bool:
+    """Whether each operand can be loaded through a rank-2 tensor descriptor over
+    its trailing 2D slice with a literal unit inner stride, in either orientation.
+
+    For rank 3 (bmm) each batch gets its own descriptor whose base is offset by
+    the batch stride, so every leading stride must be aligned like the row pitch.
 
     Decided guard-free on hints; only on acceptance are the facts the descriptor
-    relies on (unit inner stride, 16-byte aligned outer stride and offset, int32
+    relies on (unit inner stride, 16-byte aligned leading strides and offset, int32
     sizes) installed as guards, so a rejection leaves the graph unconstrained.
     Under AOTI, where those guards are not checked at runtime, they must instead
     be statically provable.
@@ -3169,21 +3176,37 @@ def _xpu_descriptor_operands_compatible(matrices: Sequence[IRNode]) -> bool:
     conditions = []
     for mat in matrices:
         strides = mat.get_stride()
-        if len(strides) != 2 or mat.get_name() in V.graph.unaligned_buffers:
+        if len(strides) != rank or mat.get_name() in V.graph.unaligned_buffers:
             return False
-        row_major = tdm_descriptor_row_major(mat)
+        row_major = tdm_descriptor_row_major(mat, rank)
         if row_major is None:
             return False
-        inner, outer = (strides[1], strides[0]) if row_major else strides
+        inner, outer = (
+            (strides[-1], strides[-2]) if row_major else (strides[-2], strides[-1])
+        )
         conditions.append(sympy.Eq(inner, 1))
         itemsize = mat.get_dtype().itemsize
-        for nbytes in (outer * itemsize, mat.get_layout().offset * itemsize):
+        if rank == 3:
+            # Xe2 2D block loads need a 4-byte aligned surface width; the mm
+            # template trims odd K itself (K_MAIN), the bmm template does not.
+            inner_size = mat.get_size()[-1] if row_major else mat.get_size()[-2]
+            inner_bytes = inner_size * itemsize
+            if not _bytes_aligned(
+                sizevars.replace_backed_symbols_with_hints(inner_bytes), alignment=4
+            ):
+                return False
+            conditions.append(sympy.Eq(Mod(inner_bytes, 4), 0))
+        for nbytes in (
+            outer * itemsize,
+            *(stride * itemsize for stride in strides[:-2]),
+            mat.get_layout().offset * itemsize,
+        ):
             if not _bytes_aligned(sizevars.replace_backed_symbols_with_hints(nbytes)):
                 return False
             conditions.append(sympy.Eq(Mod(nbytes, TMA_ALIGNMENT), 0))
 
     if not _descriptor_shapes_fit_in_int32(
-        [mat.get_size() for mat in matrices], add_guards=not aot_mode
+        [mat.get_size()[-2:] for mat in matrices], add_guards=not aot_mode
     ):
         return False
     condition = sympy.And(*conditions)
@@ -3217,23 +3240,38 @@ def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
     return _xpu_descriptor_operands_compatible(matrices)
 
 
+def use_triton_xpu_bmm_template(mat1: IRNode, mat2: IRNode, *, layout: Layout) -> bool:
+    """Whether the XPU bmm templates may take this BF16/FP16 bmm (Xe2+)."""
+    if not _use_xpu_descriptor_template_for_layout(layout):
+        return False
+    return _xpu_descriptor_operands_compatible((mat1, mat2), rank=3)
+
+
 def xpu_descriptor_store_compatible(layout: Layout) -> bool:
-    """Whether the XPU mm templates can write this 2D output through a tensor
-    descriptor (unit inner stride, 16-byte aligned row stride and offset).
+    """Whether the XPU mm/bmm templates can write this output through a tensor
+    descriptor (unit inner stride, 16-byte aligned outer strides and offset).
 
     Operand admission does not imply this: with a column-major mat2 nothing
     constrains N, so the output row pitch can be unaligned.
+
+    Rank 3 is the batched bmm output `[B, M, N]`, which the bmm template stores
+    through a rank-3 descriptor with a batch block of 1. There every non-innermost
+    stride is a byte pitch the descriptor has to encode, so all of them - the
+    per-row N and the per-batch M*N - must be 16-byte aligned.
     """
     from .virtualized import V
 
     sizevars = V.graph.sizevars
     aot_mode = V.graph.aot_mode
     strides = layout.stride
-    if len(strides) != 2 or sizevars.replace_backed_symbols_with_hints(strides[1]) != 1:
+    if len(strides) not in (2, 3):
+        return False
+    if sizevars.replace_backed_symbols_with_hints(strides[-1]) != 1:
         return False
     itemsize = layout.dtype.itemsize
-    conditions = [sympy.Eq(strides[1], 1)]
-    for nbytes in (strides[0] * itemsize, layout.offset * itemsize):
+    conditions = [sympy.Eq(strides[-1], 1)]
+    byte_pitches = [stride * itemsize for stride in strides[:-1]]
+    for nbytes in (*byte_pitches, layout.offset * itemsize):
         if not _bytes_aligned(sizevars.replace_backed_symbols_with_hints(nbytes)):
             return False
         conditions.append(sympy.Eq(Mod(nbytes, TMA_ALIGNMENT), 0))
@@ -3576,27 +3614,51 @@ def _use_cutlass_for_op(op_name: str) -> bool:
 _IntLike: TypeAlias = int | sympy.Expr
 
 
-@functools.cache
+# Not cached: for a dynamic K this installs a guard on the current graph.
 def use_decompose_k_choice(
     m: _IntLike, n: _IntLike, k: _IntLike, threshold_multiple: int = 1
 ) -> bool:
     from torch._inductor.virtualized import V
 
     decompose_k_threshold = config.triton.decompose_k_threshold * threshold_multiple
-
-    return (
-        V.graph.sizevars.statically_known_true(
-            sympy.And(
-                sympy.Ge(k, decompose_k_threshold * m),
-                sympy.Ge(k, decompose_k_threshold * n),
-            )
-        )
-        and not V.graph.aot_mode  # TODO: Support AOTI for decomposeK
-        and not V.graph.cpp_wrapper
-        and config.triton.num_decompose_k_splits > 0
-        # Callers rely on False to retain the regular MM fallback.
-        and bool(get_k_splits(m, n, k))
+    large_k = sympy.And(
+        sympy.Ge(k, decompose_k_threshold * m),
+        sympy.Ge(k, decompose_k_threshold * n),
     )
+    sizevars = V.graph.sizevars
+    if (
+        V.graph.aot_mode  # TODO: Support AOTI for decomposeK
+        or V.graph.cpp_wrapper
+        or config.triton.num_decompose_k_splits <= 0
+        # Callers rely on False to retain the regular MM fallback.
+        or not get_k_splits(m, n, k)
+    ):
+        return False
+    if sizevars.statically_known_true(large_k):
+        return True
+    # An opt-in backed dynamic K is decided on the hints, like other max-autotune
+    # choices: decomposeK is correct for any K, and a per-mm threshold guard
+    # recompiled the graph each time K crossed one mm's threshold.
+    aten_bmm = "ATEN" in (
+        b.strip().upper() for b in config.triton.decompose_k_bmm_backends.split(",")
+    )
+    if (
+        not config.triton.decompose_k_dynamic_k
+        or not aten_bmm
+        or threshold_multiple != 1
+        or not isinstance(k, sympy.Expr)
+        or k.is_number
+        or has_free_unbacked_symbols(large_k)
+        or has_strict_constraint((m, n, k))
+    ):
+        return False
+    divisible = any(
+        sizevars.statically_known_multiple_of(k, s) for s in get_k_splits(m, n, k)
+    )
+    if not divisible:
+        return False
+    m_hint, n_hint, k_hint = (sizevars.optimization_hint(x) for x in (m, n, k))
+    return k_hint >= decompose_k_threshold * max(m_hint, n_hint)
 
 
 @functools.cache
@@ -3969,7 +4031,7 @@ def run_and_get_kernels(
 
     def load(key: str, *load_args: Any, **load_kwargs: Any) -> Any:
         if kernel_sources := load_kwargs.get("kernel_sources"):
-            module_level[key] = [src.strip() for _, src in kernel_sources.values()]
+            module_level[key] = [entry[1].strip() for entry in kernel_sources.values()]
         return orig_load(key, *load_args, **load_kwargs)
 
     with mock.patch.object(PyCodeCache, "load_by_key_path", load):
@@ -4458,7 +4520,7 @@ def is_dynamic(*args: object) -> bool:
             t, (ir.TensorBox, ir.StorageBox, ir.BaseView, ir.ComputedBuffer, ir.Buffer)
         ):
             if has_free_symbols(t.maybe_get_size() or ()) or has_free_symbols(
-                t.maybe_get_stride() or ()
+                t.maybe_get_stride_hint() or ()
             ):
                 return True
         elif not isinstance(t, ir.IRNode):
@@ -5082,6 +5144,17 @@ def strict_constraint_symbols(shape_env: ShapeEnv) -> OrderedSet[sympy.Symbol]:
             if (sym := shape_env.source_to_var.get(name)) is not None:
                 syms.update(shape_env.replace(sym).free_symbols)
     return syms
+
+
+def has_strict_constraint(dims: Sequence[Any]) -> bool:
+    """Whether any of dims depends on an input dim under a user min/max."""
+    from torch._inductor.virtualized import V
+
+    shape_env = V.graph.sizevars.shape_env
+    free = OrderedSet(
+        s for d in dims for s in shape_env.replace(sympy.sympify(d)).free_symbols
+    )
+    return bool(free) and any(s in free for s in strict_constraint_symbols(shape_env))
 
 
 def shape_env_from_inputs(inputs: Sequence[InputType]) -> ShapeEnv | None:
@@ -6245,9 +6318,11 @@ def forwarded_cuda_compile_options() -> list[str]:
     """CUDA Triton compile options forwarded from kernel configs.
 
     ``ctas_per_cga`` is also set by Meta autoWS 2CTA templates, so it must be
-    forwarded even when TLX is off.
+    forwarded even when TLX is off. ``maxnreg`` lets template kernel_options
+    cap registers, as a user triton.Config can. Templates forward these keys on
+    every device; backends without the option drop it in ``parse_options``.
     """
-    return list(dict.fromkeys(["ctas_per_cga", *tlx_only_cuda_options()]))
+    return list(dict.fromkeys(["ctas_per_cga", "maxnreg", *tlx_only_cuda_options()]))
 
 
 def tlx_only_hip_options() -> list[str]:
