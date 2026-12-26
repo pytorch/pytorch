@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 import gc
 import re
+import subprocess
 import sys
 import types
 import unittest
@@ -26,7 +27,11 @@ from torch._dynamo.graph_bytecode_inputs import (
 from torch._dynamo.testing import extract_graph, remove_trailing_space
 from torch._dynamo.variables.torch import TorchInGraphFunctionVariable
 from torch._dynamo.variables.user_defined import UserDefinedClassVariable
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    deviceCountAtLeast,
+    instantiate_device_type_tests,
+    skipCUDAIf,
+)
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_LINUX,
@@ -39,6 +44,7 @@ from torch.testing._internal.common_utils import (
     requires_xpu,
     TEST_WITH_ROCM,
 )
+from torch.utils._triton import has_triton_package
 
 
 def remove_file_comment(gm_str: str) -> str:
@@ -1497,6 +1503,90 @@ class <lambda>(torch.nn.Module):
             return x + 1
 
         fn(torch.ones(2, 2, device=device))
+
+    @skipCUDAIf(has_triton_package(), "Dynamo's Triton device checks initialize CUDA")
+    def test_aot_eager_tracing_does_not_initialize_accelerator(self, device) -> None:
+        # Lazy device init can't be undone in-process, so check in a fresh one.
+        script = f"""
+import torch
+
+device_module = torch.get_device_module("{torch.device(device).type}")
+
+for backend in ("eager", "aot_eager"):
+    x = torch.randn(4, requires_grad=True)
+    torch.compile(lambda x: x.sin() * 2, backend=backend)(x).sum().backward()
+initialized_by_cpu_compile = device_module.is_initialized()
+
+@torch.compile(backend="eager", fullgraph=True)
+def fn(x):
+    return x + 1, torch.accelerator.current_stream()
+
+_, stream = fn(torch.randn(4))
+print("result:", initialized_by_cpu_compile, stream == torch.accelerator.current_stream())
+"""
+        out = subprocess.check_output([sys.executable, "-c", script], text=True)
+        self.assertIn("result: False True", out)
+
+    def test_stream_context_before_current_stream_query(self, device) -> None:
+        # The deferred current stream must go below streams entered before it.
+        script = f"""
+import torch
+
+@torch.compile(backend="eager", fullgraph=True)
+def fn(x):
+    s = torch.Stream(device="{device}")
+    with s:
+        inner = torch.accelerator.current_stream()
+    return x + 1, s, inner, torch.accelerator.current_stream()
+
+_, s, inner, outer = fn(torch.randn(4))
+print("result:", inner == s, outer == torch.accelerator.current_stream())
+"""
+        out = subprocess.check_output([sys.executable, "-c", script], text=True)
+        self.assertIn("result: True True", out)
+
+    @deviceCountAtLeast(2)
+    def test_device_context_before_current_stream_query(self, devices) -> None:
+        # The deferred current stream belongs to the device the frame started
+        # on, not to a device context entered before the query.
+        script = f"""
+import torch
+
+device_module = torch.get_device_module("{torch.device(devices[0]).type}")
+
+@torch.compile(backend="eager", fullgraph=True)
+def fn(x):
+    with device_module.device(1):
+        inner = torch.accelerator.current_stream()
+    return x + 1, inner, torch.accelerator.current_stream()
+
+_, _, outer = fn(torch.randn(4))
+print("result:", outer == torch.accelerator.current_stream())
+"""
+        out = subprocess.check_output([sys.executable, "-c", script], text=True)
+        self.assertIn("result: True", out)
+
+    def test_event_record_after_input_mutation_before_accelerator_init(
+        self, device
+    ) -> None:
+        # Mutations seen before the current stream is queried must still count.
+        script = f"""
+import torch
+
+def fn(x):
+    e = torch.Event(device="{device}")
+    x.add_(1)
+    e.record()
+    return e
+
+try:
+    torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(2))
+    print("no error")
+except RuntimeError as e:
+    print("error:", e)
+"""
+        out = subprocess.check_output([sys.executable, "-c", script], text=True)
+        self.assertIn("An event was recorded on a stream", out)
 
     def test_current_stream_api(self, device) -> None:
         from torch._dynamo.graph_bytecode_inputs import get_external_object_by_index
