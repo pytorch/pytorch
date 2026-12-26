@@ -11,6 +11,7 @@ import torch
 from torch.utils._ordered_set import OrderedSet
 
 from .. import ir
+from ..virtualized import V
 
 
 METAL_DTYPE_MAP = {
@@ -977,6 +978,10 @@ class MetalFlexAttentionNode(ir.ExternKernelAlloc):
         block_m: int,
         num_mutated_outputs: int = 0,
     ):
+        # See Note [mark_buffer_mutated ordering]
+        if num_mutated_outputs:
+            for buf in inputs[len(inputs) - num_mutated_outputs :]:
+                V.graph.mark_buffer_mutated(buf.get_name())
         super().__init__(
             layout=layout,
             inputs=inputs,
