@@ -73,6 +73,7 @@ from torch._library.opaque_object import (
 )
 from torch._ops import HigherOrderOperator, OpOverload, OpOverloadPacket
 from torch._subclasses.fake_tensor import (
+    _non_traceable_tensor_types,
     CppFakeTensorMode,
     FakeTensor,
     FakeTensorMode,
@@ -103,7 +104,6 @@ from torch.fx.experimental.symbolic_shapes import (
     TrackedFake,
 )
 from torch.fx.immutable_collections import immutable_dict, immutable_list
-from torch.nn.utils._expanded_weights import ExpandedWeight
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._python_dispatch import (
     is_traceable_wrapper_subclass,
@@ -1323,16 +1323,7 @@ class VariableBuilder:
         # Everything else (NB: order matters!)
         if (
             isinstance(value, torch.Tensor)
-            and type(value)
-            not in (
-                # These torch-native subclasses have overly restrictive
-                # `__torch_function__` which prevents Dynamo from reading their
-                # tensor attributes like `is_nested` or calling methods like
-                # `_is_view`.
-                torch.nn.parameter.UninitializedBuffer,
-                torch.nn.parameter.UninitializedParameter,
-                ExpandedWeight,
-            )
+            and type(value) not in _non_traceable_tensor_types()
             and type(value) not in config.nontraceable_tensor_subclasses
         ):
             if (
