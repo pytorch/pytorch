@@ -1585,21 +1585,6 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         with torch.inference_mode():
             self._test_allgather_basics(lambda t: t.clone())
 
-    @requires_gloo()
-    def test_allgather_empty_tensor(self):
-        # gloo used to abort with SIGFPE on zero-element all_gather inputs.
-        store = c10d.FileStore(self.file_name, self.world_size)
-        pg = self._create_process_group_gloo(
-            store, self.rank, self.world_size, self.opts()
-        )
-        for shape in [(0,), (1, 0, 2)]:
-            inp = torch.empty(shape)
-            output = [[torch.empty(shape) for _ in range(self.world_size)]]
-            fut = pg.allgather(output, [inp]).get_future()
-            fut.wait()
-            expected = [torch.empty(shape) for _ in range(self.world_size)]
-            self.assertEqual(expected, fut.value())
-
     def _test_allgather_stress(self, inputs, fn):
         store = c10d.FileStore(self.file_name, self.world_size)
         pg = self._create_process_group_gloo(

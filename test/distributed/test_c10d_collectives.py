@@ -231,6 +231,20 @@ class AbstractCollectivesTest(CollectivesTestMixin, C10dBackendTestContinuous):
     def test_all_gather(self):
         self._test_transport_matrix(self._test_all_gather)
 
+    def test_all_gather_empty_tensor(self):
+        for shape in ((0,), (1, 0, 2)):
+            for async_op in ASYNC_OPS:
+                with self.subTest(shape=shape, async_op=async_op):
+                    tensor = torch.empty(shape, device=self.device)
+                    output = [
+                        torch.empty(shape, device=self.device)
+                        for _ in range(self.world_size)
+                    ]
+                    work = dist.all_gather(output, tensor, async_op=async_op)
+                    self._wait(work, async_op)
+                    for result in output:
+                        self.assertEqual(result, tensor)
+
     def test_all_gather_uneven(self):
         if not self.supports_uneven_all_gather:
             self.skipTest(f"{self.backend_name} does not support uneven all-gather")
