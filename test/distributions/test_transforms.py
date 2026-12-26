@@ -32,6 +32,7 @@ from torch.distributions.transforms import (
     SigmoidTransform,
     SoftmaxTransform,
     SoftplusTransform,
+    StackTransform,
     StickBreakingTransform,
     TanhTransform,
     Transform,
@@ -625,6 +626,72 @@ def test_save_load_transform():
 
 
 instantiate_parametrized_tests(TestTransforms)
+
+
+@pytest.mark.parametrize("dim", [-3, -2, -1, 0, 1, 2])
+def test_scalar_stack_constraint(dim):
+    part = torch.linspace(-1, 1, 20).reshape(4, 5)
+    value = torch.stack([part, part], dim=dim)
+    constraint = constraints.stack(
+        [constraints.positive, constraints.unit_interval], dim=dim
+    )
+    expected = torch.stack([part > 0, (part >= 0) & (part <= 1)], dim=dim)
+    torch.testing.assert_close(constraint.event_dim, 0)
+    torch.testing.assert_close(constraint.check(value), expected)
+
+
+@pytest.mark.parametrize("dim", [-3, -2, -1, 0, 1, 2])
+@pytest.mark.parametrize("independent", ["none", "base", "transform"])
+def test_scalar_stack_transform_log_prob(dim, independent):
+    part = torch.linspace(-1, 1, 20).reshape(4, 5)
+    value = torch.stack([part, part + 1], dim=dim)
+    loc = torch.stack([torch.ones_like(part), -torch.ones_like(part)], dim=dim)
+    scale = torch.stack([torch.full_like(part, 2), torch.full_like(part, 3)], dim=dim)
+    transform = StackTransform([AffineTransform(1, 2), AffineTransform(-1, 3)], dim=dim)
+    base = Normal(torch.zeros_like(value), torch.ones_like(value))
+    expected = Normal(loc, scale).log_prob(value)
+    torch.testing.assert_close(transform.event_dim, 0)
+    torch.testing.assert_close(
+        transform.log_abs_det_jacobian(transform.inv(value), value), scale.log()
+    )
+
+    if independent == "base":
+        base = Independent(base, 1)
+    elif independent == "transform":
+        transform = IndependentTransform(transform, 1)
+        torch.testing.assert_close(
+            transform.log_abs_det_jacobian(transform.inv(value), value),
+            scale.log().sum(-1),
+        )
+
+    dist = TransformedDistribution(base, transform)
+    if independent != "none":
+        expected = expected.sum(-1)
+    torch.testing.assert_close(dist.batch_shape, expected.shape)
+    torch.testing.assert_close(dist.event_shape, value.shape[len(expected.shape) :])
+    torch.testing.assert_close(dist.log_prob(value), expected)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Vector stacks, #121220")
+@pytest.mark.parametrize(("dim", "event_dim"), [(-2, 1), (-1, 2)])
+def test_vector_stack_transform(dim, event_dim):
+    # Stacking before a vector event adds a batch axis. Stacking inside adds an event axis.
+    part = torch.ones(3, 5)
+    x = torch.stack([part, part], dim=dim)
+    transform = StackTransform(
+        [AffineTransform(0, 2, event_dim=1), AffineTransform(0, 3, event_dim=1)],
+        dim=dim,
+    )
+    scale = torch.stack([2 * part, 3 * part], dim=dim)
+    axes = tuple(range(-event_dim, 0))
+    expected = scale.log().sum(axes)
+    torch.testing.assert_close(transform.event_dim, event_dim)
+    torch.testing.assert_close(
+        transform.domain.check(x), constraints.real.check(x).all(axes)
+    )
+    torch.testing.assert_close(
+        transform.log_abs_det_jacobian(x, transform(x)), expected
+    )
 
 
 if __name__ == "__main__":
