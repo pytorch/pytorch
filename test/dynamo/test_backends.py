@@ -1,9 +1,13 @@
 # Owner(s): ["module: dynamo"]
 import functools
 import importlib.util
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import nullcontext
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -902,6 +906,32 @@ class TestCustomBackendAPI(torch._dynamo.test_case.TestCase):
         opt_mod = torch.compile(mod, backend=my_backend)
         opt_mod(torch.randn(2, 3))
         self.assertTrue(backend_run)
+
+
+class TestAotAutogradDebugLog(torch._dynamo.test_case.TestCase):
+    def test_debug_log(self):
+        # The log file stays open, so Windows can't delete it
+        with (
+            tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d,
+            torch._dynamo.config.patch(debug_dir_root=d),
+        ):
+            for debug in ("0", "1"):
+                torch._dynamo.reset()
+                with patch.dict(os.environ, {"TORCH_COMPILE_DEBUG": debug}):
+                    torch.compile(lambda x: x + 1, backend="aot_eager")(torch.ones(1))
+                self.assertEqual(len([*Path(d).rglob("aot_*_debug.log")]), int(debug))
+
+
+class TestImports(torch._dynamo.test_case.TestCase):
+    def test_aot_autograd_does_not_import_inductor_debug(self):
+        script = """
+import sys
+import torch
+torch.compile(lambda x: x + 1, backend="aot_eager")(torch.ones(1))
+print([m for m in ("torch._inductor.debug", "torch._inductor.ir") if m in sys.modules])
+"""
+        out = subprocess.check_output([sys.executable, "-c", script], text=True)
+        self.assertEqual(out.strip(), "[]")
 
 
 class TestDefaultBackend(torch._dynamo.test_case.TestCase):
