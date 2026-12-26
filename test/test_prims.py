@@ -472,6 +472,29 @@ $1: f32[2] = torch._ops.prims.sin.default($0)""")
         meta_clone = prims._clone_meta(tensor, memory_format=torch.preserve_format)
         self.assertEqual(tensor.contiguous().stride(), meta_clone.stride())
 
+    def test_get_higher_dtype_barebones_unsigned(self):
+        # get_higher_dtype should agree with torch.promote_types for
+        # uint16, uint32 and uint64, which only promote with float dtypes.
+        from torch._prims_common import get_higher_dtype
+
+        unsigned = (torch.uint16, torch.uint32, torch.uint64)
+        others = (
+            torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32,
+            torch.int64, torch.float16, torch.bfloat16, torch.float32,
+            torch.float64, torch.complex32, torch.complex64, torch.complex128,
+        )
+        for a, b in product(unsigned, unsigned + others):
+            for x, y in ((a, b), (b, a)):
+                try:
+                    expected = torch.promote_types(x, y)
+                except RuntimeError:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "Promotion for uint16, uint32, uint64"
+                    ):
+                        get_higher_dtype(x, y)
+                else:
+                    self.assertEqual(get_higher_dtype(x, y), expected, msg=f"{x}, {y}")
+
     def test_check_deprecation_warning(self):
         with self.assertWarnsRegex(FutureWarning, 'will be removed in the future'):
             torch._prims_common.check(True, lambda: 'message')
