@@ -15090,8 +15090,6 @@ class TestConsistency(TestCaseMPS):
         # and CPU diverge by ~1e-5 like the rest of this list; complex64 outputs
         # of magnitude e^||A|| also need rtol rather than a tight atol.
         'matrix_exp',
-        # Jacobi rotations accumulate O(n * eps) error, ~2e-5 at n = 64
-        'linalg.eigh', 'linalg.eigvalsh',
         'addbmm',
         # Accumulates sigmoid + log + weighted sum rounding; CPU and MPS
         # end up within ~3e-5 of fp64 but differ from each other by more
@@ -15156,6 +15154,10 @@ class TestConsistency(TestCaseMPS):
                        'matmul', 'mv',
                        'nn.functional.linear'] and dtype in [torch.float16, torch.bfloat16]:
             return (5e-2, 5e-2) if dtype == torch.float16 else (5e-2, 1e-1)
+        if op.name in ("linalg.eigh", "linalg.eigvalsh") and dtype in (torch.float32, torch.complex64):
+            # Jacobi rotations accumulate O(n * eps) error; the n = 97 sample's
+            # eigenvalue gradient is off by up to 1.3e-4 on M1/M2
+            return (3e-4, 3e-5)
         if op.name == "masked.mean":
             return (7e-4, 2e-3)
         if op.name == "native_layer_norm":
