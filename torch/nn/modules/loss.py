@@ -1,8 +1,10 @@
 # mypy: allow-untyped-defs
 import math
+import numbers
 from collections.abc import Callable
 from typing_extensions import deprecated
 
+import torch
 from torch import Tensor
 from torch.nn import _reduction as _Reduction, functional as F
 
@@ -1140,7 +1142,15 @@ class HuberLoss(_Loss):
     __constants__ = ["reduction", "delta"]
 
     def __init__(self, reduction: str = "mean", delta: float = 1.0) -> None:
-        if not isinstance(delta, (float, int)):
+        if isinstance(delta, bool) or not (
+            isinstance(delta, numbers.Real)
+            or (
+                isinstance(delta, Tensor)
+                and delta.ndim == 0
+                and not delta.is_complex()
+                and delta.dtype != torch.bool
+            )
+        ):
             raise TypeError(f"delta must be a float or int, got: {type(delta)}")
         super().__init__(reduction=reduction)
         self.delta = delta
