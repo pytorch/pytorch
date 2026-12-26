@@ -1266,6 +1266,15 @@ class TestSparseCSRCpuOnly(TestCase):
                     # so need to test when K > 4x vector length
                     run_test(4, 7, 33, 13, reduce_type, index_dtype, train)
 
+    def test_add_dense_sparse_out_does_not_mutate_input(self, device):
+        # Same aliasing bug as COO gh-211097, on the compressed CPU path.
+        dense = torch.zeros(2, 2, device=device)
+        sparse = torch.eye(2, device=device).to_sparse_csr()
+        expected = torch.eye(2, device=device)
+        result = torch.add(dense, sparse)
+        self.assertEqual(result, expected)
+        self.assertEqual(dense, torch.zeros(2, 2, device=device))
+
 
 class TestSparseCSRDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR

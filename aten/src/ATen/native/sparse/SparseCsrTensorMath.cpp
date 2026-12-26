@@ -881,7 +881,9 @@ static void add_out_dense_sparse_compressed_cpu(
   Tensor resultBuffer = out;
 
   if (out.scalar_type() != commonDtype) {
-    resultBuffer = dense.to(commonDtype);
+    // Tensor::to aliases `dense` when the dtype already matches, and a view
+    // keeps its storage offset. Write into a fresh contiguous copy instead.
+    resultBuffer = dense.to(commonDtype).clone();
   } else if (!is_same_tensor(out, dense)) {
     resultBuffer.copy_(dense);
   }
