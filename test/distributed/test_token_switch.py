@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import unittest
+import weakref
 from dataclasses import dataclass, fields, replace
 from unittest.mock import Mock, patch
 
@@ -16,6 +17,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from torch.distributed._token_switch import (
+    _create_routing_op,
     _import_mori,
     _import_nccl_ep,
     Routing,
@@ -1840,14 +1842,19 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
     def test_handle_retains_group(self):
         switch, routing = self._inputs()
         ep = switch._ep
+        metadata_holder = switch._opaque_group
+        group_ref = weakref.ref(switch._group)
         del switch
         gc.collect()
+        self.assertIsNone(group_ref())
+        with self.assertRaisesRegex(RuntimeError, "^TokenSwitchNCCL is closed$"):
+            _create_routing_op(metadata_holder, routing.topk_idx, None, "flat", 1)
         self.assertEqual(routing.handle.get_num_recv_tokens(), 16)
         tokens, weights, received, scores, ids = self._buffers(self.rank)
         ep._nccl_ep_dispatch(routing.handle, tokens, weights, received, scores, ids)
         source, _, _, _, _ = self._buffers((self.rank - 1) % self.world_size)
         self.assertEqual(received[:16], source)
-        del routing
+        del routing, metadata_holder
         gc.collect()
 
 

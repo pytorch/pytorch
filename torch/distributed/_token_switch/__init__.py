@@ -246,6 +246,9 @@ def _create_routing_op(
     layout: str,
     alignment: int,
 ) -> tuple[_NCCLEPObject, torch.Tensor | None]:
+    native_group = group.native()
+    if native_group is None:
+        raise RuntimeError("TokenSwitchNCCL is closed")
     ep = _import_nccl_ep()
     native_layouts = {"flat": ep.Layout.FLAT, "expert_major": ep.Layout.EXPERT_MAJOR}
     if layout not in native_layouts:
@@ -257,7 +260,7 @@ def _create_routing_op(
         else None
     )
     handle = ep._NcclEpHandle.create(
-        group.native(), topk_idx.contiguous(), counts, native_layouts[layout], alignment
+        native_group, topk_idx.contiguous(), counts, native_layouts[layout], alignment
     )
     return _NCCLEPObject(handle), counts
 
@@ -1145,6 +1148,9 @@ class TokenSwitchNCCL(TokenSwitch):
         )
         self._opaque_group: _NCCLEPObject | None = _NCCLEPObject(self._group)
 
+    def __del__(self) -> None:
+        self.close()
+
     def close(self) -> None:
         """Release the switch's ownership of the native group.
 
@@ -1152,6 +1158,9 @@ class TokenSwitchNCCL(TokenSwitch):
         closing the switch and destroying its process group. Any live routing
         retains the group until that routing is released.
         """
+        opaque_group = getattr(self, "_opaque_group", None)
+        if opaque_group is not None:
+            opaque_group.value = None
         self._opaque_group = None
         self._group = None
 
