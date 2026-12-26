@@ -46,7 +46,11 @@ class TestPrimsDevice(TestCase):
 
     @parametrize("op,dtype",
         [(op, torch.float32) for op in ("amax", "amin", "sum", "prod", "var")]
-        + [(op, dtype) for op in ("amax", "amin") for dtype in (torch.int32, torch.bool)]
+        + [
+            (op, dtype)
+            for op in ("amax", "amin", "sum", "prod")
+            for dtype in (torch.int32, torch.bool)
+        ]
         + [("var", torch.complex64)]
     )
     @parametrize("shape,dims", [
@@ -94,7 +98,7 @@ class TestPrimsDevice(TestCase):
         self.assertEqual(result.shape, fake.shape)
         self.assertEqual(result.dtype, fake.dtype)
 
-    @dtypes(torch.int64)
+    @dtypes(torch.int64, torch.int32, torch.bool)
     @parametrize("dims,shape", [([], (3, 5)), ([0], (5,)), ([0, 1], ())])
     def test_xor_sum_meta(self, device, dtype, dims, shape):
         x = make_tensor((3, 5), device=device, dtype=dtype)

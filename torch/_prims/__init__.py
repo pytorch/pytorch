@@ -2281,15 +2281,29 @@ resize = _make_prim(
 )
 
 
-def _reduction_meta(inp, dims, *, output_dtype=None, reduce_all_if_empty=True):
+def _reduction_meta(
+    inp,
+    dims,
+    *,
+    output_dtype=None,
+    reduce_all_if_empty=True,
+    promote_integer_inputs=False,
+):
     """
     Meta function for single output reduction operations
     Stride logic is incorrect
     """
     if not isinstance(inp, TensorLike):
         raise AssertionError(f"inp must be TensorLike, got {type(inp)}")  # mypy
+    should_reduce = dims is None or bool(dims) or reduce_all_if_empty
     if output_dtype is None:
         output_dtype = inp.dtype
+        if (
+            promote_integer_inputs
+            and should_reduce
+            and (utils.is_integer_dtype(inp.dtype) or utils.is_boolean_dtype(inp.dtype))
+        ):
+            output_dtype = torch.int64
     if dims is None or (not dims and reduce_all_if_empty):
         dims = list(range(inp.ndim))
     output_shape = utils.compute_reduction_output_shape(inp.shape, dims)
@@ -2334,11 +2348,22 @@ _var_doc = """
     """
 
 
-def _make_reduction_prim(name: str, impl_aten, doc, *, reduce_all_if_empty=True):
+def _make_reduction_prim(
+    name: str,
+    impl_aten,
+    doc,
+    *,
+    reduce_all_if_empty=True,
+    promote_integer_inputs=False,
+):
     """Creates a reduction prim."""
     return _make_prim(
         schema=f"{name}(Tensor inp, int[]? dims, *, ScalarType? output_dtype=None) -> Tensor",
-        meta=partial(_reduction_meta, reduce_all_if_empty=reduce_all_if_empty),
+        meta=partial(
+            _reduction_meta,
+            reduce_all_if_empty=reduce_all_if_empty,
+            promote_integer_inputs=promote_integer_inputs,
+        ),
         impl_aten=impl_aten,
         return_type=RETURN_TYPE.NEW,
         doc=doc,
@@ -2360,6 +2385,7 @@ sum = _make_reduction_prim(
     name="sum",
     impl_aten=torch.sum,
     doc=_sum_doc,
+    promote_integer_inputs=True,
 )
 
 
@@ -2403,6 +2429,7 @@ prod = _make_reduction_prim(
     impl_aten=_prod_aten,
     doc=_prod_doc,
     reduce_all_if_empty=False,
+    promote_integer_inputs=True,
 )
 
 
