@@ -1564,6 +1564,17 @@ def _get_python_related_args() -> tuple[list[str], list[str]]:
     return python_include_dirs, python_lib_path
 
 
+def _get_python_related_definitions() -> list[str]:
+    # The Windows installer ships one pyconfig.h for the default and the
+    # free-threaded interpreter, so there Py_GIL_DISABLED has to come from the
+    # command line. Without it, a module built for a free-threaded interpreter
+    # gets the default build's object layout and crashes on load. See
+    # https://docs.python.org/3/howto/free-threading-extensions.html#windows
+    if _IS_WINDOWS and sysconfig.get_config_var("Py_GIL_DISABLED"):
+        return ["Py_GIL_DISABLED=1"]
+    return []
+
+
 @functools.cache
 def is_conda_llvm_openmp_installed() -> bool:
     try:
@@ -1909,6 +1920,7 @@ def get_cpp_torch_options(
         + mmap_self_macros
         + caching_allocator_macros
         + force_inline_welford_macros
+        + _get_python_related_definitions()
     )
     include_dirs = (
         sys_libs_include_dirs
