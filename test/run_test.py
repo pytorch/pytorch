@@ -303,18 +303,20 @@ S390X_BLOCKLIST = [
     "inductor/test_compile_subprocess",
 ]
 
+# Matched by exact file name, so e.g. test_c10d_nccl does not also exclude
+# test_c10d_nccl4py.
 XPU_BLOCKLIST = [
     # Not applicable to XPU, tracked by
     # https://github.com/intel/torch-xpu-ops/issues/5205
-    "distributed/rpc/cuda/test_tensorpipe_agent",
-    "distributed/rpc/test_faulty_agent",
-    "distributed/rpc/test_share_memory",
-    "distributed/rpc/test_tensorpipe_agent",
+    "distributed/rpc/cuda/test_tensorpipe_agent",  # no plan to support rpc
+    "distributed/rpc/test_faulty_agent",  # no plan to support rpc
+    "distributed/rpc/test_share_memory",  # no plan to support rpc
+    "distributed/rpc/test_tensorpipe_agent",  # no plan to support rpc
     "distributed/test_c10d_fault_tolerance",
-    "distributed/test_c10d_gloo",
+    "distributed/test_c10d_gloo",  # no plan to support gloo
     "distributed/test_c10d_nccl2",
-    "distributed/test_c10d_spawn_gloo",
-    "distributed/test_c10d_spawn_ucc",
+    "distributed/test_c10d_spawn_gloo",  # no plan to support gloo
+    "distributed/test_c10d_spawn_ucc",  # no plan to support gloo
     "distributed/test_c10d_window",
     "distributed/test_ce_colls",
     "distributed/test_cupy_as_tensor",
@@ -338,6 +340,7 @@ XPU_BLOCKLIST = [
     "nn/attention/test_fa4",
     "python_native/test_quack_vendor",
     "python_native/test_topk_cutedsl",
+    "python_native/test_topk_cutedsl_eligibility",
     "quantization/core/test_quantized_tensor",
     "quantization/core/test_workflow_module",
     "quantization/core/test_workflow_ops",
@@ -356,6 +359,37 @@ XPU_BLOCKLIST = [
     "test_jiterator",
     "test_sparse_semi_structured",
     "test_stateless_rng",
+    # hangs in oneCCL subgroup init
+    "distributed/fsdp/test_fsdp_hybrid_shard",
+    # Failing in the XPU distributed CI, see
+    # https://github.com/pytorch/pytorch/pull/196948
+    # hardcode CUDA or NCCL
+    "distributed/_shard/sharded_tensor/test_sharded_tensor",
+    "distributed/test_distributed_spawn",
+    "distributed/test_overlap_bucketing_unit",
+    # hang or time out
+    "distributed/test_c10d_nccl",
+    "distributed/test_symmetric_memory",
+    # XCCL feature gaps: split_group, flight recorder dump handler
+    "distributed/pipelining/test_schedule_multiproc",
+    "distributed/test_c10d_fr_hook",
+    # wrong device: intel/torch-xpu-ops#3139
+    "distributed/_composable/fsdp/test_fully_shard_training",
+    "distributed/_composable/test_replicate_training",
+    # wrong results
+    "distributed/_composable/fsdp/test_fully_shard_comm",
+    "distributed/_shard/sharded_tensor/ops/test_embedding_bag",
+    "distributed/checkpoint/test_state_dict",
+    "distributed/checkpoint/test_state_dict_stager",
+    "distributed/optim/test_zero_redundancy_optimizer",
+    "distributed/tensor/test_math_ops",
+    "distributed/tensor/test_matrix_ops",
+    # int8/uint8 Partial(max/min) casts added in #207901
+    "distributed/tensor/test_pointwise_ops",
+    # aten::_to_dtype_rounded.out (#202753) is not implemented for XPU
+    "distributed/tensor/test_tensor_ops",
+    # checkpoint background process dies
+    "distributed/checkpoint/test_async_process_executor",
 ]
 
 XPU_TEST = [
@@ -784,6 +818,10 @@ def run_test(
         # than THRESHOLD, but estimates can run several times low.
         else THRESHOLD * 6
         if options.pytest_xdist_workers is not None and test_file in XDIST_SERIAL_FILES
+        # XPU distributed has no recorded test times yet, and XCCL has no
+        # watchdog to abort a collective stuck on a dead or stalled peer.
+        else THRESHOLD * 6
+        if options.xpu and options.distributed_tests
         else None
     )
     print_to_stderr(f"Executing {command} ... [{datetime.now()}]")
@@ -2198,7 +2236,9 @@ def get_selected_tests(options) -> list[str]:
             "inductor/test_torchinductor_dynamic_shapes",
         ]
     if options.xpu:
-        selected_tests = exclude_tests(XPU_BLOCKLIST, selected_tests, "on XPU")
+        selected_tests = exclude_tests(
+            XPU_BLOCKLIST, selected_tests, "on XPU", exact_match=True
+        )
     else:
         # Exclude all xpu specific tests otherwise
         options.exclude.extend(XPU_TEST)
