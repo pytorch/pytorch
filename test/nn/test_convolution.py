@@ -3883,6 +3883,31 @@ class TestConvolutionNNDevice(NNTestCase):
             torch.ops.aten.slow_conv_dilated3d, input, weight, bias, kwargs
         )
 
+    # Not on CPU, whose kernel still fills per channel. Other accelerators have no
+    # kernel; xfail them so new backends XPASS and enable.
+    @onlyAccelerator
+    @expectedFailureHPU
+    @expectedFailureXPU
+    @expectedFailureMPS
+    @parametrize_test("dim", [2, 3])
+    def test_slow_conv_dilated_bias_single_copy(self, device, dim):
+        # The bias must be added with one broadcast copy, not with one fill per
+        # sample and output channel, see
+        # https://github.com/pytorch/pytorch/issues/209370
+        op = getattr(torch.ops.aten, f"slow_conv_dilated{dim}d")
+        input = torch.randn(4, 2, *[6] * dim, device=device)
+        weight = torch.randn(5, 2, *[3] * dim, device=device)
+        bias = torch.randn(5, device=device)
+        with torch.profiler.profile() as prof:
+            out = op(input, weight, kernel_size=[3] * dim, bias=bias)
+        counts = {evt.key: evt.count for evt in prof.key_averages()}
+        self.assertEqual(counts.get("aten::copy_", 0), 1)
+        self.assertEqual(counts.get("aten::fill_", 0), 0)
+
+        expected = op(input, weight, kernel_size=[3] * dim)
+        expected += bias.view(-1, *[1] * dim)
+        self.assertEqual(out, expected)
+
     @onlyAccelerator
     def test_conv_inputs_device_mismatch(self, device):
         device_mismatches = (

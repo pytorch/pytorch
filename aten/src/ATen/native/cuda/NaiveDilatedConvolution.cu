@@ -215,8 +215,15 @@ void slow_conv_dilated_all_cuda_template(
   if (grad_bias.defined()) {
     grad_bias.zero_();
   }
-  if (output.defined() && !bias.defined()) {
-    output.zero_();
+  if (output.defined()) {
+    if (bias.defined()) {
+      // gemm below accumulates into output, so start from the broadcast bias.
+      std::vector<int64_t> bias_shape(dim + 1, 1);
+      bias_shape[0] = nOutputPlane;
+      output.copy_(bias.view(bias_shape));
+    } else {
+      output.zero_();
+    }
   }
 
 #if defined(USE_ROCM)
@@ -264,14 +271,6 @@ void slow_conv_dilated_all_cuda_template(
           // Output
           if (output.defined()) {
             Tensor output_n = output.select(0, elt);
-            if (bias.defined()) {
-              /* For gemm argument derivation, see
-                 slow_conv_dilated_all_cuda_template in
-                 ATen/native/DilatedConvolution.cpp */
-              for (int n = 0; n < nOutputPlane; n++) {
-                output_n.select(0, n).fill_(bias[n]);
-              }
-            }
             // Extract columns:
             hvol2col<scalar_t, dim>(
                 stream,
