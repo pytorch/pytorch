@@ -132,7 +132,6 @@
       "test/distributed/tensor/test_experimental_ops.py",
       "test/distributed/tensor/test_init.py",
       "test/distributed/tensor/test_math_ops.py",
-      "test/distributed/tensor/test_matrix_ops.py",
       "test/distributed/tensor/test_op_schema.py",
       "test/distributed/tensor/test_op_strategy.py",
       "test/distributed/tensor/test_optimizers.py",
