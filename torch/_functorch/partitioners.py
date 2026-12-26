@@ -1462,16 +1462,22 @@ def _extract_fwd_bwd_modules(
     # Now go through all of the prospective backward inputs and track any
     # other symbols we need to bind
     symbol_bindings = find_symbol_binding_fx_nodes(joint_module.graph)
-    for node in itertools.chain(saved_sym_nodes_derived, saved_values, tangent_inputs):
+    for node in itertools.chain(
+        saved_sym_nodes_derived,
+        saved_values,
+        tangent_inputs,
+        saved_sym_nodes_binding,
+    ):
         if "val" not in node.meta:
             continue
         # Bind both the unreplaced symbols (needed by runtime assertions, which
         # preserve raw placeholder expressions -- see #155468) and the replaced
         # symbols (needed by sizevar codegen and FxGraphCache guards, which use
         # ShapeEnv replacements). Binding only one side can leave the other's
-        # symbols undefined in the backward: e.g. an offsets size that is a
-        # symbol replaced to `s + 1` leaves the base symbol `s` unbound, which
-        # surfaces as a KeyError during backward FxGraphCache guard evaluation.
+        # symbols undefined in the backward: e.g. an offsets size or a saved
+        # SymInt placeholder whose symbol is replaced to `s + 1` leaves the
+        # base symbol `s` unbound, which surfaces as a NameError in backward
+        # codegen or a KeyError during backward FxGraphCache guard evaluation.
         new_symbols = (
             _free_symbols_without_replacements(node.meta["val"])
             | free_symbols(node.meta["val"])
