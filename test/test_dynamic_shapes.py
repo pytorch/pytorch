@@ -7708,6 +7708,20 @@ class ShapeEnvRangeCacheInvalidationTest(TestCase):
         with self.subTest("static result"):
             self.assertEqual(shape_env._maybe_evaluate_static(probe), sympy.true)
 
+    def test_refine_ranges_skips_rhs_whose_assumptions_divide_by_zero(self):
+        # The rhs of this guard has a nested FloorDiv. SymPy's is_integer check
+        # on it tries s27 = s77 = 1, where the inner FloorDiv is 0, and used to
+        # raise ZeroDivisionError.
+        shape_env = ShapeEnv()
+        s27, s77, s94 = (
+            create_symint(shape_env, v, duck=False).node.expr for v in (4, 2, 5)
+        )
+        inner = s77 * FloorDiv(s27, 2 * FloorDiv(s27 * s77, 8))
+        guard = sympy.Gt(s94, 2 + 1 / Max(1, inner - 2))
+        before = shape_env.var_to_range[s94]
+        shape_env._refine_ranges(guard)
+        self.assertEqual(shape_env.var_to_range[s94], before)
+
     def test_refine_ranges_invalidates_simplify_cache(self):
         shape_env = ShapeEnv()
         s = create_symint(shape_env, 5, duck=False)

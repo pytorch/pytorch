@@ -9351,7 +9351,17 @@ class ShapeEnv:
 
             r = try_solve(expr, symbol, bounds=self.bound_sympy)
 
-            if r is None or not (symbol.is_integer and r[1].is_integer):
+            rhs_is_integer = None
+            if r is not None:
+                try:
+                    rhs_is_integer = r[1].is_integer
+                except ZeroDivisionError:
+                    # SymPy's assumption checks can try values for the symbols
+                    # that make a FloorDiv in the rhs divide by zero. Treat the
+                    # answer as unknown.
+                    pass
+
+            if r is None or not (symbol.is_integer and rhs_is_integer):
                 # Range refinement only supports integer symbols for now.
                 # There are lots of SymPy bugs when it comes to comparing
                 # reals and integers, so we skip that for now.
