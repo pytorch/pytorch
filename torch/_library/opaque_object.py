@@ -33,12 +33,30 @@ implemented before registering it as a constant-typed opaque object class:
 
 You can register a custom class as being a constant-typed opaque object class
 through `register_custom_class(MyClass, typ="constant")`.
+
+USE_REAL MEMBERS:
+
+Members registered with MemberType.USE_REAL are evaluated with the real
+object at trace time and the result is baked into the graph as a constant.
+
+For unpicklable symbolic opaque objects without INLINED members, torch.compile
+builds the FX graph / AOTAutograd cache key from these values and the list
+returned by guard_fn, if present. Guard values must be exact primitives
+from the list below, excluding NaNs.
+Attributes are read and zero-argument methods are called.
+__eq__/__ne__ are skipped because their result also depends on the
+other operand, which is part of the graph. If a member takes parameters,
+cannot be evaluated, or returns anything other than an exact str, int,
+float, bool, bytes or None, the graph bypasses the cache. Picklable
+opaque objects are keyed by their pickled state.
 """
 
 import inspect
 import logging
+import math
 import re
 import sys
+import types
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -103,9 +121,7 @@ ReconstructFn: TypeAlias = Callable[
 class _OpaqueTypeInfo:
     class_name: str
     opaque_typ: Literal["symbolic", "constant"]
-    guard_fn: Callable[
-        [Any], list[Any]
-    ]  # Callable that takes the object and returns list of values to guard on
+    guard_fn: Callable[[Any], list[Any]] | None
     members: dict[str, MemberType]  # Maps member name to how it should be handled
     hoist: bool
     reconstruct_fn: ReconstructFn | None
@@ -225,7 +241,10 @@ def register_custom_class(
             (attributes, properties, or methods) to their MemberType, which controls
             how they are handled during torch.compile tracing:
             - MemberType.USE_REAL: Evaluates with the real object at compile time and
-              bakes the result as a constant
+              bakes the result as a constant. For unpicklable symbolic opaque
+              objects these values (including zero-argument method results) are
+              also part of the FX graph / AOTAutograd cache key. See Note
+              [Opaque Objects] for the cases that bypass the cache.
             - MemberType.INLINED: Inlines the method call into the trace
     """
     import torch.utils._pytree as pytree
@@ -524,6 +543,88 @@ def get_member_type(cls: Any, member_name: str) -> MemberType | None:
     if info is None:
         return None
     return info.members.get(member_name)
+
+
+_OPAQUE_KEY_PRIMITIVES = (str, int, float, bool, bytes, type(None))
+
+# __eq__/__ne__ results depend on the other operand, which is itself part of
+# the graph, so they are skipped instead of being evaluated with no arguments.
+_OPAQUE_KEY_SKIPPED_METHODS = frozenset({"__eq__", "__ne__"})
+
+
+def _takes_no_parameters(fn: Callable[..., Any]) -> bool:
+    """Accept only known zero-parameter signatures, including bound pybind11 methods."""
+    try:
+        return not inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        # pybind11 puts the signature in the docstring. A successful call
+        # with defaults would not rule out other argument-dependent results.
+        if not inspect.isbuiltin(getattr(fn, "__func__", None)):
+            return False
+        doc = fn.__doc__ or ""
+        name = fn.__name__
+        return (
+            doc.count(f"{name}(") == 1
+            and re.fullmatch(
+                rf"{re.escape(name)}\(self: [\w.]+\) -> .+", doc.partition("\n")[0]
+            )
+            is not None
+        )
+
+
+def get_opaque_obj_cache_key_members(obj: Any) -> list[tuple[str, Any]] | None:
+    """Return the USE_REAL member values of ``obj`` that torch.compile bakes.
+
+    Dynamo evaluates USE_REAL members on the real object at trace time and
+    bakes the result into the graph, so the FX graph / AOTAutograd cache key
+    must capture them.  Attributes are read and zero-argument methods are
+    called; ``__eq__``/``__ne__`` are skipped because their result also depends
+    on the other operand, which is part of the graph.
+
+    Return ``None`` if the key cannot represent the object's state. Constant
+    types specialize on the entire object. Inlined members may expose state
+    beyond the USE_REAL values and guards.
+    """
+    info = get_opaque_obj_info(type(obj))
+    if info is None or info.opaque_typ != "symbolic":
+        return None
+    members: list[tuple[str, Any]] = []
+    if info.guard_fn is not None:
+        # ProcessGroup also guards on backend configuration outside USE_REAL.
+        try:
+            guards = info.guard_fn(obj)
+        except Exception:
+            return None
+        if type(guards) is not list or any(
+            type(v) not in _OPAQUE_KEY_PRIMITIVES
+            or (type(v) is float and math.isnan(v))
+            for v in guards
+        ):
+            return None
+        # A tuple cannot collide with a primitive member named "guard_fn".
+        members.append(("guard_fn", tuple(guards)))
+    for name in sorted(info.members):
+        if info.members[name] is not MemberType.USE_REAL:
+            return None
+        try:
+            value = getattr(obj, name)
+        except Exception:
+            return None
+        # Mirror Dynamo: only bound methods are evaluated at trace time; other
+        # callables are baked as the attribute value itself.
+        if inspect.ismethod(value) or isinstance(value, types.MethodWrapperType):
+            if name in _OPAQUE_KEY_SKIPPED_METHODS:
+                continue
+            if not _takes_no_parameters(value):
+                return None
+            try:
+                value = value()
+            except Exception:
+                return None
+        if type(value) not in _OPAQUE_KEY_PRIMITIVES:
+            return None
+        members.append((name, value))
+    return members
 
 
 class OpaqueStr(str, CustomClassBase):
