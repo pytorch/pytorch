@@ -2637,6 +2637,7 @@ class CppKernel(Kernel):
         return V.graph.sizevars.optimization_hint(expr)
 
     def codegen_loops_impl(self, loop_nest, code, worksharing):
+        """Write the C++ loops for `loop_nest`, including any parallel regions, to `code`."""
         if not isinstance(self, CppKernelProxy):
             raise AssertionError("expected isinstance(self, CppKernelProxy)")
         threads = parallel_num_threads()
