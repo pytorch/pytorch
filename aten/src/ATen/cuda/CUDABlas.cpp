@@ -937,7 +937,8 @@ void bgemm_internal<double>(CUDABLAS_BGEMM_ARGTYPES(double))
 template <>
 void bgemm_internal<float>(CUDABLAS_BGEMM_ARGTYPES(float))
 {
-  if (at::globalContext().blasPreferredBackend() == BlasBackend::Cublaslt) {
+  if (at::globalContext().blasPreferredBackend() == BlasBackend::Cublaslt &&
+      !at::globalContext().blasPreferCublasForFloat()) {
     if (!bgemm_internal_cublaslt<float>(CUDABLAS_BGEMM_ARGS(float))) {
       bgemm_internal_cublas<float>(CUDABLAS_BGEMM_ARGS(float));
     }
@@ -1541,7 +1542,8 @@ void gemm_internal<float>(CUDABLAS_GEMM_ARGTYPES(float))
     preferred = at::globalContext().blasDefaultBackend();
   }
 #endif
-  if (preferred == BlasBackend::Cublaslt) {
+  if (preferred == BlasBackend::Cublaslt &&
+      !at::globalContext().blasPreferCublasForFloat()) {
     gemm_internal_cublaslt<float>(CUDABLAS_GEMM_ARGS(float));
   }
   else {
