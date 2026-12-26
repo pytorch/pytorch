@@ -2419,7 +2419,7 @@ def generic_issubclass(
 
     # Step 3: tuple of classes — abstract.c L2783-2799.  Check for
     # TupleVariable instead of tuple to make the type checker happy.
-    from .lists import TupleVariable
+    from .tuples import TupleVariable
 
     if isinstance(cls, TupleVariable):
         for item in cls.items:
