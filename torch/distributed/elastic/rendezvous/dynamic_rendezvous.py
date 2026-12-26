@@ -1449,8 +1449,9 @@ def create_handler(
     |                         | :py:meth:`RendezvousHandler.shutdown`. Defaults to   |
     |                         | 30 seconds.                                          |
     +-------------------------+------------------------------------------------------+
-    | heartbeat               | The time, in seconds, within which a keep-alive      |
-    |                         | heartbeat is expected to complete                    |
+    | heartbeat_timeout       | The time, in seconds, within which a keep-alive      |
+    |                         | heartbeat is expected to complete. Defaults to 5     |
+    |                         | seconds.                                             |
     +-------------------------+------------------------------------------------------+
     | cas_backoff_max_seconds | Maximum random delay after a failed state write, in  |
     |                         | seconds. Defaults to 0.0, which disables backoff.    |
