@@ -59,6 +59,11 @@ list(APPEND ATen_CPU_TEST_SRCS
   # ${CMAKE_CURRENT_SOURCE_DIR}/xnnpack_test.cpp
   )
 
+if(WIN32)
+  list(APPEND ATen_CPU_TEST_SRCS
+    ${CMAKE_CURRENT_SOURCE_DIR}/MapAllocator_test.cpp)
+endif()
+
 list(APPEND ATen_CUDA_TEST_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/cuda_allocator_test.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/cuda_apply_test.cpp
