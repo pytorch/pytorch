@@ -175,6 +175,43 @@ std::string getMPSTypeString(ScalarType scalar_type, bool short_name) {
   }
 }
 
+static MTLDataType scalarToMetalDataType(ScalarType type) {
+  switch (type) {
+    case kBool:
+      return MTLDataTypeBool;
+    case kChar:
+      return MTLDataTypeChar;
+    case kByte:
+      return MTLDataTypeUChar;
+    case kShort:
+      return MTLDataTypeShort;
+    case kUInt16:
+      return MTLDataTypeUShort;
+    case kInt:
+      return MTLDataTypeInt;
+    case kUInt32:
+      return MTLDataTypeUInt;
+    case kLong:
+      return MTLDataTypeLong;
+    case kUInt64:
+      return MTLDataTypeULong;
+    case kHalf:
+      return MTLDataTypeHalf;
+    case kBFloat16:
+      return MTLDataTypeBFloat;
+    case kFloat:
+    case kDouble:
+      return MTLDataTypeFloat;
+    case kComplexHalf:
+      return MTLDataTypeHalf2;
+    case kComplexFloat:
+    case kComplexDouble:
+      return MTLDataTypeFloat2;
+    default:
+      TORCH_CHECK(false, "Unsupported Metal function constant type: ", type);
+  }
+}
+
 std::string scalarToMetalTypeString(const c10::ScalarType& scalar_type) {
   switch (scalar_type) {
     case ScalarType::Float:
@@ -877,8 +914,16 @@ id<MTLLibrary> MetalShaderLibrary::compileLibrary(const std::string& src) {
 
 std::pair<id<MTLComputePipelineState>, id<MTLFunction>> MetalShaderLibrary::getLibraryPipelineState(
     const std::string& fname,
-    id<MTLLibrary> lib) {
+    id<MTLLibrary> lib,
+    c10::ArrayRef<MPSScalar> constants) {
   auto key = lib ? fmt::format("{}:{}", reinterpret_cast<void*>(lib), fname) : fname;
+  for (const auto& constant : constants) {
+    // Preserve the exact bits sent to Metal, including signed zeros and NaN payloads.
+    uint64_t bits = 0;
+    TORCH_INTERNAL_ASSERT(constant.size <= sizeof(bits));
+    std::memcpy(&bits, &constant.value, constant.size);
+    fmt::format_to(std::back_inserter(key), ":{}={:#x}", c10::toString(constant.type), bits);
+  }
   {
     std::lock_guard guard(cache_mutex);
     auto found_cpl = cplMap.find(key);
@@ -891,8 +936,32 @@ std::pair<id<MTLComputePipelineState>, id<MTLFunction>> MetalShaderLibrary::getL
     lib = getLibraryForFunc(fname);
   }
   NSError* error = nil;
-  id<MTLFunction> func = [lib newFunctionWithName:[NSString stringWithUTF8String:fname.c_str()]];
-  TORCH_CHECK(func, "Failed to create function state object for: ", fname);
+  auto name = [NSString stringWithUTF8String:fname.c_str()];
+  id<MTLFunction> func = [lib newFunctionWithName:name];
+  TORCH_CHECK(func, "Failed to create function state object for: ", constants.empty() ? fname : key);
+  auto declarations = func.functionConstantsDictionary;
+  // Only set constants reported by Metal, since the compiler may optimize
+  // away some of the supplied constants (e.g. binary_scalar_buffer when
+  // bool remainder is folded to zero).
+  // If Metal reports no constants, supplied values still affect the cache
+  // key, but specialization is skipped. Older dense kernels may then read
+  // past the end of a scalar buffer.
+  if (declarations.count) {
+    [func autorelease];
+    auto values = [[MTLFunctionConstantValues new] autorelease];
+    for (MTLFunctionConstant* decl in declarations.allValues) {
+      if (decl.index >= constants.size()) {
+        TORCH_CHECK(!decl.required, fname, " missing function constant at index ", decl.index);
+        continue;
+      }
+      const auto& constant = constants[decl.index];
+      const auto type = scalarToMetalDataType(constant.type);
+      TORCH_CHECK(decl.type == type, fname, " incorrect type for function constant at index ", decl.index);
+      [values setConstantValue:&constant.value type:type atIndex:decl.index];
+    }
+    func = [lib newFunctionWithName:name constantValues:values error:&error];
+    TORCH_CHECK(func, "Failed to specialize ", fname, ", error: ", [[error description] UTF8String]);
+  }
   auto cpl = [[lib device] newComputePipelineStateWithFunction:func error:&error];
   TORCH_CHECK(cpl, "Failed to created pipeline state object, error: ", [[error description] UTF8String]);
 
@@ -1468,6 +1537,8 @@ void MetalShaderLibrary::exec_binary_kernel(TensorIteratorBase& iter,
       fmt::format("{}_{}",
                   scalarToMetalTypeString(out),
                   scalarToMetalTypeString(out.scalar_type() == kBool ? iter.common_dtype() : out.scalar_type()));
+  const bool dense = !output_cast_needed && !dense_ilp && (iter.is_contiguous() || use_scalar_kernel);
+  const int32_t scalar_buffer = use_scalar_kernel ? (scalar_on_lhs ? 1 : 2) : 0;
   std::string kernel_name;
   if (output_cast_needed) {
     // Force the strided castout path regardless of contiguity / scalar hints.
@@ -1480,25 +1551,14 @@ void MetalShaderLibrary::exec_binary_kernel(TensorIteratorBase& iter,
                               scalarToMetalTypeString(natural),
                               scalarToMetalTypeString(iter.common_dtype()),
                               alpha_suffix);
-  } else if (use_scalar_kernel) {
-    const auto& tensor_operand = scalar_on_lhs ? other : input;
-    const auto lhs_suffix = scalar_on_lhs ? "_lhs" : "";
-    if (cast_needed) {
-      kernel_name = fmt::format("{}_dense_scalar{}_cast_{}{}", name, lhs_suffix, cast_suffix_type, alpha_suffix);
-    } else {
-      kernel_name = fmt::format("{}_dense_scalar{}_{}_{}{}",
-                                name,
-                                lhs_suffix,
-                                scalarToMetalTypeString(out),
-                                scalarToMetalTypeString(tensor_operand),
-                                alpha_suffix);
-    }
   } else {
     // TODO: Implicitly pass both input and output types to non-cast kernels
     // The ILP suffix carries the unroll width (e.g. dense_ilp4) so future
     // variants (ilp8, ...) can coexist; see C10_METAL_ILP_PER_THREAD_STR.
-    const auto suffix = iter.is_contiguous() ? (dense_ilp ? "dense_ilp" C10_METAL_ILP_PER_THREAD_STR : "dense")
-                                             : (inner_contiguous ? "inner_contiguous" : "strided");
+    const auto suffix = dense ? "dense"
+        : dense_ilp           ? "dense_ilp" C10_METAL_ILP_PER_THREAD_STR
+        : inner_contiguous    ? "inner_contiguous"
+                              : "strided";
     kernel_name = cast_needed ? fmt::format("{}_{}_cast_{}{}", name, suffix, cast_suffix_type, alpha_suffix)
                               : fmt::format("{}_{}_{}_{}{}",
                                             name,
@@ -1510,7 +1570,9 @@ void MetalShaderLibrary::exec_binary_kernel(TensorIteratorBase& iter,
   dispatch_sync_with_rethrow(mpsStream->queue(), ^() {
     @autoreleasepool {
       auto computeEncoder = mpsStream->commandEncoder();
-      auto binaryPSO = getPipelineStateForFunc(kernel_name);
+      auto binaryPSO = use_scalar_kernel
+          ? getPipelineStateForFuncWithConstants(kernel_name, {getMPSScalar(scalar_buffer, kInt)})
+          : getPipelineStateForFunc(kernel_name);
       // this function call is a no-op if MPS Profiler is not enabled
       getMPSProfiler().beginProfileKernel(binaryPSO, kernel_name, {input, other}, mpsStream);
       [computeEncoder setComputePipelineState:binaryPSO];
@@ -1526,25 +1588,12 @@ void MetalShaderLibrary::exec_binary_kernel(TensorIteratorBase& iter,
                                              static_cast<int>(out.scalar_type())};
         const auto sizes = dimDividers(iter.shape());
         mtl_setArgs<3>(computeEncoder, sizes, iter.strides(0), iter.strides(1), iter.strides(2), ndim_and_types);
-      } else if (use_scalar_kernel) {
-        // Rebind the scalar in case we promoted it above; harmless when we
-        // didn't, since this matches what bind_iter_tensors already did.
-        mtl_setBuffer(computeEncoder, scalar_on_lhs ? input : other, scalar_on_lhs ? 1 : 2);
-        if (cast_needed) {
-          std::array<uint32_t, 4> sizes_types = {static_cast<uint32_t>(c10::elementSize(input.scalar_type())),
-                                                 static_cast<uint32_t>(c10::elementSize(other.scalar_type())),
-                                                 static_cast<uint32_t>(input.scalar_type()),
-                                                 static_cast<uint32_t>(other.scalar_type())};
-          if (alpha) {
-            mtl_setArgs<3>(computeEncoder, getMPSScalar(*alpha, alpha_type), sizes_types);
-          } else {
-            mtl_setArgs<3>(computeEncoder, sizes_types);
-          }
-        } else if (alpha) {
-          mtl_setArgs<3>(computeEncoder, getMPSScalar(*alpha, alpha_type));
-        }
       } else {
-        if (iter.is_contiguous()) {
+        if (dense || dense_ilp) {
+          if (use_scalar_kernel) {
+            // Rebind the scalar in case we promoted it above.
+            mtl_setBuffer(computeEncoder, scalar_on_lhs ? input : other, scalar_buffer);
+          }
           if (dense_ilp) {
             mtl_setBytes(computeEncoder, static_cast<uint32_t>(iter.numel()), 3);
           } else if (alpha) {

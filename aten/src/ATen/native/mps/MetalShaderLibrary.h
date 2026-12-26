@@ -105,6 +105,9 @@ class MetalKernelFunction {
   MTLComputeCommandEncoder_t encoder = nullptr;
 };
 
+// Forward declare to avoid a circular include with OperationUtils.h.
+struct MPSScalar;
+
 class MetalShaderLibrary {
  public:
   MetalShaderLibrary(std::string src)
@@ -130,6 +133,15 @@ class MetalShaderLibrary {
   inline MTLComputePipelineState_t getPipelineStateForFunc(
       const std::string& fname) {
     return getLibraryPipelineState(fname).first;
+  }
+  // Pass MPSScalar values in Metal function constant index order. Keep the
+  // set of values small and fixed, since the library caches a function and
+  // pipeline for each combination until destruction. Pass sizes and alpha
+  // as kernel arguments instead.
+  inline MTLComputePipelineState_t getPipelineStateForFuncWithConstants(
+      const std::string& fname,
+      c10::ArrayRef<MPSScalar> constants) {
+    return getLibraryPipelineState(fname, nullptr, constants).first;
   }
   MTLComputePipelineState_t getPipelineStateForFunc(
       const std::string& fname,
@@ -234,7 +246,8 @@ class MetalShaderLibrary {
  private:
   std::pair<MTLComputePipelineState_t, MTLFunction_t> getLibraryPipelineState(
       const std::string& fname,
-      MTLLibrary_t lib = nullptr);
+      MTLLibrary_t lib = nullptr,
+      c10::ArrayRef<MPSScalar> constants = {});
   MTLLibrary_t compileLibrary(const std::string& src);
   std::string shaderSource;
   unsigned nparams;

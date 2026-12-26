@@ -10059,6 +10059,11 @@ for dtype, tol in {tols}.items():
         self.assertTrue(torch.equal(h * (1.0 / 3.0), h_strided * (1.0 / 3.0)))
         self.assertTrue(torch.equal((1.0 / 3.0) * h, (1.0 / 3.0) * h_strided))
 
+        # Both scalar positions specialize the same dense alpha kernel with a runtime cast.
+        s = torch.tensor(1.5, dtype=torch.float32, device="mps")
+        self.assertEqual(torch.add(h, s, alpha=2), torch.add(h.cpu(), s.cpu(), alpha=2))
+        self.assertEqual(torch.add(s, h, alpha=2), torch.add(s.cpu(), h.cpu(), alpha=2))
+
         # cast cases
         check(rand(100, dtype=torch.float32), rand(100, dtype=torch.float16), "+*-")
         check(rand(100, dtype=torch.float32), rand(100, dtype=torch.bfloat16), "+*-")
@@ -10390,7 +10395,8 @@ _CONFORMANCE_ARITH_DTYPE_PAIRS = [
     (torch.int32, torch.float32),
 ]
 
-_CONFORMANCE_SHAPES = [(), (8,), (3, 5)]
+# One-element vectors use the scalar kernels while keeping float32 as the common dtype.
+_CONFORMANCE_SHAPES = [((), ()), ((8,), (8,)), ((3, 5), (3, 5)), ((8,), (1,)), ((1,), (8,))]
 
 
 class TestBinaryIteratorConformance(TestCaseMPS):
@@ -10400,11 +10406,11 @@ class TestBinaryIteratorConformance(TestCaseMPS):
     # Divergent-out via the castout path is exercised by simple_ge below.
     @parametrize("a_dtype,b_dtype", _CONFORMANCE_ARITH_DTYPE_PAIRS)
     @parametrize("out_dtype", [None, torch.float32])
-    @parametrize("shape", _CONFORMANCE_SHAPES)
-    def test_simple_add(self, a_dtype, b_dtype, out_dtype, shape):
+    @parametrize("a_shape,b_shape", _CONFORMANCE_SHAPES)
+    def test_simple_add(self, a_dtype, b_dtype, out_dtype, a_shape, b_shape):
         ext = _conformance_ext_handle()
-        a_cpu = _conformance_make_tensor(shape, a_dtype)
-        b_cpu = _conformance_make_tensor(shape, b_dtype)
+        a_cpu = _conformance_make_tensor(a_shape, a_dtype)
+        b_cpu = _conformance_make_tensor(b_shape, b_dtype)
         a = a_cpu.to("mps")
         b = b_cpu.to("mps")
 
@@ -10415,7 +10421,7 @@ class TestBinaryIteratorConformance(TestCaseMPS):
             result = ext.simple_add(a, b, None)
         else:
             expected = raw.to(out_dtype)
-            result = torch.empty(shape, dtype=out_dtype, device="mps")
+            result = torch.empty(raw.shape, dtype=out_dtype, device="mps")
             ext.simple_add(a, b, result)
 
         self.assertEqual(result.dtype, expected.dtype)
@@ -10424,11 +10430,11 @@ class TestBinaryIteratorConformance(TestCaseMPS):
 
     @parametrize("a_dtype,b_dtype", _CONFORMANCE_ARITH_DTYPE_PAIRS)
     @parametrize("out_dtype", [None, torch.bool, torch.float32, torch.int32])
-    @parametrize("shape", _CONFORMANCE_SHAPES)
-    def test_simple_ge(self, a_dtype, b_dtype, out_dtype, shape):
+    @parametrize("a_shape,b_shape", _CONFORMANCE_SHAPES)
+    def test_simple_ge(self, a_dtype, b_dtype, out_dtype, a_shape, b_shape):
         ext = _conformance_ext_handle()
-        a_cpu = _conformance_make_tensor(shape, a_dtype)
-        b_cpu = _conformance_make_tensor(shape, b_dtype)
+        a_cpu = _conformance_make_tensor(a_shape, a_dtype)
+        b_cpu = _conformance_make_tensor(b_shape, b_dtype)
         a = a_cpu.to("mps")
         b = b_cpu.to("mps")
 
@@ -10439,7 +10445,7 @@ class TestBinaryIteratorConformance(TestCaseMPS):
             result = ext.simple_ge(a, b, None)
         else:
             expected = raw.to(out_dtype)
-            result = torch.empty(shape, dtype=out_dtype, device="mps")
+            result = torch.empty(raw.shape, dtype=out_dtype, device="mps")
             ext.simple_ge(a, b, result)
 
         self.assertEqual(result.dtype, expected.dtype)
@@ -10463,10 +10469,9 @@ class TestBinaryDispatchRouting(TestCaseMPS):
             "probe op unexpectedly found a kernel -- dispatcher should always fail")
         return msg
 
+    # Scalar specializations append the type and bits of the scalar buffer index.
     def _assert_kernel(self, msg, expected):
-        self.assertIn(
-            f"Failed to create function state object for: {expected}", msg,
-            lambda _m: f"{_m}\nexpected dispatcher to select '{expected}', got: {msg}")
+        self.assertEqual(msg.splitlines()[0], f"Failed to create function state object for: {expected}")
 
     def test_dense_contiguous(self):
         a = torch.empty(8, dtype=torch.float32, device="mps")
@@ -10491,12 +10496,12 @@ class TestBinaryDispatchRouting(TestCaseMPS):
     def test_dense_scalar_rhs(self):
         a = torch.empty(8, dtype=torch.float32, device="mps")
         b = torch.empty((), dtype=torch.float32, device="mps")
-        self._assert_kernel(self._probe(a, b), "probe_dense_scalar_float_float")
+        self._assert_kernel(self._probe(a, b), "probe_dense_float_float:Int=0x2")
 
     def test_dense_scalar_lhs(self):
         a = torch.empty((), dtype=torch.float32, device="mps")
         b = torch.empty(8, dtype=torch.float32, device="mps")
-        self._assert_kernel(self._probe(a, b), "probe_dense_scalar_lhs_float_float")
+        self._assert_kernel(self._probe(a, b), "probe_dense_float_float:Int=0x1")
 
     def test_dense_scalar_cast(self):
         # Tensor int + scalar float -> tensor dtype != common, so the
@@ -10505,7 +10510,7 @@ class TestBinaryDispatchRouting(TestCaseMPS):
         a = torch.empty(8, dtype=torch.int32, device="mps")
         b = torch.empty((), dtype=torch.float32, device="mps")
         self._assert_kernel(
-            self._probe(a, b), "probe_dense_scalar_cast_float_float")
+            self._probe(a, b), "probe_dense_cast_float_float:Int=0x2")
 
     def test_scalar_host_promote_float(self):
         # float tensor + int scalar: tensor matches common, scalar is
@@ -10514,7 +10519,7 @@ class TestBinaryDispatchRouting(TestCaseMPS):
         a = torch.empty(8, dtype=torch.float32, device="mps")
         b = torch.empty((), dtype=torch.int64, device="mps")
         self._assert_kernel(
-            self._probe(a, b), "probe_dense_scalar_float_float")
+            self._probe(a, b), "probe_dense_float_float:Int=0x2")
 
     def test_scalar_host_promote_complex(self):
         # cfloat tensor + int scalar: complex backed by float32, so host
@@ -10522,7 +10527,7 @@ class TestBinaryDispatchRouting(TestCaseMPS):
         a = torch.empty(8, dtype=torch.complex64, device="mps")
         b = torch.empty((), dtype=torch.int64, device="mps")
         self._assert_kernel(
-            self._probe(a, b), "probe_dense_scalar_float2_float2")
+            self._probe(a, b), "probe_dense_float2_float2:Int=0x2")
 
     def test_broadcast_strided(self):
         # A broadcasting operand has no dedicated kernel: the strided kernel
