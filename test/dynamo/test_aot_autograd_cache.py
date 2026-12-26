@@ -74,6 +74,7 @@ from torch.testing._internal.common_utils import (
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, requires_triton
 from torch.testing._internal.triton_utils import requires_gpu_and_triton
 from torch.testing._internal.two_tensor import TwoTensor
+from torch.utils._triton import get_triton_version
 from torch.utils.checkpoint import (
     checkpoint,
     CheckpointPolicy,
@@ -1372,7 +1373,6 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
-    @functorch_config.patch({"autograd_cache_allow_custom_autograd_functions": True})
     def test_custom_autograd_function_miss(self):
         class MyAutogradFunction(torch.autograd.Function):
             @staticmethod
@@ -1431,7 +1431,63 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
-    @functorch_config.patch({"autograd_cache_allow_custom_autograd_functions": True})
+    def test_custom_autograd_function_backward_only_change(self):
+        """Changing only a constant in backward misses, and a hit gives eager's gradients."""
+
+        class MyAutogradFunction(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.save_for_backward(x)
+                return x.sin()
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                (x,) = ctx.saved_tensors
+                return grad_output * x.cos() * 2.0
+
+        def fn(a):
+            return MyAutogradFunction.apply(a)
+
+        def check_grad(compiled_fn):
+            a = torch.randn(5, device=ACC_TYPE, requires_grad=True)
+            ref = a.detach().clone().requires_grad_(True)
+            compiled_fn(a).sum().backward()
+            fn(ref).sum().backward()
+            self.assertEqual(a.grad, ref.grad)
+
+        compiled_fn = torch.compile(fn, backend="inductor")
+        check_grad(compiled_fn)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 1)
+
+        counters.clear()
+        self._clear_dynamo_and_codecache()
+        check_grad(compiled_fn)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+        class MyAutogradFunction(torch.autograd.Function):  # noqa: F811
+            @staticmethod
+            def forward(ctx, x):
+                ctx.save_for_backward(x)
+                return x.sin()
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                (x,) = ctx.saved_tensors
+                return grad_output * x.cos() * 3.0
+
+        counters.clear()
+        self._clear_dynamo_and_codecache()
+        check_grad(compiled_fn)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+
+    @unittest.skipIf(not HAS_ACCELERATOR, "requires accelerator")
+    @requires_triton()
+    @requires_gpu_and_triton
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
     def test_custom_autograd_function(self):
         class MyAutogradFunction(torch.autograd.Function):
             @staticmethod
@@ -1473,8 +1529,40 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @requires_gpu_and_triton
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch(
+        {
+            "enable_autograd_cache": True,
+            "autograd_cache_allow_custom_autograd_functions": False,
+        }
+    )
+    def test_custom_autograd_function_opt_out(self):
+        """With the flag off, a custom autograd.Function graph bypasses the cache."""
+
+        class MyAutogradFunction(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                y = x.sin()
+                ctx.save_for_backward(y)
+                return y
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                return grad_output * ctx.saved_tensors[0]
+
+        def fn(a):
+            return MyAutogradFunction.apply(a)
+
+        a = torch.randn(5, device=device_type, requires_grad=True)
+        result = torch.compile(fn, backend="inductor")(a)
+        result.sum().backward()
+        self.assertEqual(fn(a), result)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_bypass"], 1)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 0)
+
+    @requires_gpu_and_triton
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
-    @functorch_config.patch({"autograd_cache_allow_custom_autograd_functions": True})
     def test_custom_autograd_function_with_custom_triton_kernel(self):
         @triton.jit
         def my_jit(x):
@@ -1527,7 +1615,6 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
-    @functorch_config.patch({"autograd_cache_allow_custom_autograd_functions": True})
     def test_custom_autograd_function_with_custom_triton_kernel_cache_invalidation(
         self,
     ):
@@ -4624,6 +4711,27 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
             BypassAOTAutogradCache, lambda: self.gen_cache_key(fn, config)
         )
 
+    @requires_triton()
+    @parametrize(
+        "version,bypass", [("3.1.0", True), ("3.2.0", False), ("3.10.0", False)]
+    )
+    def test_triton_version_check(self, version, bypass):
+        # As strings, "3.10.0" < "3.2.0".
+        def fn(x):
+            return x.sin()
+
+        config = self.default_config()
+        get_triton_version.cache_clear()
+        self.addCleanup(get_triton_version.cache_clear)
+        with patch.object(triton, "__version__", version):
+            if bypass:
+                with self.assertRaisesRegex(
+                    BypassAOTAutogradCache, "requires triton 3.2.0"
+                ):
+                    self.gen_cache_key(fn, config)
+            else:
+                self.gen_cache_key(fn, config)
+
     def test_private_namespace(self):
         # TODO: anyone who monkeypatches a **public** function into torch namespace with @allow_in_graph
         # could still break our sanity check and cache something bad. But that's an edge case we'll take the risk on.
@@ -4642,7 +4750,6 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
                 BypassAOTAutogradCache, lambda: self.gen_cache_key(fn, config)
             )
 
-    @functorch_config.patch({"autograd_cache_allow_custom_autograd_functions": True})
     def test_incompatible_function_in_autograd_function_body(self):
         # The fwd body is hashed as code but the allow_in_graph call it makes is not.
         class MyAutogradFunction(torch.autograd.Function):
@@ -4665,7 +4772,6 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
             lambda: self.gen_cache_key(fn, config, inputs),
         )
 
-    @functorch_config.patch({"autograd_cache_allow_custom_autograd_functions": True})
     def test_incompatible_function_in_autograd_function_backward_body(self):
         class MyAutogradFunction(torch.autograd.Function):
             @staticmethod
@@ -4687,7 +4793,6 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
             lambda: self.gen_cache_key(fn, config, inputs),
         )
 
-    @functorch_config.patch({"autograd_cache_allow_custom_autograd_functions": True})
     def test_autograd_function_body_with_tensor_methods_is_cacheable(self):
         class MyAutogradFunction(torch.autograd.Function):
             @staticmethod

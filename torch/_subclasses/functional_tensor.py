@@ -200,7 +200,8 @@ class FunctionalTensor(torch.Tensor):
         # arithmetic, and elem already knows the answer. The storage exists only
         # to track aliasing, and mirroring elem's is the faithful value. On a 4d
         # symbolic tensor this takes the call from 144us to 21us.
-        storage_size = None if is_sparse_any(elem) else elem.untyped_storage().size()
+        is_sparse = is_sparse_any(elem)
+        storage_size = None if is_sparse else elem.untyped_storage().size()
 
         out = torch.Tensor._make_wrapper_subclass(
             # TODO: right now, _make_wrapper_subclass's dynamic shape interaction is not great.
@@ -209,10 +210,8 @@ class FunctionalTensor(torch.Tensor):
             # We should probably eventually fix this so that the first overload can just handle dynamic shapes.
             cls,
             elem.shape,  # sizes
-            elem.stride() if not is_sparse_any(elem) else None,  # strides
-            (
-                elem.storage_offset() if not is_sparse_any(elem) else None
-            ),  # storage_offset
+            elem.stride() if not is_sparse else None,  # strides
+            elem.storage_offset() if not is_sparse else None,  # storage_offset
             None,  # memory_format
             elem.dtype,  # dtype
             elem.layout,  # layout
@@ -221,7 +220,7 @@ class FunctionalTensor(torch.Tensor):
             elem.requires_grad,  # requires_grad
             None,  # dispatch_sizes_strides_policy
             False,  # dispatch_device
-            is_sparse_compressed(elem),  # dispatch_layout
+            is_sparse and is_sparse_compressed(elem),  # dispatch_layout
             extra_dispatch_keys,  # _extra_dispatch_keys
             storage_size,  # storage_size
         )
@@ -229,8 +228,8 @@ class FunctionalTensor(torch.Tensor):
         out.elem = elem
 
         if (
-            torch._export.config.enable_auto_functionalized_v2_for_export
-            and torch.is_inference_mode_enabled()
+            torch.is_inference_mode_enabled()
+            and torch._export.config.enable_auto_functionalized_v2_for_export
             and torch._inductor.config.enable_auto_functionalized_v2
         ):
             storage = out.elem.untyped_storage()
@@ -772,10 +771,8 @@ class FunctionalTensorMode(TorchDispatchMode):
         # in normal torch.compile IR, we only decompose an op if autograd
         # would have decomposed it (NB: autograd may have been skipped if
         # we are in inference mode)
-        # TODO: the flatten here can potentially be deduped with the
-        # unwrapping pytree_map later
-        flat_args_kwargs, _ = pytree.tree_flatten((args, kwargs))
-        return autograd_would_have_decomposed(func, flat_args_kwargs)
+        # It only looks for the first tensor, so don't flatten everything.
+        return autograd_would_have_decomposed(func, pytree.tree_iter((args, kwargs)))
 
     @classmethod
     def is_infra_mode(cls) -> bool:
