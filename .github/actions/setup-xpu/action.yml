@@ -91,7 +91,19 @@ runs:
       run: |
         # Add render group for container creation.
         render_gid=`cat /etc/group | grep render | cut -d: -f3`
-        echo "GPU_FLAG=--device=/dev/mem --device=/dev/dri --group-add video --group-add $render_gid -e ZE_AFFINITY_MASK" >> "${GITHUB_ENV}"
+        # Runners with a CDI spec (/etc/cdi/intel-gpu-cards.yaml) export the
+        # devices matching their ZE_AFFINITY_MASK, e.g.
+        # XPU_CDI_DEVICES=intel.com/gpu=card3,intel.com/gpu=card4. CDI also
+        # mounts /dev/dri/by-path and sets ZES_ENABLE_SYSMAN=1. The container
+        # is still privileged and sees every GPU, so keep ZE_AFFINITY_MASK.
+        dri_flags="--device=/dev/dri"
+        if [[ "${XPU_CDI_DEVICES:-}" =~ ^intel\.com/gpu=card[0-9]+(,intel\.com/gpu=card[0-9]+)*$ ]]; then
+          dri_flags=""
+          for dev in ${XPU_CDI_DEVICES//,/ }; do
+            dri_flags="${dri_flags:+$dri_flags }--device=$dev"
+          done
+        fi
+        echo "GPU_FLAG=--device=/dev/mem ${dri_flags} --group-add video --group-add $render_gid -e ZE_AFFINITY_MASK" >> "${GITHUB_ENV}"
 
     - name: Login to ECR
       uses: pytorch/pytorch/.github/actions/ecr-login@main
