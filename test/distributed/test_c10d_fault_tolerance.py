@@ -20,6 +20,7 @@ from torch._C._distributed_c10d import HookOpName, NanCheckHook, WorkResult
 from torch.testing._internal.common_distributed import MultiProcessTestCase
 from torch.testing._internal.common_utils import (
     get_cycles_per_ms,
+    HardwareClassification,
     run_tests,
     TEST_CUDA,
     TEST_WITH_ROCM,
@@ -50,6 +51,8 @@ FAULT_TOLERANCE_BACKENDS = [
 
 
 class AbstractFaultToleranceTest:
+    hw_classification = HardwareClassification.GENERIC
+
     @property
     def world_size(self):
         return 3
@@ -85,8 +88,8 @@ class AbstractFaultToleranceTest:
 
     def _init_reconfigurable_pg(self):
         self.store = self._create_store()
-        if self.device_type == "cuda":
-            torch.cuda.set_device(self.rank)
+        if self.device_type != "cpu":
+            torch.get_device_module(self.device_type).set_device(self.rank)
         dist.init_process_group(
             self.backend_name,
             world_size=self.world_size,
@@ -170,81 +173,6 @@ class AbstractFaultToleranceTest:
         send_work.wait()
         recv_work.wait()
         self.assertEqual(recv_tensor.cpu(), torch.full((4,), recv_rank + 1.0))
-
-    def test_work_explicit_timeout_includes_prelaunch_stall(self):
-        if not self.supports_work_result:
-            self.skipTest(f"{self.backend_name} does not report work results")
-        self._create_reconfigured_pg("ft_work_timeout", 1300)
-        dist.all_reduce(torch.ones(1, device=self.device))
-        torch.cuda.synchronize()
-        torch.cuda._sleep(int(500 * get_cycles_per_ms()))
-        work = dist.all_reduce(torch.ones(4, device=self.device), async_op=True)
-
-        with self.assertRaisesRegex(dist.DistBackendError, "timed out"):
-            work.wait(timeout=timedelta(milliseconds=50))
-
-        self.assertFalse(torch.cuda.current_stream().query())
-        self.assertTrue(work.is_completed())
-        self.assertEqual(
-            WorkResult(work.get_future_result().wait()), WorkResult.TIMEOUT
-        )
-        torch.cuda.synchronize()
-
-    def test_work_reports_communicator_error(self):
-        if not self.supports_work_result:
-            self.skipTest(f"{self.backend_name} does not report work results")
-        self._create_reconfigured_pg("ft_work_error", 1301)
-        dist.all_reduce(torch.ones(1, device=self.device))
-        torch.cuda.synchronize()
-
-        if self.rank == 0:
-            work = dist.all_reduce(torch.ones(1, device=self.device), async_op=True)
-            time.sleep(0.5)
-            self.backend.abort()
-            self.assertTrue(work.is_completed())
-            self.assertFalse(work.is_success())
-            self.assertIsInstance(work.exception(), dist.DistBackendError)
-            self.assertEqual(
-                WorkResult(work.get_future_result().wait()),
-                WorkResult.COMM_ERROR,
-            )
-            with self.assertRaisesRegex(dist.DistBackendError, "NCCL operation failed"):
-                work.wait()
-        else:
-            # Revoke/abort is a local operation: NCCL does not notify peer
-            # ranks when rank 0 aborts its side of the communicator. If ranks
-            # 1 and 2 don't also abort and instead fall through to
-            # tearDown()'s ordinary destroy_process_group(), the communicator
-            # ends up in an inconsistent state across ranks -- NCCL's
-            # ncclCommDestroy() barrier waits for every rank to enter
-            # destroy, but rank 0 already exited via abort and never will, so
-            # ranks 1 and 2 hang until the test harness's timeout. All ranks
-            # must take the same (abort) path.
-            time.sleep(1)
-            self.backend.abort()
-
-    def test_launch_timeout_revokes_comm(self):
-        if self.backend_name != "nccl2":
-            self.skipTest("nonblocking NCCL launch behavior")
-        from torch._C._distributed_c10d import ErrorType
-
-        # Peers connect at the first collective only with runtime connect.
-        os.environ["NCCL_RUNTIME_CONNECT"] = "1"
-        self._create_reconfigured_pg("ft_launch_timeout", 1500)
-        if self.rank == 0:
-            # The first collective on a fresh comm blocks at launch until
-            # peers connect; they never join this one.
-            self.backend.set_timeout(timedelta(milliseconds=500))
-            with self.assertRaisesRegex(dist.DistBackendError, "timed out"):
-                dist.all_reduce(torch.ones(4, device=self.device))
-            self.assertEqual(self.backend.get_error(), ErrorType.TIMEOUT)
-            torch.cuda.synchronize()
-            self.backend.set_timeout(timedelta(seconds=30))
-        self._store_barrier("ft_launch_timeout_observed")
-
-        handles = self._collect_handles("ft_launch_timeout_recover")
-        self._reconfigure(1501, handles)
-        self._assert_all_reduce_sum(sum(range(1, self.world_size + 1)))
 
     def test_shrink_exclude_last_rank(self):
         handles = self._create_reconfigured_pg("ft_shrink_last", 400)
@@ -648,8 +576,96 @@ class AbstractFaultToleranceTest:
         self._assert_all_reduce_sum(sum(range(1, self.world_size + 1)))
 
 
+class _FaultToleranceCudaMechanismTests:
+    """Fault-tolerance tests that drive faults through CUDA-side primitives
+    (device sleep, stream queries). Only the nccl2 backends exercise these
+    paths; the runtime gates skip them elsewhere. Host classes provide the
+    usual fixtures."""
+
+    hw_classification = HardwareClassification.CUDA
+
+    def test_work_explicit_timeout_includes_prelaunch_stall(self):
+        if not self.supports_work_result:
+            self.skipTest(f"{self.backend_name} does not report work results")
+        self._create_reconfigured_pg("ft_work_timeout", 1300)
+        dist.all_reduce(torch.ones(1, device=self.device))
+        torch.cuda.synchronize()
+        torch.cuda._sleep(int(500 * get_cycles_per_ms()))
+        work = dist.all_reduce(torch.ones(4, device=self.device), async_op=True)
+
+        with self.assertRaisesRegex(dist.DistBackendError, "timed out"):
+            work.wait(timeout=timedelta(milliseconds=50))
+
+        self.assertFalse(torch.cuda.current_stream().query())
+        self.assertTrue(work.is_completed())
+        self.assertEqual(
+            WorkResult(work.get_future_result().wait()), WorkResult.TIMEOUT
+        )
+        torch.cuda.synchronize()
+
+    def test_work_reports_communicator_error(self):
+        if not self.supports_work_result:
+            self.skipTest(f"{self.backend_name} does not report work results")
+        self._create_reconfigured_pg("ft_work_error", 1301)
+        dist.all_reduce(torch.ones(1, device=self.device))
+        torch.cuda.synchronize()
+
+        if self.rank == 0:
+            work = dist.all_reduce(torch.ones(1, device=self.device), async_op=True)
+            time.sleep(0.5)
+            self.backend.abort()
+            self.assertTrue(work.is_completed())
+            self.assertFalse(work.is_success())
+            self.assertIsInstance(work.exception(), dist.DistBackendError)
+            self.assertEqual(
+                WorkResult(work.get_future_result().wait()),
+                WorkResult.COMM_ERROR,
+            )
+            with self.assertRaisesRegex(dist.DistBackendError, "NCCL operation failed"):
+                work.wait()
+        else:
+            # Revoke/abort is a local operation: NCCL does not notify peer
+            # ranks when rank 0 aborts its side of the communicator. If ranks
+            # 1 and 2 don't also abort and instead fall through to
+            # tearDown()'s ordinary destroy_process_group(), the communicator
+            # ends up in an inconsistent state across ranks -- NCCL's
+            # ncclCommDestroy() barrier waits for every rank to enter
+            # destroy, but rank 0 already exited via abort and never will, so
+            # ranks 1 and 2 hang until the test harness's timeout. All ranks
+            # must take the same (abort) path.
+            time.sleep(1)
+            self.backend.abort()
+
+    def test_launch_timeout_revokes_comm(self):
+        if self.backend_name != "nccl2":
+            self.skipTest("nonblocking NCCL launch behavior")
+        from torch._C._distributed_c10d import ErrorType
+
+        # Peers connect at the first collective only with runtime connect.
+        os.environ["NCCL_RUNTIME_CONNECT"] = "1"
+        self._create_reconfigured_pg("ft_launch_timeout", 1500)
+        if self.rank == 0:
+            # The first collective on a fresh comm blocks at launch until
+            # peers connect; they never join this one.
+            self.backend.set_timeout(timedelta(milliseconds=500))
+            with self.assertRaisesRegex(dist.DistBackendError, "timed out"):
+                dist.all_reduce(torch.ones(4, device=self.device))
+            self.assertEqual(self.backend.get_error(), ErrorType.TIMEOUT)
+            torch.cuda.synchronize()
+            self.backend.set_timeout(timedelta(seconds=30))
+        self._store_barrier("ft_launch_timeout_observed")
+
+        handles = self._collect_handles("ft_launch_timeout_recover")
+        self._reconfigure(1501, handles)
+        self._assert_all_reduce_sum(sum(range(1, self.world_size + 1)))
+
+
 def _make_fault_tolerance_test_class(backend):
-    class FaultToleranceTest(AbstractFaultToleranceTest, MultiProcessTestCase):
+    class FaultToleranceTest(
+        _FaultToleranceCudaMechanismTests,
+        AbstractFaultToleranceTest,
+        MultiProcessTestCase,
+    ):
         @property
         def device_type(self) -> str:
             return backend.device_type
@@ -657,6 +673,14 @@ def _make_fault_tolerance_test_class(backend):
     FaultToleranceTest.backend_name = backend.name
     FaultToleranceTest.supports_work_result = backend.supports_work_result
     FaultToleranceTest.env = dict(backend.env)
+    if backend.device_type == "cpu":
+        FaultToleranceTest.hw_classification = HardwareClassification.CPU
+    elif backend.device_type == "cuda":
+        FaultToleranceTest.hw_classification = HardwareClassification.CUDA
+    else:
+        raise ValueError(
+            f"missing hw_classification for device type {backend.device_type!r}"
+        )
     FaultToleranceTest.__name__ = (
         f"{backend.name.capitalize()}{backend.variant}FaultToleranceTest"
     )
@@ -686,6 +710,8 @@ del cls
 
 
 class ReconfigureContractTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_reconfigure_rejects_multiple_backends(self) -> None:
         pg = dist.ProcessGroup(0, 1)
         pg._register_backend(torch.device("cpu"), dist.ProcessGroup.BackendType.GLOO)
@@ -703,6 +729,8 @@ class ReconfigureContractTest(TestCase):
 class BackendCapabilityContractTest(TestCase):
     """Ensures base-Backend bindings are safe to call on any backend (e.g. Gloo)
     without throwing, so hasattr-based capability detection stays valid."""
+
+    hw_classification = HardwareClassification.GENERIC
 
     def test_get_error_returns_success_on_base_backend(self) -> None:
         from torch._C._distributed_c10d import Backend as C10DBackend, ErrorType
