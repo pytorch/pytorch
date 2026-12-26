@@ -1485,7 +1485,9 @@ def get_reduction_combine_fn(
             if is_float_dtype(dtype):
                 a_isnan = ops.ne(a_value, a_value)
                 b_isnan = ops.ne(b_value, b_value)
-                mask = ops.logical_or(mask, ops.gt(a_isnan, b_isnan))
+                mask = ops.logical_or(
+                    mask, ops.logical_and(a_isnan, ops.logical_not(b_isnan))
+                )
                 equal = ops.logical_or(equal, ops.logical_and(a_isnan, b_isnan))
 
             tie = (
