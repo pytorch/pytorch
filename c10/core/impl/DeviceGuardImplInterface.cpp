@@ -33,11 +33,13 @@ void ensureDeviceGuardSet(DeviceType type) {
   }
 
   switch (type) {
-#define CASE(D, _)                                  \
-  case DeviceType::D: {                             \
-    static FakeGuardImpl<DeviceType::D> fake_guard; \
-    slot.store(&fake_guard);                        \
-    break;                                          \
+#define CASE(D, _)                                          \
+  case DeviceType::D: {                                     \
+    static FakeGuardImpl<DeviceType::D> fake_guard;         \
+    [[maybe_unused]] static const DeviceGuardImplInterface* \
+        displaced_guard = p;                                \
+    slot.store(&fake_guard);                                \
+    break;                                                  \
   }
     C10_FORALL_BACKEND_DEVICE_TYPES(CASE, unused)
 #undef CASE

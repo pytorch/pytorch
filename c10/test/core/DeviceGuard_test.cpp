@@ -4,6 +4,7 @@
 #include <c10/core/impl/DeviceGuardImplInterface.h>
 #include <c10/core/impl/FakeGuardImpl.h>
 
+#include <cstddef>
 #include <thread>
 #include <vector>
 
@@ -46,6 +47,25 @@ TEST(OptionalDeviceGuard, ResetDeviceDifferentDeviceType) {
 
 // -- ensureDeviceGuardSet -------------------------------------------
 
+namespace {
+
+template <DeviceType D>
+struct ZeroDeviceGuardImpl : public NoOpDeviceGuardImpl<D> {
+  DeviceIndex deviceCount() const noexcept override {
+    return 0;
+  }
+};
+
+struct ScopedRegistryRestore {
+  size_t idx;
+  const DeviceGuardImplInterface* saved;
+  ~ScopedRegistryRestore() {
+    device_guard_impl_registry[idx].store(saved);
+  }
+};
+
+} // namespace
+
 // Regression test: ensureDeviceGuardSet() used to store a thread-local
 // FakeGuardImpl* in the global device_guard_impl_registry.  When the owning
 // thread exited its TLS was freed, leaving a dangling pointer that the next
@@ -55,43 +75,14 @@ TEST(OptionalDeviceGuard, ResetDeviceDifferentDeviceType) {
 // that the pointer in the registry is still valid (and returns the expected
 // deviceCount) after the threads that triggered guard installation have exited.
 TEST(EnsureDeviceGuardSet, NoUseAfterFreeWhenThreadsExit) {
+  constexpr auto cuda_idx = static_cast<size_t>(DeviceType::CUDA);
+  ScopedRegistryRestore restore{
+      cuda_idx, device_guard_impl_registry[cuda_idx].load()};
+
   // Simulate "CUDA compiled, no devices visible": a guard that is non-null but
   // returns deviceCount() == 0, which is the condition that triggers fake guard
   // installation in ensureDeviceGuardSet().
-  struct ZeroDeviceGuardImpl final : public DeviceGuardImplInterface {
-    DeviceType type() const override {
-      return DeviceType::CUDA;
-    }
-    Device exchangeDevice(Device d) const override {
-      return d;
-    }
-    Device getDevice() const override {
-      return Device(DeviceType::CUDA, 0);
-    }
-    void setDevice(Device) const override {}
-    void uncheckedSetDevice(Device) const noexcept override {}
-    Stream getStream(Device d) const noexcept override {
-      return Stream(Stream::UNSAFE, d, 0);
-    }
-    Stream exchangeStream(Stream s) const noexcept override {
-      return s;
-    }
-    DeviceIndex deviceCount() const noexcept override {
-      return 0;
-    }
-    void record(void**, const Stream&, const DeviceIndex, const EventFlag)
-        const override {}
-    void block(void*, const Stream&) const override {}
-    bool queryEvent(void*) const override {
-      return true;
-    }
-    void destroyEvent(void*, const DeviceIndex) const noexcept override {}
-  };
-
-  constexpr auto cuda_idx = static_cast<size_t>(DeviceType::CUDA);
-  const auto* saved = device_guard_impl_registry[cuda_idx].load();
-
-  static ZeroDeviceGuardImpl zero_impl;
+  static ZeroDeviceGuardImpl<DeviceType::CUDA> zero_impl;
   device_guard_impl_registry[cuda_idx].store(&zero_impl);
 
   // Phase 1: threads call ensureDeviceGuardSet(DeviceType::CUDA), detect
@@ -112,6 +103,45 @@ TEST(EnsureDeviceGuardSet, NoUseAfterFreeWhenThreadsExit) {
   const auto* p = device_guard_impl_registry[cuda_idx].load();
   ASSERT_NE(p, nullptr);
   ASSERT_EQ(p->deviceCount(), kFakeGuardImplMaxDevices);
+}
 
-  device_guard_impl_registry[cuda_idx].store(saved);
+// Regression test: C10_REGISTER_GUARD_IMPL used to heap-allocate the guard
+// with `new`, leaving device_guard_impl_registry as the sole pointer. When
+// ensureDeviceGuardSet() overwrote the slot with FakeGuardImpl on hosts where
+// deviceCount() == 0, the heap allocation became unreachable and triggered
+// LeakSanitizer. Storing the guard in static storage avoids the heap
+// allocation and leak.
+TEST(EnsureDeviceGuardSet, NoLeakWhenOverwritingRegisteredGuard) {
+  struct NoHeapZeroGuardImpl final
+      : public ZeroDeviceGuardImpl<DeviceType::PrivateUse1> {
+    static void* operator new(std::size_t size) {
+      ADD_FAILURE()
+          << "C10_REGISTER_GUARD_IMPL must not heap-allocate the guard";
+      return ::operator new(size);
+    }
+  };
+
+  static bool has_run = false;
+  if (has_run) {
+    // Function-local static registrar only runs once under --gtest_repeat.
+    GTEST_SKIP() << "Static registrar already executed in a previous run";
+  }
+  has_run = true;
+
+  constexpr auto idx = static_cast<size_t>(DeviceType::PrivateUse1);
+  const auto* saved = device_guard_impl_registry[idx].load();
+  ScopedRegistryRestore restore{idx, saved};
+
+  C10_REGISTER_GUARD_IMPL(PrivateUse1, NoHeapZeroGuardImpl);
+  const auto* registered = device_guard_impl_registry[idx].load();
+  ASSERT_NE(registered, nullptr);
+  ASSERT_NE(registered, saved);
+  ASSERT_EQ(registered->deviceCount(), 0);
+
+  ensureDeviceGuardSet(DeviceType::PrivateUse1);
+
+  const auto* p = device_guard_impl_registry[idx].load();
+  ASSERT_NE(p, nullptr);
+  ASSERT_NE(p, registered);
+  ASSERT_EQ(p->deviceCount(), kFakeGuardImplMaxDevices);
 }

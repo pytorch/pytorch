@@ -12,6 +12,7 @@
 
 #include <array>
 #include <atomic>
+#include <new>
 
 namespace c10 {
 
@@ -431,9 +432,11 @@ struct NoOpDeviceGuardImpl : public DeviceGuardImplInterface {
 // (in case someone uses a DeviceGuard in a destructor to do some cleanup
 // in the CUDA API.)  Since there are no direct accesses of the underlying
 // owning objects which I can use to enforce initialization order (unlike
-// in a Meyer singleton), it implies that you must *leak* objects when
-// putting them in the registry.  This is done by deleting the destructor
-// on DeviceGuardImplInterface.
+// in a Meyer singleton), guards placed in the registry must never be
+// destroyed.  C10_REGISTER_GUARD_IMPL achieves this by constructing the
+// guard in function-local static storage via placement new (avoiding both
+// exit-time destruction and orphaned heap allocations if
+// ensureDeviceGuardSet() overwrites the slot).
 extern C10_API std::array<
     std::atomic<const DeviceGuardImplInterface*>,
     static_cast<size_t>(DeviceType::COMPILE_TIME_MAX_DEVICE_TYPES)>
@@ -454,9 +457,18 @@ class C10_API DeviceGuardImplRegistrar {
       const DeviceGuardImplInterface* /*impl*/);
 };
 
+// Construct the guard in never-destroyed static storage rather than on the
+// heap so it remains valid during static destruction and does not trigger
+// LeakSanitizer if ensureDeviceGuardSet() overwrites the registry slot.
 #define C10_REGISTER_GUARD_IMPL(DevType, DeviceGuardImpl)              \
   static ::c10::impl::DeviceGuardImplRegistrar C10_ANONYMOUS_VARIABLE( \
-      g_##DeviceType)(::c10::DeviceType::DevType, new DeviceGuardImpl());
+      g_##DeviceType)(::c10::DeviceType::DevType, []() {               \
+    alignas(DeviceGuardImpl) static std::array<                        \
+        unsigned char,                                                 \
+        sizeof(DeviceGuardImpl)>                                       \
+        _c10_guard_storage;                                            \
+    return ::new (_c10_guard_storage.data()) DeviceGuardImpl();        \
+  }());
 
 inline const DeviceGuardImplInterface* getDeviceGuardImpl(DeviceType type) {
   // Two adjacent int16_t fields DeviceType and DeviceIndex has field access
