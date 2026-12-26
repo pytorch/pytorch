@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
+import torch.fx.traceback as fx_traceback
 import torch.utils._pytree as pytree
 from torch._C import DispatchKey
 from torch._C._functorch import (
@@ -363,12 +364,10 @@ class CondAutogradOp(torch.autograd.Function):
             ctx._fw_exclude_key_set,
             force_enable_grad=True,
         )
-        grads = cond_op(
-            ctx._pred,
-            true_bw_gm,
-            false_bw_gm,
-            args,
-        )
+        # Keep the seq_nr of the bw subgraphs when the HOP re-traces them, so
+        # backward nodes match their own forward node in copy_fwd_metadata_to_bw_nodes.
+        with fx_traceback._preserve_node_seq_nr():
+            grads = cond_op(ctx._pred, true_bw_gm, false_bw_gm, args)
         return None, None, None, *fill_none_with_masks(grads, grads_tensor_masks)
 
 

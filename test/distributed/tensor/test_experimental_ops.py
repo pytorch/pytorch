@@ -199,14 +199,9 @@ DistOtherOpsTestWithLocalTensor = create_local_tensor_test_class(
     # Send / recv ops are not supported
     skipped_tests=["test_bernoulli"],
 )
+instantiate_device_type_tests(DistOtherOpsTest, globals(), allow_xpu=True)
 instantiate_device_type_tests(
-    DistOtherOpsTest, globals(), except_for=["cpu"], allow_xpu=True
-)
-instantiate_device_type_tests(
-    DistOtherOpsTestWithLocalTensor,
-    globals(),
-    except_for=["cpu"],
-    allow_xpu=True,
+    DistOtherOpsTestWithLocalTensor, globals(), allow_xpu=True
 )
 
 

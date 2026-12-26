@@ -17,17 +17,18 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
 )
-from torch.testing._internal.triton_utils import requires_gpu
+from torch.utils._triton import has_triton_for_device
 
 
 class TestDynamic(DTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @requires_gpu
     @with_comms
     @parametrize("fake_tensor_cache_enabled", [False, True])
     def test_embedding(self, device, fake_tensor_cache_enabled):
         device_type = torch.device(device).type
+        if not has_triton_for_device(device_type):
+            self.skipTest(f"requires Triton on {device_type}")
         with patch.object(
             torch._dynamo.config, "fake_tensor_cache_enabled", fake_tensor_cache_enabled
         ):
