@@ -11,6 +11,7 @@
 
 #include <c10/util/hash.h>
 #include <memory>
+#include <new>
 #include <optional>
 #include <type_traits>
 #include <vector>
@@ -191,7 +192,9 @@ inline T cascade_sum_combine(
     const T& acc,
     const T& data,
     CascadeSumHelper<T, kChunkSize>* c) {
-  // Note: In order to be consistent with other reductions in inductor,
+  // Note: acc must be the value returned by the previous call, and must be
+  // passed to cascade_sum_final at the end.
+  // In order to be consistent with other reductions in inductor,
   // the returned value may be wrong and cascade_sum_final must be executed to
   // get the final correct result. Inductor uses the reduction suffix to ensure
   // that cascade_sum_final is called in the end.

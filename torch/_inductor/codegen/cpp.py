@@ -373,12 +373,20 @@ def replace_acc_name(buffer: IndentedBuffer, name: str, new_name: str):
             buffer._lines[i] = re.sub(r"\b" + f"{name}" + r"\b", f"{new_name}", line)
 
 
+# use cascade sum above this many elements
+CASCADE_SUM_THRESHOLD = 4096
+# steps between cascades
+CASCADE_SUM_CHUNK_SIZE = 512
+
+
 def replace_cascade_sum_with_add(buffer: IndentedBuffer):
     """
-    Replaces `acc = cascade_sum_combine(acc, value, ...)` with `acc = acc + value;`
+    Replaces `acc = cascade_sum_combine(acc, value, &helper)` with `acc = acc + value;`
+    and the masked `acc = cascade_sum_combine(acc, value, tail_size, &helper)` with
+    `acc = sum_masked_reduce(acc, value, tail_size);`
     """
 
-    pattern = r"(.*?)\s*=\s*cascade_sum_combine\(\1, ([^,]+),.*?\);"
+    pattern = r"(.*?)\s*=\s*cascade_sum_combine\(\1, ([^,]+), (?:(.*), )?&\w+\);"
     for i, line in enumerate(buffer._lines):
         if not (
             isinstance(
@@ -393,12 +401,25 @@ def replace_cascade_sum_with_add(buffer: IndentedBuffer):
         content = line.line if isinstance(line, DeferredLine) else line
         match = re.search(pattern, content)
         if match:
-            acc, value = match.groups()
-            new_content = re.sub(pattern, f"{acc} = {acc} + {value};", content)
+            acc, value, tail_size = match.groups()
+            if tail_size is None:
+                combined = f"{acc} + {value}"
+            else:
+                combined = f"sum_masked_reduce({acc}, {value}, {tail_size})"
+            new_content = re.sub(pattern, f"{acc} = {combined};", content)
             if isinstance(line, DeferredLine):
                 line.line = new_content
             else:
                 buffer._lines[i] = new_content
+
+
+def remove_cascade_sum_helper(buffer: IndentedBuffer):
+    """Removes the lines that declare or finalize a CascadeSumHelper."""
+    buffer._lines = [
+        line
+        for line in buffer._lines
+        if not re.search(r"\bCascadeSumHelper<|\bcascade_sum_final\(", str(line))
+    ]
 
 
 @dataclasses.dataclass
@@ -2169,6 +2190,7 @@ class CppKernel(Kernel):
         self.num_threads = num_threads  # num_threads the kernel specialized for
         self.reduction_omp_dec: dict[tuple[str, str], str] = {}
         self.reduction_var_names: list[str] = []
+        self.uses_cascade_sum = False
 
     def _gen_parallel_reduction_buffers(
         self,
@@ -2416,10 +2438,9 @@ class CppKernel(Kernel):
                 operator.mul, self.call_ranges[self.reduction_depth :]
             )
 
-            # chunk size to balance accuracy and performance
-            chunk_size = 4096
-
-            return not V.graph.sizevars.statically_known_leq(reduction_size, chunk_size)
+            return not V.graph.sizevars.statically_known_leq(
+                reduction_size, CASCADE_SUM_THRESHOLD
+            )
         return False
 
     def _acc_helper_init(
@@ -2431,19 +2452,8 @@ class CppKernel(Kernel):
         num_threads=None,
         use_scalar=False,
     ):
-        num_range_thread = (
-            CeilDiv(helper_range, num_threads) if num_threads else helper_range
-        )
-        num_range_thread_expr = cexpr_index(num_range_thread)
         if reduction_type not in ["welford_reduce", "sum"]:
             raise AssertionError('expected reduction_type in ["welford_reduce", "sum"]')
-        chunk_size = 4096
-        num_chunks = CeilDiv(num_range_thread, chunk_size)
-        helper_type = (
-            "WelfordHelper"
-            if reduction_type == "welford_reduce"
-            else "CascadeSumHelper"
-        )
         if use_scalar:
             h_type = DTYPE_TO_CPP[dtype]
         else:
@@ -2452,10 +2462,18 @@ class CppKernel(Kernel):
                 if hasattr(self, "_get_vec_type")
                 else DTYPE_TO_CPP[dtype]
             )
-        helper_decl = f"{helper_type}<{h_type}, {chunk_size}> {helper_val}"
         if reduction_type == "sum":
-            return f"{helper_decl};"
-        helper_init_line = f"{helper_decl}({num_range_thread_expr});"
+            return f"CascadeSumHelper<{h_type}, {CASCADE_SUM_CHUNK_SIZE}> {helper_val};"
+        num_range_thread = (
+            CeilDiv(helper_range, num_threads) if num_threads else helper_range
+        )
+        num_range_thread_expr = cexpr_index(num_range_thread)
+        chunk_size = 4096
+        num_chunks = CeilDiv(num_range_thread, chunk_size)
+        helper_init_line = (
+            f"WelfordHelper<{h_type}, {chunk_size}> {helper_val}"
+            f"({num_range_thread_expr});"
+        )
         if isinstance(num_chunks, sympy.Integer) and num_chunks <= 1:
             # When the number of chunks <= 1, there is no need to use cascade summation to improve
             # reduction accuracy. We can initialize a static WelfordHelper to improve performance.
@@ -2488,6 +2506,7 @@ class CppKernel(Kernel):
                 f"{result}_local = welford_combine({result}_local, &{helper_val});"
             )
         else:
+            self.uses_cascade_sum = True
             self.non_parallel_reduction_suffix.writeline(
                 f"{result} = cascade_sum_final({result}, &{helper_val});"
             )
@@ -2727,6 +2746,21 @@ class CppKernel(Kernel):
             ):
                 if _loop_nest.loops is None or depth == len(_loop_nest.loops):  # type: ignore[arg-type]
                     gen_kernel(_loop_nest)
+                    return
+                kernel = _loop_nest.get_kernel()
+                if (
+                    depth == 0
+                    and isinstance(kernel, CppKernelProxy)
+                    and (condition := kernel.cascade_sum_condition())
+                ):
+                    # emit the cascade loop first, remove_cascade_sum edits the kernel
+                    code.writeline(f"if ({condition})")
+                    with code.indent():
+                        gen_loop_with_reduction(_loop_nest, depth, in_reduction)
+                    kernel.remove_cascade_sum()
+                    code.writeline("else")
+                    with code.indent():
+                        gen_loop_with_reduction(_loop_nest, depth, in_reduction)
                 else:
                     gen_loop_with_reduction(_loop_nest, depth, in_reduction)
 
@@ -4984,6 +5018,23 @@ class CppKernelProxy(CppKernel):
 
     def codegen_loops(self, code, worksharing):
         self.codegen_loops_impl(self.loop_nest, code, worksharing)
+
+    def cascade_sum_condition(self) -> str | None:
+        """Runtime check for using cascade sum, None if it isn't needed."""
+        if not any(kernel.uses_cascade_sum for kernel in self.kernels):
+            return None
+        reduction_size = sympy_product(self.ranges[self.reduction_depth :])
+        if isinstance(reduction_size, sympy.Integer):
+            return None
+        return f"{cexpr_index(reduction_size)} > {CASCADE_SUM_THRESHOLD}"
+
+    def remove_cascade_sum(self):
+        for kernel in self.kernels:
+            replace_cascade_sum_with_add(kernel.stores)
+        remove_cascade_sum_helper(self.non_parallel_reduction_prefix)
+        remove_cascade_sum_helper(self.non_parallel_reduction_suffix)
+        remove_cascade_sum_helper(self.local_reduction_init)
+        remove_cascade_sum_helper(self.local_reduction_stores)
 
     def update_stores_with_parallel_reduction(self):
         for kernel in self.kernels:

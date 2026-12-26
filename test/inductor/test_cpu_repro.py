@@ -3916,8 +3916,10 @@ class CPUReproTests(TestCase):
         opt_fn = torch.compile(lambda x: x.sum(-1), backend=cnt, dynamic=True)
         with config.patch({"cpp.simdlen": simdlen}):
             _, code = run_and_get_cpp_code(opt_fn, torch.rand(4, 64))
-            FileCheck().check("CascadeSumHelper").run(code)
-            for n in (4097, 1_000_003):
+            FileCheck().check("> 4096").check("CascadeSumHelper<").check(
+                "cascade_sum_combine("
+            ).check("else").check_not("CascadeSumHelper<").run(code)
+            for n in (3, 17, 4096, 4097, 5001, 1_000_003):
                 x = torch.rand(4, n)
                 ref = x.double().sum(-1).float()
                 self.assertEqual(opt_fn(x), ref, atol=0.25, rtol=0)
