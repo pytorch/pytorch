@@ -578,7 +578,9 @@ mha_fwd(const at::Tensor &q,         // batch_size x seqlen_q x num_heads x head
 
     if (seqlen_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
-        run_mha_fwd(params, stream);
+        // Use the 1-split split-KV kernel (kBlockM = 64) when seqlen_q <= 64 to avoid half-empty 128-row tiles.
+        const bool force_split_kernel = seqlen_q <= 64 && p_dropout == 0.0f && !return_softmax;
+        run_mha_fwd(params, stream, force_split_kernel);
     } else {
         // If seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
         out.zero_();
