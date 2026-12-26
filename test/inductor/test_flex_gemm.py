@@ -40,6 +40,7 @@ from torch.testing._internal.common_cuda import (
     BF16X9_SUPPORTED,
     CDNA5OrLater,
     PLATFORM_SUPPORTS_BF16,
+    PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM,
     RDNA3OrLater,
     SM100OrLater,
     SM120OrLater,
@@ -2270,19 +2271,126 @@ class TestFlexGemmAnalysis(TestCase):
 class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     def test_supported_op_names_match_dense_scope(self):
         self.assertEqual(
-            _SUPPORTED_FLEX_GEMM_OP_NAMES, "mm/addmm/bmm/baddbmm/scaled_mm/grouped_mm"
+            _SUPPORTED_FLEX_GEMM_OP_NAMES,
+            "mm/addmm/bmm/baddbmm/scaled_mm/grouped_mm/scaled_grouped_mm",
         )
 
     def test_scaled_mm_requires_functional_api(self):
-        for name, gemm_op in (
-            ("packet", torch.ops.aten._scaled_mm_v2),
-            ("default", torch.ops.aten._scaled_mm_v2.default),
+        for name, gemm_op, api in (
+            ("packet", torch.ops.aten._scaled_mm_v2, "scaled_mm"),
+            ("default", torch.ops.aten._scaled_mm_v2.default, "scaled_mm"),
+            ("legacy_grouped", torch._scaled_grouped_mm, "scaled_grouped_mm"),
+            (
+                "grouped_default",
+                torch.ops.aten._scaled_grouped_mm_v2.default,
+                "scaled_grouped_mm",
+            ),
         ):
             with self.subTest(name=name):
                 with self.assertRaisesRegex(
-                    RuntimeError, "use torch.nn.functional.scaled_mm"
+                    RuntimeError, f"use torch.nn.functional.{api}$"
                 ):
                     flex_gemm(gemm_op, (), lambda acc: acc)
+
+    @parametrize(
+        "case",
+        (
+            ("nvfp4", "matching BlockWise1x32 MXFP8"),
+            ("swizzle", "SWIZZLE_32_4_4"),
+            ("scale_dtype", "float8_e8m0fnu scales"),
+            ("varlen_k", "variable-length M"),
+            ("output_dtype", "output_dtype=torch.bfloat16"),
+            ("bias", "bias"),
+            ("fast_accum", "fast accumulation"),
+            ("no_offs", "int32 offs tensor"),
+            ("offs_int64", "int32 offs tensor"),
+            ("offs_per_row_group", "one end offset per mat_b group"),
+            ("zero_k", r"require K > 0"),
+            ("TRITON", "requires backend='QUACK'"),
+        ),
+        name_fn=lambda case: case[0],
+    )
+    def test_scaled_grouped_mm_rejects_unsupported_forms(self, case):
+        case, error = case
+        a = torch.empty(256, 128, dtype=torch.float8_e4m3fn)
+        b = torch.empty(2, 64, 128, dtype=torch.float8_e4m3fn).mT
+        scale_a = torch.empty(512, 4, dtype=torch.float8_e8m0fnu)
+        scale_b = torch.empty(2, 512, dtype=torch.float8_e8m0fnu)
+        gemm_kwargs = {
+            "scale_recipe_a": F.ScalingType.BlockWise1x32,
+            "scale_recipe_b": F.ScalingType.BlockWise1x32,
+            "swizzle_a": F.SwizzleType.SWIZZLE_32_4_4,
+            "swizzle_b": F.SwizzleType.SWIZZLE_32_4_4,
+            "offs": torch.tensor([100, 256], dtype=torch.int32),
+        }
+        kernel_options = {"backend": "QUACK"}
+        match case:
+            case "nvfp4":
+                for side in ("a", "b"):
+                    gemm_kwargs[f"scale_recipe_{side}"] = F.ScalingType.BlockWise1x16
+            case "swizzle":
+                gemm_kwargs["swizzle_b"] = F.SwizzleType.NO_SWIZZLE
+            case "scale_dtype":
+                scale_b = scale_b.float()
+            case "varlen_k":
+                b = a
+            case "output_dtype":
+                gemm_kwargs["output_dtype"] = torch.float32
+            case "bias":
+                gemm_kwargs["bias"] = torch.zeros(64, dtype=torch.bfloat16)
+            case "fast_accum":
+                gemm_kwargs["use_fast_accum"] = True
+            case "no_offs":
+                del gemm_kwargs["offs"]
+            case "offs_int64":
+                gemm_kwargs["offs"] = gemm_kwargs["offs"].long()
+            case "offs_per_row_group":
+                gemm_kwargs["offs"] = torch.tensor([100], dtype=torch.int32)
+            case "zero_k":
+                a = torch.empty(256, 0, dtype=torch.float8_e4m3fn)
+                b = torch.empty(2, 64, 0, dtype=torch.float8_e4m3fn).mT
+            case "TRITON":
+                kernel_options = {"backend": "TRITON"}
+        with self.assertRaisesRegex(NotImplementedError, error):
+            flex_gemm(
+                F.scaled_grouped_mm,
+                (a, b, scale_a, scale_b),
+                lambda acc: acc,
+                gemm_kwargs=gemm_kwargs,
+                kernel_options=kernel_options,
+            )
+
+    @parametrize(
+        "case",
+        (
+            # (name, mat_a shape, mat_b shape as [groups, N, K])
+            ("k_mismatch", (256, 128), (2, 64, 96)),
+            ("k_unaligned", (256, 136), (2, 64, 136)),
+            ("n_unaligned", (256, 128), (2, 72, 128)),
+        ),
+        name_fn=lambda case: case[0],
+    )
+    def test_scaled_grouped_mm_rejects_invalid_shapes(self, case):
+        # The scaled grouped meta defers these eager kernel checks.
+        _, a_shape, b_shape = case
+        a = torch.empty(a_shape, dtype=torch.float8_e4m3fn)
+        b = torch.empty(b_shape, dtype=torch.float8_e4m3fn).mT
+        scale_a = torch.empty(512, 4, dtype=torch.float8_e8m0fnu)
+        scale_b = torch.empty(2, 512, dtype=torch.float8_e8m0fnu)
+        with self.assertRaisesRegex(ValueError, "divisible by 16"):
+            flex_gemm(
+                F.scaled_grouped_mm,
+                (a, b, scale_a, scale_b),
+                lambda acc: acc,
+                gemm_kwargs={
+                    "scale_recipe_a": F.ScalingType.BlockWise1x32,
+                    "scale_recipe_b": F.ScalingType.BlockWise1x32,
+                    "swizzle_a": F.SwizzleType.SWIZZLE_32_4_4,
+                    "swizzle_b": F.SwizzleType.SWIZZLE_32_4_4,
+                    "offs": torch.tensor([100, 256], dtype=torch.int32),
+                },
+                kernel_options={"backend": "QUACK"},
+            )
 
     @parametrize(
         "case",
@@ -2403,14 +2511,6 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 (x, x[0]),
                 {"offs": offs},
                 "2-D A",
-            ),
-            # TODO: Support scaled grouped GEMMs through FlexGEMM.
-            (
-                "scaled",
-                torch._scaled_grouped_mm,
-                (x, w_t),
-                {"offs": offs},
-                "scaled grouped GEMMs",
             ),
         )
         for name, gemm_op, gemm_args, gemm_kwargs, error in cases:
@@ -9938,6 +10038,282 @@ class TestFlexGemmGroupedMmDevice(FlexGemmTestCase):
 
 
 instantiate_device_type_tests(TestFlexGemmGroupedMmDevice, globals(), only_for="cuda")
+
+
+@skipIfNoCuteDSL
+@unittest.skipIf(
+    not SM100OrLater or SM120OrLater,
+    "QuACK block-scaled GEMM requires SM100/SM110",
+)
+class TestFlexGemmScaledGroupedMmDevice(FlexGemmTestCase):
+    """MXFP8 ``F.scaled_grouped_mm`` through QuACK's block-scaled varlen-M path."""
+
+    K, N = 256, 384
+
+    def makeScaledGroupedMm(self, seqlens, device, *, total_m=None, scale_rows=None):
+        """Quantize MoE-forward operands to MXFP8 with public per-group blocked scales.
+
+        Rows span 2**-6..2**6 so the E8M0 block scales vary across and within
+        groups. ``scale_rows`` pads A's scale buffer with unused trailing rows.
+        Returns the public operands and their fp64 dequantized values.
+        """
+        offs = torch.tensor(seqlens, device=device).cumsum(0).to(torch.int32)
+        total_m = total_m or sum(seqlens)
+        row_gain = torch.exp2(torch.randint(-6, 7, (total_m, 1), device=device))
+        x = torch.randn(total_m, self.K, device=device) * row_gain
+        w = torch.randn(len(seqlens), self.N, self.K, device=device) / self.K
+        x_scale, x_q = to_mxfp(x)
+        w_scale, w_q = to_mxfp(w)
+        bounds = [0, *offs.tolist()]
+        blocks = [
+            to_blocked_reference(x_scale[start:end])
+            for start, end in itertools.pairwise(bounds)
+            if end > start
+        ]
+        scale_a = (torch.cat(blocks) if blocks else x_scale.new_empty(0)).view(
+            -1, self.K // 32
+        )
+        if scale_rows is not None:
+            padding = scale_a.new_zeros(scale_rows - scale_a.shape[0], self.K // 32)
+            scale_a = torch.cat([scale_a, padding])
+        scale_b = torch.stack([to_blocked_reference(scale) for scale in w_scale])
+
+        def dequantize(q, scale):
+            return q.double() * scale.double().repeat_interleave(32, -1)
+
+        return (
+            x_q,
+            w_q.transpose(-2, -1),
+            scale_a,
+            scale_b,
+            offs,
+            dequantize(x_q, x_scale),
+            dequantize(w_q, w_scale).transpose(-2, -1),
+        )
+
+    def scaledGroupedMm(self, epilogue_fn, kernel_options=None):
+        def fn(a, b, scale_a, scale_b, offs):
+            return F.flex_scaled_grouped_mm(
+                a,
+                b,
+                scale_a,
+                F.ScalingType.BlockWise1x32,
+                scale_b,
+                F.ScalingType.BlockWise1x32,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                F.SwizzleType.SWIZZLE_32_4_4,
+                offs=offs,
+                epilogue_fn=epilogue_fn,
+                kernel_options=kernel_options or {"backend": "QUACK"},
+            )
+
+        return fn
+
+    def assertScaledGroupedMmMatches(self, actual, a_dq, b_dq, offs, epilogue_fn):
+        """Compare valid rows with a dequantized per-group fp64 reference.
+
+        The low-precision baseline rounds the reference GEMM to bf16 before the
+        epilogue, as eager ``F.scaled_grouped_mm`` does.
+        """
+        starts = [0, *offs.tolist()]
+        valid = starts[-1]
+        # Rows past offs[-1] stay zero; only valid rows are compared.
+        acc = a_dq.new_zeros(a_dq.shape[0], self.N)
+        for group, (start, end) in enumerate(itertools.pairwise(starts)):
+            acc[start:end] = a_dq[start:end] @ b_dq[group]
+        self.assertEqual(actual.shape, acc.shape)
+        self.assertTrue(actual[:valid].isfinite().all())
+        self.assertMatchesLowPrecisionEager(
+            actual[:valid],
+            epilogue_fn(acc.bfloat16())[:valid],
+            epilogue_fn(acc)[:valid],
+            self.K,
+        )
+
+    @parametrize(
+        "case",
+        (
+            # Empty and non-tile-multiple groups.
+            ("ragged", (200, 0, 130, 182), None),
+            # Tile-multiple groups, where every later public group start differs
+            # from QuACK's offsets-padded one.
+            ("tile_multiples", (128, 256, 0, 128), None),
+            # Leading empty groups, a tiny group, and rows past offs[-1].
+            ("leading_empty_tail_rows", (0, 0, 300, 5), 384),
+            ("one_short_group", (64,), None),
+            # More than 8 groups, so Inductor keeps the group reductions as
+            # reductions instead of unrolling them.
+            ("twelve_groups", (1, 3, 17, 129, 0, 255, 64, 2, 0, 128, 300, 77), None),
+        ),
+        name_fn=lambda case: case[0],
+    )
+    def test_scaled_grouped_mm_matches_reference(self, device, case):
+        _, seqlens, total_m = case
+        a, b, scale_a, scale_b, offs, a_dq, b_dq = self.makeScaledGroupedMm(
+            seqlens, device, total_m=total_m
+        )
+        bias = torch.randn(self.N, device=device, dtype=torch.bfloat16)
+        row_scale = torch.rand(a.shape[0], device=device, dtype=torch.bfloat16) + 0.5
+
+        def epilogue_fn(acc):
+            shifted = acc * row_scale[:, None].to(acc.dtype) + bias.to(acc.dtype)
+            return F.silu(shifted), shifted
+
+        fn = self.scaledGroupedMm(epilogue_fn)
+        inputs = (a, b, scale_a, scale_b, offs)
+        (actual, aux), (code,) = run_and_get_code(
+            torch.compile(fn, backend="inductor", fullgraph=True), *inputs
+        )
+
+        self.assertIn("blockscaled_format='mxfp8_e4m3'", code)
+        self.assertIn("cu_seqlens_m=", code)
+        self.assertIn("aux_outs=(", code)
+        self.assertNotIn("_scaled_grouped_mm_v2", code)
+        for output, index in ((actual, 0), (aux, 1)):
+            self.assertEqual(output.dtype, torch.bfloat16)
+            self.assertScaledGroupedMmMatches(
+                output, a_dq, b_dq, offs, lambda acc: epilogue_fn(acc)[index]
+            )
+        if PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM:
+            valid = offs[-1].item()
+            eager, eager_aux = fn(*inputs)
+            self.assertEqual(actual[:valid], eager[:valid], rtol=0.02, atol=0.2)
+            self.assertEqual(aux[:valid], eager_aux[:valid], rtol=0.02, atol=0.2)
+
+    def test_scaled_grouped_mm_reads_offs_at_runtime(self, device):
+        # The scale gather depends on offs, so one compiled graph must follow
+        # changing group sizes; the A scale buffer keeps a fixed upper-bound size.
+        from torch._dynamo.testing import CompileCounterWithBackend
+
+        total_m, groups = 512, 4
+        scale_rows = (math.ceil(total_m / 128) + groups - 1) * 128
+        counter = CompileCounterWithBackend("inductor")
+        fn = self.scaledGroupedMm(F.relu, {"backend": "QUACK", "autotune": True})
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        with self.limitEpiModAutotune():
+            for seqlens in ((128, 128, 128, 128), (1, 300, 0, 211), (0, 0, 0, 512)):
+                a, b, scale_a, scale_b, offs, a_dq, b_dq = self.makeScaledGroupedMm(
+                    seqlens, device, scale_rows=scale_rows
+                )
+                actual = compiled(a, b, scale_a, scale_b, offs)
+                self.assertScaledGroupedMmMatches(actual, a_dq, b_dq, offs, F.relu)
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_scaled_grouped_mm_k_not_multiple_of_512(self, device):
+        # K=384 gives 1536-byte blocked scale tiles (3 atoms), which are not a
+        # power of two.
+        self.K = 384
+        a, b, scale_a, scale_b, offs, a_dq, b_dq = self.makeScaledGroupedMm(
+            (200, 0, 130, 182), device
+        )
+        compiled = torch.compile(self.scaledGroupedMm(F.relu), fullgraph=True)
+        actual = compiled(a, b, scale_a, scale_b, offs)
+        self.assertScaledGroupedMmMatches(actual, a_dq, b_dq, offs, F.relu)
+
+    def test_scaled_grouped_mm_interleaved_swiglu(self, device):
+        # MoE up-projection with gate/up weight columns interleaved: the epilogue
+        # contracts lane pairs, so the output has N // 2 columns.
+        a, b, scale_a, scale_b, offs, a_dq, b_dq = self.makeScaledGroupedMm(
+            (200, 0, 130, 182), device
+        )
+
+        def swiglu(acc):
+            lanes = acc.float().view(acc.shape[0], -1, 2)
+            return (F.silu(lanes[..., 0]) * lanes[..., 1]).to(acc.dtype)
+
+        actual, (code,) = run_and_get_code(
+            torch.compile(self.scaledGroupedMm(swiglu), fullgraph=True),
+            a,
+            b,
+            scale_a,
+            scale_b,
+            offs,
+        )
+        self.assertIn("OutputContraction(group=2", code)
+        self.assertEqual(actual.shape, (a.shape[0], self.N // 2))
+        valid = offs[-1].item()
+        starts = [0, *offs.tolist()]
+        acc = a_dq.new_zeros(a_dq.shape[0], self.N)
+        for group, (start, end) in enumerate(itertools.pairwise(starts)):
+            acc[start:end] = a_dq[start:end] @ b_dq[group]
+        self.assertTrue(actual[:valid].isfinite().all())
+        self.assertMatchesLowPrecisionEager(
+            actual[:valid],
+            swiglu(acc.bfloat16())[:valid],
+            swiglu(acc)[:valid],
+            self.K,
+        )
+
+    def test_scaled_grouped_mm_rejects_chunked_swiglu(self, device):
+        # Block-scaled GEMMs cannot store chunked (gate | up halves) contractions yet.
+        a, b, scale_a, scale_b, offs, _, _ = self.makeScaledGroupedMm(
+            (200, 0, 130, 182), device
+        )
+
+        def swiglu(acc):
+            gate, up = acc.float().chunk(2, dim=-1)
+            return (F.silu(gate) * up).to(acc.dtype)
+
+        with self.assertRaisesRegex(
+            InductorError,
+            "block-scaled GEMMs do not yet support chunked output contractions",
+        ):
+            torch.compile(self.scaledGroupedMm(swiglu), fullgraph=True)(
+                a, b, scale_a, scale_b, offs
+            )
+
+    def test_scaled_grouped_mm_zero_tokens(self, device):
+        # An expert-parallel rank can receive no tokens: M=0 with an empty
+        # A scale must still compile and produce an empty output.
+        a, b, scale_a, scale_b, offs, _, _ = self.makeScaledGroupedMm(
+            (0, 0, 0, 0), device
+        )
+        self.assertEqual(scale_a.shape[0], 0)
+        compiled = torch.compile(self.scaledGroupedMm(F.relu), fullgraph=True)
+        actual = compiled(a, b, scale_a, scale_b, offs)
+        self.assertEqual(actual.shape, (0, self.N))
+
+    def test_scaled_grouped_mm_strided_scale(self, device):
+        # The relayout kernel indexes raw bytes, so a column-major scale_a must
+        # be read in logical row-major blocked order.
+        a, b, scale_a, scale_b, offs, a_dq, b_dq = self.makeScaledGroupedMm(
+            (200, 0, 130, 182), device
+        )
+        scale_a = scale_a.t().contiguous().t()
+        compiled = torch.compile(self.scaledGroupedMm(F.relu), fullgraph=True)
+        actual = compiled(a, b, scale_a, scale_b, offs)
+        self.assertScaledGroupedMmMatches(actual, a_dq, b_dq, offs, F.relu)
+
+    def test_scaled_grouped_mm_dynamic_total_m(self, device):
+        # MoE token counts vary per step; the scale relayout must not need a
+        # static tile count. Eager only requires scale_a rows >= the packed
+        # tiles, so the second call adds rows that are not a whole tile.
+        from torch._dynamo.testing import CompileCounterWithBackend
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(
+            self.scaledGroupedMm(F.relu), backend=counter, fullgraph=True
+        )
+        for index, (seqlens, extra_scale_rows) in enumerate(
+            (((200, 0, 130, 182), 0), ((77, 301, 5, 0), 7))
+        ):
+            a, b, scale_a, scale_b, offs, a_dq, b_dq = self.makeScaledGroupedMm(
+                seqlens, device
+            )
+            scale_a = torch.cat(
+                [scale_a, scale_a.new_zeros(extra_scale_rows, scale_a.shape[1])]
+            )
+            if index == 0:
+                torch._dynamo.mark_dynamic(a, 0)
+                torch._dynamo.mark_dynamic(scale_a, 0)
+            actual = compiled(a, b, scale_a, scale_b, offs)
+            self.assertScaledGroupedMmMatches(actual, a_dq, b_dq, offs, F.relu)
+        self.assertEqual(counter.frame_count, 1)
+
+
+instantiate_device_type_tests(
+    TestFlexGemmScaledGroupedMmDevice, globals(), only_for="cuda"
+)
 
 
 @skipIfNoCuteDSL

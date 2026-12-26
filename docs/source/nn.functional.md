@@ -262,6 +262,7 @@ scaled_dot_product_attention.
     flex_bmm
     flex_scaled_mm
     flex_grouped_mm
+    flex_scaled_grouped_mm
 ```
 
 ```{eval-rst}
