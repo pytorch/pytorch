@@ -70,17 +70,18 @@ def _untie_named_tensors_map(
             given_names_for_tied_tensors.add(name)
 
     for given_name in given_names_for_tied_tensors:
-        tied_names = tied_names_map[given_name]
+        given_tied_names = tied_names_map[given_name].intersection(
+            given_names_for_tied_tensors
+        )
         if (
             # Detect if there are multiple keys present for the same tied tensor.
-            len(tied_names.intersection(given_names_for_tied_tensors)) > 1
+            len(given_tied_names) > 1
             # Only raise an error if the user passed multiple values for the same tied tensor.
             # If all given values are the same, don't raise.
-            and len({parameters_and_buffers[tied_name] for tied_name in tied_names})
-            != 1
+            and len({parameters_and_buffers[name] for name in given_tied_names}) != 1
         ):
             raise ValueError(
-                f"functional_call got multiple values for keys {sorted(tied_names)}, "
+                f"functional_call got multiple values for keys {sorted(given_tied_names)}, "
                 f"which are tied. Consider using tie_weights=False"
             )
 
