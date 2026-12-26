@@ -102,6 +102,7 @@ from torch.testing._internal.common_fsdp import (
     patch_unshard,
 )
 from torch.testing._internal.common_utils import (
+    DeterministicGuard,
     device_sleep,
     get_cycles_per_ms,
     instantiate_parametrized_tests,
@@ -1583,9 +1584,14 @@ class TestFullyShardSingleRank(FSDPTestMultiThread):
 
             for param in module.parameters():
                 param.register_post_accumulate_grad_hook(hook)
-            loss = module(inp).sum()
-            with _RecordFuncs() as funcs:
-                loss.backward()
+            # Exact parity needs deterministic matmuls, which not every backend
+            # gives by default
+            with DeterministicGuard(
+                True, warn_only=True, fill_uninitialized_memory=False
+            ):
+                loss = module(inp).sum()
+                with _RecordFuncs() as funcs:
+                    loss.backward()
             num_copy_ins.append(
                 funcs.count(torch.ops.fsdp.chunk_cat_mixed_dtype.default)
             )
