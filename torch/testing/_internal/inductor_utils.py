@@ -506,6 +506,7 @@ class MockGraphHandler:
         import torch._inductor.sizevars
 
         self.sizevars = torch._inductor.sizevars.SizeVarAllocator()
+        self.current_device = None
         self.name_to_buffer = name_to_buffer or {}
         self.graph_inputs = {}
         self.mutated_buffers = OrderedSet()
