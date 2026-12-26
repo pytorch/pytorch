@@ -34,6 +34,7 @@
 #include <c10/util/SmallVector.h>
 #include <c10/util/accumulate.h>
 #include <c10/util/irange.h>
+#include <c10/util/safe_numerics.h>
 #include <optional>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -1889,8 +1890,41 @@ Tensor repeat(const Tensor& self, IntArrayRef repeats) {
     if (repeats[idx] == 0) {
       zero_tensor = true;
     }
-    target_size[idx] = padded_size[idx] * repeats[idx];
+
+    int64_t dim_size;
+    if (c10::mul_overflows(padded_size[idx], repeats[idx], &dim_size)) {
+      TORCH_CHECK(
+          repeats[idx] >= 0,
+          "Trying to create tensor with negative dimension: repeats[",
+          idx,
+          "] (",
+          repeats[idx],
+          ") with input size (",
+          padded_size[idx],
+          ")");
+      TORCH_CHECK(
+          false,
+          "repeat: repeats[",
+          idx,
+          "] (",
+          repeats[idx],
+          ") overflows for input size (",
+          padded_size[idx],
+          ") at that index.");
+    }
+    target_size[idx] = dim_size;
   }
+
+  at::check_size_nonnegative(target_size);
+
+  uint64_t numel;
+  bool overflowed = c10::safe_multiplies_u64(target_size, &numel);
+  TORCH_CHECK(
+      !overflowed &&
+          numel <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
+      "repeat: the resulting output tensor (",
+      target_size,
+      ") has too many elements.");
 
   Tensor xtensor = self.expand(padded_size);
 
