@@ -17,6 +17,8 @@ from .optimizer import (
     _get_scalar_dtype,
     _get_value,
     _maximize_doc,
+    _maybe_upcast_scalar,
+    _maybe_upcast_scalars,
     _params_doc,
     _stack_if_compiling,
     _to_scalar,
@@ -476,7 +478,7 @@ def _single_tensor_adam(
             exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1 - beta2)  # type: ignore[arg-type]
 
         if capturable or differentiable:
-            step = step_t
+            step = _maybe_upcast_scalar(step_t, param.dtype)
 
             # Nested if is necessary to bypass jitscript rules
             if differentiable and isinstance(beta1, Tensor):
@@ -526,7 +528,7 @@ def _single_tensor_adam(
             else:
                 param.addcdiv_(exp_avg, denom)
         else:
-            step = _get_value(step_t)
+            step = _maybe_upcast_scalar(_get_value(step_t), param.dtype)
 
             bias_correction1 = 1 - beta1**step
             bias_correction2 = 1 - beta2**step
@@ -732,8 +734,9 @@ def _multi_tensor_adam(
         bias_correction2_sqrt: tuple[Tensor, ...] | list[Tensor]
 
         if capturable:
-            bias_correction1 = torch._foreach_pow(beta1, device_state_steps)  # type: ignore[arg-type]
-            bias_correction2 = torch._foreach_pow(beta2, device_state_steps)  # type: ignore[arg-type]
+            steps = _maybe_upcast_scalars(device_state_steps, device_params)
+            bias_correction1 = torch._foreach_pow(beta1, steps)  # type: ignore[arg-type]
+            bias_correction2 = torch._foreach_pow(beta2, steps)  # type: ignore[arg-type]
             # foreach_sub doesn't allow a scalar as the first arg
             torch._foreach_sub_(bias_correction1, 1)
             torch._foreach_sub_(bias_correction2, 1)
@@ -769,12 +772,12 @@ def _multi_tensor_adam(
             # at this point, exp_avg_sq_sqrt = - (1 - beta^t) * [sqrt(exp_avg_sq / (1 - beta2^t)) + eps] / lr
             torch._foreach_addcdiv_(device_params, device_exp_avgs, exp_avg_sq_sqrt)
         else:
-            bias_correction1 = [
-                1 - beta1 ** _get_value(step) for step in device_state_steps
+            steps = [
+                _maybe_upcast_scalar(_get_value(step), p.dtype)
+                for step, p in zip(device_state_steps, device_params, strict=True)
             ]
-            bias_correction2 = [
-                1 - beta2 ** _get_value(step) for step in device_state_steps
-            ]
+            bias_correction1 = [1 - beta1**step for step in steps]
+            bias_correction2 = [1 - beta2**step for step in steps]
 
             step_size = _stack_if_compiling([(lr / bc) * -1 for bc in bias_correction1])
 
