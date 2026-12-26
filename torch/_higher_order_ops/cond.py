@@ -10,13 +10,9 @@ import torch
 import torch.fx.traceback as fx_traceback
 import torch.utils._pytree as pytree
 from torch._C import DispatchKey
-from torch._C._functorch import (
-    _add_batch_dim,
-    get_unwrapped,
-    is_batchedtensor,
-    maybe_get_bdim,
-)
+from torch._C._functorch import get_unwrapped, is_batchedtensor, maybe_get_bdim
 from torch._functorch.utils import exposed_in
+from torch._functorch.vmap import wrap_batched
 from torch._higher_order_ops.utils import (
     _fake_mode_handler,
     _maybe_run_with_interpreter,
@@ -789,9 +785,18 @@ def cond_batch_rule(interpreter, pred, true_fn, false_fn, inputs):
         in_dims = (0,) + in_dims
 
         def fn(p, *args):
-            t = true_fn(*args)
-            f = false_fn(*args)
-            return torch.where(p, t[0], f[0])
+            # Each batch element selects every output of its own branch.
+            flat_true, true_spec = pytree.tree_flatten(true_fn(*args))
+            flat_false, false_spec = pytree.tree_flatten(false_fn(*args))
+            if true_spec != false_spec:
+                raise RuntimeError(
+                    "Unmatched output spec from torch.cond branches: "
+                    f"true branch tree_spec {true_spec} vs false branch tree_spec {false_spec}."
+                )
+            return pytree.tree_unflatten(
+                [torch.where(p, t, f) for t, f in zip(flat_true, flat_false)],
+                true_spec,
+            )
 
         with interpreter.lower():
             result = torch.vmap(fn, in_dims=in_dims)(*tensors)
@@ -807,5 +812,4 @@ def cond_batch_rule(interpreter, pred, true_fn, false_fn, inputs):
 
     if not isinstance(result, tuple):
         result = (result,)
-    lvl = interpreter.level()
-    return tuple(_add_batch_dim(r, 0, lvl) for r in result)
+    return wrap_batched(result, 0, interpreter.level())
