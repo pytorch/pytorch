@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/FunctionalStorageImpl.h>
+#include <typeinfo>
 
 namespace at::functionalization {
 
@@ -18,6 +19,10 @@ struct TORCH_API resize__ViewMeta : public ViewMeta {
       : ViewMeta(/*has_symbolic_inputs=*/false),
         reapply_views(reapply_views),
         size(size) {}
+
+  static bool is_resize(const ViewMeta& meta) {
+    return typeid(meta) == typeid(resize__ViewMeta);
+  }
 
   Tensor forward(const Tensor& base) override;
   Tensor reverse(const Tensor& base, const Tensor& mutated_view) override;
