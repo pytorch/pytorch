@@ -7379,7 +7379,16 @@ def _internal_new_from_data(
         return NotImplemented
     else:
         if torch.device(device).type == "meta":
-            return NotImplemented
+            # Match compute_sizes in tensor_new.cpp. Meta skips recursive_store,
+            # so tensor leaves contribute neither dimensions nor scalar values.
+            sizes = []
+            seq = data
+            while isinstance(seq, (list, tuple)):
+                sizes.append(len(seq))
+                if not seq:
+                    break
+                seq = seq[0]
+            return torch.empty(sizes, dtype=inferred_scalar_type, device=device)
 
         # In the C implementation, we would directly start poking the memory
         # of a freshly allocated CPU tensor.  Here, we're going to do an
