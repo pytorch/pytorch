@@ -4519,6 +4519,47 @@ class TestSerialization(TestCase, SerializationMixin):
             y['even'][0] = torch.tensor(val2, dtype=dtype)
             self.assertEqual(y['x'][:2].to(dtype=check_dtype), torch.tensor([val2, val1]))
 
+    @parametrize("dtype", sorted(torch.storage._new_dtypes(), key=str))
+    def test_cpp_pickle_save_dtype(self, dtype):
+        # Use the raw bytes so this also covers dtypes without arithmetic kernels.
+        data = torch.arange(8 * dtype.itemsize, dtype=torch.uint8)
+        x = data.view(dtype)
+        archive = torch._C._pickle_save((x, x[1::2]))
+        for base, view in (
+            torch.load(io.BytesIO(archive), weights_only=True),
+            torch._C._pickle_load_obj(archive),
+        ):
+            self.assertEqual(base.dtype, dtype)
+            self.assertEqual(base.view(torch.uint8), data)
+            self.assertEqual(view.dtype, dtype)
+            self.assertEqual(view.size(), (4,))
+            self.assertEqual(view.stride(), (2,))
+            self.assertEqual(view.storage_offset(), 1)
+            self.assertIs(base.untyped_storage(), view.untyped_storage())
+
+    @parametrize("fp8_first", (True, False))
+    def test_cpp_pickle_save_fp8_shared_storage(self, fp8_first):
+        x = torch.tensor([1.0, 2.0], dtype=torch.bfloat16)
+        fp8 = x.view(torch.float8_e4m3fn)
+        tensors = (fp8, x) if fp8_first else (x, fp8)
+        archive = torch._C._pickle_save(tensors)
+        loaded = torch.load(io.BytesIO(archive), weights_only=True)
+        for actual, expected in zip(loaded, tensors):
+            self.assertEqual(actual.dtype, expected.dtype)
+            self.assertEqual(actual.view(torch.uint8), expected.view(torch.uint8))
+        self.assertIs(loaded[0].untyped_storage(), loaded[1].untyped_storage())
+
+    @parametrize("dtype", (torch.float8_e4m3fn, torch.float32))
+    def test_cpp_pickle_save_tensor_metadata(self, dtype):
+        x = torch.tensor([0.75, 0.5625], dtype=dtype)
+        archive = torch._C._pickle_save(torch._neg_view(x))
+        for loaded in (
+            torch.load(io.BytesIO(archive), weights_only=True),
+            torch._C._pickle_load_obj(archive),
+        ):
+            self.assertTrue(loaded.is_neg())
+            self.assertEqual(torch._neg_view(loaded), x)
+
     @parametrize('byte_literals', (b'byte', bytearray(b'bytearray')))
     @parametrize('weights_only', (True, False))
     def test_serialization_byte_literal(self, byte_literals, weights_only):

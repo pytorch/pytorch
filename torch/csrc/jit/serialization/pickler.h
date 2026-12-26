@@ -25,8 +25,14 @@ class TORCH_API Pickler {
   AT_DISALLOW_COPY_AND_ASSIGN(Pickler);
 
  public:
-  Pickler(std::function<void(const char*, size_t)> writer)
-      : Pickler(std::move(writer), nullptr, nullptr, nullptr) {}
+  enum class TensorFormat { TorchScript, TorchSave };
+
+  Pickler(
+      std::function<void(const char*, size_t)> writer,
+      TensorFormat tensor_format = TensorFormat::TorchScript)
+      : Pickler(std::move(writer), nullptr, nullptr, nullptr) {
+    tensor_format_ = tensor_format;
+  }
 
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
   Pickler(
@@ -66,6 +72,7 @@ class TORCH_API Pickler {
 
  private:
   void pushIValueImpl(const IValue& ivalue);
+  void pushPlainDict(const IValue& ivalue);
   void startTypeTag();
   void endTypeTag(const IValue& value);
   void pushBool(bool value);
@@ -86,7 +93,7 @@ class TORCH_API Pickler {
 #endif
   // unmemoized version
   void pushStringImpl(const std::string& string);
-  void pushStorageOfTensor(const at::Tensor& tensor);
+  void pushStorageOfTensor(const at::Tensor& tensor, bool untyped);
 
   void pushBinGet(uint32_t memo_id);
   void pushSpecializedList(
@@ -179,7 +186,11 @@ class TORCH_API Pickler {
   // List of tensor storages to serialize in the same binary as the pickle data
   // similar to ivalues, they are memoized using BINPUT
   std::vector<at::Tensor> tensor_data_;
-  c10::FastMap<const void*, uint32_t> memoized_storage_map_;
+  struct MemoizedStorage {
+    uint32_t id;
+    bool untyped;
+  };
+  c10::FastMap<const void*, MemoizedStorage> memoized_storage_map_;
 
   c10::FastMap<std::string, uint32_t> memoized_globals_map_;
   std::optional<uint32_t> build_tensor_from_id_memo_id_;
@@ -196,6 +207,7 @@ class TORCH_API Pickler {
   // TorchScript type for the object. When true the thing unpickling must have
   // torch installed.
   bool tag_aggregates_;
+  TensorFormat tensor_format_ = TensorFormat::TorchScript;
 };
 
 } // namespace torch::jit
