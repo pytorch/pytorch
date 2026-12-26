@@ -728,9 +728,13 @@ inline IndexValueVec<T, NV, NI>& argmax_combine_vec(
 template <typename T, int NV, int NI>
 inline IndexValue<T> argmin_vec_reduce_all(
     const IndexValueVec<T, NV, NI>& vec) {
-  constexpr int len = at::vec::VectorizedN<T, NV>::size();
-  __at_align__ T tmpval[len];
-  __at_align__ int64_t tmpidx[len];
+  // For 1- and 2-byte T the value vector has more lanes than the index vector;
+  // only the lanes that carry an index were loaded by the kernel.
+  constexpr int vlen = at::vec::VectorizedN<T, NV>::size();
+  constexpr int ilen = at::vec::VectorizedN<int64_t, NI>::size();
+  constexpr int len = vlen < ilen ? vlen : ilen;
+  __at_align__ T tmpval[vlen];
+  __at_align__ int64_t tmpidx[ilen];
   vec.value.store(tmpval);
   vec.index.store(tmpidx);
   IndexValue res = IndexValue<T>(tmpidx[0], tmpval[0]);
@@ -743,9 +747,13 @@ inline IndexValue<T> argmin_vec_reduce_all(
 template <typename T, int NV, int NI>
 inline IndexValue<T> argmax_vec_reduce_all(
     const IndexValueVec<T, NV, NI>& vec) {
-  constexpr int len = at::vec::VectorizedN<T, NV>::size();
-  __at_align__ T tmpval[len];
-  __at_align__ int64_t tmpidx[len];
+  // For 1- and 2-byte T the value vector has more lanes than the index vector;
+  // only the lanes that carry an index were loaded by the kernel.
+  constexpr int vlen = at::vec::VectorizedN<T, NV>::size();
+  constexpr int ilen = at::vec::VectorizedN<int64_t, NI>::size();
+  constexpr int len = vlen < ilen ? vlen : ilen;
+  __at_align__ T tmpval[vlen];
+  __at_align__ int64_t tmpidx[ilen];
   vec.value.store(tmpval);
   vec.index.store(tmpidx);
   IndexValue res = IndexValue<T>(tmpidx[0], tmpval[0]);

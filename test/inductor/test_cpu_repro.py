@@ -1966,6 +1966,26 @@ class CPUReproTests(TestCase):
             torch.compile(fn)(x_clone, y_clone)
             self.assertEqual(y, y_clone, atol=1e-3, rtol=1e-3)
 
+    def test_small_int_vectorized_min_max_reductions(self):
+        # 8-bit types load tiling_factor lanes of a wider vector; the horizontal
+        # reduction used the zero-filled lanes too (0 for min, garbage argmin index)
+        # https://github.com/pytorch/pytorch/issues/191499
+        for dtype in (torch.uint8, torch.int8):
+            for op in (torch.argmin, torch.argmax, torch.amin, torch.amax):
+                for n in (16, 32, 33, 130):
+                    # min > 0 and (signed) max < 0, so zero-filled lanes would win
+                    x = torch.randperm(n) % 100 + 3
+                    if op in (torch.argmax, torch.amax) and dtype == torch.int8:
+                        x = -x
+                    x = x.to(dtype)
+
+                    def fn(x, op=op):
+                        return op(x)
+
+                    with self.subTest(dtype=dtype, op=op.__name__, n=n):
+                        torch._dynamo.reset()
+                        self.assertEqual(torch.compile(fn)(x), fn(x))
+
     def test_index_put2(self):
         # https://github.com/pytorch/pytorch/issues/138908
         def fn(y, index0, index1):
