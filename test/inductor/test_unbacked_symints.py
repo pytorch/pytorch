@@ -382,6 +382,30 @@ class TestUnbackedSymints(InductorTestCase):
 
     @skipGPUIf(not HAS_GPU, "requires gpu and triton")
     @dynamo_config.patch({"capture_scalar_outputs": True})
+    @parametrize("op", ("index_copy", "sort", "cummax"))
+    def test_unbacked_symint_in_kernel_args(self, device, op):
+        # u0 from .item() is only used inside the kernel, so nothing else keeps
+        # it alive; it must still be defined when the kernel runs.
+        def fn(x, t):
+            u0 = t.item()
+            if op == "index_copy":
+                slots = (torch.arange(2, device=device) + 3) % u0
+                return x.clone().index_copy_(1, slots, torch.ones(4, 2, device=device))
+            if op == "sort":
+                return torch.sort(x + u0).indices
+            return torch.cummax(x + u0, dim=-1).indices
+
+        example_inputs = (
+            torch.randn(4, 16, device=device),
+            torch.tensor(5, device=device),
+        )
+
+        actual = torch.compile(fn, fullgraph=True)(*example_inputs)
+        expected = fn(*example_inputs)
+        torch.testing.assert_close(actual, expected)
+
+    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_unbacked_repeat(self, device):
         def fn(x, a, b):
             u0, u1 = a.item(), b.item()
@@ -1718,10 +1742,8 @@ class TestUnbackedSymints(InductorTestCase):
 
             target_shape = (int(target_lengths.sum()),) if concat_targets else (N, S)
             targets = torch.randint(1, C, target_shape, device=device)
-            # TODO: drop once _use_cudnn_ctc_loss.Tensor and
-            # _use_miopen_ctc_loss.Tensor have fake impls; without them, any
-            # dynamic input size makes ctc_loss unsupported under fake tensors
-            if self.device_type == "cuda":
+            # TODO: drop once _use_miopen_ctc_loss.Tensor has a fake impl
+            if self.device_type == "cuda" and torch.version.hip is not None:
                 torch._dynamo.mark_static(targets)
 
             args = (targets, input_lengths, target_lengths)

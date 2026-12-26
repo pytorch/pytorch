@@ -6,6 +6,7 @@ import torch
 import torch._dynamo.test_case
 import torch._dynamo.testing
 from torch._dynamo import resume_execution
+from torch._dynamo.bytecode_transformation import _cached_cleaned_instructions
 
 
 def fn_creator():
@@ -91,6 +92,33 @@ class ResumeFunctionTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(counter.frame_count, 3)
         # Only the two resume functions should need bytecode assembly.
         self.assertEqual(transform.call_count, 2)
+
+    def test_cached_instructions_not_modified(self):
+        def fn(x, flag):
+            with torch.no_grad():
+                if flag:
+                    x = x + 1
+                torch._dynamo.graph_break()
+                x = x + 2
+                torch._dynamo.graph_break()
+            return x + 3
+
+        def snapshot():
+            insts = _cached_cleaned_instructions(fn.__code__, False)
+            index = {inst: i for i, inst in enumerate(insts)}
+            return [
+                (inst.opname, inst.arg, inst.offset, inst.starts_line, inst.positions)
+                + (index[inst.target] if inst.target else None,)
+                + (index[inst.exn_tab_entry.target] if inst.exn_tab_entry else None,)
+                for inst in insts
+            ]
+
+        before = snapshot()
+        x = torch.ones(2)
+        counter = torch._dynamo.testing.CompileCounter()
+        self.assertEqual(torch.compile(fn, backend=counter)(x, True), fn(x, True))
+        self.assertEqual(counter.frame_count, 3)
+        self.assertEqual(snapshot(), before)
 
 
 if __name__ == "__main__":

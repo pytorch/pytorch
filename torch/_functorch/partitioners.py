@@ -66,15 +66,12 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils.checkpoint import CheckpointPolicy
 
 from . import config
-from ._activation_checkpointing.graph_info_provider import GraphInfoProvider
 from ._activation_checkpointing.knapsack import (
     dp_knapsack,
     dp_knapsack_sliding_hirschberg,
     greedy_knapsack,
     ilp_knapsack,
 )
-from ._activation_checkpointing.knapsack_evaluator import KnapsackEvaluator
-from ._activation_checkpointing.min_cut import minimum_cut
 from ._aot_autograd.descriptors import (
     AOTInput,
     AOTOutput,
@@ -612,13 +609,7 @@ def _extract_graph_with_inputs_outputs(
                     env[node] = InvalidNode  # type: ignore[assignment]
                 continue
 
-            all_args = pytree.arg_tree_leaves(*node.args, **node.kwargs)
-            all_args = [
-                isinstance(env[x], InvalidNodeBase)
-                for x in all_args
-                if isinstance(x, fx.Node)
-            ]
-            if any(all_args):
+            if any(isinstance(env[x], InvalidNodeBase) for x in node.all_input_nodes):
                 if node.target is control_deps_hop:
                     # During backward extraction, eliminate forward sync
                     # control_deps entirely -- their subgraphs reference
@@ -1404,13 +1395,16 @@ def _extract_fwd_bwd_modules(
     if saved_opaque_nodes is None:
         saved_opaque_nodes = []
 
-    bwd_graph = _extract_graph_with_inputs_outputs(
-        joint_module.graph,
+    candidate_bwd_inputs = (
         saved_sym_nodes
         + saved_opaque_nodes
         + saved_values
         + tangent_inputs
-        + bwd_seed_offset_inputs,
+        + bwd_seed_offset_inputs
+    )
+    bwd_graph = _extract_graph_with_inputs_outputs(
+        joint_module.graph,
+        candidate_bwd_inputs,
         bwd_outputs,
         bwd_outputs_descs,
         "backward",
@@ -1532,8 +1526,7 @@ def _extract_fwd_bwd_modules(
                         f"i={i}, no_vc_check_start_idx={no_vc_check_start_idx}, len(saved_values)={len(saved_values)}"
                     )
 
-        # Now, we re-generate the fwd/bwd graphs.
-        # NB: This might increase compilation time, but I doubt it matters
+        # Now, we re-generate the fwd graph, and the bwd graph if its inputs changed.
         # Convention for saved acts is (tensors_with_vc_check, tensors_no_vc_check, opaque_objects, symints, opaque_nodes)
         fwd_graph = _extract_graph_with_inputs_outputs(
             joint_module.graph,
@@ -1558,20 +1551,25 @@ def _extract_fwd_bwd_modules(
             "forward",
             ignore_must_be_in_fw_bw=ignore_must_be_in_fw_bw,
         )
-        bwd_graph = _extract_graph_with_inputs_outputs(
-            joint_module.graph,
+        bwd_inputs = (
             saved_sym_nodes
             + saved_values
             + saved_opaque_objects
             + saved_opaque_nodes
             + tangent_inputs
             + bwd_seed_offset_inputs
-            + backward_state_inputs,
-            bwd_outputs,
-            bwd_outputs_descs,
-            "backward",
-            ignore_must_be_in_fw_bw=ignore_must_be_in_fw_bw,
+            + backward_state_inputs
         )
+        # With the same inputs, the graph extracted above is already the result.
+        if bwd_inputs != candidate_bwd_inputs:
+            bwd_graph = _extract_graph_with_inputs_outputs(
+                joint_module.graph,
+                bwd_inputs,
+                bwd_outputs,
+                bwd_outputs_descs,
+                "backward",
+                ignore_must_be_in_fw_bw=ignore_must_be_in_fw_bw,
+            )
     else:
         # Raw fwd/bwd split for direct execution without autograd
         fwd_graph = _extract_graph_with_inputs_outputs(
@@ -2024,8 +2022,7 @@ def reordering_to_mimic_autograd_engine(gm: fx.GraphModule) -> fx.GraphModule:
         insert_node_in_graph(node)
 
     # The output node is already built by the traversal.
-    new_gm = torch.fx.GraphModule(gm, new_graph)
-    return new_gm
+    return fx._lazy_graph_module._make_graph_module(gm, new_graph)
 
 
 def apply_graphsafe_rng_functionalization(
@@ -2764,6 +2761,8 @@ def solve_min_cut(
 
     try:
         import networkx as nx
+
+        from ._activation_checkpointing.min_cut import minimum_cut
     except ImportError as e:
         raise RuntimeError(
             "Need networkx installed to perform smart recomputation heuristics"
@@ -3625,6 +3624,9 @@ def _optimize_runtime_with_given_memory(
             "It does not guarantee performance improvements. "
             "Additionally, it is not guaranteed to be stable."
         )
+        from ._activation_checkpointing.graph_info_provider import GraphInfoProvider
+        from ._activation_checkpointing.knapsack_evaluator import KnapsackEvaluator
+
         graph_info_provider = GraphInfoProvider.inialize_from_graph(
             joint_graph=joint_graph,
             all_recomputable_banned_nodes=all_recomputable_banned_nodes,
