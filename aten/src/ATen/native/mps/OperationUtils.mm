@@ -938,6 +938,9 @@ std::pair<id<MTLComputePipelineState>, id<MTLFunction>> MetalShaderLibrary::getL
   // Only set constants reported by Metal, since the compiler may optimize
   // away some of the supplied constants (e.g. binary_scalar_buffer when
   // bool remainder is folded to zero).
+  // If Metal reports no constants, supplied values still affect the cache
+  // key, but specialization is skipped. Older dense kernels may then read
+  // past the end of a scalar buffer.
   if (declarations.count) {
     [func autorelease];
     auto values = [[MTLFunctionConstantValues new] autorelease];

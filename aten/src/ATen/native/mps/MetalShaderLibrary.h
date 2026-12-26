@@ -134,7 +134,10 @@ class MetalShaderLibrary {
       const std::string& fname) {
     return getLibraryPipelineState(fname).first;
   }
-  // Pass MPSScalar values in Metal function constant index order.
+  // Pass MPSScalar values in Metal function constant index order. Keep the
+  // set of values small and fixed, since the library caches a function and
+  // pipeline for each combination until destruction. Pass sizes and alpha
+  // as kernel arguments instead.
   inline MTLComputePipelineState_t getPipelineStateForFuncWithConstants(
       const std::string& fname,
       c10::ArrayRef<MPSScalar> constants) {
