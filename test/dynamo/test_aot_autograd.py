@@ -77,6 +77,9 @@ lib.define("maybe_dupe_op(Tensor a) -> (Tensor, Tensor)")
 lib.impl("maybe_dupe_op", maybe_dupe_op, "CPU")
 lib.impl("maybe_dupe_op", maybe_dupe_op, "Meta")
 
+# A global that a test also passes as a local argument.
+DUPE_GLOBAL = torch.randn(3, 3)
+
 
 class _AOTGuardCapture:
     """aot_eager backend that records the AOTAutograd guards of its last compile."""
@@ -580,6 +583,19 @@ class AotAutogradFallbackTests(torch._inductor.test_case.TestCase):
             """a is b""",
             failure_reason,
         )
+
+    def test_arg_dupe_via_dynamo_recompiles_local_and_global(self):
+        # Call 1 dedupes L['x'] and G['DUPE_GLOBAL'] into one graph input, so a
+        # later call with another x must recompile.
+        def fn(x):
+            return x + DUPE_GLOBAL * 2
+
+        counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        compiled_fn = torch.compile(fn, backend=counter, fullgraph=True)
+        other = torch.randn(3, 3)
+        self.assertEqual(compiled_fn(DUPE_GLOBAL), fn(DUPE_GLOBAL))
+        self.assertEqual(compiled_fn(other), fn(other))
+        self.assertEqual(counter.frame_count, 2)
 
     @patch("torch._functorch.config.debug_assert", True)
     def test_arg_dupe_via_dynamo_recompiles_many_args_param_non_tensor_arg_list(self):

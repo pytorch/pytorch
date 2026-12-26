@@ -10,6 +10,7 @@ import torch
 import torch._dynamo.test_case
 import torch._dynamo.testing
 import torch._dynamo.utils
+import torch._inductor.config
 import torch.autograd.forward_ad as fwAD
 from torch._dynamo.testing import AotEagerAndRecordGraphs
 from torch.testing._internal.common_utils import (
@@ -3698,6 +3699,37 @@ class GraphModule(torch.nn.Module):
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         res = opt_fn(x)
         self.assertEqual(res, ref)
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_view_input_base_attr_autograd_fn(self, backend):
+        """Reading ._base on a view graph input in autograd.Function must not crash AOTAutograd."""
+
+        class InspectBaseFn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, w):
+                param = w if w._base is None else w._base
+                if not param.is_leaf or not param.requires_grad:
+                    raise ValueError("expected leaf parameter")
+                ctx.grad_dtype = param.grad_dtype
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, g):
+                return g * 2, None
+
+        class Mod(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.randn(2, 3, 4))
+
+            def forward(self, x):
+                return InspectBaseFn.apply(x, self.w.flatten(0, 1)) + 1
+
+        mod = Mod()
+        x = torch.randn(6, 4, requires_grad=True)
+        torch._dynamo.reset()
+        compiled_mod = torch.compile(mod, backend=backend)
+        self.assertEqual(compiled_mod(x), x * 2 + 1)
 
 
 class SinWithZeroJvp(torch.autograd.Function):
