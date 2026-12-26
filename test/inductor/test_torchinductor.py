@@ -22780,6 +22780,39 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             check_lowp=False,
         )
 
+    def test_view_of_graph_input_across_graph_break(self):
+        # https://github.com/pytorch/pytorch/issues/211036
+        # a and a[:1] both live into the resume frame; with an empty a the
+        # wrapper used a size symbol that no graph input binds (NameError)
+        def base_first(x):
+            a = x + x
+            h = a[:1]
+            torch._dynamo.graph_break()
+            return a.sum(0), h
+
+        def view_first(x):
+            a = x + x
+            h = a[:1]
+            torch._dynamo.graph_break()
+            return h * 2, a.sum(0)
+
+        def two_views(x):
+            a = x + x
+            h1 = a[:1]
+            h2 = a[1:]
+            torch._dynamo.graph_break()
+            return h1, h2, a.sum(0)
+
+        for fn in (base_first, view_first, two_views):
+            with self.subTest(fn=fn.__name__):
+                torch._dynamo.reset()
+                cnts = CompileCounterWithBackend("inductor")
+                compiled = torch.compile(fn, backend=cnts, dynamic=True)
+                for n in (5, 0, 3, 0):
+                    x = torch.randn(n, 4, device=self.device)
+                    self.assertEqual(compiled(x), fn(x))
+                self.assertEqual(cnts.frame_count, 4)
+
     # end of class CommonTemplate - add new tests here
 
 

@@ -5596,7 +5596,18 @@ def wrap_to_fake_tensor_and_record(
                     parent_context=symbolic_context,
                 )
 
-        tx.output.tracing_context.tensor_to_context[e] = symbolic_context
+        # The fake tensor is memoized per real tensor, so a tensor reached again
+        # through another source (e.g. a graph input that is also a view's base)
+        # keeps the symbols of its first source. Keep the context of that source
+        # too: AOTAutograd fakifies graph inputs through it, and a later source
+        # would create shape symbols that no graph input binds.
+        ctx_map = tx.output.tracing_context.tensor_to_context
+        ctx_map.setdefault(e, symbolic_context)
+        # Fakifying a view also fakified its base, through view_base_context;
+        # that context holds the symbols of the base.
+        view_base_context = getattr(symbolic_context, "view_base_context", None)
+        if e._is_view() and view_base_context is not None:
+            ctx_map.setdefault(e._base, view_base_context)
         if is_sparse_any(fake_e):
             # TODO: for TensorGuards, this eventually may need more
             #       fields for the size/stride of any other constituents
