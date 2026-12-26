@@ -227,6 +227,15 @@ class CapturedTraceback:
         """
         return traceback.format_list(self.summary())
 
+    def innermost_frame(self):
+        """The last frame of summary(), or None if summary() is empty. Much faster for deep stacks."""
+        import torch._C._profiler
+
+        if self.tb is None:
+            return None
+        frames = torch._C._profiler.symbolize_tracebacks([self.tb])[0][self.skip :]
+        return _frame_summary(frames[0]) if frames else None
+
     @staticmethod
     def format_all(tbs):
         """
@@ -258,5 +267,9 @@ def _extract_symbolized_tb(tb, skip):
     """
     stack = traceback.StackSummary()
     for f in reversed(tb[skip:]):
-        stack.append(traceback.FrameSummary(f["filename"], f["line"], f["name"]))
+        stack.append(_frame_summary(f))
     return stack
+
+
+def _frame_summary(frame):
+    return traceback.FrameSummary(frame["filename"], frame["line"], frame["name"])
