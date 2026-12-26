@@ -4,7 +4,6 @@ import copy
 import math
 from typing import Any
 
-import torch
 from torch.distributed.flight_recorder.components.builder import build_db
 from torch.distributed.flight_recorder.components.config_manager import JobConfig
 from torch.distributed.flight_recorder.components.types import (
@@ -14,11 +13,11 @@ from torch.distributed.flight_recorder.components.types import (
     Op,
 )
 from torch.distributed.flight_recorder.components.utils import match_one_event
-from torch.testing._internal.common_utils import run_tests, TestCase
-
-
-device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
-backend = torch.distributed.get_default_backend_for_device(device_type)
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TestCase,
+)
 
 
 def create_one_event(
@@ -31,7 +30,7 @@ def create_one_event(
     p2p_seq_id=0,
     output_dtypes="float32",
     input_dtypes="float32",
-    backend=backend,
+    backend="gloo",
 ):
     return {
         "profiling_name": f"{backend}:{collective_name}",
@@ -49,6 +48,8 @@ def create_one_event(
 
 
 class FlightRecorderEventTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_match_one_event(self):
         e1 = create_one_event(
             "all_reduce", ("0", "default"), [[4, 4]], [[4, 4]], "scheduled", 1
@@ -277,6 +278,8 @@ class FlightRecorderEventTest(TestCase):
 class FlightRecorderOpBackendTest(TestCase):
     """Tests that the Op class accepts all supported backend prefixes."""
 
+    hw_classification = HardwareClassification.GENERIC
+
     def _make_event(self, backend: str, collective: str = "all_reduce"):
         return {
             "profiling_name": f"{backend}:{collective}",
@@ -348,6 +351,8 @@ class FlightRecorderOpBackendTest(TestCase):
 
 
 class FlightMatchInfoTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_match_info(self):
         m1 = MatchInfo(MatchState.FULLY_MATCHED, "rank 0")
         m2 = MatchInfo(MatchState.FULLY_MATCHED, "rank 1")
@@ -388,7 +393,7 @@ def create_one_entry(
     output_dtypes="float32",
     pg_info=("0", "default"),
     input_dtypes="float32",
-    backend=backend,
+    backend="gloo",
 ):
     event = create_one_event(
         collective_name,
@@ -408,6 +413,8 @@ def create_one_entry(
 
 
 class FlightRecorderE2ETest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def testBuildDB(self):
         config = JobConfig()
         args = config.parse_args([])
@@ -435,10 +442,10 @@ class FlightRecorderE2ETest(TestCase):
         db = build_db(details1, args, version)
         self.assertEqual(len(db.collectives), 3)
         self.assertEqual(db.collectives[0].record_id, 0)
-        self.assertEqual(db.collectives[0].collective_name, f"{backend}:all_reduce")
+        self.assertEqual(db.collectives[0].collective_name, "gloo:all_reduce")
         self.assertEqual(db.collectives[0].pass_check, True)
         self.assertEqual(db.collectives[1].record_id, 1)
-        self.assertEqual(db.collectives[1].collective_name, f"{backend}:all_reduce")
+        self.assertEqual(db.collectives[1].collective_name, "gloo:all_reduce")
         self.assertEqual(db.collectives[1].pass_check, True)
         self.assertEqual(db.collectives[2].pass_check, True)
         # Test case 2: matched allreduce_coalesced case.
@@ -452,9 +459,7 @@ class FlightRecorderE2ETest(TestCase):
         db = build_db(details2, args, version)
         self.assertEqual(len(db.collectives), 1)
         self.assertEqual(db.collectives[0].record_id, 0)
-        self.assertEqual(
-            db.collectives[0].collective_name, f"{backend}:allreduce_coalesced"
-        )
+        self.assertEqual(db.collectives[0].collective_name, "gloo:allreduce_coalesced")
         self.assertEqual(db.collectives[0].pass_check, True)
         # Test case 3: matched slow path, two broadcast coalesce case.
         details3 = copy.deepcopy(LOADED_FR_DETAIL_TEMPLATE)
@@ -480,7 +485,7 @@ class FlightRecorderE2ETest(TestCase):
         db = build_db(details3, args, version)
         self.assertEqual(len(db.collectives), 1)
         self.assertEqual(db.collectives[0].record_id, 2)
-        self.assertEqual(db.collectives[0].collective_name, f"{backend}:coalesced")
+        self.assertEqual(db.collectives[0].collective_name, "gloo:coalesced")
         self.assertEqual(db.collectives[0].pass_check, True)
         # Test case 4: mis-matched uneven all-gather case.
         details4 = copy.deepcopy(LOADED_FR_DETAIL_TEMPLATE)
@@ -506,7 +511,7 @@ class FlightRecorderE2ETest(TestCase):
         db = build_db(details4, args, version)
         self.assertEqual(len(db.collectives), 1)
         self.assertEqual(db.collectives[0].record_id, 1)
-        self.assertEqual(db.collectives[0].collective_name, f"{backend}:_broadcast_oop")
+        self.assertEqual(db.collectives[0].collective_name, "gloo:_broadcast_oop")
         self.assertEqual(db.collectives[0].pass_check, False)
         # Test case 5: matched uneven reduce scatter case.
         details5 = copy.deepcopy(LOADED_FR_DETAIL_TEMPLATE)
@@ -533,7 +538,7 @@ class FlightRecorderE2ETest(TestCase):
         self.assertEqual(len(db.collectives), 1)
         self.assertEqual(db.collectives[0].record_id, 2)
         self.assertEqual(
-            db.collectives[0].collective_name, f"{backend}:REDUCE_SCATTER_coalesced"
+            db.collectives[0].collective_name, "gloo:REDUCE_SCATTER_coalesced"
         )
         self.assertEqual(db.collectives[0].pass_check, True)
         # Test case 6: empty coalesced call on rank 0 case.
@@ -556,7 +561,7 @@ class FlightRecorderE2ETest(TestCase):
         )
         db = build_db(details6, args, version)
         self.assertEqual(len(db.collectives), 2)
-        self.assertEqual(db.collectives[1].collective_name, f"{backend}:_reduce_oop")
+        self.assertEqual(db.collectives[1].collective_name, "gloo:_reduce_oop")
         self.assertEqual(db.collectives[1].record_id, 1)
         self.assertEqual(db.collectives[1].pass_check, True)
 
@@ -571,6 +576,8 @@ class FlightRecorderHookShapeTest(TestCase):
     have to analyze with no mismatch, or a real desync ends up buried under
     fabricated ones.
     """
+
+    hw_classification = HardwareClassification.GENERIC
 
     version = "2.8"  # Same as the version in FlightRecorder.hpp
 
