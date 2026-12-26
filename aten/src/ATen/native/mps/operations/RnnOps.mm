@@ -32,20 +32,24 @@ static auto& lib = MetalShaderLibrary::getBundledLibrary();
 
 // MPSGraph rejects views whose storage past the offset exceeds INT32_MAX elements, such as one step of the states,
 // so those batches take the Metal kernels at any reduction size.
-void lstm_mm(Tensor& out, const Tensor& a, const Tensor& b) {
+void rnn_mm(Tensor& out, const Tensor& a, const Tensor& b, bool prefer_metal) {
   const bool batched = a.size(0) > 1;
   const auto too_large = [&] {
     return isTooLargeForMPSGraph(out) || isTooLargeForMPSGraph(a) || isTooLargeForMPSGraph(b);
   };
-  if (batched && (a.size(1) <= kMetalMmMaxReduction || too_large())) {
+  if (batched && ((prefer_metal && a.size(1) <= kMetalMmMaxReduction) || too_large())) {
     metal_mm_out(a, b, out);
   } else {
     at::mm_out(out, a, b);
   }
 }
 
+void lstm_mm(Tensor& out, const Tensor& a, const Tensor& b) {
+  rnn_mm(out, a, b, /*prefer_metal=*/true);
+}
+
 template <typename... Args>
-void lstm_cell(MTLComputePipelineState_t pso, const Tensor& cell, const Args&... args) {
+void rnn_cell(const std::string& name, MTLComputePipelineState_t pso, const Tensor& cell, const Args&... args) {
   if (cell.numel() == 0) {
     return;
   }
@@ -53,7 +57,7 @@ void lstm_cell(MTLComputePipelineState_t pso, const Tensor& cell, const Args&...
   dispatch_sync_with_rethrow(stream->queue(), ^() {
     @autoreleasepool {
       auto encoder = stream->commandEncoder();
-      getMPSProfiler().beginProfileKernel(pso, "lstm_cell", {cell}, stream);
+      getMPSProfiler().beginProfileKernel(pso, name, {cell}, stream);
       [encoder setComputePipelineState:pso];
       mtl_setArgs(encoder, args..., c10::checked_convert<uint32_t>(cell.size(-1), "hidden size"));
       mtl_dispatch2DJob(encoder, pso, cell.size(-1), cell.size(0));
@@ -116,7 +120,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor, Tensor> _lstm_mps(const Tenso
       const auto recurrent_weight = params[param + 1].contiguous().t();
       for (const auto step : c10::irange(seq_len)) {
         lstm_mm(recurrent_gates, h[step], recurrent_weight);
-        lstm_cell(pso, c[step], z[step], recurrent_gates, c[step], c[step + 1], h[step + 1], bias);
+        rnn_cell("lstm_cell", pso, c[step], z[step], recurrent_gates, c[step], c[step + 1], h[step + 1], bias);
       }
       hy[index].copy_(h[seq_len]);
       cy[index].copy_(c[seq_len]);
@@ -185,7 +189,7 @@ std::tuple<Tensor, std::vector<Tensor>, std::vector<Tensor>> lstm_mps_backward(c
       auto dg = at::empty(gates.sizes(), input.options());
       const auto recurrent_weight = params[param + 1].contiguous();
       for (int64_t step = seq_len - 1; step >= 0; --step) {
-        lstm_cell(pso, dc, gates[step], c[step], c[step + 1], dy[step], dh, dc, dg[step]);
+        rnn_cell("lstm_cell", pso, dc, gates[step], c[step], c[step + 1], dy[step], dh, dc, dg[step]);
         lstm_mm(dh, dg[step], recurrent_weight);
       }
       auto dg_flat = dg.view({seq_len * batch, gate_size});
