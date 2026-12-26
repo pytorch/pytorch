@@ -94,6 +94,7 @@ struct ReduceConfig {
   int num_threads;
 
   bool vectorize_input = false;
+  bool vectorize_short_input = false;
   int output_vec_size = 1;
 
   template <typename T>
@@ -409,12 +410,16 @@ struct ReduceOp {
     using arg_vec_t = std::array<arg_t, output_vec_size>;
     arg_vec_t value;
 
-    if (output_idx < config.num_outputs && input_idx < config.num_inputs) {
+    if (config.vectorize_short_input) {
+      CUDA_KERNEL_ASSERT(output_vec_size == 1);
+      const scalar_t* input_slice = (const scalar_t*)((const char*)src + base_offsets1);
+      value[0] = short_vectorized_thread_reduce_impl(input_slice, output_idx < config.num_outputs);
+    } else if (output_idx < config.num_outputs && input_idx < config.num_inputs) {
       const scalar_t* input_slice = (const scalar_t*)((const char*)src + base_offsets1);
       value = thread_reduce<output_vec_size>(input_slice);
     }
 
-    if (config.should_block_x_reduce()) {
+    if (config.should_block_x_reduce() && !config.vectorize_short_input) {
       value = block_x_reduce<output_vec_size>(value, shared_memory);
     }
     if (config.should_block_y_reduce()) {
@@ -475,6 +480,68 @@ struct ReduceOp {
         }
       }
     }
+  }
+
+  C10_DEVICE arg_t short_vectorized_thread_reduce_impl(const scalar_t* data, bool valid_output) const {
+    const int scalar_block_width = blockDim.x * input_vec_size;
+    arg_t value[input_vec_size];
+
+    // Each register represents one lane of the scalar kernel, with the same
+    // per-lane accumulators and identity operands.
+    #pragma unroll
+    for (int j = 0; j < vt0; j++) {
+      const index_t idx = threadIdx.x * input_vec_size + j * scalar_block_width;
+      const bool in_bounds = valid_output && idx < config.num_inputs;
+      using load_t = at::native::memory::aligned_vector<scalar_t, input_vec_size>;
+      load_t loaded;
+      if (in_bounds) {
+        loaded = memory::load_vector<input_vec_size>(data, idx / input_vec_size);
+      }
+      #pragma unroll
+      for (int i = 0; i < input_vec_size; i++) {
+        arg_t lane_value = ident;
+        if (in_bounds) {
+          lane_value = ops.reduce(ident, loaded.val[i], idx + i);
+        }
+        if (j == 0) {
+          value[i] = lane_value;
+        } else {
+          value[i] = ops.combine(value[i], lane_value);
+        }
+      }
+    }
+
+    // Preserve the scalar tree, including the CUDA/ROCm shuffle ordering.
+    #if defined(USE_ROCM)
+    #pragma unroll
+    for (int offset = 1; offset < input_vec_size; offset <<= 1) {
+      #pragma unroll
+      for (int i = 0; i < input_vec_size - offset; i++) {
+        value[i] = ops.combine(value[i], value[i + offset]);
+      }
+    }
+    for (int offset = 1; offset < blockDim.x; offset <<= 1) {
+      #pragma unroll
+      for (int i = 0; i < input_vec_size; i++) {
+        value[i] = ops.combine(value[i], ops.warp_shfl_down(value[i], offset));
+      }
+    }
+    #else
+    for (int offset = blockDim.x >> 1; offset > 0; offset >>= 1) {
+      #pragma unroll
+      for (int i = 0; i < input_vec_size; i++) {
+        value[i] = ops.combine(value[i], ops.warp_shfl_down(value[i], offset));
+      }
+    }
+    #pragma unroll
+    for (int offset = input_vec_size >> 1; offset > 0; offset >>= 1) {
+      #pragma unroll
+      for (int i = 0; i < input_vec_size - offset; i++) {
+        value[i] = ops.combine(value[i], value[i + offset]);
+      }
+    }
+    #endif
+    return value[0];
   }
 
   template <int output_vec_size>
@@ -1180,7 +1247,7 @@ int get_output_vec_size(const TensorIterator &iter) {
 }
 
 template<typename arg_t, typename scalar_t, int vt0, int input_vec_size=vt0, bool short_rows=false>
-ReduceConfig setReduceConfig(const TensorIterator& iter){
+ReduceConfig setReduceConfig(const TensorIterator& iter, bool vectorize_short_rows = true){
   // Start by assuming that each thread handles a single output and all
   // the inputs for that output.
   int64_t num_outputs = iter.num_output_elements();
@@ -1274,6 +1341,21 @@ ReduceConfig setReduceConfig(const TensorIterator& iter){
         }
       }
 #endif
+    } else if (vectorize_short_rows && reduction_on_fastest_striding_dimension &&
+               iter.num_reduce_dims() == 1 && input_vec_size > 1 &&
+               dim0 >= input_vec_size * input_vec_size && dim0 % input_vec_size == 0) {
+      constexpr int align_bytes = alignof(at::native::memory::aligned_vector<scalar_t, input_vec_size>);
+      bool aligned = reinterpret_cast<uintptr_t>(iter.data_ptr(input_index)) % align_bytes == 0;
+      for (int i = iter.num_reduce_dims(); i < iter.ndim(); i++) {
+        aligned &= iter.strides(input_index)[i] % align_bytes == 0;
+      }
+      if (aligned) {
+        config.set_block_dimension<scalar_t>(dim0, dim1);
+        if (dim0 <= vt0 * config.block_width) {
+          config.vectorize_short_input = true;
+          dim0 = config.block_width / input_vec_size;
+        }
+      }
     } else if (!reduction_on_fastest_striding_dimension) {
       // Case 2: "vectorize along output"
       config.output_vec_size = get_output_vec_size<scalar_t>(iter);
@@ -1559,7 +1641,7 @@ inline void jitted_gpu_reduce_kernel(TensorIterator& iter, const std::string& fu
   }
   char* acc_data = acc_buf_ptr->get_acc_slice(out_data);
 
-  ReduceConfig config = setReduceConfig<arg_t, scalar_t, vt0>(iter);
+  ReduceConfig config = setReduceConfig<arg_t, scalar_t, vt0>(iter, false);
 
   at::DataPtr buffer;
   at::DataPtr semaphores;
