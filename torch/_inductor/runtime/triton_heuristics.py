@@ -1364,6 +1364,8 @@ class CachingAutotuner(KernelInterface):
                 continue
             new_config = copy.deepcopy(triton_config)
             new_config.kwargs[largest_rkwarg] = new_rblock
+            if _has_mutated_buffer_args(self.mutated_arg_names) and combo_meta is None:
+                _cap_config_num_warps_to_tile(new_config, warp_size)
 
             if seen_config_hashes is None:
                 seen_config_hashes = OrderedSet(
@@ -1476,6 +1478,10 @@ class CachingAutotuner(KernelInterface):
             largest = max(rblock_names, key=cfg.kwargs.__getitem__)
             cfg = copy.deepcopy(cfg)
             cfg.kwargs[largest] //= 2
+            if _has_mutated_buffer_args(self.mutated_arg_names):
+                _cap_config_num_warps_to_tile(
+                    cfg, self.device_props.warp_size_or_default
+                )
             log.debug("Out of resources; trying %s=%d", largest, cfg.kwargs[largest])
             self._ensure_kernel_loaded()
             try:
@@ -4900,6 +4906,47 @@ def _num_warps(
     return next_power_of_2(min(max(num_warps, min_num_warps), max_num_warps))
 
 
+def _has_mutated_buffer_args(mutated_arg_names: Sequence[str] | None) -> bool:
+    """True when a kernel mutates a non-workspace buffer (in-place or graph
+    input/output). Excludes ZERO_ON_CALL scratchpad workspaces (``ws_ptr*``),
+    which are synchronized explicitly rather than via tile-local in-place
+    read-modify-write."""
+    return bool(mutated_arg_names) and any(
+        not name.startswith("ws_ptr") for name in mutated_arg_names
+    )
+
+
+def _cap_num_warps_to_tile(num_warps: int, tile_numel: int, warp_size: int) -> int:
+    # Cap num_warps so total threads do not exceed the tile size.
+    # Launching more threads than elements replicates the tile across warps,
+    # exposing cross-warp write-after-read races on in-place updates.
+    while num_warps > 1 and num_warps * warp_size > tile_numel:
+        num_warps //= 2
+    return num_warps
+
+
+def _cap_config_num_warps_to_tile(
+    cfg: Config, warp_size: int, *, rnumel: int | None = None
+) -> None:
+    """Cap ``cfg.num_warps`` to ``tile_numel // warp_size`` (minimum 1).
+
+    Only single-kernel ``*BLOCK`` kwargs (``k.endswith("BLOCK")``) are counted,
+    so suffixed combo-kernel kwargs (e.g. ``XBLOCK_0``, ``R0_BLOCK_0``) are
+    intentionally left untouched. When ``rnumel`` is provided, it is multiplied
+    into ``tile_numel`` only if ``cfg.kwargs`` has no reduction ``*BLOCK`` key
+    (persistent reductions).
+    """
+    block_vals = [v for k, v in cfg.kwargs.items() if k.endswith("BLOCK")]
+    if not block_vals:
+        return
+    tile_numel = math.prod(block_vals)
+    if rnumel is not None and not any(
+        prefix_is_reduction(k.lower()) for k in cfg.kwargs if k.endswith("BLOCK")
+    ):
+        tile_numel *= rnumel
+    cfg.num_warps = _cap_num_warps_to_tile(cfg.num_warps, tile_numel, warp_size)
+
+
 def _check_max_grid_x(size_hints, x, num_warps, *, warp_size: int = 32):
     # Check if maxGridSize is exceeded - if so then must scale XBLOCK further
     max_grid_x = 2147483647
@@ -6127,6 +6174,19 @@ def _filter_reduction_configs(
     is_native_matmul = (
         bool(triton_meta.get("native_matmul")) if triton_meta is not None else False
     )
+    if (
+        _has_mutated_buffer_args(filter_meta.get("mutated_arg_names"))
+        and device_props is not None
+    ):
+        warp_size = device_props.warp_size_or_default
+        rnumel = (
+            get_total_reduction_numel(size_hints)
+            if heuristic_type == HeuristicType.PERSISTENT_REDUCTION
+            and size_hints is not None
+            else None
+        )
+        for cfg in configs:
+            _cap_config_num_warps_to_tile(cfg, warp_size, rnumel=rnumel)
     configs = filter_reduction_configs_for_determinism(
         filter_meta,
         configs,
@@ -6197,6 +6257,7 @@ def _apply_reduction_autotune_hook(
         cfgs,
         inductor_meta=merged_meta,
         heuristic_type=heuristic_type,
+        size_hints=size_hints,
         triton_meta=triton_meta,
     )
     if not triton_meta.get("native_matmul"):
@@ -6297,6 +6358,20 @@ def cooperative_reduction(
     # TODO(jansel): add more configs in max_autotune
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
+    if _has_mutated_buffer_args(inductor_meta.get("mutated_arg_names")):
+        warp_size = triton_meta["device"].warp_size_or_default
+        rnumel = (
+            get_total_reduction_numel(size_hints)
+            if inductor_meta.get("persistent_reduction")
+            else None
+        )
+        for cfg in configs:
+            cfg_rnumel = (
+                rnumel // cfg.kwargs["RSPLIT"]
+                if rnumel is not None and "RSPLIT" in cfg.kwargs
+                else rnumel
+            )
+            _cap_config_num_warps_to_tile(cfg, warp_size, rnumel=cfg_rnumel)
     configs = filter_reduction_configs_for_determinism(
         inductor_meta, configs, device_props=triton_meta["device"]
     )
@@ -6414,6 +6489,10 @@ def split_scan(
         inductor_meta=inductor_meta,
         triton_meta=triton_meta,
     )
+    if _has_mutated_buffer_args(inductor_meta.get("mutated_arg_names")):
+        warp_size = triton_meta["device"].warp_size_or_default
+        for cfg in configs:
+            _cap_config_num_warps_to_tile(cfg, warp_size)
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
     configs = filter_reduction_configs_for_determinism(

@@ -3564,18 +3564,78 @@ class BaseSchedulerNode:
 
             return True
 
-        def feeds_indirect_index_in_fused_node(
+        def feeds_indirect_index_or_reduction_in_fused_node(
             input_name: str, output_name: str
         ) -> bool:
+            # Note [In-place reuse with fused reductions]
             # A GPU kernel can run more threads than it has elements, e.g. a
-            # Triton layout with num_warps * warp_size > XBLOCK replicates each
-            # element across warps. Only one replica stores, so the others may
-            # load an in-place buffer after it was overwritten. That is benign
-            # unless the loaded value becomes an address: the late replica then
-            # dereferences the new value. So never inplace a buffer whose values,
-            # or values computed from it in the same kernel, feed indirect indexing.
+            # Triton layout with num_warps * warp_size > tile_numel replicates
+            # each element across warps. Only one replica stores, so the others
+            # may load an in-place buffer after it was overwritten. That is
+            # unsafe when:
+            # 1. The loaded value (or a value computed from it in the same
+            #    kernel) becomes an indirect index: the late replica then
+            #    dereferences the new value.
+            # 2. On GPU (``self.is_gpu()``), the buffer (or a value computed
+            #    from it in the same kernel) feeds a non-ancestor reduction
+            #    (including mix-order ``has_partial_accumulate`` nodes) while
+            #    ``output_name`` is actually stored: the late replica feeds the
+            #    double-updated value into the cross-warp reduction.
+            #
+            # Rule (2) is skipped on CPU (sequential loops, no cross-warp
+            # replication), for upstream reductions already in
+            # ``self.ancestors`` (e.g. LayerNorm/Softmax, where the in-place
+            # store runs after the reduction), and when ``is_output_store_removed``
+            # proves ``output_name`` never emits a store:
+            # - ``can_buffer_be_removed_through_fusion`` holds (kernel-local),
+            # - no fused node reloads ``output_name`` after a
+            #   ``DisableReduction`` following ``self`` (looped multi-pass), and
+            # - no fused reader of ``output_name`` has a fused reduction
+            #   ancestor (dependency rule covering both looped and persistent
+            #   kernels, e.g. residual-add + RMSNorm).
             fused_node = self.scheduler.get_fused_node(self)
             nodes = [n for n in fused_node.get_nodes() if isinstance(n, SchedulerNode)]
+            check_reduction: bool | None = None if self.is_gpu() else False
+
+            def is_reduction_node(node: SchedulerNode) -> bool:
+                return node.is_reduction() or (
+                    node._body is not None and node._body.has_partial_accumulate
+                )
+
+            def is_output_store_removed() -> bool:
+                fused_node_names = OrderedSet(n.get_name() for n in nodes)
+                if not self.scheduler.can_buffer_be_removed_through_fusion(
+                    output_name, fused_node_names
+                ):
+                    return False
+                if isinstance(V.kernel, torch._inductor.codegen.simd.SIMDKernel):
+                    from .codegen.simd_kernel_features import DisableReduction
+
+                    seen_self = False
+                    closed_loop = False
+                    for entry in V.kernel.features.node_schedule:
+                        if entry is self:
+                            seen_self = True
+                        elif seen_self and entry is DisableReduction:
+                            closed_loop = True
+                        elif (
+                            closed_loop
+                            and isinstance(entry, SchedulerNode)
+                            and any(
+                                dep.name == output_name
+                                for dep in entry.read_writes.reads
+                            )
+                        ):
+                            return False
+                reduction_names = OrderedSet(
+                    n.get_name() for n in nodes if is_reduction_node(n)
+                )
+                return not any(
+                    any(dep.name == output_name for dep in node.read_writes.reads)
+                    and node.ancestors & reduction_names
+                    for node in nodes
+                )
+
             tainted = OrderedSet([input_name, output_name])
             changed = True
             while changed:
@@ -3585,6 +3645,16 @@ class BaseSchedulerNode:
                         continue
                     if node._get_indirect_index_source_buffers() & tainted:
                         return True
+                    if (
+                        check_reduction is not False
+                        and node is not self
+                        and is_reduction_node(node)
+                        and node.get_name() not in self.ancestors
+                    ):
+                        if check_reduction is None:
+                            check_reduction = not is_output_store_removed()
+                        if check_reduction:
+                            return True
                     for out_name in node.get_buffer_names():
                         if out_name not in tainted:
                             tainted.add(out_name)
@@ -3665,7 +3735,7 @@ class BaseSchedulerNode:
                         )
                         and can_match_buffer_size(input_buf.node, buf.node)
                         and single_index_in_fused_node(input_buf)
-                        and not feeds_indirect_index_in_fused_node(
+                        and not feeds_indirect_index_or_reduction_in_fused_node(
                             input_buf.get_name(), buf.get_name()
                         )
                     ):

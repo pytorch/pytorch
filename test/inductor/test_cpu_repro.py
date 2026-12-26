@@ -5642,6 +5642,27 @@ class CPUReproTests(TestCase):
         self.assertNotIn("in_out_ptr", code)
         self.assertEqual(out, fn(*inps))
 
+    @config.patch(inplace_buffers=True)
+    def test_cpu_keeps_inplace_reuse_with_reduction(self):
+        # The cross-warp reduction in-place guard is GPU-only (CPU runs
+        # sequential loops without cross-warp replication).
+        def fn(x, w, g, r):
+            mm = x @ w
+            h = mm * g + r
+            ss = (h.float() ** 2).sum(-1)
+            return h, ss
+
+        inps = [
+            torch.randn(64, 16),
+            torch.randn(16, 32),
+            torch.randn(64, 32),
+            torch.randn(64, 32),
+        ]
+        fn_opt = torch.compile(fn, backend="inductor")
+        out, code = run_and_get_cpp_code(fn_opt, *inps)
+        self.assertIn("in_out_ptr", code)
+        self.assertEqual(out, fn(*inps))
+
     def test_eliminate_meaningless_copy(self):
         def fn(x1, x2):
             permute = torch.ops.aten.permute.default(x2, [0, 2, 1, 3])

@@ -5301,6 +5301,399 @@ class TestWarpSizeUnification(TestCase):
         )
         self.assertEqual(cfg64.kwargs["XBLOCK"], 2 * cfg32.kwargs["XBLOCK"])
 
+    def test_reduction_configs_cap_num_warps_to_tile(self):
+        """Ensure reduction configs cap num_warps only for non-workspace mutated args.
+
+        Regression test for https://github.com/pytorch/pytorch/issues/210212.
+        Plain and workspace-only (``ws_ptr``) reduction/split-scan configs remain
+        unchanged; kernels with non-workspace mutated args clamp to
+        ``num_warps * warp_size <= tile_numel`` (min 1) on the final launched tile.
+        """
+        from torch._inductor.runtime.triton_heuristics import _filter_reduction_configs
+
+        cuda_dev = DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=80,
+            cc=80,
+            major=8,
+            max_threads_per_block=1024,
+            warp_size=32,
+        )
+        rocm_dev = DeviceProperties(
+            type="hip",
+            index=0,
+            multi_processor_count=256,
+            cc="gfx950",
+            major=9,
+            max_threads_per_block=1024,
+            warp_size=64,
+        )
+        mutated_meta = {
+            "reduction_hint": ReductionHint.DEFAULT,
+            "mutated_arg_names": ["in_out_ptr0"],
+        }
+        ws_only_meta = {
+            "reduction_hint": ReductionHint.DEFAULT,
+            "mutated_arg_names": ["ws_ptr"],
+        }
+        plain_meta = {"reduction_hint": ReductionHint.DEFAULT}
+
+        # Exact ROCm wave64 case: make_config(64, 4, num_warps=8) has 256
+        # elements; with a mutated buffer wave64 caps to 4 warps (4*64 == 256),
+        # while plain and workspace-only configs remain untouched.
+        rocm_mutated = _filter_reduction_configs(
+            ROCmReductionHeuristic().get_configs(
+                size_hints={"x": 4096, "r0_": 4096},
+                inductor_meta=mutated_meta,
+                triton_meta={"device": rocm_dev},
+            ),
+            inductor_meta=mutated_meta,
+            heuristic_type=HeuristicType.REDUCTION,
+            triton_meta={"device": rocm_dev},
+        )
+        rocm_plain = _filter_reduction_configs(
+            ROCmReductionHeuristic().get_configs(
+                size_hints={"x": 4096, "r0_": 4096},
+                inductor_meta=plain_meta,
+                triton_meta={"device": rocm_dev},
+            ),
+            inductor_meta=plain_meta,
+            heuristic_type=HeuristicType.REDUCTION,
+            triton_meta={"device": rocm_dev},
+        )
+        rocm_ws = _filter_reduction_configs(
+            ROCmReductionHeuristic().get_configs(
+                size_hints={"x": 4096, "r0_": 4096},
+                inductor_meta=ws_only_meta,
+                triton_meta={"device": rocm_dev},
+            ),
+            inductor_meta=ws_only_meta,
+            heuristic_type=HeuristicType.REDUCTION,
+            triton_meta={"device": rocm_dev},
+        )
+        self.assertIn(
+            (64, 4, 4),
+            [
+                (c.kwargs["XBLOCK"], c.kwargs["R0_BLOCK"], c.num_warps)
+                for c in rocm_mutated
+            ],
+        )
+        for unmutated in (rocm_plain, rocm_ws):
+            self.assertIn(
+                (64, 4, 8),
+                [
+                    (c.kwargs["XBLOCK"], c.kwargs["R0_BLOCK"], c.num_warps)
+                    for c in unmutated
+                ],
+            )
+
+        # Every candidate from ReductionHeuristic / ROCmReductionHeuristic
+        # (including shrunk tiles, < warp_size tiles, and tiled y-dim configs)
+        # obeys the cap after _filter_reduction_configs when mutating a buffer.
+        for heuristic, dev, hints in (
+            (ROCmReductionHeuristic(), rocm_dev, {"x": 4096, "r0_": 4096}),
+            (ROCmReductionHeuristic(), rocm_dev, {"x": 16, "r0_": 4}),
+            (ROCmReductionHeuristic(), rocm_dev, {"x": 4, "r0_": 4}),
+            (ReductionHeuristic(), cuda_dev, {"x": 16, "r0_": 4}),
+            (ReductionHeuristic(), cuda_dev, {"x": 4, "r0_": 4}),
+            (ReductionHeuristic(), cuda_dev, {"y": 4, "x": 4, "r0_": 2}),
+        ):
+            cfgs = _filter_reduction_configs(
+                heuristic.get_configs(
+                    size_hints=hints,
+                    inductor_meta=mutated_meta,
+                    triton_meta={"device": dev},
+                ),
+                inductor_meta=mutated_meta,
+                heuristic_type=HeuristicType.REDUCTION,
+                triton_meta={"device": dev},
+            )
+            self.assertTrue(cfgs)
+            for cfg in cfgs:
+                tile_numel = math.prod(
+                    v for k, v in cfg.kwargs.items() if k.endswith("BLOCK")
+                )
+                self.assertGreaterEqual(cfg.num_warps, 1)
+                if cfg.num_warps > 1:
+                    self.assertLessEqual(cfg.num_warps * dev.warp_size, tile_numel)
+
+        # Non-mutated tiled tiny reduction keeps its existing num_warps=2 on wave32.
+        tiled_plain = triton_heuristics.reduction(
+            size_hints={"y": 4, "x": 4, "r0_": 2},
+            reduction_hint=ReductionHint.DEFAULT,
+            inductor_meta=dict(plain_meta),
+            triton_meta={"device": cuda_dev, "signature": {}},
+            return_configs=True,
+        )
+        self.assertTrue(any(c.num_warps == 2 for c in tiled_plain))
+
+        # strict_reduction_rblock caps num_warps via reduction() when mutating a buffer.
+        strict_cfgs = triton_heuristics.reduction(
+            size_hints={"x": 16, "r0_": 4096},
+            reduction_hint=ReductionHint.INNER,
+            inductor_meta={
+                "strict_reduction_rblock": 16,
+                "mutated_arg_names": ["in_out_ptr0"],
+            },
+            triton_meta={"device": cuda_dev, "signature": {}},
+            return_configs=True,
+        )
+        self.assertTrue(strict_cfgs)
+        for cfg in strict_cfgs:
+            tile_numel = cfg.kwargs["XBLOCK"] * cfg.kwargs["R0_BLOCK"]
+            self.assertGreaterEqual(cfg.num_warps, 1)
+            if cfg.num_warps > 1:
+                self.assertLessEqual(cfg.num_warps * cuda_dev.warp_size, tile_numel)
+
+        # Split-scan kernels only allocate a ZERO_ON_CALL ws_ptr workspace and
+        # raise R0_BLOCK to min_split_scan_rblock (256) after get_configs().
+        # Verify workspace-only split-scan configs are untouched, and even with
+        # a mutated buffer the cap runs after the min_split_scan_rblock raise.
+        captured_scan = {}
+
+        def _capture_scan(size_hints, configs, **kwargs):
+            captured_scan["configs"] = configs
+            return configs
+
+        with patch.object(triton_heuristics, "cached_autotune", _capture_scan):
+            ws_scan = triton_heuristics.split_scan(
+                size_hints={"x": 1, "r0_": 4096},
+                reduction_hint=ReductionHint.DEFAULT,
+                inductor_meta={"mutated_arg_names": ["ws_ptr"]},
+                triton_meta={"device": cuda_dev, "signature": {}},
+            )
+            plain_scan = triton_heuristics.split_scan(
+                size_hints={"x": 1, "r0_": 4096},
+                reduction_hint=ReductionHint.DEFAULT,
+                inductor_meta={},
+                triton_meta={"device": cuda_dev, "signature": {}},
+            )
+            self.assertEqual(
+                [
+                    (c.kwargs["XBLOCK"], c.kwargs["R0_BLOCK"], c.num_warps)
+                    for c in ws_scan
+                ],
+                [
+                    (c.kwargs["XBLOCK"], c.kwargs["R0_BLOCK"], c.num_warps)
+                    for c in plain_scan
+                ],
+            )
+            self.assertIn(8, [c.num_warps for c in ws_scan])
+
+            # With an actual mutated buffer alongside ws_ptr, R0_BLOCK=256 on
+            # warp32 still allows num_warps=8 (8*32 == 256), whereas a smaller
+            # min_split_scan_rblock=64 caps num_warps to 2 (2*32 == 64).
+            mut_scan_256 = triton_heuristics.split_scan(
+                size_hints={"x": 1, "r0_": 4096},
+                reduction_hint=ReductionHint.DEFAULT,
+                inductor_meta={"mutated_arg_names": ["in_out_ptr0", "ws_ptr"]},
+                triton_meta={"device": cuda_dev, "signature": {}},
+            )
+            self.assertIn(8, [c.num_warps for c in mut_scan_256])
+
+            mut_scan_64 = triton_heuristics.split_scan(
+                size_hints={"x": 1, "r0_": 4096},
+                reduction_hint=ReductionHint.DEFAULT,
+                inductor_meta={
+                    "min_split_scan_rblock": 64,
+                    "mutated_arg_names": ["in_out_ptr0", "ws_ptr"],
+                },
+                triton_meta={"device": cuda_dev, "signature": {}},
+            )
+            for cfg in mut_scan_64:
+                tile_numel = cfg.kwargs["XBLOCK"] * cfg.kwargs["R0_BLOCK"]
+                if cfg.num_warps > 1:
+                    self.assertLessEqual(cfg.num_warps * cuda_dev.warp_size, tile_numel)
+
+    def test_persistent_and_post_hoc_reduction_configs_cap_num_warps(self):
+        """Cap num_warps on mutated persistent, cooperative, RSPLIT_SIZE, and dynamic RBLOCK configs."""
+        from torch._inductor.runtime.coordinate_descent_tuner import CoordescTuner
+        from torch._inductor.runtime.triton_heuristics import _filter_reduction_configs
+
+        cuda_dev = DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=80,
+            cc=80,
+            major=8,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=2048,
+            max_threads_per_block=1024,
+            warp_size=32,
+        )
+        rocm_dev = DeviceProperties(
+            type="hip",
+            index=0,
+            multi_processor_count=256,
+            cc="gfx950",
+            major=9,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=2048,
+            max_threads_per_block=1024,
+            warp_size=64,
+        )
+
+        # Persistent reductions with tiny r0_ cap num_warps when mutating a
+        # buffer, and stay unchanged for plain or workspace-only configs.
+        for heuristic, dev in (
+            (ReductionHeuristic(), cuda_dev),
+            (ROCmReductionHeuristic(), rocm_dev),
+        ):
+            for r0 in (1, 4, 8):
+                meta = {"mutated_arg_names": ["in_out_ptr0"]}
+                cfgs = _filter_reduction_configs(
+                    heuristic.get_persistent_configs(
+                        size_hints={"x": 4096, "r0_": r0},
+                        reduction_hint=ReductionHint.DEFAULT,
+                        inductor_meta=meta,
+                        triton_meta={"device": dev},
+                    ),
+                    inductor_meta=meta,
+                    heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+                    size_hints={"x": 4096, "r0_": r0},
+                    triton_meta={"device": dev},
+                )
+                self.assertTrue(cfgs)
+                for cfg in cfgs:
+                    tile_numel = cfg.kwargs["XBLOCK"] * r0
+                    self.assertGreaterEqual(cfg.num_warps, 1)
+                    if cfg.num_warps > 1:
+                        self.assertLessEqual(cfg.num_warps * dev.warp_size, tile_numel)
+
+        for meta in ({}, {"mutated_arg_names": ["ws_ptr"]}):
+            plain_persistent = triton_heuristics.persistent_reduction(
+                size_hints={"x": 4096, "r0_": 8},
+                reduction_hint=ReductionHint.DEFAULT,
+                inductor_meta=dict(meta),
+                triton_meta={"device": cuda_dev, "signature": {}},
+                return_configs=True,
+            )
+            self.assertIn(
+                (1, 2), [(c.kwargs["XBLOCK"], c.num_warps) for c in plain_persistent]
+            )
+
+        # _filter_reduction_configs(..., apply_rsplit=True) caps max_autotune /
+        # row-group warps for mutated kernels and leaves plain kernels untouched.
+        with patch(
+            "torch._inductor.heuristics.registry.get_codegen_heuristic",
+            return_value=ROCmReductionHeuristic(),
+        ):
+            rsplit_rocm = _filter_reduction_configs(
+                [triton.Config({"XBLOCK": 1}, num_warps=4)],
+                size_hints={"x": 1024, "r0_": 16},
+                inductor_meta={
+                    "RSPLIT_SIZE": 16,
+                    "max_autotune": True,
+                    "mutated_arg_names": ["in_out_ptr0"],
+                },
+                heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+                apply_rsplit=True,
+                triton_meta={"device": rocm_dev},
+            )
+            self.assertTrue(rsplit_rocm)
+            for cfg in rsplit_rocm:
+                self.assertEqual(cfg.kwargs["XBLOCK"], 4)
+                self.assertEqual(cfg.num_warps, 1)
+
+            rsplit_rocm_plain = _filter_reduction_configs(
+                [triton.Config({"XBLOCK": 1}, num_warps=4)],
+                size_hints={"x": 1024, "r0_": 16},
+                inductor_meta={"RSPLIT_SIZE": 16, "max_autotune": True},
+                heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+                apply_rsplit=True,
+                triton_meta={"device": rocm_dev},
+            )
+            self.assertIn(2, [c.num_warps for c in rsplit_rocm_plain])
+
+        # cooperative_reduction caps persistent configs using rnumel // RSPLIT
+        # only when a non-workspace buffer is mutated (ws_ptr alone is untouched).
+        with patch.object(
+            triton_heuristics,
+            "cached_autotune",
+            lambda size_hints, configs, **kwargs: configs,
+        ):
+            coop_ws = triton_heuristics.cooperative_reduction(
+                size_hints={"x": 1, "r0_": 128},
+                reduction_hint=ReductionHint.DEFAULT,
+                inductor_meta={
+                    "persistent_reduction": True,
+                    "mutated_arg_names": ["ws_ptr"],
+                },
+                triton_meta={"device": cuda_dev, "signature": {}},
+                filename="test",
+            )
+            coop_mut = triton_heuristics.cooperative_reduction(
+                size_hints={"x": 1, "r0_": 128},
+                reduction_hint=ReductionHint.DEFAULT,
+                inductor_meta={
+                    "persistent_reduction": True,
+                    "mutated_arg_names": ["in_out_ptr0", "ws_ptr"],
+                },
+                triton_meta={"device": cuda_dev, "signature": {}},
+                filename="test",
+            )
+            self.assertTrue(coop_ws)
+            self.assertTrue(coop_mut)
+            self.assertTrue(any(c.num_warps > 1 for c in coop_ws))
+            for cfg in coop_mut:
+                tile_numel = cfg.kwargs["XBLOCK"] * (128 // cfg.kwargs["RSPLIT"])
+                if cfg.num_warps > 1:
+                    self.assertLessEqual(cfg.num_warps * cuda_dev.warp_size, tile_numel)
+
+        # _iter_rblock_scale_candidates caps num_warps for non-workspace mutated kernels only.
+        for dev, r0_init in ((cuda_dev, 128), (rocm_dev, 256)):
+            for mutated_args, expected_warps in (
+                (["in_out_ptr0"], 2),
+                (["ws_ptr"], 4),
+                ([], 4),
+            ):
+                autotuner = object.__new__(CachingAutotuner)
+                autotuner.device_props = dev
+                autotuner.size_hints = {"x": 65536, "r0_": r0_init}
+                autotuner.inductor_meta = {}
+                autotuner.mutated_arg_names = mutated_args
+                autotuner._ensure_kernel_loaded = lambda: None
+                autotuner.compile_results = [
+                    types.SimpleNamespace(
+                        config=triton.Config(
+                            {"XBLOCK": 1, "R0_BLOCK": r0_init}, num_warps=4
+                        ),
+                        kernel=types.SimpleNamespace(n_regs=128),
+                    )
+                ]
+                scaled = list(autotuner._iter_rblock_scale_candidates())
+                self.assertEqual(len(scaled), 1)
+                self.assertEqual(scaled[0].kwargs["R0_BLOCK"], r0_init // 2)
+                self.assertEqual(scaled[0].num_warps, expected_warps)
+
+        # compile_with_smaller_rblock caps num_warps for non-workspace mutated
+        # single kernels and skips workspace-only / plain / suffixed combo kwargs.
+        for mutated_args, cfg_kwargs, expected_warps in (
+            (["in_out_ptr0"], {"XBLOCK": 1, "R0_BLOCK": 128}, 2),
+            (["ws_ptr"], {"XBLOCK": 1, "R0_BLOCK": 128}, 4),
+            ([], {"XBLOCK": 1, "R0_BLOCK": 128}, 4),
+            (["in_out_ptr0"], {"XBLOCK_0": 1, "R0_BLOCK_0": 128}, 4),
+        ):
+            fallback = object.__new__(CachingAutotuner)
+            fallback.heuristic_type = HeuristicType.REDUCTION
+            fallback.deterministic_mode = False
+            fallback.inductor_meta = {}
+            fallback.mutated_arg_names = mutated_args
+            fallback.device_props = cuda_dev
+            fallback.coordesc_tuner = CoordescTuner(inductor_meta={})
+            fallback.fn = types.SimpleNamespace(fn=object())
+            fallback.compile_results = []
+            fallback._ensure_kernel_loaded = lambda: None
+            fallback._precompile_config = lambda cfg: types.SimpleNamespace(
+                config=cfg, make_launcher=lambda: cfg
+            )
+            launcher = fallback.compile_with_smaller_rblock(
+                triton.Config(cfg_kwargs, num_warps=4)
+            )
+            self.assertIsNotNone(launcher)
+            self.assertEqual(launcher.num_warps, expected_warps)
+
 
 @instantiate_parametrized_tests
 class TestCompileWithSmallerRblock(TestCase):
@@ -5346,6 +5739,7 @@ class TestCompileWithSmallerRblock(TestCase):
         autotuner = object.__new__(CachingAutotuner)
         autotuner.heuristic_type = heuristic_type
         autotuner.inductor_meta = inductor_meta
+        autotuner.mutated_arg_names = inductor_meta.get("mutated_arg_names", [])
         autotuner.deterministic_mode = inductor_meta.get("deterministic", False)
         autotuner.coordesc_tuner = CoordescTuner(inductor_meta=inductor_meta)
         autotuner.fn = types.SimpleNamespace(fn=object())
