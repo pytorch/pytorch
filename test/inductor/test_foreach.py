@@ -850,6 +850,21 @@ class ForeachTests(TestCase):
 
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 2)
 
+    @unittest.skipIf(not HAS_CPU, "requires CPU compiler")
+    def test_foreach_clone_memory_format(self):
+        def fn(a0, a1):
+            return torch._foreach_clone(
+                [a0, a1], memory_format=torch.contiguous_format
+            )
+
+        self.check_model_cpu(
+            fn,
+            (
+                torch.rand(10, 10),
+                torch.rand(20, 20),
+            ),
+        )
+
     @unittest.skipIf(IS_FBCODE, "cpp compile not supported in fbcode")
     def test_foreach_map_kwargs(self):
         def fn(xs, ys):
