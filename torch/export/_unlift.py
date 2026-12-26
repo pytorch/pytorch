@@ -325,6 +325,7 @@ def _insert_copy_for_mutations(
 
     user_output_nodes = []
     return_nodes_to_copy = {}
+    mutations: list[tuple[torch.fx.Node, torch.fx.Node]] = []
     for return_node, mutated_node_name in zip(outputs, mutated_outputs):
         if mutated_node_name is None:
             user_output_nodes.append(return_node)
@@ -338,10 +339,55 @@ def _insert_copy_for_mutations(
             raise RuntimeError(
                 f"Could not find {mutated_node_name} in either buffer or input nodes"
             )
+        mutations.append((mutated_node, return_node))
 
+    # A mutated buffer can be the source of another buffer's new value, e.g.
+    # ``self.older.copy_(self.newer)`` followed by ``self.newer.copy_(x)``.
+    # The copy_ nodes are inserted in signature order, so if ``newer`` is
+    # written before ``older`` reads it, ``older`` would receive the new value
+    # of ``newer``. Snapshot every new value that reads (directly or through a
+    # view) a buffer or input that is overwritten by some mutation, before any
+    # copy_ runs. See https://github.com/pytorch/pytorch/issues/209924.
+    mutated_targets = {mutated_node for mutated_node, _ in mutations}
+
+    def _is_aliasing_op(target: object) -> bool:
+        # View ops such as aten.t and aten.view return a tensor that shares
+        # storage with their input, so a later copy_ into that input is visible
+        # through the view. Aliasing ops annotate their returned tensors with an
+        # alias set, e.g. "Tensor(a)".
+        if not isinstance(target, torch._ops.OpOverload):
+            return False
+        schema = str(target._schema)
+        returns = schema.split("->", 1)[1] if "->" in schema else ""
+        return "Tensor(" in returns
+
+    def _reads_mutated_target(node: torch.fx.Node) -> bool:
+        if node in mutated_targets:
+            return True
+        if node.op == "call_function" and _is_aliasing_op(node.target):
+            return any(
+                isinstance(arg, torch.fx.Node) and _reads_mutated_target(arg)
+                for arg in node.args
+            )
+        return False
+
+    snapshots: dict[torch.fx.Node, torch.fx.Node] = {}
+    with gm.graph.inserting_before(output_node):
+        for _, return_node in mutations:
+            if (
+                isinstance(return_node, torch.fx.Node)
+                and return_node not in snapshots
+                and _reads_mutated_target(return_node)
+            ):
+                snapshots[return_node] = gm.graph.call_function(
+                    torch.ops.aten.clone.default, (return_node,)
+                )
+
+    for mutated_node, return_node in mutations:
+        src = snapshots.get(return_node, return_node)
         with gm.graph.inserting_before(output_node):
             copy_node = gm.graph.call_function(
-                torch.ops.aten.copy_.default, (mutated_node, return_node)
+                torch.ops.aten.copy_.default, (mutated_node, src)
             )
             return_nodes_to_copy[return_node] = copy_node
 
