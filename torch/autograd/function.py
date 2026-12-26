@@ -5,7 +5,7 @@ import itertools
 import warnings
 from collections import OrderedDict
 from collections.abc import Callable
-from typing import Any, Concatenate, TypeVar
+from typing import Any, Concatenate, overload, TypeVar
 from typing_extensions import deprecated, ParamSpec
 
 import torch
@@ -34,8 +34,25 @@ _R = TypeVar("_R")
 _P = ParamSpec("_P")
 
 
+class _NeedsGrad:
+    # Keep the default out of the instance dictionary. A Function can still
+    # assign its own ctx.needs_grad, which takes precedence over this descriptor.
+    @overload
+    def __get__(self, ctx: None, owner: type) -> "_NeedsGrad": ...
+
+    @overload
+    def __get__(self, ctx: "FunctionCtx", owner: type | None = None) -> bool: ...
+
+    def __get__(self, ctx, owner=None):
+        if ctx is None:
+            return self
+        return ctx._autograd_function_needs_grad
+
+
 # Formerly known as: _ContextMethodMixin
 class FunctionCtx:
+    _autograd_function_needs_grad: bool
+    needs_grad = _NeedsGrad()
     _input_grad_buffers: tuple[torch.Tensor | None, ...]
     output_grad_dtypes: "tuple[torch.dtype | None, ...] | None"
 
@@ -526,6 +543,11 @@ class _SingleLevelFunction(
           ``output`` is the output of the forward, ``inputs`` are a Tuple of inputs
           to the forward.
         - See :ref:`extending-autograd` for more details
+
+        In either form, ``ctx.needs_grad`` is true when reverse-mode gradient
+        recording was enabled at the call to ``apply`` and at least one tensor
+        input required a gradient. Use it to skip work needed only by
+        ``backward``. Forward-mode AD can still be active when it is false.
 
         The context can be used to store arbitrary data that can be then
         retrieved during the backward pass. Tensors should not be stored

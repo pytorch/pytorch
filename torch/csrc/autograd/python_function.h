@@ -105,6 +105,9 @@ struct THPFunction {
   // Default is true.
   bool materialize_grads;
 
+  // Whether apply() is recording reverse-mode gradients for this invocation.
+  bool needs_grad;
+
   // boolean indicating whether the function is a "pure view", meaning that
   // replaying the view is enough to get a correct backward.
   bool pure_view;

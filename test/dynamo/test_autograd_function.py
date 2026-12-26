@@ -2015,6 +2015,28 @@ class GraphModule(torch.nn.Module):
         foo(torch.randn(2, requires_grad=True))
         self.assertEqual(cnts.frame_count, 1)
 
+    def test_custom_function_needs_grad(self):
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x * 2 if ctx.needs_grad else x + 1
+
+            @staticmethod
+            def backward(ctx, grad):
+                return grad * 2
+
+        @torch.compile(backend="aot_eager", fullgraph=True)
+        def fn(x):
+            return Fn.apply(x)
+
+        x = torch.tensor(3.0, requires_grad=True)
+        out = fn(x)
+        self.assertEqual(out, x * 2)
+        self.assertEqual(torch.autograd.grad(out, x)[0], torch.tensor(2.0))
+        with torch.no_grad():
+            self.assertEqual(fn(x), x + 1)
+        self.assertEqual(fn(x.detach()), x.detach() + 1)
+
     def test_needs_input_grad(self):
         cnt = torch._dynamo.testing.CompileCounter()
 
