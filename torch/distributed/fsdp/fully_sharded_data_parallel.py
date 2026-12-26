@@ -1080,6 +1080,30 @@ class FullyShardedDataParallel(nn.Module, _FSDPState):
                     )
                 m._sync_gradients = old_flag
 
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        """Zero the gradients of all parameters.
+
+        In addition to ``nn.Module.zero_grad``, this also clears the saved
+        sharded gradient (``_saved_grad_shard``) on each flat parameter.
+        Otherwise, a gradient saved by a previous ``no_sync()`` backward
+        would survive ``zero_grad()`` and be accumulated into by the next
+        synchronized backward.
+        """
+        super().zero_grad(set_to_none=set_to_none)
+        for module in self.modules():
+            if not isinstance(module, FullyShardedDataParallel):
+                continue
+            handle = getattr(module, "_handle", None)
+            if handle is None:
+                continue
+            # Do not clear inside `summon_full_params`: there,
+            # `_saved_grad_shard` holds the sharded gradient parked by
+            # `unshard_grad` for `reshard_grad` on context exit.
+            if handle._training_state == HandleTrainingState.SUMMON_FULL_PARAMS:
+                continue
+            if hasattr(handle.flat_param, "_saved_grad_shard"):
+                delattr(handle.flat_param, "_saved_grad_shard")
+
     @torch.no_grad()
     def clip_grad_norm_(
         self, max_norm: float | int, norm_type: float | int = 2.0
