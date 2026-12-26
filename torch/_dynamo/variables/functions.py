@@ -137,7 +137,7 @@ if TYPE_CHECKING:
     )
 
     from .descriptors import MethodDescriptorVariable
-    from .lists import BaseListVariable, ListVariable
+    from .lists import BaseListVariable, ListVariable, TupleVariable
     from .tensor import TensorVariable
 
 
@@ -4525,10 +4525,12 @@ class DynamoTritonHOPifier(TritonHOPifier):
     def get_value(self, val: VariableTracker) -> Any:
         return val.value  # type: ignore[attr-defined]
 
-    def check_grid(self, grid: "BaseListVariable") -> tuple[torch.fx.proxy.Proxy, ...]:
-        from .lists import BaseListVariable
+    def check_grid(
+        self, grid: "BaseListVariable | TupleVariable"
+    ) -> tuple[torch.fx.proxy.Proxy, ...]:
+        from .lists import BaseListVariable, TupleVariable
 
-        if isinstance(grid, BaseListVariable):
+        if isinstance(grid, (BaseListVariable, TupleVariable)):
             return grid.as_proxy()
         else:
             unimplemented(

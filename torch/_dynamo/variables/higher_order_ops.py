@@ -5455,8 +5455,8 @@ class AutogradFunctionApplyVariable(VariableTracker):
         non_differentiable_idx = []
         if ctx.non_differentiable is not None:
             non_differentiable_set = set(ctx.non_differentiable)
-            if not isinstance(fwd_out, variables.BaseListVariable):
-                raise AssertionError("Expected fwd_out to be a BaseListVariable")
+            if not isinstance(fwd_out, (variables.BaseListVariable, TupleVariable)):
+                raise AssertionError("Expected fwd_out to be a list or tuple variable")
             for i, x in enumerate(fwd_out.items):
                 if x.is_tensor() and x.as_proxy() in non_differentiable_set:
                     non_differentiable_idx.append(i)
@@ -5473,8 +5473,10 @@ class AutogradFunctionApplyVariable(VariableTracker):
                     dirty_idx.append(0)
                     matched_dirty_tensor_set.add(fwd_out_proxy)
             else:
-                if not isinstance(fwd_out, variables.BaseListVariable):
-                    raise AssertionError("Expected fwd_out to be a BaseListVariable")
+                if not isinstance(fwd_out, (variables.BaseListVariable, TupleVariable)):
+                    raise AssertionError(
+                        "Expected fwd_out to be a list or tuple variable"
+                    )
                 for i, x in enumerate(fwd_out.items):
                     if x.is_tensor():
                         x_proxy = x.as_proxy()
@@ -5593,7 +5595,7 @@ class AutogradFunctionApplyVariable(VariableTracker):
             raise AssertionError("Expected ctx.output_grad_dtypes to be set")
         fwd_out_vts = (
             fwd_out.items
-            if isinstance(fwd_out, variables.BaseListVariable)
+            if isinstance(fwd_out, (variables.BaseListVariable, TupleVariable))
             else [fwd_out]
         )
         fwd_vt_to_grad_dtype = {
@@ -5733,8 +5735,8 @@ class AutogradFunctionApplyVariable(VariableTracker):
         if fwd_out.is_tensor():
             bwd_args.append(fwd_out)
         else:
-            if not isinstance(fwd_out, variables.BaseListVariable):
-                raise AssertionError("Expected fwd_out to be a BaseListVariable")
+            if not isinstance(fwd_out, (variables.BaseListVariable, TupleVariable)):
+                raise AssertionError("Expected fwd_out to be a list or tuple variable")
             for i in fwd_out.items:
                 if i.is_tensor():
                     bwd_args.append(i)
@@ -5996,7 +5998,7 @@ class AutogradFunctionApplyVariable(VariableTracker):
         # Find the mapping between orig_fwd_args and bwd_out
         # pyrefly: ignore [implicit-any]
         outer_fwd_proxy_to_bwd_node = {}
-        if isinstance(bwd_out, variables.BaseListVariable):
+        if isinstance(bwd_out, (variables.BaseListVariable, TupleVariable)):
             bwd_outs = bwd_out.items
             for idx, fwd_arg in enumerate(orig_fwd_args):
                 # We care about tensor args. For non-tensor args, the bwd output returns None.
@@ -6156,7 +6158,7 @@ class AutogradFunctionApplyVariable(VariableTracker):
         # pyrefly: ignore [implicit-any]
         fwd_vt_to_bwd_node = {}
         bwd_idx = 0
-        if isinstance(fwd_out, variables.BaseListVariable):
+        if isinstance(fwd_out, (variables.BaseListVariable, TupleVariable)):
             for fwd_vt in fwd_out.items:
                 if fwd_vt.is_tensor():
                     fwd_vt_to_bwd_node[fwd_vt] = bwd_input_nodes[bwd_idx]

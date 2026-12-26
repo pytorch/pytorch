@@ -25,7 +25,12 @@ import torch._dynamo.test_case
 import torch._dynamo.testing
 from torch._dynamo.variables.base import VariableTracker
 from torch._dynamo.variables.constant import BytesConstantVariable, StrConstantVariable
-from torch._dynamo.variables.lists import BaseListVariable, DequeVariable, RangeVariable
+from torch._dynamo.variables.lists import (
+    BaseListVariable,
+    DequeVariable,
+    RangeVariable,
+    TupleVariable,
+)
 from torch._library.opaque_object import (
     CustomClassBase,
     MemberType,
@@ -118,7 +123,7 @@ class GetItemTests(torch._dynamo.test_case.TestCase):
         x = torch.randn(4)
         self.assertEqual(fn(x), self._compile(fn, x))
 
-    # --- BaseListVariable (TupleVariable) ---
+    # --- TupleVariable ---
 
     def test_tuple_int_index(self):
         def fn(x):
@@ -1339,6 +1344,7 @@ class GetItemTests(torch._dynamo.test_case.TestCase):
         base = VariableTracker.sq_item_impl
         for cls in (
             BaseListVariable,
+            TupleVariable,
             RangeVariable,
             StrConstantVariable,
             BytesConstantVariable,
