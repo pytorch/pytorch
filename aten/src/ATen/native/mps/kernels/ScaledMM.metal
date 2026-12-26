@@ -230,6 +230,7 @@ inline float4 scaled_mm_decode_scaled(uint bytes) {
 struct nvfp4_format {
   // e2m1 times an e4m3 scale has at most 5 significant bits, so half is exact
   using stage_t = half;
+  static constexpr constant bool block_scales = true;
   static constexpr constant uint block = scaled_mm_nvfp4_block;
   static constexpr constant uint values_per_byte = 2;
   static float element(device const uchar* data, uint k) {
@@ -277,6 +278,7 @@ struct mxfp8_format {
   // exponent range and the e4m3 mantissa fits, so it only loses products below
   // its subnormals
   using stage_t = bfloat;
+  static constexpr constant bool block_scales = true;
   static constexpr constant uint block = scaled_mm_mx_block;
   static constexpr constant uint values_per_byte = 1;
   static float element(device const uchar* data, uint k) {
@@ -811,9 +813,11 @@ struct ScaledMMBlockwiseRowLoader {
         raw[i] = reinterpret_cast<device const uint4*>(src)[i];
       }
     }
+    if IF_CONSTEXPR (F::block_scales) {
 #pragma unroll
-    for (uint i = 0; i < step / F::block; ++i) {
-      s[i] = scales[k / F::block + i];
+      for (uint i = 0; i < step / F::block; ++i) {
+        s[i] = scales[k / F::block + i];
+      }
     }
   }
 
@@ -847,7 +851,8 @@ struct ScaledMMBlockwiseRowLoader {
     for (uint i = 0; i < step; ++i) {
       const uint kk = k + i;
       dst[i] = kk < k_size
-          ? S(F::element(data, kk) * F::scale(scales[kk / F::block]))
+          ? S(F::element(data, kk) *
+              F::scale(F::block_scales ? scales[kk / F::block] : uchar(0)))
           : S(0);
     }
   }
@@ -938,6 +943,75 @@ kernel void scaled_mm_blockwise_mpp(
 REGISTER_SCALED_MM_BLOCKWISE_MPP_WITH_OUT_T(float);
 REGISTER_SCALED_MM_BLOCKWISE_MPP_WITH_OUT_T(half);
 REGISTER_SCALED_MM_BLOCKWISE_MPP_WITH_OUT_T(bfloat);
+
+// TensorWise and RowWise fp8 as a format of the row loader. There are no block
+// scales: the store applies the tensor or row scales. e4m3 values are exact in
+// half.
+struct fp8_format {
+  using stage_t = half;
+  static constexpr constant bool block_scales = false;
+  static constexpr constant uint block = mxfp8_format::block;
+  static constexpr constant uint values_per_byte = 1;
+  static constexpr constant uint chunk_bytes = mxfp8_format::chunk_bytes;
+  static float element(device const uchar* data, uint k) {
+    return mxfp8_format::element(data, k);
+  }
+  static void decode_chunk(thread const uint4* raw, thread float* v) {
+    mxfp8_format::decode_chunk(raw, v);
+  }
+  static float scale(uchar) {
+    return 1.0f;
+  }
+  static float scaled(float value, uchar) {
+    return value * scaled_mm_decode_scale;
+  }
+};
+
+// scaled_mm_mpp for K-contiguous operands: the 64x64 tiles and per-row vector
+// loads of scaled_mm_blockwise_mpp instead of per-value loads into 32x32 tiles
+template <typename T>
+[[max_total_threads_per_threadgroup(scaled_mm_threads)]]
+kernel void scaled_mm_mpp_rows(
+    device const uchar* a [[buffer(0)]],
+    device const uchar* b [[buffer(1)]],
+    device T* out [[buffer(2)]],
+    device const float* scale_a [[buffer(3)]],
+    device const float* scale_b [[buffer(4)]],
+    device const uchar* bias [[buffer(5)]],
+    constant ScaledMMParams<>& params [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  constexpr auto tile = scaled_mm_blockwise_tile;
+  threadgroup half a_tile[tile * scaled_mm_blockwise_mpp_pitch<half>];
+  threadgroup half b_tile[tile * scaled_mm_blockwise_mpp_pitch<half>];
+  const ScaledMMParams<> p = params;
+  const ScaledMMBlockwiseArgs<T> args{
+      a,
+      b,
+      nullptr,
+      nullptr,
+      {nullptr, nullptr, out, scale_a, scale_b, bias, {}, {}}};
+  scaled_mm_blockwise_mpp_tile_run<fp8_format>(
+      args, p, group.y * tile, group.x * tile, tid, a_tile, b_tile);
+}
+
+#define REGISTER_SCALED_MM_MPP_ROWS_WITH_OUT_T(T)              \
+  template [[host_name("scaled_mm_mpp_rows_" #T)]] kernel void \
+  scaled_mm_mpp_rows<T>(                                       \
+      device const uchar*,                                     \
+      device const uchar*,                                     \
+      device T*,                                               \
+      device const float*,                                     \
+      device const float*,                                     \
+      device const uchar*,                                     \
+      constant ScaledMMParams<>&,                              \
+      uint2,                                                   \
+      uint);
+
+REGISTER_SCALED_MM_MPP_ROWS_WITH_OUT_T(float);
+REGISTER_SCALED_MM_MPP_ROWS_WITH_OUT_T(half);
+REGISTER_SCALED_MM_MPP_ROWS_WITH_OUT_T(bfloat);
+REGISTER_SCALED_MM_MPP_ROWS_WITH_OUT_T(float8_e4m3fn);
 
 #if __METAL_VERSION__ >= 410
 

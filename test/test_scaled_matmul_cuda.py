@@ -3774,6 +3774,37 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         expected = x[:, :1].float() * values.float() * 16
         self.assertEqual(out.cpu(), expected, atol=0, rtol=0, equal_nan=True)
 
+    @xfailIfNoFP8
+    @parametrize("mnk", [(5, 48, 1040), (65, 80, 2064), (130, 336, 992)], name_fn=lambda mnk: "_".join(map(str, mnk)))
+    @parametrize("rowwise", [False, True])
+    @parametrize("padded", [False, True])
+    def test_scaled_mm_k_contiguous(self, device, mnk, rowwise, padded):
+        # More than a few rows of K-contiguous operands; on MPS these are staged a row per thread in
+        # steps of 64 along K, so the shapes leave partial tiles and a partial last step
+        m, n, k = mnk
+        pad = 32 if padded else 0
+        x = torch.randn(m, k + pad, device=device).to(e4m3_type)[:, :k]
+        y = torch.randn(n, k + pad, device=device).to(e4m3_type)[:, :k].t()
+        x_scale = torch.rand(m, 1, device=device) + 1 if rowwise else torch.tensor(2.0, device=device)
+        y_scale = torch.rand(1, n, device=device) + 1 if rowwise else torch.tensor(4.0, device=device)
+        bias = torch.randn(n, device=device, dtype=torch.bfloat16)
+        out = scaled_mm_wrap(x, y, x_scale.reciprocal(), y_scale.reciprocal(), out_dtype=torch.bfloat16, bias=bias)
+        out_emulated = mm_float8_emulated(x, x_scale, y, y_scale, torch.bfloat16, bias)
+        atol = 3e-3 if "cuda" in device and not torch.version.hip else k * torch.finfo(torch.float32).eps
+        self.assertEqual(out, out_emulated, atol=atol, rtol=torch.finfo(torch.bfloat16).eps)
+
+    @xfailIfNoFP8
+    def test_scaled_mm_k_contiguous_fp8_values(self, device):
+        # Every e4m3 code through both the 64-value step and the partial last step
+        k = 80
+        values = torch.arange(256, dtype=torch.uint8).view(e4m3_type)
+        x = torch.tensor([-1, 1, 2**-9, float("nan"), 0.5, 2, -2**-9, 448], dtype=e4m3_type).view(8, 1).repeat(1, k)
+        y = values[:, None].repeat(1, k).t()
+        scale = torch.ones((), device=device)
+        out = scaled_mm_wrap(x.to(device), y.to(device), scale, scale, out_dtype=torch.float32)
+        expected = x[:, :1].float() * values.float() * k
+        self.assertEqual(out.cpu(), expected, atol=0, rtol=0, equal_nan=True)
+
 
 
 class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
