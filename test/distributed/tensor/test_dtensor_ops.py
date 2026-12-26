@@ -803,7 +803,6 @@ ops_unbacked_dtensor_dde = {
     xfail("as_strided"),
     xfail("as_strided", "partial_views"),
     xfail("as_strided_copy"),
-    xfail("baddbmm"),
     xfail("block_diag"),
     xfail("bucketize"),
     skip("broadcast_to"),
