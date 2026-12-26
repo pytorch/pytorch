@@ -2086,6 +2086,104 @@ class TestSchedulePlan(TestCase):
             },
         )
 
+    @parametrize("overlap", [False, True])
+    @parametrize("backward_type", [B, I])
+    def test_backward_send_waits_for_peer_consumption(self, overlap, backward_type):
+        # Rank 0 sends microbatch 2 only after consuming the gradient for 0.
+        forward = _Action(1, F, 2)
+        backward = _Action(1, B, 1)
+        if overlap:
+            forward = _Action(-1, OVERLAP_F_B, sub_actions=(forward, backward))
+        actions = {
+            0: [
+                _Action(0, F, 0),
+                _Action(0, SEND_F, 0),
+                _Action(0, F, 1),
+                _Action(0, SEND_F, 1),
+                _Action(0, RECV_B, 0),
+                _Action(0, backward_type, 0),
+                _Action(0, F, 2),
+                _Action(0, SEND_F, 2),
+                _Action(0, RECV_B, 1),
+                _Action(0, B, 1),
+                _Action(0, RECV_B, 2),
+                _Action(0, B, 2),
+            ],
+            1: [
+                _Action(1, RECV_F, 0),
+                _Action(1, F, 0),
+                _Action(1, RECV_F, 1),
+                _Action(1, F, 1),
+                _Action(1, backward_type, 0),
+                _Action(1, SEND_B, 0),
+                _Action(1, RECV_F, 2),
+                forward,
+                *([] if overlap else [backward]),
+                _Action(1, SEND_B, 1),
+                _Action(1, B, 2),
+                _Action(1, SEND_B, 2),
+            ],
+        }
+        if backward_type == I:
+            for rank in actions:
+                actions[rank].append(_Action(rank, W, 0))
+        lowered = _add_wait_send(actions)
+        wait = _Action(1, WAIT_SEND_B, 0)
+        self.assertEqual(lowered[1].index(wait), lowered[1].index(forward) + 1)
+        _validate_send_waits(lowered)
+        # The simulator handles individual compute actions.
+        _simulate_comms_compute(
+            {
+                rank: [part for a in ops for part in a.sub_actions or (a,)]
+                for rank, ops in lowered.items()
+            },
+            lambda stage: stage,
+            num_stages=2,
+        )
+
+    @parametrize(
+        "ScheduleClass",
+        [ScheduleInterleaved1F1B, ScheduleInterleavedZeroBubble, ScheduleZBVZeroBubble],
+    )
+    @parametrize("defer_pp_recv", [False, True])
+    def test_interleaved_backward_sends_do_not_grow_with_microbatches(
+        self, ScheduleClass, defer_pp_recv
+    ):
+        group_size = 4
+        local_stages = 2 if ScheduleClass is ScheduleZBVZeroBubble else 4
+        peaks = []
+        for n_microbatches in (32, 128):
+            stages = [
+                MockPipelineStage(
+                    group_size=group_size,
+                    group_rank=0,
+                    num_stages=group_size * local_stages,
+                )
+                for _ in range(local_stages)
+            ]
+            schedule = ScheduleClass(
+                stages, n_microbatches, defer_pp_recv=defer_pp_recv
+            )
+            rank_peaks = []
+            for actions in schedule.pipeline_order_with_comms.values():
+                peak, _ = self._outstanding_sends(actions, send_types=(SEND_B,))
+                rank_peaks.append(peak)
+            peaks.append(rank_peaks)
+            _simulate_comms_compute(
+                {
+                    rank: [
+                        a
+                        for a in actions
+                        if a.computation_type
+                        not in (UNSHARD, RESHARD, REDUCE_GRAD, WAIT_REDUCE_GRAD)
+                    ]
+                    for rank, actions in schedule.pipeline_order_with_comms.items()
+                },
+                lambda stage: schedule.stage_index_to_group_rank[stage],
+                schedule._num_stages,
+            )
+        self.assertEqual(peaks[0], peaks[1])
+
     @parametrize(
         "actions,error",
         [
@@ -2155,6 +2253,12 @@ class TestSchedulePlan(TestCase):
         }
         with self.assertRaisesRegex(ValueError, "Schedule is not progressing"):
             _simulate_comms_compute(cyclic_waits, lambda stage: stage, num_stages=2)
+        with self.assertRaisesRegex(
+            ValueError, "Pipeline dependency cycle blocks rank 0, action 3"
+        ):
+            _add_wait_send_budget(
+                cyclic_waits, stage_to_rank=lambda stage: stage, max_outstanding_sends=1
+            )
 
     @parametrize(
         "actions,error",
@@ -2276,11 +2380,11 @@ class TestSchedulePlan(TestCase):
         return _add_wait_send(with_comms)
 
     @staticmethod
-    def _outstanding_sends(actions):
+    def _outstanding_sends(actions, send_types=(SEND_F, SEND_B)):
         pending = set()
         peak = 0
         for action in actions:
-            if action.computation_type in (SEND_F, SEND_B):
+            if action.computation_type in send_types:
                 pending.add(
                     (
                         action.computation_type,
@@ -2291,7 +2395,10 @@ class TestSchedulePlan(TestCase):
                 peak = max(peak, len(pending))
             elif action.computation_type in (WAIT_SEND_F, WAIT_SEND_B):
                 send_type = SEND_F if action.computation_type == WAIT_SEND_F else SEND_B
-                pending.remove((send_type, action.stage_index, action.microbatch_index))
+                if send_type in send_types:
+                    pending.remove(
+                        (send_type, action.stage_index, action.microbatch_index)
+                    )
         return peak, len(pending)
 
     def test_send_budget_caps_forward_and_backward_sends(self):
