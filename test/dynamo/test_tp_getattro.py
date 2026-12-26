@@ -242,6 +242,151 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
         result = torch.compile(fn, backend="eager")(MyObj())
         self.assertEqual(result, 42)
 
+    @parametrize("subclass", [False, True])
+    def test_property_builtin_get(self, subclass):
+        class InheritedProperty(property):
+            pass
+
+        prop = InheritedProperty if subclass else property
+
+        class Holder:
+            @prop
+            def value(self):
+                return 2
+
+        def fn(x):
+            return x + Holder().value
+
+        x = torch.ones(2)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(result, fn(x))
+
+    @parametrize("inherited", [False, True])
+    @parametrize("shadowed_get", [False, True])
+    def test_property_subclass_overridden_get(self, inherited, shadowed_get):
+        class OverriddenProperty(property):
+            def __get__(self, obj, owner=None):
+                if obj is None:
+                    return self
+                return obj.value + 100
+
+        class InheritedProperty(OverriddenProperty):
+            pass
+
+        prop = InheritedProperty if inherited else OverriddenProperty
+
+        class Holder:
+            def __init__(self, value):
+                self.value = value
+
+            @prop
+            def overridden(self):
+                return self.value + 2
+
+        if shadowed_get:
+            Holder.__dict__["overridden"].__get__ = lambda *args: -1
+
+        def fn(x):
+            return Holder(x).overridden + 1
+
+        x = torch.ones(2)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(result, fn(x))
+
+    @parametrize("inherited", [False, True])
+    @parametrize("new_instance", [False, True])
+    def test_property_subclass_get_rebind(self, inherited, new_instance):
+        class OverriddenProperty(property):
+            def __get__(self, obj, owner=None):
+                return 100
+
+        class InheritedProperty(OverriddenProperty):
+            pass
+
+        prop = InheritedProperty if inherited else OverriddenProperty
+
+        class Holder:
+            @prop
+            def value(self):
+                return 2
+
+        def fn(x, obj):
+            if new_instance:
+                obj = Holder()
+            return x + obj.value
+
+        def new_get(self, obj, owner=None):
+            return 200
+
+        x, obj = torch.ones(2), Holder()
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        self.assertEqual(compiled(x, obj), x + 100)
+        self.assertEqual(compiled(x, obj), x + 100)
+        self.assertEqual(counter.frame_count, 1)
+        OverriddenProperty.__get__ = new_get
+        self.assertEqual(compiled(x, obj), x + 200)
+        self.assertEqual(compiled(x, obj), x + 200)
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize(
+        "mutation",
+        ["add_override", "replace_alias", "parent_override", "replace_descriptor"],
+    )
+    def test_property_subclass_get_guard_transition(self, mutation):
+        class ParentProperty(property):
+            pass
+
+        class P(ParentProperty):
+            pass
+
+        def getter(obj):
+            return obj.value + 2
+
+        def overridden_get(self, obj, owner=None):
+            return obj.value + 100
+
+        if mutation == "replace_alias":
+            P.__get__ = property.__get__
+
+        class Holder:
+            def __init__(self, value):
+                self.value = value
+
+            item = P(getter)
+
+        if mutation == "replace_descriptor":
+            Holder.item = property(getter)
+
+        def fn(x):
+            return Holder(x).item + 1
+
+        x = torch.ones(2)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+
+        self.assertEqual(compiled(x), x + 3)
+        self.assertEqual(compiled(x), x + 3)
+        self.assertEqual(counter.frame_count, 1)
+
+        if mutation == "add_override":
+            P.__get__ = overridden_get
+        elif mutation == "replace_alias":
+            P.__get__ = overridden_get
+        elif mutation == "parent_override":
+            ParentProperty.__get__ = overridden_get
+        else:
+            P.__get__ = overridden_get
+            Holder.item = P(getter)
+
+        self.assertEqual(compiled(x), fn(x))
+        self.assertEqual(compiled(x), x + 101)
+        self.assertEqual(counter.frame_count, 2)
+
+        if mutation == "add_override":
+            del P.__get__
+            self.assertEqual(compiled(x), x + 3)
+
     @parametrize("fullgraph", [False, True])
     def test_property_subclass_spoofed_class(self, fullgraph):
         class MyProperty(property):
