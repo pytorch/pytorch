@@ -394,13 +394,26 @@ class TestFixedConfigs(TestCase):
             (False, True, {"XBLOCK": 2, "R0_BLOCK": 128, "RSPLIT": 17}),
             (True, True, {"XBLOCK": 1, "RSPLIT": 17}),
             (True, True, {"XBLOCK": 2, "RSPLIT": 17}),
+            # Exercise cooperative launches even on an eight-SM device.
+            (False, True, {"XBLOCK": 2, "R0_BLOCK": 128, "RSPLIT": 2}),
+            (True, True, {"XBLOCK": 2, "RSPLIT": 2}),
         ],
     )
     def test_fixed_configs(self, persistent, cooperative, cfg):
         def fn(x):
             return torch.softmax(x + 1, dim=-1) + x
 
-        args = [torch.randn(8, 8000, device=GPU_TYPE)]
+        xnumel = 8
+        if cooperative and torch.version.hip:
+            # Keep each forced RSPLIT and fit as many rows as possible under
+            # the conservative one-block-per-SM budget on HIP. These light
+            # kernels can run multiple blocks per SM on CUDA (see #202242).
+            props = DeviceProperties.create(torch.device(GPU_TYPE))
+            row_blocks = props.multi_processor_count // cfg["RSPLIT"]
+            if row_blocks == 0:
+                self.skipTest("Insufficient SMs for one cooperative reduction on HIP")
+            xnumel = min(xnumel, row_blocks * cfg["XBLOCK"])
+        args = [torch.randn(xnumel, 8000, device=GPU_TYPE)]
         self._check(fn, args, persistent=persistent, cooperative=cooperative, cfg=cfg)
 
     @parametrize(

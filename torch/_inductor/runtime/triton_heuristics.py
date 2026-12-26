@@ -1877,15 +1877,12 @@ class CachingAutotuner(KernelInterface):
                     ),
                 }
             )
-        if self.device_props.type == "cuda":
-            options.update(
-                {
-                    "launch_cooperative_grid": compile_meta.get(
-                        "launch_cooperative_grid", False
-                    ),
-                    "launch_pdl": compile_meta.get("launch_pdl", False),  # True
-                }
+        if self.device_props.type in ("cuda", "hip"):
+            options["launch_cooperative_grid"] = compile_meta.get(
+                "launch_cooperative_grid", False
             )
+        if self.device_props.type == "cuda":
+            options["launch_pdl"] = compile_meta.get("launch_pdl", False)
             if compile_meta.get("disable_ftz", False):
                 options["enable_reflect_ftz"] = False
             for k in forwarded_cuda_compile_options():
@@ -3999,6 +3996,27 @@ class StaticTritonCompileResult(CompileResult[_T]):
         return launcher
 
 
+def _check_hip_cooperative_occupancy(function: int, threads: int, shared: int) -> None:
+    import ctypes
+
+    from torch.cuda._utils import _get_hip_runtime_library
+
+    blocks = ctypes.c_int()
+    hip = _get_hip_runtime_library()
+    status = hip.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(
+        ctypes.byref(blocks),
+        ctypes.c_void_p(function),
+        ctypes.c_int(threads),
+        ctypes.c_size_t(shared),
+    )
+    if status != 0:
+        raise RuntimeError(
+            f"HIP cooperative occupancy query failed with status {status}"
+        )
+    if blocks.value == 0:
+        raise OutOfResources(1, 0, "active cooperative blocks per multiprocessor")
+
+
 class TritonCompileResult(CompileResult[CompiledKernel]):
     """
     Upstream Triton CompileKernel can not be pickled.  This is a wrapper
@@ -4082,6 +4100,17 @@ class TritonCompileResult(CompileResult[CompiledKernel]):
         binary = self.kernel
         fn = binary.src.fn
         binary._init_handles()
+        if compile_meta.get("device_type") == "hip" and getattr(
+            binary.metadata, "launch_cooperative_grid", False
+        ):
+            # A zero-occupancy block cannot launch even with a one-block grid.
+            # Reject it before benchmarking so HIP error 720 cannot leak into
+            # subsequent launches.
+            _check_hip_cooperative_occupancy(
+                binary.function,
+                binary.metadata.num_warps * binary.metadata.warp_size,
+                binary.metadata.shared,
+            )
         (call_args, def_args, none_args) = self._get_arg_lists(
             fn.arg_names, get_constexprs(fn)
         )
