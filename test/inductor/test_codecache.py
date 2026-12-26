@@ -7031,6 +7031,18 @@ class TestCppCodeCacheKey(TestCase):
                     self.assertEqual(cache.load_async(code)().f(), 0)
 
 
+class TestImports(TestCase):
+    def test_compile_does_not_import_export_serde(self):
+        script = """
+import sys
+import torch
+torch.compile(lambda x: x + 1)(torch.ones(1))
+print([m for m in sys.modules if m.startswith("torch._export.serde")])
+"""
+        out = subprocess.check_output([sys.executable, "-c", script], text=True)
+        self.assertEqual(out.strip(), "[]")
+
+
 class TestVecISACheckBuild(TestCase):
     # Regression tests for the VecISA.check_build dlopen probe behavior:
     # the parent must (1) bound the child with a timeout and return
