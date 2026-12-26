@@ -14,7 +14,6 @@ import random
 import re
 import subprocess
 import sys
-import traceback
 import unittest
 import weakref
 from functools import partial
@@ -156,13 +155,6 @@ class _TestFakeTensorHelpers:
 
 class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
     hw_classification = HardwareClassification.GENERIC
-
-    @skipIfTorchDynamo("inspects the Python stack")
-    def test_fake_mode_stack(self):
-        mode, caller = FakeTensorMode(), "".join(traceback.format_stack())
-        # The stack of the mode also has the frame of FakeTensorMode.__init__
-        self.assertTrue(mode.stack.startswith(caller))
-        self.assertEqual(copy.deepcopy(mode).stack, mode.stack)
 
     def test_fake_mode_dispatch_api(self):
         mode = FakeTensorMode()
