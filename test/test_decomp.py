@@ -2043,6 +2043,34 @@ class DecompOneOffTests(TestCase):
         with self.assertRaisesRegex(RuntimeError, "expand"):
             addmv_decomp(vec_input, mat, vec)
 
+    def test_unsafe_masked_index_does_not_mutate_indices(self):
+        from torch._decomp.decompositions import (
+            _unsafe_masked_index,
+            _unsafe_masked_index_put_accumulate,
+        )
+
+        x = torch.arange(12, dtype=torch.float).reshape(3, 4)
+        mask = torch.ones(2, 4, dtype=torch.bool)
+        values = torch.ones(2, 4)
+
+        for container in (list, tuple):
+            indices = container([torch.tensor([5, 1]), None])
+            out = _unsafe_masked_index(x, mask, indices, 0)
+            self.assertEqual(indices[0].tolist(), [5, 1])
+            self.assertEqual(out, _unsafe_masked_index(x, mask, [torch.tensor([2, 1]), None], 0))
+
+            indices = container([torch.tensor([5, -7]), None])
+            out = _unsafe_masked_index_put_accumulate(
+                torch.zeros(3, 4), mask, indices, values
+            )
+            self.assertEqual(indices[0].tolist(), [5, -7])
+            self.assertEqual(
+                out,
+                _unsafe_masked_index_put_accumulate(
+                    torch.zeros(3, 4), mask, [torch.tensor([2, -3]), None], values
+                ),
+            )
+
     @onlyCPU
     @skipIfCrossRef
     def test_linalg_vector_norm_decomp_correctness(self, device):
