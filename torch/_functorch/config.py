@@ -203,8 +203,9 @@ remat_using_tags_for_fwd_loss_bwd_graph = True
 # fastest option that saves less activations than the memory budget.
 # Specifically, 0.0 corresponds to the activation memory from applying
 # activation checkpointing to the full compiled region (except that reads of
-# inputs the forward mutates are still saved, see
-# unsafe_allow_recompute_of_mutated_input_reads), and 1.0 corresponds to
+# inputs the forward mutates and the results of RNG ops are still saved, see
+# unsafe_allow_recompute_of_mutated_input_reads and
+# unsafe_allow_recompute_of_rng_ops), and 1.0 corresponds to
 # the activation memory from the default runtime-optimized strategy.  So, 0.4
 # would result in a strategy that saves 40% of the activations compared to the
 # default strategy.
@@ -431,6 +432,15 @@ unsafe_allow_optimization_of_collectives = False
 # Setting this to True restores recomputing such reads, which may give wrong
 # gradients.
 unsafe_allow_recompute_of_mutated_input_reads = False
+
+# The min-cut partitioner saves, rather than recomputes, the results of forward ops
+# that draw from the RNG state, since a recompute in the backward would draw
+# different values. This holds at activation_memory_budget=0 and under
+# aggressive_recomputation. Setting this to True restores recomputing them, which
+# may give wrong gradients. Activation checkpointing recomputes a tagged RNG op
+# correctly when the op runs in both the forward and the backward, by replaying
+# its RNG state.
+unsafe_allow_recompute_of_rng_ops = False
 
 # See Note [AOTAutograd Tangent Subclassness for mutated inputs]
 # TODO(ivankobzarev): Remove this config, being able to deduce it compile time.

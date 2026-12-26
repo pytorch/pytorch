@@ -2605,6 +2605,50 @@ def force_save_fw_mutated_input_readers(joint_module: fx.GraphModule) -> None:
         )
 
 
+def _draws_from_rng_state(node: fx.Node) -> bool:
+    # philox_rand takes its seed and offset as inputs, so it is safe to rerun.
+    if (
+        node.op != "call_function"
+        or node.target is torch.ops.rngprims.philox_rand.default
+    ):
+        return False
+    if is_rng_op(node) or node.target is torch._prims.rng_prims.run_dtensor_rng_op:
+        return True
+    # A higher-order op such as invoke_subgraph draws if a subgraph it runs does.
+    owning_mod = node.graph.owning_module
+    return any(
+        isinstance(arg, fx.Node)
+        and arg.op == "get_attr"
+        and isinstance(sub := getattr(owning_mod, arg.target, None), fx.GraphModule)
+        and any(_draws_from_rng_state(n) for n in sub.graph.nodes)
+        for arg in pytree.tree_leaves((node.args, node.kwargs))
+    )
+
+
+def force_save_rng_ops(joint_module: fx.GraphModule) -> None:
+    # A forward op that draws from the generator's live state would draw different
+    # values if the backward reran it. Save its results, and keep it in the forward
+    # even if only the backward reads them. AC-tagged ops are left to the checkpoint
+    # policy; functionalize_rng_ops replays the RNG ops among them that end up in
+    # both graphs.
+    for node in joint_module.graph.nodes:
+        if (
+            _has_tag_is_forward(node)
+            and not must_recompute(node)
+            and _draws_from_rng_state(node)
+        ):
+            for result in _tensor_results(node):
+                result.meta["recompute"] = CheckpointPolicy.MUST_SAVE
+                result.meta["reads_rng_state"] = True
+
+
+def _reads_fw_state(node: fx.Node) -> bool:
+    # Reads of state the forward changes: an input it mutates, or the RNG state.
+    return bool(
+        node.meta.get("reads_fw_mutated_input") or node.meta.get("reads_rng_state")
+    )
+
+
 def is_getitem_of_multi_output(node: fx.Node) -> bool:
     if node.target != operator.getitem:
         return False
@@ -2979,9 +3023,10 @@ def solve_min_cut(
         # If a node can't be recomputed (too expensive or involves randomness),
         # we prevent it from being recomputed by adding an inf edge to the source
         # We only need to ban nodes in the fw pass, as those are the only ones that would be recomputed.
-        # Reads of forward-mutated inputs count even if only the backward uses them.
+        # Reads of forward-mutated inputs or of the RNG state count even if only the
+        # backward uses them.
         ban_reason = should_ban_recomputation(node)
-        fw = node_info.is_required_fw(node) or node.meta.get("reads_fw_mutated_input")
+        fw = node_info.is_required_fw(node) or _reads_fw_state(node)
         if fw and ban_reason:
             ban_recomputation_if_allowed(node, ban_reason)
 
@@ -3742,12 +3787,12 @@ def choose_saved_values_set(
         for node in node_info.inputs
     ):
         # Recompute everything except reads of inputs the forward mutates, which a
-        # recompute would see post-mutation. A read counts even if only the backward
-        # uses it, like BatchNorm's save_mean.
+        # recompute would see post-mutation, and RNG draws, which it would redraw.
+        # A read counts even if only the backward uses it, like BatchNorm's save_mean.
         return node_info.inputs + [
             n
             for n in joint_graph.nodes
-            if n.meta.get("reads_fw_mutated_input")
+            if _reads_fw_state(n)
             and n not in node_info.tangents_closure
             and not _is_tuple_producer(n)
         ]
@@ -4467,6 +4512,8 @@ def min_cut_rematerialization_partition(
         force_save_collectives(joint_module)
 
     force_save_effectful_ops(joint_module)
+    if not config.unsafe_allow_recompute_of_rng_ops:
+        force_save_rng_ops(joint_module)
     force_save_bw_mutation_src(joint_module)
     if not config.unsafe_allow_recompute_of_mutated_input_reads:
         force_save_fw_mutated_input_readers(joint_module)
