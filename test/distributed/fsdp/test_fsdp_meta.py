@@ -72,7 +72,7 @@ class MyLinear(nn.Linear):
 
 
 class MyBuffer(nn.Module):
-    def __init__(self, device: str):
+    def __init__(self, device: torch.device | str):
         super().__init__()
         self.buf = torch.nn.Buffer(torch.empty((3, 3), device=device))
 
@@ -83,7 +83,7 @@ class MyBuffer(nn.Module):
 
 
 class MyModel(nn.Module):
-    def __init__(self, device: str):
+    def __init__(self, device: torch.device | str):
         super().__init__()
         self.lin1 = MyLinear(2, 2, bias=False, device=device)
         self.lin2 = MyLinear(2, 2, bias=False, device=device)
@@ -94,7 +94,7 @@ class MyModel(nn.Module):
 
 
 class NestedModel(nn.Module):
-    def __init__(self, device):
+    def __init__(self, device: torch.device | str):
         super().__init__()
         self.lin1 = MyLinear(2, 2, bias=False, device=device)
         self.lin1 = wrap(self.lin1)
@@ -201,23 +201,25 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_simple_model_with_meta_device_reset_params(self, device):
-        device = torch.device(device).type
+        device_type = torch.device(device).type
 
         def meta_module_fn():
             return MyModel(device="meta")
 
         self._test_simple_model_with_meta_device(
-            device, meta_module_fn, partial(_init_with_reset_params, device=device)
+            device_type,
+            meta_module_fn,
+            partial(_init_with_reset_params, device=device_type),
         )
 
     @skip_if_lt_x_gpu(2)
     def test_simple_model_with_meta_device_default_init(self, device):
-        device = torch.device(device).type
+        device_type = torch.device(device).type
 
         def meta_module_fn():
             return MyModel(device="meta")
 
-        self._test_simple_model_with_meta_device(device, meta_module_fn)
+        self._test_simple_model_with_meta_device(device_type, meta_module_fn)
 
     @skip_if_lt_x_gpu(2)
     @skip_but_pass_in_sandcastle_if(
@@ -225,12 +227,12 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
         "Test requires torchdistX: https://github.com/pytorch/torchdistX",
     )
     def test_simple_model_with_torchdistX_default_init(self, device):
-        device = torch.device(device).type
+        device_type = torch.device(device).type
 
         def meta_module_fn():
-            return deferred_init.deferred_init(MyModel, device=device)
+            return deferred_init.deferred_init(MyModel, device=device_type)
 
-        self._test_simple_model_with_meta_device(device, meta_module_fn)
+        self._test_simple_model_with_meta_device(device_type, meta_module_fn)
 
     @skip_if_lt_x_gpu(2)
     @skip_but_pass_in_sandcastle_if(
@@ -238,13 +240,13 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
         "Test requires torchdistX: https://github.com/pytorch/torchdistX",
     )
     def test_simple_model_with_torchdistX_init_fn(self, device):
-        device = torch.device(device).type
+        device_type = torch.device(device).type
 
         def meta_module_fn():
-            return deferred_init.deferred_init(MyModel, device=device)
+            return deferred_init.deferred_init(MyModel, device=device_type)
 
         self._test_simple_model_with_meta_device(
-            device, meta_module_fn, init_fn=_init_with_torchdistX
+            device_type, meta_module_fn, init_fn=_init_with_torchdistX
         )
 
     def _test_nested_model_with_meta_device(
@@ -302,28 +304,28 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     @parametrize("auto_wrap", [True, False])
     def test_nested_model_with_meta_device_reset_params(self, device, auto_wrap):
-        device = torch.device(device).type
+        device_type = torch.device(device).type
 
         def meta_module_fn():
             return NestedModel(device="meta")
 
         self._test_nested_model_with_meta_device(
-            device=device,
+            device=device_type,
             auto_wrap=auto_wrap,
             meta_module_fn=meta_module_fn,
-            init_fn=partial(_init_with_reset_params, device=device),
+            init_fn=partial(_init_with_reset_params, device=device_type),
         )
 
     @skip_if_lt_x_gpu(2)
     @parametrize("auto_wrap", [True, False])
     def test_nested_model_with_meta_device_default_init(self, device, auto_wrap):
-        device = torch.device(device).type
+        device_type = torch.device(device).type
 
         def meta_module_fn():
             return NestedModel(device="meta")
 
         self._test_nested_model_with_meta_device(
-            device=device,
+            device=device_type,
             auto_wrap=auto_wrap,
             meta_module_fn=meta_module_fn,
         )
@@ -335,13 +337,13 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
     )
     @parametrize("auto_wrap", [True, False])
     def test_nested_model_with_torchdistX_default_init(self, device, auto_wrap):
-        device = torch.device(device).type
+        device_type = torch.device(device).type
 
         def meta_module_fn():
-            return deferred_init.deferred_init(NestedModel, device=device)
+            return deferred_init.deferred_init(NestedModel, device=device_type)
 
         self._test_nested_model_with_meta_device(
-            device=device, auto_wrap=auto_wrap, meta_module_fn=meta_module_fn
+            device=device_type, auto_wrap=auto_wrap, meta_module_fn=meta_module_fn
         )
 
     @skip_if_lt_x_gpu(2)
@@ -351,13 +353,13 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
     )
     @parametrize("auto_wrap", [True, False])
     def test_nested_model_with_torchdistX_init_fn(self, device, auto_wrap):
-        device = torch.device(device).type
+        device_type = torch.device(device).type
 
         def meta_module_fn():
-            return deferred_init.deferred_init(NestedModel, device=device)
+            return deferred_init.deferred_init(NestedModel, device=device_type)
 
         self._test_nested_model_with_meta_device(
-            device=device,
+            device=device_type,
             auto_wrap=auto_wrap,
             meta_module_fn=meta_module_fn,
             init_fn=_init_with_torchdistX,
@@ -374,16 +376,18 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
         "Test requires torchdistX: https://github.com/pytorch/torchdistX",
     )
     def test_bad_arg_torchdistx(self, device):
-        device = torch.device(device).type
+        device_type = torch.device(device).type
 
         def meta_module_fn():
-            return deferred_init.deferred_init(NestedModel, device)
+            return deferred_init.deferred_init(NestedModel, device_type)
 
         self._test_bad_arg(meta_module_fn)
 
     @skip_if_lt_x_gpu(2)
     def test_bad_arg_meta(self, device):
-        # With all parameters on meta, FSDP infers the current accelerator.
+        # FSDP infers the current accelerator for an all-meta model, then
+        # rejects the invalid callback before materializing any parameters.
+        # Check the expected device type without overriding inference with device_id.
         self.assertEqual(
             torch.accelerator.current_accelerator().type, torch.device(device).type
         )
@@ -400,7 +404,7 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
         specifying mixed precision with ``param_dtype=torch.float32``.
         """
 
-        device = torch.device(device).type
+        device_type = torch.device(device).type
 
         class FakeLinear(nn.Module):
             def __init__(
@@ -434,7 +438,7 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
             # TODO: `module.to_empty()` is not generally correct for meta
             # device initialization.
             # https://github.com/pytorch/pytorch/issues/90465
-            module.to_empty(device=device)
+            module.to_empty(device=device_type)
             module.apply(model._module_init_fn)
 
         model = Model()
