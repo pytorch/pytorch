@@ -3704,6 +3704,16 @@
       "Hints": []
     }
   ],
+  "GB8940": [
+    {
+      "Gb_type": "itertools.product iterator limit exceeded",
+      "Context": "next({self})",
+      "Explanation": "Dynamo reached its limit of {MAX_ITERATOR_LIMIT} tuples.",
+      "Hints": [
+        "Consume fewer tuples inside the compiled function."
+      ]
+    }
+  ],
   "GB0193": [
     {
       "Gb_type": "invalid call to builtin op handler",
