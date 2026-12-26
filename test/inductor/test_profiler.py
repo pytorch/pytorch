@@ -171,7 +171,8 @@ class DynamoProfilerTests(torch._inductor.test_case.TestCase):
             events = self._test_profiling_kernel_names(fn, args, "_for_")
             event_found = False
             for event in events:
-                if event.name == "triton_for_fused_0":
+                # Named from its sub-kernels.
+                if event.name == "triton_for_fused__foreach_add_0":
                     event_found = True
                     self.assertTrue(
                         event.input_shapes
