@@ -159,6 +159,12 @@ Tensor& range_out(const Scalar& start, const Scalar& end, const Scalar& step, Te
     auto xstep = step.to<accscalar_t>();
 
     arange_check_bounds(start, end, step);
+    // arange_check_bounds validates the step as a double, but xstep is
+    // accscalar_t: a fractional step (e.g. 0.5) truncates to 0 for
+    // integral dtypes, which would make the size computation below an
+    // integer division by zero. Re-check after conversion, mirroring
+    // compute_arange_size in RangeUtils.h.
+    TORCH_CHECK_VALUE(xstep != 0, "step must be nonzero");
 
     int64_t size = static_cast<int64_t>(((xend - xstart) / xstep) + 1);
     if (result.numel() != size) {
