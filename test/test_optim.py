@@ -3225,6 +3225,37 @@ class TestOptimizerLoadStateDictContext(TestCase):
         self.assertEqual(asyncio.run(load_states()), [torch.float32, torch.bfloat16])
 
 
+class TestAdagradSparseWeightDecay(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def _check_failed_step_keeps_state(self, foreach):
+        dense = Parameter(torch.randn(3))
+        sparse = Parameter(torch.randn(4, 2))
+        optimizer = torch.optim.Adagrad(
+            [dense, sparse], lr=0.1, lr_decay=0.01, weight_decay=0.1, foreach=foreach
+        )
+        dense.grad = torch.randn(3)
+        sparse.grad = torch.sparse_coo_tensor([[0, 2]], torch.randn(2, 2), (4, 2))
+        state_before = deepcopy(optimizer.state_dict())
+        dense_before = dense.detach().clone()
+        sparse_before = sparse.detach().clone()
+
+        with self.assertRaisesRegex(
+            RuntimeError, "weight_decay option is not compatible with sparse gradients"
+        ):
+            optimizer.step()
+
+        self.assertEqual(optimizer.state_dict(), state_before)
+        self.assertEqual(dense, dense_before)
+        self.assertEqual(sparse, sparse_before)
+
+    def test_adagrad_sparse_grad_weight_decay_error_keeps_state(self):
+        self._check_failed_step_keeps_state(foreach=False)
+
+    def test_adagrad_sparse_grad_weight_decay_error_keeps_state_foreach(self):
+        self._check_failed_step_keeps_state(foreach=True)
+
+
 instantiate_device_type_tests(
     TestOptimRenewed, globals(), allow_mps=True, allow_xpu=True
 )
