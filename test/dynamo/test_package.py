@@ -796,6 +796,43 @@ print(eval(f"bbmod.{name}.{path}") is code)
                     self.assertEqual(expected, compiled_fn(x))
 
     @parametrize("caching_precompile", (False, True))
+    def test_caching_precompile_restore_builds_guards_once(self, caching_precompile):
+        # Regression test for #208974: restoring serialized guards with
+        # caching_precompile=True must not re-run the caching_precompile guard
+        # filter and build guards twice.
+        def fn(x):
+            return x.sin() + 1
+
+        x = torch.randn(4)
+        store = DiskDynamoStore()
+        with torch._dynamo.config.patch(caching_precompile=True):
+            package = CompilePackage(fn)
+            torch._dynamo.optimize(backend="eager", package=package)(fn)(x)
+        for backend_id, backend in package.cached_backends.items():
+            store.record_eager_backend(backend_id, backend)
+        store.save_package(package, self.path())
+
+        torch._dynamo.reset()
+        builds = 0
+        orig_build_guards = torch._dynamo.guards.CheckFunctionManager.build_guards
+
+        def counted(cfm, *args, **kwargs):
+            nonlocal builds
+            builds += 1
+            return orig_build_guards(cfm, *args, **kwargs)
+
+        with torch._dynamo.config.patch(caching_precompile=caching_precompile):
+            package, backends = store.load_package(fn, self.path())
+            compiled = torch._dynamo.optimize(package=package)(fn)
+            with patch.object(
+                torch._dynamo.guards.CheckFunctionManager, "build_guards", counted
+            ):
+                package.install(backends)
+            with torch.compiler.set_stance("fail_on_recompile"):
+                self.assertEqual(compiled(x), fn(x))
+        self.assertEqual(builds, 1)
+
+    @parametrize("caching_precompile", (False, True))
     def test_caching_precompile_rebound_global_function(self, caching_precompile):
         def fn(x):
             return _package_op(x)
