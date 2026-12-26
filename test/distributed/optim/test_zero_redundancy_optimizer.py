@@ -42,6 +42,8 @@ from torch.testing._internal.common_distributed import (
     TEST_SKIPS,
 )
 from torch.testing._internal.common_utils import (
+    device_sleep,
+    get_cycles_per_ms,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
@@ -173,6 +175,30 @@ class TestZeroRedundancyOptimizerSingleRank(TestZeroRedundancyOptimizerContinuou
 
         # Check that the exposed `param_groups`` are on the proper device
         self.assertEqual(o.param_groups[0]["params"][0].device, x.device)
+
+    def test_consolidated_state_ready_on_cpu(self):
+        """Consolidated state must be readable immediately, without a device sync."""
+        if device_type not in ("cuda", "xpu"):
+            self.skipTest("Requires CUDA, ROCm, or XPU")
+
+        param = torch.nn.Parameter(torch.zeros(1024 * 1024, device=self.device))
+        optim = ZeroRedundancyOptimizer([param], optimizer_class=AdamW, lr=0.01)
+        param.grad = torch.randn_like(param)
+        optim.step()
+        expected = optim.optim.state[param]["exp_avg"].cpu()
+
+        # Delay the copy after consolidation creates its device-side messenger,
+        # since creating that tensor can synchronize the stream.
+        cycles = int(100 * get_cycles_per_ms(device_type))
+
+        def delay_copy(optimizer, state_dict):
+            device_sleep(device_type, cycles)
+
+        optim.optim.register_state_dict_post_hook(delay_copy)
+        optim.consolidate_state_dict(to=0)
+        # Snapshot on CPU before any further GPU operation can mask the race.
+        actual = optim.state_dict()["state"][0]["exp_avg"].clone()
+        self.assertEqual(actual, expected)
 
     def test_lr_scheduler(self):
         """Check that a normal PyTorch ``lr_scheduler`` is usable with

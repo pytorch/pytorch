@@ -515,6 +515,9 @@ class ZeroRedundancyOptimizer(Optimizer, Joinable):
         r"""
         Consolidate a list of ``state_dict`` s (one per rank) on the target rank.
 
+        When this method returns, the target rank can immediately read or
+        save the consolidated optimizer state on CPU via :meth:`state_dict`.
+
         Arguments:
             to (int): the rank that receives the optimizer states (default: 0).
 
@@ -550,13 +553,15 @@ class ZeroRedundancyOptimizer(Optimizer, Joinable):
             )
             if self.rank == to:
                 # Consolidate all local `state_dict`s on this rank, storing on
-                # CPU to save GPU memory
+                # CPU to save GPU memory. The copies must be blocking since the
+                # CPU state may be consumed (e.g. serialized) immediately after
+                # this method returns
                 if rank == self.rank:
                     # Directly append own optimizer state
                     self._all_state_dicts.append(
                         _recursive_copy_to_device(
                             self.optim.state_dict(),
-                            non_blocking=True,
+                            non_blocking=False,
                             device=torch.device("cpu"),
                         )
                     )
@@ -571,7 +576,7 @@ class ZeroRedundancyOptimizer(Optimizer, Joinable):
                     self._all_state_dicts.append(
                         _recursive_copy_to_device(
                             local_state_dict,
-                            non_blocking=True,
+                            non_blocking=False,
                             device=torch.device("cpu"),
                         )
                     )
