@@ -391,6 +391,9 @@ except ModuleNotFoundError:
     np: ModuleType = None  # type: ignore[assignment]
 
 
+if torch._has_frozendict:
+    from .dicts import FrozenDictVariable
+
 if TYPE_CHECKING:
     from torch._dynamo.codegen import PyCodegen
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
@@ -1014,6 +1017,18 @@ class VariableBuilder:
             return None
 
         if self.source != result.source:
+            members = self.tx.output.frozendict_members
+            frozen_alias = members and (
+                self.source in members or result.source in members
+            )
+            if frozen_alias and result.source is not None:
+                # A lazy item can resolve to an earlier, unguarded local/global alias.
+                FrozenDictVariable.check_tensor_alias(self.tx, result)
+                # Later aliases refer to the original tracker, not the lazy item.
+                if members is not None and self.source in members:
+                    members.add(result.source)
+                if is_constant_source(self.source) or is_constant_source(result.source):
+                    FrozenDictVariable.unsupported("constant frozendict alias")
             dup_guard = make_dupe_guard(self.source, result.source)
             if dup_guard is not None:
                 self.install_guards(dup_guard)
@@ -1025,18 +1040,29 @@ class VariableBuilder:
                     and (
                         is_from_attr_proxy_source(result.source)
                         or isinstance(result.source, MappingProxyMappingSource)
+                        or frozen_alias
                     )
                 )
             ):
                 if result.source is None:
                     raise AssertionError("Tracked alias must have a source")
                 # make_dupe_guard cannot relate local and global sources. Reusing
-                # the tracker still requires both sources to resolve to the same
-                # object (a base module, or the mapping behind a mappingproxy), so
-                # pin each source to its compile-time object.
+                # the tracker (e.g. for a frozendict item's identity shortcut)
+                # requires both sources to resolve to the same object.
                 install_guard(
                     self.source.make_guard(GuardBuilder.ID_MATCH),
                     result.source.make_guard(GuardBuilder.ID_MATCH),
+                )
+            elif (
+                torch._has_frozendict
+                and isinstance(result, TensorVariable)
+                and result.source
+            ):
+                # A later frozendict construction can observe this mixed-scope alias.
+                if self.tx.output.unguarded_tensor_aliases is None:
+                    self.tx.output.unguarded_tensor_aliases = set()
+                self.tx.output.unguarded_tensor_aliases.update(
+                    (self.source, result.source)
                 )
 
         if (
@@ -1287,6 +1313,8 @@ class VariableBuilder:
         if type_dispatch is not None:
             return type_dispatch(self, value)
 
+        if torch._has_frozendict and issubclass(type(value), torch._frozendict):
+            FrozenDictVariable.unsupported("frozendict input")
         # Handle exact id() match
         id_dispatch = self._id_dispatch().get(id(value))
         if id_dispatch is not None:
@@ -5702,6 +5730,8 @@ class SourcelessBuilder:
         if fast_handler:
             return fast_handler(tx, value)
 
+        if torch._has_frozendict and issubclass(value_type, torch._frozendict):
+            FrozenDictVariable.unsupported("sourceless frozendict")
         if isinstance(value, VariableTracker):
             # This is always valid to call, and useful for recursive calls.
             return value

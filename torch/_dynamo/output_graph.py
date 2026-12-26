@@ -766,6 +766,8 @@ class OutputGraph(OutputGraphCommon):
     """
 
     reconstruction_guards: frozenset[Guard] = frozenset()
+    frozendict_members: set[Source | VariableTracker] | None = None
+    unguarded_tensor_aliases: set[Source] | None = None
 
     side_effects: SideEffects
 
@@ -806,6 +808,7 @@ class OutputGraph(OutputGraphCommon):
         # Generator reconstruction is a frame-wide dynamic scope. Keep it on
         # OutputGraph so nested higher-order-op tracers observe the same mode.
         self.generator_reconstruction_mode = GeneratorReconstructionMode.OFF
+        self.untracked_keyword_ids: set[int] = set()
         self.tracers = [SubgraphTracer(self, is_export=export)]
         # Map from graph input's `Source` to its `VariableTracker` to
         # de-duplicate graph inputs by source and reuse the tracker

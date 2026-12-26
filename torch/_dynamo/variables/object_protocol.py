@@ -2295,6 +2295,13 @@ def generic_richcompare_bool(
     """
     if op not in ("__eq__", "__ne__"):
         raise AssertionError(f"generic_richcompare_bool only supports eq/ne, got {op}")
+    members = tx.output.frozendict_members
+    if members and ((v.source or v) in members or (w.source or w) in members):
+        # Resolve aliases before the identity shortcut. Python requires a scalar
+        # truth value here, even when the original tensor came from a mapping.
+        v, w = v.realize(), w.realize()
+        if v is not w and (v.is_tensor() or w.is_tensor()):
+            variables.FrozenDictVariable.unsupported("frozendict tensor comparison")
     identity = vt_identity_compare(v, w)
     if identity is not None and identity.as_python_constant():
         return ConstantVariable.create(op == "__eq__")
