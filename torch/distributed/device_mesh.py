@@ -426,6 +426,8 @@ else:
             # Exclude _pg_registry from pickle since ProcessGroup objects can't be pickled
             state = self.__dict__.copy()
             state.pop("_pg_registry", None)
+            # Exclude the cached hash because Python hashes can vary across processes.
+            state["_hash"] = None
             return state
 
         def __setstate__(self, state: dict) -> None:

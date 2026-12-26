@@ -465,6 +465,21 @@ class DeviceMeshTest(DTensorTestBase):
         # we call init_backend we should make sure the default pg already created
         self.assertEqual(mesh.get_coordinate(), [5])
 
+    def test_device_mesh_hash_serialization(self):
+        mesh = DeviceMesh(
+            "cpu",
+            torch.arange(2),
+            _init_backend=False,
+            _rank=0,
+        )
+
+        original_hash = hash(mesh)
+        state = mesh.__getstate__()
+
+        self.assertIsNone(state["_hash"])
+        self.assertEqual(mesh._hash, original_hash)
+        self.assertEqual(hash(mesh), original_hash)
+
     def test_fake_pg_device_mesh(self):
         fake_store = FakeStore()
         init_process_group("fake", store=fake_store, rank=0, world_size=self.world_size)
