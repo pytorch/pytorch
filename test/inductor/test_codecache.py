@@ -80,6 +80,7 @@ from torch._inductor.triton_bundler import (
 )
 from torch._inductor.utils import clear_caches, fresh_cache
 from torch._library import capture_triton
+from torch._library._out_variant import register_out_variant
 from torch._subclasses import FakeTensorMode
 from torch._subclasses.fake_tensor import maybe_get_fake_mode
 from torch._utils_internal import get_file_path
@@ -2403,6 +2404,42 @@ class TestFxGraphCache(TestCase):
 
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
+    def test_custom_op_out_variant_change_misses(self):
+        with torch.library._scoped_library("mylib_out_change_fx", "FRAGMENT") as lib:
+            lib.define("f(Tensor x) -> Tensor")
+            lib.define("f_out(Tensor x, Tensor(a!) out) -> ()")
+            lib.impl("f", lambda x: x.clone(), "CompositeExplicitAutograd")
+            lib.impl(
+                "f_out",
+                lambda x, out: [out.copy_(x), None][1],
+                "CompositeExplicitAutograd",
+            )
+            lib._register_fake("f", lambda x: torch.empty_like(x))
+            op = torch.ops.mylib_out_change_fx.f.default
+            out_op = torch.ops.mylib_out_change_fx.f_out.default
+
+            def fn(x):
+                return op(x * 2) + 1
+
+            x = torch.randn(8)
+            self.assertEqual(torch.compile(fn)(x), fn(x))
+            self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
+
+            self.reset()
+            self.assertEqual(torch.compile(fn)(x), fn(x))
+            self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
+            self.reset()
+            register_out_variant(op, out_op)
+            self.addCleanup(
+                torch._library._out_variant._manual_out_variant_registry.pop, op, None
+            )
+            self.assertEqual(torch.compile(fn)(x), fn(x))
+            self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
+            self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
+    @config.patch({"fx_graph_cache": True})
+    @config.patch({"fx_graph_remote_cache": False})
     def test_custom_op_alignment_change_misses(self):
         """Switching a custom op's output from aligned to unaligned must miss."""
         unaligned = False
@@ -4135,6 +4172,71 @@ class TestFxGraphCacheHashing(TestCase):
     def _fx_graph_cache_key(self, gm, example_inputs):
         details = FxGraphHashDetails(gm, example_inputs, cast(Any, {}), [])
         return FxGraphCachePickler(gm).get_key(details)
+
+    def _op_cache_key(self, *ops):
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        graph.output(tuple(graph.call_function(op, (x,)) for op in ops))
+        return self._fx_graph_cache_key(torch.fx.GraphModule({}, graph), [])
+
+    def test_custom_op_declarative_registrations_affect_cache_key(self):
+        with torch.library._scoped_library("test_decl_regs", "FRAGMENT") as lib:
+            for name in ("symm", "auto_out", "manual_out"):
+                lib.define(f"{name}(Tensor x) -> Tensor")
+            lib.define("manual_out_impl(Tensor x, Tensor(a!) out) -> ()")
+            ops = {
+                name: getattr(torch.ops.test_decl_regs, name).default
+                for name in ("symm", "auto_out", "manual_out")
+            }
+            before = {name: self._op_cache_key(op) for name, op in ops.items()}
+
+            lib.register_symm_mem_args("symm", ["x"])
+            lib.define(
+                "auto_out.out(Tensor x, *, Tensor(a!) out) -> Tensor(a!)",
+                tags=(torch.Tag.out,),
+            )
+            register_out_variant(
+                ops["manual_out"], torch.ops.test_decl_regs.manual_out_impl.default
+            )
+            self.addCleanup(
+                torch._library._out_variant._manual_out_variant_registry.pop,
+                ops["manual_out"],
+                None,
+            )
+
+            for name, op in ops.items():
+                with self.subTest(name):
+                    self.assertNotEqual(before[name], self._op_cache_key(op))
+
+    def test_custom_op_registrations_bound_to_overload(self):
+        with torch.library._scoped_library("test_decl_owner", "FRAGMENT") as lib:
+            lib.define("f(Tensor x) -> Tensor")
+            lib.define("g(Tensor x) -> Tensor")
+            lib.define("f_out(Tensor x, Tensor(a!) out) -> ()")
+            lib.define("g_out(Tensor x, Tensor(a!) out) -> ()")
+            first = torch.ops.test_decl_owner.f.default
+            second = torch.ops.test_decl_owner.g.default
+            first_out = torch.ops.test_decl_owner.f_out.default
+            second_out = torch.ops.test_decl_owner.g_out.default
+            self.addCleanup(
+                torch._library._out_variant._manual_out_variant_registry.pop,
+                first,
+                None,
+            )
+            self.addCleanup(
+                torch._library._out_variant._manual_out_variant_registry.pop,
+                second,
+                None,
+            )
+
+            register_out_variant(first, first_out)
+            register_out_variant(second, second_out)
+            before = self._op_cache_key(first, second)
+            register_out_variant(first, second_out)
+            register_out_variant(second, first_out)
+            after = self._op_cache_key(first, second)
+
+        self.assertNotEqual(before, after)
 
     def _no_input_factory_graph(self, device=None):
         graph = torch.fx.Graph()

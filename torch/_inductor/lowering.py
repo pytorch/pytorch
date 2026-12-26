@@ -10265,7 +10265,7 @@ def with_effects(token, op, *args, **kwargs):
     """
     from torch._higher_order_ops.effects import _get_effect, _get_schema
 
-    # Get effect type
+    # See Note [Custom op registrations in cache keys]
     effect_type = _get_effect(op)
     if effect_type is None and op is torch.ops.higher_order.invoke_subgraph:
         from torch._guards import InvokeSubgraphCache, TracingContext
