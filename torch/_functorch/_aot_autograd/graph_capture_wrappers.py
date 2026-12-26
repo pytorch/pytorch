@@ -12,7 +12,7 @@ It does so by:
 
 import typing
 import warnings
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import AbstractContextManager, contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -1319,6 +1319,8 @@ def aot_dispatch_subclass(
     is_joint_structure: bool,
     meta: ViewAndMutationMeta,
     fw_only: Callable[..., Any],
+    decomposition_table: Mapping[torch._ops.OpOverload, Callable[..., Any]]
+    | None = None,
 ) -> SubclassTracingInfo:
     # Skip logic if we don't need to trace through any subclasses
     req_subclass_dispatch = requires_subclass_dispatch(args, meta)  # type: ignore[arg-type]
@@ -1482,6 +1484,7 @@ def aot_dispatch_subclass(
             flat_args_descs=primals_unwrapped_descs,
             static_input_indices=remapped_static_indices,
             keep_input_mutations=meta.keep_input_mutations,
+            decomposition_table=decomposition_table,
             # pyrefly: ignore [not-iterable]
         )(*primals_unwrapped)
 

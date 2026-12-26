@@ -73,7 +73,11 @@ from torch._subclasses.fake_tensor import (
     track_fake_tensor_for_export,
     unset_fake_temporarily,
 )
-from torch._subclasses.functional_tensor import FunctionalTensor
+from torch._subclasses.functional_tensor import (
+    _has_custom_decompositions,
+    dispatch_functionalize,
+    FunctionalTensor,
+)
 from torch._subclasses.meta_utils import is_sparse_any
 from torch.cuda.graph_annotations import mark_kernels
 from torch.fx import GraphModule, Proxy, Tracer
@@ -96,6 +100,7 @@ from torch.fx.proxy import _create_arg_common
 from torch.nn import Module
 from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import (
+    _detect_infra_mode,
     _disable_infra_mode,
     _push_mode,
     _unset_infra_mode,
@@ -191,8 +196,13 @@ def decompose(
     mode = get_proxy_mode()
     if mode is None:
         raise AssertionError("Expected proxy mode to be set")
+    functional_mode = _detect_infra_mode(torch._C._TorchDispatchModeKey.FUNCTIONAL)
     with mode.enable_decompositions(decomposition_table) as table:
-        yield table
+        if functional_mode is None:
+            yield table
+        else:
+            with functional_mode._sync_proxy_decompositions(table):
+                yield table
 
 
 # ensure we cannot collide with other properties
@@ -2258,6 +2268,40 @@ _temp_remove_pre_dispatch_torch_function_mode = _make_temp_remove_mode_context_m
 )
 
 
+class _FunctionalRedispatchContext:
+    __slots__ = (
+        "proxy_mode",
+        "functional_mode",
+        "skipped_decomp",
+        "prev_functional_mode",
+        "prev_skipped_decomp",
+    )
+
+    def __init__(
+        self,
+        proxy_mode: ProxyTorchDispatchMode,
+        functional_mode: Any,
+        skipped_decomp: tuple[OpOverload, tuple[Callable[..., Any], ...]] | None = None,
+    ) -> None:
+        self.proxy_mode = proxy_mode
+        self.functional_mode = functional_mode
+        self.skipped_decomp = skipped_decomp
+        self.prev_functional_mode: Any = None
+        self.prev_skipped_decomp: (
+            tuple[OpOverload, tuple[Callable[..., Any], ...]] | None
+        ) = None
+
+    def __enter__(self) -> None:
+        self.prev_functional_mode = self.proxy_mode._active_functional_mode
+        self.prev_skipped_decomp = self.proxy_mode._skipped_decomp
+        self.proxy_mode._active_functional_mode = self.functional_mode
+        self.proxy_mode._skipped_decomp = self.skipped_decomp
+
+    def __exit__(self, *args: object) -> None:
+        self.proxy_mode._active_functional_mode = self.prev_functional_mode
+        self.proxy_mode._skipped_decomp = self.prev_skipped_decomp
+
+
 class ProxyTorchDispatchMode(TorchDispatchMode):
     # Ensure this is read-only; this exists only for legacy reasons
     @property
@@ -2288,13 +2332,30 @@ class ProxyTorchDispatchMode(TorchDispatchMode):
         # ProxyTorchDispatchMode state was (if there was any).
         # This lets us properly reset the state on exit.
         self.enter_stack: list[ProxyTorchDispatchMode | None] = []
-        self.decomposition_table: Mapping[OpOverload, Callable[..., Any]] = (
-            decomposition_table or {}
+        self._decomposition_table: Mapping[OpOverload, Callable[..., Any]] = (
+            {} if decomposition_table is None else decomposition_table
+        )
+        # Lazily computed when FunctionalTensorMode checks whether this table
+        # contains custom decompositions, so hot paths without
+        # FunctionalTensorMode (e.g. per-node `decompose()` in
+        # `selective_decompose`) never scan the table.
+        self._has_custom_decomps_cache: bool | None = (
+            False
+            if type(self._decomposition_table) is dict and not self._decomposition_table
+            else None
         )
         self._decomposition_table_stack: list[
-            Mapping[OpOverload, Callable[..., Any]]
+            tuple[Mapping[OpOverload, Callable[..., Any]], bool | None]
         ] = []
         self.decomp_layers: int = 0
+        # Active FunctionalTensorMode and optional already-attempted
+        # (op, (decomp_fns...)) set while FunctionalTensorMode redispatches
+        # through C++ functionalization.
+        # See Note [Python decompositions under FunctionalTensorMode].
+        self._active_functional_mode: Any = None
+        self._skipped_decomp: (
+            tuple[OpOverload, tuple[Callable[..., Any], ...]] | None
+        ) = None
         # See invoke_subgraph
         self._invoke_subgraph_names: set[str] = set()
         self._invoke_subgraph_cache: dict[
@@ -2345,18 +2406,53 @@ class ProxyTorchDispatchMode(TorchDispatchMode):
     def is_infra_mode(cls) -> bool:
         return True
 
+    @property
+    def decomposition_table(self) -> Mapping[OpOverload, Callable[..., Any]]:
+        return self._decomposition_table
+
+    @decomposition_table.setter
+    def decomposition_table(
+        self, table: Mapping[OpOverload, Callable[..., Any]]
+    ) -> None:
+        self._decomposition_table = table
+        self._has_custom_decomps_cache = (
+            False if type(table) is dict and not table else None
+        )
+
+    @property
+    def _has_custom_decomps(self) -> bool:
+        cached = self._has_custom_decomps_cache
+        if cached is None:
+            cached = _has_custom_decompositions(self._decomposition_table)
+            self._has_custom_decomps_cache = cached
+        return cached
+
     @contextmanager
     def enable_decompositions(
         self,
         decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None,
     ) -> Generator[Mapping[OpOverload, Callable[..., Any]], None, None]:
-        table = decomposition_table or {}
-        self._decomposition_table_stack.append(self.decomposition_table)
+        table: Mapping[OpOverload, Callable[..., Any]] = (
+            {} if decomposition_table is None else decomposition_table
+        )
+        self._decomposition_table_stack.append(
+            (self._decomposition_table, self._has_custom_decomps_cache)
+        )
         self.decomposition_table = table
         try:
             yield table
         finally:
-            self.decomposition_table = self._decomposition_table_stack.pop()
+            (
+                self._decomposition_table,
+                self._has_custom_decomps_cache,
+            ) = self._decomposition_table_stack.pop()
+
+    def _functional_redispatch(
+        self,
+        functional_mode: Any,
+        skipped_decomp: tuple[OpOverload, tuple[Callable[..., Any], ...]] | None = None,
+    ) -> _FunctionalRedispatchContext:
+        return _FunctionalRedispatchContext(self, functional_mode, skipped_decomp)
 
     def __sym_dispatch__(
         self,
@@ -3805,28 +3901,125 @@ def disable_proxy_modes_tracing() -> Generator[ProxyTorchDispatchMode, None, Non
     return _disable_infra_mode(torch._C._TorchDispatchModeKey.PROXY)
 
 
+def _run_decomp_under_functional_mode(
+    proxy_mode: ProxyTorchDispatchMode,
+    functional_mode: Any,
+    decomp_fn: Callable[..., Any],
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+) -> object:
+    with proxy_mode._functional_redispatch(None), proxy_mode:
+        proxy_mode.decomp_layers += 1
+        functional_mode._decomposition_layers += 1
+        try:
+            return dispatch_functionalize(decomp_fn, functional_mode)(*args, **kwargs)
+        finally:
+            functional_mode._decomposition_layers -= 1
+            proxy_mode.decomp_layers -= 1
+
+
 def maybe_handle_decomp(
     proxy_mode: ProxyTorchDispatchMode,
     op: OpOverload,
     args: tuple[object, ...],
     kwargs: dict[str, object],
+    *,
+    decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None = None,
 ) -> object:
+    """Attempt to decompose ``op`` using ``decomposition_table`` (or
+    ``proxy_mode.decomposition_table`` when ``None``).
+
+    Returns the decomposition result, or ``NotImplemented`` if ``op`` is not
+    decomposed (absent from the table, skipped by ``CompilerBisector``,
+    already declined by an enclosing ``FunctionalTensorMode``, or the
+    decomposition itself returned ``NotImplemented``).
+
+    When called from ``proxy_call`` during ``FunctionalTensorMode`` redispatch
+    (e.g., functional overloads or view-replay ops emitted by C++
+    functionalization), custom decompositions are selected via
+    ``FunctionalTensorMode._iter_custom_decomps`` and executed underneath that
+    ``FunctionalTensorMode`` so mutations they emit are functionalized.
+    Re-enters ``proxy_mode`` only when ``proxy_mode`` is not already active on
+    the dispatch stack.
+
+    See Note [Python decompositions under FunctionalTensorMode].
+    """
     from torch._inductor.compiler_bisector import CompilerBisector
 
-    decomp_table = proxy_mode.decomposition_table
-    if op in decomp_table:
+    functional_mode = proxy_mode._active_functional_mode
+
+    # Fast path: no active functional redispatch, or explicit table override
+    # (e.g. called from FunctionalTensorMode._maybe_decompose or direct callers).
+    # Avoids get_proxy_mode() mode-stack lookups on table misses.
+    if decomposition_table is not None or functional_mode is None:
+        table = (
+            proxy_mode.decomposition_table
+            if decomposition_table is None
+            else decomposition_table
+        )
+        if op not in table:
+            return NotImplemented
         if CompilerBisector.disable_subsystem(
             "aot_eager_decomp_partition", "decomposition", lambda: repr(op)
         ):
             return NotImplemented
-
-        with proxy_mode:
+        decomp_fn = table[op]
+        in_proxy_call = get_proxy_mode() is not proxy_mode
+        with proxy_mode if in_proxy_call else nullcontext():
             proxy_mode.decomp_layers += 1
-            out = decomp_table[op](*args, **kwargs)
-            proxy_mode.decomp_layers -= 1
-            return out
+            try:
+                return decomp_fn(*args, **kwargs)
+            finally:
+                proxy_mode.decomp_layers -= 1
 
-    return NotImplemented
+    # Functional redispatch path (decomposition_table is None and
+    # functional_mode is not None): try custom decompositions via the shared
+    # FunctionalTensorMode candidate selector, then fall back to any remaining
+    # proxy-only (or mutable/metadata) entry in proxy_mode.decomposition_table.
+    skipped = proxy_mode._skipped_decomp
+    if skipped is not None and skipped[0] is op:
+        proxy_mode._skipped_decomp = None
+    else:
+        skipped = None
+
+    in_proxy_call_opt: bool | None = None
+    tried_custom: list[Callable[..., Any]] = []
+    for _table, decomp_fn in functional_mode._iter_custom_decomps(
+        op, proxy_mode, skipped
+    ):
+        if in_proxy_call_opt is None:
+            in_proxy_call_opt = get_proxy_mode() is not proxy_mode
+        if not in_proxy_call_opt:
+            break
+        if CompilerBisector.disable_subsystem(
+            "aot_eager_decomp_partition", "decomposition", lambda: repr(op)
+        ):
+            return NotImplemented
+        out = _run_decomp_under_functional_mode(
+            proxy_mode, functional_mode, decomp_fn, args, kwargs
+        )
+        if out is not NotImplemented:
+            return out
+        tried_custom.append(decomp_fn)
+
+    proxy_table = proxy_mode.decomposition_table
+    if op not in proxy_table:
+        return NotImplemented
+    decomp_fn = proxy_table[op]
+    if decomp_fn in tried_custom or (skipped is not None and decomp_fn in skipped[1]):
+        return NotImplemented
+    if CompilerBisector.disable_subsystem(
+        "aot_eager_decomp_partition", "decomposition", lambda: repr(op)
+    ):
+        return NotImplemented
+    if in_proxy_call_opt is None:
+        in_proxy_call_opt = get_proxy_mode() is not proxy_mode
+    with proxy_mode if in_proxy_call_opt else nullcontext():
+        proxy_mode.decomp_layers += 1
+        try:
+            return decomp_fn(*args, **kwargs)
+        finally:
+            proxy_mode.decomp_layers -= 1
 
 
 def get_isolated_graphmodule(

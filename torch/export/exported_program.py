@@ -1565,6 +1565,12 @@ class ExportedProgram:
              (1) If None, we decompose to core aten decompositions
              (2) If empty, we don't decompose any operator
 
+             Custom non-CIA decompositions run underneath ``FunctionalTensorMode``
+             (receiving ``FunctionalTensor`` inputs so in-place and view mutations
+             they emit are functionalized; returning ``NotImplemented`` falls back
+             to standard dispatch). Built-in core ATen, RNG, Inductor, and export
+             CIA decompositions continue to run on the proxy path.
+
 
         Some examples:
 

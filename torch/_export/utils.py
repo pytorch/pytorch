@@ -1501,7 +1501,11 @@ def _get_decomp_for_cia(op: "OperatorBase") -> Callable[..., object]:
                 f"Expected {kernel} to have CompositeImplicitAutograd kernel"
             )
 
-    return functools.partial(_special_op_to_decompose_cia, kernel=op)
+    from torch._subclasses.functional_tensor import _mark_proxy_only_decomp
+
+    return _mark_proxy_only_decomp(
+        functools.partial(_special_op_to_decompose_cia, kernel=op)
+    )
 
 
 def _compiling_state_context() -> AbstractContextManager[None]:
