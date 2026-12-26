@@ -104,12 +104,21 @@ def lower_cpu(
             "torch.compile on current platform is not supported for CPU."
         )
 
+    score_mod_other_buffers = maybe_realize(score_mod_other_buffers)
+    mask_mod_other_buffers = maybe_realize(mask_mod_other_buffers)
+
+    def boxed(bufs):
+        return [b if isinstance(b, sympy.Expr) else TensorBox(b) for b in bufs]
+
+    score_mod_subgraph_others = boxed(score_mod_other_buffers)
+    mask_mod_subgraph_others = boxed(mask_mod_other_buffers)
+
     fake_buffers: list[Buffer] = []
 
     # [Note] Handle the case where the split sizes are not statically known.
     # The value of cur_qSplitSize and cur_kvSplitSize are decided during runtime.
     # We use symbols to represent them during the compilation here.
-    # They'll be replaced by the string "cur_qSplitSize" and "cur_kvSplitSize" in
+    # They're bound to the C++ variables "cur_qSplitSize" and "cur_kvSplitSize" in
     # the modification function of the CppFlexAttentionTemplate class.
     cur_qSplitSize = V.graph.sizevars.shape_env.create_unbacked_symint().node.expr
     cur_kvSplitSize = V.graph.sizevars.shape_env.create_unbacked_symint().node.expr
@@ -133,7 +142,7 @@ def lower_cpu(
         ]
     ]
     subgraph_buffer = build_subgraph_buffer(
-        placeholder_inps + list(score_mod_other_buffers), subgraph
+        placeholder_inps + score_mod_subgraph_others, subgraph
     )
     if subgraph_buffer is not None:
         if isinstance(subgraph_buffer, list):
@@ -211,7 +220,7 @@ def lower_cpu(
     converted_mask_graph_module = convert_mask_graph_module(mask_graph)
 
     mask_graph_buffer = build_subgraph_module_buffer(
-        mask_graph_placeholder_inps + list(mask_mod_other_buffers),
+        mask_graph_placeholder_inps + mask_mod_subgraph_others,
         converted_mask_graph_module,
     )
 
@@ -223,9 +232,9 @@ def lower_cpu(
 
     buffer_list = (
         placeholder_inps
-        + list(score_mod_other_buffers)
+        + score_mod_subgraph_others
         + mask_graph_placeholder_inps
-        + list(mask_mod_other_buffers)
+        + mask_mod_subgraph_others
     )
     for item in buffer_list:
         if isinstance(item, TensorBox):
@@ -262,14 +271,18 @@ def lower_cpu(
         ]
     )
 
+    kv_num_blocks = contiguous_last_dim(kv_num_blocks)
+    kv_indices = contiguous_last_dim(kv_indices)
+    if full_kv_num_blocks is not None:
+        full_kv_num_blocks = contiguous_last_dim(full_kv_num_blocks)
+        full_kv_indices = contiguous_last_dim(full_kv_indices)
+
     query, key, value = _realize_duplicate_buffer_inputs([query, key, value])
     if query.get_dtype() not in [torch.float, torch.bfloat16, torch.float16]:
         raise NotImplementedError(
             "`torch.float` , `torch.float16` and `torch.bfloat16` are supported in FlexAttention for CPU device. "
             f"Found input tensors are `{query.get_dtype()}`."
         )
-    score_mod_other_buffers = maybe_realize(score_mod_other_buffers)
-    mask_mod_other_buffers = maybe_realize(mask_mod_other_buffers)
     Bq, Hq, seq_len_q, qk_head_dim = query.get_size()
     Bkv, Hkv, seq_len_kv, v_head_dim = value.get_size()
     B = Bq
