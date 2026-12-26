@@ -1,6 +1,7 @@
 # mypy: allow-untyped-defs
 import functools
 import operator
+import platform
 from functools import reduce
 from typing import Any, TYPE_CHECKING
 
@@ -1366,6 +1367,12 @@ if torch._C._has_mkldnn:
             or weight_meta_value.dtype == torch.float16
         ):
             if not is_mkldnn_fp16_supported(device_type):
+                return False
+            # On x86 the packed layout follows allow_fp16_accumulation, and an
+            # AOTInductor package can be loaded with it in the other state.
+            fp16_acc = torch._C._get_onednn_allow_fp16_accumulation()
+            x86 = platform.machine() in ("x86_64", "AMD64")
+            if V.aot_compilation and fp16_acc and x86:
                 return False
         return True
 
