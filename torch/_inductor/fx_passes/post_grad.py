@@ -58,7 +58,11 @@ from ..fx_utils import (
     get_node_storage,
     same_tensor_meta,
 )
-from ..kernel.symmetric_mm import quack_symmetric_mm
+from ..kernel.symmetric_mm import (
+    _has_triton_tma_descriptor,
+    quack_symmetric_mm,
+    triton_symmetric_mm,
+)
 from ..lowering import lowerings as L
 from ..pattern_matcher import (
     _return_true,
@@ -298,20 +302,20 @@ _QUACK_SYMMETRIC_ALIGNMENT = 8
 _QUACK_SYMMETRIC_MIN_M = 4096
 
 
-def _is_quack_symmetric_mm(match: Match) -> bool:
+def _is_symmetric_mm_common(match: Match) -> bool:
     x = match.kwargs["x"].meta["val"]
     if x.ndim not in (2, 3):
         return False
     dims = [1, 0] if x.ndim == 2 else [0, 2, 1]
-    # Contiguity and divisibility are TMA requirements. The dtype, architecture,
-    # minimum size, and aspect ratio limits are backed by BF16 GB200 benchmarks.
+    # Contiguity and divisibility by 8 (16-byte BF16 row stride) are TMA
+    # requirements. The dtype, minimum size, and aspect ratio limits are backed
+    # by BF16 H100 (SM90) and B200/GB200 (SM100) benchmarks.
     return (
         match.kwargs["dims"] == dims
         and x.device.type == "cuda"
         and torch.version.hip is None
         and not config.cpp_wrapper
         and not config.fx_wrapper
-        and ensure_cute_available()
         and x.dtype == torch.bfloat16
         and statically_known_true(
             sym_eq(x.stride(), make_contiguous_strides_for(x.shape))
@@ -320,8 +324,30 @@ def _is_quack_symmetric_mm(match: Match) -> bool:
         and statically_known_true(x.shape[-1] >= x.shape[-2])
         and statically_known_true(x.shape[-2] % _QUACK_SYMMETRIC_ALIGNMENT == 0)
         and statically_known_true(x.shape[-1] % _QUACK_SYMMETRIC_ALIGNMENT == 0)
-        and torch.cuda.get_device_capability(x.device)[0] == 10
     )
+
+
+def _is_quack_symmetric_mm(match: Match) -> bool:
+    if not _is_symmetric_mm_common(match):
+        return False
+    x = match.kwargs["x"].meta["val"]
+    return (
+        ensure_cute_available() and torch.cuda.get_device_capability(x.device)[0] == 10
+    )
+
+
+def _is_triton_symmetric_mm(match: Match) -> bool:
+    if not _is_symmetric_mm_common(match):
+        return False
+    x = match.kwargs["x"].meta["val"]
+    major = torch.cuda.get_device_capability(x.device)[0]
+    if major == 10 and ensure_cute_available():
+        return False
+    return major in (9, 10) and _has_triton_tma_descriptor()
+
+
+def _is_symmetric_mm(match: Match) -> bool:
+    return _is_quack_symmetric_mm(match) or _is_triton_symmetric_mm(match)
 
 
 @register_graph_pattern(
@@ -335,10 +361,11 @@ def _is_quack_symmetric_mm(match: Match) -> bool:
         ),
     ),
     pass_dict=pass_patterns[0],  # pyrefly: ignore [bad-argument-type]
-    extra_check=_is_quack_symmetric_mm,
+    extra_check=_is_symmetric_mm,
 )
-def _replace_quack_symmetric_mm(match: Match, x, dims):
-    match.replace_by_example(quack_symmetric_mm, [x])
+def _replace_symmetric_mm(match: Match, x, dims):
+    op = quack_symmetric_mm if _is_quack_symmetric_mm(match) else triton_symmetric_mm
+    match.replace_by_example(op, [x])
 
 
 def _remove_profiler_ops(graph: torch.fx.Graph) -> None:
