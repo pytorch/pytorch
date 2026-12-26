@@ -2308,10 +2308,6 @@ def generic_richcompare_bool(
         (v.source or v) in members or (w.source or w) in members
     )
     if frozen_member:
-        from .dicts import _guard_nan_key
-
-        _guard_nan_key(v)
-        _guard_nan_key(w)
         # Resolve aliases before the identity shortcut. Python requires a scalar
         # truth value here, even when the original tensor came from a mapping.
         v, w = v.realize(), w.realize()
