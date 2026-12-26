@@ -141,7 +141,11 @@ class Transformer(nn.Module):
         self.max_batch_size = max_batch_size
         for b in self.layers:
             b.attention.kv_cache = KVCache(
-                max_batch_size, max_seq_length, self.config.n_local_heads, head_dim
+                max_batch_size,
+                max_seq_length,
+                self.config.n_local_heads,
+                head_dim,
+                dtype=self.tok_embeddings.weight.dtype,
             )
 
         self.freqs_cis = precompute_freqs_cis(
@@ -154,10 +158,22 @@ class Transformer(nn.Module):
         )
 
     def forward(self, idx: Tensor, input_pos: Tensor | None = None) -> Tensor:
-        if self.freqs_cis is None:
-            raise AssertionError("Caches must be initialized first")
-        mask = self.causal_mask[None, None, input_pos]
-        freqs_cis = self.freqs_cis[input_pos]
+        if input_pos is None:
+            # Full sequences used for calibration must not read or update decode state.
+            if idx.size(1) > self.config.block_size:
+                raise ValueError("Sequence exceeds the configured block size")
+            freqs_cis = precompute_freqs_cis(
+                idx.size(1),
+                self.config.head_dim,
+                self.config.rope_base,
+                device=idx.device,
+            )
+            mask = None
+        else:
+            if self.freqs_cis is None:
+                raise AssertionError("Caches must be initialized first")
+            mask = self.causal_mask[None, None, input_pos]
+            freqs_cis = self.freqs_cis[input_pos]
         x = self.tok_embeddings(idx)
 
         for i, layer in enumerate(self.layers):
@@ -180,7 +196,11 @@ class TransformerBlock(nn.Module):
         self.attention_norm = RMSNorm(config.dim, config.norm_eps)
 
     def forward(
-        self, x: Tensor, input_pos: Tensor, freqs_cis: Tensor, mask: Tensor
+        self,
+        x: Tensor,
+        input_pos: Tensor | None,
+        freqs_cis: Tensor,
+        mask: Tensor | None,
     ) -> Tensor:
         h = x + self.attention(self.attention_norm(x), freqs_cis, mask, input_pos)
         out = h + self.feed_forward(self.ffn_norm(h))
@@ -218,7 +238,7 @@ class Attention(nn.Module):
         self,
         x: Tensor,
         freqs_cis: Tensor,
-        mask: Tensor,
+        mask: Tensor | None,
         input_pos: Tensor | None = None,
     ) -> Tensor:
         bsz, seqlen, _ = x.shape
@@ -235,12 +255,14 @@ class Attention(nn.Module):
 
         q, k, v = map(lambda x: x.transpose(1, 2), (q, k, v))
 
-        if self.kv_cache is not None:
+        if self.kv_cache is not None and input_pos is not None:
             k, v = self.kv_cache.update(input_pos, k, v)
 
         k = k.repeat_interleave(self.n_head // self.n_local_heads, dim=1)
         v = v.repeat_interleave(self.n_head // self.n_local_heads, dim=1)
-        y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.0)
+        y = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=mask, is_causal=mask is None
+        )
 
         y = y.transpose(1, 2).contiguous().view(bsz, seqlen, self.dim)
 
@@ -273,9 +295,12 @@ class RMSNorm(nn.Module):
         return output * self.weight
 
 
-def precompute_freqs_cis(seq_len: int, n_elem: int, base: int = 10000) -> Tensor:
+def precompute_freqs_cis(
+    seq_len: int, n_elem: int, base: int = 10000, *, device: torch.device | None = None
+) -> Tensor:
     freqs = 1.0 / (
-        base ** (torch.arange(0, n_elem, 2)[: (n_elem // 2)].float() / n_elem)
+        base
+        ** (torch.arange(0, n_elem, 2, device=device)[: (n_elem // 2)].float() / n_elem)
     )
     t = torch.arange(seq_len, device=freqs.device)
     freqs = torch.outer(t, freqs)
