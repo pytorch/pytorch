@@ -3987,6 +3987,19 @@ class TestReductionsCudaOnly(TestCase):
                 flat = torch.cat([x.new_zeros(1), x.flatten()])
                 _check_reduce_rows(self, flat[1:].view(num_rows, cols), refs, tol)
 
+    def test_histc_integer_range_overflow(self, device):
+        # The bin index is computed as (value - min) * bins in int64. When that
+        # wrapped, the count was written before the start of the output.
+        x = torch.tensor([2**62 - 2**49], device=device)
+        with self.assertRaisesRegex(RuntimeError, "must fit in int64"):
+            torch.histc(x, bins=8192, min=0, max=2**62)
+
+        top = torch.iinfo(torch.int64).max // 7
+        x = torch.tensor([0, top // 2, top], device=device)
+        self.assertEqual(torch.histc(x, bins=7, min=0, max=top), torch.tensor([1, 0, 0, 1, 0, 0, 1], device=device))
+        with self.assertRaisesRegex(RuntimeError, "must fit in int64"):
+            torch.histc(x, bins=7, min=0, max=top + 1)
+
 
 class TestReductionsCpuOnly(TestCase):
     hw_classification = HardwareClassification.CPU

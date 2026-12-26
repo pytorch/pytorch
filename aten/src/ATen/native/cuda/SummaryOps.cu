@@ -8,6 +8,7 @@
 #include <ATen/native/Resize.h>
 #include <ATen/cuda/Atomic.cuh>
 #include <ATen/cuda/CUDAApplyUtils.cuh>
+#include <c10/util/safe_numerics.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -39,7 +40,11 @@ __device__ static IndexType getBin(
     at::acc_type<input_t, /*is_cuda=*/true> minvalue,
     at::acc_type<input_t, /*is_cuda=*/true> maxvalue,
     int64_t nbins) {
-  IndexType bin = static_cast<IndexType>((bVal - minvalue) * nbins / (maxvalue - minvalue));
+  // bincount passes maxvalue - minvalue == nbins, so the bin is the offset
+  // itself; (bVal - minvalue) * nbins would overflow int64 for nbins > ~3e9.
+  IndexType bin = (std::is_integral_v<input_t> && maxvalue - minvalue == nbins)
+      ? static_cast<IndexType>(bVal - minvalue)
+      : static_cast<IndexType>((bVal - minvalue) * nbins / (maxvalue - minvalue));
   // (only applicable for histc)
   // while each bin is inclusive at the lower end and exclusive at the higher,
   // i.e. [start, end) the last bin is inclusive at both, i.e. [start, end], in
@@ -370,6 +375,16 @@ Tensor _histc_cuda_template(
       "] is not finite");
 #endif
   TORCH_CHECK(minvalue < maxvalue, "max must be larger than min");
+  if constexpr (std::is_integral_v<input_t>) {
+    // getBin computes (value - min) * nbins in int64.
+    const uint64_t range = static_cast<uint64_t>(maxvalue) - static_cast<uint64_t>(minvalue);
+    uint64_t product = 0;
+    TORCH_CHECK(
+        !c10::mul_overflows(range, static_cast<uint64_t>(nbins), &product) &&
+            product <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
+        "histc: (max - min) * bins must fit in int64 for integer inputs, got min=",
+        minvalue, ", max=", maxvalue, ", bins=", nbins);
+  }
 
   cuda::CUDA_tensor_histogram<input_t, input_t, false>(
       output, self, Tensor(), nbins, minvalue, maxvalue);
