@@ -136,6 +136,42 @@ def disable_inference_mode_for_fake_prop() -> Generator[None, None, None]:
         tls.disable_inference_mode = prior
 
 
+@contextmanager
+def suspend_functorch_for_backend(
+    example_inputs: list[torch.Tensor], gm: torch.nn.Module | None = None
+) -> Generator[None, None, None]:
+    if peek_interpreter_stack() is None:
+        yield
+        return
+
+    # A nested compiler can receive both outer inputs and tensors wrapped
+    # by the backend. Their level numbers can overlap.
+    prior = getattr(tls, "backend_functorch", None)
+    # Share the weak map so wrappers created by a nested conversion can
+    # still be described after returning to the outer backend.
+    by_tensor = WeakIdKeyDictionary() if prior is None else prior[1]
+    with torch._functorch.pyfunctorch.temporarily_clear_interpreter_stack() as layers:
+
+        def remember(t: torch.Tensor) -> None:
+            while is_functorch_wrapped_tensor(t):
+                by_tensor.setdefault(t, layers)
+                t = get_unwrapped(t)
+
+        for t in example_inputs:
+            if isinstance(t, torch.Tensor):
+                remember(t)
+        if gm is not None:
+            for t in gm.buffers():
+                remember(t)
+            for p in gm.parameters():
+                remember(p)
+        tls.backend_functorch = layers, by_tensor
+        try:
+            yield
+        finally:
+            tls.backend_functorch = prior
+
+
 def assert_metadata_eq(
     assert_eq: Callable[[object, object], None],
     m1: MetaTensorDesc[Any] | torch.Tensor,
@@ -364,6 +400,15 @@ class MetaTensorDescriber:
         # non-functorch functional tensor
         unwrapped = None
         autograd_meta_from = None
+        # Resolve the stack for each wrapper, including recursive descriptions
+        # of gradients and subclass attributes. A backend-local transform keeps
+        # its own stack unless the wrapper came from a suspended caller.
+        maybe_functorch_stack = None
+        if is_functorch_wrapped and (state := getattr(tls, "backend_functorch", None)):
+            layers, by_tensor = state
+            maybe_functorch_stack = by_tensor.get(t)
+            if maybe_functorch_stack is None and peek_interpreter_stack() is None:
+                maybe_functorch_stack = layers
         current_level = None
         if is_batchedtensor_v or is_gradtrackingtensor_v:
             unwrapped = self.describe_tensor(get_unwrapped(t), trace=trace)
@@ -386,13 +431,13 @@ class MetaTensorDescriber:
                 unwrapped = self.describe_tensor(
                     _unwrap_functional_tensor(t, reapply_views), trace=trace
                 )
-                # TODO: It's pretty suspicious that functional tensors don't have
-                # valid level and thus we just grab whatever the current level
-                # is
-                current_level = torch._C._functorch.current_level()
+                current_level = (
+                    maybe_get_level(t)
+                    if maybe_functorch_stack is not None
+                    else torch._C._functorch.current_level()
+                )
 
-        maybe_functorch_stack = None
-        if is_functorch_wrapped:
+        if is_functorch_wrapped and maybe_functorch_stack is None:
             with (
                 torch._functorch.pyfunctorch.temporarily_clear_interpreter_stack()
             ) as maybe_functorch_stack:
@@ -1924,6 +1969,12 @@ class MetaConverter(Generic[_TensorT]):
                                             "t.data must not be None when copy_data is True"
                                         )
                                     _safe_copy(real_tensor, t.data)
+                        # FakeTensorProp may convert the new wrapper again.
+                        if t.functorch_stack and (
+                            state := getattr(tls, "backend_functorch", None)
+                        ):
+                            _, by_tensor = state
+                            by_tensor.setdefault(r, t.functorch_stack)
                         # pyrefly: ignore [bad-return]
                         return r
 
