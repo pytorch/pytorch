@@ -54,10 +54,14 @@ from torch.distributed.tensor.parallel import (
 )
 from torch.distributed.tensor.placement_types import _StridedShard, Placement
 from torch.fx.experimental.proxy_tensor import make_fx
-from torch.testing._internal.common_device_type import skipXPUIf
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+    skipXPUIf,
+)
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
-from torch.testing._internal.common_fsdp import get_devtype
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_LINUX,
     parametrize,
@@ -77,9 +81,6 @@ from torch.testing._internal.distributed.fake_pg import FakeStore
 from torch.testing._internal.inductor_utils import HAS_GPU
 from torch.testing._internal.two_tensor import TwoTensor
 from torch.utils.checkpoint import checkpoint
-
-
-dev_type = torch.device(get_devtype())
 
 
 class PytreeTuple(torch._custom_class_base.CustomClassBase):
@@ -3061,8 +3062,9 @@ class outer_fn(torch.nn.Module):
         self.assertNotEqual(h0, h1)
 
 
-@instantiate_parametrized_tests
 class TestDTensorCompileE2E(DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self):
         return 4
@@ -3077,10 +3079,11 @@ class TestDTensorCompileE2E(DTensorTestBase):
     @with_comms
     @parametrize("is_seq_parallel", [True, False])
     @parametrize("use_ca", [True, False])
-    def test_tp_compile_fullgraph(self, is_seq_parallel, use_ca):
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+    def test_tp_compile_fullgraph(self, device, is_seq_parallel, use_ca):
+        device_type = torch.device(device).type
+        mesh = DeviceMesh(device_type, torch.arange(self.world_size))
 
-        model = SimpleModel(self.device_type)
+        model = SimpleModel(device_type)
 
         colwise_style = (
             ColwiseParallel(input_layouts=Shard(0))
@@ -3126,7 +3129,7 @@ class TestDTensorCompileE2E(DTensorTestBase):
         )
         rng_seed = self.rank if is_seq_parallel else 0
         torch.manual_seed(rng_seed)
-        inp = torch.rand(20, 10, device=self.device_type)
+        inp = torch.rand(20, 10, device=device_type)
         out = model(inp)
         cnt = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
         compiled_mod = torch.compile(model, backend=cnt, fullgraph=True)
@@ -3136,22 +3139,24 @@ class TestDTensorCompileE2E(DTensorTestBase):
         self.assertEqual(compiled_out, out)
         self.assertEqual(cnt.frame_count, 1)
 
+    @onlyAccelerator
     @with_comms
     @skip_if_lt_x_gpu(4)
     @parametrize("use_ca", [True, False])
-    def test_2d_fsdp_tp_compile(self, use_ca):
+    def test_2d_fsdp_tp_compile(self, device, use_ca):
+        device_type = torch.device(device).type
         data_parallel_size = 2
-        model = SimpleModel(self.device_type)
+        model = SimpleModel(device_type)
         model_copy = copy.deepcopy(model)
 
         # 2-D mesh is [dp, tp]
         twod_mesh = init_device_mesh(
-            self.device_type,
+            device_type,
             (data_parallel_size, self.world_size // data_parallel_size),
             mesh_dim_names=["dp", "tp"],
         )
 
-        inp = torch.rand(20, 10, device=self.device_type)
+        inp = torch.rand(20, 10, device=device_type)
         parallelize_plan = {
             "mlp_0.net1": ColwiseParallel(),
             "mlp_0.net2": RowwiseParallel(),
@@ -3161,7 +3166,7 @@ class TestDTensorCompileE2E(DTensorTestBase):
         tp_model = parallelize_module(model, twod_mesh["tp"], parallelize_plan)
         eager_2d = FSDP(
             tp_model,
-            device_id=dev_type.type,
+            device_id=device_type,
             use_orig_params=True,
             device_mesh=twod_mesh["dp"],
         )
@@ -3173,7 +3178,7 @@ class TestDTensorCompileE2E(DTensorTestBase):
         )
         fsdp_2d = FSDP(
             tp_model2,
-            device_id=dev_type.type,
+            device_id=device_type,
             use_orig_params=True,
             device_mesh=twod_mesh["dp"],
         )
@@ -3188,23 +3193,25 @@ class TestDTensorCompileE2E(DTensorTestBase):
         self.assertEqual(out, compiled_output)
         self.assertEqual(cnt.frame_count, 1)
 
+    @onlyAccelerator
     @with_comms
     @skip_if_lt_x_gpu(4)
     @parametrize("use_ca", [True, False])
-    def test_2d_fsdp_tp_ac_compile(self, use_ca):
+    def test_2d_fsdp_tp_ac_compile(self, device, use_ca):
+        device_type = torch.device(device).type
         dp_degree = 2
         tp_degree = self.world_size // dp_degree
-        model = SimpleModel(self.device_type)
+        model = SimpleModel(device_type)
         model_copy = copy.deepcopy(model)
 
         # 2-D mesh is [dp, tp]
         mesh_2d = init_device_mesh(
-            self.device_type,
+            device_type,
             mesh_shape=(dp_degree, tp_degree),
             mesh_dim_names=("dp", "tp"),
         )
 
-        inp = torch.rand(20, 10, device=self.device_type)
+        inp = torch.rand(20, 10, device=device_type)
         parallelize_plan = {
             "mlp_0.net1": ColwiseParallel(),
             "mlp_0.net2": RowwiseParallel(),
@@ -3243,13 +3250,13 @@ class TestDTensorCompileE2E(DTensorTestBase):
         for n, p in zip(fsdp_2d.parameters(), compiled_2d.parameters()):
             self.assertEqual(n.grad, p.grad)
 
+    @onlyAccelerator
     @with_comms
     @skip_if_lt_x_gpu(4)
     @parametrize("use_ca", [True, False])
-    def test_compile_dtensor_redistribute_backward(self, use_ca):
-        mesh = DeviceMesh(
-            device_type=self.device_type, mesh=torch.arange(self.world_size)
-        )
+    def test_compile_dtensor_redistribute_backward(self, device, use_ca):
+        device_type = torch.device(device).type
+        mesh = DeviceMesh(device_type=device_type, mesh=torch.arange(self.world_size))
 
         def fn(x, y):
             dt = DTensor.from_local(x.reshape(2, 4), mesh, [Shard(0)], run_check=False)
@@ -3279,7 +3286,8 @@ class TestDTensorCompileE2E(DTensorTestBase):
         self.assertEqual(y_ref.grad, y.grad)
 
     @with_comms
-    def test_compile_embedding_redistribute(self):
+    def test_compile_embedding_redistribute(self, device):
+        device_type = torch.device(device).type
         mesh = self.build_device_mesh()
 
         class Network(nn.Module):
@@ -3293,8 +3301,8 @@ class TestDTensorCompileE2E(DTensorTestBase):
                 x = x.redistribute(self.mesh, [Shard(1)])
                 return x
 
-        embedding = torch.nn.Embedding(10, 20, device=self.device_type)
-        inp = torch.randint(0, 10, (8,), device=self.device_type)
+        embedding = torch.nn.Embedding(10, 20, device=device_type)
+        inp = torch.randint(0, 10, (8,), device=device_type)
         ref_out = embedding(inp)
         sharded_net = torch.compile(Network(embedding, mesh))
         replicated_inp = DTensor.from_local(inp, mesh, [Replicate()], run_check=False)
@@ -3302,9 +3310,9 @@ class TestDTensorCompileE2E(DTensorTestBase):
         self.assertEqual(output.full_tensor(), ref_out)
 
     @with_comms
-    def test_unbacked_illegal_views(self):
+    def test_unbacked_illegal_views(self, device):
         """Test that views with unbacked shapes match eager behavior"""
-        device_mesh = self.build_device_mesh()
+        device_mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
 
         def create_dt(shard_dim):
             tensor = torch.randn(8, 8, 8)
@@ -3342,7 +3350,7 @@ class TestDTensorCompileE2E(DTensorTestBase):
             flatten(dt)
 
     @with_comms
-    def test_split_with_symint_split_size(self):
+    def test_split_with_symint_split_size(self, device):
         """
         Test that split works with symbolic integer split_size when using
         torch.compile with dynamic=True.
@@ -3350,7 +3358,7 @@ class TestDTensorCompileE2E(DTensorTestBase):
         mesh = self.build_device_mesh()
         placements = [Replicate()]
 
-        global_tensor = torch.randn(8, 8, device=self.device_type)
+        global_tensor = torch.randn(8, 8, device=torch.device(device).type)
         input_dt = distribute_tensor(global_tensor, mesh, placements)
 
         def split_fn(x, split_size):
@@ -3376,9 +3384,11 @@ class TestDTensorCompileE2E(DTensorTestBase):
             (Shard(1), Shard(0)),
         ],
     )
-    def test_unbind_with_symint_size(self, input_placement, expected_output_placement):
+    def test_unbind_with_symint_size(
+        self, device, input_placement, expected_output_placement
+    ):
         mesh = self.build_device_mesh()
-        global_tensor = torch.randn(8, 8, device=self.device_type)
+        global_tensor = torch.randn(8, 8, device=torch.device(device).type)
         input_dt = distribute_tensor(global_tensor, mesh, [input_placement])
 
         def unbind_fn(x):
@@ -3403,9 +3413,9 @@ class TestDTensorCompileE2E(DTensorTestBase):
             self.assertEqual(dt_slice.full_tensor(), tensor_slice)
 
     @with_comms
-    def test_unbind_with_unbacked_sharded_size(self):
+    def test_unbind_with_unbacked_sharded_size(self, device):
         mesh = self.build_device_mesh()
-        global_tensor = torch.randn(8, 8, device=self.device_type)
+        global_tensor = torch.randn(8, 8, device=torch.device(device).type)
         input_dt = distribute_tensor(global_tensor, mesh, [Shard(1)])
         torch._dynamo.decorators.mark_unbacked(input_dt, 1)
 
@@ -3421,7 +3431,7 @@ class TestDTensorCompileE2E(DTensorTestBase):
             self.assertEqual(dt_slice.full_tensor(), tensor_slice)
 
     @with_comms
-    def test_dtensor_processgroup_backward(self):
+    def test_dtensor_processgroup_backward(self, device):
         """Test that ProcessGroups are correctly handled in backward graph."""
         from torch._functorch.aot_autograd import aot_function
 
@@ -3433,7 +3443,7 @@ class TestDTensorCompileE2E(DTensorTestBase):
                 return out.sum()
 
             local_tensor = torch.randn(
-                4, 8, device=self.device_type, requires_grad=True
+                4, 8, device=torch.device(device).type, requires_grad=True
             )
             dt_input = DTensor.from_local(
                 local_tensor, mesh, [Shard(0)], run_check=False
@@ -3478,7 +3488,7 @@ class TestDTensorCompileE2E(DTensorTestBase):
                 )
 
     @with_comms
-    def test_dtensor_processgroup_extraction(self):
+    def test_dtensor_processgroup_extraction(self, device):
         """Test that with compile_on_one_rank, DeviceMesh becomes a graph input
         and ProcessGroups are extracted in-graph as placeholders."""
         from torch._functorch.aot_autograd import aot_function
@@ -3489,7 +3499,7 @@ class TestDTensorCompileE2E(DTensorTestBase):
             def fn(dt):
                 return dt.redistribute(mesh, [Replicate()])
 
-            local_tensor = torch.randn(4, 8, device=self.device_type)
+            local_tensor = torch.randn(4, 8, device=torch.device(device).type)
             dt_input = DTensor.from_local(
                 local_tensor, mesh, [Shard(0)], run_check=False
             )
@@ -3527,11 +3537,12 @@ class TestDTensorCompileE2E(DTensorTestBase):
             )
 
     @with_comms
-    def test_dtensor_processgroup_deduplication(self):
+    def test_dtensor_processgroup_deduplication(self, device):
         """Test that multiple DTensors sharing the same ProcessGroup only pass
         it once as a graph placeholder."""
         from torch._functorch.aot_autograd import aot_function
 
+        device_type = torch.device(device).type
         with patch("torch.compiler.config.compile_on_one_rank", True):
             mesh = self.build_device_mesh()
 
@@ -3540,8 +3551,8 @@ class TestDTensorCompileE2E(DTensorTestBase):
                 out2 = dt2.redistribute(mesh, [Replicate()])
                 return out1 + out2
 
-            local1 = torch.randn(4, 8, device=self.device_type)
-            local2 = torch.randn(4, 8, device=self.device_type)
+            local1 = torch.randn(4, 8, device=device_type)
+            local2 = torch.randn(4, 8, device=device_type)
             dt1 = DTensor.from_local(local1, mesh, [Shard(0)], run_check=False)
             dt2 = DTensor.from_local(local2, mesh, [Shard(0)], run_check=False)
 
@@ -3590,14 +3601,17 @@ class TestDTensorACCompile(DTensorTestBase):
         to input of top-level.
     """
 
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self):
         return 2
 
     @with_comms
     @skip_if_lt_x_gpu(2)
-    def test_tp_ac_compile_dtensor_inner_symbol(self):
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+    def test_tp_ac_compile_dtensor_inner_symbol(self, device):
+        device_type = torch.device(device).type
+        mesh = DeviceMesh(device_type, torch.arange(self.world_size))
 
         # Embedding produces a DTensor whose inner/outer sizes get
         # independent symbols (outer = global seq_len, inner = local
@@ -3611,7 +3625,7 @@ class TestDTensorACCompile(DTensorTestBase):
             def forward(self, ids):
                 return self.block(self.embed(ids))
 
-        model = EmbedBlock(32, 10, self.device_type)
+        model = EmbedBlock(32, 10, device_type)
 
         parallelize_module(
             model,
@@ -3632,20 +3646,30 @@ class TestDTensorACCompile(DTensorTestBase):
             checkpoint_fn=checkpoint,
             use_reentrant=False,
         )
-        torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
+        self.enterContext(
+            torch._dynamo.config.patch(
+                skip_fwd_side_effects_in_bwd_under_checkpoint=True
+            )
+        )
 
         model.block.compile(backend="aot_eager", fullgraph=True)
 
-        ids1 = torch.randint(0, 32, (4, 20), device=self.device_type)
+        ids1 = torch.randint(0, 32, (4, 20), device=device_type)
         out1 = model(ids1)
         out1.sum().backward()
         model.zero_grad()
 
         # Different seq_len triggers dynamic-shape recompilation where
         # the DTensor inner symbol gets lifted through the AC HOP.
-        ids2 = torch.randint(0, 32, (4, 25), device=self.device_type)
+        ids2 = torch.randint(0, 32, (4, 25), device=device_type)
         out2 = model(ids2)
         out2.sum().backward()
+
+
+instantiate_device_type_tests(TestDTensorCompileE2E, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestDTensorACCompile, globals(), except_for=["cpu"], allow_xpu=True
+)
 
 
 if __name__ == "__main__":
