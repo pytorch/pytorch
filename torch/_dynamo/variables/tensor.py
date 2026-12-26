@@ -36,10 +36,12 @@ import torch.random
 from torch import sym_float, sym_int
 from torch._custom_class_base import CustomClassBase
 from torch._dynamo import compiled_autograd
+from torch._guards import ReconstructionStatus
 from torch._library.opaque_object import (
     is_opaque_constant_type,
     is_opaque_symbolic_type,
 )
+from torch._subclasses.fake_tensor import is_fake_tensor, maybe_get_fake_mode
 from torch._subclasses.meta_utils import is_sparse_any
 from torch.fx.experimental.symbolic_shapes import (
     guard_scalar,
@@ -99,6 +101,7 @@ from .constant import ConstantVariable
 from .lists import ListIteratorVariable, SizeVariable
 from .object_protocol import python_constant_repr_impl
 from .script_object import CustomClassObjectVariable
+from .torch_schema import torch_op_mutates_first_arg
 from .user_defined import UserDefinedClassVariable, UserDefinedObjectVariable
 
 
@@ -150,6 +153,8 @@ supported_comparison_ops = {
     **supported_tensor_comparison_ops,
     **supported_const_comparison_ops,
 }
+
+
 supported_tensor_comparison_op_values = dict.fromkeys(
     supported_tensor_comparison_ops.values()
 )
@@ -406,6 +411,13 @@ class TensorVariable(VariableTracker):
         *VariableTracker._nonvar_fields,
     }
 
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is TensorVariable and isinstance(self.proxy, torch.fx.Proxy):
+            return ReconstructionStatus.PROVEN
+        return ReconstructionStatus.UNKNOWN
+
     def reconstruct_pycode(self, codegen) -> str:
         if id(self.proxy) in codegen.graph_outputs:
             return f"__graph_out[{codegen.graph_outputs[id(self.proxy)].index}]"
@@ -523,6 +535,8 @@ class TensorVariable(VariableTracker):
             and version_after is not None
             and version_after > version_before
         ):
+            if tx.output.side_effects.is_reconstructing_generator():
+                tx.output.side_effects.check_allowed_side_effect(self)
             self.synchronize_attributes(tx)
             tx.output.check_input_mutation_on_current_stream(tx)
 
@@ -1100,7 +1114,7 @@ class TensorVariable(VariableTracker):
             size_len = len(size_var.items)
         # Ensure we don't unpack a scalar tensor.
         if size_len == 0:
-            raise AssertionError("Can't unpack scalar tensors.")
+            raise_type_error(tx, "iteration over a 0-d tensor")
 
         if self.valid_size():
             length = self.size[0]
@@ -1261,6 +1275,12 @@ class TensorVariable(VariableTracker):
                 tx, func_var, tuple([self] + list(args)), kwargs
             )
 
+        if (
+            tx.output.side_effects.is_reconstructing_generator()
+            and torch_op_mutates_first_arg(name)
+        ):
+            tx.output.side_effects.check_allowed_side_effect(self)
+
         # Declarative named-method dispatch (tp_methods). Mirrors CPython's
         # tp_methods table: arity (derived from CPython's ml_flags) is checked
         # centrally via _check_method_arity, then the handler runs with its
@@ -1380,7 +1400,16 @@ class TensorVariable(VariableTracker):
             return None
 
         source = TensorPropertySource(self.source, TensorProperty.STORAGE_OFFSET)
-        install_guard(source.make_guard(GuardBuilder.EQUALS_MATCH))
+        install_guard(
+            source.make_guard(GuardBuilder.EQUALS_MATCH),
+            recompile_hint=(
+                "Dynamo guards this tensor's storage offset because it "
+                "traced a storage_offset() call whose result may affect "
+                "calculations or control flow. Even empty views can have "
+                "different offsets if their slices start at different "
+                "positions, so a later empty view can fail this guard."
+            ),
+        )
         return ConstantVariable.create(storage_offset, source=source)
 
     def _method_size_stride(
@@ -1780,6 +1809,12 @@ class TensorVariable(VariableTracker):
         TODO: Support non-leaf tensors by fixing .grad access on non-leaf in Dynamo.
         """
         if not config.trace_autograd_ops:
+            if (
+                tx.parent is not None
+                and tx.should_compile_partial_graph()
+                and not tx.maybe_has_backedge()
+            ):
+                tx.output._check_requires_grad_intermediate_outputs([self], tx)
             unimplemented(
                 gb_type="Unsupported Tensor.backward() call",
                 context=f"call_method {self} backward {gradient} {retain_graph} {create_graph} {inputs}",
@@ -2185,10 +2220,28 @@ class TensorVariable(VariableTracker):
         if value is not None and config.enable_dynamo_decompositions:
             from torch._inductor import inductor_prims
 
-            mul_var = _create_internal_torch_function(torch.mul)
             fma_var = _create_internal_torch_function(inductor_prims.fma)
-            product = mul_var.call_function(tx, [tensor1, tensor2], {})
-            result = fma_var.call_function(tx, [product, value, self], {})
+            constant = (
+                value.as_python_constant() if value.is_python_constant() else None
+            )
+            device = self.device if isinstance(self.device, torch.device) else None
+            if all(
+                t.is_tensor() and t.dtype is not None and t.dtype.is_floating_point
+                for t in (self, tensor1, tensor2)
+            ) and inductor_prims.addcmul_uses_single_fma(device, self.dtype, constant):
+                # Integer or bool inputs keep the mul path below: negating
+                # them before promotion would wrap, or raise for bool.
+                # Match ATen's single FMA directly, rather than hoping the
+                # backend contracts mul(tensor1, tensor2) into the FMA.
+                if constant == -1:
+                    tensor1 = _create_internal_torch_function(torch.neg).call_function(
+                        tx, [tensor1], {}
+                    )
+                result = fma_var.call_function(tx, [tensor1, tensor2, self], {})
+            else:
+                mul_var = _create_internal_torch_function(torch.mul)
+                product = mul_var.call_function(tx, [tensor1, tensor2], {})
+                result = fma_var.call_function(tx, [product, value, self], {})
             return self.call_method(tx, "copy_", [result], {})
         return None
 
@@ -2230,7 +2283,7 @@ class TensorVariable(VariableTracker):
 
         self._sync_if_inplace_mutation(tx, version_before)
 
-        if config.use_graph_deduplication or config.track_nodes_for_deduplication:
+        if tx.output.track_nodes_for_deduplication:
             tx.output.region_tracker.add_node_mutation(proxy.node, 0)
 
         return ConstantVariable.create(None)
@@ -2831,6 +2884,9 @@ class TensorVariable(VariableTracker):
                     ],
                 )
 
+        if tx.output.side_effects.is_reconstructing_generator():
+            tx.output.side_effects.check_allowed_side_effect(self)
+
         # Remove the old reference in tracked fakes - if we don't do this,
         # .data value size/shape differences cause tracked fakes to produce
         # incorrect guards. Sound because the TensorVariable from
@@ -2845,10 +2901,10 @@ class TensorVariable(VariableTracker):
         input_node = self.as_proxy().node
         if input_node.op == "placeholder":
             ev = input_node.meta.get("example_value")
-            if ev is not None and hasattr(ev, "fake_mode"):
+            if is_fake_tensor(ev):
                 from torch._subclasses.fake_impls import fast_detach
 
-                snapshot = fast_detach(ev.fake_mode, ev)
+                snapshot = fast_detach(maybe_get_fake_mode(ev), ev)
                 tx.output._shallow_copy_placeholder_snapshots.setdefault(
                     input_node, snapshot
                 )
@@ -3237,6 +3293,24 @@ class SymNodeVariable(VariableTracker):
         "sym_num",
         *VariableTracker._nonvar_fields,
     }
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not SymNodeVariable or not isinstance(
+            self.proxy, torch.fx.Proxy
+        ):
+            return ReconstructionStatus.UNKNOWN
+        if (
+            codegen.graph_output_var is None
+            and not codegen.reconstruction_graph_outputs
+        ):
+            return ReconstructionStatus.UNKNOWN
+        return (
+            ReconstructionStatus.PROVEN
+            if type(self.sym_num) in (torch.SymInt, torch.SymBool)
+            else ReconstructionStatus.UNKNOWN
+        )
 
     def debug_repr(self) -> str:
         return repr(self.sym_num)

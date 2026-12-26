@@ -1,10 +1,14 @@
 from ._api import (
+    Batch,
     Memory,
     MemoryView,
     MutableMemoryView,
     Notification,
     PeerId,
     RemoteBuffer,
+    Storage,
+    StorageType,
+    StorageView,
     Transport,
     Work,
 )
@@ -13,12 +17,16 @@ from ._work import wait_all
 
 
 __all__ = [
+    "Batch",
     "Memory",
     "MemoryView",
     "MutableMemoryView",
     "Notification",
     "PeerId",
     "RemoteBuffer",
+    "Storage",
+    "StorageType",
+    "StorageView",
     "Transport",
     "Work",
     "available_transports",
