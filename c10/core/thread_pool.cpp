@@ -10,6 +10,10 @@
 #include <sched.h>
 #endif
 
+#ifdef _WIN32
+#include <c10/util/win32-headers.h>
+#endif
+
 namespace c10 {
 
 namespace {
@@ -132,6 +136,25 @@ void ThreadPool::run(std::function<void()> func) {
 }
 
 void ThreadPool::waitWorkComplete() {
+#ifdef _WIN32
+  // At process exit, Windows terminates every thread except the exiting one
+  // before it runs the static destructors of DLLs. A destructor that waits for
+  // work here (e.g. the CachingHostAllocator background thread) would then wait
+  // forever, because no thread is left to complete it.
+  if (!threads_.empty()) {
+    bool all_terminated = true;
+    for (auto& t : threads_) {
+      if (WaitForSingleObject(static_cast<HANDLE>(t.native_handle()), 0) !=
+          WAIT_OBJECT_0) {
+        all_terminated = false;
+        break;
+      }
+    }
+    if (all_terminated) {
+      return;
+    }
+  }
+#endif
   std::unique_lock<std::mutex> lock(mutex_);
   completed_.wait(lock, [&]() { return complete_; });
 }
