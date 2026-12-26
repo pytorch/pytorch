@@ -17886,6 +17886,15 @@ class TestNNDeviceType(NNTestCase):
 
 
 class TestNNCPU(NNTestCase):
+    @dtypes(torch.float, torch.double, torch.bfloat16)
+    def test_native_dropout_empty_mask_dtype(self, device, dtype):
+        x = torch.empty(2, 0, 3, device=device, dtype=dtype)
+        for training in (True, False, None):
+            output, mask = torch.ops.aten.native_dropout.default(x, 0.5, training)
+            self.assertEqual(output, x)
+            self.assertEqual(mask.shape, x.shape)
+            self.assertEqual(mask.dtype, torch.bool)
+
     hw_classification = HardwareClassification.CPU
 
     @dtypes(torch.float)
