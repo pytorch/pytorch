@@ -271,6 +271,12 @@ class RemoteCache(Generic[_T]):
 class RedisRemoteCacheBackend(RemoteCacheBackend[bytes]):
     """
     A Redis implementation of a remote/distributed cache.
+
+    TORCHINDUCTOR_REDIS_EXPIRE_SECONDS sets a TTL in seconds on every key written
+    by any Redis-backed cache (FX graph, AOTAutograd, autotune, bundled autotune,
+    PGO). The TTL resets on each write; reads don't refresh it, so frequently read
+    entries still expire. A writer without the variable sends a plain SET, which
+    clears any existing TTL on that key.
     """
 
     # pyrefly: ignore [missing-attribute]
@@ -288,6 +294,13 @@ class RedisRemoteCacheBackend(RemoteCacheBackend[bytes]):
                 host=os.environ.get("TORCHINDUCTOR_REDIS_HOST", "localhost"),
                 port=int(os.environ.get("TORCHINDUCTOR_REDIS_PORT", 6379)),
             )
+
+        ttl_str = os.environ.get("TORCHINDUCTOR_REDIS_EXPIRE_SECONDS", "")
+        if ttl_str and not (ttl_str.isdecimal() and int(ttl_str) > 0):
+            raise ValueError(
+                f"TORCHINDUCTOR_REDIS_EXPIRE_SECONDS must be a positive integer (seconds), got {ttl_str!r}"
+            )
+        self._ttl = int(ttl_str) if ttl_str else None
 
     @override
     def _get(self, key: str) -> bytes | None:
@@ -318,7 +331,7 @@ class RedisRemoteCacheBackend(RemoteCacheBackend[bytes]):
 
         try:
             # pyrefly: ignore [missing-attribute]
-            self._redis.set(key, data)
+            self._redis.set(key, data, ex=self._ttl)
         # pyrefly: ignore [missing-attribute]
         except redis.exceptions.ConnectionError:
             # Redis is lazy and doesn't actually attempt to connect until the
