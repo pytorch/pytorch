@@ -1179,6 +1179,7 @@ def fuse_matmul_reduce_scatter(reduce_scatter: _ReduceScatterMatch) -> None:
         return
 
     from torch.distributed._symmetric_memory import (
+        _REDUCE_SCATTER_REDUCE_OPS,
         is_symm_mem_enabled_for_group,
         restride_A_for_fused_matmul_reduce_scatter,
     )
@@ -1194,6 +1195,9 @@ def fuse_matmul_reduce_scatter(reduce_scatter: _ReduceScatterMatch) -> None:
         reduce_scatter.scatter_dim,
         reduce_scatter.group_name,
     )
+
+    if reduce_op not in _REDUCE_SCATTER_REDUCE_OPS:
+        return
 
     if not is_symm_mem_enabled_for_group(group_name):
         return

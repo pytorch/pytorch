@@ -47,7 +47,10 @@ def replace_collectives_with_low_contention(
     if not collectives:
         return
 
-    from torch.distributed._symmetric_memory import is_symm_mem_enabled_for_group
+    from torch.distributed._symmetric_memory import (
+        _REDUCE_SCATTER_REDUCE_OPS,
+        is_symm_mem_enabled_for_group,
+    )
     from torch.distributed.distributed_c10d import GroupName
 
     # Some group names can't be resolved at compile time — skip them.
@@ -56,9 +59,12 @@ def replace_collectives_with_low_contention(
         if is_symm_mem_enabled_for_group(GroupName(group_name)):
             valid_groups.add(group_name)
 
-    # Filter to collectives whose groups we can actually resolve
+    # Filter to collectives whose groups we can actually resolve and whose
+    # reduce_op the symm_mem reduce-scatter supports.
     collectives = [
-        (node, is_ag, gn) for node, is_ag, gn in collectives if gn in valid_groups
+        (node, is_ag, gn)
+        for node, is_ag, gn in collectives
+        if gn in valid_groups and (is_ag or node.args[1] in _REDUCE_SCATTER_REDUCE_OPS)
     ]
     if not collectives:
         return
