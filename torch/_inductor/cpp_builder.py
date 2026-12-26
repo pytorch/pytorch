@@ -984,6 +984,7 @@ def _get_os_related_cpp_cflags(cpp_compiler: str) -> list[str]:
             "wd4624",
             "wd4067",
             "wd4068",
+            "bigobj",
             "EHsc",
             # For Intel oneAPI, ref: https://learn.microsoft.com/en-us/cpp/build/reference/zc-cplusplus?view=msvc-170
             "Zc:__cplusplus",
@@ -1522,6 +1523,8 @@ def _get_torch_related_args(
 
     if _IS_WINDOWS:
         libraries.append("sleef")
+        if not config.aot_inductor.link_libtorch:
+            libraries_dirs.append(TORCH_LIB_PATH)
 
     return include_dirs, libraries_dirs, libraries
 

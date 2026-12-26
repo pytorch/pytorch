@@ -271,6 +271,109 @@ class TestCodegenTriton(InductorTestCase):
         self._stack.close()
         super().tearDown()
 
+    def test_cse_index_dtype_flag_mismatch_marks_body_not_reusable(self):
+        """CSE.generate returns the variable already made for the same code. When that
+        variable does not follow the index dtype but the new request does, its
+        earlier uses were never checked, so the kernel's body is marked not reusable
+        for the int64 version. The reverse case marks nothing."""
+        from torch._inductor.codegen.common import CSE
+        from torch._inductor.utils import IndentedBuffer
+
+        reasons = []
+        kernel = SimpleNamespace(
+            current_node=None,
+            create_cse_var=CSEVariable,
+            mark_body_not_reusable=reasons.append,
+        )
+        with V.set_kernel_handler(kernel):
+            cse = CSE()
+            buf = IndentedBuffer()
+            first = cse.generate(buf, "x + 1", dtype=torch.int32)
+            again = cse.generate(
+                buf, "x + 1", dtype=torch.int32, index_dtype_derived=True
+            )
+            self.assertIs(again, first)
+            self.assertFalse(again.index_dtype_derived)
+            self.assertEqual(len(reasons), 1)
+
+            reasons.clear()
+            flagged = cse.generate(
+                buf, "y + 1", dtype=torch.int32, index_dtype_derived=True
+            )
+            self.assertIs(cse.generate(buf, "y + 1", dtype=torch.int32), flagged)
+            self.assertEqual(reasons, [])
+
+    def test_index_dtype_propagation_rules(self):
+        from torch._inductor.codegen.common import CSE, CSEProxy
+        from torch._inductor.utils import IndentedBuffer
+
+        reasons = []
+        kernel = SimpleNamespace(
+            write_index_dtype_as_placeholder=True,
+            cse=CSE(),
+            compute=IndentedBuffer(),
+            current_node=None,
+            create_cse_var=CSEVariable,
+            mark_body_not_reusable=reasons.append,
+            record_op_trace=Mock(),
+        )
+        index = CSEVariable("idx", ValueRanges.unknown(), torch.int32, ("XBLOCK",))
+        index.index_dtype_derived = True
+        fixed = CSEVariable("fixed", ValueRanges.unknown(), torch.int32, ("XBLOCK",))
+        wide = CSEVariable("wide", ValueRanges.unknown(), torch.int64, ("XBLOCK",))
+        proxy = CSEProxy(kernel, TritonKernelOverrides)
+        with (
+            V.set_kernel_handler(kernel),
+            patch(
+                "torch._inductor.codegen.common.get_current_backend",
+                return_value="triton",
+            ),
+            patch.object(
+                self._graph,
+                "get_current_device_or_throw",
+                return_value=torch.device("cuda"),
+            ),
+        ):
+            self.assertTrue(proxy.add(index, fixed).index_dtype_derived)
+            self.assertFalse(proxy.add(index, wide).index_dtype_derived)
+            comparison = proxy.lt(index, fixed)
+            self.assertFalse(comparison.index_dtype_derived)
+            self.assertTrue(proxy.where(comparison, index, fixed).index_dtype_derived)
+            self.assertTrue(proxy.where(comparison, fixed, index).index_dtype_derived)
+            self.assertFalse(proxy.where(comparison, fixed, fixed).index_dtype_derived)
+            self.assertEqual(reasons, [])
+
+    @unittest.skipIf(not HAS_GPU, "requires a GPU")
+    def test_dual_index_dtype_kernel_attributes_safe_to_copy(self):
+        """SIMDKernel.make_version_from_shared_body knows how to copy every attribute
+        of the kernels built here. If someone adds an attribute it does not know, the
+        int64 kernel stops reusing the body, and this test fails with the attribute's
+        name and type."""
+        from torch._inductor.codegen.simd import SIMDKernel
+
+        found = []
+        is_reusable = SIMDKernel.is_generated_body_reusable
+
+        def record(self):
+            if self.write_index_dtype_as_placeholder:
+                found.append(self._find_attribute_unsafe_to_copy())
+            return is_reusable(self)
+
+        def fn(x):
+            return torch.softmax(x, -1) + torch.cat([x, x], 0)[: x.shape[0]]
+
+        torch._dynamo.reset()
+        with (
+            inductor_config.patch(dual_index_dtype_kernels=True),
+            patch.object(SIMDKernel, "is_generated_body_reusable", record),
+        ):
+            torch.compile(fn, dynamic=True)(torch.randn(64, 512, device=GPU_TYPE))
+        self.assertTrue(found)
+        unknown = OrderedSet(f for f in found if f is not None)
+        self.assertFalse(
+            unknown, f"make_version_from_shared_body cannot copy: {', '.join(unknown)}"
+        )
+
     def test_tma_store_can_use_descriptor_local_int32_indexing(self):
         layout = SimpleNamespace(offset=0, stride=[512, 1])
         buffer = Mock(spec=ir.Buffer)
@@ -845,6 +948,99 @@ def helper(x):
             compatible = checker.are_block_parameters_compatible(block_params)
         self.assertFalse(compatible)
         self.assertEqual(kernel.tma_min_block_sizes, {})
+
+    @unittest.skipUnless(torch.version.hip is not None, "gfx1250 TDM is ROCm-only")
+    def test_persistent_tdm_tiles_must_fit_in_shared_memory(self):
+        # TDM stages every descriptor tile in shared memory, and a persistent
+        # reduction fixes R0_BLOCK, so a descriptor whose 16-byte minimum raises
+        # XBLOCK until another tile cannot fit must use a regular load / store.
+        xnumel = sympy.Integer(4096)
+        rnumel = sympy.Integer(512)
+        with self._graph.set_current_device(torch.device("cpu")):
+            kernel = TritonKernel(
+                {"x": xnumel, "r0_": rnumel},
+                features=SIMDKernelFeatures([], xnumel, rnumel),
+                override_persistent_reduction=True,
+                override_cooperative_reduction=False,
+            )
+        block_sizes = TritonSymbols.block_sizes
+        xblock = block_sizes[SymT.XBLOCK]
+        row_tile = BlockParameters(
+            shape=[xnumel, rnumel],
+            block_shape=[xblock, block_sizes[SymT.R0_INDEX]],
+            strides=[rnumel, sympy.Integer(1)],
+            offsets=[sympy.Integer(0), sympy.Integer(0)],
+        )
+        # Rows of a nested reduction grouped along x, whose block is a kernel-local
+        # symbol.
+        nested_tile = BlockParameters(
+            shape=[sympy.Integer(8), rnumel],
+            block_shape=[
+                sympy.Symbol("nested_X_REDUCED_BLOCK", integer=True, positive=True),
+                block_sizes[SymT.R0_INDEX],
+            ],
+            strides=[rnumel, sympy.Integer(1)],
+            offsets=[sympy.Integer(0), sympy.Integer(0)],
+        )
+
+        def transposed_store(heads):
+            # A per-row value stored through a transposed view, whose innermost
+            # block dimension is XBLOCK // heads.
+            return BlockParameters(
+                shape=[xnumel // heads],
+                block_shape=[FloorDiv(xblock, heads)],
+                strides=[sympy.Integer(1)],
+                offsets=[sympy.Integer(0)],
+            )
+
+        def compatible(buffer_name, block_params, dtype=torch.float32, for_store=False):
+            checker = TMACompatibilityChecker(
+                kernel, dtype, for_store, force=False, buffer_name=buffer_name
+            )
+            if not checker.are_block_parameters_compatible(block_params):
+                return False
+            # codegen_block_ptr registers each access that uses a descriptor.
+            kernel._device_tma_buffers.add(buffer_name)
+            return True
+
+        with (
+            self._graph.set_current_device(torch.device("cuda")),
+            V.set_kernel_handler(kernel),
+            patch.object(
+                TMACompatibilityChecker, "_gfx1250_capable", return_value=True
+            ),
+            patch(
+                "torch._inductor.codegen.triton.is_unaligned_buffer_name",
+                return_value=False,
+            ),
+            patch(
+                "torch.cuda.get_device_properties",
+                return_value=SimpleNamespace(shared_memory_per_block=320 * 1024),
+            ),
+        ):
+            self.assertTrue(compatible("buf0", row_tile))
+            self.assertTrue(compatible("buf1", row_tile, torch.bfloat16))
+            # Its size is unknown, which must not stop the other tiles from being
+            # checked.
+            self.assertTrue(compatible("buf2", nested_tile))
+            # XBLOCK >= 128 makes the row tiles 256 KB and 128 KB. Their sum
+            # exceeds the limit, but tiles that are not live together share memory.
+            self.assertTrue(compatible("buf3", transposed_store(32), for_store=True))
+            self.assertEqual(kernel.tma_min_block_sizes, {"XBLOCK": 128})
+            # XBLOCK >= 256 makes the float32 row tile 512 KB.
+            self.assertFalse(compatible("buf4", transposed_store(64), for_store=True))
+            self.assertEqual(kernel.tma_min_block_sizes, {"XBLOCK": 128})
+            # Once that buffer is removed, its tile no longer counts.
+            kernel.removed_buffers.add("buf0")
+            self.assertTrue(compatible("buf5", transposed_store(64), for_store=True))
+            self.assertEqual(kernel.tma_min_block_sizes, {"XBLOCK": 256})
+            # At XBLOCK = 256 a float32 row tile takes 512 KB, a bfloat16 one 256 KB.
+            self.assertFalse(compatible("buf6", row_tile))
+            self.assertTrue(compatible("buf7", row_tile, torch.bfloat16))
+            # Configs also keep XBLOCK >= min_xblock, at which a bfloat16 row tile
+            # takes 512 KB.
+            kernel.min_xblock = 512
+            self.assertFalse(compatible("buf8", row_tile, torch.bfloat16))
 
     def test_tma_metadata_uses_own_removed_buffers(self):
         xnumel = sympy.Integer(4096)
@@ -1705,7 +1901,9 @@ def helper(x):
         expr = CeilToInt(2 * FloorToInt(x))
         self.assertIs(expr.func, CeilToInt)
 
-        with V.set_kernel_handler(SimpleNamespace(index_dtype="tl.int32")):
+        with V.set_kernel_handler(
+            SimpleNamespace(index_dtype_or_placeholder="tl.int32")
+        ):
             self.assertEqual(
                 texpr(expr),
                 "triton_helpers.rounding_to_int(2*triton_helpers.rounding_to_int(x, tl.int32, 'floor'), tl.int32, 'ceil')",

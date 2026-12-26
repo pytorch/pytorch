@@ -382,6 +382,30 @@ class TestUnbackedSymints(InductorTestCase):
 
     @skipGPUIf(not HAS_GPU, "requires gpu and triton")
     @dynamo_config.patch({"capture_scalar_outputs": True})
+    @parametrize("op", ("index_copy", "sort", "cummax"))
+    def test_unbacked_symint_in_kernel_args(self, device, op):
+        # u0 from .item() is only used inside the kernel, so nothing else keeps
+        # it alive; it must still be defined when the kernel runs.
+        def fn(x, t):
+            u0 = t.item()
+            if op == "index_copy":
+                slots = (torch.arange(2, device=device) + 3) % u0
+                return x.clone().index_copy_(1, slots, torch.ones(4, 2, device=device))
+            if op == "sort":
+                return torch.sort(x + u0).indices
+            return torch.cummax(x + u0, dim=-1).indices
+
+        example_inputs = (
+            torch.randn(4, 16, device=device),
+            torch.tensor(5, device=device),
+        )
+
+        actual = torch.compile(fn, fullgraph=True)(*example_inputs)
+        expected = fn(*example_inputs)
+        torch.testing.assert_close(actual, expected)
+
+    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_unbacked_repeat(self, device):
         def fn(x, a, b):
             u0, u1 = a.item(), b.item()
@@ -1046,6 +1070,26 @@ class TestUnbackedSymints(InductorTestCase):
             torch.testing.assert_close(actual, expected)
 
     @dynamo_config.patch({"capture_scalar_outputs": True})
+    def test_slice_of_slice_with_unbacked_start(self, device):
+        # `rest[b - a:]` has start `b - a`, known to be >= 0 from the checks but
+        # not known to be <= rest's size, so slice resolves it to
+        # Min(b - a, rest's size). SliceView used to ask whether that Min is
+        # negative with a hard guard, which raised a data-dependent error.
+        def fn(x, n):
+            a, b, c = n.tolist()
+            torch._check(a >= 0)
+            torch._check(b >= a)
+            torch._check(c >= 0)
+            rest = x[a : a + c]
+            return rest[b - a :] * 2
+
+        x = torch.randn(64, 8, device=device)
+        compiled_fn = torch.compile(fn, fullgraph=True)
+        for counts in ([10, 20, 30], [0, 0, 64], [5, 60, 10], [3, 3, 0]):
+            n = torch.tensor(counts, device=device)
+            torch.testing.assert_close(compiled_fn(x, n), fn(x, n))
+
+    @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_slice_scatter_dynamic_end_invalid_src_size(self, device):
         def fn(x, src, end):
             return torch.ops.aten.slice_scatter.default(x, src, 0, 0, end.item(), 1)
@@ -1698,10 +1742,8 @@ class TestUnbackedSymints(InductorTestCase):
 
             target_shape = (int(target_lengths.sum()),) if concat_targets else (N, S)
             targets = torch.randint(1, C, target_shape, device=device)
-            # TODO: drop once _use_cudnn_ctc_loss.Tensor and
-            # _use_miopen_ctc_loss.Tensor have fake impls; without them, any
-            # dynamic input size makes ctc_loss unsupported under fake tensors
-            if self.device_type == "cuda":
+            # TODO: drop once _use_miopen_ctc_loss.Tensor has a fake impl
+            if self.device_type == "cuda" and torch.version.hip is not None:
                 torch._dynamo.mark_static(targets)
 
             args = (targets, input_lengths, target_lengths)

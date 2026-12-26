@@ -61,9 +61,6 @@ AUTOTUNE_POOL_INACTIVITY_TIMEOUT = int(
     os.environ.get("TORCHINDUCTOR_AUTOTUNE_POOL_INACTIVITY_TIMEOUT", "600")
 )
 
-# Seconds a TuningProcess waits for its next job before releasing cached device memory.
-_TUNING_PROCESS_IDLE_RELEASE_SECONDS = 1.0
-
 if TYPE_CHECKING:
     from types import ModuleType
 
@@ -205,16 +202,6 @@ class TuningProcess:
             os.environ.get(get_visible_devices_env_var()),
         )
 
-        # select() only supports sockets on Windows, so skip the idle wait there.
-        release_when_idle = (
-            not IS_WINDOWS
-            and config.autotune_subproc_release_memory_when_idle
-            and torch.accelerator.current_accelerator() is not None
-        )
-        selector = selectors.DefaultSelector()
-        if release_when_idle:
-            selector.register(read_pipe, selectors.EVENT_READ)
-
         def workloop():
             while True:
                 job, extra_env = TuningProcess.recv(read_pipe)
@@ -227,12 +214,6 @@ class TuningProcess:
                 except Exception as e:
                     result = e
                 TuningProcess.send(result, write_pipe)
-                # The parent sends the next job right away while benchmarking a batch;
-                # once it stops, release cached memory the parent can't otherwise reuse.
-                if release_when_idle and not selector.select(
-                    _TUNING_PROCESS_IDLE_RELEASE_SECONDS
-                ):
-                    torch.accelerator.empty_cache()
 
         try:
             workloop()
@@ -314,9 +295,6 @@ class TuningProcess:
             # This will cause the subprocs to profile using the profiler.
             "TORCHINDUCTOR_PROFILE_WITH_DO_BENCH_USING_PROFILING": (
                 "1" if config.profile_bandwidth_with_do_bench_using_profiling else "0"
-            ),
-            "TORCHINDUCTOR_AUTOTUNE_SUBPROC_RELEASE_MEMORY_WHEN_IDLE": (
-                "1" if config.autotune_subproc_release_memory_when_idle else "0"
             ),
         }
         if self.device is not None:
@@ -803,6 +781,7 @@ class BenchmarkRequest:
         # process-global Inductor config does not match the graph compiler.
         # Snapshot the effective policy so every candidate uses the same mode.
         self.config_max_autotune = config.max_autotune
+        self.config_max_autotune_gemm = config.max_autotune_gemm
         if benchmark_device_type is None:
             benchmark_device_type = next(
                 (
@@ -823,13 +802,16 @@ class BenchmarkRequest:
         )
         self.cudagraph_unroll = max(1, config.autotune_cudagraph_benchmarking_iters)
         self.cudagraph_cold_cache_input_indices: tuple[int, ...] = ()
+        self.config_pre_start_sleep_us = config.benchmark_pre_start_sleep_us
 
     @contextlib.contextmanager
     def apply_benchmark_config(self):
         """Restore the parent process's benchmark policy around this request."""
         with config.patch(
             max_autotune=self.config_max_autotune,
+            max_autotune_gemm=self.config_max_autotune_gemm,
             autotune_cudagraph_benchmarking=self.config_cudagraph_benchmarking,
+            benchmark_pre_start_sleep_us=self.config_pre_start_sleep_us,
         ):
             yield
 
@@ -1036,24 +1018,6 @@ class _TestEnvBenchmarkRequest:
         self, *input_tensors: torch.Tensor, out: torch.Tensor | None = None
     ) -> str | None:
         return os.environ.get(self.key)
-
-
-class _TestMemoryBenchmarkRequest:
-    """
-    Supports unit testing that the sub-process releases cached device memory.
-    Allocates and frees nbytes on the device, then reports the bytes the
-    caching allocator still reserves.
-    """
-
-    def __init__(self, nbytes: int = 0):
-        self.nbytes = nbytes
-
-    def benchmark(
-        self, *input_tensors: torch.Tensor, out: torch.Tensor | None = None
-    ) -> int:
-        device = torch.accelerator.current_accelerator()
-        torch.empty(self.nbytes, dtype=torch.uint8, device=device)
-        return torch.accelerator.memory_reserved()
 
 
 @clear_on_fresh_cache

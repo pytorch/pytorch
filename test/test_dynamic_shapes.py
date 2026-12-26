@@ -2,10 +2,12 @@
 # ruff: noqa: F841
 import contextlib
 import copy
+import functools
 import itertools
 import math
 import operator
 import unittest
+import weakref
 from unittest import mock
 
 import numpy as np
@@ -28,6 +30,7 @@ from torch.fx.experimental._size_hinting import consistent_hints, ConsistentHint
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.sym_node import method_to_operator, SymNode, to_node
 from torch.fx.experimental.symbolic_shapes import (
+    _axiom_free_symbols,
     _constrain_range_for_size,
     _iterate_exprs,
     canonicalize_bool_expr,
@@ -1997,6 +2000,36 @@ Ne(Eq(u1, 1), Eq(u0, 1))""",
         if not a0:
             raise AssertionError("expected a0 to be truthy")
         self.assertEqual(len(shape_env.guards), 0)
+
+    def test_symint_proxy_in_size(self):
+        sym = ShapeEnv().create_unbacked_symint()
+        proxy = weakref.proxy(sym)
+        size = torch.Size([proxy, 3])
+        self.assertIs(size[0], proxy)
+        self.assertEqual(repr(size), f"torch.Size([{sym}, 3])")
+
+    @parametrize(
+        "make_sym",
+        [
+            ShapeEnv.create_unbacked_symint,
+            ShapeEnv.create_unbacked_symfloat,
+            ShapeEnv.create_unbacked_symbool,
+        ],
+        name_fn=lambda fn: fn.__name__,
+    )
+    def test_symbolic_scalar_proxy(self, make_sym):
+        class CaptureAlpha(TorchDispatchMode):
+            alpha: SymInt | SymFloat | SymBool
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                self.alpha = kwargs["alpha"]
+                return args[0]
+
+        sym = make_sym(ShapeEnv())
+        x = torch.ones(1)
+        with CaptureAlpha() as mode:
+            torch.add(x, x, alpha=weakref.proxy(sym))
+        self.assertIs(mode.alpha.node, sym.node)
 
     def test_symint_as_scalar(self):
         shape_env = ShapeEnv()
@@ -4765,6 +4798,26 @@ class TestUnbacked(TestCase):
 
         # empty dict
         self.assertEqual(list(_iterate_exprs({})), [])
+
+    def test_maybe_as_int_after_learning_the_value(self):
+        shape_env = ShapeEnv()
+        u0, u1 = (shape_env.create_unbacked_symint() for _ in range(2))
+        total = u0 + u1
+        for s in (u0, u1, total):
+            self.assertIsNone(s.node.maybe_as_int())
+        torch._check(u0 == 3)
+        self.assertEqual(u0.node.maybe_as_int(), 3)
+        self.assertIsNone(total.node.maybe_as_int())
+        torch._check(u1 == 4)
+        self.assertEqual(total.node.maybe_as_int(), 7)
+
+    def test_iterate_exprs_sequence(self):
+        a, b = sympy.symbols("a b")
+        nested = [1, a, (2, b, True), 2.5, None, "s", torch.Size([3, 4]), [a + b, 0]]
+        self.assertEqual(list(_iterate_exprs(nested)), [a, b, a + b])
+        self.assertEqual(list(_iterate_exprs((3, 4))), [])
+        with self.assertRaisesRegex(AssertionError, "cannot extract sympy expressions"):
+            list(_iterate_exprs([1, object()]))
 
     @skipIfTorchDynamo("https://github.com/pytorch/pytorch/issues/156135")
     @torch._dynamo.config.patch("capture_scalar_outputs", True)
@@ -7924,6 +7977,18 @@ instantiate_parametrized_tests(ShapeEnvReplacementCacheTest)
 
 class ShapeEnvAxiomCacheInvalidationTest(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_explicit_axioms_free_symbols_computed_once(self):
+        shape_env = ShapeEnv()
+        a, b, c = (create_symint(shape_env, v, duck=False).node.expr for v in (8, 5, 9))
+        axioms = (sympy.Ge(a, b), sympy.Ge(c, b))
+        evaluate = functools.partial(shape_env._maybe_evaluate_static, axioms=axioms)
+        _axiom_free_symbols.cache_clear()
+        self.assertEqual(evaluate(sympy.Ge(a, b)), sympy.true)
+        self.assertEqual(evaluate(sympy.Ge(c, b)), sympy.true)
+        self.assertIsNone(evaluate(sympy.Ge(a, c)))
+        info = _axiom_free_symbols.cache_info()
+        self.assertEqual((info.misses, info.hits), (2, 4))
 
     def test_explicit_axioms_preserve_pending_floor_div_resimplification(self):
         for axioms in ((), (sympy.true,)):
