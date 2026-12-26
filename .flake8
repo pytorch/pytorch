@@ -39,6 +39,8 @@ per-file-ignores =
     torch/testing/_internal/dynamo_test_failures.py: B950
     torch/__init__.py: F401
     torch/_prims/__init__.py: F401
+    benchmarks/dynamo/huggingface.py: F821
+    test/dynamo/test_functions.py: B901,B911,C405,C418,F821
 optional-ascii-coding = True
 exclude =
     ./.git,

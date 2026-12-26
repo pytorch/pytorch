@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# flake8: noqa: F821
+# ruff: noqa: F821
 
 import importlib
 import logging
