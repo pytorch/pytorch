@@ -339,6 +339,7 @@ _HIGHER_ORDER_OP_DEFAULT_FALLTHROUGH_DISPATCH_KEYS = [
     DispatchKey.AutocastCPU,  # type: ignore[attr-defined]
     DispatchKey.AutocastCUDA,  # type: ignore[attr-defined]
     DispatchKey.AutocastXPU,  # type: ignore[attr-defined]
+    DispatchKey.AutocastPrivateUse1,  # type: ignore[attr-defined]
 ]
 
 
