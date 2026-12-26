@@ -3,18 +3,39 @@
 #include <caffe2/utils/threadpool/ThreadPool.h>
 #include <c10/util/Exception.h>
 
+#if !defined(WIN32)
+#include <pthread.h>
+#include <atomic>
+#endif
+
+#if !defined(WIN32)
 namespace {
 // After fork, the child process inherits the data-structures of the parent
 // process' thread-pool, but since those threads don't exist, the thread-pool
 // is corrupt. It's leaked in order to prevent segfaults.
 // Ref: https://github.com/pytorch/pytorch/issues/54752#issuecomment-810315302
-bool leak_corrupted_threadpool = false;
+std::atomic<bool> leak_corrupted_threadpool{false};
+
+std::mutex& fork_mutex() {
+  static auto* const mutex = new std::mutex();
+  return *mutex;
+}
+
+void prepare_atfork() {
+  fork_mutex().lock();
+}
+
+void parent_atfork() {
+  fork_mutex().unlock();
+}
 
 void child_atfork() {
-  leak_corrupted_threadpool = true;
+  leak_corrupted_threadpool.store(true, std::memory_order_release);
+  fork_mutex().unlock();
 }
 
 } // namespace
+#endif
 
 namespace caffe2 {
 
@@ -87,19 +108,27 @@ PThreadPool* pthreadpool(size_t thread_count) {
   static auto* const threadpool = new PThreadPool(thread_count);
   return threadpool;
 #else
-  static auto threadpool =
-    std::make_unique<PThreadPool>(thread_count);
-  static std::once_flag flag;
-  std::call_once(flag, []() {
-    pthread_atfork(nullptr, nullptr, child_atfork);
-  });
-  if (leak_corrupted_threadpool) [[unlikely]] {
-    leak_corrupted_threadpool = false;
-    if (auto leaked = threadpool.release()) {
-      auto num_threads = leaked->get_thread_count();
-      // NOLINTNEXTLINE(modernize-make-unique)
-      threadpool.reset(new PThreadPool(num_threads));
+  static auto threadpool = [&]() {
+    auto pool = std::make_unique<PThreadPool>(thread_count);
+    // Ensure fork_mutex() is initialized before registering atfork handlers.
+    static_cast<void>(fork_mutex());
+    pthread_atfork(prepare_atfork, parent_atfork, child_atfork);
+    return pool;
+  }();
+  if (leak_corrupted_threadpool.load(std::memory_order_acquire)) [[unlikely]] {
+    std::lock_guard<std::mutex> lock(fork_mutex());
+    if (leak_corrupted_threadpool.load(std::memory_order_relaxed)) {
+      if (PThreadPool* old_pool = threadpool.get()) {
+        auto num_threads = old_pool->get_thread_count();
+        auto new_pool = std::make_unique<PThreadPool>(num_threads);
+        // Leak the corrupted post-fork threadpool; construct the replacement
+        // first so threadpool is never null and stays valid on exception.
+        [[maybe_unused]] auto* leaked = threadpool.release();
+        threadpool = std::move(new_pool);
+      }
+      leak_corrupted_threadpool.store(false, std::memory_order_release);
     }
+    return threadpool.get();
   }
   return threadpool.get();
 #endif
