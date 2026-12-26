@@ -16,6 +16,8 @@ subclass implementing specific behavior for different Python constructs. This mo
 allows Dynamo to accurately trace and optimize Python code while preserving its semantics.
 """
 
+from torch import _has_frozendict
+
 from .base import VariableTracker
 from .builtin import (
     BoolBuiltinVariable,
@@ -25,7 +27,6 @@ from .builtin import (
     ComplexBuiltinVariable,
     DictBuiltinVariable,
     FloatBuiltinVariable,
-    FrozenDictBuiltinVariable,
     FrozenSetBuiltinVariable,
     GetAttrBuiltinVariable,
     HasAttrBuiltinVariable,
@@ -86,7 +87,6 @@ from .dicts import (
     DictKeysVariable,
     DictValuesVariable,
     DunderDictVariable,
-    FrozenDictVariable,
     MappingProxyVariable,
     NNModuleHooksDictVariable,
     OrderedDictVariable,
@@ -283,8 +283,6 @@ __all__ = [
     "DynamoConfigPatchVariable",
     "ErrorOnGraphBreakVariable",
     "FakeItemVariable",
-    "FrozenDictBuiltinVariable",
-    "FrozenDictVariable",
     "get_device_context_manager",
     "GetAttrBuiltinVariable",
     "GetAttrVariable",
@@ -349,3 +347,10 @@ __all__ = [
     "XPUDeviceVariable",
     "ZipLongestVariable",
 ]
+
+
+if _has_frozendict:
+    from .builtin import FrozenDictBuiltinVariable
+    from .dicts import FrozenDictVariable
+
+    __all__.extend(["FrozenDictBuiltinVariable", "FrozenDictVariable"])
