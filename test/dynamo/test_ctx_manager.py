@@ -3313,7 +3313,33 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(inner.use_count(), 1)
 
     @requires_cuda_and_triton
-    def test_cuda_use_mem_pool_while_loop_inductor(self):
+    @parametrize("inner_pool", (False, True))
+    def test_cuda_use_mem_pool_cond_padded_output_inductor(self, inner_pool):
+        pool = torch.cuda.MemPool()
+
+        def add_in_pool(t):
+            with torch.cuda.use_mem_pool(pool):
+                return t + 1
+
+        @torch.compile(backend="inductor", fullgraph=True)
+        def fn(pred, x):
+            if inner_pool:
+                return torch.cond(pred, add_in_pool, torch.neg, (x,))
+            with torch.cuda.use_mem_pool(pool):
+                return torch.cond(pred, lambda t: t + 1, torch.neg, (x,))
+
+        # An unaligned row above padding_stride_threshold forces a copy
+        # to restore the branch output's original strides.
+        x = torch.randn(15, 19500, device="cuda")
+        result = fn(torch.tensor(True, device="cuda"), x)
+        self.assertEqual(result, x + 1)
+        self.assertEqual(result.stride(), x.stride())
+        self._assert_tensor_in_pool(result, pool)
+        self.assertEqual(pool.use_count(), 1)
+
+    @requires_cuda_and_triton
+    @parametrize("shape", ((16,), (15, 19500)))
+    def test_cuda_use_mem_pool_while_loop_inductor(self, shape):
         pool = torch.cuda.MemPool()
 
         @torch.compile(backend="inductor", fullgraph=True)
@@ -3323,10 +3349,11 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
                     lambda i, x: i > 0, lambda i, x: (i - 1, x + 1), (i, x)
                 )[1]
 
-        x = torch.randn(16, device="cuda")
+        x = torch.randn(shape, device="cuda")
         for steps in (0, 2):
             result = fn(torch.tensor(steps, device="cuda"), x)
             self.assertEqual(result, x + steps)
+            self.assertEqual(result.stride(), x.stride())
             self._assert_tensor_in_pool(result, pool)
         self.assertEqual(pool.use_count(), 1)
 
@@ -3392,6 +3419,48 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
             self._assert_tensor_in_pool(out, second)
         else:
             self.assertNotIn(out.data_ptr(), self._active_pool_addresses(first))
+        self.assertEqual(first.use_count(), 1)
+        self.assertEqual(second.use_count(), 1)
+
+    @requires_cuda_and_triton
+    @parametrize("use_second_pool", (False, True))
+    @parametrize("use_loop", (False, True))
+    def test_cuda_use_mem_pool_explicit_pool_in_reused_subgraph_inductor(
+        self, use_second_pool, use_loop
+    ):
+        first, second = torch.cuda.MemPool(), torch.cuda.MemPool()
+
+        def explicit_pool(t):
+            with torch.cuda.use_mem_pool(first):
+                return t.sin()
+
+        @torch.compiler.nested_compile_region
+        def region(i, x):
+            if use_loop:
+                return torch.while_loop(
+                    lambda i, t: i > 0, lambda i, t: (i - 1, explicit_pool(t)), (i, x)
+                )[1]
+            return torch.cond(i > 0, explicit_pool, torch.cos, (x,))
+
+        @torch.compile(backend="inductor", fullgraph=True)
+        def fn(x, zero, one):
+            # Trace under first without executing the explicit scope until
+            # the same region is called under a different ambient pool.
+            with torch.cuda.use_mem_pool(first):
+                a = region(zero, x)
+            with (
+                torch.cuda.use_mem_pool(second)
+                if use_second_pool
+                else contextlib.nullcontext()
+            ):
+                b = region(one, x)
+            return a, b
+
+        x = torch.randn(16, device="cuda")
+        a, b = fn(x, torch.tensor(0, device="cuda"), torch.tensor(1, device="cuda"))
+        self.assertEqual(a, x if use_loop else x.cos())
+        self.assertEqual(b, x.sin())
+        self._assert_tensor_in_pool(b, first)
         self.assertEqual(first.use_count(), 1)
         self.assertEqual(second.use_count(), 1)
 
