@@ -1884,6 +1884,10 @@ if torch._has_frozendict:
         def snapshot_items(
             cls, tx: "InstructionTranslatorBase", mapping: ConstDictVariable
         ) -> dict[HashableTracker, VariableTracker]:
+            if type(mapping) is not ConstDictVariable and not (
+                type(mapping) is OrderedDictVariable and mapping.source is None
+            ):
+                cls.unsupported("cannot snapshot keys of this mapping")
             for key in mapping.items:
                 cls.check_key(key.vt)
             source = mapping.source
@@ -1940,9 +1944,7 @@ if torch._has_frozendict:
                     if not kwargs:
                         return other
                     items.update(other.items)
-                elif type(other) is ConstDictVariable or (
-                    type(other) is OrderedDictVariable and other.source is None
-                ):
+                elif isinstance(other, ConstDictVariable):
                     items.update(cls.snapshot_items(tx, other))
                 elif istype(other, sequences) or (
                     isinstance(other, variables.ZipVariable)
@@ -1971,6 +1973,58 @@ if torch._has_frozendict:
                 cls.unsupported("keyword names without a runtime key source")
             for name, value in kwargs.items():
                 items[HashableTracker(ConstantVariable.create(name))] = value
+            return cls(tx, items)
+
+        @classmethod
+        def fromkeys(
+            cls,
+            tx: "InstructionTranslatorBase",
+            keys: VariableTracker,
+            value: VariableTracker,
+        ) -> "FrozenDictVariable":
+            # Realizing an arbitrary iterable may invoke its __class__ property.
+            if type(keys) is variables.LazyVariableTracker and not keys.is_realized():
+                kind = keys.peek_type()
+                if kind is dict or kind is dict_keys:
+                    # Realizing a mapping may call user-defined key methods.
+                    owner = keys.peek_value()
+                    if kind is dict_keys:
+                        owner = gc.get_referents(owner)[0]
+                    safe = type(owner) is dict and all(
+                        type(k) is str or type(k) is int for k in owner
+                    )
+                else:
+                    safe = any(kind is t for t in (list, tuple, str, torch._frozendict))
+                if not safe:
+                    cls.unsupported("frozendict.fromkeys iterable")
+            keys = keys.realize()
+            if type(keys) is DictKeysVariable:
+                # The owner's guards cannot distinguish keys(), values() and items().
+                if keys.source and not is_constant_source(keys.source):
+                    install_guard(keys.make_guard(GuardBuilder.TYPE_MATCH))
+                keys = keys.dv_dict
+            if isinstance(keys, FrozenDictVariable):
+                items = dict.fromkeys(keys.items, value)
+            elif isinstance(keys, ConstDictVariable):
+                items = dict.fromkeys(cls.snapshot_items(tx, keys), value)
+            elif istype(keys, (variables.ListVariable, variables.TupleVariable)):
+                for key in keys.items:
+                    cls.check_key(key)
+                items = dict.fromkeys(map(HashableTracker, keys.items), value)
+            elif (
+                isinstance(keys, ConstantVariable)
+                and type(keys.value) is str
+                # CPython allocates fresh one-character strings outside Latin-1.
+                and all(ord(c) < 256 for c in keys.value)
+            ):
+                items = dict.fromkeys(
+                    (HashableTracker(ConstantVariable.create(c)) for c in keys.value),
+                    value,
+                )
+            else:
+                cls.unsupported("frozendict.fromkeys iterable")
+            if not isinstance(keys, (FrozenDictVariable, ConstantVariable)):
+                cls.check_key_sources(tx, items)
             return cls(tx, items)
 
         @classmethod

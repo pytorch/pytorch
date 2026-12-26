@@ -3566,11 +3566,18 @@ if torch._has_frozendict:
         ) -> VariableTracker:
             return variables.FrozenDictVariable.construct(tx, args, kwargs)
 
-        tp_methods = {
-            "fromkeys": Method(
-                lambda *_: variables.FrozenDictVariable.unsupported("fromkeys")
-            )
-        }
+        def fromkeys(
+            self,
+            tx: "InstructionTranslatorBase",
+            args: list[VariableTracker],
+            kwargs: dict[str, VariableTracker],
+        ) -> VariableTracker:
+            no_keywords(tx, "frozendict.fromkeys", kwargs)
+            check_positional(tx, "fromkeys", len(args), 1, 2)
+            value = args[1] if len(args) == 2 else ConstantVariable.create(None)
+            return variables.FrozenDictVariable.fromkeys(tx, args[0], value)
+
+        tp_methods = {"fromkeys": Method(fromkeys)}
 
         def tp_new_impl(
             self,
