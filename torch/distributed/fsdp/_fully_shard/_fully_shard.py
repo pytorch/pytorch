@@ -548,7 +548,13 @@ class FSDPModule:
 
         If several backward passes precede one finalization, disable gradient
         synchronization for those backward passes and re-enable it before
-        finalization.
+        finalization. A backward that keeps gradient synchronization enabled
+        reduces the groups whose post-backward hooks fire. Groups whose hooks do
+        not fire, e.g. with inputs that do not require gradients, wait for
+        finalization. Such a backward retains its last reduce-scatter input
+        until finalization or the root's next forward, which releases it after
+        the current stream waits on that reduce-scatter, so the reduce-scatter
+        does not overlap that forward.
 
         Manual finalization lets callers choose a finalization point that is
         separate from any backward call. This supports schedules that represent
@@ -715,6 +721,43 @@ class FSDPModule:
                             fsdp_param_group.mesh_info,
                         )
                     )
+
+    @contextmanager
+    def _reshard_after_forward_scope(self) -> Iterator[None]:
+        """Reshard every FSDP module of this tree after forward within the scope.
+
+        Restores each module's setting on exit. A root whose setting is
+        automatic keeps its default of not resharding after forward, even if
+        lazy initialization runs within the scope.
+        """
+        saved_settings = {}
+        for module in cast(nn.Module, self).modules():
+            if not isinstance(module, FSDPModule):
+                continue
+            state = module._get_fsdp_state()
+            if state in saved_settings:
+                continue
+            groups = state._fsdp_param_groups
+            if not all(isinstance(g.mesh_info, FSDPMeshInfo) for g in groups):
+                raise ValueError(
+                    "Resharding after forward requires sharded parameters, but "
+                    f"{type(module).__name__} has a parameter group that only "
+                    "replicates them, e.g. from replicate()"
+                )
+            saved_settings[state] = (
+                state._auto_reshard_after_forward,
+                [g.post_forward_mesh_info for g in groups],
+            )
+        self.set_reshard_after_forward(True)
+        try:
+            yield
+        finally:
+            for state, (auto, mesh_infos) in saved_settings.items():
+                state._auto_reshard_after_forward = auto
+                # Matches FSDPState._lazy_init for an automatic root.
+                keep_unsharded = auto and state._is_root
+                for group, mesh_info in zip(state._fsdp_param_groups, mesh_infos):
+                    group.post_forward_mesh_info = None if keep_unsharded else mesh_info
 
     def set_reshard_after_backward(
         self, reshard_after_backward: bool, *, recurse: bool = True
@@ -1029,7 +1072,9 @@ class FSDPModule:
         **fresh** buffer instead of waiting -- removing the stall -- at the cost
         of extra peak memory for the retained buffers. The copy-in stays on the
         compute stream; there is no extra stream and no ``record_stream``. This
-        helps only when the reduce-scatter is exposed.
+        helps only when the reduce-scatter is exposed. Buffers still retained
+        at the end of a backward are released when the backward is finalized
+        or, under manual backward finalization, before the root's next forward.
 
         With :meth:`set_reduce_buffers_in_current_stream`, and without an
         all-reduce, an all-reduce hook, CPU offload, or post-accumulate-grad
@@ -1243,7 +1288,8 @@ class FSDPModule:
         FSDP module's reduction. This can raise peak
         active memory by one module's reduce buffers per retained input. After
         a non-last microbatch backward, the buffers of the last reductions stay
-        alive through the next forward.
+        alive through the next forward, unless manual backward finalization
+        releases them before it.
         Some buffers stay on FSDP's streams: all new buffers of a backward in
         which a parameter of the root module has a post-accumulate-grad hook
         (e.g. optimizer in backward), since a hook may free the gradients of

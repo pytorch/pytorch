@@ -5,8 +5,8 @@ import operator
 import warnings
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from collections.abc import Callable
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -52,6 +52,7 @@ from ._backward import (
     stage_backward_weight,
 )
 from ._debug import map_debug_info
+from ._fsdp_policy import FSDPPolicy
 from ._p2p import _DirectedRankEdge, _warn_if_eager_nccl
 from ._recv_buffers import (
     _assign_recv_info_buffers,
@@ -225,6 +226,12 @@ class _PipelineStageBase(ABC):
         # Caching chunk outputs for final output merge or reduction
         self.output_chunks: list[Any] = []
         self._gradient_reduction_handle: GradientReductionHandle | None = None
+        # FSDP's gathered reduction hashes, checked at the end of the step.
+        self._gathered_gradient_reductions: list[
+            tuple[dist.ProcessGroup, torch.Tensor]
+        ] = []
+        # Set by the schedule for the duration of each step.
+        self._fsdp_policy = FSDPPolicy()
 
         # Initialize has_backward to false; this will be set to true if loss
         # function is passed to pipeline schedule
@@ -921,6 +928,7 @@ class _PipelineStageBase(ABC):
             self._gradient_reduction_handle = None
             if isinstance(self.submod, FSDPModule):
                 self.submod.set_manual_backward_finalization(False)
+        self._gathered_gradient_reductions.clear()
         # map microbatch ID to list of forward tensor args
         self._forward_chunk_states.clear()
         # Caching chunk outputs for final output merge or reduction
@@ -1060,6 +1068,43 @@ class _PipelineStageBase(ABC):
                 if p.grad is not None:
                     p.grad.div_(grad_scale_factor)
 
+    @contextmanager
+    def _fsdp_policy_scope(self, policy: FSDPPolicy) -> Iterator[None]:
+        """Apply the schedule's FSDP policy to this stage for one ``step()`` call.
+
+        Validates the stage before the step runs any forward or communication.
+        ``reshard="layer"`` overrides ``reshard_after_forward`` within FSDP's
+        ``_reshard_after_forward_scope``.
+        """
+        if policy._requires_full_backward and self.dw_builder is not None:
+            raise ValueError(
+                f"{policy} requires FSDP's hooks to see each full backward, but "
+                f"stage {self.stage_index} has a dw_builder whose weight pass "
+                "runs after them. Use FSDPPolicy() with a dw_builder."
+            )
+        if (
+            policy._requires_full_backward
+            and not isinstance(self.submod, FSDPModule)
+            and any(isinstance(m, FSDPModule) for m in self.submod.modules())
+        ):
+            raise ValueError(
+                f"{policy} is applied through the stage module's FSDP state, but "
+                f"the module of stage {self.stage_index} is not an FSDPModule "
+                "although it contains FSDP modules. Apply fully_shard to the stage "
+                "module as well."
+            )
+        reshard_scope = (
+            self.submod._reshard_after_forward_scope()
+            if policy.reshard == "layer" and isinstance(self.submod, FSDPModule)
+            else nullcontext()
+        )
+        with reshard_scope:
+            self._fsdp_policy = policy
+            try:
+                yield
+            finally:
+                self._fsdp_policy = FSDPPolicy()
+
     def backward_maybe_with_nosync(
         self,
         backward_type,
@@ -1067,10 +1112,15 @@ class _PipelineStageBase(ABC):
         last_backward: bool = False,
     ) -> tuple[tuple[torch.Tensor | None, ...], list[dict[str, Any]] | None]:
         """
-        Whether using PP with FSDP, DDP, or replicate there are some runtime differences between the last backward step and the
-        other steps.  Namely, we need to accumulate gradients on previous steps and reduce them on the last step, but
-        there are additional state-variables and performance considerations depending on the data parallelism used.
-        This helper should adapt any pipeline parallel schedule to work with common/supported data parallel libraries.
+        Run one backward of this stage with the data-parallel wrapper's gradient settings.
+
+        DDP accumulates gradients on earlier backwards and reduces them on the
+        last one. For FSDP and replicate, the schedule's FSDP policy sets
+        resharding and gradient synchronization: by default, gradients
+        accumulate until the schedule's gradient reduction, and under
+        ``reduce="microbatch"`` every backward reduces its gradients. This
+        helper adapts any pipeline schedule to the supported data-parallel
+        wrappers.
         """
 
         def perform_backward(
@@ -1124,9 +1174,23 @@ class _PipelineStageBase(ABC):
 
         # If submod is a FSDP or replicate module
         elif isinstance(self.submod, FSDPModule):
-            self.submod.set_reshard_after_backward(False)
-            self.submod.set_requires_gradient_sync(False)
-            result = perform_backward(backward_type)()
+            policy = self._fsdp_policy
+            if policy._requires_full_backward and backward_type != "full":
+                raise RuntimeError(
+                    f"{policy} requires one full backward per microbatch, but stage "
+                    f"{self.stage_index} ran a {backward_type!r} backward. Use "
+                    "FSDPPolicy() with split-backward schedules."
+                )
+            requires_gradient_sync = policy.reduce == "microbatch"
+            self.submod.set_reshard_after_backward(policy.reshard == "layer")
+            self.submod.set_requires_gradient_sync(requires_gradient_sync)
+            reduction_scope = (
+                self.submod._get_fsdp_state()._backward_reduction_scope()
+                if requires_gradient_sync
+                else nullcontext()
+            )
+            with reduction_scope:
+                result = perform_backward(backward_type)()
 
         else:
             # Non-DP submodule, regular backward
@@ -1439,8 +1503,22 @@ class _PipelineStageBase(ABC):
         self._gradient_reduction_handle.wait()
         self._gradient_reduction_handle = None
         self.submod.set_manual_backward_finalization(False)
+        # Under FSDPPolicy(reduce="microbatch"), each rank reduces in its own
+        # backward order, so ranks that use different parameters would pair
+        # unrelated gradients. _check_gradient_reductions compares the hashes
+        # at the end of the step so its host sync does not stall the schedule.
+        fsdp_state = self.submod._get_fsdp_state()
+        self._gathered_gradient_reductions += fsdp_state._gather_gradient_reductions()
         if grad_scale_factor != 1:
             self.scale_grads(grad_scale_factor)
+
+    def _check_gradient_reductions(self) -> None:
+        """Raise if data-parallel ranks issued different FSDP gradient reductions."""
+        gathered = self._gathered_gradient_reductions
+        self._gathered_gradient_reductions = []
+        if gathered:
+            fsdp_state = cast(FSDPModule, self.submod)._get_fsdp_state()
+            fsdp_state._check_gradient_reductions(gathered)
 
 
 class _PipelineStage(_PipelineStageBase):
