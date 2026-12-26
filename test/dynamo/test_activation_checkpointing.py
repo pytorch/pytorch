@@ -3875,9 +3875,21 @@ class RematerializeACNodesPassCUDAOnlyTests(RematerializeACNodesPassTestBase):
                 self.assertEqual(sum(self.count_op(gm_with, op) for op in sdpa_ops), 2)
 
 
+_VIA_TAGS_DEVICE_TEST_BASE = ActivationCheckpointingViaTagsTests
+
 instantiate_device_type_tests(
     ActivationCheckpointingViaTagsTests, globals(), except_for="cpu", allow_xpu=True
 )
+
+
+def get_via_tags_device_test_classes():
+    return [
+        cls
+        for cls in globals().values()
+        if isinstance(cls, type)
+        and cls is not _VIA_TAGS_DEVICE_TEST_BASE
+        and issubclass(cls, _VIA_TAGS_DEVICE_TEST_BASE)
+    ]
 
 
 class ActivationCheckpointingRngStateTests(torch._dynamo.test_case.TestCase):
