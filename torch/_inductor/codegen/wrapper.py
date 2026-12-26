@@ -919,6 +919,37 @@ def user_defined_triton_kernel_specialization(
     return do_not_specialize, alignment_exclusions
 
 
+def user_defined_triton_kernel_autotuner_metadata(
+    kernel,
+) -> tuple[str | None, tuple[str, ...], tuple[str, ...]]:
+    """Return @triton.autotune metadata that affects Inductor codegen.
+
+    The generated closure source omits the @triton.autotune wrapper, so
+    cache-key callers must record configs, restore_value, and reset_to_zero
+    separately.
+    """
+    from triton.runtime.autotuner import Autotuner
+
+    if not isinstance(kernel, Autotuner):
+        return None, (), ()
+
+    from torch._higher_order_ops.triton_kernel_wrap import (
+        get_reset_to_zero_args,
+        get_restore_value_args,
+    )
+
+    configs = None
+    if kernel.configs:
+        configs = str(
+            sorted(
+                sorted(str(kv) for kv in c.all_kwargs().items()) for c in kernel.configs
+            )
+        )
+    restore_value = tuple(get_restore_value_args(kernel))
+    reset_to_zero = tuple(get_reset_to_zero_args(kernel))
+    return configs, restore_value, reset_to_zero
+
+
 def _rename_kernel_module_globals(src: str, kernel_name: str, subs_name: str) -> str:
     """Make what a kernel's source binds at its top level unique to the kernel.
 

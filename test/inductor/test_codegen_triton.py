@@ -2704,7 +2704,100 @@ def helper(x):
             return_value=[root_specialization_for_codegen],
         ):
             aot_sources = aot_details.get_triton_source_codes_from_gm(gm)
-        self.assertEqual(aot_sources[0][1:], ((2,), (2, 3)))
+        self.assertEqual(aot_sources[0][1:3], ((2,), (2, 3)))
+
+    @unittest.skipUnless(has_triton_package(), "requires Triton")
+    def test_user_defined_triton_cache_keys_include_autotuner_metadata(self):
+        import triton
+
+        from torch._functorch._aot_autograd.autograd_cache import (
+            AOTAutogradCacheDetails,
+        )
+        from torch._higher_order_ops.triton_kernel_wrap import (
+            kernel_side_table,
+            triton_kernel_wrapper_mutation,
+        )
+        from torch._inductor.codecache import FxGraphCachePickler, FxGraphHashDetails
+
+        configs_a = [
+            triton.Config({"BLOCK_SIZE": 64}),
+            triton.Config({"BLOCK_SIZE": 128}),
+        ]
+        configs_b = [triton.Config({"BLOCK_SIZE": 256})]
+
+        base = triton.autotune(configs=configs_a, key=["n_elements"])(
+            root_decorator_for_codegen
+        )
+        with_reset = triton.autotune(
+            configs=configs_a,
+            key=["n_elements"],
+            reset_to_zero=["out"],
+        )(root_decorator_for_codegen)
+        with_restore = triton.autotune(
+            configs=configs_a,
+            key=["n_elements"],
+            restore_value=["out"],
+        )(root_decorator_for_codegen)
+        with_other_configs = triton.autotune(configs=configs_b, key=["n_elements"])(
+            root_decorator_for_codegen
+        )
+
+        def make_gm(kernel):
+            graph = torch.fx.Graph()
+            kernel_idx = kernel_side_table.add_kernel(kernel)
+            constant_args_idx = kernel_side_table.add_constant_args({})
+            graph.call_function(
+                triton_kernel_wrapper_mutation,
+                kwargs={
+                    "kernel_idx": kernel_idx,
+                    "constant_args_idx": constant_args_idx,
+                    "grid": [(1,)],
+                    "tma_descriptor_metadata": {},
+                    "kwargs": {},
+                },
+            )
+            graph.output(None)
+            return torch.fx.GraphModule({}, graph)
+
+        def fx_key(kernel):
+            gm = make_gm(kernel)
+            details = FxGraphHashDetails(gm, [], {}, [])
+            pickler = FxGraphCachePickler(gm, has_user_defined_triton_kernels=True)
+            key = pickler.get_hash(details)
+            return details.user_defined_triton_source[0], key
+
+        base_entry, base_key = fx_key(base)
+        reset_entry, reset_key = fx_key(with_reset)
+        restore_entry, restore_key = fx_key(with_restore)
+        other_cfg_entry, other_cfg_key = fx_key(with_other_configs)
+
+        self.assertEqual(base_entry[5:], ((), ()))
+        self.assertEqual(reset_entry[5:], ((), ("out",)))
+        self.assertEqual(restore_entry[5:], (("out",), ()))
+        self.assertEqual(len({base_key, reset_key, restore_key, other_cfg_key}), 4)
+        self.assertNotEqual(base_entry[4], other_cfg_entry[4])
+
+        aot_details = object.__new__(AOTAutogradCacheDetails)
+        dummy_gm = make_gm(base)
+
+        def aot_entry(kernel):
+            with patch.object(
+                AOTAutogradCacheDetails,
+                "_iter_triton_kernels_from_node",
+                return_value=[kernel],
+            ):
+                return aot_details.get_triton_source_codes_from_gm(dummy_gm)[0]
+
+        aot_base = aot_entry(base)
+        aot_reset = aot_entry(with_reset)
+        aot_restore = aot_entry(with_restore)
+        aot_other_cfg = aot_entry(with_other_configs)
+
+        self.assertEqual(aot_base[4:], ((), ()))
+        self.assertEqual(aot_reset[4:], ((), ("out",)))
+        self.assertEqual(aot_restore[4:], (("out",), ()))
+        self.assertNotEqual(aot_base[3], aot_other_cfg[3])
+        self.assertEqual(len({aot_base, aot_reset, aot_restore, aot_other_cfg}), 4)
 
     @unittest.skipUnless(
         HAS_GPU_AND_TRITON or (HAS_CPU and TRITON_HAS_CPU),

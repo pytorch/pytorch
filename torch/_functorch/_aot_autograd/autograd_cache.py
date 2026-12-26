@@ -631,7 +631,16 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
     def get_triton_source_codes_from_gm(
         self,
         gm: torch.fx.GraphModule,
-    ) -> list[tuple[str, tuple[int, ...], tuple[int, ...]]]:
+    ) -> list[
+        tuple[
+            str,
+            tuple[int, ...],
+            tuple[int, ...],
+            str | None,
+            tuple[str, ...],
+            tuple[str, ...],
+        ]
+    ]:
         if not has_triton_package():
             raise AssertionError("Triton is not available")
 
@@ -642,6 +651,7 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
 
         triton_kernel_source_codes = []
         from torch._inductor.codegen.wrapper import (
+            user_defined_triton_kernel_autotuner_metadata,
             user_defined_triton_kernel_specialization,
             user_defined_triton_kernel_transitive_closure_source_code,
         )
@@ -649,6 +659,9 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
         for kernel in triton_kernels:
             from triton.runtime.autotuner import Autotuner
 
+            configs, restore_value, reset_to_zero = (
+                user_defined_triton_kernel_autotuner_metadata(kernel)
+            )
             if isinstance(kernel, Autotuner):
                 # Grab the Inner JITFunction
                 kernel = kernel.fn
@@ -659,7 +672,14 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
                 user_defined_triton_kernel_specialization(kernel)
             )
             triton_kernel_source_codes.append(
-                (source_code, do_not_specialize, alignment_exclusions)
+                (
+                    source_code,
+                    do_not_specialize,
+                    alignment_exclusions,
+                    configs,
+                    restore_value,
+                    reset_to_zero,
+                )
             )
 
         return triton_kernel_source_codes
