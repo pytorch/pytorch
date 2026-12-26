@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import unittest
+from collections import defaultdict, deque, namedtuple, OrderedDict
 from collections.abc import Sequence
 from enum import Enum
 from unittest.mock import patch
@@ -3491,6 +3492,56 @@ def forward(self, x):
         test_inp = (torch.ones(1, 2, 3),)
         test_inp_v2 = (torch.ones(1, 2, 3),)
         self.assertEqual(gm(*test_inp), Foo()(*test_inp_v2))
+
+    def test_dynamic_shapes_nested_mapping_mismatch(self):
+        Batch = namedtuple("Batch", ["values"])
+        x = torch.ones(2)
+        inputs = (defaultdict(list, a=Batch(deque([[x, x]]))),)
+        shapes = (OrderedDict(a=Batch(deque([[None]]))),)
+        with self.assertRaisesRegex(
+            UserError, r"`inputs\[0\]\['a'\]\.values\[0\]` has 2 elements"
+        ):
+            torch.export.export(torch.nn.Identity(), inputs, dynamic_shapes=shapes)
+
+        Other = namedtuple("Other", ["values"])
+        with self.assertRaisesRegex(
+            UserError, r"inputs\[0\]\['a'\].*Batch.*dynamic_shapes.*Other"
+        ):
+            torch.export.export(
+                torch.nn.Identity(),
+                inputs,
+                dynamic_shapes=({"a": Other(deque([[None, None]]))},),
+            )
+
+    @unittest.skipIf(not torch._has_frozendict, "requires builtin frozendict")
+    def test_frozendict_dynamic_shapes(self):
+        class Combine(torch.nn.Module):
+            def forward(self, data):
+                return data["a"][0] + 2 * data["a"][1] - data["b"][0]
+
+        x = torch.ones(2)
+        inputs = (torch._frozendict(a=[x, x + 1], b=(x + 2,)),)
+        batch = torch.export.Dim("batch", max=8)
+        shapes = ({"b": ({0: batch},), "a": [{0: batch}, {0: batch}]},)
+        exported = torch.export.export(Combine(), inputs, dynamic_shapes=shapes)
+        y = torch.ones(4)
+        data = torch._frozendict(a=[y, y + 2], b=(y + 3,))
+        self.assertEqual(exported.module()(data), Combine()(data))
+
+        # Match keys rather than positions when diagnosing the shorter list.
+        for mapping in (
+            dict,
+            OrderedDict,
+            functools.partial(defaultdict, None),
+            torch._frozendict,
+        ):
+            with self.subTest(mapping=mapping):
+                shapes = (mapping(b=(None,), a=[None]),)
+                with self.assertRaisesRegex(
+                    UserError,
+                    r"`inputs\[0\]\['a'\]` has 2 elements",
+                ):
+                    torch.export.export(Combine(), inputs, dynamic_shapes=shapes)
 
     def test_round_dynamic_shapes(self):
         def f(x):
