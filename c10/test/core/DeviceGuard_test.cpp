@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
 
 #include <c10/core/DeviceGuard.h>
+#include <c10/core/FakeTensorMode.h>
 #include <c10/core/impl/DeviceGuardImplInterface.h>
 #include <c10/core/impl/FakeGuardImpl.h>
+#include <c10/core/impl/FakeTensorModeTLS.h>
 
 #include <thread>
 #include <vector>
@@ -114,4 +116,62 @@ TEST(EnsureDeviceGuardSet, NoUseAfterFreeWhenThreadsExit) {
   ASSERT_EQ(p->deviceCount(), kFakeGuardImplMaxDevices);
 
   device_guard_impl_registry[cuda_idx].store(saved);
+}
+
+// -- getDeviceGuardImpl ------------------------------------------------------
+
+namespace {
+
+// Empties a registry slot for the lifetime of the object, so the device type
+// looks like a backend that is not linked into this build, whichever backends
+// this build or a loaded extension registered.
+struct UnregisteredGuardImpl {
+  explicit UnregisteredGuardImpl(DeviceType type)
+      : idx_(static_cast<size_t>(type)),
+        saved_(device_guard_impl_registry[idx_].exchange(nullptr)) {}
+  ~UnregisteredGuardImpl() {
+    device_guard_impl_registry[idx_].store(saved_);
+  }
+  UnregisteredGuardImpl(const UnregisteredGuardImpl&) = delete;
+  UnregisteredGuardImpl& operator=(const UnregisteredGuardImpl&) = delete;
+
+ private:
+  size_t idx_;
+  const DeviceGuardImplInterface* saved_;
+};
+
+// While a fake tensor mode is active, an unlinked device type gets a fake
+// guard that is not stored in the registry, except PrivateUse1 (see Note
+// [Fake guard for unlinked device types]).
+void expectFakeGuardForUnlinked(DeviceType type) {
+  const auto* p = getDeviceGuardImpl(type);
+  ASSERT_NE(p, nullptr);
+  ASSERT_EQ(p->type(), type);
+  ASSERT_FALSE(hasDeviceGuardImpl(type));
+  ASSERT_THROW(getDeviceGuardImpl(DeviceType::PrivateUse1), c10::Error);
+}
+
+} // namespace
+
+TEST(GetDeviceGuardImpl, FakeGuardOnlyUnderFakeMode) {
+  constexpr auto type = DeviceType::XPU;
+  UnregisteredGuardImpl unregistered(type);
+  UnregisteredGuardImpl unregistered_private_use1(DeviceType::PrivateUse1);
+
+  ASSERT_FALSE(hasDeviceGuardImpl(type));
+  ASSERT_THROW(getDeviceGuardImpl(type), c10::Error);
+  {
+    // Underneath a meta kernel.
+    InKernelInvocationGuard in_kernel;
+    expectFakeGuardForUnlinked(type);
+  }
+  ASSERT_THROW(getDeviceGuardImpl(type), c10::Error);
+  {
+    // A C++ fake tensor mode installed on this thread.
+    FakeTensorModeTLS::set_state(
+        std::make_shared<c10::FakeTensorMode>(nullptr, nullptr));
+    expectFakeGuardForUnlinked(type);
+    FakeTensorModeTLS::reset_state();
+  }
+  ASSERT_THROW(getDeviceGuardImpl(type), c10::Error);
 }

@@ -298,6 +298,16 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
                     self=inputs, tensor1=inputs, tensor2=inputs, scalars=scalars
                 )
 
+    def test_storage_on_backend_not_linked_in(self):
+        # Under fake mode the device guard no longer raises for a backend that
+        # is not linked in, so the missing allocator must raise instead of
+        # being used. HPU is not linked into any in-tree build.
+        with FakeTensorMode():
+            with self.assertRaisesRegex(
+                RuntimeError, "no allocator registered for hpu"
+            ):
+                torch.UntypedStorage(4, device="hpu")
+
     @skipIfTorchDynamo("Dynamo wraps a MagicMock(spec=Tensor) local as a tensor")
     def test_fake_check_on_tensor_lookalike(self):
         # These pass isinstance(obj, Tensor) through __class__ but are not Tensors

@@ -458,6 +458,24 @@ class C10_API DeviceGuardImplRegistrar {
   static ::c10::impl::DeviceGuardImplRegistrar C10_ANONYMOUS_VARIABLE( \
       g_##DeviceType)(::c10::DeviceType::DevType, new DeviceGuardImpl());
 
+namespace detail {
+// Note [Fake guard for unlinked device types]
+// Called when the registry slot for `type` is empty, i.e. the backend is not
+// linked into this build. A FakeTensor reports its fake device and no kernel
+// runs on it, so while a fake tensor mode is active on this thread this
+// returns the FakeGuardImpl that ensureDeviceGuardSet() installs; otherwise it
+// throws "not linked with support". The guard is never stored in the registry,
+// so hasDeviceGuardImpl() stays false and a later registration is not
+// shadowed.
+//
+// Still throws under fake mode for device types without a backend component
+// (no FakeGuardImpl exists for them), and for PrivateUse1: it is the generic
+// out-of-tree slot, and an empty slot there most often means the extension
+// was never imported, which should keep reporting "not linked with support"
+// rather than silently trace as a fake device.
+C10_API const DeviceGuardImplInterface* getDeviceGuardImplSlow(DeviceType type);
+} // namespace detail
+
 inline const DeviceGuardImplInterface* getDeviceGuardImpl(DeviceType type) {
   // Two adjacent int16_t fields DeviceType and DeviceIndex has field access
   // miscompiled on NVCC. To workaround this issue, we apply a mask to the
@@ -467,12 +485,10 @@ inline const DeviceGuardImplInterface* getDeviceGuardImpl(DeviceType type) {
   // for more details
   static_assert(sizeof(DeviceType) == 1, "DeviceType is not 8-bit");
   auto p = device_guard_impl_registry[static_cast<size_t>(type) & 0xFF].load();
-
-  // This seems to be the first place where you make use of a device
-  // when you pass devices to factory functions.  Give a nicer error
-  // message in this case.
-  TORCH_CHECK(p, "PyTorch is not linked with support for ", type, " devices");
-  return p;
+  if (C10_LIKELY(p != nullptr)) {
+    return p;
+  }
+  return detail::getDeviceGuardImplSlow(type);
 }
 
 void C10_API
