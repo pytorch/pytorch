@@ -5344,7 +5344,7 @@ def take_along_dim(
     )
 
     if dim is None:
-        return torch.gather(a.view(-1), 0, indices.view(-1))
+        return torch.gather(a.reshape(-1), 0, indices.reshape(-1))
     else:
         self_sizes = list(a.shape)
         self_sizes[dim] = indices.size(dim)
