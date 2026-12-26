@@ -12569,6 +12569,33 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         tmp[1, 1] = float("inf")
         self.common(fn, [tmp])
 
+    def test_any_uint8(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/198081
+        def fn(x):
+            return (
+                torch.any(x),
+                x.any(0),
+                x.any(1, keepdim=True),
+                x.any((0, 1)),
+                torch.any(x) * 200 + 100,
+                x.any(0) * 200 + 100,
+                torch.all(x),
+                x.all(0),
+            )
+
+        x = torch.tensor([[0, 3], [0, 0]], dtype=torch.uint8)
+        self.common(fn, [x])
+        self.common(fn, [torch.zeros(4, 16, dtype=torch.uint8)])
+        self.common(fn, [torch.randint(0, 4, (8, 64), dtype=torch.uint8)])
+
+    def test_any_uint8_scalar_and_empty(self):
+        def fn(x):
+            return torch.any(x), torch.any(x) * 200 + 100
+
+        self.common(fn, [torch.tensor(5, dtype=torch.uint8)])
+        self.common(fn, [torch.tensor(0, dtype=torch.uint8)])
+        self.common(fn, [torch.empty((0, 4), dtype=torch.uint8)])
+
     @parametrize("reduction", ["any", "amax"])
     def test_bool_reduction_bitwise_op(self, reduction):
         # Regression test for https://github.com/pytorch/pytorch/issues/199745

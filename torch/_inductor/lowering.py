@@ -8830,8 +8830,13 @@ def _current_node_uses_all_tuple_outputs(indices: tuple[int, ...]) -> bool:
 
 @register_lowering(aten.any)
 def reduce_any(x, dim=None, keepdim=False):
+    orig_dtype = x.get_dtype()
     x = to_dtype(x, torch.bool)
-    return make_reduction("any")(x, axis=dim, keepdims=keepdim)
+    result = make_reduction("any")(x, axis=dim, keepdims=keepdim)
+    if orig_dtype == torch.uint8:
+        # Preserve uint8 dtype to match eager semantics (see _refs.any).
+        result = to_dtype(result, torch.uint8)
+    return result
 
 
 @register_lowering(aten.max, type_promotion_kind=None)
