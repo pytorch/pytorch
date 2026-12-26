@@ -5124,7 +5124,9 @@ class FusedSchedulerNode(BaseSchedulerNode):
         super().__init__(scheduler)
         init_group_node(self, scheduler, snodes)
         self.users: list[NodeUser] = []
-        self.group = max(snodes, key=lambda x: int(x.is_reduction())).group
+        self.group = max(
+            snodes, key=lambda x: (int(x.is_reduction()), int(x.is_template()))
+        ).group
 
     @cache_on_self
     def get_name(self) -> str:
