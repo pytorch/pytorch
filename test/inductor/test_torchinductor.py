@@ -10351,6 +10351,22 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             ignore_empty_lines=True,
         )
 
+    def test_cat_empty_input_mutated_in_place(self):
+        # https://github.com/pytorch/pytorch/issues/210880
+        def fn(x, index, reduce):
+            p = -x
+            b = p.new_zeros(0, p.shape[1]).scatter_reduce(
+                0, index.unsqueeze(-1).expand(-1, p.shape[1]), p, reduce=reduce
+            )
+            return torch.cat([p, b], dim=0)
+
+        for reduce in ("amax", "sum"):
+            with self.subTest(reduce=reduce):
+                torch._dynamo.reset()
+                self.common(
+                    fn, (torch.ones(0, 8), torch.zeros(0, dtype=torch.int64), reduce)
+                )
+
     def test_cat_of_loops_and_extern_kernel(self):
         class M(torch.nn.Module):
             def __init__(

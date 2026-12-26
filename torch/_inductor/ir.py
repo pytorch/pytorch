@@ -8087,6 +8087,12 @@ class ConcatKernel(NopKernel):
         for i, inp in enumerate(inputs):
             if not isinstance(inp, (BaseView, MutableBox)):
                 raise AssertionError(type(inp))
+            if V.graph.sizevars.statically_known_equals(inp.get_size()[dim], 0):
+                # An empty input writes nothing into the concat. Placing it in
+                # the concat storage anyway would make it the same tensor as
+                # the next input (same offset and size), and an in-place op
+                # between the two then fails its overlap check (#210880).
+                continue
             input_buffer = cls.realize_into(
                 inp,
                 SliceView.create(
