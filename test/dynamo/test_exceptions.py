@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import gc
 import operator
+import random
 import sys
 import unittest
 
@@ -453,6 +454,75 @@ class ExceptionTests(torch._dynamo.test_case.TestCase):
         x = torch.randn(4)
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(fn(x), opt_fn(x))
+
+    def test_except_exception_instance_type_error(self):
+        def fn(x):
+            try:
+                try:
+                    raise CustomException("v")
+                except CustomException("target"):
+                    pass
+            except TypeError as e:
+                return x.sin(), str(e)
+
+        x = torch.randn(4)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(fn(x), opt_fn(x))
+
+    def test_except_invalid_class_type_error(self):
+        class MyFunction(torch.autograd.Function):
+            pass
+
+        def fn(x, target):
+            try:
+                try:
+                    raise ValueError("v")
+                except target:
+                    pass
+            except TypeError as e:
+                return x.sin(), str(e)
+
+        x = torch.randn(4)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        for target in (len, random.Random, (ValueError, MyFunction)):
+            with self.subTest(target=target):
+                self.assertEqual(fn(x, target), opt_fn(x, target))
+
+    def test_except_allowed_in_graph(self):
+        @torch._dynamo.allow_in_graph
+        class AllowedError(Exception):
+            pass
+
+        class ChildError(AllowedError):
+            pass
+
+        def fn(x):
+            try:
+                raise ChildError
+            except AllowedError:
+                return x + 1
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_except_ignores_subclasscheck(self):
+        class Meta(type):
+            def __subclasscheck__(cls, subclass):
+                return True
+
+        class OtherError(Exception, metaclass=Meta):
+            pass
+
+        def fn(x):
+            try:
+                raise ValueError
+            except OtherError:
+                return x - 1
+            except ValueError:
+                return x + 1
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_except_string_type_error(self):
         def fn(x):
