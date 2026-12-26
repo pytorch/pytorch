@@ -2128,7 +2128,7 @@ static Tensor _matmul_impl(
         at::mv_out(reshaped_out, t1_folded, *t2);
       }
       if (!reshaped_out.is_alias_of(out)) {
-        out.copy_(reshaped_out);
+        out.copy_(reshaped_out.view_symint(out.sym_sizes()));
       }
       return out;
     }
