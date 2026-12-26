@@ -275,7 +275,7 @@ def _private_register_pytree_node(
 if (
     torch._has_frozendict
     and optree.register_pytree_node.get(torch._frozendict, namespace="torch") is None
-):  # defensive: this condition is highly unlikely to be true
+):
 
     def _frozendict_flatten(
         d: torch._frozendict[Any, Any],
