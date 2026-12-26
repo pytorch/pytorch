@@ -146,8 +146,6 @@ from torch.compiler._cache import (
     CacheArtifactFactory,
     CacheArtifactRecorder,
 )
-from torch.export.pt2_archive._package_weights import TensorProperties, Weights
-from torch.export.pt2_archive.constants import CUSTOM_OBJ_FILENAME_PREFIX
 from torch.fx.experimental.symbolic_shapes import (
     guarding_hint_or_throw,
     has_guarding_hint,
@@ -220,6 +218,8 @@ class CacheInfo(TypedDict, total=False):
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, KeysView, Sequence
     from concurrent.futures import Future
+
+    from torch.export.pt2_archive._package_weights import Weights
 
     from .compile_fx import _CompileFxKwargs
     from .cpp_builder import BuildOptionsBase
@@ -3562,6 +3562,11 @@ end
                 serialized_weights = b""
 
             if config.aot_inductor.package_constants_on_disk_format == "pickle_weights":
+                from torch.export.pt2_archive._package_weights import (
+                    TensorProperties,
+                    Weights,
+                )
+
                 # We need to return a storage key here because the original value tensor might be a clone
                 weights_dict = Weights(
                     {
@@ -3744,6 +3749,8 @@ end
                 aot_constants = struct.pack("qq", consts_size + 8, magic_number)
 
             consts_o = _compile_consts(aot_constants, sys.platform)
+            from torch.export.pt2_archive.constants import CUSTOM_OBJ_FILENAME_PREFIX
+
             custom_obj_idx = 0
             # Note that custom_objs_config.json file is different from the model_constants_config.json file produced
             # in package_sigmoid(). The keys in custom_objs_config.json directly correspond to the arg name in extern

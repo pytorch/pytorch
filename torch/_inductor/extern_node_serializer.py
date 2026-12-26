@@ -1,13 +1,19 @@
-import json
+from __future__ import annotations
 
-from torch._export.serde.schema import ExternKernelNode, ExternKernelNodes, Node
-from torch._export.serde.serialize import _dataclass_to_dict, EnumEncoder
-from torch._inductor.ir import ExternKernelNode as inductor_ExternKernelNode
+import json
+from typing import TYPE_CHECKING
+
+
+if TYPE_CHECKING:
+    from torch._export.serde.schema import ExternKernelNode
+    from torch._inductor.ir import ExternKernelNode as inductor_ExternKernelNode
 
 
 def serialize_extern_kernel_node(
     extern_kernel_node: inductor_ExternKernelNode,
 ) -> ExternKernelNode:
+    from torch._export.serde.schema import ExternKernelNode, Node
+
     if not isinstance(extern_kernel_node.node, Node):
         raise AssertionError(
             f"expected node to be a Node, got {type(extern_kernel_node.node)}"
@@ -21,6 +27,9 @@ def serialize_extern_kernel_node(
 def extern_node_json_serializer(
     extern_kernel_nodes: list[inductor_ExternKernelNode],
 ) -> str:
+    from torch._export.serde.schema import ExternKernelNodes
+    from torch._export.serde.serialize import _dataclass_to_dict, EnumEncoder
+
     serialized_nodes = ExternKernelNodes(
         nodes=[serialize_extern_kernel_node(node) for node in extern_kernel_nodes]
     )
