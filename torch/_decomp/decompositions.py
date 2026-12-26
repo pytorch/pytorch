@@ -1426,7 +1426,7 @@ def embedding(
 def embedding_dense_backward(
     grad_output: Tensor,
     indices: Tensor,
-    num_weights: int,
+    num_weights: int | torch.SymInt,
     padding_idx: int,
     scale_grad_by_freq: bool,
 ):
