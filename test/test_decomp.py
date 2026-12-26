@@ -1369,6 +1369,17 @@ def forward(self, scores_1, mask_1, value_1):
         torch.testing.assert_close(ref, res, check_dtype=True)
 
 
+    def test_slice_scatter_invalid_step(self, device):
+        inp = torch.ones(2, 4, device=device)
+        src = torch.ones(2, 4, device=device)
+        ref = decomposition_table[aten.slice_scatter.default]
+        for step in (0, -1):
+            with self.assertRaisesRegex(RuntimeError, "slice step must be positive"):
+                ref(inp, src, 0, None, None, step)
+            with self.assertRaisesRegex(RuntimeError, "slice step must be positive"):
+                torch.slice_scatter(inp, src, 0, None, None, step)
+
+
 instantiate_device_type_tests(TestDecomp, globals(), allow_xpu=True)
 
 
