@@ -1727,6 +1727,7 @@ __device__ __forceinline__ bool _compute_aa_weight_for_input(
 }
 
 template <typename scalar_t, typename accscalar_t, typename interp_filter_t>
+C10_LAUNCH_BOUNDS_1(256)
 __global__ void upsample_gen2d_aa_backward_out_frame_deterministic(
     const accscalar_t height_scale,
     const accscalar_t width_scale,
@@ -1775,40 +1776,40 @@ __global__ void upsample_gen2d_aa_backward_out_frame_deterministic(
     int out_y_min = 0;
     int out_y_max = output_height;
     if (height_scale > 0) {
-      out_y_min = max(
-          0,
-          static_cast<int>(floor(
-              (input_y - support_h - static_cast<accscalar_t>(0.5)) /
-                  height_scale -
-              static_cast<accscalar_t>(0.5))) -
-              1);
-      out_y_max = min(
-          output_height,
-          static_cast<int>(ceil(
-              (input_y + support_h + static_cast<accscalar_t>(0.5)) /
-                  height_scale -
-              static_cast<accscalar_t>(0.5))) +
-              1);
+      double lo_y = floor(
+          (static_cast<double>(input_y) - static_cast<double>(support_h) - 0.5) /
+              static_cast<double>(height_scale) -
+          0.5) -
+          1.0;
+      double hi_y = ceil(
+          (static_cast<double>(input_y) + static_cast<double>(support_h) + 0.5) /
+              static_cast<double>(height_scale) -
+          0.5) +
+          1.0;
+      out_y_min = static_cast<int>(
+          fmin(static_cast<double>(output_height), fmax(0.0, lo_y)));
+      out_y_max = static_cast<int>(
+          fmin(static_cast<double>(output_height), fmax(0.0, hi_y)));
     }
 
     for (int input_x = x_start; input_x < input_width; input_x += x_stride) {
       int out_x_min = 0;
       int out_x_max = output_width;
       if (width_scale > 0) {
-        out_x_min = max(
-            0,
-            static_cast<int>(floor(
-                (input_x - support_w - static_cast<accscalar_t>(0.5)) /
-                    width_scale -
-                static_cast<accscalar_t>(0.5))) -
-                1);
-        out_x_max = min(
-            output_width,
-            static_cast<int>(ceil(
-                (input_x + support_w + static_cast<accscalar_t>(0.5)) /
-                    width_scale -
-                static_cast<accscalar_t>(0.5))) +
-                1);
+        double lo_x = floor(
+            (static_cast<double>(input_x) - static_cast<double>(support_w) - 0.5) /
+                static_cast<double>(width_scale) -
+            0.5) -
+            1.0;
+        double hi_x = ceil(
+            (static_cast<double>(input_x) + static_cast<double>(support_w) + 0.5) /
+                static_cast<double>(width_scale) -
+            0.5) +
+            1.0;
+        out_x_min = static_cast<int>(
+            fmin(static_cast<double>(output_width), fmax(0.0, lo_x)));
+        out_x_max = static_cast<int>(
+            fmin(static_cast<double>(output_width), fmax(0.0, hi_x)));
       }
 
       for (int i = blockIdx.z; i < batchsize * channels; i += gridDim.z) {

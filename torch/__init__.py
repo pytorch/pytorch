@@ -1902,7 +1902,7 @@ def use_deterministic_algorithms(
           and one of the following modes is used:
 
           - ``linear``
-          - ``bicubic``
+          - ``bicubic`` (with ``antialias=False``)
           - ``trilinear``
 
         * :class:`torch.nn.ReflectionPad1d` when attempting to differentiate a CUDA tensor
