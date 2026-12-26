@@ -158,6 +158,9 @@ void CPUGeneratorImpl::set_state(const c10::TensorImpl& new_state) {
   rng_data.seed_ = legacy_pod->the_initial_seed;
   rng_data.left_ = legacy_pod->left;
   rng_data.seeded_ = legacy_pod->seeded;
+  TORCH_CHECK(
+      legacy_pod->next <= static_cast<uint64_t>(at::MERSENNE_STATE_N),
+      "Invalid mt19937 state");
   rng_data.next_ = static_cast<uint32_t>(legacy_pod->next);
   engine.set_data(rng_data);
   TORCH_CHECK(engine.is_valid(), "Invalid mt19937 state");
