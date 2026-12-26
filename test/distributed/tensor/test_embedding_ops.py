@@ -292,21 +292,36 @@ class TestEmbeddingOp(DTensorContinuousTestBase):
         self.assertEqual(sharded_emb_small.weight.grad.full_tensor().shape, (16, 12))
         self.assertEqual(sharded_emb_large.weight.grad.full_tensor().shape, (32, 12))
 
+    @with_comms
+    def test_embedding_scale_grad_by_freq_sharded_indices(self, device):
+        device_type = torch.device(device).type
+        # Tokens seen on several ranks must be scaled by their global count.
+        mesh = self.build_device_mesh()
+        inp = torch.tensor([[1, 1, 2]] * self.world_size, device=device_type)
+        grad = torch.arange(3.0 * self.world_size, device=device_type)
+        grad = grad.view(-1, 3, 1)
+        weight = torch.zeros(4, 1, device=device_type, requires_grad=True)
+        out = torch.nn.functional.embedding(inp, weight, scale_grad_by_freq=True)
+        out.backward(grad)
+
+        dist_weight = distribute_tensor(weight.detach(), mesh, [Replicate()])
+        dist_weight.requires_grad_()
+        dist_out = torch.nn.functional.embedding(
+            distribute_tensor(inp, mesh, [Shard(0)]),
+            dist_weight,
+            scale_grad_by_freq=True,
+        )
+        dist_out.backward(distribute_tensor(grad, mesh, [Shard(0)]))
+        self.assertEqual(dist_weight.grad.full_tensor(), weight.grad)
+
 
 TestEmbeddingOpWithLocalTensor = create_local_tensor_test_class(
     TestEmbeddingOp,
     base_class=LocalDTensorContinuousTestBase,
 )
 
-instantiate_device_type_tests(
-    TestEmbeddingOp, globals(), except_for=["cpu"], allow_xpu=True
-)
-instantiate_device_type_tests(
-    TestEmbeddingOpWithLocalTensor,
-    globals(),
-    except_for=["cpu"],
-    allow_xpu=True,
-)
+instantiate_device_type_tests(TestEmbeddingOp, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestEmbeddingOpWithLocalTensor, globals(), allow_xpu=True)
 
 
 if __name__ == "__main__":

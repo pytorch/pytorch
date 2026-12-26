@@ -2,7 +2,10 @@
 # Owner(s): ["oncall: distributed"]
 
 import torch
-from torch.distributed._local_tensor import maybe_run_for_local_tensor
+from torch.distributed._local_tensor import (
+    maybe_disable_local_tensor_mode,
+    maybe_run_for_local_tensor,
+)
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import (
     DeviceMesh,
@@ -70,9 +73,10 @@ class DTensorConstructorTest(DTensorContinuousTestBase):
 
     world_size = 4
 
-    def _run_init_op(self, init_op, dist_init_op, eq_op, *args, **kwargs):
+    def _run_init_op(self, device_type, init_op, dist_init_op, eq_op, *args, **kwargs):
         # 1d mesh test
-        device_mesh = self.build_device_mesh()
+        with maybe_disable_local_tensor_mode():
+            device_mesh = init_device_mesh(device_type, (self.world_size,))
         placements_list = [[Shard(0)], [Shard(1)], [Shard(2)], [Replicate()]]
 
         # even sharding
@@ -133,6 +137,7 @@ class DTensorConstructorTest(DTensorContinuousTestBase):
     @with_comms
     def test_ones(self, device):
         self._run_init_op(
+            torch.device(device).type,
             torch.ones,
             torch.distributed.tensor.ones,
             self.assertEqual,
@@ -142,6 +147,7 @@ class DTensorConstructorTest(DTensorContinuousTestBase):
     @with_comms
     def test_empty(self, device):
         self._run_init_op(
+            torch.device(device).type,
             torch.empty,
             torch.distributed.tensor.empty,
             lambda x, y: (x.shape == y.shape)
@@ -153,6 +159,7 @@ class DTensorConstructorTest(DTensorContinuousTestBase):
     @with_comms
     def test_full(self, device):
         self._run_init_op(
+            torch.device(device).type,
             torch.full,
             torch.distributed.tensor.full,
             self.assertEqual,
@@ -287,6 +294,7 @@ class DTensorConstructorTest(DTensorContinuousTestBase):
     @with_comms
     def test_zeros(self, device):
         self._run_init_op(
+            torch.device(device).type,
             torch.zeros,
             torch.distributed.tensor.zeros,
             self.assertEqual,
@@ -425,24 +433,14 @@ DTensorConstructorTestWithLocalTensor = create_local_tensor_test_class(
     DTensorConstructorTest,
     base_class=LocalDTensorContinuousTestBase,
     skipped_tests=[
-        # Non-contigous sub-meshes are not supported
+        # Non-contiguous sub-meshes are not supported
         "test_zeros_submesh",
     ],
 )
+instantiate_device_type_tests(DTensorInitOpsTest, globals(), allow_xpu=True)
+instantiate_device_type_tests(DTensorConstructorTest, globals(), allow_xpu=True)
 instantiate_device_type_tests(
-    DTensorInitOpsTest,
-    globals(),
-    except_for=["cpu"],
-    allow_xpu=True,
-)
-instantiate_device_type_tests(
-    DTensorConstructorTest, globals(), except_for=["cpu"], allow_xpu=True
-)
-instantiate_device_type_tests(
-    DTensorConstructorTestWithLocalTensor,
-    globals(),
-    except_for=["cpu"],
-    allow_xpu=True,
+    DTensorConstructorTestWithLocalTensor, globals(), allow_xpu=True
 )
 
 
