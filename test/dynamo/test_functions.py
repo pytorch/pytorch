@@ -43,7 +43,7 @@ from torch._dynamo.testing import (
 from torch._dynamo.utils import counters, ifdynstaticdefault, range_iterator, same
 from torch._dynamo.variables import ConstantVariable, SkipFunctionVariable
 from torch._dynamo.variables.functions import WrappedMethodDescriptorVariable
-from torch._dynamo.variables.lists import RangeVariable
+from torch._dynamo.variables.ranges import RangeVariable
 from torch.nn import functional as F
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
@@ -885,6 +885,41 @@ partial_fn = functools.partial(fn, scale=2)
         ref = fn(x)
         self.assertEqual(ref[0], (True, "spam", (), {"bar": True}))
         self.assertEqual(opt_fn(x), ref)
+
+    def test_classmethod_of_nameless_callable(self):
+        # The bound method of classmethod(<callable without __name__>), e.g.
+        # a partial, raises AttributeError on .__name__.
+        class Callable:
+            def __call__(self, *args, **kwargs):
+                return args, kwargs
+
+        class A:
+            cmeth = classmethod(functools.partial(capture_args, 1))
+
+        def fn(x):
+            return x + 1, A.cmeth(2, b=3)
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+        # On a class built in the graph the bound method may be sourceless;
+        # __func__ can have no __name__ or one naming a different attribute
+        # (str here).
+        def fn_nameless(x):
+            class B:
+                cmeth = classmethod(Callable())
+
+            (cls, *args), kwargs = B.cmeth(2, b=3)
+            return x + 1, cls.__name__, args, kwargs
+
+        def fn_misnamed(x):
+            class B:
+                cmeth = classmethod(str)
+
+            return x + 1, B.cmeth().endswith(".B'>")
+
+        for f in (fn_nameless, fn_misnamed):
+            self.assertEqual(torch.compile(f, backend="eager")(x), f(x))
 
     @make_test
     def test_itertools_product(a, b):
@@ -4102,6 +4137,38 @@ partial_fn = functools.partial(fn, scale=2)
         x = torch.randn(3)
         self.assertEqual(torch.compile(fn, backend="eager")(gru, x), fn(gru, x))
 
+    def test_match_sequence_without_len(self):
+        class NoLen:
+            pass
+
+        collections.abc.Sequence.register(NoLen)
+
+        def fn(x):
+            try:
+                match NoLen():
+                    case []:
+                        return x + 1
+            except TypeError as e:
+                return x, str(e)
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_match_sequence_len_override(self):
+        class Len3(list):
+            def __len__(self):
+                return 3
+
+        def fn(x):
+            match Len3([1, 2]):
+                case [_, _, _]:
+                    return x + 3
+                case _:
+                    return x - 1
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     @parametrize("name, expected", (("ceil", 42), ("floor", 7), ("trunc", 3)))
     def test_math_ceil_floor_trunc_custom_object(self, name, expected):
         class C:
@@ -6284,6 +6351,16 @@ class GraphModule(torch.nn.Module):
             print("testing :", args)
             test(*args)
 
+    def test_call_star_range(self):
+        def g(*args):
+            return args
+
+        def fn(x):
+            return x + 1, g(*range(2, 9, 3))
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_indexed_range(self):
         def test(range, index, expected=None):
             range_variable = RangeVariable(
@@ -7521,6 +7598,36 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(got[:5], fn(x)[:5])
         self.assertEqual(got[:5], (True, False, False, False, False))
 
+    def test_method_type_richcompare(self):
+        # A types.MethodType(fn, obj) method compares like an attribute-bound one.
+        class Counter:
+            def m(self, x):
+                return x + 1
+
+            def n(self, x):
+                return x + 2
+
+        a, b = Counter(), Counter()
+
+        def fn(x):
+            made = types.MethodType(Counter.m, a)
+            c1, c2 = Counter(), Counter()
+            return (
+                x + 1,
+                made == a.m,
+                a.m == made,
+                made != a.m,
+                made == types.MethodType(Counter.m, a),
+                made == a.n,
+                made == types.MethodType(Counter.m, b),
+                made == 1,
+                # Decided by the functions; c1 and c2 have no known identity.
+                types.MethodType(Counter.m, c1) == types.MethodType(Counter.n, c2),
+            )
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_method_vt_richcompare_ordering_is_type_error(self):
         class Counter:
             def m(self, x):
@@ -8019,6 +8126,28 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(
             torch.compile(fn, backend="eager", fullgraph=True)(x), expected
         )
+
+    def test_attribute_bound_container_method_comparison(self):
+        # l.append on a list or dict VT is read through the VT's own methods.
+        def fn(x, d):
+            l, m = [], []
+            return (
+                x + 1,
+                l.append == l.append,
+                l.append != l.append,
+                l.append == [].append,
+                l.append == m.append,
+                l.append == l.pop,
+                d.get == d.get,
+                d.get == d.pop,
+                d.get == {}.get,
+                l.append.__self__ is l,
+                d.get.__self__ is d,
+            )
+
+        args = (torch.ones(1), {"a": 1})
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(*args), fn(*args))
 
     def test_bound_builtin_method_comparison_literal_receivers(self):
         def fn(x):

@@ -1770,9 +1770,13 @@ class ReplacementPatternEntry(PatternEntry):
                 for user in old_uses:
                     idx = maybe_getitem(user)
                     if idx is None:
-                        # Output is used directly
+                        # Output is used directly and `new` is a tuple of Nodes.
+                        # replace_all_uses_with crashes on `replace_with.name`
+                        # when _replace_hooks exist; _replace_input_with rewrites
+                        # only this user's input (bypassing _replace_hooks), and
+                        # _transfer_meta copies provenance metadata.
                         # pyrefly: ignore [bad-argument-type]
-                        old.replace_all_uses_with(new)
+                        user._replace_input_with(old, new)
                     else:
                         replace(user, new[idx])
                 graph.erase_node(old)

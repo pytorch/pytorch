@@ -141,6 +141,7 @@ from .resume_execution import ContinueExecutionCache
 from .side_effects import (
     AttributeMutationExisting,
     AttributeMutationNew,
+    GeneratorReconstructionMode,
     SideEffects,
     ValueMutationExisting,
 )
@@ -802,6 +803,9 @@ class OutputGraph(OutputGraphCommon):
             _aotautograd_guards=[],
             compile_on_one_rank=torch.fx.experimental.proxy_tensor._coor_enabled(),
         )
+        # Generator reconstruction is a frame-wide dynamic scope. Keep it on
+        # OutputGraph so nested higher-order-op tracers observe the same mode.
+        self.generator_reconstruction_mode = GeneratorReconstructionMode.OFF
         self.tracers = [SubgraphTracer(self, is_export=export)]
         # Map from graph input's `Source` to its `VariableTracker` to
         # de-duplicate graph inputs by source and reuse the tracker
@@ -844,6 +848,10 @@ class OutputGraph(OutputGraphCommon):
             self.cudagraph_annotation = _CGA(fwd=_override[0], bwd=_override[1])
 
         self.region_tracker = GraphRegionTracker()
+        # Read once: config attribute access is slow, and this is checked for every node.
+        self.track_nodes_for_deduplication: bool = (
+            config.use_graph_deduplication or config.track_nodes_for_deduplication
+        )
         self._emit_debugger_breakpoint: bool = False
         self._failed_reconstruction: weakref.ReferenceType[exc.Unsupported] | None = (
             None
@@ -3540,8 +3548,7 @@ class OutputGraph(OutputGraphCommon):
                 # are out of sync. This only happens for `get_attr` nodes, so
                 # here we clean up the get_attr nodes that are unused.
                 with dynamo_timed("insert_deferred_runtime_asserts"):
-                    for attr in dir(root):
-                        subgraph = getattr(root, attr)
+                    for _, subgraph in sorted(root._modules.items()):
                         if isinstance(subgraph, fx.GraphModule):
                             insert_deferred_runtime_asserts(
                                 subgraph,
@@ -3551,7 +3558,7 @@ class OutputGraph(OutputGraphCommon):
                             )
                     self.remove_unused_get_attr_nodes()
                     insert_deferred_runtime_asserts(
-                        fx.GraphModule(root, self.graph),
+                        _make_graph_module(root, self.graph),
                         self.shape_env,
                         name,
                         export=self.export,
@@ -4562,9 +4569,6 @@ class SubgraphTracer(fx.Tracer):
         # guards and detect mutations on captured variables.
         self.traced_sources: OrderedSet[Source] = OrderedSet()
 
-        # True if this tracer is currently tracing (reconstructing) into a Python generator
-        self.is_reconstructing_generator = False
-
         self.debug_level: int = parent.debug_level + 1 if parent is not None else 0
 
         self._cur_code = None
@@ -4851,10 +4855,7 @@ class SubgraphTracer(fx.Tracer):
                 self.stack_trace_cache[cache_key] = stack_trace
             rv.node.stack_trace = stack_trace
 
-        if (
-            torch._dynamo.config.use_graph_deduplication
-            or torch._dynamo.config.track_nodes_for_deduplication
-        ):
+        if self.output_graph.track_nodes_for_deduplication:
             self.output_graph.region_tracker.track_node(
                 self.output_graph.current_tx, rv.node
             )

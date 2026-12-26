@@ -54,6 +54,11 @@ signature.
   For more details on when and why this needs to happen, please see the section on annotations.
 - `Tensor[]`.  A `Tensor[]` argument translates into a C++ argument of type `ArrayRef<Tensor>`
   (a.k.a. `TensorList`)
+- `Tensor[]?` allows the whole tensor list to be absent and translates to
+  `std::optional<TensorList>`. This argument type currently supports unstructured
+  operators without a `derivatives.yaml` entry. Structured kernel codegen would
+  generate an optional reference, and the generated autograd helpers do not
+  handle optional tensor lists.
 - `int[]`.  `int[]` accepts an optional length specifier, e.g., `int[2]`, which
   has no effect in C++ but extends our Python bindings to accept a bare number, which will be
   expanded into an appropriately sized list by repeating the number.
