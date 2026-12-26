@@ -446,6 +446,17 @@ class TestMaskedGeneric(TestCase):
         dense = torch.where(outmask.to_dense(), sparse.to_dense(), torch.full(sparse.shape, F))
         self.assertEqual(dense, expected)
 
+    def test_median_dtype(self):
+        # The dtype argument must be honored for floating point inputs too.
+        input = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+        mask = torch.tensor([[True, False, True], [True, True, True]])
+        for dtype in (torch.float64, torch.float16, torch.int64):
+            out = torch.masked.median(input, 1, dtype=dtype, mask=mask)
+            self.assertEqual(out.dtype, dtype)
+            self.assertEqual(out, torch.tensor([1, 5], dtype=dtype))
+        # Without dtype, the output keeps the input dtype.
+        self.assertEqual(torch.masked.median(input, 1, mask=mask).dtype, torch.float32)
+
 
 instantiate_device_type_tests(TestMasked, globals(), except_for='meta', allow_xpu=True)
 instantiate_parametrized_tests(TestMaskedGeneric)
