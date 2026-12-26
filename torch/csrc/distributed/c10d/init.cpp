@@ -14,6 +14,7 @@
 #include <torch/csrc/distributed/c10d/hooks/NanCheckHook.hpp>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 #ifndef _WIN32
 #include <torch/csrc/distributed/c10d/HashStore.hpp>
@@ -2410,7 +2411,21 @@ Example::
 
       )")
       .def(
+#ifdef _WIN32
+          py::init(
+              [](const std::variant<py::str, std::string>& name, int size) {
+                if (const auto* text = std::get_if<py::str>(&name)) {
+                  return c10::make_intrusive<::c10d::FileStore>(
+                      text->cast<std::string>(),
+                      size,
+                      std::filesystem::path(text->cast<std::wstring>()));
+                }
+                return c10::make_intrusive<::c10d::FileStore>(
+                    std::get<std::string>(name), size);
+              }),
+#else
           py::init<const std::string&, int>(),
+#endif
           py::arg("file_name"),
           py::arg("world_size") = -1,
           R"(Creates a new FileStore.)")
