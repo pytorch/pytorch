@@ -1207,6 +1207,9 @@ void index_put_with_sort_kernel(Tensor & self, const c10::List<std::optional<Ten
   dims_before, dims_indexed) = makeLinearIndex(self_, indices, !unsafe);
   auto vals_shape = valsShape(src.sizes(), dims_before, dims_indexed, linearIndex.sizes());
   int64_t num_indices = linearIndex.numel();
+  TORCH_CHECK(is_expandable_to(value.sizes(), vals_shape),
+              "shape mismatch: value tensor of shape ", value.sizes(),
+              " cannot be broadcast to indexing result of shape ", IntArrayRef(vals_shape));
   expandedValue = expandedValue.expand(vals_shape).contiguous();
 
   if (num_indices > 0 && sliceSize > 0) {
