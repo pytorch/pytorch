@@ -49,7 +49,9 @@ def embedding_strategy(
 
     # rowwise: output is MaskPartial, weight shard on dim 0, indices MaskPartial
     # NOTE: same object for output & indices so the mask buffer is shared
-    embedding_partial = _MaskPartial(offset_shape=weight_shape, offset_dim=0)
+    embedding_partial = _MaskPartial(
+        offset_shape=weight_shape, offset_dim=0, mask_ndim=len(indices_shape)
+    )
     strategies.append([embedding_partial, Shard(0), embedding_partial])
 
     # batch dim sharding: weight replicated, indices shard on any dim, output follows
