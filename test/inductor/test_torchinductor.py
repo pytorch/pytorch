@@ -1609,6 +1609,109 @@ def _pdl_last_kernel_code(self: TestCase, middle, *args):
     return code
 
 
+_LOWP_COMPARISONS = (
+    aten.eq.Tensor,
+    aten.ne.Tensor,
+    aten.lt.Tensor,
+    aten.le.Tensor,
+    aten.gt.Tensor,
+    aten.ge.Tensor,
+)
+
+
+@contextlib.contextmanager
+def _check_lowp_comparison_barriers(test, *, pointwise=False):
+    seen = set()
+
+    def check_barriers(graph):
+        for node in graph.nodes:
+            if node.target in _LOWP_COMPARISONS:
+                backward = node.meta.get("partitioner_tag") in (
+                    "is_backward",
+                    "must_be_in_backward",
+                )
+                test.assertEqual(
+                    node.meta.get("low_precision_pointwise_barrier", False),
+                    backward,
+                    msg=node.format_node(),
+                )
+                if backward:
+                    seen.add(node.target)
+
+    with config.patch(joint_custom_post_pass=check_barriers):
+        yield
+    test.assertIn(aten.eq.Tensor, seen)
+    if pointwise:
+        # A decomposition can reverse or negate the ordering predicate.
+        ordered = (aten.lt.Tensor, aten.le.Tensor, aten.gt.Tensor, aten.ge.Tensor)
+        test.assertTrue(seen.intersection(ordered))
+
+
+class TestLowPrecisionComparisons(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_lowp_extrema_inference(self):
+        from torch._inductor.fx_passes import joint_graph
+
+        seen = []
+
+        def check_graph(graph):
+            seen.extend(graph.find_nodes(op="call_function", target=aten.eq.Tensor))
+
+        x = torch.ones(4, dtype=torch.float16)
+        y = torch.zeros_like(x)
+        with (
+            config.patch(joint_custom_post_pass=check_graph),
+            patch.object(joint_graph, "_preserve_lowp_backward_comparisons") as preserve,
+        ):
+            self.assertEqual(torch.compile(torch.eq, fullgraph=True)(x, y), x == y)
+        self.assertTrue(seen)
+        preserve.assert_not_called()
+
+    def test_lowp_extrema_backward_dependencies(self):
+        from torch._inductor.fx_passes.joint_graph import (
+            _preserve_lowp_backward_comparisons,
+        )
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("primals_1")
+        y = graph.placeholder("primals_2")
+        tangent = graph.placeholder("tangents_1")
+        forced = graph.call_function(aten.neg.default, (x,))
+        forced.meta["partitioner_tag"] = "must_be_in_backward"
+        for node in (x, y, tangent, forced):
+            node.meta["val"] = torch.empty(1, dtype=torch.float16)
+        # Untagged comparisons may depend on a backward-only op even if
+        # they are independent of the tangent.
+        checks = [
+            (graph.call_function(op, (lhs, y)), lhs is not x)
+            for op in _LOWP_COMPARISONS
+            for lhs in (x, tangent, forced)
+        ]
+        checks.extend(
+            (graph.call_function(op.Scalar, (lhs, 1.0)), lhs is not x)
+            for op in (aten.eq, aten.ne, aten.lt, aten.le, aten.gt, aten.ge)
+            for lhs in (x, tangent, forced)
+        )
+        _preserve_lowp_backward_comparisons(graph)
+        for node, expected in checks:
+            self.assertEqual(
+                node.meta.get("low_precision_pointwise_barrier", False), expected
+            )
+
+        # A joint graph need not have any tangent placeholders.
+        tangent.replace_all_uses_with(x)
+        graph.erase_node(tangent)
+        for node, _ in checks:
+            node.meta.pop("low_precision_pointwise_barrier", None)
+        _preserve_lowp_backward_comparisons(graph)
+        for node, _ in checks:
+            self.assertEqual(
+                node.meta.get("low_precision_pointwise_barrier", False),
+                node.args[0] is forced,
+            )
+
+
 @instantiate_parametrized_tests
 class CommonTemplate:
     def is_dtype_supported(self, dtype: torch.dtype) -> bool:
@@ -22779,6 +22882,219 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             ),
             check_lowp=False,
         )
+
+    @parametrize("dtype", (torch.float16, torch.bfloat16))
+    @parametrize("reduce", ("max", "min", "median", "nanmedian", "amax", "amin"))
+    def test_lowp_extrema_backward(self, dtype, reduce):
+        if not self.is_dtype_supported(dtype):
+            self.skipTest(f"dtype {dtype} not supported on {self.device}")
+
+        def fn(x, delta):
+            return getattr(x * delta + x, reduce)()
+
+        # All scores round to one. With alternating exact scores a missing
+        # round trip silently routes gradients only to the even columns.
+        x = torch.ones(4, 8, dtype=dtype, device=self.device, requires_grad=True)
+        delta = torch.full_like(x, 2**-12)
+        delta[:, ::2] = 0
+        delta.requires_grad_()
+        actual = torch.compile(fn, fullgraph=True)(x, delta)
+        self.assertEqual(actual, fn(x, delta))
+        (grad,) = torch.autograd.grad(actual, delta)
+        self.assertEqual(grad, torch.full_like(delta, 1 / x.numel()), atol=0, rtol=0)
+
+    @parametrize("dtype", (torch.float16, torch.bfloat16))
+    @parametrize("op", ("scatter_reduce", "index_reduce"))
+    @parametrize("reduce", ("amin", "amax"))
+    @parametrize("include_self", (True, False))
+    def test_lowp_extrema_scatter_backward(self, dtype, op, reduce, include_self):
+        if not self.is_dtype_supported(dtype):
+            self.skipTest(f"dtype {dtype} not supported on {self.device}")
+
+        index = torch.tensor([2, 0, 2, 0], device=self.device)
+        if op == "scatter_reduce":
+            index = index.repeat(2, 1)
+
+        def fn(x, y, dx, dy):
+            base = x * dx + x
+            src = y * dy + y
+            return getattr(base, op)(-1, index, src, reduce, include_self=include_self)
+
+        # Column one is untouched even when include_self=False.
+        x = torch.tensor(
+            [[1, 2, 4], [2, 1, 4]], dtype=dtype, device=self.device, requires_grad=True
+        )
+        y = torch.tensor(
+            [[4, 1, 4, 1], [4, 2, 4, 2]],
+            dtype=dtype,
+            device=self.device,
+            requires_grad=True,
+        )
+        dx = torch.full_like(x, 2**-12, requires_grad=True)
+        dy = torch.full_like(y, -(2**-13), requires_grad=True)
+        inputs = (x, y, dx, dy)
+        with _check_lowp_comparison_barriers(self):
+            actual = torch.compile(fn, fullgraph=True)(*inputs)
+        expected = fn(*inputs)
+        self.assertEqual(actual, expected)
+        self.assertEqual(
+            torch.autograd.grad(actual.sum(), inputs),
+            torch.autograd.grad(expected.sum(), inputs),
+        )
+
+    @parametrize("dtype", (torch.float16, torch.bfloat16))
+    def test_lowp_extrema_hardswish_backward(self, dtype):
+        if not self.is_dtype_supported(dtype):
+            self.skipTest(f"dtype {dtype} not supported on {self.device}")
+
+        def fn(x):
+            return torch.nn.functional.hardswish(x).amax(-1).sum()
+
+        x = torch.tensor(
+            [-2, -1, 0, 0.5, 1], dtype=dtype, device=self.device, requires_grad=True
+        )
+        actual = torch.compile(fn, fullgraph=True)(x)
+        expected = fn(x)
+        self.assertEqual(actual, expected)
+        self.assertEqual(
+            torch.autograd.grad(actual, x), torch.autograd.grad(expected, x)
+        )
+
+    @parametrize("dtype", (torch.float16, torch.bfloat16))
+    @parametrize("op", ("maximum", "minimum", "clamp_min", "clamp_max", "fmax", "fmin"))
+    def test_lowp_extrema_pointwise_backward(self, dtype, op):
+        if not self.is_dtype_supported(dtype):
+            self.skipTest(f"dtype {dtype} not supported on {self.device}")
+
+        def fn(x, delta, y):
+            return getattr(torch, op)(x * delta + x, y)
+
+        # Both signs round to a tie. If only equality rounds, a strict
+        # comparison can still discard one of the two half-gradients.
+        delta = torch.tensor(
+            [-(2**-12), 2**-12], device=self.device, dtype=dtype, requires_grad=True
+        )
+        x = torch.ones_like(delta)
+        y = torch.ones_like(delta, requires_grad=True)
+        with _check_lowp_comparison_barriers(self, pointwise=True):
+            actual = torch.compile(fn, fullgraph=True)(x, delta, y)
+        self.assertEqual(actual, y, atol=0, rtol=0)
+        # x is one, so the gradient of delta is the first operand's share.
+        dx, dy = torch.autograd.grad(actual.sum(), (delta, y))
+        self.assertEqual(dx + dy, torch.ones_like(y), atol=0, rtol=0)
+        half = torch.full_like(y, 0.5)
+        self.assertEqual((dx, dy), (half, half), atol=0, rtol=0)
+
+    @parametrize("dtype", (torch.float16, torch.bfloat16))
+    @parametrize("use_compiled_autograd", (False, True))
+    def test_lowp_extrema_cse(self, dtype, use_compiled_autograd):
+        if not self.is_dtype_supported(dtype):
+            self.skipTest(f"dtype {dtype} not supported on {self.device}")
+
+        def fn(x, delta, y, a, b):
+            z = x * delta + x
+            return torch.where(z == y, a, b), torch.maximum(z, y)
+
+        delta = torch.tensor(
+            [-(2**-12), 2**-12], device=self.device, dtype=dtype, requires_grad=True
+        )
+        x = torch.ones_like(delta)
+        y = torch.ones_like(x, requires_grad=True)
+        # Both branches need gradients, so the forward equality is also
+        # needed by backward. CSE must not reuse it for maximum's tie test.
+        a = torch.full_like(x, 2, requires_grad=True)
+        b = torch.full_like(x, 3, requires_grad=True)
+        ctx = (
+            torch._dynamo.compiled_autograd._enable(
+                lambda gm: torch.compile(gm, fullgraph=True, dynamic=False), dynamic=False
+            )
+            if use_compiled_autograd
+            else contextlib.nullcontext()
+        )
+        with ctx:
+            aux, value = torch.compile(fn, fullgraph=True)(x, delta, y, a, b)
+            dz, dy, da, db = torch.autograd.grad((aux, value), (delta, y, a, b), (x, x))
+        half = torch.full_like(x, 0.5)
+        self.assertEqual((dz, dy), (half, half), atol=0, rtol=0)
+        self.assertEqual(da, (aux == a).to(dtype))
+        self.assertEqual(db, (aux == b).to(dtype))
+
+    @parametrize("dtype", (torch.float16, torch.bfloat16))
+    def test_lowp_extrema_compiled_autograd(self, dtype):
+        from torch._dynamo import compiled_autograd
+
+        if not self.is_dtype_supported(dtype):
+            self.skipTest(f"dtype {dtype} not supported on {self.device}")
+
+        def fn(x, delta, y):
+            z = x * delta + x
+            return torch.maximum(z, y), z.amax()
+
+        barriers = []
+
+        def check_barriers(graph):
+            if compiled_autograd.in_compiled_autograd_region:
+                for node in graph.nodes:
+                    if node.target in _LOWP_COMPARISONS:
+                        barriers.append(
+                            node.meta.get("low_precision_pointwise_barrier", False)
+                        )
+
+        delta = torch.tensor(
+            [-(2**-12), 2**-12, 0, 0],
+            device=self.device,
+            dtype=dtype,
+            requires_grad=True,
+        )
+        x = torch.ones_like(delta)
+        y = torch.ones_like(x, requires_grad=True)
+        with (
+            config.patch(joint_custom_post_pass=check_barriers),
+            compiled_autograd._enable(
+                lambda gm: torch.compile(gm, fullgraph=True, dynamic=False),
+                dynamic=False,
+            ),
+        ):
+            maximum, amax = torch.compile(fn, fullgraph=True)(x, delta, y)
+            dz, dy = torch.autograd.grad(
+                (maximum, amax), (delta, y), (x, torch.ones_like(amax))
+            )
+        self.assertTrue(barriers and all(barriers))
+        # Each rounded tie gets half from maximum and a quarter from amax.
+        self.assertEqual(dz, torch.full_like(x, 0.75), atol=0, rtol=0)
+        self.assertEqual(dy, torch.full_like(x, 0.5), atol=0, rtol=0)
+
+    @parametrize("dtype", (torch.float16, torch.bfloat16))
+    def test_lowp_extrema_scalar_backward(self, dtype):
+        if not self.is_dtype_supported(dtype):
+            self.skipTest(f"dtype {dtype} not supported on {self.device}")
+
+        def fn(x, d):
+            z = x * d + x
+            return (
+                z.clamp(max=1.0),
+                z.clamp(min=1.0),
+                torch.nn.functional.hardtanh(z, -1.0, 1.0),
+            )
+
+        d = torch.tensor(
+            [-(2**-12), 0, 2**-12, -0.25, 0.25],
+            dtype=dtype,
+            device=self.device,
+            requires_grad=True,
+        )
+        x = torch.ones_like(d)
+        expected = fn(x, d)
+        actual = torch.compile(fn, fullgraph=True)(x, d)
+        # Check each branch independently. The first three values round
+        # to the boundary and the last two are strictly inside or outside.
+        for ref, out in zip(expected, actual):
+            self.assertEqual(
+                torch.autograd.grad(out, d, x, retain_graph=True),
+                torch.autograd.grad(ref, d, x, retain_graph=True),
+                atol=0,
+                rtol=0,
+            )
 
     # end of class CommonTemplate - add new tests here
 

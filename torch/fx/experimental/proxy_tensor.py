@@ -1213,6 +1213,7 @@ def _maybe_record_pointwise_barrier(
     if not output_low_precision:
         return
 
+    # See Note [Low precision pointwise barriers] in torch/_inductor/lowering.py.
     last_node.meta["low_precision_pointwise_barrier"] = True
 
 

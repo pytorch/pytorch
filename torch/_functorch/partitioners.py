@@ -2361,6 +2361,16 @@ def _leaf_results(node: fx.Node) -> list[fx.Node]:
     return [n for n in leaves if not isinstance(n.meta.get("val"), (tuple, list))]
 
 
+def save_forward_comparison(node: fx.Node) -> bool:
+    """Preserve a forward decision if backward consumes it, e.g. where."""
+    if not (_has_tag_is_forward(node) or _has_tag_must_be_in_forward(node)):
+        return False
+    # Recomputing it alongside backward predicates can change its precision.
+    # Respect explicit checkpoint policies.
+    node.meta.setdefault("recompute", CheckpointPolicy.MUST_SAVE)
+    return True
+
+
 def force_save_collectives(joint_module: fx.GraphModule) -> None:
     """
     By default, the partitioner is not allowed to recompute collectives
@@ -4305,17 +4315,11 @@ def thread_graphsafe_rng_from_hops(
     return module
 
 
-def classify_nodes(
-    joint_module: fx.GraphModule,
-    static_lifetime_input_indices: list[int],
-    num_fwd_outputs: int,
-) -> NodeInfo:
-    name_to_node = get_name_to_node(joint_module.graph)
+def _get_tangents_closure(graph: fx.Graph) -> OrderedSet[fx.Node]:
+    """Nodes forced into backward by tangents or backward-only operations."""
     required_bw_nodes: OrderedSet[fx.Node] = OrderedSet()
-    for node in joint_module.graph.nodes:
-        if node.op == "placeholder" and "tangents" in node.target:
-            required_bw_nodes.add(node)
-        elif _must_be_in_backward(node):
+    for node in graph.nodes:
+        if _is_tangent(node) or _must_be_in_backward(node):
             required_bw_nodes.add(node)
 
         if node in required_bw_nodes:
@@ -4341,7 +4345,16 @@ def classify_nodes(
                         required_bw_nodes.add(user)
             else:
                 required_bw_nodes.update(node.users)
+    return required_bw_nodes
 
+
+def classify_nodes(
+    joint_module: fx.GraphModule,
+    static_lifetime_input_indices: list[int],
+    num_fwd_outputs: int,
+) -> NodeInfo:
+    name_to_node = get_name_to_node(joint_module.graph)
+    required_bw_nodes = _get_tangents_closure(joint_module.graph)
     primal_inputs = list(filter(_is_primal, joint_module.graph.nodes))
     fwd_seed_offset_inputs = list(filter(_is_fwd_seed_offset, joint_module.graph.nodes))
     inputs = primal_inputs + fwd_seed_offset_inputs
@@ -4452,8 +4465,14 @@ def min_cut_rematerialization_partition(
             backward_dependencies.add(node)
             backward_dependency_stack.extend(node.all_input_nodes)
 
-        def partition_key(node: fx.Node) -> bool:
-            return node in backward_dependencies
+        def partition_key(node: fx.Node) -> tuple[bool, bool]:
+            # A forward predicate used by backward (e.g. where's condition)
+            # can share operands with a backward predicate but require
+            # different rounding. See Note [Low precision pointwise barriers].
+            return (
+                node in backward_dependencies,
+                node.meta.get("low_precision_pointwise_barrier", False),
+            )
 
         cse_graph = fx_graph_cse(fx_g, extra_node_key=partition_key)
         joint_module.graph = cse_graph

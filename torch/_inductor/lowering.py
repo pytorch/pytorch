@@ -852,6 +852,29 @@ def _has_saved_lowp_output_use(node: torch.fx.Node | None) -> bool:
     return False
 
 
+# Note [Low precision pointwise barriers]
+# Tracing marks eager pointwise boundaries under emulate_precision_casts.
+# Independently, the joint graph marks backward comparisons of matching
+# fp16/bf16 tensors or a low-precision tensor and a numeric scalar. A fused
+# input can carry extra precision even if nothing is saved. A scalar
+# comparison after a direct widening cast records the original input dtype
+# so only the tensor is rounded, without narrowing the FP32 threshold.
+#
+# Merging nodes must preserve the barrier (see partition_key). Even with
+# identical arguments, a forward mask used by backward may require different
+# precision. Save that decision by default instead of replaying it. Compiled
+# Autograd retraces backward as inference and can lose metadata, so reapply
+# the barrier to matching comparisons there. These rules are independent of
+# emulate_precision_casts_on_saved_tensors.
+#
+# For a tagged op, make_pointwise rounds low-precision tensor inputs and
+# low-precision outputs to their declared dtypes. Tensor comparisons have
+# boolean outputs and only need input rounding. Other producers must also
+# account for arithmetic scalars bypassing input rounding on backends with
+# OPMATH_SCALAR_CASTING. CUDA add with alpha uses the scalar-preserving
+# FMA path for scalar inputs and otherwise rounds the low-precision FMA
+# result in _add_with_alpha_fma. emulate_lowp_output_cast skips tagged
+# nodes because the barrier already handles their output.
 def _has_lowp_pointwise_barrier(node: torch.fx.Node | None) -> bool:
     return (
         node is not None
@@ -877,8 +900,8 @@ def emulate_lowp_output_cast(x: TensorBox) -> TensorBox:
         return x
 
     if not config.emulate_precision_casts_on_saved_tensors:
-        # The gate owns the saved-vs-unsaved rounding policy; off means this
-        # rounding is elided for every op, saved or not.
+        # This gate controls saved-vs-unsaved output rounding. Explicit
+        # pointwise barriers apply independently. See the Note above.
         return x
 
     node = getattr(V.graph, "current_node", None) if V.graph is not None else None
@@ -986,11 +1009,14 @@ def make_pointwise(
             ):
                 raise AssertionError(f"ndim mismatch {fn} {ranges} {other.get_size()}")
 
-        # in tracing, we will annotate pointwise nodes that correspond to the output of
-        # a pointwise node that would have been run in eager. intermediary pointwise nodes
-        # during decompositions are not annotated.
+        # See Note [Low precision pointwise barriers].
         low_pr_fp = (torch.bfloat16, torch.float16)
         emulate_precision_casts = _has_lowp_pointwise_barrier(current_node)
+        comparison_input_dtype = (
+            current_node.meta.get("comparison_input_dtype")
+            if emulate_precision_casts and current_node is not None
+            else None
+        )
         truncate_saved_output = (
             config.emulate_precision_casts_on_saved_tensors
             and not emulate_precision_casts
@@ -1011,6 +1037,8 @@ def make_pointwise(
                 for inp_index, load in enumerate(loaders):
                     inp = inputs[inp_index]
                     inp_dtype = inp.get_dtype()
+                    if inp_index == 0 and comparison_input_dtype is not None:
+                        inp_dtype = comparison_input_dtype
                     if (
                         emulate_precision_casts
                         and inp_dtype in low_pr_fp

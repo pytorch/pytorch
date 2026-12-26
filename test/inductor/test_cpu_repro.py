@@ -166,6 +166,30 @@ class CPUReproTests(TestCase):
     hw_classification = HardwareClassification.CPU
     common = check_model
 
+    @parametrize("dtype", _lowp_fp_dtypes)
+    def test_lowp_shared_backward_value(self, dtype):
+        class Shared(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, scale, pivot):
+                ctx.save_for_backward(scale, pivot)
+                return x.clone()
+
+            @staticmethod
+            def backward(ctx, grad):
+                scale, pivot = ctx.saved_tensors
+                value = grad * scale + grad
+                return value, (value == pivot).to(value.dtype), None
+
+        # Storing value must not let the conversion cache bypass rounding
+        # when the same intermediate is used by the equality mask.
+        x = torch.ones(257, dtype=dtype, requires_grad=True)
+        scale = torch.full_like(x, 2**-12, requires_grad=True)
+        pivot = torch.ones_like(x)
+        pivot[::3] = 0
+        out = torch.compile(Shared.apply, fullgraph=True)(x, scale, pivot)
+        grads = torch.autograd.grad(out, (x, scale), torch.ones_like(out))
+        self.assertEqual(grads, (torch.ones_like(x), pivot))
+
     @torch._dynamo.config.patch(prefer_deferred_runtime_asserts_over_guards=True)
     def test_prefer_deferred_runtime_asserts_backed_symint_compile(self):
         def fn(x):

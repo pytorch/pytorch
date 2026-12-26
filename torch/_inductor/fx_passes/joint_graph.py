@@ -37,6 +37,7 @@ from ..custom_graph_pass import get_custom_graph_passes
 from ..pattern_matcher import (
     Arg,
     CallFunction,
+    get_arg_value,
     Ignored,
     init_once_fakemode,
     KeywordArg,
@@ -794,10 +795,90 @@ def canonicalize_aten_ir_passes(gm: torch.fx.GraphModule):
     canonicalize_quant_mapping(gm)
 
 
+def _preserve_lowp_backward_comparisons(graph: torch.fx.Graph) -> None:
+    from torch._functorch.partitioners import (
+        _get_tangents_closure,
+        _has_tag_is_backward,
+        _has_tag_must_be_in_backward,
+        save_forward_comparison,
+    )
+
+    # A backward formula can use several predicates on the same operands.
+    # For example, maximum splits ties with eq and masks losers with lt/gt.
+    # If only eq rounds a recomputed operand, it can be both a tie and a
+    # loser. Mark all tensor comparisons consistently before partitioning.
+    # See Note [Low precision pointwise barriers].
+    tangents_closure = None
+    comparisons = (
+        overload
+        for op in (aten.eq, aten.ne, aten.lt, aten.le, aten.gt, aten.ge)
+        for overload in (op.Tensor, op.Scalar)
+    )
+    for node in itertools.chain.from_iterable(
+        graph.find_nodes(op="call_function", target=op) for op in comparisons
+    ):
+        lhs = get_arg_value(node, 0, "self")
+        rhs = get_arg_value(node, 1, "other")
+        if not isinstance(lhs, torch.fx.Node):
+            continue
+        a = lhs.meta.get("val")
+        if not isinstance(a, torch.Tensor):
+            continue
+        if isinstance(rhs, torch.fx.Node):
+            b = rhs.meta.get("val")
+            if not (
+                isinstance(b, torch.Tensor)
+                and a.dtype == b.dtype
+                and a.device == b.device
+            ):
+                continue
+        elif not isinstance(rhs, (int, float)):
+            continue
+
+        # hardtanh_backward widens the tensor before comparing to a scalar.
+        # Round only the comparison input, leaving other cast users alone.
+        widened = (
+            isinstance(rhs, (int, float))
+            and a.dtype == torch.float32
+            and lhs.target == prims.convert_element_type.default
+        )
+        if widened:
+            source = get_arg_value(lhs, 0, "a")
+            if not isinstance(source, torch.fx.Node):
+                continue
+            a = source.meta.get("val")
+        if not isinstance(a, torch.Tensor) or a.dtype not in (
+            torch.float16,
+            torch.bfloat16,
+        ):
+            continue
+        if save_forward_comparison(node):
+            continue
+        # Dynamo can copy partitioner_tag without the barrier. AOT retracing
+        # the boxed Compiled Autograd graph can then drop the tag as well.
+        if not (
+            torch._dynamo.compiled_autograd.in_compiled_autograd_region
+            or _has_tag_is_backward(node)
+            or _has_tag_must_be_in_backward(node)
+        ):
+            if node.meta.get("partitioner_tag") is not None:
+                continue
+            # A traced autograd.Function.backward can lack tags on its body.
+            if tangents_closure is None:
+                tangents_closure = _get_tangents_closure(graph)
+            if node not in tangents_closure:
+                continue
+        node.meta["low_precision_pointwise_barrier"] = True
+        if widened:
+            node.meta["comparison_input_dtype"] = a.dtype
+
+
 @rank_agnostic_passes()
 def joint_graph_passes(
     graph: torch.fx.GraphModule,
     input_device: torch.device | None = None,
+    *,
+    is_inference: bool = False,
 ):
     """
     Run FX transformations on the joint forwards+backwards graph.
@@ -855,6 +936,12 @@ def joint_graph_passes(
         # not trying into the bisector because decomps may have already affected rng reproducibility
         # we'll instead explicitly turn off the config
         count += replace_random_passes(graph)
+
+    # Compiled Autograd uses the inference pipeline for a backward graph.
+    if not is_inference or torch._dynamo.compiled_autograd.in_compiled_autograd_region:
+        GraphTransformObserver(
+            graph, "preserve_lowp_backward_comparisons"
+        ).apply_graph_pass(_preserve_lowp_backward_comparisons)
 
     for joint_custom_post_pass in get_custom_graph_passes(
         config.joint_custom_post_pass
