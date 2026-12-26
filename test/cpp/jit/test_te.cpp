@@ -5,7 +5,9 @@
 #include <torch/csrc/jit/passes/tensorexpr_fuser.h>
 #include <torch/csrc/jit/tensorexpr/analysis.h>
 #include <torch/csrc/jit/tensorexpr/eval.h>
+#include <torch/csrc/jit/tensorexpr/half_support.h>
 #include <torch/csrc/jit/tensorexpr/ir_simplifier.h>
+#include <torch/csrc/jit/tensorexpr/kernel.h>
 
 #include <iostream>
 
@@ -100,6 +102,81 @@ TEST(TETest, SimplifyConditionalUsingLoopBounds) {
   auto stores = NodeFinder<Store>::find(simplified);
   ASSERT_EQ(stores.size(), 1);
   EXPECT_TRUE(immediateEquals(stores.front()->value(), 7));
+}
+
+TEST(TETest, CatEmptyTensorsPreserveDtype) {
+  using namespace tensorexpr;
+  struct FlagGuard {
+    bool& flag;
+    bool prev;
+    FlagGuard(bool& f, bool val) : flag(f), prev(f) {
+      flag = val;
+    }
+    ~FlagGuard() {
+      flag = prev;
+    }
+  };
+  FlagGuard no_cat_wo_cond(getCatWoConditionals(), false);
+  FlagGuard allow_non_llvm(getTEMustUseLLVMOnCPU(), false);
+
+  struct Case {
+    const char* ir_type;
+    at::ScalarType dtype;
+  };
+  const std::vector<Case> cases = {
+      {"Float", at::kFloat},
+      {"Double", at::kDouble},
+      {"Half", at::kHalf},
+      {"BFloat16", at::kBFloat16},
+      {"Long", at::kLong},
+      {"Short", at::kShort},
+      {"Char", at::kChar},
+      {"Bool", at::kBool},
+  };
+
+  for (const auto& c : cases) {
+    auto g = std::make_shared<Graph>();
+    const std::string ir = std::string(R"IR(
+      graph(%a : )IR") +
+        c.ir_type + R"IR((2, 0, 4, strides=[4, 4, 1], device=cpu),
+            %b : )IR" +
+        c.ir_type + R"IR((2, 0, 4, strides=[4, 4, 1], device=cpu)):
+        %dim : int = prim::Constant[value=-1]()
+        %list : Tensor[] = prim::ListConstruct(%a, %b)
+        %out : )IR" +
+        c.ir_type +
+        R"IR((2, 0, 8, strides=[8, 8, 1], device=cpu) = aten::cat(%list, %dim)
+        return (%out))IR";
+    torch::jit::parseIR(ir, g.get());
+    TensorExprKernel kernel(g);
+    Stack stack = {
+        at::empty({2, 0, 4}, at::TensorOptions(c.dtype)),
+        at::empty({2, 0, 4}, at::TensorOptions(c.dtype)),
+    };
+    kernel.run(stack);
+    ASSERT_EQ(stack.size(), 1);
+    at::Tensor out = stack[0].toTensor();
+    EXPECT_EQ(out.scalar_type(), c.dtype);
+    EXPECT_EQ(out.sizes(), at::IntArrayRef({2, 0, 8}));
+  }
+}
+
+TEST(TETest, HalfCheckerDetectsBFloat16BufferArgs) {
+  using namespace tensorexpr;
+  BufHandle bf16_buf("bf16", {2, 0, 4}, kBFloat16);
+  HalfChecker bf16_checker({CodeGen::BufferArg(bf16_buf)});
+  EXPECT_FALSE(bf16_checker.hasHalf());
+  EXPECT_TRUE(bf16_checker.hasBFloat16());
+
+  BufHandle fp16_buf("fp16", {2, 0, 4}, kHalf);
+  HalfChecker fp16_checker({CodeGen::BufferArg(fp16_buf)});
+  EXPECT_TRUE(fp16_checker.hasHalf());
+  EXPECT_FALSE(fp16_checker.hasBFloat16());
+
+  BufHandle fp32_buf("fp32", {2, 0, 4}, kFloat);
+  HalfChecker fp32_checker({CodeGen::BufferArg(fp32_buf)});
+  EXPECT_FALSE(fp32_checker.hasHalf());
+  EXPECT_FALSE(fp32_checker.hasBFloat16());
 }
 
 } // namespace jit
