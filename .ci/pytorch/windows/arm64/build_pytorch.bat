@@ -31,14 +31,21 @@ cd %PYTORCH_ROOT%
 copy %libuv_ROOT%\bin\uv.dll torch\lib\uv.dll
 
 :: create virtual environment
-python -m venv .venv
-echo * > .venv\.gitignore
-call .\.venv\Scripts\activate
+if not defined DESIRED_PYTHON_EXE set DESIRED_PYTHON_EXE=python
+:: build_all.sh sets a VENV_DIR per Python: CMake's FindPython re-probes its
+:: cached results only when the interpreter's path changes.
+if not defined VENV_DIR set VENV_DIR=.venv
+"%DESIRED_PYTHON_EXE%" -m venv "%VENV_DIR%"
+if errorlevel 1 exit /b 1
+echo * > "%VENV_DIR%\.gitignore"
+call "%VENV_DIR%\Scripts\activate"
 where python
 
 :: python install dependencies
 python -m pip install --upgrade pip
-pip install -r requirements.txt
+if errorlevel 1 exit /b 1
+python -m pip install --only-binary=numpy -c "%PYTORCH_ROOT%\.ci\pytorch\windows\arm64\requirements-build-constraints.txt" -r requirements.txt
+if errorlevel 1 exit /b 1
 :: DISTUTILS_USE_SDK should be set after psutil dependency
 set DISTUTILS_USE_SDK=1
 
@@ -49,6 +56,7 @@ sccache --show-stats
 
 :: Call PyTorch build script
 python -m build --wheel --no-isolation --outdir "%PYTORCH_FINAL_PACKAGE_DIR%"
+if errorlevel 1 exit /b 1
 
 :: show sccache stats
 sccache --show-stats

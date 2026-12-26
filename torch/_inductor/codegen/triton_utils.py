@@ -18,6 +18,7 @@ from ..utils import (
     triton_version_uses_attrs_dict,
 )
 from ..virtualized import V
+from . import ptx_cvt
 from .common import (
     ArgName,
     ConstexprArg,
@@ -108,11 +109,12 @@ def triton_meta_device_props(device: torch.device) -> DeviceProperties:
     NB: torch.device("cuda").index is None, not 0, and that None is what reaches
     DeviceProperties. The None is load-bearing, not cosmetic: in triton_heuristics.py
     it is the sentinel _resolve_load_device keys on to pick the running rank's current
-    device, and what sets kernel.device_agnostic -- which in turn forces the per-device
-    static launcher instead of the fast launcher, whose single baked function pointer
-    would be for the wrong GPU. Baking index=0 on every rank would make the source
-    byte-identical yet still launch on rank 0's device, so a byte-identity check alone
-    does not catch it.
+    device, and what sets kernel.device_agnostic -- which keeps one loaded function
+    per device. On CUDA the fast launcher binds the current device's function and
+    falls back to the per-device static launcher under any other context; ROCm and
+    XPU always take the per-device static launcher. Baking index=0 on every rank
+    would make the source byte-identical yet still launch on rank 0's device, so a
+    byte-identity check alone does not catch it.
 
     Every site that builds triton_meta must go through here. Applying the rule in
     TritonKernel alone left Triton templates (select_algorithm.py) and combo kernels
@@ -487,3 +489,29 @@ def config_of(
 
     # pyrefly: ignore [bad-argument-count, bad-argument-type]
     return AttrsDescriptorWrapper(divisible_by_16, equal_to_1, pointer_range_32)
+
+
+def rounding_plan(
+    src_dtype: torch.dtype, dtype: torch.dtype, rounding: str, device: torch.device, /
+) -> tuple[ptx_cvt.Step, ...] | None:
+    """ptx_cvt.plan for Triton code on device (from float32 for float16 and
+    bfloat16 sources), for the compute capabilities that its kernels are
+    compiled for: the device's and, for multi-arch AOTI builds, the one they
+    are recompiled for. None (so that Inductor falls back to the eager kernel)
+    when ptx_cvt.plan returns None, on devices other than CUDA (ROCm included),
+    or with Triton older than 3.8 (see ptx_cvt.triton_version_is_sufficient)."""
+    if device.type != "cuda" or torch.version.hip is not None:
+        return None
+    if not ptx_cvt.triton_version_is_sufficient():
+        return None
+    from .cuda.compile_utils import _aoti_recompile_cc
+
+    if src_dtype in (torch.float16, torch.bfloat16):
+        # From float32, even where PTX has instructions from float16 or
+        # bfloat16, to keep the extra precision of fused producers (see
+        # OpsHandler.to_dtype_rounded).
+        src_dtype = torch.float32
+    ccs = (DeviceProperties.create(device).cc,)
+    if (target_cc := _aoti_recompile_cc(ccs[0])) is not None:
+        ccs += (target_cc,)
+    return ptx_cvt.plan(src_dtype, dtype, rounding, ccs)
