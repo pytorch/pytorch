@@ -1874,7 +1874,7 @@ class LocalGeneratorFunctionVariable(BaseUserFunctionVariable):
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
+    ) -> LocalGeneratorObjectVariable:
         if isinstance(self.vt, SkipFunctionVariable):
             unimplemented(
                 gb_type="generator function over a skipped function",
