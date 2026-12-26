@@ -1,5 +1,6 @@
 # Owner(s): ["module: fx"]
 
+import copy
 import operator
 
 import torch
@@ -11,6 +12,10 @@ from torch.testing._internal.common_utils import (
     raise_on_run_directly,
     TestCase,
 )
+
+
+def _requires_grad_leaf() -> torch.Tensor:
+    return torch.zeros(3, requires_grad=True)
 
 
 class TestConstFold(TestCase):
@@ -925,6 +930,207 @@ class TestConstFold(TestCase):
             ConstFoldTestModule(), is_impure_node=_is_userless_relu
         )
         self.assertEqual(_num_userless_relus(mod_kept), 1)
+
+    def _global_state_module(self, exit_autocast: bool = True) -> torch.fx.GraphModule:
+        r"""
+        A graph like Dynamo's for::
+
+            y = x.sin()
+            a = w * 3  # folds: after `sin`, outside any region
+            with torch.no_grad():
+                b = w.cos()  # folds: the buffer does not require grad
+                c = p * 2  # stays: the parameter requires grad
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    d = w @ w  # stays: autocast computes it in bfloat16
+                    e = (y + a) @ d
+                    with torch.autocast("cpu", enabled=False):
+                        g = w.exp()  # stays: inside the outer autocast region
+            f = w.t()  # folds: after the regions
+            return e.float() + g.sum(0) + b + c + f.sum(0)
+        """
+        root = torch.nn.Module()
+        root.register_buffer("w", torch.arange(16.0).reshape(4, 4) / 7)
+        root.p = torch.nn.Parameter(torch.full((4,), 1.5))
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        w = graph.get_attr("w")
+        p = graph.get_attr("p")
+        y = graph.call_function(torch.sin, (x,))
+        a = graph.call_function(operator.mul, (w, 3))
+        graph.call_function(torch._C._set_grad_enabled, (False,))
+        b = graph.call_function(torch.cos, (w,))
+        c = graph.call_function(operator.mul, (p, 2))
+        outer = graph.call_function(
+            torch.amp._enter_autocast, ("cpu", torch.bfloat16, True, None)
+        )
+        d = graph.call_function(torch.matmul, (w, w))
+        e = graph.call_function(
+            torch.matmul, (graph.call_function(operator.add, (y, a)), d)
+        )
+        inner = graph.call_function(
+            torch.amp._enter_autocast, ("cpu", None, False, None)
+        )
+        g = graph.call_function(torch.exp, (w,))
+        graph.call_function(torch.amp._exit_autocast, (inner,))
+        if exit_autocast:
+            graph.call_function(torch.amp._exit_autocast, (outer,))
+        graph.call_function(torch._C._set_grad_enabled, (True,))
+        f = graph.call_function(torch.t, (w,))
+        out = graph.call_method("float", (e,))
+        for term in (graph.call_method("sum", (g, 0)), b, c):
+            out = graph.call_function(operator.add, (out, term))
+        out = graph.call_function(operator.add, (out, graph.call_method("sum", (f, 0))))
+        graph.output(out)
+        return torch.fx.GraphModule(root, graph)
+
+    def _folded_targets(self, mod_folded: const_fold.FoldedGraphModule) -> list:
+        return [
+            n.target
+            for n in mod_folded.const_subgraph_module.graph.nodes
+            if n.op not in ("placeholder", "get_attr", "output")
+        ]
+
+    def test_const_fold_grad_and_autocast_regions(self):
+        gm = self._global_state_module()
+        nodes, code = list(gm.graph.nodes), gm.code
+        x = torch.randn(4, 4, requires_grad=True)
+        expected = gm(x)
+
+        mod_folded = const_fold.split_const_subgraphs(gm)
+        result = mod_folded(x)
+
+        self.assertEqual(result, expected, atol=0, rtol=0)
+        self.assertEqual(result.requires_grad, expected.requires_grad)
+        self.assertEqual(
+            self._folded_targets(mod_folded),
+            [operator.mul, torch.cos, torch.t, "sum"],
+        )
+        # The caller's module is not reordered.
+        self.assertEqual(list(gm.graph.nodes), nodes)
+        self.assertEqual(gm.code, code)
+
+    def test_const_fold_may_require_grad_after_grad_mode_change(self):
+        toggle = torch._C._functorch.set_inplace_requires_grad_allowed
+
+        def requires_grad_unused(g, p2):
+            t = g.call_function(torch.zeros, (3,))
+            g.call_method("requires_grad_", (t,))
+            return t
+
+        def requires_grad_other_read(g, p2):
+            # A second read of the attribute that `requires_grad_()` changes.
+            g.call_method("requires_grad_", (g.get_attr("w"),))
+            return g.get_attr("w")
+
+        def requires_grad_dynamo(g, p2):
+            t = g.call_function(torch.zeros, (3,))
+            g.call_function(toggle, (True,))
+            g.call_method("requires_grad_", (t,))
+            g.call_function(toggle, (False,))
+            return t
+
+        def recorded_example_value(g, p2):
+            # Only the recorded value shows that the result requires grad.
+            t = g.call_function(_requires_grad_leaf)
+            t.meta["example_value"] = _requires_grad_leaf()
+            return t
+
+        # Each case makes `t`, which may require grad, before or inside a no_grad
+        # region. Neither `-t` (in the region) nor `t.exp()` (after it) may fold.
+        cases = {
+            "requires_grad_unused": requires_grad_unused,
+            "requires_grad_dynamo": requires_grad_dynamo,
+            "requires_grad_other_read": requires_grad_other_read,
+            "requires_grad_used": lambda g, p2: g.call_method(
+                "requires_grad_", (g.call_function(torch.zeros, (3,)),)
+            ),
+            "call_module": lambda g, p2: g.call_module("lin", (g.get_attr("w"),)),
+            "parameter": lambda g, p2: g.call_function(
+                torch.nn.Parameter, (g.call_function(torch.zeros, (3,)),)
+            ),
+            "requires_grad_kwarg": lambda g, p2: g.call_function(
+                torch.full, ((3,), 1.0), {"requires_grad": True}
+            ),
+            "recorded_example_value": recorded_example_value,
+            "derived_before_region": lambda g, p2: p2,
+        }
+        for name, make_t in cases.items():
+            with self.subTest(name):
+                root = torch.nn.Module()
+                root.p = torch.nn.Parameter(torch.ones(3))
+                root.register_buffer("w", torch.ones(3))
+                root.lin = torch.nn.Linear(3, 3)
+                g = torch.fx.Graph()
+                x = g.placeholder("x")
+                p2 = g.call_function(operator.mul, (g.get_attr("p"), 2))
+                g.call_function(torch._C._set_grad_enabled, (False,))
+                inside = g.call_function(torch.neg, (make_t(g, p2),))
+                g.call_function(torch._C._set_grad_enabled, (True,))
+                after = g.call_function(torch.exp, (inside.args[0],))
+                k = g.call_function(torch.mul, (g.call_function(torch.ones, (3,)), 2))
+                g.output((g.call_function(operator.add, (x, k)), inside, after))
+                gm = torch.fx.GraphModule(root, g)
+                x = torch.randn(3)
+                # A copy, since running the graph can change `w` in place.
+                expected = copy.deepcopy(gm)(x)
+
+                mod_folded = const_fold.split_const_subgraphs(gm)
+                result = mod_folded(x)
+
+                self.assertEqual(result, expected, atol=0, rtol=0)
+                self.assertEqual(
+                    [r.requires_grad for r in result],
+                    [e.requires_grad for e in expected],
+                )
+                folded = self._folded_targets(mod_folded)
+                # `p * 2` comes before the grad-mode change, so it still folds.
+                self.assertIn(operator.mul, folded)
+                self.assertIn(torch.ones, folded)
+                self.assertNotIn(torch.neg, folded)
+                self.assertNotIn(torch.exp, folded)
+                # Calls with unused results are kept.
+                for op, target in (
+                    ("call_method", "requires_grad_"),
+                    ("call_function", toggle),
+                ):
+                    self.assertEqual(
+                        len(mod_folded.graph.find_nodes(op=op, target=target)),
+                        len(gm.graph.find_nodes(op=op, target=target)),
+                    )
+
+    def test_const_fold_global_state_dce_random_default(self):
+        # With no `is_impure_node`, DCE treats unused random ops as
+        # `eliminate_dead_code` does: kept unless a TracingContext is active
+        # with `fallback_random` off.
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        graph.call_function(torch._C._set_grad_enabled, (False,))
+        rand = torch.ops.aten.rand.default
+        graph.call_function(rand, ([3],))
+        graph.call_function(torch._C._set_grad_enabled, (True,))
+        k = graph.call_function(torch.mul, (graph.call_function(torch.ones, (3,)), 2))
+        graph.output(graph.call_function(operator.add, (x, k)))
+
+        def kept_rand(mod_folded: const_fold.FoldedGraphModule) -> int:
+            return len(mod_folded.graph.find_nodes(op="call_function", target=rand))
+
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+        self.assertEqual(kept_rand(const_fold.split_const_subgraphs(gm)), 1)
+        with (
+            torch._guards.tracing(torch._guards.TracingContext(None)),
+            torch._inductor.config.patch(fallback_random=False),
+        ):
+            mod_folded = const_fold.split_const_subgraphs(gm)
+        self.assertEqual(kept_rand(mod_folded), 0)
+
+    def test_const_fold_unexited_autocast_region(self):
+        gm = self._global_state_module(exit_autocast=False)
+        nodes = list(gm.graph.nodes)
+
+        mod_folded = const_fold.split_const_subgraphs(gm)
+
+        self.assertIsNone(mod_folded.const_subgraph_module)
+        self.assertEqual(list(mod_folded.graph.nodes), nodes)
 
 
 if __name__ == "__main__":
