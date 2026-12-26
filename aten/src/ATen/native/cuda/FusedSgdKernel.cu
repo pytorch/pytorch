@@ -5,6 +5,7 @@
 #include <c10/util/Exception.h>
 #include <ATen/native/cuda/ForeachFunctors.cuh>
 #include <ATen/native/cuda/MultiTensorApply.cuh>
+#include <ATen/native/FusedOptimizerUtils.h>
 
 namespace at::native {
 
@@ -299,6 +300,13 @@ void _fused_sgd_kernel_cuda_(
         is_first_step,
         grad_scale,
         found_inf);
+    if (!fused_optimizer_step_skipped(found_inf)) {
+      bump_fused_optimizer_versions(params);
+      bump_fused_optimizer_versions(momentum_buffer_list);
+      if (grad_scale.has_value()) {
+        bump_fused_optimizer_versions(grads);
+      }
+    }
     return;
   }
   TORCH_CHECK_EQ(momentum, 0);
@@ -334,6 +342,12 @@ void _fused_sgd_kernel_cuda_(
             grad_scale_ptr,
             found_inf_ptr);
       });
+  if (!fused_optimizer_step_skipped(found_inf)) {
+    bump_fused_optimizer_versions(params);
+    if (grad_scale.has_value()) {
+      bump_fused_optimizer_versions(grads);
+    }
+  }
 }
 
 void _fused_sgd_kernel_cuda_(
@@ -363,6 +377,13 @@ void _fused_sgd_kernel_cuda_(
         is_first_step,
         grad_scale,
         found_inf);
+    if (!fused_optimizer_step_skipped(found_inf)) {
+      bump_fused_optimizer_versions(params);
+      bump_fused_optimizer_versions(momentum_buffer_list);
+      if (grad_scale.has_value()) {
+        bump_fused_optimizer_versions(grads);
+      }
+    }
     return;
   }
   if (lr.is_cpu()) {
@@ -426,6 +447,12 @@ void _fused_sgd_kernel_cuda_(
             grad_scale_ptr,
             found_inf_ptr);
       });
+  if (!fused_optimizer_step_skipped(found_inf)) {
+    bump_fused_optimizer_versions(params);
+    if (grad_scale.has_value()) {
+      bump_fused_optimizer_versions(grads);
+    }
+  }
 }
 
 } // namespace at::native

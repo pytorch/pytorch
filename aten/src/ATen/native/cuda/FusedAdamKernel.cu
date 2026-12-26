@@ -4,6 +4,7 @@
 #include <c10/util/Exception.h>
 #include <ATen/native/cuda/fused_adam_amsgrad_impl.cuh>
 #include <ATen/native/cuda/fused_adam_impl.cuh>
+#include <ATen/native/FusedOptimizerUtils.h>
 
 namespace at::native {
 
@@ -76,6 +77,17 @@ void _fused_adam_kernel_cuda_(
         maximize,
         grad_scale,
         found_inf);
+  }
+  if (!fused_optimizer_step_skipped(found_inf)) {
+    bump_fused_adam_versions(
+        params,
+        grads,
+        exp_avgs,
+        exp_avg_sqs,
+        max_exp_avg_sqs,
+        state_steps,
+        amsgrad,
+        grad_scale.has_value());
   }
 }
 
@@ -180,6 +192,17 @@ void _fused_adam_kernel_cuda_(
         maximize,
         grad_scale,
         found_inf);
+  }
+  if (!fused_optimizer_step_skipped(found_inf)) {
+    bump_fused_adam_versions(
+        params,
+        grads,
+        exp_avgs,
+        exp_avg_sqs,
+        max_exp_avg_sqs,
+        state_steps,
+        amsgrad,
+        grad_scale.has_value());
   }
 }
 

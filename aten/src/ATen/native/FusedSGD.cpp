@@ -2,6 +2,7 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/native/DispatchStub.h>
 #include <ATen/native/FusedSGD.h>
+#include <ATen/native/FusedOptimizerUtils.h>
 #include <c10/util/irange.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -57,6 +58,13 @@ void _fused_sgd_kernel_cpu_(
       maximize,
       is_first_step,
       grad_scale_ptr);
+    bump_fused_optimizer_version(params[i]);
+    if (!no_momentum_buffer) {
+      bump_fused_optimizer_version(momentum_buffer_list[i]);
+    }
+    if (grad_scale.has_value()) {
+      bump_fused_optimizer_version(grads[i]);
+    }
   }
 }
 

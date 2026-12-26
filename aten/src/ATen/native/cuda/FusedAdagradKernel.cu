@@ -2,6 +2,7 @@
 #include <ATen/TypeDefault.h>
 #include <ATen/native/ForeachUtils.h>
 #include <ATen/native/cuda/fused_adagrad_impl.cuh>
+#include <ATen/native/FusedOptimizerUtils.h>
 
 namespace at::native {
 
@@ -32,6 +33,14 @@ void _fused_adagrad_kernel_cuda_(
       maximize,
       grad_scale,
       found_inf);
+  if (!fused_optimizer_step_skipped(found_inf)) {
+    bump_fused_optimizer_versions(params);
+    bump_fused_optimizer_versions(state_sums);
+    bump_fused_optimizer_versions(state_steps);
+    if (grad_scale.has_value()) {
+      bump_fused_optimizer_versions(grads);
+    }
+  }
 }
 
 void _fused_adagrad_kernel_cuda_(
@@ -94,6 +103,14 @@ void _fused_adagrad_kernel_cuda_(
       maximize,
       grad_scale,
       found_inf);
+  if (!fused_optimizer_step_skipped(found_inf)) {
+    bump_fused_optimizer_versions(params);
+    bump_fused_optimizer_versions(state_sums);
+    bump_fused_optimizer_versions(state_steps);
+    if (grad_scale.has_value()) {
+      bump_fused_optimizer_versions(grads);
+    }
+  }
 }
 
 } // namespace at::native
