@@ -1267,13 +1267,24 @@ class TestSparseCSRCpuOnly(TestCase):
                     run_test(4, 7, 33, 13, reduce_type, index_dtype, train)
 
     def test_add_dense_sparse_out_does_not_mutate_input(self, device):
-        # Same aliasing bug as COO gh-211097, on the compressed CPU path.
-        dense = torch.zeros(2, 2, device=device)
-        sparse = torch.eye(2, device=device).to_sparse_csr()
-        expected = torch.eye(2, device=device)
-        result = torch.add(dense, sparse)
-        self.assertEqual(result, expected)
-        self.assertEqual(dense, torch.zeros(2, 2, device=device))
+        # gh-211097 / gh-211098: a different-dtype out must not mutate the dense
+        # input, leave a stale output, or fail the final copy.
+        for layout in (torch.sparse_csr, torch.sparse_csc):
+            dense = torch.zeros(2, 2, device=device)
+            sparse = torch.eye(2, device=device).to_sparse(layout=layout)
+            out = torch.full((2, 2), -1.0, dtype=torch.float64, device=device)
+            dense_before = dense.clone()
+
+            torch.add(dense, sparse, out=out)
+            self.assertEqual(dense, dense_before)
+            self.assertEqual(out, torch.eye(2, dtype=torch.float64, device=device))
+
+            empty = torch.zeros(2, 2, device=device).to_sparse(layout=layout)
+            dense_ones = torch.ones(2, 2, device=device)
+            stale = torch.full((2, 2), -1.0, dtype=torch.float64, device=device)
+            torch.add(dense_ones, empty, out=stale)
+            self.assertEqual(dense_ones, torch.ones(2, 2, device=device))
+            self.assertEqual(stale, torch.ones(2, 2, dtype=torch.float64, device=device))
 
 
 class TestSparseCSRDevice(TestCase):

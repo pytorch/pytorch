@@ -889,6 +889,11 @@ static void add_out_dense_sparse_compressed_cpu(
   }
 
   if (src._nnz() == 0) {
+    // A different-dtype out is not the accumulation buffer, so the converted
+    // dense values still have to be written back when there is nothing to add.
+    if (out.scalar_type() != commonDtype) {
+      out.copy_(resultBuffer);
+    }
     return;
   }
 
@@ -973,7 +978,8 @@ static void add_out_dense_sparse_compressed_cpu(
             });
       });
   if (out.scalar_type() != commonDtype) {
-    out.copy_(resultBuffer);
+    // The accumulation buffer was viewed as [batch, rows, cols] above.
+    out.copy_(resultBuffer.reshape(out.sizes()));
   }
 }
 
