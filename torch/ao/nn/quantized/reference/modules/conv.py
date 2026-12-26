@@ -328,12 +328,14 @@ class ConvTranspose1d(_ConvTransposeNd, nn.ConvTranspose1d):
             )
         # One cannot replace List by Tuple or Sequence in "_output_padding" because
         # TorchScript does not support `Sequence[T]` or `Tuple[T, ...]`.
+        num_spatial_dims = 1
         output_padding = self._output_padding(
-            input,  # type: ignore[arg-type]
+            x,
             output_size,
             self.stride,  # type: ignore[arg-type]
             self.padding,  # type: ignore[arg-type]
             self.kernel_size,  # type: ignore[arg-type]
+            num_spatial_dims,
             self.dilation,  # type: ignore[arg-type]
         )
 
@@ -411,13 +413,14 @@ class ConvTranspose2d(_ConvTransposeNd, nn.ConvTranspose2d):
             )
         # One cannot replace List by Tuple or Sequence in "_output_padding" because
         # TorchScript does not support `Sequence[T]` or `Tuple[T, ...]`.
-
+        num_spatial_dims = 2
         output_padding = self._output_padding(
-            input,  # type: ignore[arg-type]
+            x,
             output_size,
             self.stride,  # type: ignore[arg-type]
             self.padding,  # type: ignore[arg-type]
             self.kernel_size,  # type: ignore[arg-type]
+            num_spatial_dims,
             self.dilation,  # type: ignore[arg-type]
         )
 
@@ -497,12 +500,14 @@ class ConvTranspose3d(_ConvTransposeNd, nn.ConvTranspose3d):
             )
         # One cannot replace List by Tuple or Sequence in "_output_padding" because
         # TorchScript does not support `Sequence[T]` or `Tuple[T, ...]`.
+        num_spatial_dims = 3
         output_padding = self._output_padding(
-            input,  # type: ignore[arg-type]
+            x,
             output_size,
             self.stride,  # type: ignore[arg-type]
             self.padding,  # type: ignore[arg-type]
             self.kernel_size,  # type: ignore[arg-type]
+            num_spatial_dims,
             self.dilation,  # type: ignore[arg-type]
         )
 
