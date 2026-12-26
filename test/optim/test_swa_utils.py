@@ -8,6 +8,7 @@ from torch.optim.swa_utils import (
     AveragedModel,
     get_ema_avg_fn,
     get_ema_multi_avg_fn,
+    get_swa_avg_fn,
     get_swa_multi_avg_fn,
     update_bn,
 )
@@ -61,6 +62,26 @@ class SWATestCNN(torch.nn.Module):
 class TestSWAUtilsGeneric(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_averaged_model_discrete_buffers(self):
+        for kwargs in (
+            {},
+            {"multi_avg_fn": get_swa_multi_avg_fn()},
+            {"avg_fn": get_swa_avg_fn()},
+            {"multi_avg_fn": get_ema_multi_avg_fn(0.9)},
+            {"avg_fn": get_ema_avg_fn(0.9)},
+        ):
+            model = torch.nn.BatchNorm1d(2, momentum=None)
+            model.register_buffer("enabled", torch.tensor(True))
+            averaged = AveragedModel(model, use_buffers=True, **kwargs)
+            for step in range(1, 4):
+                model.num_batches_tracked.fill_(step)
+                model.enabled.fill_(step == 1)
+                averaged.update_parameters(model)
+                self.assertEqual(averaged.module.enabled, model.enabled)
+                self.assertEqual(
+                    averaged.module.num_batches_tracked,
+                    model.num_batches_tracked,
+                )
     @parametrize("avg_fn", [get_ema_avg_fn, get_ema_multi_avg_fn])
     @parametrize("decay", [-0.1, 1.5, float("nan")])
     def test_ema_invalid_decay(self, avg_fn, decay):
