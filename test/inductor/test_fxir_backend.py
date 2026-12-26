@@ -44,6 +44,7 @@ from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import fresh_cache
 from torch.export import Dim
 from torch.fx.experimental.proxy_tensor import make_fx
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     DeterministicGuard,
     instantiate_parametrized_tests,
@@ -2137,14 +2138,6 @@ class TestReplaceFloorDiv(InductorTestCase):
 
 
 class TestFxKernelBackend(InductorTestCase):
-    def _line(self):
-        line = unittest.mock.MagicMock(spec=KernelCallLine)
-        line.kernel_name = "cpp_fused_0"
-        line.arg_types = ["float*", "const float*", "const long"]
-        line.call_args = ("buf0", "arg0_1", 8)
-        line.raw_args = None
-        return line
-
     def test_default_backend_is_the_launcher(self):
         kernel = unittest.mock.MagicMock()
         backend = common.FxKernelBackend()
@@ -2153,13 +2146,17 @@ class TestFxKernelBackend(InductorTestCase):
         kernel.assert_called_once_with("buf0", "arg0_1", 8)
 
     def test_default_make_fx_kernel_emits_the_call_node(self):
-        backend = cpp_module.CppFxKernelBackend()
+        backend = cpp_module.CppFxKernelBackend(writes=(0,))
+        line = MagicMock(spec=KernelCallLine)
+        line.kernel_name = "cpp_fused_0"
+        line.call_args = ("buf0", "arg0_1", 8)
+        line.raw_args = None
         converter = unittest.mock.MagicMock(spec=FxConverter)
         converter.gm = unittest.mock.MagicMock()
         converter.compiled_kernels = {"cpp_fused_0": 3}
         converter._lookup_args.return_value = ("node0", "node1", 8)
         converter._generate_sym_node.side_effect = lambda arg: arg
-        backend.make_fx_kernel(converter, self._line())
+        backend.make_fx_kernel(converter, line)
         converter.gm.graph.call_function.assert_called_once_with(
             compiled_kernel_wrapper_mutation,
             kwargs={
@@ -2183,9 +2180,31 @@ class TestFxKernelBackend(InductorTestCase):
         self.assertIs(definition.fx_kernel, backend)
         self.assertIs(call.fx_kernel, backend)
 
-    def test_const_pointer_rule(self):
-        backend = cpp_module.CppFxKernelBackend()
-        self.assertEqual(backend.mutated_arg_indices(self._line()), (0,))
+    def test_cpp_template_call_preserves_argument_roles(self):
+        from torch._inductor.codegen.cpp_template_kernel import CppTemplateKernel
+        from torch._inductor.virtualized import V
+
+        graph = MagicMock()
+        graph.fx_wrapper = False
+        graph.scheduler.mutation_real_name = {}
+        graph.get_dtype.return_value = torch.float32
+        with V.set_graph_handler(graph):
+            graph.wrapper_code = WrapperFxCodegen()
+            kernel = CppTemplateKernel("cpp_fused_0", num_threads=1)
+            args = kernel.args
+            args.make_inplace("old", "buf0")
+            args.input("buf1")
+            args.output("buf1")
+            args.output_buffers["dead"] = common.REMOVED
+            size = sympy.Symbol("s0", integer=True, positive=True)
+            args.size(size)
+            _, binding_args, _ = args.cpp_argdefs()
+            kernel.call_kernel("cpp_fused_0", MagicMock())
+
+        (line,) = graph.wrapper_code.lines
+        self.assertEqual([str(arg) for arg in line.call_args], binding_args)
+        self.assertEqual(line.call_args[-1], size)
+        self.assertEqual(line.fx_kernel.mutated_arg_indices(line), (0, 2))
 
 
 class TestUnbackedSymbolDefs(InductorTestCase):
@@ -2304,6 +2323,32 @@ class FxirCpuCompiledKernelTestCase(FxirTestCaseBase):
             op="call_function", target=compiled_kernel_wrapper_mutation
         )
         self.assertEqual(writes, [node.kwargs["mutated_arg_indices"]])
+
+
+class TestAOTFxirCpp(InductorTestCase):
+    @torch.no_grad()
+    def test_dynamic_size_from_tensor(self, device):
+        class AddOne(torch.nn.Module):
+            def forward(self, x):
+                return x + 1
+
+        model = AddOne()
+        x = torch.randn(8, device=device)
+        ep = torch.export.export(model, (x,), dynamic_shapes=({0: Dim.DYNAMIC},))
+        gm = torch._inductor.aot_compile(
+            ep.module(), (x,), options={"fx_wrapper": True, **test_config}
+        )
+        (launch,) = gm.graph.find_nodes(
+            op="call_function", target=compiled_kernel_wrapper_mutation
+        )
+        self.assertEqual(launch.kwargs["mutated_arg_indices"], (1,))
+        self.assertIsInstance(launch.kwargs["args"][-1], torch.fx.Node)
+        self.assertEqual(gm(x), model(x))
+        y = torch.randn(19, device=device)
+        self.assertEqual(gm(y), model(y))
+
+
+instantiate_device_type_tests(TestAOTFxirCpp, globals(), only_for="cpu")
 
 
 if __name__ == "__main__":

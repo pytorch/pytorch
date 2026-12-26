@@ -68,6 +68,7 @@ from .common import (
     KernelArgs,
     OpOverrides,
     OptimizationContext,
+    TensorArg,
 )
 from .cpp_utils import (
     _get_dtype_from_loopbodies,
@@ -92,7 +93,7 @@ _IS_WINDOWS = sys.platform == "win32"
 
 
 if TYPE_CHECKING:
-    from .wrapper import KernelCallLine
+    from .wrapper import KernelCallLine, PythonWrapperCodegen
 
 
 @functools.cache
@@ -5161,15 +5162,41 @@ class ReasonFusedNodes(Enum):
 
 
 class CppFxKernelBackend(FxKernelBackend):
-    """Backend for cpp kernels: cpp_argdefs() emits writable buffers as ``T*``
-    and read-only inputs as ``const T*``."""
+    def __init__(self, writes: tuple[int, ...] = ()) -> None:
+        super().__init__()
+        self.writes = writes
 
     def mutated_arg_indices(self, line: "KernelCallLine") -> tuple[int, ...]:
-        return tuple(
-            i
-            for i, arg_type in enumerate(line.arg_types)
-            if arg_type.endswith("*") and not arg_type.startswith("const ")
+        return self.writes
+
+
+def generate_cpp_kernel_call(
+    wrapper: "PythonWrapperCodegen", kernel_name: str, args: KernelArgs
+) -> None:
+    from .wrapper_fxir import WrapperFxCodegen
+
+    # A backend can register an FX wrapper directly, without setting fx_wrapper.
+    if not (V.graph.fx_wrapper or isinstance(wrapper, WrapperFxCodegen)):
+        _, call_args, arg_types = args.cpp_argdefs()
+        wrapper.generate_kernel_call(
+            kernel_name, call_args, triton=False, arg_types=arg_types
         )
+        return
+
+    # python_argdefs preserves symbolic sizes in the C++ binding's argument order.
+    _, call_args, signature, _ = args.python_argdefs()
+    writes = tuple(
+        i
+        for i, arg in enumerate(signature)
+        if isinstance(arg, TensorArg)
+        and (
+            arg.buffer in args.inplace_buffers
+            or args.output_buffers.get(arg.buffer) == arg.name
+        )
+    )
+    wrapper.generate_kernel_call(
+        kernel_name, call_args, triton=False, fx_kernel=CppFxKernelBackend(writes)
+    )
 
 
 class CppScheduling(BaseScheduling):
@@ -6249,14 +6276,7 @@ class KernelGroup:
         return code.getvalue()
 
     def call_kernel(self, wrapper, kernel_name):
-        _, call_args, arg_types = self.args.cpp_argdefs()
-        wrapper.generate_kernel_call(
-            kernel_name,
-            call_args,
-            triton=False,
-            arg_types=arg_types,
-            fx_kernel=CppFxKernelBackend(),
-        )
+        generate_cpp_kernel_call(wrapper, kernel_name, self.args)
 
 
 class WorkSharing:
