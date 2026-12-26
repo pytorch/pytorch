@@ -580,7 +580,7 @@ def do_auto_functionalize(
         if unwrapped_out is None:
             continue
 
-        # We only handle Tensor or List[Tensor] here for now.
+        # We only handle Tensor or List[Tensor | None] here for now.
         def sync_update(o, orig_arg):
             ctx.replace(orig_arg, o)
             ctx.commit_update(orig_arg)
@@ -591,14 +591,15 @@ def do_auto_functionalize(
         if isinstance(unwrapped_out, torch.Tensor):
             sync_update(unwrapped_out, orig_arg)
         elif isinstance(unwrapped_out, list) and all(
-            isinstance(o, torch.Tensor) for o in unwrapped_out
+            o is None or isinstance(o, torch.Tensor) for o in unwrapped_out
         ):
             if len(orig_arg) != len(unwrapped_out):
                 raise AssertionError(
                     f"orig_arg length ({len(orig_arg)}) != unwrapped_out length ({len(unwrapped_out)})"
                 )
             for orig_a, o in zip(orig_arg, unwrapped_out):
-                sync_update(o, orig_a)
+                if o is not None:
+                    sync_update(o, orig_a)
         else:
             raise RuntimeError(
                 f"unsupported type for auto-functionalization: {unwrapped_out}"
@@ -974,7 +975,7 @@ def auto_functionalized_dense(
             new_kwargs[name] = kwargs[name]
         else:
             new_kwargs[name] = (
-                [clone_preserve_strides(x) for x in kwargs[name]]
+                [x if x is None else clone_preserve_strides(x) for x in kwargs[name]]
                 if kwargs[name] is not None and isinstance(kwargs[name], list)
                 else (
                     clone_preserve_strides(kwargs[name])

@@ -1200,6 +1200,11 @@ def reinplace_inplaceable_ops_core(
                 raise AssertionError(f"expected {arg} to be in kwargs")
 
             mutated_arg = kwargs[arg]
+            # A Tensor?[] argument can hold None; only its tensors are checked below.
+            if isinstance(mutated_arg, (list, tuple)):
+                mutated_tensors = [a for a in mutated_arg if a is not None]
+            else:
+                mutated_tensors = mutated_arg
             output_index = output_indices.get(arg)
             replacement_users = [
                 user
@@ -1233,24 +1238,24 @@ def reinplace_inplaceable_ops_core(
             # This also applies if we have views: functional_op(x, x[0])
             # should not reinplace into op(x, x[0]).
             should_attempt_reinplace = (
-                not tensor_with_same_storage_already_reinplaced(mutated_arg)
+                not tensor_with_same_storage_already_reinplaced(mutated_tensors)
                 and outputs_safe
             )
-            if should_attempt_reinplace and can_inplace(node, mutated_arg):
+            if should_attempt_reinplace and can_inplace(node, mutated_tensors):
                 # In general, we probably do not need those optimizations.
                 copy_node = copy_node_for_reinplaced_arg(node, mutated_arg)
                 if copy_node is not None:
                     replacements[copy_node] = copy_node.args[0]
                 replacements.update(output_replacements)
                 if isinstance(mutated_arg, (list, tuple)):
-                    for a in mutated_arg:
+                    for a in mutated_tensors:
                         storage_of_reinplaced_args.add(get_node_storage(a))
                 else:
                     storage_of_reinplaced_args.add(get_node_storage(mutated_arg))
             else:
                 if should_attempt_reinplace:
                     missed_args.append(arg)
-                    missed_nodes.append(mutated_arg)
+                    missed_nodes.append(mutated_tensors)
 
                 tensors_to_clone.append(arg)
 
