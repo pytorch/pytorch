@@ -54,7 +54,6 @@ from ...runtime.triton_compat import tl
 from ...utils import (
     _descriptor_max_offset,
     _descriptor_shape_fits_in_int32,
-    _descriptor_shapes_fit_in_int32,
     _rocm_version_tuple,
     _TDM_DIRECT_PATH_RELATIVE_POLICY_BYTES,
     _TDM_MIN_INNERMOST_REQUEST_BYTES,
@@ -5612,8 +5611,8 @@ def _use_xpu_grouped_mm_descriptor_store(
         and not b_is_2d
         and xpu_descriptor_store_compatible(layout)
         and not V.graph.sizevars.statically_known_equals(layout.size[-2], 1)
-        and _descriptor_shapes_fit_in_int32(
-            [[_descriptor_max_offset(layout.size, layout.stride)]],
+        and _descriptor_shape_fits_in_int32(
+            [_descriptor_max_offset(layout.size, layout.stride)],
             add_guards=not V.graph.aot_mode,
         )
     )
