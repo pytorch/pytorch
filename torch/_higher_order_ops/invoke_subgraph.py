@@ -27,6 +27,7 @@ from torch._higher_order_ops.utils import (
     register_fake,
     save_values_for_backward,
     saved_values,
+    SubgraphCallableWrapper,
     validate_subgraph_args_types,
 )
 from torch._library.fake_class_registry import FakeScriptObject
@@ -191,15 +192,17 @@ class NestedCompileRegionOptions:
         )
 
 
+def _unwrap_subgraph(fn):
+    while isinstance(fn, SubgraphCallableWrapper):
+        fn = fn.subgraph
+    return fn
+
+
 def _extract_nested_region_config(fn):
     """
     Extract the NestedCompileRegionOptions from the HOP subgraph gm.meta["nested_region_config"]
     """
-    gm_to_compile = None
-    if isinstance(fn, torch.fx.GraphModule):
-        gm_to_compile = fn
-    elif isinstance(fn, FunctionalizeCtxWrapper):
-        gm_to_compile = fn.subgraph
+    gm_to_compile = _unwrap_subgraph(fn)
 
     if (
         isinstance(gm_to_compile, torch.fx.GraphModule)
@@ -803,7 +806,12 @@ def _get_output_metadata_by_execution(subgraph, *operands):
 
 
 def trace_joint_graph_as_bwd(
-    subgraph, num_primals, joint_operands, include_key_set, exclude_key_set
+    subgraph,
+    num_primals,
+    joint_operands,
+    include_key_set,
+    exclude_key_set,
+    fw_effects=None,
 ):
     """
     Naively trace out a joint graph. This simplifies the reconstruction of joint
@@ -824,14 +832,71 @@ def trace_joint_graph_as_bwd(
     else:
         fn = subgraph
 
+    fw_effect = None
+    if fw_effects:
+        if len(fw_effects) != 1:
+            raise AssertionError(
+                f"Multiple effects within a subgraph NYI, got {len(fw_effects)} effects"
+            )
+        fw_effect = next(iter(fw_effects))
+
     # This joint_fn is inserted as the backward graph as is. This simplifies the
     # min-cut partitioner work later on.
-    #   Input signature - (*primals, *tangents)
-    #   Output signature - (*grads, *fw_outs)
+    #   Input signature - (*primals, *tangents), or (fw_token, *primals, *tangents)
+    #                     when the forward subgraph has effects
+    #   Output signature - (*grads, *fw_outs), or (*grads, fw_token_out, *fw_outs)
+    #                      when the forward subgraph has effects
     # The output signature is deliberately kept grads first and fw_outs second.
     # Having grads first makes the min-cut partitioner HOP graph stitching
     # easier.
     def joint_fn(*primals_and_tangents):
+        if fw_effect is not None:
+            from torch._functorch._aot_autograd.functional_utils import from_fun, to_fun
+            from torch._subclasses.functional_tensor import FunctionalTensorMode
+
+            fw_token = primals_and_tangents[0]
+            primals = primals_and_tangents[1 : 1 + num_primals]
+            tangents = primals_and_tangents[1 + num_primals :]
+
+            inner_func_mode = FunctionalTensorMode(_allow_token_discovery=True)
+            disable_above = torch._C._ExcludeDispatchKeyGuard(
+                torch._C.DispatchKeySet(torch._C.DispatchKey.Functionalize)
+            )
+            with disable_above, inner_func_mode:
+                f_fw_token = to_fun(fw_token)
+                f_primals = pytree.tree_map(to_fun, primals)
+                f_tangents = pytree.tree_map(to_fun, tangents)
+                inner_func_mode._tokens[fw_effect] = f_fw_token
+
+                fw_outs, grads = create_joint(
+                    prepare_fw_with_masks(fn), aot_config=dummy_aot_config
+                )(f_primals, f_tangents)
+
+                if hasattr(inner_func_mode, "_tokens_forward_output"):
+                    if inner_func_mode._tokens:
+                        raise NotImplementedError(
+                            "Effectful ops in backward of invoke_subgraph are not yet supported"
+                        )
+                    fwd_tokens = inner_func_mode._tokens_forward_output
+                else:
+                    fwd_tokens = inner_func_mode._tokens
+
+                if set(fwd_tokens) != {fw_effect}:
+                    raise AssertionError(
+                        f"Expected forward effects {{{fw_effect}}}, got {set(fwd_tokens)}"
+                    )
+                fwd_out_token = from_fun(fwd_tokens[fw_effect])
+
+                fw_outs = pytree.tree_map(from_fun, fw_outs)
+                grads = pytree.tree_map(from_fun, grads)
+
+            maybe_clone = clone_outputs_aliasing_inputs(primals + tangents)
+            return (
+                *pytree.tree_map(maybe_clone, grads),
+                fwd_out_token,
+                *pytree.tree_map(maybe_clone, list(fw_outs)),
+            )
+
         primals = primals_and_tangents[:num_primals]
         tangents = primals_and_tangents[num_primals:]
 
@@ -857,6 +922,14 @@ def trace_joint_graph_as_bwd(
     with suspend_functionalization(), disable_functional_mode():
         with disable_proxy_modes_tracing():
             joint_operands = [_from_fun(arg) for arg in joint_operands]
+            if fw_effect is not None:
+                from torch._guards import detect_fake_mode
+                from torch._higher_order_ops.effects import new_token_tensor
+
+                fake_mode = detect_fake_mode(joint_operands)
+                with fake_mode if fake_mode is not None else nullcontext():
+                    fw_token = new_token_tensor()
+                joint_operands = [fw_token, *joint_operands]
             with contextlib.ExitStack() as stack:
                 stack.enter_context(
                     torch._C._ForceDispatchKeyGuard(include_key_set, exclude_key_set),
@@ -1060,6 +1133,12 @@ class InvokeSubgraphAutogradOp(torch.autograd.Function):
         bw_graph = None
         suffix = None
         invoke_subgraph_cache = get_invoke_subgraph_cache()
+        fw_effects = (
+            invoke_subgraph_cache.get_effects(f"fw_{identifier}")
+            if invoke_subgraph_cache
+            else None
+        )
+        num_fw_tokens = len(fw_effects) if fw_effects else 0
         cache_hit = False
         if invoke_subgraph_cache:
             bw_graph, suffix = invoke_subgraph_cache.get_lazy_bwd_entry(
@@ -1081,6 +1160,7 @@ class InvokeSubgraphAutogradOp(torch.autograd.Function):
                     primals_and_tangents,
                     ctx._fw_include_key_set,
                     ctx._fw_exclude_key_set,
+                    fw_effects=fw_effects,
                 )
                 if (
                     hasattr(subgraph, "meta")
@@ -1095,15 +1175,30 @@ class InvokeSubgraphAutogradOp(torch.autograd.Function):
                 identifier, tangent_metadata, bw_graph
             )
             warn_and_trace_duplicate_backward(
-                identifier, suffix, bw_graph, len(primals), filtered_grad_outs
+                identifier,
+                suffix,
+                bw_graph,
+                len(primals) + num_fw_tokens,
+                filtered_grad_outs,
             )
 
         # Like the example output run in the proxy mode below, bw_graph already
         # holds its casts, so the outer autocast must not apply to it again.
         with _set_invoke_subgraph_call_id(ctx._call_id), torch._C._DisableAutocast():
+            if fw_effects:
+                if num_fw_tokens != 1:
+                    raise AssertionError(
+                        f"Multiple effects within a subgraph NYI, got {num_fw_tokens} effects"
+                    )
+                bw_operands = (
+                    torch.ops.prims._make_token.default(),
+                    *primals_and_tangents,
+                )
+            else:
+                bw_operands = primals_and_tangents
             grads = invoke_subgraph(
-                bw_graph, f"bw_{identifier}_{suffix}", *primals_and_tangents
-            )[: -output_metadata.num_fw_outs]
+                bw_graph, f"bw_{identifier}_{suffix}", *bw_operands
+            )[: -(output_metadata.num_fw_outs + num_fw_tokens)]
         return None, None, None, *grads
 
 
@@ -1200,23 +1295,49 @@ def _(ctx, subgraph, identifier, *operands):
     if invoke_subgraph_cache:
         effects = invoke_subgraph_cache.get_effects(identifier)
 
+    orig_subgraph = subgraph
+    effect = None
     if effects:
         if len(effects) != 1:
             raise AssertionError(
                 f"Multiple effects within a subgraph NYI, got {len(effects)} effects"
             )
         tokens = ctx.mode._tokens
-        effects = next(iter(effects))
-        token_input = tokens[effects]
+        effect = next(iter(effects))
+        token_input = tokens[effect]
 
         operands = (token_input, *operands)
+        orig_boxed = getattr(orig_subgraph, "_boxed_call", False)
 
         def wrap_subgraph(subgraph):
-            def wrapped_subgraph(token, *args):
-                res = subgraph(*args)
-                return ctx.unwrap_tensors(ctx.mode._tokens[effects]), *res
+            def wrapped_subgraph(*call_args):
+                if (
+                    orig_boxed
+                    and len(call_args) == 1
+                    and isinstance(call_args[0], list)
+                ):
+                    token, *args = call_args[0]
+                else:
+                    token, *args = call_args
+                prev_token = ctx.mode._tokens.get(effect)
+                ctx.mode._tokens[effect] = token
+                try:
+                    if isinstance(subgraph, torch.fx.GraphModule) and not orig_boxed:
+                        with torch.fx.traceback.preserve_node_meta():
+                            res = torch.fx.Interpreter(subgraph).run(*args)
+                    elif orig_boxed:
+                        res = subgraph(list(args))
+                    else:
+                        res = subgraph(*args)
+                    out_token = ctx.mode._tokens[effect]
+                finally:
+                    if prev_token is not None:
+                        ctx.mode._tokens[effect] = prev_token
+                    else:
+                        ctx.mode._tokens.pop(effect, None)
+                return ctx.unwrap_tensors(out_token), *res
 
-            return wrapped_subgraph
+            return SubgraphCallableWrapper(wrapped_subgraph, subgraph)
 
         subgraph = wrap_subgraph(subgraph)
 
@@ -1226,7 +1347,7 @@ def _(ctx, subgraph, identifier, *operands):
     schema_cache_key = None
     if invoke_subgraph_cache:
         schema_cache_key = (
-            id(subgraph),
+            id(orig_subgraph),
             identifier,
             tuple(type(operand) for operand in operands),
         )
@@ -1306,9 +1427,12 @@ def _(ctx, subgraph, identifier, *operands):
                 functionalized_subgraph, identifier, *unwrapped_operands
             )
 
-    if effects:
-        (new_token, *out) = out
-        ctx.mode._tokens[effects] = new_token
+    if effect is not None:
+        new_token, *rest = out
+        # Starred unpacking yields a list, which autograd.Function.apply would
+        # treat as a single opaque non-tensor output and drop grad tracking.
+        out = tuple(rest)
+        ctx.mode._tokens[effect] = ctx.wrap_tensors(new_token)
 
     # (in the functionalization metadata phase) Capture tokens after and see if
     # there are any differences (there are new effects or the token value for an
@@ -1319,10 +1443,13 @@ def _(ctx, subgraph, identifier, *operands):
         if effect_type not in tokens_before or tokens_before[effect_type] is not token:
             discovered_effects.add(effect_type)
 
-    if discovered_effects:
+    newly_discovered_effects = (
+        discovered_effects - {effect} if effect is not None else discovered_effects
+    )
+    if newly_discovered_effects:
         if not ctx.mode._allow_token_discovery:
             raise AssertionError(
-                f"Number of tokens changed by {len(discovered_effects)} when tracing subgraph {subgraph}."
+                f"Number of tokens changed by {len(newly_discovered_effects)} when tracing subgraph {subgraph}."
             )
         # Later passes look up effects using the identifier on the emitted HOP.
         if invoke_subgraph_cache:
@@ -1331,6 +1458,12 @@ def _(ctx, subgraph, identifier, *operands):
                 invoke_subgraph_cache.add_effects(
                     functionalized_identifier, discovered_effects
                 )
+    elif (
+        effect is not None
+        and functionalized_identifier is not None
+        and invoke_subgraph_cache
+    ):
+        invoke_subgraph_cache.add_effects(functionalized_identifier, {effect})
 
     return ctx.wrap_tensors(out)
 
@@ -1376,13 +1509,16 @@ def _(proxy_mode: ProxyTorchDispatchMode, subgraph, identifier, *operands):
 
         # Propagate nested_region_config from the original subgraph to the
         # re-traced graph so it's available for regional compilation.
+        unwrapped_subgraph = _unwrap_subgraph(subgraph)
         if (
-            isinstance(subgraph, torch.fx.GraphModule)
-            and hasattr(subgraph, "meta")
-            and "nested_region_config" in subgraph.meta
+            isinstance(unwrapped_subgraph, torch.fx.GraphModule)
+            and hasattr(unwrapped_subgraph, "meta")
+            and "nested_region_config" in unwrapped_subgraph.meta
             and "nested_region_config" not in graph.meta
         ):
-            graph.meta["nested_region_config"] = subgraph.meta["nested_region_config"]
+            graph.meta["nested_region_config"] = unwrapped_subgraph.meta[
+                "nested_region_config"
+            ]
 
         from torch._guards import detect_fake_mode
 
@@ -1450,9 +1586,7 @@ def _(proxy_mode: ProxyTorchDispatchMode, subgraph, identifier, *operands):
     # module (set by InvokeSubgraphAutogradOp.backward) but may be wrapped
     # by FunctionalizeCtxWrapper — unwrap to find it.
     nested_config = None
-    orig_subgraph = (
-        subgraph.subgraph if isinstance(subgraph, FunctionalizeCtxWrapper) else subgraph
-    )
+    orig_subgraph = _unwrap_subgraph(subgraph)
     for gm in (graph, orig_subgraph):
         if (
             isinstance(gm, torch.fx.GraphModule)
