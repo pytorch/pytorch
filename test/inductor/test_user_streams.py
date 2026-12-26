@@ -16,6 +16,7 @@ import torch
 import torch._inductor.config as inductor_config
 import torch._inductor.metrics
 from torch._dynamo.testing import CompileCounterWithBackend, extract_graph, normalize_gm
+from torch._dynamo.utils import counters
 from torch._inductor.codegen.cuda.device_op_overrides import CUDADeviceOpOverrides
 from torch._inductor.codegen.wrapper import (
     EnterCudaStreamContextLine,
@@ -37,6 +38,7 @@ from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import SM90OrLater, TEST_CUDA
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     skipIfXpu,
@@ -3132,6 +3134,39 @@ class TestAOTIUserStreams(InductorTestCase):
 
         with self.assertRaisesRegex(Exception, "synchronize_stream"):
             self._compile_and_run(model, inputs)
+
+
+@xfailIfNoAcceleratorTriton
+class TestCudagraphInputLifetime(InductorTestCase):
+    def test_side_stream_input_reuse(self, device):
+        side = torch.cuda.Stream()
+
+        def fn(x, y, large):
+            ready = torch.cuda.Event()
+            ready.record()
+            with torch.cuda.stream(side):
+                side.wait_event(ready)
+                # Delay reading y until the main stream can reuse its storage.
+                b = large.sum(0) + y
+                done = torch.cuda.Event()
+                done.record()
+            a = x.cos()
+            torch.cuda.current_stream().wait_event(done)
+            return a + b
+
+        x = torch.zeros(2048, device=device)
+        y = torch.full_like(x, 2)
+        large = torch.zeros(2048, 2048, device=device)
+        compiled = torch.compile(fn, mode="reduce-overhead", fullgraph=True)
+        expected = fn(x, y, large)
+        for _ in range(3):
+            self.assertEqual(compiled(x, y, large), expected)
+        self.assertGreater(
+            counters["inductor"]["cudagraph_recorded_non_static_inputs"], 0
+        )
+
+
+instantiate_device_type_tests(TestCudagraphInputLifetime, globals(), only_for="cuda")
 
 
 @unittest.skipIf(not TEST_GPU, "requires GPU")
