@@ -1111,6 +1111,7 @@ def get_testing_overrides() -> dict[Callable, Callable]:
         torch.relu: lambda input, inplace=False: -1,
         torch.remainder: lambda input, other, out=None: -1,
         torch.renorm: lambda input, p, dim, maxnorm, out=None: -1,
+        torch.repeat: lambda input, repeats: -1,
         torch.repeat_interleave: lambda input, dim=None: -1,
         torch.reshape: lambda input, shape: -1,
         torch.rms_norm: lambda input, normalized_shape, weight=None, eps=1e-6: -1,

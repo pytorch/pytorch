@@ -642,6 +642,7 @@ def _get_share_qparams_op_configs(dtype_configs):
         torch.flatten,
         torch.mean,
         torch.narrow,
+        torch.repeat,
         torch.repeat_interleave,
         torch.transpose,
         torch.squeeze,

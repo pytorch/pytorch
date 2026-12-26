@@ -4133,16 +4133,10 @@ Repeats this tensor along the specified dimensions.
 
 Unlike :meth:`~Tensor.expand`, this function copies the tensor's data.
 
-.. warning::
-
-    :meth:`~Tensor.repeat` behaves differently from
-    `numpy.repeat <https://numpy.org/doc/stable/reference/generated/numpy.repeat.html>`_,
-    but is more similar to
-    `numpy.tile <https://numpy.org/doc/stable/reference/generated/numpy.tile.html>`_.
-    For the operator similar to `numpy.repeat`, see :func:`torch.repeat_interleave`.
+See :func:`torch.repeat`.
 
 Args:
-    repeat (torch.Size, int..., tuple of int or list of int): The number of times to repeat this tensor along each dimension
+    repeats (torch.Size, int..., tuple of int or list of int): The number of times to repeat this tensor along each dimension
 
 Example::
 
