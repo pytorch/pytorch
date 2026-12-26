@@ -8,12 +8,14 @@ on:
       - "scripts/cherry_pick_review/**"
       - "scripts/pr_review/extract_verdict.py"
       - ".github/workflows/cherry-pick-review.yml"
+      - ".github/agent-sandbox/cherry-pick-review.yaml"
       - ".github/workflows/cherry-pick-review-scripts-test.yml"
   pull_request:
     paths:
       - "scripts/cherry_pick_review/**"
       - "scripts/pr_review/extract_verdict.py"
       - ".github/workflows/cherry-pick-review.yml"
+      - ".github/agent-sandbox/cherry-pick-review.yaml"
       - ".github/workflows/cherry-pick-review-scripts-test.yml"
 
 permissions:
