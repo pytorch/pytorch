@@ -107,6 +107,18 @@ void set_autocast_dtype(at::DeviceType device_type, at::ScalarType dtype) {
   autocast_dtype[static_cast<int>(device_type)] = dtype;
 }
 
+namespace detail {
+
+AutocastDtypes get_autocast_dtypes() {
+  return autocast_dtype;
+}
+
+void set_autocast_dtypes(const AutocastDtypes& dtypes) {
+  autocast_dtype = dtypes;
+}
+
+} // namespace detail
+
 bool is_autocast_cache_enabled() {
   return cache_enabled;
 }
@@ -252,6 +264,7 @@ TORCH_LIBRARY_IMPL(aten, AutocastMPS, m) {
   KERNEL_MPS(chain_matmul, lower_precision_fp)
   KERNEL_MPS(linalg_multi_dot, lower_precision_fp)
   KERNEL_MPS(lstm_cell, lower_precision_fp)
+  KERNEL_MPS(_lstm_mps, lower_precision_fp)
   KERNEL_MPS(scaled_dot_product_attention, lower_precision_fp)
 
   // fp32

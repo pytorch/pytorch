@@ -23,7 +23,9 @@ from torch._higher_order_ops.partitioner import (
 )
 from torch._higher_order_ops.utils import (
     _batch_dims_as_last_for_scan,
+    _fake_mode_handler,
     _maybe_compile_and_run_fn,
+    _maybe_run_with_interpreter,
     _move_batch_dims_to_last_for_scan,
     _VmapCombineFnWrapper,
     check_meta_consistency,
@@ -41,17 +43,35 @@ from torch._higher_order_ops.utils import (
     validate_subgraph_args_types,
 )
 from torch._ops import HigherOrderOperator
-from torch._subclasses.fake_tensor import FakeTensorMode, is_fake_tensor
+from torch._subclasses.fake_tensor import (
+    FakeTensorMode,
+    is_fake_tensor,
+    maybe_clear_fake_constant,
+    maybe_set_real_tensor,
+)
 from torch.fx.experimental.proxy_tensor import (
+    _unwrap_functorch,
     disable_proxy_modes_tracing,
     ProxyTorchDispatchMode,
     track_tensor_tree,
 )
+from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils._python_dispatch import _get_current_dispatch_mode
 
 
 logger: logging.Logger = logging.getLogger(__name__)
 aten = torch._ops.ops.aten
+
+
+def _node_storage(node: torch.fx.Node) -> StorageWeakRef | None:
+    """Storage of the tensor a node holds in ``meta['val']``, if any.
+
+    Shared by the forward and backward alias checks so they cannot drift apart.
+    """
+    val = node.meta.get("val")
+    if isinstance(val, torch.Tensor) and val.layout == torch.strided:
+        return StorageWeakRef(val._typed_storage())
+    return None
 
 
 def wrap_combine_fn_flat(
@@ -89,7 +109,8 @@ def _build_empty_output_for_length_zero(
     combine_fn: Callable, init: pytree.PyTree
 ) -> pytree.PyTree:
     """Probe combine_fn(init, None) to learn the output structure for length==0."""
-    fake_mode = detect_fake_mode(pytree.tree_leaves(init)) or FakeTensorMode()
+    leaves = pytree.tree_leaves(init)
+    fake_mode = detect_fake_mode(leaves) or FakeTensorMode()
     with fake_mode:
         fake_init = pytree.tree_map(
             lambda t: fake_mode.from_tensor(t)
@@ -496,6 +517,20 @@ def generic_scan(operator, init, xs, dim=0, additional_inputs=()):
     return scans
 
 
+def _scan_output_value(node: Any, value: Any) -> Any:
+    # Inside vmap, meta["val"] holds a plain fake tensor, while the output
+    # of scan must keep the functorch wrapper that the combine function returned.
+    # Otherwise meta["val"] is the value to use. Either way, the output holds no
+    # constant or real tensor from the one step that tracing ran.
+    if isinstance(value, torch.Tensor) and _unwrap_functorch(value) is not value:
+        value = value.detach()
+        inner = _unwrap_functorch(value)
+        maybe_clear_fake_constant(inner)
+        maybe_set_real_tensor(inner, None)
+        return value
+    return node.meta["val"] if node is not None else None
+
+
 def trace_scan(
     proxy_mode,
     func_overload,
@@ -514,7 +549,16 @@ def trace_scan(
             clone_input(x) if isinstance(x, torch.Tensor) else x
             for x in additional_inputs
         ]
-        combine_graph = reenter_make_fx(combine_fn)(
+        # Inside vmap, meta["val"] holds no functorch wrapper, so
+        # _scan_output_value reads the values the combine function returns.
+        combine_outs: list[Any] = []
+        run_combine = _maybe_run_with_interpreter(combine_fn)
+
+        def combine_and_keep_outs(*args):
+            combine_outs.append(run_combine(*args))
+            return combine_outs[-1]
+
+        combine_graph = reenter_make_fx(combine_and_keep_outs)(
             *sample_inits, *sample_inputs, *sample_additional_inputs
         )
 
@@ -531,6 +575,11 @@ def trace_scan(
 
     if outputs is None:
         raise AssertionError("no output node found in combine_graph")
+    if len(combine_outs) != 1:
+        raise AssertionError(
+            "expected the combine function to be traced once, but it ran "
+            f"{len(combine_outs)} times"
+        )
 
     carry, output = _extract_carry_and_out(outputs, len(init))
     init_fake_tensors: list[torch.Tensor | torch.SymInt | int] = [
@@ -560,7 +609,11 @@ def trace_scan(
     with disable_proxy_modes_tracing():
         scan_length = xs[0].shape[0]
         fake_carry, fake_outputs = _extract_carry_and_out(
-            [o.meta["val"] if o is not None else None for o in outputs], len(init)
+            [
+                _scan_output_value(o, v)
+                for o, v in zip(outputs, combine_outs[0], strict=True)
+            ],
+            len(init),
         )
         for t in fake_outputs:
             if not isinstance(t, torch.Tensor) and t is not None:
@@ -636,9 +689,12 @@ class ScanForwardIntermediatesHandlingPolicy(enum.Enum):
     These intermediates fall into 4 categories and we want to have different policies for handling them by
     modifying the graph:
 
-    CLONE: we clone the intermediate when it is a carried input (i.e. init). In this case, this carry will be
-        replaced with new values at each forward step so we need to clone the carry as part of return (i.e. ys)
-        so as to remove the aliasing and that each step's intermediate will be stacked together and saved in backward.
+    CLONE: we clone the intermediate. This happens when the intermediate is a carried input (i.e. init): this
+        carry will be replaced with new values at each forward step so we need to clone the carry as part of
+        return (i.e. ys) so as to remove the aliasing and that each step's intermediate will be stacked together
+        and saved in backward. It also happens when the intermediate is a forward output or shares storage with
+        one, e.g. tanh saves its output for backward and that output is also the scan carry: the saved
+        intermediate must not alias the forward output.
 
     REMOVE_XS: we remove the intermediate from output when it is part of xs. Since xs is read-only, in this case,
         we can directly save them for backward to use.
@@ -709,8 +765,6 @@ class ScanAutogradImpl:
         dynamo. Clone bw_gm outputs that are direct placeholders or whose
         ``meta['val']`` shares storage with any placeholder.
         """
-        from torch.multiprocessing.reductions import StorageWeakRef
-
         bw_gm = self.hop_partitioned_graph.bw_gm
         bw_output_node = next(iter(bw_gm.graph.find_nodes(op="output")))
         if len(bw_output_node.args) != 1:
@@ -719,19 +773,17 @@ class ScanAutogradImpl:
             )
         bw_outputs = bw_output_node.args[0]
 
-        ph_storages: set = set()
-        for ph in bw_gm.graph.find_nodes(op="placeholder"):
-            val = ph.meta.get("val", None) if hasattr(ph, "meta") else None
-            if isinstance(val, torch.Tensor):
-                ph_storages.add(StorageWeakRef(val._typed_storage()))
+        ph_storages = {
+            storage
+            for ph in bw_gm.graph.find_nodes(op="placeholder")
+            if (storage := _node_storage(ph)) is not None
+        }
 
         def _aliases_placeholder(node: torch.fx.Node) -> bool:
             if node.op == "placeholder":
                 return True
-            val = node.meta.get("val", None) if hasattr(node, "meta") else None
-            if isinstance(val, torch.Tensor):
-                return StorageWeakRef(val._typed_storage()) in ph_storages
-            return False
+            storage = _node_storage(node)
+            return storage is not None and storage in ph_storages
 
         new_bw_outputs = []
         rewrote = False
@@ -773,6 +825,12 @@ class ScanAutogradImpl:
             set(additional_inputs_phs),
         )
 
+        # A saved intermediate must not alias any forward output, no matter
+        # whether it is the exact output node or a view of one.
+        fw_output_storages = {
+            storage for out in fw_outputs if (storage := _node_storage(out)) is not None
+        }
+
         if len(self.forward_intermediates_handling_policies) != 0:
             raise AssertionError(
                 "forward_intermediates_handling_policies should be empty"
@@ -800,9 +858,22 @@ class ScanAutogradImpl:
                 )
                 intermediate_idx_to_ph_idx[i] = ph_idx[out]
             else:
-                self.forward_intermediates_handling_policies.append(
-                    ScanForwardIntermediatesHandlingPolicy.KEEP
-                )
+                storage = _node_storage(out)
+                if storage is not None and storage in fw_output_storages:
+                    # The intermediate is a forward output or shares storage
+                    # with one (e.g. the carry is the output of tanh, which
+                    # saves it for backward, or a ys value is also needed by
+                    # the backward).  scan_op requires its outputs and saved
+                    # intermediates to be alias free, so save a copy.  This
+                    # copies the data twice when out is a ys value, but
+                    # correctness needs the clone.
+                    self.forward_intermediates_handling_policies.append(
+                        ScanForwardIntermediatesHandlingPolicy.CLONE
+                    )
+                else:
+                    self.forward_intermediates_handling_policies.append(
+                        ScanForwardIntermediatesHandlingPolicy.KEEP
+                    )
 
         new_output_node = []
         real_graph_inputs = (
@@ -946,7 +1017,8 @@ class ScanAutogradImpl:
 
             grad_fw_outputs = (*grad_carry, *grad_y)
 
-            flat_out = self.hop_partitioned_graph.bw_gm(
+            # Interpret bw_gm so the nodes traced from it keep their meta.
+            flat_out = _maybe_run_with_interpreter(self.hop_partitioned_graph.bw_gm)(
                 *fw_intermediates,
                 *grad_fw_outputs,
             )
@@ -1086,6 +1158,9 @@ def scan_fake_tensor_mode(
             ),
         )
         return out
+
+
+scan_op.py_impl(DispatchKey.Fake)(_fake_mode_handler(scan_fake_tensor_mode))
 
 
 @scan_op.py_functionalize_impl

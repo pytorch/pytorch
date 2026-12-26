@@ -11,7 +11,6 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
     onlyAccelerator,
-    skipXPUIf,
 )
 from torch.testing._internal.common_nn import NNTestCase
 from torch.testing._internal.common_utils import (
@@ -19,6 +18,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize as parametrize_test,
     run_tests,
+    skipIfCppFakeTensor,
     TEST_NUMPY,
     TEST_WITH_CROSSREF,
     xfailIfNoAcceleratorTriton,
@@ -693,6 +693,7 @@ class TestMultiheadAttentionNN(NNTestCase):
                 attn_mask=torch.randn(5, 4, 4).bernoulli_().to(torch.bool),
             )
 
+    @skipIfCppFakeTensor("no nested tensor support")
     def test_multihead_attn_nested_tensor_outside_fast_path(self):
         mha = torch.nn.MultiheadAttention(4, 4, batch_first=True).eval()
         nt = torch.nested.nested_tensor([torch.randn(4, 4)])
@@ -745,8 +746,8 @@ class TestMultiheadAttentionNNDeviceType(NNTestCase):
         when both attention mask (mask type 0) and key padding mask (mask type 1) are provided
         """
         with torch.no_grad():
-            embed_dim = 14
-            num_heads = 7
+            embed_dim = 16
+            num_heads = 8
             batch_size = 8
             src_len = 5
 
@@ -818,7 +819,6 @@ class TestMultiheadAttentionNNDeviceType(NNTestCase):
             self.assertEqual(result_fast_path_masked, result_ref_masked)
 
     @torch.no_grad()
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/4448")
     @unittest.skipIf(
         TEST_WITH_CROSSREF,
         "CrossRef turns on TorchFunctionMode, and so disables fastpath.",
@@ -826,7 +826,7 @@ class TestMultiheadAttentionNNDeviceType(NNTestCase):
     def test_multihead_self_attn_two_masks_fast_path_mock(self, device):
         """
         Multihead self-attention should take fast path when both attention mask (mask type 0)
-        and key padding mask (mask type 1) are provided at the same time on CPU and CUDA and PrivateUse1
+        and key padding mask (mask type 1) are provided at the same time on CPU, CUDA, XPU and PrivateUse1
         """
         device = device.rstrip(":0123456789")
 

@@ -16,11 +16,11 @@ import multiprocessing as python_multiprocessing
 import os
 import queue
 import threading
+import time
 import warnings
 import weakref
 from collections.abc import Callable
-from typing import Any, Generic, NoReturn, TYPE_CHECKING, TypeVar
-from typing_extensions import Self
+from typing import Any, Generic, NoReturn, Self, TYPE_CHECKING, TypeVar
 
 import torch
 import torch.distributed as dist
@@ -187,7 +187,10 @@ class DataLoader(Generic[_T_co]):
             from workers. Should always be non-negative. (default: ``0``)
         worker_init_fn (Callable, optional): If not ``None``, this will be called on each
             worker subprocess with the worker id (an int in ``[0, num_workers - 1]``) as
-            input, after seeding and before data loading. (default: ``None``)
+            input, after seeding and before data loading. On Unix, when the iterator
+            shuts down its workers, a worker that has not exited gets ``SIGTERM``, and
+            gets ``SIGKILL`` if it is still alive a few seconds later. A ``SIGTERM``
+            handler installed here should therefore exit quickly. (default: ``None``)
         multiprocessing_context (str or multiprocessing.context.BaseContext, optional): If
             ``None``, the default
             `multiprocessing context <https://docs.python.org/3/library/multiprocessing.html#contexts-and-start-methods>`_ # noqa: D401
@@ -788,6 +791,36 @@ class _SingleProcessDataLoaderIter(_BaseDataLoaderIter):
         return data
 
 
+def _terminate_then_kill(processes: list[Any], timeout: float) -> None:
+    # Terminate every live process and wait for all of them within one shared
+    # timeout, then do the same with kill() for the ones still alive. Checking
+    # each process right before signaling it keeps the window for PID reuse
+    # small. An error from one process, while signaling it or waiting for it,
+    # does not stop the cleanup of the others; the first error is raised at the
+    # end. For example, the SIGCHLD handler can raise in join() when a worker of
+    # another DataLoader fails.
+    first_error: Exception | None = None
+    for send in (lambda p: p.terminate(), lambda p: p.kill()):
+        signaled = []
+        for p in processes:
+            try:
+                if p.is_alive():
+                    send(p)
+                    signaled.append(p)
+            except Exception as e:
+                if first_error is None:
+                    first_error = e
+        deadline = time.monotonic() + timeout
+        for p in signaled:
+            try:
+                p.join(timeout=max(0.0, deadline - time.monotonic()))
+            except Exception as e:
+                if first_error is None:
+                    first_error = e
+    if first_error is not None:
+        raise first_error
+
+
 class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
     r"""Iterates once over the DataLoader's dataset, as specified by the sampler."""
 
@@ -1081,6 +1114,11 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
     #          ii.  Put `None` in each worker's `index_queue`.
     #          iii. Join the workers.
     #          iv.  Call `.cancel_join_thread()` on each worker's `index_queue`.
+    #          v.   Terminate any worker that is still alive, and kill it if it
+    #               survives `terminate()` (e.g., `worker_init_fn` replaced its
+    #               SIGTERM handler). Each of these two steps signals every live
+    #               worker first, then waits for all of them within one shared
+    #               timeout.
     #
     #        NOTE: (c) is better placed after (b) because it may leave corrupted
     #              data in `worker_result_queue`, which `pin_memory_thread`
@@ -1671,14 +1709,14 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
                 if self._worker_pids_set:
                     _utils.signal_handling._remove_worker_pids(id(self))
                     self._worker_pids_set = False
-                for w in self._workers:
-                    if w.is_alive():
-                        # Existing mechanisms try to make the workers exit
-                        # peacefully, but in case that we unfortunately reach
-                        # here, which we shouldn't, (e.g., pytorch/pytorch#39570),
-                        # we kill the worker.
-                        w.terminate()
-                        w.join(timeout=_utils.MP_STATUS_CHECK_INTERVAL)
+                # Existing mechanisms try to make the workers exit peacefully,
+                # but in case that we unfortunately reach here, which we
+                # shouldn't, (e.g., pytorch/pytorch#39570), we terminate the
+                # workers, and kill them if needed. SIGTERM can be caught or
+                # ignored, e.g., by a handler installed in `worker_init_fn`. A
+                # worker left alive here blocks interpreter exit, where
+                # multiprocessing joins it without a timeout.
+                _terminate_then_kill(self._workers, _utils.MP_STATUS_CHECK_INTERVAL)
 
     @staticmethod
     def _clean_up_persistent_workers_atexit() -> None:
