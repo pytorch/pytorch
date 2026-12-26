@@ -65,6 +65,10 @@ _SUPPORTED_NESTED_REGION_INDUCTOR_CONFIG_KEYS = frozenset(
         "combo_kernels",
         # Read per node while the region is lowered (GraphLowering).
         "fallback_by_default",
+        # Read only by the region's own scheduler and IR during lowering and
+        # loop merging (`scheduler.py`, `ir.py`); never baked into global
+        # state or read at runtime.
+        "loop_ordering_after_fusion",
         # Read during lowering for GEMM autotuning choices, and baked into the
         # region's kernels' inductor_meta at codegen. Exception: when a kernel
         # is first autotuned, runtime/benchmarking.py reads the global value to
