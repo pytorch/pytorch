@@ -27,6 +27,7 @@
 #include <ATen/Functions.h>
 #include <ATen/NativeFunctions.h>
 #else
+#include <ATen/ops/_gru_mps.h>
 #include <ATen/ops/_lstm_mps.h>
 #include <ATen/ops/_thnn_differentiable_gru_cell_backward_native.h>
 #include <ATen/ops/_thnn_differentiable_lstm_cell_backward_native.h>
@@ -1284,6 +1285,35 @@ inline void check_rnn_batch_sizes(const Tensor& batch_sizes) {
       batch_sizes.device());
 }
 
+// Returns nullopt if the generic implementation has to be used.
+template <typename CellType>
+static std::optional<std::tuple<Tensor, Tensor>> try_gru_mps(
+    const Tensor& input,
+    const Tensor& hx,
+    TensorList params,
+    bool has_biases,
+    int64_t num_layers,
+    double dropout_p,
+    bool train,
+    bool bidirectional,
+    bool batch_first) {
+#ifdef USE_MPS
+  if constexpr (std::is_same_v<CellType, GRUCell<CellParams>>) {
+    const auto dtype = input.scalar_type();
+    if (input.is_mps() && (dtype == kFloat || dtype == kHalf || dtype == kBFloat16)) {
+      // Decided here because grad mode is already off below autograd.
+      const bool save_for_backward = GradMode::is_enabled() &&
+          (input.requires_grad() || hx.requires_grad() ||
+           std::any_of(params.begin(), params.end(), [](const Tensor& p) { return p.requires_grad(); }));
+      auto result = at::_gru_mps(input, hx, params, has_biases, num_layers, dropout_p, train, bidirectional,
+          batch_first, save_for_backward);
+      return std::make_tuple(std::move(std::get<0>(result)), std::move(std::get<1>(result)));
+    }
+  }
+#endif
+  return std::nullopt;
+}
+
 #define ONE_HIDDEN_RNN(NAME, CELL)                                          \
   DEFINE_DISPATCH(NAME##_cudnn_stub);                                       \
   DEFINE_DISPATCH(NAME##_miopen_stub);                                      \
@@ -1346,6 +1376,18 @@ inline void check_rnn_batch_sizes(const Tensor& batch_sizes) {
       }                                                                     \
     }                                                                       \
     check_attributes(_input, _params, hx);                                  \
+    if (auto result = try_gru_mps<CELL>(                                    \
+            _input,                                                         \
+            hx,                                                             \
+            _params,                                                        \
+            has_biases,                                                     \
+            num_layers,                                                     \
+            dropout_p,                                                      \
+            train,                                                          \
+            bidirectional,                                                  \
+            batch_first)) {                                                 \
+      return std::move(*result);                                            \
+    }                                                                       \
     auto input = batch_first ? _input.transpose(0, 1) : _input;             \
     auto params = gather_params(_params, has_biases);                       \
     auto results =                                                          \

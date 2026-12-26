@@ -14788,6 +14788,209 @@ class TestRNNMPS(TestCaseMPS):
             part = lstm(probe[:3])[0]
         self.assertEqual(full[:3], part)
 
+    def _test_gru(self, dtype=torch.float32, seq_len=3, batch_size=5, tol=None, grad_cases=("both",), **kwargs):
+        gru_cpu = nn.GRU(11, 7, **kwargs)
+        gru = copy.deepcopy(gru_cpu).to("mps", dtype)
+        shape = (batch_size, seq_len, 11) if gru.batch_first else (seq_len, batch_size, 11)
+        x, h0 = torch.randn(shape), torch.randn(gru.num_layers * (1 + gru.bidirectional), batch_size, 7)
+        tol = dict(atol=tol, rtol=tol) if tol else {}
+
+        def run(module, device, dtype, case):
+            inputs = [t.to(device, dtype).requires_grad_() for t in (x, h0)]
+            out, h = module(*inputs)
+            loss = 3 * out.float().sum() if case != "state" else 0
+            loss = loss + (h.float().square().sum() if case != "output" else 0)
+            return out, h, *torch.autograd.grad(loss, [*inputs, *module.parameters()])
+
+        for case in grad_cases:
+            expected = run(gru_cpu, "cpu", torch.float32, case)
+            actual = run(gru, "mps", dtype, case)
+            for a, e in zip(actual, expected):
+                self.assertEqual(a.dtype, dtype)
+                self.assertEqual(a, e, exact_dtype=False, **tol)
+        with torch.no_grad():
+            for a, e in zip(gru(x.to("mps", dtype), h0.to("mps", dtype)), expected):
+                self.assertEqual(a.dtype, dtype)
+                self.assertEqual(a, e, exact_dtype=False, **tol)
+
+    def test_gru(self):
+        for num_layers in [1, 2, 5]:
+            for options in self.LSTM_TEST_CASES:
+                self._test_gru(num_layers=num_layers, grad_cases=("both", "output", "state"), **options)
+
+    def test_gru_half_precision(self):
+        self._test_gru(torch.float16, tol=2e-2, num_layers=2, bidirectional=True)
+        self._test_gru(torch.bfloat16, tol=1e-1, num_layers=2, bidirectional=True)
+
+    # Inference reuses the buffers of 16 steps.
+    def test_gru_sequence_lengths(self):
+        for seq_len in [1, 16, 17, 40]:
+            self._test_gru(seq_len=seq_len, num_layers=2, bidirectional=True)
+
+    # The backward pass runs in blocks of 2048 rows (steps * batch).
+    def test_gru_many_rows(self):
+        self._test_gru(seq_len=2, batch_size=3000, tol=1e-3)
+        self._test_gru(seq_len=33, batch_size=1000, tol=1e-3, num_layers=2, bidirectional=True)
+
+    def test_gru_empty_inputs(self):
+        gru = nn.GRU(4, 6, num_layers=2, bidirectional=True, batch_first=True, dropout=0.5).to("mps")
+        x = torch.empty(0, 3, 4, device="mps", requires_grad=True)
+        out, h = gru(x)
+        self.assertEqual((out.shape, h.shape), ((0, 3, 12), (4, 0, 6)))
+        out.sum().backward()
+        self.assertEqual(x.grad.shape, x.shape)
+        self.assertTrue(all(p.grad.count_nonzero() == 0 for p in gru.parameters()))
+        with torch.no_grad():
+            self.assertEqual(gru(x)[0].shape, out.shape)
+        with torch.autocast("mps", dtype=torch.float16):
+            self.assertEqual(gru(x)[0].dtype, torch.float16)
+        with self.assertRaisesRegex(RuntimeError, "Expected sequence length to be larger than 0"):
+            gru(torch.empty(2, 0, 4, device="mps"))
+
+    # These keep the generic implementation.
+    def test_gru_packed_and_complex_inputs(self):
+        gru_cpu = nn.GRU(4, 6)
+        gru = copy.deepcopy(gru_cpu).to("mps")
+        packed = nn.utils.rnn.pack_padded_sequence(torch.randn(5, 3, 4), [5, 3, 2])
+        self.assertEqual(gru(packed.to("mps"))[0].data, gru_cpu(packed)[0].data)
+        x = torch.randn(5, 3, 4, dtype=torch.complex64)
+        self.assertEqual(gru.to(x.dtype)(x.to("mps"))[0], gru_cpu.to(x.dtype)(x)[0])
+
+    def test_gru_input_layouts(self):
+        gru_cpu = nn.GRU(4, 6, bidirectional=True)
+        x_cpu, h_cpu = torch.randn(5, 4, 3), torch.randn(3, 2, 6)
+
+        def run(device):
+            gru = copy.deepcopy(gru_cpu).to(device)
+            x, h = (t.to(device).requires_grad_() for t in (x_cpu, h_cpu))
+            unbatched = gru(x[..., 0])[0]
+            strided = gru(x.transpose(1, 2), h.transpose(0, 1))[0]
+            loss = unbatched.square().sum() + strided.transpose(0, 1).square().sum()
+            return unbatched, strided, *torch.autograd.grad(loss, [x, h, *gru.parameters()])
+
+        self.assertEqual(run("mps"), run("cpu"))
+
+    def test_gru_functional_arguments(self):
+        def run(device, bias_size=18, num_layers=1, num_states=1, hidden=6, state_batch=3):
+            torch.manual_seed(0)
+            shapes = [(3 * hidden, 4), (3 * hidden, hidden), (bias_size,), (bias_size,)]
+            params = [torch.randn(s).to(device).requires_grad_() for s in shapes]
+            x, h = torch.randn(5, 3, 4).to(device), torch.randn(num_states, state_batch, hidden).to(device)
+            out = torch.gru(x, h, params, True, num_layers, 0.0, True, False, False)[0]
+            return out, *torch.autograd.grad(out.sum(), params)
+
+        self.assertEqual(run("mps", bias_size=1), run("cpu", bias_size=1))
+        self.assertEqual(run("mps", bias_size=0, hidden=0), run("cpu", bias_size=0, hidden=0))
+        with self.assertRaisesRegex(RuntimeError, "expanded size"):
+            run("mps", bias_size=5)
+        for num_layers, num_states, state_batch in [(0, 1, 3), (2, 1, 3), (2, 2, 3), (1, 2, 3), (1, 1, 1)]:
+            with self.assertRaisesRegex(ValueError, "Unexpected (hidden state shape|number of GRU parameters)"):
+                run("mps", num_layers=num_layers, num_states=num_states, state_batch=state_batch)
+
+    def test_gru_saves_only_for_backward(self):
+        gru = nn.GRU(64, 64).to("mps")
+        x = torch.randn(256, 64, 64, device="mps")
+
+        def allocated_by_forward():
+            torch.mps.synchronize()
+            torch.accelerator.reset_peak_memory_stats()
+            before = torch.accelerator.memory_allocated()
+            gru(x)
+            torch.mps.synchronize()
+            return torch.accelerator.max_memory_allocated() - before
+
+        with torch.no_grad():
+            inference = allocated_by_forward()
+        training = allocated_by_forward()
+        self.assertLess(inference, training / 2)
+        gru.requires_grad_(False)
+        self.assertLess(allocated_by_forward(), training / 2)
+        gru.requires_grad_(True)
+        h = torch.zeros(1, 64, 64, device="mps")
+        out = torch._gru_mps(x, h, list(gru.parameters()), True, 1, 0.0, True, False, False, save_for_backward=False)[0]
+        with self.assertRaisesRegex(RuntimeError, "needs a forward pass with save_for_backward=True"):
+            out.sum().backward()
+        # Gradients also work in eval mode.
+        gru.eval()(x)[0].sum().backward()
+        self.assertTrue(all(p.grad.abs().sum() > 0 for p in gru.parameters()))
+
+    @parametrize("num_layers", [1, 2])
+    def test_gru_skips_unneeded_gradients(self, num_layers):
+        gru = nn.GRU(4, 6, num_layers=num_layers, bidirectional=True, batch_first=True).to("mps")
+        x, h = torch.randn(3, 5, 4, device="mps"), torch.randn(2 * num_layers, 3, 6, device="mps")
+
+        def run(*needs):
+            tensors = [x.clone(), h.clone(), *gru.parameters()]
+            needed = [*needs[:2], *[needs[2]] * (len(tensors) - 2)]
+            for t, need in zip(tensors, needed):
+                t.requires_grad_(need)
+            out = gru(*tensors[:2])[0]
+            grads = iter(torch.autograd.grad(out.square().sum(), [t for t in tensors if t.requires_grad]))
+            return [next(grads) if need else None for need in needed]
+
+        expected = run(True, True, True)
+        for needs in itertools.product([False, True], repeat=3):
+            if any(needs):
+                for grad, e in zip(run(*needs), expected):
+                    if grad is not None:
+                        self.assertEqual(grad, e)
+
+        # Autograd drops unneeded gradients, so check directly that they are not computed.
+        # The gradient of h is always computed.
+        args = [x, h, [p.detach() for p in gru.parameters()], True, num_layers, 0.0, True, True, True]
+        out, _, *saved = torch._gru_mps(*args, save_for_backward=True)
+        for needs in itertools.product([False, True], repeat=3):
+            grad_x, _, grad_params = torch.ops.aten.gru_mps_backward(2 * out, None, *saved, *args, needs)
+            self.assertEqual(grad_x is not None, needs[0])
+            self.assertEqual(len(grad_params), len(args[2]) if needs[2] else 0)
+            for grad, e in zip([grad_x] * needs[0] + grad_params, expected[:1] * needs[0] + expected[2:]):
+                self.assertEqual(grad, e)
+
+    def test_gru_autocast(self):
+        gru = nn.GRU(4, 6).to("mps")
+        x = torch.randn(5, 3, 4, device="mps")
+        expected = gru(x)[0]
+        for dtype, tol in [(torch.float16, 2e-3), (torch.bfloat16, 2e-2)]:
+            for input_dtype in [torch.float32, dtype]:
+                with torch.autocast("mps", dtype=dtype):
+                    out, h = gru(x.to(input_dtype))
+                self.assertEqual((out.dtype, h.dtype), (dtype, dtype))
+                self.assertEqual(out, expected, exact_dtype=False, atol=tol, rtol=tol)
+                grads = torch.autograd.grad(out.float().sum(), list(gru.parameters()))
+                self.assertTrue(all(g.dtype == torch.float32 for g in grads))
+
+    def test_gru_second_derivative(self):
+        gru = nn.GRU(4, 6).to("mps")
+        x = torch.randn(5, 3, 4, device="mps", requires_grad=True)
+        grad, = torch.autograd.grad(gru(x)[0].sum(), x, create_graph=True)
+        with self.assertRaisesRegex(RuntimeError, "derivative for gru_mps_backward is not implemented"):
+            grad.sum().backward()
+
+    def test_gru_dropout(self):
+        gru_cpu = nn.GRU(4, 4, num_layers=2, dropout=1.0)
+        x = torch.randn(3, 2, 4)
+        self.assertEqual(copy.deepcopy(gru_cpu).to("mps")(x.to("mps"))[0], gru_cpu(x)[0])
+        gru_cpu.eval()
+        self.assertEqual(copy.deepcopy(gru_cpu).to("mps")(x.to("mps"))[0], gru_cpu(x)[0])
+        gru = nn.GRU(4, 4, num_layers=2, dropout=0.5).to("mps")
+        x = torch.randn(3, 2, 4, device="mps", requires_grad=True)
+        self.assertNotEqual(gru(x)[0], gru(x)[0])
+
+        def loss():
+            torch.mps.manual_seed(42)
+            return gru(x)[0].sum()
+
+        inputs, eps = [x, gru.weight_ih_l0, gru.weight_hh_l0], 1e-2
+        for t, grad in zip(inputs, torch.autograd.grad(loss(), inputs)):
+            direction = torch.randn_like(t)
+            with torch.no_grad():
+                t += eps * direction
+                plus = loss()
+                t -= 2 * eps * direction
+                numeric = (plus - loss()) / (2 * eps)
+                t += eps * direction
+            self.assertEqual((grad * direction).sum(), numeric, atol=2e-3, rtol=5e-2)
+
     def test_RNN_cell_no_broadcasting(self):
         def test(cell_module, input, hx, input_size, hidden_size):
             cell = cell_module(input_size, hidden_size, device='mps')
@@ -16594,6 +16797,7 @@ instantiate_parametrized_tests(TestBinaryIteratorConformance)
 instantiate_parametrized_tests(TestLogical)
 instantiate_parametrized_tests(TestMPS)
 instantiate_parametrized_tests(TestNNMPS)
+instantiate_parametrized_tests(TestRNNMPS)
 instantiate_parametrized_tests(TestSDPA)
 instantiate_parametrized_tests(TestSmoothL1Loss)
 instantiate_parametrized_tests(TestMetalLibrary)
