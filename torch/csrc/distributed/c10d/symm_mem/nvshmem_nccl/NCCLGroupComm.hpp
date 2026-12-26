@@ -33,6 +33,8 @@ struct NCCLGroupComm {
   ncclDevComm devcomm{};
   int rank{-1};
   int world_size{0};
+  // Rank r of the comm is global rank r, for every global rank.
+  bool spans_world{false};
 };
 
 // Returns the comm for `global_ranks` (the group's rank -> global rank map) on
