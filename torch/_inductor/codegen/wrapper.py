@@ -942,8 +942,7 @@ def user_defined_triton_kernel_autotuner_metadata(
     if kernel.configs:
         configs = str(
             sorted(
-                sorted(str(kv) for kv in c.all_kwargs().items())
-                for c in kernel.configs
+                sorted(str(kv) for kv in c.all_kwargs().items()) for c in kernel.configs
             )
         )
     restore_value = tuple(get_restore_value_args(kernel))
