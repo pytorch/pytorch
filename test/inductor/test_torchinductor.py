@@ -7649,6 +7649,16 @@ for dtype in (torch.int32, torch.int64):
             check_lowp=False,
         )
 
+    @xfail_if_mps_unimplemented
+    def test_fractional_max_pool3d(self):
+        # non-cubic input so that mixing up the T/H/W samples changes the result
+        def fn(x, samples):
+            return aten.fractional_max_pool3d(x, (2, 2, 2), (3, 4, 5), samples)
+
+        self.common(
+            fn, (torch.randn(2, 3, 8, 10, 12), torch.rand(2, 3, 3)), check_lowp=False
+        )
+
     def test_multi_threading(self):
         model = torch.nn.Linear(2, 3).eval()
         inp = torch.randn(4, 2)

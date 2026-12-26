@@ -7123,30 +7123,26 @@ def _fractional_pooling_offsets(samples, in_sz, out_sz, kernel_sz, dim, ndims):
     in_sz = in_sz[dim]
     kernel_sz = kernel_sz[dim]
     samples_loader = samples.make_loader()
+    # ATen orders the samples (W, H) for 2D but (T, H, W) for 3D
+    sample_idx = ndims - 1 - dim if ndims == 2 else dim
 
     def load(prefix, i):
-        # Handle indexing for samples tensor correctly for different input dimensions
-        # samples tensor always has shape (N, C, 2) for fractional_max_pool2d where:
-        # - N=1 for 3D inputs (C,H,W), N=batch_size for 4D inputs (N,C,H,W)
-        # - C=num_channels
-        # - 2 for the two spatial dimensions (height, width)
+        # samples has shape (N, C, ndims), with N=1 for unbatched inputs
         samples_shape = samples.get_size()
 
-        if len(samples_shape) == 3:  # Expected: (N, C, 2)
+        if len(samples_shape) == 3:
             if len(prefix) == 1:
-                # 3D input case: prefix=(channel,), samples=(1, C, 2)
-                # Access: samples[0, channel, dim]
-                sample = samples_loader([0, prefix[0], ndims - 1 - dim])
+                # unbatched input: prefix=(channel,)
+                sample = samples_loader([0, prefix[0], sample_idx])
             elif len(prefix) >= 2:
-                # 4D+ input case: prefix=(batch, channel, ...), samples=(batch, C, 2)
-                # Access: samples[batch, channel, dim]
-                sample = samples_loader([prefix[0], prefix[1], ndims - 1 - dim])
+                # batched input: prefix=(batch, channel, ...)
+                sample = samples_loader([prefix[0], prefix[1], sample_idx])
             else:
                 # Edge case - shouldn't happen for valid fractional pooling
-                sample = samples_loader([0, 0, ndims - 1 - dim])
+                sample = samples_loader([0, 0, sample_idx])
         else:
             # Fallback for unexpected tensor shapes
-            sample = samples_loader([*prefix, ndims - 1 - dim])
+            sample = samples_loader([*prefix, sample_idx])
         i_expr = ops.index_expr(i, samples.get_dtype())
         diff = ops.index_expr(in_sz - kernel_sz, torch.int64)
         out_sz_expr = ops.index_expr(out_sz - 1, torch.int64)
