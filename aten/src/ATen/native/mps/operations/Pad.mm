@@ -2,6 +2,7 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/mps/MPSProfiler.h>
 #include <ATen/native/Padding.h>
+#include <ATen/native/Resize.h>
 #include <ATen/native/mps/OperationUtils.h>
 #include <ATen/native/mps/kernels/Pad.h>
 #include <c10/metal/common.h>
@@ -61,12 +62,19 @@ static Tensor& pad_out_template(Tensor& output,
   const auto padding_dim = static_cast<int64_t>(padding.size() / 2);
   const Tensor& grad_output = *at::borrow_from_optional_tensor(grad_output_opt);
   const bool backward = grad_output.defined();
+  // Only choose strides when resizing. Structured ops and out= callers may
+  // already have provided a correctly sized, non-contiguous output.
+  auto resize_output = [&](IntArrayRef sizes) {
+    if (at::native::resize_output_check(output, sizes)) {
+      output.resize_(sizes, input.suggest_memory_format());
+    }
+  };
   if (!backward) {
-    output.resize_(at::native::padding::pad_shape_check(input, padding, padding_dim, is_reflection));
+    resize_output(at::native::padding::pad_shape_check(input, padding, padding_dim, is_reflection));
   } else {
     at::native::padding::check_valid_input(input, padding, padding_dim);
     at::native::padding::pad_backward_shape_check(grad_output, input, padding, padding_dim);
-    output.resize_as_(input);
+    resize_output(input.sizes());
   }
   if (output.numel() == 0) {
     return output;
@@ -413,7 +421,7 @@ Tensor& reflection_pad2d_backward_out_mps(const Tensor& grad_output,
 }
 
 Tensor reflection_pad2d_backward_mps(const Tensor& grad_output, const Tensor& input, IntArrayRef padding) {
-  auto grad_input = at::empty_like(input, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
+  auto grad_input = at::empty_like(input, input.suggest_memory_format());
   return mps::pad_out_template(grad_input, input, padding, grad_output, true, __func__);
 }
 
@@ -430,7 +438,7 @@ Tensor& replication_pad2d_backward_out_mps(const Tensor& grad_output,
 }
 
 Tensor replication_pad2d_backward_mps(const Tensor& grad_output, const Tensor& input, IntArrayRef padding) {
-  auto grad_input = at::empty_like(input, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
+  auto grad_input = at::empty_like(input, input.suggest_memory_format());
   return mps::pad_out_template(grad_input, input, padding, grad_output, false, __func__);
 }
 
@@ -459,7 +467,7 @@ Tensor& replication_pad3d_backward_out_mps(const Tensor& grad_output,
 }
 
 Tensor replication_pad3d_backward_mps(const Tensor& grad_output, const Tensor& input, IntArrayRef padding) {
-  auto grad_input = at::empty_like(input, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
+  auto grad_input = at::empty_like(input, input.suggest_memory_format());
   return mps::pad_out_template(grad_input, input, padding, grad_output, false, __func__);
 }
 

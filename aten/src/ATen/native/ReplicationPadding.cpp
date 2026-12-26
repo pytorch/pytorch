@@ -41,7 +41,7 @@ TORCH_META_FUNC(replication_pad2d) (
 ) {
   auto output_size = at::native::padding::pad_shape_check(
       input, paddingSize, /*dim=*/2, /*is_reflection=*/false);
-  set_output_raw_strided(0, output_size, {}, input.options());
+  set_output_raw_strided(0, output_size, {}, at::native::padding::pad_output_options(input));
 }
 
 TORCH_META_FUNC(replication_pad3d) (
@@ -49,7 +49,7 @@ TORCH_META_FUNC(replication_pad3d) (
 ) {
   auto output_size = at::native::padding::pad_shape_check(
       input, paddingSize, /*dim=*/3, /*is_reflection=*/false);
-  set_output_raw_strided(0, output_size, {}, input.options());
+  set_output_raw_strided(0, output_size, {}, at::native::padding::pad_output_options(input));
 }
 
 } // namespace at::meta
