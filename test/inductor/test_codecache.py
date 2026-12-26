@@ -6128,6 +6128,21 @@ class TestFxGraphCacheHashing(TestCase):
         pickler = FxGraphCachePickler(torch.fx.GraphModule({}, torch.fx.Graph()))
         self.assertNotEqual(pickler.dumps(Choice.FIRST), pickler.dumps(Choice.SECOND))
 
+    def test_opaque_object_cache_key_includes_guard_values(self):
+        obj = _OpaqueWithMembers("a", 1)
+        info = torch._library.opaque_object.get_opaque_obj_info(type(obj))
+        if info is None:
+            self.fail("Expected a registered opaque type")
+        # Only the guard sees the tag. No USE_REAL member can distinguish it.
+        with (
+            mock.patch.object(info, "members", {}),
+            mock.patch.object(info, "guard_fn", lambda x: [x.tag]),
+        ):
+            key = _get_stable_obj_key(obj)
+            self.assertIsNotNone(key)
+            self.assertEqual(key, _get_stable_obj_key(_OpaqueWithMembers("a", 1)))
+            self.assertNotEqual(key, _get_stable_obj_key(_OpaqueWithMembers("b", 1)))
+
     def test_opaque_object_cache_key_bypasses_uncaptured_state(self):
         opaque = torch._library.opaque_object
         obj = _OpaqueWithMembers("a", 1)
@@ -6138,7 +6153,10 @@ class TestFxGraphCacheHashing(TestCase):
             self.assertIsNotNone(_get_stable_obj_key(obj))
             with mock.patch.object(info, "opaque_typ", "constant"):
                 self.assertIsNone(_get_stable_obj_key(obj))
-            with mock.patch.object(info, "guard_fn", lambda x: [x.tag]):
+            for guards in ([object()], [float("nan")], None):
+                with mock.patch.object(info, "guard_fn", return_value=guards):
+                    self.assertIsNone(_get_stable_obj_key(obj))
+            with mock.patch.object(info, "guard_fn", side_effect=RuntimeError):
                 self.assertIsNone(_get_stable_obj_key(obj))
         with mock.patch.dict(info.members, {"tag": opaque.MemberType.INLINED}):
             self.assertIsNone(_get_stable_obj_key(obj))

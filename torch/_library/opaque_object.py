@@ -39,9 +39,11 @@ USE_REAL MEMBERS:
 Members registered with MemberType.USE_REAL are evaluated with the real
 object at trace time and the result is baked into the graph as a constant.
 
-For unpicklable symbolic opaque objects without a guard_fn or INLINED
-members, torch.compile builds the FX graph / AOTAutograd cache key from
-these values. Attributes are read and zero-argument methods are called.
+For unpicklable symbolic opaque objects without INLINED members, torch.compile
+builds the FX graph / AOTAutograd cache key from these values and the list
+returned by guard_fn, if present. Guard values must be exact primitives
+from the list below, excluding NaNs.
+Attributes are read and zero-argument methods are called.
 __eq__/__ne__ are skipped because their result also depends on the
 other operand, which is part of the graph. If a member takes parameters,
 cannot be evaluated, or returns anything other than an exact str, int,
@@ -51,6 +53,7 @@ opaque objects are keyed by their pickled state.
 
 import inspect
 import logging
+import math
 import re
 import sys
 import types
@@ -238,10 +241,10 @@ def register_custom_class(
             (attributes, properties, or methods) to their MemberType, which controls
             how they are handled during torch.compile tracing:
             - MemberType.USE_REAL: Evaluates with the real object at compile time and
-              bakes the result as a constant. For unpicklable opaque objects these
-              values (including zero-argument method results) are also part of the
-              FX graph / AOTAutograd cache key; see Note [Opaque Objects] for the
-              cases that bypass the cache.
+              bakes the result as a constant. For unpicklable symbolic opaque
+              objects these values (including zero-argument method results) are
+              also part of the FX graph / AOTAutograd cache key. See Note
+              [Opaque Objects] for the cases that bypass the cache.
             - MemberType.INLINED: Inlines the method call into the trace
     """
     import torch.utils._pytree as pytree
@@ -579,13 +582,27 @@ def get_opaque_obj_cache_key_members(obj: Any) -> list[tuple[str, Any]] | None:
     on the other operand, which is part of the graph.
 
     Return ``None`` if the key cannot represent the object's state. Constant
-    types specialize on the entire object. A guard function or an inlined
-    member may expose state beyond the USE_REAL values.
+    types specialize on the entire object. Inlined members may expose state
+    beyond the USE_REAL values and guards.
     """
     info = get_opaque_obj_info(type(obj))
-    if info is None or info.opaque_typ != "symbolic" or info.guard_fn is not None:
+    if info is None or info.opaque_typ != "symbolic":
         return None
     members: list[tuple[str, Any]] = []
+    if info.guard_fn is not None:
+        # ProcessGroup also guards on backend configuration outside USE_REAL.
+        try:
+            guards = info.guard_fn(obj)
+        except Exception:
+            return None
+        if type(guards) is not list or any(
+            type(v) not in _OPAQUE_KEY_PRIMITIVES
+            or (type(v) is float and math.isnan(v))
+            for v in guards
+        ):
+            return None
+        # A tuple cannot collide with a primitive member named "guard_fn".
+        members.append(("guard_fn", tuple(guards)))
     for name in sorted(info.members):
         if info.members[name] is not MemberType.USE_REAL:
             return None
