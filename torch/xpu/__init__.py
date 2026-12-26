@@ -13,7 +13,6 @@ from __future__ import annotations
 import dataclasses
 import os
 import threading
-import traceback
 import warnings
 from ctypes import byref, c_double, c_uint32, c_void_p, cast, pointer
 from functools import lru_cache
@@ -21,12 +20,16 @@ from typing import Any, NewType, TYPE_CHECKING
 
 import torch
 import torch._C
-from torch._utils import _dummy_type, _LazySeedTracker
+from torch._utils import (
+    _dummy_type,
+    _format_lazy_call_stack,
+    _get_lazy_call_stack,
+    _LazyCall,
+    _LazySeedTracker,
+)
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from torch.types import Device
 
 from ._utils import _get_device_index
@@ -43,9 +46,7 @@ from .streams import Event, Stream
 _initialized = False
 _tls = threading.local()
 _initialization_lock = threading.Lock()
-_queued_calls: list[
-    tuple[Callable[[], None], list[str]]
-] = []  # don't invoke these until initialization occurs
+_queued_calls: list[_LazyCall] = []  # don't invoke these until initialization occurs
 _is_in_bad_fork = getattr(torch._C, "_xpu_isInBadFork", lambda: False)
 _lazy_seed_tracker = _LazySeedTracker()
 default_generators: tuple[torch._C.Generator] = ()  # type: ignore[assignment]
@@ -362,13 +363,14 @@ def _lazy_call(callable, **kwargs) -> None:
             callable()
         else:
             global _lazy_seed_tracker
+            orig_traceback = _get_lazy_call_stack()
             if kwargs.get("seed_all", False):
-                _lazy_seed_tracker.queue_seed_all(callable, traceback.format_stack())
+                _lazy_seed_tracker.queue_seed_all(callable, orig_traceback)
             elif kwargs.get("seed", False):
-                _lazy_seed_tracker.queue_seed(callable, traceback.format_stack())
+                _lazy_seed_tracker.queue_seed(callable, orig_traceback)
             else:
                 # Don't store the actual traceback to avoid memory cycle
-                _queued_calls.append((callable, traceback.format_stack()))
+                _queued_calls.append((callable, orig_traceback))
 
 
 def init() -> None:
@@ -403,7 +405,7 @@ def _lazy_init() -> None:
         # just return without initializing in that case.
         _tls.is_initializing = True
 
-        _queued_calls.extend(calls for calls in _lazy_seed_tracker.get_calls() if calls)
+        _queued_calls.extend(_lazy_seed_tracker.get_calls())
 
         try:
             for queued_call, orig_traceback in _queued_calls:
@@ -412,7 +414,7 @@ def _lazy_init() -> None:
                 except Exception as e:
                     msg = (
                         f"XPU call failed lazily at initialization with error: {str(e)}\n\n"
-                        f"XPU call was originally invoked at:\n\n{''.join(orig_traceback)}"
+                        f"XPU call was originally invoked at:\n\n{_format_lazy_call_stack(orig_traceback)}"
                     )
                     raise Exception(msg) from e  # noqa: TRY002
         finally:
