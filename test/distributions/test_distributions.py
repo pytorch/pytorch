@@ -2466,6 +2466,47 @@ class TestDistributionsDevice(DistributionsTestCase):
             norm = prob.mean().item() * 2 * math.pi
             self.assertLess(abs(norm - 1), 1e-3)
 
+    def test_vonmises_precision(self):
+        # (concentration, 1 - I1(k) / I0(k), log(I0(k))), computed with mpmath at
+        # 40 digits. The circular variance is 1 - I1(k) / I0(k).
+        cases = [
+            (0.01, 0.99500006249895835, 2.4999843751736089e-5),
+            (1.0, 0.55361003410346549, 0.23591435850717865),
+            (10.0, 0.051400174045154041, 7.9429720831186956),
+            (99.0, 0.0050633897545169883, 95.784770613067901),
+            (100.0, 0.0050126269948312344, 96.779732689942584),
+            (1e3, 0.0005001251251957198, 995.62730888986946),
+            (1e5, 5.000012500125002e-6, 99993.324599984316),
+            (1e8, 5.0000000125000001e-9, 99999989.870721096),
+        ]
+        for concentration, variance, log_i0 in cases:
+            for dtype, rtol in [(torch.double, 1e-12), (torch.float, 1e-5)]:
+                dist = VonMises(
+                    torch.tensor(0.0, dtype=dtype),
+                    torch.tensor(concentration, dtype=dtype),
+                )
+                self.assertEqual(
+                    dist.variance,
+                    torch.tensor(variance, dtype=dtype),
+                    rtol=rtol,
+                    atol=0,
+                    msg=f"VonMises variance, concentration={concentration}, {dtype}",
+                )
+            dist = VonMises(
+                torch.tensor(0.0, dtype=torch.double),
+                torch.tensor(concentration, dtype=torch.double),
+            )
+            # At the mode, log_prob = concentration - log(2 pi) - log(I0(concentration)).
+            self.assertEqual(
+                dist.log_prob(torch.tensor(0.0, dtype=torch.double)),
+                torch.tensor(
+                    concentration - math.log(2 * math.pi) - log_i0, dtype=torch.double
+                ),
+                rtol=0,
+                atol=1e-13 * max(1.0, concentration),
+                msg=f"VonMises log_prob, concentration={concentration}",
+            )
+
     @expectedFailureMPS
     @set_default_dtype_if_supported(torch.double)
     def test_cauchy(self):
