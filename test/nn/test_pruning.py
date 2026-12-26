@@ -394,6 +394,20 @@ class TestPruningNN(NNTestCase):
         with self.assertRaises(TypeError):
             container.add_pruning_method("ugh")
 
+    def test_pruning_container_structured_dim_out_of_range(self):
+        t = torch.ones(3, 4)
+        default_mask = torch.ones(3, 4)
+        for dim in (2, 5, -3):
+            container = prune.PruningContainer()
+            container._tensor_name = "test"
+            method = prune.RandomStructured(amount=1, dim=dim)
+            method._tensor_name = "test"
+            container.add_pruning_method(method)
+            with self.assertRaisesRegex(
+                IndexError, "Index is out of bounds for tensor with dimensions 2"
+            ):
+                container.compute_mask(t, default_mask)
+
     def test_pruning_container_compute_mask(self):
         r"""Test `compute_mask` of pruning container with a known `t` and
         `default_mask`. Indirectly checks that Ln structured pruning is
