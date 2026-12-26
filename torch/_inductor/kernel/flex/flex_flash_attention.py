@@ -567,14 +567,16 @@ def create_flex_flash_attention_kernel(
     input_gen_fns: dict[int, Callable] | None = None
     if needs_block_mask:
         input_gen_fns = {
-            4: create_num_blocks_fake_generator(kv_indices),
-            5: create_indices_fake,
+            4: create_num_blocks_fake_generator(kv_indices, logical_view=True),
+            5: functools.partial(create_indices_fake, logical_view=True),
         }
         if has_full_blocks:
             input_gen_fns.update(
                 {
-                    6: create_num_blocks_fake_generator(full_kv_indices),
-                    7: create_indices_fake,
+                    6: create_num_blocks_fake_generator(
+                        full_kv_indices, logical_view=True
+                    ),
+                    7: functools.partial(create_indices_fake, logical_view=True),
                 }
             )
 
@@ -917,10 +919,10 @@ def create_flex_flash_attention_backward_kernel(
     input_gen_fns: dict[int, Callable] | None = None
     if has_block_mask:
         input_gen_fns = {
-            8: create_num_blocks_fake_generator(q_indices),
-            9: create_indices_fake,
-            10: create_num_blocks_fake_generator(full_q_indices),
-            11: create_indices_fake,
+            8: create_num_blocks_fake_generator(q_indices, logical_view=True),
+            9: functools.partial(create_indices_fake, logical_view=True),
+            10: create_num_blocks_fake_generator(full_q_indices, logical_view=True),
+            11: functools.partial(create_indices_fake, logical_view=True),
         }
 
     template_output, _ = autotune_select_algorithm(

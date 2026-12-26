@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs
 
+import functools
 from dataclasses import dataclass
 from typing import Any
 
@@ -600,10 +601,10 @@ def create_flydsl_flex_attention_kernel(
         ],
         layout,
         input_gen_fns={
-            5: create_num_blocks_fake_generator(kv_indices),
-            6: create_indices_fake,
-            7: create_num_blocks_fake_generator(full_kv_indices),
-            8: create_indices_fake,
+            5: create_num_blocks_fake_generator(kv_indices, logical_view=True),
+            6: functools.partial(create_indices_fake, logical_view=True),
+            7: create_num_blocks_fake_generator(full_kv_indices, logical_view=True),
+            8: functools.partial(create_indices_fake, logical_view=True),
         },
     )
     out.data.data.subgraph_inps = list(score_mod_other_buffers) + list(

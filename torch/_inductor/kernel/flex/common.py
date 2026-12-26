@@ -5,7 +5,7 @@ import math
 from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
-from typing import Any, TYPE_CHECKING
+from typing import Any, cast, TYPE_CHECKING, TypeVar
 
 import sympy
 
@@ -43,7 +43,11 @@ from ...lowering import (
     index_output_size_and_inner_fn,
     to_dtype,
 )
-from ...select_algorithm import realize_inputs
+from ...select_algorithm import (
+    AlgorithmSelectorCache,
+    get_strides_with_layout_constraints,
+    realize_inputs,
+)
 from ...utils import load_template
 
 
@@ -409,15 +413,45 @@ def infer_dense_strides(
     return strides
 
 
-def create_indices_fake(x) -> torch.Tensor:
-    """Create a fake indices that is used for autotuning."""
+def _fake_with_node_strides(
+    x, values: torch.Tensor, logical_view: bool
+) -> torch.Tensor:
+    """Build a benchmark input for x whose view of x holds `values`.
+
+    The templates compile in the node's real strides and offset, so the fake
+    must have x's layout; a dense fake would be read out of bounds when the
+    node is strided (e.g. a head-sliced block mask). `values` is broadcast to
+    x's size.
+
+    Triton templates take the base buffer and add x's offset themselves, so by
+    default this returns the base buffer. DSL kernels (CuteDSL, FlyDSL) are
+    called with the tensors as given, so `logical_view=True` returns x's view.
+    """
+    # Allocated like the default benchmark input: the base buffer, sized to
+    # cover x's offset and span.
+    out = AlgorithmSelectorCache.benchmark_example_value(x)
+    sizevars = V.graph.sizevars
+    size = sizevars.optimization_hints(x.get_size())
+    stride = sizevars.optimization_hints(get_strides_with_layout_constraints(x))
+    offset = out.storage_offset() + sizevars.optimization_hint(x.get_layout().offset)
+    view = out.as_strided(size, stride, offset)
+    # Broadcast (stride 0) dims alias one element; write through a view without them.
+    idx = tuple(0 if s == 0 and n > 0 else slice(None) for n, s in zip(size, stride))
+    view[idx].copy_(values.expand(size)[idx])
+    return view if logical_view else out
+
+
+def create_indices_fake(x, logical_view: bool = False) -> torch.Tensor:
+    """Create a fake indices that is used for autotuning.
+
+    See _fake_with_node_strides for `logical_view`.
+    """
     size = V.graph.sizevars.optimization_hints(x.get_size())
     indices = torch.arange(0, size[-1], dtype=x.get_dtype(), device=x.get_device())
-    indices = indices.expand(size).contiguous()
-    return indices
+    return _fake_with_node_strides(x, indices, logical_view)
 
 
-def create_num_blocks_fake_generator(sparse_indices):
+def create_num_blocks_fake_generator(sparse_indices, logical_view: bool = False):
     """Create a fake num_blocks that is used for autotuning.
 
     The idea here is that we need to create a real tensor with real data
@@ -436,24 +470,37 @@ def create_num_blocks_fake_generator(sparse_indices):
         num_blocks_for_autotuning = V.graph.sizevars.optimization_hint(
             sparse_indices.shape[-1]
         )
-        size = V.graph.sizevars.optimization_hints(x.get_size())
-        return torch.full(
-            size,
-            num_blocks_for_autotuning,
-            dtype=x.get_dtype(),
-            device=x.get_device(),
+        num_blocks = torch.tensor(
+            num_blocks_for_autotuning, dtype=x.get_dtype(), device=x.get_device()
         )
+        return _fake_with_node_strides(x, num_blocks, logical_view)
 
     return create_num_blocks_fake
 
 
-def contiguous_last_dim(x):
-    """Ensure that realized IR node has a contiguous stride in the last dimension."""
+_IRNodeT = TypeVar("_IRNodeT", bound=IRNode)
+
+
+def contiguous_last_dim(x: _IRNodeT) -> _IRNodeT:
+    """Ensure that a realized IR node has stride 1 in its last dimension.
+
+    Nodes that already have it keep their outer strides; others become contiguous.
+    """
     strides = x.maybe_get_stride()
-    if strides and strides[-1] != 1:
-        contiguous_stride_order = list(reversed(range(len(x.get_size()))))
-        return ExternKernel.require_stride_order(x, contiguous_stride_order)
+    if (
+        strides
+        and strides[-1] != 1
+        and not V.graph.sizevars.statically_known_equals(x.get_size()[-1], 1)
+    ):
+        # require_stride_order ignores size-1 dims, so it would keep e.g. strides
+        # (2M, 1, 2) for size (B, 1, M); require exact contiguous strides instead.
+        return cast(_IRNodeT, ExternKernel.require_contiguous(x))
     return x
+
+
+def contiguous_last_dims(nodes: Sequence[_IRNodeT | None]) -> list[_IRNodeT | None]:
+    """Apply contiguous_last_dim to each node, passing None through."""
+    return [None if x is None else contiguous_last_dim(x) for x in nodes]
 
 
 def set_head_dim_values(
