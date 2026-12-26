@@ -44,6 +44,7 @@ from torch._prims_common import (
     ELEMENTWISE_TYPE_PROMOTION_KIND,
     get_computation_dtype,
     is_boolean_dtype,
+    is_channels_last_contiguous_or_false,
     is_float_dtype,
     is_integer_dtype,
     Number,
@@ -70,6 +71,7 @@ from torch.utils._triton import has_triton_reduction_ordering
 from .._dynamo.utils import import_submodule
 from . import config, inductor_prims, ir, test_operators  # NOQA: F401
 from .decomposition import decompositions, get_decompositions
+from .dependencies import MemoryDep
 from .fx_utils import get_mutated_schema_args
 from .ir import (
     BaseView,
@@ -2661,6 +2663,13 @@ def cat(inputs, dim=0):
             )
         )
 
+    from .graph import GraphLowering
+
+    # A subgraph inlined into one kernel (foreach_map, flex attention's score_mod) can't
+    # register the buffer ConcatKernel stores to, and V.current_node is the outer node.
+    if not isinstance(V.graph, GraphLowering):
+        return pointwise_cat(inputs, dim)
+
     # Pointwise cat evaluates every input's computation for each
     # output element (masked), so fusing reductions in is wasteful.
     # Exception: when inputs just recombine a reduction's output
@@ -2766,11 +2775,6 @@ def cat(inputs, dim=0):
             # cat and should not make rotated a multi-consumer input.
             cat_input_nodes = OrderedSet(input_nodes)
 
-            def is_unrealized_pointwise(x):
-                if isinstance(x, (TensorBox, ir.StorageBox)):
-                    return is_unrealized_pointwise(unwrap_tensor(x))
-                return isinstance(x, ir.Pointwise)
-
             for arg, ir_input in zip(input_nodes, inputs):
                 if not hasattr(arg, "users") or len(arg.users) <= 1:
                     continue
@@ -2788,20 +2792,183 @@ def cat(inputs, dim=0):
                 # If input is an unrealized Pointwise with multiple consumers, pointwise_cat
                 # will inline input without realizing it to memory, causing separate
                 # realization cost for input. So we should realize-in-place via ConcatKernel
-                if is_unrealized_pointwise(ir_input):
+                if _is_unrealized_pointwise(ir_input):
                     return True
             return False
 
         has_multi_consumers = any_input_has_multi_consumers()
+
+        # See Note [Shared-read cat lowering].
+        def should_store_slices() -> bool:
+            from .choices import InductorChoices
+
+            cat_node = V.current_node
+            if cat_node is None or not isinstance(cat_node.args[0], (list, tuple)):
+                return False
+
+            max_buffers = config.max_fusion_unique_io_buffers
+            return (
+                config.cat_shared_read_stores
+                # Another choices class may refuse the fusion.
+                and type(V.choices) is InductorChoices
+                # A sibling reduction can join the stores depending on the batch size.
+                and not config.batch_invariant
+                and is_triton(inputs[0])
+                and not recombined
+                and len(inputs) <= config.max_fusion_size
+                and _cat_realized_by_all_users(cat_node)
+                and (
+                    max_buffers is None
+                    or len(OrderedSet().union(*(x.get_read_names() for x in inputs)))
+                    + len(inputs)
+                    <= max_buffers
+                )
+                # ConcatKernel stores channels-last if an input is, and then a cat
+                # output that is not channels-last costs a copy.
+                and (
+                    _is_channels_last_fx_arg(cat_node)
+                    or not any(
+                        _is_channels_last_fx_arg(arg) for arg in cat_node.args[0]
+                    )
+                )
+                # Last: it traces every input.
+                and _cat_stores_share_a_read(inputs)
+            )
 
         horizontal_fuse_cat = (
             all(should_lower_cat_input(inp) for inp in inputs) and not fusable_reduction
         )
 
         if not has_multi_consumers and (fuse_pointwise_use or horizontal_fuse_cat):
-            return pointwise_cat(inputs, dim)
+            if not should_store_slices():
+                return pointwise_cat(inputs, dim)
+
+            return TensorBox(
+                ir.ConcatKernel.create(inputs, dim, expect_fused_stores=True)
+            )
 
     return TensorBox(ir.ConcatKernel.create(inputs, dim))
+
+
+def _is_unrealized_pointwise(x: Any) -> bool:
+    if isinstance(x, TensorBox):
+        x = x.data.unwrap_view() if isinstance(x.data, ir.BaseView) else x.data
+        return _is_unrealized_pointwise(x)
+    if isinstance(x, ir.StorageBox):
+        return _is_unrealized_pointwise(x.data)
+    return isinstance(x, ir.Pointwise)
+
+
+def _cat_realized_by_all_users(node: torch.fx.Node) -> bool:
+    """True if every consumer of `node` forces it to be realized in memory.
+
+    Example:
+        cat -> mm                                   True   realizes input
+        cat -> view -> output                       True   view passes cat on to output
+        cat -> addmm(bias, cat, w)                  True   matrix operand is realized
+        cat -> addmm(cat, x, w)                     False  arg 0 can fuse into epilogue
+        cat -> sum / add / copy_                    False  pointwise/reduction can fuse
+        cat with no users                           False  realizes nothing
+    """
+
+    def realizes_cat(user: torch.fx.Node) -> bool:
+        if user.op == "output" or user.target in needs_realized_inputs:
+            return True
+        if not isinstance(user.target, torch._ops.OpOverload):
+            return False
+        if user.target in (aten.addmm.default, aten.baddbmm.default):
+            return user.args[0] is not node
+        if user.target.is_view:
+            return _cat_realized_by_all_users(user)
+        # Ops without a lowering run as ATen calls on realized tensors.
+        return user.target not in lowerings
+
+    return bool(node.users) and all(realizes_cat(user) for user in node.users)
+
+
+# Note [Shared-read cat lowering]
+#
+# A cat of unrealized pointwise inputs can become:
+#
+#     pointwise_cat   1 kernel over the output. Each element masks out the other inputs.
+#     ConcatKernel    1 store per input. The scheduler then fuses the stores, or not.
+#
+# SwiGLU backward, gate, up and dy [T, F], cat([d_gate, d_up], 1):
+#
+#     pointwise_cat   1 kernel over [T, 2F], 5 loads, 1 store
+#     ConcatKernel    1 kernel over [T, F], 3 loads, 2 stores    if the stores fuse
+#                     2 kernels, 5 loads                         if they don't
+#
+# Lowering must choose before the scheduler exists: a pointwise_cat has no per-input
+# stores left to fuse. So `_cat_stores_share_a_read` accepts only inputs that the
+# scheduler's horizontal fusion takes without a cost decision: same size, one full-size
+# read in common, and either
+#   - the same reads in every input, so no buffer only one input reads, and equal loops
+#     once config.loop_ordering_after_fusion reorders them, or
+#   - loops in memory order, and no read larger than the input.
+# `Scheduler.count_split_shared_read_cats` counts the cats where it still split them.
+def _cat_stores_share_a_read(inputs: list[TensorBox]) -> bool:
+    """True if ConcatKernel's stores should fuse. See Note [Shared-read cat lowering].
+
+    Example:
+        cat([x.sin(), x.cos()])                 True
+        cat([x.sin(), y.exp()])                 False  no read in common
+        a, b = x.chunk(2); cat([a + 1, b * 2])  False  x is read at different offsets
+        cat([x * s, y * s]), s of shape [F]     False  s is broadcast
+        cat([x + y[idx], x * 2])                False  y is read through an index
+        cat([x.t().sin(), x.t().cos()])         True   same reads, with loop reordering
+        cat([x.t() + y, x.t().cos()])           False  x.t() is not in memory order
+    """
+    size = inputs[0].get_size()
+    if not all(
+        _is_unrealized_pointwise(inp)
+        and V.graph.sizevars.statically_known_list_equals(inp.get_size(), size)
+        for inp in inputs
+    ):
+        return False
+
+    sizevars = V.graph.sizevars
+    numel = sympy_product(size)
+
+    reads_per_input = [inp.get_reads() for inp in inputs]
+    memory_reads: list[MemoryDep] = []
+    for dep in itertools.chain(*reads_per_input):
+        if not isinstance(dep, MemoryDep) or dep.is_indirect():
+            return False
+        memory_reads.append(dep)
+
+    def is_simple_read(dep: MemoryDep) -> bool:
+        strides = sizevars.stride_hints(dep.index, dep.var_names)
+        # `abs` in this module is the aten.abs lowering.
+        nonzero = [operator.abs(stride) for stride in strides if stride != 0]
+        in_memory_order = nonzero == sorted(nonzero, reverse=True)
+        return in_memory_order and sizevars.statically_known_leq(
+            V.graph.get_numel(dep.name), numel
+        )
+
+    first_reads, *other_reads = reads_per_input
+    same_reads = config.loop_ordering_after_fusion and all(
+        reads == first_reads for reads in other_reads
+    )
+    if not same_reads and not all(is_simple_read(dep) for dep in memory_reads):
+        return False
+
+    # Without config.aggressive_fusion, the scheduler refuses 0 shared bytes too.
+    min_shared_bytes = max(1, config.score_fusion_memory_threshold)
+    return any(
+        sizevars.statically_known_equals(dep.get_numel(), numel)
+        and V.graph.get_dep_size_hint(dep) >= min_shared_bytes
+        and all(dep in reads for reads in other_reads)
+        for dep in first_reads
+    )
+
+
+def _is_channels_last_fx_arg(node: object) -> bool:
+    return (
+        isinstance(node, torch.fx.Node)
+        and "val" in node.meta
+        and is_channels_last_contiguous_or_false(node.meta["val"])
+    )
 
 
 @register_lowering(aten.diagonal, type_promotion_kind=None)

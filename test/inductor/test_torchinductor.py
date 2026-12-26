@@ -24046,6 +24046,259 @@ if RUN_GPU:
             self.assertFalse("out_ptr0" in code)
             self.assertEqual(fn_opt(*inps), fn(*inps))
 
+        @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "uses bfloat16 which requires SM >= 80")
+        @parametrize("case", ["output", "mm", "addmm", "stack", "rope"])
+        @config.patch(fx_graph_cache=False, loop_ordering_after_fusion=True)
+        def test_shared_read_cat_fuses_stores(self, case):
+            """Cat inputs that share reads get one kernel that loads them once and
+            stores each slice, instead of a masked pointwise cat (tl.where)."""
+
+            def swiglu_grads(gate, up, dy):
+                sig = gate.float().sigmoid()
+                d_up = dy * (gate.float() * sig).to(dy.dtype)
+                d_gate = (dy * up).float() * sig * (1 + gate.float() * (1 - sig))
+                return [d_gate.to(dy.dtype), d_up]
+
+            def output(gate, up, dy, w13):
+                return torch.cat(swiglu_grads(gate, up, dy), 1)
+
+            def mm(gate, up, dy, w13):
+                # Full-graph training: the cat feeds the W13 grads, not an output.
+                d_gate_up = torch.cat(swiglu_grads(gate, up, dy), 1)
+                return d_gate_up @ w13, d_gate_up.t() @ gate
+
+            def addmm(gate, up, dy, w13):
+                # F.linear with a bias lowers to addmm, which realizes its matrices.
+                d_gate_up = torch.cat(swiglu_grads(gate, up, dy), 1)
+                return torch.addmm(w13[0], d_gate_up, w13)
+
+            def stack(gate, up, dy, w13):
+                return torch.stack([gate.sin(), gate.cos()], -1)
+
+            def rope(gate, up, dy, w13):
+                # Both inputs read both halves of q, permuted.
+                q1, q2 = gate.view(64, 8, 16).transpose(0, 1).chunk(2, -1)
+                cos, sin = up[:, :8], up[:, 8:16]
+                return torch.cat([q1 * cos - q2 * sin, q2 * cos + q1 * sin], -1)
+
+            fn = {
+                "output": output,
+                "mm": mm,
+                "addmm": addmm,
+                "stack": stack,
+                "rope": rope,
+            }[case]
+            args = [
+                torch.randn(shape, device=GPU_TYPE, dtype=torch.bfloat16)
+                for shape in [(64, 128), (64, 128), (64, 128), (256, 128)]
+            ]
+            torch._dynamo.utils.counters.clear()
+            actual, (code,) = run_and_get_code(torch.compile(fn), *args)
+            assertGeneratedKernelCountEqual(self, 1)
+            self.assertEqual(code.count("tl.store("), 2)
+            self.assertNotIn("tl.where(", code)
+            split_cats = torch._dynamo.utils.counters["inductor"][
+                "shared_read_cat_split"
+            ]
+            self.assertEqual(split_cats, 0)
+            with config.patch(force_pointwise_cat=True):
+                torch._dynamo.reset()
+                expected = torch.compile(fn)(*args)
+            # The cat is exact; the mm and addmm cases also compare GEMMs.
+            tolerance = {} if case in ("mm", "addmm") else {"atol": 0, "rtol": 0}
+            self.assertEqual(actual, expected, **tolerance)
+
+        @parametrize(
+            "case",
+            [
+                "chunk",
+                "partial",
+                "scalar",
+                "sum",
+                "view_sum",
+                "softmax",
+                "output_and_mul",
+                "copy",
+                "broadcast_mm",
+                "transposed",
+                "same_transposed_no_loop_reordering",
+                "chain",
+                "gather",
+                "io_limit",
+                "batch_invariant",
+                "max_fusion_size",
+                "sliced_mm_private",
+                "channels_last_input",
+                "addmm_input",
+                "disjoint",
+                "config_off",
+            ],
+        )
+        @config.patch(fx_graph_cache=False)
+        def test_shared_read_cat_keeps_pointwise_cat(self, case):
+            """The pointwise cat (one store) stays when the inputs share no identical
+            full-size read, their stores might not fuse, or a user of the cat fuses it."""
+
+            def chunk(x, y, scale, bias, idx, out):
+                first, second = x.chunk(2, 1)
+                return torch.cat([first + 1, second * 2], 1)
+
+            def partial(x, y, scale, bias, idx, out):
+                return torch.cat([x.sin(), x.cos(), y.exp()], 1)
+
+            def scalar(x, y, scale, bias, idx, out):
+                return torch.cat([x * scale, y * scale], 1)
+
+            def cat_sum(x, y, scale, bias, idx, out):
+                return torch.cat([x.sin(), x.cos()], 1).sum(-1)
+
+            def cat_view_sum(x, y, scale, bias, idx, out):
+                return torch.cat([x.sin(), x.cos()], 1).view(256, 2, 256).sum(-1)
+
+            def cat_softmax(x, y, scale, bias, idx, out):
+                return torch.cat([x.sin(), x.cos()], 1).softmax(-1)
+
+            def output_and_mul(x, y, scale, bias, idx, out):
+                cat = torch.cat([x.sin(), x.cos()], 1)
+                return cat, cat * 2
+
+            def cat_copy(x, y, scale, bias, idx, out):
+                return out.copy_(torch.cat([x.sin(), x.cos()], 1))
+
+            def broadcast_mm(x, y, scale, bias, idx, out):
+                # Only the broadcast bias is shared: too little for the scheduler's
+                # peak-memory check, which would keep the two stores apart.
+                return torch.cat([(x @ y) * bias, (y @ x) * bias], 1)
+
+            def transposed(x, y, scale, bias, idx, out):
+                # Loop order depends on each input's other reads.
+                return torch.cat([x.t() + y, x.t().cos()], 1)
+
+            def same_transposed(x, y, scale, bias, idx, out):
+                # The second input loads x.t() twice, which can flip its loop order.
+                return torch.cat([x.t().sin(), x.t() * x.t().sigmoid()], 1)
+
+            def chain(x, y, scale, bias, idx, out):
+                # No read is common to all three: y links 0-1, x links 0-2.
+                return torch.cat([x + y, y.sin(), x.cos()], 1)
+
+            def gather(x, y, scale, bias, idx, out):
+                return torch.cat([x + y[idx], x * 2], 1)
+
+            def sibling_sum(x, y, scale, bias, idx, out):
+                return torch.stack([x.sin(), x.cos()], -1), (x + y).sum(-1)
+
+            def sin_cos(x, y, scale, bias, idx, out):
+                return torch.cat([x.sin(), x.cos()], 1)
+
+            def sliced_mm(x, y, scale, bias, idx, out):
+                # Each input keeps a private [256, 256] mm output alive for one row:
+                # the scheduler's peak-memory check would keep the two stores apart.
+                return torch.cat([(x @ y)[-1] + bias, (y @ x)[-1] + bias], -1)
+
+            def channels_last_input(x, y, scale, bias, idx, out):
+                # ConcatKernel would store channels-last, then copy to the NCHW output.
+                x = x.view(4, 16, 32, 32)
+                return torch.cat(
+                    [x.to(memory_format=torch.channels_last) + 1, x * 2], 1
+                )
+
+            def addmm_input(x, y, scale, bias, idx, out):
+                # The cat is addmm's input, which can fuse into a template epilogue.
+                return torch.addmm(torch.cat([x.sin(), x.cos()], 1), x, out)
+
+            def disjoint(x, y, scale, bias, idx, out):
+                return torch.cat([x.sin(), y.cos()], 1)
+
+            fn, num_kernels, patches = {
+                "chunk": (chunk, 1, {}),
+                "partial": (partial, 1, {}),
+                "scalar": (scalar, 1, {}),
+                "sum": (cat_sum, 1, {}),
+                "view_sum": (cat_view_sum, 1, {}),
+                "softmax": (cat_softmax, 1, {}),
+                "output_and_mul": (output_and_mul, 1, {}),
+                "copy": (cat_copy, 1, {}),
+                "broadcast_mm": (broadcast_mm, 1, {}),
+                "transposed": (transposed, 1, {}),
+                "same_transposed_no_loop_reordering": (
+                    same_transposed,
+                    1,
+                    {"loop_ordering_after_fusion": False},
+                ),
+                "chain": (chain, 1, {}),
+                "gather": (gather, 1, {}),
+                # x and the two stores: 3 buffers.
+                "io_limit": (sin_cos, 1, {"max_fusion_unique_io_buffers": 2}),
+                "batch_invariant": (sibling_sum, 2, {"batch_invariant": True}),
+                "max_fusion_size": (sin_cos, 1, {"max_fusion_size": 1}),
+                "sliced_mm_private": (sliced_mm, 1, {}),
+                "channels_last_input": (channels_last_input, 1, {}),
+                "addmm_input": (addmm_input, 1, {}),
+                "disjoint": (disjoint, 1, {}),
+                "config_off": (sin_cos, 1, {"cat_shared_read_stores": False}),
+            }[case]
+            x, y = (torch.randn(256, 256, device=GPU_TYPE) for _ in range(2))
+            scale = torch.tensor(3.0, device=GPU_TYPE)
+            bias = torch.randn(256, device=GPU_TYPE)
+            idx = torch.randint(256, (256,), device=GPU_TYPE)
+            out = torch.randn(256, 512, device=GPU_TYPE)
+            expected = fn(x, y, scale, bias, idx, out.clone())
+            with config.patch(patches):
+                actual, (code,) = run_and_get_code(
+                    torch.compile(fn), x, y, scale, bias, idx, out
+                )
+            assertGeneratedKernelCountEqual(self, num_kernels)
+            # Two outputs in these cases, one store each.
+            num_stores = 2 if case in ("batch_invariant", "output_and_mul") else 1
+            if not config.triton.multi_kernel:
+                self.assertEqual(code.count("tl.store("), num_stores)
+            self.assertEqual(actual, expected)
+
+        @config.patch(fx_graph_cache=False)
+        def test_shared_read_cat_custom_choices_keep_pointwise_cat(self):
+            from torch._inductor.choices import InductorChoices
+
+            class CustomChoices(InductorChoices):
+                pass
+
+            def sin_cos(x):
+                return torch.cat([x.sin(), x.cos()], 1)
+
+            x = torch.randn(64, 64, device=GPU_TYPE)
+            for choices, num_stores in ((InductorChoices(), 2), (CustomChoices(), 1)):
+                torch._dynamo.reset()
+                with V.set_choices_handler(choices):
+                    actual, (code,) = run_and_get_code(torch.compile(sin_cos), x)
+                self.assertEqual(code.count("tl.store("), num_stores)
+                self.assertEqual(actual, sin_cos(x))
+
+        @config.patch(fx_graph_cache=False)
+        def test_shared_read_cat_split_raises(self):
+            # Force the lowering on for stores that share no read, which can't fuse.
+            def disjoint(x, y):
+                return torch.cat([x.sin(), y.cos()], 1)
+
+            x, y = (torch.randn(64, 64, device=GPU_TYPE) for _ in range(2))
+            with (
+                patch(
+                    "torch._inductor.lowering._cat_stores_share_a_read",
+                    return_value=True,
+                ),
+                self.assertRaisesRegex(Exception, "shared-read cat .* split"),
+            ):
+                torch.compile(disjoint)(x, y)
+
+        def test_foreach_map_cat(self):
+            def sin_cos(x):
+                return torch.cat([x.sin(), x.cos()], 1)
+
+            def fn(xs):
+                return torch._higher_order_ops.foreach_map(sin_cos, xs)
+
+            xs = [torch.randn(4, 8, device=GPU_TYPE) for _ in range(2)]
+            self.assertEqual(torch.compile(fn)(xs), [sin_cos(x) for x in xs])
+
         @config.patch("triton.coalesce_tiling_analysis", True)
         def test_reduction_hint_inner_with_high_tiling_ratio(self):
             """Test inner reduction hint with high tiling score ratio."""
