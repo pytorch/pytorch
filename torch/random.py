@@ -234,7 +234,7 @@ def fork_rng(
         devices = list(devices)
 
     cpu_rng_state = torch.get_rng_state()
-    device_rng_states = [device_mod.get_rng_state(device) for device in devices]
+device_rng_states = [] if device_type == "cpu" else [device_mod.get_rng_state(device) for device in devices]
 
     try:
         yield
