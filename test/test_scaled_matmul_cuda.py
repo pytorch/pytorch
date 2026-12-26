@@ -3813,6 +3813,85 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
         result = op(a, a.transpose(-2, -1), sa, recipe, sb, recipe, swizzle_a=swizzle, swizzle_b=swizzle)
         self.assertEqual(result, torch.full_like(result, 32))
 
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or (IS_WINDOWS and not torch.version.hip), f8_msg)
+    @parametrize("wrap_v2", [True, False])
+    def test_float8_rowwise_unaligned_scales_and_bias(self, device, wrap_v2) -> None:
+        M, K, N = 64, 128, 64
+        x = torch.ones((M, K), device=device).to(e4m3_type)
+        y = torch.ones((N, K), device=device).to(e4m3_type).t()
+
+        scale_a = torch.ones((M, 1), device=device, dtype=torch.float32)
+        scale_b = torch.ones((1, N), device=device, dtype=torch.float32)
+        bias = torch.ones((N,), device=device, dtype=torch.bfloat16)
+
+        # Non-zero storage offsets are still contiguous views, but their data
+        # pointers are not 16-byte aligned.
+        unaligned_scale_a = torch.ones((M + 1, 1), device=device, dtype=torch.float32)[1:]
+        unaligned_scale_b = torch.ones((N + 1,), device=device, dtype=torch.float32)[1:].view(1, N)
+        unaligned_bias = torch.ones((N + 1,), device=device, dtype=torch.bfloat16)[1:]
+        self.assertNotEqual(unaligned_scale_a.data_ptr() % 16, 0)
+        self.assertNotEqual(unaligned_scale_b.data_ptr() % 16, 0)
+        self.assertNotEqual(unaligned_bias.data_ptr() % 16, 0)
+
+        hint = "; use .clone() to make an aligned copy"
+        cases = (
+            (
+                unaligned_scale_a,
+                scale_b,
+                bias,
+                f"For row-wise scaling scale_a must have a 16-byte aligned data pointer{hint}",
+            ),
+            (
+                scale_a,
+                unaligned_scale_b,
+                bias,
+                f"For row-wise scaling scale_b must have a 16-byte aligned data pointer{hint}",
+            ),
+            (
+                scale_a,
+                scale_b,
+                unaligned_bias,
+                f"For row-wise scaling bias must have a 16-byte aligned data pointer{hint}",
+            ),
+        )
+        for sa, sb, b, error in cases:
+            with self.assertRaisesRegex(ValueError, re.escape(error)):
+                scaled_mm_wrap(
+                    x,
+                    y,
+                    scale_a=sa,
+                    scale_b=sb,
+                    bias=b,
+                    out_dtype=torch.bfloat16,
+                    wrap_v2=wrap_v2,
+                )
+
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or (IS_WINDOWS and not torch.version.hip), f8_msg)
+    @parametrize("wrap_v2", [True, False])
+    def test_float8_tensorwise_unaligned_bias(self, device, wrap_v2) -> None:
+        M, K, N = 64, 128, 64
+        x = torch.ones((M, K), device=device).to(e4m3_type)
+        y = torch.ones((N, K), device=device).to(e4m3_type).t()
+        scale = torch.ones(1, device=device)
+        unaligned_bias = torch.ones((N + 1,), device=device, dtype=torch.bfloat16)[1:]
+        self.assertNotEqual(unaligned_bias.data_ptr() % 16, 0)
+
+        hint = "; use .clone() to make an aligned copy"
+        with self.assertRaisesRegex(
+            ValueError,
+            re.escape(f"bias must have a 16-byte aligned data pointer{hint}"),
+        ):
+            scaled_mm_wrap(
+                x,
+                y,
+                scale_a=scale,
+                scale_recipe_a=ScalingType.TensorWise,
+                scale_b=scale,
+                scale_recipe_b=ScalingType.TensorWise,
+                bias=unaligned_bias,
+                out_dtype=torch.bfloat16,
+                wrap_v2=wrap_v2,
+            )
 
     @parametrize("case,fake", [
         (case, False) for case in (

@@ -7693,13 +7693,21 @@ def scaled_mm(
     M need not be a multiple of four; K and N must be divisible by 16. Padding entries are ignored.
 
     Args:
-        scale_a: Tensor containing decoding scaling factors for mat_a
+        scale_a: Tensor containing decoding scaling factors for mat_a. On
+            CUDA/ROCm, for ``ScalingType.RowWise`` scaling, must have a
+            16-byte-aligned data pointer; use ``.clone()`` to make an aligned
+            copy of a view.
         scale_recipe_a: Enum describing how mat_a has been scaled
-        scale_b: Tensor containing decoding scaling factors for mat_b
+        scale_b: Tensor containing decoding scaling factors for mat_b. On
+            CUDA/ROCm, for ``ScalingType.RowWise`` scaling, must have a
+            16-byte-aligned data pointer; use ``.clone()`` to make an aligned
+            copy of a view.
         scale_recipe_b: Enum describing how mat_b has been scaled
         swizzle_a: Enum describing the swizzling pattern (if any) of scale_a
         swizzle_b: Enum describing the swizzling pattern (if any) of scale_b
-        bias: optional bias term to be added to the output
+        bias: optional bias term to be added to the output. On CUDA/ROCm, must
+            have a 16-byte-aligned data pointer; use ``.clone()`` to make an
+            aligned copy of a view.
         output_dtype: dtype used for the output tensor
         contraction_dim: Must be empty or ``(1, 0)`` (equivalent negative
             dimensions are also accepted).

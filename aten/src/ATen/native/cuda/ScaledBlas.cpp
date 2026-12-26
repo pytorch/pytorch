@@ -69,6 +69,24 @@ namespace at::native {
 
 namespace{
 
+void check_16_byte_aligned(
+    const Tensor& t,
+    const char* name,
+    const char* hint = "; use .clone() to make an aligned copy") {
+  TORCH_CHECK_VALUE(
+      reinterpret_cast<uintptr_t>(t.const_data_ptr()) % 16 == 0,
+      name,
+      " must have a 16-byte aligned data pointer",
+      hint);
+}
+
+void check_rowwise_scale_alignment(
+    const Tensor& scale_a,
+    const Tensor& scale_b) {
+  check_16_byte_aligned(scale_a, "For row-wise scaling scale_a");
+  check_16_byte_aligned(scale_b, "For row-wise scaling scale_b");
+}
+
 #ifdef USE_ROCM
 bool _scaled_mm_is_fnuz() {
     return at::detail::getCUDAHooks().isGPUArch({"gfx942"});
@@ -571,6 +589,13 @@ _scaled_gemm(
           const ScaledGemmEpilogue& epilogue = {},
           const std::optional<Tensor>& scale_result = std::nullopt,
           const std::optional<Tensor>& device_alpha = std::nullopt) {
+  if (bias.has_value()) {
+    const bool rowwise =
+        scaling_choice_a == ScalingType::RowWise &&
+        scaling_choice_b == ScalingType::RowWise;
+    check_16_byte_aligned(
+        *bias, rowwise ? "For row-wise scaling bias" : "bias");
+  }
   cublasCommonArgs args(
       mat1,
       mat2,
@@ -883,6 +908,9 @@ _scaled_mm_out_cuda(const Tensor& mat1, const Tensor& mat2,
     TORCH_CHECK_VALUE(out.scalar_type() == ScalarType::BFloat16,
          "hipblaslt rowwise _scaled_mm only supports BFloat16 output but got ", out.scalar_type());
 #endif
+    // CUTLASS returns through _scaled_rowwise_rowwise above, which checks its
+    // own scales; cuBLAS/hipBLASLt continue to _scaled_gemm.
+    check_rowwise_scale_alignment(scale_a, scale_b);
   }
   else if (scaling_choice_a == ScalingType::BlockWise1x32 && scaling_choice_b == ScalingType::BlockWise1x32) {
 #ifdef USE_ROCM
@@ -1032,6 +1060,7 @@ _scaled_rowwise_rowwise(
       "expected scale_a.stride(1) to be 1, but got ", scale_a.stride(1)
   );
   TORCH_CHECK_VALUE(scale_b.stride(1) == 1, "expected scale_b.stride(1) to be 1, but got ", scale_b.stride(1));
+  check_rowwise_scale_alignment(scale_a, scale_b);
 
   auto scaling_choice_a = ScalingType::RowWise;
   auto scaling_choice_b = ScalingType::RowWise;
@@ -1041,6 +1070,9 @@ _scaled_rowwise_rowwise(
 #ifndef USE_ROCM
   // We are doing row-wise scaling
   if (!rowwise_uses_cublas(scale_a, scale_b)) {
+    if (bias.has_value()) {
+      check_16_byte_aligned(*bias, "For row-wise scaling bias");
+    }
     TORCH_CHECK_VALUE(
         out.dtype() == kBFloat16 || out.dtype() == kHalf ||
             out.dtype() == kFloat,
@@ -1117,12 +1149,8 @@ Tensor& _scaled_mnk4_blockwise(
   TORCH_CHECK_VALUE(
       scale_b.scalar_type() == kFloat8_e8m0fnu && scale_b.is_contiguous() && scale_b.numel() == expected_b_elems,
       "For packed MNxK4 scaling scale_b must be a contiguous float8_e8m0fnu tensor with ", expected_b_elems, " elements");
-  TORCH_CHECK_VALUE(
-      reinterpret_cast<uintptr_t>(scale_a.const_data_ptr()) % 16 == 0,
-      "For packed MNxK4 scaling scale_a must have a 16-byte aligned data pointer");
-  TORCH_CHECK_VALUE(
-      reinterpret_cast<uintptr_t>(scale_b.const_data_ptr()) % 16 == 0,
-      "For packed MNxK4 scaling scale_b must have a 16-byte aligned data pointer");
+  check_16_byte_aligned(scale_a, "For packed MNxK4 scaling scale_a");
+  check_16_byte_aligned(scale_b, "For packed MNxK4 scaling scale_b");
   return _scaled_gemm(
       mat_a, mat_b, scale_a, scale_b, scaling_type, scaling_type, SwizzleType::SWIZZLE_MN_K4, SwizzleType::SWIZZLE_MN_K4, bias, use_fast_accum, out, epilogue);
 }
