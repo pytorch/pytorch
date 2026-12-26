@@ -273,6 +273,26 @@ class InductorChoices:
         flex_heuristics = self.get_config_heuristics(device_type)
         return flex_heuristics.get_flex_decode_configs(head_dim, dtype)
 
+    def use_flex_head_dim_tiling(
+        self,
+        head_dim: int,
+        dtype: torch.dtype,
+        device_type: str | None = "cuda",
+        *,
+        decode: bool = False,
+    ) -> bool:
+        flex_heuristics = self.get_config_heuristics(device_type)
+        return flex_heuristics.use_flex_head_dim_tiling(head_dim, dtype, decode=decode)
+
+    def get_flex_decode_split_kv(
+        self,
+        split_kv: int,
+        seq_len_kv: int | sympy.Expr,
+        device_type: str | None = "cuda",
+    ) -> int:
+        flex_heuristics = self.get_config_heuristics(device_type)
+        return flex_heuristics.get_flex_decode_split_kv(split_kv, seq_len_kv)
+
     def append_flex_attention_choices(
         self,
         choices: list[Any],
