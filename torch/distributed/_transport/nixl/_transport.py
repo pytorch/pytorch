@@ -452,6 +452,33 @@ class NIXLTransport(Transport):
                     self._draining = False
                     self._progress_cv.notify_all()
 
+    async def wait_notifications_async(
+        self, *, timeout: float | None = None
+    ) -> list[Notification]:
+        """See ``Transport.wait_notifications_async``.
+
+        Yields to the asyncio event loop while waiting for the transport lock
+        and while polling for notifications, so an in-flight transfer holding
+        ``_operation_lock`` does not block unrelated asyncio tasks.
+        """
+        _validate_timeout(timeout)
+        timeout = self._timeout if timeout is None else timeout
+        deadline = time.monotonic() + timeout
+        delay = 1e-6
+        while True:
+            lock_deadline = time.monotonic() + self._timeout
+            async with self._locked_async(lock_deadline):
+                self._ensure_open()
+                self._drain_notifications()
+                if self._received:
+                    received, self._received = self._received, []
+                    return received
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return []
+            await asyncio.sleep(min(delay, remaining))
+            delay = min(delay * 2, 1e-3)
+
     def _drain_notifications(self) -> None:
         # Caller holds _operation_lock.
         notifications = self._agent.get_new_notifs(backends=[self._plugin])
