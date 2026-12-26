@@ -693,6 +693,22 @@ class TestUnaryUfuncs(TestCase):
         )
         self.compare_with_numpy(torch.digamma, scipy.special.digamma, tensor)
 
+    @onlyAccelerator
+    @dtypes(torch.float, torch.half, torch.bfloat16)
+    def test_digamma_near_negative_integers(self, device, dtype):
+        # The reflection term -pi / tan(pi * r) is ill-conditioned next to a pole, so
+        # check values a few ULPs away from negative integers on both sides.
+        int_dtype = torch.int32 if dtype == torch.float else torch.int16
+        poles = -torch.tensor([1, 2, 5, 10, 100, 1000], dtype=torch.int32)
+        bits = poles.to(dtype).view(int_dtype).unsqueeze(1)
+        steps = torch.tensor([1, 2, 3, 10, 100], dtype=int_dtype)
+        x = (bits + torch.cat([-steps, steps])).view(dtype)
+        # In 16-bit dtypes some of these neighbors are themselves integers (poles)
+        x = x[x != x.trunc()]
+        expected = torch.digamma(x.double()).to(dtype)
+        rtol = 2e-6 if dtype == torch.float else torch.finfo(dtype).eps
+        self.assertEqual(torch.digamma(x.to(device)), expected, rtol=rtol, atol=0)
+
     @dtypes(*floating_types_and(torch.half))
     def test_frexp(self, device, dtype):
         input = make_tensor((50, 50), dtype=dtype, device=device)
