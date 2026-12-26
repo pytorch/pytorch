@@ -131,7 +131,9 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
                     for p in group["params"]:
                         if p.grad is not None:
                             self.state[p]["step"] += 1
-                            p.data.add_(p.grad, alpha=-group["lr"])
+                            p.data.add_(
+                                p.grad, alpha=-group["lr"] * self.state[p]["step"]
+                            )
 
         for warm_start in (False, True):
             with self.subTest(warm_start=warm_start):
@@ -252,6 +254,108 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
                 # Sourceless non-Tensor list args decline fast path on every traced frame.
                 self.assertEqual(mock_finalizer.call_count, 0)
 
+    def test_init_group_keyword_list_args(self):
+        class KwargFastPathOptimizer(torch.optim.Optimizer):
+            def __init__(self, params, lr=1e-2):
+                super().__init__(params, {"lr": lr})
+
+            def _init_group(self, group, params, steps):
+                for p in group["params"]:
+                    params.append(p)
+                    state = self.state[p]
+                    if not state:
+                        state["step"] = torch.tensor(0.0)
+                    steps.append(state["step"])
+
+            def step(self):
+                for group in self.param_groups:
+                    params = [None]
+                    steps = []
+                    self._init_group(group, params=params, steps=steps)
+                    # [None] must not be duplicated when update_list_args runs.
+                    if len(params) != 2 or params[0] is not None:
+                        raise AssertionError(f"unexpected params list: {params}")
+                    for p, step in zip(params[1:], steps):
+                        step += 1
+                        if p.grad is not None:
+                            p.data.add_(p.grad, alpha=-group["lr"] * step)
+
+        class KwargIntStepOptimizer(torch.optim.Optimizer):
+            def __init__(self, params, lr=1e-2):
+                super().__init__(params, {"lr": lr})
+
+            def _init_group(self, group, params, steps):
+                for p in group["params"]:
+                    params.append(p)
+                    state = self.state[p]
+                    if not state:
+                        state["step"] = 0
+                    steps.append(state["step"])
+
+            def step(self):
+                for group in self.param_groups:
+                    params = []
+                    steps = []
+                    self._init_group(group, params=params, steps=steps)
+                    for p, step in zip(params, steps):
+                        step += 1
+                        self.state[p]["step"] = step
+                        if p.grad is not None:
+                            p.data.add_(p.grad, alpha=-group["lr"] * step)
+
+        with self.subTest(case="fast_path_prefilled_none_kwarg"):
+            torch._dynamo.reset()
+            p_eager = Parameter(torch.ones(4, 4))
+            p_compiled = Parameter(torch.ones(4, 4))
+            p_eager.grad = torch.ones_like(p_eager)
+            p_compiled.grad = torch.ones_like(p_compiled)
+
+            opt_eager = KwargFastPathOptimizer([p_eager])
+            opt_compiled = KwargFastPathOptimizer([p_compiled])
+            cnts = torch._dynamo.testing.CompileCounter()
+            compiled_step = torch.compile(
+                opt_compiled.step, backend=cnts, fullgraph=True
+            )
+
+            with self._patch_create_finalizer() as mock_finalizer:
+                for _ in range(5):
+                    opt_eager.step()
+                    compiled_step()
+
+            self.assertEqual(p_compiled, p_eager)
+            self.assertEqual(
+                opt_compiled.state[p_compiled]["step"],
+                opt_eager.state[p_eager]["step"],
+            )
+            self.assertEqual(opt_compiled.state[p_compiled]["step"], 5.0)
+            self.assertEqual(cnts.frame_count, 1)
+            self.assertEqual(mock_finalizer.call_count, 1)
+
+        with self.subTest(case="decline_non_tensor_kwarg"):
+            torch._dynamo.reset()
+            p_eager = Parameter(torch.ones(4, 4))
+            p_compiled = Parameter(torch.ones(4, 4))
+            p_eager.grad = torch.ones_like(p_eager)
+            p_compiled.grad = torch.ones_like(p_compiled)
+
+            opt_eager = KwargIntStepOptimizer([p_eager])
+            opt_compiled = KwargIntStepOptimizer([p_compiled])
+            cnts = torch._dynamo.testing.CompileCounter()
+            compiled_step = torch.compile(
+                opt_compiled.step, backend=cnts, fullgraph=True
+            )
+
+            with self._patch_create_finalizer() as mock_finalizer:
+                for _ in range(5):
+                    opt_eager.step()
+                    compiled_step()
+
+            self.assertEqual(p_compiled, p_eager)
+            self.assertIs(type(opt_compiled.state[p_compiled]["step"]), int)
+            self.assertEqual(opt_compiled.state[p_compiled]["step"], 5)
+            self.assertEqual(cnts.frame_count, 3)
+            self.assertEqual(mock_finalizer.call_count, 0)
+
     def test_stock_optimizer_init_group_after_disable_patch(self):
         # TorchPatcher wraps stock Optimizer._init_group with compiler.disable.
         # Compiling the inner step must still constant-fold _init_group via
@@ -318,9 +422,6 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
 
         with self.subTest(case="SubclassAdam_non_tensor_state"):
             torch._dynamo.reset()
-            # Ensure plain Adam has already run _patch_step_function so this
-            # subtest is independent of test execution order.
-            torch.optim.Adam([Parameter(torch.ones(2))], lr=1e-2)
 
             p_eager = Parameter(torch.ones(4, 4), requires_grad=True)
             p_compiled = Parameter(torch.ones(4, 4), requires_grad=True)

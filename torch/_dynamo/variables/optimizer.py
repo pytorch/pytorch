@@ -114,7 +114,14 @@ class OptimizerVariable(UserDefinedObjectVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
-        """This is an optimization to avoid tracing the very slow initialization of the optimizer"""
+        """Avoid tracing optimizer initialization (`_init_group`) when safe.
+
+        Custom `_init_group` overrides that receive local list arguments must
+        only populate them with `Tensor` or `None` to remain on this fast path,
+        and must not rebind `self.state[p]`, mutate `param_groups` or tensors,
+        or set optimizer attributes before populating a sourceless list so
+        `_restore_state` can safely roll back and fall back to inlining.
+        """
         if not hasattr(self.value, "_init_group"):
             return None
         try:
@@ -143,11 +150,12 @@ class OptimizerVariable(UserDefinedObjectVariable):
                 args, kwargs, py_args, py_kwargs
             ):
                 self._restore_state(orig_state)
-                if perf_hint_log.isEnabledFor(logging.DEBUG):
-                    perf_hint_log.warning(
-                        "Declining _init_group fast path for %s due to non-Tensor element in sourceless list arg.",
-                        type(self.value).__name__,
-                    )
+                perf_hint_log.info(
+                    "Declining _init_group fast path for %s due to non-Tensor element in sourceless list arg; "
+                    "state will not be marked static and cudagraphs will copy it. "
+                    "Put only Tensors or None into list arguments to keep the fast path.",
+                    type(self.value).__name__,
+                )
                 raise ArgMappingException
             self.map_sources_and_install_guards(tx)
             self.update_list_args(tx, args, kwargs, py_args, py_kwargs)
@@ -473,7 +481,11 @@ class OptimizerVariable(UserDefinedObjectVariable):
                     raise AssertionError(
                         "py_arg should be a list in optimizer variable"
                     )
-                for i, val in enumerate(py_arg):
+                # get_python_args copies any non-empty constant ListVariable via
+                # as_python_constant(); only append newly added items so existing
+                # elements (e.g., [None] or sourced constants) are not duplicated.
+                for i in range(len(arg.items), len(py_arg)):
+                    val = py_arg[i]
                     tx.output.side_effects.mutation(arg)
                     if isinstance(val, torch.Tensor):
                         arg.items.append(self.wrap_tensor(tx, val))
