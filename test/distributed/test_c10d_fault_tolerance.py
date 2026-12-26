@@ -647,6 +647,46 @@ class AbstractFaultToleranceTest:
         self._reconfigure(1901, handles)
         self._assert_all_reduce_sum(sum(range(1, self.world_size + 1)))
 
+    def test_new_reconfigurable_group_across_default_groups(self):
+        # Each process is its own launch, with a default group of one. The
+        # group spans the launches.
+        if self.device_type == "cuda":
+            torch.cuda.set_device(self.rank)
+        dist.init_process_group(
+            self.backend_name,
+            store=dist.FileStore(f"{self.file_name}_{self.rank}", 1),
+            rank=0,
+            world_size=1,
+            device_id=torch.device(self.device) if self.device_type == "cuda" else None,
+        )
+        self.store = self._create_store()
+        pg = dist._new_reconfigurable_group(
+            self.backend_name,
+            self.store,
+            self.rank,
+            self.world_size,
+            timedelta(seconds=30),
+            group_name="across",
+        )
+        self.assertNotIn(pg, c10d._world.pg_map)
+        self.store.set(f"across_{self.rank}", dist._get_reconfigure_handle(pg))
+        handles = [
+            self.store.get(f"across_{rank}").decode("utf-8")
+            for rank in range(self.world_size)
+        ]
+        dist._reconfigure(100, handles, group=pg, timeout=timedelta(seconds=30)).wait()
+        self.assertEqual(pg.rank(), self.rank)
+        self.assertEqual(pg.size(), self.world_size)
+        tensor = torch.full((4,), self.rank + 1.0, device=self.device)
+        dist.all_reduce(tensor, group=pg)
+        expected = sum(range(1, self.world_size + 1))
+        self.assertEqual(tensor, torch.full((4,), float(expected), device=self.device))
+        # The default group of each launch is untouched.
+        world = torch.ones(1, device=self.device)
+        dist.all_reduce(world)
+        self.assertEqual(world, torch.ones(1, device=self.device))
+        pg.shutdown()
+
 
 def _make_fault_tolerance_test_class(backend):
     class FaultToleranceTest(AbstractFaultToleranceTest, MultiProcessTestCase):
@@ -683,6 +723,84 @@ for backend in FAULT_TOLERANCE_BACKENDS:
     globals()[cls.__name__] = cls
 # Unbound so the last class isn't collected a second time as `cls`.
 del cls
+
+
+def _legacy_api_creator(store, rank, size, timeout):
+    raise AssertionError("not called")
+
+
+def _fake_backend_creator(opts, pg_options):
+    from torch._C._distributed_c10d import FakeProcessGroup
+
+    return FakeProcessGroup._create_internal(opts.group_rank, opts.group_size)
+
+
+def _process_group_creator(opts, pg_options):
+    return dist.ProcessGroup(opts.store, opts.group_rank, opts.group_size)
+
+
+class NewReconfigurableGroupContractTest(TestCase):
+    def setUp(self):
+        super().setUp()
+        self.store = dist.HashStore()
+
+    def _new(self, backend="gloo", rank=0, world_size=1, **kwargs):
+        kwargs.setdefault("group_name", "contract")
+        return dist._new_reconfigurable_group(
+            backend, self.store, rank, world_size, timedelta(seconds=5), **kwargs
+        )
+
+    def _register(self, name, creator, **kwargs):
+        if name.upper() not in dist.Backend._plugins:
+            dist.Backend.register_backend(name, creator, devices=["cpu"], **kwargs)
+
+    @unittest.skipIf(not dist.is_gloo_available(), "gloo backend is not available")
+    def test_backend_on_its_devices(self):
+        pg = self._new(group_desc="a test group", global_ranks=[7])
+        self.addCleanup(pg.shutdown)
+        self.assertEqual(pg.group_name, "contract")
+        self.assertEqual(pg.group_desc, "a test group")
+        self.assertEqual(pg._get_backend_name(), dist.Backend.GLOO)
+        for device in dist.Backend.backend_capability["gloo"]:
+            backend = pg._get_backend(torch.device(device))
+            self.assertIsInstance(backend, dist.ProcessGroupGloo)
+            self.assertEqual(backend.options.global_ranks_in_group, [7])
+        self.assertTrue(pg.supports_reconfigure)
+
+    def test_rejects_invalid_arguments(self):
+        for kwargs, msg in [
+            ({"rank": 1, "world_size": 1}, "rank must be in"),
+            ({"rank": 0, "world_size": 0}, "rank must be in"),
+            ({"world_size": 2, "global_ranks": [0]}, "global_ranks"),
+            ({"group_name": ""}, "group_name"),
+            ({"backend": "not_a_backend"}, "not registered"),
+            ({"backend": "mpi"}, "does not support reconfigure"),
+        ]:
+            with self.subTest(**kwargs), self.assertRaisesRegex(ValueError, msg):
+                self._new(**kwargs)
+
+    @unittest.skipIf(not dist.is_gloo_available(), "gloo backend is not available")
+    def test_rejects_the_name_of_a_group_of_the_world(self):
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+        self.addCleanup(dist.destroy_process_group)
+        name = dist.group.WORLD.group_name
+        with self.assertRaisesRegex(ValueError, "the name of a group"):
+            self._new(group_name=name)
+
+    def test_rejects_legacy_creator(self):
+        self._register("reconfig_test_legacy", _legacy_api_creator)
+        with self.assertRaisesRegex(ValueError, "extended_api=True"):
+            self._new("reconfig_test_legacy")
+
+    def test_rejects_backend_without_reconfigure(self):
+        self._register("reconfig_test_fake", _fake_backend_creator, extended_api=True)
+        with self.assertRaisesRegex(ValueError, "does not support reconfigure"):
+            self._new("reconfig_test_fake")
+
+    def test_rejects_creator_returning_a_process_group(self):
+        self._register("reconfig_test_pg", _process_group_creator, extended_api=True)
+        with self.assertRaisesRegex(ValueError, "returned ProcessGroup"):
+            self._new("reconfig_test_pg")
 
 
 class ReconfigureContractTest(TestCase):
