@@ -371,9 +371,6 @@ class ConstantVariable(VariableTracker):
             return hash(torch.device(self.value.type)), False
 
         value_type = cast(Any, type(self.value))
-        # A hash miss can skip equality entirely, including inside nested sets.
-        if (value_type is float or value_type is complex) and self.value != self.value:
-            variables.FrozenDictVariable.guard_nan_hash(tx, self)
         mro = value_type.__mro__
         base = next((c for c in mro if c in _CONSTANT_BASE_TYPES), value_type)
         return base.__hash__(self.value), False
