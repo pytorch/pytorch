@@ -150,6 +150,12 @@ TEST_F(FileStoreTest, testGetAndSetWithPrefix) {
   testGetSet(path_, "testPrefix");
 }
 
+TEST_F(FileStoreTest, testAddOverflowPreservesSharedValue) {
+  c10d::FileStore writer(path_, 2);
+  c10d::FileStore reader(path_, 2);
+  c10d::test::testAddOverflow(writer, reader);
+}
+
 TEST_F(FileStoreTest, testStressStore) {
   stressTestStore(path_);
 }
