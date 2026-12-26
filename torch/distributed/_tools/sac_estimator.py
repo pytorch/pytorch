@@ -1,3 +1,4 @@
+import logging
 import math
 import os
 import sys
@@ -23,6 +24,7 @@ from torch.utils.checkpoint import SAC_IGNORED_OPS
 
 __all__ = ["SACEstimator", "SACStats", "MSPS", "SACTradeOffStats", "SACGreedyOrderMeta"]
 aten = torch.ops.aten
+logger = logging.getLogger(__name__)
 
 _ADDITIONAL_IGNORED_OPS = {
     aten.lift_fresh.default,  # type: ignore[attr-defined]
@@ -401,32 +403,34 @@ class SACEstimator(TorchDispatchMode):
         # 1. Get the runtime estimate
         out, op_time = self._estimate_runtime(func, args, kwargs)
         flat_outs, _ = tree_flatten(out)
-        out_storages_cuda: set[UntypedStorage] = set()
+        out_storages_accel: set[UntypedStorage] = set()
         out_storages_cpu: set[UntypedStorage] = set()
-        cuda_devices: set[torch.device] = set()
+        accel_devices: set[torch.device] = set()
         for o in flat_outs:
             if isinstance(o, torch.Tensor):
-                if o.device.type == "cuda":
-                    out_storages_cuda.update(get_untyped_storages(o))
-                    cuda_devices.add(o.device)
-                else:
+                # meta tensors have no accelerator storage; account them with CPU.
+                if o.device.type in ("cpu", "meta"):
                     out_storages_cpu.update(get_untyped_storages(o))
+                else:
+                    out_storages_accel.update(get_untyped_storages(o))
+                    accel_devices.add(o.device)
 
-        # Check if there's more than 1 CUDA device
-        if len(cuda_devices) > 1:
+        # The estimator accounts one accelerator allocator at a time.
+        if len(accel_devices) > 1:
             raise AssertionError(
-                f"{func.__name__}'s output has more than 1 CUDA devices {cuda_devices}"
+                f"{func.__name__}'s output is on more than one accelerator device: "
+                f"{accel_devices}"
             )
 
         # 2. Get the memory consumed by output
-        nbytes_cuda = sum(
+        nbytes_accel = sum(
             math.ceil(st.nbytes() / _PYTORCH_MIN_ALLOCATE) * _PYTORCH_MIN_ALLOCATE
-            for st in out_storages_cuda
+            for st in out_storages_accel
         )
         nbytes_cpu = sum(st.nbytes() for st in out_storages_cpu)
-        nbytes = nbytes_cuda + nbytes_cpu
+        nbytes = nbytes_accel + nbytes_cpu
         # 3. Get the current operator index, output storage identifiers and inplace metadata
-        out_storages = out_storages_cuda | out_storages_cpu
+        out_storages = out_storages_accel | out_storages_cpu
         curr_idx, output_ids, mod_inplace_info = self._get_inplace_metadata(
             func, out_storages
         )
@@ -556,12 +560,6 @@ class SACEstimator(TorchDispatchMode):
         save_tradeoff_graph: bool = False,
         filename: str = "ac_tradeoff",
     ) -> SACTradeOffStats:
-        try:
-            import numpy as np  # type: ignore[import-not-found]
-            import pwlf  # type: ignore[import-untyped, import-not-found]
-        except ImportError as err:
-            raise ImportError("Please install pwlf and numpy package.") from err
-
         stored_ops, recomputed_ops, inplace_op_groups, random_ops_group, msps_meta = (
             greedy_order_meta.stored_ops,
             greedy_order_meta.recomputed_ops,
@@ -583,6 +581,24 @@ class SACEstimator(TorchDispatchMode):
         # 2. Initialize the max recomputation time and total recomputation memory
         sac_runtime = sum(sac_stats.runtimes)
         sac_memory = sum(sac_stats.memory)
+        # Backends that cannot time or cost-model kernels report zero runtimes or
+        # memories, which makes the trade-off ratios undefined. Report empty stats
+        # instead of fitting a curve to NaN.
+        if sac_runtime == 0 or sac_memory == 0:
+            logger.warning(
+                "Skipping the SAC trade-off curve for %s: it has zero total "
+                "runtime or memory",
+                filename,
+            )
+            return SACTradeOffStats(
+                n_segments=0,
+                slopes=[],
+                intercepts=[],
+                fit_breaks=[],
+                tradeoff_curve=OrderedDict(),
+                sac_memory=sac_memory,
+                sac_runtime=sac_runtime,
+            )
         # 3. Tradeoff curve stores the KV pair of the discarded memory to total memory and,
         # recomputation time to total runtime incurred.
         delta = 1e-2
@@ -618,6 +634,11 @@ class SACEstimator(TorchDispatchMode):
         # TODO: Write a better explanation why this needs to be done
         x = x_[: len(x_) - 1]
         y = y_[1:]
+        try:
+            import numpy as np  # type: ignore[import-not-found]
+            import pwlf  # type: ignore[import-untyped, import-not-found]
+        except ImportError as err:
+            raise ImportError("Please install pwlf and numpy package.") from err
         tradeoff_pwlf = pwlf.PiecewiseLinFit(x, y)
         # 8. Fit a piecewise linear function with the specified number of segments to the trade-off curve.
         n_segments = max(min(len(x) - 2, n_segments), 1)
@@ -794,9 +815,9 @@ class SACEstimator(TorchDispatchMode):
             row = [
                 str(op_indices),
                 str(func_names),
-                f"{discarded_mem / total_memory:.4f}",
+                f"{discarded_mem / total_memory if total_memory else 0.0:.4f}",
                 str(discarded_mem),
-                f"{recomp_runtime / total_runtime:.4f}",
+                f"{recomp_runtime / total_runtime if total_runtime else 0.0:.4f}",
                 str(recomp_runtime),
                 f"{msps:.2e}" if msps is not None else str(nan),
                 str(stored),
