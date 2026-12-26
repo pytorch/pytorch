@@ -81,7 +81,6 @@
       "test/distributed/fsdp/test_fsdp_flatten_params.py",
       "test/distributed/fsdp/test_fsdp_memory.py",
       "test/distributed/fsdp/test_fsdp_meta.py",
-      "test/distributed/fsdp/test_fsdp_misc.py",
       "test/distributed/fsdp/test_fsdp_mixed_precision.py",
       "test/distributed/fsdp/test_fsdp_overlap.py",
       "test/distributed/fsdp/test_fsdp_pure_fp16.py",
