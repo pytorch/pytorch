@@ -587,19 +587,21 @@ def _sympy_handlers() -> dict[type[sympy.Expr], Callable[..., Any]]:
         elif v == "pow_by_natural":
             handlers[k] = operator.pow
 
-    # int / int and the rounding functions (e.g. math.ceil(s0 / 32), as in
-    # the efficient-attention meta's padded logsumexp) have no operator.*
-    # equivalent in interp's handlers, so map them to the Python callables
-    # SymNode traces them as.
+    # int / int, ToFloat, and the rounding functions (e.g. math.ceil(s0 / 32),
+    # or TruncToInt(0.5 * ToFloat(s0)) from scaled interpolate sizes) have no
+    # operator.* equivalent in interp's handlers, so map them to the Python
+    # callables SymNode traces them as.
     from torch.utils._sympy.functions import (
         CeilToInt,
         FloorToInt,
         IntTrueDiv,
         RoundToInt,
+        ToFloat,
         TruncToInt,
     )
 
     handlers[IntTrueDiv] = operator.truediv
+    handlers[ToFloat] = torch.sym_float
     handlers[CeilToInt] = math.ceil
     handlers[FloorToInt] = math.floor
     handlers[TruncToInt] = math.trunc
