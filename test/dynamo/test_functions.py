@@ -6351,6 +6351,16 @@ class GraphModule(torch.nn.Module):
             print("testing :", args)
             test(*args)
 
+    def test_call_star_range(self):
+        def g(*args):
+            return args
+
+        def fn(x):
+            return x + 1, g(*range(2, 9, 3))
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_indexed_range(self):
         def test(range, index, expected=None):
             range_variable = RangeVariable(
