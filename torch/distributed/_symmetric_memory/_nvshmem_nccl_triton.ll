@@ -12,6 +12,7 @@ target triple = "nvptx64-nvidia-cuda"
 
 @no_route_msg = private unnamed_addr addrspace(1) constant [176 x i8] c"NVSHMEM (NCCL): address 0x%llx has no load/store mapping on PE %d. Rendezvous the tensor on a group of all ranks first; peers outside the NVLink domain are not supported yet.\0A\00", align 1
 @no_barrier_msg = private unnamed_addr addrspace(1) constant [125 x i8] c"NVSHMEM (NCCL): barrier_all needs a tensor rendezvoused on a group of all ranks first, with all ranks in one NVLink domain.\0A\00", align 1
+@bad_team_msg = private unnamed_addr addrspace(1) constant [93 x i8] c"NVSHMEM (NCCL): team %lld is not supported; Triton collectives take NVSHMEM_TEAM_WORLD (0).\0A\00", align 1
 
 @file = private unnamed_addr addrspace(1) constant [24 x i8] c"_nvshmem_nccl_triton.ll\00", align 1
 @func = private unnamed_addr addrspace(1) constant [8 x i8] c"nvshmem\00", align 1
@@ -66,6 +67,11 @@ abort:
 
 define i32 @torch_nvshmem_no_route(i64 %addr, i32 %pe) #0 {
   call void @report_and_abort(ptr addrspace(1) @no_route_msg, i64 %addr, i32 %pe)
+  unreachable
+}
+
+define i32 @torch_nvshmem_bad_team(i64 %team) #0 {
+  call void @report_and_abort(ptr addrspace(1) @bad_team_msg, i64 %team, i32 0)
   unreachable
 }
 

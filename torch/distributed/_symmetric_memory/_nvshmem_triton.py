@@ -99,6 +99,15 @@ class NvshmemLibFinder:
         raise RuntimeError(f"NVSHMEM device library not found. Searched: {paths}")
 
 
+def _on_nccl() -> bool:
+    """Whether the NVSHMEM backend is built on NCCL instead of libnvshmem."""
+    if not dist.is_available():
+        return False
+    from torch._C import _distributed_c10d
+
+    return getattr(_distributed_c10d, "_nvshmem_on_nccl", False)
+
+
 def enable_triton(lib_dir: str | None = None) -> dict[str, str]:
     raise NotImplementedError(
         "`enable_triton` is deprecated. "
@@ -226,9 +235,16 @@ def requires_nvshmem(  # type: ignore[no-untyped-def]
     if not isinstance(jit_func, JITFunction):
         raise TypeError(f"Expected a JITFunction, but got {type(jit_func)}")
 
-    # Find the NVSHMEM device library
-    lib_path = NvshmemLibFinder.find_device_library()
-    extern_libs = {"libnvshmem_device": lib_path}
+    if _on_nccl():
+        from torch.distributed._symmetric_memory._nvshmem_nccl_triton import (
+            nccl_extern_libs,
+        )
+
+        extern_libs = nccl_extern_libs()
+    else:
+        # Find the NVSHMEM device library
+        lib_path = NvshmemLibFinder.find_device_library()
+        extern_libs = {"libnvshmem_device": lib_path}
 
     # Register the JITFunction with the kernel registry as "to be initialized"
     NvshmemKernelRegistry.register(jit_func.fn.__name__)
@@ -1220,3 +1236,26 @@ if has_triton():
 
         if kernel not in triton_kernels:
             triton_kernels[kernel] = None
+
+
+# On NCCL, the device functions above are implemented over NCCL symmetric
+# memory windows instead of libnvshmem externs.
+if has_triton() and _on_nccl():
+    from torch.distributed._symmetric_memory._nvshmem_nccl_triton import (  # noqa: F401
+        alltoall,
+        barrier_all,
+        broadcast,
+        fence,
+        get,
+        get_nbi,
+        my_pe,
+        n_pes,
+        put,
+        putmem_signal_block,
+        quiet,
+        reduce,
+        signal_op,
+        signal_wait_until,
+        sync_all,
+        wait_until,
+    )
