@@ -1971,6 +1971,7 @@ $0: f32[] = torch._ops.aten.empty.memory_format([], device=device(type='cpu'), p
             with A() as mode2:
                 self.assertEqual(_get_current_dispatch_mode_stack(), [mode1, mode2])
 
+    @skipIfTorchDynamo("refcounts are perturbed by Dynamo resume frames")
     def test_failed_push_keeps_mode_refcount(self):
         def check(mode_key, error):
             mode = TorchDispatchMode()
