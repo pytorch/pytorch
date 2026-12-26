@@ -914,9 +914,7 @@ GQA_MQA_BLOCK_MASK_CASES = [
     not ensure_flash_available(), "Flash attention (CUTE) library is not available"
 )
 class TestFlexFlash(InductorTestCase):
-    # `FlashAttentionForwardSm120` does not have `apply_score_mod`.
     @xfailIfSM8X
-    @xfailIfSM120OrLater
     def test_vectorized_group_per_lane_gather(self):
         """Per-lane gather + lane-uniform load in one vec group (#188871).
 
@@ -936,7 +934,6 @@ class TestFlexFlash(InductorTestCase):
         flash_vs_triton(q, k, v, score_mod=score_mod)
 
     @xfailIfSM8X
-    @xfailIfSM120OrLater
     def test_vectorized_group_untraceable_index_op(self):
         """Nonlinear index ops (abs/clamp/min/max) must keep per-lane index
         semantics under vectorization — whether traced to sympy or treated as
@@ -963,7 +960,6 @@ class TestFlexFlash(InductorTestCase):
                 flash_vs_triton(q, k, v, score_mod=score_mod)
 
     @xfailIfSM8X
-    @xfailIfSM120OrLater
     def test_chained_kv_gather(self):
         """Document-style chained gather: the contiguous inner load promotes
         vectorization and the outer loaded-value index is opaque; it must stay
@@ -991,7 +987,6 @@ class TestFlexFlash(InductorTestCase):
         flash_vs_triton(q, k, v, score_mod=score_mod)
 
     @xfailIfSM8X
-    @xfailIfSM120OrLater
     def test_inline_asm_score_mod(self):
         """score_mod using the inline_asm_elementwise HOP lowers to a PTX call
         inside the generated CuteDSL score_mod."""
@@ -1034,7 +1029,6 @@ class TestFlexFlash(InductorTestCase):
         )
         torch.testing.assert_close(out_flash, out_triton, atol=2e-3, rtol=2e-3)
 
-    @xfailIfSM120OrLater
     def test_inline_asm_mask_mod(self):
         """mask_mod using the inline_asm_elementwise HOP: multi-line PTX
         predicate runs in block-mask construction and on partial blocks."""
@@ -1070,13 +1064,6 @@ class TestFlexFlash(InductorTestCase):
         lambda params: SM120OrLater
         and params["case"].name
         in {
-            "alibi_learned",
-            "batch_bias",
-            "batch_head_bias",
-            "dual_buffer_bias",
-            "head_scale",
-            "score_many_buffers",
-            "score_view_buffer",
             "backward_alibi_captured",
             "backward_batch_head_bias_captured",
             "backward_distance_decay",
@@ -1138,7 +1125,10 @@ class TestFlexFlash(InductorTestCase):
                 else None,
             )
 
-    @xfailIfSM120OrLater
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda params: SM120OrLater and params["case"].requires_grad,
+    )
     @decorateIf(
         unittest.expectedFailure,
         lambda params: (
@@ -1240,7 +1230,6 @@ class TestFlexFlash(InductorTestCase):
                 )
                 out.sum().backward()
 
-    @xfailIfSM120OrLater
     @dtypes(torch.bfloat16)
     def test_flash_deterministic_block_mask_without_write_order_raises(
         self, device, dtype
@@ -1277,7 +1266,6 @@ class TestFlexFlash(InductorTestCase):
             ):
                 out.sum().backward()
 
-    @xfailIfSM120OrLater
     @dtypes(torch.bfloat16)
     def test_flash_deterministic_block_mask_without_scheduler_order_raises(
         self, device, dtype
@@ -1465,12 +1453,8 @@ class TestFlexFlash(InductorTestCase):
             SM120OrLater
             and params["case"].name
             in {
-                "gqa_block_mask_causal",
-                "gqa_block_mask_causal_per_head",
                 "backward_gqa_block_mask_causal",
                 "backward_gqa_block_mask_causal_per_head",
-                "mqa_block_mask_causal",
-                "mqa_block_mask_causal_per_head",
                 "backward_mqa_block_mask_causal",
                 "backward_mqa_block_mask_causal_per_head",
             }
@@ -1518,7 +1502,6 @@ class TestFlexFlash(InductorTestCase):
         )
 
     @xfailIfSM8X
-    @xfailIfSM120OrLater
     @parametrize("case", ["offset", "stride"])
     def test_cutedsl_captured_alias_views_keep_distinct_layouts(self, device, case):
         make_tensor = functools.partial(
@@ -2088,7 +2071,6 @@ class TestFlexFlash(InductorTestCase):
         for actual, expected in zip(flash_grads, ref_grads):
             torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
 
-    @xfailIfSM120OrLater
     @dtypes(torch.float16, torch.bfloat16)
     def test_flash_attention_viewable_captured_buffer_no_copy(self, device, dtype):
         """A capture that is a view of a plain input buffer should be passed to
@@ -2577,7 +2559,6 @@ class TestFlexFlash(InductorTestCase):
                 kernel_options={"BACKEND": "FLASH"},
             )
 
-    # 'FlashAttentionForwardSm120' object has no attribute 'apply_score_mod'
     @xfailIfSM8X
     @xfailIfSM120OrLater
     @torch._inductor.config.patch(max_autotune=True)
@@ -2657,7 +2638,6 @@ class TestFlexFlashDynamicShapes(InductorTestCase):
         self._run_dynamic_test(seq_lens=[128, 256, 512], score_mod=score_mod)
 
     @xfailIfSM8X
-    @xfailIfSM120OrLater
     def test_dynamic_seq_len_captured_tensor_buffer(self):
         """Test dynamic sequence lengths with captured tensor buffer (ALiBi-style)."""
         num_heads = 4
@@ -2689,7 +2669,6 @@ class TestFlexFlashDynamicShapes(InductorTestCase):
             q, k, v = create_test_tensors(seq_len=seq_len, device="cuda")
             flash_vs_triton(q, k, v, score_mod=score_mod, dynamic=True)
 
-    @xfailIfSM120OrLater
     def test_dynamic_seq_len_with_block_mask(self):
         """Test dynamic sequence lengths with block mask."""
 
@@ -2715,7 +2694,6 @@ class TestFlexFlashDynamicShapes(InductorTestCase):
         """Test backward with dynamic sequence lengths."""
         self._run_dynamic_test(seq_lens=[128, 256, 512], requires_grad=True)
 
-    # 'FlashAttentionForwardSm120' object has no attribute 'apply_score_mod'
     @xfailIfSM8X
     @xfailIfSM120OrLater
     def test_dynamic_backward_with_score_mod(self):
@@ -2843,7 +2821,6 @@ class TestFlexFlashDynamicShapes(InductorTestCase):
     # SM8x FLASH requires 64-token KV blocks instead of the default 128.
     @xfailIfSM8X
     @requires_flash_aux_scalars
-    @xfailIfSM120OrLater
     def test_dynamic_mask_from_input_lengths_single_graph(self):
         """Dynamic mask creation driven by input lengths should stay single-graph."""
         counter = CompileCounterWithBackend("inductor")
@@ -2895,7 +2872,6 @@ class TestFlexFlashDynamicShapes(InductorTestCase):
     # SM8x FLASH requires 64-token KV blocks instead of the default 128.
     @xfailIfSM8X
     @requires_flash_aux_scalars
-    @xfailIfSM120OrLater
     def test_dynamic_free_symbol_mask_single_graph(self):
         """Free-symbol dense mask under dynamic=True should not recompile."""
         counter = CompileCounterWithBackend("inductor")
@@ -2934,7 +2910,6 @@ class TestFlexFlashDynamicShapes(InductorTestCase):
             lambda msg: f"{msg}\nExpected 1 graph, got {counter.frame_count}",
         )
 
-    @xfailIfSM120OrLater
     def test_dynamic_max_autotune_with_block_mask(self):
         """Dynamic=True with max-autotune should succeed for FLASH backend."""
         q, k, v = create_test_tensors(
@@ -3062,7 +3037,6 @@ class TestFlexFlashDynamicShapes(InductorTestCase):
         self.assertIn("aux_scalars[1]", src)
 
     @xfailIfSM8X
-    @xfailIfSM120OrLater
     @requires_flash_aux_scalars
     def test_dynamic_multiple_scalar_closures_with_max_autotune(self):
         fn = self._dynamic_multiple_scalar_closures_fn()
@@ -3291,9 +3265,7 @@ class TestHierarchicalIndex(InductorTestCase):
             indexer([b])
         self.assertIn("Rank mismatch", str(ctx.exception))
 
-    # 'FlashAttentionForwardSm120' object has no attribute 'apply_score_mod'
     @xfailIfSM8X
-    @xfailIfSM120OrLater
     @unittest.skipIf(not torch.cuda.is_available(), "CUDA not available")
     @unittest.skipIf(
         not ensure_flash_available(), "Flash attention (CUTE) library not available"
@@ -3337,9 +3309,7 @@ class TestHierarchicalIndex(InductorTestCase):
             lambda msg: f"{msg}\nExpected '{expected_pattern}' in generated code.\nExcerpt:\n{code_str[:2000]}",
         )
 
-    # 'FlashAttentionForwardSm120' object has no attribute 'apply_score_mod'
     @xfailIfSM8X
-    @xfailIfSM120OrLater
     @unittest.skipIf(not torch.cuda.is_available(), "CUDA not available")
     @unittest.skipIf(
         not ensure_flash_available(), "Flash attention (CUTE) library not available"
