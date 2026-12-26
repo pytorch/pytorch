@@ -3452,16 +3452,15 @@ class SubgraphLowering(GraphLowering):
         # both inherit the caller's pool for allocation and optimization.
         # Other pool annotations still select their own pools.
         #
-        # Dynamo's nested_compile_region tracing records the capture pool in
-        # GraphModule.meta["captured_mempool"] as (mempool, mempool_device).
-        # An explicit None means capture had no pool: retracing clears the
-        # caller's annotation for newly created nodes. AOT preserves the key
-        # through retracing and partitioning. The invoke_subgraph node mirrors
-        # it so Inductor can restore it after FX module reconstruction.
+        # Dynamo traces nested_compile_region without the caller's pool so
+        # even an explicit use_mem_pool of that same pool stays distinguishable
+        # from inherited allocations. GraphModule.meta["captured_mempool"] = None
+        # tells AOT to clear the caller's pool when retracing the body. The key
+        # survives partitioning and is mirrored on invoke_subgraph nodes in case
+        # FX rebuilds the module.
         #
-        # A missing key means there is no capture record, as with other HOPs
-        # and bodies extracted by graph deduplication. Lowering uses the output
-        # node's annotation and then the parent's call-site annotation.
+        # For other HOPs without a capture record, use the output node's
+        # annotation and then the parent's call-site annotation.
         meta = cast(torch.fx.GraphModule, self.module).meta
         caller = parent.current_node
         if "captured_mempool" in meta:

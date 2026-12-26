@@ -629,9 +629,7 @@ class FunctionalCallableWithEpilogue:
             FunctionalTensorMode,
         )
 
-        body = self.orig_callable
-        if isinstance(body, torch.fx.GraphModule) and "captured_mempool" in body.meta:
-            body = _maybe_run_with_interpreter(body)
+        body = _maybe_run_with_interpreter(self.orig_callable)
         functionalized = dispatch_functionalize(
             body,
             FunctionalTensorMode(),

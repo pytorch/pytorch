@@ -386,13 +386,16 @@ def _replace_custom_annotations(annotations: dict[str, Any]) -> Iterator[None]:
     old_custom = current_meta.get("custom")
     try:
         # Rebind instead of mutating the dict shared with preserve_node_meta.
-        current_meta["custom"] = annotations
+        if annotations:
+            current_meta["custom"] = annotations
+        else:
+            current_meta.pop("custom", None)
         yield
     finally:
         if has_custom:
             current_meta["custom"] = old_custom
         else:
-            del current_meta["custom"]
+            current_meta.pop("custom", None)
 
 
 _MEMPOOL_ANNOTATION_KEYS = ("mempool", "mempool_device")

@@ -137,6 +137,49 @@ class TestInvokeSubgraph(TestCase):
         num_hops = len([n for n in joint.graph.nodes if n.target is hop])
         self.assertEqual(num_hops, 2)
 
+    def test_mempool_annotations_in_reused_region(self):
+        from torch._higher_order_ops.passes.inline_invoke_subgraph import (
+            inline_invoke_subgraph,
+        )
+        from torch.fx.traceback import annotate
+
+        pool = {"mempool": 1, "mempool_device": 0}
+
+        @nested_compile_region
+        def region(x):
+            y = x.sin()
+            with annotate(pool):
+                return y.cos()
+
+        def fn(x):
+            with annotate(pool):
+                a = region(x)
+            return a, region(x + 1)
+
+        backend = EagerAndRecordGraphs()
+        torch.compile(fn, backend=backend, fullgraph=True)(torch.randn(4))
+        (gm,) = backend.graphs
+        first, second = gm.graph.find_nodes(
+            op="call_function", target=torch.ops.higher_order.invoke_subgraph
+        )
+        self.assertEqual(first.args[1], second.args[1])
+        self.assertEqual(first.meta["custom"], pool)
+        self.assertNotIn("custom", second.meta)
+        body = gm.get_submodule(first.args[0].target)
+        (sin,) = body.graph.find_nodes(op="call_method", target="sin")
+        (cos,) = body.graph.find_nodes(op="call_method", target="cos")
+        self.assertNotIn("custom", sin.meta)
+        self.assertEqual(cos.meta["custom"], pool)
+
+        # Without a call to enter the pool, only the inherited allocation
+        # should change with the call site.
+        inline_invoke_subgraph(gm)
+        left, right = gm.graph.find_nodes(op="call_method", target="sin")
+        self.assertEqual(left.meta["custom"], pool)
+        self.assertNotIn("custom", right.meta)
+        for node in gm.graph.find_nodes(op="call_method", target="cos"):
+            self.assertEqual(node.meta["custom"], pool)
+
     def test_captured_mempool_survives_wrapping_and_module_rebuild(self):
         from torch._higher_order_ops.utils import SubgraphCallableWrapper
         from torch._inductor.compile_fx import _propagate_invoke_subgraph_metadata
