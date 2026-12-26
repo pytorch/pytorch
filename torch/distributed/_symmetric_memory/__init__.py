@@ -645,6 +645,18 @@ def _is_mx_compatible_scaling(
     return True
 
 
+def _is_flydsl_scaling(
+    scaling_type_a: int, swizzle_type_a: int, scaling_type_b: int, swizzle_type_b: int
+) -> bool:
+    """Both tensor-wise or both row-wise, unswizzled: the FP8 recipes FlyDSL AsyncTP takes."""
+    swizzles = (SwizzleType(swizzle_type_a), SwizzleType(swizzle_type_b))
+    return (
+        scaling_type_a == scaling_type_b
+        and ScalingType(scaling_type_a) in (ScalingType.TensorWise, ScalingType.RowWise)
+        and swizzles == (SwizzleType.NO_SWIZZLE,) * 2
+    )
+
+
 def _check_mxfp8_operand(
     A: torch.Tensor, scale: torch.Tensor, dim: int, num_chunks: int
 ) -> None:
@@ -1074,6 +1086,14 @@ def _fused_all_gather_matmul(
             A_shard, Bs, gather_dim, group_name, return_A=return_A
         )
 
+    if _should_use_flydsl_all_gather_matmul(A_shard, Bs, gather_dim, group_name):
+        from torch.distributed._symmetric_memory import _fused_flydsl
+
+        with torch.profiler.record_function("fused_all_gather_matmul"):
+            return _fused_flydsl.all_gather_matmul(
+                A_shard, Bs, gather_dim, group_name, return_A=return_A
+            )
+
     if _should_use_fused_all_gather_matmul_native(A_shard, Bs, gather_dim, group_name):
         group = c10d._resolve_process_group(group_name)
         leading_dims = list(A_shard.shape[:-1])
@@ -1101,6 +1121,43 @@ def _fused_all_gather_matmul(
             group_name,
             return_A,
         )
+
+
+def _flydsl_async_tp_enabled() -> bool:
+    # Opt-in FlyDSL kernels for the fused AsyncTP ops on ROCm gfx950 (_fused_flydsl.py), read on every call. Set it
+    # alike on every rank of a group: the kernels rendezvous, so all ranks must take the same branch.
+    return (
+        "TORCH_SYMM_MEM_ENABLE_FLYDSL_ASYNC_TP" in os.environ
+        and torch.version.hip is not None
+        and os.getenv("TORCH_DISABLE_NATIVE_JIT", "0") != "1"
+    )
+
+
+def _should_use_flydsl_all_gather_matmul(
+    A_shard: torch.Tensor,
+    Bs: list[torch.Tensor],
+    gather_dim: int,
+    group_name: c10d.GroupName,
+) -> bool:
+    if not _flydsl_async_tp_enabled():
+        return False
+    from torch.distributed._symmetric_memory import _fused_flydsl
+
+    return _fused_flydsl.ag_supported(A_shard, Bs, gather_dim, group_name)
+
+
+def _should_use_flydsl_matmul_reduce_scatter(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    reduce_op: str,
+    scatter_dim: int,
+    group_name: c10d.GroupName,
+) -> bool:
+    if not _flydsl_async_tp_enabled():
+        return False
+    from torch.distributed._symmetric_memory import _fused_flydsl
+
+    return _fused_flydsl.rs_supported(A, B, reduce_op, scatter_dim, group_name)
 
 
 # Each 256-row M tile of the ROCm _async_input_mm waits on one chunk's signal,
@@ -1474,6 +1531,38 @@ def _fused_all_gather_scaled_matmul(
         )
 
     with torch.profiler.record_function("fused_all_gather_scaled_matmul"):
+        if (
+            _flydsl_async_tp_enabled()
+            and gather_dim == 0
+            and len(Bs) == len(B_scales) == 1
+            and biases[0] is None
+            and _is_flydsl_scaling(
+                scaling_type_a, swizzle_type_a, scaling_type_b, swizzle_type_b
+            )
+            and out_dtypes[0] == torch.bfloat16
+            and not use_fast_accum[0]
+        ):
+            from torch.distributed._symmetric_memory import _fused_flydsl as fly
+
+            if fly.scaled_supported(
+                A_shard,
+                Bs[0],
+                A_scale,
+                B_scales[0],
+                group_name,
+                rowwise=ScalingType(scaling_type_a) == ScalingType.RowWise,
+                ag=True,
+            ):
+                gathered, out = fly._ag_2d(
+                    fly._aligned(A_shard),
+                    fly._aligned(Bs[0]),
+                    A_shard.size(1),
+                    Bs[0].size(1),
+                    True,
+                    c10d._resolve_process_group(group_name),
+                    fly._scales(A_shard, Bs[0], A_scale, B_scales[0]),
+                )
+                return gathered, [out]
         A, res = _fused_all_gather_matmul_impl(
             _scaled_mm_v2_out,
             A_shard,
@@ -1556,6 +1645,15 @@ def _fused_matmul_reduce_scatter(
         )
 
     with torch.profiler.record_function("fused_matmul_reduce_scatter"):
+        if _should_use_flydsl_matmul_reduce_scatter(
+            A, B, reduce_op, scatter_dim, group_name
+        ):
+            from torch.distributed._symmetric_memory import _fused_flydsl
+
+            return _fused_flydsl.matmul_reduce_scatter(
+                A, B, reduce_op, scatter_dim, group_name
+            )
+
         return _fused_matmul_reduce_scatter_impl(
             mm_out_op=torch.ops.aten.mm.out,
             A=A,
@@ -1712,6 +1810,39 @@ def _fused_scaled_matmul_reduce_scatter(
             use_fast_accum,
         )
     with torch.profiler.record_function("fused_scaled_matmul_reduce_scatter"):
+        if (
+            _flydsl_async_tp_enabled()
+            and reduce_op == "sum"
+            and orig_scatter_dim == scatter_dim_after_maybe_reshape == 0
+            and bias is None
+            and _is_flydsl_scaling(
+                scaling_type_a, swizzle_type_a, scaling_type_b, swizzle_type_b
+            )
+            and out_dtype == torch.bfloat16
+            and not use_fast_accum
+            and A.dim() == B.dim() == 2
+            and output_shape == [A.size(0), B.size(1)]
+        ):
+            from torch.distributed._symmetric_memory import _fused_flydsl as fly
+
+            if fly.scaled_supported(
+                A,
+                B,
+                A_scale,
+                B_scale,
+                group_name,
+                rowwise=ScalingType(scaling_type_a) == ScalingType.RowWise,
+                ag=False,
+            ):
+                return fly._rs_2d(
+                    fly._aligned(A),
+                    fly._aligned(B),
+                    A.size(1),
+                    B.size(1),
+                    True,
+                    c10d._resolve_process_group(group_name),
+                    fly._scales(A, B, A_scale, B_scale),
+                )
         return _fused_scaled_matmul_reduce_scatter_impl(
             mm_out_op=_scaled_mm_v2_out,
             A=A,

@@ -55,6 +55,54 @@ autograd contract. For training graphs, prefer expressing the unfused
 collective and computation with higher-level PyTorch APIs and allowing the
 compiler to select a Symmetric Memory fusion when applicable.
 
+### Optional FlyDSL AsyncTP on ROCm
+
+On a single gfx950 node, set `TORCH_SYMM_MEM_ENABLE_FLYDSL_ASYNC_TP=1`
+on every rank to opt in. Unset the variable to disable it. The kernels
+require compatible FlyDSL and Triton installations and a symmetric-memory
+group with peer access. Other calls use the normal operator implementations.
+
+In addition to BF16, the two scaled fused operators support TP4/TP8
+with contiguous 2D E4M3FN activations, one column-major E4M3FN weight,
+contiguous FP32 scales, and explicit BF16 output. Both scales must be
+tensor-wise scalars or both row-wise (`[rows, 1]` for activations,
+`[1, columns]` for weights), without swizzling; MXFP8 calls use the stock
+implementation. For all-gather, use the same activation scalar
+on every rank for compatibility with the stock path, or shard row scales
+like the activation. Use dimension zero, no bias, and no fast
+accumulation. For all-gather, the output width `N` **per rank** must be a
+multiple of 256. For contraction dimension `K`, the FlyDSL width limits are
+`min(24576, 8*K)` for row-wise scales and `min(16384, 6*K)` for tensor-wise
+scales.
+
+Reduce-scatter requires sum without reshaping and scales
+each local product before reduction. Only complete supported tile shapes
+are eligible. The kernels use MXFP8 matrix instructions with unit exponents
+and apply the FP32 row and column scales after accumulation. This does not
+change the input scale format or add backward support.
+
+Explicit scaled fused calls can use FlyDSL in eager mode and under
+`torch.compile`. With Inductor's `_micro_pipeline_tp` enabled, functional
+collectives and scaled matmuls can also lower to these operators. If the
+graph gathers activation scales separately, the fused all-gather receives
+replicated row scales and uses the stock implementation. The reduce-scatter
+can still use FlyDSL. A fused operator in generated code alone does not
+identify the backend.
+
+On the first eligible scaled call per process group and device, ranks
+check the symmetric-memory backend and FlyDSL availability before allocating
+communication buffers. A mismatch raises rather than letting ranks enter
+different collectives. If FlyDSL is unavailable everywhere, the stock
+implementation runs. Keep the backend, device assignment and dependencies
+fixed for the group's lifetime. Misaligned operands and scales are copied
+locally; their addresses do not affect dispatch. With rocSHMEM use WORLD
+only: its symmetric allocations involve all ranks.
+
+Use the same layouts, shapes, environment and call order on all ranks. Warm
+each shape and dtype eagerly before graph capture. Keep calls on one stream
+during capture and serialize replay with other replays and eager calls on
+the same state. A failed rendezvous or kernel is not retried on another path.
+
 (symmetric-memory-stream-ordering)=
 ### Stream ordering
 
