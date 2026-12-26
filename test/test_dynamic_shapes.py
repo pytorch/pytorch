@@ -8906,5 +8906,31 @@ instantiate_device_type_tests(
 )
 
 
+class TestInductorDynamicShapesLowering(TestCase):
+    def test_truediv_concrete_ints_in_batch_norm_backward(self):
+        def f(x, cw, w, b):
+            y = torch.nn.functional.conv_transpose3d(
+                x, cw, stride=1, padding=(0, 1, 0)
+            ).reshape(2, 1, -1, 2)
+            return torch.nn.functional.batch_norm(y, None, None, w, b, training=True)
+
+        x = torch.randn(1, 1, 1, 2, 1, requires_grad=True)
+        cw = torch.randn(1, 2, 1, 4, 2, requires_grad=True)
+        w = torch.randn(1, requires_grad=True)
+        b = torch.randn(1, requires_grad=True)
+
+        out_e = f(x, cw, w, b)
+        out_e.sum().backward()
+
+        x2, cw2, w2, b2 = [
+            t.detach().clone().requires_grad_(True) for t in (x, cw, w, b)
+        ]
+        out_c = torch.compile(f, dynamic=True)(x2, cw2, w2, b2)
+        out_c.sum().backward()
+
+        self.assertEqual(out_c, out_e)
+        self.assertEqual(x2.grad, x.grad)
+
+
 if __name__ == "__main__":
     run_tests()

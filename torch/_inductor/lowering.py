@@ -9765,9 +9765,19 @@ def sym_numel(a):
     return a.get_numel()
 
 
+def _wrap_magic_method(op):
+    def fn(*args, **kwargs):
+        out = op(*args, **kwargs)
+        if isinstance(out, float):
+            return sympy.Float(out)
+        return out
+
+    return fn
+
+
 for method in magic_methods:
     op = method_to_operator(method)
-    register_lowering(op, symint_args=True)(op)
+    register_lowering(op, symint_args=True)(_wrap_magic_method(op))
 
 register_lowering(torch.sym_sum, symint_args=True)(torch.sym_sum)
 
