@@ -171,9 +171,8 @@ def token_counts(usage: dict, model_usage: object) -> dict:
     """Token columns, summed over every model entry in `modelUsage`.
 
     The result's `usage` covers only the top-level session; sub-agent tokens
-    appear only in `modelUsage`. Checked on Claude Code 2.1.280: with one
-    sub-agent, `usage` had 156 output tokens and `modelUsage` 2730, matching
-    `total_cost_usd`; without sub-agents the two agree, so rows stay comparable.
+    appear only in `modelUsage`. Without sub-agents the two agree, so rows
+    stay comparable.
     `usage` is the fallback when `modelUsage` carries no token fields.
     """
     entries = (
