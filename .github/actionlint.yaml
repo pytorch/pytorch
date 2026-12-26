@@ -20,6 +20,7 @@ self-hosted-runner:
     # Windows ARM64 runners
     - windows-11-arm64
     - windows-11-arm64-preview
+    - windows-11-arm-32core
     # Organization-wide AMD-hosted runners
     # MI2xx (gfx90a) runners
     - linux.rocm.gpu
