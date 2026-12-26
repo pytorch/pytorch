@@ -93,7 +93,12 @@ from ._aot_autograd.utils import (
     get_device_rng_state,
     supports_graphsafe_rng,
 )
-from .compile_utils import fx_graph_cse, get_aten_target, raise_getitems
+from .compile_utils import (
+    _get_collective_wait_ops,
+    fx_graph_cse,
+    get_aten_target,
+    raise_getitems,
+)
 
 
 if TYPE_CHECKING:
@@ -1411,7 +1416,7 @@ def _extract_fwd_bwd_modules(
         ignore_must_be_in_fw_bw=ignore_must_be_in_fw_bw,
     )
 
-    distributed_enabled = torch.distributed.is_available()
+    wait_ops = _get_collective_wait_ops()
 
     for node in bwd_graph.find_nodes(op="placeholder"):
         # This is to filter out saved values that don't actually end up being used by the backwards pass
@@ -1423,15 +1428,7 @@ def _extract_fwd_bwd_modules(
         # but this dead activation is actually a collective,
         # then the collective will generally by followed by a wait_tensor() call.
         # we need to peek one node further to see if this wait_tensor is dead as well.
-        elif distributed_enabled and all(
-            n.target
-            in (
-                torch.ops._c10d_functional.wait_tensor.default,
-                torch.ops._c10d_functional.wait_tensors.default,
-            )
-            and len(n.users) == 0
-            for n in node.users
-        ):
+        elif all(n.target in wait_ops and not n.users for n in node.users):
             _remove_by_name(saved_values, node.name)
             _remove_by_name(saved_sym_nodes, node.name)
             _remove_by_name(saved_opaque_nodes, node.name)
@@ -1702,7 +1699,7 @@ def default_partition(
     saved_sym_nodes = []
     saved_opaque_nodes = []
 
-    distributed_enabled = torch.distributed.is_available()
+    wait_ops = _get_collective_wait_ops()
 
     def is_tensor(node: fx.Node) -> bool:
         return "tensor_meta" in node.meta or is_fake_tensor(node.meta.get("val"))
@@ -1719,14 +1716,7 @@ def default_partition(
                 "placeholder",
                 "output",
             )
-            and (
-                not distributed_enabled
-                or node.target
-                not in (
-                    torch.ops._c10d_functional.wait_tensor.default,
-                    torch.ops._c10d_functional.wait_tensors.default,
-                )
-            )
+            and node.target not in wait_ops
         )
 
     for node in joint_module.graph.nodes:
