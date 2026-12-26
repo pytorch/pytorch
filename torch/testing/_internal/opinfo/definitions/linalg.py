@@ -1033,6 +1033,23 @@ def sample_inputs_linalg_eigh(op_info, device, dtype, requires_grad=False, **kwa
         sample.output_process_fn_grad = out_fn
         yield sample
 
+    if torch.device(device).type == "mps":
+        make_arg = partial(
+            make_fullrank_matrices_with_distinct_singular_values,
+            dtype=dtype,
+            device=device,
+            requires_grad=requires_grad,
+        )
+        # Sizes past the threadgroup memory cutoff: Q (complex64 eigh at 45,
+        # float32 eigh at 64) then also A (complex64 eigh at 64, everything at
+        # 97) move to device memory. The latter falls back to CPU unless
+        # batched, and the batched (8, 129, 129) runs the blocked kernels
+        cases = [*product([(), (16,)], [45, 64, 97]), ((8,), 129)]
+        for (batch, n), uplo in product(cases, ["L", "U"]):
+            sample = SampleInput(make_arg(*batch, n, n), kwargs={"UPLO": uplo})
+            sample.output_process_fn_grad = out_fn
+            yield sample
+
 
 def sample_inputs_linalg_pinv(op_info, device, dtype, requires_grad=False, **kwargs):
     """

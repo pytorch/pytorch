@@ -116,6 +116,20 @@ struct EighParams {
   bool upper; // UPLO: true read upper triangle, false read lower
 };
 
+struct EighBlockParams {
+  uint32_t n;
+  uint32_t ld; // padded size, nb * kEighBlock
+  uint32_t nb; // number of blocks, even
+  uint32_t round;
+  float tol;
+  bool compute_v;
+  bool upper;
+};
+
+// Block size of the blocked Jacobi kernels; each block pair is a
+// 2 * kEighBlock square solved by one threadgroup
+C10_METAL_CONSTEXPR uint32_t kEighBlock = 16;
+
 // Largest n that fits eigh_jacobi's static threadgroup arrays
 C10_METAL_CONSTEXPR uint32_t kEighMaxStagedN = 96;
 
