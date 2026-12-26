@@ -46,7 +46,7 @@ class LazyCache:
 
         tx = InstructionTranslator.current_tx()
 
-        if isinstance(self.value, LazySymNodeFormatString):
+        if issubclass(type(self.value), LazySymNodeFormatString):
             self.vt = builder.SourcelessBuilder.create(tx, self.value)
         else:
             # Pass allow_lazy_constant=False to prevent VariableBuilder from
