@@ -17,6 +17,7 @@ from typing import (
     Any,
     cast,
     Literal,
+    LiteralString,
     NamedTuple,
     Never,
     NotRequired,
@@ -2331,7 +2332,7 @@ def _validate_no_nested_tensors(query: Tensor, key: Tensor, value: Tensor) -> No
         )
 
 
-def _check_batch(cond: bool | torch.SymBool, msg: str) -> None:
+def _check_batch(cond: bool | torch.SymBool, msg: LiteralString) -> None:
     # Skip a provably true check, so backed and static calls trace no assert.
     if not statically_known_true(cond):
         torch._check_value(cond, msg)
