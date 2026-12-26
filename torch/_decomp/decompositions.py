@@ -5663,46 +5663,73 @@ def upsample_bicubic2d_vec(
     return upsample_bicubic2d_default(a, output_size, align_corners, scale_h, scale_w)
 
 
-@register_decomposition(aten.reflection_pad1d)
-@register_decomposition(aten.reflection_pad2d)
-@register_decomposition(aten.reflection_pad3d)
-@pw_cast_for_opmath
-@out_wrapper()
-def _reflection_pad(a: Tensor, padding: tuple[int, ...]) -> Tensor:
+def _reflection_idx(a: Tensor) -> Callable[[int, int, int], Tensor]:
     def idx(left, middle, right):
         dim_idx = torch.arange(-left, middle + right, device=a.device)
         return middle - 1 - (middle - 1 - dim_idx.abs()).abs()
 
-    return _reflection_or_replication_pad(
-        a,
-        padding,
-        idx,
-    )
+    return idx
 
 
-@register_decomposition(aten.replication_pad1d)
-@register_decomposition(aten.replication_pad2d)
-@register_decomposition(aten.replication_pad3d)
-@pw_cast_for_opmath
-@out_wrapper()
-def _replication_pad(a: Tensor, padding: tuple[int, ...]) -> Tensor:
+def _replication_idx(a: Tensor) -> Callable[[int, int, int], Tensor]:
     def idx(left, middle, right):
         dim_idx = torch.arange(-left, middle + right, device=a.device)
         return torch.clamp(dim_idx, 0, middle - 1)
 
-    return _reflection_or_replication_pad(
-        a,
-        padding,
-        idx,
-    )
+    return idx
+
+
+@pw_cast_for_opmath
+@out_wrapper()
+def _reflection_pad(a: Tensor, padding: tuple[int, ...]) -> Tensor:
+    return _reflection_or_replication_pad(a, padding, _reflection_idx(a))
+
+
+@pw_cast_for_opmath
+@out_wrapper()
+def _replication_pad(a: Tensor, padding: tuple[int, ...]) -> Tensor:
+    return _reflection_or_replication_pad(a, padding, _replication_idx(a))
+
+
+def _register_pad_decomposition(
+    op: torch._ops.OpOverloadPacket,
+    make_idx_fn: Callable[[Tensor], Callable[[int, int, int], Tensor]],
+    dim: int,
+) -> None:
+    # Each op pads a fixed number of dims, so check the padding size against
+    # it instead of inferring the dims from len(padding).
+    @register_decomposition(op)
+    @pw_cast_for_opmath
+    @out_wrapper()
+    def pad(a: Tensor, padding: tuple[int, ...]) -> Tensor:
+        return _reflection_or_replication_pad(a, padding, make_idx_fn(a), dim)
+
+
+for _dim, (_reflection_op, _replication_op) in enumerate(
+    (
+        (aten.reflection_pad1d, aten.replication_pad1d),
+        (aten.reflection_pad2d, aten.replication_pad2d),
+        (aten.reflection_pad3d, aten.replication_pad3d),
+    ),
+    start=1,
+):
+    _register_pad_decomposition(_reflection_op, _reflection_idx, _dim)
+    _register_pad_decomposition(_replication_op, _replication_idx, _dim)
+del _dim, _reflection_op, _replication_op
 
 
 def _reflection_or_replication_pad(
     a: Tensor,
     padding: tuple[int, ...],
     idx_fn: Callable[[int, int, int], Tensor],
+    dim: int | None = None,
 ) -> Tensor:
-    dim = len(padding) // 2
+    if dim is None:
+        dim = len(padding) // 2
+    torch._check(
+        len(padding) == 2 * dim,
+        lambda: f"padding size is expected to be {2 * dim}, but got: {len(padding)}",
+    )
     torch._check(
         a.dim() in (dim + 1, dim + 2),
         lambda: f"reflection_pad{dim}d requires {dim + 1}D or {dim + 2}D input",
