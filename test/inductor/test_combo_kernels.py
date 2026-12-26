@@ -899,8 +899,20 @@ class ComboKernelTests(TestCase):
 
     @requires_gpu_and_triton
     @unittest.skipIf(torch._inductor.config.cpp_wrapper, "needs mix order reduction")
-    @torch._inductor.config.patch("triton.mix_order_reduction", True)
+    @torch._inductor.config.patch(
+        {
+            "triton.mix_order_reduction": True,
+            "triton.mix_order_reduction_finalize_pass": True,
+        }
+    )
     def test_fuse_mix_order_reductions_combo_kernels(self):
+        # Inductor splits the column sum of 1024 outputs only on GPUs with more
+        # than 16 SMs, and the pass finalizes only split column sums.
+        from torch._inductor.runtime.hints import DeviceProperties
+
+        props = DeviceProperties.create(torch.device(GPU_TYPE))
+        finalized = int(props.multi_processor_count > 16)
+
         def fn(x, y, z):
             # FusedMixOrderReductions produces row_sum (buf0)
             row_sum = x.sum(dim=1)
@@ -922,12 +934,17 @@ class ComboKernelTests(TestCase):
         ]
         out_eager = fn(*inps)
         fn_c = torch.compile(fn)
+        counters.clear()
         out_compiled, code = run_and_get_code(fn_c, *inps)
         self.assertEqual(out_eager, out_compiled)
         # [row_sum, col_sum] will became 1 kernel MixOrderReductionGrid
+        # [col_sum] if split, a second-stage kernel finalizes its partial sums
         # [row_sum_reduced] will become a separate kernel due to the consumer
         # [y_sum, z_sum] will become a combo kernel
-        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 3)
+        self.assertEqual(counters["inductor"]["mix_order_sched_finalize"], finalized)
+        self.assertEqual(
+            torch._inductor.metrics.generated_kernel_count, 3 + finalized
+        )
 
     @requires_gpu_and_triton
     def test_combo_kernel_scalar_store_broadcast(self):

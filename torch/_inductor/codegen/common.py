@@ -583,6 +583,12 @@ class BackendFeature(Enum):
     # The backend's scheduling implements codegen_mix_order_reduction and may
     # decline a pair in can_fuse_mix_order. Read on CUDA and XPU only.
     MIX_ORDER_REDUCTION = auto()
+    # With MIX_ORDER_REDUCTION: Scheduler.finalize_mix_order_reductions may give a
+    # FusedMixOrderReductions a mix_order_split_size. Codegen must then use that
+    # split size and store the partial sums of program s at row s of each float32
+    # [nsplit, rnumel] first-stage buffer (see Note [Mix-order partials buffers] in
+    # scheduler.py). Without this feature, the pass keeps the ATen finalize.
+    MIX_ORDER_REDUCTION_PARTIALS = auto()
     # The backend emits online_softmax_reduce, which prepare_softmax_online
     # lowers to, scalar and split into (max, sum) partials. Read on CUDA and XPU.
     ONLINE_SOFTMAX = auto()
