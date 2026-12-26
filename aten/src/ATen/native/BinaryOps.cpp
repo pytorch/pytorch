@@ -1413,7 +1413,8 @@ static Tensor& comparison_op_out(Tensor& result, const Tensor& self, const Tenso
 
 template <typename OutImpl>
 static Tensor comparison_op(const Tensor& self, const Tensor& other, OutImpl& out_impl) {
-  Tensor result = at::empty({0}, self.options().dtype(kBool));
+  // Allocate on the non-cpu operand's device so a 0-dim cpu `self` works like a 0-dim cpu `other`.
+  Tensor result = at::empty({0}, self.options().dtype(kBool).device(correct_out_device(self, other)));
   return out_impl(result, self, other);
 }
 
