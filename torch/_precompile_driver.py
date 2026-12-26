@@ -714,8 +714,10 @@ def _build_multigraph_forward():
             if frame["bypassed"]:
                 cause = (
                     "was BYPASSED during capture (its guards could not be "
-                    "serialized, or a backend artifact was missing when the "
-                    "package was saved)"
+                    "serialized, a backend artifact was missing when the "
+                    "package was saved, or it used a construct a package "
+                    "cannot carry such as an assume_constant_result tensor "
+                    "constant)"
                 )
                 advice = " Dynamo logged why; fix that and recapture."
             else:
