@@ -5570,6 +5570,9 @@ known_graph_breaks_tests = {
     "test_checkpointing_without_reentrant_with_context_fn",  # unpack hook in skip files
     "test_save_on_cpu_and_checkpoint",  # unpack hook in skip files
     "test_saved_tensor_hooks_custom_error_propagation",  # CustomError
+    "test_get_saved_tensors_does_not_unpack",  # AssertionError in unpack hook
+    "test_get_saved_tensors_checkpoint_use_reentrant_False",  # unpack hook in skip files
+    "test_get_saved_tensors_checkpoint_use_reentrant_True",  # reentrant .backward
     "test_access_saved_tensor_twice_without_recomputation_works",  # unpack hook in skip files
     "test_saved_tensor_hooks_extra_enter_during_bw_no_leak",  # ctx in skip files
     "test_saved_tensor_hooks_extra_exit_during_bw_no_crash",  # ctx in skip files
