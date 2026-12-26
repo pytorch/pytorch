@@ -2036,6 +2036,18 @@ class TestCorrCoef(TestCase):
             # bias has no or negligible effect on the function
             assert_almost_equal(corrcoef(self.A, bias=1), self.res1)
 
+    def test_rowvar_false(self):
+        x = np.array(
+            [
+                [1.0, 2.0, 4.0],
+                [5.0, 3.0, 1.0],
+                [2.0, 7.0, 0.0],
+                [6.0, 8.0, 1.0],
+            ]
+        )
+        assert_allclose(corrcoef(x, rowvar=False), corrcoef(x.T))
+        assert_allclose(corrcoef(x[:, :1], rowvar=False), corrcoef(x[:, 0]))
+
     def test_complex(self):
         x = np.array([[1, 2, 3], [1j, 2j, 3j]])
         res = corrcoef(x)
@@ -2125,6 +2137,26 @@ class TestCov(TestCase):
         assert_allclose(cov(self.x3), cov(self.x3, rowvar=False))
         y = np.array([0.0780, 0.3107, 0.2111, 0.0334, 0.8501])
         assert_allclose(cov(self.x3, y), cov(self.x3, y, rowvar=False))
+
+    def test_2D_rowvar(self):
+        x = np.array(
+            [
+                [1.0, 2.0, 4.0],
+                [5.0, 3.0, 1.0],
+                [2.0, 7.0, 0.0],
+                [6.0, 8.0, 1.0],
+            ]
+        )
+        assert_allclose(cov(x, rowvar=False), cov(x.T))
+        assert_allclose(cov(x[:, :1], rowvar=False), cov(x[:, 0]))
+        weights = np.array([1.0, 2.0, 3.0, 4.0])
+        assert_allclose(
+            cov(x, rowvar=False, aweights=weights), cov(x.T, aweights=weights)
+        )
+        assert_allclose(
+            cov(x, rowvar=False, fweights=weights.astype(np.int_)),
+            cov(x.T, fweights=weights.astype(np.int_)),
+        )
 
     def test_1D_variance(self):
         assert_allclose(cov(self.x3, ddof=1), np.var(self.x3, ddof=1))

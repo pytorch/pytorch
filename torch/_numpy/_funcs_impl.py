@@ -573,6 +573,8 @@ def _xy_helper_corrcoef(
         y_tensor = y_tensor.clone()
 
         x_tensor = _concatenate((x_tensor, y_tensor), axis=0)
+    elif not rowvar and x_tensor.ndim == 2 and x_tensor.shape[0] != 1:
+        x_tensor = x_tensor.mT
 
     return x_tensor
 
