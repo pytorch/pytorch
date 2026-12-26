@@ -1625,6 +1625,10 @@ class CppMicroBrgemm(CppMicroGemm):
 def check_woq_int4_extra(config, m, n, k, alpha, num_threads, **kwargs):
     if alpha != 1:
         return False
+    # CppMicroGemmWoQInt4Avx512 expects weights packed with ATen's AVX-512
+    # BLOCK_N=64 layout, which does not match AVX2/DEFAULT weight packing.
+    if torch.backends.cpu.get_cpu_capability() != "AVX512":
+        return False
     q_group_size = kwargs.get("q_group_size")
     if q_group_size is None:
         raise AssertionError("expected q_group_size to be set, got None")
