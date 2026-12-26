@@ -4,6 +4,7 @@ import abc
 import builtins
 import collections
 import collections.abc
+import contextvars
 import copy
 import dataclasses
 import dis
@@ -226,6 +227,17 @@ class UserDefineSetAttr:
             return self.__dict__[f"pfx_{key}"]
         else:
             return None
+
+
+_IS_TEST_SENTINEL = object()
+
+
+class _IsTestMissing:
+    pass
+
+
+_IS_TEST_TRACKED_SENTINEL = _IsTestMissing()
+_IS_TEST_STATE = None
 
 
 class MiscTests(torch._inductor.test_case.TestCase):
@@ -3356,6 +3368,234 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(opt_fn2({"a": v1, "b": v2}), 302)
         self.assertEqual(cnts.frame_count, 1)
         self.assertEqual(cnts.op_count, 4)
+
+    @parametrize("kind", ["object", "list", "function"])
+    def test_is_guards_identity_of_sourced_objects(self, kind):
+        # https://github.com/pytorch/pytorch/issues/196173
+        make = {"object": object, "list": list, "function": lambda: lambda: None}[kind]
+
+        class Holder:
+            def __init__(self):
+                self.left = make()
+                self.right = make()
+                self.current = self.left
+
+        def fn(x, holder):
+            is_left = holder.current is holder.left
+            holder.current = holder.right if is_left else holder.left
+            if is_left:
+                return x.square()
+            return -x
+
+        x = torch.tensor([2.0, 3.0])
+        ref, opt = Holder(), Holder()
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        for _ in range(4):
+            self.assertEqual(opt_fn(x, opt), fn(x, ref))
+            self.assertIs(opt.current is opt.left, ref.current is ref.left)
+        # One entry per identity relation, not per object address.
+        self.assertEqual(opt_fn(x, Holder()), fn(x, Holder()))
+        self.assertEqual(cnt.frame_count, 2)
+
+    def test_is_guards_local_against_global_sentinel(self):
+        def fn(x, opt=_IS_TEST_SENTINEL):
+            if opt is _IS_TEST_SENTINEL:
+                return x + 1
+            return x - 1
+
+        x = torch.ones(2)
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        for arg in [(), (object(),), (), (_IS_TEST_SENTINEL,), (object(),)]:
+            self.assertEqual(opt_fn(x, *arg), fn(x, *arg))
+        # One entry per answer, not per object.
+        self.assertEqual(cnt.frame_count, 2)
+
+    def test_is_guards_local_against_tracked_global_sentinel(self):
+        # A user-class instance is tracked, so the local and the global share
+        # one VT and `opt is _IS_TEST_TRACKED_SENTINEL` folds to True.
+        def fn(x, opt=_IS_TEST_TRACKED_SENTINEL):
+            if opt is _IS_TEST_TRACKED_SENTINEL:
+                return x + 1
+            return x - 1
+
+        x = torch.ones(2)
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        for arg in [(), (_IsTestMissing(),), (), (_IsTestMissing(),)]:
+            self.assertEqual(opt_fn(x, *arg), fn(x, *arg))
+        self.assertEqual(cnt.frame_count, 2)
+
+    def test_alias_of_global_rebound_every_call_compiles_once(self):
+        # The local and the global share one tracker. Guarding the relation,
+        # rather than each object, keeps a fresh pair per call on one entry.
+        global _IS_TEST_STATE
+
+        def fn(x, s):
+            return x + s.v + _IS_TEST_STATE.v
+
+        x = torch.ones(2)
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        try:
+            for _ in range(5):
+                _IS_TEST_STATE = _IsTestMissing()
+                _IS_TEST_STATE.v = 1.0
+                self.assertEqual(opt_fn(x, _IS_TEST_STATE), fn(x, _IS_TEST_STATE))
+            self.assertEqual(cnt.frame_count, 1)
+            # No longer the same object, and the global's value differs.
+            other = _IsTestMissing()
+            other.v = 1.0
+            _IS_TEST_STATE = _IsTestMissing()
+            _IS_TEST_STATE.v = 5.0
+            self.assertEqual(opt_fn(x, other), fn(x, other))
+            self.assertEqual(cnt.frame_count, 2)
+        finally:
+            _IS_TEST_STATE = None
+
+    def test_containment_adds_no_relation_guard(self):
+        # `in` and dict lookups also compare by identity, but only an `is` adds
+        # a relation guard. Known limitation, not changed here: those identity
+        # checks fold unguarded.
+        class Key:
+            pass
+
+        def fn(x, items, table, key):
+            return x + (key in items) + (key in table)
+
+        guards = []
+        opt_fn = torch._dynamo.optimize("eager", guard_export_fn=guards.extend)(fn)
+        x = torch.ones(2)
+        args = (x, [Key(), Key()], {Key(): 0}, Key())
+        self.assertEqual(opt_fn(*args), fn(*args))
+        relation_guards = {"NOT_ALIASING", "DUPLICATE_INPUT"}
+        self.assertFalse([g for g in guards if g.create_fn_name() in relation_guards])
+
+    @parametrize("kind", ["index", "count", "dict_eq"])
+    def test_is_in_polyfill_guards_identity(self, kind):
+        # list.index, list.count and dict == run `is` in a traced polyfill, which
+        # is guarded like an `is` in user code.
+        class Key:
+            pass
+
+        fn = {
+            "index": lambda x, items, key: x + [*items, key].index(key),
+            "count": lambda x, items, key: x + items.count(key),
+            "dict_eq": lambda x, items, key: x + ({0: items[0]} == {0: key}),
+        }[kind]
+        a, b, other = Key(), Key(), Key()
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt)
+        x = torch.ones(2)
+        # The unrelated key goes first: its graph must not be reused for `a`.
+        for key in (other, a, other, a):
+            self.assertEqual(opt_fn(x, [a, b], key), fn(x, [a, b], key))
+        self.assertEqual(cnt.frame_count, 2)
+
+    def test_is_on_context_var_value_adds_no_relation_guard(self):
+        # A ContextVar value depends on the context the code runs in, so a
+        # relation guard on it can fail on the frame that created it (seen with
+        # `torch.compiler.config`, whose values live in ContextVars).
+        sentinel = object()
+        var = contextvars.ContextVar("var", default=sentinel)
+
+        def fn(x):
+            return x + 1 if var.get() is sentinel else x - 1
+
+        guards = []
+        opt_fn = torch._dynamo.optimize("eager", guard_export_fn=guards.extend)(fn)
+        x = torch.ones(2)
+        self.assertEqual(opt_fn(x), fn(x))
+        relation_guards = {"NOT_ALIASING", "DUPLICATE_INPUT"}
+        self.assertFalse([g for g in guards if g.create_fn_name() in relation_guards])
+
+    @parametrize("aliasing_lambda", [False, True])
+    def test_is_guards_reuse_cache_per_relation(self, aliasing_lambda):
+        # With the flag on, DUPLICATE_INPUT and NOT_ALIASING share one lambda.
+        def fn(x, a, b, c):
+            if c is None:
+                x = x * 2
+            return x + 1 if a is b else x - 1
+
+        x = torch.ones(2)
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        with torch._dynamo.config.patch(
+            use_lamba_guard_for_object_aliasing=aliasing_lambda
+        ):
+            for c in [None, object(), None, object(), object()]:
+                o = object()
+                self.assertEqual(opt_fn(x, o, o, c), fn(x, o, o, c))
+                a, b = object(), object()
+                self.assertEqual(opt_fn(x, a, b, c), fn(x, a, b, c))
+        # (a is b) x (c is None): four entries, however many objects.
+        self.assertEqual(cnt.frame_count, 4)
+
+    def test_is_guard_against_global_is_filtered_as_global(self):
+        # The guard reads a global through source_b, so is_global must be set
+        # for skip_guard_on_globals_unsafe and the default AOT filter to drop it.
+        def fn(x, opt=_IS_TEST_SENTINEL):
+            return x + 1 if opt is _IS_TEST_SENTINEL else x - 1
+
+        entries = []
+
+        def guard_filter_fn(gs):
+            entries.extend(gs)
+            return [True] * len(gs)
+
+        opt_fn = torch.compile(
+            fn,
+            backend="eager",
+            fullgraph=True,
+            options={"guard_filter_fn": guard_filter_fn},
+        )
+        x = torch.ones(2)
+        opt_fn(x, object())
+        opt_fn(x)
+        relation_guards = {"NOT_ALIASING", "DUPLICATE_INPUT"}
+        relation = [e for e in entries if e.guard_type in relation_guards]
+        self.assertEqual({e.guard_type for e in relation}, relation_guards)
+        self.assertTrue(all(e.is_global for e in relation))
+
+    @parametrize("kind", ["tuple", "partial", "slice"])
+    def test_is_on_rebuilt_values_does_not_recompile(self, kind):
+        # Known limitation: these VTs rebuild their value, so `v is v` folds to
+        # False. They are not tracked, so that answer gets no guard; one would
+        # fail on its own frame and recompile on every call.
+        v = {
+            "tuple": ("a", "b"),
+            "partial": functools.partial(str.split, sep=","),
+            "slice": slice("a", "b"),
+        }[kind]
+
+        def fn(x, a, b):
+            return x + 1 if a is b else x - 1
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        for _ in range(3):
+            opt_fn(torch.ones(2), v, v)
+        self.assertEqual(cnt.frame_count, 1)
+
+    def test_is_on_assume_constant_result_compiles(self):
+        # The constant side has a ConstantSource, which takes no guard.
+        sentinel = object()
+
+        @torch._dynamo.assume_constant_result
+        def get_sentinel():
+            return sentinel
+
+        def fn(x, opt):
+            if get_sentinel() is opt:
+                x = x + 1
+            if opt is get_sentinel():
+                x = x + 1
+            return x
+
+        x = torch.ones(2)
+        opt_fn = torch.compile(fn, backend="eager")
+        self.assertEqual(opt_fn(x, sentinel), fn(x, sentinel))
 
     def test_is_floating_point(self):
         def fn(a, b):

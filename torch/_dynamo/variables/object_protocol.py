@@ -98,7 +98,7 @@ def vt_identity_compare(
     """Try to determine Python identity (left is right) at trace time.
 
     Returns ConstantVariable(True/False) if determinable, else None.
-    Mirrors the logic in BuiltinVariable's handle_is handler.
+    Does not guard the answer: py_is does that for `is`.
     """
     if left is right:
         return ConstantVariable.create(True)
@@ -174,6 +174,42 @@ def vt_identity_compare(
         pass
 
     return None
+
+
+def py_is(
+    tx: "InstructionTranslatorBase",
+    left: VariableTracker,
+    right: VariableTracker,
+) -> "VariableTracker | None":
+    """Dynamo's version of CPython's ``Py_Is`` (``left is right``).
+
+    VariableBuilder hands out one VT per tracked object, so two tracked VTs are
+    the same object only if they are the same VT. That "same" answer is guarded
+    when the VT is reused for a second source. "Not the same" is guarded here,
+    since nothing else relates the two sources.
+
+    Returns ConstantVariable(True/False), or None if identity cannot be decided
+    at trace time.
+    """
+    left, right = left.realize(), right.realize()
+    result = vt_identity_compare(left, right)
+    if (
+        result is not None
+        and not result.as_python_constant()
+        and left.source
+        and right.source
+        and left.mutation_type is not None
+        and right.mutation_type is not None
+        # Separate queries of one value (CurrentStreamSource.query_id) share a
+        # guard expression, so `X is not X` would fail on its own frame.
+        and left.source.name != right.source.name
+    ):
+        install_guard(
+            left.source.make_guard(
+                functools.partial(GuardBuilder.NOT_ALIASING, source_b=right.source)
+            )
+        )
+    return result
 
 
 def binop_type_error(
