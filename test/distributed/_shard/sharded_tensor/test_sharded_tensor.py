@@ -40,6 +40,7 @@ from torch.distributed._shard.sharding_spec import (
     ShardMetadata,
 )
 from torch.distributed.remote_device import _remote_device
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import (
     requires_nccl,
     skip_if_lt_x_gpu,
@@ -47,6 +48,7 @@ from torch.testing._internal.common_distributed import (
     tp_transports,
 )
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     run_tests,
     skip_but_pass_in_sandcastle_if,
     skipIfRocm,
@@ -2351,8 +2353,21 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
                 self.assertEqual((5, 5), shard.tensor.size())
 
 
+def _disable_cuda_test_hooks(cls):
+    """CUDATestBase adds these on instantiation; these classes spawn workers."""
+    for name, value in vars(cls).items():
+        if name.startswith("test_") and callable(value):
+            value._do_cuda_memory_leak_check = False
+            value._do_cuda_non_default_stream = False
+    return cls
+
+
+@_disable_cuda_test_hooks
 class TestShardedTensorFromLocalTensor(ShardedTensorTestBase):
-    def _generate_st_from_chunk_local_tensor(self, st_size, sharding_spec):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def _generate_st_from_chunk_local_tensor(self, st_size, sharding_spec, device):
+        device_type = torch.device(device).type
         tensor_meta = sharding_spec.build_metadata(st_size, TensorProperties())
         pg = dist.distributed_c10d._get_default_group()
 
@@ -2365,7 +2380,7 @@ class TestShardedTensorFromLocalTensor(ShardedTensorTestBase):
             )
             rank_to_metadata[rank] = shard_metadata
             if rank == self.rank:
-                local_tensor = torch.rand(shard_metadata.shard_sizes).cuda(device)
+                local_tensor = torch.rand(shard_metadata.shard_sizes).to(device)
                 local_shard_metadata = shard_metadata
 
         # TODO: figure out what the API should behave when some rank have no shard
@@ -2384,7 +2399,9 @@ class TestShardedTensorFromLocalTensor(ShardedTensorTestBase):
         # Verify local shard.
         local_shard = st.local_shards()[0]
         self.assertEqual(st.local_tensor(), local_tensor)
-        self.assertEqual(torch.device(f"cuda:{self.rank}"), local_shard.tensor.device)
+        self.assertEqual(
+            torch.device(device_type, self.rank), local_shard.tensor.device
+        )
 
         # Verify local shard metadata.
         self.assertEqual(
@@ -2417,42 +2434,45 @@ class TestShardedTensorFromLocalTensor(ShardedTensorTestBase):
     @skipIfRocm
     @with_comms
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_init_from_local_tensor(self):
-        chunk_specs = _chunk_sharding_specs_list_for_test([0, 1, 1, 0], seed=31)
+    def test_init_from_local_tensor(self, device):
+        chunk_specs = _chunk_sharding_specs_list_for_test(
+            [0, 1, 1, 0], seed=31, device_type=torch.device(device).type
+        )
         for spec in chunk_specs:
-            self._generate_st_from_chunk_local_tensor([20, 10], spec)
-            self._generate_st_from_chunk_local_tensor([21, 11], spec)
-            self._generate_st_from_chunk_local_tensor([23, 16], spec)
-            self._generate_st_from_chunk_local_tensor([44, 16, 8], spec)
+            self._generate_st_from_chunk_local_tensor([20, 10], spec, device)
+            self._generate_st_from_chunk_local_tensor([21, 11], spec, device)
+            self._generate_st_from_chunk_local_tensor([23, 16], spec, device)
+            self._generate_st_from_chunk_local_tensor([44, 16, 8], spec, device)
 
     @with_comms
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_init_from_local_tensor_errors(self):
+    def test_init_from_local_tensor_errors(self, device):
+        device_type = torch.device(device).type
         enumerable_sharding_spec = EnumerableShardingSpec(
             [
                 ShardMetadata(
                     shard_offsets=[0, 0],
                     shard_sizes=[5, 5],
-                    placement="rank:0/cuda:0",
+                    placement=f"rank:0/{device_type}:0",
                 ),
                 ShardMetadata(
                     shard_offsets=[5, 0],
                     shard_sizes=[5, 5],
-                    placement="rank:1/cuda:1",
+                    placement=f"rank:1/{device_type}:1",
                 ),
             ]
         )
         st_size = [24, 12]
-        local_tensor = torch.rand(*st_size).cuda(self.rank)
+        local_tensor = torch.rand(*st_size).to(torch.device(device_type, self.rank))
         with self.assertRaisesRegex(ValueError, "do not cover the entire tensor"):
             ShardedTensor._init_from_local_tensor(
                 local_tensor,
                 enumerable_sharding_spec,
                 st_size,
             )
-        chunk_specs = _chunk_sharding_specs_list_for_test([0], seed=31)
+        chunk_specs = _chunk_sharding_specs_list_for_test(
+            [0], seed=31, device_type=torch.device(device).type
+        )
         with self.assertRaisesRegex(
             ValueError, "local_tensor is not a contiguous Tensor."
         ):
@@ -2463,19 +2483,22 @@ class TestShardedTensorFromLocalTensor(ShardedTensorTestBase):
             )
 
 
+@_disable_cuda_test_hooks
 class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_local_shards(self):
+    def test_local_shards(self, device):
+        device_type = torch.device(device).type
         shard_offsets = [(self.rank // 2) * 5, (self.rank % 2) * 5]
         local_shard_metadata = ShardMetadata(
             shard_offsets=shard_offsets,
             shard_sizes=[5, 5],
-            placement=f"rank:{self.rank}/cuda:{self.rank}",
+            placement=f"rank:{self.rank}/{device_type}:{self.rank}",
         )
 
-        local_tensor = torch.randn(5, 5, device=f"cuda:{self.rank}")
+        local_tensor = torch.randn(5, 5, device=f"{device_type}:{self.rank}")
         local_shard = sharded_tensor.Shard(local_tensor, local_shard_metadata)
         local_shard_from_offsets = sharded_tensor.Shard.from_tensor_and_offsets(
             local_tensor, shard_offsets=shard_offsets, rank=self.rank
@@ -2485,7 +2508,7 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
         wrong_local_shard_metadata = ShardMetadata(
             shard_offsets=shard_offsets,
             shard_sizes=[6, 5],
-            placement=f"rank:{self.rank}/cuda:{self.rank}",
+            placement=f"rank:{self.rank}/{device_type}:{self.rank}",
         )
         with self.assertRaisesRegex(ValueError, "Shard tensor size does not match"):
             sharded_tensor.Shard(local_tensor, metadata=wrong_local_shard_metadata)
@@ -2493,17 +2516,18 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
     @skipIfRocm
     @with_comms
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_init_from_local_shards(self):
+    def test_init_from_local_shards(self, device):
+        device_type = torch.device(device).type
         local_shard_metadata = ShardMetadata(
             shard_offsets=[(self.rank // 2) * 5, (self.rank % 2) * 5],
             shard_sizes=[5, 5],
-            placement=f"rank:{self.rank}/cuda:{self.rank}",
+            placement=f"rank:{self.rank}/{device_type}:{self.rank}",
         )
 
         local_shards = [
             sharded_tensor.Shard(
-                torch.randn(5, 5, device=f"cuda:{self.rank}"), local_shard_metadata
+                torch.randn(5, 5, device=f"{device_type}:{self.rank}"),
+                local_shard_metadata,
             )
         ]
 
@@ -2515,7 +2539,9 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
 
         # Verify local shard.
         local_shard = st.local_shards()[0]
-        self.assertEqual(torch.device(f"cuda:{self.rank}"), local_shard.tensor.device)
+        self.assertEqual(
+            torch.device(device_type, self.rank), local_shard.tensor.device
+        )
         self.assertEqual((5, 5), local_shard.tensor.size())
 
         # Verify local shard metadata.
@@ -2525,7 +2551,8 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
         )
         self.assertEqual((5, 5), local_shard.metadata.shard_sizes)
         self.assertEqual(
-            f"rank:{self.rank}/cuda:{self.rank}", str(local_shard.metadata.placement)
+            f"rank:{self.rank}/{device_type}:{self.rank}",
+            str(local_shard.metadata.placement),
         )
 
         # Verify global metadata.
@@ -2536,7 +2563,9 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
                 (rank // 2 * 5, (rank % 2) * 5), shard_metadata.shard_offsets
             )
             self.assertEqual((5, 5), shard_metadata.shard_sizes)
-            self.assertEqual(f"rank:{rank}/cuda:{rank}", str(shard_metadata.placement))
+            self.assertEqual(
+                f"rank:{rank}/{device_type}:{rank}", str(shard_metadata.placement)
+            )
 
         # Validate remote shards.
         remote_shards = st.remote_shards()
@@ -2551,19 +2580,21 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
 
     @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_recalc_for_metadata(self):
+    def test_recalc_for_metadata(self, device):
+        device_type = torch.device(device).type
         shard_sizes = [0, 5]  # test 2 different shard sizes
         for shard_size in shard_sizes:
             local_shard_metadata = ShardMetadata(
                 shard_offsets=[0, 0],
                 shard_sizes=[shard_size, shard_size],
-                placement=f"rank:{self.rank}/cuda:{self.rank}",
+                placement=f"rank:{self.rank}/{device_type}:{self.rank}",
             )
 
             local_shards = [
                 sharded_tensor.Shard(
-                    torch.randn(shard_size, shard_size, device=f"cuda:{self.rank}"),
+                    torch.randn(
+                        shard_size, shard_size, device=f"{device_type}:{self.rank}"
+                    ),
                     local_shard_metadata,
                 )
             ]
@@ -2575,7 +2606,7 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
             # Verify local shard.
             local_shard = st.local_shards()[0]
             self.assertEqual(
-                torch.device(f"cuda:{self.rank}"), local_shard.tensor.device
+                torch.device(device_type, self.rank), local_shard.tensor.device
             )
             self.assertEqual((shard_size, shard_size), local_shard.tensor.size())
 
@@ -2586,7 +2617,7 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
             )
             self.assertEqual((shard_size, shard_size), local_shard.metadata.shard_sizes)
             self.assertEqual(
-                f"rank:{self.rank}/cuda:{self.rank}",
+                f"rank:{self.rank}/{device_type}:{self.rank}",
                 str(local_shard.metadata.placement),
             )
 
@@ -2597,7 +2628,8 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
                 self.assertEqual((rank * shard_size, 0), shard_metadata.shard_offsets)
                 self.assertEqual((shard_size, shard_size), shard_metadata.shard_sizes)
                 self.assertEqual(
-                    f"rank:{rank}/cuda:{rank}", str(shard_metadata.placement)
+                    f"rank:{rank}/{device_type}:{rank}",
+                    str(shard_metadata.placement),
                 )
 
             with self.assertRaises(ValueError):
@@ -2605,17 +2637,17 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
 
     @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_init_from_local_shards_with_different_glb_size(self):
+    def test_init_from_local_shards_with_different_glb_size(self, device):
+        device_type = torch.device(device).type
         wrong_offset_local_shard_metadata = ShardMetadata(
             shard_offsets=[0, 0],
             shard_sizes=[5, 5],
-            placement=f"rank:{self.rank}/cuda:{self.rank}",
+            placement=f"rank:{self.rank}/{device_type}:{self.rank}",
         )
 
         wrong_offset_local_shards = [
             sharded_tensor.Shard(
-                torch.randn(5, 5, device=f"cuda:{self.rank}"),
+                torch.randn(5, 5, device=f"{device_type}:{self.rank}"),
                 wrong_offset_local_shard_metadata,
             )
         ]
@@ -2625,12 +2657,13 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
         local_shard_metadata = ShardMetadata(
             shard_offsets=[self.rank * 5, 0],
             shard_sizes=[5, 5],
-            placement=f"rank:{self.rank}/cuda:{self.rank}",
+            placement=f"rank:{self.rank}/{device_type}:{self.rank}",
         )
 
         local_shards = [
             sharded_tensor.Shard(
-                torch.randn(5, 5, device=f"cuda:{self.rank}"), local_shard_metadata
+                torch.randn(5, 5, device=f"{device_type}:{self.rank}"),
+                local_shard_metadata,
             )
         ]
         with self.assertRaises(ValueError):
@@ -2638,17 +2671,18 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
 
     @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_non_rw_sharded_recalc_for_metadata(self):
+    def test_non_rw_sharded_recalc_for_metadata(self, device):
+        device_type = torch.device(device).type
         local_shard_metadata = ShardMetadata(
             shard_offsets=[(self.rank // 2) * 5, (self.rank % 2) * 5],
             shard_sizes=[5, 5],
-            placement=f"rank:{self.rank}/cuda:{self.rank}",
+            placement=f"rank:{self.rank}/{device_type}:{self.rank}",
         )
 
         local_shards = [
             sharded_tensor.Shard(
-                torch.randn(5, 5, device=f"cuda:{self.rank}"), local_shard_metadata
+                torch.randn(5, 5, device=f"{device_type}:{self.rank}"),
+                local_shard_metadata,
             )
         ]
 
@@ -2670,8 +2704,10 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
             st.local_shards()[0].metadata.placement, local_shard_metadata.placement
         )
 
+    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
-    def test_st_base_init_from_local_shards_and_global_metadata(self):
+    def test_st_base_init_from_local_shards_and_global_metadata(self, device):
+        device_type = torch.device(device).type
         world_size = 4
         shards_metadata = []
         shards = []
@@ -2679,12 +2715,13 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
             local_shard_metadata = ShardMetadata(
                 shard_offsets=[(rank // 2) * 5, (rank % 2) * 5],
                 shard_sizes=[5, 5],
-                placement=f"rank:{rank}/cuda:{rank}",
+                placement=f"rank:{rank}/{device_type}:{rank}",
             )
             shards_metadata.append(local_shard_metadata)
             shards.append(
                 sharded_tensor.Shard(
-                    torch.randn(5, 5, device=f"cuda:{rank}"), local_shard_metadata
+                    torch.randn(5, 5, device=f"{device_type}:{rank}"),
+                    local_shard_metadata,
                 )
             )
 
@@ -2709,7 +2746,7 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
 
         # Verify local shard of st_base
         local_shard = st_base.local_shards()[0]
-        self.assertEqual(torch.device("cuda:0"), local_shard.tensor.device)
+        self.assertEqual(torch.device(device_type, 0), local_shard.tensor.device)
         self.assertEqual((5, 5), local_shard.tensor.size())
 
         # Verify local shard metadata.
@@ -2718,7 +2755,7 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
             local_shard.metadata.shard_offsets,
         )
         self.assertEqual((5, 5), local_shard.metadata.shard_sizes)
-        self.assertEqual("rank:0/cuda:0", str(local_shard.metadata.placement))
+        self.assertEqual(f"rank:0/{device_type}:0", str(local_shard.metadata.placement))
 
         # Verify global metadata.
         shards_metadata = st_base.metadata().shards_metadata
@@ -2728,16 +2765,18 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
                 (rank // 2 * 5, (rank % 2) * 5), shard_metadata.shard_offsets
             )
             self.assertEqual((5, 5), shard_metadata.shard_sizes)
-            self.assertEqual(f"rank:{rank}/cuda:{rank}", str(shard_metadata.placement))
+            self.assertEqual(
+                f"rank:{rank}/{device_type}:{rank}", str(shard_metadata.placement)
+            )
 
     @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_init_from_local_shards_and_global_metadata_with_all_zeros(self):
+    def test_init_from_local_shards_and_global_metadata_with_all_zeros(self, device):
+        device_type = torch.device(device).type
         local_shard_metadata = ShardMetadata(
             shard_offsets=[0, 0],
             shard_sizes=[0, 0],
-            placement=f"rank:{self.rank}/cuda:{self.rank}",
+            placement=f"rank:{self.rank}/{device_type}:{self.rank}",
         )
 
         shards_metadata = []
@@ -2749,13 +2788,14 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
                     ShardMetadata(
                         shard_offsets=[0, 0],
                         shard_sizes=[0, 0],
-                        placement=f"rank:{r}/cuda:{r}",
+                        placement=f"rank:{r}/{device_type}:{r}",
                     )
                 )
 
         local_shards = [
             sharded_tensor.Shard(
-                torch.randn(0, 0, device=f"cuda:{self.rank}"), local_shard_metadata
+                torch.randn(0, 0, device=f"{device_type}:{self.rank}"),
+                local_shard_metadata,
             )
         ]
 
@@ -2783,7 +2823,9 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
 
         # Verify local shard.
         local_shard = st.local_shards()[0]
-        self.assertEqual(torch.device(f"cuda:{self.rank}"), local_shard.tensor.device)
+        self.assertEqual(
+            torch.device(device_type, self.rank), local_shard.tensor.device
+        )
         self.assertEqual((0, 0), local_shard.tensor.size())
 
         # Verify local shard metadata.
@@ -2793,7 +2835,8 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
         )
         self.assertEqual((0, 0), local_shard.metadata.shard_sizes)
         self.assertEqual(
-            f"rank:{self.rank}/cuda:{self.rank}", str(local_shard.metadata.placement)
+            f"rank:{self.rank}/{device_type}:{self.rank}",
+            str(local_shard.metadata.placement),
         )
 
         # Verify global metadata.
@@ -2802,19 +2845,21 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
         for rank, shard_metadata in enumerate(shards_metadata):
             self.assertEqual((0, 0), shard_metadata.shard_offsets)
             self.assertEqual((0, 0), shard_metadata.shard_sizes)
-            self.assertEqual(f"rank:{rank}/cuda:{rank}", str(shard_metadata.placement))
+            self.assertEqual(
+                f"rank:{rank}/{device_type}:{rank}", str(shard_metadata.placement)
+            )
 
     @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_init_from_local_shards_and_global_metadata_with_local_view(self):
+    def test_init_from_local_shards_and_global_metadata_with_local_view(self, device):
+        device_type = torch.device(device).type
         # testing cases where we create ST with local view, meaning we initialize other rank's metadata with 0s
         shard_offsets = [0, 1]  # valid, invalid
         for shard_offset in shard_offsets:
             local_shard_metadata = ShardMetadata(
                 shard_offsets=[shard_offset, 0],
                 shard_sizes=[5, 5],
-                placement=f"rank:{self.rank}/cuda:{self.rank}",
+                placement=f"rank:{self.rank}/{device_type}:{self.rank}",
             )
 
             shards_metadata = []
@@ -2826,13 +2871,14 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
                         ShardMetadata(
                             shard_offsets=[0 if r < self.rank else 5, 0],
                             shard_sizes=[0, 0],
-                            placement=f"rank:{r}/cuda:{r}",
+                            placement=f"rank:{r}/{device_type}:{r}",
                         )
                     )
 
             local_shards = [
                 sharded_tensor.Shard(
-                    torch.randn(5, 5, device=f"cuda:{self.rank}"), local_shard_metadata
+                    torch.randn(5, 5, device=f"{device_type}:{self.rank}"),
+                    local_shard_metadata,
                 )
             ]
 
@@ -2870,7 +2916,7 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
             # Verify local shard.
             local_shard = st.local_shards()[0]
             self.assertEqual(
-                torch.device(f"cuda:{self.rank}"), local_shard.tensor.device
+                torch.device(device_type, self.rank), local_shard.tensor.device
             )
             self.assertEqual((5, 5), local_shard.tensor.size())
 
@@ -2881,7 +2927,7 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
             )
             self.assertEqual((5, 5), local_shard.metadata.shard_sizes)
             self.assertEqual(
-                f"rank:{self.rank}/cuda:{self.rank}",
+                f"rank:{self.rank}/{device_type}:{self.rank}",
                 str(local_shard.metadata.placement),
             )
 
@@ -2897,18 +2943,19 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
                 else:
                     self.assertEqual((0, 0), shard_metadata.shard_sizes)
                 self.assertEqual(
-                    f"rank:{rank}/cuda:{rank}", str(shard_metadata.placement)
+                    f"rank:{rank}/{device_type}:{rank}",
+                    str(shard_metadata.placement),
                 )
 
     @skipIfRocm
     @with_comms
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_init_from_local_shards_and_global_metadata(self):
+    def test_init_from_local_shards_and_global_metadata(self, device):
+        device_type = torch.device(device).type
         local_shard_metadata = ShardMetadata(
             shard_offsets=[(self.rank // 2) * 5, (self.rank % 2) * 5],
             shard_sizes=[5, 5],
-            placement=f"rank:{self.rank}/cuda:{self.rank}",
+            placement=f"rank:{self.rank}/{device_type}:{self.rank}",
         )
 
         shards_metadata = []
@@ -2920,13 +2967,14 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
                     ShardMetadata(
                         shard_offsets=[(r // 2) * 5, (r % 2) * 5],
                         shard_sizes=[5, 5],
-                        placement=f"rank:{r}/cuda:{r}",
+                        placement=f"rank:{r}/{device_type}:{r}",
                     )
                 )
 
         local_shards = [
             sharded_tensor.Shard(
-                torch.randn(5, 5, device=f"cuda:{self.rank}"), local_shard_metadata
+                torch.randn(5, 5, device=f"{device_type}:{self.rank}"),
+                local_shard_metadata,
             )
         ]
 
@@ -2954,7 +3002,9 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
 
         # Verify local shard.
         local_shard = st.local_shards()[0]
-        self.assertEqual(torch.device(f"cuda:{self.rank}"), local_shard.tensor.device)
+        self.assertEqual(
+            torch.device(device_type, self.rank), local_shard.tensor.device
+        )
         self.assertEqual((5, 5), local_shard.tensor.size())
 
         # Verify local shard metadata.
@@ -2964,7 +3014,8 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
         )
         self.assertEqual((5, 5), local_shard.metadata.shard_sizes)
         self.assertEqual(
-            f"rank:{self.rank}/cuda:{self.rank}", str(local_shard.metadata.placement)
+            f"rank:{self.rank}/{device_type}:{self.rank}",
+            str(local_shard.metadata.placement),
         )
 
         # Verify global metadata.
@@ -2975,7 +3026,9 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
                 (rank // 2 * 5, (rank % 2) * 5), shard_metadata.shard_offsets
             )
             self.assertEqual((5, 5), shard_metadata.shard_sizes)
-            self.assertEqual(f"rank:{rank}/cuda:{rank}", str(shard_metadata.placement))
+            self.assertEqual(
+                f"rank:{rank}/{device_type}:{rank}", str(shard_metadata.placement)
+            )
 
         # Validate remote shards.
         remote_shards = st.remote_shards()
@@ -2990,19 +3043,20 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
 
     @with_comms
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_init_from_local_shards_new_group(self):
+    def test_init_from_local_shards_new_group(self, device):
+        device_type = torch.device(device).type
         new_pg = dist.new_group(ranks=[1, 2, 3])
 
         if self.rank != 0:
             local_shard_metadata = ShardMetadata(
                 shard_offsets=[5 * (self.rank - 1), 0],
                 shard_sizes=[5, 5],
-                placement=f"rank:{self.rank}/cuda:{self.rank}",
+                placement=f"rank:{self.rank}/{device_type}:{self.rank}",
             )
             local_shards = [
                 sharded_tensor.Shard(
-                    torch.randn(5, 5, device=f"cuda:{self.rank}"), local_shard_metadata
+                    torch.randn(5, 5, device=f"{device_type}:{self.rank}"),
+                    local_shard_metadata,
                 )
             ]
 
@@ -3013,7 +3067,7 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
             # Verify local shard.
             local_shard = st.local_shards()[0]
             self.assertEqual(
-                torch.device(f"cuda:{self.rank}"), local_shard.tensor.device
+                torch.device(device_type, self.rank), local_shard.tensor.device
             )
             self.assertEqual((5, 5), local_shard.tensor.size())
 
@@ -3023,7 +3077,7 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
             )
             self.assertEqual((5, 5), local_shard.metadata.shard_sizes)
             self.assertEqual(
-                f"rank:{self.rank}/cuda:{self.rank}",
+                f"rank:{self.rank}/{device_type}:{self.rank}",
                 str(local_shard.metadata.placement),
             )
 
@@ -3035,23 +3089,24 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
                 self.assertEqual((rank * 5, 0), shard_metadata.shard_offsets)
                 self.assertEqual((5, 5), shard_metadata.shard_sizes)
                 self.assertEqual(
-                    f"rank:{rank + 1}/cuda:{rank + 1}", str(shard_metadata.placement)
+                    f"rank:{rank + 1}/{device_type}:{rank + 1}",
+                    str(shard_metadata.placement),
                 )
 
     @with_comms
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_init_from_local_shards_invalid_local_shards(self):
+    def test_init_from_local_shards_invalid_local_shards(self, device):
+        device_type = torch.device(device).type
         local_shard_metadata = ShardMetadata(
             shard_offsets=[(self.rank // 2) * 5, (self.rank % 2) * 5],
             shard_sizes=[5, 5],
-            placement=f"rank:{self.rank}/cuda:{self.rank}",
+            placement=f"rank:{self.rank}/{device_type}:{self.rank}",
         )
 
         indices = [[0, 1, 1], [2, 0, 2]]
         values = [3.2, 4.5, 5.8]
         sparse_tensor = torch.sparse_coo_tensor(
-            indices, values, (5, 5), device=f"cuda:{self.rank}"
+            indices, values, (5, 5), device=f"{device_type}:{self.rank}"
         )
 
         empty_local_shards = []
@@ -3072,7 +3127,8 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
 
         wrong_memory_format_shards = [
             sharded_tensor.Shard(
-                torch.randn(5, 5, device=f"cuda:{self.rank}").t(), local_shard_metadata
+                torch.randn(5, 5, device=f"{device_type}:{self.rank}").t(),
+                local_shard_metadata,
             )
         ]
         with self.assertRaisesRegex(
@@ -3085,7 +3141,8 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
 
         with self.assertRaisesRegex(ValueError, "Shard tensor size does not match"):
             sharded_tensor.Shard(
-                torch.randn(2, 3, device=f"cuda:{self.rank}"), local_shard_metadata
+                torch.randn(2, 3, device=f"{device_type}:{self.rank}"),
+                local_shard_metadata,
             )
 
         with self.assertRaisesRegex(
@@ -3095,17 +3152,18 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
 
     @with_comms
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_init_from_local_shards_invalid_property_cross_ranks(self):
+    def test_init_from_local_shards_invalid_property_cross_ranks(self, device):
+        device_type = torch.device(device).type
         local_shard_metadata = ShardMetadata(
             shard_offsets=[(self.rank // 2) * 5, (self.rank % 2) * 5],
             shard_sizes=[5, 5],
-            placement=f"rank:{self.rank}/cuda:{self.rank}",
+            placement=f"rank:{self.rank}/{device_type}:{self.rank}",
         )
         tensor_overall_size = [10, 10] if self.rank == 0 else [10, 5]
         wrong_dtype_shards = [
             sharded_tensor.Shard(
-                torch.ones(5, 5, device=f"cuda:{self.rank}"), local_shard_metadata
+                torch.ones(5, 5, device=f"{device_type}:{self.rank}"),
+                local_shard_metadata,
             )
         ]
         with self.assertRaisesRegex(
@@ -3119,7 +3177,9 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
         tensor_dtype = torch.int if self.rank == 0 else torch.float32
         wrong_dtype_shards = [
             sharded_tensor.Shard(
-                torch.ones(5, 5, device=f"cuda:{self.rank}", dtype=tensor_dtype),
+                torch.ones(
+                    5, 5, device=f"{device_type}:{self.rank}", dtype=tensor_dtype
+                ),
                 local_shard_metadata,
             )
         ]
@@ -3135,7 +3195,10 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
         wrong_requires_grad_shards = [
             sharded_tensor.Shard(
                 torch.randn(
-                    5, 5, device=f"cuda:{self.rank}", requires_grad=tensor_requires_grad
+                    5,
+                    5,
+                    device=f"{device_type}:{self.rank}",
+                    requires_grad=tensor_requires_grad,
                 ),
                 local_shard_metadata,
             )
@@ -3154,10 +3217,212 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
             placement=f"rank:{self.rank}/cpu",
         )
 
+    @with_comms
+    @skip_if_lt_x_gpu(4)
+    def test_init_from_local_shards_invalid_shards_overlap(self, device):
+        device_type = torch.device(device).type
+        local_shard_size = [5, 5] if self.rank != 0 else [6, 6]
+        local_shard_metadata = ShardMetadata(
+            shard_offsets=[(self.rank // 2) * 5, (self.rank % 2) * 5],
+            shard_sizes=local_shard_size,
+            placement=f"rank:{self.rank}/{device_type}:{self.rank}",
+        )
+
+        local_shards = [
+            sharded_tensor.Shard(
+                torch.randn(local_shard_size, device=f"{device_type}:{self.rank}"),
+                local_shard_metadata,
+            )
+        ]
+
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            sharded_tensor.init_from_local_shards(
+                local_shards, [10, 10], init_rrefs=True
+            )
+
+    @with_comms
+    @skip_if_lt_x_gpu(4)
+    def test_init_from_local_shards_invalid_shards_gaps(self, device):
+        device_type = torch.device(device).type
+        local_shard_size = [5, 5] if self.rank != 0 else [4, 4]
+        local_shard_metadata = ShardMetadata(
+            shard_offsets=[(self.rank // 2) * 5, (self.rank % 2) * 5],
+            shard_sizes=local_shard_size,
+            placement=f"rank:{self.rank}/{device_type}:{self.rank}",
+        )
+
+        local_shards = [
+            sharded_tensor.Shard(
+                torch.randn(local_shard_size, device=f"{device_type}:{self.rank}"),
+                local_shard_metadata,
+            )
+        ]
+
+        with self.assertRaisesRegex(ValueError, "does not match tensor volume"):
+            sharded_tensor.init_from_local_shards(
+                local_shards, [10, 10], init_rrefs=True
+            )
+
+    @with_comms
+    @skip_if_lt_x_gpu(4)
+    def test_init_from_local_shards_and_global_metadata_invalid_shards(self, device):
+        device_type = torch.device(device).type
+        local_shard_metadata = ShardMetadata(
+            shard_offsets=[(self.rank // 2) * 5, (self.rank % 2) * 5],
+            shard_sizes=[5, 5],
+            placement=f"rank:{self.rank}/{device_type}:{self.rank}",
+        )
+
+        shards_metadata = []
+        for r in range(self.world_size):
+            if r == self.rank:
+                shards_metadata.append(local_shard_metadata)
+            else:
+                shards_metadata.append(
+                    ShardMetadata(
+                        shard_offsets=[(r // 2) * 5, (r % 2) * 5],
+                        shard_sizes=[5, 5],
+                        placement=f"rank:{r}/{device_type}:{r}",
+                    )
+                )
+
+        tensor_properties = TensorProperties(
+            dtype=torch.get_default_dtype(),
+            layout=torch.strided,
+            requires_grad=False,
+            memory_format=torch.contiguous_format,
+            pin_memory=False,
+        )
+
+        sharded_tensor_metadata = sharded_tensor.ShardedTensorMetadata(
+            shards_metadata=shards_metadata,
+            size=torch.Size([10, 10]),
+            tensor_properties=tensor_properties,
+        )
+
+        empty_local_shards = []
+        with self.assertRaisesRegex(
+            RuntimeError, "does not match number of local shards metadata"
+        ):
+            ShardedTensor._init_from_local_shards_and_global_metadata(
+                empty_local_shards, sharded_tensor_metadata
+            )
+
+        wrong_num_shards = [
+            sharded_tensor.Shard(
+                torch.randn(5, 5, device=f"{device_type}:{self.rank}"),
+                local_shard_metadata,
+            ),
+            sharded_tensor.Shard(
+                torch.randn(5, 5, device=f"{device_type}:{self.rank}"),
+                local_shard_metadata,
+            ),
+        ]
+        with self.assertRaisesRegex(
+            RuntimeError, "does not match number of local shards metadata"
+        ):
+            ShardedTensor._init_from_local_shards_and_global_metadata(
+                wrong_num_shards, sharded_tensor_metadata
+            )
+
+        with self.assertRaisesRegex(
+            ValueError, "Shard tensor size does not match with metadata.shard_lengths"
+        ):
+            sharded_tensor.Shard(
+                torch.randn(2, 3, device=f"{device_type}:{self.rank}"),
+                local_shard_metadata,
+            )
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "Local shard tensor device does not match with local Shard's placement",
+        ):
+            sharded_tensor.Shard(torch.randn(5, 5), local_shard_metadata)
+
+        wrong_dtype_shards = [
+            sharded_tensor.Shard(
+                torch.ones(5, 5, device=f"{device_type}:{self.rank}", dtype=torch.int),
+                local_shard_metadata,
+            )
+        ]
+        with self.assertRaisesRegex(
+            ValueError, "Local shards' tensor dtype property is incompatible with"
+        ):
+            ShardedTensor._init_from_local_shards_and_global_metadata(
+                wrong_dtype_shards, sharded_tensor_metadata
+            )
+
+        indices = [[0, 1, 1], [2, 0, 2]]
+        values = [3.2, 4.5, 5.8]
+        sparse_tensor = torch.sparse_coo_tensor(
+            indices, values, (5, 5), device=f"{device_type}:{self.rank}"
+        )
+
+        wrong_layout_shards = [
+            sharded_tensor.Shard(sparse_tensor, local_shard_metadata)
+        ]
+        with self.assertRaisesRegex(
+            ValueError, "Local shards' tensor layout property is incompatible with"
+        ):
+            ShardedTensor._init_from_local_shards_and_global_metadata(
+                wrong_layout_shards, sharded_tensor_metadata
+            )
+
+        wrong_requires_grad_shards = [
+            sharded_tensor.Shard(
+                torch.randn(
+                    5, 5, device=f"{device_type}:{self.rank}", requires_grad=True
+                ),
+                local_shard_metadata,
+            )
+        ]
+        with self.assertRaisesRegex(
+            ValueError,
+            "Local shards' tensor requires_grad property is incompatible with",
+        ):
+            ShardedTensor._init_from_local_shards_and_global_metadata(
+                wrong_requires_grad_shards, sharded_tensor_metadata
+            )
+
+        wrong_memory_format_shards = [
+            sharded_tensor.Shard(
+                torch.randn(5, 5, device=f"{device_type}:{self.rank}").t(),
+                local_shard_metadata,
+            )
+        ]
+        with self.assertRaisesRegex(
+            ValueError,
+            "Only torch.contiguous_format memory_format is currently supported",
+        ):
+            ShardedTensor._init_from_local_shards_and_global_metadata(
+                wrong_memory_format_shards, sharded_tensor_metadata
+            )
+        # pin_memory can only be on CPU
+        local_shard_metadata.placement = _remote_device(f"rank:{self.rank}/cpu")
+        wrong_pin_memory_shards = [
+            sharded_tensor.Shard(
+                torch.randn(5, 5, pin_memory=True), local_shard_metadata
+            )
+        ]
+        with self.assertRaisesRegex(
+            ValueError, "Local shards' tensor pin_memory property is incompatible with"
+        ):
+            ShardedTensor._init_from_local_shards_and_global_metadata(
+                wrong_pin_memory_shards, sharded_tensor_metadata
+            )
+
     @with_comms(init_rpc=False, backend="gloo")
     @skip_if_lt_x_gpu(4)
-    def test_init_from_local_shards_invalid_pin_memory(self):
-        # pin memory can only be on dense cpu
+    def test_init_from_local_shards_invalid_pin_memory(self, device):
+        # The shards are CPU tensors, but pin_memory=True allocates through the
+        # host allocator of the accelerator bound to this rank, so this cannot
+        # run on a CPU-only host: it stays on the ACCELERATOR class. The
+        # injected device names that accelerator; an explicit backend keeps the
+        # process group on Gloo instead of the variant's accelerator backend.
+        device_type = torch.device(device).type
+        self.assertEqual(torch.accelerator.current_accelerator().type, device_type)
+        self.assertTrue(torch.empty(1).pin_memory().is_pinned())
+        self.assertEqual(dist.get_backend(), "gloo")
         local_shard_metadata = ShardMetadata(
             shard_offsets=[(self.rank // 2) * 5, (self.rank % 2) * 5],
             shard_sizes=[5, 5],
@@ -3192,200 +3457,16 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
                 wrong_pin_memory_shards_cross_ranks, [10, 10], init_rrefs=True
             )
 
-    @with_comms
-    @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_init_from_local_shards_invalid_shards_overlap(self):
-        local_shard_size = [5, 5] if self.rank != 0 else [6, 6]
-        local_shard_metadata = ShardMetadata(
-            shard_offsets=[(self.rank // 2) * 5, (self.rank % 2) * 5],
-            shard_sizes=local_shard_size,
-            placement=f"rank:{self.rank}/cuda:{self.rank}",
-        )
 
-        local_shards = [
-            sharded_tensor.Shard(
-                torch.randn(local_shard_size, device=f"cuda:{self.rank}"),
-                local_shard_metadata,
-            )
-        ]
-
-        with self.assertRaisesRegex(ValueError, "overlap"):
-            sharded_tensor.init_from_local_shards(
-                local_shards, [10, 10], init_rrefs=True
-            )
-
-    @with_comms
-    @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_init_from_local_shards_invalid_shards_gaps(self):
-        local_shard_size = [5, 5] if self.rank != 0 else [4, 4]
-        local_shard_metadata = ShardMetadata(
-            shard_offsets=[(self.rank // 2) * 5, (self.rank % 2) * 5],
-            shard_sizes=local_shard_size,
-            placement=f"rank:{self.rank}/cuda:{self.rank}",
-        )
-
-        local_shards = [
-            sharded_tensor.Shard(
-                torch.randn(local_shard_size, device=f"cuda:{self.rank}"),
-                local_shard_metadata,
-            )
-        ]
-
-        with self.assertRaisesRegex(ValueError, "does not match tensor volume"):
-            sharded_tensor.init_from_local_shards(
-                local_shards, [10, 10], init_rrefs=True
-            )
-
-    @with_comms
-    @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_init_from_local_shards_and_global_metadata_invalid_shards(self):
-        local_shard_metadata = ShardMetadata(
-            shard_offsets=[(self.rank // 2) * 5, (self.rank % 2) * 5],
-            shard_sizes=[5, 5],
-            placement=f"rank:{self.rank}/cuda:{self.rank}",
-        )
-
-        shards_metadata = []
-        for r in range(self.world_size):
-            if r == self.rank:
-                shards_metadata.append(local_shard_metadata)
-            else:
-                shards_metadata.append(
-                    ShardMetadata(
-                        shard_offsets=[(r // 2) * 5, (r % 2) * 5],
-                        shard_sizes=[5, 5],
-                        placement=f"rank:{r}/cuda:{r}",
-                    )
-                )
-
-        tensor_properties = TensorProperties(
-            dtype=torch.get_default_dtype(),
-            layout=torch.strided,
-            requires_grad=False,
-            memory_format=torch.contiguous_format,
-            pin_memory=False,
-        )
-
-        sharded_tensor_metadata = sharded_tensor.ShardedTensorMetadata(
-            shards_metadata=shards_metadata,
-            size=torch.Size([10, 10]),
-            tensor_properties=tensor_properties,
-        )
-
-        empty_local_shards = []
-        with self.assertRaisesRegex(
-            RuntimeError, "does not match number of local shards metadata"
-        ):
-            ShardedTensor._init_from_local_shards_and_global_metadata(
-                empty_local_shards, sharded_tensor_metadata
-            )
-
-        wrong_num_shards = [
-            sharded_tensor.Shard(
-                torch.randn(5, 5, device=f"cuda:{self.rank}"), local_shard_metadata
-            ),
-            sharded_tensor.Shard(
-                torch.randn(5, 5, device=f"cuda:{self.rank}"), local_shard_metadata
-            ),
-        ]
-        with self.assertRaisesRegex(
-            RuntimeError, "does not match number of local shards metadata"
-        ):
-            ShardedTensor._init_from_local_shards_and_global_metadata(
-                wrong_num_shards, sharded_tensor_metadata
-            )
-
-        with self.assertRaisesRegex(
-            ValueError, "Shard tensor size does not match with metadata.shard_lengths"
-        ):
-            sharded_tensor.Shard(
-                torch.randn(2, 3, device=f"cuda:{self.rank}"), local_shard_metadata
-            )
-
-        with self.assertRaisesRegex(
-            ValueError,
-            "Local shard tensor device does not match with local Shard's placement",
-        ):
-            sharded_tensor.Shard(torch.randn(5, 5), local_shard_metadata)
-
-        wrong_dtype_shards = [
-            sharded_tensor.Shard(
-                torch.ones(5, 5, device=f"cuda:{self.rank}", dtype=torch.int),
-                local_shard_metadata,
-            )
-        ]
-        with self.assertRaisesRegex(
-            ValueError, "Local shards' tensor dtype property is incompatible with"
-        ):
-            ShardedTensor._init_from_local_shards_and_global_metadata(
-                wrong_dtype_shards, sharded_tensor_metadata
-            )
-
-        indices = [[0, 1, 1], [2, 0, 2]]
-        values = [3.2, 4.5, 5.8]
-        sparse_tensor = torch.sparse_coo_tensor(
-            indices, values, (5, 5), device=f"cuda:{self.rank}"
-        )
-
-        wrong_layout_shards = [
-            sharded_tensor.Shard(sparse_tensor, local_shard_metadata)
-        ]
-        with self.assertRaisesRegex(
-            ValueError, "Local shards' tensor layout property is incompatible with"
-        ):
-            ShardedTensor._init_from_local_shards_and_global_metadata(
-                wrong_layout_shards, sharded_tensor_metadata
-            )
-
-        wrong_requires_grad_shards = [
-            sharded_tensor.Shard(
-                torch.randn(5, 5, device=f"cuda:{self.rank}", requires_grad=True),
-                local_shard_metadata,
-            )
-        ]
-        with self.assertRaisesRegex(
-            ValueError,
-            "Local shards' tensor requires_grad property is incompatible with",
-        ):
-            ShardedTensor._init_from_local_shards_and_global_metadata(
-                wrong_requires_grad_shards, sharded_tensor_metadata
-            )
-
-        wrong_memory_format_shards = [
-            sharded_tensor.Shard(
-                torch.randn(5, 5, device=f"cuda:{self.rank}").t(), local_shard_metadata
-            )
-        ]
-        with self.assertRaisesRegex(
-            ValueError,
-            "Only torch.contiguous_format memory_format is currently supported",
-        ):
-            ShardedTensor._init_from_local_shards_and_global_metadata(
-                wrong_memory_format_shards, sharded_tensor_metadata
-            )
-        # pin_memory can only be on CPU
-        local_shard_metadata.placement = _remote_device(f"rank:{self.rank}/cpu")
-        wrong_pin_memory_shards = [
-            sharded_tensor.Shard(
-                torch.randn(5, 5, pin_memory=True), local_shard_metadata
-            )
-        ]
-        with self.assertRaisesRegex(
-            ValueError, "Local shards' tensor pin_memory property is incompatible with"
-        ):
-            ShardedTensor._init_from_local_shards_and_global_metadata(
-                wrong_pin_memory_shards, sharded_tensor_metadata
-            )
-
-
+@_disable_cuda_test_hooks
 class TestShardedTensorCustomOps(ShardedTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @with_comms
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_custom_op(self):
+    def test_custom_op(self, device):
+        device_type = torch.device(device).type
+
         @custom_sharded_op_impl(torch.asin)
         def my_sharded_asin(types, args, kwargs, process_group):
             return torch.asin(args[0].local_shards()[0].tensor)
@@ -3393,10 +3474,10 @@ class TestShardedTensorCustomOps(ShardedTensorTestBase):
         spec = ChunkShardingSpec(
             dim=0,
             placements=[
-                "rank:0/cuda:0",
-                "rank:1/cuda:1",
-                "rank:2/cuda:2",
-                "rank:3/cuda:3",
+                f"rank:0/{device_type}:0",
+                f"rank:1/{device_type}:1",
+                f"rank:2/{device_type}:2",
+                f"rank:3/{device_type}:3",
             ],
         )
 
@@ -3406,9 +3487,9 @@ class TestShardedTensorCustomOps(ShardedTensorTestBase):
 
     @with_comms
     @skip_if_lt_x_gpu(4)
-    @requires_nccl()
-    def test_custom_op_override(self):
-        t = torch.rand(10, 10).cuda(self.rank)
+    def test_custom_op_override(self, device):
+        device_type = torch.device(device).type
+        t = torch.rand(10, 10).to(torch.device(device_type, self.rank))
 
         from torch.distributed._shard.sharding_spec.api import custom_sharding_spec_op
 
@@ -3419,21 +3500,22 @@ class TestShardedTensorCustomOps(ShardedTensorTestBase):
         spec = ChunkShardingSpec(
             dim=0,
             placements=[
-                "rank:0/cuda:0",
-                "rank:1/cuda:1",
-                "rank:2/cuda:2",
-                "rank:3/cuda:3",
+                f"rank:0/{device_type}:0",
+                f"rank:1/{device_type}:1",
+                f"rank:2/{device_type}:2",
+                f"rank:3/{device_type}:3",
             ],
         )
-        m = torch.nn.Linear(32, 16).cuda(self.rank)
+        m = torch.nn.Linear(32, 16).to(torch.device(device_type, self.rank))
         shard_parameter(m, "weight", spec)
 
-        result = m(torch.rand(15, 32).cuda(self.rank))
+        result = m(torch.rand(15, 32).to(torch.device(device_type, self.rank)))
         self.assertEqual(t, result)
 
-    @with_comms
-    @skip_if_lt_x_gpu(4)
-    @requires_nccl()
+
+class TestShardedTensorCustomOpsHost(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_custom_op_errors(self):
         with self.assertRaisesRegex(TypeError, "expects signature"):
 
@@ -3448,26 +3530,37 @@ class TestShardedTensorCustomOps(ShardedTensorTestBase):
                 pass
 
 
+@_disable_cuda_test_hooks
 class TestShardMetadata(ShardedTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @with_comms
-    @requires_nccl()
-    def test_shard_metadata_init(self):
+    def test_shard_metadata_init(self, device):
         pg = dist.distributed_c10d._get_default_group()
+        device_type = torch.device(device).type
 
         md = ShardMetadata([10], [0])
         self.assertIsNone(md.placement)
         with self.assertRaisesRegex(ValueError, "remote device is None"):
             _parse_and_validate_remote_device(pg, md.placement)
 
-        # String placement gets converted by ctor
+        # String placement gets converted by ctor; CPU stays unindexed.
         md = ShardMetadata([10], [0], "rank:0/cpu")
         self.assertEqual(md.placement, _remote_device("rank:0/cpu"))
-        rank, device = _parse_and_validate_remote_device(pg, md.placement)
+        rank, parsed_device = _parse_and_validate_remote_device(pg, md.placement)
         self.assertEqual(0, rank)
-        self.assertEqual(device, torch.device("cpu"))
+        self.assertEqual(parsed_device, torch.device("cpu"))
 
-    @with_comms
-    @requires_nccl()
+        md = ShardMetadata([10], [0], f"rank:0/{device_type}:0")
+        self.assertEqual(md.placement, _remote_device(f"rank:0/{device_type}:0"))
+        rank, parsed_device = _parse_and_validate_remote_device(pg, md.placement)
+        self.assertEqual(0, rank)
+        self.assertEqual(parsed_device, torch.device(device_type, 0))
+
+
+class TestShardMetadataHost(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_create_shard_with_no_placement(self):
         md = ShardMetadata([0], [10])
         shard = Shard(torch.zeros(10), md)
@@ -3586,6 +3679,20 @@ class TestCreateTensorNoProcessGroupMode(TestCase):
             local_shards=st_local_shards,
             sharded_tensor_metadata=st_metadata,
         )
+
+
+instantiate_device_type_tests(
+    TestShardedTensorFromLocalTensor, globals(), except_for=["cpu"], allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestShardedTensorFromLocalShards, globals(), except_for=["cpu"], allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestShardedTensorCustomOps, globals(), except_for=["cpu"], allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestShardMetadata, globals(), except_for=["cpu"], allow_xpu=True
+)
 
 
 if __name__ == "__main__":
