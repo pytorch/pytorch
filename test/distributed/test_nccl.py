@@ -1318,6 +1318,101 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
         self.assertEqual(ok_out[0], torch.full_like(ok_out[0], rank_sum))
 
     @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
+    @requires_nccl_version(
+        (2, 29, 7), "nccl_reduce_scatter_offset requires nccl 2.29.7"
+    )
+    @skip_if_lt_x_gpu(2)
+    @parametrize(
+        "dim,rows,cols,dtype,strided",
+        [
+            # PerRowWarp: narrow column-sharded bf16 (aligned) and odd width
+            (1, 64, 256, torch.bfloat16, False),
+            (1, 37, 513, torch.float, False),
+            # PerRowCta fallbacks on dim=1: wide row (>= 4096 B) and rows < warps_per_cta
+            (1, 16, 1024, torch.float, False),
+            (1, 1, 256, torch.bfloat16, False),
+            # ContiguousCta on dim=0: fp16 and rows < uncapped CTA count
+            (0, 64, 512, torch.float16, False),
+            (0, 2, 4096, torch.float, False),
+            # PerRowCta fallback on dim=0: strided input (outer_stride > cols)
+            (0, 32, 256, torch.bfloat16, True),
+        ],
+    )
+    def test_reduce_scatter_offset_modes(
+        self,
+        dim: int,
+        rows: int,
+        cols: int,
+        dtype: torch.dtype,
+        strided: bool,
+    ):
+        """Exercise PerRowWarp, ContiguousCta, and PerRowCta modes with
+        non-constant position-dependent inputs so row/column/slot mapping errors
+        are caught across bf16, fp16, and fp32."""
+        symm_mem.set_backend("NCCL")
+        torch.cuda.set_device(self.local_rank)
+        c10d.all_reduce(torch.ones(1, device=self.device))
+        group_name = c10d.group.WORLD.group_name
+
+        experts_per_rank = 2
+        n_experts = experts_per_rank * self.world_size
+        row_ids = torch.arange(rows, device=self.device, dtype=torch.int64).unsqueeze(1)
+        col_ids = torch.arange(cols, device=self.device, dtype=torch.int64).unsqueeze(0)
+        # Keep per-rank values small integers (1..14) so reductions across up to
+        # 16 ranks stay exact in bf16, fp16, and fp32.
+        rank_weight = 1 if (self.rank % 2 == 0) else 2
+        total_weight = sum(1 if (r % 2 == 0) else 2 for r in range(self.world_size))
+
+        if dim == 1:
+            backing = symm_mem.empty(
+                rows, n_experts * cols, dtype=dtype, device=self.device
+            )
+            buf = backing
+        else:
+            pad = 16 if strided else 0
+            backing = symm_mem.empty(
+                n_experts * rows, cols + pad, dtype=dtype, device=self.device
+            )
+            if strided:
+                # Canary values outside the sliced view catch any path that
+                # mistakenly treats a strided dim=0 view as contiguous.
+                backing[:, cols:].fill_(99.0)
+            buf = backing[:, :cols]
+
+        for i in range(n_experts):
+            pattern = ((row_ids * 5 + col_ids * 3 + i) % 7 + 1) * rank_weight
+            block = pattern.to(dtype)
+            if dim == 1:
+                buf[:, i * cols : (i + 1) * cols] = block
+            else:
+                buf[i * rows : (i + 1) * rows, :] = block
+        symm_mem.rendezvous(backing, group=group_name)
+
+        dst_ranks = [i % self.world_size for i in range(n_experts)]
+        out = [
+            torch.zeros(rows, cols, dtype=dtype, device=self.device)
+            for _ in range(experts_per_rank)
+        ]
+        block_size = cols if dim == 1 else rows
+        offsets = [i * block_size for i in range(1, n_experts + 1)]
+
+        symm_mem.reduce_scatter_offset(
+            buf, out, group_name, dim=dim, offsets=offsets, dst_ranks=dst_ranks
+        )
+        torch.cuda.synchronize()
+
+        for j in range(experts_per_rank):
+            expert_idx = self.rank + j * self.world_size
+            expected = (
+                ((row_ids * 5 + col_ids * 3 + expert_idx) % 7 + 1) * total_weight
+            ).to(dtype)
+            self.assertEqual(
+                out[j],
+                expected,
+                msg=lambda msg: f"{msg}\nrank {self.rank}: out[{j}] mismatch",
+            )
+
+    @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
     @requires_nccl_version((2, 28, 0), "nccl_all_to_all_nd requires nccl 2.28")
     @skip_if_lt_x_gpu(2)
     @parametrize(
