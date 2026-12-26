@@ -564,6 +564,28 @@ def write_proto(str_to_compare, function_ptr):
 
 
 class TestTensorBoardPytorchGraph(BaseTestCase):
+    def test_add_graph_preserves_training_modes(self):
+        model = torch.nn.Sequential(torch.nn.Dropout(), torch.nn.Linear(3, 5))
+        model[0].eval()
+        with self.createSummaryWriter() as writer:
+            writer.add_graph(model, torch.ones(1, 3))
+        self.assertTrue(model.training)
+        self.assertFalse(model[0].training)
+        self.assertTrue(model[1].training)
+
+    def test_add_graph_preserves_shared_module_mode(self):
+        dropout = torch.nn.Dropout()
+        model = torch.nn.Sequential(
+            torch.nn.Sequential(dropout), torch.nn.Sequential(dropout)
+        )
+        model[1].eval()
+        dropout.train()
+        with self.createSummaryWriter() as writer:
+            writer.add_graph(model, torch.ones(1, 3))
+        self.assertTrue(model[0].training)
+        self.assertFalse(model[1].training)
+        self.assertTrue(dropout.training)
+
     def test_pytorch_graph(self):
         dummy_input = (torch.zeros(1, 3),)
 
@@ -705,11 +727,13 @@ class TestTensorBoardPytorchGraph(BaseTestCase):
             w.add_graph(myMLP(), dummy_input)
 
     def test_wrong_input_size(self):
+        model = torch.nn.Sequential(torch.nn.Dropout().eval(), torch.nn.Linear(3, 5))
         with self.assertRaises(RuntimeError):
             dummy_input = torch.rand(1, 9)
-            model = torch.nn.Linear(3, 5)
             with self.createSummaryWriter() as w:
                 w.add_graph(model, dummy_input)  # error
+        self.assertTrue(model.training)
+        self.assertFalse(model[0].training)
 
     @skipIfNoTorchVision
     def test_torchvision_smoke(self):

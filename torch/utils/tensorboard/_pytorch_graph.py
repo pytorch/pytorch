@@ -358,12 +358,18 @@ def graph(model, args, verbose=False, use_strict_trace=True):
 def _set_model_to_eval(model):
     """Context manager to temporarily set the training mode of ``model`` to eval."""
     if not isinstance(model, torch.jit.ScriptFunction):
-        originally_training = model.training
+        # Preserve mixed modes. Revisit shared children after each parent.
+        modes = [
+            (module, module.training)
+            for _, module in model.named_modules(remove_duplicate=False)
+        ]
         model.train(False)
         try:
             yield
         finally:
-            model.train(originally_training)
+            for module, training in modes:
+                if module.training != training:
+                    module.train(training)
     else:
         # Do nothing for ScriptFunction
         try:
