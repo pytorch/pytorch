@@ -8296,6 +8296,51 @@ for dtype in (torch.int32, torch.int64):
 
         self.common(fn, (torch.arange(6, dtype=torch.float32),))
 
+    def test_as_strided_on_view_of_unrealized_buffer(self):
+        # https://github.com/pytorch/pytorch/issues/209017
+        # as_strided indexes the storage of the view's base, so a view of a
+        # not-yet-realized buffer must not be copied into a buffer of its own.
+        def fn(x):
+            n = x.size(0)
+            a = x.expand(n, n).as_strided((n,), (1,))
+            b = x.expand(n, n).as_strided((n - 1,), (1,), 1)
+            x.add_(1)
+            y = x * 2
+            c = y[1:].as_strided((n - 1,), (1,), 0)
+            d = y[n - 1 :].as_strided((1,), (1,))
+            return a.clone(), b.clone(), c + 1, d + 1
+
+        self.common(fn, (torch.arange(8, dtype=torch.float32),))
+
+    def test_as_strided_on_view_of_unrealized_buffer_fallbacks(self):
+        # Views that cannot be expressed over their base's storage keep the
+        # existing path, which copies the view to eager's strides.
+        def fn(x, w, x4):
+            n = x.size(0)
+            r = (x + 1).sum(1)
+            a = r.expand(n, n).as_strided((n,), (1,))
+            m = x @ w
+            b = m.expand(2, n, n).as_strided((n, n), (n, 1))
+            # x is transposed, so in eager y.t() is contiguous and reshapes as a
+            # view; over a contiguous Inductor base that view is not affine.
+            y = x * 2
+            c = y.t().reshape(-1).as_strided((n * n,), (1,))
+            d = (x - 1).view(torch.int32).as_strided((n, n), (n, 1))
+            y4 = x4 + 1
+            e = y4.permute(0, 2, 3, 1).as_strided((y4.numel(),), (1,))
+            return a + 1, b + 1, c + 1, d + 1, e + 1
+
+        self.common(
+            fn,
+            (
+                torch.randn(8, 8).t(),
+                torch.randn(8, 8),
+                torch.randn(2, 3, 4, 5).to(memory_format=torch.channels_last),
+            ),
+            # view(torch.int32) needs a 4-byte input dtype.
+            check_lowp=False,
+        )
+
     def test_as_strided_past_input_extent(self):
         # A graph input aliasing a larger storage may legitimately be
         # as_strided'd past its own extent: Inductor rebases the storage-relative
