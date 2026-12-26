@@ -38,6 +38,23 @@ namespace KINETO_NAMESPACE {
 
 namespace XpuFields = libkineto::XpuMetadataFields;
 
+namespace {
+
+// The records this plugin makes for work on the device. Synchronization and
+// collective records are host-side, and overhead records are PTI's own. GPU
+// barriers are left out on purpose, even though gpuOpCount counts them: the
+// plugin places their records on a host row.
+constexpr bool isDeviceWork(ActivityType type) {
+  return type == ActivityType::CONCURRENT_KERNEL ||
+      type == ActivityType::GPU_MEMCPY || type == ActivityType::GPU_MEMSET;
+}
+
+} // namespace
+
+bool XpuptiActivityProfilerSession::isLaunch(ActivityType type) {
+  return type == ActivityType::XPU_RUNTIME || type == ActivityType::XPU_DRIVER;
+}
+
 // =========== Session Private Methods ============= //
 void XpuptiActivityProfilerSession::removeCorrelatedPtiActivities(
     const ITraceActivity* act1) {
@@ -72,9 +89,41 @@ inline bool XpuptiActivityProfilerSession::outOfRange(
     const ITraceActivity* act) {
   bool outOfRange = act->timestamp() < captureWindowStartTime_ ||
       (act->timestamp() + act->duration()) > captureWindowEndTime_;
+  if (act->type() != ActivityType::OVERHEAD) {
+    const bool deviceWork = isDeviceWork(act->type());
+    auto& counts = report_.counts;
+    counts.records++;
+    counts.deviceWork += deviceWork;
+    if (outOfRange) {
+      const auto start = act->timestamp();
+      const auto end = start + act->duration();
+      const bool beforeWindow = start < captureWindowStartTime_;
+      if (deviceWork) {
+        report_.droppedDeviceWork.push_back(
+            {act->correlationId(), start, end, beforeWindow});
+      } else {
+        // Host records share the window's clock, so one that starts after the
+        // window was recorded after the profiled steps: the window ends before
+        // the plugin stops collecting.
+        const auto phase = beforeWindow     ? Phase::Warmup
+            : start > captureWindowEndTime_ ? Phase::AfterWindow
+                                            : Phase::ProfiledSteps;
+        counts.of(phase).add(start, end, false);
+        if (isLaunch(act->type())) {
+          // The runtime and the Level Zero record of one launch can fall on
+          // either side of the window's start; ProfiledSteps wins.
+          const auto [launch, inserted] =
+              report_.droppedLaunches.emplace(act->correlationId(), phase);
+          if (!inserted) {
+            launch->second = std::min(launch->second, phase);
+          }
+        }
+      }
+    }
+  }
   if (outOfRange) {
-    std::string err_msg;
-    err_msg += "TraceActivity outside of profiling window: " + act->name();
+    std::string err_msg(kOutsideWindowError);
+    err_msg += act->name();
     err_msg += " (" + std::to_string(act->timestamp());
     err_msg += " < " + std::to_string(captureWindowStartTime_);
     err_msg += " or " + std::to_string(act->timestamp() + act->duration());
@@ -189,12 +238,9 @@ auto XpuptiActivityProfilerSession::ac2gFlowRole(
       return tracedTypes_.contains(ActivityType::XPU_RUNTIME)
           ? Ac2gFlowRole::None
           : Ac2gFlowRole::Source;
-    case ActivityType::CONCURRENT_KERNEL:
-    case ActivityType::GPU_MEMCPY:
-    case ActivityType::GPU_MEMSET:
-      return Ac2gFlowRole::Destination;
     default:
-      return Ac2gFlowRole::None;
+      return isDeviceWork(activityType) ? Ac2gFlowRole::Destination
+                                        : Ac2gFlowRole::None;
   }
 }
 
