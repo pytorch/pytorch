@@ -209,7 +209,6 @@ from .variables.functions import (
 from .variables.iter import MAX_ITERATOR_LIMIT
 from .variables.lazy import LazyVariableTracker
 from .variables.lists import (
-    BaseListVariable,
     ListIteratorVariable,
     ListReverseIteratorVariable,
     ListVariable,
@@ -3227,7 +3226,7 @@ class InstructionTranslatorBase(
                     "expected isinstance(null, NullVariable) to be true"
                 )
 
-        if not isinstance(argsvars, (BaseListVariable, TupleVariable)):
+        if not isinstance(argsvars, (ListVariable, TupleVariable)):
             argsvars = TupleVariable(unpack_iterable(self, argsvars))
 
         # Unpack for cases like fn(**obj) where obj is a map
@@ -3235,9 +3234,7 @@ class InstructionTranslatorBase(
             kwargsvars = DictBuiltinVariable.call_custom_dict(self, dict, kwargsvars)  # type: ignore[arg-type]
 
         # pyrefly: ignore [unbound-name]
-        if not isinstance(
-            argsvars, (BaseListVariable, TupleVariable)
-        ) or not isinstance(
+        if not isinstance(argsvars, (ListVariable, TupleVariable)) or not isinstance(
             # pyrefly: ignore [unbound-name]
             kwargsvars,
             ConstDictVariable,
@@ -3998,14 +3995,12 @@ class InstructionTranslatorBase(
     ) -> None:
         from .variables.deques import DequeVariable
         from .variables.dicts import ConstDictVariable
-        from .variables.lists import BaseListVariable
-        from .variables.tuples import TupleVariable
 
         # TODO(dynamo-team): Refactor this to use sq_item / mp_ass_subscript
 
         item_var = None
         try:
-            if isinstance(obj, (BaseListVariable, TupleVariable, DequeVariable)):
+            if isinstance(obj, (ListVariable, TupleVariable, DequeVariable)):
                 item_var = obj.getitem_const(
                     self,  # pyrefly: ignore [bad-argument-type]
                     key,

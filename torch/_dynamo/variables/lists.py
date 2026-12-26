@@ -118,20 +118,17 @@ def _cpython_has_simple_slice_bug() -> bool:
 
 
 def _seq_tree_map_branch(
-    self: "BaseListVariable | TupleVariable",
+    self: "ListVariable | TupleVariable",
     tx: "InstructionTranslatorBase",
     tree_map_fn: "UserFunctionVariable",
     map_fn: VariableTracker,
     rest: list[VariableTracker],
     tree_map_kwargs: dict[str, VariableTracker],
 ) -> VariableTracker:
-    if not isinstance(self, (ListVariable, variables.TupleVariable)):
-        return self._tree_map_fallback(tx, tree_map_fn, map_fn, rest, tree_map_kwargs)
-
-    other_lists: list[BaseListVariable | TupleVariable] = []
+    other_lists: list[ListVariable | TupleVariable] = []
     for candidate in rest:
         if (
-            not isinstance(candidate, (BaseListVariable, variables.TupleVariable))
+            not isinstance(candidate, (ListVariable, variables.TupleVariable))
             or len(candidate.items) != len(self.items)
             or self.python_type() != candidate.python_type()
         ):
@@ -161,7 +158,7 @@ def _seq_tree_map_branch(
 
 
 def _seq_tree_map_with_path_branch(
-    self: "BaseListVariable | TupleVariable",
+    self: "ListVariable | TupleVariable",
     tx: "InstructionTranslatorBase",
     tree_map_fn: "UserFunctionVariable",
     map_fn: VariableTracker,
@@ -169,15 +166,10 @@ def _seq_tree_map_with_path_branch(
     tree_map_kwargs: dict[str, VariableTracker],
     keypath: tuple[Any, ...],
 ) -> VariableTracker:
-    if not isinstance(self, (ListVariable, variables.TupleVariable)):
-        return self._tree_map_with_path_fallback(
-            tx, tree_map_fn, map_fn, rest, tree_map_kwargs, keypath
-        )
-
-    other_lists: list[BaseListVariable | TupleVariable] = []
+    other_lists: list[ListVariable | TupleVariable] = []
     for candidate in rest:
         if (
-            not isinstance(candidate, (BaseListVariable, variables.TupleVariable))
+            not isinstance(candidate, (ListVariable, variables.TupleVariable))
             or len(candidate.items) != len(self.items)
             or self.python_type() != candidate.python_type()
         ):
@@ -209,7 +201,7 @@ def _seq_tree_map_with_path_branch(
 
 
 def _seq_richcompare(
-    self: "BaseListVariable | TupleVariable | DequeVariable",
+    self: "ListVariable | TupleVariable | DequeVariable",
     tx: "InstructionTranslatorBase",
     other: VariableTracker,
     op: str,
@@ -296,7 +288,7 @@ def _seq_richcompare(
 
 
 def _seq_index_or_raise(
-    self: "BaseListVariable | TupleVariable | DequeVariable",
+    self: "ListVariable | TupleVariable | DequeVariable",
     tx: "InstructionTranslatorBase",
     args: list[VariableTracker],
     kwargs: dict[str, VariableTracker],
@@ -324,31 +316,33 @@ def _seq_index_or_raise(
         )
 
 
-class BaseListVariable(VariableTracker):
-    # CPython's ValueError text for a failed .index(); each subclass sets its own.
-    _index_not_found_msg = "sequence.index(x): x not in sequence"
+def sequence_cls_for(typ: type) -> type:
+    # Exact-type dispatch; subclasses of these types are not supported.
+    return {
+        list: ListVariable,
+        slice: SliceVariable,
+        torch.Size: variables.SizeVariable,
+        tuple: variables.TupleVariable,
+        odict_values: ListVariable,
+        torch.nn.ParameterList: ListVariable,
+        torch.nn.ModuleList: ListVariable,
+        collections.deque: variables.DequeVariable,
+    }[typ]
+
+
+class ListVariable(VariableTracker):  # noqa: RVT001
+    # PyList_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L3776
+    _cpython_type = list
+    # CPython 3.14 stopped including the repr of the searched value (gh-121288)
+    _index_not_found_msg = (
+        "list.index(x): x not in list"
+        if sys.version_info >= (3, 14)
+        else "{!r} is not in list"
+    )
+
     # CPython's ValueError text for a failed .remove(); list never reprs the
     # value, deque does before 3.14 (see DequeVariable).
     _remove_not_found_msg = "list.remove(x): x not in list"
-
-    @staticmethod
-    def cls_for_instance(obj: object) -> type:
-        return BaseListVariable.cls_for(type(obj))
-
-    @staticmethod
-    def cls_for(obj: Any) -> type:
-        # Exact-type dispatch; subclasses of these types are not supported.
-        return {
-            iter: ListIteratorVariable,
-            list: ListVariable,
-            slice: SliceVariable,
-            torch.Size: variables.SizeVariable,
-            tuple: variables.TupleVariable,
-            odict_values: ListVariable,
-            torch.nn.ParameterList: ListVariable,
-            torch.nn.ModuleList: ListVariable,
-            collections.deque: variables.DequeVariable,
-        }[obj]
 
     _nonvar_fields = {
         "_checking_python_constant",
@@ -378,7 +372,7 @@ class BaseListVariable(VariableTracker):
         self,
         items: list[VariableTracker],
         mutation_type: MutationType | None = None,
-    ) -> "BaseListVariable":
+    ) -> "ListVariable":
         return type(self)(items, mutation_type=mutation_type)
 
     def debug_repr_helper(self, prefix: str, suffix: str) -> str:
@@ -449,8 +443,6 @@ class BaseListVariable(VariableTracker):
 
     call_tree_map_branch = _seq_tree_map_branch
     call_tree_map_with_path_branch = _seq_tree_map_with_path_branch
-    _seq_richcompare = _seq_richcompare
-    _index_or_raise = _seq_index_or_raise
 
     def mp_subscript_impl(
         self,
@@ -497,7 +489,7 @@ class BaseListVariable(VariableTracker):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         check_positional(tx, "index", len(args), 1, 3)
-        return self._index_or_raise(tx, args, kwargs, self._index_not_found_msg)
+        return _seq_index_or_raise(self, tx, args, kwargs, self._index_not_found_msg)
 
     def list_count(
         self,
@@ -674,9 +666,9 @@ class BaseListVariable(VariableTracker):
     ) -> VariableTracker | None:
         if not self.is_mutable():
             return None
-        # list_remove deletes in place (list_ass_slice) rather than calling the
-        # public pop, whose arity differs per type (deque.pop takes no index).
-        idx = self._index_or_raise(tx, args, kwargs, self._remove_not_found_msg)
+        # list_remove deletes in place (list_ass_slice) rather than calling
+        # pop, so a subclass's overridden pop is not called.
+        idx = _seq_index_or_raise(self, tx, args, kwargs, self._remove_not_found_msg)
         tx.output.side_effects.mutation(self)
         del self.items[idx.as_python_constant()]
         return ConstantVariable.create(None)
@@ -766,30 +758,13 @@ class BaseListVariable(VariableTracker):
             raise_observed_exception(ValueError, tx, args=["list modified during sort"])
         return ConstantVariable.create(None)
 
-    # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/listobject.c#L3597-L3616
-    tp_methods = {
-        "index": Method(list_index),
-        "count": Method(list_count),
-    }
-
-
-class ListVariable(BaseListVariable):  # noqa: RVT001
-    # PyList_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L3776
-    _cpython_type = list
-    # CPython 3.14 stopped including the repr of the searched value (gh-121288)
-    _index_not_found_msg = (
-        "list.index(x): x not in list"
-        if sys.version_info >= (3, 14)
-        else "{!r} is not in list"
-    )
-
     def tp_richcompare_impl(
         self,
         tx: "InstructionTranslatorBase",
         other: VariableTracker,
         op: str,
     ) -> VariableTracker:
-        return self._seq_richcompare(tx, other, op, list)
+        return _seq_richcompare(self, tx, other, op, list)
 
     def python_type(self) -> type:
         return list
@@ -1046,16 +1021,18 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
 
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/listobject.c#L3597-L3616
     tp_methods = {
-        "__getitem__": Method.from_slot(BaseListVariable.mp_subscript_impl),
-        "append": Method(BaseListVariable.list_append),
-        "extend": Method(BaseListVariable.list_extend),
-        "insert": Method(BaseListVariable.list_insert),
-        "pop": Method(BaseListVariable.list_pop),
-        "clear": Method(BaseListVariable.list_clear),
-        "copy": Method(BaseListVariable.list_copy),
-        "reverse": Method(BaseListVariable.list_reverse),
-        "remove": Method(BaseListVariable.list_remove),
-        "sort": Method(BaseListVariable.list_sort),
+        "__getitem__": Method.from_slot(mp_subscript_impl),
+        "append": Method(list_append),
+        "extend": Method(list_extend),
+        "insert": Method(list_insert),
+        "pop": Method(list_pop),
+        "clear": Method(list_clear),
+        "copy": Method(list_copy),
+        "reverse": Method(list_reverse),
+        "index": Method(list_index),
+        "count": Method(list_count),
+        "remove": Method(list_remove),
+        "sort": Method(list_sort),
         "__reversed__": Method(list_reversed),
     }
 

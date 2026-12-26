@@ -819,9 +819,9 @@ class IndexNotFoundTests(torch._dynamo.test_case.TestCase):
 class RemoveTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
-    # list and deque share BaseListVariable.list_remove, which must delete in
-    # place rather than call the public pop (deque.pop takes no index, see
-    # https://github.com/pytorch/pytorch/issues/198682). deque wraps it to bump
+    # list.remove and deque.remove must delete in place rather than call the
+    # public pop (deque.pop takes no index, see
+    # https://github.com/pytorch/pytorch/issues/198682). deque.remove also bumps
     # the iterator mutation counter. The ValueError text differs from index():
     # list never reprs the value, deque does until 3.14.
     def _check(self, fn):
