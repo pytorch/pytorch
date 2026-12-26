@@ -81,10 +81,10 @@ std::tuple<Tensor, Tensor> weight_norm_backward_mps(const Tensor& grad_w,
   auto stream = getCurrentMPSStream();
   dispatch_sync_with_rethrow(stream->queue(), ^() {
     @autoreleasepool {
-      auto encoder = stream->commandEncoder();
       auto run = [&](const std::string& kernel, MTLSize grid, MTLSize threads, const auto&... args) {
         auto pso = lib.getPipelineStateForFunc(kernel);
         getMPSProfiler().beginProfileKernel(pso, kernel, {grad_w, saved_v, saved_g, saved_norms}, stream);
+        auto encoder = stream->commandEncoder();
         [encoder setComputePipelineState:pso];
         mtl_setArgs(encoder, args...);
         [encoder dispatchThreads:grid threadsPerThreadgroup:threads];

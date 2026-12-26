@@ -10,7 +10,6 @@
 #include <ATen/native/mps/kernels/LinearAlgebra.h>
 #include <ATen/native/mps/operations/GemmHeuristics.h>
 #include <ATen/native/mps/operations/MatmulUtils.h>
-#include <ATen/record_function.h>
 #include <utility>
 
 #include <fmt/format.h>
@@ -177,10 +176,6 @@ void encode_gemv_launch(const GemvLaunch& launch,
                         const Tensor& bias,
                         const Scalar& alpha,
                         const Scalar& beta) {
-  std::optional<at::RecordFunction> record;
-  if (auto callbacks = at::getStepCallbacksUnlessEmptyInline(at::RecordScope::FUNCTION)) {
-    record.emplace(std::move(*callbacks)).before(launch.kernel);
-  }
   const std::array<float, 2> alpha_beta = {static_cast<float>(alpha.toDouble()), static_cast<float>(beta.toDouble())};
   auto stream = getCurrentMPSStream();
   dispatch_sync_with_rethrow(stream->queue(), ^() {

@@ -26,6 +26,14 @@ __all__ = [
 ]
 
 
+_KINETO_KERNEL_DEVICE_TYPES = (
+    DeviceType.CUDA,
+    DeviceType.PrivateUse1,
+    DeviceType.XPU,
+    DeviceType.MPS,
+)
+
+
 class EventList(list):
     """A list of profiling events with helper methods for analysis and visualization.
 
@@ -944,15 +952,13 @@ class FunctionEvent(FormattedTimesMixin):
                 # each legacy cpu events has a single (fake) kernel
                 return sum(kinfo.duration for kinfo in self.kernels)
         else:
-            if self.device_type not in [
-                DeviceType.CUDA,
-                DeviceType.PrivateUse1,
+            if self.device_type not in (
+                *_KINETO_KERNEL_DEVICE_TYPES,
                 DeviceType.MTIA,
                 DeviceType.HPU,
-                DeviceType.XPU,
-            ]:
+            ):
                 raise AssertionError(
-                    f"Expected device_type to be CUDA, PrivateUse1, MTIA, HPU or XPU, but got {self.device_type}"
+                    f"Unexpected device type for timing: {self.device_type}"
                 )
             return self.time_range.elapsed_us()
 
@@ -973,16 +979,6 @@ class FunctionEvent(FormattedTimesMixin):
                 child.device_time_total for child in self.cpu_children
             )
         else:
-            if self.device_type not in [
-                DeviceType.CUDA,
-                DeviceType.PrivateUse1,
-                DeviceType.MTIA,
-                DeviceType.HPU,
-                DeviceType.XPU,
-            ]:
-                raise AssertionError(
-                    f"Expected device_type to be CUDA, PrivateUse1, MTIA, HPU or XPU, but got {self.device_type}"
-                )
             return self.device_time_total
 
     @property
@@ -1407,15 +1403,9 @@ def _build_table(
         if evt.device_type == DeviceType.CPU and evt.is_legacy:
             # in legacy profiler, kernel info is stored in cpu events
             sum_self_device_time_total += evt.self_device_time_total
-        elif (
-            evt.device_type
-            in [
-                DeviceType.CUDA,
-                DeviceType.PrivateUse1,
-                DeviceType.MTIA,
-                DeviceType.XPU,
-            ]
-            and not evt.is_user_annotation
+        elif not evt.is_user_annotation and (
+            evt.device_type in _KINETO_KERNEL_DEVICE_TYPES
+            or evt.device_type == DeviceType.MTIA
         ):
             # in kineto profiler, there're events with the correct device type (e.g. CUDA)
             sum_self_device_time_total += evt.self_device_time_total
