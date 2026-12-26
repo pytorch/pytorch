@@ -312,6 +312,12 @@ class PkgOuter:
         weight: int
 
 
+class PkgScaledOuter:
+    class Scaled(typing.NamedTuple):
+        value: typing.Any
+        SCALE = 3
+
+
 class PkgRecordHolder:
     def __init__(self, cls):
         self.cls = cls
@@ -411,6 +417,10 @@ def _pkg_nt_set_fn(cls, x):
 
 def _pkg_class_name_fn(cls, x):
     return x * len(cls.__name__)
+
+
+def _pkg_nt_scale_fn(cls, x):
+    return x * cls.SCALE if len(cls._fields) == 1 else x + 1
 
 
 def _pkg_nt_base_new_fn(base, cls, x):
@@ -1980,7 +1990,7 @@ print(out.item(), torch._dynamo.utils.counters["frames"]["total"])
             with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
                 compiled_fn(PkgRecordTwin, x)
 
-    @torch._dynamo.config.patch(strict_precompile=True)
+    @parametrize("strict_precompile", (False, True))
     @parametrize(
         "fn",
         [
@@ -1993,13 +2003,19 @@ print(out.item(), torch._dynamo.utils.counters["frames"]["total"])
         ],
         name_fn=lambda f: f.__name__,
     )
-    def test_namedtuple_class_id_and_hash_bypass_package(self, fn):
+    def test_namedtuple_class_id_and_hash_bypass_package(self, fn, strict_precompile):
         package = CompilePackage(fn)
         compiled_fn = torch._dynamo.optimize(
             backend="eager", package=package, guard_filter_fn=default_guard_filter_fn
         )(fn)
-        with self.assertRaisesRegex(PackageError, "process-local"):
-            compiled_fn(PkgRecord, torch.randn(4))
+        x = torch.randn(4)
+        with torch._dynamo.config.patch(strict_precompile=strict_precompile):
+            if strict_precompile:
+                with self.assertRaisesRegex(PackageError, "process-local"):
+                    compiled_fn(PkgRecord, x)
+            else:
+                self.assertEqual(compiled_fn(PkgRecord, x), fn(PkgRecord, x))
+                self.assertTrue(package._codes[fn.__code__].bypassed)
 
     @parametrize("where", ["nested", "main"])
     def test_reload_hits_with_a_namedtuple_instance(self, where):
@@ -2104,6 +2120,34 @@ print(out.item(), torch._dynamo.utils.counters["frames"]["total"])
             self.assertEqual(compiled_fn(kept_cls, x), fn(kept_cls, x))
             with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
                 compiled_fn(gone_cls, x)
+
+    def test_install_skips_rebuilt_namedtuple_missing_custom_member(self):
+        fn = _pkg_nt_scale_fn
+        scaled_cls = PkgScaledOuter.Scaled
+        x = torch.randn(4)
+        ctx = DiskDynamoStore()
+        package = CompilePackage(fn)
+        compiled_fn = torch._dynamo.optimize(
+            backend="eager", package=package, guard_filter_fn=default_guard_filter_fn
+        )(fn)
+        compiled_fn(scaled_cls, x)
+        compiled_fn(PkgRecord, x)
+        self.assertEqual(len(package._codes[fn.__code__].guarded_codes), 2)
+        for backend_id, backend in package.cached_backends.items():
+            ctx.record_eager_backend(backend_id, backend)
+        ctx.save_package(package, self.path())
+
+        # The rebuilt class has the fields of Scaled but not SCALE.
+        with patch.object(PkgScaledOuter, "Scaled", None):
+            torch._dynamo.reset()
+            package, backends = ctx.load_package(fn, self.path())
+            compiled_fn = torch._dynamo.optimize(package=package)(fn)
+            self.addCleanup(package.uninstall)
+            with self.assertRaisesRegex(AttributeError, "SCALE"):
+                package.install(backends, skip_missing_guard_modules=False)
+            package.install(backends, skip_missing_guard_modules=True)
+            with torch.compiler.set_stance("fail_on_recompile"):
+                self.assertEqual(compiled_fn(PkgRecord, x), fn(PkgRecord, x))
 
     def test_namedtuple_lookup_does_not_call_module_getattr(self):
         mod_name = "_pkg_nt_getattr_module"

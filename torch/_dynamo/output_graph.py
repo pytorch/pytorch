@@ -1706,6 +1706,15 @@ class OutputGraph(OutputGraphCommon):
         return self.current_tracer.remove_node(*args, **kwargs)
 
     @contextlib.contextmanager
+    def set_in_hashable_tracker(self, value: bool) -> Generator[None, None, None]:
+        prev = self._in_hashable_tracker
+        self._in_hashable_tracker = value
+        try:
+            yield
+        finally:
+            self._in_hashable_tracker = prev
+
+    @contextlib.contextmanager
     def subtracer(
         self,
         source_target: Target | None,

@@ -2234,12 +2234,8 @@ def generic_hash(
     from .constant import ConstantVariable, FakeValueKind
 
     # This hash reaches user code, even from a __hash__ run to bucket a key.
-    prev = tx.output._in_hashable_tracker
-    tx.output._in_hashable_tracker = False
-    try:
+    with tx.output.set_in_hashable_tracker(False):
         h, is_fake = generic_hash_impl(tx, obj)
-    finally:
-        tx.output._in_hashable_tracker = prev
     if is_fake:
         return SourcelessBuilder.create_internal_fake_id(h, kind=FakeValueKind.HASH)
     return ConstantVariable.create(h)

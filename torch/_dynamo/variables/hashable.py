@@ -128,12 +128,8 @@ class HashableTracker:
         tx = InstructionTranslator.current_tx()
         # is_fake marks an identity-based hash (e.g. id(fake_tensor)); such VTs
         # have no python-constant value, so their key equality is identity.
-        prev = tx.output._in_hashable_tracker
-        tx.output._in_hashable_tracker = True
-        try:
+        with tx.output.set_in_hashable_tracker(True):
             self._hash, self._hash_is_identity = generic_hash_impl(tx, vt)
-        finally:
-            tx.output._in_hashable_tracker = prev
         self.vt = vt
 
     @classmethod

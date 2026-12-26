@@ -2084,13 +2084,16 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
                 defaults=[2, "z"],
                 module="__main__",
             )
+        orig_defaults = cls.__new__.__defaults__
         buf = io.BytesIO()
         main = sys.modules["__main__"]
         with mock.patch.object(main, "_NtMainDefaults", cls, create=True):
             GuardsStatePickler({}, {}, {}, {}, buf).dump({"cls": cls})
         # A loading process that defines the class gets its own.
         with mock.patch.object(main, "_NtMainDefaults", cls, create=True):
-            self.assertIs(load_guards_state(buf.getvalue())["cls"], cls)
+            loaded = load_guards_state(buf.getvalue())["cls"]
+        self.assertIs(loaded, cls)
+        self.assertIs(loaded.__new__.__defaults__, orig_defaults)
         # Without it the class is rebuilt.
         with mock.patch.object(_NtDefaultsOwner, "Point", None):
             loaded = load_guards_state(buf.getvalue())["cls"]
