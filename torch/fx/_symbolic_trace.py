@@ -48,6 +48,29 @@ _T = TypeVar("_T")
 _orig_module_call: Callable[..., Any] = torch.nn.Module.__call__
 _orig_module_getattr: Callable[..., Any] = torch.nn.Module.__getattr__
 
+_module_call_stack: list[Callable[..., Any]] = []
+_module_getattr_stack: list[Callable[..., Any]] = []
+
+
+@functools.wraps(_orig_module_getattr)
+def _module_getattr_dispatcher(mod: torch.nn.Module, attr: str) -> Any:
+    # One subscript, so another thread cannot empty the stack between check and use.
+    try:
+        fn = _module_getattr_stack[-1]
+    except IndexError:
+        fn = _orig_module_getattr
+    return fn(mod, attr)
+
+
+@functools.wraps(_orig_module_call)
+def _module_call_dispatcher(mod: torch.nn.Module, *args: Any, **kwargs: Any) -> Any:
+    try:
+        fn = _module_call_stack[-1]
+    except IndexError:
+        fn = _orig_module_call
+    return fn(mod, *args, **kwargs)
+
+
 _proxyable_classes: dict[type, None] = {}
 
 _is_fx_tracing_tls = threading.local()
@@ -957,19 +980,26 @@ class Tracer(TracerBase):
                 # Resolve fn's lazy globals before patching, so a torch.fx.wrap their
                 # module bodies call applies to this trace.
                 _resolve_lazy_imports(patcher, fn_globals)
-                # allow duplicate patches to support the case of nested calls
-                patcher.patch_method(
-                    torch.nn.Module,
-                    "__getattr__",
-                    module_getattr_wrapper,
-                    deduplicate=False,
+                # Push wrappers onto the module dispatch stack so nested traces do not
+                # re-setattr torch.nn.Module and invalidate all GraphModule type caches.
+                patcher.patches_made.append(
+                    _PatchedModuleMethod(
+                        "__getattr__",
+                        _module_getattr_dispatcher,
+                        _module_getattr_stack,
+                        module_getattr_wrapper,
+                    )
                 )
-                patcher.patch_method(
-                    torch.nn.Module,
-                    "__call__",
-                    module_call_wrapper,
-                    deduplicate=False,
+                patcher.patches_made[-1].patch()
+                patcher.patches_made.append(
+                    _PatchedModuleMethod(
+                        "__call__",
+                        _module_call_dispatcher,
+                        _module_call_stack,
+                        module_call_wrapper,
+                    )
                 )
+                patcher.patches_made[-1].patch()
                 _patch_wrapped_functions(patcher, aliases=self.wrap_aliases)
                 _autowrap_check(
                     patcher,
@@ -1212,10 +1242,46 @@ class _PatchedFnSetAttr(_PatchedFn):
         setattr(self.frame_dict, self.fn_name, self.new_fn)
 
 
+class _PatchedModuleMethod:
+    """Stack-backed patch for torch.nn.Module.__getattr__ / __call__."""
+
+    def __init__(
+        self,
+        fn_name: str,
+        dispatcher: Callable[..., Any],
+        stack: list[Callable[..., Any]],
+        new_fn: Callable[..., Any],
+    ) -> None:
+        self.fn_name = fn_name
+        self.dispatcher = dispatcher
+        self.stack = stack
+        self.new_fn = new_fn
+        self.orig_fn: Callable[..., Any] | None = None
+
+    def patch(self) -> None:
+        cur = getattr(torch.nn.Module, self.fn_name)
+        if cur is not self.dispatcher:
+            self.orig_fn = cur
+            setattr(torch.nn.Module, self.fn_name, self.dispatcher)
+        else:
+            self.orig_fn = None
+        self.stack.append(self.new_fn)
+
+    def revert(self) -> None:
+        if not self.stack or self.stack[-1] is not self.new_fn:
+            raise AssertionError(
+                f"out-of-order revert of the torch.nn.Module.{self.fn_name} patch"
+            )
+        self.stack.pop()
+        if self.orig_fn is not None:
+            setattr(torch.nn.Module, self.fn_name, self.orig_fn)
+            self.orig_fn = None
+
+
 class _Patcher:
     def __init__(self, outer: "_Patcher | None" = None) -> None:
         super().__init__()
-        self.patches_made: list[_PatchedFn] = []
+        self.patches_made: list[_PatchedFn | _PatchedModuleMethod] = []
         self.visited: set[int] = set()
         # wrap_aliases only: id of each function torch.fx.wrap registered => its
         # wrapper in this trace. _patch_wrapped_functions binds it to the registered
@@ -1273,7 +1339,7 @@ class _Patcher:
         self.visited.add(idx)
         return True
 
-    def revert_all_patches(self) -> list[_PatchedFn]:
+    def revert_all_patches(self) -> list[_PatchedFn | _PatchedModuleMethod]:
         """
         Remove all the stored patcheds. It doesn't modify patches_made.
         """
@@ -1281,7 +1347,7 @@ class _Patcher:
             patch.revert()
         return self.patches_made
 
-    def reapply_all_patches(self) -> list[_PatchedFn]:
+    def reapply_all_patches(self) -> list[_PatchedFn | _PatchedModuleMethod]:
         """
         Patch all the stored patcheds. It doesn't modify patches_made.
         """
@@ -1321,10 +1387,12 @@ def _new_patcher() -> Iterator[_Patcher]:
         yield CURRENT_PATCHER
     finally:
         # Clear all the patches made by when using current patcher.
-        if CURRENT_PATCHER is None:
-            raise AssertionError("CURRENT_PATCHER is None in finally block")
-        CURRENT_PATCHER.revert_all_patches()
-        CURRENT_PATCHER = prior_patcher
+        try:
+            if CURRENT_PATCHER is None:
+                raise AssertionError("CURRENT_PATCHER is None in finally block")
+            CURRENT_PATCHER.revert_all_patches()
+        finally:
+            CURRENT_PATCHER = prior_patcher
 
 
 @contextlib.contextmanager

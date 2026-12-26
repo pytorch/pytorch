@@ -1,4 +1,5 @@
 # mypy: allow-untyped-defs
+import bisect
 import contextlib
 import functools
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -684,19 +685,21 @@ def unique_graph_id(proxy_mode, prefix):
     return unique_graph_name_with_root(proxy_mode.tracer.root, prefix)
 
 
-def unique_graph_name_with_root(
-    root: torch.fx.GraphModule, prefix: str
-) -> tuple[int, str]:
-    next_name = None
-    i = 0
-    # pyrefly: ignore [bad-assignment]
-    while not next_name:
-        candidate = f"{prefix}_{i}"
-        if hasattr(root, candidate):
-            i += 1
-        else:
-            next_name = candidate
-    return i, next_name
+def unique_graph_name_with_root(root: torch.nn.Module, prefix: str) -> tuple[int, str]:
+    """Returns a free index and name, not necessarily the smallest if there are gaps.
+
+    The name is not reserved: register it on root before asking for another one.
+    """
+    hi = 1
+    while hasattr(root, f"{prefix}_{hi}"):
+        hi *= 2
+    i = bisect.bisect_left(
+        range(hi),
+        True,
+        lo=hi // 2,
+        key=lambda idx: not hasattr(root, f"{prefix}_{idx}"),
+    )
+    return i, f"{prefix}_{i}"
 
 
 def _from_fun(t):
