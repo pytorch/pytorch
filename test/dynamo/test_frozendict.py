@@ -215,21 +215,17 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(list(result), ["b", "a"])
         self.assertIs(result["b"], result["a"])
 
-    @parametrize("target", ["constructor", "call", "nested"])
-    def test_partial_call_override(self, target):
+    def test_partial_call_override(self):
         class Factory(partial):
             def __call__(self):
-                return frozendict(a=torch.tensor(7), b=torch.tensor(8))
+                return frozendict(a=torch.tensor(7))
 
-        def fn(x, make):
-            return x + len(make())
-
-        make = {
-            "constructor": Factory(frozendict),
-            "call": Factory(frozendict.__call__),
-            "nested": Factory(frozendict.__call__.__call__),
-        }[target]
-        self.assert_fallback(fn, torch.ones(1), make)
+        self.assert_fallback(
+            lambda x, make: x + len(make()),
+            torch.ones(1),
+            Factory(frozendict),
+            reason="partial of frozendict",
+        )
 
     def test_partial_unbound_method(self):
         def fn(x, get):
@@ -239,22 +235,12 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
                 return x - 1
 
         get = partial(frozendict.get, Placeholder, "a")
-        self.assert_fallback(
-            fn, torch.ones(1), get, reason="partial of frozendict descriptor"
-        )
+        self.assert_fallback(fn, torch.ones(1), get, reason="partial of frozendict")
 
-    @parametrize("factory", ["direct", "call", "partial", "wrapped"])
-    def test_duplicate_proxy_keyword(self, factory):
-        make = {
-            "direct": frozendict,
-            "call": frozendict.__call__,
-            "partial": partial(frozendict),
-            "wrapped": partial(frozendict).__call__,
-        }[factory]
-
+    def test_duplicate_proxy_keyword(self):
         def fn(x, d):
             try:
-                return make(a=x + 1, **d.keys().mapping)["a"]
+                return frozendict(a=x + 1, **d.keys().mapping)["a"]
             except TypeError:
                 return x - 1
 

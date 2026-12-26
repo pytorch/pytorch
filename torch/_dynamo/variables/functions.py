@@ -4210,35 +4210,25 @@ class FunctoolsPartialVariable(VariableTracker):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         if torch._has_frozendict:
-            # Inlining can bypass __call__ or pass a Placeholder as a real argument.
+            # Inlining a partial can bypass its __call__ or bind a placeholder.
             target = self.func
             while isinstance(
                 target,
                 (variables.MethodWrapperVariable, variables.BoundBuiltinMethodVariable),
             ):
                 target = target.obj
-                if isinstance(
-                    target,
-                    (variables.FrozenDictVariable, variables.FrozenDictBuiltinVariable),
-                ):
-                    variables.FrozenDictVariable.unsupported(
-                        "partial of frozendict method"
-                    )
-            if (
-                isinstance(
-                    target,
-                    (
-                        variables.MethodDescriptorVariable,
-                        variables.WrapperDescriptorVariable,
-                    ),
-                )
+            descriptors = (
+                variables.MethodDescriptorVariable,
+                variables.WrapperDescriptorVariable,
+            )
+            if isinstance(
+                target,
+                (variables.FrozenDictVariable, variables.FrozenDictBuiltinVariable),
+            ) or (
+                isinstance(target, descriptors)
                 and target.descriptor.__objclass__ is torch._frozendict
             ):
-                variables.FrozenDictVariable.unsupported(
-                    "partial of frozendict descriptor"
-                )
-        if torch._has_frozendict and self.keywords:
-            # Keyword names lose their runtime identity when a partial is inlined.
+                variables.FrozenDictVariable.unsupported("partial of frozendict")
             tx.output.untracked_keyword_ids.update(map(id, self.keywords))
         merged_args = self.args + args
         merged_kwargs = {**self.keywords, **kwargs}
