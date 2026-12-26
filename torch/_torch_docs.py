@@ -9381,8 +9381,16 @@ The Heaviside step function is defined as:
     \text{{heaviside}}(input, values) = \begin{cases}
         0, & \text{if input < 0}\\
         values, & \text{if input == 0}\\
-        1, & \text{if input > 0}
+        1, & \text{if input > 0} \\
+        \text{NaN}, & \text{if input is NaN}
     \end{cases}
+
+NaN inputs propagate NaN, matching :func:`numpy.heaviside`.
+
+.. note::
+    On XPU eager, NaN inputs still return 0 until the torch-xpu-ops heaviside
+    kernel is updated (#209317); ``torch.compile`` and ``torch.export``
+    already propagate NaN.
 """
     + r"""
 
