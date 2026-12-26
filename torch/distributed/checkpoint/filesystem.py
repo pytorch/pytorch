@@ -12,7 +12,7 @@ import uuid
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from io import UnsupportedOperation
@@ -24,7 +24,6 @@ from typing_extensions import Buffer
 
 import torch
 from torch import Tensor
-from torch._utils import _get_available_device_type, _get_device_module
 from torch.distributed._shard._utils import narrow_tensor_by_index
 from torch.distributed.checkpoint._extension import (
     ExtensionRegistry,
@@ -153,15 +152,12 @@ class _OverlappingCpuLoader(_TensorLoader):
         self.current_items: collections.deque = collections.deque()
         self.idx = 0
         self.started = False
-        self.device_type = (
-            stream.device_type if stream else _get_available_device_type()
-        )
-        self.device_module = _get_device_module(self.device_type)
-        self.stream = cast(
-            torch.cuda.Stream, stream or self.device_module.current_stream()
-        )
-        if self.stream != self.device_module.current_stream():
-            self.stream.wait_stream(self.device_module.current_stream())
+        # Without a given stream, the current stream is looked up at the first
+        # accelerator tensor, so loading only CPU tensors never initializes
+        # the accelerator.
+        self.stream = stream
+        if stream is not None and stream != torch.accelerator.current_stream():
+            stream.wait_stream(torch.accelerator.current_stream())
 
     @property
     def _done(self) -> bool:
@@ -169,7 +165,7 @@ class _OverlappingCpuLoader(_TensorLoader):
 
     def _drain(self) -> list[tuple[torch.Tensor, object]]:
         drained = []
-        if self.in_flight_data >= self.inflight_threshhold:
+        if self.stream is not None and self.in_flight_data >= self.inflight_threshhold:
             self.stream.synchronize()
         while self.in_flight_data >= self.inflight_threshhold:
             val = self.current_items.popleft()
@@ -178,20 +174,20 @@ class _OverlappingCpuLoader(_TensorLoader):
         return drained
 
     def _refill(self) -> None:
-        with self.device_module.stream(self.stream):
+        with self.stream if self.stream is not None else nullcontext():
             while not self._done and self.in_flight_data < self.inflight_threshhold:
                 _, obj = self.items[self.idx]
                 self.idx += 1
                 tensor = self.resolve_fun(obj).detach()
-                if tensor.device.type == self.device_type:
+                if not tensor.is_cpu:
+                    if self.stream is None:
+                        self.stream = torch.accelerator.current_stream()
                     tensor = tensor.to(device="cpu", non_blocking=True)
-                elif tensor.device == torch.device("cpu"):
-                    if (
-                        tensor.untyped_storage().size()
-                        != tensor.numel() * tensor.itemsize
-                    ):
-                        # creates a new tensor with minimal storage while preserving memory format.
-                        tensor = tensor.clone()
+                elif (
+                    tensor.untyped_storage().size() != tensor.numel() * tensor.itemsize
+                ):
+                    # creates a new tensor with minimal storage while preserving memory format.
+                    tensor = tensor.clone()
 
                 self.current_items.append(
                     (
@@ -204,7 +200,7 @@ class _OverlappingCpuLoader(_TensorLoader):
     def _finish(self) -> Iterable[tuple[torch.Tensor, object]]:
         if not self._done:
             raise AssertionError("_finish called before all items were processed")
-        if len(self.current_items) > 0:
+        if self.stream is not None and len(self.current_items) > 0:
             self.stream.synchronize()
         return self.current_items
 
