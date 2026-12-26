@@ -1055,6 +1055,53 @@ print("RETRIED")
         finally:
             torch.cuda.set_per_process_memory_fraction(orig, 0)
 
+    @serialTest()
+    @unittest.skipIf(
+        IS_JETSON, "oom reporting has issues on jetson igx due to partial nvml support"
+    )
+    def test_set_per_process_memory_fraction_record_stream(self):
+        torch.cuda.empty_cache()
+        orig = torch.cuda.get_per_process_memory_fraction(0)
+        try:
+            total_memory = torch.cuda.get_device_properties(0).total_memory
+            budget = 256 * 1024**2 if CUDA_DEVICE_IS_INTEGRATED else 512 * 1024**2
+            base_reserved = torch.cuda.memory_reserved(0)
+            limit = base_reserved + budget
+            if limit >= total_memory:
+                self.skipTest("Device memory too small for fraction cap test")
+            fraction = limit / total_memory
+            torch.cuda.set_per_process_memory_fraction(fraction, 0)
+
+            side_stream = torch.cuda.Stream()
+            w = torch.randn(2048, 2048, dtype=torch.float32, device="cuda")
+            x = torch.randn(2048, 2048, dtype=torch.float32, device="cuda")
+            chunk_elems = 8 * 1024 * 1024  # 32 MiB in fp32
+
+            # Total cross-stream turnover (~2 GiB) is 4x the budget, while
+            # live allocated memory stays small (~64 MiB).
+            for _ in range(64):
+                buf = torch.empty(chunk_elems, dtype=torch.float32, device="cuda")
+                ev = torch.cuda.Event()
+                ev.record(torch.cuda.current_stream())
+                side_stream.wait_event(ev)
+                with torch.cuda.stream(side_stream):
+                    buf[:1024].add_(1.0)
+                buf.record_stream(side_stream)
+                x = torch.matmul(x, w)
+                del buf
+            torch.cuda.synchronize()
+
+            # Allow one 32 MiB CUDA mempool segment of rounding headroom.
+            self.assertLessEqual(
+                torch.cuda.memory_reserved(0),
+                limit + 64 * 1024**2,
+            )
+        finally:
+            torch.cuda.set_per_process_memory_fraction(
+                orig if 0.0 <= orig <= 1.0 else 1.0, 0
+            )
+            torch.cuda.empty_cache()
+
     @unittest.skipIf(
         IS_JETSON, "oom reporting has issues on jetson igx due to partial nvml support"
     )
