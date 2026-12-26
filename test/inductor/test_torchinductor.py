@@ -9044,6 +9044,71 @@ for dtype in (torch.int32, torch.int64):
                 msg=lambda msg: f"{msg}\nunexpected fold decision for dtype={dtype}",
             )
 
+    def test_uniform_value_zero_dim(self):
+        # The value that c + int8 folds to depends on whether c is 0-d.
+        import torch.fx as fx
+        from torch._inductor.fx_passes.joint_graph import UniformValueConstantFolder
+
+        aten = torch.ops.aten
+        for size, view in (
+            ([], None),
+            ([1], (aten.squeeze.dim, 0)),
+            ([], (aten.expand.default, [4])),
+        ):
+            with self.subTest(view=str(view)):
+                graph = fx.Graph()
+
+                def call(target, *args, **kwargs):
+                    node = graph.call_function(target, args, kwargs)
+                    vals = fx.map_arg(args, lambda n: n.meta["val"])
+                    node.meta["val"] = target(*vals, **kwargs)
+                    return node
+
+                c = call(aten.full.default, size, 300, device=self.device)
+                if view is not None:
+                    c = call(view[0], c, view[1])
+                ones = call(
+                    aten.full.default, [4], 1, dtype=torch.int8, device=self.device
+                )
+                add = call(aten.add.Tensor, c, ones)
+                graph.output(add)
+
+                folder = UniformValueConstantFolder(
+                    fx.GraphModule(torch.nn.Module(), graph)
+                )
+                folder.run()
+                self.assertIn(add, folder.node_replacements)
+                self.assertEqual(
+                    folder.node_replacements[add], add.meta["val"][0].item()
+                )
+
+    def test_uniform_value_type_promotion(self):
+        # A 0-d tensor doesn't raise the dtype of a tensor with dimensions of the
+        # same category, so the folder has to know which values are 0-d.
+        def int8_full(x, value):
+            return torch.full_like(x, value, dtype=torch.int8)
+
+        def expanded(x):
+            c = torch.tensor(300, device=x.device).expand(x.shape)
+            return c + int8_full(x, 1), x + 1
+
+        def unsqueezed(x):
+            c = torch.tensor(300, device=x.device).unsqueeze(0)
+            return x + (c > int8_full(x, 100))
+
+        def zero_dim(x):
+            c = torch.full((), 300, device=x.device)
+            return x * (c + int8_full(x, 1) > 100)
+
+        def squeezed(x):
+            c = torch.full((1,), 300, device=x.device).squeeze(0)
+            return x * (c + int8_full(x, 1) > 100)
+
+        x = torch.arange(1.0, 5.0)
+        for fn in (expanded, unsqueezed, zero_dim, squeezed):
+            with self.subTest(fn.__name__):
+                self.common(fn, (x,))
+
     def test_mul_by_zero_extremal(self):
         # End-to-end: x * 0 must preserve NaN/Inf to match eager (nan*0=nan,
         # inf*0=nan); folding x * 0 -> 0 would drop them. Via CommonTemplate this
