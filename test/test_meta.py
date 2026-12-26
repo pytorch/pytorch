@@ -1756,6 +1756,36 @@ class TestMetaCore(TestCase):
         r = torch.empty(2 ** 52, device='meta', dtype=torch.qint8)
         self.assertEqual(r.device.type, 'meta')
 
+    def test_argmax_argmin_dtype_error(self):
+        from torch._subclasses import FakeTensorMode
+
+        cases = [
+            (torch.bool, NotImplementedError, "does not support bool input"),
+            (torch.complex64, TypeError, "does not support complex input"),
+        ]
+        for op in (torch.argmax, torch.argmin):
+            name = op.__name__
+            for dtype, error, msg in cases:
+                for kwargs in ({}, {"dim": 1}):
+                    regex = rf"{name}\(\): {msg}"
+                    x = torch.ones(3, 4, dtype=dtype)
+                    with self.assertRaisesRegex(error, regex):
+                        op(x, **kwargs)
+                    with self.assertRaisesRegex(error, regex):
+                        op(x.to("meta"), **kwargs)
+                    with FakeTensorMode() as mode:
+                        fake = mode.from_tensor(x)
+                        with self.assertRaisesRegex(error, regex):
+                            op(fake, **kwargs)
+            # Supported dtypes still work and give the same shape as eager.
+            for dtype in (torch.float32, torch.int64, torch.uint8):
+                x = torch.ones(3, 4, dtype=dtype)
+                for kwargs in ({}, {"dim": 1}, {"dim": 0, "keepdim": True}):
+                    out = op(x.to("meta"), **kwargs)
+                    expected = op(x, **kwargs)
+                    self.assertEqual(out.shape, expected.shape)
+                    self.assertEqual(out.dtype, torch.int64)
+
     def test_nan_to_num(self):
         t = torch.tensor([float('nan'), float('inf'), -float('inf'), 3.14], device='meta')
         r = t.nan_to_num()
