@@ -7,6 +7,7 @@
  */
 
 #include "XpuptiActivityProfilerSession.h"
+#include "MetadataFieldCatalog.h"
 #include "TraceSpan.h"
 #include "XpuptiActivityApi.h"
 #include "XpuptiProfilerMacros.h"
@@ -21,6 +22,9 @@
 #include <iterator>
 #include <ostream>
 #include <ranges>
+#include <string_view>
+#include <tuple>
+#include <utility>
 
 #include <fmt/format.h>
 #include <pti/pti_version.h>
@@ -87,6 +91,9 @@ void XpuptiActivityProfilerSession::processTrace(ActivityLogger& logger) {
     kv.second->log(logger);
   }
   userAnnotationsByStream_.clear();
+  collectiveWindows_.clear();
+  collectiveEndsMax_.clear();
+  cpuThreads_.clear();
 }
 
 void XpuptiActivityProfilerSession::processTrace(
@@ -98,6 +105,88 @@ void XpuptiActivityProfilerSession::processTrace(
   captureWindowEndTime_ = captureWindowEndTime;
   cpuActivity_ = get_linked_activity;
   processTrace(logger);
+}
+
+void XpuptiActivityProfilerSession::setCpuActivities(
+    const std::vector<const ITraceActivity*>& activities) {
+  collectiveWindows_.clear();
+  collectiveEndsMax_.clear();
+  cpuThreads_.clear();
+  std::vector<const ITraceActivity*> paramComms;
+  std::vector<const ITraceActivity*> annotations;
+  for (const auto* act : activities) {
+    cpuThreads_.insert(act->resourceId());
+    if (act->type() == ActivityType::USER_ANNOTATION) {
+      annotations.push_back(act);
+    } else if (
+        act->type() == ActivityType::CPU_OP &&
+        act->name() ==
+            libkineto::CollectiveMetadataFields::kParamCommsCallName) {
+      paramComms.push_back(act);
+    }
+  }
+
+  // A record_param_comms enclosing an "xccl:<op>" or "<op>" annotation is a
+  // collective; its outermost annotation (earliest, then longest) names it.
+  auto threadAndStart = [](const ITraceActivity* act) {
+    return std::pair{act->resourceId(), act->timestamp()};
+  };
+  std::ranges::sort(annotations, [](const auto* a, const auto* b) {
+    return std::tuple{a->resourceId(), a->timestamp(), b->duration()} <
+        std::tuple{b->resourceId(), b->timestamp(), a->duration()};
+  });
+  for (const auto* op : paramComms) {
+    const int64_t thread = op->resourceId();
+    const int64_t end = op->timestamp() + op->duration();
+    for (auto it = std::ranges::lower_bound(
+             annotations, threadAndStart(op), {}, threadAndStart);
+         it != annotations.end() && (*it)->resourceId() == thread &&
+         (*it)->timestamp() <= end;
+         ++it) {
+      if ((*it)->timestamp() + (*it)->duration() <= end) {
+        collectiveWindows_.push_back(
+            {.start = op->timestamp(),
+             .end = end,
+             .paramComms = op,
+             .annotation = *it});
+        break;
+      }
+    }
+  }
+  std::ranges::sort(collectiveWindows_, {}, &CollectiveWindow::start);
+  collectiveEndsMax_.reserve(collectiveWindows_.size());
+  for (const auto& window : collectiveWindows_) {
+    collectiveEndsMax_.push_back(
+        collectiveEndsMax_.empty()
+            ? window.end
+            : std::max(collectiveEndsMax_.back(), window.end));
+  }
+}
+
+const XpuptiActivityProfilerSession::CollectiveWindow*
+XpuptiActivityProfilerSession::collectiveQueuedAt(
+    int64_t threadId,
+    int64_t queuedTime) const {
+  // Work queued from a thread with CPU ops belongs to that thread's ops.
+  if (cpuThreads_.contains(threadId)) {
+    return nullptr;
+  }
+  const auto firstAfter = std::ranges::upper_bound(
+      collectiveWindows_, queuedTime, {}, &CollectiveWindow::start);
+  const CollectiveWindow* match = nullptr;
+  for (auto i = static_cast<size_t>(
+           std::distance(collectiveWindows_.begin(), firstAfter));
+       i > 0 && collectiveEndsMax_[i - 1] >= queuedTime;
+       --i) {
+    const auto& window = collectiveWindows_[i - 1];
+    if (window.end >= queuedTime) {
+      if (match != nullptr) {
+        return nullptr;
+      }
+      match = &window;
+    }
+  }
+  return match;
 }
 
 std::unique_ptr<libkineto::CpuTraceBuffer> XpuptiActivityProfilerSession::

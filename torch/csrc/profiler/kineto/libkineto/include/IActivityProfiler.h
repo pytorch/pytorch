@@ -132,6 +132,11 @@ class IActivityProfilerSession {
     return {};
   }
 
+  // Called once per trace before processTrace(), with all its CPU activities
+  // (unfiltered). They live as long as the trace, so links to them may stay.
+  virtual void setCpuActivities(
+      [[maybe_unused]] const std::vector<const ITraceActivity*>& activities) {}
+
  protected:
   TraceStatus status_ = TraceStatus::READY;
 };

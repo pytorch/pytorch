@@ -243,6 +243,12 @@ class RecordingSession : public IActivityProfilerSession {
   void toggleCollectionDynamic(bool enable) override {
     calls_.emplace_back(enable ? "toggle on" : "toggle off");
   }
+  void setCpuActivities(
+      const std::vector<const ITraceActivity*>& activities) override {
+    for (const auto* act : activities) {
+      calls_.emplace_back("cpu " + act->name());
+    }
+  }
 
  private:
   std::vector<std::string>& calls_;
@@ -277,6 +283,28 @@ class RecordingProfiler : public IActivityProfiler {
 };
 
 } // namespace
+
+TEST(
+    SyncActivityProfilerHandler,
+    ChildSessionsGetCpuActivitiesBeforeProcessing) {
+  GpuHookCounter profiler;
+  std::vector<std::string> calls;
+  profiler.addChildActivityProfiler(std::make_unique<RecordingProfiler>(calls));
+  SyncActivityProfilerHandler handler(profiler);
+
+  prepareTrace(handler, "");
+  handler.startTrace();
+  auto cpuTrace = std::make_unique<CpuTraceBuffer>();
+  cpuTrace->span = TraceSpan(0, 0, "cpu span");
+  cpuTrace->emplace_activity(
+      cpuTrace->span, ActivityType::USER_ANNOTATION, "xccl:broadcast");
+  profiler.transferCpuTrace(std::move(cpuTrace));
+  handler.stopTrace();
+
+  const std::vector<std::string> expected{
+      "stop", "cpu xccl:broadcast", "process"};
+  EXPECT_EQ(calls, expected);
+}
 
 TEST(SyncActivityProfilerHandler, StopCollectionEndsTraceBeforeProcessing) {
   GpuHookCounter profiler;
