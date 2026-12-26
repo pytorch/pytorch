@@ -38,6 +38,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     subtest,
+    xfailIf,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
 from torch.testing._internal.logging_utils import logs_to_string
@@ -690,6 +691,7 @@ class TestReinplacingPassCorrectness(InductorTestCase):
         self.assertEqual(actual_inputs, expected_inputs)
         self.assertTrue(torch._C._is_alias_of(actual, actual_inputs[0]))
 
+    @xfailIf(GPU_TYPE == "xpu")  # https://github.com/intel/torch-xpu-ops/issues/6345
     def test_reinplacement_canonicalizes_philox_result(self):
         def f(key):
             return random.uniform(key, (8,))

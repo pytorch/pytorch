@@ -55,7 +55,9 @@ from torch.testing._internal.common_cuda import (
 )
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
+    onlyAccelerator,
     onlyCUDA,
+    skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -868,11 +870,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 torch.tanh(x * w_ref).sum().backward()
             self.assertEqual(w.grad, w_ref.grad)
 
-        @onlyCUDA
+        @onlyAccelerator
         def test_registered_cuda_backend_smoke(self):
             from torch._inductor import graph_tree_backend as backend
 
-            class RecordingGraphInterface(backend.CUDAGraphTreeGraphInterface):
+            graph_base, allocator_base = backend._builtin_backends[self.device_type]
+
+            class RecordingGraphInterface(graph_base):
                 def __init__(self):
                     self.capture_modes = []
 
@@ -887,7 +891,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     ):
                         yield
 
-            class RecordingAllocatorInterface(backend.CUDAGraphTreeAllocatorInterface):
+            class RecordingAllocatorInterface(allocator_base):
                 def __init__(self):
                     self.checkpoint_count = 0
 
@@ -899,7 +903,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 graph_interface = RecordingGraphInterface()
                 allocator_interface = RecordingAllocatorInterface()
                 backend.register_graph_tree_backend(
-                    "cuda",
+                    self.device_type,
                     graph_interface,
                     allocator_interface,
                 )
@@ -912,7 +916,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                         inputs.clear()
                         return [torch.sin(x)]
 
-                    x = torch.randn(16, device="cuda")
+                    x = torch.randn(16, device=self.device_type)
                     run = self.cudagraphify_impl(fn, [x], ())
 
                     for _ in range(3):
@@ -1016,7 +1020,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         def test_rng_trees(self):
             self.check_rng()
 
-        @onlyCUDA
+        @onlyAccelerator
+        @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6697")
         @torch._inductor.config.patch("triton.cudagraph_trees", False)
         @torch._inductor.config.patch("fallback_random", True)
         def test_rng_non_trees(self):
@@ -1030,8 +1035,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 noise = sum(torch.rand(1, device=x.device, generator=g) for g in states)
                 return [x + noise]
 
-            x = torch.ones(1, device="cuda")
-            generators = [torch.Generator(device="cuda") for _ in range(9)]
+            x = torch.ones(1, device=self.device_type)
+            generators = [torch.Generator(device=self.device_type) for _ in range(9)]
             with config.patch("size_asserts", True):
                 graphed = cudagraphify_impl(fn, [x, *generators], ())
             for generator in generators:
@@ -2372,7 +2377,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         def test_unaligned_static_input_trees(self):
             self._test_unaligned_static_input_impl(expected_clones=0)
 
-        @onlyCUDA
+        @onlyAccelerator
         @torch._inductor.config.patch("triton.cudagraph_trees", False)
         def test_unaligned_static_input_non_trees(self):
             self._test_unaligned_static_input_impl(expected_clones=0)
@@ -2673,7 +2678,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 compiled_out = compiled_model(inputs)
                 self.assertEqual(eager_out, compiled_out)
 
-        @onlyCUDA
+        @onlyAccelerator
         @torch._inductor.config.patch("graph_partition", True)
         @torch._inductor.config.patch("triton.cudagraph_trees", False)
         def test_graph_partition_gc(self):
@@ -2683,7 +2688,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
                 foo = torch.compile(foo)
                 for _ in range(3):
-                    foo(torch.randn(2, 3, device="cuda"))
+                    foo(torch.randn(2, 3, device=self.device_type))
 
             _test_dummy()
             gc.collect()

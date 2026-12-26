@@ -191,6 +191,7 @@ from torch.testing._internal.inductor_utils import (  # noqa: F401
     skipCPUIf,
     skipCUDAIf,
     skipIfMsvcCl,
+    skipXPUIf,
 )
 from torch.testing._internal.triton_utils import (
     requires_cuda_and_triton,
@@ -3203,7 +3204,7 @@ class CommonTemplate:
     @xfail_if_mps_unimplemented
     @xfail_if_triton_cpu_no_avx512_bf16
     @skipCUDAIf(True, "No _dyn_quant_pack_4bit_weight implementation on CUDA")
-    @skipIfXpu(msg="No _dyn_quant_pack_4bit_weight implementation on XPU")
+    @skipXPUIf(True, "No _dyn_quant_pack_4bit_weight implementation on XPU")
     # Pallas codegen doesn't handle reduction axis after FloorDiv(ModularIndexing) simplification
     @xfail_if_pallas
     def test__dyn_quant_pack_4bit_weight_fp32(self):
@@ -3240,7 +3241,7 @@ class CommonTemplate:
     @xfail_if_mps_unimplemented
     @xfail_if_triton_cpu_no_avx512_bf16
     @skipCUDAIf(True, "No _dyn_quant_pack_4bit_weight implementation on CUDA")
-    @skipIfXpu(msg="No _dyn_quant_pack_4bit_weight implementation on XPU")
+    @skipXPUIf(True, "No _dyn_quant_pack_4bit_weight implementation on XPU")
     @skip_if_halide  # bf16
     # Pallas codegen doesn't handle reduction axis after FloorDiv(ModularIndexing) simplification
     @xfail_if_pallas
@@ -3285,7 +3286,7 @@ class CommonTemplate:
     # Pallas codegen doesn't handle reduction axis after FloorDiv(ModularIndexing) simplification
     @xfail_if_pallas
     @skipCUDAIf(True, "No _dyn_quant_matmul_4bit implementation on CUDA")
-    @skipIfXpu(msg="No _dyn_quant_matmul_4bit implementation on XPU")
+    @skipXPUIf(True, "No _dyn_quant_matmul_4bit implementation on XPU")
     def test__dyn_quant_matmul_4bit_fp32_input(self):
         q_group = 32
         m = 32
@@ -3332,7 +3333,7 @@ class CommonTemplate:
         IS_ARM64 and not IS_CPU_EXT_SVE_SUPPORTED
     )  # see https://github.com/pytorch/pytorch/issues/170787
     @skipCUDAIf(True, "No _dyn_quant_matmul_4bit implementation on CUDA")
-    @skipIfXpu(msg="No _dyn_quant_matmul_4bit implementation on XPU")
+    @skipXPUIf(True, "No _dyn_quant_matmul_4bit implementation on XPU")
     @skip_if_halide  # bf16
     def test__dyn_quant_matmul_4bit_bf16_input(self):
         m = 32
@@ -4172,7 +4173,7 @@ class CommonTemplate:
 
         self.common(fn, (torch.randn(8, 8), torch.randn(8, 8)))
 
-    @skipIfXpu(msg="logaddexp_xpu not implemented for ComplexFloat")
+    @skipXPUIf(True, "logaddexp_xpu not implemented for ComplexFloat")
     @skipCUDAIf(True, "Not implemented for CUDA")
     def test_logaddexp(self):
         self.common(
@@ -5295,7 +5296,7 @@ for dtype in (torch.int32, torch.int64):
 
     # https://github.com/pytorch/pytorch/issues/98979
     @skipCUDAIf(True, "cuda failed for float64 linear")
-    @skipIfXpu(msg="Double and complex datatype matmul is not supported in oneDNN")
+    @skipXPUIf(True, "Double and complex datatype matmul is not supported in oneDNN")
     def test_linear_float64(self):
         _dtype = torch.float64
         ctx = (
@@ -5426,14 +5427,15 @@ for dtype in (torch.int32, torch.int64):
                     self.assertNotIn(bmm_fallback_call, code_str)
 
     @skip_if_cpu
-    @skipIfXpu(msg="CUDA codegen check")
     @skip_if_not_triton
     def test_bmm_dot_shape_decompose_threshold(self):
         def fn(a, b):
             return torch.bmm(a, b)
 
         bmm_codegen_call = (
-            "aoti_torch_cuda_bmm_out" if config.cpp_wrapper else "extern_kernels.bmm"
+            f"aoti_torch_{self.device}_bmm_out"
+            if config.cpp_wrapper
+            else "extern_kernels.bmm"
         )
         bmm_fallback_call = (
             'aoti_torch_call_dispatcher("aten::bmm"'
@@ -5459,14 +5461,15 @@ for dtype in (torch.int32, torch.int64):
                     self.assertNotIn(bmm_fallback_call, code_str)
 
     @skip_if_cpu
-    @skipIfXpu(msg="CUDA codegen check")
     @skip_if_not_triton
     def test_bmm_dot_shape_dynamic_k_range_spans_decompose_threshold(self):
         def fn(a, b):
             return torch.bmm(a, b)
 
         bmm_codegen_call = (
-            "aoti_torch_cuda_bmm_out" if config.cpp_wrapper else "extern_kernels.bmm"
+            f"aoti_torch_{self.device}_bmm_out"
+            if config.cpp_wrapper
+            else "extern_kernels.bmm"
         )
         bmm_fallback_call = (
             'aoti_torch_call_dispatcher("aten::bmm"'
@@ -5487,7 +5490,6 @@ for dtype in (torch.int32, torch.int64):
         self.assertNotIn(bmm_fallback_call, code_str)
 
     @skip_if_cpu
-    @skipIfXpu(msg="CUDA integer bmm error preservation")
     @skip_if_cpp_wrapper("cpp wrapper reports AOTI API call failures")
     @skip_if_not_triton
     def test_bmm_dot_shape_int_preserves_eager_error(self):
@@ -5496,11 +5498,15 @@ for dtype in (torch.int32, torch.int64):
 
         a = torch.ones(4, 1, 3, device=self.device, dtype=torch.int64)
         b = torch.ones(4, 3, 1, device=self.device, dtype=torch.int64)
-        msg = 'baddbmm_cuda" not implemented for'
+        if self.device == "xpu":
+            # oneDNN backs XPU bmm and rejects int64 with a RuntimeError
+            exc, msg = RuntimeError, "Long is not supported in oneDNN"
+        else:
+            exc, msg = NotImplementedError, 'baddbmm_cuda" not implemented for'
 
-        with self.assertRaisesRegex(NotImplementedError, msg):
+        with self.assertRaisesRegex(exc, msg):
             fn(a, b)
-        with self.assertRaisesRegex(NotImplementedError, msg):
+        with self.assertRaisesRegex(exc, msg):
             torch.compile(fn, fullgraph=True)(a, b)
 
     @skip_if_device(lambda device: device != "cpu", "CPU-specific decomposition branch")
@@ -8501,10 +8507,11 @@ for dtype in (torch.int32, torch.int64):
             (weight, indices),
         )
 
-    @skip_if_device(lambda device: device != "cuda", "requires cuda")
+    @skip_if_device(lambda device: device not in ("cuda", "xpu"), "requires cuda")
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6708")
     @config.patch(implicit_fallbacks=True)
     def test_no_grad_embedding_renorm_negative_indices(self):
-        if self.device != "cuda":
+        if self.device not in ("cuda", "xpu"):
             raise unittest.SkipTest("requires cuda")
 
         def fn(weight, indices):
@@ -11253,7 +11260,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
     @skip_if_device(lambda device: device == "cpu", f"requires {GPU_TYPE}")
     @xfail_if_mps_unimplemented
     @skipCUDAIf(not TEST_CUDNN, "CUDNN not available")
-    @skipIfXpu
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/2472")
     def test_cudnn_rnn(self):
         if self.device == "cpu":
             raise unittest.SkipTest(f"requires {GPU_TYPE}")
@@ -15319,13 +15326,14 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             )
 
     @skip_if_device(
-        lambda device: device != "cuda" and not is_mps_backend(device),
+        lambda device: device not in ("cuda", "xpu") and not is_mps_backend(device),
         "Only valid for CUDA!",
     )
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6709")
     @xfail_if_mps  # Only works for Triton on CUDA
     @config.patch(use_rand4x=True)
     def test_randn_uses_randn4x(self):
-        if self.device != "cuda":
+        if self.device not in ("cuda", "xpu"):
             raise unittest.SkipTest("Only valid for CUDA!")
 
         @torch.compile
@@ -15339,13 +15347,13 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertEqual(code.count("tl.randn"), 0)
 
     @skip_if_device(
-        lambda device: device != "cuda" and not is_mps_backend(device),
+        lambda device: device not in ("cuda", "xpu") and not is_mps_backend(device),
         "Only valid for CUDA!",
     )
     @xfail_if_mps  # Only works for Triton on CUDA
     @config.patch(use_rand4x=True)
     def test_rand4x_falls_back_in_reduction(self):
-        if self.device != "cuda":
+        if self.device not in ("cuda", "xpu"):
             raise unittest.SkipTest("Only valid for CUDA!")
 
         @torch.compile
@@ -15358,13 +15366,14 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertEqual(code.count("tl.rand("), 1)
 
     @skip_if_device(
-        lambda device: device != "cuda" and not is_mps_backend(device),
+        lambda device: device not in ("cuda", "xpu") and not is_mps_backend(device),
         "Only valid for CUDA!",
     )
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6709")
     @xfail_if_mps  # Only works for Triton on CUDA
     @config.patch(align_random_eager=True, use_rand4x=True)
     def test_align_random_eager_skips_rand4x(self):
-        if self.device != "cuda":
+        if self.device not in ("cuda", "xpu"):
             raise unittest.SkipTest("Only valid for CUDA!")
 
         @torch.compile
@@ -15379,13 +15388,13 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertEqual(code.count("tl.rand("), 0)
 
     @skip_if_device(
-        lambda device: device != "cuda" and not is_mps_backend(device),
+        lambda device: device not in ("cuda", "xpu") and not is_mps_backend(device),
         "Only valid for CUDA!",
     )
     @xfail_if_mps  # Only works for Triton on CUDA
     @config.patch(align_random_eager=True)
     def test_align_random_eager_randn(self):
-        if self.device != "cuda":
+        if self.device not in ("cuda", "xpu"):
             raise unittest.SkipTest("Only valid for CUDA!")
 
         @torch.compile
@@ -16872,6 +16881,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
         "Does not support mem_eff_attention",
     )
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6282")
     def test_sdpa_unaligned_mask(self):
         def foo(
             arg0_1: "f32[8, 8, 16, 16]",
@@ -16917,6 +16927,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
         "Does not support mem_eff_attention",
     )
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6282")
     @config.patch(freezing=True)
     def test_sdpa_unaligned_mask_freezing(self):
         class Mod(torch.nn.Module):
@@ -17564,6 +17575,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Some archs don't support mem eff SDPA"
     )
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6282")
     def test_scaled_dot_product_efficient_attention(self):
         if self.device == "cpu":
             raise unittest.SkipTest(f"requires {GPU_TYPE}")
@@ -22889,7 +22901,7 @@ class _ScalarAddSubPrecisionTestBase(TorchTestCase):
                 check()
 
 
-if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda") or HAS_MPS:
+if RUN_CPU or RUN_GPU or HAS_MPS:
 
     class ScalarAddSubPrecisionTest(_ScalarAddSubPrecisionTestBase):
         hw_classification = HardwareClassification.ACCELERATOR
@@ -22992,23 +23004,19 @@ if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda") or HAS_MPS:
 
             self._check_precision_configs(device, check)
 
-    _scalar_add_sub_devices = (
-        (("cpu",) if RUN_CPU else ())
-        + ((GPU_TYPE,) if RUN_GPU and GPU_TYPE == "cuda" else ())
-        + (("mps",) if HAS_MPS else ())
-    )
     instantiate_device_type_tests(
         ScalarAddSubPrecisionTest,
         globals(),
-        only_for=_scalar_add_sub_devices,
+        except_for=() if RUN_CPU else ("cpu",),
         allow_mps=True,
+        allow_xpu=True,
     )
 
 
-if RUN_GPU and GPU_TYPE == "cuda":
+if RUN_GPU:
 
     class CudaScalarAddSubPrecisionTest(_ScalarAddSubPrecisionTestBase):
-        hw_classification = HardwareClassification.CUDA
+        hw_classification = HardwareClassification.ACCELERATOR
 
         @dtypes(torch.bfloat16, torch.float16)
         def test_add_alpha(self, device, dtype):
@@ -23056,7 +23064,10 @@ if RUN_GPU and GPU_TYPE == "cuda":
             self._check_precision_configs(device, check)
 
     instantiate_device_type_tests(
-        CudaScalarAddSubPrecisionTest, globals(), only_for="cuda"
+        CudaScalarAddSubPrecisionTest,
+        globals(),
+        except_for=("cpu", "mps"),
+        allow_xpu=True,
     )
 
 
@@ -25507,10 +25518,10 @@ if RUN_GPU:
             self.assertEqual(result, fn(y, x), atol=1e-4, rtol=1e-4)
             self.assertIn("reduction_hint=ReductionHint.OUTER", " ".join(code))
 
-        @unittest.skipIf(
-            GPU_TYPE != "cuda" or torch.version.hip is not None,
-            "the small-k topk decomposition is CUDA-only",
-        )
+        @unittest.skipIf(GPU_TYPE not in ("cuda", "xpu"), "needs CUDA or XPU")
+        @skipIfRocm(msg="the small-k topk decomposition is not measured on ROCm")
+        # https://github.com/intel/torch-xpu-ops/issues/6848
+        @(unittest.expectedFailure if GPU_TYPE == "xpu" else lambda fn: fn)
         def test_topk_small_k(self):
             def reference(x, k, dim):
                 # Stable descending order; as in ATen, NaN ranks highest and

@@ -1192,7 +1192,7 @@ class AvoidModularIndexingTest(TestCase):
         self.assertEqual(actual, expected)
 
 
-instantiate_device_type_tests(AvoidModularIndexingTest, globals())
+instantiate_device_type_tests(AvoidModularIndexingTest, globals(), allow_xpu=True)
 
 
 class _SizeVarsGraph:
