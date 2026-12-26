@@ -347,6 +347,87 @@ class TestStaticTritonLauncherUnit(TestCase):
                 result.make_launcher()
         result.kernel.C_impl._load_kernel.assert_not_called()
 
+    def test_reload_cubin_path_recovers_loaded_binary_after_cache_dir_change(self):
+        import copy
+
+        from torch.compiler._runtime_cache import _retain_cubin
+
+        cases = [
+            (
+                StaticallyLaunchedCudaKernel,
+                "cuda",
+                "example.cubin",
+                (1, 2, 0, 0),
+                {"tmem_size": None},
+            ),
+            (
+                StaticallyLaunchedXpuKernel,
+                "xpu",
+                "example.zebin",
+                (object(), 0, 0),
+                {},
+            ),
+        ]
+        for kernel_cls, device_type, filename, load_ret, extra_attrs in cases:
+            with (
+                self.subTest(device_type=device_type),
+                tempfile.TemporaryDirectory() as dir_a,
+                tempfile.TemporaryDirectory() as dir_b,
+                mock.patch.dict(os.environ, TRITON_CACHE_DIR=dir_a),
+            ):
+                k = object.__new__(kernel_cls)
+                k.device_agnostic = False
+                k.function, k.module = None, None
+                k.functions, k.modules = {}, {}
+                k.hash, k.name, k.shared = "a" * 64, "example", 0
+                k.cubin_filename = filename
+                for attr, value in extra_attrs.items():
+                    setattr(k, attr, value)
+                src = Path(dir_a) / triton_hash_to_path_key(k.hash) / k.cubin_filename
+                src.parent.mkdir()
+                k.cubin_path, k.cubin_raw = str(src), b"example bytes"
+                src.write_bytes(k.cubin_raw)
+                fake_impl = mock.Mock()
+                fake_impl._load_kernel.return_value = load_ret
+
+                with mock.patch.object(kernel_cls, "C_impl", new=fake_impl):
+                    k.load_kernel(0)
+                self.assertIsNone(k.cubin_path)
+                self.assertIsNone(k.cubin_raw)
+
+                os.environ["TRITON_CACHE_DIR"] = dir_b
+                copied = copy.copy(k)
+                self.assertIsNone(copied.function)
+                self.assertIsNone(copied.module)
+                saved = StaticTritonCompileResult(
+                    copied,
+                    None,
+                    {"device": 0, "device_type": device_type},
+                    {},
+                )
+                _retain_cubin(saved)
+                self.assertEqual(saved.kernel.cubin_raw, b"example bytes")
+                self.assertIsNone(k.cubin_path)
+
+                # Pickling must clear host-local paths while keeping raw bytes.
+                restored = pickle.loads(pickle.dumps(saved.kernel))
+                self.assertIsNone(restored.cubin_path)
+                self.assertIsNone(restored._loaded_cubin_path)
+                self.assertEqual(restored.cubin_raw, b"example bytes")
+
+                # If the original file is also removed, reloading still fails loudly.
+                src.unlink()
+                missing = StaticTritonCompileResult(
+                    copy.copy(k),
+                    None,
+                    {"device": 0, "device_type": device_type},
+                    {},
+                )
+                with self.assertRaisesRegex(
+                    RuntimeError, "Cubin file saved by TritonBundler not found"
+                ):
+                    _retain_cubin(missing)
+
     def test_xpu_load_kernel_uses_existing_three_tuple_abi(self):
         load_calls = []
         kernel_capsule = object()
