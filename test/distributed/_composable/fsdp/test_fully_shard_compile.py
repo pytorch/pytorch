@@ -22,8 +22,8 @@ from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
 from torch.distributed.tensor import DTensor, Shard
 from torch.distributed.tensor.parallel import parallelize_module, RowwiseParallel
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
-from torch.testing._internal.common_fsdp import FSDPTest, get_devtype, MLP
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_fsdp import FSDPTestContinuous, get_devtype, MLP
+from torch.testing._internal.common_utils import run_tests, TestCase
 from torch.testing._internal.inductor_utils import HAS_GPU
 
 
@@ -44,7 +44,11 @@ class Mod(torch.nn.Module):
         return self.encoder(x)
 
 
-class TestFullyShardCompileCompute(FSDPTest):
+class TestFullyShardCompileCompute(FSDPTestContinuous):
+    @property
+    def world_size(self) -> int:
+        return min(4, torch.get_device_module(device_type).device_count())
+
     @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
     @skip_if_lt_x_gpu(2)
     def test_disable_compiling_hooks(self):
@@ -65,13 +69,16 @@ class TestFullyShardCompileCompute(FSDPTest):
         orig_trace_rules_check = torch._dynamo.trace_rules.check
         torch.distributed.barrier()
         torch._dynamo.trace_rules.check = patched_trace_rules_check
-        model = MLP(4).to(device_type)
-        fully_shard(model)
-        model.compile()
-        out = model(torch.randn((4, 4), device=device_type))
-        out.sum().backward()
-        torch.distributed.barrier()
-        torch._dynamo.trace_rules.check = orig_trace_rules_check
+        try:
+            model = MLP(4).to(device_type)
+            fully_shard(model)
+            # aot_eager exercises Dynamo + AOTAutograd tracing without Triton codegen
+            model.compile(backend="aot_eager")
+            out = model(torch.randn((4, 4), device=device_type))
+            out.sum().backward()
+            torch.distributed.barrier()
+        finally:
+            torch._dynamo.trace_rules.check = orig_trace_rules_check
         self.assertEqual(trace_rules_check_count, 0)
 
     @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
@@ -220,9 +227,21 @@ class TestFullyShardCompileCompute(FSDPTest):
             y.sum().backward()
             dist.barrier()
 
+    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @skip_if_lt_x_gpu(2)
+    def test_dynamo_recompiles_on_fsdp_layers(self):
+        m = Mod()
+        for name, child in m.encoder.named_children():
+            if isinstance(child, torch.nn.Linear):
+                new_child = torch.compile(child)
+                setattr(m.encoder, name, new_child)
+        m = FSDP(m, sharding_strategy=ShardingStrategy.FULL_SHARD, use_orig_params=True)
+        inp = torch.randn(32, 784, device=device_type)
+        m(inp)
+
 
 @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-class TestFullyShardCompile(FSDPTest):
+class TestFullyShardCompileSingleProcess(TestCase):
     def test_dynamo_trace_use_training_state(self):
         torch._dynamo.reset()
         # Construct a dummy FSDPParamGroup, since we just want to test the `use_training_state` ctx manager.
@@ -277,16 +296,6 @@ class TestFullyShardCompile(FSDPTest):
         f(ref_x)
         torch.compile(f, backend="aot_eager")(x)
         self.assertEqual(x, ref_x)
-
-    def test_dynamo_recompiles_on_fsdp_layers(self):
-        m = Mod()
-        for name, child in m.encoder.named_children():
-            if isinstance(child, torch.nn.Linear):
-                new_child = torch.compile(child)
-                setattr(m.encoder, name, new_child)
-        m = FSDP(m, sharding_strategy=ShardingStrategy.FULL_SHARD, use_orig_params=True)
-        inp = torch.randn(32, 784, device=device_type)
-        m(inp)
 
 
 if __name__ == "__main__":
