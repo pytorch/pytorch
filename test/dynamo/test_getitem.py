@@ -25,12 +25,10 @@ import torch._dynamo.test_case
 import torch._dynamo.testing
 from torch._dynamo.variables.base import VariableTracker
 from torch._dynamo.variables.constant import BytesConstantVariable, StrConstantVariable
-from torch._dynamo.variables.lists import (
-    BaseListVariable,
-    DequeVariable,
-    RangeVariable,
-    TupleVariable,
-)
+from torch._dynamo.variables.deques import DequeVariable
+from torch._dynamo.variables.lists import BaseListVariable
+from torch._dynamo.variables.ranges import RangeVariable
+from torch._dynamo.variables.tuples import TupleVariable
 from torch._library.opaque_object import (
     CustomClassBase,
     MemberType,
