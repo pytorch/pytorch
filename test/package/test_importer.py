@@ -159,6 +159,59 @@ class TestImporter(PackageTestCase):
         self.assertIs(my_dtype, my_loaded_dtype)
         self.assertIs(my_dtype, my_loaded_dtype2)
 
+    def test_package_importer_whichmodule_finds_owner_without_dunder_module(self):
+        """whichmodule must find a package module that owns an object lacking
+        __module__, for plain and dotted names alike.
+        """
+        buffer = BytesIO()
+        with PackageExporter(buffer) as exporter:
+            exporter.save_source_string(
+                "owner",
+                "class Holder:\n    sentinel = object()\n\nsentinel = object()\n",
+            )
+        buffer.seek(0)
+
+        importer = PackageImporter(buffer)
+        owner = importer.import_module("owner")
+        self.assertEqual(importer.whichmodule(owner.sentinel, "sentinel"), "owner")
+        self.assertEqual(
+            importer.whichmodule(owner.Holder.sentinel, "Holder.sentinel"), "owner"
+        )
+
+    def test_ordered_importer_falls_through_sys_importer_without_dunder_module(self):
+        """An object without __module__ that only a PackageImporter owns must
+        resolve through OrderedImporter even when sys_importer comes first.
+        """
+        buffer = BytesIO()
+        with PackageExporter(buffer) as exporter:
+            exporter.save_source_string("owner", "sentinel = object()\n")
+        buffer.seek(0)
+
+        importer = PackageImporter(buffer)
+        owner = importer.import_module("owner")
+        ordered = OrderedImporter(sys_importer, importer)
+        self.assertEqual(
+            ordered.get_name(owner.sentinel, "sentinel"), ("owner", "sentinel")
+        )
+
+    def test_package_importer_whichmodule_skips_mocked_module(self):
+        """A mocked module answers every attribute with a MockedObject, whose own
+        attribute access raises NotImplementedError; whichmodule must skip such a
+        module instead of failing while searching for the owner of `obj`.
+        """
+        buffer = BytesIO()
+        with PackageExporter(buffer) as exporter:
+            exporter.mock("package_b.**")
+            exporter.save_source_string("uses_mocked", "import package_b\n")
+        buffer.seek(0)
+
+        importer = PackageImporter(buffer)
+        importer.import_module("uses_mocked")
+        self.assertIn("package_b", importer.modules)
+
+        # An object() has no __module__, so whichmodule walks importer.modules.
+        self.assertEqual(importer.whichmodule(object(), "Outer.inner"), "__main__")
+
 
 if __name__ == "__main__":
     run_tests()

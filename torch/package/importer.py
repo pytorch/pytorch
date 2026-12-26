@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from pickle import (
     _getattribute,  # pyrefly: ignore [missing-module-attribute]
     _Pickler,
+    PicklingError,
     whichmodule as _pickle_whichmodule,  # pyrefly: ignore [missing-module-attribute]
 )
 from types import ModuleType
@@ -15,6 +16,14 @@ from ._mangling import demangle, get_mangle_prefix, is_mangled
 
 __all__ = ["ObjNotFoundError", "ObjMismatchError", "Importer", "OrderedImporter"]
 log = logging.getLogger(__name__)
+
+
+def _getattr_dotted(obj: Any, name: str) -> Any:
+    # pickle._getattribute takes the dotted path as a list and returns only the
+    # object in 3.14; earlier versions take the string and return (obj, parent).
+    if sys.version_info >= (3, 14):
+        return _getattribute(obj, name.split("."))
+    return _getattribute(obj, name)[0]
 
 
 class ObjNotFoundError(Exception):
@@ -100,12 +109,7 @@ class Importer(ABC):
         # Check that this name will indeed return the correct object
         try:
             module = self.import_module(module_name)
-            if sys.version_info >= (3, 14):
-                # pickle._getattribute signature changes in 3.14
-                # to take iterable and return just one object
-                obj2 = _getattribute(module, name.split("."))
-            else:
-                obj2, _ = _getattribute(module, name)
+            obj2 = _getattr_dotted(module, name)
         except (ImportError, KeyError, AttributeError):
             raise ObjNotFoundError(
                 f"{obj} was not found as {module_name}.{name}"
@@ -164,9 +168,11 @@ class Importer(ABC):
             ):
                 continue
             try:
-                if _getattribute(module, name)[0] is obj:
+                if _getattr_dotted(module, name) is obj:
                     return module_name
-            except AttributeError:
+            except (AttributeError, NotImplementedError):
+                # Attribute access on a mocked module's MockedObject raises
+                # NotImplementedError; such a module cannot own obj.
                 pass
 
         return "__main__"
@@ -185,7 +191,12 @@ class _SysImporter(Importer):
         module_name = getattr(obj, "__module__", None)
         if module_name is not None:
             return module_name
-        return _pickle_whichmodule(obj, name)
+        try:
+            return _pickle_whichmodule(obj, name)
+        except PicklingError:
+            # 3.14 raises when no module owns obj; earlier versions return
+            # "__main__", which get_name turns into ObjNotFoundError.
+            return "__main__"
 
 
 sys_importer = _SysImporter()
