@@ -1470,10 +1470,16 @@ class _LazyConvXdMixin(LazyModuleMixin):
             self.reset_parameters()
 
     def _infer_attributes_from_params(self) -> bool:
+        shape = self.weight.shape
+        if len(shape) < 2 or shape[2:] != self.kernel_size:
+            return False
         if self.transposed:
-            self.in_channels = self.weight.shape[0]
+            in_channels, out_channels = shape[0], shape[1] * self.groups
         else:
-            self.in_channels = self.weight.shape[1] * self.groups
+            in_channels, out_channels = shape[1] * self.groups, shape[0]
+        if out_channels != self.out_channels:
+            return False
+        self.in_channels = in_channels
         return True
 
     # Function to extract in_channels from first input.

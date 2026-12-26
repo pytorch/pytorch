@@ -262,7 +262,8 @@ class LazyLinear(LazyModuleMixin, Linear):
     In this module, the `weight` and `bias` are of :class:`torch.nn.UninitializedParameter`
     class. They will be initialized after the first call to ``forward`` is done and the
     module will become a regular :class:`torch.nn.Linear` module. The ``in_features`` argument
-    of the :class:`Linear` is inferred from the ``input.shape[-1]``.
+    of the :class:`Linear` is inferred from the ``input.shape[-1]``. Loading an initialized
+    state dict has the same effect, with ``in_features`` inferred from the ``weight``.
 
     Check the :class:`torch.nn.modules.lazy.LazyModuleMixin` for further documentation
     on lazy modules and their limitations.
@@ -335,7 +336,10 @@ class LazyLinear(LazyModuleMixin, Linear):
             self.in_features = input.shape[-1]
 
     def _infer_attributes_from_params(self) -> bool:
-        self.in_features = self.weight.shape[1]
+        shape = self.weight.shape
+        if len(shape) != 2 or shape[0] != self.out_features:
+            return False
+        self.in_features = shape[1]
         return True
 
 

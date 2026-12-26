@@ -304,11 +304,14 @@ class _LazyNormBase(LazyModuleMixin, _NormBase):
 
     def _infer_attributes_from_params(self) -> bool:
         if self.affine:
-            self.num_features = self.weight.shape[0]
+            shape = self.weight.shape
         elif self.track_running_stats:
-            self.num_features = self.running_mean.shape[0]  # type: ignore[union-attr]
+            shape = self.running_mean.shape  # type: ignore[union-attr]
         else:
             return False
+        if len(shape) != 1:
+            return False
+        self.num_features = shape[0]
         return True
 
 

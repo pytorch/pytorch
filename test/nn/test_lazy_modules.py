@@ -157,12 +157,9 @@ class TestLazyModules(TestCase):
         module = nn.Linear(5, 10)
         lazy_module = nn.LazyLinear(10)
         lazy_module.load_state_dict(module.state_dict())
-        self.assertIs(type(lazy_module), nn.Linear)
 
         input = torch.randn(5, 5)
-        lazy_module(input)
-        self.assertFalse(isinstance(lazy_module, nn.LazyLinear))
-        self.assertTrue(lazy_module.in_features == 5)
+        self.assertEqual(lazy_module(input), module(input))
 
     @suppress_warnings
     def test_load_state_dict_grouped_conv(self):
@@ -193,22 +190,84 @@ class TestLazyModules(TestCase):
             lazy_module.load_state_dict(bad_state_dict)
         self.assertIs(type(lazy_module), nn.LazyLinear)
 
+        # An unexpected key makes a strict load raise
+        with self.assertRaisesRegex(RuntimeError, "Unexpected key"):
+            lazy_module.load_state_dict({**state_dict, "extra": torch.ones(1)})
+        self.assertIs(type(lazy_module), nn.LazyLinear)
+
         lazy_module.load_state_dict(state_dict)
         self.assertIs(type(lazy_module), nn.Linear)
 
     @suppress_warnings
-    def test_load_state_dict_custom_initialize_parameters(self):
-        class CustomLazyLinear(nn.LazyLinear):
-            def initialize_parameters(self, input):
-                super().initialize_parameters(input)
-                self.input_ndim = input.ndim
+    def test_load_state_dict_mismatched_weight_stays_lazy(self):
+        for lazy_module, weight_shape in (
+            (nn.LazyLinear(10, bias=False), (7, 5)),
+            (nn.LazyLinear(10, bias=False), (10,)),
+            (nn.LazyConv2d(6, 3, bias=False), (5, 4, 3, 3)),
+            (nn.LazyConv2d(6, 3, bias=False), (6, 4, 2, 2)),
+            (nn.LazyConv2d(6, 3, bias=False), (6,)),
+            (nn.LazyConvTranspose2d(6, 3, bias=False), (4, 5, 3, 3)),
+        ):
+            lazy_cls = type(lazy_module)
+            with self.subTest(lazy_cls=lazy_cls.__name__, weight_shape=weight_shape):
+                lazy_module.load_state_dict({"weight": torch.ones(weight_shape)})
+                self.assertIs(type(lazy_module), lazy_cls)
 
-        module = nn.Linear(5, 10)
-        lazy_module = CustomLazyLinear(10)
-        lazy_module.load_state_dict(module.state_dict())
-        input = torch.randn(2, 5)
-        self.assertEqual(lazy_module(input), module(input))
-        self.assertEqual(lazy_module.input_ndim, 2)
+    @suppress_warnings
+    def test_load_state_dict_custom_initialize_parameters(self):
+        class CustomLinear(nn.Linear):
+            pass
+
+        for become in ("inherited", CustomLinear, None):
+
+            class CustomLazyLinear(nn.LazyLinear):
+                if become != "inherited":
+                    cls_to_become = become
+
+                def initialize_parameters(self, input):
+                    super().initialize_parameters(input)
+                    self.input_ndim = input.ndim
+
+            with self.subTest(cls_to_become=become):
+                module = nn.Linear(5, 10)
+                lazy_module = CustomLazyLinear(10)
+                lazy_module.load_state_dict(module.state_dict())
+                self.assertIs(type(lazy_module), CustomLazyLinear)
+                self.assertEqual(lazy_module.in_features, 5)
+
+                input = torch.randn(2, 5)
+                self.assertEqual(lazy_module(input), module(input))
+                self.assertEqual(lazy_module.input_ndim, 2)
+
+    @suppress_warnings
+    def test_load_state_dict_subclass(self):
+        class CustomLazyConv2d(nn.LazyConv2d):
+            pass
+
+        class NoClsToBecome(nn.LazyConv2d):
+            cls_to_become = None
+
+        class CustomConv2d(nn.Conv2d):
+            pass
+
+        class ClsToBecome(nn.LazyConv2d):
+            cls_to_become = CustomConv2d
+
+        module = nn.Conv2d(4, 6, 3)
+        input = torch.randn(1, 4, 5, 5)
+        for lazy_cls, loaded_cls, final_cls in (
+            (CustomLazyConv2d, CustomLazyConv2d, nn.Conv2d),
+            (NoClsToBecome, NoClsToBecome, NoClsToBecome),
+            (ClsToBecome, CustomConv2d, CustomConv2d),
+        ):
+            with self.subTest(lazy_cls=lazy_cls.__name__):
+                lazy_module = lazy_cls(6, 3)
+                lazy_module.load_state_dict(module.state_dict())
+                self.assertIs(type(lazy_module), loaded_cls)
+                self.assertEqual(lazy_module.in_channels, 4)
+                self.assertEqual(lazy_module(input), module(input))
+                self.assertIs(type(lazy_module), final_cls)
+                self.assertEqual(lazy_module.in_channels, 4)
 
     def _check_lazy_conv(
         self,
