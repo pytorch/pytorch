@@ -742,6 +742,14 @@ Tensor _mkldnn_convolution_transpose(
   const auto dilation_expanded = expand_param_if_needed(dilation, "dilation", dim);
   const auto output_padding_expanded = expand_param_if_needed(output_padding, "output_padding", dim);
   auto output_sizes = conv_input_size(input.sizes(), weight_IOHW_sizes, padding_expanded, output_padding_expanded, stride_expanded, dilation_expanded, groups);
+  // oneDNN silently produces an empty output here; reject it like slow_conv_transpose{2,3}d
+  // so the CPU result doesn't depend on which backend _convolution picks.
+  const auto out_spatial = IntArrayRef(output_sizes).slice(2);
+  TORCH_CHECK(
+      std::all_of(out_spatial.begin(), out_spatial.end(), [](int64_t s) { return s > 0; }),
+      "Given input size per channel: ", input.sizes().slice(2),
+      ". Calculated output size per channel: ", out_spatial,
+      ". Output size is too small");
   auto output = at::empty({0}, input.options());
 
   const mkldnn::MkldnnMemory x = memory_from_const_tensor(input);
