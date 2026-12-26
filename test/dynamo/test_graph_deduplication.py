@@ -1,12 +1,10 @@
 # Owner(s): ["module: dynamo"]
 import contextlib
 from enum import Enum
-from typing import NamedTuple
 
 import torch
 import torch.fx
 from torch._dynamo.graph_deduplication import apply_graph_deduplication
-from torch._dynamo.graph_region_tracker import GraphRegionTracker
 from torch._dynamo.graph_utils import _detect_cycles
 from torch._dynamo.output_graph import FakeRootModule
 from torch._dynamo.test_case import TestCase
@@ -23,6 +21,11 @@ from torch.utils._ordered_set import OrderedSet
 
 def graph_str(gm):
     return normalize_gm(gm.print_readable(print_output=False))
+
+
+class _Mode(Enum):
+    ADD = "add"
+    SUB = "sub"
 
 
 class GraphDededuplicationTests(TestCase):
@@ -92,13 +95,9 @@ class GraphDededuplicationTests(TestCase):
         self.assert_reuses_subgraph(backend.graphs[-1])
 
     def test_deduplication_preserves_enum_arguments(self):
-        class Mode(Enum):
-            ADD = "add"
-            SUB = "sub"
-
         @allow_in_graph
         def adjust(x, mode):
-            return x + (1 if mode is Mode.ADD else -1)
+            return x + (1 if mode is _Mode.ADD else -1)
 
         def fn(x, modes):
             return tuple(adjust(x, mode) * 2 for mode in modes)
@@ -106,36 +105,29 @@ class GraphDededuplicationTests(TestCase):
         x = torch.tensor([3.0])
         backend = EagerAndRecordGraphs()
         compiled = torch.compile(fn, backend=backend, fullgraph=True)
-        matching = (Mode.ADD, Mode.ADD)
+        matching = (_Mode.ADD, _Mode.ADD)
         self.assertEqual(compiled(x, matching), fn(x, matching))
         self.assert_reuses_subgraph(backend.graphs[-1])
-        different = (Mode.ADD, Mode.SUB)
+        different = (_Mode.ADD, _Mode.SUB)
         self.assertEqual(compiled(x, different), fn(x, different))
 
-    def test_deduplication_namedtuple_argument_key(self):
-        class Add(NamedTuple):
-            amount: int
+    def test_deduplication_skips_unpicklable_arguments(self):
+        # Local enums cannot be pickled, and the exception type varies by Python version.
+        class LocalMode(Enum):
+            ADD = "add"
+            SUB = "sub"
 
-        class Sub(NamedTuple):
-            amount: int
+        @allow_in_graph
+        def adjust(x, mode):
+            return x + (1 if mode is LocalMode.ADD else -1)
 
-        def adjust(x, option):
-            return x + (option.amount if type(option) is Add else -option.amount)
+        def fn(x, modes):
+            return tuple(adjust(x, mode) * 2 for mode in modes)
 
-        # Exercise the literal that FX can store, not a constructor node
-        # produced when Dynamo traces a namedtuple argument in Python code.
-        graph = torch.fx.Graph()
-        tracker = GraphRegionTracker()
-
-        def key(option):
-            node = graph.call_function(adjust, (3, option))
-            return tracker._hash_node(__file__, 0, 0, node)
-
-        matching = key(Add(1))
-        self.assertEqual(matching, key(Add(1)))
-        self.assertNotEqual(matching, key(Add(2)))
-        self.assertNotEqual(matching, key(Sub(1)))
-        self.assertNotEqual(matching, key((1,)))
+        x = torch.tensor([3.0])
+        modes = (LocalMode.ADD, LocalMode.SUB)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, modes), fn(x, modes))
 
     def test_deduplication_distinguishes_call_targets(self):
         def fn(x, ops):

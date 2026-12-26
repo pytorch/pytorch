@@ -16,7 +16,6 @@ optimization operations.
 from __future__ import annotations
 
 import copyreg
-import enum
 import io
 import logging
 import math
@@ -28,9 +27,8 @@ from typing import Any, TYPE_CHECKING, TypeVar
 import torch._logging
 import torch.fx
 from torch._subclasses.fake_tensor import is_fake_tensor
-from torch.fx.immutable_collections import immutable_dict, immutable_list
+from torch.fx import map_arg
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._pytree import is_namedtuple_class
 
 from .graph_utils import _get_flat_args_unique
 
@@ -118,74 +116,18 @@ class InputPickler(pickle.Pickler):
         try:
             self.dump(obj)
             return self._stream.getvalue()
-        except (TypeError, AttributeError) as e:
+        except (TypeError, AttributeError, pickle.PicklingError) as e:
             raise NodeHashException from e
         finally:
             self._stream.seek(0)
             self._stream.truncate(0)
 
 
-_LITERAL_ARG_TYPES = (
-    type(None),
-    type(Ellipsis),
-    bool,
-    int,
-    float,
-    complex,
-    str,
-    bytes,
-    range,
-    torch.dtype,
-    torch.device,
-    torch.layout,
-    torch.memory_format,
-)
-
-
-def _normalize_arg(arg: object) -> object:
-    if type(arg) is Node:
-        if "example_value" not in arg.meta:
-            raise NodeHashException("Missing example value for an FX argument")
-        return (Node, arg.meta["example_value"])
-
-    arg_type = type(arg)
-    if any(arg_type is literal_type for literal_type in _LITERAL_ARG_TYPES):
-        return arg
-    if isinstance(arg, enum.Enum):
-        return (enum.Enum, id(arg))
-    if (
-        arg_type is tuple or arg_type is list or arg_type is immutable_list
-    ) and isinstance(arg, (tuple, list)):
-        return (arg_type, tuple(_normalize_arg(item) for item in arg))
-    if (
-        isinstance(arg, tuple)
-        and arg_type.__dictoffset__ == 0
-        and is_namedtuple_class(arg_type)
-    ):
-        # Include the class without requiring a local namedtuple to be picklable.
-        return (
-            tuple,
-            id(arg_type),
-            tuple(_normalize_arg(item) for item in tuple.__iter__(arg)),
-        )
-    if (arg_type is dict or arg_type is immutable_dict) and isinstance(arg, dict):
-        return (
-            arg_type,
-            tuple(
-                (_normalize_arg(key), _normalize_arg(value))
-                for key, value in arg.items()
-            ),
-        )
-    if type(arg) is slice:
-        return (
-            slice,
-            _normalize_arg(arg.start),
-            _normalize_arg(arg.stop),
-            _normalize_arg(arg.step),
-        )
-
-    # An unknown constant cannot be treated as equivalent to another argument.
-    raise NodeHashException("Unsupported FX argument type")
+def _get_node_example_value(node: Node) -> Any:
+    if "example_value" not in node.meta:
+        raise NodeHashException("Missing example value for an FX argument")
+    # Tag the value so that a node is never confused with an equal literal.
+    return (Node, node.meta["example_value"])
 
 
 def _sort_with_ref_region(
@@ -297,8 +239,7 @@ class GraphRegionTracker:
             instruction_pointer,
             node.op,
             target,
-            _normalize_arg(node.args),
-            _normalize_arg(node.kwargs),
+            map_arg((node.args, node.kwargs), _get_node_example_value),
         )
         return sha256_hash(self.input_pickler.dumps(key))
 
