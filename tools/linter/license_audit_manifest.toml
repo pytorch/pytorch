@@ -60,13 +60,27 @@ excluded = [
 # build_installed: not in git or pyproject license-files; CMake installs them
 # into the wheel's .dist-info/licenses/ at the same relative path, only when the
 # feature is built. Their SPDX terms still feed the project license expression,
-# and test_license checks the installed wheel ships them iff `module` exists.
+# and test_license checks the installed wheel ships them iff `module` exists, or
+# iff `check` (a function, for features compiled into libtorch) returns True.
 [[build_installed]]
 # cmake/External/nccl_ep.cmake
 module = 'torch._nccl_ep'
 paths = [
   'third_party/nccl-extensions/nccl_ep/LICENSE.txt',
   'third_party/nccl-extensions/nccl_ep/ThirdPartyNotices.txt',
+]
+
+[[build_installed]]
+# cmake/Modules/FindMKLDNN.cmake
+check = 'torch.backends.mkldnn.is_zendnn_available'
+paths = [
+  'third_party/zendnn/LICENSE',
+  'third_party/zendnn/THIRD-PARTY-NOTICES',
+  'third_party/zendnn/aocl-dlp/LICENSE',
+  'third_party/zendnn/aocl-dlp/NOTICES',
+  'third_party/zendnn/aocl-utils/License.txt',
+  'third_party/zendnn/aocl-utils/NOTICES.txt',
+  'third_party/zendnn/nlohmann-json/LICENSE.MIT',
 ]
 
 [[spdx]]
@@ -82,6 +96,7 @@ paths = [
   'third_party/onnx/LICENSE',
   'third_party/perfetto/LICENSE',
   'third_party/tensorpipe/third_party/libnop/LICENSE',
+  'third_party/zendnn/LICENSE',
 ]
 
 [[spdx]]
@@ -127,6 +142,8 @@ paths = [
   'third_party/protobuf/LICENSE',
   'third_party/pybind11/LICENSE',
   'third_party/tensorpipe/LICENSE.txt',
+  'third_party/zendnn/aocl-dlp/LICENSE',
+  'third_party/zendnn/aocl-utils/NOTICES.txt',
   'torch/csrc/profiler/kineto/LICENSE',
 ]
 
@@ -161,6 +178,7 @@ paths = [
   'third_party/nlohmann/LICENSE.MIT',
   'third_party/psimd/LICENSE',
   'third_party/tensorpipe/third_party/libuv/LICENSE',
+  'third_party/zendnn/nlohmann-json/LICENSE.MIT',
 ]
 
 [[spdx]]
@@ -179,4 +197,22 @@ paths = [
 expression = 'Apache-2.0 WITH LLVM-exception AND MIT'
 paths = [
   'third_party/nccl-extensions/nccl_ep/ThirdPartyNotices.txt',
+]
+
+[[spdx]]
+expression = 'Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND MIT AND NCSA'
+paths = [
+  'third_party/zendnn/THIRD-PARTY-NOTICES',
+]
+
+[[spdx]]
+expression = 'BSD-3-Clause AND MIT AND NCSA'
+paths = [
+  'third_party/zendnn/aocl-utils/License.txt',
+]
+
+[[spdx]]
+expression = 'BSD-2-Clause AND BSD-3-Clause'
+paths = [
+  'third_party/zendnn/aocl-dlp/NOTICES',
 ]

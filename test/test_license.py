@@ -49,6 +49,13 @@ distinfo = sorted(
 )
 
 
+def _feature_built(kind: str, name: str) -> bool:
+    if kind == "module":
+        return importlib.util.find_spec(name) is not None
+    module, _, func = name.rpartition(".")
+    return bool(getattr(importlib.import_module(module), func)())
+
+
 def _audit_fixture(
     project_body: str,
     manifest_body: str,
@@ -197,6 +204,29 @@ class TestLicense(TestCase):
         )
         self.assertTrue(any("build_installed list" in e for e in errors), msg=errors)
 
+    def test_audit_build_installed_check(self) -> None:
+        """A build_installed row names exactly one of `module` or `check`."""
+        spdx = (
+            '[[spdx]]\nexpression = "MIT"\n'
+            'paths = ["LICENSE", "third_party/fetched/LICENSE"]'
+        )
+        files = [("LICENSE", "MIT\n")]
+        project = 'license = "MIT"\nlicense-files = ["LICENSE"]'
+
+        def audit(keys: str) -> list[str]:
+            manifest = (
+                f"excluded = []\n\n[[build_installed]]\n{keys}\n"
+                f'paths = ["third_party/fetched/LICENSE"]\n\n{spdx}'
+            )
+            errors, skip_reason = _audit_fixture(project, manifest, files)
+            self.assertIsNone(skip_reason)
+            return errors
+
+        self.assertEqual(audit('check = "torch._fetched.built"'), [])
+        for keys in ('module = "torch._fetched"\ncheck = "torch._fetched.built"', ""):
+            errors = audit(keys)
+            self.assertTrue(any("build_installed[0]" in e for e in errors), msg=errors)
+
     def test_audit_not_discoverable(self) -> None:
         """inc - discovered: path in license-files not returned by git ls-files."""
         # Need >=90% of inc on disk so _checkout_looks_populated lets the check run.
@@ -286,9 +316,9 @@ class TestLicense(TestCase):
         # Build-installed notices must ship iff their feature was built.
         conditional: set[str] = set()
         enabled: set[str] = set()
-        for module, paths in load_build_installed().items():
+        for (kind, name), paths in load_build_installed().items():
             conditional |= paths
-            if importlib.util.find_spec(module) is not None:
+            if _feature_built(kind, name):
                 enabled |= paths
         self.assertEqual(found & conditional, enabled)
         self.assertLessEqual(found - conditional, set(license_files))
