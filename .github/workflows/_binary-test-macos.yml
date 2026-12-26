@@ -97,6 +97,15 @@ jobs:
           print(f"MPS device: {torch.backends.mps.get_name()}")
           a = torch.rand(64, 64) + 64 * torch.eye(64)
           torch.testing.assert_close(torch.linalg.inv(a.to("mps")).cpu(), torch.linalg.inv(a))
+
+          # A 16 MiB allocation should not reserve a 1 GiB heap near the process limit.
+          torch.mps.empty_cache()
+          mib = 1024 * 1024
+          limit = torch.mps.driver_allocated_memory() + 200 * mib
+          torch.mps.set_per_process_memory_fraction(limit / torch.mps.recommended_max_memory())
+          x = torch.empty(16 * mib, dtype=torch.uint8, device="mps")
+          if torch.mps.driver_allocated_memory() > limit:
+              raise RuntimeError("MPS heap allocation exceeded the process memory limit")
           EOF
 
   upload:
