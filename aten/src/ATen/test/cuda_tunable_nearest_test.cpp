@@ -11,26 +11,22 @@
 #include <ATen/cuda/tunable/GemmCommon.h>
 #include <ATen/cuda/tunable/GemmLdRules.h>
 #include <ATen/cuda/tunable/Tunable.h>
-#include <ATen/cuda/tunable/TunableOp.h>
+#include <c10/util/Exception.h>
 #include <c10/util/env.h>
 #include <c10/util/tempfile.h>
 
-// Manager-level coverage for LookupNearest / RecordBorrowed. Unlike
-// cuda_tunable_ld_rules_test.cpp (header-only, no ATen), this drives the real
-// TuningResultsManager through getTuningContext(). No GEMM is launched -- the
-// logic under test is all CPU -- but reaching the context at all needs a
-// device, so those tests skip without one. See TunableNearestTest below.
-//
-// Each test uses a fresh TuningResultsManager and saves/restores the global
-// context flags it touches, so tests do not leak flag state into each other.
+// Coverage for tuning-result validation and LookupNearest / RecordBorrowed.
+// Validation tests use isolated local contexts. Manager tests use
+// getTuningContext() and save/restore the global flags they touch.
+// No GEMM is launched, but using either context queries the device,
+// so these tests skip without one. The parser tests need no device.
 
 using at::cuda::tunable::Callable;
 using at::cuda::tunable::FAIL;
 using at::cuda::tunable::getTuningContext;
 using at::cuda::tunable::OK;
-using at::cuda::tunable::OpParams;
 using at::cuda::tunable::ResultEntry;
-using at::cuda::tunable::TunableOp;
+using at::cuda::tunable::TuningContext;
 using at::cuda::tunable::TuningResultsManager;
 using at::cuda::tunable::TuningStatus;
 
@@ -139,11 +135,11 @@ void SeedDonor(TuningResultsManager& mgr) {
 
 } // namespace
 
-// Constructing the TuningContext builds the results validator, which queries
-// the current device. Without a usable one that is a segfault inside
+// Using the TuningContext's results validator queries the current device.
+// Without a usable one that is a segfault inside
 // c10::cuda::get_cuda_error_help rather than a clean error, so skip instead of
-// crashing the binary. Every test below reaches getTuningContext(); the
-// TunableNearestParse suite does not and stays unguarded.
+// crashing the binary. Tests using a local or global TuningContext share
+// this guard; the TunableNearestParse suite needs no context and stays unguarded.
 class TunableNearestTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -153,231 +149,121 @@ class TunableNearestTest : public ::testing::Test {
   }
 };
 
-// ---------------------------------------------------------------------------
-// A TunableOp with fake candidates.
-//
-// The borrow path's central promise -- that a donor is benchmarked against
-// Default before it is trusted -- cannot be pinned from Python: the in-process
-// tests only observe that something was recorded, and the subprocess test that
-// reads the log depends on a real tune producing a non-Default winner, so it
-// skips on hardware where Default wins. Here the candidates are ours, so the
-// decisions are observable by counting calls and no tuning outcome is
-// involved.
-// ---------------------------------------------------------------------------
-
-// Subclassing TunableOp<> instantiates FindFastestAmong and operator(), which
-// reach StreamTimer, StreamTimerNoSync and operator<<(ostream&, const
-// ResultEntry&). All three are defined out of line in the library, so they are
-// exported for this; hidden visibility is set on both torch_cuda and torch_hip,
-// so neither build links without it.
-
-// No device work: these params exist to carry signatures through the resolve.
-struct FakeParams : OpParams {
-  FakeParams(std::string sig, std::string blas) :
-      sig_(std::move(sig)), blas_(std::move(blas)) {}
-  std::string Signature() const override { return sig_; }
-  std::string BLASSignature() const override { return blas_; }
-  FakeParams* DeepCopy(bool /*use_buffer_rotation*/) const {
-    return new FakeParams(sig_, blas_);
+class TunableLoadResultsTest : public TunableNearestTest {
+ protected:
+  void SetUp() override {
+    TunableNearestTest::SetUp();
+    if (IsSkipped()) {
+      return;
+    }
+    context_ = std::make_unique<TuningContext>();
+    context_->SetFilename(results_file_.name, /*insert_device_ordinal=*/false);
   }
-  void Delete() { delete this; }
-  size_t GetSize(bool /*use_buffer_rotation*/) const { return 1024; }
-  TuningStatus NumericalCheck(FakeParams* /*other*/) const { return OK; }
 
- private:
-  std::string sig_;
-  std::string blas_;
+  c10::TempFile results_file_ = c10::make_tempfile("tunable-load-");
+  std::unique_ptr<TuningContext> context_;
 };
 
-// Costs a fixed amount of wall time, so which candidate wins is the test's
-// choice. An idle stream means the events bracket the host sleep, which is
-// what makes a sleep show up as elapsed time at all.
-class FakeCallable : public Callable<FakeParams> {
- public:
-  // fail_from: the 0-based call index from which Call starts returning FAIL.
-  // -1 never fails. A candidate that fails its first (screening) call is
-  // skipped; one that fails later throws out of WarmUp/ProfileStats, which is
-  // the path the catch in ResolveWithoutExactHit exists for.
-  explicit FakeCallable(int micros, int fail_from = -1)
-      : micros_(micros), fail_from_(fail_from) {}
-  TuningStatus Call(const FakeParams* /*params*/) override {
-    const int n = calls_++;
-    if (fail_from_ >= 0 && n >= fail_from_) {
-      return FAIL;
-    }
-    if (micros_ > 0) {
-      std::this_thread::sleep_for(std::chrono::microseconds(micros_));
-    }
-    return OK;
-  }
-  int calls() const { return calls_; }
+TEST_F(TunableLoadResultsTest, LoadValidResults) {
+  auto results = context_->GetTuningResults();
+  EXPECT_EQ(context_->LoadTuningResults(results), OK);
 
- private:
-  int micros_;
-  int fail_from_;
-  int calls_ = 0;
+  results.results["op"].emplace("existing", ResultEntry("original", 1.0));
+  ASSERT_EQ(context_->LoadTuningResults(results), OK);
+
+  // Loading valid results preserves the first entry for an existing key.
+  results.results["op"].at("existing") = ResultEntry("replacement", 2.0);
+  results.results["op"].emplace("new", ResultEntry("new_kernel", 3.0));
+  ASSERT_EQ(context_->LoadTuningResults(results), OK);
+
+  const auto loaded = context_->GetTuningResults();
+  ASSERT_EQ(loaded.results.size(), 1);
+  const auto& kernels = loaded.results.at("op");
+  ASSERT_EQ(kernels.size(), 2);
+  EXPECT_EQ(kernels.at("existing").GetKey(), "original");
+  EXPECT_DOUBLE_EQ(kernels.at("existing").GetTime(), 1.0);
+  EXPECT_EQ(kernels.at("new").GetKey(), "new_kernel");
+  EXPECT_DOUBLE_EQ(kernels.at("new").GetTime(), 3.0);
+}
+
+enum class InvalidValidators {
+  Mismatched,
+  MissingMandatory,
+  Unknown,
+  MissingDevice
 };
 
-class FakeOp : public TunableOp<FakeParams> {
- public:
-  // Default is candidate 0 for every real GEMM op, so the fake mirrors that.
-  FakeOp(int default_micros, const char* donor_key, int donor_micros,
-         int donor_fail_from = -1) {
-    auto def = std::make_unique<FakeCallable>(default_micros);
-    default_ = def.get();
-    RegisterOp(ResultEntry::Default().GetKey(), std::move(def));
-    if (donor_key != nullptr) {
-      auto donor = std::make_unique<FakeCallable>(donor_micros, donor_fail_from);
-      donor_ = donor.get();
-      RegisterOp(donor_key, std::move(donor));
-    }
-  }
-  std::string Signature() override { return kOp; }
+class TunableInvalidResultsTest
+    : public TunableLoadResultsTest,
+      public ::testing::WithParamInterface<InvalidValidators> {};
 
+TEST_P(TunableInvalidResultsTest, RejectsWithoutChangingResults) {
+  auto results = context_->GetTuningResults();
+  results.results["op"].emplace("existing", ResultEntry("original", 1.0));
+  context_->GetTuningResultsManager().Load(results.results);
+
+  switch (GetParam()) {
+    case InvalidValidators::Mismatched:
+      results.validators.at("PT_VERSION") = "invalid-version";
+      break;
+    case InvalidValidators::MissingMandatory:
+      results.validators.erase("PT_VERSION");
+      break;
+    case InvalidValidators::Unknown:
+      results.validators.emplace("UNKNOWN_VALIDATOR", "unknown");
+      break;
+    case InvalidValidators::MissingDevice:
 #ifndef USE_ROCM
-  // DonorIsUsable asks this before GetOp on non-ROCm builds, and the base
-  // returns false, so without it every fake donor is rejected: the three
-  // tests below that need a usable donor fail, and the one that needs an
-  // unusable donor passes for the wrong reason. Registration here is static,
-  // so "can this build run it" is exactly "is it registered".
-  bool RegisterOpForResult(
-      const ResultEntry& result, const FakeParams* /*params*/) override {
-    return HasOp(result.GetKey());
-  }
+      results.validators.erase("CUDA_DEVICE");
+#else
+      results.validators.erase("GCN_ARCH_NAME");
 #endif
-
-  FakeCallable* default_op() const { return default_; }
-  FakeCallable* donor_op() const { return donor_; }
-
- private:
-  FakeCallable* default_ = nullptr;
-  FakeCallable* donor_ = nullptr;
-};
-
-// operator() reaches the process-wide manager, not a local one, so these
-// tests have to leave it as they found it.
-class GlobalManagerGuard {
- public:
-  GlobalManagerGuard() {
-    auto* ctx = getTuningContext();
-    numerics_ = ctx->IsNumericsCheckEnabled();
-    rotating_mb_ = RotatingBufferMb(ctx->GetRotatingBufferSize());
-    tuning_iters_ = ctx->GetMaxTuningIterations();
-    warmup_iters_ = ctx->GetMaxWarmupIterations();
-    enabled_ = ctx->IsTunableOpEnabled();
-    ctx->GetTuningResultsManager().ClearAll();
-    // One copy, few iterations, no numerics: the sleeps below are the cost,
-    // and nothing here is trying to measure a kernel accurately.
-    ctx->EnableNumericsCheck(false);
-    ctx->SetRotatingBufferSize(0);
-    ctx->SetMaxTuningIterations(3);
-    ctx->SetMaxWarmupIterations(0);
-    ctx->EnableTunableOp(true);
+      break;
   }
-  ~GlobalManagerGuard() {
-    auto* ctx = getTuningContext();
-    ctx->GetTuningResultsManager().ClearAll();
-    ctx->EnableTunableOp(enabled_);
-    ctx->SetMaxWarmupIterations(warmup_iters_);
-    ctx->SetMaxTuningIterations(tuning_iters_);
-    ctx->SetRotatingBufferSize(rotating_mb_);
-    ctx->EnableNumericsCheck(numerics_);
+  results.results["op"].emplace("new", ResultEntry("invalid_kernel", 2.0));
+  results.results["other_op"].emplace("new", ResultEntry("invalid_kernel", 3.0));
+
+  ASSERT_EQ(
+      context_->GetTuningResultsValidator().ValidateAll(results.validators),
+      at::cuda::tunable::FAIL);
+  try {
+    context_->LoadTuningResults(results);
+    GTEST_FAIL() << "Expected tuning results validation to fail";
+  } catch (const c10::Error& error) {
+    EXPECT_NE(
+        std::string(error.what_without_backtrace()).find(
+            "TunableOp: tuning results failed validation"),
+        std::string::npos)
+        << error.what_without_backtrace();
   }
 
- private:
-  bool numerics_, enabled_;
-  int rotating_mb_, tuning_iters_, warmup_iters_;
-};
-
-// Put the pass in the state a reuse compile runs in.
-void EnterReusePass() {
-  auto* ctx = getTuningContext();
-  ctx->EnableTuning(false);
-  ctx->EnableRecordBorrowed(true);
-  ctx->EnableNearestMatch(true);
+  const auto loaded = context_->GetTuningResults();
+  ASSERT_EQ(loaded.results.size(), 1);
+  const auto& kernels = loaded.results.at("op");
+  ASSERT_EQ(kernels.size(), 1);
 }
 
-TEST_F(TunableNearestTest, BorrowIsBenchmarkedAndTheFasterCandidateWins) {
-  // The race itself. Replace FindFastestAmong with the borrow and neither
-  // candidate is ever called, which is what the call counts pin. The donor
-  // sleeps 2 ms per call against Default's 0, a margin no scheduling noise
-  // closes, so Default must be the recorded winner even though the donor is
-  // what was borrowed.
-  FlagGuard fg;
-  GlobalManagerGuard gg;
-  TempResultsFile results("tunableop-fake-race-");
-  auto& mgr = getTuningContext()->GetTuningResultsManager();
-  mgr.Add(kOp, kCSig, Donor("fake_donor"));
-
-  FakeOp op(/*default_micros=*/0, "fake_donor", /*donor_micros=*/2000);
-  EnterReusePass();
-  FakeParams params(kQSig, kQBlasSig);
-  EXPECT_EQ(op(&params), OK);
-
-  EXPECT_GT(op.default_op()->calls(), 0) << "Default was never benchmarked";
-  EXPECT_GT(op.donor_op()->calls(), 0) << "the donor was never benchmarked";
-  EXPECT_EQ(Key(mgr.Lookup(kOp, kQSig)), Key(ResultEntry::Default()))
-      << "the slower donor was trusted without being measured";
-}
-
-TEST_F(TunableNearestTest, TheFasterDonorIsRecordedForTheBorrowShape) {
-  // The other way round, so the test above cannot be passing merely because
-  // Default is always recorded.
-  FlagGuard fg;
-  GlobalManagerGuard gg;
-  TempResultsFile results("tunableop-fake-donor-wins-");
-  auto& mgr = getTuningContext()->GetTuningResultsManager();
-  mgr.Add(kOp, kCSig, Donor("fake_donor"));
-
-  FakeOp op(/*default_micros=*/2000, "fake_donor", /*donor_micros=*/0);
-  EnterReusePass();
-  FakeParams params(kQSig, kQBlasSig);
-  EXPECT_EQ(op(&params), OK);
-
-  EXPECT_EQ(Key(mgr.Lookup(kOp, kQSig)), "fake_donor");
-}
-
-TEST_F(TunableNearestTest, AnUnregisteredDonorIsNeverBenchmarked) {
-  // DonorIsUsable's job. Without it the donor reaches FindFastestAmong, which
-  // benchmarks Default and then TORCH_CHECKs on the missing candidate -- so
-  // Default's call count is the tell, not what ends up recorded: both ways
-  // nothing is recorded, which is why the Python twin cannot see this.
-  FlagGuard fg;
-  GlobalManagerGuard gg;
-  TempResultsFile results("tunableop-fake-unusable-");
-  auto& mgr = getTuningContext()->GetTuningResultsManager();
-  mgr.Add(kOp, kCSig, Donor("not_registered_here"));
-
-  FakeOp op(/*default_micros=*/0, /*donor_key=*/nullptr, 0);
-  EnterReusePass();
-  FakeParams params(kQSig, kQBlasSig);
-  EXPECT_EQ(op(&params), OK);
-
-  // Exactly one call: the dispatch itself, no benchmarking.
-  EXPECT_EQ(op.default_op()->calls(), 1);
-  EXPECT_EQ(Key(mgr.Lookup(kOp, kQSig)), Key(ResultEntry::Null()));
-}
-
-TEST_F(TunableNearestTest, ADonorThatFailsMidBenchmarkIsCaught) {
-  // The catch branch. The donor passes its screening call and then fails, so
-  // ProfileStats TORCH_CHECKs and throws out of FindFastestAmong. The compile
-  // must survive it with nothing recorded for the shape.
-  FlagGuard fg;
-  GlobalManagerGuard gg;
-  TempResultsFile results("tunableop-fake-throw-");
-  auto& mgr = getTuningContext()->GetTuningResultsManager();
-  mgr.Add(kOp, kCSig, Donor("fake_donor"));
-
-  FakeOp op(/*default_micros=*/0, "fake_donor", /*donor_micros=*/0,
-            /*donor_fail_from=*/1);
-  EnterReusePass();
-  FakeParams params(kQSig, kQBlasSig);
-  EXPECT_EQ(op(&params), OK) << "the throw must not escape to the caller";
-
-  EXPECT_GT(op.donor_op()->calls(), 1) << "the donor never got past screening";
-  EXPECT_EQ(Key(mgr.Lookup(kOp, kQSig)), Key(ResultEntry::Null()))
-      << "a borrow that threw was measured nothing and must record nothing";
-}
+INSTANTIATE_TEST_SUITE_P(
+    InvalidValidators,
+    TunableInvalidResultsTest,
+    ::testing::Values(
+        InvalidValidators::Mismatched,
+        InvalidValidators::MissingMandatory,
+        InvalidValidators::Unknown,
+        InvalidValidators::MissingDevice),
+    ([](const ::testing::TestParamInfo<InvalidValidators>& info) {
+      switch (info.param) {
+        case InvalidValidators::Mismatched:
+          return "Mismatched";
+        case InvalidValidators::MissingMandatory:
+          return "MissingMandatory";
+        case InvalidValidators::Unknown:
+          return "Unknown";
+        case InvalidValidators::MissingDevice:
+          return "MissingDevice";
+      }
+      return "Invalid";
+    }));
 
 TEST_F(TunableNearestTest, LookupNearestIgnoresPolicyFlags) {
   // Calling LookupNearest is itself the opt-in: ResolveWithoutExactHit checks

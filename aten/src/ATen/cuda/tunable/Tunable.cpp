@@ -1191,7 +1191,7 @@ TuningResults TuningContext::GetTuningResults() {
 TuningStatus TuningContext::LoadTuningResults(const TuningResults& tr) {
   TORCH_CHECK(
       GetTuningResultsValidator().ValidateAll(tr.validators) != FAIL,
-      "LoadTuningResults: tuning results failed validation; "
+      "TunableOp: tuning results failed validation against this build's validators; "
       "set PYTORCH_TUNABLEOP_VERBOSE=1 for details");
   GetTuningResultsManager().Load(tr.results);
   return OK;
