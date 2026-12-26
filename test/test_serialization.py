@@ -4649,11 +4649,12 @@ class TestSerialization(TestCase, SerializationMixin):
             return writer.serialization_id()
 
         names = [f"data/{i}" for i in range(20)]
-        actual = serialization_id(names)
-        self.assertEqual(serialization_id(names[::-1]), actual)
-        # The first 20 digits are the hash of the record names, which must be
-        # the same on all platforms.
-        self.assertEqual(actual[:20], "09380520576035097547")
+        # The first 20 digits are the hash of the record names, including the
+        # "version" and "byteorder" records that the writer adds. They must be
+        # the same on all platforms and in any write order.
+        expected = "09380520576035097547"
+        self.assertEqual(serialization_id(names)[:20], expected)
+        self.assertEqual(serialization_id(names[::-1])[:20], expected)
 
     @unittest.skipIf(IS_FBCODE, "miniz version differs between fbcode and oss")
     @parametrize("compute_crc32", (True, False))
