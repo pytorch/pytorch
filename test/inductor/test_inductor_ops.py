@@ -5,7 +5,7 @@ from unittest import mock
 
 import torch
 from torch._inductor import ir
-from torch._inductor.decomposition import _foreach_lerp_scalar
+from torch._inductor.decomposition import _foreach_lerp_scalar, _foreach_lerp_scalarlist
 from torch._inductor.graph import GraphLowering
 from torch._inductor.lowering import lowerings, promote_constants
 from torch._inductor.test_case import run_tests, TestCase
@@ -58,6 +58,19 @@ class TestInductorOps(TestCase):
         view = torch.ops.inductor._reinterpret_tensor(x, [2, 4], [4, 1], 4)
         x_storage._swap_data_ptr_(y_storage)
         self.assertEqual(view, y_data[1:3])
+
+    def test_foreach_lerp_length_mismatch(self):
+        x = [torch.zeros(2), torch.zeros(2)]
+        with self.assertRaisesRegex(RuntimeError, "same number of elements"):
+            _foreach_lerp_scalarlist(x, x, [0.5])
+        with self.assertRaisesRegex(RuntimeError, "same number of tensors"):
+            _foreach_lerp_scalarlist(x, x[:1], [0.5, 0.5])
+        with self.assertRaisesRegex(RuntimeError, "same number of tensors"):
+            _foreach_lerp_scalar(x, x[:1], 0.5)
+        with self.assertRaisesRegex(RuntimeError, "at least one tensor"):
+            _foreach_lerp_scalarlist([], [], [])
+        with self.assertRaisesRegex(RuntimeError, "at least one tensor"):
+            _foreach_lerp_scalar([], [], 0.5)
 
 
 _SCALAR_ROUNDING_CASES = (
