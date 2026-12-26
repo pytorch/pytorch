@@ -1344,6 +1344,50 @@ void cleanup_thread_local_native_sharding_propagator_caches() {
 
 static void replace_dtensors_with_local_tensor(torch::jit::Stack& stack);
 
+enum class TensorFlavor {
+  NON_TENSOR,
+  EXACTLY_DTENSOR,
+  EXACTLY_TENSOR,
+  DTENSOR_SUBCLASS,
+  NON_DTENSOR_TENSOR_SUBCLASS,
+};
+
+static std::pair<TensorFlavor, py::object> check_for_dtensor_or_tensor(
+    const at::Tensor& tensor) {
+  if (!tensor.defined()) {
+    return {TensorFlavor::NON_TENSOR, py::object()};
+  }
+
+  // I don't think we need to check for wrapped_number() tensors here;
+  // the try_replicate_spec_for_scalar_tensor stuff in our caller
+  // specifically handles 1-element tensors.
+
+  auto py_tensor = py::cast(tensor);
+  const auto dtensor = get_dtensor_class();
+  auto* const obj_type = Py_TYPE(py_tensor.ptr());
+  if (obj_type == (PyTypeObject*)dtensor.ptr()) {
+    return {TensorFlavor::EXACTLY_DTENSOR, std::move(py_tensor)};
+  }
+  // Fast path for plain old Tensors.
+  if (THPVariable_CheckTypeExact(obj_type)) {
+    return {TensorFlavor::EXACTLY_TENSOR, std::move(py_tensor)};
+  }
+  if (py::isinstance(py_tensor, dtensor)) {
+    return {TensorFlavor::DTENSOR_SUBCLASS, std::move(py_tensor)};
+  }
+  TORCH_INTERNAL_ASSERT_DEBUG_ONLY(
+      THPVariableClass && py::isinstance(py_tensor, THPVariableClass));
+  return {TensorFlavor::NON_DTENSOR_TENSOR_SUBCLASS, std::move(py_tensor)};
+}
+
+static std::pair<TensorFlavor, py::object> check_for_dtensor_or_tensor(
+    const c10::IValue& iv) {
+  if (!iv.isTensor()) {
+    return {TensorFlavor::NON_TENSOR, py::object()};
+  }
+  return check_for_dtensor_or_tensor(iv.toTensor());
+}
+
 static bool is_default_overload(const std::string& overload_name) {
   return overload_name.empty() || overload_name == "default";
 }
@@ -1421,8 +1465,36 @@ static bool get_local_results(
     //
     //   1. if the return type is scalar, set the local result to
     //   None.
-    //   2. if the return type is Tensor or List[Tensor], return
-    //   empty tensor(s) with correct dtype.
+    //   2. if the return type is Tensor or List[Tensor], return empty
+    //   tensor(s) matching the dtype and device of the first DTensor input.
+
+    // Extract the first DTensor local tensor from the input stack before
+    // clearing it. Using new_zeros/new_empty on a local tensor preserves its
+    // dispatch context (device, fake mode, etc.), so the placeholder stays a
+    // FakeTensor when tracing under FakeTensorMode. See gh-210161.
+    // NOTE: must stay in sync with the Python copy in
+    // torch/distributed/tensor/_dispatch.py::_dispatch_get_local_results_slow_path.
+    std::optional<Tensor> first_local;
+    auto try_extract_local = [&first_local](const c10::IValue& iv) {
+      if (first_local.has_value()) return;
+      const auto [flavor, py_t] = check_for_dtensor_or_tensor(iv);
+      if (flavor == TensorFlavor::EXACTLY_DTENSOR ||
+          flavor == TensorFlavor::DTENSOR_SUBCLASS) {
+        first_local = THPVariable_Unpack(
+            py_t.attr(dtensor_interned_strings._local_tensor).ptr());
+      }
+    };
+    for (const auto& arg : *stack) {
+      if (arg.isList()) {
+        for (const auto& elt : arg.toList()) {
+          try_extract_local(elt);
+          if (first_local.has_value()) break;
+        }
+      } else {
+        try_extract_local(arg);
+      }
+      if (first_local.has_value()) break;
+    }
 
     stack->clear();
 
@@ -1434,7 +1506,8 @@ static bool get_local_results(
       return true;
     }
 
-    const auto default_tensor = [](py::handle spec) -> Tensor {
+    const auto default_tensor =
+        [&first_local](py::handle spec) -> Tensor {
       auto tensor_meta = spec.attr(dtensor_interned_strings.tensor_meta);
       TORCH_CHECK(
           !tensor_meta.is_none(), py::str(spec), " has no tensor metadata.");
@@ -1447,6 +1520,15 @@ static bool get_local_results(
           "spec.tensor_meta.dtype must be a torch.dtype");
       const auto scalar_type =
           reinterpret_cast<THPDtype*>(dtype.ptr())->scalar_type;
+      if (first_local.has_value()) {
+        const auto opts =
+            first_local->options().dtype(scalar_type);
+        if (py::cast<py::tuple>(sizes).empty()) {
+          return first_local->new_zeros({}, opts);
+        } else {
+          return first_local->new_empty({0}, opts);
+        }
+      }
       if (py::cast<py::tuple>(sizes).empty()) {
         // scalar tensor
         return at::zeros({}, scalar_type);
@@ -2113,52 +2195,6 @@ static PyObject* DTensor_compute_global_tensor_info(
   const py::sequence placements = py::reinterpret_borrow<py::sequence>(args[2]);
   return DTensor_compute_global_tensor_info_impl(tensor, mesh, placements);
   END_HANDLE_TH_ERRORS
-}
-
-enum class TensorFlavor {
-  NON_TENSOR,
-  EXACTLY_DTENSOR,
-  EXACTLY_TENSOR,
-  DTENSOR_SUBCLASS,
-  NON_DTENSOR_TENSOR_SUBCLASS,
-};
-
-static std::pair<TensorFlavor, py::object> check_for_dtensor_or_tensor(
-    const at::Tensor& tensor) {
-  if (!tensor.defined()) {
-    return {TensorFlavor::NON_TENSOR, py::object()};
-  }
-
-  // I don't think we need to check for wrapped_number() tensors here;
-  // the try_replicate_spec_for_scalar_tensor stuff in our caller
-  // specifically handles 1-element tensors.
-
-  auto py_tensor = py::cast(tensor);
-
-  const auto dtensor = get_dtensor_class();
-  auto* const obj_type = Py_TYPE(py_tensor.ptr());
-  if (obj_type == (PyTypeObject*)dtensor.ptr()) {
-    return {TensorFlavor::EXACTLY_DTENSOR, std::move(py_tensor)};
-  }
-  // Fast path for plain old Tensors.
-  if (THPVariable_CheckTypeExact(obj_type)) {
-    return {TensorFlavor::EXACTLY_TENSOR, std::move(py_tensor)};
-  }
-  if (py::isinstance(py_tensor, dtensor)) {
-    return {TensorFlavor::DTENSOR_SUBCLASS, std::move(py_tensor)};
-  }
-  TORCH_INTERNAL_ASSERT_DEBUG_ONLY(
-      THPVariableClass && py::isinstance(py_tensor, THPVariableClass));
-  return {TensorFlavor::NON_DTENSOR_TENSOR_SUBCLASS, std::move(py_tensor)};
-}
-
-static std::pair<TensorFlavor, py::object> check_for_dtensor_or_tensor(
-    const c10::IValue& iv) {
-  if (!iv.isTensor()) {
-    return {TensorFlavor::NON_TENSOR, py::object()};
-  }
-
-  return check_for_dtensor_or_tensor(iv.toTensor());
 }
 
 static c10::List<c10::IValue> replace_dtensors_with_local_tensor(

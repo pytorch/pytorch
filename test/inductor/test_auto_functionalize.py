@@ -2326,6 +2326,30 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
             self.assertEqual(got, expected)
 
 
+    def test_auto_functionalized_v2_lite_mode(self):
+        # Regression test: torch.compile(mode="lite") with custom ops that mutate
+        # their inputs used to crash with "auto_functionalized_v2 is not an OpOverload"
+        # because lite mode skips post_grad_passes which normally calls
+        # decompose_auto_functionalized to unwrap auto_functionalized_v2 nodes.
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("foo(Tensor x, Tensor(a!) out) -> None", tags=torch.Tag.pt2_compliant_tag)
+
+            @torch.library.impl("mylib::foo", "cpu", lib=lib)
+            def foo_impl(x, out):
+                out.copy_(x)
+
+            x = torch.randn(3)
+            out = torch.zeros(3)
+
+            def f(x, out):
+                torch.ops.mylib.foo(x, out)
+                return out
+
+            compiled_f = torch.compile(f, mode="lite")
+            result = compiled_f(x, out.clone())
+            self.assertEqual(result, x)
+
+
 instantiate_parametrized_tests(AutoFunctionalizeTests)
 
 
