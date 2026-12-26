@@ -1,4 +1,5 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+#include <ATen/mps/MPSDevice.h>
 #include <ATen/mps/MPSProfiler.h>
 #include <ATen/native/RNN.h>
 #include <ATen/native/mps/OperationUtils.h>
@@ -9,10 +10,12 @@
 #include <ATen/Functions.h>
 #include <ATen/NativeFunctions.h>
 #else
+#include <ATen/ops/_gru_mps_native.h>
 #include <ATen/ops/_lstm_mps_native.h>
 #include <ATen/ops/addmm.h>
 #include <ATen/ops/cat.h>
 #include <ATen/ops/empty.h>
+#include <ATen/ops/empty_like.h>
 #include <ATen/ops/lstm_mps_backward_native.h>
 #include <ATen/ops/mm.h>
 #include <ATen/ops/zeros.h>
@@ -46,6 +49,11 @@ void rnn_mm(Tensor& out, const Tensor& a, const Tensor& b, bool prefer_metal) {
 
 void lstm_mm(Tensor& out, const Tensor& a, const Tensor& b) {
   rnn_mm(out, a, b, /*prefer_metal=*/true);
+}
+
+// Without MPP, the Metal kernels are slower for the GRU than at::mm_out.
+void gru_mm(Tensor& out, const Tensor& a, const Tensor& b) {
+  rnn_mm(out, a, b, /*prefer_metal=*/at::mps::has_mpp());
 }
 
 template <typename... Args>
@@ -218,5 +226,112 @@ std::tuple<Tensor, std::vector<Tensor>, std::vector<Tensor>> lstm_mps_backward(c
   return {batch_first ? grad_y.transpose(0, 1).contiguous() : std::move(grad_y),
           {std::move(grad_h), std::move(grad_c)},
           std::move(grad_params)};
+}
+
+std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor, Tensor> _gru_mps(const Tensor& input,
+                                                                    const Tensor& hx,
+                                                                    TensorList params,
+                                                                    bool has_biases,
+                                                                    int64_t num_layers,
+                                                                    double dropout_p,
+                                                                    bool train,
+                                                                    bool bidirectional,
+                                                                    bool batch_first,
+                                                                    bool save_for_backward) {
+  check_attributes(input, params, hx, true);
+  TORCH_CHECK_TYPE(
+      supportedFloatingType(input), "GRU on MPS supports float32, float16 and bfloat16, got ", input.scalar_type());
+  auto layer_input = (batch_first ? input.transpose(0, 1) : input).contiguous();
+  const auto seq_len = layer_input.size(0), batch = layer_input.size(1), hidden = hx.size(2);
+  const int64_t directions = bidirectional ? 2 : 1;
+  const int64_t stride = has_biases ? 4 : 2;
+  const int64_t gate_size = kGruGates * hidden;
+  TORCH_CHECK(seq_len > 0, "Expected sequence length to be larger than 0 in RNN");
+  TORCH_CHECK_VALUE(num_layers > 0 && hx.size(0) == num_layers * directions && hx.size(1) == batch,
+                    "Unexpected hidden state shape for GRU: ",
+                    hx.sizes());
+  TORCH_CHECK_VALUE(
+      std::ssize(params) == num_layers * directions * stride, "Unexpected number of GRU parameters: ", params.size());
+  const bool dropout = train && dropout_p > 0 && num_layers > 1;
+  // Without backward, the buffers of a few steps are reused for the whole sequence.
+  constexpr int64_t kInferenceSteps = 16;
+  const auto chunk = save_for_backward ? seq_len : std::min(seq_len, kInferenceSteps);
+  const auto saved = save_for_backward ? num_layers * directions : 0;
+  auto gates = at::empty({std::max<int64_t>(saved, 1), chunk, batch, gate_size}, input.options());
+  auto new_recurrent = at::empty({std::max<int64_t>(saved, 1), chunk, batch, hidden}, input.options());
+  // Keep the initial state followed by each recurrent step for backward.
+  auto states = at::empty({saved, seq_len + 1, batch, hidden}, input.options());
+  auto layers =
+      at::empty({save_for_backward ? (num_layers - 1) * (dropout ? 2 : 1) : 0, seq_len, batch, directions * hidden},
+                input.options());
+  auto hy = at::empty(hx.sizes(), input.options());
+  // A cell step indexes batch rows of gate_size gates, shaped like recurrent_gates.
+  auto recurrent_gates = at::empty({batch, gate_size}, input.options());
+  auto pso = lib.getPipelineStateForFunc(fmt::format(
+      "gru_cell_forward_{}{}", scalarToMetalTypeString(input), mtlIdxSuffix(offsetsFitIn<uint32_t>(recurrent_gates))));
+  for (const auto layer : c10::irange(num_layers)) {
+    std::vector<Tensor> outputs;
+    outputs.reserve(directions);
+    for (const auto direction : c10::irange(directions)) {
+      const auto index = layer * directions + direction, param = index * stride;
+      TORCH_CHECK_VALUE(params[param].size(0) == gate_size && params[param + 1].size(0) == gate_size,
+                        "GRU weights must have ",
+                        gate_size,
+                        " rows, got ",
+                        params[param].sizes(),
+                        " and ",
+                        params[param + 1].sizes());
+      const auto buffer = save_for_backward ? index : 0;
+      const auto z = gates[buffer], n = new_recurrent[buffer];
+      const auto h = save_for_backward ? states[index] : at::empty({seq_len + 1, batch, hidden}, input.options());
+      h[0].copy_(hx[index]);
+      // Unlike in the LSTM, the reset gate scales only the recurrent bias of the new gate.
+      const auto input_bias =
+          has_biases ? params[param + 2].expand({gate_size}).contiguous() : at::zeros({gate_size}, input.options());
+      const auto recurrent_bias = has_biases ? params[param + 3].expand({gate_size}).contiguous() : input_bias;
+      const auto recurrent_weight = params[param + 1].contiguous().t();
+      for (int64_t start = 0; start < seq_len; start += chunk) {
+        const auto steps = std::min(chunk, seq_len - start);
+        // The second direction reads the input backwards.
+        auto x = layer_input.narrow(0, direction ? seq_len - start - steps : start, steps);
+        x = direction ? x.flip({0}) : x;
+        auto z_flat = z.narrow(0, 0, steps).view({steps * batch, gate_size});
+        gru_mm(z_flat, x.reshape({steps * batch, x.size(2)}), params[param].t());
+        for (const auto step : c10::irange(steps)) {
+          const auto prev = h[start + step], next = h[start + step + 1];
+          gru_mm(recurrent_gates, prev, recurrent_weight);
+          rnn_cell("gru_cell", pso, prev, z[step], n[step], recurrent_gates, prev, next, input_bias, recurrent_bias);
+        }
+      }
+      hy[index].copy_(h[seq_len]);
+      auto output = h.narrow(0, 1, seq_len);
+      outputs.push_back(direction ? output.flip({0}) : output);
+    }
+    layer_input = directions == 1 ? outputs[0] : at::cat(outputs, -1);
+    if (layer + 1 < num_layers) {
+      if (dropout) {
+        auto mask = save_for_backward ? layers[num_layers - 1 + layer] : at::empty_like(layer_input);
+        mask.bernoulli_(1.0 - dropout_p).div_(dropout_p == 1.0 ? 1.0 : 1.0 - dropout_p);
+        layer_input = layer_input.mul(mask);
+      }
+      if (save_for_backward) {
+        layers[layer].copy_(layer_input);
+      }
+    }
+  }
+  auto output = directions == 1 && save_for_backward ? layer_input.clone() : std::move(layer_input);
+  if (batch_first) {
+    output = output.transpose(0, 1).contiguous();
+  }
+  if (!save_for_backward) {
+    gates = at::empty({0}, input.options());
+    new_recurrent = at::empty({0}, input.options());
+  }
+  return {std::move(output),
+          std::move(hy),
+          std::move(gates),
+          std::move(new_recurrent),
+          std::move(states),
+          std::move(layers)};
 }
 } // namespace at::native

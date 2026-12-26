@@ -401,6 +401,8 @@ aten::_grid_sampler_2d_cpu_fallback.out
 aten::_grid_sampler_2d_cpu_fallback_backward
 aten::_grouped_mm
 aten::_grouped_mm.out
+aten::_gru_mps
+aten::_gru_mps.out
 aten::_has_same_storage_numel
 aten::_histogramdd_bin_edges
 aten::_histogramdd_bin_edges.out
