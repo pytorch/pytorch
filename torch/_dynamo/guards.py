@@ -2795,25 +2795,31 @@ class GuardBuilder(GuardBuilderBase):
     def CLASS_MATCH(
         self, guard: Guard, *, expected_class_key: tuple[str, str] | None = None
     ) -> None:
-        """Equals ID_MATCH on classes - better readability than directly calling ID_MATCH"""
+        """Equals ID_MATCH on classes - better readability than directly calling ID_MATCH.
+
+        A loaded namedtuple class guard passes expected_class_key, and matches the
+        loading process's class of that name instead of the unpickled value."""
         if expected_class_key is not None:
             module, qualname = expected_class_key
-            expected_class = _resolve_namedtuple_identity(module, qualname)
+            # The module of a nested class may not have been imported yet.
+            try:
+                importlib.import_module(module)
+            except ModuleNotFoundError:
+                expected_class = None
+            else:
+                expected_class = _resolve_namedtuple_identity(module, qualname)
             if expected_class is None:
                 code = f"Cannot restore class identity for {module}.{qualname}"
                 self.guard_manager.root.add_false_match_guard(
                     get_verbose_code_parts(code, guard), guard.user_stack
                 )
             else:
-                class_ref = weakref.ref(expected_class)
-
-                def check_class(value: object) -> bool:
-                    return value is not None and value is class_ref()
-
                 code = f"{self.arg_ref(guard)} is {module}.{qualname}"
                 self._set_guard_export_info(guard, [code])
-                self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
-                    check_class, get_verbose_code_parts(code, guard), guard.user_stack
+                self.get_guard_manager(guard).add_id_match_guard(
+                    self.id_ref(expected_class, guard.name),
+                    get_verbose_code_parts(code, guard),
+                    guard.user_stack,
                 )
             return
 
@@ -4200,8 +4206,23 @@ class GuardsStatePickler(FunctionPicklerBase):
 
     @classmethod
     def _unpickle_named_tuple_type(
-        cls, name: str, fields: tuple[str, ...]
+        cls,
+        name: str,
+        fields: tuple[str, ...],
+        key: tuple[str, str] | None = None,
     ) -> type[NamedTuple]:
+        # Prefer the loading process's class: a rebuilt one has another identity
+        # and none of the original's methods, attributes or annotations.
+        if key is not None:
+            module, qualname = key
+            try:
+                importlib.import_module(module)
+            except ModuleNotFoundError:
+                pass
+            else:
+                live = _resolve_namedtuple_identity(module, qualname)
+                if live is not None and getattr(live, "_fields", None) == fields:
+                    return live  # type: ignore[return-value]
         # pyrefly: ignore [bad-return]
         return collections.namedtuple(name, fields)
 
@@ -4209,6 +4230,10 @@ class GuardsStatePickler(FunctionPicklerBase):
     def _apply_named_tuple_defaults(
         rebuilt: type[NamedTuple], defaults: tuple[Any, ...]
     ) -> None:
+        # A live class keeps its own defaults.
+        module, qualname = rebuilt.__module__, rebuilt.__qualname__
+        if _resolve_namedtuple_identity(module, qualname) is rebuilt:
+            return
         cast(types.FunctionType, rebuilt.__new__).__defaults__ = defaults
         rebuilt._field_defaults = (
             dict(zip(rebuilt._fields[-len(defaults) :], defaults)) if defaults else {}
@@ -4678,8 +4703,7 @@ class GuardsStatePickler(FunctionPicklerBase):
             return obj._torch_unpickler, (obj._torch_handler_name,)
 
         elif (
-            _needs_namedtuple_class_guard(obj)
-            and (key := _namedtuple_identity_key(obj))
+            (key := _namedtuple_identity_key(obj))
             and key[0] != "__main__"
             and type(obj.__name__) is str
             and key[1] == obj.__name__
@@ -4697,7 +4721,7 @@ class GuardsStatePickler(FunctionPicklerBase):
             # class is rebuilt; a None state skips the setter.
             return (
                 type(self)._unpickle_named_tuple_type,
-                (obj.__name__, obj._fields),
+                (obj.__name__, obj._fields, _namedtuple_identity_key(obj)),
                 defaults,
                 None,
                 None,
@@ -4983,7 +5007,11 @@ def _is_nested_named_tuple_type(obj: object) -> bool:
     # __main__ is a different program.
     if obj.__qualname__ != obj.__name__ or obj.__module__ == "__main__":
         return True
-    return not FunctionPicklerBase._fqn_resolves(obj)
+    # The static lookup first: _fqn_resolves can run a module __getattr__.
+    return (
+        _namedtuple_identity_key(obj) is None
+        and not FunctionPicklerBase._fqn_resolves(obj)
+    )
 
 
 def _needs_namedtuple_class_guard(value: object) -> bool:
@@ -5029,8 +5057,13 @@ def _resolve_namedtuple_identity(module: str, qualname: str) -> type | None:
         if any("__get__" in ns for _, ns in iter_mro_static_dicts(type(value))):
             return None
     # A path rebound to a different class must not collapse two captured ids.
+    meta = type(value)
     if (
-        type(value) is type
+        issubclass(meta, type)
+        # abc.ABC and the like are fine; reducer_override refuses a nested one.
+        and meta.__qualname__ == meta.__name__
+        and next(iter_mro_static_attrs(meta, "__getattribute__"), None)
+        is type.__getattribute__
         and issubclass(value, tuple)
         and type(value.__module__) is str
         and value.__module__ == module
@@ -5042,9 +5075,12 @@ def _resolve_namedtuple_identity(module: str, qualname: str) -> type | None:
 
 
 def _namedtuple_identity_key(value: object) -> tuple[str, str] | None:
-    if type(value) is not type:
+    """(module, qualname) of a namedtuple class that a loading process can look up
+    by name, else None."""
+    if not _needs_namedtuple_class_guard(value):
         return None
-    module, qualname = value.__module__, value.__qualname__
+    cls = cast(type, value)
+    module, qualname = cls.__module__, cls.__qualname__
     if type(module) is not str or type(qualname) is not str:
         return None
     owner = sys.modules.get(module)
@@ -5367,7 +5403,7 @@ class CheckFunctionManager:
                         ret.append(True)
                     elif (
                         g.guard_type == "CLASS_MATCH"
-                        and _needs_namedtuple_class_guard(g.value)
+                        and _namedtuple_identity_key(g.value) is not None
                     ):
                         # Equal constructor code does not imply equal class identity.
                         ret.append(True)
@@ -5670,16 +5706,11 @@ class CheckFunctionManager:
 
         def portable_create_fn(guard: Guard) -> Callable[..., None]:
             x = guard.create_fn
-            if x is GuardBuilder.CLASS_MATCH:
-                value = _guard_value(builder, guard)
-                if _needs_namedtuple_class_guard(value):
-                    key = _namedtuple_identity_key(value)
-                    if key is None:
-                        raise exc.PackageError(
-                            "CLASS_MATCH guard cannot be serialized."
-                        )
-                    # Only the identity leaf is rebound. Other guards read the snapshot.
-                    return functools.partial(x, expected_class_key=key)
+            if x is GuardBuilder.CLASS_MATCH and (
+                key := _namedtuple_identity_key(_guard_value(builder, guard))
+            ):
+                # Only the identity leaf is rebound. Other guards read the snapshot.
+                return functools.partial(x, expected_class_key=key)
             if x is GuardBuilder.AUTOGRAD_SAVED_TENSORS_HOOKS:
                 fingerprint = builder.saved_tensors_hooks_fingerprint
                 if fingerprint is _LIVE_SAVED_TENSORS_HOOKS:

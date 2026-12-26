@@ -2088,7 +2088,12 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
         main = sys.modules["__main__"]
         with mock.patch.object(main, "_NtMainDefaults", cls, create=True):
             GuardsStatePickler({}, {}, {}, {}, buf).dump({"cls": cls})
-        loaded = load_guards_state(buf.getvalue())["cls"]
+        # A loading process that defines the class gets its own.
+        with mock.patch.object(main, "_NtMainDefaults", cls, create=True):
+            self.assertIs(load_guards_state(buf.getvalue())["cls"], cls)
+        # Without it the class is rebuilt.
+        with mock.patch.object(_NtDefaultsOwner, "Point", None):
+            loaded = load_guards_state(buf.getvalue())["cls"]
         self.assertIsNot(loaded, cls)
         self.assertEqual(loaded(1), (1, 2, "z"))
         self.assertEqual(loaded._field_defaults, {"y": 2, "z": "z"})
@@ -4635,7 +4640,8 @@ class TestGuardSerialization(TestGuardSerializationBase):
         ):
             self._test_serialization("CLOSURE_MATCH", fn, torch.randn(3))
 
-    def test_closure_match_namedtuple_new(self):
+    @parametrize("caching_precompile", (False, True))
+    def test_closure_match_namedtuple_new(self, caching_precompile):
         self.assertTrue(is_portable_function_guard("CLOSURE_MATCH", _NtPoint.__new__))
         self.assertTrue(
             is_portable_function_guard("CLOSURE_MATCH", _NtTypingPoint.__new__)
@@ -4652,7 +4658,8 @@ class TestGuardSerialization(TestGuardSerializationBase):
                 lambda: typing.NamedTuple("_NtTypingPoint", [("x", typing.Any)]),
             ),
         ):
-            ref, loaded = self._test_serialization("CLOSURE_MATCH", fn, cls, x)
+            with torch._dynamo.config.patch(caching_precompile=caching_precompile):
+                ref, loaded = self._test_serialization("CLOSURE_MATCH", fn, cls, x)
             saved = self._cached_saved_gm
             self._test_check_fn(ref, loaded, {"cls": cls, "x": x}, True)
             self.assertTrue(saved.check({"cls": cls, "x": x}))

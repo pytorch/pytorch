@@ -371,6 +371,34 @@ def _pkg_nt_hash_fn(cls, x):
     return x + hash(cls) % 7
 
 
+def _pkg_nt_tuple_hash_fn(cls, x):
+    return x + hash((cls,)) % 7
+
+
+def _pkg_nt_frozenset_hash_fn(cls, x):
+    return x + hash(frozenset({cls})) % 7
+
+
+def _pkg_nt_method_hash_fn(cls, x):
+    return x + hash(cls._make) % 7
+
+
+class PkgHashesClass:
+    def __init__(self, cls):
+        self.cls = cls
+
+    def __hash__(self):
+        return hash(self.cls)
+
+
+def _pkg_nt_user_hash_fn(cls, x):
+    return x + hash(PkgHashesClass(cls)) % 7
+
+
+def _pkg_nt_instance_fn(record):
+    return record.value * record.weight
+
+
 def _pkg_nt_dict_fn(cls, x):
     table = {cls: 2}
     return x * table[cls]
@@ -1870,8 +1898,11 @@ print(out.item(), torch._dynamo.utils.counters["frames"]["total"])
                     env=env,
                     capture_output=True,
                     text=True,
+                    timeout=600,
                 )
                 self.assertEqual(out.returncode, 0, out.stderr)
+                if mode == "missing":
+                    self.assertNotIn("Failed to load entry from dynamo", out.stderr)
                 results[mode] = out.stdout.split()
         self.assertEqual(results["save"], ["2.0", "1"])
         self.assertEqual(results["load"], ["2.0", "0"])
@@ -1949,16 +1980,58 @@ print(out.item(), torch._dynamo.utils.counters["frames"]["total"])
             with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
                 compiled_fn(PkgRecordTwin, x)
 
-    @torch._dynamo.config.patch(strict_precompile=False)
-    @parametrize("fn", [_pkg_nt_id_fn, _pkg_nt_hash_fn], name_fn=lambda f: f.__name__)
+    @torch._dynamo.config.patch(strict_precompile=True)
+    @parametrize(
+        "fn",
+        [
+            _pkg_nt_id_fn,
+            _pkg_nt_hash_fn,
+            _pkg_nt_tuple_hash_fn,
+            _pkg_nt_frozenset_hash_fn,
+            _pkg_nt_method_hash_fn,
+            _pkg_nt_user_hash_fn,
+        ],
+        name_fn=lambda f: f.__name__,
+    )
     def test_namedtuple_class_id_and_hash_bypass_package(self, fn):
         package = CompilePackage(fn)
         compiled_fn = torch._dynamo.optimize(
             backend="eager", package=package, guard_filter_fn=default_guard_filter_fn
         )(fn)
-        x = torch.randn(4)
-        self.assertEqual(compiled_fn(PkgRecord, x), fn(PkgRecord, x))
-        self.assertTrue(package._codes[fn.__code__].bypassed)
+        with self.assertRaisesRegex(PackageError, "process-local"):
+            compiled_fn(PkgRecord, torch.randn(4))
+
+    @parametrize("where", ["nested", "main"])
+    def test_reload_hits_with_a_namedtuple_instance(self, where):
+        if where == "nested":
+            cls = PkgOuter.Inner
+        else:
+            name = "PkgMainRecord"
+            cls = collections.namedtuple(name, ("value", "weight"), module="__main__")
+            patcher = patch.object(sys.modules["__main__"], name, cls, create=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        fn = _pkg_nt_instance_fn
+        ctx = DiskDynamoStore()
+        package = CompilePackage(fn)
+        compiled_fn = torch._dynamo.optimize(
+            backend="eager", package=package, guard_filter_fn=default_guard_filter_fn
+        )(fn)
+        compiled_fn(cls(torch.randn(4), 2))
+        self.assertFalse(package._codes[fn.__code__].bypassed)
+        for backend_id, backend in package.cached_backends.items():
+            ctx.record_eager_backend(backend_id, backend)
+        ctx.save_package(package, self.path())
+
+        torch._dynamo.reset()
+        package, backends = ctx.load_package(fn, self.path())
+        compiled_fn = torch._dynamo.optimize(package=package)(fn)
+        package.install(backends)
+        self.addCleanup(package.uninstall)
+        record = cls(torch.randn(4), 2)
+        with torch.compiler.set_stance("fail_on_recompile"):
+            self.assertEqual(compiled_fn(record), fn(record))
 
     @torch._dynamo.config.patch(strict_precompile=False)
     @parametrize("fn", [_pkg_nt_dict_fn, _pkg_nt_set_fn], name_fn=lambda f: f.__name__)
@@ -2019,14 +2092,13 @@ print(out.item(), torch._dynamo.utils.counters["frames"]["total"])
         package, backends = ctx.load_package(fn, self.path())
         compiled_fn = torch._dynamo.optimize(package=package)(fn)
         self.addCleanup(package.uninstall)
-        gone_state = package.cache_entry().codes[0].guarded_codes[0].guards_state
-        if kind == "namedtuple":
-            # A dead namedtuple variant is skipped even without the flag.
-            with self.assertRaises(_NamedTupleGuardClassUnavailable):
-                load_guards_state(gone_state)
-        else:
-            with self.assertRaisesRegex(ModuleNotFoundError, mod_name):
-                package.install(backends)
+        error = (
+            _NamedTupleGuardClassUnavailable
+            if kind == "namedtuple"
+            else ModuleNotFoundError
+        )
+        with self.assertRaisesRegex(error, mod_name):
+            package.install(backends)
         package.install(backends, skip_missing_guard_modules=True)
         with torch.compiler.set_stance("fail_on_recompile"):
             self.assertEqual(compiled_fn(kept_cls, x), fn(kept_cls, x))

@@ -120,6 +120,7 @@ from .exc import (
 )
 from .funcname_cache import get_funcname
 from .guards import (
+    _namedtuple_identity_key,
     _namedtuple_new_globals_name,
     GuardBuilder,
     install_guard,
@@ -164,6 +165,7 @@ from .utils import (
     get_type_mro_no_user_code,
     graph_break_dup_warning_checker,
     istype,
+    iter_mro_static_attrs,
     LazyString,
     proxy_args_kwargs,
     unpack_iterable,
@@ -6456,50 +6458,18 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         if not isinstance(cls_var, UserDefinedClassVariable):
             return None
         cls = cls_var.value
-        if type(cls) is not type:
+        key = _namedtuple_identity_key(cls)
+        if key is None or "torch_package" in key[0]:
             return None
-        raw_new = None
-        for base in cls.__mro__:
-            if "__new__" in vars(base):
-                raw_new = vars(base)["__new__"]
-                break
-        new_fn = raw_new.__func__ if type(raw_new) is staticmethod else raw_new
+        mod_name, qualname = key
+        new_fn = next(iter_mro_static_attrs(cls, "__new__"), None)
+        if type(new_fn) is staticmethod:
+            new_fn = new_fn.__func__
         if (
             type(new_fn) is not types.FunctionType
             or new_fn.__globals__ is not self.f_globals
             or _namedtuple_new_globals_name(new_fn) is None
         ):
-            return None
-        mod_name = getattr(cls, "__module__", None)
-        qualname = getattr(cls, "__qualname__", None)
-        if (
-            type(mod_name) is not str
-            or "torch_package" in mod_name
-            or type(qualname) is not str
-            or "<locals>" in qualname.split(".")
-        ):
-            return None
-        mod = sys.modules.get(mod_name)
-        # A loading process imports the module by name, so skip one the import
-        # system did not load (no __spec__), such as a types.ModuleType
-        # registered in sys.modules by hand. A script's __main__ has no
-        # __spec__ but always imports; a loading process whose __main__ lacks
-        # the class leaves the key unbound and misses.
-        if type(mod) is not types.ModuleType or (
-            mod_name != "__main__" and vars(mod).get("__spec__") is None
-        ):
-            return None
-        # Walk the namespaces directly: getattr could run a module __getattr__.
-        obj: object = mod
-        for attr in qualname.split("."):
-            owner = type(obj)
-            if owner is not types.ModuleType and owner is not type:
-                return None
-            descriptor = owner.__dict__.get(attr, object.__dict__.get(attr))
-            if inspect.isdatadescriptor(descriptor):
-                return None
-            obj = vars(obj).get(attr)
-        if obj is not cls:
             return None
         return self.output.get_chained_attr_source(
             ImportModuleSource(mod_name), f"{qualname}.__new__.__globals__"

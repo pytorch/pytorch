@@ -92,20 +92,23 @@ def default_guard_filter_fn(guard_entries: Sequence[GuardFilterEntry]) -> list[b
     entry, else ``__reduce_ex__``) names that global, such as
     ``typing.List``. The filter drops ``<locals>`` classes, modules missing from
     ``sys.modules``, ``functools.wraps`` wrappers, singletons stored as class
-    attributes, and classes with a nested or local metaclass. CLASS_MATCH on a
-    class with a generated namedtuple constructor can also recover its identity
-    from a canonical qualified name, including a nested class or a class in
-    ``__main__``. For objects pickled by reference from ``__main__``, unpickling
-    requires the serving script to define the object and raises
-    ``AttributeError`` when the name is missing.
+    attributes, and classes with a nested or local metaclass. A CLASS_MATCH on a
+    namedtuple class (a tuple subclass with ``_fields`` or a generated
+    ``__new__``) is kept when its ``__module__`` and ``__qualname__`` lead back
+    to it, including a nested class or a class in ``__main__``; the metaclass
+    may be a custom one such as ``abc.ABCMeta``. For other objects pickled by
+    reference from ``__main__``, unpickling requires the serving script to
+    define the object and raises ``AttributeError`` when the name is missing.
     A CLOSURE_MATCH on a plain function is kept when
     ``is_portable_function_guard`` finds that an importable module owns the
-    function's globals: the save rewrites it into a FUNCTION_CODE_MATCH, which
-    the loaded artifact checks against the function's code and that module by
-    value. An ID_MATCH or CLOSURE_MATCH on a builtin bound to a class that
-    unpickles by reference, like an autograd Function's ``apply``, is kept too:
-    the save rewrites it into a NATIVE_METHOD_MATCH, which compares the value
-    with that class's attribute by equality. Dropping a guard gives up on
+    function's globals, or that it is a namedtuple's generated ``__new__``: the
+    save rewrites it into a FUNCTION_CODE_MATCH, which the loaded artifact
+    checks by value against the function's code and that module (or, for
+    ``__new__``, its private namespace). An ID_MATCH or CLOSURE_MATCH on a
+    builtin bound to a class that unpickles by reference, like an autograd
+    Function's ``apply``, is kept too: the save rewrites it into a
+    NATIVE_METHOD_MATCH, which compares the value with that class's attribute by
+    equality. Dropping a guard gives up on
     noticing that the guarded object was rebound, mutated or collected: rebind
     a global function whose globals no importable module owns between capture
     and load, and the artifact serves the graph traced against the old one,
@@ -136,8 +139,8 @@ def default_guard_filter_fn(guard_entries: Sequence[GuardFilterEntry]) -> list[b
     filter trips over the same artifact and drops, with a warning, any guard
     of type ID_MATCH, WEAKREF_ALIVE or DICT_VERSION or deriving ID_MATCH or
     DICT_VERSION. It keeps direct TYPE_MATCH, BUILTIN_MATCH, CLOSURE_MATCH and
-    CLASS_MATCH on classes with generated namedtuple constructors when the
-    caller's filter keeps them.
+    CLASS_MATCH on namedtuple classes reachable by name when the caller's filter
+    keeps them.
     The serializer accepts the first two by their own type. In particular,
     BUILTIN_MATCH normally derives ID_MATCH but still has a serializable guard.
 

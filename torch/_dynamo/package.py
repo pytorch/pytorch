@@ -998,22 +998,11 @@ class CompilePackage:
         python_module: str,
         target_code: types.CodeType,
         guarded_code: _GuardedCodeCacheEntry,
-        *,
-        skip_missing_guard_modules: bool = False,
     ) -> None:
         from torch._C._dynamo.eval_frame import _load_precompile_entry
 
-        from .guards import _NamedTupleGuardClassUnavailable
-
         with dynamo_timed("precompile_load_guards"):
-            try:
-                guards_state = load_guards_state(guarded_code.guards_state)
-            except _NamedTupleGuardClassUnavailable:
-                return
-            except ModuleNotFoundError:
-                if not skip_missing_guard_modules:
-                    raise
-                return
+            guards_state = load_guards_state(guarded_code.guards_state)
         runtime_global_scope = sys.modules[python_module].__dict__
         output_graph = guards_state.output_graph
         if builtin_dict_name := output_graph.name_of_builtins_dict_key_in_fglobals:
@@ -1053,6 +1042,11 @@ class CompilePackage:
           1. Clean up the previously installed states.
           2. Install the compiled functions to global scopes.
           3. Install the precompiled cache entries to ExtraStates on the code object.
+
+        With skip_missing_guard_modules, a variant whose guards cannot be restored
+        here, for example because a module or namedtuple class they name is
+        missing, is skipped and its siblings still install. Otherwise the error is
+        raised.
         """
         self.uninstall()
         for code, entry in self._codes.items():
@@ -1077,6 +1071,7 @@ class CompilePackage:
         sources and resume functions, and is left to be traced fresh.
         """
         from .convert_frame import input_codes
+        from .guards import _NamedTupleGuardClassUnavailable
 
         context = (
             _compile_frame_context(code)
@@ -1104,13 +1099,25 @@ class CompilePackage:
                 self._installation.hold_skip(target_code, entry.skip_recursive)
 
             for guarded_code in entry.guarded_codes:
-                self._install_guarded_code(
-                    module,
-                    entry.python_module,
-                    target_code,
-                    guarded_code,
-                    skip_missing_guard_modules=skip_missing_guard_modules,
-                )
+                try:
+                    self._install_guarded_code(
+                        module, entry.python_module, target_code, guarded_code
+                    )
+                except (
+                    _NamedTupleGuardClassUnavailable,
+                    ModuleNotFoundError,
+                    # A rebuilt or changed class can lack what a guard reads.
+                    AttributeError,
+                    KeyError,
+                    TypeError,
+                ):
+                    if not skip_missing_guard_modules:
+                        raise
+                    logger.debug(
+                        "Skipping a precompiled variant of %s",
+                        target_code.co_name,
+                        exc_info=True,
+                    )
 
     def cache_entry(self) -> _DynamoCacheEntry:
         self.validate()

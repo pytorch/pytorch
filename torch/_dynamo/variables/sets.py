@@ -1309,6 +1309,10 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
         from .object_protocol import generic_hash_impl
 
         if self.is_python_constant():
+            if tx.output.package is not None and not tx.output._in_hashable_tracker:
+                # An item whose hash is process-local has to bypass packaging.
+                for item in self.set_items:
+                    generic_hash_impl(tx, item.vt)
             return hash(self.as_python_constant()), False
         is_fake = False
         raw_hashes = []

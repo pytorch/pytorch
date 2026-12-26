@@ -533,19 +533,20 @@ class UserDefinedClassVariable(UserDefinedVariable):
             return GuardBuilder.CLASS_MATCH
         return None
 
+    def bypass_package_on_hash(self, tx: "InstructionTranslatorBase") -> None:
+        if (
+            tx.output.package is not None
+            and not tx.output._in_hashable_tracker
+            and _needs_namedtuple_class_guard(self.value)
+        ):
+            tx.output.bypass_package("hash() on a namedtuple class is process-local")
+
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         if self.source:
             try:
                 install_guard(self.source.make_guard(GuardBuilder.CLASS_MATCH))
                 result = hash(self.value)
-                if (
-                    tx.output.package is not None
-                    and not getattr(tx.output, "_in_hashable_tracker", False)
-                    and _needs_namedtuple_class_guard(self.value)
-                ):
-                    tx.output.bypass_package(
-                        "hash() on a namedtuple class is process-local"
-                    )
+                self.bypass_package_on_hash(tx)
                 return result, False
             except NotImplementedError:
                 pass

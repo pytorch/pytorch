@@ -1954,6 +1954,10 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
         # https://github.com/python/cpython/blob/e76aa128fe/Objects/classobject.c#L304
         if self.source:
             real_val = tx.output.resolve_source_value(self.source)
+            # A method's hash mixes in the identity of the class it is bound to.
+            im_self = self.im_self.realize()
+            if isinstance(im_self, variables.UserDefinedClassVariable):
+                im_self.bypass_package_on_hash(tx)
             return hash(real_val), False
         # Sourceless: compute method_hash from components.
         from .object_protocol import generic_hash_impl

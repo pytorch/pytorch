@@ -1265,8 +1265,9 @@ class ImportSource(Source):
 
 @dataclass_with_cached_hash(frozen=True)
 class ImportModuleSource(Source):
-    """Imports a (possibly dotted) module when resolved. For sources that
-    install() evaluates, which need no alias bound in the traced globals."""
+    """Imports a (possibly dotted) module when resolved. Only for sources that
+    install() evaluates (unnamed_scope_sources): they need no alias bound in the
+    traced globals, and this one cannot be reconstructed into bytecode."""
 
     module_name: str
 
