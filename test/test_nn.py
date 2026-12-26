@@ -10732,6 +10732,21 @@ class TestNNDeviceType(NNTestCase):
 
     @skipMPS
     @onlyAccelerator
+    @dtypes(torch.double)
+    @parametrize_test("size", [1024, 1025, 4096, 131072])
+    def test_softmax_double_large_last_dim(self, device, dtype, size):
+        generator = torch.Generator().manual_seed(0)
+        logits = torch.randn(4, size, dtype=dtype, generator=generator) * 4
+        # exp(-110) underflows to 0 in float32 but not in float64
+        logits[:, 0] = logits.amax(-1) - 110
+        expected = torch.softmax(logits, dim=-1)
+        self.assertTrue((expected[:, 0] > 0).all())
+        actual = torch.softmax(logits.to(device), dim=-1).cpu()
+        self.assertEqual(actual, expected, rtol=1e-12, atol=1e-15)
+        self.assertEqual(actual > 0, expected > 0)
+
+    @skipMPS
+    @onlyAccelerator
     @dtypes(torch.half)
     @largeTensorTest("20GB")
     @largeTensorTest("2GB", "cpu")
