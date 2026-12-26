@@ -1782,6 +1782,31 @@ class DecompOneOffTests(TestCase):
                 rtol=1e-2,
             )
 
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
+    def test_native_dropout_p_one_preserves_nonfinite_values(self, device):
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            input_tensor = torch.tensor(
+                [float("nan"), float("inf"), float("-inf"), 1.0, -1.0],
+                device=device,
+                dtype=dtype,
+            )
+            expected, expected_mask = torch.ops.aten.native_dropout.default(
+                input_tensor, 1.0, True
+            )
+            actual, actual_mask = torch._decomp.decompositions.native_dropout(
+                input_tensor, 1.0, True
+            )
+            self.assertEqual(actual, expected, equal_nan=True)
+            self.assertEqual(actual_mask, expected_mask)
+            self.assertEqual(torch.signbit(actual), torch.signbit(expected))
+
+        integer_input = torch.tensor([1, -1], device=device, dtype=torch.int64)
+        with self.assertRaisesRegex(RuntimeError, "result type Float"):
+            torch.ops.aten.native_dropout.default(integer_input, 1.0, True)
+        with self.assertRaisesRegex(RuntimeError, "result type Float"):
+            torch._decomp.decompositions.native_dropout(integer_input, 1.0, True)
+
     @onlyAccelerator
     @skipIfCrossRef
     @dtypes(torch.bfloat16, torch.float16)
