@@ -7,13 +7,19 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import logging
 import os
 import threading
 import time
+from dataclasses import dataclass, field
 from typing import Any, TYPE_CHECKING
 
 import numpy as np
-from cupti.cupti import ActivityKind  # pyrefly: ignore[missing-import]
+from cupti.cupti import (  # pyrefly: ignore[missing-import]
+    ActivityKind,
+    Driver_api_trace_cbid,
+    Runtime_api_trace_cbid,
+)
 
 import torch
 from torch.profiler._cuspy.cupti_python import OVERHEAD_KIND_NAMES
@@ -37,7 +43,15 @@ from torch.profiler._cuspy.records import (
     Overhead,
     Sync,
 )
-from torch.profiler._cuspy.trace import merge_trace_window_into_chrome_trace
+from torch.profiler._cuspy.trace import (
+    _driver_requires_flow,
+    _load_cbid_names,
+    _runtime_is_launch,
+    merge_trace_window_into_chrome_trace,
+)
+
+
+logger = logging.getLogger(__name__)
 
 
 if TYPE_CHECKING:
@@ -241,6 +255,149 @@ ENVIRONMENT_FIELDS: dict[ActivityKind, set[Field]] = {
 }
 
 
+# Timed activity kinds grouped by window-bucketing behavior:
+# - _API_KINDS: host CUDA API launches sliced by CPU [start, boundary_ns); their
+#   correlation_ids define which downstream records belong to the window.
+# - _GPU_WORK_KINDS: timed stream execution kinds correlated to _API_KINDS by
+#   launch correlation_id; they may lag past boundary_ns, extend gpu_end_bound
+#   for GPU counter tracks, and drive post-window cover detection.
+# - _HOST_CORRELATED_KINDS: host-timed records (cuda_sync, overhead) attributed
+#   by launch correlation_id without stretching gpu_end_bound or triggering
+#   immediate GPU cover (post-boundary rows can still arm the idle-GPU fallback).
+_API_KINDS = ("cuda_runtime", "cuda_driver")
+_GPU_WORK_KINDS = (
+    "kernel",
+    "gpu_memcpy",
+    "gpu_memset",
+    "graph_host_node",
+)
+_HOST_CORRELATED_KINDS = ("cuda_sync", "overhead")
+
+
+def _build_api_cbid_sets() -> tuple[
+    dict[str, frozenset[int]], dict[str, frozenset[int]]
+]:
+    """Resolve CUPTI runtime/driver CBIDs for device-wide syncs and GPU launches."""
+    rt_names = _load_cbid_names(Runtime_api_trace_cbid)
+    dr_names = _load_cbid_names(Driver_api_trace_cbid)
+    sync_cbids: dict[str, frozenset[int]] = {
+        "cuda_runtime": frozenset(
+            int(v) for v, name in rt_names.items() if name == "cudaDeviceSynchronize"
+        ),
+        "cuda_driver": frozenset(
+            int(v)
+            for v, name in dr_names.items()
+            if name.startswith("cuCtxSynchronize")
+        ),
+    }
+    launch_cbids: dict[str, frozenset[int]] = {
+        "cuda_runtime": frozenset(
+            int(v) for v, name in rt_names.items() if _runtime_is_launch(name)
+        ),
+        "cuda_driver": frozenset(
+            int(v) for v, name in dr_names.items() if _driver_requires_flow(name)
+        ),
+    }
+    return sync_cbids, launch_cbids
+
+
+_DEVICE_SYNC_CBIDS, _GPU_LAUNCH_CBIDS = _build_api_cbid_sets()
+
+
+def _unique_nonzero_corrs(chunks: list[Any]) -> Any:
+    if not chunks:
+        return np.empty(0, dtype=np.int64)
+    arr = np.unique(np.concatenate(chunks))
+    return arr[arr != 0]
+
+
+def _partition_api_frames(
+    timed_frames: list[tuple[str, dict[str, Any]]],
+    start_ns: int,
+    boundary_ns: int,
+) -> tuple[
+    Any,
+    Any,
+    Any,
+    list[tuple[str, dict[str, Any]]],
+    list[tuple[str, dict[str, Any]]],
+    list[tuple[str, dict[str, Any]]],
+    list[tuple[str, dict[str, Any]]],
+]:
+    """Partition API frames by CPU ``[start_ns, boundary_ns)`` and return sanitized
+    ``(pre, window, future)`` correlation_id arrays alongside non-API frame buckets."""
+    pre_corrs: list[Any] = []
+    window_corrs: list[Any] = []
+    future_corrs: list[Any] = []
+    in_api: list[tuple[str, dict[str, Any]]] = []
+    keep_api: list[tuple[str, dict[str, Any]]] = []
+    correlated_frames: list[tuple[str, dict[str, Any]]] = []
+    counter_frames: list[tuple[str, dict[str, Any]]] = []
+    for kind_str, frame in timed_frames:
+        if kind_str in _API_KINDS:
+            s = frame["start_ns"]
+            corr = frame["correlation_id"]
+            pre_mask = s < start_ns
+            if pre_mask.any():
+                pre_corrs.append(corr[pre_mask])
+            in_mask = (s >= start_ns) & (s < boundary_ns)
+            if in_mask.any():
+                window_corrs.append(corr[in_mask])
+                in_api.append((kind_str, _slice_frame(frame, in_mask)))
+            post_mask = s >= boundary_ns
+            if post_mask.any():
+                future_corrs.append(corr[post_mask])
+                keep_api.append((kind_str, _slice_frame(frame, post_mask)))
+        elif kind_str in _GPU_WORK_KINDS or kind_str in _HOST_CORRELATED_KINDS:
+            correlated_frames.append((kind_str, frame))
+        else:
+            counter_frames.append((kind_str, frame))
+
+    pre_corr_arr = _unique_nonzero_corrs(pre_corrs)
+    window_corr_arr = _unique_nonzero_corrs(window_corrs)
+    future_corr_arr = _unique_nonzero_corrs(future_corrs)
+    # Exclude straddling IDs whose RUNTIME launch started in an earlier window
+    # even if a nested DRIVER record landed at or after the boundary.
+    if len(window_corr_arr) and len(pre_corr_arr):
+        window_corr_arr = np.setdiff1d(
+            window_corr_arr, pre_corr_arr, assume_unique=True
+        )
+    if len(future_corr_arr):
+        if len(pre_corr_arr):
+            future_corr_arr = np.setdiff1d(
+                future_corr_arr, pre_corr_arr, assume_unique=True
+            )
+        if len(future_corr_arr) and len(window_corr_arr):
+            future_corr_arr = np.setdiff1d(
+                future_corr_arr, window_corr_arr, assume_unique=True
+            )
+    return (
+        pre_corr_arr,
+        window_corr_arr,
+        future_corr_arr,
+        in_api,
+        keep_api,
+        correlated_frames,
+        counter_frames,
+    )
+
+
+@dataclass(slots=True)
+class _WindowCoverState:
+    reset_gen: int
+    list_id: int
+    scan_idx: int = 0
+    pre_corrs: set[int] = field(default_factory=set)
+    window_corrs: set[int] = field(default_factory=set)
+    future_corrs: set[int] = field(default_factory=set)
+    pending_gpu_corrs: set[int] = field(default_factory=set)
+    post_gpu_corrs: set[int] = field(default_factory=set)
+    has_post_zero_corr_api: bool = False
+    has_post_other_record: bool = False
+    pending_future_launch_corrs: set[int] = field(default_factory=set)
+    post_boundary_since: float | None = None
+
+
 class ProfilerObserver(WindowFinalizerMixin, CuspyObserver):
     """Accumulates decoded records and exports them as chrome-trace windows. A window opens
     at trace start (:meth:`open_window`), closes at stop (:meth:`close_window`), and its
@@ -264,11 +421,21 @@ class ProfilerObserver(WindowFinalizerMixin, CuspyObserver):
         # gzip level for the native .pftrace encoder (0-9; 1 = fast, the default).
         self._pftrace_compression_level = pftrace_compression_level
         # Decoded activity kept COLUMNAR (frames of named numpy columns, not per-record
-        # dicts), so window bucketing is a mask and the build is vectorized. Timed frames
-        # (with a start_ns column) bucket into windows by start time.
+        # dicts), so window bucketing is a mask and the build is vectorized. CPU API
+        # frames slice by [start, boundary_ns); correlated GPU/host frames match by
+        # launch correlation_id; periodic GPU counters span [start, gpu_end_bound).
         self._timed_frames: list[tuple[str, dict[str, Any]]] = []
-        # Untimestamped join inputs (EXTERNAL_CORRELATION, CUDA_EVENT): each finalized window
-        # consumes whatever is buffered (a harmless superset) and clears them.
+        # Incremented whenever _timed_frames is replaced/cleared (not on appends),
+        # so incremental async cover scans know when to reset their index.
+        self._frames_reset_gen = 0
+        # Grace window after any post-boundary record before finalizing an idle-GPU
+        # window with no subsequent GPU work (reset on each newly delivered GPU frame).
+        self._post_boundary_grace_s = 0.25
+        # Count of unmatched old-ID correlated rows dropped during finalization
+        # (typically lagging warmup work whose API records were cleared at open_window).
+        self._dropped_uncorrelated_rows = 0
+        # Join inputs (EXTERNAL_CORRELATION, CUDA_EVENT): sliced by correlation_id
+        # on window finalize (CUDA_EVENT also carries device start_ns/end_ns).
         self._ext_frames: list[tuple[str, dict[str, Any]]] = []
         # {external_id: blob} from the metadata store, joined via correlation_id ->
         # external_id -> blob at finalize. Single-consumer (the store is process-global).
@@ -322,9 +489,9 @@ class ProfilerObserver(WindowFinalizerMixin, CuspyObserver):
             and self.available
             and torch.cuda.is_available()
         )
-        # PM samples are timestamped, so they bucket into windows exactly like the activity
-        # records (via _timed_frames); no separate buffer. Per-device max start_ns delivered:
-        # a monotonic guard so each sample is enqueued at most once.
+        # PM samples are timestamped, so they bucket into windows over [start, gpu_end_bound)
+        # covering tail GPU work (via _timed_frames); no separate buffer. Per-device max
+        # start_ns delivered: a monotonic guard so each sample is enqueued at most once.
         self._pm_last_ns: dict[int, int] = {}
         if self._pm_enabled and self._cuspy is not None:
             self._cuspy.request_pm_sampling(
@@ -397,6 +564,10 @@ class ProfilerObserver(WindowFinalizerMixin, CuspyObserver):
         if self._cuspy is None:
             return
         names = set(self.annotation_names())
+        with self._lock:
+            for w in self._windows.values():
+                if w["built"] is None and w["annotations"]:
+                    names.update(w["annotations"])
         if not names:
             return
         chain = self._cuspy.external_id_chain
@@ -425,8 +596,9 @@ class ProfilerObserver(WindowFinalizerMixin, CuspyObserver):
 
     def on_pm_samples(self, frame: dict[str, Any]) -> None:
         # Cuspy flush-thread hook: enqueue the frame as a timed frame so each finalized window
-        # slices its [start, boundary) samples (a frame spanning a boundary is split like any other
-        # timed frame -- see _finalize_window). Keep only samples newer than the last per device:
+        # slices its [start, gpu_end_bound) samples covering tail GPU work launched in the
+        # window (samples >= boundary_ns stay buffered for subsequent windows -- see
+        # _finalize_window). Keep only samples newer than the last per device:
         # decode drains (each delivered once, in increasing start_ns), so this is a cheap monotonic
         # guard against any duplicate or out-of-order delivery.
         ts = frame.get("start_ns")
@@ -452,6 +624,14 @@ class ProfilerObserver(WindowFinalizerMixin, CuspyObserver):
         self._record_calling_thread()
         with self._lock:
             self._open_start = self._boundary_clock_ns()
+            # Drop annotations already closed during warmup while keeping any
+            # still-open enclosing annotations across open_window().
+            self.annotation_names(reset=True)
+            if not self._windows:
+                self._timed_frames.clear()
+                self._frames_reset_gen += 1
+                self._ext_frames.clear()
+                self._ext_metadata.clear()
         # Tag c10d collectives' kernels for the window only: warmup collectives would
         # pay for annotations the window drops.
         if self.available and torch.distributed.is_available():
@@ -473,7 +653,10 @@ class ProfilerObserver(WindowFinalizerMixin, CuspyObserver):
         Pushes a new external correlation id and attaches ``metadata`` to it, so the
         fields land on every kernel this thread launches until the pop.
         """
-        self._cuspy.push_external_correlation_id()
+        ext_id = self._cuspy.push_external_correlation_id()
+        if ext_id is not None:
+            with self._ann_lock:
+                self._active_ext_ids.add(ext_id)
         self._cuspy.add_collective_metadata(**metadata)
 
     def close_window(self) -> int | None:
@@ -494,8 +677,7 @@ class ProfilerObserver(WindowFinalizerMixin, CuspyObserver):
             thread_map = {
                 pid: dict(mapping) for pid, mapping in self._thread_resource_map.items()
             }
-        window_id = self.mark_boundary()
-        with self._lock:
+            window_id = self.mark_boundary()
             self._windows[window_id] = {
                 "start": start,
                 "annotations": annotations,
@@ -560,46 +742,250 @@ class ProfilerObserver(WindowFinalizerMixin, CuspyObserver):
         if sync and self._cuspy is not None:
             self._cuspy.flush(sync=True)
 
-    def _window_watermark_ns(self) -> int:
+    def _is_boundary_covered(self, window_id: int, boundary_ns: int) -> bool:
+        """Return whether delivered records cover ``(window_id, boundary_ns)``.
+
+        Called sequentially from the single ``_PollThread`` (never concurrently with
+        itself). Covers immediately when:
+        - a genuinely post-window GPU work record arrives (launched at >= boundary_ns
+          or uncorrelated with start_ns >= boundary_ns),
+        - a device-wide synchronization API (``cudaDeviceSynchronize`` /
+          ``cuCtxSynchronize``) starts at/after ``boundary_ns`` (covers the window
+          immediately; in multi-GPU processes this does not distinguish which
+          device was synced), or
+        - the window had no correlated CUDA API records (``window_corrs`` is empty)
+          and a post-boundary API record arrived.
+
+        If a window launched CUDA APIs and no further GPU work or device sync follows
+        (e.g. CPU/sync/PM-only aftermath with no pending post-window launches), any
+        post-boundary record (or an in-window GPU tail) arms a short quiescence grace
+        period (``_post_boundary_grace_s``, reset on each newly delivered GPU-work
+        frame) so async ``join(force=False)`` finalizes naturally instead of timing
+        out. Pending post-window launches suppress the quiescence timer so long GPU
+        tails (> ``_post_boundary_grace_s``) are not truncated during active
+        workloads; if no post-window launch follows, a silent kernel running longer
+        than ``_post_boundary_grace_s`` can still be cut off by the grace timer.
+
+        Note: CUPTI flushes GPU records in completion/buffer-fill order across streams,
+        so a fast post-window kernel on another stream can cover before a long in-window
+        kernel completes (same multi-stream caveat as start-time watermarking).
+        """
         with self._lock:
-            return max(
-                (
-                    int(frame["start_ns"].max())
-                    for _, frame in self._timed_frames
-                    if len(frame["start_ns"])
-                ),
-                default=-1,
-            )
+            w = self._windows.get(window_id)
+            if w is None:
+                return True
+            start = w["start"]
+            reset_gen = self._frames_reset_gen
+            list_id = id(self._timed_frames)
+            cover: _WindowCoverState | None = w.get("cover")
+            if (
+                cover is None
+                or cover.reset_gen != reset_gen
+                or cover.list_id != list_id
+                or len(self._timed_frames) < cover.scan_idx
+            ):
+                cover = _WindowCoverState(reset_gen=reset_gen, list_id=list_id)
+                w["cover"] = cover
+            scan_idx = cover.scan_idx
+            new_frames = self._timed_frames[scan_idx:]
+
+        saw_new_gpu_work = False
+        pre_corrs = cover.pre_corrs
+        window_corrs = cover.window_corrs
+        future_corrs = cover.future_corrs
+        pending_gpu_corrs = cover.pending_gpu_corrs
+        post_gpu_corrs = cover.post_gpu_corrs
+        pending_future_launch_corrs = cover.pending_future_launch_corrs
+
+        for kind_str, frame in new_frames:
+            s = frame["start_ns"]
+            if kind_str in _API_KINDS:
+                corr = frame["correlation_id"]
+                cbid = frame.get("cbid")
+                sync_set = _DEVICE_SYNC_CBIDS.get(kind_str, frozenset())
+                if cbid is not None and sync_set:
+                    if any(int(c) in sync_set for c in cbid[s >= boundary_ns].tolist()):
+                        cover.scan_idx = scan_idx + len(new_frames)
+                        return True
+                pre_mask = s < start
+                if pre_mask.any():
+                    pc = corr[pre_mask]
+                    new_pre = set(pc[pc != 0].tolist())
+                    pre_corrs.update(new_pre)
+                    window_corrs.difference_update(new_pre)
+                    future_corrs.difference_update(new_pre)
+                    pending_gpu_corrs.difference_update(new_pre)
+                    post_gpu_corrs.difference_update(new_pre)
+                    pending_future_launch_corrs.difference_update(new_pre)
+                in_mask = (s >= start) & (s < boundary_ns)
+                if in_mask.any():
+                    wc = corr[in_mask]
+                    new_win = set(wc[wc != 0].tolist()) - pre_corrs
+                    window_corrs.update(new_win)
+                    future_corrs.difference_update(new_win)
+                    pending_gpu_corrs.difference_update(new_win)
+                    pending_future_launch_corrs.difference_update(new_win)
+                post_mask = s >= boundary_ns
+                if post_mask.any():
+                    fc = corr[post_mask]
+                    new_fut = set(fc[fc != 0].tolist()) - pre_corrs - window_corrs
+                    if (fc == 0).any():
+                        cover.has_post_zero_corr_api = True
+                    if new_fut:
+                        future_corrs.update(new_fut)
+                        launch_set = _GPU_LAUNCH_CBIDS.get(kind_str, frozenset())
+                        if cbid is None or not launch_set:
+                            pending_future_launch_corrs.update(new_fut)
+                        else:
+                            post_cbids = cbid[post_mask].tolist()
+                            for c_id, c_cbid in zip(fc.tolist(), post_cbids):
+                                if c_id in new_fut and int(c_cbid) in launch_set:
+                                    pending_future_launch_corrs.add(c_id)
+            elif kind_str in _GPU_WORK_KINDS:
+                saw_new_gpu_work = True
+                corr = frame["correlation_id"]
+                post_mask = s >= boundary_ns
+                if ((corr == 0) & post_mask).any():
+                    cover.scan_idx = scan_idx + len(new_frames)
+                    return True
+                nz = corr[corr != 0]
+                if len(nz):
+                    new_gpu = set(nz.tolist())
+                    pending_gpu_corrs.update(new_gpu - pre_corrs - window_corrs)
+                if post_mask.any():
+                    pg = corr[post_mask]
+                    new_post_gpu = set(pg[pg != 0].tolist()) - pre_corrs
+                    post_gpu_corrs.update(new_post_gpu)
+            else:
+                if (s >= boundary_ns).any():
+                    cover.has_post_other_record = True
+
+        cover.scan_idx = scan_idx + len(new_frames)
+
+        # Immediate cover: post-window GPU work arrived, or pure-CPU window passed boundary.
+        if future_corrs and not future_corrs.isdisjoint(pending_gpu_corrs):
+            return True
+        has_post_api = bool(future_corrs) or cover.has_post_zero_corr_api
+        if has_post_api and not window_corrs:
+            return True
+
+        # Idle-GPU quiescence fallback: only when no post-window GPU launch is pending.
+        has_post_record = (
+            has_post_api
+            or cover.has_post_other_record
+            or not window_corrs.isdisjoint(post_gpu_corrs)
+        )
+        if has_post_record and not pending_future_launch_corrs:
+            now = time.monotonic()
+            if saw_new_gpu_work or cover.post_boundary_since is None:
+                cover.post_boundary_since = now
+            if (now - cover.post_boundary_since) >= self._post_boundary_grace_s:
+                return True
+        elif not has_post_record:
+            cover.post_boundary_since = None
+        return False
 
     def _finalize_window(self, window_id: int, boundary_ns: int) -> None:
-        # Poll thread: records are all in hand, so BUILD the trace-window dict (rows in
-        # [start, boundary)) and drop them. Writing is foreground-only (set_export / join).
+        # Poll thread: build the trace-window dict and drop consumed rows. API frames
+        # slice by CPU [start, boundary_ns); correlated GPU/host frames match by launch
+        # correlation_id sets.
         with self._lock:
             w = self._windows.get(window_id)
             if w is None:
                 return
+            w.pop("cover", None)
             start = w["start"]
-            in_window: list[tuple[str, dict[str, Any]]] = []
-            keep: list[tuple[str, dict[str, Any]]] = []
-            for kind_str, frame in self._timed_frames:
+            (
+                pre_corr_arr,
+                window_corr_arr,
+                future_corr_arr,
+                in_window,
+                keep,
+                correlated_frames,
+                counter_frames,
+            ) = _partition_api_frames(self._timed_frames, start, boundary_ns)
+            max_old_corr = max(
+                int(pre_corr_arr[-1]) if len(pre_corr_arr) else 0,
+                int(window_corr_arr[-1]) if len(window_corr_arr) else 0,
+            )
+
+            gpu_end_bound = boundary_ns
+            dropped_uncorrelated = 0
+            for kind_str, frame in correlated_frames:
+                in_mask, keep_mask, unmatched_drops = _correlation_window_masks(
+                    frame,
+                    start,
+                    boundary_ns,
+                    window_corr_arr,
+                    pre_corr_arr,
+                    future_corr_arr,
+                    max_old_corr,
+                )
+                dropped_uncorrelated += unmatched_drops
+                if in_mask.any():
+                    sliced = _slice_frame(frame, in_mask)
+                    in_window.append((kind_str, sliced))
+                    if kind_str in _GPU_WORK_KINDS:
+                        gpu_end_bound = max(gpu_end_bound, int(sliced["end_ns"].max()))
+                if keep_mask.any():
+                    keep.append((kind_str, _slice_frame(frame, keep_mask)))
+
+            for kind_str, frame in counter_frames:
                 s = frame["start_ns"]
-                in_mask = (s >= start) & (s < boundary_ns)
+                in_mask = (s >= start) & (s < gpu_end_bound)
                 if in_mask.any():
                     in_window.append((kind_str, _slice_frame(frame, in_mask)))
-                # Rows at/after the boundary belong to a later window; rows before
-                # ``start`` are prepare-phase noise and dropped (as the dict path did).
+                # Subsequent windows open at or after boundary_ns, so counter samples
+                # at >= boundary_ns stay buffered even when included in this window's tail.
                 keep_mask = s >= boundary_ns
                 if keep_mask.any():
                     keep.append((kind_str, _slice_frame(frame, keep_mask)))
+
             self._timed_frames = keep
-            # Untimestamped join frames ride along; consume the buffered ones now.
-            ext, self._ext_frames = self._ext_frames, []
-            meta, self._ext_metadata = self._ext_metadata, {}
+            self._frames_reset_gen += 1
+
+            ext: list[tuple[str, dict[str, Any]]] = []
+            keep_ext: list[tuple[str, dict[str, Any]]] = []
+            prev_ext_ids: set[int] = set()
+            keep_ext_ids: set[int] = set()
+            for kind_str, frame in self._ext_frames:
+                if kind_str == "external_correlation":
+                    prev_ext_ids.update(frame["external_id"].tolist())
+                in_mask, keep_mask, unmatched_drops = _correlation_window_masks(
+                    frame,
+                    start,
+                    boundary_ns,
+                    window_corr_arr,
+                    pre_corr_arr,
+                    future_corr_arr,
+                    max_old_corr,
+                )
+                dropped_uncorrelated += unmatched_drops
+                if in_mask.any():
+                    ext.append((kind_str, _slice_frame(frame, in_mask)))
+                if keep_mask.any():
+                    kept_frame = _slice_frame(frame, keep_mask)
+                    keep_ext.append((kind_str, kept_frame))
+                    if kind_str == "external_correlation":
+                        keep_ext_ids.update(kept_frame["external_id"].tolist())
+            self._ext_frames = keep_ext
+            if dropped_uncorrelated:
+                self._dropped_uncorrelated_rows += dropped_uncorrelated
+                logger.debug(
+                    "Dropped %d uncorrelated rows while finalizing window %d",
+                    dropped_uncorrelated,
+                    window_id,
+                )
+            meta = dict(self._ext_metadata)
+            with self._ann_lock:
+                active_ext = set(self._active_ext_ids)
+            for eid in prev_ext_ids - (keep_ext_ids | active_ext):
+                self._ext_metadata.pop(eid, None)
         columns = _concat_frames_by_kind(in_window + ext)
         # Attach the per-collective blob as a "metadata" column on the GPU-op kinds (these
         # columns are this thread's now, no lock). No-op without comms metadata.
         _attach_metadata(columns, meta, self._metadata_resolver)
-        _add_graph_event_node_spans(columns, start, boundary_ns, self._lane_resolver)
+        _add_graph_event_node_spans(columns, lane_resolver=self._lane_resolver)
         graph_deps = _window_graph_deps(self._dependency_resolver, columns)
         with self._lock:
             w = self._windows.get(window_id)
@@ -653,6 +1039,48 @@ def _named_len(frame: dict[str, Any]) -> int:
 
 def _slice_frame(frame: dict[str, Any], mask: Any) -> dict[str, Any]:
     return {name: col[mask] for name, col in frame.items()}
+
+
+def _correlation_window_masks(
+    frame: dict[str, Any],
+    start_ns: int,
+    boundary_ns: int,
+    window_corr_arr: Any,
+    pre_corr_arr: Any,
+    future_corr_arr: Any,
+    max_old_corr: int,
+) -> tuple[Any, Any, int]:
+    """Compute ``(in_mask, keep_mask, unmatched_drop_count)`` for a frame correlated by
+    launch ``correlation_id``.
+
+    Nonzero IDs match by launch-window membership: rows in ``pre_corr_arr`` are always
+    dropped without being counted in ``unmatched_drop_count``; rows in ``window_corr_arr``
+    enter this window; rows in ``future_corr_arr`` or (when ``max_old_corr > 0``) newer
+    than ``max_old_corr`` (arriving ahead of their API record across a CUPTI buffer
+    boundary) stay buffered. When ``start_ns`` is present, ``correlation_id == 0`` rows
+    fall back to ``[start_ns, boundary_ns)`` and unmatched rows with
+    ``start_ns >= boundary_ns`` stay buffered, while older unmatched rows with
+    ``start_ns < boundary_ns`` (e.g. lagging warmup kernels whose API records were cleared
+    at ``open_window``) are dropped and counted. When ``start_ns`` is absent
+    (``external_correlation``), ``correlation_id == 0`` rows enter this window and
+    unmatched old nonzero IDs (including rows arriving ahead of their post-window API row
+    when ``max_old_corr == 0``) are dropped and counted.
+    """
+    corr = frame["correlation_id"]
+    in_corr = np.isin(corr, window_corr_arr)
+    is_pre = np.isin(corr, pre_corr_arr)
+    is_future = np.isin(corr, future_corr_arr) | (
+        (max_old_corr > 0) & (corr > max_old_corr)
+    )
+    if "start_ns" in frame:
+        s = frame["start_ns"]
+        in_mask = in_corr | ((corr == 0) & (s >= start_ns) & (s < boundary_ns))
+        keep_mask = (~in_mask) & (~is_pre) & (is_future | (s >= boundary_ns))
+    else:
+        in_mask = in_corr | (corr == 0)
+        keep_mask = (~in_mask) & (~is_pre) & is_future
+    unmatched_drops = int(((corr != 0) & (~in_mask) & (~keep_mask) & (~is_pre)).sum())
+    return in_mask, keep_mask, unmatched_drops
 
 
 def _concat_frames_by_kind(
@@ -723,22 +1151,25 @@ def _attach_metadata(
 
 def _add_graph_event_node_spans(
     columns: dict[str, dict[str, Any]],
-    start_ns: int,
-    boundary_ns: int,
+    start_ns: int | None = None,
+    boundary_ns: int | None = None,
     lane_resolver: Any = None,
 ) -> None:
     """Derive a timed ``graph_event_node`` span frame from the resolved CUDA_EVENT records in
     this window, so graph event-record nodes render as (point) spans and become dependency-arrow
-    endpoints. Keeps only rows resolved to a graph node (graph_node_id != 0) whose device
-    timestamp falls in ``[start_ns, boundary_ns)`` -- the cuda_event join frame is an unbucketed
-    superset, so the window bound is applied here. Older drivers report zero graph IDs and
-    produce no graph-event spans."""
+    endpoints. Keeps only rows resolved to a graph node (``graph_node_id != 0``) with a nonzero
+    device timestamp (``start_ns > 0``). When ``start_ns`` and ``boundary_ns`` are provided
+    (standalone callers), additionally filters to ``[start_ns, boundary_ns)``; ``_finalize_window``
+    omits them because ``columns["cuda_event"]`` is already correlation-filtered. Older drivers
+    report zero graph IDs and produce none."""
     ce = columns.get("cuda_event")
     if ce is None or "graph_node_id" not in ce or "start_ns" not in ce:
         return
     gnid = ce["graph_node_id"]
     s = ce["start_ns"]
-    mask = (gnid != 0) & (s >= start_ns) & (s < boundary_ns)
+    mask = (gnid != 0) & (s > 0)
+    if start_ns is not None and boundary_ns is not None:
+        mask = mask & (s >= start_ns) & (s < boundary_ns)
     if not mask.any():
         return
     g = gnid[mask]
@@ -1137,8 +1568,9 @@ def _environment_columns(cols, convert, resolver):
     }
 
 
-# kind -> (chrome-trace tag, column builder, is_timed). Timed kinds bucket into windows;
-# untimed kinds (external_correlation, cuda_event) are join inputs that ride along.
+# kind -> (chrome-trace tag, column builder, is_timed). Timed kinds live in _timed_frames;
+# join inputs (external_correlation, cuda_event) live in _ext_frames and are sliced by
+# launch correlation_id on finalize.
 _COLUMN_BUILDERS: dict[int, tuple[str, Any, bool]] = {
     int(ActivityKind.CONCURRENT_KERNEL): ("kernel", _kernel_columns, True),
     int(ActivityKind.MEMCPY): ("gpu_memcpy", _memcpy_columns, True),
