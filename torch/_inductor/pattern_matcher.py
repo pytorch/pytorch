@@ -333,7 +333,7 @@ class Match:
         Args:
             run_functional_passes (bool). If we should run passes that
                 assume functional IR (like DCE, remove_noop_ops), on the
-                replacement graph.
+                replacement graph. Ignored if trace_fn is given.
 
         """
         from torch._inductor.virtualized import NullHandler, V
@@ -1591,11 +1591,12 @@ class ReplacementPatternEntry(PatternEntry):
                     )
                     _merge_custom_context(result.meta, custom_context)
                     # This function copy-pastes the replacement graph into
-                    # the graph. If the replacement graph had any eager_input_vals,
-                    # we propagate those over (val/tensor_meta are handled by
-                    # _transfer_meta above).
-                    if "eager_input_vals" in node.meta:
-                        result.meta["eager_input_vals"] = node.meta["eager_input_vals"]
+                    # the graph. If the replacement graph had any eager_input_vals
+                    # or low_precision_pointwise_barrier, we propagate those over
+                    # (val/tensor_meta are handled by _transfer_meta above).
+                    for key in ("eager_input_vals", "low_precision_pointwise_barrier"):
+                        if key in node.meta:
+                            result.meta[key] = node.meta[key]
                     return result
                 if node.op == "get_attr":
                     # If the replacement graph contains a HOP, the subgraphs of the HOP are "get_attr" nodes.
@@ -3224,6 +3225,35 @@ def fwd_only(
         gm.graph.eliminate_dead_code()
 
     gm.recompile()
+    return gm
+
+
+def fwd_only_no_lowp_barrier(
+    fn: Callable[..., Any],
+    args: Sequence[Any],
+    *,
+    run_functional_passes: bool = True,
+    get_decomp_fn: Callable[..., Any] = select_decomp_table,
+) -> torch.fx.GraphModule:
+    """fwd_only, but no traced node gets low_precision_pointwise_barrier.
+
+    For replacements that compute intermediates eager doesn't, so that
+    emulate_precision_casts doesn't round them. E.g. eager's mm rounds the finished sum
+    to bf16/fp16, so mm expanded into mul + sum must not round each product. Algebraic
+    rewrites, such as the scaled softmax one, are another case.
+    """
+    gm = fwd_only(
+        fn,
+        args,
+        run_functional_passes=run_functional_passes,
+        get_decomp_fn=get_decomp_fn,
+    )
+    # Patching emulate_precision_casts off instead has no effect under strict_pointwise,
+    # which implies it.
+    for module in gm.modules():
+        if isinstance(module, torch.fx.GraphModule):
+            for node in module.graph.nodes:
+                node.meta.pop("low_precision_pointwise_barrier", None)
     return gm
 
 
