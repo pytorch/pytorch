@@ -114,7 +114,7 @@ if(NOT WIN32)
     gtest_discover_tests(AsyncE2ECpuTraceTest)
 endif()
 
-# SyncActivityProfilerHandlerTest and GenericActivityProfilerTeardownTest
+# SyncActivityProfilerHandlerTest and the GenericActivityProfiler tests
 # use nothing unix-specific, but have never been built on Windows. Enabling
 # them is a separate change that needs its own Windows run to confirm.
 if(NOT WIN32)
@@ -133,6 +133,15 @@ if(NOT WIN32)
         kineto_base kineto_api
         ${XPU_XPUPTI_LIBRARY})
     gtest_discover_tests(GenericActivityProfilerTeardownTest)
+
+    add_executable(GenericActivityProfilerTest
+        GenericActivityProfilerTest.cpp
+        MockActivitySubProfiler.cpp)
+    target_link_libraries(GenericActivityProfilerTest PRIVATE
+        gtest_main
+        kineto_base kineto_api
+        ${XPU_XPUPTI_LIBRARY})
+    gtest_discover_tests(GenericActivityProfilerTest)
 endif()
 
 if(KINETO_BACKEND STREQUAL "cuda")
