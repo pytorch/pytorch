@@ -1694,6 +1694,232 @@ static void upsample_gen2d_aa_backward_out_cuda_template(
       });
 }
 
+template <typename accscalar_t, typename interp_filter_t>
+__device__ __forceinline__ bool _compute_aa_weight_for_input(
+    int out_idx,
+    int in_idx,
+    int input_size,
+    accscalar_t scale,
+    accscalar_t support,
+    accscalar_t invscale,
+    const interp_filter_t& interp_filter,
+    accscalar_t& out_weight) {
+  int xmin, xsize;
+  accscalar_t center;
+  upsample_antialias::_compute_weights_span(
+      out_idx, input_size, scale, support, xmin, xsize, center);
+  if (in_idx < xmin || in_idx >= xmin + xsize) {
+    return false;
+  }
+  accscalar_t total_w = 0;
+  accscalar_t w_in = 0;
+  const accscalar_t xmin_m_center = xmin - center;
+  for (int j = 0; j < xsize; j++) {
+    accscalar_t w = interp_filter(
+        (j + xmin_m_center + static_cast<accscalar_t>(0.5)) * invscale);
+    total_w += w;
+    if (xmin + j == in_idx) {
+      w_in = w;
+    }
+  }
+  out_weight = (total_w != 0) ? (w_in / total_w) : static_cast<accscalar_t>(0);
+  return true;
+}
+
+template <typename scalar_t, typename accscalar_t, typename interp_filter_t>
+C10_LAUNCH_BOUNDS_1(256)
+__global__ void upsample_gen2d_aa_backward_out_frame_deterministic(
+    const accscalar_t height_scale,
+    const accscalar_t width_scale,
+    PackedTensorAccessor64<scalar_t, 4> idata,
+    const PackedTensorAccessor64<const scalar_t, 4> odata,
+    const interp_filter_t interp_filter) {
+  const int batchsize = idata.size(0);
+  const int channels = idata.size(1);
+  const int input_height = idata.size(2);
+  const int input_width = idata.size(3);
+  const int output_height = odata.size(2);
+  const int output_width = odata.size(3);
+
+  const int x_start = threadIdx.x + blockIdx.x * blockDim.x;
+  const int y_start = threadIdx.y + blockIdx.y * blockDim.y;
+  const int x_stride = blockDim.x * gridDim.x;
+  const int y_stride = blockDim.y * gridDim.y;
+
+  if (input_height == output_height && input_width == output_width) {
+    for (int input_y = y_start; input_y < input_height; input_y += y_stride) {
+      for (int input_x = x_start; input_x < input_width; input_x += x_stride) {
+        for (int i = blockIdx.z; i < batchsize * channels; i += gridDim.z) {
+          int n = i / channels;
+          int c = i % channels;
+          idata[n][c][input_y][input_x] = odata[n][c][input_y][input_x];
+        }
+      }
+    }
+    return;
+  }
+
+  const accscalar_t support_h = static_cast<accscalar_t>(
+      (height_scale >= 1.0) ? (interp_filter.size * 0.5) * height_scale
+                            : interp_filter.size * 0.5);
+  const accscalar_t support_w = static_cast<accscalar_t>(
+      (width_scale >= 1.0) ? (interp_filter.size * 0.5) * width_scale
+                           : interp_filter.size * 0.5);
+  const accscalar_t invscale_h = (height_scale >= 1.0)
+      ? static_cast<accscalar_t>(1.0) / height_scale
+      : static_cast<accscalar_t>(1.0);
+  const accscalar_t invscale_w = (width_scale >= 1.0)
+      ? static_cast<accscalar_t>(1.0) / width_scale
+      : static_cast<accscalar_t>(1.0);
+
+  for (int input_y = y_start; input_y < input_height; input_y += y_stride) {
+    int out_y_min = 0;
+    int out_y_max = output_height;
+    if (height_scale > 0) {
+      double lo_y = floor(
+          (static_cast<double>(input_y) - static_cast<double>(support_h) - 0.5) /
+              static_cast<double>(height_scale) -
+          0.5) -
+          1.0;
+      double hi_y = ceil(
+          (static_cast<double>(input_y) + static_cast<double>(support_h) + 0.5) /
+              static_cast<double>(height_scale) -
+          0.5) +
+          1.0;
+      out_y_min = static_cast<int>(
+          fmin(static_cast<double>(output_height), fmax(0.0, lo_y)));
+      out_y_max = static_cast<int>(
+          fmin(static_cast<double>(output_height), fmax(0.0, hi_y)));
+    }
+
+    for (int input_x = x_start; input_x < input_width; input_x += x_stride) {
+      int out_x_min = 0;
+      int out_x_max = output_width;
+      if (width_scale > 0) {
+        double lo_x = floor(
+            (static_cast<double>(input_x) - static_cast<double>(support_w) - 0.5) /
+                static_cast<double>(width_scale) -
+            0.5) -
+            1.0;
+        double hi_x = ceil(
+            (static_cast<double>(input_x) + static_cast<double>(support_w) + 0.5) /
+                static_cast<double>(width_scale) -
+            0.5) +
+            1.0;
+        out_x_min = static_cast<int>(
+            fmin(static_cast<double>(output_width), fmax(0.0, lo_x)));
+        out_x_max = static_cast<int>(
+            fmin(static_cast<double>(output_width), fmax(0.0, hi_x)));
+      }
+
+      for (int i = blockIdx.z; i < batchsize * channels; i += gridDim.z) {
+        int n = i / channels;
+        int c = i % channels;
+        accscalar_t sum = 0;
+        for (int oy = out_y_min; oy < out_y_max; oy++) {
+          accscalar_t wy = 0;
+          if (!_compute_aa_weight_for_input(
+                  oy,
+                  input_y,
+                  input_height,
+                  height_scale,
+                  support_h,
+                  invscale_h,
+                  interp_filter,
+                  wy)) {
+            continue;
+          }
+          accscalar_t row_sum = 0;
+          for (int ox = out_x_min; ox < out_x_max; ox++) {
+            accscalar_t wx = 0;
+            if (!_compute_aa_weight_for_input(
+                    ox,
+                    input_x,
+                    input_width,
+                    width_scale,
+                    support_w,
+                    invscale_w,
+                    interp_filter,
+                    wx)) {
+              continue;
+            }
+            row_sum += wx * static_cast<accscalar_t>(odata[n][c][oy][ox]);
+          }
+          sum += wy * row_sum;
+        }
+        idata[n][c][input_y][input_x] = static_cast<scalar_t>(sum);
+      }
+    }
+  }
+}
+
+template <typename InterpFilter>
+static void upsample_gen2d_aa_backward_out_cuda_template_deterministic(
+    const Tensor& grad_input,
+    const Tensor& grad_output_,
+    IntArrayRef output_size,
+    IntArrayRef input_size,
+    bool align_corners,
+    std::optional<double> scales_h,
+    std::optional<double> scales_w) {
+  TensorArg grad_input_arg{grad_input, "grad_input", 1},
+      grad_output_arg{grad_output_, "grad_output_", 2};
+  checkAllSameGPU(
+      "upsample_gen2d_backward_out_cuda", {grad_output_arg, grad_input_arg});
+
+  if (grad_input.numel() == 0) {
+    return;
+  }
+
+  int output_height = output_size[0];
+  int output_width = output_size[1];
+
+  int input_height = input_size[2];
+  int input_width = input_size[3];
+
+  Tensor grad_output = grad_output_.contiguous();
+
+  const int num_threads =
+      std::min(at::cuda::getCurrentDeviceProperties()->maxThreadsPerBlock, 256);
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  int* maxThreadsDim = at::cuda::getCurrentDeviceProperties()->maxThreadsDim;
+  int block_x = std::min<int>(maxThreadsDim[0], at::cuda::warp_size());
+  int block_y = std::min<int>(maxThreadsDim[1], num_threads / block_x);
+  const dim3 block(block_x, block_y);
+
+  int* maxGridSize = at::cuda::getCurrentDeviceProperties()->maxGridSize;
+  int grid_x = std::min<int>(maxGridSize[0], ceil_div(input_width, block_x));
+  int grid_y = std::min<int>(maxGridSize[1], ceil_div(input_height, block_y));
+  int grid_z = std::min<int>(maxGridSize[2], input_size[0] * input_size[1]);
+  const dim3 grid(grid_x, grid_y, grid_z);
+
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::ScalarType::Half,
+      at::ScalarType::BFloat16,
+      grad_output.scalar_type(),
+      "upsample_gen2d_aa_backward_out_frame_deterministic",
+      [&] {
+        using accscalar_t = at::acc_type<scalar_t, true>;
+
+        auto idata = grad_input.packed_accessor64<scalar_t, 4>();
+        auto odata = grad_output.packed_accessor64<const scalar_t, 4>();
+
+        const accscalar_t height_scale = area_pixel_compute_scale<accscalar_t>(
+            input_height, output_height, align_corners, scales_h);
+        const accscalar_t width_scale = area_pixel_compute_scale<accscalar_t>(
+            input_width, output_width, align_corners, scales_w);
+
+        auto interp_filter = InterpFilter();
+
+        upsample_gen2d_aa_backward_out_frame_deterministic<
+            scalar_t,
+            accscalar_t><<<grid, block, 0, stream>>>(
+            height_scale, width_scale, idata, odata, interp_filter);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+      });
+}
+
 } // namespace
 
 TORCH_IMPL_FUNC(upsample_bilinear2d_out_cuda) (
@@ -1777,11 +2003,15 @@ TORCH_IMPL_FUNC(_upsample_bicubic2d_aa_backward_out_cuda) (
     std::optional<double> scales_h,
     std::optional<double> scales_w,
     const Tensor& grad_input) {
-  // See Note [Writing Nondeterministic Operations]
-  // Nondeterministic because of atomicAdd usage
-  globalContext().alertNotDeterministic("upsample_bicubic2d_aa_backward_out_cuda");
-  upsample_gen2d_aa_backward_out_cuda_template<upsample_antialias::BicubicFilterFunctor>(
-      grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
+  // See Note [Enabling Deterministic Operations]
+  // Use alternate implementation which avoids atomicAdd
+  if (globalContext().deterministicAlgorithms()) {
+    upsample_gen2d_aa_backward_out_cuda_template_deterministic<upsample_antialias::BicubicFilterFunctor>(
+        grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
+  } else {
+    upsample_gen2d_aa_backward_out_cuda_template<upsample_antialias::BicubicFilterFunctor>(
+        grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
+  }
 }
 
 } // namespace at::native

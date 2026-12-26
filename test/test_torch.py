@@ -1555,6 +1555,25 @@ class TestTorchDeviceType(MemoryFormatTestHelpers, TestCase):
             'upsample_bilinear2d_backward_out_cuda',
             False)
 
+    @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
+    def test_no_nondeterministic_alert_interpolate_bicubic_aa(self, device):
+        input = torch.randn(2, 3, 8, 8, device=device, requires_grad=True)
+        grad = torch.randn(2, 3, 5, 7, device=device)
+
+        def fn():
+            res = torch.nn.functional.interpolate(
+                input,
+                size=(5, 7),
+                mode='bicubic',
+                align_corners=False,
+                antialias=True)
+            res.backward(grad)
+
+        self.check_nondeterministic_alert(
+            fn,
+            'upsample_bicubic2d_aa_backward_out_cuda',
+            False)
+
     def test_no_nondeterministic_alert_interpolate_trilinear(self, device):
         input = torch.randn(1, 2, 4, 4, 4, device=device, requires_grad=True)
 
@@ -7744,6 +7763,53 @@ class TestTorchCUDA(MemoryFormatTestHelpers, TestCase):
             reference_input, **interp_kwargs)
         reference_output.backward(output_grad.cpu().contiguous())
         self.assertEqual(grad.cpu(), reference_input.grad, atol=atol, rtol=rtol)
+
+    @parametrize("case", [
+        {"name": "upsample_fp32", "shape": (2, 3, 8, 8), "size": (15, 19),
+         "dtype": torch.float32, "align_corners": False},
+        {"name": "upsample_align_corners_fp32", "shape": (2, 3, 8, 8), "size": (15, 19),
+         "dtype": torch.float32, "align_corners": True},
+        {"name": "downsample_fp32", "shape": (2, 3, 16, 20), "size": (5, 7),
+         "dtype": torch.float32, "align_corners": False},
+        {"name": "downsample_to_1x1_fp32", "shape": (2, 3, 8, 8), "size": (1, 1),
+         "dtype": torch.float32, "align_corners": False},
+        {"name": "downsample_fp16", "shape": (2, 3, 16, 20), "size": (5, 7),
+         "dtype": torch.float16, "align_corners": False},
+        {"name": "downsample_bf16", "shape": (2, 3, 16, 20), "size": (5, 7),
+         "dtype": torch.bfloat16, "align_corners": False},
+    ], name_fn=lambda case: case["name"])
+    def test_deterministic_interpolate_bicubic_aa(self, device, case):
+        dtype = case["dtype"]
+        atol, rtol = {
+            torch.float16: (1e-2, 1e-2),
+            torch.bfloat16: (2e-2, 2e-2),
+            torch.float32: (1e-5, 1e-5),
+        }[dtype]
+        interp_kwargs = {
+            "mode": "bicubic",
+            "align_corners": case["align_corners"],
+            "antialias": True,
+            "size": case["size"],
+        }
+        n, c, h, w = case["shape"]
+        input = torch.randn(n, c, h, w, device=device, dtype=dtype, requires_grad=True)
+        output_grad = torch.randn(n, c, *case["size"], device=device, dtype=dtype)
+
+        grad = None
+        with DeterministicGuard(True):
+            for _ in range(2):
+                input.grad = None
+                output = torch.nn.functional.interpolate(input, **interp_kwargs)
+                output.backward(output_grad)
+                if grad is None:
+                    grad = input.grad.detach().clone()
+                else:
+                    self.assertEqual(grad, input.grad, atol=0, rtol=0)
+
+        ref_in = input.detach().cpu().float().requires_grad_()
+        ref_out = torch.nn.functional.interpolate(ref_in, **interp_kwargs)
+        ref_out.backward(output_grad.cpu().float())
+        self.assertEqual(grad.cpu().float(), ref_in.grad, atol=atol, rtol=rtol)
 
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     @dtypes(torch.uint8, torch.float16, torch.bfloat16, torch.float32)
