@@ -558,6 +558,29 @@ def significant_strides_equal(
     return True
 
 
+def unbacked_strides_equal(
+    strides1: Sequence[_IntLike],
+    strides2: Sequence[_IntLike],
+    shape: Sequence[_IntLike],
+) -> bool:
+    """
+    Like significant_strides_equal, but treats Max(1, size) and size as equal.
+    Fake strides clamp unbacked sizes that way and Inductor strides may not; they
+    only differ when size is 0.
+    """
+
+    def unclamp(stride: _IntLike) -> Expr:
+        expr = stride.node.expr if isinstance(stride, torch.SymInt) else stride
+        return sympy.sympify(expr).replace(
+            lambda e: isinstance(e, (Max, sympy.Max)) and 1 in e.args,
+            lambda e: Max(*(arg for arg in e.args if arg != 1)),
+        )
+
+    return significant_strides_equal(
+        [unclamp(s) for s in strides1], [unclamp(s) for s in strides2], shape
+    )
+
+
 def try_match_insignificant_strides(
     tensor: IRNode,
     strides: Sequence[int | torch.SymInt],
