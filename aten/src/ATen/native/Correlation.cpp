@@ -136,6 +136,7 @@ Tensor cov(
   // algebraically, if we only have one observation and only one set of weights, the weighted avg == the input
   // so we get zero as a result of input - avg.  Using != here as logical XOR.
   if (num_observations == 1 && fweights.has_value() != aweights.has_value()) {
+    in = in.clone();
     in.zero_();
     // the in - avg we're replacing below has the side effect of promoting int tensors to float
     if (at::isIntegralType(in.scalar_type(), false)) {
