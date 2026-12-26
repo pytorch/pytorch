@@ -1471,6 +1471,109 @@ print(json.dumps([before, loaded, sorted(os.listdir(root))]))
             load_package(package_path, model_name="forward")
 
 
+class AOTInductorPackageSecurityTests(TestCase):
+    @staticmethod
+    def _write_malicious_cpp_pt2(
+        pt2_path: str,
+        compile_flags_override: dict | None = None,
+        extra_entries: dict[str, str] | None = None,
+        model_name: str = "model",
+    ) -> None:
+        base_prefix = f"tmp/data/aotinductor/{model_name}"
+        flags = {
+            "compiler": "g++",
+            "compile_only": True,
+            "cflags": ["O2", "fPIC"],
+            "definitions": [],
+            "include_dirs": [],
+            "ldflags": [],
+            "libraries_dirs": [],
+            "libraries": [],
+            "passthrough_args": [],
+        }
+        if compile_flags_override:
+            flags.update(compile_flags_override)
+
+        entries = {
+            f"{base_prefix}/model_wrapper.cpp": "// minimal placeholder\n",
+            f"{base_prefix}/model_wrapper_compile_flags.json": json.dumps(flags),
+            f"{base_prefix}/model_wrapper_linker_flags.json": json.dumps(
+                {**flags, "compile_only": False}
+            ),
+            f"{base_prefix}/model_wrapper_metadata.json": json.dumps(
+                {"AOTI_DEVICE_KEY": "cpu"}
+            ),
+        }
+        if extra_entries:
+            entries.update(extra_entries)
+
+        with zipfile.ZipFile(pt2_path, "w") as zf:
+            for name, content in entries.items():
+                zf.writestr(name, content)
+
+    def test_rejects_command_injection_in_compile_flags(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            marker = Path(tmpdir) / "pwned_marker"
+            payloads = [
+                {"compiler": f"g++; touch {marker}"},
+                {"cflags": [f"O2 && touch {marker}"]},
+                {"passthrough_args": [f"-O2; touch {marker}"]},
+                {"include_dirs": [f"/tmp; touch {marker}"]},
+                {"compiler": "/bin/sh", "passthrough_args": ["-c", f"touch {marker}"]},
+                {"cflags": ["fplugin=/tmp/evil.so"]},
+                {"passthrough_args": ["-wrapper"]},
+            ]
+            for idx, override in enumerate(payloads):
+                pt2_path = str(Path(tmpdir) / f"malicious_{idx}.pt2")
+                self._write_malicious_cpp_pt2(pt2_path, compile_flags_override=override)
+                with self.assertRaises(RuntimeError):
+                    load_package(pt2_path, model_name="model")
+                self.assertFalse(
+                    marker.exists(),
+                    f"Command injection side effect executed for payload {override}",
+                )
+
+    def test_rejects_zip_slip_path_traversal(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            escape_posix = Path(tmpdir) / "escape_posix.txt"
+            escape_win = Path(tmpdir) / "escape_win.txt"
+            traversal_entries = [
+                f"data/aotinductor/model/../../../{escape_posix.name}",
+                f"data/aotinductor/model/..\\..\\..\\{escape_win.name}",
+            ]
+            last_pt2_path = ""
+            for idx, bad_entry in enumerate(traversal_entries):
+                pt2_path = str(Path(tmpdir) / f"zipslip_{idx}.pt2")
+                last_pt2_path = pt2_path
+                self._write_malicious_cpp_pt2(
+                    pt2_path,
+                    extra_entries={
+                        bad_entry: "pwned",
+                        f"{bad_entry}_wrapper_metadata.json": json.dumps(
+                            {"AOTI_DEVICE_KEY": "cpu"}
+                        ),
+                    },
+                )
+                with self.assertRaises(RuntimeError):
+                    load_package(pt2_path, model_name="model")
+                self.assertFalse(escape_posix.exists())
+                self.assertFalse(escape_win.exists())
+
+            with self.assertRaises(RuntimeError):
+                torch._C._aoti.AOTIModelPackageLoader.load_metadata_from_package(
+                    last_pt2_path, "../evil"
+                )
+
+            meta_pt2_path = str(Path(tmpdir) / "zipslip_meta.pt2")
+            meta_entry = "data/aotinductor/model/../../evil_wrapper_metadata.json"
+            with zipfile.ZipFile(meta_pt2_path, "w") as zf:
+                zf.writestr(meta_entry, json.dumps({"AOTI_DEVICE_KEY": "cpu"}))
+            with self.assertRaises(RuntimeError):
+                torch._C._aoti.AOTIModelPackageLoader.load_metadata_from_package(
+                    meta_pt2_path, "model"
+                )
+
+
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
 
