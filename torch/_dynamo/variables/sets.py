@@ -259,7 +259,8 @@ class BaseSetVariable(VariableTracker):
         # matching CPython's hash-at-insert behavior.
         from .dicts import ConstDictVariable
 
-        variables.FrozenDictVariable.check_set_operand(other)
+        if torch._has_frozendict:
+            variables.FrozenDictVariable.check_set_operand(other)
         if isinstance(other, ConstDictVariable):
             name = strip_local_scope(other.source.name) if other.source else "dict"
             other.install_dict_order_guard(
@@ -285,7 +286,8 @@ class BaseSetVariable(VariableTracker):
         # protocol.
         from .dicts import ConstDictVariable
 
-        variables.FrozenDictVariable.check_set_operand(other)
+        if torch._has_frozendict:
+            variables.FrozenDictVariable.check_set_operand(other)
         if isinstance(other, ConstDictVariable):
             name = strip_local_scope(other.source.name) if other.source else "dict"
             other.install_dict_order_guard(
@@ -323,27 +325,6 @@ class BaseSetVariable(VariableTracker):
             # container types, set allows membership testing with a set key, even
             # though it is not hashable.
             item = FrozensetVariable(item.items)  # type: ignore[missing-attribute]
-        # A NaN cannot match a set of builtin scalar literals unless it is
-        # itself a member. Skip hashing even before a later frozen member
-        # makes pending NaN probes require identity guards.
-        if (
-            type(self) is FrozensetVariable
-            and self.source is None
-            and torch._has_frozendict
-            and isinstance(item, ConstantVariable)
-            and istype(item.value, (float, complex))
-            and item.value != item.value
-            and all(
-                ConstantVariable.is_constant_vt(k.vt)
-                and istype(
-                    k.vt.value,
-                    (int, float, complex, bool, str, bytes, type(None), type(...)),
-                )
-                and k.vt.value == k.vt.value
-                for k in self.items
-            )
-        ):
-            return ConstantVariable.create(False)
         self.install_set_contains_guard(tx, [item])
         contains = item in self
         return VariableTracker.build(tx, contains)

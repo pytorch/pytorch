@@ -1868,7 +1868,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 )
             # The first arg, a callable (the ctor below will assert on types)
             fn = args[0]
-            if isinstance(fn, variables.FrozenDictBuiltinVariable):
+            if torch._has_frozendict and isinstance(
+                fn, variables.FrozenDictBuiltinVariable
+            ):
                 variables.FrozenDictVariable.unsupported(
                     "functools.partial(frozendict)"
                 )
@@ -5782,7 +5784,7 @@ class DefaultDictVariable(ConstDictVariable):
         if not isinstance(self_, DefaultDictVariable):
             raise AssertionError(f"Expected DefaultDictVariable, got {type(self_)}")
 
-        if isinstance(other_, variables.FrozenDictVariable):
+        if torch._has_frozendict and isinstance(other_, variables.FrozenDictVariable):
             other_.unsupported("defaultdict union with frozendict")
         if not pydict_check(other_):
             return variables.ConstantVariable.create(NotImplemented)
@@ -5793,7 +5795,6 @@ class DefaultDictVariable(ConstDictVariable):
             raise AssertionError(
                 f"Expected ConstDictVariable, got {type(left)}: {left}"
             )
-        left.mark_keys_copied()
         items = left.items
 
         new = tx.output.side_effects.track_new_user_defined_object(
@@ -5959,8 +5960,6 @@ class UserDefinedFrozensetVariable(UserDefinedObjectVariable, FrozensetVariable)
             if init_args:
                 arg = init_args[0]
                 if isinstance(arg, (SetVariable, ConstDictVariable)):
-                    if isinstance(arg, ConstDictVariable):
-                        arg.mark_keys_copied()
                     items = list(arg.items.keys())
                 else:
                     items = unpack_iterable(tx, arg)
