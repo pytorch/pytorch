@@ -1909,6 +1909,78 @@ class TestFxGraphCache(TestCase):
         _, cache_info = artifacts
         self.assertEqual(len(cache_info.test_artifacts), 1)
 
+    def test_concurrent_record_artifact_and_serialize(self):
+        @CacheArtifactFactory.register
+        class ConcurrentCacheArtifact(CacheArtifact):
+            @override
+            def populate_cache(self) -> None:
+                pass
+
+            @override
+            @staticmethod
+            def type() -> str:
+                return "test_concurrent"
+
+            @override
+            @staticmethod
+            def encode(content: str) -> bytes:
+                return content.encode()
+
+        with CacheArtifactManager.with_fresh_cache():
+            CacheArtifactManager.record_artifact(
+                ConcurrentCacheArtifact.type(), "initial_key", "v0"
+            )
+            entered = threading.Event()
+            release = threading.Event()
+            orig_extend = CacheArtifactManager._serializer.extend
+
+            def slow_extend(items):
+                entered.set()
+                release.wait(timeout=2.0)
+                return orig_extend(items)
+
+            writer = threading.Thread(
+                target=lambda: (
+                    entered.wait(timeout=2.0),
+                    CacheArtifactManager.record_artifact(
+                        ConcurrentCacheArtifact.type(), "concurrent_key", "v1"
+                    ),
+                )
+            )
+            with unittest.mock.patch.object(
+                CacheArtifactManager._serializer, "extend", side_effect=slow_extend
+            ):
+                writer.start()
+                release_timer = threading.Timer(0.05, release.set)
+                release_timer.start()
+                try:
+                    first = CacheArtifactManager.serialize()
+                finally:
+                    release.set()
+                    release_timer.cancel()
+                    writer.join(timeout=2.0)
+
+            self.assertIsNotNone(first)
+            first_deser = CacheArtifactManager.deserialize(first[0])
+            self.assertEqual(
+                [
+                    art.key
+                    for art in first_deser.get(ConcurrentCacheArtifact.type(), [])
+                ],
+                ["initial_key"],
+            )
+            self.assertTrue(CacheArtifactManager.need_serialize())
+            second = CacheArtifactManager.serialize()
+            self.assertIsNotNone(second)
+            second_deser = CacheArtifactManager.deserialize(second[0])
+            self.assertIn(
+                "concurrent_key",
+                [
+                    art.key
+                    for art in second_deser.get(ConcurrentCacheArtifact.type(), [])
+                ],
+            )
+
     @_skip_if_gpu_unavailable
     @requires_triton()
     @config.patch({"fx_graph_cache": True})
