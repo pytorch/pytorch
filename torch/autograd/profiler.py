@@ -3,7 +3,7 @@ import copy
 import logging
 import os
 import uuid
-from collections import defaultdict
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 from time import perf_counter_ns
@@ -1409,7 +1409,7 @@ class KinetoStepTracker:
     """
 
     _current_step = 0
-    _step_dict: dict[str, int] = defaultdict(int)
+    _step_dict: dict[str, int] = Counter()
 
     @classmethod
     def init_step_count(cls, requester: str):

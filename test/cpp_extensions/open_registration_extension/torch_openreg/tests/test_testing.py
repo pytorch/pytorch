@@ -2,7 +2,7 @@
 
 import inspect
 import unittest
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from unittest import mock
 
@@ -114,7 +114,7 @@ class TestDeviceTypeOpenReg(TestCase):
     # Track which test variants actually executed so we can assert on them in
     # tearDownClass and catch silent regressions (e.g. accidentally skipping
     # all op variants or executing too few/many).
-    _executed: dict = defaultdict(int)
+    _executed: dict = Counter()
 
     @classmethod
     def tearDownClass(cls):
@@ -226,7 +226,7 @@ class TestSupportedOpsWithOverrides(TestCase):
     op_overrides adds decorators to those ops that pass the filter.
     """
 
-    _executed_combined: dict = defaultdict(int)
+    _executed_combined: dict = Counter()
 
     @classmethod
     def tearDownClass(cls):
@@ -421,7 +421,7 @@ module_combined_unsupported = _make_dummy_module("module_combined_unsupported")
 
 
 class TestModuleTypeOpenReg(TestCase):
-    _executed: dict = defaultdict(int)
+    _executed: dict = Counter()
 
     @classmethod
     def tearDownClass(cls):
@@ -464,7 +464,7 @@ class TestModuleAllowlistWithOverrides(TestCase):
     module_overrides adds decorators to those modules that pass the filter.
     """
 
-    _executed_combined: dict = defaultdict(int)
+    _executed_combined: dict = Counter()
 
     @classmethod
     def tearDownClass(cls):

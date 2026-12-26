@@ -8,7 +8,7 @@ import dataclasses
 import operator
 import textwrap
 import traceback
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import TYPE_CHECKING
 
 import torch
@@ -25,19 +25,11 @@ if TYPE_CHECKING:
 class ModelInfo:
     """Information about the model."""
 
-    parameter_count: defaultdict[torch.dtype, int] = dataclasses.field(
-        default_factory=lambda: defaultdict(int)
-    )
-    buffer_count: defaultdict[torch.dtype, int] = dataclasses.field(
-        default_factory=lambda: defaultdict(int)
-    )
+    parameter_count: Counter[torch.dtype] = dataclasses.field(default_factory=Counter)
+    buffer_count: Counter[torch.dtype] = dataclasses.field(default_factory=Counter)
     fx_node_count: int = 0
-    fx_node_op_count: defaultdict[str, int] = dataclasses.field(
-        default_factory=lambda: defaultdict(int)
-    )
-    fx_node_target_count: defaultdict[str, int] = dataclasses.field(
-        default_factory=lambda: defaultdict(int)
-    )
+    fx_node_op_count: Counter[str] = dataclasses.field(default_factory=Counter)
+    fx_node_target_count: Counter[str] = dataclasses.field(default_factory=Counter)
     dispatch_failures: list[tuple[torch.fx.Node, str]] = dataclasses.field(
         default_factory=list
     )
@@ -51,11 +43,11 @@ class ModelInfo:
 
 def _count_weights(
     exported_program: torch.export.ExportedProgram,
-) -> tuple[defaultdict[torch.dtype, int], defaultdict[torch.dtype, int]]:
+) -> tuple[Counter[torch.dtype], Counter[torch.dtype]]:
     """Count the size of the parameters in the exported program."""
 
-    parameter_count: defaultdict[torch.dtype, int] = defaultdict(int)
-    buffer_count: defaultdict[torch.dtype, int] = defaultdict(int)
+    parameter_count: Counter[torch.dtype] = Counter()
+    buffer_count: Counter[torch.dtype] = Counter()
     for parameter in exported_program.parameters():
         dtype = parameter.dtype
         parameter_count[dtype] += parameter.numel()
@@ -203,9 +195,9 @@ def _log_spec_into_io_specs(
 
 def _count_fx_targets(
     exported_program: torch.export.ExportedProgram,
-) -> defaultdict[str, int]:
+) -> Counter[str]:
     """Count the number of targets for each node in the exported program."""
-    fx_node_target_count: defaultdict[str, int] = defaultdict(int)
+    fx_node_target_count: Counter[str] = Counter()
     for node in exported_program.graph.nodes:
         if node.op == "call_function":
             fx_node_target_count[str(node.target)] += 1
