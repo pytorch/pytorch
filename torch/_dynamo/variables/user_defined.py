@@ -1868,7 +1868,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 )
             # The first arg, a callable (the ctor below will assert on types)
             fn = args[0]
-            if isinstance(fn, variables.FrozenDictBuiltinVariable):
+            if torch._has_frozendict and isinstance(
+                fn, variables.FrozenDictBuiltinVariable
+            ):
                 variables.FrozenDictVariable.unsupported(
                     "functools.partial(frozendict)"
                 )
@@ -5782,7 +5784,7 @@ class DefaultDictVariable(ConstDictVariable):
         if not isinstance(self_, DefaultDictVariable):
             raise AssertionError(f"Expected DefaultDictVariable, got {type(self_)}")
 
-        if isinstance(other_, variables.FrozenDictVariable):
+        if torch._has_frozendict and isinstance(other_, variables.FrozenDictVariable):
             other_.unsupported("defaultdict union with frozendict")
         if not pydict_check(other_):
             return variables.ConstantVariable.create(NotImplemented)
