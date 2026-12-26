@@ -2110,6 +2110,7 @@ class DecoratorTests(PytreeRegisteringTestCase):
         self.assertEqual(cnts.frame_count, 2)
 
     @parametrize("stance", ["eager_then_compile", "aot_eager_then_compile"])
+    @patch("torch._dynamo.eval_frame._EXAMPLE_INPUTS", None)
     def test_set_stance_delayed_compile_with_make_fx(self, stance):
         cnts = torch._dynamo.testing.CompileCounter()
 
@@ -2131,8 +2132,29 @@ class DecoratorTests(PytreeRegisteringTestCase):
             x3 = torch.randn(2, 2)
             self.assertEqual(fn(x3), x3 + 1)
 
+        # Under aot_eager_then_compile, call 1 runs aot_eager and the two
+        # graph-break resume frames share one co_firstlineno key; because
+        # make_fx returns a fresh GraphModule each call, each call recompiles.
         expected_count = 1 if stance == "eager_then_compile" else 3
         self.assertEqual(cnts.frame_count, expected_count)
+
+    @patch("torch._dynamo.eval_frame._EXAMPLE_INPUTS", None)
+    def test_set_stance_eager_then_compile_flex_attention_fwd(self):
+        from torch.nn.attention.flex_attention import flex_attention
+
+        cnts = torch._dynamo.testing.CompileCounterWithBackend("eager")
+
+        @torch.compile(backend=cnts)
+        def fn(q, k, v):
+            return flex_attention(q, k, v)
+
+        with torch.compiler.set_stance("eager_then_compile"):
+            for _ in range(3):
+                q, k, v = (torch.randn(1, 2, 64, 16) for _ in range(3))
+                out = fn(q, k, v)
+                self.assertEqual(out.shape, (1, 2, 64, 16))
+
+        self.assertEqual(cnts.frame_count, 1)
 
     def test_set_stance_force_eager(self):
         @torch.compile(backend="eager")

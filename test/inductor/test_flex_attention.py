@@ -4995,6 +4995,25 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
     @supported_platform
     @skip_on_cpu
     @expected_not_implemented_on_mps
+    @patch("torch._dynamo.eval_frame._EXAMPLE_INPUTS", None)
+    def test_eager_then_compile_flex_attention_backward(self, device):
+        # Regression test for #205686: eager_then_compile must not intercept
+        # nested FlexAttention HOP-internal frames during the eager pass.
+        @torch.compile
+        def fn(q, k, v):
+            return flex_attention(q, k, v)
+
+        with torch.compiler.set_stance("eager_then_compile"):
+            for _ in range(3):
+                q, k, v = (
+                    torch.randn(1, 2, 64, 16, device=device, requires_grad=True)
+                    for _ in range(3)
+                )
+                fn(q, k, v).sum().backward()
+
+    @supported_platform
+    @skip_on_cpu
+    @expected_not_implemented_on_mps
     def test_eager_backward_strides(self, device):
         class Repro(torch.nn.Module):
             def __init__(self):
