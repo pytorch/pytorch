@@ -1292,10 +1292,13 @@ def _check_fakifiable(t: Tensor) -> None:
 
     # Avoid importing distributed, including on builds without it.
     sharded = sys.modules.get("torch.distributed._shard.sharded_tensor")
-    if (
-        isinstance(t, _non_traceable_tensor_types())
-        or isinstance(t, ReadOnlyTensorWrapper)
-        or isinstance(t, getattr(sharded, "ShardedTensor", ()))
+    if isinstance(
+        t,
+        (
+            _non_traceable_tensor_types(),
+            ReadOnlyTensorWrapper,
+            getattr(sharded, "ShardedTensor", ()),
+        ),
     ):
         raise RuntimeError(f"Cannot convert {type(t).__name__} to a fake tensor")
 
