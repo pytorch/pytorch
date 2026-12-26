@@ -1906,6 +1906,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
     # Reused in post_compile so both cache misses and AOTAutogradCache hits
     # install Dynamo STORAGE_OFFSET guards.
     concrete_storage_offset_source_indices: list[int] = field(default_factory=list)
+    synthetic_base_source_indices: list[tuple[int, int]] = field(default_factory=list)
 
     def _install_synthetic_base_storage_offset_guards(
         self,
@@ -1946,6 +1947,49 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                 ),
                 recompile_hint="storage_offset changed for aliased mutated input",
             )
+
+    def _install_synthetic_base_metadata_guards(
+        self,
+        aot_config: AOTConfig,
+    ) -> None:
+        sources = aot_config.aot_autograd_arg_pos_to_source
+        if (
+            not self.synthetic_base_source_indices
+            or TracingContext.try_get() is None
+            or not sources
+        ):
+            return
+
+        from torch._dynamo.guards import GuardBuilder, install_guard
+        from torch._dynamo.source import (
+            AttrSource,
+            is_constant_source,
+            TensorProperty,
+            TensorPropertySource,
+        )
+
+        for source_idx, ndim in self.synthetic_base_source_indices:
+            if source_idx >= len(sources):
+                continue
+            source = sources[source_idx]
+            if (
+                source is None
+                or not source.subguards_allowed()
+                or is_constant_source(source)
+            ):
+                continue
+            base = AttrSource(source, "_base")
+            for i in range(ndim):
+                install_guard(
+                    TensorPropertySource(base, TensorProperty.SIZE, i).make_guard(
+                        GuardBuilder.EQUALS_MATCH
+                    )
+                )
+                install_guard(
+                    TensorPropertySource(base, TensorProperty.STRIDE, i).make_guard(
+                        GuardBuilder.EQUALS_MATCH
+                    )
+                )
 
     def pre_compile(
         self,
@@ -2049,6 +2093,24 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                 )
                 self.concrete_storage_offset_source_indices.append(source_idx)
 
+        self.synthetic_base_source_indices = []
+        for group in self.base_groups.values():
+            for orig_idx in group:
+                view_tensor = flat_args[orig_idx]
+                if not isinstance(view_tensor, Tensor) or view_tensor._base is None:
+                    continue
+                base = view_tensor._base
+                if not all(isinstance(v, int) for v in (*base.size(), *base.stride())):
+                    break
+                desc = flat_args_descs[orig_idx]
+                source_idx = (
+                    desc.idx + aot_config.num_params_buffers
+                    if isinstance(desc, PlainAOTInput)
+                    else orig_idx
+                )
+                self.synthetic_base_source_indices.append((source_idx, base.dim()))
+                break
+
         self.aliased_arg_idx_with_metadata_mutations = (
             aliased_arg_idx_with_metadata_mutations
         )
@@ -2140,6 +2202,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
             return compiled_fn
 
         self._install_synthetic_base_storage_offset_guards(aot_config)
+        self._install_synthetic_base_metadata_guards(aot_config)
 
         from .codegen import PySourceBuilder
 

@@ -608,6 +608,40 @@ def _collect_aliased_input_storage_offsets(
     return tuple(aliased_offsets)
 
 
+def _collect_aliased_input_base_metadata(
+    example_inputs: Sequence[Any],
+) -> tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]:
+    from torch.multiprocessing.reductions import StorageWeakRef
+    from torch.utils._python_dispatch import is_traceable_wrapper_subclass
+
+    storage_ref_to_idx: dict[StorageWeakRef, list[int]] = collections.defaultdict(list)
+    for i, inp in enumerate(example_inputs):
+        if (
+            not isinstance(inp, torch.Tensor)
+            or is_traceable_wrapper_subclass(inp)
+            or not torch._C._has_storage(inp)
+        ):
+            continue
+        storage_ref_to_idx[StorageWeakRef(inp.untyped_storage())].append(i)
+
+    base_metadata: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    for indices in storage_ref_to_idx.values():
+        if len(indices) <= 1:
+            continue
+        base = None
+        for idx in indices:
+            base = example_inputs[idx]._base
+            if base is not None:
+                break
+        if base is None:
+            continue
+        size = tuple(base.size())
+        stride = tuple(base.stride())
+        if all(isinstance(v, int) for v in (*size, *stride)):
+            base_metadata.append((size, stride))
+    return tuple(base_metadata)
+
+
 class AOTAutogradCacheDetails(FxGraphHashDetails):
     """
     Object to capture all the details for a dynamo graph module relevant to computing
@@ -705,6 +739,9 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
         # safe for non-aliased inputs, but AOTSyntheticBaseWrapper bakes concrete
         # storage offsets into synthetic-base views when inputs share storage.
         self.aliased_input_storage_offsets = _collect_aliased_input_storage_offsets(
+            example_inputs
+        )
+        self.aliased_input_base_metadata = _collect_aliased_input_base_metadata(
             example_inputs
         )
         # Input aliasing decides whether AOTAutograd builds synthetic bases, so
