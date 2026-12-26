@@ -1,5 +1,4 @@
 import ast
-import atexit
 import collections
 import dataclasses
 import functools
@@ -7,6 +6,7 @@ import os
 import shutil
 import sys
 import tempfile
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -567,33 +567,60 @@ class CompilerBisector:
         # bisector so far. Use a config to opt-in
         import torch._inductor.config as inductor_config
 
+        pre_grad_graph_subsystem: BisectSubsystem | None = None
         if inductor_config.test_configs.bisect_pre_grad_graph:
-            BACKENDS["inductor"].insert(0, BisectSubsystem("pre_grad_graph"))
+            pre_grad_graph_subsystem = BisectSubsystem("pre_grad_graph")
+            BACKENDS["inductor"].insert(0, pre_grad_graph_subsystem)
 
+        bisection_enabled_orig = cls.bisection_enabled
+        in_process_cache_orig = cls.in_process_cache
+        # NOTE: cleanup must run in this explicit finally, not in __del__ of a
+        # local helper object. A local object is only collected promptly when no
+        # reference cycle keeps it alive; if fn raises and something holds the
+        # traceback (pytest excinfo, sys.last_traceback), the frame and its
+        # locals survive, leaving stale bisect_status.txt on disk and a late
+        # __del__ that can undo the state of a later do_bisect.
+        try:
+            return cls._do_bisect_impl(fn, cli_interface)
+        finally:
+            status_dir = None
+            if not cli_interface:
+                status_dir = cls.in_process_cache or cls.get_dir()
+                cls.bisection_enabled = bisection_enabled_orig
+                cls.in_process_cache = in_process_cache_orig
+            if pre_grad_graph_subsystem is not None:
+                inductor_backends = BACKENDS["inductor"]
+                if (
+                    inductor_backends
+                    and inductor_backends[0] is pre_grad_graph_subsystem
+                ):
+                    del inductor_backends[0]
+            # Delete last: all state above is already restored even if this
+            # is interrupted. Only this cleanup delete is best-effort: it must
+            # not mask an exception already propagating from fn. The delete at
+            # the start of the run is deliberately unguarded so a bisect never
+            # runs on stale state.
+            if status_dir is not None:
+                try:
+                    shutil.rmtree(status_dir, ignore_errors=False)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    warnings.warn(
+                        f"Failed to delete bisect status during cleanup: {e}",
+                        stacklevel=2,
+                    )
+
+    @classmethod
+    def _do_bisect_impl(
+        cls, fn: Callable[[], bool], cli_interface: bool
+    ) -> BisectionResult | None:
         if not cli_interface:
-            bisection_enabled_orig = cls.bisection_enabled
             cls.delete_bisect_status()
             cls.bisection_enabled = True
             # Only create temp dir if not already set (CLI run mode pre-sets it)
             if not cls.in_process_cache:
                 cls.in_process_cache = tempfile.mkdtemp()
-
-            def cleanup() -> None:
-                cls.bisection_enabled = bisection_enabled_orig
-                cls.delete_bisect_status()
-                cls.in_process_cache = None
-
-                if BACKENDS["inductor"][0].name == "pre_grad_graph":
-                    del BACKENDS["inductor"][0]
-
-            cleanup_handler = atexit.register(cleanup)
-
-            class DisableBisect:
-                def __del__(self) -> None:
-                    cleanup()
-                    atexit.unregister(cleanup_handler)
-
-            _cleanup = DisableBisect()
 
         curr_backend = cls.get_backend()
         curr_subsystem_name = cls.get_subsystem()
