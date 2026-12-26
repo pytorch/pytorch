@@ -909,6 +909,8 @@ class CachingAutotuner(KernelInterface):
                 log.debug(c)
 
         self.compile_results: list[_KernelCompileResult] = []
+        # Full config list, set by TritonBundler when it prunes compile_results
+        self.autotune_cache_configs: list[Config] | None = None
         self.launchers: list[LauncherType] = []
         self.lock = threading.Lock()
         self.benchmark_failure_reasons: dict[Any, BenchmarkFailureReason] = {}
@@ -1035,7 +1037,9 @@ class CachingAutotuner(KernelInterface):
         if not self.is_statically_launchable():
             raise AssertionError("Expected statically launchable kernel")
 
-        configs = [result.config for result in self.compile_results]
+        configs = self.autotune_cache_configs or [
+            result.config for result in self.compile_results
+        ]
 
         (cached_configs, _, autotune_cache_info) = check_autotune_cache(
             configs,
@@ -1181,6 +1185,7 @@ class CachingAutotuner(KernelInterface):
                 TritonBundler.put(
                     triton_hash_to_path_key(result.kernel.hash),  # type: ignore[attr-defined]
                     cast(int, self.triton_meta.get("device", 0)),
+                    self,
                 )
             return
         if self.launchers:
@@ -1998,6 +2003,7 @@ class CachingAutotuner(KernelInterface):
         TritonBundler.put(
             triton_hash_to_path_key(binary.hash),
             cast(int, self.triton_meta.get("device", 0)),
+            self,
         )
         # If the binary has a cubin file to directly launch, save it on the binary
         static_launcher = StaticTritonCompileResult.can_statically_launch(
@@ -2495,7 +2501,7 @@ class CachingAutotuner(KernelInterface):
             launcher.shared,
         )
 
-        TritonBundler.put_winner(launcher.cache_hash)
+        TritonBundler.put_winner(launcher.cache_hash, self)
 
         if self.save_cache_hook:
             self.save_cache_hook(
@@ -3051,7 +3057,7 @@ class CachingAutotuner(KernelInterface):
             ).make_launcher()
 
         winner = config2launcher[best_config]
-        TritonBundler.put_winner(winner.cache_hash)
+        TritonBundler.put_winner(winner.cache_hash, self)
 
         fn_hash = generate_lookup_hash_from_source_code(
             str(self.size_hints), self.fn.src
@@ -3302,7 +3308,7 @@ class CachingAutotuner(KernelInterface):
         # For multi-config autotuning and coordesc, put_winner was already called
         # (this is an idempotent set-add). For single-config kernels that skip
         # autotuning entirely, this is the only call site that records the winner.
-        TritonBundler.put_winner(launcher.cache_hash)
+        TritonBundler.put_winner(launcher.cache_hash, self)
         if launcher.store_cubin and (not benchmark_run or not self.cuda_kernel_saved):
             self._save_kernel_binary(stream, launcher)
 
