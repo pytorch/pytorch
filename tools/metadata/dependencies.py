@@ -12,6 +12,7 @@ wheel built from it (e.g. CUDA nightly wheels).
 from __future__ import annotations
 
 import os
+import platform
 import sysconfig
 from typing import Any, TYPE_CHECKING
 
@@ -61,6 +62,14 @@ def dynamic_metadata(
     extra = os.environ.get("PYTORCH_EXTRA_INSTALL_REQUIREMENTS")
     if extra:
         deps.extend(r.strip() for r in extra.split("|") if r.strip())
+
+    if (
+        platform.system() == "Linux"
+        and platform.machine() in ("x86_64", "AMD64")
+        and _is_truthy(os.environ.get("USE_TBB"))
+        and not any(Requirement(dep).name.lower() == "tbb" for dep in deps)
+    ):
+        deps.append("tbb")
 
     # cupti-python has no free-threaded wheels; PEP 508 cannot express this ABI constraint.
     if sysconfig.get_config_var("Py_GIL_DISABLED"):
