@@ -864,24 +864,11 @@ TEST(NanBfloat16, IsNan) {
 #endif
 TYPED_TEST(LGamma, LGamma) {
   using vec = TypeParam;
-  using UVT = UvalueType<vec>;
-  UVT tolerance = getDefaultTolerance<UVT>();
-  // double: 2e+305  float: 4e+36 (https://sleef.org/purec.xhtml#eg)
-  UVT maxCorrect = std::is_same_v<UVT, float> ? (UVT)4e+36 : (UVT)2e+305;
-  TestingCase<vec> testCase =
-      TestingCase<vec>::getBuilder()
-          .addDomain(
-              CheckWithinDomains<UVT>{{{(UVT)-100, (UVT)0}}, true, tolerance})
-          .addDomain(
-              CheckWithinDomains<UVT>{{{(UVT)0, (UVT)1000}}, true, tolerance})
-          .addDomain(CheckWithinDomains<UVT>{
-              {{(UVT)1000, maxCorrect}}, true, tolerance})
-          .setTestSeed(TestSeed());
   test_unary<vec>(
       NAME_INFO(lgamma),
-      RESOLVE_OVERLOAD(std::lgamma),
+      RESOLVE_OVERLOAD(local_lgamma),
       [](vec v) { return v.lgamma(); },
-      testCase);
+      createLGammaTestCase<vec>());
 }
 TYPED_TEST(InverseTrigonometricReal, ATan2) {
   using vec = TypeParam;
