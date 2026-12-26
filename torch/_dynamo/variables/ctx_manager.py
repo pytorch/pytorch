@@ -42,7 +42,6 @@ from ..utils import (
     _get_error_on_graph_break,
     _set_error_on_graph_break,
     is_safe_constant,
-    warn_once,
 )
 from .base import Method, VariableTracker
 from .descriptors import MethodDescriptorVariable
@@ -1685,9 +1684,10 @@ class CudnnFlagsVariable(ContextWrappingVariable):
 
     The flags are set while tracing, so ops that choose a cuDNN kernel at trace
     time (e.g. ctc_loss, batch_norm, RNNs) see them. The set_flags calls are
-    also recorded in the Dynamo graph, but like sdpa_kernel they do not survive
-    AOTAutograd, so ops that choose at runtime (e.g. convolution) run with the
-    flags set outside the compiled region.
+    also recorded in the Dynamo graph, but they do not survive AOTAutograd, so
+    anything read when a kernel runs comes from outside the compiled region:
+    every flag for convolution, and the TF32/fp32_precision settings for RNNs
+    and matmul (which can inherit the precision that set_flags writes).
     """
 
     _nonvar_fields = {
@@ -1700,11 +1700,14 @@ class CudnnFlagsVariable(ContextWrappingVariable):
 
     @staticmethod
     def create(target_values: list[Any], **kwargs: Any) -> "CudnnFlagsVariable":
-        warn_once(
-            "torch.backends.cudnn.flags inside torch.compile only applies to ops "
-            "that choose a cuDNN kernel while being traced. With AOT backends "
-            "(e.g. aot_eager, inductor), ops that read the flags when they run, "
-            "such as convolution, see the flags set outside the compiled region."
+        warning_once(
+            log,
+            "torch.backends.cudnn.flags inside torch.compile only applies to choices "
+            "made while tracing. With AOT backends (e.g. aot_eager, inductor), flags "
+            "read when a kernel runs, such as all flags for convolution and the TF32 "
+            "settings for RNNs and matmul, keep their values from outside the compiled "
+            "region. To apply the flags to those ops, set them outside the compiled "
+            "function.",
         )
         return CudnnFlagsVariable(target_values=target_values, **kwargs)
 

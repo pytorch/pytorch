@@ -1973,8 +1973,6 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(cnts.frame_count, 2)
 
     def test_cudnn_flags_ctx_manager(self):
-        orig = torch.backends.cudnn.enabled, torch.backends.cudnn.deterministic
-
         @torch._dynamo.allow_in_graph
         def check_flags(enabled, deterministic):
             self.assertEqual(torch.backends.cudnn.enabled, enabled)
@@ -1985,39 +1983,61 @@ class GraphModule(torch.nn.Module):
             with torch.backends.cudnn.flags(enabled=False, deterministic=True):
                 y = y * 2
                 check_flags(False, True)
-            check_flags(*orig)
+            check_flags(True, False)
             return y.sum()
 
         x = torch.randn(4, 5)
         cnts = torch._dynamo.testing.CompileCounter()
-        self.assertEqual(torch.compile(f, backend=cnts, fullgraph=True)(x), f(x))
+        opt_f = torch.compile(f, backend=cnts, fullgraph=True)
+        with torch.backends.cudnn.flags(enabled=True, deterministic=False):
+            self.assertEqual(opt_f(x), f(x))
+            self.assertTrue(torch.backends.cudnn.enabled)
+            self.assertFalse(torch.backends.cudnn.deterministic)
         self.assertEqual(cnts.frame_count, 1)
-        self.assertEqual(
-            (torch.backends.cudnn.enabled, torch.backends.cudnn.deterministic), orig
-        )
+
+    def test_cudnn_flags_ctx_manager_as_decorator(self):
+        @torch._dynamo.allow_in_graph
+        def check_enabled(enabled):
+            self.assertEqual(torch.backends.cudnn.enabled, enabled)
+
+        @torch.backends.cudnn.flags(enabled=False)
+        def g(x):
+            check_enabled(False)
+            return x * 2
+
+        def f(x):
+            x = g(x)
+            check_enabled(True)
+            return x + 1
+
+        x = torch.randn(4)
+        opt_f = torch.compile(f, backend="eager", fullgraph=True)
+        with torch.backends.cudnn.flags(enabled=True):
+            self.assertEqual(opt_f(x), f(x))
+            self.assertTrue(torch.backends.cudnn.enabled)
 
     def test_cudnn_flags_ctx_manager_graph_break(self):
-        orig = torch.backends.cudnn.enabled
-
         @torch._dynamo.allow_in_graph
         def check_enabled(enabled):
             self.assertEqual(torch.backends.cudnn.enabled, enabled)
 
         def f(x):
-            with torch.backends.cudnn.flags(enabled=not orig):
+            with torch.backends.cudnn.flags(enabled=False):
                 x = x * 2
-                check_enabled(not orig)
+                check_enabled(False)
                 torch._dynamo.graph_break()
                 x = x + 1
-                check_enabled(not orig)
-            check_enabled(orig)
+                check_enabled(False)
+            check_enabled(True)
             return x
 
         x = torch.randn(4)
         cnts = torch._dynamo.testing.CompileCounter()
-        self.assertEqual(torch.compile(f, backend=cnts)(x), f(x))
+        opt_f = torch.compile(f, backend=cnts)
+        with torch.backends.cudnn.flags(enabled=True):
+            self.assertEqual(opt_f(x), f(x))
+            self.assertTrue(torch.backends.cudnn.enabled)
         self.assertEqual(cnts.frame_count, 2)
-        self.assertEqual(torch.backends.cudnn.enabled, orig)
 
     def test_cudnn_flags_ctx_manager_non_constant_arg(self):
         def f(x, limit):
@@ -2038,9 +2058,14 @@ class GraphModule(torch.nn.Module):
         # restored to its runtime value, not the value seen while tracing.
         orig = torch.backends.cudnn.enabled
 
+        @torch._dynamo.allow_in_graph
+        def check_enabled():
+            self.assertEqual(torch.backends.cudnn.enabled, orig)
+
         def f(x):
             with torch.backends.cudnn.flags(enabled=orig):
                 x = x * 2
+                check_enabled()
             return x
 
         cnts = torch._dynamo.testing.CompileCounter()
@@ -2071,57 +2096,16 @@ class GraphModule(torch.nn.Module):
                 return a, b
 
             x = torch.zeros(4)
+            torch._logging.warning_once.cache_clear()
             with (
                 torch.backends.cudnn.flags(enabled=True),
-                mock.patch.object(torch._dynamo.utils, "warn_once_cache", set()),
-                self.assertWarnsRegex(UserWarning, "such as convolution"),
+                self.assertLogs("torch._dynamo.variables.ctx_manager", "WARNING") as cm,
             ):
                 a, b = torch.compile(f, backend="aot_eager", fullgraph=True)(x)
                 self.assertTrue(torch.backends.cudnn.enabled)
+            self.assertIn("set them outside the compiled function", cm.output[0])
             self.assertEqual(a, x - 1)
             self.assertEqual(b, x + 1)
-
-    @unittest.skipIf(not TEST_CUDNN, "requires cuDNN")
-    @skipIfRocm
-    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
-    def test_cudnn_flags_ctx_manager_ctc_loss(self):
-        T, N, C, S = 10, 2, 5, 4
-        log_probs = torch.randn(T, N, C, device="cuda").log_softmax(-1)
-        targets = torch.randint(1, C, (N * S,), dtype=torch.int32, device="cuda")
-        input_lengths = torch.full((N,), T, dtype=torch.int32, device="cuda")
-        target_lengths = torch.full((N,), S, dtype=torch.int32, device="cuda")
-        args = (log_probs, targets, input_lengths, target_lengths)
-
-        def f(*args):
-            with torch.backends.cudnn.flags(enabled=False):
-                return F.ctc_loss(*args)
-
-        backend = torch._dynamo.testing.AotEagerAndRecordGraphs()
-        with torch.backends.cudnn.flags(enabled=True):
-            self.assertTrue(torch._use_cudnn_ctc_loss(*args, 0))
-            out = torch.compile(f, backend=backend, fullgraph=True)(*args)
-            self.assertEqual(out, f(*args))
-        ops = [str(n.target) for n in backend.fw_graphs[0].graph.nodes]
-        self.assertIn("aten._ctc_loss.Tensor", ops)
-        self.assertFalse(any("cudnn_ctc_loss" in op for op in ops))
-
-    @unittest.skipIf(not TEST_CUDNN, "requires cuDNN")
-    @skipIfRocm
-    def test_cudnn_flags_ctx_manager_ctc_loss_selects_cudnn(self):
-        T, N, C, S = 10, 2, 5, 4
-        log_probs = torch.randn(T, N, C, device="cuda").log_softmax(-1)
-        targets = torch.randint(1, C, (N * S,), dtype=torch.int32)
-
-        def f(log_probs, targets):
-            with torch.backends.cudnn.flags(enabled=True):
-                return F.ctc_loss(log_probs, targets, [T] * N, [S] * N, reduction="sum")
-
-        backend = torch._dynamo.testing.AotEagerAndRecordGraphs()
-        with torch.backends.cudnn.flags(enabled=False):
-            out = torch.compile(f, backend=backend, fullgraph=True)(log_probs, targets)
-            self.assertEqual(out, f(log_probs, targets))
-        ops = [str(n.target) for n in backend.fw_graphs[0].graph.nodes]
-        self.assertIn("aten._cudnn_ctc_loss.default", ops)
 
     # test sdpa_kernel graph break with 2 arguments
     def test_sdpa_kernel_ctx_manager3(self):
@@ -3477,6 +3461,48 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
         self.assertTrue(same(ref, res))
         self.assertTrue(res[0].dtype == torch.float16)
         self.assertTrue(res[1].dtype == torch.float16)
+
+    @unittest.skipIf(not TEST_CUDNN, "requires cuDNN")
+    @skipIfRocm
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+    def test_cudnn_flags_ctx_manager_ctc_loss_tensor_lengths(self):
+        T, N, C, S = 10, 2, 5, 4
+        log_probs = torch.randn(T, N, C, device="cuda").log_softmax(-1)
+        targets = torch.randint(1, C, (N * S,), dtype=torch.int32, device="cuda")
+        input_lengths = torch.full((N,), T, dtype=torch.int32, device="cuda")
+        target_lengths = torch.full((N,), S, dtype=torch.int32, device="cuda")
+        args = (log_probs, targets, input_lengths, target_lengths)
+
+        def f(*args):
+            with torch.backends.cudnn.flags(enabled=False):
+                return F.ctc_loss(*args)
+
+        backend = torch._dynamo.testing.AotEagerAndRecordGraphs()
+        with torch.backends.cudnn.flags(enabled=True):
+            self.assertTrue(torch._use_cudnn_ctc_loss(*args, 0))
+            out = torch.compile(f, backend=backend, fullgraph=True)(*args)
+            self.assertEqual(out, f(*args))
+        ops = [str(n.target) for n in backend.fw_graphs[0].graph.nodes]
+        self.assertIn("aten._ctc_loss.Tensor", ops)
+        self.assertFalse(any("cudnn_ctc_loss" in op for op in ops))
+
+    @unittest.skipIf(not TEST_CUDNN, "requires cuDNN")
+    @skipIfRocm
+    def test_cudnn_flags_ctx_manager_ctc_loss_selects_cudnn(self):
+        T, N, C, S = 10, 2, 5, 4
+        log_probs = torch.randn(T, N, C, device="cuda").log_softmax(-1)
+        targets = torch.randint(1, C, (N * S,), dtype=torch.int32)
+
+        def f(log_probs, targets):
+            with torch.backends.cudnn.flags(enabled=True):
+                return F.ctc_loss(log_probs, targets, [T] * N, [S] * N, reduction="sum")
+
+        backend = torch._dynamo.testing.AotEagerAndRecordGraphs()
+        with torch.backends.cudnn.flags(enabled=False):
+            out = torch.compile(f, backend=backend, fullgraph=True)(log_probs, targets)
+            self.assertEqual(out, f(log_probs, targets))
+        ops = [str(n.target) for n in backend.fw_graphs[0].graph.nodes]
+        self.assertIn("aten._cudnn_ctc_loss.default", ops)
 
 
 @skipIfNotPy312
