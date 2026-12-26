@@ -1396,6 +1396,29 @@ class DecompOneOffTests(TestCase):
         self.assertEqual(actual, expected, exact_stride=True)
 
     @onlyNativeDeviceTypes
+    @parametrize("align_corners", [False, True])
+    @parametrize(
+        "op",
+        [
+            aten.upsample_linear1d.default,
+            aten.upsample_bilinear2d.default,
+            aten.upsample_trilinear3d.default,
+        ],
+        name_fn=lambda op: op._schema.name.split("::")[1],
+    )
+    def test_upsample_linear_large_values(self, device, op, align_corners):
+        # The difference between the two values is not representable in float32
+        ndim = len(op._schema.arguments) - 3
+        x = torch.tensor([-3e38, 3e38], device=device).repeat(
+            1, 1, *[2] * (ndim - 1), 1
+        )
+        output_size = [4] * ndim
+        expected = op(x, output_size, align_corners)
+        self.assertTrue(expected.isfinite().all())
+        actual = decomposition_table[op](x, output_size, align_corners)
+        self.assertEqual(actual, expected)
+
+    @onlyNativeDeviceTypes
     @skipIfCrossRef
     def test_polar_decomposition_is_functional(self, device):
         # A decomposition is inlined into a graph that must stay functional, so

@@ -4825,11 +4825,9 @@ def _upsample_linear(
 
     for i in reversed(range(n_dims)):
         xscale = (xs_f32[i] - xs[i]).clamp(0.0, 1.0).to(dtype)
-        vs = [
-            # x1 * (1 - alpha) + x2 * alpha == x1 + (x2 - x1) * alpha
-            v1 + torch.mul(v2 - v1, xscale)
-            for v1, v2 in zip(vs[::2], vs[1::2])
-        ]
+        # Don't rewrite this as v1 + (v2 - v1) * xscale: v2 - v1 can overflow for finite
+        # v1 and v2, while a convex combination can't (and is what the kernels compute).
+        vs = [v1 * (1 - xscale) + v2 * xscale for v1, v2 in zip(vs[::2], vs[1::2])]
 
     if len(vs) != 1:
         raise AssertionError(f"Expected vs to have exactly 1 element, got {len(vs)}")
