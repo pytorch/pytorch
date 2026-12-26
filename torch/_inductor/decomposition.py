@@ -263,13 +263,6 @@ def adaptive_max_pool3d(input, output_size):
 
 @register_decomposition([aten.roll.default])
 def roll(a: torch.Tensor, shifts: DimsType, dims: DimsType = ()) -> torch.Tensor:
-    if V.choices.use_modular_indexing(
-        a.device,
-        # no graph (and so no sizevars) yet: pass the hint instead of an expr
-        numel=optimization_hint(a.numel(), fallback=config.unbacked_symint_fallback),
-        kind="roll",
-    ):
-        return decomp_roll(a, shifts, dims)
     if not isinstance(shifts, Sequence):
         shifts = (shifts,)
     if not isinstance(dims, Sequence):
@@ -278,13 +271,23 @@ def roll(a: torch.Tensor, shifts: DimsType, dims: DimsType = ()) -> torch.Tensor
         # the reference checks the arguments, flattens for dims=() and rolls
         # one dim at a time, which comes back here
         return decomp_roll(a, shifts, dims)
-    # The reference gathers one dim with (iota + shift) % size, which becomes
-    # ModularIndexing. Rolling via two slices keeps the loads affine.
     dim = utils.canonicalize_dim(a.ndim, dims[0])
     size = a.shape[dim]
     start = (size - shifts[0]) % size
+    # Eager roll is cat(narrow(start, size - start), narrow(0, start)), which
+    # keeps a channels-last layout, except that the empty slice of a no-op roll
+    # makes cat return a contiguous tensor.
     if guard_or_false(start == 0):
-        return a.clone()
+        return a.clone(memory_format=torch.contiguous_format)
+    if V.choices.use_modular_indexing(
+        a.device,
+        # no graph (and so no sizevars) yet: pass the hint instead of an expr
+        numel=optimization_hint(a.numel(), fallback=config.unbacked_symint_fallback),
+        kind="roll",
+    ):
+        return decomp_roll(a, shifts, dims)
+    # The reference gathers one dim with (iota + shift) % size, which becomes
+    # ModularIndexing. Rolling via two slices keeps the loads affine.
     return torch.cat([a.narrow(dim, start, size - start), a.narrow(dim, 0, start)], dim)
 
 
