@@ -1019,6 +1019,56 @@ class TestBasicGEMM(TestCase):
     def test_addmm_relu(self, device, dtype):
         self._test_addmm_impl(torch._addmm_activation, "relu", device, dtype)
 
+    @dtypes(torch.int8, torch.uint8)
+    @parametrize("alpha,beta", [(1, 1), (2, 3), (0.6, 0.2)])
+    def test_integer_gemm_overflow(self, device, dtype, alpha, beta):
+        mat = torch.tensor([[100, 100], [100, 1]], device=device, dtype=dtype)
+        vec = torch.tensor([2, 2], device=device, dtype=dtype)
+        bias = torch.tensor([10, 20], device=device, dtype=dtype)
+        for op, args in (
+            (torch.mv, (mat, vec)),
+            (torch.mm, (mat, vec.unsqueeze(1))),
+            (torch.addmv, (bias, mat, vec)),
+            (torch.addmm, (bias.unsqueeze(1), mat, vec.unsqueeze(1))),
+        ):
+            kwargs = (
+                {"alpha": alpha, "beta": beta}
+                if op in (torch.addmv, torch.addmm)
+                else {}
+            )
+            expected = op(*(arg.cpu() for arg in args), **kwargs)
+            self.assertEqual(op(*args, **kwargs), expected.to(device))
+
+    @dtypes(torch.int8, torch.uint8)
+    def test_integer_gemm_overflow_strided(self, device, dtype):
+        bias = torch.tensor([10, 20], device=device, dtype=dtype)
+        mat = (
+            torch.full((2, 2051), 127, device=device, dtype=dtype).t().contiguous().t()
+        )
+        vec = torch.full((2051,), 127, device=device, dtype=dtype)
+        expected = torch.mv(mat.cpu(), vec.cpu())
+        out = torch.empty(4, device=device, dtype=dtype)[::2]
+        original_ptr = out.data_ptr()
+        torch.mv(mat, vec, out=out)
+        self.assertEqual(out, expected.to(device))
+        self.assertEqual(out.stride(), (2,))
+        self.assertEqual(out.data_ptr(), original_ptr)
+
+        expected = torch.addmv(bias.cpu(), mat.cpu(), vec.cpu(), alpha=2, beta=3)
+        bias.addmv_(mat, vec, alpha=2, beta=3)
+        self.assertEqual(bias, expected.to(device))
+
+        high = 255 if dtype == torch.uint8 else -128
+        mat = torch.tensor([[high, 127], [1, high]], device=device, dtype=dtype)
+        vec = torch.tensor([high, 2], device=device, dtype=dtype)
+        bias = torch.tensor([high, 1], device=device, dtype=dtype)
+        expected = torch.addmv(bias.cpu(), mat.cpu(), vec.cpu(), alpha=-1, beta=-1)
+        self.assertEqual(
+            torch.addmv(bias, mat, vec, alpha=-1, beta=-1), expected.to(device)
+        )
+        with self.assertRaisesRegex(RuntimeError, "overflow"):
+            torch.addmv(bias, mat, vec, alpha=256)
+
     @dtypes(torch.float, torch.bfloat16, torch.half)
     @tf32_on_and_off(0.005)
     def test_addmv_rowmajor_colmajor_incx_incy_lda(self, device, dtype):
