@@ -11486,6 +11486,28 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         )
         self.check_model(Model(), example_inputs)
 
+    @parametrize("name", ["mm", "bmm"])
+    @parametrize("input_dtype", [torch.float16, torch.bfloat16])
+    def test_out_dtype_matmul_cpu_shim(self, name, input_dtype):
+        if self.device != "cpu":
+            raise unittest.SkipTest("requires CPU")
+
+        class Model(torch.nn.Module):
+            def forward(self, x, y):
+                return getattr(torch, name)(x, y, out_dtype=torch.float32)
+
+        batch = (4,) if name == "bmm" else ()
+        example_inputs = (
+            torch.randn(*batch, 64, 32, dtype=input_dtype),
+            torch.randn(*batch, 32, 64, dtype=input_dtype),
+        )
+        self.check_model(Model(), example_inputs)
+        # Lite mode calls the overload without out=, which has no shim.
+        if os.environ.get("TORCHINDUCTOR_LITE_MODE") != "1":
+            self.code_check_count(
+                Model(), example_inputs, f"aoti_torch_cpu_{name}_dtype_out(", 1
+            )
+
     @_requires_non_mps_gpu
     @unittest.skipIf(config.triton.native_matmul, "matmul is generated")
     @parametrize("input_dtype", [torch.float16, torch.bfloat16])
