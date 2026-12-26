@@ -9,6 +9,7 @@ from typing import cast
 import torch
 import torch.nn.functional as F
 from torch.distributed import init_device_mesh
+from torch.distributed._local_tensor import maybe_disable_local_tensor_mode
 from torch.distributed.tensor import (
     distribute_tensor,
     DTensor,
@@ -32,20 +33,27 @@ from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_FP8,
     PLATFORM_SUPPORTS_GROUPED_GEMM,
 )
-from torch.testing._internal.common_device_type import E4M3_MAX_POS, e4m3_type
+from torch.testing._internal.common_device_type import (
+    dtypes,
+    E4M3_MAX_POS,
+    e4m3_type,
+    instantiate_device_type_tests,
+    onlyAccelerator,
+    skipCPUIf,
+)
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
+    HardwareClassification,
     parametrize,
     run_tests,
     skipIfRocm,
+    TestCase,
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
     DTensorContinuousTestBase,
     LocalDTensorContinuousTestBase,
     NUM_DEVICES,
-    skip_unless_torch_gpu,
     with_comms,
 )
 
@@ -67,11 +75,25 @@ def scale_for_fp8(
     return t_fp8.flatten(end_dim=1).flatten(start_dim=-2), scale.view(scale_shape)
 
 
-class DistMatrixOpsTest(DTensorContinuousTestBase):
+class _MatrixOpsTestBase(DTensorContinuousTestBase):
     world_size = NUM_DEVICES
 
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type != "cpu" and torch.accelerator.device_count() < cls.world_size:
+            raise unittest.SkipTest(f"Requires {cls.world_size} accelerators")
+        return cls.world_size
+
+    def _get_mesh(self, device):
+        with maybe_disable_local_tensor_mode():
+            return init_device_mesh(torch.device(device).type, (self.world_size,))
+
+
+class DistAddMMTest(_MatrixOpsTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @with_comms
-    def test_addmm(self):
+    def test_addmm(self, device):
         """
         Test addmm with all sharding strategies from addmm_single_dim_strategy.
 
@@ -82,7 +104,7 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
 
         The bias placement depends on output placement and broadcast dims.
         """
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._get_mesh(device)
         M, K, N = 12, 8, 4  # mat1: (M, K), mat2: (K, N), output: (M, N)
 
         mat1_tensor = torch.randn(M, K)
@@ -203,8 +225,8 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         self.assertEqual(dist_res.placements[0], Shard(1))
 
     @with_comms
-    def test_addmm_empty_operand(self):
-        device_mesh = self.build_device_mesh()
+    def test_addmm_empty_operand(self, device):
+        device_mesh = self._get_mesh(device)
         shard_spec = [Shard(0)]
         replica_spec = [Replicate()]
 
@@ -220,10 +242,10 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         self.assertEqual(dist_res.full_tensor(), local_res)
 
     @with_comms
-    def test_addmv_addr_zero_beta(self):
+    def test_addmv_addr_zero_beta(self, device):
         # With beta=0 the decompositions never read `self`, but the kernels still
         # require it to broadcast to the local result.
-        mesh = self.build_device_mesh()
+        mesh = self._get_mesh(device)
         inp, mat, vec = torch.randn(4), torch.randn(4, 12), torch.randn(12)
         result = torch.addmv(
             distribute_tensor(inp, mesh, [Replicate()]),
@@ -245,11 +267,11 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         self.assertEqual(result.placements, (Shard(1),))
 
     @with_comms
-    def test_addmv_empty_result_beta(self):
+    def test_addmv_empty_result_beta(self, device):
         # beta changes the shape of an empty addmv, so it must be part of the
         # sharding cache key. Going 1 -> 0 hits a stale entry whatever is
         # already cached.
-        mesh = self.build_device_mesh()
+        mesh = self._get_mesh(device)
         inp, mat, vec = torch.ones(1), torch.empty(0, 3), torch.randn(3)
         for beta in (1.0, 0.0):
             result = torch.addmv(
@@ -261,10 +283,10 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
             self.assertEqual(result.full_tensor(), expected)
 
     @with_comms
-    def test_addr_integer_and_bool(self):
+    def test_addr_integer_and_bool(self, device):
         # No Partial on integer or bool inputs: Replicate -> Partial(sum) would
         # divide them into float, and a bool Partial(sum) reduces as logical or.
-        mesh = self.build_device_mesh()
+        mesh = self._get_mesh(device)
         M = torch.randint(-5, 5, (8, 12))
         vec1, vec2 = torch.randint(-5, 5, (8,)), torch.randint(-5, 5, (12,))
         result = torch.addr(
@@ -287,8 +309,8 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         self.assertEqual(result.full_tensor(), expected)
 
     @with_comms
-    def test_addmm_auto_redistribute(self):
-        device_mesh = self.build_device_mesh()
+    def test_addmm_auto_redistribute(self, device):
+        device_mesh = self._get_mesh(device)
         shard0_spec = [Shard(0)]
         shard1_spec = [Shard(1)]
         replica_spec = [Replicate()]
@@ -316,6 +338,10 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         local_res.sum().backward()
         self.assertIsNotNone(mat2.grad)
         self.assertEqual(mat2.grad.full_tensor(), tensor_to_shard0.grad)
+
+
+class EinsumStrategiesTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_gen_single_dim_einsum_strategies_bias_reduce_op(self):
         """Test that bias Partial placements preserve reduce_op from output Partial."""
@@ -386,14 +412,19 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         ]
         self.assertEqual(len(mm_all_partial), 0)
 
+
+class DistMMTest(_MatrixOpsTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @onlyAccelerator
     @skip_if_lt_x_gpu(4)
     @with_comms
-    def test_mm_with_strided_input(self):
+    def test_mm_with_strided_input(self, device):
         # Case 1: 1D mesh with StridedShard
         # Tests mm where input has _StridedShard(dim=0, split_factor=2) placement.
         # Input shape: (batch_size * seq_len, contract_dim), weight is Replicate.
         # Output should preserve the same StridedShard placement.
-        mesh = self.build_device_mesh()
+        mesh = self._get_mesh(device)
         batch_size, seq_len, contract_dim, out_dim = 2, self.world_size, 3, 7
         global_inps_viewed = (
             torch.arange(batch_size * seq_len * contract_dim)
@@ -418,7 +449,7 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         # Tests mm where input has StridedShard on both mesh dims with different split_factors.
         # This simulates a more complex sharding pattern (e.g., from a reshaped 4D tensor).
         # Output should preserve both StridedShard placements.
-        mesh = init_device_mesh(self.device_type, (2, 2))
+        mesh = init_device_mesh(mesh.device_type, (2, 2))
         tensor_dims = (4, mesh.size(0) * mesh.size(1), 6, 8)
         global_inps_viewed = (
             torch.arange(math.prod(tensor_dims))
@@ -453,8 +484,8 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         self.assertEqual(out.placements, expected_placements)
 
     @with_comms
-    def test_mm(self):
-        device_mesh = self.build_device_mesh()
+    def test_mm(self, device):
+        device_mesh = self._get_mesh(device)
         shard0_spec = Shard(0)
         shard1_spec = Shard(1)
         replica_spec = Replicate()
@@ -483,8 +514,8 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
             test_placement_comb([spec[0]], [spec[1]])
 
     @with_comms
-    def test_aten_linear(self):
-        device_mesh = self.build_device_mesh()
+    def test_aten_linear(self, device):
+        device_mesh = self._get_mesh(device)
         x = distribute_tensor(
             torch.randn(1, 47, 2048),
             device_mesh,
@@ -502,11 +533,11 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         self.assertEqual(out.placements, (Shard(2),))
 
     @with_comms
-    def test_mm_single_dim_strategy(self):
+    def test_mm_single_dim_strategy(self, device):
         register_single_dim_strategy(torch.ops.aten.mm.default)(mm_single_dim_strategy)
         # unshardable input where some rank have empty _local_tensor
         # eg sharding tensor (world_size - 1) over world_size
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._get_mesh(device)
         global_inps_viewed = (
             torch.arange((self.world_size - 1) * self.world_size)
             .float()
@@ -527,15 +558,20 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         expected_placements = (Replicate(),)
         self.assertEqual(out.placements, expected_placements)
 
+
+# Preserve the suite names and dtype suffix matching for #190087 and #190088.
+class DistMatrixOpsTest(_MatrixOpsTestBase):
+    hw_classification = HardwareClassification.CUDA
+
+    @dtypes(torch.bfloat16)
     @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/180006")
     @with_comms
-    @skip_unless_torch_gpu
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_FP8,
         "FP8 is only supported on H100+, SM 8.9 and MI300+ devices",
     )
-    def test_scaled_mm(self):
-        device_mesh = self.build_device_mesh()
+    def test_scaled_mm(self, device, dtype):
+        device_mesh = self._get_mesh(device)
         shrd0 = Shard(0)
         shrd1 = Shard(1)
         repl = Replicate()
@@ -546,8 +582,8 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         # shard along n and k, we need to ensure this stays true on each rank.
         m, n, k = 16, 32 * ws, 16 * ws
 
-        t1 = torch.randn(m, k, device=self.device_type, dtype=torch.bfloat16)
-        t2 = torch.randn(n, k, device=self.device_type, dtype=torch.bfloat16)
+        t1 = torch.randn(m, k, device=device_mesh.device_type, dtype=dtype)
+        t2 = torch.randn(n, k, device=device_mesh.device_type, dtype=dtype)
 
         for (
             output_spec,
@@ -591,7 +627,7 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
                         dist_t2_fp8.t(),
                         scale_a=dist_scale1,
                         scale_b=dist_scale2.t(),
-                        out_dtype=torch.bfloat16,
+                        out_dtype=dtype,
                     ),
                 )
 
@@ -602,6 +638,10 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
             self.assertEqual(full_dist_res, full_ref_res, atol=1.5, rtol=7e-2)
 
             self.assertEqual(comm_mode.get_total_counts(), 0)
+
+
+class ScaledMMPlacementTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_scaled_mm_blockwise_1d_scale_placement(self):
         """Test that _scaled_mm_scale_placement handles 1D blockwise scales correctly.
@@ -682,9 +722,13 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         self.assertIsNotNone(result)
         self.assertEqual(result, Replicate())
 
+
+class DistMatmulTest(_MatrixOpsTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @with_comms
-    def test_matmul(self):
-        device_mesh = self.build_device_mesh()
+    def test_matmul(self, device):
+        device_mesh = self._get_mesh(device)
         dim = 128
         x = torch.randn(8, dim)
         A = torch.randn(dim, dim)
@@ -702,8 +746,8 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         self.assertEqual(y, dy.full_tensor())
 
     @with_comms
-    def test_t(self):
-        device_mesh = self.build_device_mesh()
+    def test_t(self, device):
+        device_mesh = self._get_mesh(device)
         shard_spec = [Shard(0)]
 
         tensor_to_transpose = torch.randn(12, 8, requires_grad=True)
@@ -716,8 +760,8 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         self.assertEqual(tranposed_mat2.placements, shard_spec)
 
     @with_comms
-    def test_t_partial(self):
-        device_mesh = self.build_device_mesh()
+    def test_t_partial(self, device):
+        device_mesh = self._get_mesh(device)
 
         a = torch.randn(12, 8)
         b = torch.randn(8, 4)
@@ -739,9 +783,9 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         )
 
     @with_comms
-    def test_t_1d(self):
+    def test_t_1d(self, device):
         # t() on a 1D tensor is a no-op and should preserve the shard placement
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._get_mesh(device)
 
         tensor_1d = torch.randn(8)
         mat = distribute_tensor(tensor_1d, device_mesh, [Shard(0)])
@@ -752,14 +796,14 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         # Verify values match
         self.assertEqual(transposed.full_tensor(), tensor_1d)
 
-    # baddbmm introduces nan occasionally on CPU: https://github.com/pytorch/pytorch/issues/80588
+    @skipCPUIf(True, "NaNs on CPU: https://github.com/pytorch/pytorch/issues/80588")
     @with_comms
-    @skip_unless_torch_gpu
-    def test_baddbmm(self):
-        device_mesh = self.build_device_mesh()
-        tensor = torch.rand(4, 4, 8, device=self.device_type, requires_grad=True)
-        batch_1 = torch.rand(4, 4, 8, device=self.device_type, requires_grad=True)
-        batch_2 = torch.rand(4, 8, 8, device=self.device_type, requires_grad=True)
+    def test_baddbmm(self, device):
+        device_mesh = self._get_mesh(device)
+        device_type = device_mesh.device_type
+        tensor = torch.rand(4, 4, 8, device=device_type, requires_grad=True)
+        batch_1 = torch.rand(4, 4, 8, device=device_type, requires_grad=True)
+        batch_2 = torch.rand(4, 8, 8, device=device_type, requires_grad=True)
 
         def test_placement_comb(
             tensor_placements: list[Placement],
@@ -821,10 +865,10 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
                 )
 
     @with_comms
-    def test_bmm(self):
-        device_mesh = self.build_device_mesh()
-        mat1 = torch.rand(4, 8, 4, device=self.device_type, requires_grad=True)
-        mat2 = torch.rand(4, 4, 8, device=self.device_type, requires_grad=True)
+    def test_bmm(self, device):
+        device_mesh = self._get_mesh(device)
+        mat1 = torch.rand(4, 8, 4, device=device_mesh.device_type, requires_grad=True)
+        mat2 = torch.rand(4, 4, 8, device=device_mesh.device_type, requires_grad=True)
         local_result = torch.bmm(mat1, mat2)
         grad_local_res = torch.ones_like(local_result)
         local_result.backward(grad_local_res)
@@ -864,12 +908,13 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         for spec in shard_specs_comb:
             test_placement_comb([spec[0]], [spec[1]])
 
+    @onlyAccelerator
     @with_comms
-    @skip_unless_torch_gpu
-    def test_mm_partial_inputs(self):
+    def test_mm_partial_inputs(self, device):
         # mm with Partial inputs should produce Partial output via per-input
         # linearity, for both the default and single-dim strategy paths,
         # across various mesh dimensionalities and reduce ops (sum, avg).
+        device_type = torch.device(device).type
         mesh_shapes = [
             (self.world_size,),
             (self.world_size // 2, 2),
@@ -880,8 +925,8 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
 
         def _run_mm(device_mesh, reduce_op="sum"):
             placements = [Partial(reduce_op)] * device_mesh.ndim
-            a_local = torch.randn(16, 12, device=self.device_type)
-            b_local = torch.randn(12, 20, device=self.device_type)
+            a_local = torch.randn(16, 12, device=device_type)
+            b_local = torch.randn(12, 20, device=device_type)
             dt1 = DTensor.from_local(
                 a_local,
                 device_mesh,
@@ -924,18 +969,18 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
             self.assertEqual(full_res, expected_val)
 
         for mesh_shape in mesh_shapes:
-            device_mesh = init_device_mesh(self.device_type, mesh_shape)
+            device_mesh = init_device_mesh(device_type, mesh_shape)
             for reduce_op in Partial.LINEAR_REDUCE_OPS:
                 _run_mm(device_mesh, reduce_op)
 
         # Also verify mixed Partial placements across mesh dims: on a 2D mesh,
         # left=P(op)R and right=RP(op) should produce output=P(op)P(op)
         # with no communication, matching the full tensor result.
-        device_mesh = init_device_mesh(self.device_type, (self.world_size // 2, 2))
+        device_mesh = init_device_mesh(device_type, (self.world_size // 2, 2))
         M, K, N = 16, 12, 20
         for reduce_op in Partial.LINEAR_REDUCE_OPS:
-            a_local = torch.randn(M, K, device=self.device_type)
-            b_local = torch.randn(K, N, device=self.device_type)
+            a_local = torch.randn(M, K, device=device_type)
+            b_local = torch.randn(K, N, device=device_type)
 
             dt_a = DTensor.from_local(
                 a_local,
@@ -965,30 +1010,30 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
             full_b = dt_b.full_tensor()
             self.assertEqual(full_res, torch.mm(full_a, full_b))
 
+    @onlyAccelerator
     @with_comms
-    @skip_unless_torch_gpu
-    def test_scaled_dot_product_attention(self):
-        device_mesh = self.build_device_mesh()
+    def test_scaled_dot_product_attention(self, device):
+        device_mesh = self._get_mesh(device)
         comm_mode = CommDebugMode()
         head_dim = 8
-        if self.device_type == "xpu":
+        if device_mesh.device_type == "xpu":
             head_dim = 64
         # bsz, n_heads, slen, head_dim
         query = torch.rand(
             (4, 8, 8, head_dim),
-            device=self.device_type,
+            device=device_mesh.device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )
         key = torch.rand(
             (4, 8, 8, head_dim),
-            device=self.device_type,
+            device=device_mesh.device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )
         value = torch.rand(
             (4, 8, 8, head_dim),
-            device=self.device_type,
+            device=device_mesh.device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )
@@ -1008,6 +1053,9 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
             available_backends.append(SDPBackend.FLASH_ATTENTION)
         if torch.backends.cuda.can_use_efficient_attention(params, debug=False):
             available_backends.append(SDPBackend.EFFICIENT_ATTENTION)
+
+        if not available_backends:
+            self.skipTest("No fused SDPA backend available")
 
         placement_specs = [(Replicate(),), (Shard(0),), (Shard(1),)]
         for backend, input_placements in itertools.product(
@@ -1046,9 +1094,9 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
                     key.grad.zero_()
                     value.grad.zero_()
 
-    @skip_unless_torch_gpu
+    @onlyAccelerator
     @with_comms()
-    def test_dtensor_mm(self):
+    def test_dtensor_mm(self, device):
         """
         Test mm with DTensor with 2D mesh.
         We need to add the test here since we only test 1D mesh in test_dtensor_ops.py.
@@ -1057,9 +1105,10 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         # TODO: we need to test more DTensor ops with 2D mesh, especially when 1 of the
         mesh dimension of the 2D mesh is 1.
         """
-        mesh_0 = init_device_mesh(self.device_type, (self.world_size // 2, 2))
-        mesh_1 = init_device_mesh(self.device_type, (self.world_size, 1))
-        mesh_2 = init_device_mesh(self.device_type, (1, self.world_size))
+        device_type = torch.device(device).type
+        mesh_0 = init_device_mesh(device_type, (self.world_size // 2, 2))
+        mesh_1 = init_device_mesh(device_type, (self.world_size, 1))
+        mesh_2 = init_device_mesh(device_type, (1, self.world_size))
 
         for mesh in [mesh_0, mesh_1, mesh_2]:
             lhs = torch.randn(256, 128)
@@ -1073,13 +1122,13 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
                 dtensor_result.full_tensor(), mm_result, atol=1.5e-5, rtol=1e-6
             )
 
+    @onlyAccelerator
     @with_comms
-    @skip_unless_torch_gpu
-    def test_tensordot_shampoo(self):
+    def test_tensordot_shampoo(self, device):
         """
         Create a simple test for Shampoo's use case.
         """
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._get_mesh(device)
 
         local_a = torch.randn(4, 4)
         local_b = torch.randn(4, 15)
@@ -1096,11 +1145,45 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
             dist_result_full = dist_result.full_tensor()
             self.assertEqual(local_result, dist_result_full)
 
+    @with_comms
+    def test_constant_pad_nd(self, device):
+        """constant_pad_nd: shard non-padded, replicate padded, Partial iff value==0."""
+        device_mesh = self._get_mesh(device)
+        t = torch.randn(8, 6, device=device_mesh.device_type)
+        pad = [1, 1]  # pad last dim only
+        expected = torch.nn.functional.pad(t, pad, value=0.0)
+
+        # Shard on non-padded dim (dim 0) - should work directly
+        dt = distribute_tensor(t, device_mesh, [Shard(0)])
+        result = torch.nn.functional.pad(dt, pad, value=0.0)
+        self.assertEqual(result.full_tensor(), expected)
+
+        # Shard on padded dim (dim 1) - forces redistribute to Replicate
+        dt = distribute_tensor(t, device_mesh, [Shard(1)])
+        result = torch.nn.functional.pad(dt, pad, value=0.0)
+        self.assertEqual(result.full_tensor(), expected)
+
+        # Partial input with value=0 - Partial passes through
+        dt = distribute_tensor(t, device_mesh, [Partial()])
+        result = torch.nn.functional.pad(dt, pad, value=0.0)
+        self.assertEqual(result.placements, (Partial(),))
+        self.assertEqual(result.full_tensor(), expected)
+
+        # Partial input with value!=0 - forces redistribute to Replicate
+        expected_nz = torch.nn.functional.pad(t, pad, value=1.0)
+        dt = distribute_tensor(t, device_mesh, [Partial()])
+        result = torch.nn.functional.pad(dt, pad, value=1.0)
+        self.assertNotEqual(result.placements, (Partial(),))
+        self.assertEqual(result.full_tensor(), expected_nz)
+
+
+class GroupedMMTest(_MatrixOpsTestBase):
+    hw_classification = HardwareClassification.CUDA
+
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_GROUPED_GEMM, "Grouped gemm supported on SM90"
     )
     @with_comms
-    @skip_unless_torch_gpu
     @parametrize("backend", ["cublaslt", "cutlass"])
     @parametrize(
         "kwargs",
@@ -1132,7 +1215,7 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
             },
         ],
     )
-    def test_grouped_mm(self, backend, kwargs):
+    def test_grouped_mm(self, device, backend, kwargs):
         if backend == "cublaslt":
             if _get_torch_cuda_version() < (13, 3):
                 self.skipTest("cublaslt grouped gemm requires CUDA Toolkit >= 13.3")
@@ -1141,7 +1224,7 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
                 self.skipTest("cublaslt grouped gemm requires SM 9.0-11.0")
         # TODO: torch.nn.functional.grouped_mm can take inputs of dimension (2D, 3D) x (2D, 3D)
         # More tests need to be added.
-        device_mesh = self.build_device_mesh()
+        device_mesh = self._get_mesh(device)
         comm_mode = CommDebugMode()
         dtype = torch.bfloat16
         inp = torch.rand(
@@ -1211,43 +1294,41 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         self.assertEqual(dist_w1.grad.full_tensor(), w1.grad)
         self.assertEqual(dist_w2.grad.full_tensor(), w2.grad)
 
-    @with_comms
-    def test_constant_pad_nd(self):
-        """constant_pad_nd: shard non-padded, replicate padded, Partial iff value==0."""
-        device_mesh = self.build_device_mesh()
-        t = torch.randn(8, 6, device=self.device_type)
-        pad = [1, 1]  # pad last dim only
-        expected = torch.nn.functional.pad(t, pad, value=0.0)
 
-        # Shard on non-padded dim (dim 0) — should work directly
-        dt = distribute_tensor(t, device_mesh, [Shard(0)])
-        result = torch.nn.functional.pad(dt, pad, value=0.0)
-        self.assertEqual(result.full_tensor(), expected)
+DistAddMMTestWithLocalTensor = create_local_tensor_test_class(
+    DistAddMMTest, base_class=LocalDTensorContinuousTestBase
+)
+instantiate_device_type_tests(DistAddMMTest, globals(), allow_xpu=True)
+instantiate_device_type_tests(DistAddMMTestWithLocalTensor, globals(), allow_xpu=True)
 
-        # Shard on padded dim (dim 1) — forces redistribute to Replicate
-        dt = distribute_tensor(t, device_mesh, [Shard(1)])
-        result = torch.nn.functional.pad(dt, pad, value=0.0)
-        self.assertEqual(result.full_tensor(), expected)
-
-        # Partial input with value=0 — Partial passes through
-        dt = distribute_tensor(t, device_mesh, [Partial()])
-        result = torch.nn.functional.pad(dt, pad, value=0.0)
-        self.assertEqual(result.placements, (Partial(),))
-        self.assertEqual(result.full_tensor(), expected)
-
-        # Partial input with value!=0 — forces redistribute to Replicate
-        expected_nz = torch.nn.functional.pad(t, pad, value=1.0)
-        dt = distribute_tensor(t, device_mesh, [Partial()])
-        result = torch.nn.functional.pad(dt, pad, value=1.0)
-        self.assertNotEqual(result.placements, (Partial(),))
-        self.assertEqual(result.full_tensor(), expected_nz)
-
-
-instantiate_parametrized_tests(DistMatrixOpsTest)
+DistMMTestWithLocalTensor = create_local_tensor_test_class(
+    DistMMTest, base_class=LocalDTensorContinuousTestBase
+)
+instantiate_device_type_tests(DistMMTest, globals(), allow_xpu=True)
+instantiate_device_type_tests(DistMMTestWithLocalTensor, globals(), allow_xpu=True)
 
 DistMatrixOpsTestWithLocalTensor = create_local_tensor_test_class(
     DistMatrixOpsTest, base_class=LocalDTensorContinuousTestBase
 )
+instantiate_device_type_tests(DistMatrixOpsTest, globals(), only_for=["cuda"])
+instantiate_device_type_tests(
+    DistMatrixOpsTestWithLocalTensor, globals(), only_for=["cuda"]
+)
+
+DistMatmulTestWithLocalTensor = create_local_tensor_test_class(
+    DistMatmulTest, base_class=LocalDTensorContinuousTestBase
+)
+instantiate_device_type_tests(DistMatmulTest, globals(), allow_xpu=True)
+instantiate_device_type_tests(DistMatmulTestWithLocalTensor, globals(), allow_xpu=True)
+
+GroupedMMTestWithLocalTensor = create_local_tensor_test_class(
+    GroupedMMTest, base_class=LocalDTensorContinuousTestBase
+)
+instantiate_device_type_tests(GroupedMMTest, globals(), only_for=["cuda"])
+instantiate_device_type_tests(
+    GroupedMMTestWithLocalTensor, globals(), only_for=["cuda"]
+)
+
 
 if __name__ == "__main__":
     run_tests()
