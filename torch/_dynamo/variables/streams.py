@@ -1,4 +1,6 @@
 import collections
+import functools
+import logging
 from collections.abc import Callable
 from typing import Any, Optional
 
@@ -33,7 +35,111 @@ if TYPE_CHECKING:
 from torch._library.custom_ops import custom_op
 
 
+log = logging.getLogger(__name__)
+
 Tensor = torch.Tensor
+
+
+def device_stream_context_type(device_type: str) -> type | None:
+    """Derive ``torch.<device type>.StreamContext``, or None if it has none.
+
+    Fallback used when an interface leaves its ``StreamContext`` slot at the
+    base sentinel. Keyed by the same device type the handler resolves, so both
+    lookups agree.
+    """
+    try:
+        device_module = torch.get_device_module(device_type)
+    except (RuntimeError, ValueError):
+        # torch.device() rejects unregistered type strings, and a registered
+        # ``torch.<device_type>`` may still be missing; fall back to the plain
+        # attribute lookup the tests use for stubbed device modules.
+        device_module = getattr(torch, device_type, None)
+    if device_module is None:
+        return None
+    ctx = getattr(device_module, "StreamContext", None)
+    return ctx if isinstance(ctx, type) else None
+
+
+def interface_stream_context_type(
+    device_interface: type, device_type: str
+) -> type | None:
+    """The StreamContext class ``device_interface`` owns, slot first.
+
+    The slot wins; an unfilled slot falls back to the device module's class.
+    ``device_type`` may carry a per-index suffix ("npu:0"); it is stripped.
+    """
+    from ..device_interface import DeviceInterface
+
+    slot = device_interface.StreamContext
+    if slot is not DeviceInterface.StreamContext:
+        return slot
+    return device_stream_context_type(device_type.split(":")[0])
+
+
+@functools.cache
+def _stream_context_types(
+    registry: tuple[tuple[str, type], ...],
+) -> dict[type, str]:
+    """type -> device type for every stream-capable registered device.
+
+    VariableBuilder consults this for every value it wraps, so it is cached;
+    keying on the registry snapshot makes the cache self-invalidating when a
+    backend (or a test) registers or replaces an interface.
+
+    A backend may register one interface under several keys (torch_npu uses
+    "npu" plus "npu:<i>"), so duplicates resolve to the plain device type.
+    torch.cpu also exposes a StreamContext, but no interface registers a
+    ``stream()`` for it, so it is excluded: nothing enters a CPU stream context
+    in Dynamo, and treating one as a traced stream context would change
+    behaviour for no benefit.
+    """
+    from ..device_interface import DeviceInterface
+
+    result: dict[type, str] = {}
+    for device, interface in registry:
+        if interface.stream is DeviceInterface.stream:
+            continue
+        ctx = interface_stream_context_type(interface, device)
+        if ctx is not None:
+            # First key wins; per-index duplicate keys resolve to the base type.
+            result.setdefault(ctx, device.split(":")[0])
+    return result
+
+
+def stream_context_device_type(value: Any) -> str | None:
+    """The registered device type whose StreamContext class ``value`` is, if any.
+
+    Used by the VariableBuilder path to recognise a stream context coming in as
+    a global/closure value without hardcoding CUDA.
+    """
+    from ..device_interface import get_registered_device_interfaces
+
+    registry = tuple(get_registered_device_interfaces())
+    types_to_device = _stream_context_types(registry)
+    # Fast path: an exact type match needs no isinstance walk, keeping the
+    # common "not a stream context" case to a single hash lookup.
+    exact = types_to_device.get(type(value))
+    if exact is not None:
+        return exact
+    for ctx, device in types_to_device.items():
+        if isinstance(value, ctx):
+            return device
+    return None
+
+
+@functools.cache
+def _log_missing_stream_context(device_type: str) -> None:
+    # Debug level, emitted once per device type: the default log level is
+    # WARNING, so this stays out of end users' stderr and surfaces only under
+    # TORCH_LOGS=dynamo. The actionable audience is backend authors.
+    log.debug(
+        "StreamContextVariable: device %r exposes no StreamContext class; "
+        "isinstance/type() on the context is traced against "
+        "torch.cuda.StreamContext, which differs from eager. A backend fixes "
+        "this by making torch.%s.StreamContext the class its stream() returns.",
+        device_type,
+        device_type,
+    )
 
 
 def new_event(*args: Any, **kwargs: Any) -> int:
@@ -375,7 +481,7 @@ class SymbolicStreamState:
 
 
 class StreamContextVariable(FxTracebackAnnotateVariable):
-    """This represents torch.cuda.StreamContext"""
+    """Represents a device StreamContext (e.g. torch.cuda.StreamContext)."""
 
     # Re-entering only the stream annotation would not restore the stream.
     _reenter_after_graph_break = False
@@ -385,15 +491,21 @@ class StreamContextVariable(FxTracebackAnnotateVariable):
     def create(
         tx: "InstructionTranslatorBase",
         stream_to_enter: "StreamVariable",
-        **kwargs: dict[str, Any],
+        **kwargs: Any,
     ) -> "StreamContextVariable":
         return StreamContextVariable(
             stream_to_enter,
             **kwargs,
         )
 
-    def __init__(self, stream: Optional["StreamVariable"], **kwargs: Any) -> None:
+    def __init__(
+        self,
+        stream: Optional["StreamVariable"],
+        stream_context_type: type | None = None,
+        **kwargs: Any,
+    ) -> None:
         self.stream = stream
+        self.stream_context_type = stream_context_type
         super().__init__(
             annotation={"stream": self.get_stream().user_object_index},
             initial_values=None,
@@ -417,6 +529,25 @@ class StreamContextVariable(FxTracebackAnnotateVariable):
         return super().exit(tx, *args)
 
     def python_type(self) -> type:
+        if self.stream_context_type is not None:
+            return self.stream_context_type
+        # No type was threaded through: consult the stream's own interface,
+        # the same key the stream handler uses, so a filled slot still wins.
+        from ..device_interface import get_interface_for_device
+
+        device_type = self.get_stream().device.type
+        try:
+            interface = get_interface_for_device(device_type)
+        except (NotImplementedError, RuntimeError):
+            interface = None
+        ctx = (
+            interface_stream_context_type(interface, device_type)
+            if interface is not None
+            else device_stream_context_type(device_type)
+        )
+        if ctx is not None:
+            return ctx
+        _log_missing_stream_context(device_type)
         return torch.cuda.StreamContext
 
     def supports_graph_breaks(self) -> bool:

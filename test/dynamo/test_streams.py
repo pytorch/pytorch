@@ -14,6 +14,7 @@ from torch._dynamo import trace_rules
 from torch._dynamo.device_interface import (
     device_interfaces,
     DeviceInterface,
+    get_interface_for_device,
     register_interface_for_device,
 )
 from torch._dynamo.graph_bytecode_inputs import (
@@ -1167,6 +1168,184 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(seen[-2:], [SecondStream, MyEvent])
 
+    def test_stream_context_python_type_explicit_and_derived(self):
+        """An explicit type wins; else torch.<device type>.StreamContext is derived."""
+        from torch._dynamo.variables.streams import StreamContextVariable
+
+        class FakeStreamContext:
+            pass
+
+        stub = types.SimpleNamespace(user_object_index=0)
+        var = StreamContextVariable.create(
+            None, stub, stream_context_type=FakeStreamContext
+        )
+        self.assertIs(var.python_type(), FakeStreamContext)
+
+        dev = types.SimpleNamespace(type="stream_ctx_fakedev")
+        var = StreamContextVariable.create(
+            None, types.SimpleNamespace(user_object_index=0, device=dev)
+        )
+        fake_module = types.SimpleNamespace(StreamContext=FakeStreamContext)
+        with patch.object(torch, "stream_ctx_fakedev", fake_module, create=True):
+            self.assertIs(var.python_type(), FakeStreamContext)
+
+    def test_stream_context_python_type_cuda_fallback_logs_once(self):
+        """Unknown device: falls back to torch.cuda and logs once at debug."""
+        from torch._dynamo.variables.streams import (
+            _log_missing_stream_context,
+            StreamContextVariable,
+        )
+
+        dev = types.SimpleNamespace(type="stream_ctx_unknown_dev")
+        var = StreamContextVariable.create(
+            None, types.SimpleNamespace(user_object_index=0, device=dev)
+        )
+        _log_missing_stream_context.cache_clear()
+        self.addCleanup(_log_missing_stream_context.cache_clear)
+        with self.assertLogs("torch._dynamo.variables.streams", "DEBUG") as logs:
+            self.assertIs(var.python_type(), torch.cuda.StreamContext)
+            self.assertIs(var.python_type(), torch.cuda.StreamContext)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("exposes no StreamContext", logs.output[0])
+
+    def test_stream_context_slot_and_fallback(self):
+        """A filled slot wins; an unfilled one derives torch.<device>.StreamContext."""
+        from torch._dynamo.variables.streams import interface_stream_context_type
+
+        class FakeStreamContext:
+            pass
+
+        def fake_stream(_):
+            pass
+
+        # Filled slot: used even though torch.<dev> has no StreamContext.
+        filled = type(
+            "FilledInterface",
+            (DeviceInterface,),
+            {
+                "stream": staticmethod(fake_stream),
+                "StreamContext": FakeStreamContext,
+            },
+        )
+        self.assertIs(
+            interface_stream_context_type(filled, "filleddev"), FakeStreamContext
+        )
+
+        # Unfilled slot: fall back to the device module, stripping npu:0-style
+        # per-index suffixes.
+        unfilled = type(
+            "UnfilledInterface",
+            (DeviceInterface,),
+            {"stream": staticmethod(fake_stream)},
+        )
+        fake_module = types.SimpleNamespace(StreamContext=FakeStreamContext)
+        with patch.object(torch, "fallbackdev", fake_module, create=True):
+            self.assertIs(
+                interface_stream_context_type(unfilled, "fallbackdev:3"),
+                FakeStreamContext,
+            )
+        # Nothing to derive from: unknown.
+        self.assertIsNone(interface_stream_context_type(unfilled, "missingdev"))
+
+    def test_stream_context_slot_contract(self):
+        """The sentinel raises, in-tree slots are filled, and values are classes."""
+        checked = 0
+        for dev in ("cuda", "xpu", "mtia"):
+            # A build without the backend may not expose torch.<dev>; skip it
+            # rather than fail the whole test.
+            device_mod = getattr(torch, dev, None)
+            if device_mod is None or not hasattr(device_mod, "StreamContext"):
+                continue
+            self.assertIs(
+                get_interface_for_device(dev).StreamContext,
+                device_mod.StreamContext,
+            )
+            checked += 1
+        if checked == 0:
+            self.skipTest("no in-tree device module exposes a StreamContext")
+        # cpu does not register a stream() and keeps the sentinel.
+        self.assertIs(
+            get_interface_for_device("cpu").StreamContext,
+            DeviceInterface.StreamContext,
+        )
+        with self.assertRaisesRegex(NotImplementedError, "StreamContext slot"):
+            DeviceInterface.StreamContext()
+
+        # A non-class slot value is rejected at registration time.
+        def fake_stream(_):
+            pass
+
+        bad = type(
+            "BadInterface",
+            (DeviceInterface,),
+            {"stream": staticmethod(fake_stream), "StreamContext": "not a type"},
+        )
+        with patch.dict(device_interfaces):
+            with self.assertRaisesRegex(TypeError, "must be a class"):
+                register_interface_for_device("baddev", bad)
+
+    def test_stream_context_builder_ignores_devices_without_stream(self):
+        """torch.cpu.StreamContext is not treated as a traced stream context."""
+        from torch._dynamo.variables.streams import stream_context_device_type
+
+        cpu_mod = getattr(torch, "cpu", None)
+        if cpu_mod is None or not hasattr(cpu_mod, "StreamContext"):
+            self.skipTest("torch.cpu.StreamContext is unavailable")
+        # __new__ only: constructing a real context touches device state.
+        cpu_ctx = cpu_mod.StreamContext.__new__(cpu_mod.StreamContext)
+        self.assertIsNone(stream_context_device_type(cpu_ctx))
+        # Sanity check the matcher is live for a device that does register stream.
+        if hasattr(torch, "cuda") and hasattr(torch.cuda, "StreamContext"):
+            cuda_ctx = torch.cuda.StreamContext.__new__(torch.cuda.StreamContext)
+            self.assertEqual(stream_context_device_type(cuda_ctx), "cuda")
+
+    def test_stream_context_handler_resolves_per_interface(self):
+        """The handler resolves the type from the interface owning the stream fn."""
+        from torch._dynamo.variables.torch import TorchInGraphFunctionVariable
+
+        handlers = TorchInGraphFunctionVariable._get_handlers()
+        checked = 0
+        for dev in ("cuda", "xpu", "mtia"):
+            device_mod = getattr(torch, dev, None)
+            stream_fn = getattr(device_mod, "stream", None)
+            if stream_fn is None or not hasattr(device_mod, "StreamContext"):
+                continue
+            self.assertIn(stream_fn, handlers)
+            stub = types.SimpleNamespace(user_object_index=0, device=torch.device(dev))
+            ctx = handlers[stream_fn](
+                types.SimpleNamespace(value=stream_fn), None, stub
+            )
+            self.assertIs(ctx.stream_context_type, device_mod.StreamContext)
+            checked += 1
+        if checked == 0:
+            self.skipTest("no in-tree device module exposes a StreamContext")
+
+    def test_stream_context_handler_without_stream_context(self):
+        """A registered device whose module exposes no StreamContext is left unknown."""
+        from torch._dynamo.variables.torch import TorchInGraphFunctionVariable
+
+        def fake_stream(_):
+            pass
+
+        fake_interface = type(
+            "FakeInterface",
+            (DeviceInterface,),
+            {"stream": staticmethod(fake_stream), "is_gpu": staticmethod(bool)},
+        )
+        # torch.fakedev has no StreamContext, so the handler cannot derive a type.
+        fake_module = types.SimpleNamespace()
+        handler = TorchInGraphFunctionVariable._get_handlers()[torch.cuda.stream]
+        # patch.dict rather than cache_clear: registering mutates the registry.
+        with patch.dict(device_interfaces), patch.object(
+            torch, "fakedev", fake_module, create=True
+        ):
+            register_interface_for_device("fakedev", fake_interface)
+            stub = types.SimpleNamespace(
+                user_object_index=0, device=torch.device("cuda")
+            )
+            ctx = handler(types.SimpleNamespace(value=fake_stream), None, stub)
+        self.assertIsNone(ctx.stream_context_type)
+
 
 @requires_accelerator
 class TestStreams(torch._dynamo.test_case.TestCase):
@@ -1177,6 +1356,53 @@ class TestStreams(torch._dynamo.test_case.TestCase):
     @classmethod
     def tearDownClass(cls):
         super().tearDownClass()
+
+    def test_stream_context_python_type(self, device):
+        device_mod = getattr(torch, torch.device(device).type)
+        if not hasattr(device_mod, "StreamContext"):
+            self.skipTest(f"{device_mod.__name__} has no StreamContext")
+
+        def fn(s):
+            ctx = device_mod.stream(s)
+            return (
+                torch.ones(2)
+                if isinstance(ctx, device_mod.StreamContext)
+                else torch.zeros(2)
+            )
+
+        s = device_mod.Stream()
+        res = torch.compile(fn, backend="eager", fullgraph=True)(s)
+        self.assertEqual(res, torch.ones(2))
+        self.assertEqual(res, fn(s))
+
+    def test_stream_context_handler_type_propagation(self, device):
+        """The per-device stream handler forwards the device's StreamContext."""
+        from torch._dynamo.variables.torch import TorchInGraphFunctionVariable
+
+        device_mod = getattr(torch, torch.device(device).type)
+        if not hasattr(device_mod, "StreamContext"):
+            self.skipTest(f"{device_mod.__name__} has no StreamContext")
+        handler = TorchInGraphFunctionVariable._get_handlers().get(device_mod.stream)
+        if handler is None:
+            self.skipTest(f"{device_mod.__name__}.stream has no registered handler")
+        if handler.__code__.co_name != "handle_device_interface_stream":
+            self.skipTest(f"{device_mod.__name__} overrides the stream handler")
+        stub = types.SimpleNamespace(user_object_index=0, device=torch.device(device))
+        ctx = handler(types.SimpleNamespace(value=device_mod.stream), None, stub)
+        self.assertIs(ctx.stream_context_type, device_mod.StreamContext)
+        self.assertIs(ctx.python_type(), device_mod.StreamContext)
+
+    def test_stream_context_handler_derivation_without_type(self, device):
+        """A variable built without an explicit type derives this device's."""
+        from torch._dynamo.variables.streams import StreamContextVariable
+
+        device_mod = getattr(torch, torch.device(device).type)
+        if not hasattr(device_mod, "StreamContext"):
+            self.skipTest(f"{device_mod.__name__} has no StreamContext")
+        stub = types.SimpleNamespace(user_object_index=0, device=torch.device(device))
+        var = StreamContextVariable.create(None, stub)
+        self.assertIsNone(var.stream_context_type)
+        self.assertIs(var.python_type(), device_mod.StreamContext)
 
     def test_stream_weakref(self, device):
         s = torch.Stream(device=device)
