@@ -18522,7 +18522,7 @@ op_db: list[OpInfo] = [
            skips=(
                # https://github.com/pytorch/pytorch/issues/84577
                DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out',
-                            excluded_device_types=['xpu']),
+                            excluded_device_types=['xpu', 'cpu']),
                DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out_warning',
                             excluded_device_types=['xpu']),
                # Could not run 'aten::narrow_copy.out' with arguments from the 'CUDA' backend

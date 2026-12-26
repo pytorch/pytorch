@@ -1601,6 +1601,13 @@ Tensor& narrow_copy_dense_cpu_out(
     return output;
   }
 
+  // The memcpy below ignores strides, and resize_ keeps them if the shape of
+  // output already matches.
+  if (!output.is_contiguous()) {
+    output.copy_(self_contig->narrow(dim, start, length));
+    return output;
+  }
+
   const char* src_bytes =
       static_cast<const char*>(self_contig->const_data_ptr());
   char* dst_bytes = static_cast<char*>(output.data_ptr());
