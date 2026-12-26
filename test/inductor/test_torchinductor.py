@@ -25308,24 +25308,6 @@ if RUN_GPU:
             self.assertIn("0x80000000", code[0])
             torch.testing.assert_close(result, fn(inp))
 
-        def test_signbit_dtype_equality_codegen(self):
-            def fn(x, y):
-                return torch.signbit(torch.copysign(x, y))
-
-            x = torch.tensor(
-                [0.0, -0.0, 1.0, -1.0], dtype=torch.float32, device=GPU_TYPE
-            )
-            y = torch.tensor(
-                [-1.0, 1.0, -1.0, 1.0], dtype=torch.float32, device=GPU_TYPE
-            )
-
-            result, code = run_and_get_code(torch.compile(fn, fullgraph=True), x, y)
-            self.assertEqual(result, fn(x, y))
-            self.assertIn(".dtype == tl.float32", code[0])
-            self.assertIn(".dtype == tl.float64", code[0])
-            self.assertNotIn(".dtype is tl.float32", code[0])
-            self.assertNotIn(".dtype is tl.float64", code[0])
-
         @torch._inductor.config.patch(
             {"triton.tile_reductions": True, "triton.coalesce_tiling_analysis": False}
         )

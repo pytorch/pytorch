@@ -2609,8 +2609,9 @@ class TritonOverrides(OpOverrides):
         # dtypes on CUDA. On XPU, libdevice.signbit has a wrong float64 signature
         # (https://github.com/intel/intel-xpu-backend-for-triton/issues/7345); use a bitcast-based
         # sign-bit extraction as a workaround until the triton updates.
-        # Use == rather than `is` because Triton ops like libdevice.copysign can return
-        # fresh tl.core.dtype instances equal, not identical, to tl.float32/tl.float64.
+        # Use == rather than `is` because Triton libdevice ops (e.g. copysign, tanh,
+        # trunc, round, fmod) return fresh tl.core.dtype instances across Triton
+        # 3.0-3.9; nest conditionals to avoid bool.logical_or on Triton <= 3.3.1.
         if V.graph.get_current_device_or_throw().type == "xpu":
             return (
                 f"({x}).to(tl.int64, bitcast=True) < 0 "
@@ -2620,8 +2621,8 @@ class TritonOverrides(OpOverrides):
                 f"else {x} < 0"
             )
         return (
-            f"(libdevice.signbit({x}) != 0) "
-            f"if ({x}).dtype == tl.float32 or ({x}).dtype == tl.float64 "
+            f"(libdevice.signbit({x}) != 0) if ({x}).dtype == tl.float32 "
+            f"else (libdevice.signbit({x}) != 0) if ({x}).dtype == tl.float64 "
             f"else {x} < 0"
         )
 
