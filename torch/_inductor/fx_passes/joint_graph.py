@@ -1204,6 +1204,19 @@ def _other_is_broadcasted_in_dim(match):
     return all(statically_known_true(other_shape[d] == 1) for d in dim)
 
 
+def _can_rewrite_scaled_softmax(match):
+    if config.emulate_precision_casts:
+        # Rewriting scale(x) - amax(scale(x)) into scale(x - amax(x)) removes
+        # the low_precision_pointwise_barrier on the scaled node and omits the
+        # intermediate fp16/bf16 rounding/overflow cast before isfinite/amax.
+        low_pr_fp = (torch.float16, torch.bfloat16)
+        for node in match.nodes:
+            val = node.meta.get("val")
+            if isinstance(val, torch.Tensor) and val.dtype in low_pr_fp:
+                return False
+    return _other_is_broadcasted_in_dim(match)
+
+
 def mul_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
     needs_guard = _scaled_softmax_needs_nonfinite_guard(inp, other, dtype, False)
 
@@ -1239,7 +1252,7 @@ for reverse, to_dtype in itertools.product((False, True), repeat=2):
         _partial_softmax_pattern(aten.mul.Tensor, reverse=reverse, to_dtype=to_dtype),
         # pyrefly: ignore [bad-argument-type]
         pass_dict=pass_patterns[1],
-        extra_check=_other_is_broadcasted_in_dim,
+        extra_check=_can_rewrite_scaled_softmax,
     )(mul_softmax_pattern)
 
 
@@ -1278,7 +1291,7 @@ for to_dtype in (False, True):
         _partial_softmax_pattern(aten.div.Tensor, to_dtype=to_dtype),
         # pyrefly: ignore [bad-argument-type]
         pass_dict=pass_patterns[1],
-        extra_check=_other_is_broadcasted_in_dim,
+        extra_check=_can_rewrite_scaled_softmax,
     )(div_softmax_pattern)
 
 
