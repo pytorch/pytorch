@@ -4,6 +4,7 @@ import dataclasses
 import os
 import tempfile
 import unittest
+from concurrent.futures import Future
 from datetime import timedelta
 
 import psutil
@@ -882,6 +883,54 @@ class TestStateDictStager(TestCase):
                 self.assertIsNotNone(metadata)
 
         stager.close()
+
+
+class _FutureStager:
+    """Stager whose stage() returns a caller-controlled future."""
+
+    def __init__(self, future):
+        self.future = future
+
+    def stage(self, state_dict):
+        return self.future
+
+    def synchronize_staging(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class TestAsyncSaveStagingFailure(TestCase):
+    def _assert_staging_error(self, response, message):
+        with self.assertRaisesRegex(RuntimeError, message):
+            response.staging_completion.result(timeout=30)
+        with self.assertRaisesRegex(RuntimeError, message):
+            response.upload_completion.result(timeout=30)
+
+    def test_staging_future_failed_before_async_save_returns(self):
+        future = Future()
+        future.set_exception(RuntimeError("staging failed early"))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            response = async_save(
+                {"weight": torch.ones(1)},
+                checkpoint_id=temp_dir,
+                async_stager=_FutureStager(future),
+                no_dist=True,
+            )
+            self._assert_staging_error(response, "staging failed early")
+
+    def test_staging_future_failed_after_async_save_returns(self):
+        future = Future()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            response = async_save(
+                {"weight": torch.ones(1)},
+                checkpoint_id=temp_dir,
+                async_stager=_FutureStager(future),
+                no_dist=True,
+            )
+            future.set_exception(RuntimeError("staging failed late"))
+            self._assert_staging_error(response, "staging failed late")
 
 
 class TestStagerStorageOffset(TestCase):
