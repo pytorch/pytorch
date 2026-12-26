@@ -24,9 +24,12 @@ from functools import reduce, partial
 from torch._prims_common import DimsType
 from packaging import version
 from torch.testing._internal.common_device_type import (
+    OpDTypes,
+    ops,
     tol,
     toleranceOverride
 )
+from torch.testing._internal.common_methods_invocations import op_db
 
 from torch.testing._internal.common_utils import \
     (TestCase, run_tests, TEST_SCIPY, IS_MACOS, IS_WINDOWS, slowTest,
@@ -3724,6 +3727,28 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
                 torch.autograd.gradcheck(lambda b, L: torch.cholesky_solve(b, torch.tril(L), upper=False), (b, L))
             else:
                 torch.autograd.gradcheck(lambda b: torch.cholesky_solve(b, L, upper=False), (b,))
+
+    @skipCUDAIfNoCusolver
+    @ops([op for op in op_db if op.name == "cholesky_solve"], dtypes=OpDTypes.supported_backward)
+    def test_cholesky_solve_saved_result(self, device, dtype, op):
+        for sample in op.sample_inputs(device, dtype, requires_grad=True):
+            rhs = sample.input
+            factor, = sample.args
+
+            # Only the factor gradient needs the solution.
+            solution = op(rhs, factor.detach(), **sample.kwargs)
+            grad_output = torch.ones_like(solution)
+            with torch.no_grad():
+                solution.add_(1)
+            grad_rhs, = torch.autograd.grad(solution, rhs, grad_output)
+            expected = op(grad_output, factor.detach(), **sample.kwargs)
+            self.assertEqual(grad_rhs, expected.sum_to_size(rhs.shape))
+
+            solution = op(rhs.detach(), factor, **sample.kwargs)
+            with torch.no_grad():
+                solution.add_(1)
+            with self.assertRaisesRegex(RuntimeError, "modified by an inplace operation"):
+                torch.autograd.grad(solution, factor, grad_output)
 
     @skipCUDAIfNoCusolver
     @skipCPUIfNoLapack
