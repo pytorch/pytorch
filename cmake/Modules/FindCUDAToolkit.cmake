@@ -1032,6 +1032,16 @@ if(CUDAToolkit_FOUND)
   mark_as_advanced(CUDAToolkit_CUPTI_INCLUDE_DIR)
 
   if(CUDAToolkit_CUPTI_INCLUDE_DIR)
+    if(WIN32 AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64")
+      find_library(CUDA_cupti_LIBRARY
+        NAMES cupti
+        PATHS "${CUDAToolkit_CUPTI_INCLUDE_DIR}/../lib/arm64"
+        NO_DEFAULT_PATH)
+      find_library(CUDA_cupti_static_LIBRARY
+        NAMES cupti_static
+        PATHS "${CUDAToolkit_CUPTI_INCLUDE_DIR}/../lib/arm64"
+        NO_DEFAULT_PATH)
+    endif()
     _CUDAToolkit_find_and_add_import_lib(cupti
                                         EXTRA_PATH_SUFFIXES ../extras/CUPTI/lib64/
                                                             ../extras/CUPTI/lib/
