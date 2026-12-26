@@ -233,6 +233,230 @@ int get_a2a_nblocks(size_t size, int world_size, bool intra_node) {
   return std::min(num_blocks, max_blocks);
 }
 
+// `exchangeSplitAndOffset_2d` is used to exchange output splits and source
+// offsets between peers.
+
+/* Arguments:
+ * `in_splits_offsets`: input splits and offsets (optional), of size (2, nsplits), or (1, nsplits) if no offsets are provided.
+ * `out_splits_offsets`: output splits and offsets, of size (2, nsplits).
+ * `ne`: the number of experts.
+ * `input_dim0`: the size of dim 0 of the input tensor.
+ * `rank_is_row_in` is a boolean flag indicating whether the input has ranks as row or experts as row.
+*/
+
+/* Template parameters:
+ * `HAS_IN_OFFSETS` is a boolean flag indicating whether `in_splits_offsets` has offsets (2nd row) or not.
+*/
+template <bool HAS_IN_OFFSETS>
+__global__ void exchangeSplitAndOffset_2d(ncclDevComm comm, int64_t* in_splits_offsets, SymBuf out_splits_offsets, int ne, size_t input_dim0, bool rank_is_row_in) {
+  int mype = comm.rank;
+  int npes = comm.nRanks;
+  int nsplits = npes * ne;
+  auto input_splits = in_splits_offsets;
+  int tid = threadIdx.x;
+
+  int64_t* input_offsets = nullptr;
+  if (HAS_IN_OFFSETS) {
+    // input offset are provided, so we can use them directly
+    input_offsets = in_splits_offsets + nsplits;
+  } else {
+    // input offset are not provided, so we need to calculate them.
+    // Scan input splits to get the source offsets
+    __shared__ int64_t peer_offsets[THREADS_PER_BLOCK];
+    auto sum_of_splits = prefixSum(peer_offsets, input_splits, nsplits);
+    __syncthreads();;
+    CUDA_KERNEL_ASSERT(sum_of_splits <= input_dim0 && "sum of splits is larger than input dim\n");
+    // Redirect the input splits to the calculated result
+    input_offsets = peer_offsets;
+  }
+
+  // Use 1 block to do the exchange
+  if (tid < nsplits) {
+    int peer, e, dst_offset;
+    if (rank_is_row_in) {
+      peer = tid / ne;
+      e = tid % ne;
+      dst_offset = e * npes + mype;
+    } else {  // expert is row in input
+      peer = tid % npes;
+      e = tid / npes;
+      dst_offset = mype * ne + e;
+    }
+    // This does a transpose from rank-major order to expert-major order
+    // (or vice versa).
+    auto split_val = input_splits[tid];
+    CUDA_KERNEL_ASSERT(split_val >= 0 && "split value is negative\n");
+    // The second row of `out_splits_offsets` is borrowed as an exchange pad
+    // for the source offsets.
+    shmem::p(comm, out_splits_offsets, (nsplits + dst_offset) * sizeof(int64_t), input_offsets[tid], peer);
+    shmem::p(comm, out_splits_offsets, dst_offset * sizeof(int64_t), split_val, peer);
+  }
+  // This barrier ensures that all remote PEs see the updated values
+  shmem::barrier_block(comm, 0);
+}
+
+// This is a warp-scope, exclusive prefix sum. When called by a block of
+// threads, each warp will perform an independent prefix sum, concurrently.
+// Returns the sum of all elements in the warp.
+// `NUM_WARPS` is the number of warps participating the concurrent prefix sum.
+template <int NUM_WARPS>
+__device__ int64_t prefixSum_warp(int64_t *odata, int64_t *idata, int n) {
+  CUDA_KERNEL_ASSERT(n <= WARP_SIZE);
+
+  // Specialize WarpScan for type int
+  using WarpScan = at_cuda_detail::cub::WarpScan<int64_t>;
+  // Allocate WarpScan shared memory for N warps
+  __shared__ typename WarpScan::TempStorage temp_storage[NUM_WARPS];
+
+  int warp_id = threadIdx.x / WARP_SIZE;
+  if (warp_id >= NUM_WARPS) {
+    return 0;
+  }
+
+  // Obtain input item for each thread
+  int tid = threadIdx.x % WARP_SIZE;
+  int64_t thread_data = (tid < n) ? idata[tid] : 0;
+
+  // Total sum of all elements in the warp
+  int64_t warp_aggregate;
+  // Compute the warp-wide exclusive prefix sum
+  WarpScan(temp_storage[warp_id]).ExclusiveSum(thread_data, thread_data, warp_aggregate);
+
+  // Store the result. Callers size `odata` to `n`, not to WARP_SIZE, so the
+  // lanes past `n` must not write.
+  if (tid < n) {
+    odata[tid] = thread_data;
+  }
+  return warp_aggregate;
+}
+
+// This is for abstracting a thread-group-scope, exclusive prefix sum.
+// Since we use warp-scope prefix sum, the thread group size is limited to warp size.
+#define A2AV_TILE_SIZE WARP_SIZE
+
+// Computes each split's output offset, for `out_splits_offsets` laid out as in
+// `exchangeSplitAndOffset_2d`, into `tile_prefix_sums[row][col]`. Every
+// thread of the block must call it.
+template <int NUM_TILES>
+__device__ void outputOffsets_2d(
+    int64_t (&tile_prefix_sums)[NUM_TILES][A2AV_TILE_SIZE],
+    int64_t* output_splits,
+    int minor_size,
+    int major_size,
+    int64_t major_align) {
+  int nsplits = minor_size * major_size;
+  int tid = threadIdx.x;
+  int tileId = tid / A2AV_TILE_SIZE;
+  int laneId = tid % A2AV_TILE_SIZE;
+  // A tile takes care of minor_size worth of splits
+  int nsplits_per_tile = min(minor_size, nsplits - tileId * minor_size);
+
+  // Total length of each tile
+  __shared__ int64_t len_per_tile[NUM_TILES];
+  // Tiles with no splits skip the prefix sum below, and lanes past
+  // `nsplits_per_tile` are never written by it. Zero both arrays first so the
+  // second scan and the offset fix-up do not read uninitialized shared memory.
+  // NUM_TILES * A2AV_TILE_SIZE == THREADS_PER_BLOCK, so this covers every entry.
+  tile_prefix_sums[tileId][laneId] = 0;
+  if (tid < NUM_TILES) {
+    len_per_tile[tid] = 0;
+  }
+  __syncthreads();
+  // When `nsplits` is small, not every tile gets data to sum. They can skip
+  // this local prefix sum.
+  if (nsplits_per_tile > 0) {
+    // Each tile calculates its own prefix sum, return value is the sum of all elements in the tile.
+    int64_t my_tile_len = prefixSum_warp<NUM_TILES>(tile_prefix_sums[tileId], output_splits + tileId * minor_size, nsplits_per_tile);
+    // Last thread in each tile does the up aligning.
+    if (laneId == A2AV_TILE_SIZE - 1) {
+      if (major_align != 0) {  // Needs alignment
+        auto aligned_len = (my_tile_len + major_align - 1) / major_align * major_align;
+        // In case `aligned_len` is 0, we set it to `major_align` to avoid an
+        // empty bin, bc cutlass currently does not support it. See
+        // https://github.com/pytorch/pytorch/issues/152668.
+        len_per_tile[tileId] = max(aligned_len, major_align);
+      } else {  // 0 means alignment not needed
+        len_per_tile[tileId] = my_tile_len;
+      }
+    }
+  }
+  __syncthreads();
+
+  // Starting offset of each tile
+  __shared__ int64_t start_offset_per_tile[NUM_TILES];
+  // Prefix sum again to get the tiles' start offsets.
+  // `NUM_TILES` is typically not greater than 32, because 32 tiles * 32 threads
+  // = 1024 threads, and this kernel is launched within 1024 threads. Thus, we
+  // can use warp-scope prefix sum.
+  static_assert(NUM_TILES <= WARP_SIZE);
+  // Only 1 warp is needed
+  prefixSum_warp<1>(start_offset_per_tile, len_per_tile, NUM_TILES);
+  __syncthreads();
+
+  // Add tile offset to every element in the tile
+  tile_prefix_sums[tileId][laneId] += start_offset_per_tile[tileId];
+  __syncthreads();
+}
+
+// This kernel is used to do the actual data exchange.
+// `stride` is the stride at dim 0, unit in byte.
+// `major_align` is the alignment at dim 0, unit in element. If 0, no alignment is needed.
+
+// `rank_is_row_out` is a boolean flag indicating whether the output has ranks as rows or experts as rows.
+// In dispatch case, rank_is_row_out = false, major_size = ne, minor_size = npes.
+// In combine case, rank_is_row_out = true, major_size = npes, minor_size = ne.
+__global__ void allToAllV_2d(ncclDevComm comm, SymBuf send, SymBuf recv, int64_t* out_splits_offsets, size_t stride, int minor_size, int major_size, int64_t major_align, bool rank_is_row_out) {
+  int nsplits = minor_size * major_size;
+  auto output_splits = out_splits_offsets;
+  auto source_offsets = out_splits_offsets + nsplits;
+  int bid = blockIdx.x;
+
+  constexpr int NUM_TILES = THREADS_PER_BLOCK / A2AV_TILE_SIZE;
+  // TODO: currently it is assumed that the number of PE's is smaller than
+  // `A2AV_TILE_SIZE` bc the warp-scope prefix sum can only handle up to
+  // WARP_SIZE elements
+  CUDA_KERNEL_ASSERT(minor_size <= A2AV_TILE_SIZE && "minor_size is too large\n");
+  // Similarly, the number of experts per rank is also assumed to be smaller
+  // than `NUM_TILES`
+  CUDA_KERNEL_ASSERT(major_size <= NUM_TILES && "major_size is too large\n");
+  __shared__ int64_t tile_prefix_sums[NUM_TILES][A2AV_TILE_SIZE];
+  outputOffsets_2d<NUM_TILES>(tile_prefix_sums, output_splits, minor_size, major_size, major_align);
+
+  // Target a different e based on bid
+  for (int eid = bid; eid < nsplits; eid += gridDim.x) {
+    int row = eid / minor_size;
+    int col = eid % minor_size;
+    // Amount from `peer` for `e`
+    auto peer_size = output_splits[eid] * stride;
+    auto source_offset = source_offsets[eid] * stride;
+    auto write_offset = tile_prefix_sums[row][col] * stride;
+    shmem::getmem_nbi_block(comm, recv, write_offset, send, source_offset, peer_size, rank_is_row_out ? row : col);
+  }
+  // Make sure the gets finish
+  shmem::quiet_block(comm);
+}
+
+// Writes the output offsets to the scratchpad line of `out_splits_offsets`.
+// This is a separate kernel, and not the tail of `allToAllV_2d`, because every
+// block of `allToAllV_2d` reads that same line as `source_offsets` during the
+// exchange, and that kernel has no grid-wide barrier to order the write after
+// those reads. Recomputing the offsets in one block is cheaper than the
+// synchronization would be, and the kernel boundary is the barrier.
+__global__ void writeOutputOffsets_2d(
+    int64_t* out_splits_offsets,
+    int minor_size,
+    int major_size,
+    int64_t major_align) {
+  int nsplits = minor_size * major_size;
+  constexpr int NUM_TILES = THREADS_PER_BLOCK / A2AV_TILE_SIZE;
+  __shared__ int64_t tile_prefix_sums[NUM_TILES][A2AV_TILE_SIZE];
+  outputOffsets_2d<NUM_TILES>(tile_prefix_sums, out_splits_offsets, minor_size, major_size, major_align);
+  int tid = threadIdx.x;
+  if (tid < nsplits) {
+    out_splits_offsets[nsplits + tid] = tile_prefix_sums[tid / minor_size][tid % minor_size];
+  }
+}
+
 // Reduces this block's rows of a 2D tile with NVLS one-shot pull: after every
 // rank's input is ready, `root` loads the sum of all ranks' copies through the
 // multicast address and stores it to `dst`. The closing barrier keeps the
@@ -568,6 +792,260 @@ void all_to_all_vdev(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void all_to_all_vdev_2d(
+    at::Tensor& input,
+    at::Tensor& out,
+    at::Tensor& in_splits,
+    at::Tensor& out_splits_offsets,
+    std::string group_name,
+    std::optional<int64_t> major_align) {
+  /* Perform a 2D AllToAllv shuffle operation using NVSHMEM, with split information provided on device.
+   * Arguments:
+   *  - `input` is the input tensor
+   *  - `out` is the output tensor
+   *  - `in_out_splits` is a 2D tensor of size (3, `world_size` * `ne`). In the
+        scenario of Mixture-of-Experts models, `ne` is the number of experts per
+        rank. The rows of `in_out_splits` are (in order):
+        input splits (IN)
+        output splits (OUT) and
+        output offsets (OUT).
+   *  - `group_name` is the name of the group to use for the collective operation.
+   *  - `major_align` is the alignment of the "major dimension" of the output
+        sequence. See below for details.
+
+   *  A 2D AllToAllv shuffle is illustrated below:
+        (world_size = 2, ne = 2, total number of experts = 4)
+        Source: |       Rank 0      |       Rank 1      |
+                | c0 | c1 | c2 | c3 | d0 | d1 | d2 | d3 |
+
+        Dest  : |       Rank 0      |       Rank 1      |
+                | c0 | d0 | c1 | d1 | c2 | d2 | c3 | d3 |
+        where each `c_i` / `d_i` are slices of the `input` tensor, targeting
+        expert `i`, with length indicated by input splits (in
+        `in_out_splits[0]`).  That is, the 2D AllToAllv shuffle achieves a
+        transpose from rank-major order at input to expert-major order at
+        output.
+
+   *  If `major_align` is not 1, the output offsets of c1, c2, c3 will be
+      up-aligned to this value. For example, if c0 has length 5 and d0 has
+      length 7 (making a total of 12), and if the `major_align` is set to 16,
+      the output offset of c1 will be 16. Similar for c2 and c3. This value has
+      no effect on the offset of the minor dimension, i.e.  d0, d1, d2 and d3.
+      Note: since cutlass does not support empty bins, we set the aligned length
+      to `major_align` if it is 0. See
+      https://github.com/pytorch/pytorch/issues/152668.
+  */
+  auto input_hdl = c10d::symmetric_memory::rendezvous(input, group_name);
+  auto out_hdl = c10d::symmetric_memory::rendezvous(out, group_name);
+  c10d::symmetric_memory::rendezvous(in_splits, group_name);
+  auto out_splits_offsets_hdl = c10d::symmetric_memory::rendezvous(out_splits_offsets, group_name);
+  int world_size = input_hdl->get_world_size();
+  // TODO: world_size is currently limited by the number of elements in a WarpScan.
+  TORCH_CHECK(world_size <= A2AV_TILE_SIZE, "world_size must be smaller than A2AV_TILE_SIZE", A2AV_TILE_SIZE);
+
+  // If `major_align` is not provided, use 1 as the default value.
+  int64_t major_align_val = major_align.value_or(1);
+  TORCH_CHECK(major_align_val > 0, "major_align must be positive");
+
+  int64_t* in_splits_ptr = (int64_t*)(in_splits.data_ptr());
+  int64_t* out_splits_offsets_ptr = (int64_t*)(out_splits_offsets.mutable_data_ptr());
+
+  // Shape checks
+  TORCH_CHECK(in_splits.is_contiguous()
+      && out_splits_offsets.is_contiguous()
+      && input.is_contiguous()
+      && out.is_contiguous(),
+      "input, out, in_splits and out_splits_offsets must be contiguous");
+  auto in_split_shape = in_splits.sizes();
+  auto out_split_shape = out_splits_offsets.sizes();
+  TORCH_CHECK(out_split_shape.size() == 2
+      && out_split_shape[0] == 2
+      && out_split_shape[1] == in_split_shape[0]
+      && in_split_shape[0] % world_size == 0,
+      "out_splits_offsets must be 2D with 2 rows, "
+      "each row must be a multiple of world_size");
+
+  // Consistency checks
+  TORCH_CHECK(input.dtype() == out.dtype()
+      && input.stride(0) == out.stride(0),
+      "input and out must have the same dtype and same stride at dim 0");
+  TORCH_CHECK(in_splits.scalar_type() == at::kLong
+      && out_splits_offsets.scalar_type() == at::kLong,
+      "splits and offsets must be int64");
+
+  // Number of experts per rank
+  int ne = in_split_shape[0] / world_size;
+  constexpr int NUM_TILES = THREADS_PER_BLOCK / A2AV_TILE_SIZE;
+  TORCH_CHECK(ne <= NUM_TILES, "Number of experts must be smaller than NUM_TILES", NUM_TILES);
+
+  // Set device context for getting the stream and launching kernels below
+  auto device = input.device();
+  TORCH_CHECK(device.type() == at::DeviceType::CUDA &&
+      out.device() == device &&
+      in_splits.device() == device &&
+      out_splits_offsets.device() == device,
+      "all tensor arguments must be on the same CUDA device");
+  c10::cuda::CUDAGuard guard(device);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  auto& comm = as_nvshmem(input_hdl).get_group_comm().devcomm;
+
+  // Exchange output splits and source offsets
+  size_t input_dim0 = input.size(0);
+  exchangeSplitAndOffset_2d<false><<<1, THREADS_PER_BLOCK, 0, stream>>>(
+      comm,
+      in_splits_ptr,
+      sym_buf(out_splits_offsets, as_nvshmem(out_splits_offsets_hdl)),
+      ne,
+      input_dim0,
+      /*rank_is_row_in=*/true);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+  // CTA Tuning
+  // Naive for now, use 1 block per expert.
+  // Total number of blocks is limited to 64 (intra-node) or 8 (inter-node).
+  int num_blocks = std::min(world_size * ne, world_size > 8 ? 8 : 64);
+
+  // Stride at dim 0
+  size_t stride_bytes = input.stride(0) * input.element_size();
+
+  // All to all data exchange. The output has experts as rows, so
+  // minor_size = world_size and major_size = ne.
+  allToAllV_2d<<<num_blocks, THREADS_PER_BLOCK, 0, stream>>>(
+      comm,
+      sym_buf(input, as_nvshmem(input_hdl)),
+      sym_buf(out, as_nvshmem(out_hdl)),
+      out_splits_offsets_ptr,
+      stride_bytes,
+      world_size,
+      ne,
+      major_align_val,
+      /*rank_is_row_out=*/false);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  writeOutputOffsets_2d<<<1, THREADS_PER_BLOCK, 0, stream>>>(
+      out_splits_offsets_ptr, world_size, ne, major_align_val);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void all_to_all_vdev_2d_offset(
+    at::Tensor& input,
+    at::Tensor& out,
+    at::Tensor& in_splits_offsets,
+    at::Tensor& out_splits_offsets,
+    std::string group_name) {
+  /* Perform a 2D AllToAllv shuffle operation, with input split and offset
+   * information provided on device. The input offsets are not required to be
+   * exact prefix sum of the input splits, i.e. paddings are allowed between the
+   * split chunks. The paddings, however, will not be transferred to peer
+   * ranks.
+
+   * In Mixture of Experts models, this operation can be used to combine tokens
+   * processed by experts on parallel ranks. This operation can be viewed as an
+   * "reverse" operation to the `all_to_all_vdev_2d` operation (which shuffles
+   * tokens to experts).
+
+   * Arguments:
+   *  - `input` is the input tensor
+   *  - `out` is the output tensor
+   *  - `in_splits_offsets` is a 2D tensor of size (2, `ne` * `world_size`). In the
+        scenario of Mixture-of-Experts models, `ne` is the number of experts per
+        rank. The rows of `in_splits_offsets` are (in order):
+        input splits (IN) and
+        input offsets (IN)
+   *  - `out_splits_offsets` is a 2D tensor of size (2, `world_size` * `ne`). The
+        rows are (in order):
+        output splits (OUT) and
+        output offsets (OUT).
+   *  - `group_name` is the name of the group to use for the collective operation.
+  */
+  auto input_hdl = c10d::symmetric_memory::rendezvous(input, group_name);
+  auto out_hdl = c10d::symmetric_memory::rendezvous(out, group_name);
+  auto out_splits_offsets_hdl = c10d::symmetric_memory::rendezvous(out_splits_offsets, group_name);
+  c10d::symmetric_memory::rendezvous(in_splits_offsets, group_name);
+  int world_size = input_hdl->get_world_size();
+  // TODO: world_size is currently limited by the number of elements in a WarpScan.
+  constexpr int NUM_TILES = THREADS_PER_BLOCK / A2AV_TILE_SIZE;
+  TORCH_CHECK(world_size <= NUM_TILES, "world_size must be smaller than NUM_TILES", NUM_TILES);
+
+  int64_t major_align_val = 0;
+
+  int64_t* out_splits_offsets_ptr = (int64_t*)(out_splits_offsets.mutable_data_ptr());
+  int64_t* in_splits_offsets_ptr = (int64_t*)(in_splits_offsets.data_ptr());
+
+  // Shape checks
+  TORCH_CHECK(out_splits_offsets.is_contiguous()
+      && in_splits_offsets.is_contiguous()
+      && input.is_contiguous()
+      && out.is_contiguous(),
+      "input, out, in_splits_offsets and out_splits_offsets must be contiguous");
+  auto out_split_shape = out_splits_offsets.sizes();
+  auto in_split_shape = in_splits_offsets.sizes();
+  TORCH_CHECK(in_split_shape.size() == 2
+      && in_split_shape[0] == 2
+      && in_split_shape[1] % world_size == 0,
+      "in_splits_offsets must be 2D with 2 rows, "
+      "each row must be a multiple of world_size");
+
+  // Consistency checks
+  TORCH_CHECK(input.dtype() == out.dtype()
+      && input.stride(0) == out.stride(0),
+      "input and out must have the same dtype and same stride at dim 0");
+  TORCH_CHECK(out_splits_offsets.scalar_type() == at::kLong
+      && in_splits_offsets.scalar_type() == at::kLong,
+      "splits and offsets must be int64");
+
+  // Number of experts per rank
+  int ne = in_split_shape[1] / world_size;
+  // TODO: Number of experts per rank is currently limited by the number of elements in a WarpScan.
+  TORCH_CHECK(ne <= A2AV_TILE_SIZE, "Number of experts must be smaller than A2AV_TILE_SIZE", A2AV_TILE_SIZE);
+
+  // Set device context for getting the stream and launching kernels below
+  auto device = input.device();
+  TORCH_CHECK(device.type() == at::DeviceType::CUDA &&
+      out.device() == device &&
+      in_splits_offsets.device() == device &&
+      out_splits_offsets.device() == device,
+      "all tensor arguments must be on the same CUDA device");
+  c10::cuda::CUDAGuard guard(device);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  auto& comm = as_nvshmem(input_hdl).get_group_comm().devcomm;
+
+  // Exchange output splits and source offsets
+  size_t input_dim0 = input.size(0);
+  exchangeSplitAndOffset_2d<true><<<1, THREADS_PER_BLOCK, 0, stream>>>(
+      comm,
+      in_splits_offsets_ptr,
+      sym_buf(out_splits_offsets, as_nvshmem(out_splits_offsets_hdl)),
+      ne,
+      input_dim0,
+      /*rank_is_row_in=*/false);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+  // CTA Tuning
+  // Naive for now, use 1 block per expert.
+  // Total number of blocks is limited to 64 (intra-node) or 8 (inter-node).
+  int num_blocks = std::min(world_size * ne, world_size > 8 ? 8 : 64);
+
+  // Stride at dim 0
+  size_t stride_bytes = input.stride(0) * input.element_size();
+
+  // All to all data exchange. The output has ranks as rows, so
+  // minor_size = ne and major_size = world_size.
+  allToAllV_2d<<<num_blocks, THREADS_PER_BLOCK, 0, stream>>>(
+      comm,
+      sym_buf(input, as_nvshmem(input_hdl)),
+      sym_buf(out, as_nvshmem(out_hdl)),
+      out_splits_offsets_ptr,
+      stride_bytes,
+      ne,
+      world_size,
+      major_align_val,
+      /*rank_is_row_out=*/true);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  writeOutputOffsets_2d<<<1, THREADS_PER_BLOCK, 0, stream>>>(
+      out_splits_offsets_ptr, ne, world_size, major_align_val);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 namespace {
 
 // Launches tile_reduce_kernel on `in_tile`, reducing into `out_tile` on `root`.
@@ -741,6 +1219,10 @@ TORCH_LIBRARY_IMPL(symm_mem, CUDA, m) {
       c10d::nvshmem_extension::nvshmem_put_with_signal);
   m.impl("nvshmem_all_to_all", c10d::nvshmem_extension::nvshmem_all_to_all);
   m.impl("all_to_all_vdev", c10d::nvshmem_extension::all_to_all_vdev);
+  m.impl("all_to_all_vdev_2d", c10d::nvshmem_extension::all_to_all_vdev_2d);
+  m.impl(
+      "all_to_all_vdev_2d_offset",
+      c10d::nvshmem_extension::all_to_all_vdev_2d_offset);
   m.impl("tile_reduce", c10d::nvshmem_extension::tile_reduce);
   m.impl(
       "multi_root_tile_reduce",
