@@ -3832,8 +3832,13 @@ class ListBuiltinVariable(TypeVariable):
                     install_guard(
                         obj.source.make_guard(GuardBuilder.MAPPING_KEYS_CHECK)
                     )
+                # The ordered items snapshot already guards a frozendict's length.
                 elif (
                     not isinstance(obj, variables.UnspecializedNNModuleVariable)
+                    and not (
+                        torch._has_frozendict
+                        and isinstance(obj, variables.FrozenDictVariable)
+                    )
                     # len() raises on 0-d tensors.
                     and not (isinstance(obj, TensorVariable) and obj.ndim == 0)
                     and (
