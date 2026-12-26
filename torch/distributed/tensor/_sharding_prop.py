@@ -426,6 +426,19 @@ class ShardingPropagator:
             OpOverload,
             Callable[[list[DTensorSpec], OpSchema], OpSchema],
         ] = {}
+        # Per-op filter on the strategy _select_min_cost_strategy selected:
+        # called with (op_schema, schema_info, candidates, selected), it returns
+        # None to keep the selected OpSpec, a non-empty list of eligible
+        # candidates to re-select from, or raises. Runs only for OpStrategy
+        # results (not TupleStrategy children or op_to_rules), and its result is
+        # cached per sharding cache key. Populated by op modules.
+        self._op_to_selected_strategy_check: dict[
+            OpOverload,
+            Callable[
+                [OpSchema, RuntimeSchemaInfo | None, OpStrategy, OpSpec],
+                list[OpSpec] | None,
+            ],
+        ] = {}
         # squeeze ops that need dim arg rewritten to only globally-singleton dims
         self.squeeze_op_to_dims_variant: dict[OpOverload, OpOverload] = {
             aten.squeeze.default: aten.squeeze.dims,
@@ -815,6 +828,22 @@ class ShardingPropagator:
                 _propagate_use_strided_shard_flag(op_strategy, op_schema)
                 # single Op strategy
                 output_strategy = _select_min_cost_strategy(op_strategy, op_schema)
+                check = self._op_to_selected_strategy_check.get(op_schema.op)
+                if check is not None:
+                    schema_info = (
+                        op_schema.schema_info
+                        or self.op_to_schema_info.get(op_schema.op)
+                        or self.op_to_schema_info_for_single_dim_strategy.get(
+                            op_schema.op
+                        )
+                    )
+                    eligible = check(
+                        op_schema, schema_info, op_strategy, output_strategy
+                    )
+                    if eligible is not None:
+                        output_strategy = _select_min_cost_strategy(
+                            OpStrategy(eligible), op_schema
+                        )
 
                 # check if we need to redistribute the input
                 needs_redistribute = False
