@@ -57,6 +57,18 @@ class _BadCmp:
         return 1
 
 
+class _CountingKey:
+    def __init__(self, calls):
+        self.calls = calls
+
+    def __hash__(self):
+        return 0
+
+    def __eq__(self, other):
+        self.calls.append(None)
+        return type(other) is _CountingKey
+
+
 class SimpleDict(dict):
     pass
 
@@ -3451,6 +3463,168 @@ class DictTests(torch._dynamo.test_case.TestCase):
         x = torch.randn(4)
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(fn(x), opt_fn(x))
+
+    @parametrize(
+        "make_key",
+        [
+            subtest(lambda n: (n,), name="tuple"),
+            subtest(namedtuple("Field", "value"), name="namedtuple"),
+            subtest(lambda n: (frozenset([n]),), name="nested_frozenset"),
+            subtest(lambda n: frozenset([(n,)]), name="nested_tuple"),
+        ],
+    )
+    def test_dict_key_element_type(self, make_key):
+        def fn(d):
+            (element,), value = next(iter(d.items()))
+            if isinstance(element, (tuple, frozenset)):
+                (element,) = element
+            return value + 1 if type(element) is bool else value - 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=True)
+        for element in (1, True, 1):
+            d = {make_key(element): torch.ones(3, 4).T}
+            self.assertEqual(compiled(d), fn(d))
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_dict_values_key_type(self):
+        def fn(d):
+            return next(iter(d.values())) + 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for element in (1, True, 1):
+            d = {(element,): torch.ones(1)}
+            self.assertEqual(compiled(d), fn(d))
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("mixed", [False, True])
+    def test_frozenset_dict_key_iteration_order(self, mixed):
+        def fn(d):
+            key, value = next(iter(d.items()))
+            return value + next(iter(key[1] if mixed else key))
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        marker = object()
+        # -1 and -2 have the same hash, so insertion order can affect iteration.
+        first, second = frozenset([-1, -2]), frozenset([-2, -1])
+        self.assertNotEqual(tuple(first), tuple(second))
+        for items in (first, second, frozenset([-1, -2])):
+            key = (marker, items) if mixed else items
+            d = {key: torch.tensor(3.0)}
+            self.assertEqual(compiled(d), fn(d))
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_mixed_frozenset_dict_key_equality(self):
+        calls = []
+
+        class Entry(tuple):
+            __slots__ = ()
+            __hash__ = tuple.__hash__
+
+            def __eq__(self, other):
+                return tuple.__eq__(self, other)
+
+        def fn(d):
+            key, x = next(iter(d.items()))
+            (entry,) = key
+            return x + next(iter(entry[1]))
+
+        def make_key(item):
+            return frozenset([Entry((_CountingKey(calls), frozenset(item)))])
+
+        x = torch.ones(1)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+
+        compiled({make_key([-1, -2]): x})
+        d = {make_key([-1, -2]): x}
+        calls.clear()
+        self.assertEqual(compiled(d), fn(d))
+        self.assertEqual(len(calls), 1)
+
+        d = {make_key([-2, -1]): x}
+        self.assertEqual(compiled(d), fn(d))
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_frozenset_dict_key_hash_mismatch(self):
+        calls = []
+
+        def fn(d):
+            key, x = next(iter(d.items()))
+            return x + len(key)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for n in (1, 2):
+            d = {frozenset([_CountingKey(calls), n]): torch.ones(1)}
+            self.assertEqual(compiled(d), fn(d))
+        self.assertEqual(calls, [])
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("number", [float, complex])
+    def test_tuple_dict_key_signed_zero(self, number):
+        def fn(d):
+            (element,), value = next(iter(d.items()))
+            return torch.signbit(value * element.real)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for zero in ("0.0", "-0.0", "0.0"):
+            d = {(number(zero),): torch.ones(1)}
+            self.assertEqual(compiled(d), fn(d))
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_nested_pytree_dict_key(self):
+        from torch.utils._pytree import MappingKey
+
+        Field = namedtuple("Field", "value")
+
+        def fn(d):
+            path, x = next(iter(d.items()))
+            return x + next(iter(path.key)).key.value
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+
+        def mapping(items):
+            key = MappingKey(frozenset(MappingKey(Field(n)) for n in items))
+            return {key: torch.ones(1)}
+
+        first, second = (-1, -2), (-2, -1)
+        self.assertNotEqual(fn(mapping(first)), fn(mapping(second)))
+        for items in (first, second, first):
+            d = mapping(items)
+            self.assertEqual(compiled(d), fn(d))
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("reuse", [False, True])
+    def test_mixed_pytree_dict_key(self, reuse):
+        from torch.utils._pytree import MappingKey
+
+        class Marker:
+            @property
+            def __class__(self):
+                raise AssertionError("Guard construction read __class__")
+
+        def fn(d):
+            (_, entry), x = next(iter(d.items()))
+            return x + 1 if type(entry.key) is bool else x - 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        marker = Marker()
+        entry = MappingKey(1)
+        for value in (1, True, 1):
+            if reuse:
+                object.__setattr__(entry, "key", value)
+            else:
+                entry = MappingKey(value)
+            key = (MappingKey((marker, (4).__add__)), entry)
+            d = {key: torch.ones(3, 4).T}
+            self.assertEqual(compiled(d), fn(d))
+        self.assertEqual(counter.frame_count, 2)
 
     def test_enum_as_dict_key(self):
         class Color(enum.Enum):

@@ -227,6 +227,7 @@ from .utils import (
     builtin_dict_keys,
     bytecode_tracing_timed,
     common_constant_types,
+    constant_bits,
     constants_identical,
     dataclass_fields,
     dict_keys,
@@ -236,6 +237,7 @@ from .utils import (
     get_torch_function_mode_stack_at,
     InvalidOrderedDict,
     istype,
+    iter_mro_static_attrs,
     key_is_id,
     key_to_id,
     list_reverseiterator_backing_list,
@@ -474,6 +476,8 @@ def _get_closure_vars() -> dict[str, object]:
             "___odict_getitem": collections.OrderedDict.__getitem__,
             "___key_to_id": key_to_id,
             "___dict_version": dict_version,
+            "___dict_key_matches": lambda key, old: _dict_key_metadata(key)
+            == _dict_key_metadata(old),
             "___dict_contains": lambda a, b: dict.__contains__(b, a),
             "___ordered_dict_order": _ordered_dict_order,
             "___tuple_iterator_len": tuple_iterator_len,
@@ -763,6 +767,8 @@ def getitem_on_dict_manager(
     base_example_value: Any,
     example_value: Any,
     guard_manager_enum: GuardManagerType,
+    *,
+    keys_guarded: bool = False,
 ) -> GuardManager:
     base_source_name = source.base.name
     if isinstance(source.index, ConstDictKeySource):
@@ -783,9 +789,7 @@ def getitem_on_dict_manager(
         value_source = f"{base_source_name}[{key_example_value!r}]"
     else:
         value_source = f"{base_source_name}[{key_source}]"
-    if not isinstance(source.index, ConstDictKeySource):
-        # We have to insert a key manager guard here
-        # TODO - source debug string is probably wrong here.
+    if not keys_guarded and not isinstance(source.index, ConstDictKeySource):
         base_guard_manager.get_key_manager(
             index=index,
             source=key_source,
@@ -853,6 +857,55 @@ def _native_subscript_matches(
     return False
 
 
+# PyTree path entries are literals, but their fields can hold arbitrary objects.
+_KEY_FIELDS = {
+    pytree.MappingKey: "key",
+    pytree.SequenceKey: "idx",
+    pytree.GetAttrKey: "name",
+}
+
+
+class _KeySnapshot(NamedTuple):
+    obj: object
+    cls: type
+    slot: types.MemberDescriptorType | None = None
+    field: object = None
+
+
+class _SavedDictKeys(NamedTuple):
+    orders: dict[Source, tuple[object, list[_KeySnapshot]]]
+    set_items: dict[Source, object]
+
+
+def _dict_key_metadata(key: Any, *, nested: bool = False) -> object:
+    """Capture key structure for subgraph reuse without calling user equality."""
+    cls = type(key)
+    if cls is frozenset or issubclass(cls, tuple):
+        items = key if cls is frozenset else tuple.__iter__(key)
+        members = tuple(_dict_key_metadata(x, nested=True) for x in items)
+        if cls is not frozenset and (
+            type(cls) is not type
+            or next(iter_mro_static_attrs(cls, "__eq__")) is not tuple.__eq__
+        ):
+            return id(cls), id(key), key, members
+        return cls, members
+    if type(cls) is type:
+        if cls in _KEY_FIELDS:
+            return cls, _dict_key_metadata(getattr(key, _KEY_FIELDS[cls]), nested=True)
+        if cls is float or cls is complex:
+            # Top-level scalar guards compare bits. Container equality also
+            # distinguishes separate NaN objects.
+            return cls, constant_bits(key), key if nested else None
+        if cls in common_constant_types:
+            return cls, key
+    # Keep the object alive while checking identity before tuple equality.
+    return id(cls), id(key), key
+
+
+def _dict_keys_metadata(value: dict[Any, Any]) -> list[object]:
+    return [_dict_key_metadata(key) for key in dict.keys(value)]
+
+
 def _ordered_dict_order(value: object) -> tuple[int, ...] | None:
     if not issubclass(type(value), collections.OrderedDict):
         return None
@@ -906,6 +959,11 @@ class GuardBuilder(GuardBuilderBase):
         self.lookup_weakrefs = lookup_weakrefs
         self.scope: dict[str, dict[str, object]] = {"L": local_scope, "G": global_scope}
         self.src_get_value_cache: dict[Source, object] = {}
+        self.key_members: dict[int, tuple[object, Guard]] = {}
+        self.frozenset_key_orders: dict[Source, tuple[object, list[_KeySnapshot]]] = {}
+        if saved := check_fn_manager.saved_dict_keys:
+            self.frozenset_key_orders = saved.orders
+            self.src_get_value_cache.update(saved.set_items)
         # An EMPTY dict is a scope, not the absence of one: falling back on a
         # falsy dict would re-root a loaded artifact's guards at the globals
         # serialized with it.
@@ -974,6 +1032,8 @@ class GuardBuilder(GuardBuilderBase):
             "pytorch/compiler:guard_nn_modules"
         )
         self.already_added_code_parts: OrderedSet[str] = OrderedSet()
+        # Avoid checking a key again when we later guard its value by position.
+        self._guarded_dicts: set[DictGuardManager] = set()
 
     def guard_on_dict_keys_and_ignore_order(
         self, example_value: dict[Any, Any], guard: Guard
@@ -1006,46 +1066,102 @@ class GuardBuilder(GuardBuilderBase):
             )
 
     def guard_on_dict_keys_and_order(self, value: dict[Any, Any], guard: Guard) -> None:
-        # Add key managers for the DictGuardManager. Then add either an
-        # ID_MATCH or EQUALS_MATCH guard on the key.
         dict_mgr = self.get_guard_manager(guard)
         if not isinstance(dict_mgr, DictGuardManager):
             raise NotImplementedError(
                 "Expecting a DictGuardManager. Seems like Dynamo forgot "
                 f"to set the right guard manager enum for {guard.name}"
             )
-        if not isinstance(dict_mgr, DictGuardManager):
-            raise AssertionError(f"Expected DictGuardManager, got {type(dict_mgr)}")
+        if dict_mgr in self._guarded_dicts:
+            return
 
         # Ensure that we call dict.keys and not value.keys (which can call
         # overridden keys method). In the C++ guards, we relied on PyDict_Next
         # to traverse the dictionary, which uses the internal data structure and
         # does not call the overridden keys method.
         for idx, key in enumerate(builtin_dict_keys(value)):
-            key_source = get_key_index_source(guard.name, idx)
+            key_source = ConstDictKeySource(guard.originating_source, idx)
             key_manager = dict_mgr.get_key_manager(
                 index=idx,
-                source=key_source,
+                source=key_source.name,
                 example_value=key,
                 guard_manager_enum=GuardManagerType.GUARD_MANAGER,
             )
-            if key_is_id(key):
-                # Install ID_MATCH guard
-                id_val = self.id_ref(key, key_source)
-                key_manager.add_id_match_guard(
-                    id_val,
-                    get_verbose_code_parts(
-                        f"__check_obj_id({key_source}, {id_val})", guard
-                    ),
-                    guard.user_stack,
-                )
-            else:
-                # Install EQUALS_MATCH guard
-                key_manager.add_equals_match_guard(
-                    key,
-                    get_verbose_code_parts(f"{key_source} == {key!r}", guard),
-                    guard.user_stack,
-                )
+            self._guard_dict_key(key_manager, key, key_source, guard)
+        self._guarded_dicts.add(dict_mgr)
+
+    def _snapshot_key(
+        self,
+        key: Any,
+        guard: Guard,
+        snapshots: list[_KeySnapshot],
+        orders: list[_KeySnapshot],
+    ) -> None:
+        cls = type(key)
+        if type(cls) is type and cls in _KEY_FIELDS:
+            slot = vars(cls)[_KEY_FIELDS[cls]]
+            value = slot.__get__(key)
+            snapshots.append(_KeySnapshot(key, cls, slot, value))
+            self._snapshot_key(value, guard, snapshots, orders)
+            return
+        if cls is frozenset or issubclass(cls, tuple):
+            if cls is frozenset and self.save_guards and len(key) > 1:
+                # Pickle can change iteration order even in the same process.
+                orders.append(_KeySnapshot(key, cls, field=tuple(key)))
+            for item in key if cls is frozenset else tuple.__iter__(key):
+                self._snapshot_key(item, guard, snapshots, orders)
+            if cls is tuple or cls is torch.Size or cls is frozenset:
+                return
+        elif type(cls) is type and cls in common_constant_types:
+            if self.save_guards and (cls is float or cls is complex) and key != key:
+                self.key_members[id(key)] = key, guard
+            return
+        snapshots.append(_KeySnapshot(key, cls))
+        if self.save_guards:
+            self.key_members[id(key)] = key, guard
+
+    def _guard_dict_key(
+        self,
+        manager: GuardManager,
+        key: Any,
+        key_source: Source,
+        guard: Guard,
+    ) -> None:
+        source = key_source.name
+        snapshots: list[_KeySnapshot] = []
+        if key_source in self.frozenset_key_orders:
+            key, order = self.frozenset_key_orders[key_source]
+            snapshots.extend(order)
+
+        cls = type(key)
+        if (
+            cls is frozenset
+            or issubclass(cls, tuple)
+            or (type(cls) is type and cls in _KEY_FIELDS)
+        ):
+            orders: list[_KeySnapshot] = []
+            self._snapshot_key(key, guard, snapshots, orders)
+            if orders:
+                self.frozenset_key_orders[key_source] = key, orders
+            check = f"___dict_key_matches({source}, {key!r})"
+            manager.add_dict_key_match_guard(
+                key, get_verbose_code_parts(check, guard), guard.user_stack, snapshots
+            )
+            return
+
+        if key_is_id(key):
+            ref = self.id_ref(key, source)
+            manager.add_id_match_guard(
+                ref,
+                get_verbose_code_parts(f"___check_obj_id({source}, {ref})", guard),
+                guard.user_stack,
+            )
+        else:
+            manager.add_equals_match_guard(
+                key,
+                get_verbose_code_parts(f"{source} == {key!r}", guard),
+                guard.user_stack,
+            )
 
     @staticmethod
     def _get_generic_dict_manager_example_value(example_value: Any) -> Any | None:
@@ -1470,6 +1586,7 @@ class GuardBuilder(GuardBuilderBase):
                     base_example_value,
                     example_value,
                     guard_manager_enum,
+                    keys_guarded=base_guard_manager in self._guarded_dicts,
                 )
             if isinstance(source.index, ConstDictKeySource):
                 raise RuntimeError(
@@ -3048,10 +3165,20 @@ class GuardBuilder(GuardBuilderBase):
         self._set_guard_export_info(guard, code)
 
     @register_guard_check_spec(
-        get_metadata_fn=lambda guard, value: list(dict.keys(value)),
-        eval_fn=lambda value, metadata: constants_identical(
-            list(dict.keys(value)), metadata
-        ),
+        get_metadata_fn=lambda guard, value: _dict_key_metadata(value),
+        eval_fn=lambda value, metadata: _dict_key_metadata(value) == metadata,
+    )
+    def DICT_KEY_MATCH(self, guard: Guard) -> None:
+        key = self.get(guard)
+        ref = self.arg_ref(guard)
+        self._set_guard_export_info(guard, [f"___dict_key_matches({ref}, {key!r})"])
+        self._guard_dict_key(
+            self.get_guard_manager(guard), key, guard.originating_source, guard
+        )
+
+    @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: _dict_keys_metadata(value),
+        eval_fn=lambda value, metadata: _dict_keys_metadata(value) == metadata,
     )
     def DICT_KEYS_MATCH(self, guard: Guard) -> None:
         """Insert guard to check that the keys of a dict are same"""
@@ -3782,6 +3909,33 @@ class GuardsState:
     output_graph: OutputGraphGuardsState
     shape_code_parts: ShapeCodeParts | None
     local_state: Any | None = None
+    dict_keys: _SavedDictKeys | None = None
+
+
+def _is_nonportable_key_member(item: object, key_names: dict[int, str]) -> bool:
+    cls = type(item)
+    if issubclass(cls, type):
+        return _unresolved_nested_type(cast(type, item))
+    if type(cls) is type and issubclass(cls, tuple) and _rebuilds_named_tuple_type(cls):
+        return True
+    if next(iter_mro_static_attrs(cls, "__eq__")) is not object.__eq__:
+        return False
+    # Pickle and GuardsStatePickler restore these by owner and name.
+    if issubclass(
+        cls,
+        (
+            types.MethodDescriptorType,
+            types.ClassMethodDescriptorType,
+            types.WrapperDescriptorType,
+            torch._ops.OpOverload,
+        ),
+    ):
+        return False
+    try:
+        return not _resolves_by_reference(item, key_names=key_names)
+    except Exception:
+        # User-defined attribute access can refuse the identity check.
+        return True
 
 
 class GuardsStatePickler(FunctionPicklerBase):
@@ -3795,6 +3949,7 @@ class GuardsStatePickler(FunctionPicklerBase):
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
+        self.key_names: dict[int, str] = {}
         self.guard_tree_values = guard_tree_values
         # The plain tuples an EQUALS_MATCH reads whole, by id; see the Note
         # above _keep. Required, because omitting it would carry no plain
@@ -4292,6 +4447,10 @@ class GuardsStatePickler(FunctionPicklerBase):
     ) -> tuple[Callable[..., Any], tuple[Any, ...]] | Any:
         import sympy
 
+        # A key's reducer has already run when checking its identity.
+        if (name := self.key_names.get(id(obj))) is not None:
+            return name
+
         if id(obj) in self.empty_values:
             return type(obj).__new__, (type(obj),)
 
@@ -4487,7 +4646,7 @@ class GuardsStatePickler(FunctionPicklerBase):
                 )
             return obj._torch_unpickler, (obj._torch_handler_name,)
 
-        elif _is_nested_named_tuple_type(obj):
+        elif _rebuilds_named_tuple_type(obj):
             return type(self)._unpickle_named_tuple_type, (obj.__name__, obj._fields)
 
         elif isinstance(obj, (torch.SymInt, torch.SymFloat, torch.SymBool)):
@@ -4759,12 +4918,25 @@ _PORTABLE_IDENTITY_GUARD_TYPES = frozenset(
 )
 
 
-def _is_nested_named_tuple_type(obj: object) -> bool:
+def _unresolved_nested_type(cls: type) -> bool:
+    try:
+        # Pickle can search loaded modules when __module__ is absent.
+        return (
+            "." in getattr(cls, "__qualname__", "")
+            and getattr(cls, "__module__", None) is not None
+            and not FunctionPicklerBase._fqn_resolves(cls)
+        )
+    except Exception:
+        # The owner may reject access to the nested class.
+        return True
+
+
+def _rebuilds_named_tuple_type(obj: object) -> bool:
     return (
         inspect.isclass(obj)
         and issubclass(obj, tuple)
         and hasattr(obj, "_fields")
-        and obj.__qualname__ != obj.__name__
+        and _unresolved_nested_type(obj)
     )
 
 
@@ -4772,7 +4944,9 @@ def _is_registered_custom_op_def(value: object) -> bool:
     return isinstance(value, CustomOpDef) and OPDEFS.get(value._qualname) is value
 
 
-def _resolves_by_reference(value: object) -> bool:
+def _resolves_by_reference(
+    value: object, *, key_names: dict[int, str] | None = None
+) -> bool:
     """Whether unpickling ``value`` in another process yields that process's
     canonical object, so an identity guard rebuilt at load checks the right id.
     """
@@ -4788,32 +4962,28 @@ def _resolves_by_reference(value: object) -> bool:
             and isinstance(value.name, str)
             and getattr(owner, value.name, None) is value
         )
-    if _is_nested_named_tuple_type(value):
-        # GuardsStatePickler.reducer_override rebuilds it as a fresh class.
+    if _rebuilds_named_tuple_type(value):
+        # The guard-state pickler cannot import this named tuple by name.
         return False
     if isinstance(value, type) and type(value).__qualname__ != type(value).__name__:
         # GuardsStatePickler.reducer_override refuses a nested or local metaclass.
         return False
     if isinstance(value, (type, types.FunctionType, types.BuiltinFunctionType)):
         return FunctionPicklerBase._fqn_resolves(value)  # type: ignore[arg-type]
-    return _is_registered_custom_op_def(value) or _pickles_as_its_own_global(value)
+    return _is_registered_custom_op_def(value) or _pickles_as_its_own_global(
+        value, key_names
+    )
 
 
-def _pickles_as_its_own_global(value: object) -> bool:
-    """Whether ``value``, one of its ``__module__``'s globals, is saved by
-    pickle's default lookup (``copyreg.dispatch_table``, then ``__reduce_ex__``)
-    as a reference to the module global that is ``value`` itself, as for
-    ``typing.List``, which reduces to ``"List"``. Any other value is refused
-    without running its reduction. User objects can raise anywhere in here,
-    which just means no."""
+def _pickles_as_its_own_global(value: object, key_names: dict[int, str] | None) -> bool:
+    """Whether the object's pickle reduction names a global that resolves to it."""
     if isinstance(value, (torch.Tensor, torch.nn.Module)):
         return False
     try:
         cls = type(value)
         if cls.__qualname__ != cls.__name__:
-            # GuardsStatePickler.reducer_override, which pickle tries first,
-            # refuses an instance of a nested or local class unless it is a
-            # tuple; this refuses those tuples too, which only drops a guard.
+            # GuardsStatePickler refuses instances of nested and local classes
+            # except tuples. Be conservative about those tuples too.
             return False
         reduce = copyreg.dispatch_table.get(cls)
         if (
@@ -4824,16 +4994,22 @@ def _pickles_as_its_own_global(value: object) -> bool:
             return False
         module_name = getattr(value, "__module__", None)
         module = sys.modules.get(module_name) if isinstance(module_name, str) else None
-        # The reduction is user code, possibly O(size), and this runs per guard:
-        # only reduce a value that is one of its module's own globals. list()
-        # snapshots the dict, which another thread may grow mid-scan.
-        if module is None or not any(v is value for v in list(vars(module).values())):
+        # Only probe module globals when filtering guards. Dictionary keys
+        # are serialized in full, including qualified names like Owner.TOKEN.
+        if module is None or (
+            key_names is None
+            and not any(v is value for v in list(vars(module).values()))
+        ):
             return False
         name = reduce(value) if reduce else value.__reduce_ex__(_GUARDS_PROTOCOL)
-        return (
-            isinstance(name, str)
-            and FunctionPicklerBase._lookup(module_name, name) is value
-        )
+        if (
+            not isinstance(name, str)
+            or FunctionPicklerBase._lookup(module_name, name) is not value
+        ):
+            return False
+        if key_names is not None:
+            key_names[id(value)] = name
+        return True
     except Exception:
         return False
 
@@ -4977,6 +5153,21 @@ def pickle_guards_state(
             buf,
             protocol=_GUARDS_PROTOCOL,
         )
+        # Probe each identity once, even when several keys share a member.
+        for item, guard in builder.key_members.values():
+            cls = type(item)
+            if cls is float or cls is complex:
+                member = "NaN"
+            elif _is_nonportable_key_member(item, pickler.key_names):
+                member = _safe_type_repr(
+                    cast(type, item) if issubclass(cls, type) else cls
+                )
+            else:
+                continue
+            raise exc.PackageError(
+                f"Cannot preserve the identity of a {member} key member "
+                f"in {guard.name} after loading. Use a string or a module-level class instead."
+            )
 
         if all(
             torch.compiler.keep_portable_guards_unsafe(
@@ -5032,6 +5223,7 @@ class CheckFunctionManager:
         save_guards: bool = False,
         strict_error: bool = False,
         guard_build_local_state: Any | None = None,
+        saved_dict_keys: _SavedDictKeys | None = None,
     ) -> None:
         guards = output_graph.guards if output_graph else None
         self._weakrefs: dict[int, ReferenceType[object]] = {}
@@ -5056,6 +5248,7 @@ class CheckFunctionManager:
         self.additional_used_global_vars: OrderedSet[str] = OrderedSet()
         self.runtime_global_scope = runtime_global_scope
         self.guard_build_local_state = guard_build_local_state
+        self.saved_dict_keys = saved_dict_keys
         self.global_state: torch._C._dynamo.guards.GlobalStateGuard | None = None
         self.torch_function_mode_stack_check_fn: Callable[[], bool] | None = None
 
@@ -5419,8 +5612,26 @@ class CheckFunctionManager:
             ),
             skip_guards_check=True,
         )
+        saved_keys = None
+        if orders := builder.frozenset_key_orders:
+            # A child guard (e.g. ID_MATCH on an enum) must read the same
+            # member as the enclosing key guard, even if pickle reordered it.
+            sets = {
+                id(entry.obj) for _, entries in orders.values() for entry in entries
+            }
+            cache = builder.src_get_value_cache
+            saved_keys = _SavedDictKeys(
+                orders,
+                {
+                    src: item
+                    for src, item in cache.items()
+                    if isinstance(src, NonSerializableSetGetItemSource)
+                    and id(cache.get(src.base)) in sets
+                },
+            )
         guards_state = GuardsState(
             output_graph=output_graph_guards_state,
+            dict_keys=saved_keys,
             shape_code_parts=self.shape_code_parts,
             local_state=self.guard_manager.root.get_local_state(),
         )
