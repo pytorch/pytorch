@@ -255,8 +255,10 @@ class CrossMapLRN2d(Function):
                 square_next = input_square.select(1, c + pre_pad - 1)
                 scale_current.add_(square_next, alpha=1)
 
-            if c > pre_pad:
-                square_previous = input_square.select(1, c - pre_pad)
+            # the window of channel c is [c - size // 2, c + (size - 1) // 2],
+            # so channel c - size // 2 - 1 leaves it exactly here
+            if c > ctx.size // 2:
+                square_previous = input_square.select(1, c - ctx.size // 2 - 1)
                 scale_current.add_(square_previous, alpha=-1)
 
         ctx.scale.mul_(ctx.alpha / ctx.size).add_(ctx.k)
@@ -282,7 +284,10 @@ class CrossMapLRN2d(Function):
         accum_ratio = input.new(input_height, input_width)
 
         cache_ratio_value = 2 * ctx.alpha * ctx.beta / ctx.size
-        inversePrePad = int(ctx.size - (ctx.size - 1) / 2)
+        # the accum window must be the transpose of the forward window
+        # (m in win(c) iff c in win(m) shifted by one for even sizes);
+        # (size - 1) // 2 is the alignment that works for both parities
+        inversePrePad = int((ctx.size - 1) / 2)
 
         grad_input.resize_as_(input)
         torch.pow(ctx.scale, -ctx.beta, out=grad_input).mul_(grad_output)
