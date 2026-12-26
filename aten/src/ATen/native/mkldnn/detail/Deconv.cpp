@@ -868,6 +868,10 @@ MkldnnMemory::desc convolution_transpose_forward_expected_weights_desc(
     }
   } else {
     // Use the real data
+    TORCH_CHECK(
+        src_dims.size() == src_size,
+        "Expected input size with ", src_size, " dimensions, but got ",
+        src_dims.size());
     for (size_t i = 0; i < src_size; ++i) {
       x_dims.push_back(src_dims[i]);
     }
