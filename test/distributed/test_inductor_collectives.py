@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 import datetime
 import functools
+import logging
 import time
 import unittest
 from collections import Counter
@@ -4695,6 +4696,7 @@ class TestCompileSyncPgCrossRanks(MultiProcessTestCase):
         # diverges all over again.
         from torch._dynamo.utils import counters
         from torch._functorch._aot_autograd.autograd_cache import AOTAutogradCache
+        from torch._inductor.codecache import FxGraphCache
 
         self._init_process_group()
         torch._C._distributed_c10d._register_process_group(
@@ -4717,12 +4719,20 @@ class TestCompileSyncPgCrossRanks(MultiProcessTestCase):
 
             if self.rank == 1:
                 AOTAutogradCache.clear()
+                FxGraphCache.clear()
 
+            # Once the AOTAutograd hit is dropped, both ranks look the graph up in
+            # FxGraphCache, where only rank 0 still has it.
             compile_and_run()
             self.assertEqual(
                 counters["aot_autograd"]["autograd_cache_cross_rank_miss"],
                 1 if self.rank == 0 else 0,
             )
+            self.assertEqual(
+                counters["inductor"]["fxgraph_cache_cross_rank_miss"],
+                1 if self.rank == 0 else 0,
+            )
+            self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 0)
             self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 1)
 
             # Both ranks are warm again, so the hit survives the sync and is usable.
@@ -4731,6 +4741,46 @@ class TestCompileSyncPgCrossRanks(MultiProcessTestCase):
             self.assertEqual(
                 counters["aot_autograd"]["autograd_cache_cross_rank_miss"], 0
             )
+
+    @torch._functorch.config.patch(
+        enable_autograd_cache=True, _sync_cache_decision_cross_ranks=True
+    )
+    @torch._inductor.config.patch(fx_graph_cache=True, compile_threads=1)
+    def test_lazy_backward_retry_does_not_vote(self):
+        # With dynamic shapes the backward is compiled eagerly and a failure is
+        # suppressed until .backward() retries it. Only rank 1 fails here, so a vote
+        # from its retry would hang or be paired with rank 0's next, unrelated vote.
+        from torch._dynamo.distributed import all_ranks_hit_cache
+        from torch._inductor import compile_fx
+
+        # Fail quickly instead of hanging if the votes do not line up.
+        self._init_process_group(timeout=datetime.timedelta(seconds=30))
+        codegen = compile_fx.fx_codegen_and_compile
+        backward_compiles = 0
+
+        def fail_first_backward(*args, **kwargs):
+            nonlocal backward_compiles
+            if kwargs.get("is_backward"):
+                backward_compiles += 1
+                if self.rank == 1 and backward_compiles == 1:
+                    raise RuntimeError("injected backward compile failure")
+            return codegen(*args, **kwargs)
+
+        x = torch.arange(6.0).reshape(2, 3).requires_grad_()
+        with (
+            fresh_inductor_cache(),
+            mock.patch.object(
+                compile_fx, "fx_codegen_and_compile", fail_first_backward
+            ),
+        ):
+            torch.compile(lambda x: x.sin().sum(), dynamic=True)(x).backward()
+
+        self.assertEqual(x.grad, x.detach().cos())
+        self.assertEqual(backward_compiles, 2 if self.rank == 1 else 1)
+        # The next votes still line up across ranks.
+        logger = logging.getLogger(__name__)
+        self.assertTrue(all_ranks_hit_cache(True, logger, "test", "lookup"))
+        self.assertFalse(all_ranks_hit_cache(self.rank == 0, logger, "test", "lookup"))
 
     def test_compile_sync_pg_built_for_partitioner_sync_alone(self):
         # _sync_decision_cross_ranks builds the pg lazily on the partitioner path, which

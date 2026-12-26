@@ -1156,6 +1156,41 @@ def compile_fx_inner(
         return compiled_graph
 
 
+@contextlib.contextmanager
+def _fx_cache_decision(
+    enabled: bool,
+) -> Generator[Callable[[], bool] | None, None, None]:
+    """Agree on the candidate and, only for unanimous hits, on loading it."""
+    if not enabled:
+        yield None
+        return
+
+    from torch._dynamo.distributed import all_ranks_hit_cache
+
+    pending: str | None = "lookup"
+
+    def vote(local_hit: bool) -> bool:
+        nonlocal pending
+        if pending is None:
+            raise AssertionError("FX cache decision already complete")
+        phase = pending
+        # Never retry a failed collective from the cleanup path.
+        pending = None
+        if not all_ranks_hit_cache(local_hit, log, "FX", phase):
+            if local_hit:
+                counters["inductor"]["fxgraph_cache_cross_rank_miss"] += 1
+            return False
+        if phase == "lookup":
+            pending = "load"
+        return True
+
+    try:
+        yield lambda: vote(True)
+    finally:
+        if pending is not None:
+            vote(False)
+
+
 @time_and_log(attr="compilation time (in seconds)")
 def _compile_fx_inner(
     gm: GraphModule,
@@ -1246,15 +1281,15 @@ def _compile_fx_inner(
     with dynamo_timed(
         "fx_codegen_and_compile", log_pt2_compile_event=True, log_waitcounter=True
     ):
-        use_cache = (
-            not config.force_disable_caches
-            and (config.fx_graph_cache or fx_graph_remote_cache)
-            and not aot_mode
-            and backends_support_caching
-            and not torch._functorch.config.bundled_autograd_cache
-        )
         local = config.fx_graph_cache
         remote = fx_graph_remote_cache
+        cache_enabled = (
+            not config.force_disable_caches
+            and (local or remote)
+            and not aot_mode
+            and not functorch_config.bundled_autograd_cache
+        )
+        use_cache = cache_enabled and backends_support_caching
         set_feature_use("fx_cache", use_cache)
 
         log.debug(
@@ -1285,30 +1320,36 @@ def _compile_fx_inner(
         # in prepare_key/load_with_key, dump those settings of "cache_event_time"
         start_time = time.time_ns()
 
-        if use_cache:
-            (key_info, cache_info) = FxGraphCache.prepare_key(
-                gm, example_inputs, graph_kwargs, inputs_to_check, remote
-            )
-
-            # Attempt a cache lookup
-            if key_info is not None:
-                key, debug_lines = key_info
-                log.debug("FX cache key generated: %s", key)
-                if remote:
-                    remote_cache = FxGraphCache.get_remote_cache()
-                    log.debug("Using remote FX cache")
-                mb_compiled_graph, cache_info = FxGraphCache.load_with_key(
-                    key,
-                    debug_lines,
-                    example_inputs,
-                    local,
-                    remote_cache,
-                    is_backward=graph_kwargs.get("is_backward", False),
-                    constants=constants,
-                    fx_kwargs=graph_kwargs,
+        # Ranks must agree on cache configuration. Within a direct lookup,
+        # a rank that bypasses the cache still participates as a miss.
+        with _fx_cache_decision(
+            cache_enabled and functorch_config._sync_cache_decision_cross_ranks
+        ) as accept_hit:
+            if use_cache:
+                (key_info, cache_info) = FxGraphCache.prepare_key(
+                    gm, example_inputs, graph_kwargs, inputs_to_check, remote
                 )
-            else:
-                log.debug("Failed to generate FX cache key")
+
+                # Attempt a cache lookup
+                if key_info is not None:
+                    key, debug_lines = key_info
+                    log.debug("FX cache key generated: %s", key)
+                    if remote:
+                        remote_cache = FxGraphCache.get_remote_cache()
+                        log.debug("Using remote FX cache")
+                    mb_compiled_graph, cache_info = FxGraphCache.load_with_key(
+                        key,
+                        debug_lines,
+                        example_inputs,
+                        local,
+                        remote_cache,
+                        is_backward=graph_kwargs.get("is_backward", False),
+                        constants=constants,
+                        fx_kwargs=graph_kwargs,
+                        accept_hit=accept_hit,
+                    )
+                else:
+                    log.debug("Failed to generate FX cache key")
 
         if torch._functorch.config.bundled_autograd_cache:
             if mb_compiled_graph is not None:
@@ -1388,6 +1429,10 @@ def _compile_fx_inner(
             if key_info is None:
                 raise AssertionError("Expected key_info to be set in cache miss path")
             log.debug("FX cache miss, compiling and saving to cache")
+            # Synchronized misses measure compilation alone, excluding key
+            # generation, lookup and both waits. Keep the original estimate
+            # (including key generation and lookup) when synchronization is off.
+            compile_start = time.time_ns() if accept_hit is not None else start_time
             TritonBundler.begin_compile()
             try:
                 mb_compiled_graph = fx_codegen_and_compile(
@@ -1401,7 +1446,7 @@ def _compile_fx_inner(
                     raise AssertionError(
                         "fx_codegen_and_compile returned None in cache miss path"
                     )
-                mb_compiled_graph._time_taken_ns = time.time_ns() - start_time
+                mb_compiled_graph._time_taken_ns = time.time_ns() - compile_start
                 cache_key, debug_lines = key_info
                 mb_compiled_graph._fx_graph_cache_key = cache_key
                 mb_compiled_graph._fx_graph_cache_debug_lines = debug_lines
