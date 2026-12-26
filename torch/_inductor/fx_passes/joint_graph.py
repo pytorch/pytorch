@@ -1072,6 +1072,43 @@ def pointless_permute_pair(match: Match, arg, perm1, perm2):
     match.erase_nodes()
 
 
+def _is_attention_key_permute(match: Match) -> bool:
+    perm = match.kwargs["perm"]
+    if list(perm) != [0, 2, 3, 1]:
+        return False
+    node = match.output_node()
+    # Only split the permute when it feeds a matmul, as the transposed key of
+    # attention does after decomposition.
+    return len(node.users) > 0 and all(
+        user.target in (aten.expand.default, aten.bmm.default)
+        for user in node.users
+    )
+
+
+@register_graph_pattern(
+    CallFunction(aten.permute.default, KeywordArg("arg"), KeywordArg("perm")),
+    # pyrefly: ignore [bad-argument-type]
+    pass_dict=early_patterns,
+    extra_check=_is_attention_key_permute,
+)
+def split_attention_key_permute(match: Match, arg, perm):
+    # k.permute(0, 2, 3, 1) is k.permute(0, 2, 1, 3).transpose(-2, -1). The
+    # attention patterns in fuse_attention.py are traced from the second form,
+    # so rewrite the single permute into it before they run.
+    node = match.output_node()
+    graph = match.graph
+    with graph.inserting_before(node):
+        heads_first = graph.call_function(aten.permute.default, (arg, [0, 2, 1, 3]))
+        transposed = graph.call_function(
+            aten.permute.default, (heads_first, [0, 1, 3, 2])
+        )
+    if "val" in arg.meta:
+        heads_first.meta["val"] = aten.permute.default(arg.meta["val"], [0, 2, 1, 3])
+    transposed.meta.update(node.meta)
+    node.replace_all_uses_with(transposed)
+    match.erase_nodes()
+
+
 @register_graph_pattern(
     CallFunction(
         aten.bmm,
