@@ -304,8 +304,9 @@ memory_planning = os.environ.get("TORCHINDUCTOR_MEMORY_PLANNING", "0") == "1"
 # Enable to allow using ftz variant of exponenet instruction in triton codegen.
 use_fast_math = os.environ.get("TORCHINDUCTOR_USE_FAST_MATH") == "1"
 
-# Use slower compare/select reductions for their ordered signed-zero tie behavior.
-# NaNs are propagated regardless of this setting.
+# Match eager's signed zeros at some speed cost: compare/select max/min reductions
+# keep their ordered tie behavior, GPU fmin/fmax order -0.0 below +0.0, and
+# floating-point x + 0 is not removed as a no-op. NaNs are propagated regardless.
 strict_signed_zero = False
 
 # How to organize memory under memory_planning=True:
