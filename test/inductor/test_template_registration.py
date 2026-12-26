@@ -1,6 +1,10 @@
 # Owner(s): ["module: inductor"]
+import unittest
+
 import torch._inductor.select_algorithm as select_algorithm
+from torch._inductor.codegen.common import jinja2_env
 from torch._inductor.codegen.cutedsl.cutedsl_template import CuteDSLTemplate
+from torch._inductor.codegen.flydsl.flydsl_template import FlyDSLTemplate
 from torch._inductor.select_algorithm import ExternKernelChoice, TritonTemplate
 from torch._inductor.test_case import run_tests, TestCase
 
@@ -76,6 +80,29 @@ class TestRegistrationIdempotency(TestCase):
         ExternKernelChoice(kernel_a, name=name)
         with self.assertRaisesRegex(AssertionError, "duplicate extern kernel"):
             ExternKernelChoice(kernel_b, name=name)
+
+
+@unittest.skipIf(jinja2_env() is None, "requires jinja2")
+class TestTemplateCompilation(TestCase):
+    # Templates are compiled on first use, so check here that all of them can be.
+    def test_registered_templates_compile(self):
+        for cls in (TritonTemplate, CuteDSLTemplate, FlyDSLTemplate):
+            for name, template in cls.all_templates.items():
+                with self.subTest(cls=cls.__name__, name=name):
+                    self.assertIsNotNone(template.template)
+                    self.assertIs(template.template, template.template)
+
+    def test_syntax_error_on_first_use(self):
+        from jinja2 import TemplateSyntaxError
+
+        name = "test_invalid_template"
+        for cls, kwargs in ((TritonTemplate, {"grid": None}), (CuteDSLTemplate, {})):
+            self.addCleanup(cls.all_templates.pop, name, None)
+            template = cls(name=name, source="{% if %}", **kwargs)
+            with self.assertRaisesRegex(
+                TemplateSyntaxError, "Error in template at line 1"
+            ):
+                template.template
 
 
 if __name__ == "__main__":
