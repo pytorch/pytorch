@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import itertools
 from typing import Any
+from unittest.mock import patch
 
 import torch
 from torch import nn, Tensor
@@ -758,6 +760,60 @@ class TestDifferentiableOptimizer(TestCase):
                 *kwargs.values(),
             ),
         )
+
+    def test_sgd_momentum_differentiable_weight_decay_and_lr(self):
+        params = torch.rand(10, requires_grad=True, dtype=torch.float64)
+        grad = torch.rand_like(params, requires_grad=True, dtype=torch.float64)
+
+        weight_decay = torch.tensor(0.9, requires_grad=True, dtype=torch.float64)
+        lr = torch.tensor(0.001, requires_grad=True, dtype=torch.float64)
+
+        mbuff = torch.rand_like(params, requires_grad=True, dtype=torch.float64)
+
+        # An empty state checks the step that creates the momentum buffer.
+        for state, flags in itertools.product(
+            ({"momentum_buffer": mbuff}, {}),
+            ({}, {"dampening": 0.5}, {"maximize": True}, {"nesterov": True}),
+        ):
+            with self.subTest(state=list(state), **flags):
+                kwargs: dict[str, Any] = {
+                    "weight_decay": weight_decay,
+                    "lr": lr,
+                    "momentum": 0.9,
+                    "differentiable": True,
+                    **flags,
+                }
+
+                gradcheck(
+                    _multistep_backprop_diff_hyperparams_fn,
+                    (
+                        params,
+                        grad,
+                        state,
+                        SGD,
+                        kwargs,  # includes lr & weight_decay
+                        *state.values(),
+                        *kwargs.values(),
+                    ),
+                )
+
+    def test_sgd_differentiable_does_not_use_foreach(self):
+        def step(**kwargs):
+            param = torch.rand(3, requires_grad=True).clone()
+            param.grad = torch.rand(3)
+            lr = torch.tensor(0.1, requires_grad=True)
+            SGD([param], lr=lr, differentiable=True, **kwargs).step()
+            return torch.autograd.grad(param.sum(), lr)[0], -param.grad.sum()
+
+        # foreach is the default on accelerators.
+        with patch(
+            "torch.optim.optimizer._get_foreach_kernels_supported_devices",
+            return_value=["cpu"],
+        ):
+            self.assertEqual(*step())
+
+        with self.assertRaisesRegex(AssertionError, "don't support autograd"):
+            step(foreach=True)
 
 
 if __name__ == "__main__":

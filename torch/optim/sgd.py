@@ -142,6 +142,7 @@ class SGD(Optimizer):
                 fused=group["fused"],
                 grad_scale=getattr(self, "grad_scale", None),
                 found_inf=getattr(self, "found_inf", None),
+                differentiable=group["differentiable"],
             )
 
             if group["momentum"] != 0:
@@ -263,6 +264,7 @@ def sgd(
     fused: bool | None = None,
     grad_scale: Tensor | None = None,
     found_inf: Tensor | None = None,
+    differentiable: bool = False,
     *,
     weight_decay: float,
     momentum: float,
@@ -280,7 +282,7 @@ def sgd(
         # because JIT can't handle Optionals nor fancy conditionals when scripting
         if not torch.jit.is_scripting():
             fused, foreach = _default_to_fused_or_foreach(
-                params, differentiable=False, use_fused=False
+                params, differentiable, use_fused=False
             )
         else:
             foreach = False
@@ -315,6 +317,7 @@ def sgd(
         maximize=maximize,
         grad_scale=grad_scale,
         found_inf=found_inf,
+        differentiable=differentiable,
     )
 
 
@@ -335,6 +338,7 @@ def _single_tensor_sgd(
     nesterov: bool,
     maximize: bool,
     has_sparse_grad: bool,
+    differentiable: bool,
 ) -> None:
     if grad_scale is not None or found_inf is not None:
         raise AssertionError("Expected grad_scale and found_inf to be None")
@@ -360,13 +364,17 @@ def _single_tensor_sgd(
             buf = momentum_buffer_list[i]
 
             if buf is None:
-                buf = grad.detach().clone()
+                buf = grad.clone() if differentiable else grad.detach().clone()
                 momentum_buffer_list[i] = buf
             else:
                 buf.mul_(momentum).add_(grad, alpha=1 - dampening)
 
             if nesterov:
                 grad = grad.add(buf, alpha=momentum)
+            elif differentiable:
+                # The param update below saves grad for backward when lr requires
+                # grad, and the next step updates buf in place.
+                grad = buf.clone()
             else:
                 grad = buf
 
@@ -395,12 +403,16 @@ def _multi_tensor_sgd(
     nesterov: bool,
     maximize: bool,
     has_sparse_grad: bool,
+    differentiable: bool,
 ) -> None:
     if grad_scale is not None or found_inf is not None:
         raise AssertionError("Expected grad_scale and found_inf to be None")
 
     if len(params) == 0:
         return
+
+    if differentiable:
+        raise AssertionError("_foreach ops don't support autograd")
 
     lr = _to_scalar(lr)
 
@@ -492,11 +504,14 @@ def _fused_sgd(
     nesterov: bool,
     maximize: bool,
     has_sparse_grad: bool,
+    differentiable: bool,
 ) -> None:
     if not params:
         return
     if has_sparse_grad:
         raise RuntimeError("`_fused_sgd` does not support sparse gradients")
+    if differentiable:
+        raise RuntimeError("SGD with fused=True does not support differentiable=True")
     grad_scale_dict: DeviceDict = (
         {grad_scale.device: grad_scale} if grad_scale is not None else {}
     )
