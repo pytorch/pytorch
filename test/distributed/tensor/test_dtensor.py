@@ -1341,6 +1341,10 @@ class DTensorMeshTest(DTensorTestBase):
             True,
             local_res,
         )
+        # equal reduces only over the mesh, so ranks outside it keep the
+        # default value True even when the tensors differ
+        dtensor3 = DTensor.from_local(torch.zeros(4, 3), mesh, [Shard(0)])
+        self.sub_mesh_assert_equal(mesh.mesh, False, True, dtensor1.equal(dtensor3))
 
         # test 0-d tensor return value
         local_tensor = torch.ones(4, 3)
@@ -1362,6 +1366,30 @@ class DTensorMeshTest(DTensorTestBase):
             [torch.tensor([])] * 2,
             [dt.to_local() for dt in dtensor_list],
         )
+
+    @with_comms
+    def test_equal_disjoint_sub_meshes(self):
+        # Disjoint sub-meshes run equal on their own tensors. Only ranks 4 to 7
+        # compare different tensors, so equal must stay True on ranks 0 to 3.
+        mesh_3d = init_device_mesh(
+            self.device_type, (2, 2, 2), mesh_dim_names=("dp", "tp", "cp")
+        )
+        tensor = torch.arange(8.0)
+        other = tensor.clone()
+        if self.rank >= 4:
+            other[-1] = 99.0
+
+        def equal_on(mesh):
+            placements = [Shard(0)] * mesh.ndim
+            return torch.equal(
+                distribute_tensor(tensor, mesh, placements, src_data_rank=None),
+                distribute_tensor(other, mesh, placements, src_data_rank=None),
+            )
+
+        self.assertEqual(equal_on(mesh_3d["tp", "cp"]), self.rank < 4)
+        self.assertEqual(equal_on(mesh_3d["cp"]), self.rank < 4)
+        # On the full mesh, every rank must see the shard that differs.
+        self.assertFalse(equal_on(mesh_3d))
 
     @with_comms
     def test_distribute_partial_sum_integer_sub_mesh(self):
@@ -1601,6 +1629,7 @@ DTensorMeshTestWithLocalTensor = create_local_tensor_test_class(
         "test_from_local_sub_mesh",
         "test_inplace_op_sub_mesh",
         "test_default_value_sub_mesh",
+        "test_equal_disjoint_sub_meshes",
         "test_redistribute_sub_mesh",
         "test_distribute_partial_sum_integer_sub_mesh",
         # Local tensor mode doesn't support tensors of different types on different ranks
