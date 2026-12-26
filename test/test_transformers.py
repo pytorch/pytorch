@@ -584,6 +584,44 @@ class TestTransformersGeneric(NNTestCase):
             _test_nested_fastpath(model, aligned_key_padding_mask)
             _test_nested_fastpath(model, not_aligned_key_padding_mask)
 
+    @unittest.skipIf(TEST_WITH_CROSSREF, 'Fastpath not available with crossref')
+    @torch.no_grad()
+    def test_float_mask_bypasses_fastpath(self):
+        x = torch.tensor([[[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]])
+        float_kpm = torch.tensor([[0.0, 0.0, -0.5]])
+        float_attn_mask = torch.full((3, 3), -0.5)
+
+        encoder_layer = torch.nn.TransformerEncoderLayer(
+            d_model=2, nhead=2, dim_feedforward=8, batch_first=True
+        ).eval()
+
+        for src_mask, kpm in (
+            (float_attn_mask, None),
+            (None, float_kpm),
+            (float_attn_mask, float_kpm),
+        ):
+            with patch('torch._transformer_encoder_layer_fwd') as fastpath_mock:
+                encoder_layer(x, src_mask=src_mask, src_key_padding_mask=kpm)
+                self.assertFalse(fastpath_mock.called)
+
+        for enable_nested_tensor in (True, False):
+            model = torch.nn.TransformerEncoder(
+                encoder_layer,
+                num_layers=2,
+                enable_nested_tensor=enable_nested_tensor,
+                mask_check=True,
+            ).eval()
+            for am, kpm in (
+                (float_attn_mask, None),
+                (None, float_kpm),
+                (float_attn_mask, float_kpm),
+            ):
+                with patch('torch._transformer_encoder_layer_fwd') as fastpath_mock:
+                    with patch('torch._nested_tensor_from_mask') as nested_mock:
+                        model(x, mask=am, src_key_padding_mask=kpm)
+                        self.assertFalse(fastpath_mock.called)
+                        self.assertFalse(nested_mock.called)
+
     # Test failing MHA when bias was NoneType
     def test_bias_is_none(self):
         x = torch.rand((1, 5, 10))
@@ -778,6 +816,51 @@ class TestTransformersAccelerator(NNTestCase):
         model.eval()
         with torch.no_grad():
             model(src, src_mask=src_mask)
+
+    @parametrize("enable_nested_tensor", [True, False])
+    def test_transformerencoder_fastpath_float_mask(self, device, enable_nested_tensor):
+        torch.manual_seed(0)
+        layer = nn.TransformerEncoderLayer(
+            d_model=8, nhead=2, dim_feedforward=16, dropout=0.0, batch_first=True, device=device
+        ).eval()
+        encoder = nn.TransformerEncoder(
+            layer, num_layers=2, enable_nested_tensor=enable_nested_tensor
+        ).eval()
+        src = torch.randn(2, 4, 8, device=device)
+
+        sparse_bias = torch.full((4, 4), -0.5, device=device)
+        sparse_bias.fill_diagonal_(0.0)
+        dense_bias = torch.full((4, 4), -0.25, device=device)
+        # Left-aligned zero prefix triggers the NestedTensor fast path if unguarded.
+        pad_float = torch.tensor(
+            [[0.0, 0.0, -0.5, -0.5], [0.0, 0.0, 0.0, -0.5]], device=device
+        )
+
+        mask_cases = [
+            (sparse_bias, None),
+            (dense_bias, None),
+            (None, pad_float),
+            (sparse_bias, pad_float),
+        ]
+
+        previous_fastpath = torch.backends.mha.get_fastpath_enabled()
+        try:
+            with torch.no_grad():
+                for src_mask, pad_mask in mask_cases:
+                    torch.backends.mha.set_fastpath_enabled(True)
+                    layer_fast = layer(src, src_mask=src_mask, src_key_padding_mask=pad_mask)
+                    enc_fast = encoder(src, mask=src_mask, src_key_padding_mask=pad_mask)
+
+                    torch.backends.mha.set_fastpath_enabled(False)
+                    layer_slow = layer(src, src_mask=src_mask, src_key_padding_mask=pad_mask)
+                    enc_slow = encoder(src, mask=src_mask, src_key_padding_mask=pad_mask)
+
+                    self.assertTrue(torch.isfinite(layer_fast).all())
+                    self.assertTrue(torch.isfinite(enc_fast).all())
+                    self.assertEqual(layer_fast, layer_slow)
+                    self.assertEqual(enc_fast, enc_slow)
+        finally:
+            torch.backends.mha.set_fastpath_enabled(previous_fastpath)
 
     @parametrize("nhead", [3, 4])
     def test_transformerencoderlayer_no_fastpath_with_hooks(self, device, nhead):
