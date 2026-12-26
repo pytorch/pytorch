@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string_view>
@@ -509,6 +510,12 @@ static std::error_code lastErrorCode() {
                   : std::make_error_code(std::errc::io_error);
 }
 
+// Trace file names are UTF-8. Windows reads a narrow path in the active code
+// page, so the file APIs get a path built from the UTF-8 bytes instead.
+static std::filesystem::path utf8Path(const std::string& name) {
+  return std::filesystem::path(std::u8string(name.begin(), name.end()));
+}
+
 void ChromeTraceLogger::recordWriteError(std::error_code error) {
   if (!writeError_) {
     writeError_ = error;
@@ -517,7 +524,8 @@ void ChromeTraceLogger::recordWriteError(std::error_code error) {
 
 void ChromeTraceLogger::openTraceFile() {
   tempFileName_ = fileName_ + ".tmp";
-  traceOf_.open(tempFileName_, std::ofstream::out | std::ofstream::trunc);
+  traceOf_.open(
+      utf8Path(tempFileName_), std::ofstream::out | std::ofstream::trunc);
   if (!traceOf_) {
     recordWriteError(lastErrorCode());
     PLOG(ERROR) << "Failed to open '" << fileName_ << "'";
@@ -1151,16 +1159,20 @@ void ChromeTraceLogger::finalizeTrace(int64_t endTime) {
   if (!traceOf_) {
     recordWriteError(std::make_error_code(std::errc::io_error));
     LOG(ERROR) << "Failed to write " << tempFileName_;
-    remove(tempFileName_.c_str());
+    std::error_code ignored;
+    std::filesystem::remove(utf8Path(tempFileName_), ignored);
     return;
   }
 
   // On some systems, rename() fails if the destination file exists.
   // So, remove the destination file first.
-  remove(fileName_.c_str());
-  if (rename(tempFileName_.c_str(), fileName_.c_str()) != 0) {
-    recordWriteError(lastErrorCode());
-    PLOG(ERROR) << "Failed to rename " << tempFileName_ << " to " << fileName_;
+  std::error_code error;
+  std::filesystem::remove(utf8Path(fileName_), error);
+  std::filesystem::rename(utf8Path(tempFileName_), utf8Path(fileName_), error);
+  if (error) {
+    recordWriteError(error);
+    LOG(ERROR) << "Failed to rename " << tempFileName_ << " to " << fileName_
+               << ": " << error.message();
   } else {
     LOG(INFO) << "Renamed the trace file to " << fileName_;
   }
