@@ -1680,12 +1680,21 @@ def flex_attention_backward_fake_tensor_mode(
     )
     broadcasted_grad_value = _permute_strides(broadcasted_grad_value, value.stride())
 
-    from torch.fx.experimental.symbolic_shapes import guard_or_false, sym_and
+    from torch.fx.experimental.symbolic_shapes import (
+        guard_or_false,
+        has_free_unbacked_symbols,
+        statically_known_true,
+        sym_and,
+    )
 
     # This branch chooses fake tensor metadata, including strides. Guarding is
     # valid for backed symbolic sizes, while unbacked/data-dependent predicates
-    # conservatively fall through to the non-broadcast contract below.
-    if guard_or_false(sym_and(Bkv == 1, Bq > 1)):
+    # conservatively fall through to the non-broadcast contract below. A
+    # statically batch-1 key/value against an unbacked query batch always sums
+    # over the query batch, mathematically the identity at batch 1.
+    if (
+        has_free_unbacked_symbols(Bq) and statically_known_true(Bkv == 1)
+    ) or guard_or_false(sym_and(Bkv == 1, Bq > 1)):
         grad_key = torch.sum(broadcasted_grad_key, dim=0, keepdim=True)
         grad_value = torch.sum(broadcasted_grad_value, dim=0, keepdim=True)
     else:
