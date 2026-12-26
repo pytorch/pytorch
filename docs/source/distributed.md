@@ -902,6 +902,19 @@ as an alternative to specifying `init_method`.) There are 3 choices for
 Key-Value Stores: {class}`~torch.distributed.TCPStore`,
 {class}`~torch.distributed.FileStore`, and {class}`~torch.distributed.HashStore`.
 
+Use `store.barrier_reusable(key, world_size, timeout)` when the same logical
+barrier needs to synchronize workers over multiple rounds. Each completed
+round opens the next. If a caller times out before the round completes,
+its arrival is withdrawn, and a retry contributes a new arrival.
+
+Use the same key and world size for all participants in a round. Each call
+counts as one participant. The store must implement atomic `compare_set`.
+The reusable barrier keeps one internal state key per logical barrier.
+Leave keys starting with `__c10d_reusable_barrier_v1__/` reserved for it.
+The timeout controls the wait for peers. Store operations also remain subject
+to the backend's own I/O timeout. A worker that exits without withdrawing
+its arrival is outside the timeout recovery guarantee.
+
 ```{eval-rst}
 .. autoclass:: Store
     :members:
