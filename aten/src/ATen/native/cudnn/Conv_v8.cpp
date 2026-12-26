@@ -1078,7 +1078,8 @@ bool try_configs(
     const Tensor& x,
     const Tensor& y,
     const Tensor& w,
-    const cudnnBackendDescriptorType_t operation) {
+    const cudnnBackendDescriptorType_t operation,
+    const bool update_cache) {
   for (auto config_iter = configs_begin; config_iter != configs_end;
        ++config_iter) {
     try {
@@ -1091,7 +1092,9 @@ bool try_configs(
         continue;
       }
       run_conv_plan(handle, x, y, w, plan, operation);
-      _get_benchmark_cache()->update(key, plan);
+      if (update_cache) {
+        _get_benchmark_cache()->update(key, plan);
+      }
       return true;
     } catch (cudnn_frontend::cudnnException&) {
     } catch (CuDNNError&) {
@@ -1112,7 +1115,8 @@ bool try_configs_fused(
     const Tensor& y,
     const Tensor& w,
     const Tensor& z,
-    const Tensor& b) {
+    const Tensor& b,
+    const bool update_cache) {
   for (auto config_iter = configs_begin; config_iter != configs_end;
        ++config_iter) {
     try {
@@ -1125,7 +1129,9 @@ bool try_configs_fused(
         continue;
       }
       run_conv_plan_fused(handle, x, y, w, z, b, plan);
-      _get_benchmark_cache_fused()->update(key, plan);
+      if (update_cache) {
+        _get_benchmark_cache_fused()->update(key, plan);
+      }
       return true;
     } catch (cudnn_frontend::cudnnException&) {
     } catch (CuDNNError&) {
@@ -1144,7 +1150,8 @@ bool try_configs(
     const Tensor& x,
     const Tensor& y,
     const Tensor& w,
-    const cudnnBackendDescriptorType_t operation) {
+    const cudnnBackendDescriptorType_t operation,
+    const bool update_cache) {
   return try_configs(
       configs.begin(),
       configs.end(),
@@ -1154,7 +1161,8 @@ bool try_configs(
       x,
       y,
       w,
-      operation);
+      operation,
+      update_cache);
 }
 
 bool try_configs_fused(
@@ -1166,9 +1174,20 @@ bool try_configs_fused(
     const Tensor& y,
     const Tensor& w,
     const Tensor& z,
-    const Tensor& b) {
+    const Tensor& b,
+    const bool update_cache) {
   return try_configs_fused(
-      configs.begin(), configs.end(), opgraph_tag, key, handle, x, y, w, z, b);
+      configs.begin(),
+      configs.end(),
+      opgraph_tag,
+      key,
+      handle,
+      x,
+      y,
+      w,
+      z,
+      b,
+      update_cache);
 }
 
 void run_single_conv(
@@ -1207,7 +1226,11 @@ void run_single_conv(
       std::ignore = cudaGetLastError(); // clear CUDA error
     }
   }
-  if (!benchmark) {
+  // If the cached plan failed to allocate its workspace, pick a plan for this
+  // call only. The cached plan is still the right one once memory is free, and
+  // benchmarking now would only time the plans that fit in the memory left.
+  const bool update_cache = search == nullptr;
+  if (!benchmark || !update_cache) {
     std::string opgraph_tag; // extra data needed for errata filter
     // top config from heuristic
     auto engine_config_result = get_configs_from_heuristics(
@@ -1234,7 +1257,8 @@ void run_single_conv(
               x,
               y,
               w,
-              operation)) {
+              operation,
+              update_cache)) {
         return;
       }
     }
@@ -1270,7 +1294,8 @@ void run_single_conv(
               x,
               y,
               w,
-              operation)) {
+              operation,
+              update_cache)) {
         return;
       }
     }
@@ -1297,7 +1322,8 @@ void run_single_conv(
             x,
             y,
             w,
-            operation)) {
+            operation,
+            update_cache)) {
       return;
     }
     TORCH_CHECK(
@@ -1364,7 +1390,9 @@ void run_fused_conv(
       std::ignore = cudaGetLastError(); // clear CUDA error
     }
   }
-  if (!benchmark) {
+  // See run_single_conv: keep the cached plan if it only failed with OOM.
+  const bool update_cache = search == nullptr;
+  if (!benchmark || !update_cache) {
     std::string opgraph_tag; // extra data needed for errata filter
     // top heuristic config
     auto engine_config_result = get_configs_from_heuristics_fused(
@@ -1394,7 +1422,8 @@ void run_fused_conv(
               y,
               w,
               z,
-              b)) {
+              b,
+              update_cache)) {
         return;
       }
     }
@@ -1433,7 +1462,8 @@ void run_fused_conv(
               y,
               w,
               z,
-              b)) {
+              b,
+              update_cache)) {
         return;
       }
     }
@@ -1463,7 +1493,8 @@ void run_fused_conv(
             y,
             w,
             z,
-            b)) {
+            b,
+            update_cache)) {
       return;
     }
     TORCH_CHECK(
