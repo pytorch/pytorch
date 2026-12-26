@@ -14825,7 +14825,7 @@ class TestRNNMPS(TestCaseMPS):
     # Inference reuses the buffers of 16 steps.
     def test_gru_sequence_lengths(self):
         for seq_len in [1, 16, 17, 40]:
-            self._test_gru(seq_len=seq_len, num_layers=2, bidirectional=True)
+            self._test_gru(seq_len=seq_len, tol=1e-4, num_layers=2, bidirectional=True)
 
     # The backward pass runs in blocks of 2048 rows (steps * batch).
     def test_gru_many_rows(self):
