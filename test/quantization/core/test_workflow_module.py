@@ -454,6 +454,19 @@ class TestObserver(QuantizationTestCase):
             self.assertTrue(torch.equal(obs.min_val, new_obs.min_val))
             self.assertTrue(torch.equal(obs.max_val, new_obs.max_val))
 
+    def test_per_channel_observers_ch_axis_out_of_range(self):
+        observer_list = [PerChannelMinMaxObserver, MovingAveragePerChannelMinMaxObserver]
+        x = torch.randn(4, 3)
+        for obs_cls in observer_list:
+            for ch_axis in (2, 5, -3):
+                obs = obs_cls(ch_axis=ch_axis)
+                with self.assertRaisesRegex(IndexError, "ch_axis is out of range"):
+                    obs(x)
+            obs = obs_cls(ch_axis=-1)
+            obs(x)
+            self.assertEqual(obs.min_val, x.amin(dim=0))
+            self.assertEqual(obs.max_val, x.amax(dim=0))
+
 # HistogramObserver that works like it does on master
 class _ReferenceHistogramObserver(HistogramObserver):
     def __init__(self, *args, **kwargs):

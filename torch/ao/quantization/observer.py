@@ -771,6 +771,11 @@ class PerChannelMinMaxObserver(UniformQuantizationObserverBase):
         max_val = self.max_val
         x_dim = x.size()
 
+        if self.ch_axis < -len(x_dim) or self.ch_axis >= len(x_dim):
+            raise IndexError(
+                f"ch_axis is out of range (expected to be in range of "
+                f"[{-len(x_dim)}, {len(x_dim) - 1}], but got {self.ch_axis})"
+            )
         new_axis_list = [i for i in range(len(x_dim))]  # noqa: C416
         new_axis_list[self.ch_axis] = 0
         new_axis_list[0] = self.ch_axis
@@ -966,6 +971,11 @@ class MovingAveragePerChannelMinMaxObserver(PerChannelMinMaxObserver):
         max_val = self.max_val
         x_dim = x.size()
 
+        if self.ch_axis < -len(x_dim) or self.ch_axis >= len(x_dim):
+            raise IndexError(
+                f"ch_axis is out of range (expected to be in range of "
+                f"[{-len(x_dim)}, {len(x_dim) - 1}], but got {self.ch_axis})"
+            )
         new_axis_list = [i for i in range(len(x_dim))]  # noqa: C416
         new_axis_list[self.ch_axis] = 0
         new_axis_list[0] = self.ch_axis
