@@ -32,17 +32,15 @@ from torch._inductor.utils import (
     fresh_cache,
     is_big_gpu,
 )
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_WINDOWS,
     parametrize,
     skipIfNoCuteDSL,
 )
-from torch.testing._internal.inductor_utils import (
-    GPU_TYPE,
-    requires_gpu,
-    requires_triton,
-)
+from torch.testing._internal.inductor_utils import HAS_TRITON, requires_triton
 
 
 CUTEDSL_ADD_TEMPLATE = r"""
@@ -106,6 +104,8 @@ def {{kernel_name}}_precompile(precompile_shapes, precompile_strides=None,
 
 
 class TestNVGemmPickling(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
     @unittest.skipIf(
         not ensure_nv_universal_gemm_available(),
         "NVIDIA Universal GEMM (cutlass.operators) library not available",
@@ -173,41 +173,8 @@ def _forked_daemon_compile_worker(q):
 
 
 @instantiate_parametrized_tests
-class TestAsyncCompile(TestCase):
-    @requires_gpu()
-    @requires_triton()
-    def test_template_kernel_single_submission(self):
-        if not is_big_gpu():
-            self.skipTest("Need big GPU for Triton mm templates")
-        # Template kernels are submitted eagerly to the warm pool and again from
-        # the wrapper; both submissions must carry the same source so the second
-        # is a cache hit instead of a second compile racing on the cache file.
-        sources = collections.defaultdict(set)
-        original = AsyncCompile.triton
-
-        def spy(self_, kernel_name, source_code, device_str="cuda"):
-            sources[kernel_name].add(source_code)
-            return original(self_, kernel_name, source_code, device_str)
-
-        a = torch.randn(256, 512, device=GPU_TYPE, dtype=torch.float16)
-        b = torch.randn(512, 256, device=GPU_TYPE, dtype=torch.float16)
-        with (
-            config.patch(
-                compile_threads=8,
-                max_autotune=True,
-                max_autotune_gemm_backends="TRITON",
-            ),
-            patch.object(AsyncCompile, "triton", spy),
-            fresh_cache(),
-        ):
-            shutdown_compile_workers()
-            AsyncCompile.wait_pool_ready()
-            self.assertTrue(AsyncCompile.use_process_pool())
-            torch.compile(lambda x, y: torch.mm(x, y) * 2)(a, b)
-        template_kernels = [k for k in sources if k.startswith("triton_tem_")]
-        self.assertTrue(template_kernels)
-        for kernel_name in template_kernels:
-            self.assertEqual(len(sources[kernel_name]), 1, kernel_name)
+class TestAsyncCompileGeneric(TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_flydsl_returns_kernel_wrapper(self):
         source = """
@@ -355,89 +322,6 @@ def test_flydsl_loader_main(value, stream):
             self.assertTrue(ready_future_cleared)
             self.assertFalse(use_process_pool)
 
-    def _assert_fork_pool_unsupported_on_windows(self):
-        # Windows has no fork(), so asking for a fork pool raises a clear error.
-        with config.patch(worker_start_method="fork", compile_threads=2):
-            shutdown_compile_workers()
-            with self.assertRaisesRegex(RuntimeError, "not supported on Windows"):
-                AsyncCompile.wait_pool_ready()
-
-    @requires_gpu()
-    @requires_triton()
-    @parametrize("method", ("subprocess", "fork", "spawn"))
-    def test_pool(self, method):
-        if method == "fork" and IS_WINDOWS:
-            self._assert_fork_pool_unsupported_on_windows()
-            return
-
-        def fn(x, y):
-            return x + y
-
-        x = torch.rand(10).to(GPU_TYPE)
-        y = torch.rand(10).to(GPU_TYPE)
-
-        with config.patch("worker_start_method", method):
-            shutdown_compile_workers()
-            AsyncCompile.wait_pool_ready()
-
-            with fresh_cache():
-                compiled_fn = torch.compile(fn)
-                self.assertEqual(fn(x, y), compiled_fn(x, y))
-
-    @requires_gpu()
-    @requires_triton()
-    @parametrize("method", ("subprocess", "fork"))
-    def test_pool_compile_on_one_rank_without_triton_cache_dir(self, method):
-        # compile_on_one_rank kernels carry no device index, and a worker forked after
-        # CUDA initialization cannot look up the current device to pick a cache dir.
-        if method == "fork" and IS_WINDOWS:
-            self._assert_fork_pool_unsupported_on_windows()
-            return
-
-        def fn(x, y):
-            return x + y
-
-        x = torch.rand(10, device=GPU_TYPE)
-        y = torch.rand(10, device=GPU_TYPE)
-
-        with (
-            config.patch(worker_start_method=method, compile_threads=2),
-            torch.compiler.config.patch(compile_on_one_rank=True),
-            patch.dict(os.environ),
-        ):
-            os.environ.pop("TRITON_CACHE_DIR", None)
-            shutdown_compile_workers()
-            try:
-                AsyncCompile.wait_pool_ready()
-                self.assertTrue(AsyncCompile.use_process_pool())
-                self.assertFalse(AsyncCompile.should_use_thread_workers())
-                self.assertEqual(torch.compile(fn)(x, y), fn(x, y))
-            finally:
-                shutdown_compile_workers()
-
-    @requires_gpu()
-    @requires_triton()
-    def test_bad_kernel(self):
-        shutdown_compile_workers()
-
-        with config.patch(worker_start_method="subprocess", compile_threads=8):
-            async_compile = AsyncCompile()
-            AsyncCompile.wait_pool_ready()
-            with self.assertRaises(SubprocException):
-                async_compile.triton(
-                    "fake_kernel_name", source_code="This definitely doesn't exist"
-                ).result()
-
-    @requires_gpu()
-    @requires_triton()
-    def test_wait_pool_ready(self):
-        shutdown_compile_workers()
-
-        with config.patch(worker_start_method="subprocess", compile_threads=8):
-            AsyncCompile.wait_pool_ready()
-            self.assertTrue(AsyncCompile._ready_future.done())
-            self.assertTrue(AsyncCompile.use_process_pool())
-
     def test_subprocess_pool_registers_multiprocessing_finalizer(self):
         class FakeSubprocPool:
             def __init__(self, *args, **kwargs):
@@ -507,97 +391,6 @@ def triton_user_kernel_post_helper(value):
             extra_config["autotune_lookup_table"], {fn_hash: lookup_config}
         )
 
-    @requires_gpu()
-    @requires_triton()
-    @patch("torch._inductor.runtime.coordinate_descent_tuner.CoordescTuner.autotune")
-    @parametrize("method", ("subprocess", "fork", "spawn"))
-    def test_autotune_lookup_table(self, mock_autotune, method):
-        if method == "fork" and IS_WINDOWS:
-            self._assert_fork_pool_unsupported_on_windows()
-            return
-
-        def f(a, b):
-            return (a @ b).to(torch.float32).sum(dim=1)
-
-        # Fake name to make sure the lookup table is name agnostic
-        # When codegen/triton.py is changed, func_def must be updated
-        loop_header = (
-            "for r0_offset in tl.range(0, r0_numel, R0_BLOCK, num_stages = 2):"
-            if torch.version.hip
-            else "for r0_offset in tl.range(0, r0_numel, R0_BLOCK):"
-        )
-
-        func_def = f"""
-def triton_fused_fake_name(in_ptr0, out_ptr0, xnumel, r0_numel, XBLOCK : tl.constexpr, R0_BLOCK : tl.constexpr):
-    xnumel = 1024
-    r0_numel = 11776
-    rnumel = r0_numel
-    RBLOCK: tl.constexpr = R0_BLOCK
-    xoffset = tl.program_id(0) * XBLOCK
-    xindex = xoffset + tl.arange(0, XBLOCK)[:, None]
-    xmask = xindex < xnumel
-    r0_base = tl.arange(0, R0_BLOCK)[None, :]
-    rbase = r0_base
-    x0 = xindex
-    _tmp2 = tl.full([XBLOCK, R0_BLOCK], 0, tl.float32)
-    {loop_header}
-        r0_index = r0_offset + r0_base
-        r0_mask = r0_index < r0_numel
-        roffset = r0_offset
-        rindex = r0_index
-        r0_1 = r0_index
-        tmp0 = tl.load(in_ptr0 + (r0_1 + 11776*x0), r0_mask & xmask, eviction_policy='evict_first', other=0.0).to(tl.float32)
-        tmp1 = tmp0.to(tl.float32)
-        tmp3 = _tmp2 + tmp1
-        _tmp2 = tl.where(r0_mask & xmask, tmp3, _tmp2)
-    tmp2 = tl.sum(_tmp2, 1)[:, None]
-    tl.store(out_ptr0 + (x0), tmp2, xmask)
-
-"""
-
-        fn_hash = generate_lookup_hash_from_source_code(
-            str({"x": 1024, "r0_": 16384}), func_def
-        )
-        block_configs = {
-            "XBLOCK": 1,
-            "R0_BLOCK": 128,
-        }
-        num_warps = 16
-        num_stages = 1
-        autotune_lookup_table = {
-            fn_hash: {**block_configs, "num_warps": num_warps, "num_stages": num_stages}
-        }
-        autotune_config = Config(
-            block_configs, num_warps=num_warps, num_stages=num_stages
-        )
-        mock_autotune.return_value = autotune_config
-
-        a = torch.randn(1152, 1024, device=GPU_TYPE, dtype=torch.float16).T
-        b = torch.randn(1152, 11776, device=GPU_TYPE, dtype=torch.float16)
-        compiled_f = torch.compile(f)
-
-        with config.patch(
-            {
-                "autotune_lookup_table": autotune_lookup_table,
-                "coordinate_descent_tuning": True,
-                "worker_start_method": method,
-            }
-        ):
-            shutdown_compile_workers()
-            AsyncCompile.wait_pool_ready()
-            with fresh_cache():
-                compiled_f(a, b)
-
-        # Check that the input to coordinate descent (the resulting chosen config)
-        # is the same as the one in the lookup table
-        mock_autotune.assert_called_once()
-        args, _ = mock_autotune.call_args
-        self.assertTrue(isinstance(args[1], Config))
-
-        self.assertEqual(args[1].kwargs, autotune_config.kwargs)
-        self.assertEqual(args[1].num_warps, autotune_config.num_warps)
-        self.assertEqual(args[1].num_stages, autotune_config.num_stages)
-
     @parametrize(
         "scheduled_rsplit,cached_rsplit,xblock,num_stages,extra_meta,accepted",
         (
@@ -613,7 +406,7 @@ def triton_fused_fake_name(in_ptr0, out_ptr0, xnumel, r0_numel, XBLOCK : tl.cons
             (18, 18, 2, 1, {"tma_min_block_sizes": {"XBLOCK": 4}}, False),
         ),
     )
-    @requires_triton()
+    @unittest.skipIf(not HAS_TRITON, "requires triton")
     def test_mix_order_autotune_lookup_table(
         self,
         scheduled_rsplit,
@@ -729,8 +522,217 @@ def triton_fused_fake_name(in_ptr0, out_ptr0, xnumel, r0_numel, XBLOCK : tl.cons
         self.assertIs(extra_config["static_launch_user_defined_triton_kernels"], True)
 
 
+class TestAsyncCompileDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @requires_triton()
+    def test_template_kernel_single_submission(self, device):
+        if not is_big_gpu():
+            self.skipTest("Need big GPU for Triton mm templates")
+        # Template kernels are submitted eagerly to the warm pool and again from
+        # the wrapper; both submissions must carry the same source so the second
+        # is a cache hit instead of a second compile racing on the cache file.
+        sources = collections.defaultdict(set)
+        original = AsyncCompile.triton
+
+        def spy(self_, kernel_name, source_code, device_str=torch.device(device).type):
+            sources[kernel_name].add(source_code)
+            return original(self_, kernel_name, source_code, device_str)
+
+        a = torch.randn(256, 512, device=device, dtype=torch.float16)
+        b = torch.randn(512, 256, device=device, dtype=torch.float16)
+        with (
+            config.patch(
+                compile_threads=8,
+                max_autotune=True,
+                max_autotune_gemm_backends="TRITON",
+            ),
+            patch.object(AsyncCompile, "triton", spy),
+            fresh_cache(),
+        ):
+            shutdown_compile_workers()
+            AsyncCompile.wait_pool_ready()
+            self.assertTrue(AsyncCompile.use_process_pool())
+            torch.compile(lambda x, y: torch.mm(x, y) * 2)(a, b)
+        template_kernels = [k for k in sources if k.startswith("triton_tem_")]
+        self.assertTrue(template_kernels)
+        for kernel_name in template_kernels:
+            self.assertEqual(len(sources[kernel_name]), 1, kernel_name)
+
+    def _assert_fork_pool_unsupported_on_windows(self):
+        # Windows has no fork(), so asking for a fork pool raises a clear error.
+        with config.patch(worker_start_method="fork", compile_threads=2):
+            shutdown_compile_workers()
+            with self.assertRaisesRegex(RuntimeError, "not supported on Windows"):
+                AsyncCompile.wait_pool_ready()
+
+    @requires_triton()
+    @parametrize("method", ("subprocess", "fork", "spawn"))
+    def test_pool(self, device, method):
+        if method == "fork" and IS_WINDOWS:
+            self._assert_fork_pool_unsupported_on_windows()
+            return
+
+        def fn(x, y):
+            return x + y
+
+        x = torch.rand(10).to(device)
+        y = torch.rand(10).to(device)
+
+        with config.patch("worker_start_method", method):
+            shutdown_compile_workers()
+            AsyncCompile.wait_pool_ready()
+
+            with fresh_cache():
+                compiled_fn = torch.compile(fn)
+                self.assertEqual(fn(x, y), compiled_fn(x, y))
+
+    @requires_triton()
+    @parametrize("method", ("subprocess", "fork"))
+    def test_pool_compile_on_one_rank_without_triton_cache_dir(self, device, method):
+        # compile_on_one_rank kernels carry no device index, and a worker forked after
+        # CUDA initialization cannot look up the current device to pick a cache dir.
+        if method == "fork" and IS_WINDOWS:
+            self._assert_fork_pool_unsupported_on_windows()
+            return
+
+        def fn(x, y):
+            return x + y
+
+        x = torch.rand(10, device=device)
+        y = torch.rand(10, device=device)
+
+        with (
+            config.patch(worker_start_method=method, compile_threads=2),
+            torch.compiler.config.patch(compile_on_one_rank=True),
+            patch.dict(os.environ),
+        ):
+            os.environ.pop("TRITON_CACHE_DIR", None)
+            shutdown_compile_workers()
+            try:
+                AsyncCompile.wait_pool_ready()
+                self.assertTrue(AsyncCompile.use_process_pool())
+                self.assertFalse(AsyncCompile.should_use_thread_workers())
+                self.assertEqual(torch.compile(fn)(x, y), fn(x, y))
+            finally:
+                shutdown_compile_workers()
+
+    @requires_triton()
+    def test_bad_kernel(self, device):
+        shutdown_compile_workers()
+
+        with config.patch(worker_start_method="subprocess", compile_threads=8):
+            async_compile = AsyncCompile()
+            AsyncCompile.wait_pool_ready()
+            with self.assertRaises(SubprocException):
+                async_compile.triton(
+                    "fake_kernel_name", source_code="This definitely doesn't exist"
+                ).result()
+
+    @requires_triton()
+    def test_wait_pool_ready(self, device):
+        shutdown_compile_workers()
+
+        with config.patch(worker_start_method="subprocess", compile_threads=8):
+            AsyncCompile.wait_pool_ready()
+            self.assertTrue(AsyncCompile._ready_future.done())
+            self.assertTrue(AsyncCompile.use_process_pool())
+
+    @requires_triton()
+    @patch("torch._inductor.runtime.coordinate_descent_tuner.CoordescTuner.autotune")
+    @parametrize("method", ("subprocess", "fork", "spawn"))
+    def test_autotune_lookup_table(self, mock_autotune, device, method):
+        if method == "fork" and IS_WINDOWS:
+            self._assert_fork_pool_unsupported_on_windows()
+            return
+
+        def f(a, b):
+            return (a @ b).to(torch.float32).sum(dim=1)
+
+        # Fake name to make sure the lookup table is name agnostic
+        # When codegen/triton.py is changed, func_def must be updated
+        loop_header = (
+            "for r0_offset in tl.range(0, r0_numel, R0_BLOCK, num_stages = 2):"
+            if torch.version.hip
+            else "for r0_offset in tl.range(0, r0_numel, R0_BLOCK):"
+        )
+
+        func_def = f"""
+def triton_fused_fake_name(in_ptr0, out_ptr0, xnumel, r0_numel, XBLOCK : tl.constexpr, R0_BLOCK : tl.constexpr):
+    xnumel = 1024
+    r0_numel = 11776
+    rnumel = r0_numel
+    RBLOCK: tl.constexpr = R0_BLOCK
+    xoffset = tl.program_id(0) * XBLOCK
+    xindex = xoffset + tl.arange(0, XBLOCK)[:, None]
+    xmask = xindex < xnumel
+    r0_base = tl.arange(0, R0_BLOCK)[None, :]
+    rbase = r0_base
+    x0 = xindex
+    _tmp2 = tl.full([XBLOCK, R0_BLOCK], 0, tl.float32)
+    {loop_header}
+        r0_index = r0_offset + r0_base
+        r0_mask = r0_index < r0_numel
+        roffset = r0_offset
+        rindex = r0_index
+        r0_1 = r0_index
+        tmp0 = tl.load(in_ptr0 + (r0_1 + 11776*x0), r0_mask & xmask, eviction_policy='evict_first', other=0.0).to(tl.float32)
+        tmp1 = tmp0.to(tl.float32)
+        tmp3 = _tmp2 + tmp1
+        _tmp2 = tl.where(r0_mask & xmask, tmp3, _tmp2)
+    tmp2 = tl.sum(_tmp2, 1)[:, None]
+    tl.store(out_ptr0 + (x0), tmp2, xmask)
+
+"""
+
+        fn_hash = generate_lookup_hash_from_source_code(
+            str({"x": 1024, "r0_": 16384}), func_def
+        )
+        block_configs = {
+            "XBLOCK": 1,
+            "R0_BLOCK": 128,
+        }
+        num_warps = 16
+        num_stages = 1
+        autotune_lookup_table = {
+            fn_hash: {**block_configs, "num_warps": num_warps, "num_stages": num_stages}
+        }
+        autotune_config = Config(
+            block_configs, num_warps=num_warps, num_stages=num_stages
+        )
+        mock_autotune.return_value = autotune_config
+
+        a = torch.randn(1152, 1024, device=device, dtype=torch.float16).T
+        b = torch.randn(1152, 11776, device=device, dtype=torch.float16)
+        compiled_f = torch.compile(f)
+
+        with config.patch(
+            {
+                "autotune_lookup_table": autotune_lookup_table,
+                "coordinate_descent_tuning": True,
+                "worker_start_method": method,
+            }
+        ):
+            shutdown_compile_workers()
+            AsyncCompile.wait_pool_ready()
+            with fresh_cache():
+                compiled_f(a, b)
+
+        # Check that the input to coordinate descent (the resulting chosen config)
+        # is the same as the one in the lookup table
+        mock_autotune.assert_called_once()
+        args, _ = mock_autotune.call_args
+        self.assertTrue(isinstance(args[1], Config))
+
+        self.assertEqual(args[1].kwargs, autotune_config.kwargs)
+        self.assertEqual(args[1].num_warps, autotune_config.num_warps)
+        self.assertEqual(args[1].num_stages, autotune_config.num_stages)
+
+
 @skipIfNoCuteDSL
 class TestCuteDSLSubprocessCompile(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
     def _compile_and_run_add(self, template_name):
         """Compile a CuteDSL add kernel via torch.compile and verify correctness."""
         from torch._inductor.codegen.cutedsl.cutedsl_template import CuteDSLTemplate
@@ -2428,6 +2430,8 @@ class TestCuteDSLSubprocessGroupedGemm(TestCase):
     subprocess compilation -> precompile metadata -> disk cache -> correctness.
     """
 
+    hw_classification = HardwareClassification.CUDA
+
     def test_grouped_gemm_subprocess_e2e(self):
         shutdown_compile_workers()
 
@@ -2466,6 +2470,10 @@ class TestCuteDSLSubprocessGroupedGemm(TestCase):
 
         torch.testing.assert_close(c_eager, c_compiled)
 
+
+instantiate_device_type_tests(
+    TestAsyncCompileDevice, globals(), allow_xpu=True, except_for="cpu"
+)
 
 if __name__ == "__main__":
     run_tests()
