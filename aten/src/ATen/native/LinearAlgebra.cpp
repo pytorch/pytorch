@@ -722,6 +722,7 @@ Tensor& matrix_rank_impl(
     const std::optional<Tensor>& atol_opt,
     const std::optional<Tensor>& rtol_opt,
     bool hermitian,
+    bool is_out,
     Tensor& result) {
   auto [atol, rtol] = get_atol_rtol(input, atol_opt, rtol_opt, "torch.linalg.matrix_rank");
 
@@ -757,7 +758,7 @@ Tensor& matrix_rank_impl(
 
   Tensor tol = at::max(atol.unsqueeze(-1), rtol.unsqueeze(-1) * max_S);
 
-  if (isTensorSubclassLike(input)) {
+  if (!is_out && isTensorSubclassLike(input)) {
      result = at::sum(S > tol, /*dim=*/-1);
      return result;
   }
@@ -793,7 +794,7 @@ Tensor& linalg_matrix_rank_out(
   auto result_shape =
     IntArrayRef(input.sizes().cbegin(), input.sizes().cend() - 2);
   at::native::resize_output(result, result_shape);
-  return matrix_rank_impl(input, atol_opt, rtol_opt, hermitian, result);
+  return matrix_rank_impl(input, atol_opt, rtol_opt, hermitian, true, result);
 }
 
 Tensor& linalg_matrix_rank_out(const Tensor& input, std::optional<double> atol, std::optional<double> rtol, bool hermitian, Tensor& result) {
@@ -804,7 +805,7 @@ Tensor& linalg_matrix_rank_out(const Tensor& input, std::optional<double> atol, 
 
 Tensor linalg_matrix_rank(const Tensor& input, const std::optional<Tensor>& atol, const std::optional<Tensor>& rtol, bool hermitian) {
   auto result = get_matrix_rank_result_tensor(input);
-  return matrix_rank_impl(input, atol, rtol, hermitian, result);
+  return matrix_rank_impl(input, atol, rtol, hermitian, false, result);
 }
 
 Tensor linalg_matrix_rank(const Tensor& input, std::optional<double> atol, std::optional<double> rtol, bool hermitian) {
@@ -812,7 +813,7 @@ Tensor linalg_matrix_rank(const Tensor& input, std::optional<double> atol, std::
 
   auto [atol_tensor, rtol_tensor] = get_atol_rtol(input, atol, rtol);
 
-  return matrix_rank_impl(input, atol_tensor, rtol_tensor, hermitian, result);
+  return matrix_rank_impl(input, atol_tensor, rtol_tensor, hermitian, false, result);
 }
 
 Tensor& linalg_matrix_rank_out(const Tensor& input, const Tensor& tol, bool hermitian, Tensor& result) {
@@ -832,7 +833,7 @@ Tensor& linalg_matrix_rank_out(const Tensor& input, double tol, bool hermitian, 
 
 Tensor linalg_matrix_rank(const Tensor& input, const Tensor& tol, bool hermitian) {
   auto result = get_matrix_rank_result_tensor(input);
-  return matrix_rank_impl(input, tol, at::zeros({}, tol.options()), hermitian, result);
+  return matrix_rank_impl(input, tol, at::zeros({}, tol.options()), hermitian, false, result);
 }
 
 Tensor linalg_matrix_rank(const Tensor& input, double tol, bool hermitian) {
@@ -840,7 +841,7 @@ Tensor linalg_matrix_rank(const Tensor& input, double tol, bool hermitian) {
 
   auto [atol_tensor, rtol_tensor] = get_atol_rtol(input, tol, 0.0);
 
-  return matrix_rank_impl(input, atol_tensor, rtol_tensor, hermitian, result);
+  return matrix_rank_impl(input, atol_tensor, rtol_tensor, hermitian, false, result);
 }
 
 // multi_dot helper functions
