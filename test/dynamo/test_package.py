@@ -41,7 +41,11 @@ from torch._dynamo.precompile_context import PrecompileContext
 from torch._dynamo.precompile_package import default_guard_filter_fn
 from torch._dynamo.replay_record import DummyModule, ExecutionRecorder
 from torch._dynamo.source import ImportModuleSource
-from torch._dynamo.symbolic_convert import _import_module, UNNAMED_SCOPE_PREFIX
+from torch._dynamo.symbolic_convert import (
+    _import_module,
+    InliningInstructionTranslator,
+    UNNAMED_SCOPE_PREFIX,
+)
 from torch._dynamo.testing import reduce_to_scalar_loss
 from torch._dynamo.utils import CleanupManager
 from torch._functorch import config as functorch_config
@@ -2048,12 +2052,34 @@ print(out.item(), torch._dynamo.utils.counters["frames"]["total"])
         sys.modules[mod_name] = mod
         self.addCleanup(sys.modules.pop, mod_name, None)
 
-        ctx = DiskDynamoStore()
-        _, names = self._save_unnamed_scope_package(
-            ctx, _pkg_nt_local_arg_fn, record_cls, torch.randn(4)
-        )
-        self.assertNotIn("PkgLazyRecord", requested)
-        self.assertTrue(names)
+        lookup = InliningInstructionTranslator._unnamed_scope_source_from_new_cls
+        results = []
+
+        # Check only the lookup: guard pickling also runs during compile and
+        # may call the module __getattr__.
+        def checked_lookup(tx):
+            before = len(requested)
+            results.append(lookup(tx))
+            self.assertEqual(requested[before:], [])
+            return results[-1]
+
+        package = CompilePackage(_pkg_nt_local_arg_fn)
+        compiled_fn = torch._dynamo.optimize(
+            backend="eager", package=package, guard_filter_fn=default_guard_filter_fn
+        )(_pkg_nt_local_arg_fn)
+        with patch.object(
+            InliningInstructionTranslator,
+            "_unnamed_scope_source_from_new_cls",
+            autospec=True,
+            side_effect=checked_lookup,
+        ):
+            compiled_fn(record_cls, torch.randn(4))
+        self.assertTrue(results)
+        self.assertEqual(results, [None] * len(results))
+        (guarded,) = package.cache_entry().codes[0].guarded_codes
+        scope = load_guards_state(guarded.guards_state).output_graph.global_scope
+        self.assertTrue(any(name.startswith(UNNAMED_SCOPE_PREFIX) for name in scope))
+        self.assertFalse(self._recorded_unnamed_scope_sources(package))
 
     def test_namedtuple_lookup_does_not_run_a_new_descriptor(self):
         pkg_recording_new.owners.clear()
