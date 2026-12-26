@@ -966,21 +966,24 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertIs(keys.mapping["a"], d["a"])
         self.assertEqual(d["a"], x + 1)
 
-    @parametrize("view", ["items", "values"])
+    @parametrize("view", [None, "items", "values"])
     def test_repr_digit_limit(self, view):
         self.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
         threshold = sys.int_info.str_digits_check_threshold
 
         def fn(x, d):
             try:
-                return x + 1, repr(getattr(d, view)())
+                return x + 1, repr(d if view is None else getattr(d, view)())
             except ValueError:
                 return x - 1, "too large"
 
         x, d = torch.ones(1), frozendict(a=10**threshold)
+        reason = (
+            "frozendict view repr" if view else "frozendict repr with large integers"
+        )
         for limit in (threshold + 1, threshold):
             sys.set_int_max_str_digits(limit)
-            self.assert_fallback(fn, x, d, reason="frozendict view repr")
+            self.assert_fallback(fn, x, d, reason=reason)
 
     def test_member_reflected_comparison(self):
         class Probe:
@@ -1402,6 +1405,25 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         )
         self.assertEqual(key.calls, 0)
 
+        def compare(d, k):
+            return d["a"] + 1, d.__eq__(k)
+
+        counter = CompileCounter()
+        result = torch.compile(compare, backend=counter)(frozendict(a=x), keys)
+        self.assertEqual(result, (x + 1, NotImplemented))
+        self.assertEqual(key.calls, 0)
+        self.assertEqual(counter.frame_count, 0)
+
+        def order(d, k):
+            try:
+                return d["a"] + 1, d < k
+            except TypeError:
+                return d["a"] + 2
+
+        result = torch.compile(order, backend="eager")(frozendict(a=x), keys)
+        self.assertEqual(result, x + 2)
+        self.assertEqual(key.calls, 0)
+
         for arg, reason in (
             (keys, "frozendict.fromkeys iterable"),
             ([keys], "frozendict key"),
@@ -1427,11 +1449,79 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(compiled(x, d), x + int(shared))
             self.assertEqual(a, [2])
 
+    def test_equality(self):
+        def fn(x, d, other):
+            comparisons = d.__eq__(other), other.__eq__(d), d != other
+            return x + 1, comparisons, d.__eq__(None) is NotImplemented
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(2)
+        d = frozendict(a=x, b=2)
+        for other in ({"b": 2, "a": x}, {"b": 3, "a": x}, frozendict(a=x, c=2), d):
+            self.assertEqual(compiled(x, d, other), fn(x, d, other))
+
+        nan = float("nan")
+        for value in (nan, float("nan")):
+            self.assert_fallback(
+                fn, x, frozendict(a=nan), {"a": value}, reason="NaN frozendict value"
+            )
+
+        args = x, frozendict(a=x), {"a": torch.ones(3)}
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "frozendict tensor comparison"
+        ):
+            compiled(*args)
+        with self.assertRaisesRegex(RuntimeError, "must match the size") as error:
+            torch.compile(fn, backend="eager")(*args)
+        self.assertIs(type(error.exception), RuntimeError)
+
+    def test_hash_and_repr(self):
+        def fn(x, d):
+            return x + 1, hash(d), repr(d), d.__hash__(), d.__repr__()
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(1)
+        for items in ({}, {"a": 2, 1: "b"}, {1: "b", "a": 2}, {1: "b", "a": 3}):
+            d = frozendict(items)
+            self.assertEqual(compiled(x, d), fn(x, d))
+
+    @parametrize("op", [hash, repr], name_fn=lambda op: op.__name__)
+    def test_nested_literal_fallback(self, op):
+        child = frozendict(v=1)
+        self.assert_fallback(
+            lambda x, d: (x + 1, op(d)),
+            torch.ones(1),
+            frozendict(a=child, b=child),
+            reason="non-literal frozendict hash or repr",
+        )
+
+    def test_repr_signed_zero(self):
+        def fn(x, d):
+            return x + 1, repr(d)
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        for value in (-0.0, 0.0, -0.0):
+            d = frozendict(v=value)
+            self.assertEqual(compiled(x, d), fn(x, d))
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_hash_aot_unsupported(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x):
+            return x + hash(frozendict(a=1)) % 17
+
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "process-dependent frozendict hash"
+        ):
+            fn.aot_compile(((torch.ones(1),), {}))
+
     @parametrize(
         "op,reason",
         [
-            subtest((hash, "hash"), name="hash"),
-            subtest((repr, "repr"), name="repr"),
+            subtest((hash, "non-literal frozendict hash or repr"), name="hash"),
+            subtest((repr, "non-literal frozendict hash or repr"), name="repr"),
             subtest((set, "set operation on a frozendict"), name="set"),
             subtest((frozenset, "set operation on a frozendict"), name="frozenset"),
             subtest((lambda d: tuple(reversed(d)), "__reversed__"), name="reversed"),
