@@ -27,7 +27,7 @@ from torch.fx.experimental.dynamic_spec import (
     STATIC,
     TensorSpec as T,
 )
-from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+from torch.fx.experimental.symbolic_shapes import free_symbols, free_unbacked_symbols
 from torch.testing._internal.common_utils import (
     add_skip_condition,
     HardwareClassification,
@@ -1000,6 +1000,41 @@ class TestExportDynamicSpecStrict(_TestExportDynamicSpecBase):
 class TestExportDynamicSpecNonStrict(_TestExportDynamicSpecBase):
     hw_classification = HardwareClassification.GENERIC
     strict = False
+
+    def test_view_before_base_preserves_base_spec(self):
+        class M(torch.nn.Module):
+            def forward(self, v, b):
+                return v.sum() + b.sum()
+
+        base = torch.randn(8, 4)
+        view = base[:3]
+        spec = ShapesSpec(
+            PARAMS(
+                {
+                    "v": T([VAR("B_v", min=1, max=4), STATIC]),
+                    "b": T([VAR("B_b", min=4, max=16), STATIC]),
+                }
+            )
+        )
+        ep = export(M(), (view, base), dynamic_shapes=spec, strict=False)
+        (_, v_val), (_, b_val) = _user_input_placeholders(ep.graph_module)
+        v_d0, b_d0 = v_val.shape[0], b_val.shape[0]
+
+        self.assertEqual(len(free_unbacked_symbols(v_d0)), 1)
+        self.assertEqual(free_symbols(v_d0), free_unbacked_symbols(v_d0))
+        self.assertEqual(int(v_val.shape[1]), 4)
+
+        self.assertEqual(len(free_unbacked_symbols(b_d0)), 1)
+        self.assertEqual(free_symbols(b_d0), free_unbacked_symbols(b_d0))
+        self.assertEqual(int(b_val.shape[1]), 4)
+
+        graph_repr = ep.graph_module.print_readable(print_output=False)
+        self.assertIn(">= 4", graph_repr)
+        self.assertIn("<= 16", graph_repr)
+
+        base2 = torch.randn(10, 4)
+        view2 = base2[:2]
+        self.assertEqual(ep.module()(view2, base2), M()(view2, base2))
 
 
 for _name in (
