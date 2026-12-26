@@ -359,6 +359,28 @@ strided_mm_to_bmm = True
 # opt-in until scheduler-level dedup is implemented.
 var_std_reduction_dedup = False
 
+# Recompute normalized activations (x_hat) in LayerNorm/RMSNorm backward from
+# the norm output via (y - bias) * inv_w (using a guarded 1D reciprocal
+# inv_w = 1 / w for |w| >= finfo(comp_dtype).tiny, else 0) instead of saving
+# the norm input, when the output is already consumed in backward (e.g.,
+# followed by a linear projection) and the input is not otherwise saved. This
+# can substantially reduce activation memory (see #136733). Opt-in and gated
+# on numerics="default" because:
+# - For affine norms (weight is not None), zero or subnormal weights set
+#   inv_w = 0, so rebuilt x_hat_j = 0: d_weight_j becomes 0 (a zero-init norm
+#   gain never trains, unlike eager), and d_input_j is wrong (LayerNorm loses
+#   its -rstd * x_hat_j * mean(g * w * x_hat) term; RMSNorm zeroes d_input_j).
+#   The reciprocal guard prevents NaN/inf, NOT upstream spread of wrong finite
+#   gradients into dx, upstream weights (e.g., dw1), or residual streams.
+# - Even for normal-range weights, catastrophic cancellation occurs when
+#   |w_j * x_hat_j| << eps * |bias_j|.
+# - When the saved output is downcast (e.g., bf16/fp16 under autocast),
+#   rebuilding from the rounded output introduces error ~2^-8 |y|/|w| worst-case
+#   (~2^-9 RMS) for bf16 or ~2^-11 |y|/|w| for fp16, growing with |bias|/|w|.
+# Bias-only LayerNorm (weight is None) avoids division by weight (still subject
+# to bias cancellation and downcast rounding).
+norm_backward_save_output = False
+
 # register custom graph optimization pass hook. so far, pre/post passes are
 # only applied before/after pattern_matcher in post_grad_passes.
 #
