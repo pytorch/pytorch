@@ -1295,6 +1295,17 @@ def get_mutated_storages(gm: torch.fx.GraphModule) -> OrderedSet[int]:
     return storages
 
 
+def get_output_storages(gm: torch.fx.GraphModule) -> OrderedSet[int]:
+    """Fake storages returned as outputs by gm."""
+    storages: OrderedSet[int] = OrderedSet()
+    for output in pytree.tree_leaves(gm.graph.output_node().args[0]):
+        if isinstance(output, torch.fx.Node):
+            storage = get_node_storage(output)
+            if storage is not None:
+                storages.add(storage)
+    return storages
+
+
 def _same_size_stride_and_storage_offset(
     lhs: torch.Tensor,
     rhs: torch.Tensor,

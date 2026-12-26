@@ -85,7 +85,7 @@ from .exc import (
     MissingOperatorWithDecomp,
     MissingOperatorWithoutDecomp,
 )
-from .fx_utils import count_flops_fx, get_mutated_storages
+from .fx_utils import count_flops_fx, get_mutated_storages, get_output_storages
 from .ir import (
     assign_origin_node,
     Constant,
@@ -548,6 +548,9 @@ class GraphLowering(torch.fx.Interpreter):
         # Fake storages some node writes in place. A buffer over such storage
         # must not be computed straight into another buffer (see ConcatKernel).
         self.mutated_storages: OrderedSet[int] = get_mutated_storages(gm)
+        # Fake storages returned as graph outputs. A buffer over such storage
+        # must not be computed straight into another buffer (see ConcatKernel).
+        self.output_storages: OrderedSet[int] = get_output_storages(gm)
         self.sdpa_constraint_cache: dict[tuple, ir.IRNode] = {}
         # Buffers that are neither recycled nor freed. Aliasing kernels rely on
         # the second half: some have no output variable to free at all.
