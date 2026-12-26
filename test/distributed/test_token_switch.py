@@ -1758,6 +1758,76 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
         return tokens, weights, received, scores, ids
 
     @skip_if_lt_x_gpu(2)
+    def test_eager_native_routing_update(self):
+        torch.cuda.set_device(self.rank)
+        ep = _import_nccl_ep()
+        capacity = self.world_size * NUM_TOKENS
+        experts_per_rank = 4
+        alignment = NUM_TOKENS
+        group = ep._NcclEpGroup.create(
+            dist.distributed_c10d._get_default_group(),
+            self.world_size * experts_per_rank,
+            NUM_TOKENS,
+            capacity,
+            TOKEN_SIZE_BYTES,
+            ep.HtFlow.PUSH_PULL,
+        )
+        offsets = torch.arange(NUM_TOKENS, device="cuda").remainder(2).view(-1, 1)
+        topk_idx = self.rank * experts_per_rank + offsets
+        counts = torch.zeros(experts_per_rank, dtype=torch.int32, device="cuda")
+        layout = ep.Layout.EXPERT_MAJOR
+        alignment_errors = (
+            (1 << 30, "^expert alignment may overflow the NCCL EP receive-slot count$"),
+            (
+                1 << 32,
+                "^expert alignment must be a positive power of two "
+                "that fits in a signed int$",
+            ),
+        )
+        for invalid_alignment, error in alignment_errors:
+            with self.assertRaisesRegex(ValueError, error):
+                ep._NcclEpHandle.create(
+                    group, topk_idx, counts, layout, invalid_alignment
+                )
+        handle = ep._NcclEpHandle.create(group, topk_idx, counts, layout, alignment)
+
+        tokens, weights, received, scores, _ = self._buffers(self.rank)
+        scores = scores.flatten()
+        combined = torch.empty_like(tokens)
+        with self.assertRaisesRegex(ValueError, "original top-k shape"):
+            ep._nccl_ep_update_handle(handle, topk_idx[:-1], counts)
+        with self.assertRaisesRegex(ValueError, "max_recv_tokens_per_rank"):
+            ep._nccl_ep_dispatch(handle, tokens, weights, received[:-1], scores, None)
+
+        # Rotate destinations while keeping the same handle and output buffers.
+        for shift in (0, 1):
+            if shift:
+                destination = (self.rank + shift) % self.world_size
+                updated_idx = (destination * experts_per_rank + offsets).int()
+                counts.fill_(-1)
+                ep._nccl_ep_update_handle(handle, updated_idx, counts)
+            received.fill_(float("nan"))
+            scores.fill_(float("nan"))
+            ep._nccl_ep_dispatch(handle, tokens, weights, received, scores, None)
+
+            half = NUM_TOKENS // 2
+            self.assertEqual(counts.tolist(), [alignment, alignment, 0, 0])
+            source = (self.rank - shift) % self.world_size
+            expected_tokens, expected_weights, _, _, _ = self._buffers(source)
+            for expert in (0, 1):
+                rows = slice(expert * alignment, expert * alignment + half)
+                order = received[rows, 0].argsort()
+                slots = slice(expert, None, 2)
+                self.assertEqual(received[rows][order], expected_tokens[slots])
+                self.assertEqual(scores[rows][order], expected_weights[slots, 0])
+
+            combined.fill_(float("nan"))
+            ep._nccl_ep_combine(handle, received, combined)
+            self.assertEqual(combined, tokens)
+
+        del handle, group
+
+    @skip_if_lt_x_gpu(2)
     def test_handle_retains_group(self):
         switch, routing = self._inputs()
         ep = switch._ep
