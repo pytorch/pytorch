@@ -16,7 +16,7 @@ name: In Progress PR Review Run
 #   review_sandbox
 #            instead of `review` for the PRs the sandbox canary routes to it:
 #            the same review, run in the OSDC agent sandbox, holding no
-#            credential
+#            credential. If the sandbox never starts it, `review` runs it
 #   publish  verdict JSON -> S3, then posts it as a PR review (the too-large
 #            notice when `review` found the diff over MAX_DIFF_BYTES), or puts
 #            back the review `announce` marked; never runs PR code
@@ -367,6 +367,11 @@ jobs:
           if [ "$API_HEAD_REPO" = "$REPO" ]; then IS_FORK=false; else IS_FORK=true; fi
           echo "base_sha=$API_BASE" >> "$GITHUB_OUTPUT"
           echo "is_fork=$IS_FORK" >> "$GITHUB_OUTPUT"
+          # Checked in jq, since $(...) would strip a trailing newline before
+          # bash saw it; `route` holds PR_REVIEW_SANDBOX_AUTHORS to the same
+          # pattern. \z, not $, which also matches before a trailing newline.
+          PR_AUTHOR=$(jq -r '(.user.login? | strings | select(test("\\A[A-Za-z0-9-]+(\\[bot\\])?\\z"))) // ""' <<<"$PR_JSON")
+          echo "author=$PR_AUTHOR" >> "$GITHUB_OUTPUT"
 
           # THE MERGE BASE IS RESOLVED HERE, BY THE API, AND NOWHERE ELSE.
           # The review wants the three-dot diff, so it needs the fork point of
@@ -441,16 +446,21 @@ jobs:
           echo "fresh=true" >> "$GITHUB_OUTPUT"
 
       # The sandbox canary. PR_REVIEW_SANDBOX_PERCENT (a repository variable,
-      # 0 when unset) is the share of PRs `review_sandbox` reviews instead of
-      # `review`; setting it to 0 rolls back. The bucket is a hash of the PR
-      # number, so a PR keeps its route across pushes and two of its reviews
-      # stay comparable. A value that is not a whole number from 0 to 100
-      # routes everything hosted.
+      # 0 when unset) is the share of unlisted authors' PRs `review_sandbox`
+      # reviews instead of `review`. The bucket is a hash of the PR number, so a PR keeps its
+      # route across pushes and two of its reviews stay comparable. A value
+      # that is not a whole number from 0 to 100 counts as 0, with a warning.
+      # PR_REVIEW_SANDBOX_AUTHORS, a JSON list of logins, sends those authors'
+      # PRs to the sandbox whatever the percentage; any other value is ignored
+      # with a warning. Rolling back means setting the percentage to 0 AND
+      # clearing the list.
       - name: Choose the review's runner
         id: route
         if: steps.freshness.outputs.eligible == 'true' && steps.freshness.outputs.fresh == 'true' && steps.freshness.outputs.too_large != 'true'
         env:
           PERCENT: ${{ vars.PR_REVIEW_SANDBOX_PERCENT }}
+          AUTHORS: ${{ vars.PR_REVIEW_SANDBOX_AUTHORS }}
+          PR_AUTHOR: ${{ steps.freshness.outputs.author }}
           PR_NUMBER: ${{ steps.coords.outputs.pr_number }}
         run: |
           set -euo pipefail
@@ -461,7 +471,21 @@ jobs:
               ROUTE=sandbox
             fi
           elif [ -n "$PERCENT" ]; then
-            echo "::warning::PR_REVIEW_SANDBOX_PERCENT is not a whole number from 0 to 100; reviewing hosted"
+            echo "::warning::PR_REVIEW_SANDBOX_PERCENT is not a whole number from 0 to 100; ignoring it"
+          fi
+          if [ -n "$AUTHORS" ]; then
+            # --argjson takes one JSON document where stdin would take several,
+            # but jq 1.6 still splits on a raw \x1e, so control characters other
+            # than whitespace are refused first; no list of logins holds one.
+            NONSPACE=${AUTHORS//[$'\t\n\r']/}
+            if [[ ! "$NONSPACE" =~ [[:cntrl:]] ]] && OPTED=$(jq -nr --arg a "$PR_AUTHOR" --argjson l "$AUTHORS" '$l |
+                   if type == "array" and all(.[]; type == "string" and test("\\A[A-Za-z0-9-]+(\\[bot\\])?\\z"))
+                   then $a != "" and any(.[]; ascii_downcase == ($a | ascii_downcase))
+                   else error("not a list of logins") end' 2>/dev/null); then
+              if [ "$OPTED" = "true" ]; then ROUTE=sandbox; fi
+            else
+              echo "::warning::PR_REVIEW_SANDBOX_AUTHORS is not a JSON list of logins; ignoring it"
+            fi
           fi
           echo "route=$ROUTE" >> "$GITHUB_OUTPUT"
 
@@ -704,13 +728,15 @@ jobs:
         run: python3 scripts/pr_review/post_review.py --too-large
 
   review:
-    needs: prepare
-    # Every PR the sandbox canary did not route to `review_sandbox`. Exactly one
-    # of the two runs, so a sandbox failure is that PR's failed review, as a
-    # failure here is.
+    needs: [prepare, review_sandbox]
+    # Every PR the sandbox canary did not route to `review_sandbox`, and those
+    # whose sandbox review failed before a model ran (its `never` step).
+    # `!cancelled()`: a skipped or failed `review_sandbox` would skip this job.
     if: |
+      !cancelled() && needs.prepare.result == 'success' &&
       needs.prepare.outputs.fresh == 'true' && needs.prepare.outputs.too_large != 'true' &&
-      needs.prepare.outputs.route != 'sandbox'
+      (needs.prepare.outputs.route != 'sandbox' ||
+       needs.review_sandbox.result == 'failure' && needs.review_sandbox.outputs.never_started == 'true')
     runs-on: ubuntu-latest
     # 20 was calibrated on ciforge. Here the model step alone may take 55 (about
     # an hour while sub-agent fan-out is new; tighten once live durations are
@@ -1397,8 +1423,8 @@ jobs:
   # the skills and the REVIEW.md guides from the default branch, and sets the
   # deadline. This job runs no model and holds no credential: its OIDC token is
   # its identity for the dispatcher, which only the OSDC runners in its own
-  # cluster can reach. It writes the verdict artifact `review` writes (only one
-  # of the two runs) and `publish` reads it the same way. A stage's texts are
+  # cluster can reach. It writes the verdict artifact `review` writes (one of the
+  # two does, see `never`) and `publish` reads it the same way. A stage's texts are
   # `review`'s with the task pod's paths, and TestTheSandboxReviewIsTheHostedOne
   # holds them equal. No S3 inputs or traces: the image has no AWS CLI, and
   # they would need a role this job does not hold.
@@ -1407,10 +1433,13 @@ jobs:
     if: |
       needs.prepare.outputs.fresh == 'true' && needs.prepare.outputs.too_large != 'true' &&
       needs.prepare.outputs.route == 'sandbox'
+    outputs:
+      never_started: ${{ steps.never.outputs.never_started }}
     # A meta-prod cluster with the sandbox deployed. There is no failover between
-    # clusters: if this one's dispatcher is down, its PRs' reviews fail until
-    # the percent is set to 0 or the variable moves the canary to another
-    # (meta-prod-aws-ue2, meta-prod-aws-uw2).
+    # clusters: if this one's dispatcher is down, its PRs go to `review` until
+    # the variable moves the canary to another (meta-prod-aws-ue2,
+    # meta-prod-aws-uw2). A job no runner picks up just waits: roll the canary
+    # back (see `route`).
     # The label lint.yml's jobs use; this job only fetches, diffs and waits.
     runs-on:
       group: ${{ vars.PR_REVIEW_SANDBOX_RUNNER_GROUP || 'meta-prod-aws-ue1' }}
@@ -1423,7 +1452,7 @@ jobs:
     defaults:
       run:
         shell: bash
-    # Two stage steps of 55 minutes (below), plus checkout.
+    # Two stage steps of 55 minutes (below), plus checkout and the dispatcher check.
     timeout-minutes: 125
     # As `review`'s, and the same group: one review in flight per PR.
     concurrency:
@@ -1438,7 +1467,7 @@ jobs:
         run: |
           set -euo pipefail
           missing=()
-          for t in git jq python3; do command -v "$t" > /dev/null || missing+=("$t"); done
+          for t in curl git jq python3; do command -v "$t" > /dev/null || missing+=("$t"); done
           if [ "${#missing[@]}" -gt 0 ]; then
             sudo apt-get update -q
             sudo apt-get install -y -q --no-install-recommends "${missing[@]}"
@@ -1546,6 +1575,26 @@ jobs:
             --max-turns 30
             --json-schema '{"type":"object","additionalProperties":false,"required":["verdict","summary","findings"],"properties":{"verdict":{"type":"string","enum":["ready_for_human_review","changes_requested"]},"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["path","line","severity","message"],"properties":{"path":{"type":"string"},"line":{"type":"integer","minimum":1},"severity":{"type":"string","enum":["info","minor","major"]},"message":{"type":"string"}}}}}}'
         run: python3 trusted/scripts/pr_review/sandbox_args.py
+
+      # Before stage A, because stage A cannot tell a dispatcher it never reached
+      # from a connection lost mid-task. Each reading is one replica's.
+      - name: Check the dispatcher is up and has room
+        if: steps.sargs.outcome == 'success'
+        env:
+          # The action's default endpoint.
+          HEALTHZ: http://sandbox-agent.ai-sandbox.svc.cluster.local:8080/healthz  # @lint-ignore
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            [ "$attempt" = 1 ] || sleep 30
+            if curl -fsS --noproxy '*' --max-time 10 "$HEALTHZ" > /tmp/healthz.json \
+               && jq -e '.status == "ok" and .in_flight < .capacity' /tmp/healthz.json > /dev/null; then
+              exit 0
+            fi
+            echo "attempt ${attempt}: the dispatcher is down or full"
+          done
+          echo "::error::the sandbox dispatcher stayed down or full"
+          exit 1
 
       # Each step allows the manifest's deadline (35 minutes, counting the clone),
       # the action's wait while the dispatcher is at capacity (15) and 5 more.
@@ -1742,8 +1791,34 @@ jobs:
           fi
           echo "--- usage.json ---"; cat out/usage.json
 
+      # `review` takes over only on proof that no model ran, so none is paid for
+      # twice. _run_to_completion returns these messages only before the task
+      # starts (pytorch/ci-infra, osdc/modules/agent-sandbox/dispatcher/tasks.py);
+      # one missing here, or reworded there, only means no fallback.
+      - name: Say whether the sandbox never started the review
+        id: never
+        if: failure()
+        env:
+          A_OUTCOME: ${{ steps.a.outcome }}
+          RESULT_FILE: ${{ steps.a.outputs.result-file }}
+        run: |
+          set -euo pipefail
+          NEVER=false
+          if [ "$A_OUTCOME" = "skipped" ]; then
+            NEVER=true
+          elif [ "$A_OUTCOME" = "failure" ] && [ -f "$RESULT_FILE" ] \
+               && jq -e '.errors.dispatch | strings
+                         | test("^(no sandbox became ready within |sandbox failed: |sandboxd files: PUT inputs/"
+                                + "|(POST|GET) /apis/|<urlopen error |\\[Errno [0-9]+\\] "
+                                + "|Remote end closed connection |The read operation timed out)")' \
+                    "$RESULT_FILE" > /dev/null; then
+            NEVER=true
+          fi
+          echo "never_started=${NEVER}" | tee -a "$GITHUB_OUTPUT"
+
+      # Not when `review` takes over: it uploads the artifact of this name.
       - name: Upload the sanitized verdict
-        if: always()
+        if: always() && steps.never.outputs.never_started != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: hardened-pr-review-verdict
@@ -1812,8 +1887,8 @@ jobs:
 
       - name: Record terminal row
         env:
-          # The job the route chose, the only one that ran.
-          HARNESS: ${{ needs.prepare.outputs.route == 'sandbox' && 'sandbox' || 'gha-interim' }}
+          # The job the route chose, or `review` where the sandbox never started.
+          HARNESS: ${{ needs.prepare.outputs.route == 'sandbox' && needs.review_sandbox.outputs.never_started != 'true' && 'sandbox' || 'gha-interim' }}
           HARNESS_VERSION: ${{ github.sha }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
@@ -1825,7 +1900,7 @@ jobs:
           TRIGGER_RUN_ID: ${{ github.event.workflow_run.id }}
           PROMPT_HASH: ${{ needs.prepare.outputs.prompt_hash }}
           TRUSTED_SHA: ${{ github.sha }}
-          REVIEW_RESULT: ${{ needs.prepare.outputs.route == 'sandbox' && needs.review_sandbox.result || needs.review.result }}
+          REVIEW_RESULT: ${{ needs.prepare.outputs.route == 'sandbox' && needs.review_sandbox.outputs.never_started != 'true' && needs.review_sandbox.result || needs.review.result }}
         run: |
           set -euo pipefail
           # The review job can fail or be cancelled without producing a verdict.
