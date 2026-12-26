@@ -713,7 +713,10 @@ class DTensorContinuousTestBase(DTensorTestMixin, MultiProcContinuousTest):
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
         # Bind accelerator ranks unless the test falls back to CPU.
-        if _get_device_type(world_size) != "cpu" and torch.accelerator.is_available():
+        device_type = cls.device_type
+        if isinstance(device_type, property):
+            device_type = device_type.fget(cls)
+        if device_type != "cpu" and torch.accelerator.is_available():
             if world_size > torch.accelerator.device_count():
                 sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
             else:
