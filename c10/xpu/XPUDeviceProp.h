@@ -3,6 +3,8 @@
 #include <c10/xpu/XPUMacros.h>
 #include <sycl/sycl.hpp>
 
+#include <cstdint>
+
 namespace c10::xpu {
 
 #define AT_FORALL_XPU_DEVICE_PROPERTIES(_)                                     \
@@ -136,7 +138,11 @@ namespace c10::xpu {
   _(memory_clock_rate, memory_clock_rate, 0)                                  \
                                                                               \
   /* the maximum bus width between device and memory in bits. */              \
-  _(memory_bus_width, memory_bus_width, 0)
+  _(memory_bus_width, memory_bus_width, 0)                                    \
+                                                                              \
+  /* the PCI address of the device as "domain:bus:device.function", empty     \
+   * when the device does not report one. */                                  \
+  _(pci_address, pci_address, std::string())
 
 #define AT_FORALL_XPU_DEVICE_ASPECT(_)                  \
   /* sycl::half is supported on device. */              \
@@ -188,27 +194,32 @@ namespace c10::xpu {
   _DEFINE_SYCL_PROP(                     \
       sycl::ext::oneapi::experimental::info::device, property, property)
 
-struct C10_XPU_API DeviceProp{
-    AT_FORALL_XPU_DEVICE_PROPERTIES(DEFINE_DEVICE_PROP)
+struct C10_XPU_API DeviceProp {
+  AT_FORALL_XPU_DEVICE_PROPERTIES(DEFINE_DEVICE_PROP)
 
-    // the platform name.
-    DEFINE_PLATFORM_PROP(name, platform_name)
+  // the platform name.
+  DEFINE_PLATFORM_PROP(name, platform_name)
 
-    // ext properties.
-    AT_FORALL_XPU_EXT_DEVICE_PROPERTIES(DEFINE_EXT_DEVICE_PROP)
+  // ext properties.
+  AT_FORALL_XPU_EXT_DEVICE_PROPERTIES(DEFINE_EXT_DEVICE_PROP)
 
-    // device aspects.
-    DEFINE_DEVICE_ASPECT(is_integrated_gpu)
+  // device aspects.
+  DEFINE_DEVICE_ASPECT(is_integrated_gpu)
 
-    // device has aspects.
-    AT_FORALL_XPU_DEVICE_ASPECT(DEFINE_DEVICE_HAS_ASPECT)
+  // device has aspects.
+  AT_FORALL_XPU_DEVICE_ASPECT(DEFINE_DEVICE_HAS_ASPECT)
 
-    // experimental device aspects.
-    AT_FORALL_XPU_EXP_CL_ASPECT(DEFINE_DEVICE_HAS_ASPECT)
+  // experimental device aspects.
+  AT_FORALL_XPU_EXP_CL_ASPECT(DEFINE_DEVICE_HAS_ASPECT)
 
-    // experimental device properties.
-    AT_FORALL_XPU_EXP_DEVICE_PROPERTIES(DEFINE_EXP_DEVICE_PROP)
+  // experimental device properties.
+  AT_FORALL_XPU_EXP_DEVICE_PROPERTIES(DEFINE_EXP_DEVICE_PROP)
 
+  // Parsed from pci_address ("domain:bus:device.function"). -1 when the
+  // device reports no address or the string is malformed.
+  int64_t pci_domain_id = -1;
+  int64_t pci_bus_id = -1;
+  int64_t pci_device_id = -1;
 };
 
 #undef _DEFINE_SYCL_PROP

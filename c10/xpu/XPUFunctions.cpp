@@ -8,6 +8,7 @@
 #include <unistd.h>
 #endif
 
+#include <cstdio>
 #include <vector>
 
 namespace c10::xpu {
@@ -159,6 +160,39 @@ inline void initDevicePoolCallOnce() {
   }();
 }
 
+// Parse the "domain:bus:device.function" string reported by
+// sycl_ext_intel_device_info into the integer fields that the bindings and
+// torch/numa/binding.py consume. -1 for every field when the device reports
+// no address or the string is malformed. Each field is range-checked so a
+// malformed value (e.g. a negative number) maps to -1 instead of wrapping
+// into a huge id.
+void parse_pci_address(DeviceProp* device_prop) {
+  unsigned int domain = 0;
+  unsigned int bus = 0;
+  unsigned int device = 0;
+  unsigned int function = 0;
+  int consumed = 0;
+  const auto& address = device_prop->pci_address;
+  if (std::sscanf(
+          address.c_str(),
+          "%x:%x:%x.%x%n",
+          &domain,
+          &bus,
+          &device,
+          &function,
+          &consumed) != 4 ||
+      static_cast<size_t>(consumed) != address.size() || domain > 0xffff ||
+      bus > 0xff || device > 0x1f || function > 0x7) {
+    device_prop->pci_domain_id = -1;
+    device_prop->pci_bus_id = -1;
+    device_prop->pci_device_id = -1;
+    return;
+  }
+  device_prop->pci_domain_id = static_cast<int64_t>(domain);
+  device_prop->pci_bus_id = static_cast<int64_t>(bus);
+  device_prop->pci_device_id = static_cast<int64_t>(device);
+}
+
 void initDeviceProperties(DeviceProp* device_prop, DeviceIndex device) {
   using namespace sycl::info;
   using namespace sycl::ext;
@@ -194,6 +228,8 @@ void initDeviceProperties(DeviceProp* device_prop, DeviceIndex device) {
       raw_device.get_info<device::platform>().get_info<platform::name>();
 
   AT_FORALL_XPU_EXT_DEVICE_PROPERTIES(ASSIGN_EXT_DEVICE_PROP);
+
+  parse_pci_address(device_prop);
 
   ASSIGN_DEVICE_ASPECT(is_integrated_gpu)
 
