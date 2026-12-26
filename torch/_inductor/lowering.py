@@ -51,8 +51,10 @@ from torch._prims_common import (
 from torch.fx.experimental.sym_node import magic_methods, method_to_operator
 from torch.fx.experimental.symbolic_shapes import (
     free_unbacked_symbols,
+    guard_or_false,
     has_free_unbacked_symbols,
     resolve_unbacked_bindings,
+    statically_known_true,
     SymTypes,
 )
 from torch.utils._ordered_set import OrderedSet
@@ -543,6 +545,37 @@ def _sym_to_expr(a: Any) -> Any:
     return a.node.expr if isinstance(a, SymTypes) else a
 
 
+# TODO: remove once get_size() returns SymInts.
+def _get_symint_shapes(tensors: Sequence[Any]) -> list[torch.Size] | None:
+    """
+    meta["val"] shapes of the current FX node's tensor inputs, matched to tensors
+    by position. None unless the node is a symint lowering and each shape is
+    statically known to equal the IR sizes of its tensor.
+    """
+    node = V.graph.current_node
+    if len(tensors) < 2 or node is None or node.target not in symint_lowerings:
+        return None
+    if not V.graph.reuse_shape_env:
+        return None
+
+    env = V.graph.env
+    inputs = pytree.tree_leaves((node.args, node.kwargs))
+    inputs = [n for n in inputs if isinstance(n, torch.fx.Node)]
+    inputs = [n for n in inputs if isinstance(env.get(n), TensorBox)]
+    if len(inputs) != len(tensors):
+        return None
+
+    vals = [n.meta.get("val") for n in inputs]
+    shapes = [val.shape for val in vals if isinstance(val, torch.Tensor)]
+    if len(shapes) != len(vals):
+        return None
+    sizevars = V.graph.sizevars
+    for t, shape in zip(tensors, shapes):
+        if not sizevars.statically_known_list_equals(t.get_size(), _shape_exprs(shape)):
+            return None
+    return shapes
+
+
 def _contains_symtype(a: Any) -> bool:
     if isinstance(a, SymTypes):
         return True
@@ -568,7 +601,10 @@ def fetch_symint_args_kwargs(
             return val
         val = env[a]
         if isinstance(val, sympy.Basic) and not val.is_number:
-            msg = f"{n.target} needs a SymType meta['val'] on input {a}, got {val}"
+            msg = (
+                f"{n.target} needs a SymType meta['val'] on input {a}, got {val}. "
+                f"Graph passes that insert {a} must set its meta['val']."
+            )
             raise AssertionError(msg)
         return val
 
@@ -593,9 +629,9 @@ def _register_lowering(
         broadcast: True to apply broadcasting to tensor inputs
         type_promotion_kind: kind of type promotion applied to tensor inputs, `None` means no type promotion
         convert_input_to_bool: some logical ops require inputs are converted to bool
-        symint_args: decomp_fn receives the SymInts from the FX graph, and its
-            symbolic results are returned as sympy. Only takes effect when
-            lowering_dict is the global lowerings dict.
+        symint_args: decomp_fn receives the SymInts, SymFloats and SymBools from
+            the FX graph, and its symbolic results are returned as sympy. SymInts are only passed in
+            when lowering_dict is the global lowerings dict.
     """
 
     @functools.wraps(decomp_fn)
@@ -665,26 +701,41 @@ def register_lowering(
     )
 
 
+def _is_size_one_or_false(size: int | torch.SymInt | sympy.Expr) -> bool:
+    if isinstance(size, torch.SymInt):
+        return guard_or_false(size == 1)
+    return V.graph.sizevars.is_size_one_or_false(size)
+
+
+def _shape_exprs(shape: Sequence[Any]) -> tuple[Any, ...]:
+    return tuple(_sym_to_expr(s) for s in shape)
+
+
 def broadcast_symbolic_shapes(a, b):
     """
     Broadcasting logic based on symbolic shapes.
 
     We give the shapes 0 and 1 concrete values, while all other shapes
-    are symbolic sympy formulas.
+    are symbolic sympy formulas or SymInts.
     """
     b = tuple(b)
-    if not a or a == b:
+    if not a or _shape_exprs(a) == _shape_exprs(b):
         return b
 
     output = []
     for x, y in itertools.zip_longest(reversed(a), reversed(b), fillvalue=sympy.S.One):
-        if V.graph.sizevars.is_size_one_or_false(y):
+        if _is_size_one_or_false(y):
             output.append(x)
-        elif V.graph.sizevars.is_size_one_or_false(x):
+        elif _is_size_one_or_false(x):
             output.append(y)
         else:
-            V.graph.sizevars.check_equals(x, y)
-            if len(sympy.expand(y).free_symbols) < len(sympy.expand(x).free_symbols):
+            x_expr, y_expr = _sym_to_expr(x), _sym_to_expr(y)
+            if isinstance(x, torch.SymInt) or isinstance(y, torch.SymInt):
+                torch._check(x == y)
+            else:
+                V.graph.sizevars.check_equals(x, y)
+            num_x_symbols = len(sympy.expand(x_expr).free_symbols)
+            if len(sympy.expand(y_expr).free_symbols) < num_x_symbols:
                 output.append(y)  # prefer shorter formula
             else:
                 output.append(x)
@@ -699,7 +750,7 @@ def promote_constants(
     round_scalars_to_tensor_dtype: bool = False,
     preserve_scalar_precision: bool = False,
 ) -> Sequence[_T | BaseView | BaseConstant]:
-    """Convert raw Python scalars and sympy expressions in inputs to IR constants.
+    """Convert raw Python scalars, SymTypes and sympy expressions in inputs to IR constants.
 
     When a tensor input is present, scalars become Constants of the tensor's
     dtype, broadcast to its size. For bf16/fp16 tensors, the scalar value is
@@ -718,9 +769,9 @@ def promote_constants(
     if override_return_dtype is None and type_promotion_kind is None:
         type_promotion_kind = ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
 
-    if not any(isinstance(x, (sympy.Basic, int, float)) for x in inputs):
+    if not any(isinstance(x, (sympy.Basic, int, float, *SymTypes)) for x in inputs):
         return inputs
-    if all(isinstance(x, (int, float, sympy.Basic)) for x in inputs):
+    if all(isinstance(x, (int, float, sympy.Basic, *SymTypes)) for x in inputs):
         dtype = override_return_dtype or get_promoted_dtype(
             *inputs,
             # pyrefly: ignore [bad-argument-type]
@@ -728,9 +779,9 @@ def promote_constants(
         )
 
         def const_func(x):
-            if isinstance(x, sympy.Basic):
+            if isinstance(x, (sympy.Basic, *SymTypes)):
                 return ir.IndexingConstant(
-                    index=x, dtype=dtype, device=decode_device(None)
+                    index=_sym_to_expr(x), dtype=dtype, device=decode_device(None)
                 )
             else:
                 return ir.Constant(value=x, dtype=dtype, device=decode_device(None))
@@ -771,11 +822,13 @@ def promote_constants(
                     list(ex.get_size()),
                 )
             )
-        elif isinstance(x, sympy.Basic):
+        elif isinstance(x, (sympy.Basic, *SymTypes)):
             out.append(
                 ExpandView.create(
                     IndexingConstant(
-                        index=x, dtype=tensor_dtype, device=ex.get_device_or_error()
+                        index=_sym_to_expr(x),
+                        dtype=tensor_dtype,
+                        device=ex.get_device_or_error(),
                     ),
                     list(ex.get_size()),
                 )
@@ -788,6 +841,7 @@ def promote_constants(
 
 def _add_with_alpha_fma(a, b, alpha):
     """Compute a + alpha * b using FMA for CUDA floating-point precision."""
+    alpha = _sym_to_expr(alpha)
     dtype = get_promoted_dtype(
         a,
         b,
@@ -927,9 +981,9 @@ def make_pointwise(
         original_inputs = inputs
         scalar_inputs = (
             {
-                index: inp
+                index: _sym_to_expr(inp)
                 for index, inp in enumerate(inputs)
-                if isinstance(inp, (int, float, sympy.Basic))
+                if isinstance(inp, (int, float, sympy.Basic, *SymTypes))
             }
             if preserve_scalar_precision
             else {}
@@ -945,7 +999,7 @@ def make_pointwise(
             preserve_scalar_precision=preserve_scalar_precision,
         )
         if allow_alpha:
-            if alpha is not None and alpha != 1:
+            if alpha is not None and not statically_known_true(alpha == 1):
                 # Use FMA for add-with-alpha on Triton GPU floating-point.
                 # Eager CUDA/ROCm computes a + alpha * b as fma(b, alpha, a).
                 if use_fma_for_alpha and isinstance(inputs[0], IRNode):
@@ -1369,6 +1423,7 @@ def register_pointwise(
     triton_fallback=None,
     round_scalars_to_tensor_dtype=False,
     preserve_scalar_precision=False,
+    symint_args=False,
 ):
     """A pointwise function that maps ops.{name} to inputs"""
     name = name or aten_fn.__name__
@@ -1397,6 +1452,7 @@ def register_pointwise(
         broadcast=broadcast,
         type_promotion_kind=type_promotion_kind,
         convert_input_to_bool=convert_input_to_bool,
+        symint_args=symint_args,
     )(fn)
 
     if hasattr(prims, name):
@@ -1525,17 +1581,16 @@ def broadcast_tensors(*inputs):
         if isinstance(inputs[0], (list, tuple)):
             return broadcast_tensors(*inputs[0])
         return inputs
-    target: list[sympy.Expr] = functools.reduce(
-        broadcast_symbolic_shapes, (x.get_size() for x in inputs), ()
-    )
+    # TODO: use get_size() alone once it returns SymInts.
+    shapes = _get_symint_shapes(inputs) or [x.get_size() for x in inputs]
+    target = functools.reduce(broadcast_symbolic_shapes, shapes, ())
     outputs = []
-    for x in inputs:
-        if (sizes := tuple(x.get_size())) == target:
+    for x, sizes in zip(inputs, shapes):
+        if _shape_exprs(sizes) == _shape_exprs(target):
             pass
 
         elif len(sizes) != len(target) or any(
-            V.graph.sizevars.is_size_one_or_false(a)
-            != V.graph.sizevars.is_size_one_or_false(b)
+            _is_size_one_or_false(a) != _is_size_one_or_false(b)
             for a, b in zip(sizes, target)
         ):
             x = expand(x, target)
@@ -3083,6 +3138,9 @@ def fallback_handler(kernel, add_to_fallback_set=True):
         fallbacks.add(kernel)
 
     def handler(*args, **kwargs):
+        if _contains_symtype((args, kwargs)):
+            args, kwargs = pytree.tree_map(_sym_to_expr, (args, kwargs))
+
         def wrap_tensors(x):
             return x.wrap_for_lowering() if isinstance(x, ir.IRNode) else x
 
@@ -8891,6 +8949,7 @@ add = register_pointwise(
     override_fn_when_input_bool="logical_or",
     round_scalars_to_tensor_dtype=True,
     preserve_scalar_precision=True,
+    symint_args=True,
 )
 
 sort_fallback = fallback_handler(aten.sort.stable, add_to_fallback_set=False)
@@ -9174,6 +9233,7 @@ sub = register_pointwise(
     allow_alpha=True,
     round_scalars_to_tensor_dtype=True,
     preserve_scalar_precision=True,
+    symint_args=True,
 )
 
 
@@ -9183,10 +9243,10 @@ def _with_positional_alpha(lowering, self, other, alpha=1):
 
 # The Scalar schemas declare alpha positionally, so make_pointwise would
 # otherwise receive it as a third operand.
-register_lowering(aten.add.Scalar, type_promotion_kind=None)(
+register_lowering(aten.add.Scalar, type_promotion_kind=None, symint_args=True)(
     functools.partial(_with_positional_alpha, add)
 )
-register_lowering(aten.sub.Scalar, type_promotion_kind=None)(
+register_lowering(aten.sub.Scalar, type_promotion_kind=None, symint_args=True)(
     functools.partial(_with_positional_alpha, sub)
 )
 
@@ -10574,6 +10634,8 @@ def force_fallback(op: torch._ops.OpOverload):
     if not (isinstance(op, torch._ops.OpOverload)):
         raise AssertionError("Only OpOverload to make the clean up easier")
     old_handler = lowerings.get(op)
+    was_symint_lowering = op in symint_lowerings
+    was_fallback = op in fallbacks
     try:
         register_lowering(op)(fallback_handler(op))
         yield
@@ -10582,3 +10644,7 @@ def force_fallback(op: torch._ops.OpOverload):
             lowerings[op] = old_handler
         else:
             lowerings.pop(op)
+        if was_symint_lowering:
+            symint_lowerings.add(op)
+        if not was_fallback:
+            fallbacks.discard(op)
