@@ -11502,6 +11502,22 @@ Done""",
         self.assertIs(nodes[0], c.grad_fn)
         self.assertIs(nodes[1], d.grad_fn)
 
+    def test_node_creation_hook_undefined_output(self):
+        class UndefinedNeg(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func == torch.ops.aten.neg.default:
+                    return None
+                return func(*args, **(kwargs or {}))
+
+        x = torch.randn(2, requires_grad=True).clone()
+        nodes = []
+        with UndefinedNeg(), torch.autograd.graph.node_creation_hook(nodes.append):
+            result = x.neg()
+        self.assertIsNone(result)
+        self.assertEqual([n.name() for n in nodes], ["NegBackward0"])
+        # An undefined Tensor still occupies a slot in the backward node.
+        self.assertEqual(len(nodes[0]._input_metadata), 1)
+
     def test_node_creation_hook_multi_output_fires_once(self):
         AccumulateGrad = torch._C._functions.AccumulateGrad
         nodes = []
@@ -13992,6 +14008,24 @@ class TestAutogradDeviceType(TestCase):
             self.assertTrue(y.requires_grad)
             z = x.to(torch.bfloat16)
             self.assertTrue(z.requires_grad)
+
+    def test_forward_ad_view_across_levels(self, device):
+        base = torch.zeros(3, device=device)
+        view = base[1:]
+        primal = torch.ones_like(base)
+        tangent = torch.tensor([2.0, 3.0, 4.0], device=device)
+
+        # The view predates the level and picks up its tangent from the base.
+        with fwAD.dual_level() as level:
+            base.copy_(fwAD.make_dual(primal, tangent))
+            self.assertEqual(fwAD.unpack_dual(view * 2).tangent, tangent[1:] * 2)
+
+        # Pass the level explicitly so unpack_dual doesn't short-circuit in Python.
+        self.assertIsNone(fwAD.unpack_dual(view, level=level).tangent)
+        with fwAD.dual_level():
+            self.assertIsNone(fwAD.unpack_dual(view).tangent)
+            base.copy_(fwAD.make_dual(primal, -tangent))
+            self.assertEqual(fwAD.unpack_dual(view * 2).tangent, -tangent[1:] * 2)
 
     def test_copy_forward_ad_broadcasting(self, device):
         # copy_ allows the src to have a different shape from self as long as src is
@@ -18370,6 +18404,43 @@ class TestAutogradMultipleDispatch(TestCase):
 
         TestFn.apply(inp, None).sum().backward()
         self.assertFalse(threads_eq)
+
+    def test_saved_tensor_hooks_tls_in_reentrant_backward(self, device):
+        from torch._dynamo.utils import _disable_saved_tensors_hooks_during_tracing
+
+        events = []
+
+        def pack(t):
+            events.append("pack")
+            return t.detach()
+
+        def unpack(t):
+            events.append("unpack")
+            return t
+
+        def run_backward(grad):
+            with torch.enable_grad():
+                t = grad.detach().requires_grad_()
+                with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+                    t.sin().backward()
+                # Only hooks propagated from the caller should be active here.
+                t.sin().backward()
+
+        x = torch.ones((), device=device, requires_grad=True)
+        x.register_hook(run_backward)
+        # Both contexts have an empty hook stack, but neither is the default state.
+        with torch.autograd.graph.disable_saved_tensors_hooks("hooks disabled"):
+            with self.assertRaisesRegex(RuntimeError, "hooks disabled"):
+                x.sum().backward()
+        with _disable_saved_tensors_hooks_during_tracing():
+            x.sum().backward()
+        self.assertEqual(events, [])
+        with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+            x.sum().backward()
+        self.assertEqual(events, ["pack", "unpack"] * 2)
+        events.clear()
+        x.sum().backward()
+        self.assertEqual(events, ["pack", "unpack"])
 
     @onlyAccelerator
     def test_backward_tls_stash(self, device):

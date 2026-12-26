@@ -2285,7 +2285,7 @@ class TensorVariable(VariableTracker):
 
         self._sync_if_inplace_mutation(tx, version_before)
 
-        if config.use_graph_deduplication or config.track_nodes_for_deduplication:
+        if tx.output.track_nodes_for_deduplication:
             tx.output.region_tracker.add_node_mutation(proxy.node, 0)
 
         return ConstantVariable.create(None)
