@@ -59,7 +59,6 @@ RUN if [ -n "${INDUCTOR_BENCHMARKS}" ]; then bash ./install_inductor_benchmark_d
 RUN rm install_inductor_benchmark_deps.sh common_utils.sh timm.txt huggingface-requirements.txt torchbench.txt
 
 # Install XPU Dependencies
-ARG XPU_VERSION
 ARG XPU_DRIVER_TYPE
 ARG OMIX_VERSION
 COPY ./common/install_xpu.sh install_xpu.sh
