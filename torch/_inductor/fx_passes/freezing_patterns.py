@@ -20,6 +20,7 @@ from ..pattern_matcher import (
     register_replacement,
     stable_topological_sort,
 )
+from .pad_mm import _pad_pass_measured, get_alignment_size_dtype
 
 
 aten = torch.ops.aten
@@ -183,6 +184,7 @@ def addmm_patterns_init():
 
         equal_shape_inputs = [weight_inputs]
 
+        bias_inputs: list[str] = []
         if "b1" in match.kwargs:
             bias_inputs = ["b1", "b2"]
             if "b3" in match.kwargs:
@@ -199,7 +201,14 @@ def addmm_patterns_init():
                 for inp in inps
             ):
                 return False
-        return True
+
+        # The fused addmm concatenates the biases along dim 0, so each needs one entry
+        # per output column. Broadcasting biases such as (1,) or (1, n) stay unfused.
+        # Runs after the get_attr check: comparing a graph input's unbacked width would add a guard.
+        return all(
+            match.kwargs[b].meta["val"].shape == match.kwargs[w].meta["val"].shape[-1:]
+            for w, b in zip(weight_inputs, bias_inputs)
+        )
 
     def int8_woq_fusion_pattern(inp, w1, w2, w3, s1, s2, s3):
         return ((inp @ w1) * s1, (inp @ w2) * s2, (inp @ w3) * s3)
@@ -225,14 +234,72 @@ def addmm_patterns_init():
         exclusive_arg_names=("w1", "w2", "w3", "s1", "s2", "s3"),
     )
 
+    def _concat_linear_replacement(inp, weights, biases=None):
+        """Concatenate sibling frozen weights with aligned slices first and optional 16B pad.
+
+        Example: widths (4, 32) bf16 -> cat order [32, 4] + pad 4 -> outputs restored to (4, 32).
+        Inputs passed check_concat_weights: weights are static (K, n_i) constants, biases (n_i,).
+        """
+        widths = [w.size(1) for w in weights]
+
+        # Reuse pad_mm's backend opt-in: compile-time weight alignment benefits
+        # every backend that opted into pad_mm without runtime benchmarking.
+        align = (
+            get_alignment_size_dtype(weights[0].dtype)
+            if _pad_pass_measured(inp.device)
+            else 0
+        )
+
+        # Put aligned slices first so they start at aligned storage offsets.
+        if align > 1:
+            order = sorted(
+                range(len(weights)),
+                key=lambda i: (widths[i] % align != 0, i),
+            )
+        else:
+            order = list(range(len(weights)))
+
+        ordered_weights = [weights[i] for i in order]
+        ordered_widths = [widths[i] for i in order]
+        total_n = sum(ordered_widths)
+
+        # Skip padding for GEMV (total_n <= 1) and small-K/N mm lowered to pointwise
+        # (_use_small_mm_pointwise uses k < 5 and n < 5).
+        k = weights[0].size(0)
+        is_small_pointwise_mm = biases is None and k < 5 and total_n < 5
+        pad = (
+            (-total_n) % align
+            if align > 1
+            and config.shape_padding
+            and total_n > 1
+            and not is_small_pointwise_mm
+            else 0
+        )
+
+        cat_w = torch.cat(ordered_weights, dim=1)
+        if pad > 0:
+            cat_w = aten.constant_pad_nd.default(cat_w, [0, pad])
+
+        if biases is not None:
+            cat_b = torch.cat([biases[i] for i in order])
+            if pad > 0:
+                cat_b = aten.constant_pad_nd.default(cat_b, [0, pad])
+            mm = aten.addmm(cat_b, inp, cat_w)
+        else:
+            mm = inp @ cat_w
+
+        split_sizes = ordered_widths + ([pad] if pad > 0 else [])
+        splits = mm.split(split_sizes, dim=1)
+        outputs = [None] * len(weights)
+        for pos, orig_idx in enumerate(order):
+            outputs[orig_idx] = splits[pos]
+        return tuple(outputs)
+
     def matmul_fuse_pattern(inp, w1, w2, w3):
         return (inp @ w1, inp @ w2, inp @ w3)
 
     def matmul_replacement(inp, w1, w2, w3):
-        weights = (w1, w2, w3)
-        cat_t = torch.cat(weights, dim=1)
-        mm = inp @ cat_t
-        return mm.split([w.size(1) for w in weights], dim=1)
+        return _concat_linear_replacement(inp, (w1, w2, w3))
 
     register_replacement(
         # pyrefly: ignore [bad-argument-type]
@@ -252,10 +319,7 @@ def addmm_patterns_init():
         return (inp @ w1, inp @ w2)
 
     def matmul_replacement_two(inp, w1, w2):
-        weights = (w1, w2)
-        cat_t = torch.cat(weights, dim=1)
-        mm = inp @ cat_t
-        return mm.split([w.size(1) for w in weights], dim=1)
+        return _concat_linear_replacement(inp, (w1, w2))
 
     register_replacement(
         # pyrefly: ignore [bad-argument-type]
@@ -279,10 +343,7 @@ def addmm_patterns_init():
         )
 
     def addmm_fuse_replacement_second(inp, w1, w2, w3, b1, b2, b3):
-        weights = (w1, w2, w3)
-        cat_w = torch.cat(weights, dim=1)
-        cat_b = torch.cat((b1, b2, b3))
-        return aten.addmm(cat_b, inp, cat_w).split([w.size(1) for w in weights], dim=1)
+        return _concat_linear_replacement(inp, (w1, w2, w3), (b1, b2, b3))
 
     register_replacement(
         # pyrefly: ignore [bad-argument-type]
