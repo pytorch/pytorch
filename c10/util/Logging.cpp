@@ -271,11 +271,15 @@ void SetPyTorchDDPUsageLogger(
   *GetDDPUsageLogger() = std::move(logger);
 }
 
-[[maybe_unused]] static int64_t GLOBAL_RANK = -1;
+#ifndef C10_USE_GLOG
+static int64_t GLOBAL_RANK = -1;
 
 void SetGlobalRank(int64_t rank) {
   GLOBAL_RANK = rank;
 }
+#else
+void SetGlobalRank(int64_t /*rank*/) {}
+#endif
 
 void LogAPIUsage(const std::string& event) try {
   if (auto logger = GetAPIUsageLogger())
