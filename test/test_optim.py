@@ -3130,6 +3130,29 @@ class TestOptimizerLoadStateDictContext(TestCase):
         optimizer.state[param] = {"momentum_buffer": torch.full((2,), 0.12345679)}
         return optimizer, param, optimizer.state_dict()
 
+    def test_load_state_dict_preserves_str_and_bytes_state(self):
+        # str/bytes stored in optimizer state must survive a checkpoint round
+        # trip unchanged. Previously _cast rebuilt every Iterable as
+        # type(value)(genexpr), turning a str into the generator's repr.
+        param = Parameter(torch.ones(2))
+        optimizer = SGD([param], lr=0.1)
+        optimizer.state[param] = {
+            "tag": "warmup",
+            "tags": ["a", "bc"],
+            "raw": b"xy",
+            "nested": [{"phase": "cosine"}],
+        }
+        checkpoint = optimizer.state_dict()
+
+        loaded = SGD([param], lr=0.1)
+        loaded.load_state_dict(checkpoint)
+
+        state = loaded.state[param]
+        self.assertEqual(state["tag"], "warmup")
+        self.assertEqual(state["tags"], ["a", "bc"])
+        self.assertEqual(state["raw"], b"xy")
+        self.assertEqual(state["nested"], [{"phase": "cosine"}])
+
     def test_subclass_override_is_unaffected(self):
         class CustomSGD(SGD):
             def load_state_dict(self, state_dict):
