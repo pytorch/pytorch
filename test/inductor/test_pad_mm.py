@@ -23,6 +23,7 @@ from torch._inductor.fx_passes.pad_mm import (
 )
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import fresh_cache, is_big_gpu, run_and_get_code
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing import FileCheck
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -1196,6 +1197,59 @@ class PadMMDeviceAgnosticTest(TestCase):
             bound.assert_called_with(
                 self.M, self.K, self.N, torch.bfloat16, torch.device("cuda:0")
             )
+
+    @fresh_cache()
+    @parametrize("rows", [2048, 48, 1])
+    @parametrize("batch_invariant", [False, True])
+    def test_batch_invariant_pad_bench_budget(self, rows, batch_invariant):
+        # A misaligned compute-bound mm with M = u0 * rows, u0 an unbacked batch
+        # hinted at 4096. At the hint, rows=2048 makes mat1 64 GiB; rows=48 keeps
+        # the operands at 1.88 GiB but the output at 18.4 GiB; rows=1 fits.
+        shape_env = ShapeEnv()
+        with torch._subclasses.FakeTensorMode(shape_env=shape_env):
+            u0 = shape_env.create_unbacked_symint()
+            m = u0 * rows
+            mat1 = torch.empty(m, 4096, device="cuda", dtype=torch.half)
+            mat2 = torch.empty(4096, 50257, device="cuda", dtype=torch.half)
+        shape_env.var_to_hint_override[u0.node.expr] = 4096
+        match = unittest.mock.MagicMock()
+        match.output_node.return_value.meta = {}
+
+        class Benchmarked(Exception):
+            pass
+
+        pad_mod = "torch._inductor.fx_passes.pad_mm"
+        with (
+            inductor_config.patch(
+                shape_padding=True,
+                deterministic=False,
+                batch_invariant=batch_invariant,
+            ),
+            unittest.mock.patch(f"{pad_mod}.has_triton_for_device", return_value=True),
+            unittest.mock.patch(
+                f"{pad_mod}.should_exclude_padding_time", return_value=False
+            ),
+            unittest.mock.patch(
+                "torch._inductor.utils.get_device_tflops", return_value=100.0
+            ),
+            unittest.mock.patch(
+                "torch._inductor.utils.get_device_dram_gbps", return_value=2000.0
+            ),
+            unittest.mock.patch(
+                "torch._inductor.utils._get_device_info_key", return_value="model"
+            ),
+            # Realizing the operands is where the benchmark allocates.
+            unittest.mock.patch("torch.randn", side_effect=Benchmarked),
+        ):
+            if batch_invariant and rows > 1:
+                # Over budget: no benchmark, and only the misaligned static N
+                # is padded, as with force_shape_pad; the batch never is.
+                self.assertTrue(should_pad(match, mat1, mat2, torch.ops.aten.mm))
+                pads = [get_padded_length(d, 8) for d in (m, 4096, 50257)]
+                self.assertEqual(pads, [0, 0, 7])
+            else:
+                with self.assertRaises(Benchmarked):
+                    should_pad(match, mat1, mat2, torch.ops.aten.mm)
 
     def test_get_do_bench_forwards_device_type(self):
         # The device_type kwarg is what puts the benchmark's L2 flush buffer on

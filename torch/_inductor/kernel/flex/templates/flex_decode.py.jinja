@@ -51,11 +51,13 @@
 
     NUM_BLOCK_M = tl.cdiv(Q_LEN * G, BLOCK_M)
 
-    off_block_m = tl.program_id(0).to(INDEX_DTYPE)
+    pid = tl.program_id(0).to(INDEX_DTYPE)
+    off_block_m = pid % NUM_BLOCK_M
+    off_zh = pid // NUM_BLOCK_M
 
-    off_z = tl.program_id(1).to(INDEX_DTYPE) // HKV
+    off_z = off_zh // HKV
     off_zkv = off_z % ZKV
-    off_hkv = tl.program_id(1).to(INDEX_DTYPE) % HKV
+    off_hkv = off_zh % HKV
     off_t = tl.program_id(2).to(INDEX_DTYPE)
 
     q_offset = off_z * stride_qz + off_hkv * stride_qh

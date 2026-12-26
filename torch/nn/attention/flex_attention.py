@@ -34,7 +34,10 @@ from torch._higher_order_ops.flex_attention import (
     flex_attention as flex_attention_hop,
 )
 from torch._higher_order_ops.utils import setup_compilation_env
-from torch.fx.experimental.symbolic_shapes import has_free_unbacked_symbols
+from torch.fx.experimental.symbolic_shapes import (
+    has_free_unbacked_symbols,
+    statically_known_true,
+)
 from torch.nn.attention._utils import _validate_sdpa_input
 from torch.utils._pytree import (
     GetAttrKey,
@@ -2170,6 +2173,20 @@ def _create_empty_block_mask(query: Tensor, key: Tensor) -> BlockMask:
     )
 
 
+# The keys _apply_kernel_options always sets; any other key came from the user.
+_FRONTEND_KERNEL_OPTIONS = frozenset(
+    (
+        "BACKEND",
+        "PRESCALE_QK",
+        "ROWS_GUARANTEED_SAFE",
+        "BLOCKS_ARE_CONTIGUOUS",
+        "WRITE_DQ",
+        "OUTPUT_LOGSUMEXP",
+        "OUTPUT_MAX",
+    )
+)
+
+
 def _apply_kernel_options(
     query: Tensor,
     key: Tensor,
@@ -2312,6 +2329,12 @@ def _validate_no_nested_tensors(query: Tensor, key: Tensor, value: Tensor) -> No
             "torch.compile(flex_attention) with jagged NestedTensor inputs. "
             "Convert inputs to dense tensors before calling flex_attention."
         )
+
+
+def _check_batch(cond: bool | torch.SymBool, msg: str) -> None:
+    # Skip a provably true check, so backed and static calls trace no assert.
+    if not statically_known_true(cond):
+        torch._check_value(cond, msg)
 
 
 def _enforce_mem_layouts(
@@ -2557,20 +2580,41 @@ def flex_attention(
                 f"Expect number of query heads to be a multiple of kv heads for GQA "
                 f"but got Hq={Hq} and Hkv={Hkv}."
             )
-    if query.size(0) != key.size(0):
-        if block_mask is None:
-            raise ValueError(
-                f"Expect query and key/value to have the same batch size, "
-                f"or non-none block_mask, "
-                f"but got block_mask=None, Bq={query.size(0)}, and Bkv={key.size(0)}."
+    bq, bk, bv = query.size(0), key.size(0), value.size(0)
+    bm_b = None
+    if block_mask is not None:
+        kv_num_blocks = block_mask.kv_num_blocks
+        bm_b = kv_num_blocks.size(0) if kv_num_blocks.dim() == 3 else 1
+    # One batch contract for eager, backed and unbacked sizes. Key and value share a
+    # batch. They broadcast to query's batch only from batch 1 (as infer_size
+    # does), with a block_mask of query's batch; an unbacked key batch only when it
+    # is statically 1, since the backward decides the broadcast while compiling.
+    if (
+        bm_b is not None
+        and not statically_known_true(bq == bk)
+        and (
+            statically_known_true(bk == 1) if has_free_unbacked_symbols(bk) else bk == 1
+        )
+    ):
+        _check_batch(bq > 0, "Cannot broadcast KV to an empty query batch.")
+        _check_batch(
+            bm_b == bq,
+            "Expect query and key/value to have the same batch size, "
+            "or block_mask and query to have the same batch size.",
+        )
+    else:
+        _check_batch(
+            bq == bk,
+            "Expect query and key/value to have the same batch size, "
+            "or key/value batch size 1 and a block_mask with query's batch size.",
+        )
+        if bm_b is not None:
+            _check_batch(
+                (bm_b == bq) | (bm_b == 1),
+                "Expect block_mask to have the same batch size as query, or 1.",
             )
 
-        if block_mask.kv_num_blocks.size(0) != query.size(0):
-            raise ValueError(
-                f"Expect query and key/value to have the same batch size, "
-                f"or block_mask and query to have the same batch size, "
-                f"but got Bq={query.size(0)}, Bkv={key.size(0)}, B_block_mask={block_mask.kv_num_blocks.size(0)}."
-            )
+    _check_batch(bk == bv, "Expect key and value to have the same batch size.")
 
     if score_mod is None:
         score_mod = _identity

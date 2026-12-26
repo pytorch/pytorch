@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 from collections.abc import Sequence
@@ -16,10 +17,20 @@ import torch
 from torch._higher_order_ops.flex_attention import _resolve_out_dtype
 from torch._inductor.virtualized import V
 from torch._logging import warning_once
-from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
-from torch.nn.attention.flex_attention import _Backend, _LARGE_SPARSE_BLOCK_SIZE
+from torch.fx.experimental.symbolic_shapes import (
+    has_free_unbacked_symbols,
+    statically_known_true,
+    sym_eq,
+)
+from torch.nn.attention.flex_attention import (
+    _Backend,
+    _DEFAULT_SPARSE_BLOCK_SIZE,
+    _FRONTEND_KERNEL_OPTIONS,
+    _LARGE_SPARSE_BLOCK_SIZE,
+)
 from torch.utils._sympy.functions import CeilDiv, Max
 
+from ... import config
 from ...ir import (
     ComputedBuffer,
     ExternKernel,
@@ -48,6 +59,7 @@ from .common import (
     _flex_kernel_tuning_options,
     build_subgraph_buffer,
     can_skip_boundary_checks,
+    configs_within_example_budget,
     contiguous_last_dim,
     create_indices_fake,
     create_num_blocks_fake_generator,
@@ -64,7 +76,11 @@ from .common import (
     SubgraphResults,
 )
 from .flex_cpu import lower_cpu
-from .flex_decoding import _use_flex_decoding, create_flex_decoding_kernel
+from .flex_decoding import (
+    _batch_invariant_single_token,
+    _use_flex_decoding,
+    create_flex_decoding_kernel,
+)
 from .flex_flash_attention import (
     _use_flex_flash_attention,
     _use_flex_flash_attention_backward,
@@ -97,6 +113,16 @@ def _sanitize_kernel_options_for_triton(
     sanitized = dict(kernel_options)
     backend = cast(_Backend, sanitized.pop("BACKEND", "AUTO"))
     return sanitized, backend
+
+
+def _takes_default_tiles(kernel_options, sparse_q_block_size, sparse_kv_block_size):
+    """True when nothing pins this kernel's tiles: the user set no kernel options
+    and the block mask uses a default block size. Pass the options as the frontend
+    produced them, before the lowering adds its own keys."""
+    return kernel_options.keys() <= _FRONTEND_KERNEL_OPTIONS and all(
+        s in (_DEFAULT_SPARSE_BLOCK_SIZE, _LARGE_SPARSE_BLOCK_SIZE)
+        for s in (sparse_q_block_size, sparse_kv_block_size)
+    )
 
 
 def _check_out_dtype_supported(
@@ -341,6 +367,9 @@ def flex_attention(
 
     kernel_options, backend = _sanitize_kernel_options_for_triton(kernel_options)
     _check_out_dtype_supported(backend, out_dtype, query.get_dtype())
+    default_tiles = _takes_default_tiles(
+        kernel_options, SPARSE_Q_BLOCK_SIZE, SPARSE_KV_BLOCK_SIZE
+    )
 
     # Early check for FLASH backend: reject scalar captures that cannot be
     # represented by flash-attn aux_scalars before building subgraph buffers.
@@ -418,7 +447,17 @@ def flex_attention(
     can_use_decode = _use_flex_decoding(
         query, kv_indices, value, kernel_options, enable_gqa
     )
-    use_decode = (backend == "TRITON_DECODE") or (backend == "AUTO" and can_use_decode)
+    # Under batch_invariant, AUTO takes flex_decoding only for single-token decode,
+    # whose KV split does not depend on the batch size. Longer queries take this
+    # kernel, whose per-row work does not depend on it either, unless pinned options
+    # might make it reject what flex_decoding accepts: then a static batch keeps
+    # main's flex_decoding route, whose batch-dependent split doesn't guarantee
+    # batch invariance.
+    single_token = _batch_invariant_single_token(query.get_size()[-2])
+    auto_decode = can_use_decode and (
+        single_token or not config.batch_invariant or not default_tiles
+    )
+    use_decode = (backend == "TRITON_DECODE") or (backend == "AUTO" and auto_decode)
 
     if backend == "TRITON_DECODE" and not can_use_decode:
         raise RuntimeError(
@@ -579,12 +618,29 @@ def flex_attention(
     SPARSE_KV_BLOCK_SIZE = V.graph.sizevars.guard_int(SPARSE_KV_BLOCK_SIZE)
     SPARSE_Q_BLOCK_SIZE = V.graph.sizevars.guard_int(SPARSE_Q_BLOCK_SIZE)
 
-    unrefined_configs: list[FlexConfig] = V.choices.get_flex_attention_fwd_configs(
-        head_dim,
-        seq_len_q,
-        dtype,
-        query.get_device().type,
-        V.graph.sizevars.guard_int(v_head_dim),
+    input_nodes = [
+        query,
+        key,
+        value,
+        logsumexp,
+        max_scores,
+        kv_num_blocks,
+        kv_indices,
+        full_kv_num_blocks,
+        full_kv_indices,
+    ]
+    unrefined_configs: list[FlexConfig] = configs_within_example_budget(
+        "flex_attention",
+        functools.partial(
+            V.choices.get_flex_attention_fwd_configs,
+            head_dim,
+            seq_len_q,
+            dtype,
+            query.get_device().type,
+            V.graph.sizevars.guard_int(v_head_dim),
+        ),
+        [*input_nodes, *score_mod_other_buffers, *mask_mod_other_buffers],
+        layout,
     )
     # Not a top-level import: the heuristics module imports kernel templates,
     # and importing the kernel package imports this module.
@@ -734,17 +790,7 @@ def flex_attention(
 
         error = flex_attention_template.maybe_append_choice(
             choices=choices,
-            input_nodes=[
-                query,
-                key,
-                value,
-                logsumexp,
-                max_scores,
-                kv_num_blocks,
-                kv_indices,
-                full_kv_num_blocks,
-                full_kv_indices,
-            ],
+            input_nodes=input_nodes,
             layout=layout,
             subgraphs=[
                 subgraph_buffer,
@@ -1331,7 +1377,8 @@ def flex_attention_backward(
 
     dtype = query.get_dtype()
     head_dim = V.graph.sizevars.guard_int(query.get_size()[-1])
-    configs: list[FlexBwDConfig] = V.choices.get_flex_attention_bwd_configs(
+    get_configs = functools.partial(
+        V.choices.get_flex_attention_bwd_configs,
         head_dim,
         dtype,
         query.get_device().type,
@@ -1375,6 +1422,17 @@ def flex_attention_backward(
         *joint_outputs.mutated_grads,
     ]
 
+    configs: list[FlexBwDConfig] = configs_within_example_budget(
+        "flex_attention_backward",
+        get_configs,
+        [
+            *bwd_input_nodes,
+            *score_mod_other_buffers,
+            *mask_mod_other_buffers,
+            *joint_outputs.mutated_grads,
+        ],
+        layout_broadcasted_k,
+    )
     for conf in configs:
         # Performance tuning
         # Triton heuristics
@@ -1536,11 +1594,19 @@ def flex_attention_backward(
         fw_subgraph_buffer, mask_graph_buffer, joint_outputs
     )
 
-    if V.graph.sizevars.evaluate_expr(sympy.Eq(Bq, Bkv)):
+    # A statically batch-1 key/value against an unbacked query batch always sums
+    # over the query batch (mathematically the identity at batch 1), as the fake
+    # backward does.
+    kv_broadcast = has_free_unbacked_symbols(
+        Bq
+    ) and V.graph.sizevars.statically_known_equals(Bkv, 1)
+    if not kv_broadcast and V.graph.sizevars.evaluate_expr(sympy.Eq(Bq, Bkv)):
         grad_key = broadcasted_grad_key
         grad_value = broadcasted_grad_value
     else:
-        if not V.graph.sizevars.evaluate_expr(sympy.Gt(Bq, 1) & sympy.Eq(Bkv, 1)):
+        if not kv_broadcast and not V.graph.sizevars.evaluate_expr(
+            sympy.Gt(Bq, 1) & sympy.Eq(Bkv, 1)
+        ):
             raise AssertionError(
                 f"Bq and Bkv must broadcastable. "
                 f"Got Bq={V.graph.sizevars.evaluate_expr(Bq)} "

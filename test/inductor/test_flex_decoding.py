@@ -8,10 +8,12 @@ from collections.abc import Callable
 from unittest import expectedFailure
 from unittest.mock import patch
 
+import sympy
+
 import torch
 from torch._dynamo.device_interface import CudaInterface
 from torch._inductor.exc import InductorError
-from torch._inductor.kernel.flex.flex_decoding import get_split_k
+from torch._inductor.kernel.flex.flex_decoding import flex_decoding_grid, get_split_k
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
 from torch.nn.attention.flex_attention import (
@@ -1906,6 +1908,127 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         torch.testing.assert_close(eager, out, atol=5e-3, rtol=5e-3)
 
 
+class TestBatchInvariantDecodeRouting(common_utils.TestCase):
+    def test_takes_default_tiles(self):
+        from torch._inductor.kernel.flex.flex_attention import (
+            _sanitize_kernel_options_for_triton,
+            _takes_default_tiles,
+        )
+        from torch.nn.attention.flex_attention import (
+            _apply_kernel_options,
+            _DEFAULT_SPARSE_BLOCK_SIZE,
+            _LARGE_SPARSE_BLOCK_SIZE,
+            AuxRequest,
+        )
+
+        # The lowering checks the options right after sanitizing them, so build
+        # them the same way. Meta tensors take the GPU branches of the frontend.
+        q = torch.empty(1, 1, 16, 16, device="meta")
+
+        def options(user, return_lse=False, return_aux=None):
+            opts = _apply_kernel_options(q, q, q, return_lse, user, return_aux)
+            return _sanitize_kernel_options_for_triton(opts)[0]
+
+        for grad in (False, True):
+            with torch.set_grad_enabled(grad):
+                for kwargs in (
+                    {},
+                    {"return_lse": True},
+                    {"return_aux": AuxRequest(lse=True)},
+                    {"return_aux": AuxRequest(max_scores=True)},
+                ):
+                    for size in (_DEFAULT_SPARSE_BLOCK_SIZE, _LARGE_SPARSE_BLOCK_SIZE):
+                        opts = options(None, **kwargs)
+                        self.assertTrue(_takes_default_tiles(opts, size, size))
+        self.assertTrue(_takes_default_tiles(options({"PRESCALE_QK": True}), 128, 128))
+        for pinned in ("fwd_BLOCK_M", "BLOCK_N", "num_warps", "SPLIT_KV", "UNKNOWN"):
+            self.assertFalse(_takes_default_tiles(options({pinned: 64}), 128, 128))
+        self.assertFalse(_takes_default_tiles(options(None), 48, 128))
+        self.assertFalse(_takes_default_tiles(options(None), 128, 64))
+
+
+class TestBatchInvariantFlexConfigs(common_utils.TestCase):
+    def test_over_budget_selection_takes_default_config(self):
+        # Under batch_invariant an over-budget selection is not benchmarked, so
+        # the flex lowerings offer only the non-autotune (default) configs.
+        from torch._inductor import config, ir
+        from torch._inductor.graph import GraphLowering
+        from torch._inductor.kernel.flex.common import configs_within_example_budget
+        from torch._inductor.virtualized import V
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        u0 = shape_env.create_unbacked_symint().node.expr
+        shape_env.var_to_hint_override[u0] = 4096
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x), shape_env=shape_env)
+        cpu = torch.device("cpu")
+        stride = [8 * 4096 * 128, 4096 * 128, 128, 1]
+        kv = ir.Buffer(
+            name="kv",
+            layout=ir.FixedLayout(cpu, torch.half, [u0, 8, 4096, 128], stride),
+        )
+        small = ir.Buffer(
+            name="small", layout=ir.FixedLayout(cpu, torch.half, [u0, 8, 16, 128])
+        )
+        with (
+            V.set_graph_handler(graph),
+            patch("torch.cuda.get_device_capability", return_value=(9, 0)),
+            config.patch(max_autotune=True),
+        ):
+            getters = {
+                "flex_decoding": functools.partial(
+                    V.choices.get_flex_decode_configs, 128, torch.half, "cuda"
+                ),
+                "flex_attention": functools.partial(
+                    V.choices.get_flex_attention_fwd_configs,
+                    128,
+                    4096,
+                    torch.half,
+                    "cuda",
+                    128,
+                ),
+                "flex_attention_backward": functools.partial(
+                    V.choices.get_flex_attention_bwd_configs, 128, torch.half, "cuda"
+                ),
+            }
+            for name, get_configs in getters.items():
+                with config.patch(max_autotune=False):
+                    defaults = get_configs()
+                sweep = get_configs()
+                self.assertNotEqual(defaults, sweep)
+                for node, batch_invariant, expected in (
+                    (kv, True, defaults),
+                    (kv, False, sweep),
+                    (small, True, sweep),
+                ):
+                    with config.patch(batch_invariant=batch_invariant):
+                        configs = configs_within_example_budget(
+                            name, get_configs, [node], node.get_layout()
+                        )
+                    self.assertEqual(configs, expected, name)
+
+
+class TestFlexDecodingIndices(common_utils.TestCase):
+    @unittest.skipIf(not TEST_ON_CUDA, "requires CUDA")
+    def test_block_m_batch_and_kv_head_indices_match_eager(self):
+        # 4 GQA heads fold 64 queries into 2 full BLOCK_M tiles and 100 queries
+        # into 4 (the last one partial), over 3 batches and 4 kv heads, so every
+        # (block_m, batch, kv head) index the decode kernel derives is used.
+        for q_len in (64, 100):
+            torch._dynamo.reset()
+            q = torch.randn(3, 16, q_len, 64, device="cuda", dtype=torch.float16)
+            k = torch.randn(3, 4, 256, 64, device="cuda", dtype=torch.float16)
+            v = torch.randn(3, 4, 256, 64, device="cuda", dtype=torch.float16)
+            compiled = torch.compile(flex_attention, fullgraph=True)
+            out, code = run_and_get_code(compiled, q, k, v, enable_gqa=True)
+            self.assertIn("BLOCK_M_PER_HQ", "\n".join(code))
+            golden = flex_attention(q.double(), k.double(), v.double(), enable_gqa=True)
+            eager = flex_attention(q, k, v, enable_gqa=True)
+            eager_err = (eager.double() - golden).abs().max().item()
+            out_err = (out.double() - golden).abs().max().item()
+            self.assertLessEqual(out_err, 2 * eager_err + 1e-4)
+
+
 class TestGetSplitKDeviceRouting(common_utils.TestCase):
     # Regression guard: get_split_k must query the SM count from the kernel's
     # own device via DeviceInterface, not from ambient backend state.
@@ -1921,6 +2044,23 @@ class TestGetSplitKDeviceRouting(common_utils.TestCase):
 
         self.assertEqual(calls, [torch.device("cuda", 1)])
         self.assertEqual(split_k, 80 // (2 * 4) * 2)
+
+
+class TestFlexDecodingGrid(common_utils.TestCase):
+    # CUDA limits grid X to 2**31 - 1 and grid Y and Z to 65535.
+    def test_grid_axes_within_cuda_limits(self):
+        meta = {"BLOCK_M": 16, "SPLIT_KV": 32}
+        for seq_len_q, num_block_m in ((1, 1), (16, 4)):
+            grid = flex_decoding_grid(2048, 32, 4, seq_len_q, 128, meta)
+            self.assertEqual(grid, (num_block_m * 2048 * 32, 1, 32))
+            self.assertLessEqual(grid[0], 2**31 - 1)
+            self.assertLessEqual(max(grid[1:]), 65535)
+
+    def test_symbolic_batch_only_on_grid_x(self):
+        b = sympy.Symbol("u0", integer=True, positive=True)
+        meta = {"BLOCK_M": 16, "SPLIT_KV": 32}
+        grid = flex_decoding_grid.sympy_call(b, 32, 4, 16, 128, meta)
+        self.assertEqual(grid, (4 * 32 * b, 1, 32))
 
 
 instantiate_device_type_tests(

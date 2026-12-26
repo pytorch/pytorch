@@ -22,6 +22,7 @@ else:
     _IntLike = int | sympy.Expr
 
 
+from ... import config
 from ...ir import (
     ComputedBuffer,
     ExternKernel,
@@ -43,7 +44,7 @@ from ...lowering import (
     index_output_size_and_inner_fn,
     to_dtype,
 )
-from ...select_algorithm import realize_inputs
+from ...select_algorithm import AlgorithmSelectorCache, realize_inputs
 from ...utils import load_template
 
 
@@ -238,6 +239,24 @@ def build_subgraph_module_buffer(
 
 def build_subgraph_buffer(args: list[TensorBox], subgraph: Subgraph) -> SubgraphResults:
     return build_subgraph_module_buffer(args, subgraph.graph_module)
+
+
+def configs_within_example_budget(name, get_configs, input_nodes, layout):
+    """get_configs(), unless under batch_invariant the selection's example
+    inputs would not fit, so AlgorithmSelectorCache would not benchmark it:
+    then only the configs non-autotune mode uses, so the default is picked
+    instead of the first autotune config."""
+    # Captures are counted once realized; an unrealized one has no layout yet.
+    nodes = [n for n in input_nodes if is_tensor_ir_node(n)]
+    nodes = [n for n in nodes if n.maybe_get_layout() is not None]
+    if config.batch_invariant and not (
+        AlgorithmSelectorCache._batch_invariant_examples_fit(name, [*nodes, layout])
+    ):
+        # The smallest way to the heuristics' default list; the alternative
+        # is a new method on every heuristic class.
+        with config.patch(max_autotune=False):
+            return get_configs()
+    return get_configs()
 
 
 def maybe_realize(args: list[IRNode | None]):

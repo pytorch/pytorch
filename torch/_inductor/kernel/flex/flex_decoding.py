@@ -1,6 +1,7 @@
 # mypy: allow-untyped-defs
 """Triton Implementation of the flex_attention Kernel for short query length (FlexDecoding)"""
 
+import functools
 import logging
 from typing import Any
 
@@ -11,7 +12,7 @@ from torch._dynamo.device_interface import get_interface_for_device
 from torch._inductor.virtualized import V
 from torch.utils._sympy.functions import FloorDiv, Mod
 
-from ... import ir
+from ... import config, ir
 from ...ir import FixedLayout, FlexibleLayout
 from ...lowering import empty, empty_strided, lowerings
 from ...runtime.runtime_utils import ceildiv, is_power_of_2, next_power_of_2
@@ -25,6 +26,7 @@ from .common import (
     _flex_kernel_options_example,
     _flex_kernel_tuning_options,
     can_skip_boundary_checks,
+    configs_within_example_budget,
     contiguous_last_dim,
     create_indices_fake,
     create_num_blocks_fake_generator,
@@ -68,12 +70,22 @@ def raise_flex_decoding_kernel_options_error(
     )
 
 
+def _batch_invariant_single_token(seq_len_q) -> bool:
+    """True under config.batch_invariant when the query length is statically 1, the
+    only case where flex_decoding takes a dynamic batch and splits KV as for B=1."""
+    return config.batch_invariant and V.graph.sizevars.statically_known_true(
+        sympy.Eq(seq_len_q, 1)
+    )
+
+
 def _use_flex_decoding(query, kv_indices, value, kernel_options, enable_gqa) -> bool:
     """Decide which kernel to use, return true if use flex decoding kernel.
     Note:
        Since the number of splits is calculated based on the number of batch and head dims
        we need to ensure that the batch and head dims are statically known. Otherwise we just
-       use the main flex_attention kernel.
+       use the main flex_attention kernel. Under config.batch_invariant a dynamic batch may
+       take this kernel for single-token decode (query length statically 1), whose number of
+       splits does not depend on the batch size.
     """
     force_flex = kernel_options.get("FORCE_USE_FLEX_ATTENTION", False)
 
@@ -90,7 +102,13 @@ def _use_flex_decoding(query, kv_indices, value, kernel_options, enable_gqa) -> 
         sympy.Lt(query.get_size()[-2], 128)
     )
     non_zero_length = V.graph.sizevars.guard_or_false(sympy.Gt(query.get_size()[-2], 0))
-    static_batch = isinstance(query.get_size()[0], (int, sympy.Integer))
+    Bq, Bkv = query.get_size()[0], value.get_size()[0]
+    supported_batch = isinstance(Bq, (int, sympy.Integer)) or (
+        _batch_invariant_single_token(query.get_size()[-2])
+        and V.graph.sizevars.guard_or_false(
+            sympy.Or(sympy.Eq(Bq, Bkv), sympy.Eq(Bkv, 1))
+        )
+    )
     static_num_heads = isinstance(query.get_size()[1], (int, sympy.Integer))
     if enable_gqa:
         # in the current flex decoding triton kernel, grouped query heads for the
@@ -119,18 +137,18 @@ def _use_flex_decoding(query, kv_indices, value, kernel_options, enable_gqa) -> 
         not force_flex
         and not kernel_options.get("OUTPUT_MAX", False)
         and short_query_length
-        and static_batch
+        and supported_batch
         and static_num_heads
         and non_zero_length
         and valid_block_mask_num_heads
         and pw_of_two
     )
     log.debug(
-        "Use flex decoding %s, force_flex_attention=%s, short_query_length=%s, static_batch=%s, static_num_heads=%s",
+        "Use flex decoding %s, force_flex_attention=%s, short_query_length=%s, supported_batch=%s, static_num_heads=%s",
         out,
         force_flex,
         short_query_length,
-        static_batch,
+        supported_batch,
         static_num_heads,
     )
     return out
@@ -139,15 +157,16 @@ def _use_flex_decoding(query, kv_indices, value, kernel_options, enable_gqa) -> 
 @SymbolicGridFn
 def flex_decoding_grid(batch_size, kv_heads, gqa_group_size, seq_len_q, d_model, meta):
     """How is this kernel parallelized?
-    We create a grid of (batch_size * kv_heads, SPLIT_KV, 1)
+    We create a grid of (num_block_m * batch_size * kv_heads, 1, SPLIT_KV)
     Each block is responsible for iterating over blocks of keys and values calculating
     the local output for their tile of keys and values over all full length of query.
     groups of SPLIT_KV blocks then combine their output to produce the final result.
+    Grid X is flattened, block_m fastest, since CUDA limits grid Y and Z to 65535.
     """
 
     BLOCK_M = meta["BLOCK_M"]
     num_block_m = ceildiv(seq_len_q * gqa_group_size, BLOCK_M)
-    return (num_block_m, batch_size * kv_heads, meta["SPLIT_KV"])
+    return (num_block_m * batch_size * kv_heads, 1, meta["SPLIT_KV"])
 
 
 flex_decoding_template = TritonTemplate(
@@ -282,13 +301,19 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
     choices: list[Any] = []
     dtype = key.get_dtype()
     head_dim = V.graph.sizevars.guard_int(key.get_size()[-1])
-    configs = V.choices.get_flex_decode_configs(head_dim, dtype, device.type)
 
     # TODO: fix autotuning.
 
     kernel_options.setdefault("SM_SCALE", scale)
     if "SPLIT_KV" not in kernel_options:
-        kernel_options["SPLIT_KV"] = get_split_k(B, Hkv, seq_len_kv, device)
+        if _batch_invariant_single_token(seq_len_q):
+            # Split as if B=1 so a row's KV partition and the cross-split combine do not
+            # depend on the batch size. The cap bounds the [B, SPLIT_KV, Hq, 1, D] fp32
+            # partial buffer that large batches pay for.
+            split_kv = min(get_split_k(1, Hkv, seq_len_kv, device), 16)
+        else:
+            split_kv = get_split_k(B, Hkv, seq_len_kv, device)
+        kernel_options["SPLIT_KV"] = split_kv
     MAX_SPLIT_KV = kernel_options["SPLIT_KV"]
 
     # create config dependent intermediate buffers
@@ -370,6 +395,25 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
     num_consumer_groups, num_buffers_warp_spec = 0, 0
     invalid_block_options: dict[str, Any] | None = None
 
+    input_nodes = [
+        query,
+        key,
+        value,
+        buf_M,
+        buf_L,
+        kv_num_blocks,
+        kv_indices,
+        full_kv_num_blocks,
+        full_kv_indices,
+    ]
+    configs = configs_within_example_budget(
+        "flex_decoding",
+        functools.partial(
+            V.choices.get_flex_decode_configs, head_dim, dtype, device.type
+        ),
+        [*input_nodes, *score_mod_other_buffers, *mask_mod_other_buffers],
+        layout_acc,
+    )
     for conf in configs:
         cur_kernel_options = original_kernel_options.copy()
         # Remove prefix for forward kernels options and delete backward kernel options.
@@ -459,17 +503,7 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
 
         flex_decoding_template.maybe_append_choice(
             choices=choices,
-            input_nodes=[
-                query,
-                key,
-                value,
-                buf_M,
-                buf_L,
-                kv_num_blocks,
-                kv_indices,
-                full_kv_num_blocks,
-                full_kv_indices,
-            ],
+            input_nodes=input_nodes,
             layout=layout_acc,
             subgraphs=[
                 score_mod_subgraph,

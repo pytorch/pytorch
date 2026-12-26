@@ -1664,6 +1664,547 @@ class TestUnbackedSymints(InductorTestCase):
         with self.assertRaisesRegex(RuntimeError, r"u0 <= 1"):
             compiled(bad)
 
+    def test_unbacked_op_deferred_checks(self, device):
+        import torch._decomp.decompositions_for_jvp as djvp
+
+        # decompositions_for_jvp must still import, and the losses below must still
+        # script and trace (TorchScript tracing can give sizes as tensors).
+        _ = djvp.decomposition_table
+        for mod, inp in [
+            (
+                torch.nn.L1Loss(),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+            (
+                torch.nn.MSELoss(),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+            (
+                torch.nn.SmoothL1Loss(),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+            (
+                torch.nn.HuberLoss(),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+        ]:
+            scripted = torch.jit._script.script(mod)
+            self.assertEqual(scripted(*inp), mod(*inp))
+            traced = torch.jit._trace.trace(mod, inp, check_trace=False)
+            self.assertEqual(traced(*inp), mod(*inp))
+        x, y = (torch.randn(2, 3, device=device) for _ in range(2))
+        traced_vmap = torch.jit._trace.trace(
+            lambda a, b: torch.vmap(torch.add)(a, b), (x, y), check_trace=False
+        )
+        self.assertEqual(traced_vmap(x, y), x + y)
+
+        for fn, args in [
+            (
+                lambda a, b: torch.nn.functional.l1_loss(a, b),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+            (
+                lambda a, b: torch.nn.functional.mse_loss(a, b),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+            (
+                lambda a, b: torch.nn.functional.smooth_l1_loss(a, b),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+            (
+                lambda a, b: torch.nn.functional.huber_loss(a, b),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+            (
+                lambda a, b: torch.ops.prims.div(a, b),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+            (
+                lambda a, b, c: torch.baddbmm(a, b, c),
+                (
+                    torch.randn(4, 8, 8, device=device),
+                    torch.randn(4, 8, 6, device=device),
+                    torch.randn(4, 6, 8, device=device),
+                ),
+            ),
+            (
+                lambda a, b: torch.vmap(torch.dot)(a, b),
+                (torch.randn(4, 8, device=device), torch.randn(4, 8, device=device)),
+            ),
+            (
+                lambda a, b: torch.searchsorted(a, b),
+                (
+                    torch.arange(16, dtype=torch.float32, device=device).view(4, 4),
+                    torch.randn(4, 3, device=device),
+                ),
+            ),
+        ]:
+            torch._dynamo.reset()
+            for t in args:
+                torch._dynamo.decorators.mark_unbacked(t, 0, min=1)
+            compiled = torch.compile(fn, fullgraph=True)
+            self.assertEqual(compiled(*args), fn(*args))
+
+        # nll_loss_backward 1D input (grad_output.numel() == 1)
+        torch._dynamo.reset()
+        a = torch.randn(1, device=device)
+        b = torch.randn(10, device=device)
+        c = torch.tensor(3, device=device)
+        torch._dynamo.decorators.mark_unbacked(a, 0, min=1)
+        torch._dynamo.decorators.mark_unbacked(b, 0, min=1)
+        out_nll = torch.compile(
+            lambda x, y, z: torch.ops.aten.nll_loss_backward(
+                x, y, z, None, 0, 10, torch.tensor(1.0, device=device)
+            ),
+            fullgraph=True,
+        )(a, b, c)
+        self.assertEqual(out_nll.shape, (10,))
+
+        # max_unpool2d and max_unpool3d cross-input shape checks
+        for pool, unpool, shape in [
+            (
+                torch.nn.MaxPool2d(2, stride=2, return_indices=True),
+                torch.nn.functional.max_unpool2d,
+                (2, 3, 4, 4),
+            ),
+            (
+                torch.nn.MaxPool3d(2, stride=2, return_indices=True),
+                torch.nn.functional.max_unpool3d,
+                (2, 3, 4, 4, 4),
+            ),
+        ]:
+            torch._dynamo.reset()
+            y_p, idx_p = pool(torch.randn(shape, device=device))
+            torch._dynamo.decorators.mark_unbacked(y_p, 0, min=1)
+            torch._dynamo.decorators.mark_unbacked(idx_p, 0, min=1)
+            out_u = torch.compile(
+                lambda x, i, u=unpool: u(x, i, 2, stride=2),
+                fullgraph=True,
+            )(y_p, idx_p)
+            self.assertEqual(out_u.shape, shape)
+
+        # batch_norm with unbacked 1D running_mean/running_var/weight/bias, through
+        # F.batch_norm and the aten op directly.
+        def f_bn(x, m, v, wt, bs):
+            return torch.nn.functional.batch_norm(x, m, v, wt, bs, training=True)
+
+        def aten_bn(x, m, v, wt, bs):
+            return torch.batch_norm(x, wt, bs, m, v, True, 0.1, 1e-5, False)
+
+        for bn in (f_bn, aten_bn):
+            torch._dynamo.reset()
+            xb = torch.randn(2, 16, 4, 4, device=device) + 1.0
+            rm = torch.randn(16, device=device)
+            rv = torch.rand(16, device=device) + 0.5
+            w = torch.randn(16, device=device)
+            bi = torch.randn(16, device=device)
+            ref_rm, ref_rv = rm.clone(), rv.clone()
+            expected = bn(xb, ref_rm, ref_rv, w, bi)
+            for t in (rm, rv, w, bi):
+                torch._dynamo.decorators.mark_unbacked(t, 0, min=1)
+            compiled_bn = torch.compile(bn, fullgraph=True)
+            self.assertEqual(compiled_bn(xb, rm, rv, w, bi), expected)
+            self.assertEqual(rm, ref_rm)
+            self.assertEqual(rv, ref_rv)
+
+            # Params whose size does not match the channel count fail at run time.
+            bad = [torch.ones(8, device=device) for _ in range(4)]
+            for t in bad:
+                torch._dynamo.decorators.mark_unbacked(t, 0, min=1)
+            with self.assertRaisesRegex(RuntimeError, r"u\d+ [<>]= 16|Eq\(u\d+, 16\)"):
+                compiled_bn(xb, *bad)
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_unbacked_shape_checks_keep_per_dim_facts(self, device):
+        # The shape checks assert an And of per-dim Eqs; ShapeEnv must keep each
+        # equality so code after the op can branch on it. The facts are used while
+        # tracing, so aot_eager covers them without depending on Inductor codegen.
+        def baddbmm_fn(n):
+            k1, k2, k3, k4 = n.tolist()
+            for k in (k1, k2, k3, k4):
+                torch._check(k >= 1)
+            b1 = torch.ones(k1, 4, k3, device=device)
+            b2 = torch.ones(k2, k4, 5, device=device)
+            out = torch.baddbmm(torch.zeros(k1, 4, 5, device=device), b1, b2)
+            same = b2.size(0) == b1.size(0) and b2.size(1) == b1.size(2)
+            return out * 2 if same else out
+
+        def searchsorted_fn(n):
+            k1, k2, k3, k4 = n.tolist()
+            for k in (k1, k2, k3, k4):
+                torch._check(k >= 1)
+            seq = torch.arange(k1 * k3, device=device).reshape(k1, k3).float()
+            sorter = torch.arange(k4, device=device).expand(k2, k4)
+            vals = torch.ones(k1, 2, device=device)
+            out = torch.searchsorted(seq, vals, sorter=sorter)
+            same = sorter.size(0) == seq.size(0) and sorter.size(1) == seq.size(1)
+            return out * 2 if same else out
+
+        n = torch.tensor([3, 3, 6, 6])
+        for fn in (baddbmm_fn, searchsorted_fn):
+            torch._dynamo.reset()
+            cnt = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+            compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+            self.assertEqual(compiled(n), fn(n))
+            # A batch or inner-dim mismatch still fails, as the deferred check.
+            for bad in ([3, 2, 6, 6], [3, 3, 6, 5]):
+                with self.assertRaisesRegex(
+                    RuntimeError, r"Eq\(u\d+, u\d+\) & Eq\(u\d+, u\d+\)"
+                ):
+                    compiled(torch.tensor(bad))
+            self.assertEqual(cnt.frame_count, 1)
+
+    def test_unbacked_shape_checks_reject_mismatch(self, device):
+        # max_unpool2d/3d and check_same_shape (prims.div) defer their size checks for
+        # unbacked sizes; a mismatch then fails the deferred check at run time.
+        def unpool(n, f, spatial):
+            k1, k2 = n.tolist()
+            torch._check(k1 >= 1)
+            torch._check(k2 >= 1)
+            y = torch.ones(k1, 3, *spatial, device=device)
+            idx = torch.zeros(k2, 3, *spatial, dtype=torch.int64, device=device)
+            return f(y, idx, 2, stride=2)
+
+        def same_shape(n):
+            k1, k2 = n.tolist()
+            torch._check(k1 >= 1)
+            torch._check(k2 >= 1)
+            a = torch.ones(k1, 4, device=device)
+            return torch.ops.prims.div(a, torch.ones(k2, 4, device=device))
+
+        for fn in (
+            functools.partial(
+                unpool, f=torch.nn.functional.max_unpool2d, spatial=(2, 2)
+            ),
+            functools.partial(
+                unpool, f=torch.nn.functional.max_unpool3d, spatial=(2, 2, 2)
+            ),
+            same_shape,
+        ):
+            torch._dynamo.reset()
+            cnt = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+            compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+            n = torch.tensor([3, 3])
+            self.assertEqual(compiled(n), fn(n))
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"Runtime assertion failed for expression Eq\(u\d+, u\d+\)",
+            ):
+                compiled(torch.tensor([3, 2]))
+            self.assertEqual(cnt.frame_count, 1)
+
+    def test_unbacked_flex_attention_distinct_v_batch(self, device):
+        from torch.nn.attention.flex_attention import (
+            BlockMask,
+            create_block_mask,
+            flex_attention,
+        )
+        from torch.utils._triton import has_triton
+
+        def fn(q, k, v):
+            return flex_attention(q, k, v)
+
+        def fn_shared_qk(qk, v):
+            return flex_attention(qk, qk, v)
+
+        def make_backend():
+            if device != "cpu" and has_triton():
+                return torch._dynamo.testing.CompileCounterWithBackend("inductor")
+            return torch._dynamo.testing.CompileCounter()
+
+        # q and k share batch symbol u0 while v has a distinct unbacked batch u1.
+        backend = make_backend()
+        q1 = torch.randn(4, 2, 16, 16, device=device)
+        v1 = torch.randn(4, 2, 16, 16, device=device)
+        torch._dynamo.decorators.mark_unbacked(q1, 0, min=1)
+        torch._dynamo.decorators.mark_unbacked(v1, 0, min=1)
+        compiled = torch.compile(
+            lambda x, y: fn(x, x, y), backend=backend, fullgraph=True
+        )
+        out1 = compiled(q1, v1)
+        self.assertEqual(out1, fn(q1, q1, v1))
+
+        q2 = q1[:2].clone()
+        v2 = v1[:2].clone()
+        torch._dynamo.decorators.mark_unbacked(q2, 0, min=1)
+        torch._dynamo.decorators.mark_unbacked(v2, 0, min=1)
+        out2 = compiled(q2, v2)
+        self.assertEqual(out2, fn(q2, q2, v2))
+        self.assertEqual(backend.frame_count, 1)
+
+        # Three distinct unbacked batch sizes compile without a data-dependent guard.
+        q3, k3, v3 = (torch.randn(4, 2, 16, 16, device=device) for _ in range(3))
+        for t in (q3, k3, v3):
+            torch._dynamo.decorators.mark_unbacked(t, 0, min=1)
+        cnt = make_backend()
+        out3 = torch.compile(fn, backend=cnt, fullgraph=True)(q3, k3, v3)
+        self.assertEqual(out3, fn(q3, k3, v3))
+        self.assertEqual(cnt.frame_count, 1)
+
+        # The lowerings index value with key's batch, so with a block_mask (which
+        # lets key's batch differ from query's) value must still match key.
+        def causal(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        bm = create_block_mask(causal, 4, None, 128, 128, device=device)
+        q4 = torch.randn(4, 2, 128, 16, device=device)
+        v4 = torch.randn(1, 2, 128, 16, device=device)
+        torch._dynamo.decorators.mark_unbacked(q4, 0, min=1)
+        torch._dynamo.decorators.mark_unbacked(v4, 0, min=1)
+        compiled_bm = torch.compile(
+            lambda x, y: flex_attention(x, x, y, block_mask=bm),
+            backend=make_backend(),
+            fullgraph=True,
+        )
+        # The block mask pins query's batch to 4, so value's batch must be 4 too.
+        with self.assertRaisesRegex(RuntimeError, r"\bu\d+ >= 4\b"):
+            compiled_bm(q4, v4)
+
+        # With unbacked query and key batches, key's batch must match query's unless it
+        # is statically 1: the usual unbacked broadcasting policy.
+        q9, kv9 = (torch.randn(4, 2, 128, 16, device=device) for _ in range(2))
+        kv1 = torch.randn(1, 2, 128, 16, device=device)
+        for t in (q9, kv9, kv1):
+            torch._dynamo.decorators.mark_unbacked(t, 0, min=1)
+        compiled_kv = torch.compile(
+            lambda x, y: flex_attention(x, y, y, block_mask=bm),
+            backend=make_backend(),
+            fullgraph=True,
+        )
+        expected9 = flex_attention(q9, kv9, kv9, block_mask=bm)
+        self.assertEqual(compiled_kv(q9, kv9), expected9)
+        with self.assertRaisesRegex(RuntimeError, r"\bu\d+ >= 4\b"):
+            compiled_kv(q9, kv1)
+
+        # An unbacked key batch that cannot be 1 still has to match a batch-1 value.
+        q5, k5 = (torch.randn(4, 2, 16, 16, device=device) for _ in range(2))
+        torch._dynamo.decorators.mark_unbacked(q5, 0, min=1)
+        torch._dynamo.decorators.mark_unbacked(k5, 0, min=2)
+        v5 = torch.randn(1, 2, 16, 16, device=device)
+        msg = "Expect key and value to have the same batch size"
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.compile(fn, backend=make_backend(), fullgraph=True)(q5, k5, v5)
+
+        # Key and value share a batch for every kind of size: backed, concrete, and
+        # an unbacked KV sequence length.
+        q6 = torch.randn(4, 2, 16, 16, device=device)
+        v6 = torch.randn(2, 2, 16, 16, device=device)
+        torch._dynamo.mark_dynamic(q6, 0)
+        torch._dynamo.mark_dynamic(v6, 0)
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.compile(fn_shared_qk, backend="eager", fullgraph=True)(q6, v6)
+
+        q = torch.randn(4, 2, 16, 16, device=device)
+        v = torch.randn(1, 2, 16, 16, device=device)
+        with self.assertRaisesRegex(ValueError, msg):
+            fn(q, q, v)
+        with self.assertRaisesRegex(ValueError, msg):
+            torch.compile(fn_shared_qk, backend="eager", dynamic=False)(q, v)
+        k7, v7 = q.clone(), v.clone()
+        torch._dynamo.decorators.mark_unbacked(k7, 2)
+        torch._dynamo.decorators.mark_unbacked(v7, 2)
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.compile(fn, backend="eager", fullgraph=True)(q, k7, v7)
+
+        # An unbacked query batch pinned to key's static batch still needs value to match key.
+        q8 = q.clone()
+        torch._dynamo.decorators.mark_unbacked(q8, 0)
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.compile(fn, backend="eager", fullgraph=True)(q8, q, v)
+        # Same for an unbacked key batch pinned to query's static batch.
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.compile(fn, backend="eager", fullgraph=True)(q, q8, v)
+
+        # An unbacked value batch that provably differs from key's static batch.
+        v9 = torch.randn(5, 2, 16, 16, device=device)
+        torch._dynamo.decorators.mark_unbacked(v9, 0, min=5)
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.compile(fn, backend="eager", fullgraph=True)(q, q, v9)
+
+        # Also without 0/1 specialization: a batch-1 key and value with a block mask of
+        # query's batch broadcast, and value must still match key.
+        v1 = torch.randn(1, 2, 16, 16, device=device)
+        bm4 = create_block_mask(causal, 4, None, 128, 128, device=device)
+        q128, k128 = torch.randn(4, 2, 128, 16, device=device), v4[:1].clone()
+        with torch.fx.experimental._config.patch(backed_size_oblivious=True):
+            torch._dynamo.reset()
+            compiled = torch.compile(
+                lambda a, b, c: flex_attention(a, b, c, block_mask=bm4),
+                backend="eager",
+                dynamic=True,
+                fullgraph=True,
+            )
+            self.assertEqual(
+                compiled(q128, k128, k128),
+                flex_attention(q128, k128, k128, block_mask=bm4),
+            )
+            for f, args in ((fn, (q, q, v1)), (compiled, (q128, k128, q128))):
+                torch._dynamo.reset()
+                with self.assertRaisesRegex(RuntimeError, msg):
+                    torch.compile(f, backend="eager", dynamic=True, fullgraph=True)(
+                        *args
+                    )
+
+        # The block mask's batch must be query's or 1, and a batch-1 key and value
+        # only broadcast to a non-empty query batch.
+        def from_kv_blocks(batch):
+            return BlockMask.from_kv_blocks(
+                torch.ones(batch, 1, 1, dtype=torch.int32, device=device),
+                torch.zeros(batch, 1, 1, 1, dtype=torch.int32, device=device),
+                BLOCK_SIZE=128,
+            )
+
+        kv = torch.randn(1, 2, 128, 16, device=device)
+        with self.assertRaisesRegex(ValueError, "block_mask to have the same batch"):
+            flex_attention(kv, kv, kv, block_mask=from_kv_blocks(4))
+        q0 = torch.randn(0, 2, 128, 16, device=device)
+        with self.assertRaisesRegex(ValueError, "empty query batch"):
+            flex_attention(q0, kv, kv, block_mask=from_kv_blocks(0))
+
+        # A block mask without a batch dim counts as batch 1, also when its leading
+        # (head) dim happens to equal query's batch.
+        rank2_bm = BlockMask.from_kv_blocks(
+            torch.ones(4, 1, dtype=torch.int32, device=device),
+            torch.zeros(4, 1, 1, dtype=torch.int32, device=device),
+            BLOCK_SIZE=128,
+        )
+        q4h = torch.randn(4, 4, 128, 16, device=device)
+        self.assertEqual(
+            flex_attention(q4h, q4h, q4h, block_mask=rank2_bm).shape, q4h.shape
+        )
+        kv4h = torch.randn(1, 4, 128, 16, device=device)
+        with self.assertRaisesRegex(
+            ValueError, "block_mask and query to have the same"
+        ):
+            flex_attention(q4h, kv4h, kv4h, block_mask=rank2_bm)
+
+        # An unbacked query batch broadcasts a batch-1 key and value with a block mask
+        # of the same batch, on one graph.
+        def fn_bm_of_query(q, k, v):
+            return flex_attention(q, k, v, block_mask=from_kv_blocks(q.size(0)))
+
+        cnt_bq = torch._dynamo.testing.CompileCounter()
+        compiled_bq = torch.compile(fn_bm_of_query, backend=cnt_bq, fullgraph=True)
+        for batch in (4, 3):
+            qb = torch.randn(batch, 2, 128, 16, device=device)
+            torch._dynamo.decorators.mark_unbacked(qb, 0, min=1)
+            self.assertEqual(compiled_bq(qb, kv, kv), fn_bm_of_query(qb, kv, kv))
+        self.assertEqual(cnt_bq.frame_count, 1)
+
+        # With query, key and value on one unbacked batch, a block mask with its own
+        # unbacked batch is checked at run time: query's batch or 1.
+        def fn_shared_qkv(qkv, block_mask):
+            return flex_attention(qkv, qkv, qkv, block_mask=block_mask)
+
+        def unbacked_bm(batch):
+            block_mask = from_kv_blocks(batch)
+            bm_tensors = (
+                block_mask.kv_num_blocks,
+                block_mask.kv_indices,
+                block_mask.q_num_blocks,
+                block_mask.q_indices,
+            )
+            for t in bm_tensors:
+                torch._dynamo.decorators.mark_unbacked(t, 0)
+            return block_mask
+
+        q4b = torch.randn(4, 2, 128, 16, device=device)
+        torch._dynamo.decorators.mark_unbacked(q4b, 0)
+        cnt_bm = torch._dynamo.testing.CompileCounter()
+        compiled_bm2 = torch.compile(fn_shared_qkv, backend=cnt_bm, fullgraph=True)
+        for batch in (4, 1):
+            bmb = unbacked_bm(batch)
+            self.assertEqual(compiled_bm2(q4b, bmb), fn_shared_qkv(q4b, bmb))
+        with self.assertRaisesRegex(RuntimeError, "block_mask to have the same batch"):
+            compiled_bm2(q4b, unbacked_bm(3))
+        self.assertEqual(cnt_bm.frame_count, 1)
+
+    @skipCPUIf(True, "flex_attention backward needs an accelerator")
+    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_unbacked_flex_attention_kv_broadcast_backward(self, device, backend):
+        from torch.nn.attention.flex_attention import BlockMask, flex_attention
+
+        # A batch-1 key and value broadcast to an unbacked query batch, with a block
+        # mask of query's batch, trains on one graph for every batch size.
+        def fn(q, k, v):
+            block_mask = BlockMask.from_kv_blocks(
+                torch.ones(q.size(0), 1, 1, dtype=torch.int32, device=device),
+                torch.zeros(q.size(0), 1, 1, 1, dtype=torch.int32, device=device),
+                BLOCK_SIZE=128,
+            )
+            return flex_attention(q, k, v, block_mask=block_mask)
+
+        cnt = torch._dynamo.testing.CompileCounterWithBackend(backend)
+        compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+        for batch in (4, 1, 3):
+            q = torch.randn(batch, 2, 128, 16, device=device, requires_grad=True)
+            k, v = (
+                torch.randn(1, 2, 128, 16, device=device, requires_grad=True)
+                for _ in range(2)
+            )
+            torch._dynamo.decorators.mark_unbacked(q, 0, min=1)
+            ref = [t.detach().clone().requires_grad_() for t in (q, k, v)]
+            compiled(q, k, v).sum().backward()
+            fn(*ref).sum().backward()
+            for t, r in zip((q, k, v), ref):
+                self.assertEqual(t.grad, r.grad, atol=2e-3, rtol=2e-3)
+        self.assertEqual(cnt.frame_count, 1)
+
+    @skipCPUIf(True, "flex_attention backward needs an accelerator")
+    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_backed_flex_attention_kv_broadcast_backward(self, device, backend):
+        from functorch.compile import make_boxed_func
+        from torch._dynamo.backends.common import aot_autograd
+        from torch.nn.attention.flex_attention import BlockMask, flex_attention
+
+        # A backed query batch broadcasting a batch-1 key and value keeps the
+        # backward's existing branch, which sums the key/value grads to batch 1,
+        # and traces no runtime asserts. Main behaves the same, so this guards
+        # against regressions.
+        def fn(q, k, v):
+            block_mask = BlockMask.from_kv_blocks(
+                torch.ones(q.size(0), 1, 1, dtype=torch.int32, device=device),
+                torch.zeros(q.size(0), 1, 1, 1, dtype=torch.int32, device=device),
+                BLOCK_SIZE=128,
+            )
+            return flex_attention(q, k, v, block_mask=block_mask)
+
+        bw_graphs = []
+
+        def boxed(gm, _):
+            return make_boxed_func(gm.forward)
+
+        def capture_bw(gm, example_inputs):
+            bw_graphs.append(gm)
+            return boxed(gm, example_inputs)
+
+        backend_name = backend
+        if backend == "aot_eager":
+            backend = aot_autograd(fw_compiler=boxed, bw_compiler=capture_bw)
+        cnt = torch._dynamo.testing.CompileCounterWithBackend(backend)
+        compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+        for batch in (4, 3):
+            q = torch.randn(batch, 2, 128, 16, device=device, requires_grad=True)
+            k, v = (
+                torch.randn(1, 2, 128, 16, device=device, requires_grad=True)
+                for _ in range(2)
+            )
+            torch._dynamo.mark_dynamic(q, 0)
+            ref = [t.detach().clone().requires_grad_() for t in (q, k, v)]
+            compiled(q, k, v).sum().backward()
+            fn(*ref).sum().backward()
+            for t, r in zip((q, k, v), ref):
+                self.assertEqual(t.grad, r.grad, atol=2e-3, rtol=2e-3)
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(len(bw_graphs), int(backend_name == "aot_eager"))
+        hop = torch.ops.higher_order.flex_attention_backward
+        for gm in bw_graphs:
+            self.assertNotIn("_assert_scalar", gm.code)
+            grad_k = [n.meta["val"][1] for n in gm.graph.nodes if n.target is hop]
+            self.assertEqual([g.shape[0] for g in grad_k], [1])
+
     def test_reshape_indexer_fallback(self, device):
         # Reshape [6, 4] -> [8, 3]
         def fn(x):

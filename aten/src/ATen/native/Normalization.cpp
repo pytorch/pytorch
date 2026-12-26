@@ -88,7 +88,7 @@ DEFINE_DISPATCH(renorm_scale_factor_stub);
 
 namespace {
   void check_dims_match_num_input_features(const char* arg_name, const SymInt& expected, const SymInt& actual){
-    TORCH_CHECK(actual == expected,
+    TORCH_SYM_CHECK(actual.sym_eq(expected),
              arg_name, " should contain ", expected, " elements not ", actual);
   }
 
