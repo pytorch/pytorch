@@ -2,6 +2,7 @@
 
 import copy
 import itertools
+import unittest
 from typing import cast
 
 import torch
@@ -44,7 +45,7 @@ from torch.testing._internal.common_fsdp import (
     patch_all_gather,
     patch_reduce_scatter,
 )
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_utils import get_cycles_per_ms, run_tests
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     ModelArgs,
     Transformer,
@@ -448,6 +449,25 @@ class TestFullyShardShardedParameterTensor(FSDPTestMultiThread):
             self.assertEqual(sharded_param._spec.placements, (Shard(0),))
             chunks = torch.chunk(orig_param, self.world_size, dim=0)
             self.assertEqual(sharded_param._local_tensor, chunks[self.rank])
+
+    @skip_if_lt_x_gpu(1)
+    @unittest.skipUnless(
+        hasattr(torch.get_device_module(device_type), "_sleep"), "requires device sleep"
+    )
+    def test_non_blocking_cpu_offload_uneven_shard(self):
+        stream = torch.Stream()
+        with stream:
+            model = nn.Sequential(nn.Linear(4, 5, bias=False, device=device_type))
+            nn.init.ones_(model[0].weight)
+            fully_shard(model[0])
+            fully_shard(model)
+            # Keep the transfer pending while rank 1 re-pads its two rows.
+            torch.get_device_module(device_type)._sleep(
+                int(100 * get_cycles_per_ms(device_type.type))
+            )
+            model.to("cpu", non_blocking=True)
+        stream.synchronize()
+        self.assertEqual(model[0].weight.to_local(), torch.ones(3 - self.rank, 4))
 
     def test_raise_scalar_parameter(self):
         """Tests raising an exception when the model has scalar parameters."""

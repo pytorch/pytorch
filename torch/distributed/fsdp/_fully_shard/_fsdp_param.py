@@ -1536,6 +1536,21 @@ class FSDPParam:
         padded_sharded_size = self.padded_sharded_param_size
         shard_dim = self.fsdp_placement.dim
         length = local_tensor.size(shard_dim) if local_tensor.numel() > 0 else 0
+        needs_padding = (
+            shard_dim == 0
+            and local_tensor.size() != padded_sharded_size
+            and not same_local_tensor
+        )
+        # Module.to(non_blocking=True) may still be copying the shard to CPU.
+        # Wait on its source stream only if we have to read the CPU data here.
+        src_device = self._sharded_param_data.device
+        if (
+            local_tensor.is_cpu
+            and length > 0
+            and src_device.type not in ("cpu", "meta")
+            and (needs_padding or (self.pin_memory and not local_tensor.is_pinned()))
+        ):
+            torch.accelerator.current_stream(src_device).synchronize()
         if shard_dim != 0:
             # Shard(i), i > 0, keeps the shard itself, without padding
             if local_tensor.size() != self.sharded_size and not same_local_tensor:
@@ -1552,7 +1567,7 @@ class FSDPParam:
                 # contiguous strides of its gradient
                 local_tensor = local_tensor.new_empty(self.sharded_size)
                 updated_local_tensor = True
-        elif local_tensor.size() != padded_sharded_size and not same_local_tensor:
+        elif needs_padding:
             padded_local_tensor = local_tensor.new_zeros(padded_sharded_size)
             padded_local_tensor.narrow(dim=shard_dim, start=0, length=length).copy_(
                 local_tensor
