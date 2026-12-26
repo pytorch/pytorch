@@ -1224,6 +1224,21 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
             _default_all_gather_output_fn(torch.empty(0), [], [], [], 1)
 
     @skip_if_lt_x_gpu(1)
+    def test_post_forward_uneven_shard_dim0(self):
+        # Four ranks pad to eight rows, but two ranks only need six.
+        model = nn.Linear(4, 5, bias=False, device=device)
+        weight = torch.arange(20, device=device, dtype=torch.float32).view(5, 4)
+        with torch.no_grad():
+            model.weight.copy_(weight)
+        fully_shard(model, reshard_after_forward=2)
+        inp = torch.ones(1, 4, device=device, requires_grad=True)
+        out = model(inp)
+        local_weight = model.weight.to_local()
+        out.sum().backward()
+        self.assertEqual(local_weight, weight.chunk(2)[self.rank % 2])
+        self.assertEqual(inp.grad, weight.sum(0, keepdim=True))
+
+    @skip_if_lt_x_gpu(1)
     def test_post_forward_shard_dim1_parity(self):
         # Post-forward shards are flat, and an empty one needs no divisible dim 0
         model = nn.Sequential(
