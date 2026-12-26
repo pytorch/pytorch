@@ -10,7 +10,7 @@ from ... import flydsl_utils as fu
 from .flydsl_rmsnorm_utils import normalized_shape_1d, SUPPORTED_DTYPES
 
 
-_SUPPORTED_ARCHES = ("gfx950",)
+_SUPPORTED_ARCHES = ("gfx950", "gfx11")
 
 
 def _common_supported(
@@ -42,7 +42,7 @@ def _common_supported(
 
 def _fused_rms_norm_fwd_perf_wins(rows_m: int, n: int) -> bool:
     # Tuned on gfx950 (MI355) at rows_m=2048. 114688 is the last N where all
-    # three dtypes still beat aten (1.15x-1.19x)
+    # three dtypes still beat aten (1.15x-1.19x). Also never slower on gfx1151.
     return (
         (4096 <= n < 8192 and rows_m >= 8192)
         or (8192 <= n < 16384 and rows_m >= 4096)

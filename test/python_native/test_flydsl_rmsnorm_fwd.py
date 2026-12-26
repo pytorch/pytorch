@@ -67,7 +67,7 @@ def _unsupported_environment_reason() -> str | None:
     from torch._native.ops.norm.flydsl_rmsnorm_impl import _SUPPORTED_ARCHES
 
     if not fu._is_supported_arch(torch.cuda.current_device(), _SUPPORTED_ARCHES):
-        return "FlyDSL RMSNorm override requires gfx950"
+        return "FlyDSL RMSNorm override requires gfx950 or gfx11"
     return None
 
 
@@ -78,7 +78,7 @@ class TestFlyDSLRMSNormHelpers(TestCase):
     """Helpers that touch neither flydsl nor a device.
 
     These run everywhere, including the machines where the kernel tests below
-    are skipped for lack of a gfx950 device.
+    are skipped for lack of a supported device.
     """
 
     @parametrize(
@@ -167,7 +167,15 @@ class TestFlyDSLRMSNorm(TestCase):
         got_dx, got_dw = grads()
         self.assertEqual(rmsnorm_cache_info()["fwd"].misses, 1)
         self.assertEqual(got_dx, ref_dx)
-        self.assertEqual(got_dw, ref_dw)
+        # dw sums DISPATCH_M rows, so 1-ulp rstd differences from the wave32
+        # reduction order on gfx11 add up in float32.
+        from torch._native import flydsl_utils as fu
+
+        arch = fu._resolve_rocm_arch(x.device.index) or ""
+        dw_tol = {}
+        if dtype == torch.float32 and arch.startswith("gfx11"):
+            dw_tol = {"atol": 1e-3, "rtol": 1.3e-6}
+        self.assertEqual(got_dw, ref_dw, **dw_tol)
 
     @parametrize("eps_kind", ("negative", "nan"))
     def test_invalid_eps_falls_back_without_compiling(self, eps_kind):
