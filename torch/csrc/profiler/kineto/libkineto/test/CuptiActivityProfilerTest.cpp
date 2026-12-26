@@ -336,6 +336,13 @@ class MockCuptiActivities : public CuptiActivityApi {
     return available;
   }
 
+  bool enableCuptiActivities(
+      [[maybe_unused]] const std::set<ActivityType>& selected_activities,
+      [[maybe_unused]] bool enablePerThreadBuffers = false) override {
+    ++enableCalls;
+    return enableSucceeds;
+  }
+
   const std::pair<int, size_t> processActivities(
       [[maybe_unused]] CuptiActivityBufferMap& bufferMap,
       const std::function<void(const CUpti_Activity*)>& handler) override {
@@ -355,6 +362,8 @@ class MockCuptiActivities : public CuptiActivityApi {
 
   std::unique_ptr<MockCuptiActivityBuffer> activityBuffer;
   bool available{true};
+  bool enableSucceeds{true};
+  int enableCalls{0};
 };
 
 TEST(CudaEventCaptureConfigTest, DeviceTimestampVersions) {
@@ -606,6 +615,39 @@ TEST_F(CuptiActivityProfilerTest, UnavailableCuptiFallsBackToCpuOnly) {
   ActivityTrace trace(std::move(logger), loggerFactory);
   ASSERT_EQ(trace.activities()->size(), 1);
   EXPECT_EQ(trace.activities()->front()->name(), "cpu_op");
+}
+
+TEST_F(CuptiActivityProfilerTest, FailedEnableCuptiFallsBackToCpuOnly) {
+  cuptiActivities_.available = true;
+  cuptiActivities_.enableSucceeds = false;
+  const auto startTime = std::chrono::system_clock::now();
+  constexpr auto duration = std::chrono::nanoseconds(300);
+
+  profiler_->configure(*cfg_, startTime);
+  profiler_->startTrace(startTime);
+
+  const auto startTimeNs = libkineto::timeSinceEpoch(startTime);
+  auto cpuOps = std::make_unique<MockCpuActivityBuffer>(
+      startTimeNs, startTimeNs + duration.count());
+  cpuOps->addOp("cpu_op", startTimeNs + 20, startTimeNs + 50, 1);
+  profiler_->transferCpuTrace(std::move(cpuOps));
+  profiler_->stopTrace(timePointFromNs(startTimeNs + duration.count()));
+
+  auto logger = std::make_unique<MemoryTraceLogger>(*cfg_);
+  profiler_->processTrace(*logger);
+  profiler_->reset();
+
+  ActivityTrace trace(std::move(logger), loggerFactory);
+  ASSERT_EQ(trace.activities()->size(), 1);
+  EXPECT_EQ(trace.activities()->front()->name(), "cpu_op");
+  EXPECT_EQ(cuptiActivities_.enableCalls, 1);
+
+  // Subsequent traces stay CPU-only without retrying CUPTI enable.
+  profiler_->configure(*cfg_, startTime);
+  profiler_->startTrace(startTime);
+  profiler_->stopTrace(timePointFromNs(startTimeNs + duration.count()));
+  profiler_->reset();
+  EXPECT_EQ(cuptiActivities_.enableCalls, 1);
 }
 
 TEST_F(CuptiActivityProfilerTest, SyncTrace) {

@@ -71,7 +71,9 @@ class CuptiActivityApi {
   // nothing, with a log line, if no trace holds it: call acquire() first.
   // It never acquires CUPTI or cancels a teardown itself. Safe to call
   // concurrently with acquire() and release().
-  void enableCuptiActivities(
+  // Returns false if CUPTI fails to register callbacks or enable activities;
+  // returns true otherwise (including when no trace currently holds CUPTI).
+  virtual bool enableCuptiActivities(
       const std::set<ActivityType>& selected_activities,
       bool enablePerThreadBuffers = false);
   void disableCuptiActivities(

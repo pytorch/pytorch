@@ -128,9 +128,13 @@ void CuptiActivityProfiler::enableGpuTracing() {
   }
 
   configureCuptiTimestampSource(config().getTSCTimestampFlag());
-  cupti_.enableCuptiActivities(
-      derivedConfig_->profileActivityTypes(),
-      derivedConfig_->isPerThreadBufferEnabled());
+  if (!cupti_.enableCuptiActivities(
+          derivedConfig_->profileActivityTypes(),
+          derivedConfig_->isPerThreadBufferEnabled())) {
+    cuptiAvailable_ = false;
+    deviceTracingLibraryUsable_ = false;
+    toggleState_.store(false);
+  }
 }
 
 void CuptiActivityProfiler::disableGpuTracing() {

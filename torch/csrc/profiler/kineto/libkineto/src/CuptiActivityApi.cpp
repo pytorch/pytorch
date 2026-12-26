@@ -11,6 +11,7 @@
 #include <chrono>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -63,6 +64,36 @@ static inline void reenableCuptiCallbacks_(CuptiCallbackApi& cbapi) {
 static inline void disableFinalizeCallbackDomain_(
     CuptiCallbackApi& callbackApi) {
   callbackApi.disableCallbackDomain(CUPTI_CB_DOMAIN_RUNTIME_API);
+}
+
+static bool isFatalCuptiEnableError_(CUptiResult status) {
+  return status == CUPTI_ERROR_INVALID_DEVICE ||
+      status == CUPTI_ERROR_INSUFFICIENT_PRIVILEGES;
+}
+
+static void logCuptiEnableError_(
+    const char* apiCall,
+    CUptiResult status,
+    uint32_t cuptiVersion) {
+  const char* errstr = nullptr;
+  cuptiGetResultString(status, &errstr);
+  const char* errName = errstr != nullptr ? errstr : "unknown CUPTI error";
+
+  const char* hint = "";
+  if (status == CUPTI_ERROR_INVALID_DEVICE) {
+    hint =
+        " The loaded libcupti does not support this GPU architecture; "
+        "upgrade to a newer PyTorch CUDA build or nvidia-cuda-cupti.";
+  } else if (status == CUPTI_ERROR_INSUFFICIENT_PRIVILEGES) {
+    hint =
+        " Insufficient privileges to use CUPTI; see "
+        "https://developer.nvidia.com/ERR_NVGPUCTRPERM.";
+  }
+
+  LOG(ERROR) << "CUPTI " << apiCall << " failed with " << errName
+             << " (code=" << static_cast<int>(status)
+             << ", cuptiVersion=" << cuptiVersion
+             << "); disabling GPU activity tracing." << hint;
 }
 
 CuptiActivityApi::~CuptiActivityApi() {
@@ -353,7 +384,7 @@ void CuptiActivityApi::bufferCompleted(
   }
 }
 
-void CuptiActivityApi::enableCuptiActivities(
+bool CuptiActivityApi::enableCuptiActivities(
     const std::set<ActivityType>& selected_activities,
     bool enablePerThreadBuffers) {
   // A forked child may have inherited lifecycleMutex_ locked.
@@ -364,7 +395,7 @@ void CuptiActivityApi::enableCuptiActivities(
     if (state_.load() != LifecycleState::InUse) {
       // toggleCollectionDynamic() lost a race with the end of the trace.
       LOG(INFO) << "No trace holds CUPTI; not enabling activities";
-      return;
+      return true;
     }
   }
 
@@ -391,24 +422,66 @@ void CuptiActivityApi::enableCuptiActivities(
     LOG(VERBOSE) << ("Not enabling per-thread activity buffer");
   }
 
-  CUPTI_CALL(cuptiActivityRegisterCallbacks(
-      bufferRequestedTrampoline, bufferCompletedTrampoline));
+  const CUptiResult regStatus = CUPTI_CALL_NOWARN(
+      cuptiActivityRegisterCallbacks(
+          bufferRequestedTrampoline, bufferCompletedTrampoline));
+  if (regStatus != CUPTI_SUCCESS) {
+    logCuptiEnableError_(
+        "cuptiActivityRegisterCallbacks", regStatus, cuptiVersion);
+    return false;
+  }
 
   externalCorrelationEnabled_.store(false, std::memory_order_relaxed);
+  cudaEventActivityEnabled_.store(false, std::memory_order_relaxed);
+
+  size_t attempted = 0;
+  std::vector<CUpti_ActivityKind> enabledKinds;
+  CUptiResult firstError = CUPTI_SUCCESS;
+  CUptiResult fatalError = CUPTI_SUCCESS;
+
+  auto tryEnable = [&](CUpti_ActivityKind kind, const char* kindName) -> bool {
+    ++attempted;
+    const CUptiResult status = CUPTI_CALL_NOWARN(cuptiActivityEnable(kind));
+    if (status == CUPTI_SUCCESS) {
+      enabledKinds.push_back(kind);
+      return true;
+    }
+    if (firstError == CUPTI_SUCCESS) {
+      firstError = status;
+    }
+    if (isFatalCuptiEnableError_(status)) {
+      fatalError = status;
+    } else {
+      const char* errstr = nullptr;
+      cuptiGetResultString(status, &errstr);
+      LOG(WARNING) << fmt::format(
+          "function cuptiActivityEnable({}) failed with error {} ({})",
+          kindName,
+          errstr != nullptr ? errstr : "unknown CUPTI error",
+          static_cast<int>(status));
+    }
+    return false;
+  };
+
   using enum ActivityType;
   for (const auto& activity : selected_activities) {
     if (activity == GPU_MEMCPY) {
-      CUPTI_CALL(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_MEMCPY));
+      tryEnable(CUPTI_ACTIVITY_KIND_MEMCPY, "CUPTI_ACTIVITY_KIND_MEMCPY");
     }
     if (activity == GPU_MEMSET) {
-      CUPTI_CALL(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_MEMSET));
+      tryEnable(CUPTI_ACTIVITY_KIND_MEMSET, "CUPTI_ACTIVITY_KIND_MEMSET");
     }
     if (activity == CONCURRENT_KERNEL) {
-      CUPTI_CALL(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL));
+      tryEnable(
+          CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL,
+          "CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL");
     }
     if (activity == EXTERNAL_CORRELATION) {
-      CUPTI_CALL(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION));
-      externalCorrelationEnabled_.store(true, std::memory_order_relaxed);
+      if (tryEnable(
+              CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION,
+              "CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION")) {
+        externalCorrelationEnabled_.store(true, std::memory_order_relaxed);
+      }
     }
     if (activity == CUDA_SYNC) {
       // Cases (build-time CUDA; runtime CUPTI and driver versions)
@@ -432,59 +505,83 @@ void CuptiActivityApi::enableCuptiActivities(
       CUDA_CALL(cudaDriverGetVersion(&driverVersion));
       // The timestamp-control API requires a CUDA 13.0+ build; CUPTI 12.9 event
       // capture can hang.
-      const bool success =
-          CUPTI_CALL(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_CUDA_EVENT)) ==
-          CUPTI_SUCCESS;
+      const bool success = tryEnable(
+          CUPTI_ACTIVITY_KIND_CUDA_EVENT, "CUPTI_ACTIVITY_KIND_CUDA_EVENT");
       cudaEventActivityEnabled_.store(success, std::memory_order_relaxed);
+      if (fatalError != CUPTI_SUCCESS) {
+        break;
+      }
       // At least CUPTI 13.4 and CUDA 13.4 driver support are required for
       // timestamps; NVIDIA is not backporting fix
       CUPTI_CALL(cuptiActivityEnableCudaEventDeviceTimestamps(
           cudaEventDeviceTimestampsSupported(cuptiVersion, driverVersion)));
 #endif
-      CUPTI_CALL(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_SYNCHRONIZATION));
+      tryEnable(
+          CUPTI_ACTIVITY_KIND_SYNCHRONIZATION,
+          "CUPTI_ACTIVITY_KIND_SYNCHRONIZATION");
     }
     if (activity == CUDA_RUNTIME) {
-      CUPTI_CALL(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_RUNTIME));
+      if (tryEnable(
+              CUPTI_ACTIVITY_KIND_RUNTIME, "CUPTI_ACTIVITY_KIND_RUNTIME")) {
 #if (CUDART_VERSION >= 12050)
-      // Disabling an API's records also drops its external correlation, which
-      // links GPU work to CPU ops. Only disable frequent runtime and driver
-      // APIs that don't launch GPU work.
-      CUPTI_CALL(cuptiActivityEnableRuntimeApi(
-          CUPTI_RUNTIME_TRACE_CBID_cudaGetDevice_v3020, 0));
-      CUPTI_CALL(cuptiActivityEnableRuntimeApi(
-          CUPTI_RUNTIME_TRACE_CBID_cudaSetDevice_v3020, 0));
-      CUPTI_CALL(cuptiActivityEnableRuntimeApi(
-          CUPTI_RUNTIME_TRACE_CBID_cudaGetLastError_v3020, 0));
-      CUPTI_CALL(cuptiActivityEnableRuntimeApi(
-          CUPTI_RUNTIME_TRACE_CBID_cudaEventCreate_v3020, 0));
-      CUPTI_CALL(cuptiActivityEnableRuntimeApi(
-          CUPTI_RUNTIME_TRACE_CBID_cudaEventCreateWithFlags_v3020, 0));
-      CUPTI_CALL(cuptiActivityEnableRuntimeApi(
-          CUPTI_RUNTIME_TRACE_CBID_cudaEventDestroy_v3020, 0));
+        // Disabling an API's records also drops its external correlation, which
+        // links GPU work to CPU ops. Only disable frequent runtime and driver
+        // APIs that don't launch GPU work.
+        CUPTI_CALL(cuptiActivityEnableRuntimeApi(
+            CUPTI_RUNTIME_TRACE_CBID_cudaGetDevice_v3020, 0));
+        CUPTI_CALL(cuptiActivityEnableRuntimeApi(
+            CUPTI_RUNTIME_TRACE_CBID_cudaSetDevice_v3020, 0));
+        CUPTI_CALL(cuptiActivityEnableRuntimeApi(
+            CUPTI_RUNTIME_TRACE_CBID_cudaGetLastError_v3020, 0));
+        CUPTI_CALL(cuptiActivityEnableRuntimeApi(
+            CUPTI_RUNTIME_TRACE_CBID_cudaEventCreate_v3020, 0));
+        CUPTI_CALL(cuptiActivityEnableRuntimeApi(
+            CUPTI_RUNTIME_TRACE_CBID_cudaEventCreateWithFlags_v3020, 0));
+        CUPTI_CALL(cuptiActivityEnableRuntimeApi(
+            CUPTI_RUNTIME_TRACE_CBID_cudaEventDestroy_v3020, 0));
 #endif
+      }
     }
     if (activity == CUDA_DRIVER) {
-      CUPTI_CALL(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_DRIVER));
+      if (tryEnable(CUPTI_ACTIVITY_KIND_DRIVER, "CUPTI_ACTIVITY_KIND_DRIVER")) {
 #if (CUDART_VERSION >= 12050)
-      CUPTI_CALL(cuptiActivityEnableDriverApi(
-          CUPTI_DRIVER_TRACE_CBID_cuKernelGetAttribute, 0));
-      CUPTI_CALL(cuptiActivityEnableDriverApi(
-          CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxGetState, 0));
-      CUPTI_CALL(cuptiActivityEnableDriverApi(
-          CUPTI_DRIVER_TRACE_CBID_cuCtxGetCurrent, 0));
-      CUPTI_CALL(cuptiActivityEnableDriverApi(
-          CUPTI_DRIVER_TRACE_CBID_cuKernelGetFunction, 0));
-      CUPTI_CALL(cuptiActivityEnableDriverApi(
-          CUPTI_DRIVER_TRACE_CBID_cuKernelGetName, 0));
-      CUPTI_CALL(cuptiActivityEnableDriverApi(
-          CUPTI_DRIVER_TRACE_CBID_cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags,
-          0));
+        CUPTI_CALL(cuptiActivityEnableDriverApi(
+            CUPTI_DRIVER_TRACE_CBID_cuKernelGetAttribute, 0));
+        CUPTI_CALL(cuptiActivityEnableDriverApi(
+            CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxGetState, 0));
+        CUPTI_CALL(cuptiActivityEnableDriverApi(
+            CUPTI_DRIVER_TRACE_CBID_cuCtxGetCurrent, 0));
+        CUPTI_CALL(cuptiActivityEnableDriverApi(
+            CUPTI_DRIVER_TRACE_CBID_cuKernelGetFunction, 0));
+        CUPTI_CALL(cuptiActivityEnableDriverApi(
+            CUPTI_DRIVER_TRACE_CBID_cuKernelGetName, 0));
+        CUPTI_CALL(cuptiActivityEnableDriverApi(
+            CUPTI_DRIVER_TRACE_CBID_cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags,
+            0));
 #endif
+      }
     }
     if (activity == OVERHEAD) {
-      CUPTI_CALL(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_OVERHEAD));
+      tryEnable(CUPTI_ACTIVITY_KIND_OVERHEAD, "CUPTI_ACTIVITY_KIND_OVERHEAD");
+    }
+    if (fatalError != CUPTI_SUCCESS) {
+      break;
     }
   }
+
+  if (fatalError != CUPTI_SUCCESS || (attempted > 0 && enabledKinds.empty())) {
+    const CUptiResult err =
+        fatalError != CUPTI_SUCCESS ? fatalError : firstError;
+    for (const auto kind : enabledKinds) {
+      CUPTI_CALL_NOWARN(cuptiActivityDisable(kind));
+    }
+    externalCorrelationEnabled_.store(false, std::memory_order_relaxed);
+    cudaEventActivityEnabled_.store(false, std::memory_order_relaxed);
+    logCuptiEnableError_("cuptiActivityEnable", err, cuptiVersion);
+    return false;
+  }
+
+  return true;
 }
 
 void CuptiActivityApi::disableCuptiActivities(
