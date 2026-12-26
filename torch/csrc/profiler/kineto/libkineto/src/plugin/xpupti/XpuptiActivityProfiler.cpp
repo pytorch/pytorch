@@ -14,6 +14,7 @@
 #include "TypedMetadataJson.h"
 #include "XpuptiActivityApi.h"
 #include "XpuptiScopeProfilerSession.h"
+#include "XpuptiSyclDevices.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -73,20 +74,14 @@ void visitXpuDeviceMetadata(
 
 } // namespace
 
-std::string getXpuDeviceProperties() {
+std::string getXpuDeviceProperties(
+    std::span<const XpuDeviceUuid> torchDevices) {
   std::vector<std::string> jsonProps;
-  // Enumerated GPU devices from the specific platform
-  for (const auto& platform : sycl::platform::get_platforms()) {
-    if (platform.get_backend() != sycl::backend::ext_oneapi_level_zero) {
-      continue;
-    }
-    const auto& device_list = platform.get_devices();
-    for (size_t i = 0; i < device_list.size(); i++) {
-      const auto& device = device_list[i];
-      libkineto::internal::JsonTypedMetadataVisitor visitor;
-      visitXpuDeviceMetadata(i, device, visitor);
-      jsonProps.push_back("{" + std::move(visitor).json() + "}");
-    }
+  const auto devices = enumerateXpuDevices(torchDevices);
+  for (size_t i = 0; i < devices.size(); i++) {
+    libkineto::internal::JsonTypedMetadataVisitor visitor;
+    visitXpuDeviceMetadata(i, devices[i], visitor);
+    jsonProps.push_back("{" + std::move(visitor).json() + "}");
   }
 
   return fmt::format("{}", fmt::join(jsonProps, ","));

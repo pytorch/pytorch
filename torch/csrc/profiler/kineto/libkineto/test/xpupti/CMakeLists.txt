@@ -6,6 +6,13 @@
 
 set(CMAKE_CXX_STANDARD 20)
 
+# The tests include SYCL headers, which need the real __cplusplus value.
+# kineto_base and kineto_api set /Zc:__cplusplus privately, so it is not
+# inherited here.
+if(MSVC)
+  add_compile_options(/Zc:__cplusplus)
+endif()
+
 set(LINK_LIBRARIES
   gtest_main
   kineto_base
@@ -27,6 +34,10 @@ gtest_discover_tests(XpuptiActivityHandlersTest)
 add_executable(XpuptiActivityTypeMaskTest XpuptiActivityTypeMaskTest.cpp)
 target_link_libraries(XpuptiActivityTypeMaskTest PRIVATE ${LINK_LIBRARIES})
 gtest_discover_tests(XpuptiActivityTypeMaskTest)
+
+add_executable(XpuptiDevicesTest XpuptiDevicesTest.cpp)
+target_link_libraries(XpuptiDevicesTest PRIVATE ${LINK_LIBRARIES})
+gtest_discover_tests(XpuptiDevicesTest)
 
 include(ExternalProject)
 

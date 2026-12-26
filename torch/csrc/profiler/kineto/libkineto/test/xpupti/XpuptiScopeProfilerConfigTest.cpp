@@ -15,6 +15,9 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstdint>
+#include <optional>
+#include <vector>
 
 namespace KN = KINETO_NAMESPACE;
 
@@ -121,6 +124,26 @@ TEST_F(XpuptiScopeProfilerConfigTest, DevicesDuplicatesDropped) {
   EXPECT_EQ(xpupti_cfg.xpuptiProfilerDevices(), expected);
 }
 
+TEST_F(XpuptiScopeProfilerConfigTest, TorchDeviceUuidsParsed) {
+  KN::Config cfg;
+  EXPECT_TRUE(
+      cfg.parse("XPUPTI_TORCH_DEVICE_UUIDS = 02020202020202020202020202020202,"
+                "01010101010101010101010101010101"));
+  KN::XpuDeviceUuid first{};
+  first.fill(2);
+  KN::XpuDeviceUuid second{};
+  second.fill(1);
+  EXPECT_EQ(
+      KN::XpuptiScopeProfilerConfig::torchDeviceUuids(cfg),
+      (std::vector{first, second}));
+}
+
+TEST_F(XpuptiScopeProfilerConfigTest, TorchDeviceUuidsMalformedIgnored) {
+  KN::Config cfg;
+  EXPECT_TRUE(cfg.parse("XPUPTI_TORCH_DEVICE_UUIDS = 0102"));
+  EXPECT_TRUE(KN::XpuptiScopeProfilerConfig::torchDeviceUuids(cfg).empty());
+}
+
 TEST_F(XpuptiScopeProfilerConfigTest, SelectDeviceHandlesSubset) {
   // Fabricate 4 distinct opaque handles; the helper never dereferences them.
   std::array<pti_device_handle_t, 4> handles{
@@ -150,4 +173,58 @@ TEST_F(XpuptiScopeProfilerConfigTest, SelectDeviceHandlesNegativeThrows) {
       reinterpret_cast<pti_device_handle_t>(0x20)};
   const std::vector<int> indices{-1};
   EXPECT_THROW(KN::selectDeviceHandles(handles, indices), std::runtime_error);
+}
+
+namespace {
+
+pti_device_properties_t metricDevice(std::uintptr_t handle, uint8_t uuidByte) {
+  pti_device_properties_t device{};
+  device._handle = reinterpret_cast<pti_device_handle_t>(handle);
+  device._uuid[0] = uuidByte;
+  return device;
+}
+
+KN::XpuDeviceUuid uuid(uint8_t byte) {
+  KN::XpuDeviceUuid id{};
+  id[0] = byte;
+  return id;
+}
+
+pti_device_handle_t handle(std::uintptr_t value) {
+  return reinterpret_cast<pti_device_handle_t>(value);
+}
+
+} // namespace
+
+TEST_F(XpuptiScopeProfilerConfigTest, OrderMetricDevicesFollowsTheDeviceOrder) {
+  const std::array devices{
+      metricDevice(0x10, 1), metricDevice(0x20, 2), metricDevice(0x30, 3)};
+  const std::vector<std::optional<KN::XpuDeviceUuid>> uuids{uuid(2), uuid(1)};
+  EXPECT_EQ(
+      KN::orderMetricDevices(uuids, devices),
+      (std::vector{handle(0x20), handle(0x10), handle(0x30)}));
+}
+
+TEST_F(
+    XpuptiScopeProfilerConfigTest,
+    OrderMetricDevicesKeepsThePlaceOfADeviceWithoutMetrics) {
+  const std::array devices{metricDevice(0x10, 1), metricDevice(0x20, 2)};
+  const std::vector<std::optional<KN::XpuDeviceUuid>> uuids{
+      uuid(9), std::nullopt, uuid(1)};
+  const auto handles = KN::orderMetricDevices(uuids, devices);
+  EXPECT_EQ(
+      handles,
+      (std::vector<pti_device_handle_t>{
+          nullptr, nullptr, handle(0x10), handle(0x20)}));
+  const std::vector<int> indices{0};
+  EXPECT_THROW(KN::selectDeviceHandles(handles, indices), std::runtime_error);
+}
+
+TEST_F(
+    XpuptiScopeProfilerConfigTest,
+    OrderMetricDevicesWithoutUuidsKeepsPtiOrder) {
+  const std::array devices{metricDevice(0x10, 1), metricDevice(0x20, 2)};
+  EXPECT_EQ(
+      KN::orderMetricDevices({}, devices),
+      (std::vector{handle(0x10), handle(0x20)}));
 }

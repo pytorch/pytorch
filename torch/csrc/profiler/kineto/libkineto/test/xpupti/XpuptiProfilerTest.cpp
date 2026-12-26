@@ -137,7 +137,7 @@ void expectTwoUserAnnotations(const KN::CpuTraceBuffer& buffer) {
 
 TEST(XpuptiProfilerTest, DevicePropertiesJsonPreservesLegacyFields) {
   const auto devices =
-      nlohmann::json::parse("[" + KN::getXpuDeviceProperties() + "]");
+      nlohmann::json::parse("[" + KN::getXpuDeviceProperties({}) + "]");
   ASSERT_FALSE(devices.empty());
 
   for (const auto& device : devices) {
@@ -367,6 +367,20 @@ TEST(XpuptiProfilerTest, PeerToPeerMemcpy) {
   EXPECT_EQ(fromDevice, std::optional<int64_t>{activity.deviceId()});
   ASSERT_TRUE(toDevice.has_value());
   EXPECT_NE(*fromDevice, *toDevice);
+}
+
+TEST(XpuptiProfilerTest, DevicePropertiesOnlyWithDeviceRecords) {
+  KN::XPUActivityProfiler profiler;
+  auto pHostOnly =
+      profiler.configure({KN::ActivityType::XPU_RUNTIME}, KN::Config{});
+  ASSERT_NE(pHostOnly, nullptr);
+  EXPECT_EQ(pHostOnly->getDeviceProperties(), "");
+  pHostOnly.reset();
+
+  auto pKernels =
+      profiler.configure({KN::ActivityType::CONCURRENT_KERNEL}, KN::Config{});
+  ASSERT_NE(pKernels, nullptr);
+  EXPECT_EQ(pKernels->getDeviceProperties(), KN::getXpuDeviceProperties({}));
 }
 
 TEST(XpuptiProfilerTest, DeviceTracingDisabledReturnsNoSession) {

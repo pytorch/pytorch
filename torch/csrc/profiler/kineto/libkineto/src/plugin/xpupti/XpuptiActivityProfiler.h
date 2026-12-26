@@ -11,15 +11,18 @@
 #include "ActivityType.h"
 #include "Config.h"
 #include "IActivityProfiler.h"
+#include "XpuptiDevices.h"
 
 #include <cstdint>
 #include <memory>
 #include <set>
+#include <span>
 #include <string>
 
 namespace KINETO_NAMESPACE {
 
-std::string getXpuDeviceProperties();
+// The properties of every XPU device, numbered as the trace numbers them.
+std::string getXpuDeviceProperties(std::span<const XpuDeviceUuid> torchDevices);
 
 class XPUActivityProfiler : public libkineto::IActivityProfiler {
  public:

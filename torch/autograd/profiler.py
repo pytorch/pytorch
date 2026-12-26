@@ -403,11 +403,27 @@ class profile:
     def _prepare_trace(self):
         self.entered = True
         t0 = perf_counter_ns()
+        profiler_extensions = self._profiler_extensions
+        # Kineto numbers the trace's XPU devices as torch.xpu does. The UUIDs
+        # come from the device pool, so torch.xpu stays uninitialized and its
+        # allocator swappable. A forked child cannot query the devices, so
+        # Kineto keeps its own order there.
+        if (
+            ProfilerActivity.XPU in self.kineto_activities
+            and torch.xpu._is_compiled()
+            and not torch.xpu._is_in_bad_fork()
+        ):
+            profiler_extensions = {
+                **profiler_extensions,
+                "XPUPTI_TORCH_DEVICE_UUIDS": ",".join(
+                    device.hex() for device in torch._C._xpu_getDeviceUuids()
+                ),
+            }
         _prepare_profiler(
             self.config(create_trace_id=True),
             self.kineto_activities,
             activity_filter=self.activity_filters,
-            profiler_extensions=self._profiler_extensions,
+            profiler_extensions=profiler_extensions,
         )
         t1 = perf_counter_ns()
         self._stats.profiler_prepare_call_duration_us = int((t1 - t0) / 1000)

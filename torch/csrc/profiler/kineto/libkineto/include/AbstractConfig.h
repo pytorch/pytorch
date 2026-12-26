@@ -57,6 +57,12 @@ class AbstractConfig {
     return *pos->second;
   }
 
+  // Null if no factory for `name` was registered when this config was made.
+  [[nodiscard]] AbstractConfig* findFeature(const std::string& name) const {
+    const auto pos = featureConfigs_.find(name);
+    return pos == featureConfigs_.end() ? nullptr : pos->second;
+  }
+
   // Transfers ownership of cfg arg
   void addFeature(const std::string& name, AbstractConfig* cfg) {
     featureConfigs_[name] = cfg;

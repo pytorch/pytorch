@@ -620,6 +620,20 @@ static void initXpuMethodBindings(PyObject* module) {
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     c10::xpu::XPUCachingAllocator::raw_delete(reinterpret_cast<void*>(mem_ptr));
   });
+  // The UUIDs of the XPU devices in index order. Reads only the device pool,
+  // unlike torch.xpu.get_device_properties(), whose lazy init also sets up the
+  // caching allocator, which then can no longer be swapped. The profiler uses
+  // it to number trace devices.
+  m.def("_xpu_getDeviceUuids", []() {
+    torch::utils::register_fork_handler_for_device_init(at::kXPU);
+    std::vector<py::bytes> uuids;
+    for (const auto i : c10::irange(c10::xpu::device_count())) {
+      const auto& uuid = at::xpu::getDeviceProperties(i)->uuid;
+      uuids.emplace_back(
+          reinterpret_cast<const char*>(uuid.data()), uuid.size());
+    }
+    return uuids;
+  });
   m.def("_xpu_getMemoryInfo", [](c10::DeviceIndex device_index) {
     py::gil_scoped_release no_gil;
     return at::getDeviceAllocator(at::kXPU)->getMemoryInfo(device_index);

@@ -10,6 +10,7 @@
 
 #include "AbstractConfig.h"
 #include "Config.h"
+#include "XpuptiDevices.h"
 
 #include <chrono>
 #include <cstdint>
@@ -32,6 +33,16 @@ class XpuptiScopeProfilerConfig : public AbstractConfig {
   static XpuptiScopeProfilerConfig& get(const Config& cfg) {
     return dynamic_cast<XpuptiScopeProfilerConfig&>(
         cfg.feature(kXpuptiProfilerConfigName));
+  }
+
+  // The torch.xpu devices that PyTorch listed for this trace; none if it
+  // listed none or the plugin's config factory is not registered.
+  static std::vector<XpuDeviceUuid> torchDeviceUuids(const Config& cfg) {
+    const auto* feature = cfg.findFeature(kXpuptiProfilerConfigName);
+    return feature == nullptr
+        ? std::vector<XpuDeviceUuid>{}
+        : dynamic_cast<const XpuptiScopeProfilerConfig&>(*feature)
+              .torchDeviceUuids_;
   }
 
   Config& parent() const {
@@ -96,6 +107,8 @@ class XpuptiScopeProfilerConfig : public AbstractConfig {
   // actually uses. All profiled devices must be the same model; a mixed-model
   // selection is rejected inside ptiMetricsScopeConfigure at runtime.
   std::vector<int> xpuptiProfilerDevices_;
+
+  std::vector<XpuDeviceUuid> torchDeviceUuids_;
 };
 
 } // namespace KINETO_NAMESPACE
