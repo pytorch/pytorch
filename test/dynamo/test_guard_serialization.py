@@ -118,6 +118,13 @@ class _NtTypingPoint(typing.NamedTuple):
     x: typing.Any
 
 
+class _NtDefaultsOwner:
+    class Point(typing.NamedTuple):
+        x: int
+        y: int = 2
+        z: str = "z"
+
+
 def keep_defaults(func):
     @functools.wraps(func)
     def wrapper(self, x):
@@ -2065,6 +2072,26 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
         # A loading process whose __main__ does not define it fails the load.
         with self.assertRaisesRegex(AttributeError, "_MainOnly"):
             load_guards_state(buf.getvalue())
+
+    @parametrize("where", ["nested", "main"])
+    def test_a_rebuilt_namedtuple_keeps_its_defaults(self, where):
+        if where == "nested":
+            cls = _NtDefaultsOwner.Point
+        else:
+            cls = collections.namedtuple(
+                "_NtMainDefaults",
+                ["x", "y", "z"],
+                defaults=[2, "z"],
+                module="__main__",
+            )
+        buf = io.BytesIO()
+        main = sys.modules["__main__"]
+        with mock.patch.object(main, "_NtMainDefaults", cls, create=True):
+            GuardsStatePickler({}, {}, {}, {}, buf).dump({"cls": cls})
+        loaded = load_guards_state(buf.getvalue())["cls"]
+        self.assertIsNot(loaded, cls)
+        self.assertEqual(loaded(1), (1, 2, "z"))
+        self.assertEqual(loaded._field_defaults, {"y": 2, "z": "z"})
 
     def test_an_unguarded_grad_loads_as_none(self):
         # The .grad of a guarded leaf is a tensor the guard tree may not reach;

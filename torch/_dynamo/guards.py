@@ -4210,6 +4210,9 @@ class GuardsStatePickler(FunctionPicklerBase):
         rebuilt: type[NamedTuple], defaults: tuple[Any, ...]
     ) -> None:
         cast(types.FunctionType, rebuilt.__new__).__defaults__ = defaults
+        rebuilt._field_defaults = (
+            dict(zip(rebuilt._fields[-len(defaults) :], defaults)) if defaults else {}
+        )
 
     @staticmethod
     def _unpickle_named_tuple_reference(module: str, qualname: str) -> type:

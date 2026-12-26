@@ -538,8 +538,10 @@ class UserDefinedClassVariable(UserDefinedVariable):
             try:
                 install_guard(self.source.make_guard(GuardBuilder.CLASS_MATCH))
                 result = hash(self.value)
-                if tx.output.package is not None and _needs_namedtuple_class_guard(
-                    self.value
+                if (
+                    tx.output.package is not None
+                    and not getattr(tx.output, "_in_hashable_tracker", False)
+                    and _needs_namedtuple_class_guard(self.value)
                 ):
                     tx.output.bypass_package(
                         "hash() on a namedtuple class is process-local"

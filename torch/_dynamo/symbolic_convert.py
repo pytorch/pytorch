@@ -6458,7 +6458,12 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         cls = cls_var.value
         if type(cls) is not type:
             return None
-        new_fn = getattr(cls, "__new__", None)
+        raw_new = None
+        for base in cls.__mro__:
+            if "__new__" in vars(base):
+                raw_new = vars(base)["__new__"]
+                break
+        new_fn = raw_new.__func__ if type(raw_new) is staticmethod else raw_new
         if (
             type(new_fn) is not types.FunctionType
             or new_fn.__globals__ is not self.f_globals
