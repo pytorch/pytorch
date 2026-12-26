@@ -4051,7 +4051,14 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                         functools.partial(
                             GuardBuilder.NOT_PRESENT_IN_GENERIC_DICT, attr=name
                         )
-                    )
+                    ),
+                    recompile_hint=(
+                        f"Dynamo found {name!r} on the class of "
+                        f"{strip_local_scope(self.source.name)!r} while tracing "
+                        "because that object's __dict__ had no such key. It "
+                        "guarded this lookup because adding that key would shadow "
+                        "the class attribute and change what the compiled code uses."
+                    ),
                 )
 
             out_source = mro_attr_source(tx, type(self.value), self.cls_source, name)

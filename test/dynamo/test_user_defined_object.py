@@ -761,6 +761,26 @@ class TestSlotsFromCPython(TestCase):
 class TestUserDefinedClassDict(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_class_attribute_shadow_recompile_hint(self):
+        class Settings:
+            value = 1
+
+        def fn(x, settings):
+            return x + settings.value
+
+        settings = Settings()
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(1)
+        self.assertEqual(compiled(x, settings), x + 1)
+        settings.value = 2
+        self.assertEqual(compiled(x, settings), x + 2)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("not ___dict_contains('value'", failures[0])
+        self.assertIn("found 'value' on the class of 'settings'", failures[0])
+
     def test_class_dict_read(self):
         class MyClass:
             x = 3
