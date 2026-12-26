@@ -111,6 +111,20 @@ def global_func(x):
     return x + 1
 
 
+_NtPoint = collections.namedtuple("_NtPoint", ["x"])
+
+
+class _NtTypingPoint(typing.NamedTuple):
+    x: typing.Any
+
+
+class _NtDefaultsOwner:
+    class Point(typing.NamedTuple):
+        x: int
+        y: int = 2
+        z: str = "z"
+
+
 def keep_defaults(func):
     @functools.wraps(func)
     def wrapper(self, x):
@@ -2058,6 +2072,26 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
         # A loading process whose __main__ does not define it fails the load.
         with self.assertRaisesRegex(AttributeError, "_MainOnly"):
             load_guards_state(buf.getvalue())
+
+    @parametrize("where", ["nested", "main"])
+    def test_a_rebuilt_namedtuple_keeps_its_defaults(self, where):
+        if where == "nested":
+            cls = _NtDefaultsOwner.Point
+        else:
+            cls = collections.namedtuple(
+                "_NtMainDefaults",
+                ["x", "y", "z"],
+                defaults=[2, "z"],
+                module="__main__",
+            )
+        buf = io.BytesIO()
+        main = sys.modules["__main__"]
+        with mock.patch.object(main, "_NtMainDefaults", cls, create=True):
+            GuardsStatePickler({}, {}, {}, {}, buf).dump({"cls": cls})
+        loaded = load_guards_state(buf.getvalue())["cls"]
+        self.assertIsNot(loaded, cls)
+        self.assertEqual(loaded(1), (1, 2, "z"))
+        self.assertEqual(loaded._field_defaults, {"y": 2, "z": "z"})
 
     def test_an_unguarded_grad_loads_as_none(self):
         # The .grad of a guarded leaf is a tensor the guard tree may not reach;
@@ -4344,16 +4378,17 @@ class TestGuardSerialization(TestGuardSerializationBase):
         self.assertEqual(_CountsReduces.calls, 0)
 
     def test_class_match_on_a_named_tuple_nested_in_a_class(self):
-        def fn(x):
-            if isinstance(x, _TupleOwner.Point):
-                return x
-            return x + 1
+        def fn(cls, x):
+            if cls is _TupleOwner.Point:
+                return x + 1
+            return x + 2
 
-        # The guard-state pickler rebuilds a nested NamedTuple as a fresh class.
-        with self.assertRaisesRegex(
-            PackageError, "CLASS_MATCH guard cannot be serialized."
-        ):
-            self._test_serialization("CLASS_MATCH", fn, torch.randn(3))
+        cls = _TupleOwner.Point
+        x = torch.randn(3)
+        ref, loaded = self._test_serialization("CLASS_MATCH", fn, cls, x)
+        self._test_check_fn(ref, loaded, {"cls": cls, "x": x}, True)
+        other = collections.namedtuple("Point", cls._fields)
+        self._test_check_fn(ref, loaded, {"cls": other, "x": x}, False)
 
     def test_guarded_user_object_prunes_unguarded_attributes(self):
         def fn(x, holder):
@@ -4599,6 +4634,57 @@ class TestGuardSerialization(TestGuardSerializationBase):
             ),
         ):
             self._test_serialization("CLOSURE_MATCH", fn, torch.randn(3))
+
+    def test_closure_match_namedtuple_new(self):
+        self.assertTrue(is_portable_function_guard("CLOSURE_MATCH", _NtPoint.__new__))
+        self.assertTrue(
+            is_portable_function_guard("CLOSURE_MATCH", _NtTypingPoint.__new__)
+        )
+
+        def fn(cls, x):
+            return cls(x).x + 1
+
+        x = torch.randn(3)
+        for cls, make_fresh in (
+            (_NtPoint, lambda: collections.namedtuple("_NtPoint", ["x"])),
+            (
+                _NtTypingPoint,
+                lambda: typing.NamedTuple("_NtTypingPoint", [("x", typing.Any)]),
+            ),
+        ):
+            ref, loaded = self._test_serialization("CLOSURE_MATCH", fn, cls, x)
+            saved = self._cached_saved_gm
+            self._test_check_fn(ref, loaded, {"cls": cls, "x": x}, True)
+            self.assertTrue(saved.check({"cls": cls, "x": x}))
+
+            # A freshly built namedtuple with the same definition has a distinct
+            # __code__ identity, so the live CLOSURE_MATCH rejects it while the
+            # rewritten FUNCTION_CODE_MATCH accepts it by value.
+            fresh = make_fresh()
+            self.assertIsNot(fresh.__new__.__code__, cls.__new__.__code__)
+            self.assertFalse(ref.check({"cls": fresh, "x": x}))
+            self.assertTrue(loaded.check({"cls": fresh, "x": x}))
+            self.assertTrue(saved.check({"cls": fresh, "x": x}))
+
+            other = collections.namedtuple("_NtOther", ["x"])
+            self._test_check_fn(ref, loaded, {"cls": other, "x": x}, False)
+            self.assertFalse(saved.check({"cls": other, "x": x}))
+
+            # Re-populate last_match with cls so the mutation checks below
+            # exercise the fast-path branch as well.
+            self.assertTrue(loaded.check({"cls": cls, "x": x}))
+            self.assertTrue(saved.check({"cls": cls, "x": x}))
+
+            # In-place mutation of __new__.__globals__ must invalidate the
+            # rewritten guard even after last_match has been populated.
+            with mock.patch.dict(cls.__new__.__globals__, {"extra": 1}):
+                self.assertFalse(loaded.check({"cls": cls, "x": x}))
+                self.assertFalse(saved.check({"cls": cls, "x": x}))
+            with mock.patch.dict(
+                cls.__new__.__globals__, {"_tuple_new": lambda c, args: ()}
+            ):
+                self.assertFalse(loaded.check({"cls": cls, "x": x}))
+                self.assertFalse(saved.check({"cls": cls, "x": x}))
 
     def test_native_method_match(self):
         def fn(x):

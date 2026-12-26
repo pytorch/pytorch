@@ -7,6 +7,7 @@ import dataclasses
 import functools
 import gc
 import importlib
+import importlib.util
 import inspect
 import os
 import pickle
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import types
+import typing
 import unittest
 from unittest.mock import patch
 
@@ -26,7 +28,7 @@ import torch.utils.cpp_extension
 from torch._C._dynamo.eval_frame import _debug_get_precompile_entries
 from torch._dynamo._code_source import _lookup_code
 from torch._dynamo.exc import PackageError, SkipFrame, Unsupported, UserError
-from torch._dynamo.guards import CheckFunctionManager
+from torch._dynamo.guards import _NamedTupleGuardClassUnavailable, CheckFunctionManager
 from torch._dynamo.package import (
     _collapse_device_types,
     CompilePackage,
@@ -38,7 +40,12 @@ from torch._dynamo.package import (
 from torch._dynamo.precompile_context import PrecompileContext
 from torch._dynamo.precompile_package import default_guard_filter_fn
 from torch._dynamo.replay_record import DummyModule, ExecutionRecorder
-from torch._dynamo.symbolic_convert import _import_module, UNNAMED_SCOPE_PREFIX
+from torch._dynamo.source import ImportModuleSource
+from torch._dynamo.symbolic_convert import (
+    _import_module,
+    InliningInstructionTranslator,
+    UNNAMED_SCOPE_PREFIX,
+)
 from torch._dynamo.testing import reduce_to_scalar_loss
 from torch._dynamo.utils import CleanupManager
 from torch._functorch import config as functorch_config
@@ -52,6 +59,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_LINUX,
     parametrize,
+    subtest,
     TEST_WITH_TORCHDYNAMO,
 )
 from torch.utils._triton import has_triton
@@ -296,6 +304,115 @@ torch._dynamo.mark_dynamic(PKG_DYN_ROWS, 0)
 
 # namedtuple builds __new__ with exec into a namespace no module owns.
 PkgRecord = collections.namedtuple("PkgRecord", ("value", "weight"))
+
+
+class PkgTypingRecord(typing.NamedTuple):
+    value: typing.Any
+    weight: int
+
+
+class PkgOuter:
+    class Inner(typing.NamedTuple):
+        value: typing.Any
+        weight: int
+
+
+class PkgRecordHolder:
+    def __init__(self, cls):
+        self.cls = cls
+
+
+def _pkg_nt_global_fn(x):
+    record = PkgRecord(x.sin(), 2)
+    return record.value * record.weight
+
+
+def _pkg_nt_local_arg_fn(cls, x):
+    record = cls(x.sin(), 2)
+    return record.value * record.weight
+
+
+def _pkg_nt_attr_fn(holder, x):
+    record = holder.cls(x.sin(), 2)
+    return record.value * record.weight
+
+
+def _pkg_nt_direct_new_fn(cls, x):
+    record = cls.__new__(cls, x.sin(), 2)
+    return record.value * record.weight
+
+
+def _make_pkg_nt_closure_fn(cls):
+    def closure_fn(x):
+        record = cls(x.sin(), 2)
+        return record.value * record.weight
+
+    return closure_fn
+
+
+_pkg_nt_closure_fn = _make_pkg_nt_closure_fn(PkgRecord)
+
+_PKG_NON_GLOBAL_NT_CASES = (
+    ("local_arg", (_pkg_nt_local_arg_fn, PkgRecord, (PkgRecord,))),
+    ("attr", (_pkg_nt_attr_fn, PkgRecord, (PkgRecordHolder(PkgRecord),))),
+    ("closure", (_pkg_nt_closure_fn, PkgRecord, ())),
+    (
+        "typing_namedtuple",
+        (_pkg_nt_local_arg_fn, PkgTypingRecord, (PkgTypingRecord,)),
+    ),
+    ("nested", (_pkg_nt_local_arg_fn, PkgOuter.Inner, (PkgOuter.Inner,))),
+    ("direct_new", (_pkg_nt_direct_new_fn, PkgRecord, (PkgRecord,))),
+)
+
+# Same name, fields and __new__ code as PkgRecord, but a distinct class.
+PkgRecordTwin = collections.namedtuple("PkgRecord", ("value", "weight"))
+
+
+def _pkg_nt_id_fn(cls, x):
+    return x + id(cls) % 7
+
+
+def _pkg_nt_hash_fn(cls, x):
+    return x + hash(cls) % 7
+
+
+def _pkg_nt_dict_fn(cls, x):
+    table = {cls: 2}
+    return x * table[cls]
+
+
+def _pkg_nt_set_fn(cls, x):
+    seen = {cls}
+    return x * 2 if cls in seen else x
+
+
+def _pkg_class_name_fn(cls, x):
+    return x * len(cls.__name__)
+
+
+def _pkg_nt_base_new_fn(base, cls, x):
+    # Reading _fields realizes cls, so the __new__ frame can inspect it.
+    weight = len(cls._fields)
+    record = base.__new__(cls, x.sin(), weight)
+    return record.value * record.weight
+
+
+class PkgRecordingNew:
+    def __init__(self):
+        self.owners = []
+
+    def __get__(self, obj, owner):
+        self.owners.append(owner)
+        return PkgRecord.__new__
+
+
+pkg_recording_new = PkgRecordingNew()
+
+
+class PkgDescriptorRecord(PkgRecord):
+    __slots__ = ()
+    __new__ = pkg_recording_new
+
 
 PKG_LOG_SCOPE = {"log": []}
 exec("def scale(self, x):\n    log.append(1)\n    return x * 3\n", PKG_LOG_SCOPE)
@@ -1474,11 +1591,20 @@ print(eval(f"bbmod.{name}.{path}") is code)
 
         return self._save_unnamed_scope_package(ctx, fn)
 
-    def _save_unnamed_scope_package(self, ctx, fn, *args):
+    def _save_unnamed_scope_package(
+        self, ctx, fn, *args, guard_filter_fn=default_guard_filter_fn, packaged=None
+    ):
+        # packaged=True asserts fn's entry was packaged (not bypassed) with one
+        # guarded code; None skips the check.
         package = CompilePackage(fn)
-        torch._dynamo.optimize(
-            backend="eager", package=package, guard_filter_fn=default_guard_filter_fn
-        )(fn)(*(args or (torch.randn(4),)))
+        optimize_kwargs = {"backend": "eager", "package": package}
+        if guard_filter_fn is not None:
+            optimize_kwargs["guard_filter_fn"] = guard_filter_fn
+        torch._dynamo.optimize(**optimize_kwargs)(fn)(*(args or (torch.randn(4),)))
+        if packaged:
+            entry = package._codes[fn.__code__]
+            self.assertFalse(entry.bypassed)
+            self.assertEqual(len(entry.guarded_codes), 1)
         names = {
             name
             for entry in package.cache_entry().codes
@@ -1504,7 +1630,9 @@ print(eval(f"bbmod.{name}.{path}") is code)
             ).output_graph.unnamed_scope_sources.items()
         }
 
-    def _install_unnamed_scope_package(self, ctx, fn, names):
+    def _install_unnamed_scope_package(
+        self, ctx, fn, names, *, pop_import_sources=False
+    ):
         # Drop the keys the save bound, as a fresh process would not have them.
         torch._dynamo.reset()
         scope = fn.__globals__
@@ -1512,6 +1640,22 @@ print(eval(f"bbmod.{name}.{path}") is code)
             scope.pop(name, None)
         self.addCleanup(lambda: [scope.pop(name, None) for name in names])
         package, backends = ctx.load_package(fn, self.path())
+        if pop_import_sources:
+            saved_imports = {
+                k: scope.pop(k) for k in list(scope) if k.startswith("__import_")
+            }
+            if saved_imports:
+                self.addCleanup(scope.update, saved_imports)
+            for entry in package.cache_entry().codes:
+                for guarded in entry.guarded_codes:
+                    for source in load_guards_state(
+                        guarded.guards_state
+                    ).output_graph.unnamed_scope_sources.values():
+                        while hasattr(source, "base"):
+                            source = source.base
+                        self.assertIsInstance(source, ImportModuleSource)
+                        imported = entry.import_sources.values()
+                        self.assertNotIn(source.module_name, imported)
         compiled_fn = torch._dynamo.optimize(package=package)(fn)
         package.install(backends)
         self.addCleanup(package.uninstall)
@@ -1704,6 +1848,331 @@ print(eval(f"bbmod.{name}.{path}") is code)
             with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
                 compiled_fn(PKG_SCALER, x)
         self.assertEqual(compiled_fn(PKG_SCALER, x), x.sin() * 3)
+
+    @parametrize(
+        "fn,record_cls,extra_args",
+        [subtest(args, name=name) for name, args in _PKG_NON_GLOBAL_NT_CASES],
+    )
+    def test_install_seeds_unnamed_scope_for_non_global_namedtuple(
+        self, fn, record_cls, extra_args
+    ):
+        # NamedTuple classes reached via a local argument, attribute, or closure
+        # record an ImportModuleSource-rooted source to cls.__new__.__globals__,
+        # so install() imports the module and seeds the ___unnamed_scope_* key.
+        ctx = DiskDynamoStore()
+        x = torch.randn(4)
+        fn, names = self._save_unnamed_scope_package(ctx, fn, *extra_args, x)
+        package, _, compiled_fn = self._install_unnamed_scope_package(
+            ctx, fn, names, pop_import_sources=True
+        )
+        sources = self._recorded_unnamed_scope_sources(package)
+        self.assertEqual(sources.keys(), names)
+        for name in names:
+            self.assertIs(fn.__globals__[name], record_cls.__new__.__globals__)
+        x2 = torch.randn(4)
+        with torch.compiler.set_stance("fail_on_recompile"):
+            self.assertEqual(compiled_fn(*extra_args, x2), fn(*extra_args, x2))
+        package.uninstall()
+        self.assertFalse(names & fn.__globals__.keys())
+
+    @torch._dynamo.config.patch(caching_precompile=True, strict_precompile=False)
+    @parametrize(
+        "fn,record_cls,extra_args",
+        [
+            subtest((_pkg_nt_global_fn, PkgRecord, ()), name="global"),
+            *(subtest(args, name=name) for name, args in _PKG_NON_GLOBAL_NT_CASES),
+        ],
+    )
+    def test_caching_precompile_namedtuple_constructors(
+        self, fn, record_cls, extra_args
+    ):
+        # Under caching_precompile=True, CLOSURE_MATCH on namedtuple's
+        # exec-built __new__ is rewritten to FUNCTION_CODE_MATCH rather than
+        # bypassing packaging, so reloading hits the cache without recompiling.
+        ctx = DiskDynamoStore()
+        x = torch.randn(4)
+        fn, names = self._save_unnamed_scope_package(
+            ctx, fn, *extra_args, x, guard_filter_fn=None, packaged=True
+        )
+        # The global case records a source rooted at the class's global instead.
+        package, _, compiled_fn = self._install_unnamed_scope_package(
+            ctx, fn, names, pop_import_sources=fn is not _pkg_nt_global_fn
+        )
+        for name in names:
+            self.assertIs(fn.__globals__[name], record_cls.__new__.__globals__)
+        x2 = torch.randn(4)
+        with torch.compiler.set_stance("fail_on_recompile"):
+            self.assertEqual(compiled_fn(*extra_args, x2), fn(*extra_args, x2))
+        package.uninstall()
+        self.assertFalse(names & fn.__globals__.keys())
+
+    def test_caching_precompile_namedtuple_in_main_script(self):
+        # A script's namedtuple lives in __main__, which has no __spec__. Saving
+        # and reloading in one process (the #204094 repro) and in a fresh run of
+        # the same script must hit; a script whose __main__ lacks the class must
+        # recompile instead of failing to load the package.
+        script = """
+import sys
+from collections import namedtuple
+
+import torch
+from torch._dynamo.precompile_context import PrecompileContext
+
+mode = sys.argv[1]
+Point = namedtuple("Point", ["x"])
+cls = Point
+if mode == "missing":
+    del Point
+    cls = namedtuple("Point", ["x"])
+
+
+def fn(cls, t):
+    return t + cls(1).x
+
+
+t = torch.ones(1)
+with torch._dynamo.config.patch(caching_precompile=True):
+    if mode == "save":
+        torch.compile(fn)(cls, t)
+        PrecompileContext.save_to_dynamo_cache()
+        torch._dynamo.reset()
+    stance = "default" if mode == "missing" else "fail_on_recompile"
+    with torch.compiler.set_stance(stance):
+        out = torch.compile(fn)(cls, t)
+print(out.item(), torch._dynamo.utils.counters["frames"]["total"])
+"""
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "nt_script.py")
+            with open(path, "w") as f:
+                f.write(script)
+            env = {**os.environ, "TORCHINDUCTOR_CACHE_DIR": os.path.join(d, "cache")}
+            results = {}
+            for mode in ("save", "load", "missing"):
+                out = subprocess.run(
+                    [sys.executable, "-bb", path, mode],
+                    cwd=d,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(out.returncode, 0, out.stderr)
+                results[mode] = out.stdout.split()
+        self.assertEqual(results["save"], ["2.0", "1"])
+        self.assertEqual(results["load"], ["2.0", "0"])
+        self.assertEqual(results["missing"], ["2.0", "1"])
+
+    @parametrize("case", ["locals_namedtuple", "locals_typing", "specless_module"])
+    def test_non_importable_namedtuple_leaves_unnamed_scope_unbound(self, case):
+        # A loading process cannot import these classes by name, so no
+        # import-rooted source is recorded and the key stays unbound rather
+        # than failing install().
+        if case == "locals_namedtuple":
+            # __module__ is this module, but no module-level name reaches it.
+            record_cls = collections.namedtuple("PkgLocalRecord", ("value", "weight"))
+        elif case == "locals_typing":
+
+            class PkgLocalTypingRecord(typing.NamedTuple):
+                value: typing.Any
+                weight: int
+
+            record_cls = PkgLocalTypingRecord
+        else:
+            # Resolves by name in this process, but the import system never
+            # loaded the module (no __spec__), so a fresh process cannot.
+            mod_name = "_pkg_nt_specless_module"
+            mod = types.ModuleType(mod_name)
+            record_cls = collections.namedtuple(
+                "PkgSpeclessRecord", ("value", "weight"), module=mod_name
+            )
+            mod.PkgSpeclessRecord = record_cls
+            sys.modules[mod_name] = mod
+            self.addCleanup(sys.modules.pop, mod_name, None)
+
+        ctx = DiskDynamoStore()
+        fn, names = self._save_unnamed_scope_package(
+            ctx, _pkg_nt_local_arg_fn, record_cls, torch.randn(4)
+        )
+        package, _, compiled_fn = self._install_unnamed_scope_package(
+            ctx, fn, names, pop_import_sources=True
+        )
+        self.assertFalse(self._recorded_unnamed_scope_sources(package))
+        self.assertFalse(names & fn.__globals__.keys())
+        with torch.compiler.set_stance("fail_on_recompile"):
+            with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
+                compiled_fn(record_cls, torch.randn(4))
+
+    @torch._dynamo.config.patch(caching_precompile=True, strict_precompile=False)
+    def test_caching_precompile_keeps_namedtuple_classes_apart(self):
+        self.assertIsNot(PkgRecordTwin, PkgRecord)
+        self.assertEqual(PkgRecordTwin.__new__.__code__, PkgRecord.__new__.__code__)
+        x = torch.randn(4)
+
+        # Warm: the graph traced for PkgRecord is not reused for its twin.
+        compiled_fn = torch._dynamo.optimize(backend="eager")(_pkg_nt_local_arg_fn)
+        compiled_fn(PkgRecord, x)
+        with torch.compiler.set_stance("fail_on_recompile"):
+            with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
+                compiled_fn(PkgRecordTwin, x)
+
+        # Cold: nor is the reloaded one.
+        torch._dynamo.reset()
+        ctx = DiskDynamoStore()
+        fn, names = self._save_unnamed_scope_package(
+            ctx,
+            _pkg_nt_local_arg_fn,
+            PkgRecord,
+            x,
+            guard_filter_fn=None,
+            packaged=True,
+        )
+        _, _, compiled_fn = self._install_unnamed_scope_package(
+            ctx, fn, names, pop_import_sources=True
+        )
+        with torch.compiler.set_stance("fail_on_recompile"):
+            self.assertEqual(compiled_fn(PkgRecord, x), fn(PkgRecord, x))
+            with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
+                compiled_fn(PkgRecordTwin, x)
+
+    @torch._dynamo.config.patch(strict_precompile=False)
+    @parametrize("fn", [_pkg_nt_id_fn, _pkg_nt_hash_fn], name_fn=lambda f: f.__name__)
+    def test_namedtuple_class_id_and_hash_bypass_package(self, fn):
+        package = CompilePackage(fn)
+        compiled_fn = torch._dynamo.optimize(
+            backend="eager", package=package, guard_filter_fn=default_guard_filter_fn
+        )(fn)
+        x = torch.randn(4)
+        self.assertEqual(compiled_fn(PkgRecord, x), fn(PkgRecord, x))
+        self.assertTrue(package._codes[fn.__code__].bypassed)
+
+    @torch._dynamo.config.patch(strict_precompile=False)
+    @parametrize("fn", [_pkg_nt_dict_fn, _pkg_nt_set_fn], name_fn=lambda f: f.__name__)
+    def test_namedtuple_class_container_lookup_stays_packaged(self, fn):
+        package = CompilePackage(fn)
+        compiled_fn = torch._dynamo.optimize(
+            backend="eager", package=package, guard_filter_fn=default_guard_filter_fn
+        )(fn)
+        x = torch.randn(4)
+        self.assertEqual(compiled_fn(PkgRecord, x), fn(PkgRecord, x))
+        entry = package._codes[fn.__code__]
+        self.assertFalse(entry.bypassed)
+        self.assertEqual(len(entry.guarded_codes), 1)
+
+    def test_import_module_source_on_an_unavailable_module(self):
+        source = ImportModuleSource("_pkg_nt_no_such_module")
+        cache, errors = {}, []
+
+        def on_error(failed_source, value, error):
+            errors.append((failed_source, value, type(error)))
+
+        with self.assertRaisesRegex(ModuleNotFoundError, "_pkg_nt_no_such_module"):
+            source.get_value({}, {}, cache, on_error=on_error)
+        self.assertEqual(errors, [(source, None, ModuleNotFoundError)])
+        self.assertFalse(cache)
+
+    @parametrize("kind", ["namedtuple", "plain_class"])
+    def test_install_skips_only_the_variant_with_a_missing_module(self, kind):
+        mod_name = "_pkg_nt_gone_module"
+        mod = types.ModuleType(mod_name)
+        mod.__spec__ = importlib.util.spec_from_loader(mod_name, loader=None)
+        if kind == "namedtuple":
+            gone_cls = collections.namedtuple("PkgGone", ("x",), module=mod_name)
+            kept_cls = PkgRecord
+        else:
+            gone_cls = type("PkgGone", (), {"__module__": mod_name})
+            kept_cls = PkgScaler
+        mod.PkgGone = gone_cls
+        sys.modules[mod_name] = mod
+        self.addCleanup(sys.modules.pop, mod_name, None)
+
+        fn = _pkg_class_name_fn
+        x = torch.randn(4)
+        ctx = DiskDynamoStore()
+        package = CompilePackage(fn)
+        compiled_fn = torch._dynamo.optimize(
+            backend="eager", package=package, guard_filter_fn=default_guard_filter_fn
+        )(fn)
+        compiled_fn(gone_cls, x)
+        compiled_fn(kept_cls, x)
+        self.assertEqual(len(package._codes[fn.__code__].guarded_codes), 2)
+        for backend_id, backend in package.cached_backends.items():
+            ctx.record_eager_backend(backend_id, backend)
+        ctx.save_package(package, self.path())
+
+        del sys.modules[mod_name]
+        torch._dynamo.reset()
+        package, backends = ctx.load_package(fn, self.path())
+        compiled_fn = torch._dynamo.optimize(package=package)(fn)
+        self.addCleanup(package.uninstall)
+        gone_state = package.cache_entry().codes[0].guarded_codes[0].guards_state
+        if kind == "namedtuple":
+            # A dead namedtuple variant is skipped even without the flag.
+            with self.assertRaises(_NamedTupleGuardClassUnavailable):
+                load_guards_state(gone_state)
+        else:
+            with self.assertRaisesRegex(ModuleNotFoundError, mod_name):
+                package.install(backends)
+        package.install(backends, skip_missing_guard_modules=True)
+        with torch.compiler.set_stance("fail_on_recompile"):
+            self.assertEqual(compiled_fn(kept_cls, x), fn(kept_cls, x))
+            with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
+                compiled_fn(gone_cls, x)
+
+    def test_namedtuple_lookup_does_not_call_module_getattr(self):
+        mod_name = "_pkg_nt_getattr_module"
+        mod = types.ModuleType(mod_name)
+        mod.__spec__ = importlib.util.spec_from_loader(mod_name, loader=None)
+        record_cls = collections.namedtuple(
+            "PkgLazyRecord", ("value", "weight"), module=mod_name
+        )
+        requested = []
+
+        def module_getattr(name):
+            requested.append(name)
+            if name == "PkgLazyRecord":
+                return record_cls
+            raise AttributeError(name)
+
+        mod.__getattr__ = module_getattr
+        sys.modules[mod_name] = mod
+        self.addCleanup(sys.modules.pop, mod_name, None)
+
+        lookup = InliningInstructionTranslator._unnamed_scope_source_from_new_cls
+        results = []
+
+        # Check only the lookup: guard pickling also runs during compile and
+        # may call the module __getattr__.
+        def checked_lookup(tx):
+            before = len(requested)
+            results.append(lookup(tx))
+            self.assertEqual(requested[before:], [])
+            return results[-1]
+
+        package = CompilePackage(_pkg_nt_local_arg_fn)
+        compiled_fn = torch._dynamo.optimize(
+            backend="eager", package=package, guard_filter_fn=default_guard_filter_fn
+        )(_pkg_nt_local_arg_fn)
+        with patch.object(
+            InliningInstructionTranslator,
+            "_unnamed_scope_source_from_new_cls",
+            autospec=True,
+            side_effect=checked_lookup,
+        ):
+            compiled_fn(record_cls, torch.randn(4))
+        self.assertTrue(results)
+        self.assertEqual(results, [None] * len(results))
+        (guarded,) = package.cache_entry().codes[0].guarded_codes
+        scope = load_guards_state(guarded.guards_state).output_graph.global_scope
+        self.assertTrue(any(name.startswith(UNNAMED_SCOPE_PREFIX) for name in scope))
+        self.assertFalse(self._recorded_unnamed_scope_sources(package))
+
+    def test_namedtuple_lookup_does_not_run_a_new_descriptor(self):
+        pkg_recording_new.owners.clear()
+        ctx = DiskDynamoStore()
+        self._save_unnamed_scope_package(
+            ctx, _pkg_nt_base_new_fn, PkgRecord, PkgDescriptorRecord, torch.randn(4)
+        )
+        # Eager execution never looks up cls.__new__ here.
+        self.assertEqual(pkg_recording_new.owners, [])
 
     def test_install_records_no_source_rooted_at_an_unnamed_scope_key(self):
         # scale is reached through the frame's argument and helper through

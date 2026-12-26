@@ -125,7 +125,12 @@ class HashableTracker:
         tx = torch._dynamo.symbolic_convert.InstructionTranslator.current_tx()
         # is_fake marks an identity-based hash (e.g. id(fake_tensor)); such VTs
         # have no python-constant value, so their key equality is identity.
-        self._hash, self._hash_is_identity = generic_hash_impl(tx, vt)
+        prev = getattr(tx.output, "_in_hashable_tracker", False)
+        tx.output._in_hashable_tracker = True
+        try:
+            self._hash, self._hash_is_identity = generic_hash_impl(tx, vt)
+        finally:
+            tx.output._in_hashable_tracker = prev
         self.vt = vt
 
     @classmethod
