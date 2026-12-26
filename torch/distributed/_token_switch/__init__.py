@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, TYPE_CHECKING
 
 import torch
+from torch._library.opaque_object import CustomClassBase, register_custom_class
 
 
 if TYPE_CHECKING:
@@ -112,11 +113,395 @@ def _import_nccl_ep() -> Any:
     return _ep
 
 
+class _NCCLEPObject(CustomClassBase):
+    """Keep a native EP object opaque to compiler tracing.
+
+    Routing updates mutate the native handle in place. Wrappers of one handle
+    share ``versions``; ``version`` is the update this wrapper observed, so
+    communication through a stale routing (e.g. a backward whose forward
+    predates an update) raises instead of using the new routes.
+    """
+
+    def __init__(self, value: Any = None, versions: list[int] | None = None):
+        self.value = value
+        self.versions = [0] if versions is None else versions
+        self.version = self.versions[0]
+
+    def native(self) -> Any:
+        if self.version != self.versions[0]:
+            raise RuntimeError(
+                "TokenSwitch routing was updated after this routing was created; "
+                "use the routing returned by update_routing, and do not update a "
+                "routing whose forward still needs its backward"
+            )
+        return self.value
+
+
+register_custom_class(_NCCLEPObject, typ="symbolic")
+
+
 @dataclass(frozen=True, slots=True)
 class Routing:
     handle: object
     topk_idx: torch.Tensor
     layout: str = "flat"  # "flat" | "expert_major"
+
+
+@dataclass(frozen=True, init=False, repr=False, eq=False, kw_only=True)
+class _NCCLRouting(Routing):
+    __slots__ = ("_opaque_handle", "_per_expert_token_counts")
+    _opaque_handle: _NCCLEPObject
+    _per_expert_token_counts: torch.Tensor | None
+
+    def __init__(
+        self,
+        handle: object,
+        topk_idx: torch.Tensor,
+        layout: str = "flat",
+        *,
+        _opaque_handle: _NCCLEPObject | None = None,
+        _per_expert_token_counts: torch.Tensor | None = None,
+    ) -> None:
+        if _opaque_handle is not None and (
+            handle is _opaque_handle or handle is _opaque_handle.value
+        ):
+            opaque = _opaque_handle
+            counts = _per_expert_token_counts
+        else:
+            opaque = (
+                handle if isinstance(handle, _NCCLEPObject) else _NCCLEPObject(handle)
+            )
+            counts = None if _opaque_handle is not None else _per_expert_token_counts
+        object.__setattr__(self, "_opaque_handle", opaque)
+        object.__setattr__(self, "_per_expert_token_counts", counts)
+        object.__setattr__(self, "topk_idx", topk_idx)
+        object.__setattr__(self, "layout", layout)
+
+    def __copy__(self) -> _NCCLRouting:
+        return self
+
+    @property
+    def handle(self) -> object:  # type: ignore[override]
+        return self._opaque_handle.native()
+
+    def __repr__(self) -> str:
+        return (
+            f"_NCCLRouting(handle={self._opaque_handle!r}, "
+            f"topk_idx={self.topk_idx!r}, layout={self.layout!r})"
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not _NCCLRouting:
+            return NotImplemented
+        return (
+            self._opaque_handle is other._opaque_handle
+            and self.topk_idx is other.topk_idx
+            and self.layout == other.layout
+            and self._per_expert_token_counts is other._per_expert_token_counts
+        )
+
+    def __hash__(self) -> int:
+        return hash(
+            (
+                self._opaque_handle,
+                self.topk_idx,
+                self.layout,
+                self._per_expert_token_counts,
+            )
+        )
+
+
+def _nccl_opaque_handle(routing: Routing) -> _NCCLEPObject:
+    if not isinstance(routing, _NCCLRouting):
+        raise TypeError(
+            "TokenSwitchNCCL requires a routing created by TokenSwitchNCCL.create_routing"
+        )
+    return routing._opaque_handle
+
+
+def _validate_count_destination(counts: torch.Tensor | None) -> None:
+    if counts is None:
+        return
+    if not counts.is_contiguous():
+        raise ValueError("per_expert_token_counts must be contiguous")
+    if counts.is_inference() and not torch.is_inference_mode_enabled():
+        raise ValueError(
+            "per_expert_token_counts cannot be an inference tensor outside inference mode"
+        )
+
+
+@torch.library.custom_op(
+    "_nccl_ep::create_routing",
+    mutates_args=(),
+    schema=(
+        "(torch.distributed._token_switch._NCCLEPObject group, Tensor topk_idx, "
+        "Tensor? per_expert_token_counts, str layout, SymInt alignment) -> "
+        "(torch.distributed._token_switch._NCCLEPObject, Tensor?)"
+    ),
+)
+def _create_routing_op(
+    group: _NCCLEPObject,
+    topk_idx: torch.Tensor,
+    per_expert_token_counts: torch.Tensor | None,
+    layout: str,
+    alignment: int,
+) -> tuple[_NCCLEPObject, torch.Tensor | None]:
+    ep = _import_nccl_ep()
+    native_layouts = {"flat": ep.Layout.FLAT, "expert_major": ep.Layout.EXPERT_MAJOR}
+    if layout not in native_layouts:
+        raise ValueError(f"Unsupported NCCL EP routing layout: {layout}")
+    _validate_count_destination(per_expert_token_counts)
+    counts = (
+        torch.empty_like(per_expert_token_counts)
+        if per_expert_token_counts is not None
+        else None
+    )
+    handle = ep._NcclEpHandle.create(
+        group.native(), topk_idx.contiguous(), counts, native_layouts[layout], alignment
+    )
+    return _NCCLEPObject(handle), counts
+
+
+@_create_routing_op.register_fake
+def _create_routing_fake(group, topk_idx, per_expert_token_counts, layout, alignment):
+    if layout not in ("flat", "expert_major"):
+        raise ValueError(f"Unsupported NCCL EP routing layout: {layout}")
+    counts = (
+        torch.empty_like(per_expert_token_counts)
+        if per_expert_token_counts is not None
+        else None
+    )
+    return _NCCLEPObject(), counts
+
+
+@torch.library.custom_op(
+    "_nccl_ep::update_routing",
+    mutates_args=(),
+    schema=(
+        "(torch.distributed._token_switch._NCCLEPObject handle, Tensor topk_idx, "
+        "Tensor? per_expert_token_counts) -> "
+        "(torch.distributed._token_switch._NCCLEPObject, Tensor?)"
+    ),
+)
+def _update_routing_op(
+    handle: _NCCLEPObject,
+    topk_idx: torch.Tensor,
+    per_expert_token_counts: torch.Tensor | None,
+) -> tuple[_NCCLEPObject, torch.Tensor | None]:
+    _validate_count_destination(per_expert_token_counts)
+    counts = (
+        torch.empty_like(per_expert_token_counts)
+        if per_expert_token_counts is not None
+        else None
+    )
+    _import_nccl_ep()._nccl_ep_update_handle(
+        handle.value, topk_idx.contiguous(), counts
+    )
+    handle.versions[0] += 1
+    return _NCCLEPObject(handle.value, handle.versions), counts
+
+
+@_update_routing_op.register_fake
+def _update_routing_fake(handle, topk_idx, per_expert_token_counts):
+    counts = (
+        torch.empty_like(per_expert_token_counts)
+        if per_expert_token_counts is not None
+        else None
+    )
+    return _NCCLEPObject(), counts
+
+
+def _check_not_compiling_out() -> None:
+    if torch.compiler.is_compiling():
+        raise NotImplementedError(
+            "TokenSwitchNCCL out= calls are not supported under torch.compile; "
+            "use functional dispatch()/combine() without out= instead."
+        )
+
+
+@torch.library.custom_op(
+    "_nccl_ep::dispatch",
+    mutates_args=(),
+    schema=(
+        "(torch.distributed._token_switch._NCCLEPObject handle, Tensor tokens, "
+        "Tensor topk_weights, SymInt capacity, str layout) -> (Tensor, Tensor, Tensor?)"
+    ),
+)
+def _dispatch_sync_op(
+    handle: _NCCLEPObject,
+    tokens: torch.Tensor,
+    topk_weights: torch.Tensor,
+    capacity: int,
+    layout: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    outputs = _dispatch_sync_fake(handle, tokens, topk_weights, capacity, layout)
+    _import_nccl_ep()._nccl_ep_dispatch(
+        handle.native(),
+        tokens.contiguous(),
+        topk_weights.contiguous(),
+        *outputs,
+    )
+    return outputs
+
+
+@_dispatch_sync_op.register_fake
+def _dispatch_sync_fake(handle, tokens, topk_weights, capacity, layout):
+    if layout not in ("flat", "expert_major"):
+        raise ValueError(f"Unsupported NCCL EP dispatch layout: {layout}")
+    weights_shape = (
+        (capacity,) if layout == "expert_major" else (capacity, topk_weights.shape[1])
+    )
+    return (
+        tokens.new_zeros(capacity, tokens.shape[1]),
+        topk_weights.new_zeros(weights_shape),
+        tokens.new_full((capacity, topk_weights.shape[1]), -1, dtype=torch.int64)
+        if layout == "flat"
+        else None,
+    )
+
+
+@torch.library.custom_op("_nccl_ep::combine", mutates_args=())
+def _combine_sync_op(
+    handle: _NCCLEPObject,
+    expert_tokens: torch.Tensor,
+    num_tokens: int,
+    capacity: int,
+) -> torch.Tensor:
+    output = _combine_sync_fake(handle, expert_tokens, num_tokens, capacity)
+    _import_nccl_ep()._nccl_ep_combine(
+        handle.native(), expert_tokens.contiguous(), output
+    )
+    return output
+
+
+@_combine_sync_op.register_fake
+def _combine_sync_fake(handle, expert_tokens, num_tokens, capacity):
+    # Native combine writes every source row, including zero-contribution rows.
+    return expert_tokens.new_empty(num_tokens, expert_tokens.shape[1])
+
+
+@torch.library.custom_op("_nccl_ep::dispatch_backward", mutates_args=())
+def _dispatch_backward_sync_op(
+    handle: _NCCLEPObject,
+    grad_tokens: torch.Tensor,
+    capacity: int,
+    *,
+    initialize_tokens: bool = True,
+) -> torch.Tensor:
+    output = _dispatch_backward_sync_fake(
+        handle, grad_tokens, capacity, initialize_tokens=initialize_tokens
+    )
+    _import_nccl_ep()._nccl_ep_dispatch_backward(
+        handle.native(), grad_tokens.contiguous(), output
+    )
+    return output
+
+
+@_dispatch_backward_sync_op.register_fake
+def _dispatch_backward_sync_fake(
+    handle, grad_tokens, capacity, *, initialize_tokens=True
+):
+    # Native dispatch writes routed rows; callers own unused receive rows.
+    allocate_tokens = (
+        grad_tokens.new_zeros if initialize_tokens else grad_tokens.new_empty
+    )
+    return allocate_tokens(capacity, grad_tokens.shape[1])
+
+
+@torch.library.custom_op("_nccl_ep::combine_backward", mutates_args=())
+def _combine_backward_sync_op(
+    handle: _NCCLEPObject,
+    grad_tokens: torch.Tensor,
+    grad_topk_weights: torch.Tensor,
+    num_tokens: int,
+    top_k: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    outputs = _combine_backward_sync_fake(
+        handle, grad_tokens, grad_topk_weights, num_tokens, top_k
+    )
+    _import_nccl_ep()._nccl_ep_combine_backward(
+        handle.native(),
+        grad_tokens.contiguous(),
+        grad_topk_weights.contiguous(),
+        *outputs,
+    )
+    return outputs
+
+
+@_combine_backward_sync_op.register_fake
+def _combine_backward_sync_fake(
+    handle, grad_tokens, grad_topk_weights, num_tokens, top_k
+):
+    return (
+        grad_tokens.new_empty(num_tokens, grad_tokens.shape[1]),
+        grad_topk_weights.new_zeros(num_tokens, top_k),
+    )
+
+
+def _dispatch_sync_setup_context(ctx, inputs, output):
+    handle, tokens, topk_weights, _, _ = inputs
+    ctx.handle = handle
+    ctx.num_tokens = tokens.shape[0]
+    ctx.top_k = topk_weights.shape[1]
+    ctx.token_dtype = tokens.dtype
+    ctx.weight_dtype = topk_weights.dtype
+    ctx.received_weight_shape = output[1].shape
+
+
+def _dispatch_sync_backward(ctx, grad_tokens, grad_weights, grad_ids):
+    if grad_tokens is None:
+        raise NotImplementedError(
+            "TokenSwitch dispatch backward requires a gradient for received tokens"
+        )
+    grad_tokens = grad_tokens.to(ctx.token_dtype).contiguous()
+    # A peer may need score gradients even when local weights are frozen.
+    if grad_weights is None:
+        grad_weights = grad_tokens.new_zeros(
+            ctx.received_weight_shape, dtype=ctx.weight_dtype
+        )
+    token_grads, weight_grads = _combine_backward_sync_op(
+        ctx.handle,
+        grad_tokens,
+        grad_weights.to(ctx.weight_dtype).contiguous(),
+        ctx.num_tokens,
+        ctx.top_k,
+    )
+    return None, token_grads, weight_grads, None, None
+
+
+def _combine_sync_setup_context(ctx, inputs, output):
+    handle, expert_tokens, _, capacity = inputs
+    ctx.handle = handle
+    ctx.expert_rows = expert_tokens.shape[0]
+    ctx.expert_dtype = expert_tokens.dtype
+    ctx.capacity = torch.sym_max(capacity, ctx.expert_rows)
+
+
+def _combine_sync_backward(ctx, grad_tokens):
+    expert_grads = _dispatch_backward_sync_op(
+        ctx.handle, grad_tokens.to(ctx.expert_dtype).contiguous(), ctx.capacity
+    )
+    return None, expert_grads[: ctx.expert_rows], None, None
+
+
+_dispatch_sync_op.register_autograd(
+    _dispatch_sync_backward, setup_context=_dispatch_sync_setup_context
+)
+_combine_sync_op.register_autograd(
+    _combine_sync_backward, setup_context=_combine_sync_setup_context
+)
+
+# Communication and routing updates share native state without data edges, so
+# keep them in program order. Ordering also keeps them out of rematerialization.
+for _op in (
+    _create_routing_op,
+    _update_routing_op,
+    _dispatch_sync_op,
+    _combine_sync_op,
+    _dispatch_backward_sync_op,
+    _combine_backward_sync_op,
+):
+    _op.register_effect(torch.library.EffectType.ORDERED)
 
 
 class _DispatchAutograd(torch.autograd.Function):
@@ -139,28 +524,45 @@ class _DispatchAutograd(torch.autograd.Function):
         )
         ctx.ts = ts
         ctx.routing = routing
+        ctx.token_dtype = tokens.dtype
+        ctx.weight_dtype = topk_weights.dtype
+        ctx.received_weight_shape = (
+            out_topk_weights.shape if out_topk_weights is not None else None
+        )
         return out_tokens, out_topk_weights, out_topk_idx
 
     @staticmethod
     # pyrefly: ignore [bad-override]
     def backward(
         ctx: Any,
-        grad_out_tokens: torch.Tensor,
+        grad_out_tokens: torch.Tensor | None,
         grad_out_topk_weights: torch.Tensor | None,
         grad_out_topk_idx: torch.Tensor | None,
-    ) -> tuple[None, None, torch.Tensor, torch.Tensor, None]:
-        if grad_out_topk_weights is None:
+    ) -> tuple[None, None, torch.Tensor, torch.Tensor | None, None]:
+        if grad_out_tokens is None:
             raise NotImplementedError(
-                "TokenSwitch dispatch backward requires received topk_weights"
+                "TokenSwitch dispatch backward requires a gradient for received tokens"
             )
+        grad_out_tokens = grad_out_tokens.to(ctx.token_dtype).contiguous()
+        if ctx.received_weight_shape is None:
+            grad_tokens = grad_out_tokens.new_zeros(
+                ctx.routing.topk_idx.shape[0], grad_out_tokens.shape[-1]
+            )
+            ctx.ts._combine(ctx.routing, grad_out_tokens, grad_tokens)
+            return None, None, grad_tokens, None, None
+        if grad_out_topk_weights is None:
+            grad_out_topk_weights = grad_out_tokens.new_zeros(
+                ctx.received_weight_shape, dtype=ctx.weight_dtype
+            )
+        grad_out_topk_weights = grad_out_topk_weights.to(ctx.weight_dtype).contiguous()
         grad_tokens = grad_out_tokens.new_zeros(
             ctx.routing.topk_idx.shape[0], grad_out_tokens.shape[-1]
         )
         grad_weights = grad_out_topk_weights.new_zeros(ctx.routing.topk_idx.shape)
         ctx.ts._dispatch_backward(
             ctx.routing,
-            grad_out_tokens.contiguous(),
-            grad_out_topk_weights.contiguous(),
+            grad_out_tokens,
+            grad_out_topk_weights,
             grad_tokens,
             grad_weights,
         )
@@ -384,6 +786,12 @@ class TokenSwitchNCCL(TokenSwitch):
     :meth:`create_routing`'s ``layout`` argument.
     All dispatch output buffers must have at least ``max_recv_tokens_per_rank``
     rows, even when the actual receive count is smaller.
+
+    Routing creation, routing updates, dispatch, combine and backward share
+    mutable state across handles in a group. Serialize conflicting host calls.
+    Native operations use the current CUDA stream. Use one stream per group or
+    order work explicitly across streams, including graph replay and receive-count
+    reads. Callers must also order any host destruction after outstanding work.
     """
 
     def __init__(
@@ -393,9 +801,20 @@ class TokenSwitchNCCL(TokenSwitch):
         max_dispatch_tokens_per_rank: int,
         max_recv_tokens_per_rank: int,
         max_token_bytes: int,
+        *,
+        ht_flow: str = "auto",
     ) -> None:
         self._ep = _import_nccl_ep()
         ep = self._ep
+        flow_map = {
+            "auto": ep.HtFlow.AUTO,
+            "push_pull": ep.HtFlow.PUSH_PULL,
+            "pull_push": ep.HtFlow.PULL_PUSH,
+        }
+        if ht_flow not in flow_map:
+            raise ValueError(
+                f"ht_flow must be one of {list(flow_map)}; got {ht_flow!r}"
+            )
 
         self._layout_map = {
             "flat": ep.Layout.FLAT,
@@ -409,7 +828,19 @@ class TokenSwitchNCCL(TokenSwitch):
             max_dispatch_tokens_per_rank,
             max_recv_tokens_per_rank,
             max_token_bytes,
+            flow_map[ht_flow],
         )
+        self._opaque_group: _NCCLEPObject | None = _NCCLEPObject(self._group)
+
+    def close(self) -> None:
+        """Release the switch's ownership of the native group.
+
+        Finish all work and release CUDA graphs and routing handles before
+        closing the switch and destroying its process group. Any live routing
+        retains the group until that routing is released.
+        """
+        self._opaque_group = None
+        self._group = None
 
     @property
     def max_recv_tokens_per_rank(self) -> int:
@@ -436,7 +867,7 @@ class TokenSwitchNCCL(TokenSwitch):
         return (
             tokens.new_zeros(max_recv_tokens, H),
             topk_weights.new_zeros(max_recv_tokens, K),
-            tokens.new_zeros(max_recv_tokens, K, dtype=torch.int64),
+            tokens.new_full((max_recv_tokens, K), -1, dtype=torch.int64),
         )
 
     def create_routing(
@@ -445,25 +876,73 @@ class TokenSwitchNCCL(TokenSwitch):
         per_expert_token_counts: torch.Tensor | None = None,
         *,
         layout: str,
+        alignment: int = 1,
     ) -> Routing:
-        r"""Create expert routing for this phase; pass to :meth:`dispatch` / :meth:`combine`.
+        """Create expert routing for this phase; pass to :meth:`dispatch` / :meth:`combine`.
 
-        ``topk_idx`` must have dtype ``torch.int32`` or ``torch.int64``.
-        The NCCL EP handle retains an int64 copy of int32 indices.
         ``layout`` (required) controls the dispatch output memory layout:
-        ``"flat"`` or ``"expert_major"``.
+        ``"flat"`` or ``"expert_major"``. ``alignment`` sets the row-count
+        alignment per local expert in ``"expert_major"`` layout (default ``1``).
         """
         if layout not in self._layout_map:
             raise ValueError(
                 f"layout must be one of {list(self._layout_map)}; got {layout!r}"
             )
-        handle = self._ep._NcclEpHandle.create(
-            self._group,
+        group = self._opaque_group
+        if group is None:
+            raise RuntimeError("TokenSwitchNCCL is closed")
+        handle, counts = _create_routing_op(
+            group,
             topk_idx,
             per_expert_token_counts,
-            self._layout_map[layout],
+            layout,
+            alignment,
         )
-        return Routing(handle=handle, topk_idx=topk_idx, layout=layout)
+        if per_expert_token_counts is not None:
+            per_expert_token_counts.copy_(counts)
+        return _NCCLRouting(
+            handle=handle,
+            topk_idx=topk_idx,
+            layout=layout,
+            _per_expert_token_counts=per_expert_token_counts,
+        )
+
+    def update_routing(
+        self,
+        routing: Routing,
+        topk_idx: torch.Tensor,
+        per_expert_token_counts: torch.Tensor | None = None,
+    ) -> Routing:
+        """Refresh preallocated routing with the same token and top-k shape.
+
+        Create the routing before CUDA graph capture. Use the returned routing
+        for dispatch/combine, and keep it and its input storage alive for replay.
+        Do not update a handle while an earlier forward still needs its backward.
+        For flat routing, omitting ``per_expert_token_counts`` refreshes the
+        count tensor associated with ``routing``, if any. Expert-major updates
+        require an explicit count tensor.
+
+        In a torch.compile region that updates routing, use the functional
+        dispatch and combine calls so the compiler preserves their ordering.
+        """
+        opaque_handle = _nccl_opaque_handle(routing)
+        if (
+            per_expert_token_counts is None
+            and routing.layout == "flat"
+            and isinstance(routing, _NCCLRouting)
+        ):
+            per_expert_token_counts = routing._per_expert_token_counts
+        handle, counts = _update_routing_op(
+            opaque_handle, topk_idx, per_expert_token_counts
+        )
+        if per_expert_token_counts is not None:
+            per_expert_token_counts.copy_(counts)
+        return _NCCLRouting(
+            handle=handle,
+            topk_idx=topk_idx,
+            layout=routing.layout,
+            _per_expert_token_counts=per_expert_token_counts,
+        )
 
     def _dispatch(
         self,
@@ -474,16 +953,19 @@ class TokenSwitchNCCL(TokenSwitch):
         out_topk_weights: torch.Tensor | None,
         out_topk_idx: torch.Tensor | None,
     ) -> None:
+        _check_not_compiling_out()
         capacity = self._max_recv_tokens_per_rank
-        for t in (out_tokens, out_topk_weights, out_topk_idx):
-            if t is not None and t.ndim > 0 and t.shape[0] < capacity:
-                raise ValueError(
-                    f"NCCL EP dispatch outputs require at least {capacity} rows "
-                    f"(max_recv_tokens_per_rank), got {t.shape[0]}"
+        for tensor in (out_tokens, out_topk_weights, out_topk_idx):
+            if tensor is not None and tensor.ndim > 0:
+                torch._check_value(
+                    tensor.shape[0] >= capacity,
+                    lambda t=tensor: (
+                        f"NCCL EP dispatch outputs require at least {capacity} rows "
+                        f"(max_recv_tokens_per_rank), got {t.shape[0]}"
+                    ),
                 )
-
-        self._ep._nccl_ep_dispatch(
-            routing.handle,
+        _import_nccl_ep()._nccl_ep_dispatch(
+            _nccl_opaque_handle(routing).native(),
             tokens,
             topk_weights,
             out_tokens,
@@ -497,8 +979,9 @@ class TokenSwitchNCCL(TokenSwitch):
         expert_tokens: torch.Tensor,
         out_tokens: torch.Tensor,
     ) -> None:
-        self._ep._nccl_ep_combine(
-            routing.handle,
+        _check_not_compiling_out()
+        _import_nccl_ep()._nccl_ep_combine(
+            _nccl_opaque_handle(routing).native(),
             expert_tokens,
             out_tokens,
         )
@@ -509,8 +992,9 @@ class TokenSwitchNCCL(TokenSwitch):
         grad_tokens: torch.Tensor,
         out_expert_grads: torch.Tensor,
     ) -> None:
-        self._ep._nccl_ep_dispatch_backward(
-            routing.handle, grad_tokens, out_expert_grads
+        _check_not_compiling_out()
+        _import_nccl_ep()._nccl_ep_dispatch_backward(
+            _nccl_opaque_handle(routing).native(), grad_tokens, out_expert_grads
         )
 
     def _dispatch_backward(
@@ -521,12 +1005,63 @@ class TokenSwitchNCCL(TokenSwitch):
         out_token_grads: torch.Tensor,
         out_topk_weight_grads: torch.Tensor,
     ) -> None:
-        self._ep._nccl_ep_combine_backward(
-            routing.handle,
+        _check_not_compiling_out()
+        _import_nccl_ep()._nccl_ep_combine_backward(
+            _nccl_opaque_handle(routing).native(),
             grad_recv_tokens,
             grad_recv_topk_weights,
             out_token_grads,
             out_topk_weight_grads,
+        )
+
+    def dispatch(
+        self,
+        routing: Routing,
+        tokens: torch.Tensor,
+        topk_weights: torch.Tensor,
+        max_recv_tokens: int | None = None,
+        *,
+        out: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]
+        | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        if out is not None:
+            return super().dispatch(routing, tokens, topk_weights, out=out)
+        if max_recv_tokens is None:
+            raise ValueError("max_recv_tokens is required when out= is not provided")
+        torch._check_value(
+            max_recv_tokens >= self._max_recv_tokens_per_rank,
+            (
+                "NCCL EP dispatch outputs require at least max_recv_tokens_per_rank rows"
+                if torch.compiler.is_compiling()
+                else lambda: (
+                    f"NCCL EP dispatch outputs require at least "
+                    f"{self._max_recv_tokens_per_rank} rows (max_recv_tokens_per_rank), "
+                    f"got {max_recv_tokens}"
+                )
+            ),
+        )
+        return _dispatch_sync_op(
+            _nccl_opaque_handle(routing),
+            tokens,
+            topk_weights,
+            max_recv_tokens,
+            routing.layout,
+        )
+
+    def combine(
+        self,
+        routing: Routing,
+        expert_tokens: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if out is not None:
+            return super().combine(routing, expert_tokens, out=out)
+        return _combine_sync_op(
+            _nccl_opaque_handle(routing),
+            expert_tokens,
+            routing.topk_idx.shape[0],
+            self._max_recv_tokens_per_rank,
         )
 
 
