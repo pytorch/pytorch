@@ -13,16 +13,20 @@ fp32 and round once at the output: more accurate than the narrow atomics of the
 unpartitioned lowering and independent of P, for more temporary memory.
 """
 
+import contextlib
 import logging
 import math
+import operator
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
 import torch
 import torch.fx as fx
-from torch._dynamo.utils import counters
+from torch._dispatch.python import enable_python_dispatcher
+from torch._dynamo.utils import counters, detect_fake_mode
 from torch._inductor import config
+from torch._inductor.decomposition import select_decomp_table
 from torch._inductor.fx_passes.memory_estimator import build_memory_profile
 from torch._inductor.pattern_matcher import (
     Arg,
@@ -33,12 +37,16 @@ from torch._inductor.pattern_matcher import (
     register_graph_pattern,
     stable_topological_sort,
 )
+from torch._inductor.virtualized import V
 from torch._logging import getArtifactLogger
+from torch.func import functionalize
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import (
     optimization_hint,
     statically_known_true,
     sym_eq,
 )
+from torch.utils._ordered_set import OrderedSet
 
 
 log = logging.getLogger(__name__)
@@ -982,7 +990,14 @@ def partitioned_scatter_optimization_pass(graph: fx.Graph) -> fx.Graph:
     Apply partitioned scatter to high-contention accumulating scatters.
     Controlled by config.partitioned_scatter_enabled.
     """
-    if not config.partitioned_scatter_enabled:
+    part_on = config.partitioned_scatter_enabled
+    hot_row = config.partitioned_scatter_hot_row
+    if not part_on and not hot_row:
+        return graph
+    orig_nodes = list(graph.nodes) if hot_row else []
+    if not part_on:
+        if _apply_hot_row_fallback(graph, orig_nodes, False) > 0:
+            graph.lint()
         return graph
 
     ctx = ScatterPassContext()
@@ -992,6 +1007,8 @@ def partitioned_scatter_optimization_pass(graph: fx.Graph) -> fx.Graph:
     _scan_candidates(graph, ctx)
     if not ctx.candidates:
         _log_summary(ctx)
+        if hot_row and _apply_hot_row_fallback(graph, orig_nodes, False) > 0:
+            graph.lint()
         return graph
 
     # post_grad only sorts the graph after this pass runs, so a node may still sit
@@ -1007,8 +1024,9 @@ def partitioned_scatter_optimization_pass(graph: fx.Graph) -> fx.Graph:
     num_matches = patterns.apply(graph)
 
     _log_summary(ctx)
+    hot_matches = _apply_hot_row_fallback(graph, orig_nodes, True) if hot_row else 0
 
-    if num_matches > 0:
+    if num_matches > 0 or hot_matches > 0:
         graph.lint()
 
     return graph
@@ -1049,6 +1067,321 @@ def _get_tensor_meta(node: fx.Node) -> dict[str, Any] | None:
         "device": val.device,
         "numel": val.numel(),
     }
+
+
+_HOT_ROW_VIEW_OPS = (
+    aten.view.default,
+    aten.reshape.default,
+    aten._unsafe_view.default,
+    aten.slice.Tensor,
+    aten.squeeze.dim,
+    aten.unsqueeze.default,
+    aten.alias.default,
+)
+_HOT_ROW_EXTERN_OPS = (
+    aten.mm.default,
+    aten.addmm.default,
+    aten.bmm.default,
+    aten.baddbmm.default,
+    aten.convolution.default,
+    aten._scaled_mm.default,
+)
+
+
+def _hot_row_scatter_zeros_fn(
+    index: torch.Tensor,
+    src: torch.Tensor,
+    rows: int,
+    cols: int,
+    out_dtype: torch.dtype,
+    wrap_neg: bool,
+) -> torch.Tensor:
+    from torch._inductor.kernel.hot_row_scatter import hot_row_scatter_zeros
+
+    return hot_row_scatter_zeros(index, src, rows, cols, out_dtype, wrap_neg)
+
+
+def _hot_row_index_add_fn(
+    base: torch.Tensor, index: torch.Tensor, src: torch.Tensor, wrap_neg: bool
+) -> torch.Tensor:
+    from torch._inductor.kernel.hot_row_scatter import hot_row_index_add_
+
+    return hot_row_index_add_(base.clone(), index, src, wrap_neg)
+
+
+@torch.library.custom_op("inductor::hot_row_scatter_zeros", mutates_args=())
+def _hot_row_scatter_zeros_op(
+    index: torch.Tensor,
+    src: torch.Tensor,
+    rows: int,
+    cols: int,
+    out_dtype: torch.dtype,
+    wrap_neg: bool,
+) -> torch.Tensor:
+    return _hot_row_scatter_zeros_fn(index, src, rows, cols, out_dtype, wrap_neg)
+
+
+@_hot_row_scatter_zeros_op.register_fake
+def _(index, src, rows, cols, out_dtype, wrap_neg):
+    return src.new_empty((rows, cols), dtype=out_dtype)
+
+
+@torch.library.custom_op("inductor::hot_row_index_add", mutates_args=())
+def _hot_row_index_add_op(
+    base: torch.Tensor, index: torch.Tensor, src: torch.Tensor, wrap_neg: bool
+) -> torch.Tensor:
+    return _hot_row_index_add_fn(base, index, src, wrap_neg)
+
+
+@_hot_row_index_add_op.register_fake
+def _(base, index, src, wrap_neg):
+    return torch.empty_like(base)
+
+
+def _hot_row_val(n: object) -> torch.Tensor | None:
+    v = n.meta.get("val") if isinstance(n, fx.Node) else None
+    return v if isinstance(v, torch.Tensor) else None
+
+
+def _hot_row_is_zeros(n: object) -> bool:
+    if not isinstance(n, fx.Node) or n.op != "call_function":
+        return False
+    if n.target is aten.full.default:
+        return bool(n.args[1] == 0)
+    return n.target in (aten.zeros.default, aten.new_zeros.default)
+
+
+def _hot_row_strip_cast(src: fx.Node, out_dtype: torch.dtype) -> fx.Node:
+    if (
+        out_dtype == torch.float32
+        and src.op == "call_function"
+        and src.target is prims.convert_element_type.default
+        and src.args[1] == out_dtype
+    ):
+        inner = _hot_row_val(src.args[0])
+        if inner is not None and inner.dtype in (torch.bfloat16, torch.float16):
+            return src.args[0]  # type: ignore[return-value]
+    return src
+
+
+def _hot_row_index_from_expand(n: object) -> tuple[fx.Node, torch.Tensor] | None:
+    if not isinstance(n, fx.Node) or n.target is not aten.expand.default:
+        return None
+    exp_v = _hot_row_val(n)
+    if exp_v is None or exp_v.dim() != 2:
+        return None
+    u = n.args[0]
+    if not isinstance(u, fx.Node) or u.target is not aten.unsqueeze.default:
+        return None
+    if u.args[1] not in (1, -1):
+        return None
+    idx_node = u.args[0]
+    v = _hot_row_val(idx_node)
+    if not isinstance(idx_node, fx.Node) or v is None or v.dim() != 1:
+        return None
+    return (idx_node, exp_v)
+
+
+def _hot_row_match(
+    n: fx.Node,
+) -> tuple[fx.Node, fx.Node, fx.Node, bool, torch.Tensor | None] | None:
+    if n.op != "call_function":
+        return None
+    if n.target is _INDEX_ADD_TARGET:
+        if n.args[1] != 0 or n.kwargs.get("alpha", 1) != 1:
+            return None
+        base, idx, src = n.args[0], n.args[2], n.args[3]
+        if (
+            isinstance(base, fx.Node)
+            and isinstance(idx, fx.Node)
+            and isinstance(src, fx.Node)
+        ):
+            return (base, idx, src, False, None)
+        return None
+    if n.target in _INDEX_PUT_TARGETS:
+        accumulate = n.args[3] if len(n.args) > 3 else n.kwargs.get("accumulate")
+        indices = n.args[1]
+        if (
+            not accumulate
+            or not isinstance(indices, (list, tuple))
+            or len(indices) != 1
+        ):
+            return None
+        base, idx, src = n.args[0], indices[0], n.args[2]
+        if (
+            isinstance(base, fx.Node)
+            and isinstance(idx, fx.Node)
+            and isinstance(src, fx.Node)
+        ):
+            return (base, idx, src, True, None)
+        return None
+    if n.target in _SCATTER_REDUCE_TARGETS and _is_summing_scatter(n):
+        if n.args[1] != 0:
+            return None
+        exp = _hot_row_index_from_expand(n.args[2])
+        base, src = n.args[0], n.args[3]
+        if isinstance(base, fx.Node) and exp is not None and isinstance(src, fx.Node):
+            return (base, exp[0], src, False, exp[1])
+    return None
+
+
+def _hot_row_materialized(src: fx.Node) -> bool:
+    from torch._inductor.lowering import fallbacks, lowerings
+
+    n: object = src
+    while (
+        isinstance(n, fx.Node)
+        and n.op == "call_function"
+        and n.target in _HOT_ROW_VIEW_OPS
+    ):
+        n = n.args[0]
+    if not isinstance(n, fx.Node):
+        return False
+    if n.op == "placeholder":
+        return True
+    if n.op != "call_function":
+        return False
+    if n.target is operator.getitem:
+        n = n.args[0]
+        if not isinstance(n, fx.Node) or n.op != "call_function":
+            return False
+    t = n.target
+    return (
+        t in _HOT_ROW_EXTERN_OPS
+        or t in fallbacks
+        or (isinstance(t, torch._ops.OpOverload) and t not in lowerings)
+    )
+
+
+def _hot_row_is_static(*vals: torch.Tensor | None) -> bool:
+    return all(
+        v is not None and all(isinstance(x, int) for x in (*v.shape, *v.stride()))
+        for v in vals
+    )
+
+
+def _hot_row_inline(
+    graph: fx.Graph, n: fx.Node, fn: Any, args: list[fx.Node], consts: tuple[Any, ...]
+) -> fx.Node:
+    fake_args = [a.meta["val"] for a in args]
+    fake_mode = detect_fake_mode(fake_args) or contextlib.nullcontext()
+    with fake_mode, enable_python_dispatcher():
+        gm = make_fx(
+            functionalize(lambda *a: fn(*a, *consts), remove="mutations"),
+            select_decomp_table(),
+            tracing_mode="real",
+        )(*fake_args)
+    placeholders = gm.graph.find_nodes(op="placeholder")
+    with graph.inserting_before(n):
+        out = graph.graph_copy(gm.graph, dict(zip(placeholders, args)))
+    if not isinstance(out, fx.Node):
+        raise AssertionError(f"expected one output node, got {out}")
+    return out
+
+
+def _apply_hot_row_fallback(
+    graph: fx.Graph, orig_nodes: list[fx.Node], sorted_graph: bool
+) -> int:
+    if torch.are_deterministic_algorithms_enabled():
+        return 0
+    from torch._inductor.kernel.hot_row_scatter import rewrite_supported
+
+    live = OrderedSet(graph.nodes)
+    count = 0
+    for n in orig_nodes:
+        if n not in live:
+            continue
+        matched = _hot_row_match(n)
+        if matched is None:
+            continue
+        base, index, src, wrap_neg, exp_v = matched
+        out_v, idx_v, src_v = _hot_row_val(n), _hot_row_val(index), _hot_row_val(src)
+        if out_v is None or idx_v is None or src_v is None:
+            continue
+        if (
+            out_v.dim() != 2
+            or out_v.device.type != "cuda"
+            or not src_v.is_floating_point()
+            or idx_v.dim() != 1
+            or idx_v.dtype not in (torch.int32, torch.int64)
+            or _scatter_falls_back(_accumulation_dtype(out_v.dtype))
+        ):
+            continue
+        if exp_v is not None and not (
+            statically_known_true(sym_eq(exp_v.shape[0], idx_v.shape[0]))
+            and statically_known_true(sym_eq(exp_v.shape[1], out_v.shape[1]))
+        ):
+            continue
+        rows, width = (optimization_hint(x, fallback=0) for x in out_v.shape)
+        updates = optimization_hint(idx_v.numel(), fallback=0)
+        if updates < config.partitioned_scatter_hot_row_min_index_size:
+            continue
+        if not rewrite_supported(out_v.device, out_v.dtype, rows, width, updates):
+            continue
+        src = _hot_row_strip_cast(src, out_v.dtype)
+        src_v = _hot_row_val(src)
+        if src_v is None or src_v.dim() != 2:
+            continue
+        if not (
+            statically_known_true(sym_eq(src_v.shape[0], idx_v.shape[0]))
+            and statically_known_true(sym_eq(src_v.shape[1], out_v.shape[1]))
+        ):
+            continue
+        if not (_hot_row_materialized(src) and _hot_row_materialized(index)):
+            continue
+        if isinstance(out_v.stride(1), int) and out_v.stride(1) != 1:
+            continue
+        if isinstance(src_v.stride(1), int) and src_v.stride(1) != 1:
+            continue
+
+        if not sorted_graph:
+            stable_topological_sort(graph)
+            sorted_graph = True
+
+        if _hot_row_is_zeros(base):
+            fn, args, consts = (
+                _hot_row_scatter_zeros_fn,
+                [index, src],
+                (out_v.shape[0], out_v.shape[1], out_v.dtype, wrap_neg),
+            )
+        else:
+            fn, args, consts = (
+                _hot_row_index_add_fn,
+                [base, index, src],
+                (wrap_neg,),
+            )
+
+        if _hot_row_is_static(out_v, *(_hot_row_val(a) for a in args)):
+            new_node = _hot_row_inline(graph, n, fn, args, consts)
+        elif V.aot_compilation:
+            continue
+        else:
+            op = (
+                _hot_row_scatter_zeros_op
+                if fn is _hot_row_scatter_zeros_fn
+                else _hot_row_index_add_op
+            )
+            with graph.inserting_before(n):
+                new_node = graph.call_function(op._opoverload, (*args, *consts))
+            new_node.meta.update(n.meta)
+
+        n.replace_all_uses_with(new_node)
+        graph.erase_node(n)
+        count += 1
+        if _artifact_log.isEnabledFor(logging.DEBUG):
+            _artifact_log.debug(
+                "partitioned_scatter: APPLY_HOT_ROW node=%s rows=%d width=%d writes=%d dtype=%s",
+                n.name,
+                rows,
+                width,
+                updates,
+                out_v.dtype,
+            )
+
+    if count:
+        graph.eliminate_dead_code()
+        counters["inductor"]["partitioned_scatter_hot_row_applied"] += count
+    return count
 
 
 __all__ = ["partitioned_scatter_optimization_pass"]
