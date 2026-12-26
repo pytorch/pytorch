@@ -5145,6 +5145,60 @@ def affine_grid_generator(theta: Tensor, size: list[int], align_corners: bool):
         return _affine_grid_generator_5d(theta, size, align_corners=align_corners)
 
 
+def _check_affine_grid_backward_shape(grad_grid, expected):
+    expected_dim = len(expected)
+    torch._check(
+        grad_grid.dim() == expected_dim,
+        lambda: f"grad_grid must be {expected_dim}D",
+    )
+    for actual, exp in zip(grad_grid.shape, expected):
+        torch._check(actual == exp, lambda: "grad_grid shape mismatch")
+
+
+def _affine_grid_generator_backward_4d(
+    grad_grid: Tensor, size: list[int], align_corners: bool
+):
+    n, _, h, w = size
+    _check_affine_grid_backward_shape(grad_grid, (n, h, w, 2))
+    if h * w == 0:
+        return grad_grid.new_zeros((n, 3, 2)).transpose(1, 2)
+    base_grid = _make_base_grid_4d(grad_grid, h, w, align_corners=align_corners)
+    return (
+        (base_grid.view(1, h * w, 3, 1) * grad_grid.reshape(n, h * w, 1, 2))
+        .sum(1)
+        .transpose(1, 2)
+    )
+
+
+def _affine_grid_generator_backward_5d(
+    grad_grid: Tensor, size: list[int], align_corners: bool
+):
+    n, _, d, h, w = size
+    _check_affine_grid_backward_shape(grad_grid, (n, d, h, w, 3))
+    if d * h * w == 0:
+        return grad_grid.new_zeros((n, 4, 3)).transpose(1, 2)
+    base_grid = _make_base_grid_5d(grad_grid, d, h, w, align_corners=align_corners)
+    return (
+        (base_grid.view(1, d * h * w, 4, 1) * grad_grid.reshape(n, d * h * w, 1, 3))
+        .sum(1)
+        .transpose(1, 2)
+    )
+
+
+@register_decomposition(aten.affine_grid_generator_backward)
+@pw_cast_for_opmath
+def affine_grid_generator_backward(
+    grad_grid: Tensor, size: list[int], align_corners: bool
+):
+    torch._check(
+        len(size) in (4, 5),
+        lambda: "AffineGridGenerator needs 4d (spatial) or 5d (volumetric) inputs.",
+    )
+    if len(size) == 4:
+        return _affine_grid_generator_backward_4d(grad_grid, size, align_corners)
+    return _affine_grid_generator_backward_5d(grad_grid, size, align_corners)
+
+
 def _grid_sampler_2d(
     a: Tensor,
     grid: Tensor,

@@ -2095,6 +2095,165 @@ class DecompOneOffTests(TestCase):
                 )
             )
 
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
+    def test_affine_grid_generator_backward(self, device):
+        decomp = decomposition_table[aten.affine_grid_generator_backward.default]
+        cases = [
+            ([2, 3, 3, 4], (2, 3, 4, 2), False, False),
+            ([2, 3, 3, 4], (2, 3, 4, 2), True, False),
+            ([2, 3, 3, 4], (2, 3, 4, 2), False, True),
+            ([2, 3, 3, 4], (2, 3, 4, 2), True, True),
+            ([2, 3, 2, 3, 4], (2, 2, 3, 4, 3), False, False),
+            ([2, 3, 2, 3, 4], (2, 2, 3, 4, 3), True, False),
+            ([2, 3, 2, 3, 4], (2, 2, 3, 4, 3), False, True),
+            ([2, 3, 2, 3, 4], (2, 2, 3, 4, 3), True, True),
+            ([0, 3, 3, 4], (0, 3, 4, 2), False, False),
+            ([2, 3, 0, 4], (2, 0, 4, 2), False, False),
+            ([2, 3, 3, 0], (2, 3, 0, 2), False, True),
+            ([2, 3, 0, 3, 4], (2, 0, 3, 4, 3), False, False),
+            ([2, 3, 2, 0, 4], (2, 2, 0, 4, 3), False, False),
+            ([2, 3, 2, 3, 0], (2, 2, 3, 0, 3), False, True),
+        ]
+        dtypes = (torch.float32, torch.float64)
+        if torch.device(device).type not in ("cpu", "cuda"):
+            dtypes = (torch.float32,)
+        for size, shape, noncontiguous, align_corners in cases:
+            if noncontiguous:
+                if len(shape) == 4:
+                    n, h, w, c = shape
+                    grad = torch.randn((n, w, h, c), device=device).transpose(1, 2)
+                else:
+                    n, d, h, w, c = shape
+                    grad = torch.randn((n, d, w, h, c), device=device).transpose(2, 3)
+            else:
+                grad = torch.randn(shape, device=device)
+            for dtype in dtypes:
+                grad_d = grad.to(dtype)
+                expected = aten.affine_grid_generator_backward(
+                    grad_d, size, align_corners=align_corners
+                )
+                actual = decomp(grad_d, size, align_corners=align_corners)
+                self.assertEqual(actual, expected)
+                self.assertEqual(actual.stride(), expected.stride())
+
+        grad = torch.randn(2, 3, 4, 2, device=device)
+        self.assertEqual(
+            aten.affine_grid_generator_backward(
+                grad=grad, size=[2, 3, 3, 4], align_corners=False
+            ),
+            decomp(grad, [2, 3, 3, 4], False),
+        )
+
+    @onlyCPU
+    @skipIfCrossRef
+    def test_affine_grid_generator_backward_symbolic(self, device):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        decomp = decomposition_table[aten.affine_grid_generator_backward.default]
+        malformed = [
+            ((4, 2, 3, 2), [2, 3, 3, 4]),
+            ((4, 5, 2, 2), [2, 3, 2, 3, 4]),
+        ]
+        for shape, size in malformed:
+            with self.assertRaisesRegex(RuntimeError, "grad_grid"):
+                make_fx(
+                    lambda grad: decomp(grad, size, False),
+                    tracing_mode="symbolic",
+                )(torch.randn(shape, device=device))
+
+        def fn(grad):
+            return decomp(grad, [grad.shape[0], 3, 3, 4], False)
+
+        gm = make_fx(fn, tracing_mode="symbolic")(
+            torch.randn(5, 3, 4, 2, device=device)
+        )
+        for batch in (1, 5, 7):
+            grad = torch.randn(batch, 3, 4, 2, device=device)
+            self.assertEqual(
+                gm(grad),
+                aten.affine_grid_generator_backward(grad, [batch, 3, 3, 4], False),
+            )
+
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
+    def test_affine_grid_generator_backward_compile(self, device):
+        from torch._dynamo.testing import CompileCounterWithBackend
+
+        def fn(grad):
+            return aten.affine_grid_generator_backward(
+                grad, [grad.shape[0], 3, grad.shape[1], grad.shape[2]], False
+            )
+
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("aot_eager_decomp_partition")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=True)
+        for batch in (5, 7, 3):
+            grad = torch.randn(batch, 3, 4, 2, device=device)
+            self.assertEqual(compiled(grad), fn(grad))
+        self.assertEqual(counter.frame_count, 1)
+
+    @onlyCPU
+    @skipIfCrossRef
+    def test_affine_grid_generator_backward_gradcheck(self, device):
+        from torch.func import jvp
+
+        for size, theta_shape in (
+            ([1, 3, 2, 2], (1, 2, 3)),
+            ([1, 3, 2, 2, 2], (1, 3, 4)),
+        ):
+            for align_corners in (False, True):
+                theta = torch.randn(
+                    theta_shape,
+                    device=device,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+
+                def fn(theta):
+                    return torch.nn.functional.affine_grid(
+                        theta, size, align_corners=align_corners
+                    )
+
+                self.assertTrue(torch.autograd.gradcheck(fn, (theta,)))
+                self.assertTrue(torch.autograd.gradgradcheck(fn, (theta,)))
+
+        for size, shape in (
+            ([1, 3, 2, 2], (1, 2, 2, 2)),
+            ([1, 3, 2, 2, 2], (1, 2, 2, 2, 3)),
+        ):
+            for align_corners in (False, True):
+                grad = torch.randn(
+                    shape,
+                    device=device,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+
+                def fn_backward(grad):
+                    return aten.affine_grid_generator_backward(
+                        grad, size, align_corners=align_corners
+                    )
+
+                self.assertTrue(torch.autograd.gradcheck(fn_backward, (grad,)))
+                self.assertTrue(torch.autograd.gradgradcheck(fn_backward, (grad,)))
+
+        for size, shape in (
+            ([1, 3, 2, 2], (1, 2, 2, 2)),
+            ([1, 3, 2, 2, 2], (1, 2, 2, 2, 3)),
+        ):
+            grad = torch.randn(shape, device=device, dtype=torch.float64)
+            tangent = torch.randn_like(grad)
+            out, out_tangent = jvp(
+                lambda g: aten.affine_grid_generator_backward(g, size, False),
+                (grad,),
+                (tangent,),
+            )
+            self.assertEqual(
+                out_tangent,
+                aten.affine_grid_generator_backward(tangent, size, False),
+            )
+
 
 instantiate_device_type_tests(DecompOneOffTests, globals(), allow_xpu=True)
 

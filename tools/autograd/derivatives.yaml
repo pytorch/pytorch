@@ -280,6 +280,10 @@
   theta: affine_grid_generator_backward_symint(grad, size, align_corners)
   result: auto_linear
 
+- name: affine_grid_generator_backward(Tensor grad, SymInt[] size, bool align_corners) -> Tensor grad_theta
+  grad: affine_grid_generator_symint(grad_grad_theta, size, align_corners)
+  grad_theta: auto_linear
+
 - name: alias(Tensor(a) self) -> Tensor(a)
   self: grad
   result: self_t

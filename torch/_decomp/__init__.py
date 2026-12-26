@@ -350,6 +350,7 @@ def _core_aten_decompositions_post_autograd() -> dict[
             aten.addcmul_,
             aten.addr,
             aten.affine_grid_generator,
+            aten.affine_grid_generator_backward,
             aten.alias_copy,
             aten.all,
             aten.aminmax,
