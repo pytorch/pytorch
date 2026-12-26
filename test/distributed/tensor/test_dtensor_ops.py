@@ -34,6 +34,7 @@ from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal.common_ops_unbacked import ops_dde_xfail, ops_unbacked_skip
 from torch.testing._internal.common_utils import (
     freeze_rng_state,
+    HardwareClassification,
     np,
     parametrize,
     run_tests,
@@ -431,6 +432,8 @@ def _generate_samples_under_lock(lock, make_samples):
 
 
 class DTensorOpsMixin:
+    hw_classification = HardwareClassification.CPU
+
     @property
     def world_size(self) -> int:
         return OP_DB_WORLD_SIZE
@@ -681,6 +684,8 @@ class DTensorOpsMixin:
 
 
 class TestMultiThreadedDTensorOps(DTensorOpTestBase, DTensorOpsMixin):
+    hw_classification = HardwareClassification.CPU
+
     _op_db = repurpose_ops(op_db, "TestDTensorOps", "TestMultiThreadedDTensorOps")
     _op_db_sample_lock = threading.Lock()
 
@@ -745,6 +750,8 @@ class TestMultiThreadedDTensorOps(DTensorOpTestBase, DTensorOpsMixin):
 
 
 class TestLocalDTensorOps(DTensorOpsMixin, TestCase):
+    hw_classification = HardwareClassification.CPU
+
     _op_db = repurpose_ops(op_db, "TestDTensorOps", "TestLocalDTensorOps")
 
     def setUp(self) -> None:
@@ -892,6 +899,8 @@ class TestUnbackedDTensorOps(DTensorOpsMixin, TestCase):
     and the op compiled with fullgraph=True to catch DDEs during tracing.
     """
 
+    hw_classification = HardwareClassification.CPU
+
     _op_db = repurpose_ops(op_db, "TestDTensorOps", "TestUnbackedDTensorOps")
 
     def setUp(self) -> None:
@@ -1004,6 +1013,8 @@ class TestUnbackedDTensorOps(DTensorOpsMixin, TestCase):
 
 
 class TestSingleDimStrategies(DTensorOpTestBase):
+    hw_classification = HardwareClassification.CPU
+
     _sample_lock = threading.Lock()
 
     @property
@@ -1148,6 +1159,8 @@ class TestCompiledDTensorOps(DTensorOpsMixin, TestCase):
     Test DTensor ops compile successfully with aot_eager backend.
     Uses fake PG for speed - focuses on compilation, not output correctness.
     """
+
+    hw_classification = HardwareClassification.CPU
 
     _op_db = repurpose_ops(op_db, "TestDTensorOps", "TestCompiledDTensorOps")
 
