@@ -141,8 +141,17 @@ def aten_scaled_dot_product_attention_23(
                     "q_num_heads % kv_num_heads == 0"
                 )
         else:
-            if not (query.shape[1] == key.shape[1] == value.shape[1]):
-                raise AssertionError("SDPA (MHA) requires q_num_heads = kv_num_heads")
+            # Eager SDPA broadcasts a single key/value head across all query
+            # heads even without enable_gqa, and the Attention op handles it
+            # the same way (kv_num_heads=1 divides any q_num_heads).
+            single_kv_head = key.shape[1] == value.shape[1] == 1
+            if not (
+                query.shape[1] == key.shape[1] == value.shape[1] or single_kv_head
+            ):
+                raise AssertionError(
+                    "SDPA (MHA) requires q_num_heads = kv_num_heads, "
+                    "or a single key/value head"
+                )
 
         # NOTE: num_heads attributes (q_num_heads/kv_num_heads) should not be specified for 4D.
         # They are not populated with 4D inputs because this information directly comes from input shapes:
