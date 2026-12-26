@@ -227,6 +227,7 @@ from .utils import (
     builtin_dict_keys,
     bytecode_tracing_timed,
     common_constant_types,
+    constant_bits,
     constants_identical,
     dataclass_fields,
     dict_keys,
@@ -2591,7 +2592,8 @@ class GuardBuilder(GuardBuilderBase):
         """Guard for subclasses of constant types (int, float, str, etc.).
 
         Extracts the base value using the base type's converter (e.g.,
-        int.__int__) to avoid calling user-overridden __eq__.
+        int.__int__) to avoid calling user-overridden __eq__. Compare floats
+        and complex numbers by bit pattern, including signed zeros and NaN payloads.
         """
         from .variables.user_defined import _CONSTANT_BASE_TYPES
 
@@ -2608,14 +2610,26 @@ class GuardBuilder(GuardBuilderBase):
             raise AssertionError(f"No constant base type found for {type(val)}")
 
         base_value = base_type(val)
-        code = [f"{base_type.__name__}({ref}) == {base_value!r}"]
+        expected_bits = constant_bits(base_value)
+        # Mirrors _constant_subclass_base_value: base_type is a union of
+        # int/float/str/complex, none of which typecheck against an opaque arg,
+        # but x is an instance of base_type by construction.
+        if expected_bits is not None:
+            code = [
+                f"{base_type.__name__}({ref}) bitwise matches {base_value!r} "
+                f"(0x{expected_bits.hex()})"
+            ]
 
-        def check_fn(x: object) -> bool:
-            # Mirrors _constant_subclass_base_value: base_type is a union of
-            # int/float/str/complex, none of which typecheck against an opaque arg,
-            # but x is an instance of base_type by construction.
-            # pyrefly: ignore[bad-argument-type, no-matching-overload]
-            return base_type(x) == base_value
+            def check_fn(x: object) -> bool:
+                # pyrefly: ignore[bad-argument-type, no-matching-overload]
+                return constant_bits(base_type(x)) == expected_bits
+
+        else:
+            code = [f"{base_type.__name__}({ref}) == {base_value!r}"]
+
+            def check_fn(x: object) -> bool:
+                # pyrefly: ignore[bad-argument-type, no-matching-overload]
+                return base_type(x) == base_value
 
         self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             check_fn,
