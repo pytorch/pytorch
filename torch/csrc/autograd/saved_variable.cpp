@@ -59,7 +59,7 @@ SavedVariable::SavedVariable(
 
     // Avoid wrapped numbers from being leaked to the user
     if (maybe_hooks && !variable.unsafeGetTensorImpl()->is_wrapped_number()) {
-      save_metadata(variable);
+      save_metadata(variable, maybe_hooks.get());
       set_hooks_and_pack_data(std::move(maybe_hooks), variable);
       TORCH_INTERNAL_ASSERT(!data_.defined());
       return;
@@ -86,7 +86,9 @@ SavedVariable::SavedVariable(
   }
 }
 
-void SavedVariable::save_metadata(const Variable& data) {
+void SavedVariable::save_metadata(
+    const Variable& data,
+    const SavedVariableHooks* hooks) {
   // Save output number, version counter and fw_grad if needed
 
   output_nr_ = data.output_nr();
@@ -102,7 +104,11 @@ void SavedVariable::save_metadata(const Variable& data) {
   const auto& fw_grad = data._fw_grad(/* level */ 0);
   if (fw_grad.defined()) {
     fw_grad_ = std::make_shared<ForwardGrad>();
-    fw_grad_->set_value(fw_grad, /* level */ 0);
+    use_unpack_hook_fw_grad_ = hooks && hooks->recomputes_forward_grad();
+    // Register even a recomputed tangent with the original level, so
+    // exiting that level invalidates it before the index can be reused.
+    fw_grad_->set_value(
+        use_unpack_hook_fw_grad_ ? Variable() : fw_grad, /* level */ 0);
   }
 }
 
@@ -207,8 +213,16 @@ Variable SavedVariable::unpack(c10::intrusive_ptr<Node> saved_for) const {
 
   auto data = hooks_ ? hooks_->call_unpack_hook() : data_;
 
+  // TODO(albanD) This needs to be updated when moving to multiple levels.
+  Variable new_fw_grad;
+  if (fw_grad_ && !fw_grad_->empty()) {
+    new_fw_grad = use_unpack_hook_fw_grad_
+        ? data._fw_grad(/* level */ 0)
+        : fw_grad_->value(/* level */ 0);
+  }
+
   if (!grad_fn && !requires_grad_ && !data.requires_grad() &&
-      !(fw_grad_ && !fw_grad_->empty())) {
+      !new_fw_grad.defined()) {
     // Avoid detaching if we don't need to.
     return data;
   }
@@ -231,9 +245,7 @@ Variable SavedVariable::unpack(c10::intrusive_ptr<Node> saved_for) const {
   // for the case where the saved Tensor was a view. This whole argument relies
   // on the fact that the Tensor returned by this function is never
   // modified in-place.
-  if (fw_grad_ && !fw_grad_->empty()) {
-    // TODO(albanD) This needs to be updated when moving to multiple levels
-    auto new_fw_grad = fw_grad_->value(/* level */ 0);
+  if (new_fw_grad.defined()) {
     var._set_fw_grad(new_fw_grad, /* level */ 0, /* is_inplace_op */ false);
   }
 
