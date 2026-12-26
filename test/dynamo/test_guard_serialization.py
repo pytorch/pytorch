@@ -5348,6 +5348,36 @@ class TestGuardSerialization(TestGuardSerializationBase):
         with torch.autograd.graph.saved_tensors_hooks(*hooks("v2")):
             self._test_check_fn(loaded, loaded, {"x": x}, False)
 
+    def test_autograd_saved_tensors_hooks_compare_user_cache_hash_boundaries(self):
+        def fn(x):
+            return x + 1
+
+        def hooks(hashes):
+            pack = torch.fx.symbolic_trace(lambda x: x * 2)
+            unpack = torch.fx.symbolic_trace(lambda x: x / 2)
+            nodes = list(pack.graph.nodes)
+            for index, user_hash in enumerate(hashes):
+                nodes[index].meta["user_cache_hash"] = user_hash
+            return pack, unpack
+
+        x = torch.randn(3, 2)
+        with torch.autograd.graph.saved_tensors_hooks(*hooks(["ab", "c"])):
+            ref, loaded = self._test_serialization(
+                "AUTOGRAD_SAVED_TENSORS_HOOKS", fn, x
+            )
+        with torch.autograd.graph.saved_tensors_hooks(*hooks(["ab", "c"])):
+            self._test_check_fn(loaded, loaded, {"x": x}, True)
+        # Adjacent hashes must not merge into one string, and a hash must
+        # stay tied to the node it was recorded on.
+        with torch.autograd.graph.saved_tensors_hooks(*hooks(["a", "bc"])):
+            self._test_check_fn(loaded, loaded, {"x": x}, False)
+        with torch.autograd.graph.saved_tensors_hooks(*hooks(["v1", "v2", ""])):
+            ref, loaded = self._test_serialization(
+                "AUTOGRAD_SAVED_TENSORS_HOOKS", fn, x
+            )
+        with torch.autograd.graph.saved_tensors_hooks(*hooks(["", "v1", "v2"])):
+            self._test_check_fn(loaded, loaded, {"x": x}, False)
+
     def test_autograd_saved_tensors_hooks_reuses_result_per_hook_set(self):
         def fn(x):
             return x + 1

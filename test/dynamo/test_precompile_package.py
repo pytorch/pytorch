@@ -2276,12 +2276,18 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                 nodes[index].meta["user_cache_hash"] = user_hash
             return _saved_tensors_hooks_fingerprint((pack, unpack))
 
+        fp_ab_c = fingerprint(["ab", "c"])
+        fp_a_bc = fingerprint(["a", "bc"])
+        fp_v1_v2_empty = fingerprint(["v1", "v2", ""])
+        fp_empty_v1_v2 = fingerprint(["", "v1", "v2"])
+        # A None part means check_node_safe rejected a node; that rejection
+        # must not be what makes two fingerprints compare unequal.
+        for fp in (fp_ab_c, fp_a_bc, fp_v1_v2_empty, fp_empty_v1_v2):
+            self.assertNotIn(None, fp)
         # Adjacent hashes must not merge into one string, and a hash must
         # stay tied to the node it was recorded on.
-        self.assertNotEqual(fingerprint(["ab", "c"]), fingerprint(["a", "bc"]))
-        self.assertNotEqual(
-            fingerprint(["v1", "v2", ""]), fingerprint(["", "v1", "v2"])
-        )
+        self.assertNotEqual(fp_ab_c, fp_a_bc)
+        self.assertNotEqual(fp_v1_v2_empty, fp_empty_v1_v2)
 
     def test_wont_generalize_cancels_pins_only_within_a_frame(self):
         from torch._dynamo._guard_facts import (
