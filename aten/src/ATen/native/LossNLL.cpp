@@ -17,6 +17,7 @@
 #else
 #include <ATen/ops/cross_entropy_loss_native.h>
 #include <ATen/ops/empty.h>
+#include <ATen/ops/index.h>
 #include <ATen/ops/log_softmax.h>
 #include <ATen/ops/nll_loss.h>
 #include <ATen/ops/nll_loss2d.h>
@@ -601,9 +602,9 @@ static Tensor cross_entropy_loss_label_smoothing(
             // we will collect weights from 0 index which is always valid
             // and mask them out if they are ignored
             auto filtered_target = target.masked_fill(ignore_mask, 0);
-            auto tgt_weights = weight.gather(0, filtered_target.flatten());
+            auto tgt_weights = at::index(weight, {filtered_target});
             auto weight_sum =
-                tgt_weights.masked_fill_(ignore_mask.flatten(), 0).sum();
+                tgt_weights.masked_fill_(ignore_mask, 0).sum();
             ret = smooth_loss.sum() / weight_sum;
           } else {
             // TODO: This code can path can be removed if #61309 is resolved
