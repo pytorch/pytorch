@@ -156,7 +156,38 @@ class ContextWrappingVariable(VariableTracker):
                 WrappedMethodDescriptorVariable,
             ),
         ):
-            raise AssertionError(f"expected a function variable, got {type(args[0])}")
+            # Reconstructing a decorator can replay constructor side effects
+            # or lose the state captured when it was created. Skip only this
+            # invocation so other branches and strict calls are still traced.
+            target = args[0].python_type_name()
+            if (
+                not tx.one_graph
+                and not tx.error_on_graph_break
+                and tx.output.is_root_tracer()
+            ):
+                warning_once(
+                    log,
+                    "Dynamo cannot trace a context manager decorating %s at %s:%s. "
+                    "Use a with block to avoid eager fallback.",
+                    target,
+                    tx.f_code.co_filename,
+                    tx.lineno,
+                )
+            unimplemented(
+                gb_type="Unsupported context manager decorator target",
+                context=f"Target: {target} in {tx.f_code.co_name} ({tx.f_code.co_filename}:{tx.lineno})",
+                explanation=(
+                    "Dynamo supports decorating Python functions and methods, "
+                    "but cannot trace this target."
+                ),
+                hints=[
+                    "Use the same context manager in a with block around the call.",
+                    *graph_break_hints.SUPPORTABLE,
+                ],
+                skip_frame=True,
+                preserve_skip_frame_after_inline=True,
+                apply_to_code=False,
+            )
 
         return self._wrap_function(args[0])
 
