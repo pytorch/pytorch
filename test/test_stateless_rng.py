@@ -12,6 +12,7 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
     onlyAccelerator,
+    onlyCPU,
     onlyCUDA,
 )
 from torch.testing._internal.common_dtype import floating_types_and
@@ -333,8 +334,8 @@ class TestStatelessRNGKeyFoldIn(TestCase):
             with self.assertRaisesRegex(ValueError, "data must be in"):
                 random.fold_in(key, bad)
         # tensor with the wrong dtype
-        with self.assertRaisesRegex(RuntimeError, "data must have dtype uint64"):
-            random.fold_in(key, torch.tensor(7, dtype=torch.int64, device=device))
+        with self.assertRaisesRegex(RuntimeError, "dtype uint64 or int64"):
+            random.fold_in(key, torch.tensor(7, dtype=torch.int32, device=device))
         # tensor with more than one value
         with self.assertRaisesRegex(RuntimeError, "data must be a single value"):
             random.fold_in(key, torch.tensor([1, 2], dtype=torch.uint64, device=device))
@@ -355,23 +356,28 @@ class TestStatelessRNGKeyFoldIn(TestCase):
             subtest(7, name="small"),
             subtest(1 << 63, name="int64_max_plus_one"),
             subtest((1 << 64) - 1, name="uint64_max"),
+            subtest(-12345, name="negative"),
         ],
     )
     def test_tensor_data_matches_int(self, device, data):
         key = random.split(random.key(42, device=device), 4)  # (4, 2) batched
         expected = random.fold_in(key, data)
-        # Both a 0-dim scalar and a (1,) tensor are accepted as a single value.
-        scalar = torch.tensor(data, dtype=torch.uint64, device=device)
-        one_d = torch.tensor([data], dtype=torch.uint64, device=device)
-        self.assertEqual(random.fold_in(key, scalar), expected)
-        self.assertEqual(random.fold_in(key, one_d), expected)
+        # An int64 tensor holds the same bits as the uint64 one.
+        as_uint64 = data % (1 << 64)
+        as_int64 = as_uint64 - (1 << 64) if as_uint64 >= (1 << 63) else as_uint64
+        for dtype, value in ((torch.uint64, as_uint64), (torch.int64, as_int64)):
+            # Both a 0-dim scalar and a (1,) tensor are accepted as a single value.
+            for v in (value, [value]):
+                data_t = torch.tensor(v, dtype=dtype, device=device)
+                self.assertEqual(random.fold_in(key, data_t), expected)
 
+    @parametrize("data_dtype", [torch.uint64, torch.int64])
     @onlyCUDA
-    def test_tensor_data_cuda_graph(self, device):
+    def test_tensor_data_cuda_graph(self, device, data_dtype):
         # A tensor data is not baked into the graph: mutating it and replaying
         # produces the result for the new value.
         key = random.key(42, device=device)
-        data = torch.zeros((), dtype=torch.uint64, device=device)
+        data = torch.zeros((), dtype=data_dtype, device=device)
 
         s = torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
@@ -384,7 +390,7 @@ class TestStatelessRNGKeyFoldIn(TestCase):
         with torch.cuda.graph(g):
             out = random.fold_in(key, data)
 
-        for value in (5, 99):
+        for value in (5, 99 if data_dtype == torch.uint64 else -7):
             data.fill_(value)
             g.replay()
             torch.cuda.synchronize()
@@ -516,6 +522,15 @@ class TestStatelessRNGDistribution(TestCase):
             self._gen(gen_fn_name, key, (100,))
 
     @parametrize("gen_fn_name", ["normal", "uniform"])
+    def test_error_wrong_self_dtype(self, device, gen_fn_name):
+        gen_ = getattr(random, f"{gen_fn_name}_")
+        for mode in (contextlib.nullcontext(), FakeTensorMode()):
+            with mode:
+                out = torch.empty(4, dtype=torch.int64, device=device)
+                with self.assertRaisesRegex(RuntimeError, "self must be a floating"):
+                    gen_(random.key(42, device=device), out)
+
+    @parametrize("gen_fn_name", ["normal", "uniform"])
     def test_error_key_shape(self, device, gen_fn_name):
         key = random.key(42, device=device)
         # Last dim must be 2.
@@ -595,6 +610,27 @@ class TestStatelessRNGDistribution(TestCase):
         result = self._gen(gen_fn_name, key, (3, 0), dtype=dtype)
         self.assertEqual(result.shape, (3, 0))
         self.assertEqual(result.dtype, dtype)
+
+    @onlyCPU
+    @parametrize("gen_fn_name", ["normal", "uniform"])
+    @dtypes(torch.float32, torch.float64)
+    def test_parallel_matches_serial(self, device, dtype, gen_fn_name):
+        # Large enough to split across threads, with odd sizes so thread ranges
+        # start mid-key and mid-Philox-call.
+        key = random.key(42, device=device)
+        keys = random.split(key, 3).unsqueeze(1)
+
+        def draw(num_threads):
+            prev = torch.get_num_threads()
+            torch.set_num_threads(num_threads)
+            try:
+                full = self._gen(gen_fn_name, key, (301, 1001), dtype=dtype)
+                batched = self._gen(gen_fn_name, keys, (3, 50001), dtype=dtype)
+                return full, batched
+            finally:
+                torch.set_num_threads(prev)
+
+        self.assertEqual(draw(4), draw(1), atol=0, rtol=0)
 
     # Distribution-specific tests
 
@@ -786,9 +822,14 @@ class TestStatelessRNGDistribution(TestCase):
                 int_out = torch.empty(4, 3, dtype=torch.int64, device=device)
                 with self.assertRaisesRegex(RuntimeError, "self must be a floating"):
                     gen_(key, int_out, **{name0: p0})
+                # Bounds are validated before the key.
+                out = torch.zeros(4, 3, device=device)
+                with self.assertRaisesRegex(RuntimeError, "must be a floating"):
+                    gen_(key.to(torch.int64), out, **{name0: p0.to(torch.int64)})
                 if torch.device(device).type == "cuda":
                     with self.assertRaisesRegex(RuntimeError, "on the same device"):
                         gen(key, (4, 3), **{name0: torch.zeros(4, 1)})
+        # Meta does not mirror eager's pairwise overlap check.
         out = torch.zeros(4, 3, device=device)
         with self.assertRaisesRegex(RuntimeError, "refer to a single memory location"):
             gen_(random.key(42, device=device), out, **{name0: out})
@@ -806,6 +847,54 @@ class TestStatelessRNGDistribution(TestCase):
         expected = getattr(random, op)(key, (4, 3), dtype=dtype, **{arg: param})
         actual = getattr(random, f"{op}_")(key, out, **{arg: out[:, :1]})
         self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    @parametrize("op", ["uniform", "normal", "randint"])
+    def test_noncontig_key(self, device, op):
+        # A strided or 8-byte-aligned key must give the same values as a contiguous one.
+        gen = getattr(random, op)
+        kwargs = {"low": 0, "high": 100} if op == "randint" else {}
+        keys = random.split(random.key(42, device=device), 4)
+        strided = torch.stack([keys, keys], -1)[..., 0].unsqueeze(1)
+        expected = gen(keys.unsqueeze(1), (4, 33), **kwargs)
+        self.assertEqual(gen(strided, (4, 33), **kwargs), expected, atol=0, rtol=0)
+        for single in (keys.view(-1)[1:3], strided[0, 0]):
+            expected = gen(single.clone(), (33,), **kwargs)
+            self.assertEqual(gen(single, (33,), **kwargs), expected, atol=0, rtol=0)
+        # Batched keys with a unit last-dim stride are read in place.
+        flat = random.split(random.key(7, device=device), 12).view(-1)
+        perm = flat.view(3, 4, 2).transpose(0, 1)
+        batches = (keys[::2], keys[:1].expand(4, 2), flat[1:9].view(4, 2), perm)
+        for batched in batches:
+            k = batched.unsqueeze(-2)
+            shape = (*k.shape[:-2], 33)
+            ref = k.clone(memory_format=torch.contiguous_format)
+            expected = gen(ref, shape, **kwargs)
+            self.assertEqual(gen(k, shape, **kwargs), expected, atol=0, rtol=0)
+
+    @parametrize("op", ["uniform", "normal", "randint"])
+    def test_overlapping_output(self, device, op):
+        gen_ = getattr(random, f"{op}_")
+        kwargs = {"low": 0, "high": 100} if op == "randint" else {}
+        dtype = torch.int64 if op == "randint" else torch.float64
+        # Eager and fake both reject an output whose elements share memory.
+        for mode in (contextlib.nullcontext(), FakeTensorMode()):
+            with mode:
+                out = torch.zeros(1, 3, dtype=dtype, device=device).expand(4, 3)
+                with self.assertRaisesRegex(RuntimeError, "single memory location"):
+                    gen_(random.key(42, device=device), out, **kwargs)
+        # Only eager rejects an output sharing memory with the key.
+        buf = random.split(random.key(42, device=device), 4)
+        with self.assertRaisesRegex(RuntimeError, "single memory location"):
+            gen_(buf[:2].unsqueeze(1), buf.view(dtype).view(2, 4), **kwargs)
+        # Overlap with a non-dense key goes undetected, so it must still match a separate key.
+        # Key i lies in key i // 16's output, so CUDA threads would race across blocks.
+        buf = random.split(random.key(42, device=device), 4096 * 32)
+        key = buf[::2][:4096].unsqueeze(1)
+        expected = torch.empty(4096, 64, dtype=dtype, device=device)
+        gen_(key.clone(), expected, **kwargs)
+        out = buf.view(dtype).view(4096, 64)
+        gen_(key, out, **kwargs)
+        self.assertEqual(out, expected)
 
     @dtypes(*all_floating_dtypes)
     @parametrize("batched", [False, True])
@@ -890,16 +979,18 @@ class TestStatelessRNGCompile(TestCase):
 
         self.assertEqual(f(key), random.fold_in(key, 7))
 
-    def test_fold_in_tensor_fullgraph(self, device):
+    @parametrize("data_dtype", [torch.uint64, torch.int64])
+    def test_fold_in_tensor_fullgraph(self, device, data_dtype):
         key = random.key(42, device=device)
+        value = 7 if data_dtype == torch.uint64 else -7
         # data as a graph input (not a constant) exercises the Tensor overload.
-        data = torch.tensor(7, dtype=torch.uint64, device=device)
+        data = torch.tensor(value, dtype=data_dtype, device=device)
 
         @torch.compile(backend="aot_eager", fullgraph=True)
         def f(key, data):
             return random.fold_in(key, data)
 
-        self.assertEqual(f(key, data), random.fold_in(key, data))
+        self.assertEqual(f(key, data), random.fold_in(key, value))
 
     def test_uniform_fullgraph(self, device):
         key = random.key(42, device=device)
@@ -1108,6 +1199,23 @@ class TestStatelessRNGCompile(TestCase):
         actual = torch.compile(f, fullgraph=True)(key, p0, p1)
         self.assertEqual(actual, expected, atol=0, rtol=0)
 
+    def test_dropout_backward(self, device):
+        if torch.device(device).type == "cuda" and not HAS_TRITON:
+            self.skipTest("CUDA inductor codegen requires triton")
+
+        def f(key, x):
+            return random.dropout(key, x, p=0.3)
+
+        key = random.key(42, device=device)
+        x0, grad = torch.randn(2, 8, 33, device=device)
+        results = []
+        for fn in (f, torch.compile(f, fullgraph=True)):
+            x = x0.clone().requires_grad_()
+            out = fn(key, x)
+            out.backward(grad)
+            results.append((out, x.grad))
+        self.assertEqual(results[1], results[0], atol=0, rtol=0)
+
 
 class TestStatelessRNGInteger(TestCase):
     @parametrize("dtype", all_int_dtypes)
@@ -1312,10 +1420,17 @@ class TestStatelessRNGInteger(TestCase):
     def test_error_op_empty_range(self, device):
         # low == high is empty, not the full range, even though it would give a
         # zero-width range in the kernel's unsigned arithmetic.
-        key = random.key(42, device=device)
-        result = torch.empty(100, dtype=torch.int64, device=device)
-        with self.assertRaisesRegex(RuntimeError, r"\[low, high\) must be non-empty"):
-            torch.ops.aten._philox_randint_(result, key, 5, 5)
+        msg = r"\[low, high\) must be non-empty"
+        for mode in (contextlib.nullcontext(), FakeTensorMode()):
+            with mode:
+                key = random.key(42, device=device)
+                result = torch.empty(100, dtype=torch.int64, device=device)
+                int32_result = torch.empty(100, dtype=torch.int32, device=device)
+                with self.assertRaisesRegex(RuntimeError, msg):
+                    torch.ops.aten._philox_randint_(result, key, 5, 5)
+                # The explicit full int32 range wraps to empty; high=None means full.
+                with self.assertRaisesRegex(RuntimeError, msg):
+                    torch.ops.aten._philox_randint_(int32_result, key, -(2**31), 2**31)
 
     def test_op_resolves_partial_bounds(self, device):
         # The op resolves an absent bound to the dtype's limit, matching what
@@ -1453,6 +1568,135 @@ class TestStatelessRNGInteger(TestCase):
         )
 
 
+class TestStatelessRNGDropout(TestCase):
+    @parametrize("keys", ["single", "batched"])
+    @parametrize("cols", [subtest(36, name="aligned"), subtest(37, name="unaligned")])
+    @dtypes(*all_floating_dtypes)
+    def test_matches_uniform_mask(self, device, dtype, keys, cols):
+        key = random.key(42, device=device)
+        if keys == "batched":
+            key = random.split(key, 3).unsqueeze(-2)
+        x = torch.randn(3, cols, dtype=dtype, device=device)
+        p = 0.3
+        actual = random.dropout(key, x, p=p)
+        u_dtype = torch.float64 if dtype == torch.float64 else torch.float32
+        keep = random.uniform(key, x.shape, dtype=u_dtype) >= p
+        expected = (x.to(u_dtype) * keep * (1 / (1 - p))).to(dtype)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    def test_statistics(self, device):
+        key = random.key(42, device=device)
+        x = torch.ones(100000, device=device)
+        for p in (0.1, 0.5, 0.9):
+            out = random.dropout(key, x, p=p)
+            self.assertEqual((out == 0).float().mean().item(), p, atol=0.01, rtol=0)
+            self.assertEqual(out.mean().item(), 1.0, atol=0.05, rtol=0)
+
+    @dtypes(*all_floating_dtypes)
+    def test_p_zero_and_one(self, device, dtype):
+        key = random.key(42, device=device)
+        vals = [1.0, -2.0, float("inf"), float("nan")]
+        x = torch.tensor(vals, dtype=dtype, device=device)
+        self.assertEqual(random.dropout(key, x, p=0.0), x, atol=0, rtol=0)
+        self.assertEqual(random.dropout(key, x, p=1.0), x * 0, atol=0, rtol=0)
+
+    def test_not_training(self, device):
+        key = random.key(42, device=device)
+        x = torch.randn(4, 3, device=device)
+        out = random.dropout(key, x, p=0.5, training=False)
+        self.assertIs(out, x)
+        self.assertEqual(out, random.dropout(key, x, p=0.0), atol=0, rtol=0)
+
+    def test_nonfinite_propagates(self, device):
+        key = random.key(42, device=device)
+        keep = random.uniform(key, (1000,)) >= 0.5
+        for v in (float("nan"), float("inf"), float("-inf")):
+            out = random.dropout(key, torch.full((1000,), v, device=device), p=0.5)
+            self.assertEqual(out, torch.where(keep, v, float("nan")), atol=0, rtol=0)
+
+    @dtypes(*all_floating_dtypes)
+    def test_noncontig_input(self, device, dtype):
+        key = random.key(42, device=device)
+        opts = {"dtype": dtype, "device": device}
+        x = torch.randn(2, 3, 4, 10, **opts)
+        offset = torch.empty(x.numel() + 1, **opts)[1:].view(x.shape)
+        inputs = (
+            x.transpose(0, 3),
+            x.contiguous(memory_format=torch.channels_last),
+            x[..., ::2],
+            x[:1].expand(x.shape),
+            offset.copy_(x),
+        )
+        to_fake = FakeTensorMode().from_tensor
+        for inp in inputs:
+            out = random.dropout(key, inp, p=0.3)
+            dense = inp.clone(memory_format=torch.contiguous_format)
+            self.assertEqual(out, random.dropout(key, dense, p=0.3), atol=0, rtol=0)
+            self.assertEqual(out.stride(), torch.empty_like(inp).stride())
+            fake_out = random.dropout(to_fake(key), to_fake(inp), p=0.3)
+            self.assertEqual(fake_out.stride(), out.stride())
+
+    def test_empty(self, device):
+        key = random.key(42, device=device)
+        for shape in ((0, 3), (3, 0)):
+            x = torch.empty(shape, device=device)
+            self.assertEqual(random.dropout(key, x, p=0.5).shape, shape)
+
+    def test_grad(self, device):
+        key = random.key(42, device=device)
+        x = torch.randn(8, 33, device=device, requires_grad=True)
+        grad = torch.randn(8, 33, device=device)
+        random.dropout(key, x, p=0.3).backward(grad)
+        self.assertEqual(x.grad, random.dropout(key, grad, p=0.3), atol=0, rtol=0)
+
+        def f(x):
+            return random.dropout(key, x, p=0.3)
+
+        x64 = torch.randn(8, 5, dtype=torch.float64, device=device, requires_grad=True)
+        self.assertTrue(gradcheck(f, (x64,), check_forward_ad=True))
+        self.assertTrue(gradgradcheck(f, (x64,)))
+
+    @parametrize("requires_grad", [False, True])
+    def test_opcheck(self, device, requires_grad):
+        key = random.key(42, device=device)
+        x = torch.randn(4, 6, device=device, requires_grad=requires_grad)
+        for k, inp in ((key, x), (random.split(key, 4).unsqueeze(-2), x), (key, x.t())):
+            torch.library.opcheck(torch.ops.aten._philox_dropout.default, (inp, k, 0.3))
+
+    def test_errors(self, device):
+        for mode in (contextlib.nullcontext(), FakeTensorMode()):
+            with mode:
+                key = random.key(42, device=device)
+                x = torch.randn(4, 3, device=device)
+                for p in (-0.1, 1.1, float("nan")):
+                    for training in (True, False):
+                        with self.assertRaisesRegex(ValueError, "between 0 and 1"):
+                            random.dropout(key, x, p=p, training=training)
+                    with self.assertRaisesRegex(RuntimeError, "p must be in"):
+                        torch.ops.aten._philox_dropout(x, key, p)
+                with self.assertRaisesRegex(RuntimeError, "must be a floating"):
+                    random.dropout(key, x.to(torch.int64))
+                with self.assertRaisesRegex(RuntimeError, "key must have dtype uint64"):
+                    random.dropout(key.to(torch.int64), x)
+                with self.assertRaisesRegex(RuntimeError, "batched key"):
+                    random.dropout(random.split(key, 4), x)
+                if torch.device(device).type != "cpu":
+                    with self.assertRaisesRegex(RuntimeError, "same device"):
+                        random.dropout(random.key(42), x)
+
+    @dtypes(*all_floating_dtypes)
+    @parametrize("batched", [False, True])
+    @onlyAccelerator
+    def test_cross_device_consistency(self, device, dtype, batched):
+        key = random.key(42)
+        if batched:
+            key = random.split(key, 4).unsqueeze(-2)
+        x = torch.randn(4, 101, dtype=dtype)
+        expected = random.dropout(key, x, p=0.3)
+        actual = random.dropout(key.to(device), x.to(device), p=0.3)
+        self.assertEqual(actual.cpu(), expected, atol=0, rtol=0)
+
+
 instantiate_device_type_tests(TestStatelessRNGKey, globals(), only_for=("cpu", "cuda"))
 instantiate_device_type_tests(
     TestStatelessRNGKeySplit, globals(), only_for=("cpu", "cuda")
@@ -1470,6 +1714,9 @@ instantiate_device_type_tests(
     TestStatelessRNGInteger, globals(), only_for=("cpu", "cuda")
 )
 
+instantiate_device_type_tests(
+    TestStatelessRNGDropout, globals(), only_for=("cpu", "cuda")
+)
 
 if __name__ == "__main__":
     run_tests()

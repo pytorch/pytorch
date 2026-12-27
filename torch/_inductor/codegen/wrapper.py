@@ -830,6 +830,7 @@ def user_defined_triton_kernel_transitive_closure(
                     and (
                         symbol.__name__ == "triton"
                         or symbol.__name__.startswith("triton.")
+                        or symbol.__name__ == "math"
                     )
                 ):
                     # Module objects have __name__ but not __module__, so they
@@ -1373,10 +1374,18 @@ def _coor_device_idx_ref(device_idx: int) -> int | str:
     return _COOR_DEVICE_IDX_VAR if _coor_enabled() else device_idx
 
 
+EXCHANGE_DEVICE = "_exchange_device"
+MAYBE_EXCHANGE_DEVICE = "_maybe_exchange_device"
+
+
 @dataclasses.dataclass
 class EnterDeviceContextManagerLine(WrapperLine):
     device_idx: int
     last_seen_device_guard_index: int | None
+    # Set when the device has exchange functions, which replace device_guard():
+    # the variable holding the previous device, which the matching
+    # ExitDeviceContextManagerLine restores. None means device_guard() is used.
+    prev_device_var: str | None = None
 
     def codegen(self, code: IndentedBuffer) -> None:
         if V.graph.cpp_wrapper:
@@ -1414,7 +1423,11 @@ class EnterDeviceContextManagerLine(WrapperLine):
                 )
             else:
                 idx = self.device_idx
-            code.writeline(f"with {V.graph.device_ops.device_guard(idx)}:")
+            if self.prev_device_var is not None:
+                code.writeline(f"{self.prev_device_var} = {EXCHANGE_DEVICE}({idx})")
+                code.writeline("try:")
+            else:
+                code.writeline(f"with {V.graph.device_ops.device_guard(idx)}:")
             code.do_indent()
             code.writeline(V.graph.device_ops.set_device(idx))
 
@@ -1422,10 +1435,17 @@ class EnterDeviceContextManagerLine(WrapperLine):
         return converter._generate_enter_device_context_manager
 
 
+@dataclasses.dataclass
 class ExitDeviceContextManagerLine(WrapperLine):
+    prev_device_var: str | None = None
+
     def codegen(self, code: IndentedBuffer) -> None:
         if not V.graph.cpp_wrapper:
             code.do_unindent()
+            if self.prev_device_var is not None:
+                code.writeline("finally:")
+                with code.indent():
+                    code.writeline(f"{MAYBE_EXCHANGE_DEVICE}({self.prev_device_var})")
 
     def codegen_fx(self, converter: FxConverter) -> FxConversionFunc:
         return converter._generate_exit_device_context_manager
@@ -1664,6 +1684,99 @@ class KernelCallLine(WrapperLine):
 
 
 @dataclasses.dataclass
+class AnnotatedKernelCallLine(WrapperLine):
+    """Wraps a KernelCallLine with mark_kernels for per-kernel CUDA graph FQN annotation."""
+
+    inner: KernelCallLine
+    module_fqn: str
+
+    def codegen(self, code: IndentedBuffer) -> None:
+        code.writeline(
+            "with _graph_annotations.mark_kernels("
+            f"{{'module_name': {self.module_fqn!r}}}):"
+        )
+        with code.indent():
+            self.inner.codegen(code)
+
+    def codegen_fx(self, converter: FxConverter) -> FxConversionFunc:
+        return self.inner.codegen_fx(converter)
+
+
+@dataclasses.dataclass
+class AnnotatedExternKernelBlock(WrapperLine):
+    """Wraps extern kernel codegen lines with mark_kernels for per-kernel CUDA graph FQN annotation."""
+
+    inner_lines: list[Any]
+    module_fqn: str
+
+    def codegen(self, code: IndentedBuffer) -> None:
+        code.writeline(
+            "with _graph_annotations.mark_kernels("
+            f"{{'module_name': {self.module_fqn!r}}}):"
+        )
+        with code.indent():
+            start = len(code._lines)
+            for line in self.inner_lines:
+                if isinstance(line, WrapperLine):
+                    # pyrefly: ignore [missing-attribute]
+                    line.codegen(code)
+                else:
+                    code.writeline(line)
+            # An empty (or comment-only) with-body is a SyntaxError.
+            if all(
+                isinstance(x, str) and (not x.strip() or x.lstrip().startswith("#"))
+                for x in code._lines[start:]
+            ):
+                code.writeline("pass")
+
+
+@dataclasses.dataclass
+class ConditionalKernelDispatchLine(WrapperLine):
+    """Launches the first kernel whose condition holds, as an `if`/`elif`/`else` chain.
+
+    For example, with choices
+    `[("s0*s1 <= 2147483647", [<launch of k_i32>]), (None, [<launch of k_i64>])]`:
+
+        if s0*s1 <= 2147483647:
+            k_i32.run(...)
+        else:
+            k_i64.run(...)
+
+    Only the last condition is None, so some branch always launches.
+    """
+
+    wrapper: PythonWrapperCodegen
+    # One (condition, lines) per branch, highest priority first. The condition is
+    # Python over the wrapper's size symbols, or None for the final `else`. The lines
+    # are wrapper lines not yet generated (see ConditionalMultiKernel.call_kernel);
+    # codegen generates them indented under their branch.
+    choices: list[tuple[str | None, list[Line]]]
+
+    def __post_init__(self) -> None:
+        conds = [cond for cond, _ in self.choices]
+        if conds[-1] is not None or None in conds[:-1]:
+            raise AssertionError(f"only the last condition may be None: {conds}")
+
+    def codegen(self, code: IndentedBuffer) -> None:
+        for i, (cond, lines) in enumerate(self.choices):
+            if cond is None:
+                code.writeline("else:")
+            else:
+                code.writeline(f"{'if' if i == 0 else 'elif'} {cond}:")
+            with code.indent():
+                for line in lines:
+                    if isinstance(line, WrapperLine):
+                        line.codegen(code)
+                    else:
+                        code.writeline(line)
+
+    def codegen_fx(self, converter: FxConverter) -> FxConversionFunc:
+        raise NotImplementedError(
+            "ConditionalKernelDispatchLine is not supported by the FX wrapper"
+        )
+
+
+@dataclasses.dataclass
 class KernelDefinitionLine(WrapperLine):
     wrapper: PythonWrapperCodegen
     kernel_name: str
@@ -1762,11 +1875,6 @@ class ExitDeviceContextManagerWithStreamInfoLine(ExitDeviceContextManagerLine):
     """
 
     num_streams: int = 1
-
-    def codegen(self, code: IndentedBuffer) -> None:
-        """Generate context exit code."""
-        if not V.graph.cpp_wrapper:
-            code.do_unindent()
 
 
 @dataclasses.dataclass
@@ -1926,6 +2034,13 @@ class AllocateLine(MemoryPlanningLine):
         key = buffer_reuse_key(self.node)
         if config.allow_buffer_reuse and key in state:
             free_line = state.pop(key)
+            if not self.wrapper.borrows(self.node) and self.wrapper.borrows(
+                free_line.node
+            ):
+                # A buffer that doesn't borrow (e.g. an output) must not take
+                # over borrowed memory.
+                state.push(key, free_line)
+                return self
             size = V.graph.sizevars.optimization_hint(
                 V.graph.get_allocation_storage_size(self.node), fallback=0
             ) * get_dtype_size(self.node.get_dtype())
@@ -2427,6 +2542,84 @@ def _resolve_nested_output(
     return current_output, remaining_keypath
 
 
+def _borrow_graph_pool_device(graph: GraphLowering) -> int | None:
+    """The device whose cudagraph pool the graph's `call` borrows, if any; see
+    config.triton.borrow_cudagraph_pool."""
+    if (
+        not config.triton.borrow_cudagraph_pool
+        # Its pool allocations bypass the escape analysis.
+        or config.memory_planning
+        # A cudagraphed graph's call runs only to warm up and record, or, with
+        # graph partitions, replays its partitions in the middle of the call,
+        # over memory a borrow scope would hand out.
+        or config.triton.cudagraphs
+        or graph.cpp_wrapper
+        or "cuda" not in graph.device_types
+        or len(graph.device_idxs) != 1
+    ):
+        return None
+    return next(iter(graph.device_idxs))
+
+
+def _mutated_names(node: ir.IRNode) -> list[str]:
+    """Buffers `node` mutates, including through a fallback's MutationOutputs."""
+    names = list(node.get_mutation_names())
+    for out in getattr(node, "mutation_outputs", ()):
+        names.extend(out.get_mutation_names())
+    return names
+
+
+def borrow_escaping_buffers(graph: GraphLowering) -> OrderedSet[str]:
+    """Buffers whose storage an output or a mutated input of `graph` can share.
+
+    For a graph partition `graph` is the root graph; for a subgraph, its own
+    outputs, which may reach the root's.
+    """
+    escaping = OrderedSet[str]()
+    pending = [*graph.get_output_names(), *graph.mutated_inputs]
+    scheduler = getattr(graph, "scheduler", None)
+    mutation_real_name = scheduler.mutation_real_name if scheduler is not None else {}
+    while pending:
+        name = pending.pop()
+        if name in escaping:
+            continue
+        escaping.add(name)
+        if name in mutation_real_name:
+            pending.append(mutation_real_name[name])
+        buf = graph.try_get_buffer(name)
+        if not isinstance(buf, ir.Buffer):
+            continue
+        layout = buf.get_output_spec()
+        if isinstance(layout, ir.NonOwningLayout):
+            pending.append(layout.view.get_name())
+        elif isinstance(layout, ir.MutationLayoutSHOULDREMOVE):
+            pending.append(layout.get_buffer().get_name())
+        op = buf.get_defining_op()
+        if isinstance(op, (ir.InvokeSubgraph, ir.Switch, ir.SubgraphBuffer)):
+            # A subgraph can return its operands (e.g. a forward subgraph saving
+            # an input for backward), so treat them all as escaping.
+            for inp in op.inputs:
+                if not isinstance(inp, ir.IRNode):
+                    continue
+                try:
+                    pending.append(inp.get_name())
+                except (AttributeError, NotImplementedError):
+                    pass
+        elif isinstance(op, ir.MultiOutput):
+            # The storage comes from the kernel that returned the tuple.
+            pending.extend(
+                inp.get_name() for inp in op.inputs if isinstance(inp, ir.IRNode)
+            )
+        elif op is not None:
+            # Extern kernels whose output is a view or alias of an input:
+            # aliasing fallbacks (e.g. _c10d_functional.wait_tensor),
+            # ComplexView, SetSourceTensorKernel, ShallowCopyDataKernel.
+            if not isinstance(op, ir.Buffer):
+                raise AssertionError(f"expected a buffer, got {op}")
+            pending.extend(op.get_inputs_that_alias_output())
+    return escaping
+
+
 class PythonWrapperCodegen(CodeGen):
     """
     Generate outer wrapper in Python that calls the kernels.
@@ -2465,9 +2658,10 @@ class PythonWrapperCodegen(CodeGen):
         self.kernel_autotune_defs = IndentedBuffer()
         self.kernel_autotune_calls = IndentedBuffer()
         self.subgraph_definitions = IndentedBuffer()
-        # Each module-level Triton kernel's (name in source, source), which
-        # AsyncCompile compiles it from; see PyCodeCache.load_by_key_path.
-        self.kernel_sources: dict[str, tuple[str, str]] = {}
+        # Each module-level Triton kernel's (name in source, source,
+        # compile_on_first_launch), which AsyncCompile builds it from; see
+        # PyCodeCache.load_by_key_path.
+        self.kernel_sources: dict[str, tuple[str, str, bool]] = {}
         # Cache keys of the kernel modules whose benchmark harness
         # emit_triton_kernel_definition cut from the module-level kernel.
         self.kernel_harness_modules: list[str] = []
@@ -2524,7 +2718,14 @@ class PythonWrapperCodegen(CodeGen):
         self.none_str = "None"
         self.move_begin = "std::move(" if V.graph.cpp_wrapper else ""
         self.move_end = ")" if V.graph.cpp_wrapper else ""
+        # See borrow_graph_pool_device.
+        self._borrow_device = _borrow_graph_pool_device(V.graph)
+        # Set by codegen this design doesn't cover; the graph then doesn't borrow.
+        self._borrow_opt_out: str | None = None
         self.last_seen_device_guard_index: int | None = None
+        # Number of device guards currently open. Guards can nest, so each level
+        # gets its own EnterDeviceContextManagerLine.prev_device_var.
+        self._device_guard_depth = 0
         # [device-as-parameter] CooR harness render mode, resolved once and cached:
         # None = unresolved, False = compile-on-one-rank off, else the current accelerator.
         self._coor_current_accelerator: torch.device | Literal[False] | None = None
@@ -2586,6 +2787,15 @@ class PythonWrapperCodegen(CodeGen):
         self.multi_kernel_state = MultiKernelState()
         self.already_codegened_subgraphs: OrderedSet[str] = OrderedSet()
         self.allocated_workspaces: dict[str, Any] = {}
+        # True inside capture_lines(). While set, generate_workspace_allocation and
+        # generate_workspace_deallocation write nothing: the captured lines go into
+        # a branch of a dispatch line (ConditionalKernelDispatchLine), and the caller
+        # allocates and frees the workspaces once around it instead. They cannot live
+        # inside a branch: memory planning only sees top-level lines, and a per-graph
+        # workspace (e.g. cooperative-reduction semaphores) is allocated by the first
+        # kernel that needs it and reused by later ones, so it must not be in a
+        # branch that may not run.
+        self._capturing_lines = False
 
         # intermediate tensor value printing utility
         self.debug_printer = DebugPrinterManager(
@@ -2656,8 +2866,9 @@ class PythonWrapperCodegen(CodeGen):
             f"empty_strided_cuda = {guards}._empty_strided_cuda",
             f"empty_strided_xpu = {guards}._empty_strided_xpu",
             f"empty_strided_mtia = {guards}._empty_strided_mtia",
+            f"empty_strided_mps = {guards}._empty_strided_mps",
             f"reinterpret_tensor = {guards}._reinterpret_tensor",
-            "alloc_from_pool = torch.ops.inductor._alloc_from_pool",
+            f"alloc_from_pool = {guards}._alloc_from_pool",
             "async_compile = AsyncCompile()",
         )
 
@@ -2791,6 +3002,8 @@ class PythonWrapperCodegen(CodeGen):
             pass
         if config.annotate_training:
             self.header.writeline("from torch.cuda import nvtx")
+        if config.triton.cudagraph_kernel_annotations:
+            self.header.writeline("from torch.cuda import _graph_annotations")
         if config.triton.proton_profiling:
             self.header.writeline("import triton.profiler as proton")
             self.header.writeline("import triton.profiler.language as pl")
@@ -3345,6 +3558,14 @@ class PythonWrapperCodegen(CodeGen):
         num_streams: int = 1,
         stream_idx_to_user_obj_idx: dict[int, int] | None = None,
     ) -> None:
+        exchange_fns = V.graph.device_ops.device_exchange_functions()
+        if exchange_fns is not None and not V.graph.cpp_wrapper:
+            # Bind the functions to module globals once, so call() does not look
+            # up torch._C attributes on every run.
+            for name, fn in zip((EXCHANGE_DEVICE, MAYBE_EXCHANGE_DEVICE), exchange_fns):
+                self.add_import_once(f"{name} = {fn}")
+        prev_device_var = self._device_guard_prev_var()
+        self._device_guard_depth += 1
         if num_streams > 1:
             if stream_idx_to_user_obj_idx is None:
                 raise AssertionError("expected stream_idx_to_user_obj_idx to be set")
@@ -3360,15 +3581,18 @@ class PythonWrapperCodegen(CodeGen):
                 EnterDeviceContextManagerWithStreamInfoLine(
                     device_idx,
                     self.last_seen_device_guard_index,
-                    num_streams,
-                    stream_idx_to_user_obj_idx,
+                    prev_device_var=prev_device_var,
+                    num_streams=num_streams,
+                    stream_idx_to_user_obj_idx=stream_idx_to_user_obj_idx,
                     setup_stream_cache=setup_stream_cache,
                 ),
             )
         else:
             self.writeline(
                 EnterDeviceContextManagerLine(
-                    device_idx, self.last_seen_device_guard_index
+                    device_idx,
+                    self.last_seen_device_guard_index,
+                    prev_device_var=prev_device_var,
                 )
             )
         if config.triton.autotune_at_compile_time:
@@ -3394,13 +3618,29 @@ class PythonWrapperCodegen(CodeGen):
         self.last_seen_device_guard_index = device_idx
         self._num_streams: int = num_streams
 
+    def _device_guard_prev_var(self) -> str | None:
+        """Return the name of the variable that holds the previous device for
+        the innermost open device guard, or None if guards use device_guard()."""
+        if (
+            V.graph.cpp_wrapper
+            or V.graph.device_ops.device_exchange_functions() is None
+        ):
+            return None
+        return f"_prev_device_{self._device_guard_depth}"
+
     def codegen_device_guard_exit(self) -> None:
+        self._device_guard_depth -= 1
+        prev_device_var = self._device_guard_prev_var()
         if hasattr(self, "_num_streams") and self._num_streams > 1:
             self.writeline(
-                ExitDeviceContextManagerWithStreamInfoLine(self._num_streams)
+                ExitDeviceContextManagerWithStreamInfoLine(
+                    prev_device_var=prev_device_var, num_streams=self._num_streams
+                )
             )
         else:
-            self.writeline(ExitDeviceContextManagerLine())
+            self.writeline(
+                ExitDeviceContextManagerLine(prev_device_var=prev_device_var)
+            )
         if config.triton.autotune_at_compile_time:
             self.kernel_autotune_calls.do_unindent()
 
@@ -3422,6 +3662,9 @@ class PythonWrapperCodegen(CodeGen):
                 f"Nested stream context switching: {current_stream_name} -> "
                 f"{get_stream_name(stream_idx)}",
             )
+        if stream_idx != DEFAULT_STREAM_IDX:
+            # Borrowed blocks are ordered with the tree only on the call's stream.
+            self.borrow_opt_out("multiple streams")
         ctx_entrance = EnterCudaStreamContextLine(stream_idx=stream_idx)
         self.writeline(ctx_entrance)
         return ctx_entrance
@@ -3458,6 +3701,8 @@ class PythonWrapperCodegen(CodeGen):
         if not self.imports.contains(import_line):
             self.imports.writeline(import_line)
         mempool_index, device_index = mempool
+        # Its routing would compete with the borrow scope's.
+        self.borrow_opt_out("a MemPool context")
         self.writeline(EnterCudaMemPoolContextLine(mempool_index, device_index))
 
     def codegen_cuda_mempool_exit(self) -> None:
@@ -3498,6 +3743,26 @@ class PythonWrapperCodegen(CodeGen):
                 runner = Runner(partitions=[{all_partition_name_list}])
                 call = runner.call
                 recursively_apply_fns = runner.recursively_apply_fns
+                """
+            )
+        device_index = self.borrow_graph_pool_device()
+        if device_index is not None and self._borrow_opt_out is None:
+            result.splice(
+                f"""
+                from torch._C import _cuda_borrowEmptyStrided as borrow_empty_strided_cuda
+                from torch._inductor.cudagraph_pool_borrow import (
+                    borrowing_graph_pool,
+                    GRAPH_POOL_BORROW,
+                )
+                call = borrowing_graph_pool(call, {device_index})
+                """
+            )
+        elif device_index is not None:
+            result.splice(
+                """
+                import contextlib
+                borrow_empty_strided_cuda = empty_strided_cuda
+                GRAPH_POOL_BORROW = contextlib.nullcontext()
                 """
             )
 
@@ -3553,8 +3818,9 @@ class PythonWrapperCodegen(CodeGen):
         if no_return:
             self.writeline(f"{self.declare}{wrapper_name}({', '.join(args)}){ending}")
         else:
+            borrow = "with GRAPH_POOL_BORROW: " if self.borrows(extern_kernel) else ""
             self.writeline(
-                f"{self.declare}{output_name} = {wrapper_name}({', '.join(args)}){ending}"
+                f"{borrow}{self.declare}{output_name} = {wrapper_name}({', '.join(args)}){ending}"
             )
             if (
                 self.supports_intermediate_hooks
@@ -3668,6 +3934,9 @@ class PythonWrapperCodegen(CodeGen):
         self.writeline(line)
 
     def generate_scatter_fallback(self, node: ir.ScatterFallback):
+        node.codegen_comment(
+            self, self.scatter_fallback_kernel_name(node.get_kernel_name())
+        )
         self.writeline(ScatterFallbackLine(self, node))
 
     def scatter_fallback_kernel_name(self, kernel_name: str) -> str:
@@ -3734,6 +4003,7 @@ class PythonWrapperCodegen(CodeGen):
             else:
                 indices.append(None)
 
+        node.codegen_comment(self)
         self.writeline(IndexPutFallbackLine(self, node, indices))
 
     def _generate_index_put_fallback(self, kernel, x, indices, values, accumulate):
@@ -3750,7 +4020,15 @@ class PythonWrapperCodegen(CodeGen):
         raw_args: Sequence[Any],
         outputs: Sequence[ir.Buffer],
     ) -> None:
-        self.writeline(f"{buf_name} = {python_kernel_name}({', '.join(get_args())})")
+        borrow = (
+            "with GRAPH_POOL_BORROW: "
+            if self.borrow_graph_pool_device() is not None
+            and self.borrows(V.graph.get_buffer(buf_name))
+            else ""
+        )
+        self.writeline(
+            f"{borrow}{buf_name} = {python_kernel_name}({', '.join(get_args())})"
+        )
 
     def generate(self, is_inference):
         with dynamo_timed("PythonWrapperCodegen.generate"):
@@ -3761,6 +4039,27 @@ class PythonWrapperCodegen(CodeGen):
             return 2
         else:
             return 1
+
+    @contextlib.contextmanager
+    def capture_lines(
+        self,
+    ) -> Iterator[list[Line]]:
+        """Collect the lines written inside the block instead of emitting them.
+
+        Workspace allocations and frees inside the block write nothing (see
+        _capturing_lines), and any other memory-planning line raises.
+        """
+        captured: list[Line] = []
+        outer_lines, self.lines = self.lines, captured
+        outer_capturing, self._capturing_lines = self._capturing_lines, True
+        try:
+            yield captured
+        finally:
+            self.lines = outer_lines
+            self._capturing_lines = outer_capturing
+        for line in captured:
+            if isinstance(line, (MemoryPlanningLine, FreeLine)):
+                raise AssertionError(f"cannot capture a memory-planning line: {line}")
 
     @contextlib.contextmanager
     def set_writeline(
@@ -3804,6 +4103,7 @@ class PythonWrapperCodegen(CodeGen):
             stack.enter_context(self.wrapper_call.indent())
             if config.profiler_mark_wrapper_call:
                 self.generate_profiler_mark_wrapper_call(stack)
+            self.generate_wrapper_call_locals()
             if config.profile_bandwidth:
                 self.generate_start_graph()
 
@@ -4639,7 +4939,7 @@ class PythonWrapperCodegen(CodeGen):
                     )
                     add_expr_input(
                         name,
-                        f"torch.cuda.default_generators[{gen_idx}].graphsafe_get_state()",
+                        f"torch.{value.device.type}.default_generators[{gen_idx}].graphsafe_get_state()",
                     )
                 elif isinstance(value, ir.OpaqueObjectState):
                     output.writeline(f"{name} = None")
@@ -4793,6 +5093,7 @@ class PythonWrapperCodegen(CodeGen):
         metadata: str | None = None,
         pin_config: bool = False,
         optional: bool = False,
+        compile_on_first_launch: bool = False,
     ) -> None:
         """Bind ``kernel_name`` to a launchable Triton kernel at module scope.
 
@@ -4802,12 +5103,18 @@ class PythonWrapperCodegen(CodeGen):
         own launches the kernel with the config compile-time autotuning chose
         (KERNEL_CONFIGS). An ``optional`` kernel keeps the string form, so AsyncCompile
         returns its compile failure for MultiKernelCall to drop instead of raising it.
+        A ``compile_on_first_launch`` kernel is not compiled when the module loads, but
+        by its first launch (Kernel.compile_on_first_launch).
         """
         if optional or not self.defines_triton_kernels_as_code():
             self.define_kernel(
                 kernel_name,
                 self.async_compile_triton_body(
-                    subs_name, src_code, device_type, optional=optional
+                    subs_name,
+                    src_code,
+                    device_type,
+                    optional=optional,
+                    compile_on_first_launch=compile_on_first_launch,
                 ),
                 metadata,
             )
@@ -4820,10 +5127,21 @@ class PythonWrapperCodegen(CodeGen):
         # from this source rather than compiling itself in process, so the worker pool
         # can start on it now, as it does for a string kernel. It gets the source the
         # string form would have compiled, so both forms share every compile cache.
-        self.kernel_sources[kernel_name] = (subs_name, src_code)
+        # The int64 version of a dual kernel (compile_on_first_launch) is not sent to
+        # the compile pool: when the module loads, AsyncCompile builds it uncompiled
+        # from its kernel_sources entry, as in the string form, and its first launch
+        # compiles it.
+        self.kernel_sources[kernel_name] = (
+            subs_name,
+            src_code,
+            compile_on_first_launch,
+        )
         kernel_key = get_hash(src_code.strip())
         kernel_file = f"{kernel_key}.py"
-        if async_compile.AsyncCompile.use_process_pool():
+        if (
+            not compile_on_first_launch
+            and async_compile.AsyncCompile.use_process_pool()
+        ):
             async_compile.AsyncCompile().triton(subs_name, src_code)
         autotune_body = (
             self.async_compile_triton_body(
@@ -4894,11 +5212,24 @@ class PythonWrapperCodegen(CodeGen):
         src_code: str,
         device_type: str,
         optional: bool = False,
+        compile_on_first_launch: bool = False,
     ) -> str:
+        """The string-form definition of a Triton kernel, as text for the output
+        module:
+
+            async_compile.triton('<subs_name>', '''
+            <src_code>
+            ''', device_str='<device_type>')
+
+        with `, optional=True` or `, compile_on_first_launch=True` added to the call
+        when one is set (AsyncCompile.triton rejects both). Running that line in the
+        module returns the kernel's CachingAutotuner (AsyncCompile.triton)."""
         compile_wrapper = IndentedBuffer()
         compile_wrapper.writeline(f"async_compile.triton({subs_name!r}, '''")
         compile_wrapper.splice(src_code, strip=True)
         optional_arg = ", optional=True" if optional else ""
+        if compile_on_first_launch:
+            optional_arg += ", compile_on_first_launch=True"
         compile_wrapper.writeline(f"''', device_str='{device_type}'{optional_arg})")
         return compile_wrapper.getvalue()
 
@@ -5330,6 +5661,8 @@ class PythonWrapperCodegen(CodeGen):
         self.writeline(f"{arg.inner} = {pexpr(arg.inner_expr)}")
 
     def generate_workspace_allocation(self, ws: WorkspaceArg):
+        if self._capturing_lines:
+            return
         name = ws.get_name()
         line = AllocateLine(self, ws)
         if ws.zero_mode == WorkspaceZeroMode.UNINITIALIZED:
@@ -5377,6 +5710,8 @@ class PythonWrapperCodegen(CodeGen):
                 )
 
     def generate_workspace_deallocation(self, ws: WorkspaceArg):
+        if self._capturing_lines:
+            return
         if ws.zero_mode != WorkspaceZeroMode.ZERO_PER_GRAPH:
             self.writeline(FreeIfNotReusedLine(self, ws))
 
@@ -5395,6 +5730,9 @@ class PythonWrapperCodegen(CodeGen):
             f"with record_function('graph_{V.graph.graph_id}_inductor_wrapper_call'):"
         )
         stack.enter_context(self.wrapper_call.indent())
+
+    def generate_wrapper_call_locals(self) -> None:
+        """Declare locals after the wrapper call's profiler record, so they are destroyed first."""
 
     def generate_start_graph(self):
         self.wrapper_call.writeline("start_graph()")
@@ -5793,28 +6131,36 @@ class PythonWrapperCodegen(CodeGen):
 
         device = device or V.graph.get_current_device_or_throw()
         current_stream_idx = V.graph.scheduler.current_stream_idx
-        self.writeline(
-            KernelCallLine(
-                self,
-                kernel_name=kernel_name,
-                call_args=call_args,
-                # pyrefly: ignore [bad-argument-type]
-                raw_keys=raw_keys,
-                # pyrefly: ignore [bad-argument-type]
-                raw_args=raw_args,
-                # pyrefly: ignore [bad-argument-type]
-                arg_types=arg_types,
-                triton=triton,
-                # pyrefly: ignore [bad-argument-type]
-                triton_meta=triton_meta,
-                inductor_meta=inductor_meta,
-                device=device,
-                graph_name=V.graph.name,
-                # pyrefly: ignore [bad-argument-type]
-                original_fxnode_name=original_fxnode_name,
-                current_stream_idx=current_stream_idx,
-            )
+        kernel_line = KernelCallLine(
+            self,
+            kernel_name=kernel_name,
+            call_args=call_args,
+            # pyrefly: ignore [bad-argument-type]
+            raw_keys=raw_keys,
+            # pyrefly: ignore [bad-argument-type]
+            raw_args=raw_args,
+            # pyrefly: ignore [bad-argument-type]
+            arg_types=arg_types,
+            triton=triton,
+            # pyrefly: ignore [bad-argument-type]
+            triton_meta=triton_meta,
+            inductor_meta=inductor_meta,
+            device=device,
+            graph_name=V.graph.name,
+            # pyrefly: ignore [bad-argument-type]
+            original_fxnode_name=original_fxnode_name,
+            current_stream_idx=current_stream_idx,
         )
+        module_fqn = V.graph._current_kernel_module_fqn
+        if (
+            module_fqn
+            and config.triton.cudagraph_kernel_annotations
+            and not V.graph.cpp_wrapper
+            and not V.graph.fx_wrapper
+        ):
+            self.writeline(AnnotatedKernelCallLine(kernel_line, module_fqn))
+        else:
+            self.writeline(kernel_line)
 
     def _generate_kernel_call_helper(
         self,
@@ -6204,7 +6550,14 @@ class PythonWrapperCodegen(CodeGen):
         stride = tuple(buffer.get_stride())
         is_pinned = buffer.get_is_pinned()
         return self.make_allocation(
-            buffer.get_name(), device, dtype, shape, stride, allocation_shape, is_pinned
+            buffer.get_name(),
+            device,
+            dtype,
+            shape,
+            stride,
+            allocation_shape,
+            is_pinned,
+            borrow=self.borrows(buffer),
         )
 
     @cache_on_self
@@ -6216,7 +6569,15 @@ class PythonWrapperCodegen(CodeGen):
             self.imports.splice(import_str, strip=True)
 
     def make_allocation(
-        self, name, device, dtype, shape, stride, allocation_shape=None, is_pinned=False
+        self,
+        name,
+        device,
+        dtype,
+        shape,
+        stride,
+        allocation_shape=None,
+        is_pinned=False,
+        borrow=False,
     ):
         if allocation_shape is None:
             allocation_shape = shape
@@ -6226,42 +6587,29 @@ class PythonWrapperCodegen(CodeGen):
             allocation_shape
         )
         codegen_stride_tuple = self.codegen_python_shape_tuple(stride)
+        sizes = f"{codegen_allocation_shape_tuple}, {codegen_stride_tuple}"
+        # The fast paths allocate plain TensorImpls, which reinterpret_tensor can view
+        fast = False
         if torch._inductor.config.test_configs.track_memory_lifecycle:
-            out = (
-                f"{name} = tracked_empty_strided("
-                f"{codegen_allocation_shape_tuple}, "
-                f"{codegen_stride_tuple}, "
-                f"dtype={dtype}, "
-                f"device='{device.type}', "
-                f"name='{name}')"
-            )
+            alloc = f"tracked_empty_strided({sizes}, dtype={dtype}, device='{device.type}', name='{name}')"
         elif device.type == "cpu" and is_pinned:
-            out = (
-                f"{name} = empty_strided_cpu_pinned("
-                f"{codegen_allocation_shape_tuple}, "
-                f"{codegen_stride_tuple}, "
-                f"{dtype})"
-            )
-        elif device.type in ("cpu", "cuda", "xpu", "mtia"):
+            alloc, fast = f"empty_strided_cpu_pinned({sizes}, {dtype})", True
+        elif device.type in ("cpu", "cuda", "xpu", "mtia", "mps"):
             # optimized path for faster allocations, saving ~2us versus the stuff below
-            out = (
-                f"{name} = empty_strided_{device.type}("
-                f"{codegen_allocation_shape_tuple}, "
-                f"{codegen_stride_tuple}, "
-                f"{dtype})"
-            )
+            # (borrow_empty_strided_cuda: see borrow_graph_pool_device)
+            prefix = "borrow_" if borrow and device.type == "cuda" else ""
+            alloc, fast = f"{prefix}empty_strided_{device.type}({sizes}, {dtype})", True
         # all other devices:
         else:
-            out = (
-                f"{name} = empty_strided("
-                f"{codegen_allocation_shape_tuple}, "
-                f"{codegen_stride_tuple}, "
-                f"device='{device.type}', dtype={dtype})"
-            )
-        if codegen_shape_tuple != codegen_allocation_shape_tuple:
-            # need an extra as_strided call
-            out = out + f".as_strided({codegen_shape_tuple}, {codegen_stride_tuple})"
-        return out
+            alloc = f"empty_strided({sizes}, device='{device.type}', dtype={dtype})"
+        if codegen_shape_tuple == codegen_allocation_shape_tuple:
+            return f"{name} = {alloc}"
+        view = f"{codegen_shape_tuple}, {codegen_stride_tuple}"
+        if fast:
+            # A fresh tensor has offset 0, so this matches as_strided at far lower cost
+            return f"{name} = reinterpret_tensor({alloc}, {view})"
+        # as_strided preserves backend-specific TensorImpl subclasses
+        return f"{name} = {alloc}.as_strided({view})"
 
     def make_comment(self, line):
         self.writeline(CommentLine(line))
@@ -6291,12 +6639,13 @@ class PythonWrapperCodegen(CodeGen):
             self.make_comment(
                 f"{self.comment} [Provenance debug handles] {kernel_name}:{debug_handle}"
             )
-            if config.trace.provenance_profiler_markers and not V.graph.cpp_wrapper:
-                self.writeline(
-                    ProfilerMarkerLine(
-                        f"inductor_provenance:{kernel_name}:{debug_handle}"
-                    )
+            if config.trace.provenance_profiler_markers:
+                self.write_provenance_profiler_marker(
+                    f"inductor_provenance:{kernel_name}:{debug_handle}"
                 )
+
+    def write_provenance_profiler_marker(self, marker: str) -> None:
+        self.writeline(ProfilerMarkerLine(marker))
 
     def make_buffer_reuse(self, old: BufferLike, new: BufferLike, delete_old: bool):
         if old.get_dtype() != new.get_dtype():
@@ -6426,6 +6775,44 @@ class PythonWrapperCodegen(CodeGen):
     def can_reuse(self, input_buffer, output_buffer=None):
         return self.can_free(input_buffer) and (
             input_buffer.get_name() not in V.graph.never_reuse_but_free_buffers
+        )
+
+    def borrow_graph_pool_device(self) -> int | None:
+        """The device whose cudagraph pool the graph borrows, if any.
+        See config.triton.borrow_cudagraph_pool."""
+        return self._borrow_device
+
+    def borrow_opt_out(self, reason: str) -> None:
+        """Codegen that emits allocations outside the escape analysis calls
+        this; the graph then runs without borrowing."""
+        root = self.get_root_graph()
+        if root._borrow_device is not None and root._borrow_opt_out is None:
+            log.info("borrow_cudagraph_pool: not borrowing, graph uses %s", reason)
+            root._borrow_opt_out = reason
+
+    @cache_on_self
+    def _borrow_escaping_buffers(self) -> OrderedSet[str]:
+        # Computed during codegen, once V.graph.scheduler is final.
+        return borrow_escaping_buffers(V.graph)
+
+    def borrow_escapes(self, name: str) -> bool:
+        """Whether a graph output can alias buffer `name`, so it must not be borrowed."""
+        return (
+            self.borrow_graph_pool_device() is not None
+            and name in self._borrow_escaping_buffers()
+        )
+
+    def borrows(self, buffer: BufferLike | ir.IRNode) -> bool:
+        """Whether `buffer`, allocated by the graph, borrows: an intermediate that
+        no output can alias, written by an op that mutates no such buffer."""
+        return (
+            self.borrow_graph_pool_device() is not None
+            and not isinstance(buffer, ir.InputBuffer)
+            and not self.borrow_escapes(buffer.get_name())
+            and not (
+                isinstance(buffer, ir.IRNode)
+                and any(self.borrow_escapes(m) for m in _mutated_names(buffer))
+            )
         )
 
     def did_reuse(self, buffer, reused_buffer):
@@ -6770,6 +7157,8 @@ class PythonWrapperCodegen(CodeGen):
 
     def codegen_while_loop(self, while_loop, stack_output):
         """while_loop is codegened as a host side while_loop"""
+        # Its output clones and stacks bypass the escape analysis.
+        self.borrow_opt_out("while_loop")
 
         def codegen_subgraph(subgraph, outer_inputs, outer_outputs):
             """Helper method to deduplicate subgraph codegen logic"""
@@ -7119,6 +7508,11 @@ class SubgraphPythonWrapperCodegen(PythonWrapperCodegen):
         else:
             outputs = V.graph.graph_outputs
         return outputs
+
+    def borrow_graph_pool_device(self) -> int | None:
+        # Subgraphs and graph partitions run inside the root's `call`, so inside
+        # its borrow scope.
+        return self.get_root_graph().borrow_graph_pool_device()
 
     def codegen_allocation(self, buffer: ir.Buffer):
         name = buffer.get_name()

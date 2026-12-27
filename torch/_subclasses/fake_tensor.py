@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import abc
 import atexit
 import contextlib
 import dataclasses
@@ -36,12 +37,16 @@ from torch._C._functorch import is_functorch_wrapped_tensor, is_legacy_batchedte
 from torch._custom_class_base import CustomClassBase
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._logging import dtrace_structured
-from torch._prims_common import make_contiguous_strides_for, suggest_memory_format
+from torch._prims_common import (
+    are_strides_like_channels_last_or_false,
+    make_contiguous_strides_for,
+)
 from torch._subclasses.meta_utils import (
     assert_eq,
     assert_metadata_eq,
     is_sparse_any,
     is_sparse_compressed,
+    is_sparse_compressed_layout,
     MetaConverter,
 )
 from torch._utils import _is_privateuse1_backend_available, render_call
@@ -133,6 +138,14 @@ _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS = frozenset(
 )
 
 
+# What SymNumberMemoDescriptor stores for all memos of a tensor when they are None.
+_EMPTY_MEMO_STATE = {
+    f"_{memo}_memo{suffix}": None
+    for memo in ("nonzero", "item", "unique", "unique_consecutive", "nested_int")
+    for suffix in ("", "_vc", "_epoch")
+}
+
+
 # Check if device type supports device index
 @functools.cache
 def _is_indexed_device_type(device_type: str) -> bool:
@@ -181,6 +194,9 @@ class IncrementRecursionCount:
 @dataclass
 class UnsupportedFakeTensorException(RuntimeError):
     reason: str
+    quantized_input: bool = dataclasses.field(
+        default=False, kw_only=True, repr=False, compare=False
+    )
 
 
 class FakeTensorDeviceMismatchError(RuntimeError):
@@ -321,11 +337,23 @@ def get_plain_tensors(
     return out
 
 
+def is_python_fake_tensor(x: object) -> TypeGuard[FakeTensor]:
+    # Matches only Python FakeTensor instances, never C++ fakes.
+    return type.__instancecheck__(FakeTensor, x)
+
+
+def is_python_fake_tensor_mode(m: object) -> TypeGuard[FakeTensorMode]:
+    # Matches only Python FakeTensorMode instances, never CppFakeTensorMode.
+    return type.__instancecheck__(FakeTensorMode, m)
+
+
 def is_fake_tensor(x: object) -> TypeGuard[Tensor]:
     # True if x is itself a fake tensor: a Python FakeTensor, or a C++ fake.
-    if isinstance(x, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if type.__instancecheck__(FakeTensor, x):
         return True
-    return isinstance(x, Tensor) and torch._C._is_fake_tensor(x)
+    # type(x), not isinstance: a mock or weakref proxy spoofs __class__, and the
+    # C++ check would read it as a Tensor
+    return issubclass(type(x), Tensor) and torch._C._is_fake_tensor(cast(Tensor, x))
 
 
 def is_fake(x: object) -> TypeGuard[Tensor]:
@@ -366,22 +394,25 @@ def is_fake(x: object) -> TypeGuard[Tensor]:
 # Note [Fake mode lookups and CppFakeTensorMode]
 # maybe_get_fake_mode returns a CppFakeTensorMode for a C++ fake or a wrapper of
 # one, active_fake_mode while a C++ mode is installed, and detect_fake_mode in
-# either case. CppFakeTensorMode is not a FakeTensorMode subclass.
-def maybe_get_fake_mode(t: object) -> FakeTensorMode | CppFakeTensorMode | None:
+# either case. CppFakeTensorMode is not a FakeTensorMode subclass, but it is
+# registered as a virtual one, so maybe_get_fake_mode is typed as returning a
+# FakeTensorMode. Check isinstance(mode, CppFakeTensorMode) before using
+# state only the Python mode has.
+def maybe_get_fake_mode(t: object) -> FakeTensorMode | None:
     """The fake mode of t, a Python FakeTensorMode or, for a C++ fake or a
     wrapper of one, a CppFakeTensorMode (see Note [Fake mode lookups and
     CppFakeTensorMode])."""
     from torch._subclasses.functional_tensor import FunctionalTensor
 
-    if isinstance(t, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if is_python_fake_tensor(t):
         return t.fake_mode
-    if isinstance(t, Tensor):
-        cpp_mode = torch._C._maybe_get_fake_mode(t)
+    if issubclass(type(t), Tensor):
+        cpp_mode = torch._C._maybe_get_fake_mode(cast(Tensor, t))
         if cpp_mode is not None:
-            return cpp_mode
+            return cast(FakeTensorMode, cpp_mode)
     if is_traceable_wrapper_subclass(t):
         inner_tensor_names, _ = t.__tensor_flatten__()
-        mode: FakeTensorMode | CppFakeTensorMode | None = None
+        mode: FakeTensorMode | None = None
         for t_name in inner_tensor_names:
             match getattr(t, t_name):
                 case Tensor() as v:
@@ -409,19 +440,28 @@ def maybe_get_fake_mode(t: object) -> FakeTensorMode | CppFakeTensorMode | None:
     return None
 
 
+def get_fake_mode(t: object) -> FakeTensorMode:
+    """maybe_get_fake_mode for a value that must be fake. Raises AttributeError
+    otherwise, as reading FakeTensor.fake_mode on a non-fake did."""
+    mode = maybe_get_fake_mode(t)
+    if mode is None:
+        raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+    return mode
+
+
 def maybe_get_real_tensor(x: object) -> Tensor | None:
-    if isinstance(x, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if is_python_fake_tensor(x):
         return x.real_tensor
-    elif isinstance(x, Tensor) and torch._C._is_fake_tensor(x):
+    elif is_fake_tensor(x):
         return torch._C._get_real_tensor(x)
     return None
 
 
 def maybe_set_real_tensor(x: object, real: Tensor | None) -> None:
     # Store the shadow real tensor on a Python FakeTensor or a C++ fake.
-    if isinstance(x, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if is_python_fake_tensor(x):
         x.real_tensor = real
-    elif isinstance(x, Tensor) and torch._C._is_fake_tensor(x):
+    elif is_fake_tensor(x):
         if real is None:
             torch._C._clear_fake_real_tensor(x)
         else:
@@ -429,17 +469,17 @@ def maybe_set_real_tensor(x: object, real: Tensor | None) -> None:
 
 
 def maybe_get_item_memo(x: object) -> _ItemMemo | None:
-    if isinstance(x, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if is_python_fake_tensor(x):
         return x.item_memo
-    if isinstance(x, Tensor) and torch._C._is_fake_tensor(x):
+    if is_fake_tensor(x):
         return torch._C._get_fake_item_memo(x)
     return None
 
 
 def maybe_set_item_memo(x: object, memo: _ItemMemo) -> None:
-    if isinstance(x, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if is_python_fake_tensor(x):
         x.item_memo = memo
-    elif isinstance(x, Tensor) and torch._C._is_fake_tensor(x):
+    elif is_fake_tensor(x):
         # Like SymNumberMemoDescriptor, a backed SymFloat survives an epoch
         # change. The descriptor checks the hint on every read, but a SymNode's
         # hint is computed when it is created, and guarding_hint_or_throw never
@@ -468,26 +508,26 @@ def _check_sym_memo_name(name: str) -> None:
 
 
 def maybe_get_sym_memo(x: object, name: str) -> SymInt | int | None:
-    if isinstance(x, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if is_python_fake_tensor(x):
         return getattr(x, name)
-    if not (isinstance(x, Tensor) and torch._C._is_fake_tensor(x)):
+    if not is_fake_tensor(x):
         return None
     _check_sym_memo_name(name)
     return torch._C._get_fake_sym_memo(x, name)
 
 
 def maybe_set_sym_memo(x: object, name: str, value: SymInt | int) -> None:
-    if isinstance(x, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if is_python_fake_tensor(x):
         setattr(x, name, value)
-    elif isinstance(x, Tensor) and torch._C._is_fake_tensor(x):
+    elif is_fake_tensor(x):
         _check_sym_memo_name(name)
         torch._C._set_fake_sym_memo(x, name, value)
 
 
 def maybe_get_fake_device(x: object) -> torch.device | None:
-    if isinstance(x, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if is_python_fake_tensor(x):
         return x.fake_device
-    if isinstance(x, Tensor) and torch._C._is_fake_tensor(x):
+    if is_fake_tensor(x):
         try:
             return torch._C._fake_device(x)
         except RuntimeError:
@@ -497,24 +537,32 @@ def maybe_get_fake_device(x: object) -> torch.device | None:
 
 def maybe_set_fake_device(x: object, device: torch.device) -> None:
     # Set the fake device on a Python FakeTensor or a C++ fake tensor.
-    if isinstance(x, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if is_python_fake_tensor(x):
         x.fake_device = device
-    elif isinstance(x, Tensor) and torch._C._is_fake_tensor(x):
+    elif is_fake_tensor(x):
         torch._C._set_fake_device(x, device)
+
+
+def set_fake_device(x: object, device: torch.device) -> None:
+    """maybe_set_fake_device for a value that must be fake. Raises AttributeError
+    otherwise, where maybe_set_fake_device does nothing."""
+    if not is_fake_tensor(x):
+        raise AttributeError(f"{type(x).__name__} is not a fake tensor")
+    maybe_set_fake_device(x, device)
 
 
 def maybe_get_fake_constant(x: object) -> Tensor | None:
     # The constant a fake tensor was created from, for Python or C++ fakes.
-    if isinstance(x, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if is_python_fake_tensor(x):
         return x.constant
-    if isinstance(x, Tensor) and torch._C._is_fake_tensor(x):
+    if is_fake_tensor(x):
         return torch._C._get_fake_constant(x)
     return None
 
 
-def maybe_set_fake_constant(x: Any, constant: Tensor) -> None:
-    fake_mode = maybe_get_fake_mode(x)
-    if isinstance(fake_mode, FakeTensorMode) or (
+def set_fake_constant(x: Any, constant: Tensor) -> None:
+    fake_mode = get_fake_mode(x)
+    if is_python_fake_tensor_mode(fake_mode) or (
         isinstance(fake_mode, CppFakeTensorMode) and not is_fake_tensor(x)
     ):
         # Wrapper subclasses carry the constant on the outer object.
@@ -529,32 +577,32 @@ def maybe_set_fake_constant(x: Any, constant: Tensor) -> None:
 
 
 def maybe_clear_fake_constant(x: object) -> None:
-    if isinstance(x, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if is_python_fake_tensor(x):
         x.constant = None
-    elif isinstance(x, Tensor) and torch._C._is_fake_tensor(x):
+    elif is_fake_tensor(x):
         torch._C._set_fake_constant(x, None)
 
 
 def maybe_set_fake_dispatch_keys(x: object, keys: torch.DispatchKeySet | None) -> None:
-    if isinstance(x, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if is_python_fake_tensor(x):
         x.dispatch_keys = keys
-    elif isinstance(x, Tensor) and torch._C._is_fake_tensor(x):
+    elif is_fake_tensor(x):
         torch._C._set_fake_dispatch_keys(x, keys)
 
 
 def maybe_get_fake_dispatch_keys(x: object) -> torch.DispatchKeySet | None:
     # The real tensor's dispatch keys recorded on a Python or C++ fake.
-    if isinstance(x, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if is_python_fake_tensor(x):
         return x.dispatch_keys
-    if isinstance(x, Tensor) and torch._C._is_fake_tensor(x):
+    if is_fake_tensor(x):
         return torch._C._get_fake_dispatch_keys(x)
     return None
 
 
 def maybe_get_fake_pytype(x: object) -> type[Tensor] | None:
-    if isinstance(x, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if is_python_fake_tensor(x):
         return x.pytype
-    if isinstance(x, Tensor) and torch._C._is_fake_tensor(x):
+    if is_fake_tensor(x):
         return getattr(x, "_fake_pytype", None)
     return None
 
@@ -994,11 +1042,12 @@ def _enter_fake_mode(
         prev_only_lift_cpu_tensors = torch._C._only_lift_cpu_tensors()
         torch._C._set_only_lift_cpu_tensors(True)
 
-        # In the case of a CUDA/XPU build with no device available, we
+        # In the case of an accelerator build with no device available, we
         # patch the device guard to use FakeGuardImpl. This enables us to
         # trace over device kernels under FakeTensorMode.
-        torch._C._ensureCUDADeviceGuardSet()
-        torch._C._ensureXPUDeviceGuardSet()
+        acc = torch.accelerator.current_accelerator()
+        if acc is not None:
+            torch._C._ensureDeviceGuardSet(acc.type)
 
     if mode is not maybe_prev_fake_mode:
         install()
@@ -1159,7 +1208,9 @@ class CppFakeTensorMode(torch._C._CppFakeTensorMode):
         return out
 
     def is_our_fake(self, t: object) -> TypeGuard[Tensor]:
-        return isinstance(t, Tensor) and torch._C._maybe_get_fake_mode(t) is self
+        if not issubclass(type(t), Tensor):
+            return False
+        return torch._C._maybe_get_fake_mode(cast(Tensor, t)) is self
 
     def __enter__(self) -> Self:
         if type(self) is not CppFakeTensorMode:
@@ -1268,12 +1319,7 @@ class FakeTensorConverter:
         # when you have a constant, aliased tensor:
         # const_tensor.add_(torch.rand([1]))
         # all aliases of it must become no longer const
-        if (
-            not isinstance(  # noqa: ISINSTANCE_FAKE_TENSOR
-                fake_tensor, FakeTensor
-            )
-            or fake_tensor.constant is None
-        ):
+        if not is_python_fake_tensor(fake_tensor) or fake_tensor.constant is None:
             raise AssertionError("fake_tensor must be a FakeTensor with a constant")
         weak_st = StorageWeakRef(fake_tensor.constant._typed_storage())
 
@@ -1285,7 +1331,7 @@ class FakeTensorConverter:
         self.constant_storage_mapping[weak_st].append(weakref.ref(fake_tensor))
 
     def invalidate_constant_aliases(self, tensor: Tensor) -> None:
-        if isinstance(tensor, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+        if is_python_fake_tensor(tensor):
             raise AssertionError("Expected a real tensor, not a FakeTensor")
 
         weak_st = StorageWeakRef(tensor._typed_storage())
@@ -1410,7 +1456,9 @@ class FakeTensorConverter:
             return maybe_memo
         # not yet supported in metatensors
         if t.is_quantized:
-            raise UnsupportedFakeTensorException("quantized nyi in meta tensors")
+            raise UnsupportedFakeTensorException(
+                "quantized nyi in meta tensors", quantized_input=True
+            )
         if type(t) is torch.nn.Parameter:
             if make_constant:
                 raise AssertionError("make_constant must be False for nn.Parameter")
@@ -1945,7 +1993,19 @@ class SymNumberMemoDescriptor:
             setattr(obj, self._memo_epoch(obj), obj.fake_mode.epoch)
 
 
-class FakeTensor(Tensor):
+class _FakeTensorMeta(torch._C._TensorMeta):
+    # Compat for code written against Python FakeTensor: a C++ fake is a plain
+    # Tensor, so an isinstance check against FakeTensor also checks for one.
+    # C++ fakes have no fake_mode/constant/... attributes; read them with the
+    # get_fake_mode / maybe_get_fake_* helpers and write them with
+    # set_fake_constant / set_fake_device.
+    def __instancecheck__(cls, obj: object) -> bool:
+        if type.__instancecheck__(cls, obj):
+            return True
+        return cls is FakeTensor and is_fake_tensor(obj)
+
+
+class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
     """
     Meta tensors give you the ability to run PyTorch code without having to
     actually do computation through tensors allocated on a `meta` device.
@@ -2066,15 +2126,16 @@ class FakeTensor(Tensor):
         _is_param: bool = False,
         **state: Unpack[_FakeTensorConstructorIgnoredState],
     ) -> Self:
-        state_dict = cast(dict[str, object], state)
-        for attr_name in _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS:
-            state_dict.pop(attr_name, None)
-        if state_dict:
-            unexpected = next(iter(state_dict))
-            raise TypeError(
-                "FakeTensor.__new__() got an unexpected keyword argument "
-                f"{unexpected!r}"
-            )
+        if state:
+            state_dict = cast(dict[str, object], state)
+            for attr_name in _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS:
+                state_dict.pop(attr_name, None)
+            if state_dict:
+                unexpected = next(iter(state_dict))
+                raise TypeError(
+                    "FakeTensor.__new__() got an unexpected keyword argument "
+                    f"{unexpected!r}"
+                )
 
         if isinstance(fake_mode_or_elem, FakeTensorMode):
             if fake_mode is not None and fake_mode is not fake_mode_or_elem:
@@ -2103,29 +2164,51 @@ class FakeTensor(Tensor):
         if elem is None:
             raise TypeError("FakeTensor.__new__() missing required argument: 'elem'")
 
-        specified_devices = [
-            (name, FakeTensor._normalize_fake_device(torch.device(value)))
-            for name, value in (
-                ("device", device),
-                ("fake_device", fake_device),
-                ("_fake_device", _fake_device),
-            )
-            if value is not None
-        ]
-        if specified_devices:
-            first_name, resolved_device = specified_devices[0]
-            for name, candidate_device in specified_devices[1:]:
-                if resolved_device != candidate_device:
-                    raise ValueError(
-                        "FakeTensor.__new__() got conflicting device values: "
-                        f"{first_name}={resolved_device}, {name}={candidate_device}"
-                    )
-            device = resolved_device
+        if (
+            fake_device is None
+            and _fake_device is None
+            and type(device) is torch.device
+        ):
+            # No need to compare the three arguments if only this one is given.
+            device = FakeTensor._normalize_fake_device(device)
         else:
-            raise TypeError(
-                "FakeTensor.__new__() missing required argument: "
-                "'device' (or 'fake_device')"
+            specified_devices = [
+                (name, FakeTensor._normalize_fake_device(torch.device(value)))
+                for name, value in (
+                    ("device", device),
+                    ("fake_device", fake_device),
+                    ("_fake_device", _fake_device),
+                )
+                if value is not None
+            ]
+            if specified_devices:
+                first_name, resolved_device = specified_devices[0]
+                for name, candidate_device in specified_devices[1:]:
+                    if resolved_device != candidate_device:
+                        raise ValueError(
+                            "FakeTensor.__new__() got conflicting device values: "
+                            f"{first_name}={resolved_device}, {name}={candidate_device}"
+                        )
+                device = resolved_device
+            else:
+                raise TypeError(
+                    "FakeTensor.__new__() missing required argument: "
+                    "'device' (or 'fake_device')"
+                )
+
+        if isinstance(fake_mode, CppFakeTensorMode):
+            # Legacy FakeTensor(mode, ...) under a C++ mode: return a C++ fake.
+            # It is not a FakeTensor instance, so __init__ is not run.
+            out = fake_mode._make_fake_tensor(
+                elem, device, pytype=pytype, dispatch_keys=dispatch_keys
             )
+            if requires_grad is not None:
+                out.requires_grad_(requires_grad)
+            if constant is not None:
+                torch._C._set_fake_constant(out, constant)
+            if real_tensor is not None:
+                torch._C._set_real_tensor(out, real_tensor)
+            return out  # pyrefly: ignore [bad-return]
 
         self = Tensor._make_subclass(
             cls,
@@ -2155,19 +2238,16 @@ class FakeTensor(Tensor):
                 raise AssertionError(
                     "device.type must not be 'meta' when allow_meta is False"
                 )
-        self.fake_device = device
+        self._fake_device = device
         self.fake_mode = fake_mode
         self.constant = constant
         self.pytype = pytype
         self.dispatch_keys = dispatch_keys
-        if isinstance(real_tensor, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+        if is_python_fake_tensor(real_tensor):
             raise AssertionError("real_tensor must not be a FakeTensor")
         self.real_tensor = real_tensor
-        self.nonzero_memo = None
-        self.item_memo = None
-        self.unique_memo = None
-        self.unique_consecutive_memo = None
-        self.nested_int_memo = None
+        # The same as setting every memo to None, but much cheaper.
+        self.__dict__.update(_EMPTY_MEMO_STATE)
 
         if _is_param:
             self._is_param = _is_param
@@ -2214,7 +2294,7 @@ class FakeTensor(Tensor):
         # need to handle here to avoid infinite recursion
         # see [in_kernel_invocation]
         if func is torch.ops.prim.device.default:
-            if len(args) != 1 or not isinstance(args[0], FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+            if len(args) != 1 or not is_python_fake_tensor(args[0]):
                 raise AssertionError(
                     "Expected exactly one FakeTensor argument for prim.device.default"
                 )
@@ -2251,7 +2331,7 @@ class FakeTensor(Tensor):
 
         fake_mode = None
         for arg in pytree.arg_tree_leaves(*args, **kwargs):
-            if isinstance(arg, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+            if is_python_fake_tensor(arg):
                 fake_mode = arg.fake_mode
                 break
 
@@ -2498,9 +2578,14 @@ def extract_tensor_metadata(t: Tensor) -> TensorMetadata:
     """
     Extract the TensorMetadata of a tensor.
     """
-    # Read layout/sparseness once (hot-path Python properties on FakeTensor).
+    # This runs for every tensor argument of every cached FakeTensorMode op,
+    # and each property read costs a few hundred ns on a FakeTensor, so read
+    # each one once.
     layout = t.layout
-    _is_sparse_any: bool = is_sparse_any(t)
+    _is_sparse_any = layout is torch.sparse_coo or is_sparse_compressed_layout(layout)
+    is_sparse = t.is_sparse
+    shape = t.shape
+    stride = t.stride() if layout == torch.strided else ()
     # Don't call is_contiguous() on a Tensor which has symbolic sizes or things
     # will go badly (guards will be messed up?). suggest_memory_format walks
     # sizes and strides, which is symbolic arithmetic for such a tensor, so
@@ -2509,20 +2594,25 @@ def extract_tensor_metadata(t: Tensor) -> TensorMetadata:
     if t._has_symbolic_sizes_strides or _is_sparse_any:
         memory_format = None
     else:
-        memory_format = suggest_memory_format(t)
+        # suggest_memory_format(t), from the values already read.
+        memory_format = torch.contiguous_format
+        if layout == torch.strided and are_strides_like_channels_last_or_false(
+            shape, stride
+        ):
+            memory_format = (
+                torch.channels_last if len(shape) == 4 else torch.channels_last_3d
+            )
         if not t.is_contiguous(memory_format=memory_format):
             memory_format = None
 
-    storage_offset = t.storage_offset()
-
     return TensorMetadata(
         t.dtype,
-        t.shape,
-        t.stride() if layout == torch.strided else (),
+        shape,
+        stride,
         t.device,
         layout,
         memory_format,
-        storage_offset,
+        t.storage_offset(),
         # Only set storage_bytes for tensors that have storage (not sparse)
         t.untyped_storage().nbytes() if not _is_sparse_any else None,
         t.requires_grad,
@@ -2530,8 +2620,8 @@ def extract_tensor_metadata(t: Tensor) -> TensorMetadata:
         t.is_conj(),
         t.is_neg(),
         t.is_inference(),
-        t.is_sparse,
-        t.is_coalesced() if t.is_sparse else None,
+        is_sparse,
+        t.is_coalesced() if is_sparse else None,
         t.dense_dim() if _is_sparse_any else None,
         t.sparse_dim() if _is_sparse_any else None,
     )
@@ -2652,7 +2742,7 @@ class DispatchCacheInfo:
 # memory should not significantly increase.
 
 
-class FakeTensorMode(TorchDispatchMode):
+class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
     cache: dict[_DispatchCacheKey, _DispatchCacheEntry] = {}
     cache_hits: int = 0
     cache_misses: int = 0
@@ -2803,12 +2893,7 @@ class FakeTensorMode(TorchDispatchMode):
     # to distinguish between our fake tensor and other fake tensors.  That's
     # what this function does.
     def is_our_fake(self, t: object) -> TypeGuard[FakeTensor]:
-        return (
-            isinstance(  # noqa: ISINSTANCE_FAKE_TENSOR
-                t, FakeTensor
-            )
-            and t.fake_mode is self
-        )
+        return is_python_fake_tensor(t) and t.fake_mode is self
 
     # If we should avoid device init. This changes the behavior of various APIs:
     # - We avoid constant-prop on Tensors with ops that move them to another device
@@ -3034,6 +3119,13 @@ class FakeTensorMode(TorchDispatchMode):
             # so we need to handle things a little different depending on
             # whether we're tracing or not.
             is_tracing,
+            # The fake conv impl picks its output memory format from the conv
+            # backend, which depends on these flags, and torch.export disables
+            # them while tracing. Key every op on them, not just the conv ops:
+            # composite ops (e.g. conv2d under inference mode) and HOPs can
+            # reach conv internally and get cached under their own key.
+            torch._C._get_cudnn_enabled(),
+            torch._C._get_mkldnn_enabled(),
         ]
         if state.known_symbols:
             # If there are symbols then include the epoch - this is really more
@@ -3160,13 +3252,14 @@ class FakeTensorMode(TorchDispatchMode):
             return
 
         for arg in args:
-            if isinstance(arg, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+            if is_python_fake_tensor(arg):
                 if not self.is_our_fake(arg):
                     raise _BypassDispatchCache("not our fake")
                 if arg.constant is not None:
                     raise _BypassDispatchCache("constant attribute")
-                if is_sparse_any(arg):
-                    raise _BypassDispatchCache(f"{arg.layout} tensor")
+                layout = arg.layout
+                if layout is torch.sparse_coo or is_sparse_compressed_layout(layout):
+                    raise _BypassDispatchCache(f"{layout} tensor")
                 if arg.is_mkldnn:
                     raise _BypassDispatchCache("mkldnn tensor")
                 metadata = extract_tensor_metadata(arg)
@@ -3230,7 +3323,7 @@ class FakeTensorMode(TorchDispatchMode):
 
         # Some ops return tuples of Tensors, but it's rare, so avoid
         # the complexity of caching other types.
-        if not isinstance(output, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+        if not is_python_fake_tensor(output):
             raise _BypassDispatchCache("non-FakeTensor output")
 
         # Avoid caching FakeTensors with constants attached since those
@@ -3489,7 +3582,7 @@ class FakeTensorMode(TorchDispatchMode):
         if entry.inplace_idx is not None:
             # This is an in-place op; return the aliased arg.
             inplace_arg = args[entry.inplace_idx]
-            if not isinstance(inplace_arg, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+            if not is_python_fake_tensor(inplace_arg):
                 raise AssertionError("inplace_arg must be a FakeTensor")
             return inplace_arg
 
@@ -3529,7 +3622,7 @@ class FakeTensorMode(TorchDispatchMode):
         view_arg: FakeTensor | None = None
         if view_idx is not None:
             arg = args[view_idx]
-            if not isinstance(arg, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+            if not is_python_fake_tensor(arg):
                 raise AssertionError("view_arg must be a FakeTensor")
             view_arg = arg
 
@@ -3677,13 +3770,15 @@ class FakeTensorMode(TorchDispatchMode):
         kwargs: Mapping[str, object] = immutable_dict(),
     ) -> object:
         kwargs = kwargs or {}
-        with no_dispatch():
-            log.debug("%s %s %s", func, args, kwargs)
+        debug_logging = log.isEnabledFor(logging.DEBUG)
+        if debug_logging:
+            with no_dispatch():
+                log.debug("%s %s %s", func, args, kwargs)
 
         if func in _DISPATCH_META_HANDLERS:
             return _DISPATCH_META_HANDLERS[func](args)
 
-        if log.getEffectiveLevel() <= logging.DEBUG:
+        if debug_logging:
             log.debug(
                 "%sFakeTensorMode.__torch_dispatch__: %s", " " * RECURSION_COUNT, func
             )
@@ -3937,7 +4032,7 @@ class FakeTensorMode(TorchDispatchMode):
         flat_arg_fake_tensors: Sequence[Tensor],
         has_symbolic_sizes: bool,
     ) -> Any:
-        python_mode = self if isinstance(self, FakeTensorMode) else None
+        python_mode = self if is_python_fake_tensor_mode(self) else None
         real = (
             run_real_op(self, func, args, kwargs)
             if self.propagate_real_tensors
@@ -4180,7 +4275,7 @@ class FakeTensorMode(TorchDispatchMode):
         if (
             (func is aten.alias.default or func is aten.detach.default)
             and len(flat_args) == 1
-            and isinstance(flat_args[0], FakeTensor)  # noqa: ISINSTANCE_FAKE_TENSOR
+            and is_python_fake_tensor(flat_args[0])
         ):
             input_dispatch_keys = flat_args[0].dispatch_keys
             preserve_dispatch_keys = input_dispatch_keys is not None
@@ -4217,7 +4312,7 @@ class FakeTensorMode(TorchDispatchMode):
                     out = converter.from_meta_and_device(
                         self, e, device or common_device
                     )
-                if preserve_dispatch_keys and isinstance(out, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+                if preserve_dispatch_keys and is_python_fake_tensor(out):
                     out.dispatch_keys = input_dispatch_keys
                 return out
             else:
@@ -4312,7 +4407,7 @@ class FakeTensorMode(TorchDispatchMode):
         trace: bool = True,
     ) -> FakeTensor:
         if (
-            isinstance(tensor, FakeTensor)  # noqa: ISINSTANCE_FAKE_TENSOR
+            is_python_fake_tensor(tensor)
             and tensor.fake_mode is self
             and static_shapes is None
             and source is None
@@ -4338,6 +4433,11 @@ class FakeTensorMode(TorchDispatchMode):
         dispatch_keys: torch.DispatchKeySet | None = None,
     ) -> FakeTensor:
         return FakeTensor(self, t, device, pytype=pytype, dispatch_keys=dispatch_keys)
+
+
+# FakeTensorMode(...) returns a CppFakeTensorMode when the C++ flag is on, so
+# isinstance(mode, FakeTensorMode) should hold for it too.
+FakeTensorMode.register(CppFakeTensorMode)
 
 
 _StoragePointer = object
@@ -4535,7 +4635,7 @@ def _device_handler(args: Sequence[object]) -> torch.device:
     # to return NotImplemented here, in which case the FakeTensor
     # handler on args[0] would handle it, but we're being nice and
     # short-circuiting quickly.
-    if len(args) != 1 or not isinstance(args[0], FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if len(args) != 1 or not is_python_fake_tensor(args[0]):
         raise AssertionError(
             "Expected exactly one FakeTensor argument for _device_handler"
         )
@@ -4560,7 +4660,7 @@ def _check_for_subclass(flat_args: Sequence[object]) -> bool:
 
 
 def _check_for_subclass_arg(x: object) -> bool:
-    if isinstance(x, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if is_python_fake_tensor(x):
         return False
     if not isinstance(x, Tensor):
         return False

@@ -655,28 +655,29 @@ class BatchLinearLHSFusion(BatchFusion):
                     pending.append(src)
         return False
 
+    @staticmethod
+    def _user_visible_outputs(graph: torch.fx.Graph) -> OrderedSet[torch.fx.Node]:
+        output_node = graph.output_node()
+        args = output_node.args[0]
+        if not isinstance(args, (tuple, list)):
+            args = (args,)
+        visible_idxs = output_node.meta.get("user_visible_output_idxs")
+        if visible_idxs is None:
+            return OrderedSet(arg for arg in args if isinstance(arg, torch.fx.Node))
+        return OrderedSet(
+            args[i]
+            for i in visible_idxs
+            if i < len(args) and isinstance(args[i], torch.fx.Node)
+        )
+
+    @staticmethod
     def _reaches_user_visible_output(
-        self, node: torch.fx.Node, graph: torch.fx.Graph
+        node: torch.fx.Node,
+        graph: torch.fx.Graph,
+        visible: OrderedSet[torch.fx.Node] | None = None,
     ) -> bool:
-        if self._visible_output_graph is not graph:
-            output_node = graph.output_node()
-            args = output_node.args[0]
-            if not isinstance(args, (tuple, list)):
-                args = (args,)
-            visible_idxs = output_node.meta.get("user_visible_output_idxs")
-            if visible_idxs is None:
-                visible = OrderedSet(
-                    arg for arg in args if isinstance(arg, torch.fx.Node)
-                )
-            else:
-                visible = OrderedSet(
-                    args[i]
-                    for i in visible_idxs
-                    if i < len(args) and isinstance(args[i], torch.fx.Node)
-                )
-            self._visible_output_graph = graph
-            self._visible_output_nodes = visible
-        visible = self._visible_output_nodes
+        if visible is None:
+            visible = BatchLinearLHSFusion._user_visible_outputs(graph)
         pending = [node]
         seen = OrderedSet([node])
         while pending:
@@ -692,6 +693,14 @@ class BatchLinearLHSFusion(BatchFusion):
                         seen.add(user)
                         pending.append(user)
         return False
+
+    def _cached_user_visible_outputs(
+        self, graph: torch.fx.Graph
+    ) -> OrderedSet[torch.fx.Node]:
+        if self._visible_output_graph is not graph:
+            self._visible_output_graph = graph
+            self._visible_output_nodes = self._user_visible_outputs(graph)
+        return self._visible_output_nodes
 
     @staticmethod
     def _reaches_raw_storage_op(node: torch.fx.Node) -> bool:
@@ -829,7 +838,9 @@ class BatchLinearLHSFusion(BatchFusion):
             return None
         if self.graph_search_options.get(
             "skip_user_visible", False
-        ) and self._reaches_user_visible_output(node, node.graph):
+        ) and self._reaches_user_visible_output(
+            node, node.graph, self._cached_user_visible_outputs(node.graph)
+        ):
             return None
         # Leave int8 weight-only quantization patterns for the WOQ matcher.
         if self._is_quantized_weight_conversion(weight_m):  # type: ignore[arg-type]
@@ -899,8 +910,10 @@ class BatchLinearLHSFusion(BatchFusion):
             batch_biases.append(bias)
             split_sections.append(weight.meta["val"].shape[1])  # type: ignore[union-attr]
 
+        visible_outputs = self._cached_user_visible_outputs(graph)
         visible_flags = [
-            self._reaches_user_visible_output(node, node.graph) for node in batch_nodes
+            self._reaches_user_visible_output(node, graph, visible_outputs)
+            for node in batch_nodes
         ]
         max_bytes = self.graph_search_options.get(
             "max_fuse_tensor_bytes_batch_linear_lhs"

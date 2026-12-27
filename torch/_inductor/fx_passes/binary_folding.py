@@ -1,17 +1,40 @@
 # mypy: allow-untyped-defs
 import functools
 import itertools
+from typing import TypeGuard
 
 import torch
+from torch.utils._ordered_set import OrderedSet
 
 from ..._dynamo.utils import counters
 from .. import config
 from ..pattern_matcher import Arg, CallFunction, KeywordArg
-from .freezing_patterns import register_binary_folding_pattern
+from .freezing_patterns import binary_folding_pass, register_binary_folding_pattern
 
 
 aten = torch.ops.aten
 prims = torch.ops.prims
+
+# Widening view/cast nodes left in the graph by `constant_fold`; set by
+# `apply_binary_folding` for each binary folding round.
+_constant_nodes: OrderedSet[torch.fx.Node] = OrderedSet()
+
+
+def apply_binary_folding(
+    gm: torch.fx.GraphModule, constant_nodes: OrderedSet[torch.fx.Node]
+) -> None:
+    global _constant_nodes
+    prev, _constant_nodes = _constant_nodes, constant_nodes
+    try:
+        binary_folding_pass.apply(gm.graph)  # type: ignore[arg-type]
+    finally:
+        _constant_nodes = prev
+
+
+def _is_constant(node: object) -> TypeGuard[torch.fx.Node]:
+    return isinstance(node, torch.fx.Node) and (
+        node.op == "get_attr" or node in _constant_nodes
+    )
 
 
 def mark_mixed_dtype(computation_node):
@@ -176,16 +199,16 @@ def binary_folding_init():
     def _check_conv_and_broadcast_op(conv_node, other):
         # According to checkConvAndBroadcastingOpPreConditions of frozen_conv_folding.cpp.
         # conv.weight
-        if conv_node.args[1].op != "get_attr":
+        if not _is_constant(conv_node.args[1]):
             return False
         # conv.bias
         bias_node = conv_node.args[2]
-        if bias_node is not None and bias_node.op != "get_attr":
+        if bias_node is not None and not _is_constant(bias_node):
             return False
         if (
             not isinstance(other, int)
             and not isinstance(other, float)
-            and other.op != "get_attr"
+            and not _is_constant(other)
         ):
             return False
 
@@ -199,7 +222,7 @@ def binary_folding_init():
         # restricting to float avoids int/float difficulties with scalar overload
         if not weight_meta_value.is_floating_point():
             return False
-        if isinstance(other, torch.fx.Node) and other.op == "get_attr":
+        if _is_constant(other):
             other_meta_value = other.meta.get("val")
             if not other_meta_value.is_floating_point():  # type: ignore[union-attr]
                 return False
@@ -232,14 +255,14 @@ def binary_folding_init():
         bias_node = (
             linear_node.args[0] if linear_node.target is aten.addmm.default else None
         )
-        if weight_node.op != "get_attr":
+        if not _is_constant(weight_node):
             return False
-        if bias_node is not None and bias_node.op != "get_attr":
+        if bias_node is not None and not _is_constant(bias_node):
             return False
         if (
             not isinstance(other, int)
             and not isinstance(other, float)
-            and other.op != "get_attr"
+            and not _is_constant(other)
         ):
             return False
 
@@ -253,7 +276,7 @@ def binary_folding_init():
         # restricting to float avoids int/float difficulties with scalar overload
         if not weight_meta_value.is_floating_point():
             return False
-        if isinstance(other, torch.fx.Node) and other.op == "get_attr":
+        if _is_constant(other):
             other_meta_value = other.meta.get("val")
             if not other_meta_value.is_floating_point():  # type: ignore[union-attr]
                 return False

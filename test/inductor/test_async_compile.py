@@ -34,9 +34,9 @@ from torch._inductor.utils import (
 )
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
+    IS_WINDOWS,
     parametrize,
     skipIfNoCuteDSL,
-    skipIfWindows,
 )
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
@@ -295,7 +295,6 @@ def test_flydsl_loader_main(value, stream):
         "spawn" not in multiprocessing.get_all_start_methods(),
         "requires spawn multiprocessing start method",
     )
-    @skipIfWindows(msg="SubprocPool uses pass_fds, which is not supported on Windows.")
     def test_daemon_process_allows_subprocess_compile_process_pool(self):
         use_process_pool, worker_start_method = self._run_daemon_compile_worker(
             "subprocess"
@@ -356,10 +355,21 @@ def test_flydsl_loader_main(value, stream):
             self.assertTrue(ready_future_cleared)
             self.assertFalse(use_process_pool)
 
+    def _assert_fork_pool_unsupported_on_windows(self):
+        # Windows has no fork(), so asking for a fork pool raises a clear error.
+        with config.patch(worker_start_method="fork", compile_threads=2):
+            shutdown_compile_workers()
+            with self.assertRaisesRegex(RuntimeError, "not supported on Windows"):
+                AsyncCompile.wait_pool_ready()
+
     @requires_gpu()
     @requires_triton()
     @parametrize("method", ("subprocess", "fork", "spawn"))
     def test_pool(self, method):
+        if method == "fork" and IS_WINDOWS:
+            self._assert_fork_pool_unsupported_on_windows()
+            return
+
         def fn(x, y):
             return x + y
 
@@ -380,6 +390,10 @@ def test_flydsl_loader_main(value, stream):
     def test_pool_compile_on_one_rank_without_triton_cache_dir(self, method):
         # compile_on_one_rank kernels carry no device index, and a worker forked after
         # CUDA initialization cannot look up the current device to pick a cache dir.
+        if method == "fork" and IS_WINDOWS:
+            self._assert_fork_pool_unsupported_on_windows()
+            return
+
         def fn(x, y):
             return x + y
 
@@ -498,6 +512,10 @@ def triton_user_kernel_post_helper(value):
     @patch("torch._inductor.runtime.coordinate_descent_tuner.CoordescTuner.autotune")
     @parametrize("method", ("subprocess", "fork", "spawn"))
     def test_autotune_lookup_table(self, mock_autotune, method):
+        if method == "fork" and IS_WINDOWS:
+            self._assert_fork_pool_unsupported_on_windows()
+            return
+
         def f(a, b):
             return (a @ b).to(torch.float32).sum(dim=1)
 
@@ -521,7 +539,7 @@ def triton_fused_fake_name(in_ptr0, out_ptr0, xnumel, r0_numel, XBLOCK : tl.cons
     r0_base = tl.arange(0, R0_BLOCK)[None, :]
     rbase = r0_base
     x0 = xindex
-    _tmp3 = tl.full([XBLOCK, R0_BLOCK], 0, tl.float32)
+    _tmp2 = tl.full([XBLOCK, R0_BLOCK], 0, tl.float32)
     {loop_header}
         r0_index = r0_offset + r0_base
         r0_mask = r0_index < r0_numel
@@ -530,11 +548,10 @@ def triton_fused_fake_name(in_ptr0, out_ptr0, xnumel, r0_numel, XBLOCK : tl.cons
         r0_1 = r0_index
         tmp0 = tl.load(in_ptr0 + (r0_1 + 11776*x0), r0_mask & xmask, eviction_policy='evict_first', other=0.0).to(tl.float32)
         tmp1 = tmp0.to(tl.float32)
-        tmp2 = tl.broadcast_to(tmp1, [XBLOCK, R0_BLOCK])
-        tmp4 = _tmp3 + tmp2
-        _tmp3 = tl.where(r0_mask & xmask, tmp4, _tmp3)
-    tmp3 = tl.sum(_tmp3, 1)[:, None]
-    tl.store(out_ptr0 + (x0), tmp3, xmask)
+        tmp3 = _tmp2 + tmp1
+        _tmp2 = tl.where(r0_mask & xmask, tmp3, _tmp2)
+    tmp2 = tl.sum(_tmp2, 1)[:, None]
+    tl.store(out_ptr0 + (x0), tmp2, xmask)
 
 """
 

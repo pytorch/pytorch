@@ -124,9 +124,9 @@ static bool use_mkldnn_tf32_matmul() {
 #endif
 }
 
-// returns an ideep::tensor
+// returns an MkldnnMemory
 // - dims: shape e.g: {M,N}
-// - idtype: ideep data type e.g: (f32, bf16, f16)
+// - idtype: oneDNN data type e.g: (f32, bf16, f16)
 // - strides: Memory layout
 // - data: data pointer
 template <typename scalar_t>
@@ -215,8 +215,8 @@ mkldnn_gemm(
   mkldnn::matmul_forward(src, a, c, alpha, beta, op_attr);
 
   if (c.get_data_handle() != c_data){
-    // ideep will query oneDNN expect format of output
-    // if given output format is not expected, ideep will re-init an output buffer
+    // matmul_forward will query oneDNN expect format of output
+    // if given output format is not expected, matmul_forward will re-init an output buffer
     // under this case, we need copy the re-inited buffer back to given buffer
     mkldnn::MkldnnMemory real_output = make_ideep_tensor<scalar_t>({n,m}, idtype, c_strides, c_data);
     c.reorder_to(real_output);
@@ -268,8 +268,8 @@ mkldnn_gemm(
   mkldnn::matmul_forward(b, a, c, alpha, beta, op_attr);
 
   if(c.get_data_handle() != c_data){
-    // ideep will query onednn expect format of output
-    // if given output format is not expected, ideep will re-init an output buffer
+    // matmul_forward will query onednn expect format of output
+    // if given output format is not expected, matmul_forward will re-init an output buffer
     // under this case, we need copy the re-inited buffer back to given buffer
     mkldnn::MkldnnMemory real_output = make_ideep_tensor<float>({n,m}, idtype, c_strides, c_data);
     c.reorder_to(real_output);
@@ -420,15 +420,15 @@ void mkldnn_matmul(
   mat2_ = may_convert_to_default_contiguous_strides(mat2_);
 
   // mkldnn_matmul only proceed CPU tensor
-  const mkldnn::MkldnnMemory x = itensor_view_from_const_dense(mat1_);
-  const mkldnn::MkldnnMemory w = itensor_view_from_const_dense(mat2_);
-  mkldnn::MkldnnMemory y = itensor_view_from_dense(result_unsqueezed);
+  const mkldnn::MkldnnMemory x = memory_view_from_const_dense(mat1_);
+  const mkldnn::MkldnnMemory w = memory_view_from_const_dense(mat2_);
+  mkldnn::MkldnnMemory y = memory_view_from_dense(result_unsqueezed);
   mkldnn::matmul_forward(x, w, y, alpha, beta, op_attr);
   if (y.get_data_handle() != result.const_data_ptr()){
-    // ideep will query onednn expect format of output
-    // if given output format is not expected, ideep will re-init an output buffer
+    // matmul_forward will query onednn expect format of output
+    // if given output format is not expected, matmul_forward will re-init an output buffer
     // under this case, we need copy the re-inited buffer back to given buffer
-    mkldnn::MkldnnMemory public_y = itensor_view_from_dense(result);
+    mkldnn::MkldnnMemory public_y = memory_view_from_dense(result);
     y.reorder_to(public_y);
   }
 
@@ -530,11 +530,12 @@ bool use_mkldnn_matmul(
       use_mkldnn_tf32_matmul(mat1, mat2, result));
 }
 
+#if defined(__aarch64__)
 static void _mkldnn_matmul_i8i8i32_with_primitive(
     const Tensor &mat1,
     const Tensor &mat2,
     const Tensor &result) {
-  // Create ideep tensors for oneDNN computation
+  // Create ITensors for oneDNN computation
   dnnl::memory::data_type src_dtype;
   if (mat1.scalar_type() == at::kByte) {
     src_dtype = dnnl::memory::data_type::u8;
@@ -561,12 +562,8 @@ static void _mkldnn_matmul_i8i8i32_with_primitive(
   mkldnn::Attr op_attr;
   op_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
   auto src_desc = src.get_desc();
-#if defined(__aarch64__)
   auto wei_desc = dnnl::memory::desc(
       mat2.sizes().vec(), dnnl::memory::data_type::s8, dnnl::memory::format_tag::any);
-#else
-  auto wei_desc = wei.get_desc();
-#endif
   auto dst_desc = dst.get_desc();
   auto prim_desc = dnnl::matmul::primitive_desc(
       engine, src_desc, wei_desc, dst_desc, op_attr);
@@ -583,6 +580,19 @@ static void _mkldnn_matmul_i8i8i32_with_primitive(
   auto primitive = dnnl::matmul(prim_desc);
   primitive.execute(mkldnn::IStream::default_stream(), args);
 }
+#else
+// How oneDNN's row-major gemm can read `t` in place: as itself ('N') or as its
+// transpose ('T'), with a leading dimension spanning a full row or column.
+static std::optional<std::pair<char, int64_t>> _blas_layout(const Tensor& t) {
+  const int64_t rows = t.size(0), cols = t.size(1);
+  if ((cols == 1 || t.stride(1) == 1) && (rows == 1 || t.stride(0) >= cols)) {
+    return std::make_pair('N', rows == 1 ? cols : t.stride(0));
+  }
+  if ((rows == 1 || t.stride(0) == 1) && (cols == 1 || t.stride(1) >= rows)) {
+    return std::make_pair('T', cols == 1 ? rows : t.stride(1));
+  }
+  return std::nullopt;
+}
 
 template <typename a_type>
 static void _mkldnn_gemm_i8i8i32_with_blas(
@@ -593,12 +603,9 @@ static void _mkldnn_gemm_i8i8i32_with_blas(
     const int n = result.size(1);
     const int k = self.size(1);
 
-    const char transa = self.strides()[1] == 1 ? 'N' : 'T';
-    const char transb = mat2.strides()[1] == 1 ? 'N' : 'T';
+    const auto [transa, lda] = _blas_layout(self).value();
+    const auto [transb, ldb] = _blas_layout(mat2).value();
     const char offsetc = 'F';
-
-    const int lda = transa == 'T' ? (k > 1 ? self.stride(1) : m) : (m > 1 ? self.stride(0) : k);
-    const int ldb = transb == 'T' ? (n > 1 ? mat2.stride(1) : k) : (k > 1 ? mat2.stride(0) : n);
     const int ldc = n;
 
     const float alpha = 1;
@@ -639,6 +646,7 @@ static void _mkldnn_gemm_i8i8i32_with_blas(
       ", self sizes=", self.sizes(), " strides=", self.strides(),
       ", mat2 sizes=", mat2.sizes(), " strides=", mat2.strides());
   }
+#endif
 
 void mkldnn_matmul_i8i8i32(
     const Tensor &mat1,
@@ -647,23 +655,22 @@ void mkldnn_matmul_i8i8i32(
   // x:u8 or s8 * w:s8 -> y:s32
   // both inputs should be 2d
 #if defined(__aarch64__)
+  // oneDNN's int8 gemm API has no AArch64 kernel (it runs ref_gemm_s8x8s32), so
+  // the fast path here is the matmul primitive rather than the x86 gemm route.
   // On AArch64 the matmul primitive dispatches to jit:int8, which only accepts
   // a row-major src (other layouts fall back to a much slower kernel).
   // contiguous() is a no-op when mat1 is already row-major.
   _mkldnn_matmul_i8i8i32_with_primitive(mat1.contiguous(), mat2, result);
 #else
-  // In most cases, using DNNL blas API is faster but it requires a/b contiguous along one dimentsion
-  bool a_is_contigous = (mat1.stride(0) == 1 || mat1.stride(1) == 1);
-  bool b_is_contigous = (mat2.stride(0) == 1 || mat2.stride(1) == 1);
-
-  if (a_is_contigous && b_is_contigous) {
-    if (mat1.scalar_type() == at::kByte) {
-      _mkldnn_gemm_i8i8i32_with_blas<uint8_t>(mat1, mat2, result);
-    } else {
-      _mkldnn_gemm_i8i8i32_with_blas<int8_t>(mat1, mat2, result);
-    }
+  // x86 has optimized int8 kernels behind the gemm API. Operands it cannot read
+  // in place are copied, since the matmul primitive only has a reference kernel
+  // for them (orders of magnitude slower).
+  const Tensor a = _blas_layout(mat1) ? mat1 : mat1.clone(at::MemoryFormat::Preserve);
+  const Tensor b = _blas_layout(mat2) ? mat2 : mat2.clone(at::MemoryFormat::Preserve);
+  if (a.scalar_type() == at::kByte) {
+    _mkldnn_gemm_i8i8i32_with_blas<uint8_t>(a, b, result);
   } else {
-    _mkldnn_matmul_i8i8i32_with_primitive(mat1, mat2, result);
+    _mkldnn_gemm_i8i8i32_with_blas<int8_t>(a, b, result);
   }
 #endif
 }
