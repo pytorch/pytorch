@@ -839,6 +839,49 @@ class TestScheduler(TestCase):
         return snode
 
     @skipIf(not HAS_GPU, "candidate_tilings is used by the GPU scheduling backends")
+    @inductor_config.patch(force_disable_caches=True, loop_ordering_after_fusion=True)
+    def test_candidate_tilings_are_computed_once_per_node(self):
+        def analyses(n):
+            def fn(x):
+                return [(x * (i + 2)).sin() for i in range(n)]
+
+            read_writes = SchedulerNode.pointwise_or_reduction_read_writes
+            x = torch.randn(4, 8, 16, device=GPU_TYPE)[:, :, ::2]
+            with patch.object(
+                SchedulerNode,
+                "pointwise_or_reduction_read_writes",
+                autospec=True,
+                side_effect=read_writes,
+            ) as analyzed:
+                self.assertEqual(torch.compile(fn)(x), fn(x))
+            return analyzed.call_count
+
+        few = analyses(10)
+        self.assertGreater(few, 0)
+        self.assertEqual(analyses(40), 4 * few)
+
+    def test_tiling_checks_each_range_once(self):
+        def snode(*ranges):
+            return Mock(spec=SchedulerNode, get_ranges=Mock(return_value=ranges))
+
+        x, y, r = (sympy.Integer(size) for size in (4, 8, 16))
+        nodes = [snode([x, y], [r]) for _ in range(20)] + [snode((x * y,), (r,))]
+        nodes.append(Mock(spec=BaseSchedulerNode))
+        bad = snode([y, x, y], [])
+        tiling = {"x": x * y, "r0_": r}
+        with (
+            V.set_graph_handler(Mock(sizevars=SizeVarAllocator())),
+            patch.object(
+                SIMDKernel, "is_compatible", side_effect=SIMDKernel.is_compatible
+            ) as is_compatible,
+        ):
+            fits = SIMDScheduling.tiling_is_compatible
+            self.assertTrue(fits(nodes, x * y, r, tiling))
+            self.assertEqual(is_compatible.call_count, 2)
+            self.assertFalse(fits([*nodes, bad], x * y, r, tiling))
+            self.assertFalse(fits(nodes, x * y, y, tiling))
+
+    @skipIf(not HAS_GPU, "candidate_tilings is used by the GPU scheduling backends")
     @inductor_config.patch({"triton.coalesce_tiling_analysis": False})
     def test_candidate_tilings_cache_cleared_after_codegen(self):
         # The cache is keyed on scheduler nodes; leaving entries behind keeps

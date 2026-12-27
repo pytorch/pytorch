@@ -6696,7 +6696,7 @@ class SIMDScheduling(BaseScheduling):
         self.free_buffers_in_scheduler()
 
     @classmethod
-    @functools.lru_cache(32)
+    @functools.lru_cache(None)  # until Scheduler.codegen is done
     def candidate_tilings(
         cls,
         node,
@@ -7311,12 +7311,17 @@ class SIMDScheduling(BaseScheduling):
             reduction_numel,
         ):
             return False
-        return all(
-            SIMDKernel.is_compatible(
-                tiling.values(), node.get_ranges(), reduction_numel=reduction_numel
-            )
+        # The nodes of a large kernel usually have only a few different ranges.
+        all_ranges = OrderedSet(
+            tuple(tuple(ranges) for ranges in node.get_ranges())
             for node in node_schedule
             if isinstance(node, scheduler.SchedulerNode)
+        )
+        return all(
+            SIMDKernel.is_compatible(
+                tiling.values(), ranges, reduction_numel=reduction_numel
+            )
+            for ranges in all_ranges
         )
 
     @classmethod
