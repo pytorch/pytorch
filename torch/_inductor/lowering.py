@@ -4766,8 +4766,9 @@ def tensor(data, *, dtype=None, device=None, layout=None, pin_memory=False):
             return result
 
     elif isinstance(data, (float, int)):
-        if _truncate_fp and isinstance(data, float):
-            data = cast(float, round_scalar_to_dtype(data, dtype))
+        if _truncate_fp:
+            # Integers too: bf16 can't hold 257.
+            data = cast(float, round_scalar_to_dtype(float(data), dtype))
 
         def inner_fn(index):
             return ops.constant(data, dtype)
