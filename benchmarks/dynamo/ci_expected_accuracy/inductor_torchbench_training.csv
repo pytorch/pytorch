@@ -10,43 +10,43 @@ Background_Matting,pass_due_to_skip,0,0,0
 
 
 
-LearningToPaint,pass,6,75,0
+LearningToPaint,pass,5,75,0
 
 
 
-Super_SloMo,pass,7,671,0
+Super_SloMo,pass,5,671,0
 
 
 
-alexnet,pass,6,26,0
+alexnet,pass,5,26,0
 
 
 
-basic_gnn_edgecnn,pass,20,102,2
+basic_gnn_edgecnn,pass,7,102,1
 
 
 
-basic_gnn_gcn,pass,13,98,1
+basic_gnn_gcn,pass,9,98,1
 
 
 
-basic_gnn_gin,pass,7,109,0
+basic_gnn_gin,pass,5,109,0
 
 
 
-basic_gnn_sage,pass,7,106,0
+basic_gnn_sage,pass,5,106,0
 
 
 
-dcgan,pass,6,17,0
+dcgan,pass,5,17,0
 
 
 
-demucs,pass,10,88,0
+demucs,pass,6,88,0
 
 
 
-densenet121,pass,6,435,0
+densenet121,pass,5,435,0
 
 
 
@@ -54,27 +54,27 @@ detectron2_maskrcnn_r_50_c4,eager_fail_to_run,0,0,0
 
 
 
-dlrm,pass,6,40,0
+dlrm,pass,5,40,0
 
 
 
-drq,pass,7,136,0
+drq,pass,6,136,0
 
 
 
-fastNLP_Bert,pass,10,448,1
+fastNLP_Bert,pass,7,448,1
 
 
 
-functorch_dp_cifar10,pass,7,276,0
+functorch_dp_cifar10,pass,5,276,0
 
 
 
-functorch_maml_omniglot,pass,7,77,0
+functorch_maml_omniglot,pass,5,77,0
 
 
 
-lennard_jones,pass,7,60,0
+lennard_jones,pass,5,60,0
 
 
 
@@ -82,19 +82,19 @@ llava,model_fail_to_load,0,0,0
 
 
 
-maml_omniglot,pass,7,77,0
+maml_omniglot,pass,5,77,0
 
 
 
-microbench_unbacked_tolist_sum,pass,9,26,2
+microbench_unbacked_tolist_sum,pass,7,26,2
 
 
 
-mnasnet1_0,pass,7,647,0
+mnasnet1_0,pass,5,647,0
 
 
 
-mobilenet_v2,pass,6,157,0
+mobilenet_v2,pass,5,157,0
 
 
 
@@ -102,19 +102,19 @@ mobilenet_v2_quantized_qat,eager_fail_to_run,0,0,0
 
 
 
-mobilenet_v3_large,pass,7,730,0
+mobilenet_v3_large,pass,5,730,0
 
 
 
-moco,pass,13,887,0
+moco,pass,17,909,0
 
 
 
-nanogpt,pass,7,858,0
+nanogpt,pass,5,858,0
 
 
 
-nvidia_deeprecommender,pass,7,70,0
+nvidia_deeprecommender,pass,5,70,0
 
 
 
@@ -122,31 +122,31 @@ opacus_cifar10,eager_fail_to_run,0,0,0
 
 
 
-phlippe_densenet,pass,6,190,0
+phlippe_densenet,pass,5,190,0
 
 
 
-phlippe_resnet,pass,6,75,0
+phlippe_resnet,pass,5,75,0
 
 
 
-pytorch_stargan,pass,6,60,0
+pytorch_stargan,pass,5,60,0
 
 
 
-pytorch_unet,pass_due_to_skip,7,314,0
+pytorch_unet,pass_due_to_skip,5,314,0
 
 
 
-resnet152,pass,7,1937,0
+resnet152,pass,5,1937,0
 
 
 
-resnet18,pass,6,73,0
+resnet18,pass,5,73,0
 
 
 
-resnet50,pass,6,179,0
+resnet50,pass,5,179,0
 
 
 
@@ -154,7 +154,7 @@ resnet50_quantized_qat,eager_fail_to_run,0,0,0
 
 
 
-resnext50_32x4d,pass,7,679,0
+resnext50_32x4d,pass,5,679,0
 
 
 
@@ -162,23 +162,23 @@ sam,eager_fail_to_run,0,0,0
 
 
 
-shufflenet_v2_x1_0,pass,6,275,0
+shufflenet_v2_x1_0,pass,5,275,0
 
 
 
-soft_actor_critic,pass,6,56,0
+soft_actor_critic,pass,5,56,0
 
 
 
-speech_transformer,pass,16,1460,1
+speech_transformer,pass,6,1460,0
 
 
 
-squeezenet1_1,pass,6,70,0
+squeezenet1_1,pass,5,70,0
 
 
 
-torch_multimodal_clip,pass,7,1318,0
+torch_multimodal_clip,pass,5,1318,0
 
 
 
@@ -186,15 +186,15 @@ torchrec_dlrm,pass,6,0,0
 
 
 
-tts_angular,pass,12,70,0
+tts_angular,pass,9,70,0
 
 
 
-vgg16,pass,6,44,0
+vgg16,pass,5,44,0
 
 
 
-vision_maskrcnn,fail_to_run,33,1236,8
+vision_maskrcnn,fail_to_run,26,1236,7
 
 
 

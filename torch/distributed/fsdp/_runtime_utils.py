@@ -742,6 +742,7 @@ def _post_backward_hook(
         _post_backward_reshard(state, handle)
         if not state._sync_gradients:
             if handle._use_orig_params:
+                handle._reset_is_grad_none()
                 handle._use_unsharded_grad_views()
             return
 

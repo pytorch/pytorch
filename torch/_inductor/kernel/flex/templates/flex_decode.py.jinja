@@ -96,6 +96,12 @@
     sparse_block_zhm_offset = sparse_idx_z * stride_block_z + sparse_idx_h * stride_block_h + sparse_idx_m * stride_block_row
     stride_kv_z, stride_kv_h, stride_kv_row, stride_kv_col = {{stride("KV_IDX")}}
     sparse_idx_zhm_offset = sparse_idx_z * stride_kv_z + sparse_idx_h * stride_kv_h + sparse_idx_m * stride_kv_row
+    {%- if HAS_FULL_BLOCKS %}
+    stride_full_block_z, stride_full_block_h, stride_full_block_row = {{stride("FULL_KV_NUM_BLKS")}}
+    sparse_full_block_zhm_offset = sparse_idx_z * stride_full_block_z + sparse_idx_h * stride_full_block_h + sparse_idx_m * stride_full_block_row
+    stride_full_kv_z, stride_full_kv_h, stride_full_kv_row, _ = {{stride("FULL_KV_IDX")}}
+    sparse_full_idx_zhm_offset = sparse_idx_z * stride_full_kv_z + sparse_idx_h * stride_full_kv_h + sparse_idx_m * stride_full_kv_row
+    {%- endif %}
 
     q_range = stride_qg * off_g[:, None, None] + stride_qm * off_m[None, :, None] + stride_qk * offs_d[None, None, :]
 
@@ -182,8 +188,8 @@
     # We know these blocks are guaranteed to be "full", so we don't need to
     # apply mask_mod to them - only score_mod
     if HAS_FULL_BLOCKS:
-        kv_indices = FULL_KV_IDX + sparse_idx_zhm_offset
-        kv_num_blocks = tl.load(FULL_KV_NUM_BLKS + sparse_block_zhm_offset)
+        kv_indices = FULL_KV_IDX + sparse_full_idx_zhm_offset
+        kv_num_blocks = tl.load(FULL_KV_NUM_BLKS + sparse_full_block_zhm_offset)
         # Assign full block in a reverse order for off_t. Prioritize the last CTA.
         block_n_start = (SPLIT_KV - off_t - 1) * TILE_KV_MULTIPLE
         block_n_end = block_n_start + TILE_KV_MULTIPLE

@@ -36,7 +36,12 @@ from typing_extensions import override
 
 import torch
 from torch._guards import CompileContext
-from torch._inductor.runtime.runtime_utils import cache_dir
+from torch._inductor.runtime.runtime_utils import (
+    cache_dir,
+    config_ctas_per_cga,
+    extra_options_to_hashable,
+    relocate_to_cache_dir,
+)
 from torch.compiler._cache import (
     CacheArtifact,
     CacheArtifactFactory,
@@ -53,7 +58,7 @@ from ..remote_cache import (
     RemoteCache,
     RemoteCacheJsonSerde,
 )
-from .hints import InductorMeta
+from .hints import InductorMeta, KERNEL_CONFIGS_NAME
 from .triton_compat import Config, HAS_WARP_SPEC
 
 
@@ -202,10 +207,19 @@ class AutotuneCache:
 
         if remote_cache := self.remote_cache:
             cache, key = remote_cache
-            if best_config := cache.get(key):
-                if isinstance(best_config, dict):
-                    self._record_artifact(best_config)
-                    return best_config
+            try:
+                best_config = cache.get(key)
+            except Exception as exc:
+                log.warning(
+                    "Autotune remote cache read failed for key %s, treating as a miss: %s: %s",
+                    key,
+                    type(exc).__name__,
+                    exc,
+                )
+                return None
+            if best_config and isinstance(best_config, dict):
+                self._record_artifact(best_config)
+                return best_config
 
         return None
 
@@ -216,7 +230,7 @@ class AutotuneCache:
     ) -> Config | None:
         if best := self._read():
             return _load_cached_autotuning(
-                best, self.configs_hash, configs, inductor_meta
+                dict(best), self.configs_hash, configs, inductor_meta
             )
         return None
 
@@ -281,7 +295,8 @@ class AutotuneCache:
     # AsyncCompile worker processes to run triton compilation.
     # This is because AutotuneCache instances are created on the worker
     # process, but we need to run AutotuneCache.save on the parent process
-    # when actually doing autotuning.
+    # when actually doing autotuning. It is also pickled with statically
+    # launchable kernels into the FX graph cache, which other hosts load.
     def __getstate__(self) -> dict[str, Any]:
         # The remote cache handles themselves may not be serializable
         # So clear it and reconstruct it on setstate
@@ -295,6 +310,9 @@ class AutotuneCache:
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Reconstruct the remote cache on the parent class
         self.__dict__.update(state)
+        if self.local_cache is not None:
+            local_cache, local_key = self.local_cache
+            self.local_cache = (local_cache, relocate_to_cache_dir(local_key))
         if self.remote_cache is not None:
             if not isinstance(self.remote_cache, str):
                 raise AssertionError(
@@ -329,32 +347,13 @@ class AutotuneCache:
         found_by_coordesc: bool = False,
         triton_cache_hash: str | None = None,
     ) -> None:
-        data: dict[str, JsonDataTy] = {
-            # pyrefly: ignore [missing-attribute]
-            **config.kwargs,
-            # pyrefly: ignore [missing-attribute]
-            "num_warps": config.num_warps,
-            # pyrefly: ignore [missing-attribute]
-            "num_stages": config.num_stages,
-            "configs_hash": self.configs_hash,
-            "found_by_coordesc": found_by_coordesc,
-            "time_taken_ms": time_taken_ns // 1000000,  # Convert from NS to MS
-            "triton_cache_hash": triton_cache_hash,
-        }
-        # Save extra_options if present on the config. This allows third-party
-        # backends to store custom tuned options alongside the standard config.
-        if extra_options := getattr(config, "extra_options", None):
-            data["extra_options"] = extra_options
-        if HAS_WARP_SPEC:
-            data.update(
-                {
-                    "num_consumer_groups": getattr(config, "num_consumer_groups", 0),
-                    "num_buffers_warp_spec": getattr(
-                        config, "num_buffers_warp_spec", 0
-                    ),
-                }
-            )
-
+        data = _serialize_best_config(
+            config,
+            self.configs_hash,
+            time_taken_ns,
+            found_by_coordesc,
+            triton_cache_hash,
+        )
         self._record_artifact(data)
 
         if local_cache := self.local_cache:
@@ -370,8 +369,16 @@ class AutotuneCache:
 
         if remote_cache := self.remote_cache:
             cache, key = remote_cache
-            # pyrefly: ignore [bad-argument-type]
-            cache.put(key, data)
+            try:
+                # pyrefly: ignore [bad-argument-type]
+                cache.put(key, data)
+            except Exception as exc:
+                log.warning(
+                    "Autotune remote cache write failed for key %s, skipping: %s: %s",
+                    key,
+                    type(exc).__name__,
+                    exc,
+                )
 
 
 class _AutotuneCacheBundlerImpl:
@@ -388,7 +395,14 @@ class _AutotuneCacheBundlerImpl:
     def end_compile(self) -> None:
         # TODO: Do we need to compute time_taken_ms and encode that somehow?
         if self._entries:
-            self._cache.put(self._key, self._entries)
+            try:
+                self._cache.put(self._key, self._entries)
+            except Exception:
+                log.warning(
+                    "Bundled autotune cache write failed for key %s, skipping",
+                    self._key,
+                    exc_info=True,
+                )
 
     def put(self, basename: str, data: JsonDataTy) -> None:
         # Do we need to worry about duplicates? We only have a single local fs
@@ -443,7 +457,15 @@ class _AutotuneCacheBundlerImpl:
         from torch._inductor import codecache
 
         # The single key is defined on construction of the cache.
-        entries = self._cache.get(self._key)
+        try:
+            entries = self._cache.get(self._key)
+        except Exception:
+            log.warning(
+                "Bundled autotune cache read failed for key %s, treating as a miss",
+                self._key,
+                exc_info=True,
+            )
+            return False
         if entries is None or not isinstance(entries, dict):
             # We couldn't load the cache - so mark _entries as non-None so we
             # store local cache values.
@@ -634,10 +656,16 @@ class AutotuneCacheBundler:
             bundler.put(basename, data)
 
 
+# The python wrapper's KERNEL_CONFIGS (see _KernelConfigs in codegen/wrapper.py): the
+# config each kernel's compile-time autotuning picked, which timing noise can change.
+_KERNEL_CONFIGS = re.compile(rf"(?m)^{KERNEL_CONFIGS_NAME} = \{{\n(?:    .*\n)*\}}$")
+
+
 # Remove the comments from the code (which include things like run ids and file
-# paths) and then hash the result.
+# paths) and the KERNEL_CONFIGS rows, and then hash the result.
 def _comment_stripped_hash(code: str) -> str:
     code = re.sub(r"#.*$", "", code, count=0, flags=re.MULTILINE)
+    code = _KERNEL_CONFIGS.sub(f"{KERNEL_CONFIGS_NAME} = {{}}", code)
     return torch._inductor.codecache.code_hash(code)
 
 
@@ -661,9 +689,55 @@ def _should_use_remote_autotune_cache(inductor_meta: _InductorMetaTy) -> bool:
     )
 
 
+def _serialize_best_config(
+    config: Config,
+    configs_hash: str,
+    time_taken_ns: int,
+    found_by_coordesc: bool,
+    triton_cache_hash: str | None,
+) -> dict[str, JsonDataTy]:
+    """
+    Build the autotune cache entry for `config`. _load_cached_autotuning reads it
+    back.
+    """
+    data: dict[str, JsonDataTy] = {
+        # pyrefly: ignore [missing-attribute]
+        **config.kwargs,
+        # pyrefly: ignore [missing-attribute]
+        "num_warps": config.num_warps,
+        # pyrefly: ignore [missing-attribute]
+        "num_stages": config.num_stages,
+        "configs_hash": configs_hash,
+        "found_by_coordesc": found_by_coordesc,
+        "time_taken_ms": time_taken_ns // 1000000,  # Convert from NS to MS
+        "triton_cache_hash": triton_cache_hash,
+    }
+    # Two configs can differ only in their register cap, so a cache entry
+    # without it would reload as the uncapped one.
+    if (maxnreg := getattr(config, "maxnreg", None)) is not None:
+        data["maxnreg"] = maxnreg
+    # Likewise in their cluster shape.
+    if (ctas_per_cga := config_ctas_per_cga(config)) is not None:
+        data["ctas_per_cga"] = list(ctas_per_cga)
+    # Save extra_options if present on the config. This allows third-party
+    # backends to store custom tuned options alongside the standard config.
+    if extra_options := getattr(config, "extra_options", None):
+        data["extra_options"] = extra_options
+    if HAS_WARP_SPEC:
+        data.update(
+            {
+                "num_consumer_groups": getattr(config, "num_consumer_groups", 0),
+                "num_buffers_warp_spec": getattr(config, "num_buffers_warp_spec", 0),
+            }
+        )
+    return data
+
+
 def _reconstruct_triton_config(
     best_config: dict[str, Any],
     extra_options: JsonDataTy | None,
+    maxnreg: JsonDataTy = None,
+    ctas_per_cga: tuple[JsonDataTy, ...] | None = None,
 ) -> Config:
     num_warps = best_config.pop("num_warps")
     num_stages = best_config.pop("num_stages")
@@ -671,6 +745,10 @@ def _reconstruct_triton_config(
         "num_warps": num_warps,
         "num_stages": num_stages,
     }
+    if maxnreg is not None:
+        config_args["maxnreg"] = maxnreg
+    if ctas_per_cga is not None:
+        config_args["ctas_per_cga"] = ctas_per_cga
     if HAS_WARP_SPEC:
         config_args.update(
             {
@@ -709,6 +787,13 @@ def _load_cached_autotuning(
         "coordinate_descent_tuning"
     ) and best_config.pop("found_by_coordesc", False)
 
+    # Popped before matching, or it would be compared as (and later rebuilt
+    # into) a kernel kwarg.
+    maxnreg = best_config.pop("maxnreg", None)
+    # JSON reads the cluster shape back as a list; config_ctas_per_cga returns a tuple.
+    cluster = best_config.pop("ctas_per_cga", None)
+    ctas_per_cga = tuple(cluster) if isinstance(cluster, list) else None
+
     if not found_by_coordesc:
         matching_configs = [
             cfg
@@ -719,18 +804,29 @@ def _load_cached_autotuning(
             and cfg.num_warps == best_config.get("num_warps")
             # pyrefly: ignore [missing-attribute]
             and cfg.num_stages == best_config.get("num_stages")
+            and getattr(cfg, "maxnreg", None) == maxnreg
+            and config_ctas_per_cga(cfg) == ctas_per_cga
         ]
+        if len(matching_configs) > 1:
+            extra_options_key = extra_options_to_hashable(extra_options)
+            matching_configs = [
+                cfg
+                for cfg in matching_configs
+                if extra_options_to_hashable(getattr(cfg, "extra_options", None))
+                == extra_options_key
+            ]
         if len(matching_configs) == 1:
             matched_config = matching_configs[0]
             # pyrefly: ignore [missing-attribute]
             matched_config.extra_options = extra_options
             return matched_config
 
-    # Reconstruct Config from cached data. This handles both coordesc
-    # configs and dynamically added configs (e.g. _dynamic_scale_rblock)
-    # that aren't in the original config list.
+    # Reconstruct Config when no unique candidate matches, or when the
+    # cached config was found by coordinate descent.
     best_config.pop("found_by_coordesc", None)
-    triton_config = _reconstruct_triton_config(best_config, extra_options)
+    triton_config = _reconstruct_triton_config(
+        best_config, extra_options, maxnreg, ctas_per_cga
+    )
     if found_by_coordesc:
         # pyrefly: ignore [missing-attribute]
         triton_config.found_by_coordesc = True
