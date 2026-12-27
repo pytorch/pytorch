@@ -2,10 +2,7 @@
 
 import torch
 from torch.testing import make_tensor
-from torch.testing._internal.common_cuda import (
-    SM80OrLater,
-    xfailCUDAIfSM89OrLaterOnWindows,
-)
+from torch.testing._internal.common_cuda import xfailCUDAIfSM89OrLaterOnWindows
 from torch.testing._internal.common_device_type import (
     deviceCountAtLeast,
     dtypes,
@@ -14,7 +11,6 @@ from torch.testing._internal.common_device_type import (
     onlyAccelerator,
     onlyCUDA,
     onlyNativeDeviceTypes,
-    skipCUDAIf,
     skipCUDAIfNotRocm,
     skipMeta,
     skipMPS,
@@ -830,13 +826,13 @@ class TestTorchDlPackDevice(TestCase):
         # Load and compile the inline C++ test
         from torch.utils import cpp_extension
 
+        # No with_sycl: the source has no device code, g++ is enough.
         module = cpp_extension.load_inline(
             name="test_dlpack_exchange_api",
             cpp_sources=[source],
             functions=["test_dlpack_exchange_api"],
             verbose=False,
             with_cuda=device.startswith("cuda"),
-            with_sycl=device.startswith("xpu"),
         )
 
         # Run the comprehensive C++ test
@@ -909,7 +905,6 @@ class TestTorchDlPackDevice(TestCase):
             functions=["check_sliced_dltensor"],
             verbose=False,
             with_cuda=device.startswith("cuda"),
-            with_sycl=device.startswith("xpu"),
         )
         module.check_sliced_dltensor(base, sliced, api_capsule)
 
@@ -988,7 +983,6 @@ class TestTorchDlPackDevice(TestCase):
         self.assertNotEqual(t0.device, t1.device)
 
     @onlyAccelerator
-    @skipCUDAIf(not SM80OrLater, "SM80+ required")
     @skipIfTorchDynamo(
         "ReadOnlyTensorWrapper is eager-only; __dlpack__ unsupported in dynamo"
     )

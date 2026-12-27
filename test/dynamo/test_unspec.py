@@ -21,10 +21,15 @@ from torch._dynamo.comptime import comptime
 from torch._dynamo.testing import CompileCounter, CompileCounterWithBackend, same
 from torch._dynamo.variables.functions import _TIME_FUNCTION_NAMES
 from torch._inductor.utils import fresh_cache
-from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_MEM_EFF_ATTENTION
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    Capability,
+    instantiate_device_type_tests,
+    onlyAccelerator,
+    requires_capabilities,
+)
 from torch.testing._internal.common_utils import (
     decorateIf,
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_FBCODE,
     parametrize,
@@ -70,6 +75,8 @@ UNSPEC_CONFIG = {"assume_static_by_default": False}
 @torch._dynamo.config.patch(**UNSPEC_CONFIG)
 @instantiate_parametrized_tests
 class UnspecTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_time_function_names(self):
         self.assertEqual(_TIME_FUNCTION_NAMES, _EXPECTED_TIME_FUNCTION_NAMES)
 
@@ -1253,6 +1260,32 @@ else:
         self.assertEqual(compiled(t, 1.0), fn(t, 1.0))
         self.assertEqual(compiled(t, 1.5), fn(t, 1.5))
 
+    @parametrize("backend", ["eager", "inductor"])
+    @torch._dynamo.config.patch(specialize_float=False)
+    def test_symint_python_mod_float_less_than_one(self, backend):
+        def fn(x, s):
+            if int(x.shape[0] ** 0.5) % s != 0:
+                raise ValueError
+            if s == 0.5:
+                return x * 2
+            return x
+
+        x = torch.randn(16)
+        compiled = torch.compile(fn, backend=backend, dynamic=True, fullgraph=True)
+        self.assertEqual(compiled(x, 0.5), fn(x, 0.5))
+
+    @parametrize("backend", ["eager", "inductor"])
+    def test_symint_mod_nonneg_float(self, backend):
+        def fn(x):
+            if x.shape[0] % 1.5 == 0:
+                return x + 1
+            return x * 2 if x.shape[0] % 0.5 == 0 else x
+
+        compiled = torch.compile(fn, backend=backend, dynamic=True, fullgraph=True)
+        for size in [6, 7, 16]:
+            x = torch.randn(size)
+            self.assertEqual(compiled(x), fn(x))
+
     @torch._dynamo.config.patch(specialize_float=False)
     def test_unspec_roundtrip_float_input(self):
         def f(x, y):
@@ -1510,20 +1543,23 @@ else:
         self.assertEqual(o1_2_ref, o1_2)
 
     @torch._dynamo.config.patch(error_on_recompile=True)
-    def test_mark_unbacked_hint_consistency(self):
-        from torch.fx.experimental.symbolic_shapes import guard_size_oblivious
-
-        x = torch.randn(1)
-        torch._dynamo.decorators.mark_unbacked(x, 0)
-
-        @torch.compile(backend="eager")
+    def test_mark_unbacked_refined_to_constant_is_not_guarded(self):
+        # An unbacked input dim refined to a constant stays unguarded; the runtime
+        # assert, not a recompile, rejects a different size.
+        @torch.compile(backend="eager", fullgraph=True)
         def f(x):
-            if guard_size_oblivious(x.size(0) != 1):
-                return x + 3
-            else:
-                return x + 4
+            torch._check(x.shape[0] == 10)
+            return x + 1
 
-        self.assertEqual(f(x), x + 3)
+        x = torch.randn(10)
+        torch._dynamo.decorators.mark_unbacked(x, 0)
+        self.assertEqual(f(x), x + 1)
+
+        bad = torch.randn(5)
+        torch._dynamo.decorators.mark_unbacked(bad, 0)
+        with self.assertRaisesRegex(RuntimeError, "u0") as cm:
+            f(bad)
+        self.assertNotIsInstance(cm.exception, torch._dynamo.exc.RecompileError)
 
     @torch._dynamo.config.patch(error_on_recompile=True)
     def test_mark_unbacked_channels_last(self):
@@ -1579,15 +1615,12 @@ else:
 
 
 class UnspecTestsDevice(torch._dynamo.test_case.TestCase):
-    @torch._dynamo.config.patch(assume_static_by_default=False)
-    @unittest.skipIf(
-        not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
-        "Platform does not support efficient attention",
-    )
-    def test_no_recompilations_with_efficient_attention(self, device):
-        if self.device_type == "cpu":
-            raise unittest.SkipTest("EFFICIENT_ATTENTION requires a non-CPU device")
+    hw_classification = HardwareClassification.ACCELERATOR
 
+    @onlyAccelerator
+    @torch._dynamo.config.patch(assume_static_by_default=False)
+    @requires_capabilities(Capability.attention.mem_efficient_attention)
+    def test_no_recompilations_with_efficient_attention(self, device):
         def fn(q, k, v, attn_mask):
             from torch.nn.attention import sdpa_kernel, SDPBackend
             from torch.nn.functional import scaled_dot_product_attention

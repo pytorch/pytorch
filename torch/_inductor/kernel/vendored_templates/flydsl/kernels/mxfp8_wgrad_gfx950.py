@@ -43,7 +43,7 @@ WINDOW_ALIGN = 256
 LPT_MAX_E = 32
 ORDER_MODES = ("id", "idsel", "lpt")
 _IDSEL_MIN_BLOCKS = 1024
-_XCD_COUNT = 8  # full MI355X; partitioned parts pass their count as num_xcd
+_NUM_XCCS = 8  # full MI355X; partitioned parts pass their count as num_xccs
 _SUPERTILE_TARGET = 4
 _ATTRS = {"rocdl.waves_per_eu": 1, "rocdl.flat_work_group_size": "256,256"}
 
@@ -67,12 +67,12 @@ def _pick_supertile(n_r: int, n_c: int) -> tuple[int, int]:
     return best_r, best_c
 
 
-def _swizzle_params(n: int, k: int, num_xcd: int) -> tuple[int, int, int]:
+def _swizzle_params(n: int, k: int, num_xccs: int) -> tuple[int, int, int]:
     n_r = ceildiv(n, BLOCK_R)
     n_c = ceildiv(k, BLOCK_C)
     group_r, group_c = _pick_supertile(n_r, n_c)
-    xcd_count = num_xcd if num_xcd > 1 and (n_r * n_c) % num_xcd == 0 else 1
-    return xcd_count, group_r, group_c
+    num_xccs = num_xccs if num_xccs > 1 and (n_r * n_c) % num_xccs == 0 else 1
+    return num_xccs, group_r, group_c
 
 
 def _mfma_scale_agpr(a, b, sa, sb, acc):
@@ -161,7 +161,7 @@ def _compile(
     E: int,
     sc_pair: bool,
     order: str,
-    xcd_count: int,
+    num_xccs: int,
     group_r: int,
     group_c: int,
 ):
@@ -174,10 +174,10 @@ def _compile(
     SUPERTILES_PER_ROW = N_C_TILES // group_c
 
     def tile_coordinates(tile):
-        if xcd_count > 1:
-            tile = (tile % fx.Int32(xcd_count)) * fx.Int32(
-                TILES_PER_GROUP // xcd_count
-            ) + tile // fx.Int32(xcd_count)
+        if num_xccs > 1:
+            tile = (tile % fx.Int32(num_xccs)) * fx.Int32(
+                TILES_PER_GROUP // num_xccs
+            ) + tile // fx.Int32(num_xccs)
         if group_r * group_c > 1:
             supertile = tile // fx.Int32(group_r * group_c)
             within = tile % fx.Int32(group_r * group_c)
@@ -665,7 +665,7 @@ class MXFP8WgradParam:
     group_count: int
     sc_pair: bool
     order: str
-    xcd_count: int
+    num_xccs: int
     group_r: int
     group_c: int
 
@@ -677,7 +677,7 @@ class MXFP8WgradParam:
 
 
 def make_mxfp8_wgrad_param(
-    n: int, k: int, group_count: int, *, sc_pair: bool, num_xcd: int = _XCD_COUNT
+    n: int, k: int, group_count: int, *, sc_pair: bool, num_xccs: int = _NUM_XCCS
 ) -> MXFP8WgradParam:
     if n <= 0 or k <= 0 or group_count <= 0:
         raise NotImplementedError(
@@ -699,9 +699,9 @@ def make_mxfp8_wgrad_param(
         order = "idsel"
     else:
         order = "lpt" if group_count <= LPT_MAX_E else "id"
-    xcd_count, group_r, group_c = _swizzle_params(n, k, num_xcd)
+    num_xccs, group_r, group_c = _swizzle_params(n, k, num_xccs)
     return MXFP8WgradParam(
-        n, k, group_count, sc_pair, order, xcd_count, group_r, group_c
+        n, k, group_count, sc_pair, order, num_xccs, group_r, group_c
     )
 
 
