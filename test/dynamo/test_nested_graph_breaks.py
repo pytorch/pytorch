@@ -202,7 +202,6 @@ class NestedGraphBreakTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(events, eager_events)
         self.assertEqual(len(attempts), count)
 
-    @torch._dynamo.config.patch(trace_autograd_ops=False)
     def test_checks_a_function_once_per_inlined_call(self):
         from unittest.mock import patch
 
@@ -230,6 +229,7 @@ class NestedGraphBreakTests(torch._dynamo.test_case.TestCase):
             torch.compile(outer, backend="eager")(torch.ones(1))
         self.assertEqual(checked, ["inner", "inner"])
 
+    @torch._dynamo.config.patch(trace_autograd_ops=False)
     def test_requires_grad_restart_before_backward(self):
         def helper(x):
             leaf = x.sin().cos().requires_grad_()
