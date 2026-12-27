@@ -38,7 +38,7 @@ update_hint_regression,compile_time_instruction_count,1310000000,0.1
 
 
 
-sum_floordiv_regression,compile_time_instruction_count,2636000000,0.1
+sum_floordiv_regression,compile_time_instruction_count,2117000000,0.1
 
 
 
@@ -50,27 +50,27 @@ symint_sum_loop,compile_time_instruction_count,7141000000,0.1
 
 
 
-aotdispatcher_inference_nosubclass_cpu,compile_time_instruction_count,1297000000,0.1
+aotdispatcher_inference_nosubclass_cpu,compile_time_instruction_count,1144000000,0.1
 
 
 
-aotdispatcher_inference_subclass_cpu,compile_time_instruction_count,3811000000,0.1
+aotdispatcher_inference_subclass_cpu,compile_time_instruction_count,3345000000,0.1
 
 
 
-aotdispatcher_partitioner_cpu,compile_time_instruction_count,4814000000,0.1
+aotdispatcher_partitioner_cpu,compile_time_instruction_count,4388000000,0.1
 
 
 
-aotdispatcher_partitioner_cpu2,compile_time_instruction_count,1103000000,0.1
+aotdispatcher_partitioner_cpu2,compile_time_instruction_count,1001000000,0.1
 
 
 
-aotdispatcher_training_nosubclass_cpu,compile_time_instruction_count,2063000000,0.1
+aotdispatcher_training_nosubclass_cpu,compile_time_instruction_count,1846000000,0.1
 
 
 
-aotdispatcher_training_subclass_cpu,compile_time_instruction_count,5761000000,0.1
+aotdispatcher_training_subclass_cpu,compile_time_instruction_count,5125000000,0.1
 
 
 
