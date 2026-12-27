@@ -26,7 +26,6 @@ import copy
 import dataclasses
 import functools
 import importlib
-import inspect
 import linecache
 import operator
 import os
@@ -53,6 +52,7 @@ from torch.utils import _config_module
 from . import config
 from .resume_execution import TORCH_DYNAMO_RESUME_IN_PREFIX
 from .utils import (
+    fast_getattr_static,
     getfile,
     hashable,
     is_lru_cache_wrapped_function,
@@ -3465,7 +3465,7 @@ def is_callable_disallowed(obj: object) -> bool:
 
 def is_forbidden(obj: object) -> bool:
     _maybe_init_lazy_module(obj)
-    return inspect.getattr_static(obj, "_dynamo_forbidden", False)
+    return fast_getattr_static(obj, "_dynamo_forbidden", False)
 
 
 def is_builtin_callable(obj: object) -> bool:
@@ -3902,9 +3902,7 @@ def _recompile_re() -> None:
     )
 
 
-def add(import_name: str) -> None:
-    if isinstance(import_name, types.ModuleType):
-        return add(import_name.__name__)
+def _add_skip_dir(import_name: str) -> None:
     if not isinstance(import_name, str):
         raise AssertionError(
             f"expected import_name to be a str, got {type(import_name)}"
@@ -3918,6 +3916,12 @@ def add(import_name: str) -> None:
     if origin is None:
         return
     SKIP_DIRS.append(_strip_init_py(origin))
+
+
+def add(import_name: str) -> None:
+    if isinstance(import_name, types.ModuleType):
+        return add(import_name.__name__)
+    _add_skip_dir(import_name)
     _recompile_re()
 
 
@@ -4195,7 +4199,7 @@ def get_skip_reason(obj: object) -> str:
 
 # skip common third party libs
 for _name in THIRDPARTY_SKIPLIST:
-    add(_name)
+    _add_skip_dir(_name)
 
 _recompile_re()
 
