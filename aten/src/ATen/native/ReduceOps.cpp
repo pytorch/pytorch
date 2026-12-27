@@ -1,3 +1,4 @@
+#include "c10/core/SymIntArrayRef.h"
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/native/ReduceOps.h>
 
@@ -2324,24 +2325,39 @@ bool cpu_equal(const Tensor& self, const Tensor& other) {
 // backward function for those operators; it propagates the grad to the
 // specific value locations referred to at `indices`.
 Tensor value_selecting_reduction_backward_symint(const Tensor& grad, int64_t dim, const Tensor& indices, c10::SymIntArrayRef sizes, bool keepdim) {
+  bool unbacked_possibly_empty = false;
+  std::vector<c10::SymInt> scatter_sizes;
+  c10::SymIntArrayRef target_sizes = sizes;
   if (!sizes.empty()) {
     dim = at::maybe_wrap_dim(dim, static_cast<int64_t>(sizes.size()));
 
     if (TORCH_GUARD_OR_FALSE(sizes[dim].sym_eq(0))) {
       return grad.new_zeros_symint(sizes);
     }
+    if (!TORCH_GUARD_OR_FALSE(sizes[dim].sym_gt(0))) {
+      unbacked_possibly_empty = true;
+      scatter_sizes.assign(sizes.begin(), sizes.end());
+      scatter_sizes[dim] = sizes[dim].max(1);
+      target_sizes = scatter_sizes;
+    }
   }
   auto inplace_scatter_if_not_tensor_subclass =
       [&](const Tensor& grad_out, const Tensor& indices_) {
+        Tensor result;
         if (areAnyTensorSubclassLike({grad, indices})) {
           // Use new_zeros_symint so that tensor subclasses (e.g. DTensor)
           // can intercept the zeros creation through dispatch, ensuring
           // the result has matching subclass type for subsequent scatter.
           auto grad_in = grad_out.new_zeros_symint(sizes);
-          return grad_in.scatter(dim, indices_, grad_out);
+          result = grad_in.scatter(dim, indices_, grad_out);
+        } else {
+          auto grad_in = at::zeros_symint(sizes, grad_out.options());
+          result = grad_in.scatter_(dim, indices_, grad_out);
         }
-        auto grad_in = at::zeros_symint(sizes, grad_out.options());
-        return grad_in.scatter_(dim, indices_, grad_out);
+        if (unbacked_possibly_empty) {
+          return result.narrow_symint(dim, 0, sizes[dim]);
+        }
+        return result;
       };
 
   if (!keepdim && !sizes.empty()) {

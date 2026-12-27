@@ -7261,18 +7261,24 @@ Tensor gather_with_keepdimed_indices(
     int64_t dim,
     const Tensor& indices,
     bool keepdim) {
+  Tensor gather_input = input;
   if (input.dim() > 0) {
     dim = at::maybe_wrap_dim(dim, input.dim());
 
     if (TORCH_GUARD_OR_FALSE(input.sym_size(dim).sym_eq(0))) {
       return input.new_zeros_symint(indices.sym_sizes());
     }
+    if (!TORCH_GUARD_OR_FALSE(input.sym_size(dim).sym_gt(0))) {
+      auto pad_sizes = input.sym_sizes().vec();
+      pad_sizes[dim] = 1;
+      gather_input = at::cat({input, input.new_zeros_symint(pad_sizes)}, dim);
+    }
   }
   auto full_indices = indices;
   if (!keepdim) {
     full_indices = indices.unsqueeze(dim);
   }
-  auto out_fw_grad = at::gather(input, dim, full_indices);
+  auto out_fw_grad = at::gather(gather_input, dim, full_indices);
   if (!keepdim) {
     out_fw_grad = out_fw_grad.squeeze(dim);
   }
