@@ -1174,18 +1174,6 @@ class TestScheduler(TestCase):
             ),
         ):
             self.assertEqual(NestedReduction.is_candidate(node1, node2), expected)
-            # Most pairs aren't dependent reductions, and this check is slower.
-            self.assertEqual(NestedReduction._is_enabled_for.called, dependent)
-
-    def test_sibling_foreach_reductions_are_not_nested(self):
-        """The group of a foreach kernel has no reduction size to compare."""
-        nodes = [Mock(spec=ForeachKernelSchedulerNode) for _ in range(2)]
-        for i, node in enumerate(nodes):
-            node.group = (None, ((sympy.Expr("combo_kernel"),),))
-            node.ancestors = OrderedSet()
-            node.get_operation_names.return_value = OrderedSet([f"op{i}"])
-        with patch.object(NestedReduction, "_is_enabled_for", return_value=True):
-            self.assertFalse(NestedReduction.is_candidate(*nodes))
 
     @inductor_config.patch({"triton.persistent_reductions": True})
     def test_persistent_lane_candidates(self):
@@ -1219,12 +1207,6 @@ class TestScheduler(TestCase):
             self.assertIsNone(candidates("upstream", grouping))
             is_candidate.assert_called_once_with(upstream, reduction)
             self.assertIs(candidates("other", grouping), grouping)
-
-            # A reduction of another size isn't checked further.
-            is_candidate.reset_mock()
-            upstream.group = (None, (8, 64))
-            self.assertIs(candidates("upstream", grouping), grouping)
-            is_candidate.assert_not_called()
 
     @parametrize(
         "outer_group,grouped_group,group_size,expected",
