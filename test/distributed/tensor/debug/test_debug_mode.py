@@ -5,7 +5,6 @@ import json
 import math
 import os
 import tempfile
-import unittest
 
 import torch
 import torch._dynamo.config
@@ -23,20 +22,19 @@ from torch.distributed.tensor import (
 )
 from torch.distributed.tensor._dtensor_spec import ShardOrderEntry
 from torch.fx.experimental.proxy_tensor import make_fx
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import (
     MultiProcessTestCase,
-    requires_nccl,
     skip_if_lt_x_gpu,
 )
 from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
+    expectedIfCppFakeTensor,
+    HardwareClassification,
     parametrize,
-    requires_cuda,
     run_tests,
     TestCase,
 )
 from torch.testing._internal.distributed.fake_pg import FakeStore
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
 from torch.utils._debug_mode import (
     _OpCall,
     _RedistributeCall,
@@ -46,10 +44,12 @@ from torch.utils._debug_mode import (
     norm_hash_fn,
 )
 from torch.utils._python_dispatch import TorchDispatchMode
-from torch.utils._triton import has_triton_package
+from torch.utils._triton import has_triton_for_device
 
 
 class TestDebugModeLogSerialization(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def _run_hashed_debug_mode(self, x):
         with DebugMode() as debug_mode, DebugMode.log_tensor_hashes(hash_inputs=True):
             x.sin().sum()
@@ -202,17 +202,13 @@ class TestDebugModeLogSerialization(TestCase):
         self.assertTrue(any(math.isinf(mismatch["hash2"]) for mismatch in mismatches))
 
 
-@requires_cuda
-class TestDTensorDebugMode(TestCase):
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        torch._dynamo.config.canonicalize_output_graph_node_order = True
+@torch._dynamo.config.patch(canonicalize_output_graph_node_order=True)
+class _DebugModeTestCase(TestCase):
+    pass
 
-    @classmethod
-    def tearDownClass(cls):
-        torch._dynamo.config.canonicalize_output_graph_node_order = False
-        super().tearDownClass()
+
+class TestDTensorDebugMode(_DebugModeTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
     def tearDown(self):
         super().tearDown()
@@ -225,10 +221,10 @@ class TestDTensorDebugMode(TestCase):
         dist.init_process_group(
             backend="fake", rank=0, world_size=self.world_size, store=store
         )
-        self.device_type = "cuda"
 
-    def test_debug_mode_mm(self):
-        mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
+    def test_debug_mode_mm(self, device):
+        device_type = torch.device(device).type
+        mesh = DeviceMesh(device_type, list(range(self.world_size)))
 
         x = torch.randn(1, 8, requires_grad=False)
         y = torch.randn(1, 32, requires_grad=True)
@@ -240,7 +236,26 @@ class TestDTensorDebugMode(TestCase):
 
         self.assertExpectedInline(
             debug_mode.debug_string(),
-            """\
+            expectedIfCppFakeTensor(
+                f"""\
+  torch.mm(dt$0: f32[8, 8]| S(0), dt$1: f32[8, 32]| S(0))  ->  dt$10: f32[8, 32]| S(0)
+    aten::mm(dt$0: f32[8, 8]| S(0), dt$1: f32[8, 32]| S(0))
+      aten::empty_strided([8, 8], [8, 1], dtype=torch.float32, device={device_type}, pin_memory=False)  ->  ft$2: f32[8, 8]
+      aten::empty_strided([8, 32], [32, 1], dtype=torch.float32, device={device_type}, pin_memory=False)  ->  ft$3: f32[8, 32]
+      aten::mm(ft$2: f32[8, 8], ft$3: f32[8, 32])  ->  ft$4: f32[8, 32]
+      -> output: S(0)
+      redistribute_input [implicit] (1, S(0) -> R)
+        redistribute_input(t$5: f32[1, 32], trace: S(0)->R)
+          _c10d_functional::all_gather_into_tensor(t$5: f32[1, 32], 8, 0)  ->  t$6: f32[8, 32]
+          _c10d_functional::_wrap_tensor_autograd(t$6: f32[8, 32])  ->  t$7: f32[8, 32]
+          _c10d_functional::wait_tensor(t$6: f32[8, 32])  ->  t$6: f32[8, 32]
+      aten::mm(t$8: f32[1, 8], t$6: f32[8, 32])  ->  t$9: f32[1, 32]
+  <method 'sum' of 'torch._C.TensorBase' objects>(dt$10: f32[8, 32]| S(0))  ->  dt$14: f32[]| P(sum)
+    aten::sum(dt$10: f32[8, 32]| S(0))
+      aten::empty_strided([8, 32], [32, 1], dtype=torch.float32, device={device_type}, pin_memory=False)  ->  ft$11: f32[8, 32]
+      aten::sum(ft$11: f32[8, 32])  ->  ft$12: f32[]
+      aten::sum(t$9: f32[1, 32])  ->  t$13: f32[]""",
+                """\
   torch.mm(dt$0: f32[8, 8]| S(0), dt$1: f32[8, 32]| S(0))  ->  dt$7: f32[8, 32]| S(0)
     aten::mm(dt$0: f32[8, 8]| S(0), dt$1: f32[8, 32]| S(0))
       -> output: S(0)
@@ -253,10 +268,14 @@ class TestDTensorDebugMode(TestCase):
   <method 'sum' of 'torch._C.TensorBase' objects>(dt$7: f32[8, 32]| S(0))  ->  dt$9: f32[]| P(sum)
     aten::sum(dt$7: f32[8, 32]| S(0))
       aten::sum(t$6: f32[1, 32])  ->  t$8: f32[]""",
+            ),
         )
 
         self.assertTrue(isinstance(debug_mode.operators[0], _OpCall))
-        self.assertTrue(isinstance(debug_mode.operators[3], _RedistributeCall))
+        redistribute_idx = expectedIfCppFakeTensor(6, 3)
+        self.assertTrue(
+            isinstance(debug_mode.operators[redistribute_idx], _RedistributeCall)
+        )
         self.assertEqual(next(iter(debug_mode.operators[1])), torch.ops.aten.mm.default)
 
         # check stringification
@@ -314,8 +333,8 @@ class TestDTensorDebugMode(TestCase):
         self.assertEqual(hash_(torch.ones(4, dtype=torch.int8)), 0)
         self.assertEqual(hash_(torch.ones(5, dtype=torch.int8)), 1)
 
-    def test_debug_string_inside_context(self):
-        mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
+    def test_debug_string_inside_context(self, device):
+        mesh = DeviceMesh(torch.device(device).type, list(range(self.world_size)))
 
         x = torch.randn(1, 8, requires_grad=False)
         y = torch.randn(1, 32, requires_grad=True)
@@ -328,8 +347,8 @@ class TestDTensorDebugMode(TestCase):
         s1 = debug_mode.debug_string()
         self.assertEqual(s0, s1)
 
-    def test_debug_mode_backward(self):
-        mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
+    def test_debug_mode_backward(self, device):
+        mesh = DeviceMesh(torch.device(device).type, list(range(self.world_size)))
 
         x = torch.randn(1, 8, requires_grad=True)
         y = torch.randn(8, 1, requires_grad=True)
@@ -409,6 +428,421 @@ class TestDTensorDebugMode(TestCase):
         # check stack trace
         self.assertTrue("z.sum().backward()" in debug_mode.operators[-1].stack_trace)
 
+    def test_debug_mode_densor_redistribution_trace(self, device):
+        device_type = torch.device(device).type
+        mesh = DeviceMesh(device_type, torch.arange(self.world_size).view(4, 2))
+
+        x = torch.randn(16, 8, requires_grad=True)
+        y = torch.randn(8, 16, requires_grad=True)
+        x_dtensor = DTensor.from_local(x, mesh, [Shard(0), Shard(0)], run_check=False)
+        y_dtensor = DTensor.from_local(y, mesh, [Shard(1), Shard(1)], run_check=False)
+        x_dtensor._spec.shard_order = (ShardOrderEntry(tensor_dim=0, mesh_dims=(0, 1)),)
+        y_dtensor._spec.shard_order = (ShardOrderEntry(tensor_dim=1, mesh_dims=(0, 1)),)
+        with DebugMode(record_torchfunction=False, record_output=False) as debug_mode:
+            torch.mm(x_dtensor, y_dtensor).sum()
+
+        self.assertExpectedInline(
+            debug_mode.debug_string(),
+            expectedIfCppFakeTensor(
+                f"""\
+  aten::mm(dt: f32[128, 8]| S(0)[0]S(0)[1], dt: f32[8, 128]| S(1)[0]S(1)[1])
+    aten::empty_strided([128, 8], [8, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+    aten::empty_strided([8, 128], [128, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+    aten::mm(ft: f32[128, 8], ft: f32[8, 128])
+    redistribute_input [implicit] (1, S(1)[0]S(1)[1] -> RR)
+      redistribute_input(t: f32[8, 16], trace: S(1)[0]S(1)[1]->S(1)R->RR)
+        _c10d_functional::all_gather_into_tensor(t: f32[8, 16], 2, 3)
+        _c10d_functional::_wrap_tensor_autograd(t: f32[16, 16])
+        _c10d_functional::wait_tensor(t: f32[16, 16])
+        aten::chunk(t: f32[16, 16], 2)
+        aten::cat(['t: f32[8, 16]', 't: f32[8, 16]'], 1)
+        _c10d_functional::all_gather_into_tensor(t: f32[8, 32], 4, 1)
+        _c10d_functional::_wrap_tensor_autograd(t: f32[32, 32])
+        _c10d_functional::wait_tensor(t: f32[32, 32])
+        aten::chunk(t: f32[32, 32], 4)
+        aten::cat(['t: f32[8, 32]', 't: f32[8, 32]', 't: f32[8, 32]', 't: f32[8, 32]'], 1)
+    aten::mm(t: f32[16, 8], t: f32[8, 128])
+  aten::sum(dt: f32[128, 128]| S(0)[0]S(0)[1])
+    aten::empty_strided([128, 128], [128, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+    aten::sum(ft: f32[128, 128])
+    aten::sum(t: f32[16, 128])""",
+                """\
+  aten::mm(dt: f32[128, 8]| S(0)[0]S(0)[1], dt: f32[8, 128]| S(1)[0]S(1)[1])
+    redistribute_input [implicit] (1, S(1)[0]S(1)[1] -> RR)
+      redistribute_input(t: f32[8, 16], trace: S(1)[0]S(1)[1]->S(1)R->RR)
+        _c10d_functional::all_gather_into_tensor(t: f32[8, 16], 2, 3)
+        _c10d_functional::_wrap_tensor_autograd(t: f32[16, 16])
+        _c10d_functional::wait_tensor(t: f32[16, 16])
+        aten::chunk(t: f32[16, 16], 2)
+        aten::cat(['t: f32[8, 16]', 't: f32[8, 16]'], 1)
+        _c10d_functional::all_gather_into_tensor(t: f32[8, 32], 4, 1)
+        _c10d_functional::_wrap_tensor_autograd(t: f32[32, 32])
+        _c10d_functional::wait_tensor(t: f32[32, 32])
+        aten::chunk(t: f32[32, 32], 4)
+        aten::cat(['t: f32[8, 32]', 't: f32[8, 32]', 't: f32[8, 32]', 't: f32[8, 32]'], 1)
+    aten::mm(t: f32[16, 8], t: f32[8, 128])
+  aten::sum(dt: f32[128, 128]| S(0)[0]S(0)[1])
+    aten::sum(t: f32[16, 128])""",
+            ),
+        )
+
+    def test_debug_mode_explicit_redistribute(self, device):
+        """Test that explicit user-called redistribute shows [explicit] annotation."""
+        mesh = DeviceMesh(torch.device(device).type, list(range(self.world_size)))
+
+        x = torch.randn(1, 8)
+        x_dtensor = DTensor.from_local(x, mesh, [Shard(0)], run_check=False)
+
+        with DebugMode() as debug_mode:
+            x_dtensor.redistribute(mesh, [Replicate()])
+
+        self.assertExpectedInline(
+            debug_mode.debug_string(),
+            """\
+    redistribute_input [explicit] (t: f32[1, 8], trace: S(0)->R)
+      _c10d_functional::all_gather_into_tensor(t: f32[1, 8], 8, 0)  ->  t: f32[8, 8]
+      _c10d_functional::_wrap_tensor_autograd(t: f32[8, 8])  ->  t: f32[8, 8]
+      _c10d_functional::wait_tensor(t: f32[8, 8])  ->  t: f32[8, 8]""",
+        )
+
+        with DebugMode() as debug_mode:
+            x_dtensor.full_tensor()
+
+        self.assertExpectedInline(
+            debug_mode.debug_string(),
+            """\
+    redistribute_input [explicit] (t: f32[1, 8], trace: S(0)->R)
+      _c10d_functional::all_gather_into_tensor(t: f32[1, 8], 8, 0)  ->  t: f32[8, 8]
+      _c10d_functional::_wrap_tensor_autograd(t: f32[8, 8])  ->  t: f32[8, 8]
+      _c10d_functional::wait_tensor(t: f32[8, 8])  ->  t: f32[8, 8]
+    aten::view(t: f32[8, 8], [8, 8])  ->  t: f32[8, 8]""",
+        )
+
+    def test_output_placements(self, device):
+        """Test that output placements are recorded for multi-output DTensor ops."""
+        device_type = torch.device(device).type
+        mesh = DeviceMesh(device_type, list(range(self.world_size)))
+
+        # Use topk which returns multiple outputs (values, indices)
+        # Shard on dim=1 (the topk dimension) to trigger redistribution
+        x = torch.randn(8, 2, requires_grad=False)
+        x_dtensor = DTensor.from_local(x, mesh, [Shard(1)], run_check=False)
+
+        # Test with redistribution (slow path) - output placements should be recorded
+        with DebugMode(record_output=True) as debug_mode:
+            torch.topk(x_dtensor, k=4, dim=1)
+
+        self.assertExpectedInline(
+            debug_mode.debug_string(),
+            expectedIfCppFakeTensor(
+                f"""\
+  aten::topk(dt: f32[8, 16]| S(1), 4, 1)
+    aten::empty_strided([8, 16], [16, 1], dtype=torch.float32, device={device_type}, pin_memory=False)  ->  ft: f32[8, 16]
+    aten::topk(ft: f32[8, 16], 4, 1)  ->  ('ft: f32[8, 4]', 'ft: i64[8, 4]')
+    -> output: ('R', 'R')
+    redistribute_input [implicit] (0, S(1) -> R)
+      redistribute_input(t: f32[8, 2], trace: S(1)->R)
+        _c10d_functional::all_gather_into_tensor(t: f32[8, 2], 8, 0)  ->  t: f32[64, 2]
+        _c10d_functional::_wrap_tensor_autograd(t: f32[64, 2])  ->  t: f32[64, 2]
+        _c10d_functional::wait_tensor(t: f32[64, 2])  ->  t: f32[64, 2]
+        aten::chunk(t: f32[64, 2], 8)  ->  ['t: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]']
+        aten::cat(['t: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]'], 1)  ->  t: f32[8, 16]
+    aten::topk(t: f32[8, 16], 4, 1)  ->  ('t: f32[8, 4]', 't: i64[8, 4]')""",
+                """\
+  aten::topk(dt: f32[8, 16]| S(1), 4, 1)
+    -> output: ('R', 'R')
+    redistribute_input [implicit] (0, S(1) -> R)
+      redistribute_input(t: f32[8, 2], trace: S(1)->R)
+        _c10d_functional::all_gather_into_tensor(t: f32[8, 2], 8, 0)  ->  t: f32[64, 2]
+        _c10d_functional::_wrap_tensor_autograd(t: f32[64, 2])  ->  t: f32[64, 2]
+        _c10d_functional::wait_tensor(t: f32[64, 2])  ->  t: f32[64, 2]
+        aten::chunk(t: f32[64, 2], 8)  ->  ['t: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]']
+        aten::cat(['t: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]'], 1)  ->  t: f32[8, 16]
+    aten::topk(t: f32[8, 16], 4, 1)  ->  ('t: f32[8, 4]', 't: i64[8, 4]')""",
+            ),
+        )
+
+    def test_debug_mode_einsum(self, device):
+        device_type = torch.device(device).type
+        mesh = DeviceMesh(device_type, torch.arange(self.world_size).view(4, 2))
+
+        # Create test tensors with mixed Partial placements: P(sum)R and RP(sum).
+        # Per-input linearity allows bmm to operate directly on Partial inputs
+        # without redistribution, producing P(sum)P(sum) output.
+        # Numerics are verified in test_matrix_ops.py::test_mm_partial_inputs.
+        a = torch.randn(16, 6, 8)
+        b = torch.randn(8, 4, 4)
+
+        a_dt = DTensor.from_local(a, mesh, [Partial(), Replicate()], run_check=False)
+        b_dt = DTensor.from_local(b, mesh, [Replicate(), Partial()], run_check=False)
+
+        # Capture the operator decomposition
+        with DebugMode(record_torchfunction=True, record_output=False) as debug_mode:
+            torch.einsum("bld,dnh->blnh", a_dt, b_dt)
+
+        cpp_expected = f"""\
+  torch.functional.einsum(bld,dnh->blnh, dt: f32[16, 6, 8]| P(sum)R, dt: f32[8, 4, 4]| RP(sum))
+    aten::unsqueeze(dt: f32[16, 6, 8]| P(sum)R, 3)
+      aten::empty_strided([16, 6, 8], [48, 8, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::unsqueeze(ft: f32[16, 6, 8], 3)
+      aten::unsqueeze(t: f32[16, 6, 8], 3)
+    aten::unsqueeze(dt: f32[16, 6, 8, 1]| P(sum)R, 4)
+      aten::empty_strided([16, 6, 8, 1], [48, 8, 1, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::unsqueeze(ft: f32[16, 6, 8, 1], 4)
+      aten::unsqueeze(t: f32[16, 6, 8, 1], 4)
+    aten::permute(dt: f32[16, 6, 8, 1, 1]| P(sum)R, [0, 1, 3, 4, 2])
+      aten::empty_strided([16, 6, 8, 1, 1], [48, 8, 1, 1, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::permute(ft: f32[16, 6, 8, 1, 1], [0, 1, 3, 4, 2])
+      aten::permute(t: f32[16, 6, 8, 1, 1], [0, 1, 3, 4, 2])
+    aten::unsqueeze(dt: f32[8, 4, 4]| RP(sum), 3)
+      aten::empty_strided([8, 4, 4], [16, 4, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::unsqueeze(ft: f32[8, 4, 4], 3)
+      aten::unsqueeze(t: f32[8, 4, 4], 3)
+    aten::unsqueeze(dt: f32[8, 4, 4, 1]| RP(sum), 4)
+      aten::empty_strided([8, 4, 4, 1], [16, 4, 1, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::unsqueeze(ft: f32[8, 4, 4, 1], 4)
+      aten::unsqueeze(t: f32[8, 4, 4, 1], 4)
+    aten::permute(dt: f32[8, 4, 4, 1, 1]| RP(sum), [3, 4, 1, 2, 0])
+      aten::empty_strided([8, 4, 4, 1, 1], [16, 4, 1, 1, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::permute(ft: f32[8, 4, 4, 1, 1], [3, 4, 1, 2, 0])
+      aten::permute(t: f32[8, 4, 4, 1, 1], [3, 4, 1, 2, 0])
+    aten::permute(dt: f32[16, 6, 1, 1, 8]| P(sum)R, [0, 1, 4, 2, 3])
+      aten::empty_strided([16, 6, 1, 1, 8], [48, 8, 1, 1, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::permute(ft: f32[16, 6, 1, 1, 8], [0, 1, 4, 2, 3])
+      aten::permute(t: f32[16, 6, 1, 1, 8], [0, 1, 4, 2, 3])
+    aten::view(dt: f32[16, 6, 8, 1, 1]| P(sum)R, [1, 96, 8])
+      aten::empty_strided([16, 6, 8, 1, 1], [48, 8, 1, 1, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::view(ft: f32[16, 6, 8, 1, 1], [1, 96, 8])
+      aten::view(t: f32[16, 6, 8, 1, 1], [1, 96, 8])
+    aten::permute(dt: f32[1, 1, 4, 4, 8]| RP(sum), [4, 2, 3, 0, 1])
+      aten::empty_strided([1, 1, 4, 4, 8], [1, 1, 4, 1, 16], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::permute(ft: f32[1, 1, 4, 4, 8], [4, 2, 3, 0, 1])
+      aten::permute(t: f32[1, 1, 4, 4, 8], [4, 2, 3, 0, 1])
+    aten::view(dt: f32[8, 4, 4, 1, 1]| RP(sum), [1, 8, 16])
+      aten::empty_strided([8, 4, 4, 1, 1], [16, 4, 1, 1, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::view(ft: f32[8, 4, 4, 1, 1], [1, 8, 16])
+      aten::view(t: f32[8, 4, 4, 1, 1], [1, 8, 16])
+    aten::bmm(dt: f32[1, 96, 8]| P(sum)R, dt: f32[1, 8, 16]| RP(sum))
+      aten::empty_strided([1, 96, 8], [768, 8, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::empty_strided([1, 8, 16], [128, 16, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::bmm(ft: f32[1, 96, 8], ft: f32[1, 8, 16])
+      aten::bmm(t: f32[1, 96, 8], t: f32[1, 8, 16])
+    aten::view(dt: f32[1, 96, 16]| P(sum)P(sum), [16, 6, 1, 4, 4])
+      aten::empty_strided([1, 96, 16], [1536, 16, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::view(ft: f32[1, 96, 16], [16, 6, 1, 4, 4])
+      aten::view(t: f32[1, 96, 16], [16, 6, 1, 4, 4])
+    aten::permute(dt: f32[16, 6, 1, 4, 4]| P(sum)P(sum), [0, 1, 3, 4, 2])
+      aten::empty_strided([16, 6, 1, 4, 4], [96, 16, 16, 4, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::permute(ft: f32[16, 6, 1, 4, 4], [0, 1, 3, 4, 2])
+      aten::permute(t: f32[16, 6, 1, 4, 4], [0, 1, 3, 4, 2])
+    aten::view(dt: f32[16, 6, 4, 4, 1]| P(sum)P(sum), [16, 6, 4, 4])
+      aten::empty_strided([16, 6, 4, 4, 1], [96, 16, 4, 1, 16], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::view(ft: f32[16, 6, 4, 4, 1], [16, 6, 4, 4])
+      aten::view(t: f32[16, 6, 4, 4, 1], [16, 6, 4, 4])"""
+        python_expected = "\n".join(
+            line
+            for line in cpp_expected.splitlines()
+            if "aten::empty_strided" not in line and "(ft:" not in line
+        )
+        self.assertExpectedInline(
+            debug_mode.debug_string(),
+            expectedIfCppFakeTensor(cpp_expected, python_expected),
+        )
+
+    @parametrize("has_inner_mode", [True, False])
+    @parametrize("has_outer_mode", [True, False])
+    def test_nested_debug_mode(self, device, has_inner_mode, has_outer_mode):
+        class DummyTorchDispatchMode1(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                return func(*args, **kwargs)
+
+        class DummyTorchDispatchMode2(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                return func(*args, **kwargs)
+
+        mesh = DeviceMesh(torch.device(device).type, list(range(self.world_size)))
+
+        x = torch.randn(1, 8, requires_grad=True)
+        y = torch.randn(1, 32, requires_grad=True)
+        x_dtensor = DTensor.from_local(x, mesh, [Shard(0)], run_check=False)
+        y_dtensor = DTensor.from_local(y, mesh, [Shard(0)], run_check=False)
+
+        inner_mode = (
+            DummyTorchDispatchMode1() if has_inner_mode else contextlib.nullcontext()
+        )
+        outer_mode = (
+            DummyTorchDispatchMode2() if has_outer_mode else contextlib.nullcontext()
+        )
+
+        with outer_mode:
+            with DebugMode() as debug_mode:
+                with inner_mode:
+                    torch.mm(x_dtensor, y_dtensor)
+
+        self.assertTrue(
+            "redistribute_input [implicit] (1, S(0) -> R)" in debug_mode.debug_string()
+        )
+
+    def test_triton_kernel_logs(self, device):
+        if not has_triton_for_device(device):
+            self.skipTest(f"requires Triton on {device}")
+
+        import triton
+
+        from torch.testing._internal.triton_utils import add_kernel_autotuned
+
+        def call_triton(x, y):
+            output = torch.zeros_like(x)
+            n_elements = output.numel()
+            grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)  # noqa: E731
+            add_kernel_autotuned[grid](x, y, output, n_elements)
+            return output
+
+        x = torch.randn(128, device=device)
+        y = torch.randn(128, device=device)
+
+        with DebugMode() as debug_mode:
+            torch.compile(call_triton)(x, y)
+
+        triton_calls = [
+            op for op in debug_mode.operators if isinstance(op, _TritonKernelCall)
+        ]
+        self.assertGreater(len(triton_calls), 0)
+        self.assertIn("[triton]", triton_calls[0].render([]))
+
+    def test_check_hash_mismatches(self, device):
+        x = torch.randn(64, 64, device=device)
+        x_different = torch.randn(64, 64, device=device)
+
+        # Identical runs should have no mismatches
+        with DebugMode() as dm1, DebugMode.log_tensor_hashes():
+            x.sin().sum()
+        with DebugMode() as dm2, DebugMode.log_tensor_hashes():
+            x.sin().sum()
+        mismatches = DebugMode.check_hash_mismatches(dm1.logs, dm2.logs)
+        self.assertEqual(len(mismatches), 0)
+
+        # Different inputs should produce hash mismatches
+        with DebugMode() as dm3, DebugMode.log_tensor_hashes():
+            x_different.sin().sum()
+
+        # Check that mismatches are detected
+        mismatches = DebugMode.check_hash_mismatches(dm1.logs, dm3.logs)
+        self.assertEqual(len(mismatches), 2)
+        self.assertEqual(
+            [call["call"] for call in mismatches], ["aten::sin", "aten::sum"]
+        )
+
+    def test_tensor_hash_redistribute(self, device):
+        device_module = torch.get_device_module(device)
+        if device_module.get_device_properties(device).total_memory < 2**26:
+            self.skipTest("requires at least 64 MiB of device memory")
+
+        # test that hashing collectives gives correct results
+        mesh = DeviceMesh(torch.device(device).type, list(range(self.world_size)))
+
+        local_tensor = torch.ones(2**18, device=device)
+        dt = DTensor.from_local(local_tensor, mesh, [Shard(0)], run_check=False)
+
+        with DebugMode() as debug_mode, DebugMode.log_tensor_hashes():
+            dt.redistribute(mesh, [Replicate()])
+
+        # Find all_gather hash
+        all_gather_logs = [
+            op
+            for op in debug_mode.logs
+            if isinstance(op, _OpCall)
+            and op.op == torch.ops._c10d_functional.all_gather_into_tensor.default
+        ]
+        self.assertEqual(len(all_gather_logs), 1)
+        actual_hash = all_gather_logs[0].log["hash"]
+        self.assertEqual(actual_hash, float(local_tensor.numel() * self.world_size))
+
+    def test_check_triton_hash_mismatches(self, device):
+        if not has_triton_for_device(device):
+            self.skipTest(f"requires Triton on {device}")
+
+        import triton
+
+        from torch.testing._internal.triton_utils import add_kernel_autotuned
+
+        def call_triton(x, y):
+            output = torch.zeros_like(x)
+            n_elements = output.numel()
+            grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)  # noqa: E731
+            add_kernel_autotuned[grid](x, y, output, n_elements)
+            return output
+
+        a = torch.randn(128, device=device)
+        b = torch.randn(128, device=device)
+        c = torch.randn(128, device=device)
+
+        # Run with hash logging to verify triton kernels can be hashed
+        with DebugMode() as dm_t1, DebugMode.log_tensor_hashes(hash_inputs=True):
+            torch.compile(call_triton)(a, b)
+
+        # Different inputs should have different hashes in triton kernels
+        with DebugMode() as dm_t2, DebugMode.log_tensor_hashes(hash_inputs=True):
+            torch.compile(call_triton)(a, c)
+
+        # Compare triton kernel hashes
+        mismatches = DebugMode.check_hash_mismatches(
+            dm_t1.logs, dm_t2.logs, compare_inputs=True
+        )
+        triton_mismatches = [m for m in mismatches if m["call_type"] == "triton kernel"]
+        self.assertGreater(len(triton_mismatches), 0)
+
+        # check both input & output hash mismatches are detected
+        self.assertGreater(len([m for m in triton_mismatches if m["is_input_hash"]]), 0)
+        self.assertGreater(
+            len([m for m in triton_mismatches if not m["is_input_hash"]]), 0
+        )
+
+    def test_check_structure_mismatches(self, device):
+        x = torch.randn(32, 32, device=device)
+
+        with DebugMode() as dm1, DebugMode.log_tensor_hashes():
+            x.sin()
+        with DebugMode() as dm2, DebugMode.log_tensor_hashes():
+            x.cos()
+        with DebugMode() as dm3, DebugMode.log_tensor_hashes():
+            x.sin().cos()
+
+        with self.assertRaisesRegex(ValueError, "Operators don't match"):
+            DebugMode.check_hash_mismatches(dm1.logs, dm2.logs)
+
+        with self.assertRaisesRegex(ValueError, "Log lengths don't match"):
+            DebugMode.check_hash_mismatches(dm1.logs, dm3.logs)
+
+    def test_pretty_print_dtensor_make_fx(self, device):
+        mesh = DeviceMesh(torch.device(device).type, list(range(self.world_size)))
+
+        A = torch.randn(8, 32)
+        B = torch.randn(32, 32)
+        dA = distribute_tensor(A, mesh, [Shard(0)]).requires_grad_()
+        dB = distribute_tensor(B, mesh, [Replicate()]).requires_grad_()
+
+        def f(dA, dB):
+            dy = torch.mm(dA, dB)
+            loss = dy.sum()
+            loss.backward()
+            return dA.grad, dB.grad
+
+        # We actually need the tracing_mode='fake' here, or to trace under a FakeTensorMode.
+        # make_fx has some logic to ensure we don't accidentally stash real tensors in the graph
+        # so we won't stash our DTensors properly if they don't hold Fake inner tensors
+        gm = make_fx(f, tracing_mode="fake")(dA, dB)
+        # DCE isn't necessary here, there were just a lot of dead detach() nodes that spammed the graph
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
+        # Colored is nice for actual viewing, not using in this test though
+        gm_str = gm.print_readable(colored=False, print_output=False)
+        self.assertTrue('"DTensor(f32[8, 32], S(0))" = torch.ops.aten.mm' in gm_str)
+
+
+class TestDebugMode(_DebugModeTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_stack_trace_in_compiled_region(self):
         class Foo(torch.nn.Module):
             def __init__(self):
@@ -450,150 +884,6 @@ class TestDTensorDebugMode(TestCase):
         self.assertTrue("x = x.sum()" in op_calls[1].stack_trace)
         self.assertTrue("x = self.l2(x)" in op_calls[2].stack_trace)
         self.assertTrue("x = x.relu()" in op_calls[12].stack_trace)
-
-    def test_debug_mode_densor_redistribution_trace(self):
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size).view(4, 2))
-
-        x = torch.randn(16, 8, requires_grad=True)
-        y = torch.randn(8, 16, requires_grad=True)
-        x_dtensor = DTensor.from_local(x, mesh, [Shard(0), Shard(0)], run_check=False)
-        y_dtensor = DTensor.from_local(y, mesh, [Shard(1), Shard(1)], run_check=False)
-        x_dtensor._spec.shard_order = (ShardOrderEntry(tensor_dim=0, mesh_dims=(0, 1)),)
-        y_dtensor._spec.shard_order = (ShardOrderEntry(tensor_dim=1, mesh_dims=(0, 1)),)
-        with DebugMode(record_torchfunction=False, record_output=False) as debug_mode:
-            torch.mm(x_dtensor, y_dtensor).sum()
-
-        self.assertExpectedInline(
-            debug_mode.debug_string(),
-            """\
-  aten::mm(dt: f32[128, 8]| S(0)[0]S(0)[1], dt: f32[8, 128]| S(1)[0]S(1)[1])
-    redistribute_input [implicit] (1, S(1)[0]S(1)[1] -> RR)
-      redistribute_input(t: f32[8, 16], trace: S(1)[0]S(1)[1]->S(1)R->RR)
-        _c10d_functional::all_gather_into_tensor(t: f32[8, 16], 2, 3)
-        _c10d_functional::_wrap_tensor_autograd(t: f32[16, 16])
-        _c10d_functional::wait_tensor(t: f32[16, 16])
-        aten::chunk(t: f32[16, 16], 2)
-        aten::cat(['t: f32[8, 16]', 't: f32[8, 16]'], 1)
-        _c10d_functional::all_gather_into_tensor(t: f32[8, 32], 4, 1)
-        _c10d_functional::_wrap_tensor_autograd(t: f32[32, 32])
-        _c10d_functional::wait_tensor(t: f32[32, 32])
-        aten::chunk(t: f32[32, 32], 4)
-        aten::cat(['t: f32[8, 32]', 't: f32[8, 32]', 't: f32[8, 32]', 't: f32[8, 32]'], 1)
-    aten::mm(t: f32[16, 8], t: f32[8, 128])
-  aten::sum(dt: f32[128, 128]| S(0)[0]S(0)[1])
-    aten::sum(t: f32[16, 128])""",
-        )
-
-    def test_debug_mode_explicit_redistribute(self):
-        """Test that explicit user-called redistribute shows [explicit] annotation."""
-        mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
-
-        x = torch.randn(1, 8)
-        x_dtensor = DTensor.from_local(x, mesh, [Shard(0)], run_check=False)
-
-        with DebugMode() as debug_mode:
-            x_dtensor.redistribute(mesh, [Replicate()])
-
-        self.assertExpectedInline(
-            debug_mode.debug_string(),
-            """\
-    redistribute_input [explicit] (t: f32[1, 8], trace: S(0)->R)
-      _c10d_functional::all_gather_into_tensor(t: f32[1, 8], 8, 0)  ->  t: f32[8, 8]
-      _c10d_functional::_wrap_tensor_autograd(t: f32[8, 8])  ->  t: f32[8, 8]
-      _c10d_functional::wait_tensor(t: f32[8, 8])  ->  t: f32[8, 8]""",
-        )
-
-        with DebugMode() as debug_mode:
-            x_dtensor.full_tensor()
-
-        self.assertExpectedInline(
-            debug_mode.debug_string(),
-            """\
-    redistribute_input [explicit] (t: f32[1, 8], trace: S(0)->R)
-      _c10d_functional::all_gather_into_tensor(t: f32[1, 8], 8, 0)  ->  t: f32[8, 8]
-      _c10d_functional::_wrap_tensor_autograd(t: f32[8, 8])  ->  t: f32[8, 8]
-      _c10d_functional::wait_tensor(t: f32[8, 8])  ->  t: f32[8, 8]
-    aten::view(t: f32[8, 8], [8, 8])  ->  t: f32[8, 8]""",
-        )
-
-    def test_output_placements(self):
-        """Test that output placements are recorded for multi-output DTensor ops."""
-        mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
-
-        # Use topk which returns multiple outputs (values, indices)
-        # Shard on dim=1 (the topk dimension) to trigger redistribution
-        x = torch.randn(8, 2, requires_grad=False)
-        x_dtensor = DTensor.from_local(x, mesh, [Shard(1)], run_check=False)
-
-        # Test with redistribution (slow path) - output placements should be recorded
-        with DebugMode(record_output=True) as debug_mode:
-            torch.topk(x_dtensor, k=4, dim=1)
-
-        self.assertExpectedInline(
-            debug_mode.debug_string(),
-            """\
-  aten::topk(dt: f32[8, 16]| S(1), 4, 1)
-    -> output: ('R', 'R')
-    redistribute_input [implicit] (0, S(1) -> R)
-      redistribute_input(t: f32[8, 2], trace: S(1)->R)
-        _c10d_functional::all_gather_into_tensor(t: f32[8, 2], 8, 0)  ->  t: f32[64, 2]
-        _c10d_functional::_wrap_tensor_autograd(t: f32[64, 2])  ->  t: f32[64, 2]
-        _c10d_functional::wait_tensor(t: f32[64, 2])  ->  t: f32[64, 2]
-        aten::chunk(t: f32[64, 2], 8)  ->  ['t: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]']
-        aten::cat(['t: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]'], 1)  ->  t: f32[8, 16]
-    aten::topk(t: f32[8, 16], 4, 1)  ->  ('t: f32[8, 4]', 't: i64[8, 4]')""",
-        )
-
-    def test_debug_mode_einsum(self):
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size).view(4, 2))
-
-        # Create test tensors with mixed Partial placements: P(sum)R and RP(sum).
-        # Per-input linearity allows bmm to operate directly on Partial inputs
-        # without redistribution, producing P(sum)P(sum) output.
-        # Numerics are verified in test_matrix_ops.py::test_mm_partial_inputs.
-        a = torch.randn(16, 6, 8)
-        b = torch.randn(8, 4, 4)
-
-        a_dt = DTensor.from_local(a, mesh, [Partial(), Replicate()], run_check=False)
-        b_dt = DTensor.from_local(b, mesh, [Replicate(), Partial()], run_check=False)
-
-        # Capture the operator decomposition
-        with DebugMode(record_torchfunction=True, record_output=False) as debug_mode:
-            torch.einsum("bld,dnh->blnh", a_dt, b_dt)
-
-        self.assertExpectedInline(
-            debug_mode.debug_string(),
-            """\
-  torch.functional.einsum(bld,dnh->blnh, dt: f32[16, 6, 8]| P(sum)R, dt: f32[8, 4, 4]| RP(sum))
-    aten::unsqueeze(dt: f32[16, 6, 8]| P(sum)R, 3)
-      aten::unsqueeze(t: f32[16, 6, 8], 3)
-    aten::unsqueeze(dt: f32[16, 6, 8, 1]| P(sum)R, 4)
-      aten::unsqueeze(t: f32[16, 6, 8, 1], 4)
-    aten::permute(dt: f32[16, 6, 8, 1, 1]| P(sum)R, [0, 1, 3, 4, 2])
-      aten::permute(t: f32[16, 6, 8, 1, 1], [0, 1, 3, 4, 2])
-    aten::unsqueeze(dt: f32[8, 4, 4]| RP(sum), 3)
-      aten::unsqueeze(t: f32[8, 4, 4], 3)
-    aten::unsqueeze(dt: f32[8, 4, 4, 1]| RP(sum), 4)
-      aten::unsqueeze(t: f32[8, 4, 4, 1], 4)
-    aten::permute(dt: f32[8, 4, 4, 1, 1]| RP(sum), [3, 4, 1, 2, 0])
-      aten::permute(t: f32[8, 4, 4, 1, 1], [3, 4, 1, 2, 0])
-    aten::permute(dt: f32[16, 6, 1, 1, 8]| P(sum)R, [0, 1, 4, 2, 3])
-      aten::permute(t: f32[16, 6, 1, 1, 8], [0, 1, 4, 2, 3])
-    aten::view(dt: f32[16, 6, 8, 1, 1]| P(sum)R, [1, 96, 8])
-      aten::view(t: f32[16, 6, 8, 1, 1], [1, 96, 8])
-    aten::permute(dt: f32[1, 1, 4, 4, 8]| RP(sum), [4, 2, 3, 0, 1])
-      aten::permute(t: f32[1, 1, 4, 4, 8], [4, 2, 3, 0, 1])
-    aten::view(dt: f32[8, 4, 4, 1, 1]| RP(sum), [1, 8, 16])
-      aten::view(t: f32[8, 4, 4, 1, 1], [1, 8, 16])
-    aten::bmm(dt: f32[1, 96, 8]| P(sum)R, dt: f32[1, 8, 16]| RP(sum))
-      aten::bmm(t: f32[1, 96, 8], t: f32[1, 8, 16])
-    aten::view(dt: f32[1, 96, 16]| P(sum)P(sum), [16, 6, 1, 4, 4])
-      aten::view(t: f32[1, 96, 16], [16, 6, 1, 4, 4])
-    aten::permute(dt: f32[16, 6, 1, 4, 4]| P(sum)P(sum), [0, 1, 3, 4, 2])
-      aten::permute(t: f32[16, 6, 1, 4, 4], [0, 1, 3, 4, 2])
-    aten::view(dt: f32[16, 6, 4, 4, 1]| P(sum)P(sum), [16, 6, 4, 4])
-      aten::view(t: f32[16, 6, 4, 4, 1], [16, 6, 4, 4])""",
-        )
 
     def test_real_tensor(self):
         x = torch.randn(8, 8, 8)
@@ -660,40 +950,6 @@ class TestDTensorDebugMode(TestCase):
 
         self.assertTrue(hasattr(debug_mode.operators[0], "args"))
         self.assertEqual(id(debug_mode.operators[0].args[0]), id(y))
-
-    @parametrize("has_inner_mode", [True, False])
-    @parametrize("has_outer_mode", [True, False])
-    def test_nested_debug_mode(self, has_inner_mode, has_outer_mode):
-        class DummyTorchDispatchMode1(TorchDispatchMode):
-            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-                return func(*args, **kwargs)
-
-        class DummyTorchDispatchMode2(TorchDispatchMode):
-            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-                return func(*args, **kwargs)
-
-        mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
-
-        x = torch.randn(1, 8, requires_grad=True)
-        y = torch.randn(1, 32, requires_grad=True)
-        x_dtensor = DTensor.from_local(x, mesh, [Shard(0)], run_check=False)
-        y_dtensor = DTensor.from_local(y, mesh, [Shard(0)], run_check=False)
-
-        inner_mode = (
-            DummyTorchDispatchMode1() if has_inner_mode else contextlib.nullcontext()
-        )
-        outer_mode = (
-            DummyTorchDispatchMode2() if has_outer_mode else contextlib.nullcontext()
-        )
-
-        with outer_mode:
-            with DebugMode() as debug_mode:
-                with inner_mode:
-                    torch.mm(x_dtensor, y_dtensor)
-
-        self.assertTrue(
-            "redistribute_input [implicit] (1, S(0) -> R)" in debug_mode.debug_string()
-        )
 
     def test_debug_mode_higher_order_cond(self):
         """Test DebugMode with higher order operation."""
@@ -1024,161 +1280,6 @@ class TestDTensorDebugMode(TestCase):
     aten::add_.Tensor(t: i64[], 1)  ->  t: i64[]  # {'input_hash': ((2.0, None), {}), 'hash': 3.0}""",
         )
 
-    @unittest.skipIf(not HAS_GPU, "requires GPU")
-    @unittest.skipIf(not has_triton_package(), "requires triton")
-    def test_triton_kernel_logs(self):
-        import triton
-
-        from torch.testing._internal.triton_utils import add_kernel_autotuned
-
-        def call_triton(x, y):
-            output = torch.zeros_like(x)
-            n_elements = output.numel()
-            grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)  # noqa: E731
-            add_kernel_autotuned[grid](x, y, output, n_elements)
-            return output
-
-        x = torch.randn(128, device=GPU_TYPE)
-        y = torch.randn(128, device=GPU_TYPE)
-
-        with DebugMode() as debug_mode:
-            torch.compile(call_triton)(x, y)
-
-        triton_calls = [
-            op for op in debug_mode.operators if isinstance(op, _TritonKernelCall)
-        ]
-        self.assertGreater(len(triton_calls), 0)
-        self.assertIn("[triton]", triton_calls[0].render([]))
-
-    def test_check_hash_mismatches(self):
-        x = torch.randn(64, 64, device=GPU_TYPE)
-        x_different = torch.randn(64, 64, device=GPU_TYPE)
-
-        # Identical runs should have no mismatches
-        with DebugMode() as dm1, DebugMode.log_tensor_hashes():
-            x.sin().sum()
-        with DebugMode() as dm2, DebugMode.log_tensor_hashes():
-            x.sin().sum()
-        mismatches = DebugMode.check_hash_mismatches(dm1.logs, dm2.logs)
-        self.assertEqual(len(mismatches), 0)
-
-        # Different inputs should produce hash mismatches
-        with DebugMode() as dm3, DebugMode.log_tensor_hashes():
-            x_different.sin().sum()
-
-        # Check that mismatches are detected
-        mismatches = DebugMode.check_hash_mismatches(dm1.logs, dm3.logs)
-        self.assertEqual(len(mismatches), 2)
-        self.assertEqual(
-            [call["call"] for call in mismatches], ["aten::sin", "aten::sum"]
-        )
-
-    @unittest.skipIf(
-        not torch.cuda.is_available()
-        or torch.cuda.get_device_properties(0).total_memory < 2**26,
-        "Being conservative, test peak memory is 25MB?",
-    )
-    def test_tensor_hash_redistribute(self):
-        # test that hashing collectives gives correct results
-        mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
-
-        local_tensor = torch.ones(2**18, device=self.device_type)
-        dt = DTensor.from_local(local_tensor, mesh, [Shard(0)], run_check=False)
-
-        with DebugMode() as debug_mode, DebugMode.log_tensor_hashes():
-            dt.redistribute(mesh, [Replicate()])
-
-        # Find all_gather hash
-        all_gather_logs = [
-            op
-            for op in debug_mode.logs
-            if isinstance(op, _OpCall)
-            and op.op == torch.ops._c10d_functional.all_gather_into_tensor.default
-        ]
-        self.assertEqual(len(all_gather_logs), 1)
-        actual_hash = all_gather_logs[0].log["hash"]
-        self.assertEqual(actual_hash, float(local_tensor.numel() * self.world_size))
-
-    @unittest.skipIf(not HAS_GPU, "requires GPU")
-    @unittest.skipIf(not has_triton_package(), "requires triton")
-    def test_check_triton_hash_mismatches(self):
-        import triton
-
-        from torch.testing._internal.triton_utils import add_kernel_autotuned
-
-        def call_triton(x, y):
-            output = torch.zeros_like(x)
-            n_elements = output.numel()
-            grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)  # noqa: E731
-            add_kernel_autotuned[grid](x, y, output, n_elements)
-            return output
-
-        a = torch.randn(128, device=GPU_TYPE)
-        b = torch.randn(128, device=GPU_TYPE)
-        c = torch.randn(128, device=GPU_TYPE)
-
-        # Run with hash logging to verify triton kernels can be hashed
-        with DebugMode() as dm_t1, DebugMode.log_tensor_hashes(hash_inputs=True):
-            torch.compile(call_triton)(a, b)
-
-        # Different inputs should have different hashes in triton kernels
-        with DebugMode() as dm_t2, DebugMode.log_tensor_hashes(hash_inputs=True):
-            torch.compile(call_triton)(a, c)
-
-        # Compare triton kernel hashes
-        mismatches = DebugMode.check_hash_mismatches(
-            dm_t1.logs, dm_t2.logs, compare_inputs=True
-        )
-        triton_mismatches = [m for m in mismatches if m["call_type"] == "triton kernel"]
-        self.assertGreater(len(triton_mismatches), 0)
-
-        # check both input & output hash mismatches are detected
-        self.assertGreater(len([m for m in triton_mismatches if m["is_input_hash"]]), 0)
-        self.assertGreater(
-            len([m for m in triton_mismatches if not m["is_input_hash"]]), 0
-        )
-
-    def test_check_structure_mismatches(self):
-        x = torch.randn(32, 32, device=self.device_type)
-
-        with DebugMode() as dm1, DebugMode.log_tensor_hashes():
-            x.sin()
-        with DebugMode() as dm2, DebugMode.log_tensor_hashes():
-            x.cos()
-        with DebugMode() as dm3, DebugMode.log_tensor_hashes():
-            x.sin().cos()
-
-        with self.assertRaisesRegex(ValueError, "Operators don't match"):
-            DebugMode.check_hash_mismatches(dm1.logs, dm2.logs)
-
-        with self.assertRaisesRegex(ValueError, "Log lengths don't match"):
-            DebugMode.check_hash_mismatches(dm1.logs, dm3.logs)
-
-    def test_pretty_print_dtensor_make_fx(self):
-        mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
-
-        A = torch.randn(8, 32)
-        B = torch.randn(32, 32)
-        dA = distribute_tensor(A, mesh, [Shard(0)]).requires_grad_()
-        dB = distribute_tensor(B, mesh, [Replicate()]).requires_grad_()
-
-        def f(dA, dB):
-            dy = dA @ dB
-            loss = dy.sum()
-            loss.backward()
-            return dA.grad, dB.grad
-
-        # We actually need the tracing_mode='fake' here, or to trace under a FakeTensorMode.
-        # make_fx has some logic to ensure we don't accidentally stash real tensors in the graph
-        # so we won't stash our DTensors properly if they don't hold Fake inner tensors
-        gm = make_fx(f, tracing_mode="fake")(dA, dB)
-        # DCE isn't necessary here, there were just a lot of dead detach() nodes that spammed the graph
-        gm.graph.eliminate_dead_code()
-        gm.recompile()
-        # Colored is nice for actual viewing, not using in this test though
-        gm_str = gm.print_readable(colored=False, print_output=False)
-        self.assertTrue('"DTensor(f32[8, 32], S(0))" = torch.ops.aten.mm' in gm_str)
-
     @torch._functorch.config.patch(guess_tangent_strides_as_outputs=True)
     def test_invoke_subgraph(self):
         # Test that DebugMode can trace the operations inside
@@ -1293,7 +1394,9 @@ class TestDTensorDebugMode(TestCase):
 
 
 class TestDebugModeUtils(TestCase):
-    """Test DebugMode with NCCL backend without using DTensor."""
+    """Test CPU-safe DebugMode hash utilities."""
+
+    hw_classification = HardwareClassification.GENERIC
 
     def test_hash_empty_tensor(self):
         t = torch.tensor([])
@@ -1304,7 +1407,9 @@ class TestDebugModeUtils(TestCase):
         self.assertTrue(isinstance(out, int))
 
 
-class TestDTensorDebugModeNCCLBackend(MultiProcessTestCase):
+class TestDTensorDebugModeCollectives(MultiProcessTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self):
         return 2  # Need at least 2 ranks for collectives
@@ -1313,17 +1418,24 @@ class TestDTensorDebugModeNCCLBackend(MultiProcessTestCase):
         super().setUp()
         self._spawn_processes()
 
-    def _init_process_group(self):
-        """Initialize NCCL process group for each spawned process."""
-        torch.cuda.set_device(self.rank)
+    def _init_process_group(self, device_type):
+        """Initialize the accelerator process group for each spawned process."""
+        try:
+            backend = dist.get_default_backend_for_device(device_type)
+        except ValueError as exc:
+            self.skipTest(str(exc))
+        if not dist.is_backend_available(backend):
+            self.skipTest(f"Backend {backend} is unavailable")
+
+        torch.get_device_module(device_type).set_device(self.rank)
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
-            "nccl",
+            backend,
             world_size=self.world_size,
             rank=self.rank,
             store=store,
         )
-        self.device = f"cuda:{self.rank}"
+        self.device = torch.device(device_type, self.rank)
 
     def _destroy_process_group(self):
         """Destroy the process group."""
@@ -1336,15 +1448,12 @@ class TestDTensorDebugModeNCCLBackend(MultiProcessTestCase):
         except OSError:
             pass
 
-    @requires_nccl()
     @skip_if_lt_x_gpu(2)
-    def test_allgather_base(self):
-        self._init_process_group()
-        tensor = torch.ones(10, 10, device=torch.device(self.device)) * (self.rank + 1)
+    def test_allgather_base(self, device):
+        self._init_process_group(torch.device(device).type)
+        tensor = torch.ones(10, 10, device=self.device) * (self.rank + 1)
         # Output size must be world_size * input_size
-        output_tensor = torch.zeros(
-            10 * self.world_size, 10, device=torch.device(self.device)
-        )
+        output_tensor = torch.zeros(10 * self.world_size, 10, device=self.device)
 
         with DebugMode() as debug_mode, DebugMode.log_tensor_hashes(hash_inputs=True):
             dist.all_gather_single(output_tensor, tensor)
@@ -1362,16 +1471,13 @@ class TestDTensorDebugModeNCCLBackend(MultiProcessTestCase):
 
         self._destroy_process_group()
 
-    @requires_nccl()
     @skip_if_lt_x_gpu(2)
-    def test_allgather_base_async_op(self):
+    def test_allgather_base_async_op(self, device):
         """Test all_gather_into_tensor with async_op=True."""
-        self._init_process_group()
-        tensor = torch.ones(10, 10, device=torch.device(self.device)) * (self.rank + 1)
+        self._init_process_group(torch.device(device).type)
+        tensor = torch.ones(10, 10, device=self.device) * (self.rank + 1)
         # Output size must be world_size * input_size
-        output_tensor = torch.zeros(
-            10 * self.world_size, 10, device=torch.device(self.device)
-        )
+        output_tensor = torch.zeros(10 * self.world_size, 10, device=self.device)
 
         with DebugMode() as debug_mode, DebugMode.log_tensor_hashes(hash_inputs=True):
             # Call with async_op=True returns a work handle
@@ -1397,11 +1503,10 @@ class TestDTensorDebugModeNCCLBackend(MultiProcessTestCase):
 
         self._destroy_process_group()
 
-    @requires_nccl()
     @skip_if_lt_x_gpu(2)
-    def test_allgather_functional_with_async_collective_tensor(self):
-        self._init_process_group()
-        tensor = torch.ones(10, 10, device=torch.device(self.device)) * (self.rank + 1)
+    def test_allgather_functional_with_async_collective_tensor(self, device):
+        self._init_process_group(torch.device(device).type)
+        tensor = torch.ones(10, 10, device=self.device) * (self.rank + 1)
 
         # Use functional collectives which return AsyncCollectiveTensor
         with DebugMode() as debug_mode, DebugMode.log_tensor_hashes():
@@ -1428,7 +1533,18 @@ class TestDTensorDebugModeNCCLBackend(MultiProcessTestCase):
         self._destroy_process_group()
 
 
-instantiate_parametrized_tests(TestDTensorDebugMode)
+instantiate_device_type_tests(
+    TestDTensorDebugMode,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestDTensorDebugModeCollectives,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
 
 
 if __name__ == "__main__":
