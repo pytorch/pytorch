@@ -53,6 +53,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
+    skipIfTorchDynamo,
     TestCase,
 )
 from torch.testing._internal.two_tensor import TwoTensor
@@ -173,65 +174,44 @@ class TestAOTAutogradLayouts(TestCase):
 
     def test_segment_slice_value_semantics_and_indexing(self):
         s = SegmentSlice((FwOut.USER_OUTPUTS,), start=4, stop=6)
-        self.assertEqual(s.name, "user_outputs")
-        self.assertEqual(s.slice, slice(4, 6))
-        self.assertEqual(s.slice_src, "4:6")
-        self.assertEqual(len(s), 2)
-        self.assertTrue(bool(s))
-        self.assertEqual(list(s.indices()), [4, 5])
-        self.assertEqual(s.index(0), 4)
-        self.assertEqual(s.index(1), 5)
-        with self.assertRaises(IndexError):
-            s.index(-1)
-        with self.assertRaises(IndexError):
-            s.index(2)
-        with self.assertRaises(AssertionError):
-            s.single_index()
+        self.assertEqual(
+            (s.name, s.slice, s.slice_src, len(s), bool(s), list(s.indices())),
+            ("user_outputs", slice(4, 6), "4:6", 2, True, [4, 5]),
+        )
+        self.assertEqual((s.index(0), s.index(1)), (4, 5))
+        for bad_idx in (-1, 2):
+            self.assertRaises(IndexError, s.index, bad_idx)
+        self.assertRaises(AssertionError, s.single_index)
 
         empty = SegmentSlice((FwOut.INTERMEDIATE_BASES,), start=6, stop=6)
-        self.assertEqual(len(empty), 0)
-        self.assertFalse(bool(empty))
-        self.assertEqual(list(empty.indices()), [])
-        with self.assertRaises(IndexError):
-            empty.index(0)
-        with self.assertRaises(AssertionError):
-            empty.single_index()
+        self.assertEqual(
+            (len(empty), bool(empty), list(empty.indices())), (0, False, [])
+        )
+        self.assertRaises(IndexError, empty.index, 0)
+        self.assertRaises(AssertionError, empty.single_index)
 
-        single = SegmentSlice((FwOut.RNG_OFFSET,), start=6, stop=7)
-        self.assertEqual(single.single_index(), 6)
-
-        self.assertEqual(s, SegmentSlice((FwOut.USER_OUTPUTS,), start=4, stop=6))
+        self.assertEqual(SegmentSlice((FwOut.RNG_OFFSET,), 6, 7).single_index(), 6)
+        self.assertEqual(s, SegmentSlice((FwOut.USER_OUTPUTS,), 4, 6))
         self.assertEqual(hash(s), hash(SegmentSlice((FwOut.USER_OUTPUTS,), 4, 6)))
-        self.assertNotEqual(s, SegmentSlice((BwIn.TANGENTS,), start=4, stop=6))
+        self.assertNotEqual(s, SegmentSlice((BwIn.TANGENTS,), 4, 6))
 
-        with self.assertRaises(ValueError):
-            SegmentSlice((), start=0, stop=0)
-        with self.assertRaises(ValueError):
-            SegmentSlice((FwOut.USER_OUTPUTS,), start=-1, stop=1)
-        with self.assertRaises(ValueError):
-            SegmentSlice((FwOut.USER_OUTPUTS,), start=3, stop=2)
+        for bad_args in (
+            ((), 0, 0),
+            ((FwOut.USER_OUTPUTS,), -1, 1),
+            ((FwOut.USER_OUTPUTS,), 3, 2),
+        ):
+            self.assertRaises(ValueError, SegmentSlice, *bad_args)
 
     def test_layout_construction_validation(self):
-        with self.assertRaises(TypeError):
-            SegmentLayout([(FwOut.USER_OUTPUTS, 1)])
-
-        # Out of canonical order
-        with self.assertRaises(ValueError):
-            ForwardOutputLayout([(FwOut.USER_OUTPUTS, 1), (FwOut.MUTATED_INPUTS, 1)])
-
-        # Duplicate segment
-        with self.assertRaises(ValueError):
-            ForwardOutputLayout([(FwOut.USER_OUTPUTS, 1), (FwOut.USER_OUTPUTS, 0)])
-
-        # Negative and bool counts
-        with self.assertRaises(ValueError):
-            ForwardOutputLayout([(FwOut.USER_OUTPUTS, -1)])
-        with self.assertRaises(ValueError):
-            ForwardOutputLayout([(FwOut.USER_OUTPUTS, True)])
-
-        # Wrong boundary enum
-        with self.assertRaises(TypeError):
-            ForwardOutputLayout([(BwIn.TANGENTS, 1)])  # type: ignore[list-item]
+        self.assertRaises(TypeError, SegmentLayout, [(FwOut.USER_OUTPUTS, 1)])
+        for bad_segs in (
+            [(FwOut.USER_OUTPUTS, 1), (FwOut.MUTATED_INPUTS, 1)],  # out of order
+            [(FwOut.USER_OUTPUTS, 1), (FwOut.USER_OUTPUTS, 0)],  # duplicate
+            [(FwOut.USER_OUTPUTS, -1)],  # negative
+            [(FwOut.USER_OUTPUTS, True)],  # bool
+        ):
+            self.assertRaises(ValueError, ForwardOutputLayout, bad_segs)
+        self.assertRaises(TypeError, ForwardOutputLayout, [(BwIn.TANGENTS, 1)])
 
     def test_membership_lookup_and_error_types(self):
         layout = ForwardOutputLayout(
@@ -241,40 +221,28 @@ class TestAOTAutogradLayouts(TestCase):
                 (FwOut.INTERMEDIATE_BASES, 1),
             ]
         )
-
-        # Schema membership vs truthiness
         self.assertIn(FwOut.MUTATED_INPUTS, layout)
         self.assertFalse(bool(layout.mutated_inputs()))
         self.assertIn(FwOut.USER_OUTPUTS, layout)
         self.assertTrue(bool(layout.user_outputs()))
-        self.assertNotIn(FwOut.SAVED_SYMINTS, layout)
-        self.assertNotIn(BwIn.SAVED_SYMINTS, layout)
-        self.assertNotIn("user_outputs", layout)
+        for absent in (FwOut.SAVED_SYMINTS, BwIn.SAVED_SYMINTS, "user_outputs"):
+            self.assertNotIn(absent, layout)
 
-        # Strict lookup raises SegmentNotInLayoutError (LookupError, NOT AttributeError)
         self.assertTrue(issubclass(SegmentNotInLayoutError, LookupError))
         self.assertFalse(issubclass(SegmentNotInLayoutError, AttributeError))
-        with self.assertRaises(SegmentNotInLayoutError):
-            _ = layout[FwOut.SAVED_SYMINTS]
-        with self.assertRaises(SegmentNotInLayoutError):
-            layout.saved_symints()
+        self.assertRaises(SegmentNotInLayoutError, lambda: layout[FwOut.SAVED_SYMINTS])
+        self.assertRaises(SegmentNotInLayoutError, layout.saved_symints)
 
-        # Non-raising lookup
         self.assertIsNone(layout.get(FwOut.SAVED_SYMINTS))
         self.assertEqual(
             layout.get(FwOut.MUTATED_INPUTS),
             SegmentSlice((FwOut.MUTATED_INPUTS,), 0, 0),
         )
         self.assertEqual(
-            layout.get(FwOut.USER_OUTPUTS),
-            SegmentSlice((FwOut.USER_OUTPUTS,), 0, 2),
+            layout.get(FwOut.USER_OUTPUTS), SegmentSlice((FwOut.USER_OUTPUTS,), 0, 2)
         )
-
-        # Cross-enum lookup raises TypeError even on .get()
-        with self.assertRaises(TypeError):
-            _ = layout[BwIn.TANGENTS]  # type: ignore[index]
-        with self.assertRaises(TypeError):
-            layout.get(BwIn.TANGENTS)  # type: ignore[arg-type]
+        self.assertRaises(TypeError, lambda: layout[BwIn.TANGENTS])  # type: ignore[index]
+        self.assertRaises(TypeError, layout.get, BwIn.TANGENTS)  # type: ignore[arg-type]
 
     def test_contiguous_span_strict_adjacency(self):
         layout = ForwardOutputLayout(
@@ -286,47 +254,35 @@ class TestAOTAutogradLayouts(TestCase):
                 (FwOut.SAVED_TENSORS_VC, 1),
             ]
         )
-
         span = layout.raw_returns()
         self.assertEqual(span.name, "mutated_inputs+user_outputs+intermediate_bases")
         self.assertEqual((span.start, span.stop), (0, 3))
 
-        # Skipping a 0-length intermediate segment MUST fail
-        with self.assertRaises(ValueError):
-            layout.contiguous_span(FwOut.MUTATED_INPUTS, FwOut.INTERMEDIATE_BASES)
-        with self.assertRaises(ValueError):
-            layout.contiguous_span(FwOut.INTERMEDIATE_BASES, FwOut.SAVED_TENSORS_VC)
-
-        # Out-of-order or duplicate 0-length segments MUST fail
-        with self.assertRaises(ValueError):
-            layout.contiguous_span(FwOut.USER_OUTPUTS, FwOut.MUTATED_INPUTS)
-        with self.assertRaises(ValueError):
-            layout.contiguous_span(FwOut.USER_OUTPUTS, FwOut.USER_OUTPUTS)
-
-        # Empty args and absent segments
-        with self.assertRaises(ValueError):
-            layout.contiguous_span()
-        with self.assertRaises(SegmentNotInLayoutError):
-            layout.contiguous_span(FwOut.SAVED_TENSORS_VC, FwOut.SAVED_TENSORS_NO_VC)
+        # Skipped 0-length segments, out-of-order, duplicates, and empty args all fail.
+        for bad_span in (
+            (FwOut.MUTATED_INPUTS, FwOut.INTERMEDIATE_BASES),
+            (FwOut.INTERMEDIATE_BASES, FwOut.SAVED_TENSORS_VC),
+            (FwOut.USER_OUTPUTS, FwOut.MUTATED_INPUTS),
+            (FwOut.USER_OUTPUTS, FwOut.USER_OUTPUTS),
+            (),
+        ):
+            self.assertRaises(ValueError, layout.contiguous_span, *bad_span)
+        self.assertRaises(
+            SegmentNotInLayoutError,
+            layout.contiguous_span,
+            FwOut.SAVED_TENSORS_VC,
+            FwOut.SAVED_TENSORS_NO_VC,
+        )
 
     def test_extract_length_and_cross_layout_checks(self):
-        compiled = ForwardOutputLayout(
-            [
-                (FwOut.FW_TOKENS, 1),
-                (FwOut.MUTATED_INPUTS, 1),
-                (FwOut.USER_OUTPUTS, 2),
-                (FwOut.INTERMEDIATE_BASES, 0),
-                (FwOut.RNG_OFFSET, 1),
-            ]
-        )
-        runtime = ForwardOutputLayout(
-            [
-                (FwOut.MUTATED_INPUTS, 1),
-                (FwOut.USER_OUTPUTS, 2),
-                (FwOut.INTERMEDIATE_BASES, 0),
-                (FwOut.RNG_OFFSET, 1),
-            ]
-        )
+        base = [
+            (FwOut.MUTATED_INPUTS, 1),
+            (FwOut.USER_OUTPUTS, 2),
+            (FwOut.INTERMEDIATE_BASES, 0),
+            (FwOut.RNG_OFFSET, 1),
+        ]
+        compiled = ForwardOutputLayout([(FwOut.FW_TOKENS, 1), *base])
+        runtime = ForwardOutputLayout(base)
         bw_in = BackwardInputLayout(
             [
                 (BwIn.SAVED_SYMINTS, 1),
@@ -342,213 +298,155 @@ class TestAOTAutogradLayouts(TestCase):
         )
         self.assertEqual(compiled.extract_single(FwOut.RNG_OFFSET, seq), "rng")
 
-        # Length mismatch raises AssertionError
-        with self.assertRaises(AssertionError):
-            compiled.check_len(seq[:-1])
-        with self.assertRaises(AssertionError):
-            compiled.extract(FwOut.USER_OUTPUTS, seq[:-1])
-        with self.assertRaises(AssertionError):
-            compiled.extract_single(FwOut.RNG_OFFSET, seq[:-1])
+        raises = self.assertRaises
+        raises(AssertionError, compiled.check_len, seq[:-1])
+        raises(AssertionError, compiled.extract, FwOut.USER_OUTPUTS, seq[:-1])
+        raises(AssertionError, compiled.extract_single, FwOut.RNG_OFFSET, seq[:-1])
+        raises(AssertionError, compiled.extract_single, FwOut.USER_OUTPUTS, seq)
 
-        # extract_single rejects non-unit segment
-        with self.assertRaises(AssertionError):
-            compiled.extract_single(FwOut.USER_OUTPUTS, seq)
-
-        # Cross-stage slice swap rejected (offsets differ!)
-        runtime_seq = ["mut", "u0", "u1", "rng"]
-        with self.assertRaises(ValueError):
-            runtime.extract(compiled.user_outputs(), runtime_seq)
-        with self.assertRaises(ValueError):
-            runtime.extract(compiled.raw_returns(), runtime_seq)
-
-        # Cross-boundary slice swap rejected with TypeError
-        with self.assertRaises(TypeError):
-            runtime.extract(bw_in.saved_tensors(), runtime_seq)  # type: ignore[arg-type]
+        rt_seq = ["mut", "u0", "u1", "rng"]
+        raises(ValueError, runtime.extract, compiled.user_outputs(), rt_seq)
+        raises(ValueError, runtime.extract, compiled.raw_returns(), rt_seq)
+        raises(TypeError, runtime.extract, bw_in.saved_tensors(), rt_seq)  # type: ignore[arg-type]
 
     def test_stage_constructors_inference_pre_partition_and_training(self):
-        # Pre-partition / inference: saved_* counts are None
+        eq, raises = self.assertEqual, self.assertRaises
         meta_inf = _make_meta(
-            num_inputs=2,
-            num_mutated=1,
-            num_outputs=2,
-            num_intermediate_bases=1,
-            num_tokens=1,
-            is_rng_op_functionalized=True,
-            saved_counts=None,
+            num_tokens=1, is_rng_op_functionalized=True, saved_counts=None
         )
         pre = compiled_fw_out_layout(meta_inf, include_saved=False)
-        self.assertEqual(pre.fw_tokens(), SegmentSlice((FwOut.FW_TOKENS,), 0, 1))
-        self.assertEqual(
-            pre.mutated_inputs(), SegmentSlice((FwOut.MUTATED_INPUTS,), 1, 2)
-        )
-        self.assertEqual(pre.user_outputs(), SegmentSlice((FwOut.USER_OUTPUTS,), 2, 4))
-        self.assertEqual(
-            pre.intermediate_bases(), SegmentSlice((FwOut.INTERMEDIATE_BASES,), 4, 5)
-        )
-        self.assertEqual(pre.rng_offset(), SegmentSlice((FwOut.RNG_OFFSET,), 5, 6))
-        self.assertEqual(pre.total, 6)
-        with self.assertRaises(SegmentNotInLayoutError):
-            pre.saved_tensors()
+        for seg, start, stop in (
+            (FwOut.FW_TOKENS, 0, 1),
+            (FwOut.MUTATED_INPUTS, 1, 2),
+            (FwOut.USER_OUTPUTS, 2, 4),
+            (FwOut.INTERMEDIATE_BASES, 4, 5),
+            (FwOut.RNG_OFFSET, 5, 6),
+        ):
+            eq(pre[seg], SegmentSlice((seg,), start, stop))
+        eq(pre.total, 6)
+        raises(SegmentNotInLayoutError, pre.saved_tensors)
+        raises(AssertionError, compiled_fw_out_layout, meta_inf, include_saved=True)
 
-        # Requesting include_saved=True before categorization without saved_counts fails loudly
-        with self.assertRaises(AssertionError):
-            compiled_fw_out_layout(meta_inf, include_saved=True)
-
-        # Pre-categorization override via saved_counts=(vc, no_vc, opaque, symints)
-        override = compiled_fw_out_layout(
+        ov = compiled_fw_out_layout(
             meta_inf, include_saved=True, saved_counts=(2, 1, 1, 3)
         )
-        self.assertEqual(
-            override.saved_tensors(),
+        eq(
+            ov.saved_tensors(),
             SegmentSlice((FwOut.SAVED_TENSORS_VC, FwOut.SAVED_TENSORS_NO_VC), 6, 9),
         )
-        self.assertEqual(
-            override.saved_opaque(), SegmentSlice((FwOut.SAVED_OPAQUE,), 9, 10)
-        )
-        self.assertEqual(
-            override.saved_symints(), SegmentSlice((FwOut.SAVED_SYMINTS,), 10, 13)
-        )
-        self.assertEqual(override.total, 13)
+        eq(ov.saved_opaque(), SegmentSlice((FwOut.SAVED_OPAQUE,), 9, 10))
+        eq(ov.saved_symints(), SegmentSlice((FwOut.SAVED_SYMINTS,), 10, 13))
+        eq(ov.total, 13)
 
-        # Inference runtime layout strips tokens and rng_offset
         rt_inf = runtime_fw_out_layout(
             meta_inf, include_saved=False, include_rng_offset=False
         )
-        self.assertEqual(rt_inf, raw_returns_layout(meta_inf))
-        with self.assertRaises(SegmentNotInLayoutError):
-            rt_inf.fw_tokens()
-        with self.assertRaises(SegmentNotInLayoutError):
-            rt_inf.rng_offset()
+        eq(rt_inf, raw_returns_layout(meta_inf))
+        raises(SegmentNotInLayoutError, rt_inf.fw_tokens)
+        raises(SegmentNotInLayoutError, rt_inf.rng_offset)
 
-        # Full training layout cross-checked against ViewAndMutationMeta.*_slice
         meta_train = _make_meta(
             num_inputs=3,
-            num_mutated=1,
-            num_outputs=2,
-            num_intermediate_bases=1,
             num_tangents=3,
             num_tokens=1,
             num_backward_tokens=2,
             num_graphsafe_rng_states=1,
             is_rng_op_functionalized=True,
-            saved_counts=(2, 1, 1, 3),
         )
         rt_train = runtime_fw_out_layout(meta_train, include_saved=True)
         fw_outs = [f"o{i}" for i in range(rt_train.total)]
-        self.assertEqual(
-            rt_train.extract(rt_train.saved_tensors(), fw_outs),
-            fw_outs[meta_train.tensors_saved_for_backwards_slice],
-        )
-        self.assertEqual(
-            rt_train.extract(FwOut.SAVED_TENSORS_VC, fw_outs),
-            fw_outs[meta_train.tensors_saved_for_backwards_with_vc_check_slice],
-        )
-        self.assertEqual(
-            rt_train.extract(FwOut.SAVED_TENSORS_NO_VC, fw_outs),
-            fw_outs[meta_train.tensors_saved_for_backwards_no_vc_check_slice],
-        )
-        self.assertEqual(
-            rt_train.extract(FwOut.SAVED_OPAQUE, fw_outs),
-            fw_outs[meta_train.opaque_objects_saved_for_backwards_slice],
-        )
-        self.assertEqual(
-            rt_train.extract(FwOut.SAVED_SYMINTS, fw_outs),
-            fw_outs[meta_train.symints_saved_for_backwards_slice],
-        )
+        for span, sl in (
+            (rt_train.saved_tensors(), meta_train.tensors_saved_for_backwards_slice),
+            (
+                FwOut.SAVED_TENSORS_VC,
+                meta_train.tensors_saved_for_backwards_with_vc_check_slice,
+            ),
+            (
+                FwOut.SAVED_TENSORS_NO_VC,
+                meta_train.tensors_saved_for_backwards_no_vc_check_slice,
+            ),
+            (FwOut.SAVED_OPAQUE, meta_train.opaque_objects_saved_for_backwards_slice),
+            (FwOut.SAVED_SYMINTS, meta_train.symints_saved_for_backwards_slice),
+        ):
+            eq(rt_train.extract(span, fw_outs), fw_outs[sl])
 
-        # Older pickled cache entry BC: num_opaque_objects_saved_for_bw is None -> 0
+        # Legacy cache BC: num_opaque_objects_saved_for_bw is None -> 0
         meta_train.num_opaque_objects_saved_for_bw = None
-        rt_legacy = runtime_fw_out_layout(meta_train, include_saved=True)
-        self.assertEqual(len(rt_legacy.saved_opaque()), 0)
-
-        # Compiled backward input layout
+        eq(len(runtime_fw_out_layout(meta_train, include_saved=True).saved_opaque()), 0)
         meta_train.num_opaque_objects_saved_for_bw = 1
+
         bw_in = compiled_bw_in_layout(
             meta_train, has_backward_state=True, include_graphsafe_rng=True
         )
-        self.assertEqual(
-            bw_in.saved_symints(), SegmentSlice((BwIn.SAVED_SYMINTS,), 0, 3)
-        )
-        self.assertEqual(
-            bw_in.saved_tensors_vc(), SegmentSlice((BwIn.SAVED_TENSORS_VC,), 3, 5)
-        )
-        self.assertEqual(
-            bw_in.saved_tensors_no_vc(), SegmentSlice((BwIn.SAVED_TENSORS_NO_VC,), 5, 6)
-        )
-        self.assertEqual(bw_in.saved_opaque(), SegmentSlice((BwIn.SAVED_OPAQUE,), 6, 7))
-        self.assertEqual(bw_in.tangents(), SegmentSlice((BwIn.TANGENTS,), 7, 10))
-        self.assertEqual(bw_in.bw_tokens(), SegmentSlice((BwIn.BW_TOKENS,), 10, 12))
-        self.assertEqual(
-            bw_in.rng_seed_offset(), SegmentSlice((BwIn.RNG_SEED_OFFSET,), 12, 14)
-        )
-        self.assertEqual(
-            bw_in.backward_state(), SegmentSlice((BwIn.BACKWARD_STATE,), 14, 15)
-        )
-        self.assertEqual(
-            bw_in.graphsafe_rng(), SegmentSlice((BwIn.GRAPHSAFE_RNG,), 15, 16)
-        )
-        self.assertEqual(bw_in.total, 16)
+        for seg, start, stop in (
+            (BwIn.SAVED_SYMINTS, 0, 3),
+            (BwIn.SAVED_TENSORS_VC, 3, 5),
+            (BwIn.SAVED_TENSORS_NO_VC, 5, 6),
+            (BwIn.SAVED_OPAQUE, 6, 7),
+            (BwIn.TANGENTS, 7, 10),
+            (BwIn.BW_TOKENS, 10, 12),
+            (BwIn.RNG_SEED_OFFSET, 12, 14),
+            (BwIn.BACKWARD_STATE, 14, 15),
+            (BwIn.GRAPHSAFE_RNG, 15, 16),
+        ):
+            eq(bw_in[seg], SegmentSlice((seg,), start, stop))
+        eq(bw_in.total, 16)
 
-        bw_in_no_gs = compiled_bw_in_layout(
+        bw_no_gs = compiled_bw_in_layout(
             meta_train, has_backward_state=False, include_graphsafe_rng=False
         )
-        self.assertEqual(len(bw_in_no_gs.backward_state()), 0)
-        with self.assertRaises(SegmentNotInLayoutError):
-            bw_in_no_gs.graphsafe_rng()
+        eq(len(bw_no_gs.backward_state()), 0)
+        raises(SegmentNotInLayoutError, bw_no_gs.graphsafe_rng)
 
-        # Compiled backward output layout (no subclass)
         bw_out = compiled_bw_out_layout(meta_train)
         if bw_out is None:
             raise AssertionError("expected BackwardOutputLayout when no subclass meta")
         self.assertIsInstance(bw_out, BackwardOutputLayout)
-        self.assertEqual(bw_out.grad_inputs(), SegmentSlice((BwOut.GRAD_INPUTS,), 0, 3))
-        self.assertEqual(bw_out.rng_offset(), SegmentSlice((BwOut.RNG_OFFSET,), 3, 4))
-        self.assertEqual(bw_out.bw_tokens(), SegmentSlice((BwOut.BW_TOKENS,), 4, 6))
-        self.assertEqual(bw_out.total, 6)
-        self.assertEqual(
+        for seg, start, stop in (
+            (BwOut.GRAD_INPUTS, 0, 3),
+            (BwOut.RNG_OFFSET, 3, 4),
+            (BwOut.BW_TOKENS, 4, 6),
+        ):
+            eq(bw_out[seg], SegmentSlice((seg,), start, stop))
+        eq(bw_out.total, 6)
+        eq(
             repr(bw_out),
             "BackwardOutputLayout(grad_inputs=0:3, rng_offset=3:4, bw_tokens=4:6)",
         )
-        self.assertEqual(bw_out_trailing_counts(meta_train), (1, 2))
+        eq(bw_out_trailing_counts(meta_train), (1, 2))
 
     def test_bw_out_trailing_counts_simplenamespace_mock_bc(self):
-        # Matches SimpleNamespace mocks in test_aotdispatch.py that omit
-        # num_outputs_rng_offset when is_rng_op_functionalized is False.
-        mock_meta = SimpleNamespace(
-            is_rng_op_functionalized=False,
-            num_backward_tokens=2,
-        )
-        self.assertEqual(bw_out_trailing_counts(mock_meta), (0, 2))  # type: ignore[arg-type]
-
-        mock_meta_rng = SimpleNamespace(
+        mock = SimpleNamespace(is_rng_op_functionalized=False, num_backward_tokens=2)
+        self.assertEqual(bw_out_trailing_counts(mock), (0, 2))  # type: ignore[arg-type]
+        mock_rng = SimpleNamespace(
             is_rng_op_functionalized=True,
             num_outputs_rng_offset=1,
             num_backward_tokens=0,
         )
-        self.assertEqual(bw_out_trailing_counts(mock_meta_rng), (1, 0))  # type: ignore[arg-type]
+        self.assertEqual(bw_out_trailing_counts(mock_rng), (1, 0))  # type: ignore[arg-type]
 
     def test_subclass_layouts_before_and_after_make_runtime_safe(self):
-        # Outer: 2 inputs (input 0 is a TwoTensor subclass with arg_count=2, mutated;
-        # input 1 is a plain tensor, not mutated); 1 subclass tangent with arg_count=2
-        # plus 1 plain tangent.
+        eq, raises = self.assertEqual, self.assertRaises
+        c_fw, r_fw, c_bw = (
+            compiled_fw_out_layout,
+            runtime_fw_out_layout,
+            compiled_bw_in_layout,
+        )
+
+        def make_sub(inner, counts=None):
+            sm = SubclassMeta()
+            sm.fw_metadata = inner
+            if counts is not None:
+                sm.inner_fw_raw_return_counts = counts
+            return sm
+
         with FakeTensorMode():
             fake_sub = torch.empty(2, 2)
-        sub_inp = _make_subclass_creation_meta(
-            flat_tensor_start_idx=0,
-            arg_count=2,
-            original_subclass=fake_sub,
-        )
-        sub_tan = _make_subclass_creation_meta(
-            flat_tensor_start_idx=0,
-            arg_count=2,
-            original_subclass=fake_sub,
-        )
+        sub_inp = _make_subclass_creation_meta(0, 2, fake_sub)
+        sub_tan = _make_subclass_creation_meta(0, 2, fake_sub)
         fw_meta = _make_meta(
-            num_inputs=2,
-            num_mutated=1,
             num_outputs=1,
             num_intermediate_bases=0,
-            num_tangents=2,
             num_tokens=1,
             num_backward_tokens=2,
             num_graphsafe_rng_states=1,
@@ -557,158 +455,94 @@ class TestAOTAutogradLayouts(TestCase):
             subclass_inp_meta=[sub_inp, PlainTensorMeta(unwrapped_idx=2)],
             subclass_tangent_meta=[sub_tan, PlainTensorMeta(unwrapped_idx=2)],
         )
-        # Inner metadata has stale tokens=0, num_backward_tokens=0,
-        # num_graphsafe_rng_states=0, and unexpanded mutated inputs=0,
-        # while inner user outputs expanded to 2 dense tensors.
-        inner_meta = _make_meta(
-            num_inputs=3,
-            num_mutated=0,
-            num_outputs=2,
-            num_intermediate_bases=1,
-            num_tangents=3,
-            num_tokens=0,
-            num_backward_tokens=0,
-            num_graphsafe_rng_states=0,
-            is_rng_op_functionalized=True,
-            saved_counts=(3, 1, 0, 2),
+        sub_meta = make_sub(
+            _make_meta(
+                num_inputs=3,
+                num_mutated=0,
+                num_tangents=3,
+                is_rng_op_functionalized=True,
+                saved_counts=(3, 1, 0, 2),
+            )
         )
-        subclass_meta = SubclassMeta()
-        subclass_meta.fw_metadata = inner_meta
 
         def verify_layouts() -> None:
-            fw_layout = compiled_fw_out_layout(
-                fw_meta, subclass_meta, include_saved=True
+            fw_l = c_fw(fw_meta, sub_meta, include_saved=True)
+            eq([len(fw_l[s]) for s in fw_l.segments], [1, 2, 2, 1, 1, 3, 1, 0, 2])
+            eq(fw_l.total, 13)
+            bw_l = c_bw(fw_meta, sub_meta, has_backward_state=True)
+            eq(
+                [
+                    len(bw_l[s])
+                    for s in (
+                        BwIn.TANGENTS,
+                        BwIn.BW_TOKENS,
+                        BwIn.RNG_SEED_OFFSET,
+                        BwIn.BACKWARD_STATE,
+                        BwIn.GRAPHSAFE_RNG,
+                    )
+                ],
+                [3, 2, 2, 1, 1],
             )
-            # fw_tokens from fw_meta (1), mutated_inputs expanded via arg_count (2),
-            # user_outputs & intermediate_bases from inner_meta (2, 1)
-            self.assertEqual(len(fw_layout.fw_tokens()), 1)
-            self.assertEqual(len(fw_layout.mutated_inputs()), 2)
-            self.assertEqual(len(fw_layout.user_outputs()), 2)
-            self.assertEqual(len(fw_layout.intermediate_bases()), 1)
-            self.assertEqual(len(fw_layout.rng_offset()), 1)
-            self.assertEqual(len(fw_layout.saved_tensors_vc()), 3)
-            self.assertEqual(len(fw_layout.saved_tensors_no_vc()), 1)
-            self.assertEqual(len(fw_layout.saved_opaque()), 0)
-            self.assertEqual(len(fw_layout.saved_symints()), 2)
-            self.assertEqual(fw_layout.total, 13)
+            self.assertIsNone(compiled_bw_out_layout(fw_meta, sub_meta))
 
-            bw_layout = compiled_bw_in_layout(
-                fw_meta, subclass_meta, has_backward_state=True
-            )
-            # tangents expanded via subclass_tangent_meta (2 + 1 = 3),
-            # bw_tokens & graphsafe_rng from fw_meta (2, 1)
-            self.assertEqual(len(bw_layout.tangents()), 3)
-            self.assertEqual(len(bw_layout.bw_tokens()), 2)
-            self.assertEqual(len(bw_layout.rng_seed_offset()), 2)
-            self.assertEqual(len(bw_layout.backward_state()), 1)
-            self.assertEqual(len(bw_layout.graphsafe_rng()), 1)
-
-            # Backward output layout returns None under subclasses
-            self.assertIsNone(compiled_bw_out_layout(fw_meta, subclass_meta))
-
-        # Before make_runtime_safe()
         verify_layouts()
-
-        # After make_runtime_safe(): original_subclass is None, traced_tangents == []
         fw_meta.make_runtime_safe()
         self.assertIsNone(sub_inp.original_subclass)
-        self.assertEqual(fw_meta.traced_tangents, [])
+        eq(fw_meta.traced_tangents, [])
         verify_layouts()
 
-        # Dedupe / synthetic-base reset: subclass_inp_meta == [] falls back to inner_meta
-        fw_meta_empty = _make_meta(
-            num_inputs=2,
-            num_mutated=1,
-            num_outputs=1,
-            num_intermediate_bases=0,
-            saved_counts=(1, 0, 0, 0),
-            subclass_inp_meta=[],
+        # Dedupe / synthetic-base reset (subclass_inp_meta == []) falls back to inner_meta.
+        sc1 = (1, 0, 0, 0)
+        sub_empty = make_sub(
+            _make_meta(
+                num_inputs=3, num_mutated=2, num_intermediate_bases=0, saved_counts=sc1
+            )
         )
-        inner_meta_2 = _make_meta(
-            num_inputs=3,
-            num_mutated=2,
-            num_outputs=2,
-            num_intermediate_bases=0,
-            saved_counts=(1, 0, 0, 0),
-        )
-        sub_meta_empty = SubclassMeta()
-        sub_meta_empty.fw_metadata = inner_meta_2
-        fw_layout_empty = compiled_fw_out_layout(
-            fw_meta_empty, sub_meta_empty, include_saved=True
-        )
-        self.assertEqual(len(fw_layout_empty.mutated_inputs()), 2)
+        fw_empty = _make_meta(num_outputs=1, num_intermediate_bases=0, saved_counts=sc1)
+        eq(len(c_fw(fw_empty, sub_empty, include_saved=True).mutated_inputs()), 2)
 
-        # Subclass graph with zero outer tangents (output_types == []) must yield
-        # 0 tangents even if inner_meta.output_types is non-empty.
-        fw_meta_no_tangents = _make_meta(
-            num_inputs=1,
-            num_mutated=0,
-            num_outputs=1,
-            num_tangents=0,
-            saved_counts=(1, 0, 0, 0),
+        # Zero outer tangents must yield 0 tangents even if inner_meta has tangents.
+        fw_no_tan = _make_meta(
+            num_inputs=1, num_mutated=0, num_outputs=1, num_tangents=0, saved_counts=sc1
         )
-        inner_meta_diff = _make_meta(
-            num_inputs=2,
-            num_mutated=0,
-            num_outputs=2,
-            num_tangents=2,
-            saved_counts=(1, 0, 0, 0),
-        )
-        sub_meta_no_tangents = SubclassMeta()
-        sub_meta_no_tangents.fw_metadata = inner_meta_diff
-        bw_no_tangents = compiled_bw_in_layout(
-            fw_meta_no_tangents, sub_meta_no_tangents
-        )
-        self.assertEqual(len(bw_no_tangents.tangents()), 0)
+        sub_no_tan = make_sub(_make_meta(num_mutated=0, saved_counts=sc1))
+        eq(len(c_bw(fw_no_tan, sub_no_tan).tangents()), 0)
 
-        # Exact post-trace inner_fw_raw_return_counts on SubclassMeta wins over
-        # stale Pass-1 subclass_inp_meta, subclass_fw_graph_out_meta, and
-        # pre-from_fun inner_meta counts.
-        sub_inp_pre = _make_subclass_creation_meta(
-            flat_tensor_start_idx=0, arg_count=5, original_subclass=fake_sub
-        )
-        sub_out_stale = _make_subclass_creation_meta(
-            flat_tensor_start_idx=0, arg_count=25, original_subclass=fake_sub
-        )
-        fw_meta_dyn = _make_meta(
+        # Exact post-trace inner_fw_raw_return_counts wins over stale Pass-1 metadata.
+        sub_inp_pre = _make_subclass_creation_meta(0, 5, fake_sub)
+        sub_out_stale = _make_subclass_creation_meta(0, 25, fake_sub)
+        fw_dyn_m = _make_meta(
             num_inputs=1,
-            num_mutated=1,
             num_outputs=1,
-            num_intermediate_bases=1,
             subclass_inp_meta=[sub_inp_pre],
-            subclass_fw_graph_out_meta=[sub_out_stale, sub_out_stale, sub_out_stale],
+            subclass_fw_graph_out_meta=[sub_out_stale] * 3,
         )
-        inner_meta_dyn = _make_meta(
-            num_inputs=5, num_mutated=0, num_outputs=8, num_intermediate_bases=1
+        sub_dyn = make_sub(
+            _make_meta(num_inputs=5, num_mutated=0, num_outputs=8), counts=(6, 6, 2)
         )
-        sub_meta_dyn = SubclassMeta()
-        sub_meta_dyn.fw_metadata = inner_meta_dyn
-        sub_meta_dyn.inner_fw_raw_return_counts = (6, 6, 2)
-        fw_dyn_layout = compiled_fw_out_layout(
-            fw_meta_dyn, sub_meta_dyn, include_saved=False
+        fw_dyn = c_fw(fw_dyn_m, sub_dyn, include_saved=False)
+        eq(
+            (
+                fw_dyn.mutated_inputs(),
+                fw_dyn.user_outputs(),
+                fw_dyn.intermediate_bases(),
+                fw_dyn.total,
+            ),
+            (
+                SegmentSlice((FwOut.MUTATED_INPUTS,), 0, 6),
+                SegmentSlice((FwOut.USER_OUTPUTS,), 6, 12),
+                SegmentSlice((FwOut.INTERMEDIATE_BASES,), 12, 14),
+                14,
+            ),
         )
-        self.assertEqual(
-            fw_dyn_layout.mutated_inputs(),
-            SegmentSlice((FwOut.MUTATED_INPUTS,), 0, 6),
-        )
-        self.assertEqual(
-            fw_dyn_layout.user_outputs(),
-            SegmentSlice((FwOut.USER_OUTPUTS,), 6, 12),
-        )
-        self.assertEqual(
-            fw_dyn_layout.intermediate_bases(),
-            SegmentSlice((FwOut.INTERMEDIATE_BASES,), 12, 14),
-        )
-        self.assertEqual(fw_dyn_layout.total, 14)
 
-        # When inner_fw_raw_return_counts is None (legacy cache / pre-trace),
-        # fall back to subclass_inp_meta + inner_meta (never Pass-1 upper-bound
-        # subclass_fw_graph_out_meta).
-        sub_meta_fallback = SubclassMeta()
-        sub_meta_fallback.fw_metadata = _make_meta(
-            num_inputs=4, num_mutated=0, num_outputs=4, num_intermediate_bases=0
+        # Fallback when inner_fw_raw_return_counts is None never uses Pass-1 subclass_fw_graph_out_meta.
+        sub_fb = make_sub(
+            _make_meta(
+                num_inputs=4, num_mutated=0, num_outputs=4, num_intermediate_bases=0
+            )
         )
-        fw_meta_nested = _make_meta(
+        fw_nested = _make_meta(
             num_inputs=1,
             num_mutated=0,
             num_outputs=1,
@@ -716,59 +550,42 @@ class TestAOTAutogradLayouts(TestCase):
             subclass_inp_meta=[sub_out_stale],
             subclass_fw_graph_out_meta=[sub_out_stale],
         )
-        fw_fb_layout = compiled_fw_out_layout(
-            fw_meta_nested, sub_meta_fallback, include_saved=False
+        fw_fb = c_fw(fw_nested, sub_fb, include_saved=False)
+        eq(
+            (fw_fb.user_outputs(), fw_fb.total),
+            (SegmentSlice((FwOut.USER_OUTPUTS,), 0, 4), 4),
         )
-        self.assertEqual(
-            fw_fb_layout.user_outputs(), SegmentSlice((FwOut.USER_OUTPUTS,), 0, 4)
-        )
-        self.assertEqual(fw_fb_layout.total, 4)
 
-        # Validation edge cases: bool/float slice offsets, bool bounds,
-        # contradictory saved_counts, mismatched subclass_inp_meta, num_vc < 0, eq/hash.
-        with self.assertRaises(TypeError):
-            SegmentSlice((FwOut.USER_OUTPUTS,), False, 1)  # type: ignore[arg-type]
+        # Validation edge cases and eq/hash.
+        raises(TypeError, SegmentSlice, (FwOut.USER_OUTPUTS,), False, 1)
         seg2 = SegmentSlice((FwOut.USER_OUTPUTS,), 2, 4)
-        with self.assertRaises(TypeError):
-            seg2.index(True)  # type: ignore[arg-type]
-        with self.assertRaises(TypeError):
-            seg2.index(0.5)  # type: ignore[arg-type]
-        with self.assertRaises(ValueError):
-            compiled_fw_out_layout(
-                fw_meta_dyn, include_saved=False, saved_counts=(1, 0, 0, 0)
-            )
-        with self.assertRaises(ValueError):
-            runtime_fw_out_layout(
-                fw_meta_dyn, include_saved=False, saved_counts=(1, 0, 0, 0)
-            )
-        with self.assertRaises(ValueError):
-            compiled_fw_out_layout(
-                fw_meta_dyn,
-                include_saved=True,
-                saved_counts=(1, 0, 0),  # type: ignore[arg-type]
-            )
-        bad_inp_meta = _make_meta(
-            num_inputs=2,
-            num_mutated=1,
-            num_outputs=1,
-            num_intermediate_bases=0,
-            subclass_inp_meta=[sub_inp_pre],
+        raises(TypeError, seg2.index, True)
+        raises(TypeError, seg2.index, 0.5)
+        raises(ValueError, c_fw, fw_dyn_m, include_saved=False, saved_counts=sc1)
+        raises(ValueError, r_fw, fw_dyn_m, include_saved=False, saved_counts=sc1)
+        raises(ValueError, c_fw, fw_dyn_m, include_saved=True, saved_counts=(1, 0, 0))
+        bad_inp = _make_meta(
+            num_outputs=1, num_intermediate_bases=0, subclass_inp_meta=[sub_inp_pre]
         )
-        with self.assertRaises(AssertionError):
-            compiled_fw_out_layout(bad_inp_meta, sub_meta_fallback, include_saved=False)
-        bad_no_vc = _make_meta(saved_counts=(1, 0, 0, 0))
+        raises(AssertionError, c_fw, bad_inp, sub_fb, include_saved=False)
+        bad_no_vc = _make_meta(saved_counts=sc1)
         bad_no_vc.num_tensors_saved_with_no_vc_check = 5
-        with self.assertRaises(AssertionError):
-            compiled_fw_out_layout(bad_no_vc, include_saved=True)
-        a = ForwardOutputLayout([(FwOut.USER_OUTPUTS, 2)])
-        b = ForwardOutputLayout([(FwOut.USER_OUTPUTS, 2)])
-        c = ForwardOutputLayout([(FwOut.USER_OUTPUTS, 3)])
-        self.assertEqual(a, b)
-        self.assertEqual(hash(a), hash(b))
+        raises(AssertionError, c_fw, bad_no_vc, include_saved=True)
+        a, b, c = (
+            ForwardOutputLayout([(FwOut.USER_OUTPUTS, 2)]),
+            ForwardOutputLayout([(FwOut.USER_OUTPUTS, 2)]),
+            ForwardOutputLayout([(FwOut.USER_OUTPUTS, 3)]),
+        )
+        eq((a, hash(a), len({a, b, c})), (b, hash(b), 2))
         self.assertNotEqual(a, c)
-        self.assertEqual(len({a, b, c}), 2)
 
+    @skipIfTorchDynamo(
+        "Invokes aot_function/torch.compile directly on tensor subclasses"
+    )
     def test_subclass_unwrap_fw_outs_records_exact_inner_counts(self):
+        from unittest.mock import patch
+
+        from torch._functorch._aot_autograd import graph_capture
         from torch._functorch.aot_autograd import aot_function
         from torch.testing._internal.two_tensor import TwoTensor
 
@@ -795,12 +612,6 @@ class TestAOTAutogradLayouts(TestCase):
         self.assertIsInstance(out, TwoTensor)
         self.assertIsNotNone(x.grad)
 
-        # Also verify dynamic-shape specialization records exact inner counts
-        # matching compiled_fw_out_layout under torch.compile.
-        from unittest.mock import patch
-
-        from torch._functorch._aot_autograd import graph_capture
-
         seen_sub_metas: list = []
         orig_sub = graph_capture.aot_dispatch_subclass
 
@@ -810,15 +621,13 @@ class TestAOTAutogradLayouts(TestCase):
                 seen_sub_metas.append(info.maybe_subclass_meta)
             return info
 
-        t1 = TwoTensor(
-            torch.randn(4, 5, requires_grad=True),
-            torch.randn(4, 5, requires_grad=True),
-        )
-        t2 = TwoTensor(
-            torch.randn(4, 5, requires_grad=True),
-            torch.randn(4, 5, requires_grad=True),
-        )
-        nested = TwoTensor(t1, t2)
+        def mk():
+            return TwoTensor(
+                torch.randn(4, 5, requires_grad=True),
+                torch.randn(4, 5, requires_grad=True),
+            )
+
+        nested = TwoTensor(mk(), mk())
         with patch.object(graph_capture, "aot_dispatch_subclass", spy_sub):
             res = torch.compile(
                 lambda x_in: x_in * 2,
@@ -828,8 +637,7 @@ class TestAOTAutogradLayouts(TestCase):
             )(nested)
             res.sum().backward()
         self.assertEqual(len(seen_sub_metas), 1)
-        sub_meta = seen_sub_metas[0]
-        self.assertEqual(sub_meta.inner_fw_raw_return_counts, (0, 4, 0))
+        self.assertEqual(seen_sub_metas[0].inner_fw_raw_return_counts, (0, 4, 0))
 
     def test_debug_validate_fw_output_descriptors(self):
         meta = _make_meta(
@@ -908,6 +716,9 @@ class TestAOTAutogradLayouts(TestCase):
             out.sum().backward()
             self.assertIsInstance(tt.grad, TwoTensor)
 
+    @skipIfTorchDynamo(
+        "Invokes aot_function/torch.compile directly on tensor subclasses"
+    )
     def test_dynamic_noncontiguous_mutated_subclass_layout_matches_graph(self):
         from torch._functorch.aot_autograd import aot_function
 
@@ -959,6 +770,9 @@ class TestAOTAutogradLayouts(TestCase):
             )(nt_inf)
             self.assertIsInstance(out_nt_inf, TwoTensor)
 
+    @skipIfTorchDynamo(
+        "Tests TracingContext.fw_out_layout scoping around aot_function directly"
+    )
     def test_tracing_context_fw_out_layout_restored_after_compile(self):
         from torch._functorch.aot_autograd import aot_function
         from torch._guards import tracing, TracingContext
