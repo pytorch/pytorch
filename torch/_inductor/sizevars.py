@@ -9,6 +9,7 @@ from typing import Any, cast, Protocol
 
 import sympy
 from sympy import Expr
+from sympy.logic.boolalg import BooleanAtom
 
 from torch import SymInt
 from torch.fx.experimental._size_hinting import (
@@ -292,6 +293,22 @@ def statically_known_true(
     return False
 
 
+class _HashedSeq(list):
+    """
+    Like functools._HashedSeq, this hashes its items only once. It is for the arguments
+    of ShapeEnv's cached functions that cover every symbol and guard of the model.
+    """
+
+    __slots__ = ("_hash",)
+
+    def __init__(self, items: Iterable[Any]) -> None:
+        super().__init__(items)
+        self._hash = hash(tuple(self))
+
+    def __hash__(self) -> int:
+        return self._hash
+
+
 # This class is a little awkward, because ShapeEnv is doing most of the heavy
 # lifting and in some cases we should be directly passing through to ShapeEnv,
 # but there is some extra inductor logic that needs to be handled here
@@ -346,6 +363,9 @@ class SizeVarAllocator:
         self._simplify_loops = self.make_simplify_loops_cache()
 
     def simplify(self, expr: Expr):
+        if isinstance(expr, (sympy.Integer, sympy.Symbol)):
+            # nothing to expand
+            return self.replacements.get(expr, expr)
         return sympy.expand(expr).xreplace(self.replacements)
 
     def make_simplify_with_ranges_cache(self) -> SimplifyWithRanges:
@@ -415,6 +435,8 @@ class SizeVarAllocator:
             return expr
 
         expr = join_dimensions(self.simplify(expr))
+        if not expr.has(ModularIndexing, FloorDiv):
+            return expr
         original_expr = expr
 
         var_to_range = dict(self.shape_env.var_to_range)
@@ -432,16 +454,18 @@ class SizeVarAllocator:
 
         var_to_range_tuple = cast(
             tuple[tuple[sympy.Symbol, ValueRanges[sympy.Expr]]],
-            tuple(var_to_range.items()),
+            _HashedSeq(var_to_range.items()),
         )
 
         axioms = []
         for var, upper_bound in var_ranges.items():
             axioms.append(0 <= var)
             axioms.append(var < upper_bound)
-        axioms = tuple(axioms) + self.shape_env.get_axioms() + extra_axioms
+        axioms = _HashedSeq((*axioms, *self.shape_env.get_axioms(), *extra_axioms))
 
         def statically_known(expr):
+            if isinstance(expr, BooleanAtom):
+                return bool(expr)
             evaluated = self.shape_env._maybe_evaluate_static(
                 expr,
                 # pyrefly: ignore [bad-argument-type]
@@ -477,12 +501,11 @@ class SizeVarAllocator:
 
             for v in base.free_symbols:
                 if v in var_ranges:
-                    rest = sympy.Wild("_rest", exclude=[v])
-                    m = base.match(v + rest)
-                    if m and v not in m[rest].free_symbols:
-                        gcd = sympy.Abs(safe_gcd(m[rest], divisor))
+                    rest = base - v
+                    if v not in rest.free_symbols:
+                        gcd = sympy.Abs(safe_gcd(rest, divisor))
                         if statically_known(v < gcd):
-                            base = m[rest]
+                            base = rest
             return base
 
         def visit_indexing_div(base, divisor):
@@ -522,23 +545,10 @@ class SizeVarAllocator:
             return ModularIndexing(base, divisor, modulus)
 
         if expr.has(ModularIndexing):
-            expr = expr.replace(
-                ModularIndexing(
-                    sympy.Wild("base", integer=True),
-                    sympy.Wild("divisor", integer=True),
-                    sympy.Wild("modulus", integer=True),
-                ),
-                visit_modular_indexing,
-            )
+            expr = expr.replace(ModularIndexing, visit_modular_indexing)
 
         if expr.has(FloorDiv):
-            expr = expr.replace(
-                FloorDiv(
-                    sympy.Wild("base", integer=True),
-                    sympy.Wild("divisor", integer=True),
-                ),
-                visit_indexing_div,
-            )
+            expr = expr.replace(FloorDiv, visit_indexing_div)
 
         if expr != original_expr:
             return self._simplify_with_ranges(expr, var_ranges, extra_axioms)
@@ -648,7 +658,28 @@ class SizeVarAllocator:
         integer = (int, sympy.Integer)
         if isinstance(left, integer) and isinstance(right, integer):
             return int(left) == int(right)
+        if self._hints_differ(left, right):
+            return False
         return self.statically_known_true(sympy.Eq(left, right))  # type: ignore[arg-type]
+
+    def _hints_differ(self, left: Expr | int, right: Expr | int) -> bool:
+        """
+        Whether the sizes differ for the example inputs, so they can't always be equal.
+        Most symbolic sizes do. This is much faster than building and simplifying an Eq.
+        """
+        hints = self.backed_var_to_val
+        try:
+            left, right = (
+                size if isinstance(size, int) else size.xreplace(hints)
+                for size in (left, right)
+            )
+        except Exception:
+            # e.g. a division by zero
+            return False
+        integer = (int, sympy.Integer)
+        if not (isinstance(left, integer) and isinstance(right, integer)):
+            return False
+        return int(left) != int(right)
 
     def statically_known_list_equals(
         self, left: Sequence[Expr], right: Sequence[Expr]
@@ -1711,6 +1742,27 @@ def join_dimensions(expr: Expr) -> Expr:
     return _join_dimensions_cached(expr)
 
 
+def _match_product(
+    term: Expr, scale: Expr, function: Expr
+) -> dict[sympy.Wild, Expr] | None:
+    """
+    term.match(scale * function). Solving for the factors of a product is slow,
+    but most terms are an integer times a ModularIndexing or FloorDiv.
+    """
+    term_scale, term_function = term.as_coeff_Mul()
+    if (
+        isinstance(term_scale, sympy.Integer)
+        and isinstance(term_function, (ModularIndexing, FloorDiv))
+        and isinstance(function, (ModularIndexing, FloorDiv))
+        and isinstance(scale, (sympy.Integer, sympy.Wild))
+    ):
+        if isinstance(scale, sympy.Integer):
+            return term_function.match(function) if term_scale == scale else None
+        m = term_function.match(function)
+        return None if m is None else {scale: term_scale, **m}
+    return term.match(scale * function)
+
+
 @functools.lru_cache(256)
 def _join_dimensions_cached(expr: Expr) -> Expr:
     """
@@ -1738,15 +1790,12 @@ def _join_dimensions_cached(expr: Expr) -> Expr:
     modular_terms = [term for term in expr.args if term.has(ModularIndexing)]
     floordiv_terms = [term for term in expr.args if term.has(FloorDiv)]
     for term1 in modular_terms:
-        m1 = term1.match(scale * ModularIndexing(base, divisor, mod1))
+        m1 = _match_product(term1, scale, ModularIndexing(base, divisor, mod1))
         if m1:
-            pattern = (
-                m1[scale]
-                * m1[mod1]
-                * ModularIndexing(m1[base], m1[divisor] * m1[mod1], mod2)
-            )
-            for term2 in modular_terms if pattern.has(ModularIndexing) else expr.args:
-                m2 = term2.match(pattern)
+            next_scale = m1[scale] * m1[mod1]
+            next_dim = ModularIndexing(m1[base], m1[divisor] * m1[mod1], mod2)
+            for term2 in modular_terms if next_dim.has(ModularIndexing) else expr.args:
+                m2 = _match_product(term2, next_scale, next_dim)
                 if m2 and term1 != term2:
                     expr = join_dimensions(
                         expr
@@ -1757,11 +1806,12 @@ def _join_dimensions_cached(expr: Expr) -> Expr:
                     )
                     return expr
     for term1 in modular_terms:
-        m1 = term1.match(scale * ModularIndexing(base, divisor, mod1))
+        m1 = _match_product(term1, scale, ModularIndexing(base, divisor, mod1))
         if m1:
-            pattern = m1[scale] * m1[mod1] * FloorDiv(m1[base], m1[divisor] * m1[mod1])
-            for term2 in floordiv_terms if pattern.has(FloorDiv) else expr.args:
-                m2 = term2.match(pattern)
+            next_scale = m1[scale] * m1[mod1]
+            next_dim = FloorDiv(m1[base], m1[divisor] * m1[mod1])
+            for term2 in floordiv_terms if next_dim.has(FloorDiv) else expr.args:
+                m2 = _match_product(term2, next_scale, next_dim)
                 if m2 is not None:  # in case of success we get an empty dict here
                     expr = join_dimensions(
                         expr
