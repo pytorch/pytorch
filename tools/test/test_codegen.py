@@ -8,7 +8,12 @@ import unittest.mock
 from collections import defaultdict
 
 import yaml
-from tools.autograd import gen_autograd_functions, gen_variable_type, load_derivatives
+from tools.autograd import (
+    gen_autograd_functions,
+    gen_python_functions,
+    gen_variable_type,
+    load_derivatives,
+)
 from tools.pyi.gen_pyi import generate_type_hints
 from tools.test.codegen_test_utils import gen_register_dispatch_key
 
@@ -16,7 +21,12 @@ from tools.test.codegen_test_utils import gen_register_dispatch_key
 from torchgen import dest
 from torchgen.api.autograd import NativeFunctionWithDifferentiabilityInfo
 from torchgen.api.lazy import LazyIrSchema
-from torchgen.api.python import argument_type_str, PythonSignatureGroup, signature
+from torchgen.api.python import (
+    argument_type_str,
+    PythonSignatureGroup,
+    PythonSignatureNativeFunctionPair,
+    signature,
+)
 from torchgen.api.types import BaseCppType, CppSignatureGroup, DispatcherSignature
 from torchgen.context import native_function_manager
 from torchgen.dest import native_functions as native_functions_dest
@@ -979,6 +989,30 @@ DEFAULT_NATIVE_FUNCTION, _ = NativeFunction.from_yaml(
     loc=Location(__file__, 1),
     valid_tags=set(),
 )
+
+
+class TestEmitFastPath(unittest.TestCase):
+    def test_emit_fast_path_add_and_view(self) -> None:
+        loc = Location(__file__, 1)
+
+        def pair(func: str, m: bool) -> PythonSignatureNativeFunctionPair:
+            f, _ = NativeFunction.from_yaml({"func": func}, loc=loc, valid_tags=set())
+            return PythonSignatureNativeFunctionPair(signature(f, method=m), f)
+
+        s_base = "add.Tensor(Tensor self, Tensor other, *, Scalar alpha=1) -> Tensor"
+        s_out = "add.out(Tensor self, Tensor other, *, Scalar alpha=1, Tensor(a!) out) -> Tensor(a!)"
+        g_add = PythonSignatureGroup.from_pairs(pair(s_base, False), pair(s_out, False))
+        code = gen_python_functions.emit_fast_path([g_add], {}, method=False)
+        self.assertIn("can_use_fast_path(nullptr)", code)
+        self.assertIn("TensorArg, torch::fast_parse::TensorArg", code)
+        self.assertIn("kw_out", code)
+        self.assertIn("!_fk1.defined()", code)
+
+        s_view = "view(Tensor(a) self, SymInt[] size) -> Tensor(a)"
+        g_view = PythonSignatureGroup.from_pairs(pair(s_view, True), None)
+        vcode = gen_python_functions.emit_fast_path([g_view], {}, method=True)
+        self.assertIn("can_use_fast_path(self_)", vcode)
+        self.assertIn("try_parse_varargs_ints<c10::SymInt>", vcode)
 
 
 if __name__ == "__main__":
