@@ -18,15 +18,24 @@ allows Dynamo to accurately trace and optimize Python code while preserving its 
 
 from .base import VariableTracker
 from .builtin import (
-    BaseBuiltinVariable,
+    BoolBuiltinVariable,
     BuiltinVariable,
     ByteArrayBuiltinVariable,
+    BytesBuiltinVariable,
+    ComplexBuiltinVariable,
     DictBuiltinVariable,
+    FloatBuiltinVariable,
+    FrozenSetBuiltinVariable,
     GetAttrBuiltinVariable,
     HasAttrBuiltinVariable,
+    IntBuiltinVariable,
     IterBuiltinVariable,
     ListBuiltinVariable,
     SetAttrBuiltinVariable,
+    SetBuiltinVariable,
+    StrBuiltinVariable,
+    TupleBuiltinVariable,
+    TypeVariable,
 )
 from .constant import ConstantVariable
 from .ctx_manager import (
@@ -57,12 +66,25 @@ from .ctx_manager import (
     WithExitFunctionVariable,
     XPUDeviceVariable,
 )
+from .deques import DequeIteratorVariable, DequeReverseIteratorVariable, DequeVariable
+from .descriptors import (
+    BoundBuiltinMethodVariable,
+    ClassMethodDescriptorVariable,
+    ClassMethodVariable,
+    GetSetDescriptorVariable,
+    MemberDescriptorVariable,
+    MethodDescriptorVariable,
+    MethodWrapperVariable,
+    PropertyVariable,
+    StaticMethodVariable,
+    TupleGetterVariable,
+    WrapperDescriptorVariable,
+)
 from .dicts import (
     ConstDictVariable,
     DictItemsVariable,
     DictKeysVariable,
     DictValuesVariable,
-    DictViewVariable,
     DunderDictVariable,
     MappingProxyVariable,
     NNModuleHooksDictVariable,
@@ -79,36 +101,28 @@ from .exception import (
 )
 from .functions import (
     BaseUserFunctionVariable,
-    BoundBuiltinMethodVariable,
-    ClassMethodDescriptorVariable,
-    ClassMethodVariable,
     CollectionsNamedTupleFunction,
     CreateTMADescriptorExperimentalVariable,
     CreateTMADescriptorStableVariable,
     FunctionDecoratedByContextlibContextManagerVariable,
+    FunctionWrapperVariable,
     FunctoolsPartialVariable,
-    GetSetDescriptorVariable,
     InspectSignatureVariable,
     LocalGeneratorFunctionVariable,
     LocalGeneratorObjectVariable,
-    MemberDescriptorVariable,
-    MethodDescriptorVariable,
-    MethodWrapperVariable,
+    LruCacheWrapperVariable,
+    MethodTypeVariable,
     NestedUserFunctionVariable,
     PolyfilledFunctionVariable,
-    PropertyVariable,
     PyTreeGetNodeTypeFunctionVariable,
     PyTreeTreeIsLeafFunctionVariable,
     SkipFunctionVariable,
     SparseTensorCreationSkipVariable,
-    StaticMethodVariable,
     TMADescriptorExperimentalVariable,
     TMADescriptorStableVariable,
     TritonSetAllocatorVariable,
-    TupleGetterVariable,
     UserFunctionVariable,
     UserMethodVariable,
-    WrapperDescriptorVariable,
     WrapperUserFunctionVariable,
     WrapperUserMethodVariable,
 )
@@ -131,20 +145,12 @@ from .iter import (
 )
 from .lazy import LazyConstantVariable, LazyVariableTracker
 from .lists import (
-    BaseListVariable,
     ByteArrayIteratorVariable,
     ByteArrayVariable,
-    DequeIteratorVariable,
-    DequeReverseIteratorVariable,
-    DequeVariable,
     ListIteratorVariable,
     ListReverseIteratorVariable,
     ListVariable,
-    RangeVariable,
-    SizeVariable,
     SliceVariable,
-    TupleIteratorVariable,
-    TupleVariable,
 )
 from .memory import CUDAMemPoolContextVariable, CUDAMemPoolVariable
 from .misc import (
@@ -158,7 +164,6 @@ from .misc import (
     LambdaVariable,
     NewGlobalVariable,
     NumpyVariable,
-    ObjectVariable,
     PythonModuleVariable,
     RandomClassVariable,
     RandomVariable,
@@ -175,6 +180,7 @@ from .nn_module import (
     UnspecializedNNModuleVariable,
 )
 from .optimizer import OptimizerVariable
+from .ranges import RangeVariable
 from .sdpa import SDPAParamsVariable
 from .sets import (
     DictKeySetVariable,
@@ -200,11 +206,11 @@ from .tensor import (
 )
 from .torch import TorchCtxManagerClassVariable, TorchInGraphFunctionVariable
 from .torch_function import TensorWithTFOverrideVariable
+from .tuples import SizeVariable, TupleIteratorVariable, TupleVariable
 from .user_defined import (
     DefaultDictVariable,
     FrozenDataClassVariable,
     InspectVariable,
-    MutableMappingVariable,
     NamedTupleVariable,
     RemovableHandleVariable,
     SimpleNamespaceVariable,
@@ -232,8 +238,16 @@ __all__ = [
     "AutogradFunctionContextVariable",
     "AutogradFunctionVariable",
     "BackwardHookVariable",
-    "BaseBuiltinVariable",
-    "BaseListVariable",
+    "TypeVariable",
+    "IntBuiltinVariable",
+    "FloatBuiltinVariable",
+    "ComplexBuiltinVariable",
+    "BoolBuiltinVariable",
+    "StrBuiltinVariable",
+    "BytesBuiltinVariable",
+    "TupleBuiltinVariable",
+    "SetBuiltinVariable",
+    "FrozenSetBuiltinVariable",
     "BuiltinVariable",
     "ByteArrayBuiltinVariable",
     "ByteArrayIteratorVariable",

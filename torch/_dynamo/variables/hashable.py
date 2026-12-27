@@ -9,11 +9,13 @@ during symbolic execution. Used by both ConstDictVariable and SetVariable.
 from typing import TYPE_CHECKING
 
 import torch
+from torch._subclasses.fake_tensor import maybe_get_fake_constant
 
 from .. import variables
 from ..exc import raise_observed_exception
 from ..utils import guard_if_dyn, specialize_symnode
 from .base import VariableTracker
+from .object_protocol import generic_hash_impl, generic_richcompare_bool
 
 
 if TYPE_CHECKING:
@@ -119,12 +121,8 @@ class HashableTracker:
             return
 
         # Compute hash via the tp_hash slot (generic_hash_impl).
-        # For unhashable types, hash_impl raises ObservedTypeError.
-        from torch._dynamo.symbolic_convert import InstructionTranslator
-
-        from .object_protocol import generic_hash_impl
-
-        tx = InstructionTranslator.current_tx()
+        # For unhashable types, tp_hash_impl raises ObservedTypeError.
+        tx = torch._dynamo.symbolic_convert.InstructionTranslator.current_tx()
         # is_fake marks an identity-based hash (e.g. id(fake_tensor)); such VTs
         # have no python-constant value, so their key equality is identity.
         self._hash, self._hash_is_identity = generic_hash_impl(tx, vt)
@@ -132,9 +130,6 @@ class HashableTracker:
 
     @classmethod
     def _maybe_constant_torch_size(cls, vt: VariableTracker) -> object:
-        from .lists import SizeVariable
-        from .tensor import TensorVariable
-
         if (
             isinstance(vt, variables.LazyVariableTracker)
             and not vt.is_realized()
@@ -142,7 +137,7 @@ class HashableTracker:
         ):
             return vt.original_value()
 
-        if not isinstance(vt, SizeVariable):
+        if not isinstance(vt, variables.SizeVariable):
             return cls._MISSING
 
         items = []
@@ -151,14 +146,14 @@ class HashableTracker:
                 items.append(item.as_python_constant())
                 continue
 
-            if isinstance(item, TensorVariable):
+            if isinstance(item, variables.TensorVariable):
                 proxy = getattr(item, "proxy", None)
                 node = getattr(proxy, "node", None)
                 meta = getattr(node, "meta", None) if node is not None else None
                 example_value = (
                     meta.get("example_value") if isinstance(meta, dict) else None
                 )
-                constant = getattr(example_value, "constant", None)
+                constant = maybe_get_fake_constant(example_value)
 
                 if isinstance(constant, torch.Tensor) and constant.numel() == 1:
                     items.append(constant.item())
@@ -200,9 +195,9 @@ class HashableTracker:
         # that with an identity comparison instead of running __eq__, which would
         # otherwise emit a stray elementwise-eq node into the FX graph and
         # corrupt the surrounding trace.
-        from .tensor import TensorVariable
-
-        if isinstance(self.vt, TensorVariable) or isinstance(other.vt, TensorVariable):
+        if isinstance(self.vt, variables.TensorVariable) or isinstance(
+            other.vt, variables.TensorVariable
+        ):
             return (
                 self._hash_is_identity
                 and other._hash_is_identity
@@ -213,10 +208,7 @@ class HashableTracker:
         # comparison through generic_richcompare_bool so any user-defined __eq__
         # runs and its result (or any exception it raises) is observed by the
         # traced program.
-        from ..symbolic_convert import InstructionTranslator
-        from .object_protocol import generic_richcompare_bool
-
-        tx = InstructionTranslator.current_tx()
+        tx = torch._dynamo.symbolic_convert.InstructionTranslator.current_tx()
 
         result = generic_richcompare_bool(tx, self.vt, other.vt, op="__eq__")
         if result.is_python_constant():

@@ -4,10 +4,12 @@
 #include <ATen/core/function_schema.h>
 #include <ATen/core/jit_type.h>
 #include <ATen/core/stack.h>
+#include <ATen/core/type_factory.h>
 #include <c10/core/DispatchKeySet.h>
 #include <c10/util/Bitset.h>
 #include <c10/util/irange.h>
 #include <cstdint>
+#include <vector>
 
 namespace c10 {
 
@@ -64,6 +66,21 @@ struct MultiDispatchKeySet : at::IterArgs<MultiDispatchKeySet> {
   void operator()(at::ArrayRef<at::Tensor> xs) {
     for (const auto& x : xs) {
       ts = ts | x.key_set();
+    }
+  }
+  void operator()(const std::optional<at::TensorList>& xs) {
+    if (xs.has_value()) {
+      (*this)(*xs);
+    }
+  }
+  void operator()(const std::optional<c10::List<at::Tensor>>& xs) {
+    if (xs.has_value()) {
+      (*this)(at::ITensorListRef(*xs));
+    }
+  }
+  void operator()(const std::optional<std::vector<at::Tensor>>& xs) {
+    if (xs.has_value()) {
+      (*this)(at::TensorList(*xs));
     }
   }
   // Tensor?[] translates to this case.
@@ -166,11 +183,11 @@ struct TORCH_API DispatchKeyExtractor final {
         dispatch_arg_indices_reverse_, [&](size_t reverse_arg_index) {
           const auto& ivalue =
               torch::jit::peek(*stack, 0, reverse_arg_index + 1);
-          if (C10_LIKELY(ivalue.isTensor())) {
+          if (ivalue.isTensor()) [[likely]] {
             // NB: Take care not to introduce a refcount bump (there's
             // no safe toTensorRef method, alas)
             ks = ks | ivalue.unsafeToTensorImpl()->key_set();
-          } else if (C10_UNLIKELY(ivalue.isTensorList())) {
+          } else if (ivalue.isTensorList()) [[unlikely]] {
             // NB: use toListRef as it doesn't induce refcount bumps
             // (toTensorListRef is not a thing)
             for (const auto& nv : ivalue.toListRef()) {
@@ -179,7 +196,7 @@ struct TORCH_API DispatchKeyExtractor final {
             }
           }
           // Tensor?[] translates to c10::List<IValue> so we need to peek inside
-          else if (C10_UNLIKELY(ivalue.isList())) {
+          else if (ivalue.isList()) [[unlikely]] {
             for (const auto& elt : ivalue.toListRef()) {
               if (elt.isTensor()) {
                 ks = ks | elt.toTensor().key_set();
@@ -210,26 +227,24 @@ struct TORCH_API DispatchKeyExtractor final {
     // Checking isSubtypeOf on a DynamicType heap-allocates a
     // DynamicType version of the argument if it's not a DynamicType
     // already, and this has measurable overhead during startup.
-#ifdef C10_MOBILE
     struct CachedTypes {
-      DynamicTypePtr listOfTensors;
-      DynamicTypePtr listOfOptionalTensors;
-      DynamicTypePtr optionalOfTensor;
+      TypePtr listOfTensors;
+      TypePtr listOfOptionalTensors;
+      TypePtr optionalOfTensor;
+      TypePtr optionalOfListOfTensors;
     };
     static const CachedTypes ct = {
-        DynamicType::create(*ListType::ofTensors()),
-        DynamicType::create(*ListType::ofOptionalTensors()),
-        DynamicType::create(*OptionalType::ofTensor())};
-    return type.isSubtypeOf(c10::TypeFactory::get<TensorType>()) ||
+        TypeFactory::create<ListType>(TypeFactory::get<TensorType>()),
+        TypeFactory::create<ListType>(
+            TypeFactory::create<OptionalType>(TypeFactory::get<TensorType>())),
+        TypeFactory::create<OptionalType>(TypeFactory::get<TensorType>()),
+        TypeFactory::create<OptionalType>(
+            TypeFactory::create<ListType>(TypeFactory::get<TensorType>()))};
+    return type.isSubtypeOf(TypeFactory::get<TensorType>()) ||
         type.isSubtypeOf(ct.listOfTensors) ||
         type.isSubtypeOf(ct.listOfOptionalTensors) ||
-        type.isSubtypeOf(ct.optionalOfTensor);
-#else // C10_MOBILE
-    return type.isSubtypeOf(*TensorType::get()) ||
-        type.isSubtypeOf(*ListType::ofTensors()) ||
-        type.isSubtypeOf(*ListType::ofOptionalTensors()) ||
-        type.isSubtypeOf(*OptionalType::ofTensor());
-#endif // C10_MOBILE
+        type.isSubtypeOf(ct.optionalOfTensor) ||
+        type.isSubtypeOf(ct.optionalOfListOfTensors);
   }
   static c10::utils::bitset makeBitsetForDispatchArgs(
       const FunctionSchema& schema) {

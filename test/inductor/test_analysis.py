@@ -2,7 +2,6 @@
 
 import json
 import tempfile
-import unittest
 import uuid
 from io import StringIO
 from unittest.mock import patch
@@ -11,6 +10,7 @@ import torch
 import torch.nn.functional as F
 from torch._inductor.analysis.device_info import (
     _device_mapping,
+    datasheet_dram_bw_gbs,
     datasheet_tops,
     DeviceInfo,
     lookup_device_info,
@@ -22,21 +22,27 @@ from torch._inductor.analysis.profile_analysis import (
     JsonProfile,
     main,
 )
-from torch._inductor.utils import fresh_inductor_cache, tabulate_2d, zip_dicts
+from torch._inductor.utils import (
+    fresh_inductor_cache,
+    is_big_gpu,
+    tabulate_2d,
+    zip_dicts,
+)
 from torch.testing._internal.common_cuda import SM80OrLater
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
+    skipCUDAIf,
     skipIf,
 )
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     parametrize,
     run_tests,
-    TEST_XPU,
     TestCase,
     xfailIfNoAcceleratorTriton,
 )
-from torch.testing._internal.inductor_utils import IS_BIG_GPU
+from torch.testing._internal.inductor_utils import HAS_TRITON
 
 
 example_profile = """
@@ -250,6 +256,8 @@ prefix = ["profile.py"]
 
 
 class TestUtils(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_tabulate2d(self):
         headers = ["Kernel", "Self H100 TIME (ms)", "Count", "Percent"]
         rows = [
@@ -289,6 +297,12 @@ class TestUtils(TestCase):
         self.assertEqual(lookup_device_info("AMD Instinct MI300X"), upper)
         self.assertEqual(lookup_device_info("amd instinct mi300x"), upper)
 
+    def test_datasheet_info_for_intel_data_center_gpu_max_1550(self):
+        device_name = "Intel(R) Data Center GPU Max 1550"
+        self.assertEqual(datasheet_tops(torch.float16, device_name=device_name), 419.43)
+        self.assertEqual(datasheet_tops(torch.float32, device_name=device_name), 26.2)
+        self.assertEqual(datasheet_dram_bw_gbs(device_name=device_name), 1638.4)
+
     def test_register_device_info_normalizes_name(self):
         info = DeviceInfo(tops={}, dram_bw_gbs=123.0, dram_gb=1.0)
         with patch.dict(_device_mapping):
@@ -308,6 +322,7 @@ class TestUtils(TestCase):
             "AMD Radeon RX 7900 XT": "AMD RADEON RX 7900 XT",
             "Radeon RX 7900 XT": "AMD RADEON RX 7900 XT",
             "AMD Radeon Pro W7800 48GB": "AMD RADEON PRO W7800 48GB",
+            "AMD Radeon Pro W7900": "AMD RADEON PRO W7900",
         }
         for reported, entry in cases.items():
             expected = _device_mapping[entry.upper()]
@@ -324,6 +339,7 @@ class TestUtils(TestCase):
         expected = {
             "AMD MI250X": (47.85, 191.5, 1600.0, 64.0),
             "AMD RADEON PRO W7800 48GB": (45.2, 90.4, 864.0, 48.0),
+            "AMD RADEON PRO W7900": (61.3, 123.0, 864.0, 48.0),
             "AMD RADEON RX 7900 XT": (51.6, 103.0, 800.0, 20.0),
         }
         for name, (fp32, fp16, dram_bw_gbs, dram_gb) in expected.items():
@@ -342,6 +358,7 @@ class TestUtils(TestCase):
         for name in (
             "AMD MI250X",
             "AMD RADEON PRO W7800 48GB",
+            "AMD RADEON PRO W7900",
             "AMD RADEON RX 7900 XT",
         ):
             info = lookup_device_info(name)
@@ -387,7 +404,11 @@ class TestUtils(TestCase):
     def test_rdna3_fp64_is_not_half_of_fp32(self):
         # RDNA3 runs fp64 at 1/32 of the fp32 rate these entries quote. A "half of
         # fp32" estimate would overstate it by 16x and mislead the roofline.
-        for name in ("AMD RADEON PRO W7800 48GB", "AMD RADEON RX 7900 XT"):
+        for name in (
+            "AMD RADEON PRO W7800 48GB",
+            "AMD RADEON PRO W7900",
+            "AMD RADEON RX 7900 XT",
+        ):
             info = lookup_device_info(name)
             self.assertIsNotNone(info)
             with self.subTest(name=name):
@@ -395,14 +416,11 @@ class TestUtils(TestCase):
                 self.assertAlmostEqual(ratio, 32.0, delta=0.5)
 
 
-def has_supported_gpu():
-    """Check if any GPU platform with Triton support is available."""
-    return torch.xpu.is_available() or SM80OrLater or torch.version.hip
-
-
 class TestAnalysis(TestCase):
-    @skipIf(not has_supported_gpu(), "Requires XPU, CUDA SM80+, or ROCm")
-    def test_noop(self):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @skipCUDAIf(not SM80OrLater, "Requires CUDA SM80 or later")
+    def test_noop(self, device):
         with (
             patch("sys.stdout", new_callable=StringIO) as mock_stdout,
             patch("sys.argv", [*prefix]),
@@ -410,16 +428,13 @@ class TestAnalysis(TestCase):
             main()
             self.assertEqual(mock_stdout.getvalue(), "")
 
-    @skipIf(not has_supported_gpu(), "Requires XPU, CUDA SM80+, or ROCm")
+    @skipCUDAIf(not SM80OrLater or torch.version.hip, "Requires CUDA SM80+, no ROCm")
     @dtypes(torch.float, torch.double, torch.float16)
     @xfailIfNoAcceleratorTriton
     def test_diff(self, device, dtype):
         """
         diff, testing out the nruns feature too.
         """
-        if device == "cpu" or torch.version.hip is not None:
-            # TODO cpu support
-            return
         om = _test_model(device, dtype)
         REPEAT = 5
         trace1, trace2 = trace_files()
@@ -455,14 +470,14 @@ class TestAnalysis(TestCase):
         ):
             main()
 
-    @skipIf(not (SM80OrLater or TEST_XPU), "Requires SM80 or XPU")
-    def test_augment_trace_helper_unit(self):
+    @skipCUDAIf(not SM80OrLater, "Requires CUDA SM80 or later")
+    def test_augment_trace_helper_unit(self, device):
         js = json.loads(example_profile)
         out_profile = _augment_trace_helper(js)
         expected_flops = [4096000, 4096000, 223552896, 223552896, 0, 0, 0]
         verify_flops(self, expected_flops, out_profile)
 
-    @skipIf(not has_supported_gpu(), "Requires XPU, CUDA SM80+, or ROCm")
+    @skipCUDAIf(not SM80OrLater or torch.version.hip, "Requires CUDA SM80+, no ROCm")
     @dtypes(torch.float, torch.double, torch.float16)
     @parametrize(
         "maxat",
@@ -470,15 +485,16 @@ class TestAnalysis(TestCase):
             (True, "TRITON"),
         ],
     )
-    @skipIf(not IS_BIG_GPU, "we can't use Triton only as a backend for max autotune")
+    @skipIf(
+        not (HAS_TRITON and is_big_gpu()),
+        "we can't use Triton only as a backend for max autotune",
+        ("cuda", "xpu"),
+    )
     @torch._inductor.config.patch(force_disable_caches=True)
     def test_triton_has_metadata(self, device, dtype, maxat):
         """
         make sure that the chrome trace of triton kernels contains certain values
         """
-        if device == "cpu" or torch.version.hip is not None:
-            return
-
         T = cT(device, dtype)
         input_conv = T(1, 3, 56, 56)
         conv_weight = T(12, 3, 5, 5)
@@ -516,7 +532,7 @@ class TestAnalysis(TestCase):
 
         verify_triton(comp_omni)
 
-    @skipIf(not has_supported_gpu(), "Requires XPU, CUDA SM80+, or ROCm")
+    @skipCUDAIf(not SM80OrLater or torch.version.hip, "Requires CUDA SM80+, no ROCm")
     @dtypes(torch.float, torch.float16)
     @parametrize(
         "maxat",
@@ -528,15 +544,15 @@ class TestAnalysis(TestCase):
         ],
     )
     @xfailIfNoAcceleratorTriton
-    @unittest.skipIf(
-        not IS_BIG_GPU, "we can't use Triton only as a backend for max autotune"
+    @skipIf(
+        not (HAS_TRITON and is_big_gpu()),
+        "we can't use Triton only as a backend for max autotune",
+        ("cuda", "xpu"),
     )
     @torch._inductor.config.patch(force_disable_caches=True)
     def test_augment_trace_against_flop_counter(self, device, dtype, maxat):
         # this tests to see if we can only use a Triton backend for max autotune
         max_autotune, backends = maxat
-        if device == "cpu" or torch.version.hip is not None:
-            return
         om = _test_model(device, dtype, compile=False)
 
         comp_omni = torch.compile(
@@ -629,7 +645,7 @@ class TestAnalysis(TestCase):
         self.assertTrue(seen_baddbmm)
         self.assertTrue(seen_conv)
 
-    @skipIf(not has_supported_gpu(), "Requires XPU, CUDA SM80+, or ROCm")
+    @skipCUDAIf(not SM80OrLater or torch.version.hip, "Requires CUDA SM80+, no ROCm")
     @dtypes(torch.float, torch.float16)
     @parametrize(
         "maxat",
@@ -640,15 +656,15 @@ class TestAnalysis(TestCase):
             (True, "TRITON"),
         ],
     )
-    @unittest.skipIf(
-        not IS_BIG_GPU, "we can't use Triton only as a backend for max autotune"
+    @skipIf(
+        not (HAS_TRITON and is_big_gpu()),
+        "we can't use Triton only as a backend for max autotune",
+        ("cuda", "xpu"),
     )
     @torch._inductor.config.patch(force_disable_caches=True)
     def test_pointwise_bandwidth(self, device, dtype, maxat):
         # this tests to see if we can only use a Triton backend for max autotune
         max_autotune, backends = maxat
-        if device == "cpu" or torch.version.hip is not None:
-            return
         om = _pointwise_test_model(device, dtype, compile=False)
         comp_omni = torch.compile(
             om,
@@ -679,16 +695,13 @@ class TestAnalysis(TestCase):
             if event["name"] == "triton_poi_fused_add_randn_sin_0":
                 event["args"]["kernel_num_gb"] = 0.002097168
 
-    @skipIf(not has_supported_gpu(), "Requires XPU, CUDA SM80+, or ROCm")
+    @skipCUDAIf(not SM80OrLater or torch.version.hip, "Requires CUDA SM80+, no ROCm")
     @dtypes(torch.float, torch.float16)
     @xfailIfNoAcceleratorTriton
     def test_combine_profiles(self, device, dtype):
         """
         Test combining multiple profiles into a single profile.
         """
-        if device == "cpu" or torch.version.hip is not None:
-            return
-
         # Create three different models to generate different traces
         om1 = _test_model(device, dtype, addmm=True, bmm=False)
         om2 = _test_model(device, dtype, addmm=False, bmm=True)
@@ -756,10 +769,7 @@ class TestAnalysis(TestCase):
 
         # Verify device properties are present
         self.assertIn("deviceProperties", combined_profile)
-        # XPU currently does not have the deviceProperties like CUDA.
-        # See https://github.com/intel/torch-xpu-ops/issues/2247
-        if torch.cuda.is_available():
-            self.assertGreater(len(combined_profile["deviceProperties"]), 0)
+        self.assertGreater(len(combined_profile["deviceProperties"]), 0)
 
         # Verify some trace events from each original profile are present
         combined_event_names = {
@@ -777,7 +787,7 @@ class TestAnalysis(TestCase):
         self.assertTrue(profile3_event_names.intersection(combined_event_names))
 
 
-instantiate_device_type_tests(TestAnalysis, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestAnalysis, globals(), allow_xpu=True, except_for="cpu")
 
 if __name__ == "__main__":
     run_tests()
