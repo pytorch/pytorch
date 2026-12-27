@@ -6350,17 +6350,21 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         return (
             config.nested_graph_breaks
             and self._allow_nested_graph_breaks
-            and self.funcvar.should_allow_nested_graph_breaks()
+            and self._function_allows_nested_graph_breaks
             and self._can_compile_inline_stack(self.parent)
             and self.output.current_tracer.parent is None
         )
+
+    @functools.cached_property
+    def _function_allows_nested_graph_breaks(self) -> bool:
+        return self.funcvar.should_allow_nested_graph_breaks()
 
     @staticmethod
     def _can_compile_inline_stack(tx: InstructionTranslatorBase) -> bool:
         while isinstance(tx, InliningInstructionTranslator):
             if (
                 not tx._allow_nested_graph_breaks
-                or not tx.funcvar.should_allow_nested_graph_breaks()
+                or not tx._function_allows_nested_graph_breaks
                 or not tx._can_compile_partial_graph()
             ):
                 return False
