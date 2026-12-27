@@ -82,6 +82,9 @@
 #include <vector>
 
 inline bool THPUtils_checkScalar(PyObject* obj) {
+  if (PyFloat_CheckExact(obj) || PyLong_CheckExact(obj) || PyBool_Check(obj)) {
+    return true;
+  }
 #ifdef USE_NUMPY
   if (torch::utils::is_numpy_scalar(obj)) {
     return true;
@@ -423,6 +426,31 @@ inline std::optional<at::Tensor> PythonArgs::optionalTensor(int i) {
   }
 }
 
+namespace detail {
+
+inline bool try_unpack_exact_scalar(PyObject* obj, at::Scalar& out) {
+  if (PyLong_CheckExact(obj)) {
+    int overflow = 0;
+    long long val = PyLong_AsLongLongAndOverflow(obj, &overflow);
+    if (C10_LIKELY(overflow == 0)) {
+      out = at::Scalar(static_cast<int64_t>(val));
+      return true;
+    }
+    return false;
+  }
+  if (PyFloat_CheckExact(obj)) {
+    out = at::Scalar(PyFloat_AS_DOUBLE(obj));
+    return true;
+  }
+  if (PyBool_Check(obj)) {
+    out = at::Scalar(static_cast<bool>(Py_IsTrue(obj)));
+    return true;
+  }
+  return false;
+}
+
+} // namespace detail
+
 inline at::Scalar PythonArgs::scalar(int i) {
   if (!args[i])
     return signature.params[i].default_scalar;
@@ -440,7 +468,9 @@ inline std::vector<at::Scalar> PythonArgs::scalarlist(int i) {
   for (const auto idx : c10::irange(size)) {
     PyObject* obj =
         tuple ? PyTuple_GET_ITEM(args[i], idx) : PyList_GET_ITEM(args[i], idx);
-    res[idx] = scalar_slow(obj);
+    if (!detail::try_unpack_exact_scalar(obj, res[idx])) {
+      res[idx] = scalar_slow(obj);
+    }
   }
   return res;
 }
@@ -637,6 +667,16 @@ inline std::vector<c10::SymInt> PythonArgs::symintlist(int i) {
                           : detail::try_get_list_item(arg, idx, owned_item);
     TORCH_CHECK(obj != nullptr, "list changed size during argument parsing");
 
+    if (C10_LIKELY(THPUtils_checkLongExact(obj))) {
+      // Fast path for plain Python ints (cannot be tracer tensors)
+      try {
+        res.emplace_back(THPUtils_unpackLong(obj));
+      } catch (std::exception& e) {
+        throw_intlist_exception(this, i, obj, idx, e);
+      }
+      continue;
+    }
+
     // Elements of torch.Size are tensors during tracing, and we need to
     // record extra information before they are turned into an IntArrayRef
     if (traceable && jit::tracer::isTracing() && THPVariable_Check(obj)) {
@@ -653,14 +693,7 @@ inline std::vector<c10::SymInt> PythonArgs::symintlist(int i) {
     } else {
       // convert tensor to scalar outside of try / catch,
       // so that Tensor subclass exceptions will not be caught.
-      if (THPUtils_checkLongExact(obj)) {
-        // Fast path for plain numbers
-        try {
-          res.emplace_back(THPUtils_unpackLong(obj));
-        } catch (std::exception& e) {
-          throw_intlist_exception(this, i, obj, idx, e);
-        }
-      } else if (THPVariable_Check(obj)) {
+      if (THPVariable_Check(obj)) {
         auto& var = THPVariable_Unpack(obj);
         if (var.numel() != 1 ||
             !at::isIntegralType(
@@ -723,6 +756,15 @@ inline std::vector<int64_t> PythonArgs::intlistWithDefault(
     PyObject* obj = tuple ? PyTuple_GET_ITEM(arg, idx)
                           : detail::try_get_list_item(arg, idx, owned_item);
     TORCH_CHECK(obj != nullptr, "list changed size during argument parsing");
+    if (C10_LIKELY(THPUtils_checkLongExact(obj))) {
+      // Fast path for plain Python ints (cannot be tracer tensors)
+      try {
+        res.push_back(THPUtils_unpackLong(obj));
+      } catch (std::exception& e) {
+        throw_intlist_exception(this, i, obj, idx, e);
+      }
+      continue;
+    }
     // Elements of torch.Size are tensors during tracing, and we need to
     // record extra information before they are turned into an IntArrayRef
     if (traceable && jit::tracer::isTracing() && THPVariable_Check(obj)) {
@@ -738,14 +780,7 @@ inline std::vector<int64_t> PythonArgs::intlistWithDefault(
     } else {
       // convert tensor to scalar outside of try / catch,
       // so that Tensor subclass exceptions will not be caught.
-      if (THPUtils_checkLongExact(obj)) {
-        // Fast path for plain numbers
-        try {
-          res.push_back(THPUtils_unpackLong(obj));
-        } catch (std::exception& e) {
-          throw_intlist_exception(this, i, obj, idx, e);
-        }
-      } else if (torch::is_symint(py::handle(obj))) {
+      if (torch::is_symint(py::handle(obj))) {
         res.push_back(py::cast<c10::SymInt>(py::handle(obj))
                           .guard_int(__FILE__, __LINE__));
       } else if (torch::is_dynint(py::handle(obj))) {
@@ -1021,6 +1056,9 @@ inline std::optional<std::string_view> PythonArgs::stringViewOptional(int i) {
 inline int64_t PythonArgs::toInt64(int i) {
   if (!args[i])
     return signature.params[i].default_int;
+  if (C10_LIKELY(THPUtils_checkLongExact(args[i]))) {
+    return THPUtils_unpackLong(args[i]);
+  }
   if (traceable && jit::tracer::isTracing() && THPVariable_Check(args[i])) {
     auto& var = THPVariable_Unpack(args[i]);
     jit::tracer::ArgumentStash::stashValue(
@@ -1040,6 +1078,9 @@ inline c10::SymInt PythonArgs::toSymInt(int i) {
   if (!args[i]) {
     return c10::SymInt(signature.params[i].default_int);
   }
+  if (C10_LIKELY(THPUtils_checkLongExact(args[i]))) {
+    return c10::SymInt(THPUtils_unpackLong(args[i]));
+  }
 
   if (traceable && jit::tracer::isTracing() && THPVariable_Check(args[i])) {
     auto& var = THPVariable_Unpack(args[i]);
@@ -1053,6 +1094,12 @@ inline c10::SymInt PythonArgs::toSymInt(int i) {
 inline c10::SymBool PythonArgs::toSymBool(int i) {
   if (!args[i]) {
     return c10::SymBool(signature.params[i].default_bool);
+  }
+  if (Py_IsTrue(args[i])) {
+    return c10::SymBool(true);
+  }
+  if (Py_IsFalse(args[i])) {
+    return c10::SymBool(false);
   }
   if (traceable && jit::tracer::isTracing() && THPVariable_Check(args[i])) {
     auto& var = THPVariable_Unpack(args[i]);
@@ -1098,6 +1145,14 @@ inline std::optional<double> PythonArgs::toDoubleOptional(int i) {
 inline double PythonArgs::toDouble(int i) {
   if (!args[i])
     return signature.params[i].default_double;
+  if (C10_LIKELY(PyFloat_CheckExact(args[i]))) {
+    return PyFloat_AS_DOUBLE(args[i]);
+  }
+  if (PyLong_CheckExact(args[i])) {
+    double value = PyLong_AsDouble(args[i]);
+    TORCH_CHECK_PYTHON(value != -1.0 || !PyErr_Occurred());
+    return value;
+  }
   if (torch::is_symfloat(py::handle(args[i]))) {
     return py::cast<c10::SymFloat>(py::handle(args[i]))
         .guard_float(__FILE__, __LINE__);

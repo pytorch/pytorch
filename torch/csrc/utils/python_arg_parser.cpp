@@ -905,6 +905,9 @@ bool is_tensor_list_and_append_overloaded(
 }
 
 static bool is_float_or_symfloat(PyObject* obj) {
+  if (PyFloat_CheckExact(obj) || PyLong_CheckExact(obj)) {
+    return true;
+  }
   if (torch::is_symfloat(py::handle(obj))) {
     return true;
   }
@@ -2028,6 +2031,10 @@ at::Tensor PythonArgs::tensor_slow(int i) {
 }
 
 at::Scalar PythonArgs::scalar_slow(int i) {
+  at::Scalar out;
+  if (C10_LIKELY(detail::try_unpack_exact_scalar(args[i], out))) {
+    return out;
+  }
   if (traceable && jit::tracer::isTracing() && THPVariable_Check(args[i])) {
     auto& var = THPVariable_Unpack(args[i]);
     jit::tracer::ArgumentStash::stashValue(
