@@ -549,23 +549,35 @@ void CUDAGraph::reset() {
   if (!conditional_node_streams_.empty()) {
     // Popping CUDAStreamGuard restores the parent capture stream; preserve the
     // caller's current device and capture_dev_'s stream so eager work does not
-    // get routed into an abandoned capture. Use non-throwing CUDA runtime calls
-    // because reset() also runs from ~CUDAGraph().
-    int saved_device = -1;
-    const bool has_saved_device = (cudaGetDevice(&saved_device) == cudaSuccess);
+    // get routed into an abandoned capture. Use CUDAGuardImpl's noexcept
+    // unchecked helpers (rather than raw cudaGetDevice/cudaSetDevice) to
+    // preserve deferredDeviceIndex tracking and avoid initializing an unused
+    // primary context, and fall back to the default stream instead of restoring
+    // a child stream that conditional_node_raw_streams_.pop() is about to
+    // destroy.
+    c10::cuda::impl::CUDAGuardImpl device_guard_impl;
+    const auto saved_device = device_guard_impl.uncheckedGetDevice();
     std::optional<at::cuda::CUDAStream> saved_capture_dev_stream;
     if (capture_dev_ != UNDEFINED_DEVICE &&
         capture_dev_ < c10::cuda::device_count()) {
       saved_capture_dev_stream = at::cuda::getCurrentCUDAStream(capture_dev_);
     }
+    bool saved_is_child_stream = false;
     while (!conditional_node_streams_.empty()) {
+      if (saved_capture_dev_stream.has_value() &&
+          conditional_node_streams_.top().current_stream() ==
+              *saved_capture_dev_stream) {
+        saved_is_child_stream = true;
+      }
       conditional_node_streams_.pop();
     }
     if (saved_capture_dev_stream.has_value()) {
-      at::cuda::setCurrentCUDAStream(*saved_capture_dev_stream);
+      at::cuda::setCurrentCUDAStream(
+          saved_is_child_stream ? at::cuda::getDefaultCUDAStream(capture_dev_)
+                                : *saved_capture_dev_stream);
     }
-    if (has_saved_device) {
-      C10_CUDA_CHECK_WARN(cudaSetDevice(saved_device));
+    if (saved_device.has_value()) {
+      device_guard_impl.uncheckedSetDevice(*saved_device);
     }
   }
   while (!conditional_graph_capture_ids_.empty()) {
