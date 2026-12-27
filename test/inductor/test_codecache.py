@@ -6074,7 +6074,8 @@ class TestFxGraphCacheHashing(TestCase):
         self.assertNotIn("0x", key)
 
     def test_opaque_object_cache_key_distinguishes_member_values(self):
-        base = _get_stable_obj_key(_OpaqueWithMembers("a", 1, level=0))
+        base_obj = _OpaqueWithMembers("a", 1, level=0)
+        base = _get_stable_obj_key(base_obj)
         self.assertEqual(base, _get_stable_obj_key(_OpaqueWithMembers("a", 1, level=0)))
         # The result of a USE_REAL method is baked into the graph, so it must
         # change the key even when the other members are equal.
@@ -6151,6 +6152,9 @@ class TestFxGraphCacheHashing(TestCase):
             self.fail("Expected a registered opaque type")
         with mock.patch.object(info, "members", {}):
             self.assertIsNotNone(_get_stable_obj_key(obj))
+            for method in ("__eq__", "__ne__"):
+                with self.subTest(method=method), mock.patch.object(type(obj), method):
+                    self.assertIsNone(_get_stable_obj_key(obj))
             with mock.patch.object(info, "opaque_typ", "constant"):
                 self.assertIsNone(_get_stable_obj_key(obj))
             for guards in ([object()], [float("nan")], None):

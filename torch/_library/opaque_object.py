@@ -578,8 +578,8 @@ def get_opaque_obj_cache_key_members(obj: Any) -> list[tuple[str, Any]] | None:
     Dynamo evaluates USE_REAL members on the real object at trace time and
     bakes the result into the graph, so the FX graph / AOTAutograd cache key
     must capture them.  Attributes are read and zero-argument methods are
-    called; ``__eq__``/``__ne__`` are skipped because their result also depends
-    on the other operand, which is part of the graph.
+    called. Custom ``__eq__``/``__ne__`` may read unregistered state, so only
+    the default implementations can be skipped.
 
     Return ``None`` if the key cannot represent the object's state. Constant
     types specialize on the entire object. Inlined members may expose state
@@ -587,6 +587,11 @@ def get_opaque_obj_cache_key_members(obj: Any) -> list[tuple[str, Any]] | None:
     """
     info = get_opaque_obj_info(type(obj))
     if info is None or info.opaque_typ != "symbolic":
+        return None
+    if (
+        inspect.getattr_static(type(obj), "__eq__", None) is not object.__eq__
+        or inspect.getattr_static(type(obj), "__ne__", None) is not object.__ne__
+    ):
         return None
     members: list[tuple[str, Any]] = []
     if info.guard_fn is not None:
