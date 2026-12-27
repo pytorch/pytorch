@@ -1702,7 +1702,8 @@ def _match_product(
 ) -> dict[sympy.Wild, Expr] | None:
     """
     term.match(scale * function). Solving for the factors of a product is slow,
-    but most terms are an integer times a ModularIndexing or FloorDiv.
+    but most terms are an integer times a ModularIndexing or FloorDiv. A Wild scale
+    must accept any nonzero integer, and must not be part of the function.
     """
     term_scale, term_function = term.as_coeff_Mul()
     if (
