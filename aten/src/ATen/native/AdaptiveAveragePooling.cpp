@@ -88,12 +88,15 @@ namespace {
         "adaptive_avg_pool2d: elements of output_size must be greater than or equal to 0 ",
         "but received {", output_size[0], ", ", output_size[1], "}");
 
+    TORCH_CHECK_VALUE(
+        input.dim() == 3 || input.dim() == 4,
+        "adaptive_avg_pool2d(): Expected 3D or 4D tensor, but got ", input.sym_sizes());
+
     if (input.is_mkldnn()) {
       return at::mkldnn_adaptive_avg_pool2d(input, C10_AS_INTARRAYREF_SLOW(output_size));
     }
 
-    if (!input.is_quantized() && (input.dim() == 3 || input.dim() == 4) &&
-        output_size[0] == 1 && output_size[1] == 1) {
+    if (!input.is_quantized() && output_size[0] == 1 && output_size[1] == 1) {
       // in this case, adaptive pooling is just computing mean over hw
       // dimensions, which can be done more efficiently
       #if defined(C10_MOBILE) && defined(USE_XNNPACK)
