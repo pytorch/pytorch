@@ -130,12 +130,21 @@ struct EighBlockParams {
 // 2 * kEighBlock square solved by one threadgroup
 C10_METAL_CONSTEXPR uint32_t kEighBlock = 16;
 
+// Threads per eigh_block_update_{a,q} threadgroup
+C10_METAL_CONSTEXPR uint32_t kEighUpdateThreads = 256;
+
+// Per-matrix blocked Jacobi state: max |a|^2 as float bits, whether the current
+// sweep rotated, whether a previous sweep made no rotation
+C10_METAL_CONSTEXPR uint32_t kEighBlockStateSize = 3;
+
+// Sweeps encoded by the blocked path; kernels of converged matrices exit early
+C10_METAL_CONSTEXPR uint32_t kEighBlockMaxSweeps = 40;
+
 // Largest n that fits eigh_jacobi's static threadgroup arrays
 C10_METAL_CONSTEXPR uint32_t kEighMaxStagedN = 96;
 
 // Max SIMD-groups per eigh_jacobi threadgroup
-C10_METAL_CONSTEXPR uint32_t kEighMaxSimdGroupsStaged = 16;
-C10_METAL_CONSTEXPR uint32_t kEighMaxSimdGroupsDevice = 32;
+C10_METAL_CONSTEXPR uint32_t kEighMaxSimdGroups = 16;
 
 struct EigParams {
   int64_t n;
