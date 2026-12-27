@@ -523,12 +523,14 @@ class IndexExprDep:
 def without_deps(deps: OrderedSet[Dep], removed: OrderedSet[Dep]) -> OrderedSet[Dep]:
     """
     deps - removed, for large sets. Hashing a dep is slow, so look up only those
-    whose buffer is in both.
+    whose buffer is in both. Copying the set doesn't hash them.
     """
     names = dict.fromkeys(dep.name for dep in removed)
-    return OrderedSet(
-        [dep for dep in deps if dep.name not in names or dep not in removed]
-    )
+    result = deps.copy()
+    for dep in deps:
+        if dep.name in names and dep in removed:
+            result.discard(dep)
+    return result
 
 
 @dataclasses.dataclass
