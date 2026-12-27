@@ -15,6 +15,7 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal.common_utils import (
     decorateIf,
+    HardwareClassification,
     IS_MACOS,
     run_tests,
     skipIfTorchInductor,
@@ -58,6 +59,9 @@ _fwd_grad_all = {
     xfail("half"),
     xfail("cfloat"),
     xfail("chalf"),
+    # The gradient is the identity, like a plain dtype conversion's, which
+    # finite differences across the rounding do not reproduce.
+    xfail("_to_dtype_rounded"),
     skip("normal"),
     skip("normal", variant_name="number_mean"),
     skip("linalg.lstsq"),
@@ -66,6 +70,8 @@ _fwd_grad_all = {
 
 @unMarkDynamoStrictTest
 class TestFwdGradients(TestGradients):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     # Test that forward-over-reverse gradgrad is computed correctly
     @skipOps(
         _fwd_grad_all

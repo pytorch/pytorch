@@ -38,7 +38,7 @@ sudo apt-get install -y libpango-1.0-0 libpangocairo-1.0-0
 # component libraries in site-packages that torch preloads ahead of
 # /usr/local/cuda, which breaks symbol resolution. Prefer nightly so new CUDA
 # minors work before their stable wheel index is published.
-# DESIRED_CUDA is set as ENV in the Dockerfile (e.g., "13.0.3", "12.8.1")
+# DESIRED_CUDA is set as ENV in the Dockerfile (e.g., "13.2.2")
 if [[ "${DESIRED_CUDA}" =~ ^[0-9]+\.[0-9]+ ]]; then
   CUDA_SHORT=$(echo "${DESIRED_CUDA}" | cut -f1-2 -d'.' | tr -d '.')
   CUDA_INDEX_URL="https://download.pytorch.org/whl/nightly/cu${CUDA_SHORT}"
@@ -46,7 +46,7 @@ if [[ "${DESIRED_CUDA}" =~ ^[0-9]+\.[0-9]+ ]]; then
     CUDA_INDEX_URL="https://download.pytorch.org/whl/cu${CUDA_SHORT}"
   fi
 else
-  CUDA_INDEX_URL="https://download.pytorch.org/whl/cu128"
+  CUDA_INDEX_URL="https://download.pytorch.org/whl/cu132"
 fi
 echo "DESIRED_CUDA=${DESIRED_CUDA}, using ${CUDA_INDEX_URL}"
 
@@ -67,12 +67,9 @@ install_timm
 # Especially if cudnn/nccl version are different between nightly and last release
 # Same for nvshmem, where a stale wheel breaks `import torch` outright
 env_run pip uninstall -y torch torchvision torchaudio triton torchao
-if [[ "${DESIRED_CUDA}" == 13.* ]]; then
-  env_run pip uninstall -y nvidia-nccl-cu13
-  env_run pip uninstall -y nvidia-cudnn-cu13
-  env_run pip uninstall -y nvidia-nvshmem-cu13
-else
-  env_run pip uninstall -y nvidia-nccl-cu12
-  env_run pip uninstall -y nvidia-cudnn-cu12
-  env_run pip uninstall -y nvidia-nvshmem-cu12
-fi
+# Remove both CUDA majors' variants: images without DESIRED_CUDA (CPU, aarch64,
+# ROCm, XPU) install from the cu132 fallback above, so which variants are present
+# does not follow DESIRED_CUDA. pip only warns about a package that is not installed.
+for cuda_major in cu12 cu13; do
+  env_run pip uninstall -y "nvidia-nccl-${cuda_major}" "nvidia-cudnn-${cuda_major}" "nvidia-nvshmem-${cuda_major}"
+done
