@@ -3760,8 +3760,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         out_emulated = mm_float8_emulated(x, x_scale, y, y_scale, out_dtype, bias)
         accum_tol = k * torch.finfo(torch.float32).eps
         atol, rtol = accum_tol, max(accum_tol, torch.finfo(out_dtype).eps)
-        if "cuda" in device and not torch.version.hip:
-            # Allow for cuBLAS FP8 accumulation error near cancellation.
+        if "cuda" in device:
+            # Allow for cuBLAS and hipBLASLt FP8 accumulation error near cancellation.
             atol = 3e-3
         self.assertEqual(out, out_emulated, atol=atol, rtol=rtol)
 
