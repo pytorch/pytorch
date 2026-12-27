@@ -4905,6 +4905,46 @@ TEST(
   ASSERT_TRUE(std::filesystem::exists(outputPath));
   EXPECT_GT(std::filesystem::file_size(outputPath), 0u);
 }
+
+TEST(OutputPerfettoTest, FilePerfettoFactoryUsesPacketCompressionFlag) {
+  constexpr const char* kActivityName = "compression_flag_op";
+  bool& flag = get_perfetto_packet_compression_enabled();
+  const bool originalFlag = flag;
+
+  for (const bool enabled : {false, true}) {
+    const auto traceFile = createTempTraceFile(
+        "OutputPerfettoTest.compression_flag.", /*suffix=*/".pftrace");
+    flag = enabled;
+    auto logger = ActivityProfilerController::loggerFactory().makeLogger(
+        "file://" + traceFile.path(), TraceFormat::Perfetto);
+    flag = originalFlag;
+    ASSERT_NE(logger, nullptr);
+
+    Config cfg;
+    logger->handleTraceStart({}, "");
+    GenericTraceActivity act;
+    act.startTime = 1000;
+    act.endTime = 2000;
+    act.activityType = ActivityType::CPU_OP;
+    act.activityName = kActivityName;
+    act.device = processId();
+    act.resource = 42;
+    act.threadId = 42;
+    logger->handleGenericActivity(act);
+    logger->finalizeTrace(cfg, std::make_unique<ActivityBuffers>(), 2000);
+    ASSERT_FALSE(logger->writeError());
+
+    std::ifstream f(traceFile.path(), std::ios::binary);
+    const std::vector<uint8_t> data{
+        std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+    ASSERT_FALSE(data.empty());
+    // The name survives as raw bytes only in an uncompressed trace.
+    EXPECT_EQ(
+        containsBytes(data, kActivityName),
+        !enabled || !PerfettoTraceLogger::isPacketCompressionSupported())
+        << "compression flag: " << enabled;
+  }
+}
 #endif
 
 TEST(OutputPerfettoTest, CStringPathConstructorBindsToPathNotBool) {
