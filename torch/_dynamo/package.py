@@ -319,8 +319,7 @@ class _DynamoCodeCacheEntry:
     # refuses to trace: a callee generator is refused before it gets an entry,
     # or a backend that failed on the graph with an error Dynamo falls back on,
     # such as ``DynamicOutputShapeException``), or a ``SkipFrame``: a backend
-    # that declined the graph, or, outside a precompile capture (which allows
-    # empty graphs), a frame that traced no ops. A compile error
+    # that declined the graph, or a frame that traced no ops. A compile error
     # ``suppress_errors=True`` swallows also makes Dynamo skip the frame but is
     # not flagged, so that failure stays a coverage gap. A frame with no
     # variants is skipped at install like a trivial one; for a frame with
