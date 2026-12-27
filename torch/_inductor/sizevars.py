@@ -9,7 +9,6 @@ from typing import Any, cast, Protocol
 
 import sympy
 from sympy import Expr
-from sympy.logic.boolalg import BooleanAtom
 
 from torch import SymInt
 from torch.fx.experimental._size_hinting import (
@@ -293,22 +292,6 @@ def statically_known_true(
     return False
 
 
-class _HashedSeq(list):
-    """
-    Like functools._HashedSeq, this hashes its items only once. It is for the arguments
-    of ShapeEnv's cached functions that cover every symbol and guard of the model.
-    """
-
-    __slots__ = ("_hash",)
-
-    def __init__(self, items: Iterable[Any]) -> None:
-        super().__init__(items)
-        self._hash = hash(tuple(self))
-
-    def __hash__(self) -> int:
-        return self._hash
-
-
 # This class is a little awkward, because ShapeEnv is doing most of the heavy
 # lifting and in some cases we should be directly passing through to ShapeEnv,
 # but there is some extra inductor logic that needs to be handled here
@@ -435,8 +418,6 @@ class SizeVarAllocator:
             return expr
 
         expr = join_dimensions(self.simplify(expr))
-        if not expr.has(ModularIndexing, FloorDiv):
-            return expr
         original_expr = expr
 
         var_to_range = dict(self.shape_env.var_to_range)
@@ -454,18 +435,16 @@ class SizeVarAllocator:
 
         var_to_range_tuple = cast(
             tuple[tuple[sympy.Symbol, ValueRanges[sympy.Expr]]],
-            _HashedSeq(var_to_range.items()),
+            tuple(var_to_range.items()),
         )
 
         axioms = []
         for var, upper_bound in var_ranges.items():
             axioms.append(0 <= var)
             axioms.append(var < upper_bound)
-        axioms = _HashedSeq((*axioms, *self.shape_env.get_axioms(), *extra_axioms))
+        axioms = tuple(axioms) + self.shape_env.get_axioms() + extra_axioms
 
         def statically_known(expr):
-            if isinstance(expr, BooleanAtom):
-                return bool(expr)
             evaluated = self.shape_env._maybe_evaluate_static(
                 expr,
                 # pyrefly: ignore [bad-argument-type]
