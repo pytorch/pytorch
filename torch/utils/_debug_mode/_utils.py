@@ -218,7 +218,11 @@ def _get_op_name(op) -> str:
 # below are hashed: wait_tensor(s) return final values, and hashing the AsyncCollectiveTensor
 # returned by _wrap_tensor_autograd waits first, so a collective that is later waited on
 # implicitly is still hashed.
-_FUNCTIONAL_COLLECTIVE_NAMESPACES = ("_c10d_functional", "_c10d_functional_autograd")
+_FUNCTIONAL_COLLECTIVE_NAMESPACES = (
+    "_c10d_functional",
+    "_c10d_functional_autograd",
+    "c10d_functional",
+)
 _FINAL_OUTPUT_COLLECTIVE_OPS = ("wait_tensor", "wait_tensors", "_wrap_tensor_autograd")
 
 

@@ -1520,6 +1520,26 @@ class TestDebugModeFunctionalCollectives(TestCase):
 
         self.assertEqual(self._functional_op_logs(dm), [{}, {"hash": [4.0, 12.0]}])
 
+    def test_legacy_namespace_only_wait_hashed(self):
+        # inference_mode bypasses CompositeImplicitAutograd, so the legacy ops reach DebugMode
+        legacy = torch.ops.c10d_functional
+        x = torch.arange(1, 5, dtype=torch.float32)
+
+        with (
+            torch.inference_mode(),
+            DebugMode() as dm,
+            DebugMode.log_tensor_hashes(hash_inputs=True),
+        ):
+            out = legacy.all_reduce(x, "sum", "", [0, 1], 2)
+            legacy.wait_tensor(out)
+
+        logs = [
+            call.log
+            for call in dm.logs
+            if isinstance(call, _OpCall) and call.op.namespace == "c10d_functional"
+        ]
+        self.assertEqual(logs, [{}, {"hash": 20.0}])
+
 
 class TestDTensorDebugModeCollectives(MultiProcessTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
