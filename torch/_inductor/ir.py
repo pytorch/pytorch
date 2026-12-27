@@ -880,7 +880,7 @@ class IRNode:
         return sympy_product(self.get_size())
 
     def is_zero_elements(self) -> bool:
-        return V.graph.sizevars.statically_known_true(sympy.Eq(self.get_numel(), 0))
+        return V.graph.sizevars.statically_known_equals(self.get_numel(), 0)
 
     def realize(self) -> str | None:
         """
@@ -6325,7 +6325,7 @@ class Buffer(IRNode, CodegenSymbol):
         )
 
     def is_zero_elements(self) -> bool:
-        return V.graph.sizevars.statically_known_true(sympy.Eq(self.get_numel(), 0))
+        return V.graph.sizevars.statically_known_equals(self.get_numel(), 0)
 
     def make_loader(self) -> Callable[[Sequence[Expr]], OpsValue]:
         # Loading from a zero-element buffer is a no-op
