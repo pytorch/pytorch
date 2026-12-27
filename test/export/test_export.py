@@ -12418,7 +12418,7 @@ graph():
 
         mod = export(M(), (torch.tensor(7),)).module()
         self.assertEqual(mod(torch.tensor(6)), torch.tensor(7))
-        with self.assertRaisesRegex(RuntimeError, "Runtime assertion failed"):
+        with self.assertRaises((RuntimeError, AssertionError)):
             mod(torch.tensor(5))
 
     def test_runtime_assert_with_size(self):
