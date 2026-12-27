@@ -599,13 +599,12 @@ class LoopOrderingTest(TestCase):
         calls = []
         normalize = MemoryDep.normalize_with_stride_order
 
-        def record(dep, *args):
+        def record(dep, *args, **kwargs):
             calls.append(dep)
-            return normalize(dep, *args)
+            return normalize(dep, *args, **kwargs)
 
-        x = torch.randn(32, 8, 8)
         with mock.patch.object(MemoryDep, "normalize_with_stride_order", record):
-            self.assertTrue(same(torch.compile(fn)(x), fn(x), tol=1e-3))
+            self.do_acc_test(fn, torch.randn(32, 8, 8))
         self.assertGreater(len(calls), 0)
         self.assertEqual(calls, list(OrderedSet(calls)))
 
