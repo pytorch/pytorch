@@ -10172,6 +10172,17 @@ class Scheduler:
         for node_grouping in buffer_names_grouping.values():
             check_all_pairs(node_grouping)
 
+        stage2_merge_grouping = collections.defaultdict(list)
+        for node in nodes:
+            if self.unfusable_node(node):
+                continue
+            prod = self._split_reduction_stage1_producer(node)
+            if prod is not None:
+                stage2_merge_grouping[prod].append(node)
+        for node_grouping in stage2_merge_grouping.values():
+            if len(node_grouping) >= 2:
+                check_all_pairs(node_grouping)
+
         if config.aggressive_fusion:
             group_grouping = collections.defaultdict(list)
             for node in nodes:
@@ -10256,7 +10267,79 @@ class Scheduler:
             WhyNoFuse(node1, node2)("will create cycle")
         return cycle
 
-    def _single_user_read_reuse_keys(self, node: BaseSchedulerNode) -> OrderedSet[Any]:
+    def _split_reduction_stage1_producer(
+        self, node: BaseSchedulerNode
+    ) -> BaseSchedulerNode | None:
+        """If every reduction subnode of `node` is a stage-2 split-reduction
+        merge reading a single-user partial buffer from the same fused stage-1
+        producer, return that producer node; otherwise return None."""
+        if (
+            not node.is_reduction()
+            or node.is_template()
+            or node.is_foreach()
+            or node.is_split_scan()
+            or isinstance(
+                node,
+                (FusedMixOrderReductions, FusedNestedReductions, GroupedSchedulerNode),
+            )
+            or node.has_strict_reduction()
+        ):
+            return None
+        producer: BaseSchedulerNode | None = None
+        found_reduction = False
+        for subnode in node.get_nodes():
+            if not subnode.is_reduction():
+                continue
+            found_reduction = True
+            if not isinstance(subnode.node, ir.ComputedBuffer) or not isinstance(
+                subnode.node.data, ir.Reduction
+            ):
+                return None
+            real_reads = _real_dep_names(subnode.read_writes.reads)
+            if len(real_reads) != 1:
+                return None
+            buf_name = next(iter(real_reads))
+            if subnode.node.data.split_reduction_input != buf_name:
+                return None
+            sbuf = self.name_to_buf.get(buf_name)
+            if sbuf is None or not isinstance(sbuf.node, ir.ComputedBuffer):
+                return None
+            if sum(1 for u in sbuf.users if not u.is_weak) != 1:
+                return None
+            if sbuf.defining_op is None:
+                return None
+            prod = self.name_to_fused_node.get(sbuf.defining_op.get_name())
+            if not isinstance(prod, FusedSchedulerNode):
+                return None
+            if producer is None:
+                producer = prod
+            elif producer is not prod:
+                return None
+        return producer if found_reduction else None
+
+    def are_sibling_split_reduction_merges(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        """Whether node1 and node2 are independent stage-2 split-reduction
+        merges consuming sibling partial buffers from the same fused stage-1
+        producer with matching iteration spaces."""
+        if (
+            node1 is node2
+            or node1.group != node2.group
+            or (node1.get_operation_names() & node2.ancestors)
+            or (node2.get_operation_names() & node1.ancestors)
+        ):
+            return False
+        p1 = self._split_reduction_stage1_producer(node1)
+        if p1 is None:
+            return False
+        return p1 is self._split_reduction_stage1_producer(node2)
+
+    def _single_user_read_reuse_keys(
+        self,
+        node: BaseSchedulerNode,
+        exclude: OrderedSet[str] | None = None,
+    ) -> OrderedSet[Any]:
         """
         Reuse keys of the buffers `node` reads that have no other user, i.e. the
         buffers that could be reused if `node` is not fused.
@@ -10275,6 +10358,8 @@ class Scheduler:
         cache = self._fusion_reuse_keys
         keys: OrderedSet[Any] = OrderedSet()
         for rd in node.read_writes.reads:
+            if exclude is not None and rd.name in exclude:
+                continue
             buf = self.name_to_buf.get(rd.name)
             if buf is None or len(buf.users) != 1 or not buf.node.has_tensor_output():
                 continue
@@ -10305,11 +10390,18 @@ class Scheduler:
         We return true only if the saving for fusion can not trade off the extra memory allocation.
         """
 
-        # Check inputs that can be potentially reused
+        # Two partials from the same kernel already coexist. Keep a common
+        # key if either side also reads an unrelated buffer with that key.
         lhs_reuse_keys = self._single_user_read_reuse_keys(node1)
         rhs_reuse_keys = self._single_user_read_reuse_keys(node2)
-
         common_reuse_keys = lhs_reuse_keys.intersection(rhs_reuse_keys)
+        if common_reuse_keys and self.are_sibling_split_reduction_merges(node1, node2):
+            prod = self._split_reduction_stage1_producer(node1)
+            if prod is not None:
+                partials = prod.get_buffer_names()
+                common_reuse_keys &= self._single_user_read_reuse_keys(
+                    node1, exclude=partials
+                ) | self._single_user_read_reuse_keys(node2, exclude=partials)
 
         memory_overhead = 0
         for key in common_reuse_keys:

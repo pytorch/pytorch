@@ -1,9 +1,10 @@
 # Owner(s): ["module: inductor"]
 
 import contextlib
+import re
 from concurrent.futures import Future
-from unittest import skipIf
-from unittest.mock import call, Mock, patch, PropertyMock
+from unittest import skipIf, skipUnless
+from unittest.mock import call, MagicMock, Mock, patch, PropertyMock
 
 import sympy
 
@@ -4280,6 +4281,195 @@ class TestScoreFusionMemory(TestCase):
         # Should NOT fuse (2 kernels) because overlap_ratio = 0.25 < 0.5 threshold
         # The _score_fusion_memory_by_buffer_overlap returns 0 for this case
         self.assertEqual(metrics.generated_kernel_count, 2)
+
+
+class TestSiblingSplitReductionMergeFusion(TestCase):
+    @skipUnless(HAS_GPU, "requires GPU")
+    @inductor_config.patch(
+        {
+            "split_reductions": True,
+            "triton.cooperative_reductions": False,
+            "triton.split_reductions_as_grid": False,
+            "deterministic": True,
+            "fx_graph_cache": False,
+        }
+    )
+    def test_sibling_stage2_merges_fuse_and_match_bitwise(self) -> None:
+        def fn(dy, x, mean, rstd):
+            xhat = (x - mean) * rstd
+            return (dy * xhat).sum(dim=0), dy.sum(dim=0)
+
+        torch.manual_seed(0)
+        dy = torch.randn(3072, 512, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(3072, 512, device=GPU_TYPE, dtype=torch.bfloat16)
+        mean = torch.randn(3072, 1, device=GPU_TYPE, dtype=torch.float32)
+        rstd = torch.randn(3072, 1, device=GPU_TYPE, dtype=torch.float32)
+
+        torch._dynamo.reset()
+        with patch.object(
+            Scheduler, "_split_reduction_stage1_producer", return_value=None
+        ):
+            ref, ref_codes = run_and_get_code(
+                torch.compile(fn, fullgraph=True), dy, x, mean, rstd
+            )
+
+        torch._dynamo.reset()
+        out, codes = run_and_get_code(
+            torch.compile(fn, fullgraph=True), dy, x, mean, rstd
+        )
+
+        ref_call = ref_codes[0][ref_codes[0].find("\ndef call(") :]
+        out_call = codes[0][codes[0].find("\ndef call(") :]
+        ref_launches = len(re.findall(r"triton_\w+\.run\(", ref_call))
+        out_launches = len(re.findall(r"triton_\w+\.run\(", out_call))
+        self.assertEqual(ref_launches, 3)
+        self.assertEqual(out_launches, 2)
+
+        per_blocks = [
+            b for b in codes[0].split("# kernel path:")[1:] if "def triton_per_" in b
+        ]
+        self.assertEqual(len(per_blocks), 1)
+        self.assertEqual(per_blocks[0].count("tl.sum("), 2)
+
+        for a, b in zip(ref, out):
+            self.assertTrue(
+                torch.equal(
+                    a.contiguous().view(torch.uint8),
+                    b.contiguous().view(torch.uint8),
+                )
+            )
+
+    @skipUnless(HAS_GPU, "requires GPU")
+    @inductor_config.patch(
+        {
+            "split_reductions": True,
+            "triton.cooperative_reductions": False,
+            "triton.split_reductions_as_grid": False,
+            "deterministic": True,
+            "fx_graph_cache": False,
+        }
+    )
+    def test_sibling_stage2_three_outputs_and_epilogues_bitwise(self) -> None:
+        def fn(a, b, c):
+            s0 = a.sum(dim=0).to(torch.bfloat16)
+            s1 = (a * b).sum(dim=0) * 0.5
+            s2 = (a * c).sum(dim=0) + 1.0
+            return s0, s1, s2
+
+        torch.manual_seed(0)
+        a = torch.randn(3072, 512, device=GPU_TYPE, dtype=torch.float32)
+        b = torch.randn(3072, 512, device=GPU_TYPE, dtype=torch.float32)
+        c = torch.randn(3072, 512, device=GPU_TYPE, dtype=torch.float32)
+
+        torch._dynamo.reset()
+        with patch.object(
+            Scheduler, "_split_reduction_stage1_producer", return_value=None
+        ):
+            ref, ref_codes = run_and_get_code(
+                torch.compile(fn, fullgraph=True), a, b, c
+            )
+
+        torch._dynamo.reset()
+        out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), a, b, c)
+
+        ref_call = ref_codes[0][ref_codes[0].find("\ndef call(") :]
+        out_call = codes[0][codes[0].find("\ndef call(") :]
+        self.assertEqual(len(re.findall(r"triton_\w+\.run\(", ref_call)), 4)
+        self.assertEqual(len(re.findall(r"triton_\w+\.run\(", out_call)), 2)
+
+        for r, o in zip(ref, out):
+            self.assertTrue(
+                torch.equal(
+                    r.contiguous().view(torch.uint8),
+                    o.contiguous().view(torch.uint8),
+                )
+            )
+
+    @skipUnless(HAS_GPU, "requires GPU")
+    @inductor_config.patch(
+        {
+            "split_reductions": True,
+            "triton.cooperative_reductions": False,
+            "triton.split_reductions_as_grid": False,
+            "deterministic": True,
+        }
+    )
+    def test_non_sibling_independent_split_reductions_do_not_fuse(self) -> None:
+        def fn(x, y):
+            return x.sum(dim=0), y.sum(dim=0)
+
+        torch.manual_seed(0)
+        x = torch.randn(3072, 512, device=GPU_TYPE, dtype=torch.float32)
+        y = torch.randn(3072, 512, device=GPU_TYPE, dtype=torch.float32)
+
+        torch._dynamo.reset()
+        out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x, y)
+        for o, e in zip(out, fn(x, y)):
+            torch.testing.assert_close(o, e, atol=1e-3, rtol=1e-3)
+        out_call = codes[0][codes[0].find("\ndef call(") :]
+        self.assertEqual(len(re.findall(r"triton_\w+\.run\(", out_call)), 4)
+
+    @skipUnless(HAS_GPU, "requires GPU")
+    @inductor_config.patch(
+        {
+            "split_reductions": True,
+            "triton.cooperative_reductions": False,
+            "triton.split_reductions_as_grid": False,
+            "deterministic": True,
+        }
+    )
+    def test_sibling_stage2_intervening_dependency_stays_sound(self) -> None:
+        def fn(a, b):
+            s0 = (a * b).sum(dim=0)
+            s1 = (a + s0).sum(dim=0)
+            return s0, s1
+
+        torch.manual_seed(0)
+        a = torch.randn(3072, 512, device=GPU_TYPE, dtype=torch.float32)
+        b = torch.randn(3072, 512, device=GPU_TYPE, dtype=torch.float32)
+        torch._dynamo.reset()
+        out, _ = run_and_get_code(torch.compile(fn, fullgraph=True), a, b)
+        for o, e in zip(out, fn(a, b)):
+            torch.testing.assert_close(o, e, atol=1e-3, rtol=1e-3)
+
+    def test_sibling_inputs_can_still_reuse_an_epilogue_buffer(self) -> None:
+        sched = object.__new__(Scheduler)
+        lhs, rhs, producer = Mock(), Mock(), Mock()
+        producer.get_buffer_names.return_value = OrderedSet(["p0", "p1"])
+        lhs.read_writes.reads = OrderedSet([StarDep("p0")])
+        rhs.read_writes.reads = OrderedSet([StarDep("p1")])
+        sched.name_to_buf = {
+            name: Mock(users=[Mock()]) for name in ("p0", "p1", "later")
+        }
+        sched._fusion_reuse_keys = dict.fromkeys(
+            sched.name_to_buf, ("cuda", "f32", 1024)
+        )
+        graph = Mock(sizevars=SizeVarAllocator())
+        with (
+            V.set_graph_handler(graph),
+            patch.object(
+                Scheduler, "are_sibling_split_reduction_merges", return_value=True
+            ),
+            patch.object(
+                Scheduler, "_split_reduction_stage1_producer", return_value=producer
+            ),
+            patch.object(Scheduler, "score_fusion_memory", return_value=0),
+        ):
+            self.assertFalse(sched.can_fusion_increase_peak_memory(lhs, rhs))
+            rhs.read_writes.reads.add(StarDep("later"))
+            self.assertTrue(sched.can_fusion_increase_peak_memory(lhs, rhs))
+            self.assertTrue(sched.can_fusion_increase_peak_memory(rhs, lhs))
+
+    def test_split_reduction_stage1_producer_skips_strict_reduction(self) -> None:
+        sched = object.__new__(Scheduler)
+        node = MagicMock()
+        node.is_reduction.return_value = True
+        node.is_template.return_value = False
+        node.is_foreach.return_value = False
+        node.is_split_scan.return_value = False
+        node.has_strict_reduction.return_value = True
+        node.get_nodes.side_effect = AssertionError("strict reductions are ineligible")
+        self.assertIsNone(sched._split_reduction_stage1_producer(node))
 
 
 instantiate_device_type_tests(TestScheduler, globals(), allow_xpu=True)
