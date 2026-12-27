@@ -5007,6 +5007,10 @@ class CppKernelProxy(CppKernel):
         proxy.allow_cascade_sum = False
         with torch._inductor.config.patch(inplace_buffers=False):
             proxy.codegen_functions(fn_list, var_sizes_list)
+        if self.loop_nest is None or proxy.loop_nest is None:
+            raise AssertionError("expected loop_nest is not None")
+        if proxy.loop_nest.loops != self.loop_nest.loops:
+            raise AssertionError("expected the same loops with and without cascade sum")
         metrics.generated_kernel_count = kernel_count
         metrics.generated_cpp_vec_kernel_count = vec_kernel_count
         self.plain_sum_proxy = proxy

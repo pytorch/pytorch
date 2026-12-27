@@ -3973,9 +3973,10 @@ class CPUReproTests(TestCase):
 
     @requires_vectorization
     def test_sum_cascade_dynamic_parallel(self):
+        sizes = (3, 4096, 4097, 5001, 1_000_003)
         with set_num_threads(4):
             code = self._check_dynamic_cascade_sum(
-                lambda x: x.sum(), (1_000_003,), [(n,) for n in (3, 4096, 4097, 5001)]
+                lambda x: x.sum(), (1_000_003,), [(n,) for n in sizes]
             )
         self._check_plain_and_cascade_branches(code, "CascadeSumHelper<at::vec::")
         FileCheck().check_count("#pragma omp parallel", 2, exactly=True).run(code)
@@ -3987,8 +3988,18 @@ class CPUReproTests(TestCase):
 
         x = torch.rand(4, 8192)
         torch._dynamo.mark_dynamic(x, 0)
-        _, code = run_and_get_cpp_code(fn, x)
+        result, code = run_and_get_cpp_code(fn, x)
+        self.assertEqual(result, x.double().sum().float(), atol=0, rtol=1e-5)
         FileCheck().check_not("<= 4096)").check("cascade_sum_combine(").run(code)
+
+    @requires_vectorization
+    def test_sum_cascade_dynamic_outer_loop_fusion(self):
+        metrics.reset()
+        code = self._check_dynamic_cascade_sum(
+            lambda x: x.softmax(-1), (4, 64), [(4, n) for n in (3, 4096, 4097, 100_003)]
+        )
+        self.assertEqual(len(metrics.cpp_outer_loop_fused_inner_counts), 1)
+        self._check_plain_and_cascade_branches(code, "CascadeSumHelper<at::vec::")
 
     @requires_vectorization
     @patch("torch.cuda.is_available", lambda: False)
