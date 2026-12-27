@@ -320,14 +320,15 @@ if(KINETO_ENABLE_PERFETTO)
     # Do not trim it with ZSTD_EXCLUDE_*_BLOCK_COMPRESSOR: applications that
     # link libkineto.a can resolve their own ZSTD_* calls to this copy, and
     # would silently lose compression at higher levels.
-    file(GLOB KINETO_ZSTD_SRCS
+    file(GLOB KINETO_ZSTD_SRCS CONFIGURE_DEPENDS
       "${ZSTD_SOURCE_DIR}/lib/common/*.c"
       "${ZSTD_SOURCE_DIR}/lib/compress/*.c")
     if(NOT KINETO_ZSTD_SRCS)
       message(FATAL_ERROR
         "zstd sources not found at ${ZSTD_SOURCE_DIR}. Run "
         "`git submodule update --init third_party/zstd`, set ZSTD_SOURCE_DIR, "
-        "or set KINETO_USE_SYSTEM_ZSTD=ON.")
+        "or use a system zstd: set USE_SYSTEM_ZSTD=ON when building PyTorch, "
+        "or KINETO_USE_SYSTEM_ZSTD=ON when building Kineto on its own.")
     endif()
     set(ZSTD_INCLUDE_DIR "${ZSTD_SOURCE_DIR}/lib")
     add_library(kineto_zstd OBJECT ${KINETO_ZSTD_SRCS})
