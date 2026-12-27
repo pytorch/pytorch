@@ -1023,9 +1023,47 @@ _OPT_FAST_TAGS: dict[BaseTy, str] = {
     BaseTy.Layout: "OptionalLayoutArg",
 }
 
+# Keep aligned with at::should_allow_numbers_as_tensors in aten/src/ATen/ScalarOps.cpp
+# (excluding *_out variants, which Python signature names do not carry; verified by
+# TestEmitFastPath.test_allow_numbers_as_tensors_sync in tools/test/test_codegen.py).
+_ALLOW_NUMBERS_AS_TENSORS: frozenset[str] = frozenset(
+    {
+        "add",
+        "add_",
+        "div",
+        "div_",
+        "divide",
+        "divide_",
+        "mul",
+        "mul_",
+        "multiply",
+        "multiply_",
+        "sub",
+        "sub_",
+        "subtract",
+        "subtract_",
+        "true_divide",
+        "true_divide_",
+        "floor_divide",
+        "floor_divide_",
+        "to",
+        "_to_copy",
+        "copy",
+        "copy_",
+        "_conj",
+    }
+)
+# Cap emitted fast-path branches per binding to bound generated binary size.
+_MAX_FAST_OVERLOAD_BRANCHES = 2
+
 
 def _fast_arg_spec(
-    a: PythonArgument, var: str, *, symint: bool, is_out: bool = False
+    a: PythonArgument,
+    var: str,
+    *,
+    symint: bool,
+    is_out: bool = False,
+    allow_numbers: bool = False,
 ) -> tuple[str | None, str | None, str] | None:
     """Map a PythonArgument to (FastArg tag or None, C++ decl or None, dispatch expr)."""
     t, default = a.type, a.default
@@ -1041,7 +1079,8 @@ def _fast_arg_spec(
     if isinstance(t, BaseType):
         tn = t.name
         if tn == BaseTy.Tensor and default is None:
-            return ("TensorArg", f"at::Tensor {var};", var)
+            tag = "TensorOrNumberArg" if allow_numbers else "TensorArg"
+            return (tag, f"at::Tensor {var};", var)
         if tn in (BaseTy.int, BaseTy.DeviceIndex) or (
             tn == BaseTy.SymInt and not symint
         ):
@@ -1108,11 +1147,41 @@ def _fast_arg_spec(
     return None
 
 
+def _arg_types_exact_disjoint(t1: Type, t2: Type, *, allow_numbers: bool) -> bool:
+    """True if PythonArgParser matching of earlier t1 cannot match exact fast-path args of t2."""
+    if t1 == BaseType(BaseTy.ScalarType) and t2 in (
+        BaseType(BaseTy.Tensor),
+        BaseType(BaseTy.Scalar),
+        BaseType(BaseTy.int),
+        BaseType(BaseTy.SymInt),
+    ):
+        return True
+    # Tensor (when allow_numbers is False) never accepts exact int/float/bool,
+    # whereas ScalarArg only accepts exact int/float/bool. (The reverse
+    # Scalar -> Tensor is not disjoint because Scalar accepts 0-d Tensors.)
+    return (
+        not allow_numbers
+        and t1 == BaseType(BaseTy.Tensor)
+        and t2 == BaseType(BaseTy.Scalar)
+    )
+
+
+def _has_varargs_intlist(pos: Sequence[PythonArgument]) -> bool:
+    if len(pos) != 1:
+        return False
+    t = pos[0].type.elem if isinstance(pos[0].type, OptionalType) else pos[0].type
+    return isinstance(t, ListType) and t.elem in (
+        BaseType(BaseTy.SymInt),
+        BaseType(BaseTy.int),
+    )
+
+
 def _is_disjoint_from_earlier(
     earlier: Sequence[PythonSignatureGroup], target: PythonSignatureGroup
 ) -> bool:
     """True when target's exact fast-path args cannot match any earlier active overload."""
     t_pos = target.signature.input_args
+    allow_numbers = target.signature.name in _ALLOW_NUMBERS_AS_TENSORS
     if (
         len(t_pos) == 1
         and t_pos[0].default is None
@@ -1125,7 +1194,28 @@ def _is_disjoint_from_earlier(
             and e.signature.input_args[0].type == BaseType(BaseTy.ScalarType)
             for e in earlier
         )
-    return False
+
+    t_min = sum(1 for a in t_pos if a.default is None and a.default_init is None)
+    for e in earlier:
+        e_pos = e.signature.input_args
+        e_min = sum(1 for a in e_pos if a.default is None and a.default_init is None)
+        e_max = len(e_pos)
+        if not _has_varargs_intlist(e_pos) and e_max < t_min:
+            continue
+        req = min(e_min, t_min)
+        if any(
+            _arg_types_exact_disjoint(
+                e_pos[i].type, t_pos[i].type, allow_numbers=allow_numbers
+            )
+            for i in range(req)
+        ):
+            continue
+        return False
+    return True
+
+
+def _has_scalar_pos_arg(g: PythonSignatureGroup) -> bool:
+    return any(a.type == BaseType(BaseTy.Scalar) for a in g.signature.input_args)
 
 
 def _emit_fast_dispatch_call(
@@ -1170,24 +1260,42 @@ def emit_fast_path(
         return ""
     # PythonArgParser stable-partitions non-deprecated overloads first.
     active = [g for g in grouped_overloads if not g.signature.deprecated]
-    branch = ""
+    branches: list[str] = []
+    first_group: PythonSignatureGroup | None = None
     for idx, g in enumerate(active):
         if idx == 0 or _is_disjoint_from_earlier(active[:idx], g):
-            candidate = _try_emit_fast_path_branch(g, method=method, symint=symint)
-            if candidate:
-                branch = candidate
-                break
-            if idx == 0:
+            # After emitting a first branch, only emit a second disjoint branch
+            # when at least one of the two branches has a positional Scalar arg
+            # (e.g., eq/gt/lt/pow/remainder/bitwise_*/fill_).
+            if branches and not (
+                _has_scalar_pos_arg(g)
+                or (first_group is not None and _has_scalar_pos_arg(first_group))
+            ):
                 continue
-        break
-    if not branch:
+            allow_numbers = idx == 0 and g.signature.name in _ALLOW_NUMBERS_AS_TENSORS
+            candidate = _try_emit_fast_path_branch(
+                g, method=method, symint=symint, allow_numbers=allow_numbers
+            )
+            if candidate:
+                if first_group is None:
+                    first_group = g
+                branches.append(candidate)
+                if len(branches) >= _MAX_FAST_OVERLOAD_BRANCHES:
+                    break
+        elif not branches:
+            break
+    if not branches:
         return ""
     self_expr = "self_" if method else "nullptr"
-    return f"if (torch::fast_parse::can_use_fast_path({self_expr})) {{\n{branch}\n}}"
+    return (
+        f"if (torch::fast_parse::can_use_fast_path({self_expr})) {{\n"
+        + "\n".join(branches)
+        + "\n}"
+    )
 
 
 def _try_emit_fast_path_branch(
-    g: PythonSignatureGroup, *, method: bool, symint: bool
+    g: PythonSignatureGroup, *, method: bool, symint: bool, allow_numbers: bool
 ) -> str:
     ps = g.signature
     f_base, f_out = g.base, g.outplace
@@ -1206,12 +1314,11 @@ def _try_emit_fast_path_branch(
     pos_vars: list[str] = []
     kw_entries: list[tuple[str, str, str, int | None]] = []
     expr_map: dict[str, str] = {"self": "self"} if method else {}
-
     varargs_elem: str | None = None
     min_pos = 0
     for idx, a in enumerate(ps.input_args):
         var = f"_fa{idx}"
-        spec = _fast_arg_spec(a, var, symint=symint)
+        spec = _fast_arg_spec(a, var, symint=symint, allow_numbers=allow_numbers)
         if spec is None:
             return ""
         tag, decl, use_expr = spec

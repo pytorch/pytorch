@@ -1004,7 +1004,7 @@ class TestEmitFastPath(unittest.TestCase):
         g_add = PythonSignatureGroup.from_pairs(pair(s_base, False), pair(s_out, False))
         code = gen_python_functions.emit_fast_path([g_add], {}, method=False)
         self.assertIn("can_use_fast_path(nullptr)", code)
-        self.assertIn("TensorArg, torch::fast_parse::TensorArg", code)
+        self.assertIn("TensorOrNumberArg, torch::fast_parse::TensorOrNumberArg", code)
         self.assertIn("kw_out", code)
         self.assertIn("!_fk1.defined()", code)
 
@@ -1013,6 +1013,24 @@ class TestEmitFastPath(unittest.TestCase):
         vcode = gen_python_functions.emit_fast_path([g_view], {}, method=True)
         self.assertIn("can_use_fast_path(self_)", vcode)
         self.assertIn("try_parse_varargs_ints<c10::SymInt>", vcode)
+
+    def test_allow_numbers_as_tensors_sync(self) -> None:
+        from pathlib import Path
+
+        src = (
+            Path(__file__).resolve().parents[2] / "aten/src/ATen/ScalarOps.cpp"
+        ).read_text()
+        m = re.search(
+            r"should_allow_numbers_as_tensors\b.*?allowed\s*=\s*\{([^}]+)\}",
+            src,
+            re.DOTALL,
+        )
+        if m is None:
+            self.fail("could not find allowed set in ScalarOps.cpp")
+        cpp_names = {
+            n for n in re.findall(r'"([^"]+)"', m.group(1)) if not n.endswith("_out")
+        }
+        self.assertEqual(gen_python_functions._ALLOW_NUMBERS_AS_TENSORS, cpp_names)
 
 
 if __name__ == "__main__":

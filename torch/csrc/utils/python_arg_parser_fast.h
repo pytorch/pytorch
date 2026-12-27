@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/PythonTorchFunctionTLS.h>
+#include <ATen/ScalarOps.h>
 #include <ATen/core/Tensor.h>
 #include <c10/core/Layout.h>
 #include <c10/core/MemoryFormat.h>
@@ -95,6 +96,23 @@ struct TensorArg {
       return true;
     }
     return false;
+  }
+};
+
+// Owns an at::Tensor copy (or wrapped scalar tensor for exact primitives)
+// taken while the GIL is held; used for ops in should_allow_numbers_as_tensors.
+struct TensorOrNumberArg {
+  using Storage = at::Tensor;
+  static inline bool try_unpack(PyObject* obj, Storage& out) {
+    if (TensorArg::try_unpack(obj, out)) {
+      return true;
+    }
+    at::Scalar s;
+    if (!torch::detail::try_unpack_exact_scalar(obj, s)) {
+      return false;
+    }
+    out = at::native::wrapped_scalar_tensor(s);
+    return true;
   }
 };
 

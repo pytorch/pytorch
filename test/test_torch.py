@@ -9977,6 +9977,70 @@ class TestTorch(TestCase):
         )
         self.assertEqual(torch.empty(s0, 3, device="meta").view(s0, 3).shape, (2, 3))
 
+    def test_scalar_fast_path_edge_cases(self):
+        a = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
+        self.assertEqual(a + 1, torch.tensor([2.0, 3.0, 4.0]))
+        self.assertEqual(a + 1.5, torch.tensor([2.5, 3.5, 4.5]))
+        self.assertEqual(a * 2.0, torch.tensor([2.0, 4.0, 6.0]))
+        self.assertEqual(a - 1, torch.tensor([0.0, 1.0, 2.0]))
+        self.assertEqual(a / 2.0, torch.tensor([0.5, 1.0, 1.5]))
+        self.assertEqual(a.div(2, rounding_mode="trunc"), torch.tensor([0.0, 1.0, 1.0]))
+        self.assertEqual(a.add(1, alpha=2), torch.tensor([3.0, 4.0, 5.0]))
+        self.assertEqual(torch.rsub(a, 5, 2), torch.tensor([3.0, 1.0, -1.0]))
+        self.assertEqual(torch.rsub(a, 5, alpha=2), torch.tensor([3.0, 1.0, -1.0]))
+        self.assertEqual(torch.add(1, 2), torch.tensor(3))
+        self.assertEqual(a > 1, torch.tensor([False, True, True]))
+        self.assertEqual(a == 2, torch.tensor([False, True, False]))
+        self.assertEqual(a == 2.0, torch.tensor([False, True, False]))
+        self.assertEqual(a == True, torch.tensor([True, False, False]))  # noqa: E712
+        self.assertEqual(a == np.array([1.0, 0.0, 3.0], dtype=np.float32), torch.tensor([True, False, True]))
+
+        # Exact float("nan") fast path + non-exact fallback paths: uint64 boundary,
+        # int subclass, complex, overflow.
+        hi = (1 << 63) + 7
+        u = torch.tensor([hi, 0], dtype=torch.uint64)
+        self.assertEqual(u == hi, torch.tensor([True, False]))
+        self.assertEqual(u.clone().fill_(hi), torch.tensor([hi, hi], dtype=torch.uint64))
+        self.assertEqual(a + float("nan"), torch.full_like(a, float("nan")))
+        self.assertEqual((a + 1j).dtype, torch.complex64)
+
+        class MyInt(int):
+            pass
+
+        self.assertEqual(a + MyInt(2), torch.tensor([3.0, 4.0, 5.0]))
+        self.assertEqual(a == MyInt(2), torch.tensor([False, True, False]))
+        with self.assertRaisesRegex(OverflowError, "int too big to convert"):
+            _ = a + (1 << 100)
+
+        # Wrapped-number promotion under float64 default dtype: a 0-d float32 tensor
+        # stays float32 with a wrapped float (an unwrapped 0-d float64 tensor would
+        # promote it to float64). Also check inference_mode and FakeTensorMode.
+        with set_default_dtype(torch.float64):
+            self.assertEqual((torch.tensor(1.0, dtype=torch.float32) + 1.5).dtype, torch.float32)
+            self.assertEqual((a + 1.5).dtype, torch.float32)
+
+        with torch.inference_mode():
+            inf_r = a + 1
+            self.assertTrue(inf_r.is_inference())
+            self.assertEqual(inf_r, torch.tensor([2.0, 3.0, 4.0]))
+
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode():
+            fa = torch.empty(3, dtype=torch.float32)
+            self.assertEqual((fa + 1).shape, (3,))
+            self.assertEqual((fa == 1).dtype, torch.bool)
+            self.assertEqual(torch.add(1, 2).shape, ())
+
+        t = a.clone()
+        t.add_(1)
+        self.assertEqual(t, torch.tensor([2.0, 3.0, 4.0]))
+        t.fill_(0)
+        self.assertEqual(t, torch.zeros(3))
+        out = torch.empty(3, dtype=torch.int64)
+        self.assertIs(torch.arange(1, 4, out=out), out)
+        self.assertEqual(out, torch.tensor([1, 2, 3]))
+
     def test_from_buffer(self):
         a = bytearray([1, 2, 3, 4])
         self.assertEqual(torch.ByteStorage.from_buffer(a).tolist(), [1, 2, 3, 4])
