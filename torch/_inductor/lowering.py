@@ -8987,11 +8987,11 @@ def median_dim(self, dim, keepdim=False):
     if ndim == 0:
         return clone(self), _full(0, self.get_device(), torch.int64, shape)
     dim = canonicalize_dim(ndim, dim)
+    if not V.graph.sizevars.statically_known_gt(shape[dim], 0):
+        return median_dim_fallback(self, dim, keepdim)
     sorted_vals, sorted_idxs = sort_stable(self, stable=True, dim=dim)
     n = shape[dim]
     k = (n - 1) // 2
-    if n == 0:
-        k = -1
     values = select(sorted_vals, dim, k)
     indices = select(sorted_idxs, dim, k)
     if keepdim:

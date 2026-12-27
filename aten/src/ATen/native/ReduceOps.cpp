@@ -1,4 +1,3 @@
-#include "c10/core/SymBool.h"
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/native/ReduceOps.h>
 
@@ -128,6 +127,7 @@
 
 #include <c10/util/irange.h>
 #include <c10/util/SmallBuffer.h>
+#include <c10/core/SymBool.h>
 
 #include <algorithm>
 #include <cmath>

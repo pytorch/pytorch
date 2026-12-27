@@ -4965,8 +4965,8 @@ def meta_median(input):
     return input.new_empty(output_shape)
 
 
-def _mode_median_dim(input, dim, keepdim, fn_name):
-    if not input.is_floating_point():
+def _mode_median_dim(input, dim, keepdim, fn_name, allow_empty_float=False):
+    if not (allow_empty_float and input.is_floating_point()):
         utils.zero_numel_check_dims(input, maybe_wrap_dim(dim, input.dim()), fn_name)
     dim = utils.reduction_dims(input.shape, (dim,))
     output_shape = _compute_reduction_shape(input, dim, keepdim)
@@ -4986,7 +4986,7 @@ def _mode_median_dim(input, dim, keepdim, fn_name):
 )
 @out_wrapper("values", "indices")
 def meta_median_dim(input, dim=-1, keepdim=False):
-    return _mode_median_dim(input, dim, keepdim, "median()")
+    return _mode_median_dim(input, dim, keepdim, "median()", allow_empty_float=True)
 
 
 @register_meta([aten.mode.default, aten.mode.values])
