@@ -1,4 +1,3 @@
-#include "c10/core/SymIntArrayRef.h"
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/native/ReduceOps.h>
 
@@ -2348,10 +2347,10 @@ Tensor value_selecting_reduction_backward_symint(const Tensor& grad, int64_t dim
           // Use new_zeros_symint so that tensor subclasses (e.g. DTensor)
           // can intercept the zeros creation through dispatch, ensuring
           // the result has matching subclass type for subsequent scatter.
-          auto grad_in = grad_out.new_zeros_symint(sizes);
+          auto grad_in = grad_out.new_zeros_symint(target_sizes);
           result = grad_in.scatter(dim, indices_, grad_out);
         } else {
-          auto grad_in = at::zeros_symint(sizes, grad_out.options());
+          auto grad_in = at::zeros_symint(target_sizes, grad_out.options());
           result = grad_in.scatter_(dim, indices_, grad_out);
         }
         if (unbacked_possibly_empty) {
