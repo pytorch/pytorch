@@ -28,6 +28,7 @@ from torch._inductor.utils import (
 )
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.nn.attention import sdpa_kernel, SDPBackend
+from torch.nn.attention.flex_attention import flex_attention
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_BF16,
@@ -1891,6 +1892,31 @@ class CudaReproTests(TestCase):
         res = opt_fn(x, y, z)
 
         self.assertEqual(ref, res)
+
+    @parametrize("lowp_dtype", [torch.bfloat16, torch.float16])
+    @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "requires CUDA or XPU")
+    @config.patch(
+        emulate_precision_casts=False,
+        emulate_precision_casts_on_saved_tensors=True,
+    )
+    def test_lowp_compare_in_flex_score_mod_is_not_rounded(self, lowp_dtype):
+        # The score is fp32 although its placeholder has the query dtype, so
+        # comparing it must not round it: 1.0029 > 1 stays true.
+        def score_mod(score, b, h, q_idx, kv_idx):
+            return torch.where(score > 1.0, score, -10.0)
+
+        def fn(q, k, v):
+            return flex_attention(q, k, v, score_mod=score_mod, scale=1.0)
+
+        kwargs = {"device": device_type, "dtype": lowp_dtype}
+        q = torch.ones(1, 1, 16, 16, **kwargs)
+        k = torch.zeros(1, 1, 2, 16, **kwargs)
+        k[0, 0, 0, 0], k[0, 0, 0, 1] = 1.0, 0.0029296875
+        v = torch.zeros(1, 1, 2, 16, **kwargs)
+        v[0, 0, 0] = 1.0
+
+        opt_fn = torch.compile(fn, backend="inductor", dynamic=False)
+        self.assertEqual(opt_fn(q, k, v), fn(q, k, v), atol=1e-2, rtol=1e-2)
 
     @parametrize("lowp_dtype", [torch.bfloat16, torch.float16])
     @parametrize("reduction", ["amax", "amin"])

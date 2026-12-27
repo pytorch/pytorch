@@ -1024,12 +1024,20 @@ def make_pointwise(
             emulate_precision_casts or truncate_saved_output or force_output_cast
         ) and dtype in low_pr_fp
         # A fused bf16/fp16 operand is still fp32 here.  Python scalars are left
-        # alone, since eager does not round them to the tensor's dtype.
+        # alone, since eager does not round them to the tensor's dtype.  Inside a
+        # subgraph the declared dtype can be narrower than the value eager sees,
+        # e.g. flex attention's fp32 score is declared with the query dtype.
+        from .subgraph_lowering import PointwiseSubgraphLowering
+
+        round_inputs = (
+            round_lowp_inputs
+            and config.emulate_precision_casts_on_saved_tensors
+            and not isinstance(V.graph, PointwiseSubgraphLowering)
+        )
         rounded_inputs = {
             index
             for index, inp in enumerate(original_inputs)
-            if round_lowp_inputs
-            and config.emulate_precision_casts_on_saved_tensors
+            if round_inputs
             and not isinstance(inp, (int, float, sympy.Basic))
         }
 
