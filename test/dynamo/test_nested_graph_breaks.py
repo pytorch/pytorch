@@ -202,6 +202,33 @@ class NestedGraphBreakTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(events, eager_events)
         self.assertEqual(len(attempts), count)
 
+    def test_checks_a_function_once_per_inlined_call(self):
+        from unittest.mock import patch
+
+        from torch._dynamo.variables import UserFunctionVariable
+
+        def inner(x):
+            x = x + 1
+            x = x + 2
+            return x + 3
+
+        def outer(x):
+            x = inner(x)
+            return inner(x)
+
+        checked = []
+        check = UserFunctionVariable.should_allow_nested_graph_breaks
+
+        def counting_check(fn):
+            checked.append(fn.get_name())
+            return check(fn)
+
+        with patch.object(
+            UserFunctionVariable, "should_allow_nested_graph_breaks", counting_check
+        ):
+            torch.compile(outer, backend="eager")(torch.ones(1))
+        self.assertEqual(checked, ["inner", "inner"])
+
     @torch._dynamo.config.patch(trace_autograd_ops=False)
     def test_requires_grad_restart_before_backward(self):
         def helper(x):

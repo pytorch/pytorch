@@ -464,23 +464,18 @@ void TensorIteratorBase::compute_types(const TensorIteratorConfig& config) {
   int max_cpu_scalars_on_non_cpu = config.allow_cpu_scalars_ ? 1 : 0;
   int current_cpu_scalars_on_non_cpu = 0;
   for (auto& op : operands_) {
-    bool is_type_defined = op.is_type_defined();
-    bool is_device_defined = op.is_device_defined();
-
-    if (!is_type_defined) {
-      op.target_dtype = common_dtype_;
-    }
-    if (!is_device_defined) {
-      op.device = common_device;
-    }
-
-    if (!is_type_defined && !is_device_defined) {
-      continue;
-    }
-
-    // Skips undefined tensors
-    if (!op.tensor_base().defined()) {
-      continue;
+    // OperandInfo initializes both fields for typed tensors. An undefined
+    // output may already have a static target dtype or device from pass one.
+    if (op.current_dtype == ScalarType::Undefined) {
+      if (!op.is_type_defined()) {
+        op.target_dtype = common_dtype_;
+      }
+      if (!op.is_device_defined()) {
+        op.device = common_device;
+      }
+      if (!op.tensor_base().defined()) {
+        continue;
+      }
     }
 
     // Checks all tensors are on the same device, if requested
@@ -499,8 +494,13 @@ void TensorIteratorBase::compute_types(const TensorIteratorConfig& config) {
       }
     }
 
+    // Matching operands need neither cast checks nor temporary tensors.
+    if (op.current_dtype == common_dtype_) {
+      continue;
+    }
+
     // Checks safe casting, if requested
-    if (config.enforce_safe_casting_to_output_ && op.is_output && op.current_dtype != common_dtype_) {
+    if (config.enforce_safe_casting_to_output_ && op.is_output) {
       TORCH_CHECK(canCast(common_dtype_, op.current_dtype),
                   "result type ", common_dtype_, " can't be cast to the "
                   "desired output type ", op.current_dtype);
@@ -513,20 +513,22 @@ void TensorIteratorBase::compute_types(const TensorIteratorConfig& config) {
     // the same casts.
     const bool converted = op.is_output ? config.cast_common_dtype_to_outputs_
                                         : config.promote_inputs_to_common_dtype_;
-    if (converted && op.current_dtype != common_dtype_) {
-      // Direction only affects the error message
-      at::native::check_shell_dtype_cast(
-          op.is_output ? common_dtype_ : op.current_dtype,
-          op.is_output ? op.current_dtype : common_dtype_);
+    if (!converted) {
+      continue;
     }
+    // Direction only affects the error message
+    at::native::check_shell_dtype_cast(
+        op.is_output ? common_dtype_ : op.current_dtype,
+        op.is_output ? op.current_dtype : common_dtype_);
 
     // Creates temporaries for CPU operations, if needed and requested
     // TODO: reuse temporaries when possible (e.g. for inplace operations)
     if (common_device == kCPU) {
-      // Casts to outputs by creating temporaries of the correct dtype (if needed)
-      // NB: we skip this on is_meta_, because the temporary allocation here is
-      // unnecessary if we aren't going to actually do the compute
-      if (config.cast_common_dtype_to_outputs_ && op.is_output && op.current_dtype != common_dtype_ && !is_meta_) {
+      if (op.is_output) {
+        // Meta computations do not need a temporary output.
+        if (is_meta_) {
+          continue;
+        }
         TORCH_INTERNAL_ASSERT(op.tensor_base().defined());
         // Marker [Output original_tensor is set]
         // NB: do NOT use set_output here, as the temporary is NOT a true output;
@@ -541,16 +543,11 @@ void TensorIteratorBase::compute_types(const TensorIteratorConfig& config) {
             at::empty_like(op.tensor(),
                            op.tensor_base().options().dtype(common_dtype_),
                            LEGACY_CONTIGUOUS_MEMORY_FORMAT)));
-        op.current_dtype = common_dtype_;
-        op.target_dtype = common_dtype_;
-      }
-
-      // Promotes inputs by creating temporaries of the correct dtype
-      if (config.promote_inputs_to_common_dtype_ && !op.is_output && op.current_dtype != common_dtype_) {
+      } else {
         op.exchange_tensor(c10::MaybeOwned<TensorBase>::owned(op.tensor().to(common_dtype_)));
-        op.current_dtype = common_dtype_;
-        op.target_dtype = common_dtype_;
       }
+      op.current_dtype = common_dtype_;
+      op.target_dtype = common_dtype_;
     }
   }
 }
@@ -1160,12 +1157,12 @@ void TensorIteratorBase::mark_outputs() {
   // TODO: merge this into populate_operands
   for (const auto i : c10::irange(num_outputs_)) {
     operands_[i].is_output = true;
-    const auto& output = tensor(i);
+    const auto& output = tensor_base(i);
     if (!output.defined()) continue;
 
     // check if output is also an input
     for (const auto arg : c10::irange(num_outputs_, ntensors())) {
-      const auto& input = tensor(arg);
+      const auto& input = tensor_base(arg);
       if (output.is_same(input)) {
         operands_[i].is_read_write = true;
       }
@@ -1182,7 +1179,7 @@ void TensorIteratorBase::mark_resize_outputs(const TensorIteratorConfig& config)
     return;
   }
   for (const auto i : c10::irange(num_outputs_)) {
-    const auto& output = tensor(i);
+    const auto& output = tensor_base(i);
     if (!output.defined()) {
       operands_[i].will_resize = true;
     }
@@ -1372,7 +1369,7 @@ bool TensorIteratorBase::fast_set_up(const TensorIteratorConfig& config) {
         // find the index of a defined tensor in operands_ start from input tensor
         int i_defined = -1;
         for (i_defined = ntensors() - 1; i_defined >= 0; --i_defined) {
-          if (tensor(i_defined).defined()) break;
+          if (tensor_base(i_defined).defined()) break;
         }
         TORCH_CHECK(i_defined >= 0, "Can not find a defined tensor when fast allocating memory to outputs");
         for (const auto i : c10::irange(num_outputs_)) {
@@ -1387,20 +1384,15 @@ bool TensorIteratorBase::fast_set_up(const TensorIteratorConfig& config) {
     default:
       TORCH_INTERNAL_ASSERT(false, "Unsupported fast setup type", std::to_string((int)setup_type));
   }
-  //coalescing dimensions consists of collapsing dimensions to 1 (we are limited to contiguous no-broadcast cases here)
-  if (ndim() > 1){
+  // Dense operands without broadcasting collapse to one dimension. Scalars
+  // keep their empty shape and strides.
+  if (ndim() > 1) {
     has_coalesced_dimensions_ = true;
-  }
-  if (ndim() >= 1) {
     shape_[0] = numel();
     shape_.resize(1);
   }
-  for (auto& op : operands_ ) {
-    auto element_size_in_bytes = op.tensor_base().element_size();
-    op.stride_bytes.resize(ndim());
-    if (ndim()>0) {
-      op.stride_bytes[0] = element_size_in_bytes;
-    }
+  for (auto& op : operands_) {
+    op.stride_bytes.assign(ndim(), op.tensor_base().element_size());
   }
   return true;
 }
