@@ -36,6 +36,7 @@ from torch.testing._internal.common_device_type import (
     largeTensorTest,
     onlyAccelerator,
     onlyCPU,
+    onlyCUDA,
     preserves_device_selection,
     skipPRIVATEUSE1,
 )
@@ -2476,58 +2477,39 @@ else:
             )
         )
 
-    def _check_symint_broadcast(self, device, op, shapes):
-        lowering = torch._inductor.lowering
-        get_shapes = lowering._get_symint_shapes
-        results = []
-
-        def recording(*args):
-            results.append(get_shapes(*args))
-            return results[-1]
-
-        def make_inputs(n):
-            return [torch.randn(s, device=device) for s in _BROADCAST_SHAPES[shapes](n)]
-
-        with unittest.mock.patch.object(lowering, "_get_symint_shapes", recording):
-            self._check_symint_lowering(_TENSOR_TENSOR_OPS[op], make_inputs)
-        self.assertTrue(any(r is not None for r in results))
-
     @config.patch(fx_graph_cache=False)
     @parametrize("op", list(_TENSOR_TENSOR_OPS))
     @parametrize("shapes", list(_BROADCAST_SHAPES))
     def test_pointwise_lowering_broadcasts_symints(self, device, op, shapes):
-        self._check_symint_broadcast(device, op, shapes)
+        def make_inputs(n):
+            return [torch.randn(s, device=device) for s in _BROADCAST_SHAPES[shapes](n)]
+
+        self._check_symint_lowering(_TENSOR_TENSOR_OPS[op], make_inputs)
 
     # size-1 dims can't broadcast under backed_size_oblivious
     @torch.fx.experimental._config.patch(backed_size_oblivious=True)
     @config.patch(fx_graph_cache=False)
-    @parametrize("op", [op for op in _TENSOR_TENSOR_OPS if "sliced" not in op])
+    @parametrize("op", list(_TENSOR_TENSOR_OPS))
     def test_pointwise_lowering_broadcasts_symints_backed_size_oblivious(
         self, device, op
     ):
-        self._check_symint_broadcast(device, op, "rank")
+        def make_inputs(n):
+            return [torch.randn(s, device=device) for s in _BROADCAST_SHAPES["rank"](n)]
 
+        self._check_symint_lowering(_TENSOR_TENSOR_OPS[op], make_inputs)
+
+    @onlyCUDA
     @config.patch(fx_graph_cache=False)
-    def test_nested_pointwise_lowering_ignores_symint_shapes(self, device):
-        lowering = torch._inductor.lowering
-        target = torch.ops.aten.add.Tensor
-        add = lowering.lowerings[target]
-        slice_ = lowering.lowerings[torch.ops.aten.slice.Tensor]
-        get_shapes = lowering._get_symint_shapes
-        shapes = {}
+    def test_broadcast_size_equality_enables_fusion(self, device):
+        def fn(a, w, b):
+            return torch.mm(a, w.contiguous().view(1024, 5)) - torch.softmax(b, -1)
 
-        def probing_add(x, y):
-            x_slice, y_slice = slice_(x, 1, 0, 1), slice_(y, 1, 0, 1)
-            shapes["outer"] = get_shapes([x, y])
-            shapes["nested"] = get_shapes([x_slice, y_slice])
-            return add(x, y)
-
-        x, y = torch.randn(7, 3, device=device), torch.randn(1, 3, device=device)
-        with unittest.mock.patch.dict(lowering.lowerings, {target: probing_add}):
-            out = torch.compile(torch.add, dynamic=True)(x, y)
-        self.assertEqual(out, x + y)
-        self.assertIsNotNone(shapes["outer"])
-        self.assertIsNone(shapes["nested"])
+        a = torch.rand(65, 1024, device=device)
+        w = torch.rand(4, 1280, device=device)
+        b = torch.rand(65, 5, device=device)
+        metrics.reset()
+        self.assertEqual(torch.compile(fn, dynamic=True)(a, w, b), fn(a, w, b))
+        self.assertEqual(metrics.generated_kernel_count, 1)
 
     @onlyCPU
     def test_arithmetic_constant_folding(self, device):

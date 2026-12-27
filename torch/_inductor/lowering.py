@@ -546,37 +546,6 @@ def _sym_to_expr(a: Any) -> Any:
     return a.node.expr if isinstance(a, SymTypes) else a
 
 
-# TODO: remove once get_size() returns SymInts.
-def _get_symint_shapes(tensors: Sequence[Any]) -> list[torch.Size] | None:
-    """
-    meta["val"] shapes of the current FX node's tensor inputs, matched to tensors
-    by position. None unless the node is a symint lowering and each shape is
-    statically known to equal the IR sizes of its tensor.
-    """
-    node = V.graph.current_node
-    if len(tensors) < 2 or node is None or node.target not in symint_lowerings:
-        return None
-    if not V.graph.reuse_shape_env:
-        return None
-
-    env = V.graph.env
-    inputs = pytree.tree_leaves((node.args, node.kwargs))
-    inputs = [n for n in inputs if isinstance(n, torch.fx.Node)]
-    inputs = [n for n in inputs if isinstance(env.get(n), TensorBox)]
-    if len(inputs) != len(tensors):
-        return None
-
-    vals = [n.meta.get("val") for n in inputs]
-    shapes = [val.shape for val in vals if isinstance(val, torch.Tensor)]
-    if len(shapes) != len(vals):
-        return None
-    sizevars = V.graph.sizevars
-    for t, shape in zip(tensors, shapes):
-        if not sizevars.statically_known_list_equals(t.get_size(), _shape_exprs(shape)):
-            return None
-    return shapes
-
-
 def _contains_symtype(a: Any) -> bool:
     if isinstance(a, SymTypes):
         return True
@@ -1582,19 +1551,23 @@ def broadcast_tensors(*inputs):
         if isinstance(inputs[0], (list, tuple)):
             return broadcast_tensors(*inputs[0])
         return inputs
+    sizes = [tuple(x.get_size()) for x in inputs]
+    if all(size == sizes[0] for size in sizes):
+        return list(inputs)
     # TODO: use get_size() alone once it returns SymInts.
-    shapes = _get_symint_shapes(inputs) or [x.get_size() for x in inputs]
+    shapes = [V.graph.sizevars.to_symints_or_ints(size) for size in sizes]
     target = functools.reduce(broadcast_symbolic_shapes, shapes, ())
+    target_exprs = _shape_exprs(target)
     outputs = []
-    for x, sizes in zip(inputs, shapes):
-        if _shape_exprs(sizes) == _shape_exprs(target):
+    for x, shape in zip(inputs, shapes):
+        if _shape_exprs(shape) == target_exprs:
             pass
 
-        elif len(sizes) != len(target) or any(
+        elif len(shape) != len(target) or any(
             _is_size_one_or_false(a) != _is_size_one_or_false(b)
-            for a, b in zip(sizes, target)
+            for a, b in zip(shape, target)
         ):
-            x = expand(x, target)
+            x = expand(x, target_exprs)
         outputs.append(x)
     return outputs
 
