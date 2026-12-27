@@ -6,7 +6,6 @@ import enum
 import functools
 import logging
 import re
-import sys
 import threading
 import traceback
 import unittest.mock
@@ -1287,18 +1286,15 @@ class TracingContext:
         if self.loc_in_frame is None:
             raise AssertionError("loc_in_frame must not be None")
         filename, lineno, frame_name = self.loc_in_frame
-        # colno/end_colno kwargs were added to FrameSummary in 3.11
-        kwargs: dict[str, Any] = {}
-        if sys.version_info >= (3, 11) and self.loc_in_frame_positions is not None:
-            kwargs["end_lineno"] = self.loc_in_frame_positions.end_lineno
-            kwargs["colno"] = self.loc_in_frame_positions.col_offset
-            kwargs["end_colno"] = self.loc_in_frame_positions.end_col_offset
+        positions = self.loc_in_frame_positions
         return traceback.FrameSummary(
             filename,
             lineno,
             frame_name,
             lookup_line=False,
-            **kwargs,
+            end_lineno=positions.end_lineno if positions is not None else None,
+            colno=positions.col_offset if positions is not None else None,
+            end_colno=positions.end_col_offset if positions is not None else None,
         )
 
     # Call this when you want to call into some code that isn't necessarily
