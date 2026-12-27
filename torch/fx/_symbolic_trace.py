@@ -422,7 +422,7 @@ class Tracer(TracerBase):
     def get_fresh_qualname(self, prefix: str) -> str:
         """
         Gets a fresh name for a prefix and returns it. This function ensures
-        that it will not clash with an existing attribute on the graph.
+        that it will not clash with an existing attribute on ``self.root``.
 
         The returned index may not be the smallest free index when there are
         gaps, and the name is not reserved: register it on ``self.root`` before
@@ -542,7 +542,6 @@ class Tracer(TracerBase):
             # This is an instance of a proxyable class for which we did not
             # witness its construction. Intern this as a constant attribute
 
-            # TODO: binary search
             qualname = self.get_fresh_qualname(f"_{a.__class__.__name__}_constant_")
             if not isinstance(qualname, str):
                 raise AssertionError(

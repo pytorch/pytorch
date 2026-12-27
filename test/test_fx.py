@@ -2621,6 +2621,7 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
         self.assertIs(torch.nn.Module.__getattr__, _orig_module_getattr)
         self.assertIs(torch.nn.Module.__call__, _orig_module_call)
 
+    @torch._dynamo.disable
     def test_get_fresh_qualname_stateless_and_nested(self):
         root = torch.nn.Module()
         tracer = torch.fx.Tracer()
@@ -2665,8 +2666,9 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
                 probes += 1
             return orig_hasattr(obj, name)
 
-        with unittest.mock.patch("builtins.hasattr", side_effect=counting_hasattr):
+        with unittest.mock.patch("builtins.hasattr", new=counting_hasattr):
             self.assertEqual(outer_tracer.get_fresh_qualname("n"), "n100")
+        self.assertGreater(probes, 0)
         self.assertLess(probes, 25)
 
     def test_module_dispatchers_fall_back_to_originals_on_empty_stack(self):
