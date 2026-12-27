@@ -41,6 +41,7 @@ from torch._inductor.scheduler import (
     FusedNestedReductions,
     FusionMemoryState,
     FusionResult,
+    get_scheduler_node_symbol_uses,
     MemoryDepMatch,
     NestedReduction,
     NodeUser,
@@ -1132,6 +1133,39 @@ class TestScheduler(TestCase):
         ):
             self.assertEqual(NestedReduction.is_candidate(node1, node2), expected)
 
+    @inductor_config.patch({"triton.persistent_reductions": True})
+    def test_persistent_lane_candidates(self):
+        """The ancestors are only checked for nodes that can be grouped."""
+        upstream = Mock(spec=SchedulerNode, group=(None, (8, 128)))
+        scheduler = Mock(name_to_node={"upstream": upstream})
+        reduction = Mock(spec=SchedulerNode, scheduler=scheduler)
+        reduction.has_strict_reduction.return_value = False
+        reduction.get_outputs.return_value = []
+        groups = (sympy.Integer(64), sympy.Integer(16))
+        group_nodes, is_candidate = Mock(), Mock(return_value=True)
+
+        def candidates(ancestor, grouping):
+            reduction.ancestors = OrderedSet([ancestor])
+            group_nodes.return_value = grouping
+            is_candidate.reset_mock()
+            return NestedReduction._persistent_lane_epilogue_candidates(
+                [reduction], *groups
+            )
+
+        with (
+            V.set_graph_handler(Mock(sizevars=SizeVarAllocator())),
+            patch.object(
+                NestedReduction, "_sub_parent_epilogue_candidate_nodes", group_nodes
+            ),
+            patch.object(NestedReduction, "is_candidate", is_candidate),
+        ):
+            self.assertIsNone(candidates("upstream", None))
+            is_candidate.assert_not_called()
+            grouping = Mock()
+            self.assertIsNone(candidates("upstream", grouping))
+            is_candidate.assert_called_once_with(upstream, reduction)
+            self.assertIs(candidates("other", grouping), grouping)
+
     @parametrize(
         "outer_group,grouped_group,group_size,expected",
         [
@@ -1379,7 +1413,7 @@ class TestScheduler(TestCase):
         node1 = self._mock_base_snode("node1", device)
         node2 = self._mock_base_snode("node2", device)
         node3 = self._mock_base_snode("node3", device)
-        node3.get_nodes.return_value = [node1, node2]
+        node3.get_operation_names.return_value = OrderedSet(["node1", "node2"])
         backend = Mock()
         backend.fuse.return_value = node3
         scheduler.get_backend = Mock(return_value=backend)
@@ -1392,11 +1426,66 @@ class TestScheduler(TestCase):
             Scheduler.fuse_two_nodes(scheduler, node1, node2, fused_nodes), node3
         )
 
+        self.assertEqual(scheduler.name_to_fused_node, {"node1": node3, "node2": node3})
         self.assertEqual(scheduler.node_to_mempool[node3], (7, 0))
         self.assertEqual(scheduler.node_to_stream[node3], 0)
         self.assertIn(node3, fused_nodes)
         self.assertNotIn(node1, fused_nodes)
         self.assertNotIn(node2, fused_nodes)
+
+    @inductor_config.patch(force_disable_caches=True)
+    @parametrize("dynamic", (False, True))
+    def test_graph_partition_symbol_inputs(self, device, dynamic):
+        symbols = []
+        get_symbol_inputs = Scheduler.get_graph_partition_symbol_inputs
+
+        def record(scheduler, *args):
+            result = get_symbol_inputs(scheduler, *args)
+            symbols.extend(result)
+            return result
+
+        def fn(x):
+            return x.sin().sum(0) * x.shape[0]
+
+        x = torch.randn(4, 8, device=device)
+        with (
+            patch.object(Scheduler, "get_graph_partition_symbol_inputs", record),
+            patch(
+                "torch._inductor.scheduler.get_scheduler_node_symbol_uses",
+                side_effect=get_scheduler_node_symbol_uses,
+            ) as symbol_uses,
+        ):
+            self.assertEqual(torch.compile(fn, dynamic=dynamic)(x), fn(x))
+        self.assertEqual(len(symbols), 2 if dynamic else 0)
+        self.assertEqual(symbol_uses.called, dynamic)
+
+    @parametrize("reverse", (False, True))
+    def test_fusion_peak_memory_check(self, reverse):
+        def snode(num_reads):
+            node = Mock()
+            node.read_writes.reads = [StarDep(f"buf{i}") for i in range(num_reads)]
+            return node
+
+        small, large = snode(2), snode(100)
+        nodes = (large, small) if reverse else (small, large)
+        graph = Mock(sizevars=SizeVarAllocator())
+        scheduler = object.__new__(Scheduler)
+        scheduler.score_fusion_memory = Mock(return_value=4)
+
+        def check(small_keys, large_keys):
+            keys = {small: OrderedSet(small_keys), large: OrderedSet(large_keys)}
+            reuse_keys = Mock(side_effect=lambda node: keys[node].copy())
+            scheduler._single_user_read_reuse_keys = reuse_keys
+            with V.set_graph_handler(graph):
+                result = Scheduler.can_fusion_increase_peak_memory(scheduler, *nodes)
+            return result, [c.args[0] for c in reuse_keys.call_args_list]
+
+        big, other, tiny = [("cpu", torch.float32, size) for size in ("999", "5", "7")]
+        # Nothing to reuse in the small node: the large one isn't looked at.
+        self.assertEqual(check([], [big]), (False, [small]))
+        self.assertEqual(check([other], [big]), (False, [small, large]))
+        self.assertEqual(check([tiny], [big, tiny]), (False, [small, large]))
+        self.assertEqual(check([tiny, big], [big, tiny]), (True, [small, large]))
 
     @skipIf(not IS_BIG_GPU, "we can't use Triton only as a backend for max autotune")
     @inductor_config.patch(

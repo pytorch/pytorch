@@ -6586,3 +6586,13 @@ def one_hot(self: Tensor, num_classes: int = -1) -> Tensor:
 @aten.one_hot.dtype.py_impl(DispatchKey.CompositeImplicitAutograd)
 def one_hot_dtype(self: Tensor, num_classes: int, *, dtype: torch.dtype) -> Tensor:
     return _one_hot(self, num_classes, dtype)
+
+
+@register_decomposition(aten.native_channel_shuffle)
+def native_channel_shuffle(input: Tensor, groups: int) -> Tensor:
+    # Registered in torch._decomp so static FakeTensor picks it up via
+    # is_torch_decomp_decomposition instead of falling through to C++
+    # math_channel_shuffle (contiguous) and disagreeing with AOT/Inductor on CPU.
+    import torch._refs.nn.functional as refs_F
+
+    return refs_F.channel_shuffle(input, groups)

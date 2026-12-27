@@ -25,6 +25,8 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, cast, Optional, TYPE_CHECKING
 
+from torch._C._dynamo.eval_frame import py_opcode_caches
+
 from . import config
 from .bytecode_analysis import (
     get_indexof,
@@ -67,7 +69,8 @@ class InstructionExnTabEntry:
         )
 
 
-@dataclasses.dataclass(slots=True)
+# eq=False keeps the default __eq__ and __hash__, which compare by identity.
+@dataclasses.dataclass(slots=True, eq=False)
 class Instruction:
     """A mutable version of dis.Instruction"""
 
@@ -84,12 +87,6 @@ class Instruction:
     target: Optional["Instruction"] = None
     exn_tab_entry: InstructionExnTabEntry | None = None
     argrepr: str | None = None
-
-    def __hash__(self) -> int:
-        return id(self)
-
-    def __eq__(self, other: object) -> bool:
-        return id(self) == id(other)
 
     def short_inst_repr(self) -> str:
         return f"Instruction(opname={self.opname}, offset={self.offset})"
@@ -563,6 +560,37 @@ def encode_varint(n: int) -> list[int]:
     return b
 
 
+# Consecutive functions generated after graph breaks have mostly the same locations.
+@functools.lru_cache(maxsize=4096)
+def _encode_location(
+    positions: dis.Positions | None, line_delta: int, size: int
+) -> tuple[int, ...]:
+    if not (0 < size <= 8):
+        raise AssertionError(f"size must be in range (0, 8], got {size}")
+    # encode signed int
+    varints = [((-line_delta) << 1) | 1 if line_delta < 0 else line_delta << 1]
+    # first byte - use 13 (no column info) is positions is
+    # malformed, otherwise use 14 (long form)
+    if (
+        positions
+        and positions.lineno is not None
+        and positions.end_lineno is not None
+        and positions.col_offset is not None
+        and positions.end_col_offset is not None
+    ):
+        first = 0b1_1110_000 + size - 1
+        # for whatever reason, column offset needs `+ 1`
+        # https://github.com/python/cpython/blob/1931c2a438c50e6250725c84dff94fc760b9b951/Python/compile.c#L7603
+        varints += [
+            positions.end_lineno - positions.lineno,
+            positions.col_offset + 1,
+            positions.end_col_offset + 1,
+        ]
+    else:
+        first = 0b1_1101_000 + size - 1
+    return (first, *(b for n in varints for b in encode_varint(n)))
+
+
 def linetable_311_writer(
     first_lineno: int,
 ) -> tuple[list[int], Callable[[dis.Positions | None, int], None]]:
@@ -571,55 +599,21 @@ def linetable_311_writer(
     See https://github.com/python/cpython/blob/3.11/Objects/locations.md
     This is the internal format of the line number table for Python 3.11
     """
-    linetable = []
+    linetable: list[int] = []
     lineno = first_lineno
 
     def update(positions: dis.Positions | None, inst_size: int) -> None:
         nonlocal lineno
         lineno_new = positions.lineno if positions else None
-
-        def _update(delta: int, size: int) -> None:
-            if not (0 < size <= 8):
-                raise AssertionError(f"size must be in range (0, 8], got {size}")
-            # first byte - use 13 (no column info) is positions is
-            # malformed, otherwise use 14 (long form)
-            other_varints: tuple[int, ...] = ()
-            if (
-                positions
-                and positions.lineno is not None
-                and positions.end_lineno is not None
-                and positions.col_offset is not None
-                and positions.end_col_offset is not None
-            ):
-                linetable.append(0b1_1110_000 + size - 1)
-                # for whatever reason, column offset needs `+ 1`
-                # https://github.com/python/cpython/blob/1931c2a438c50e6250725c84dff94fc760b9b951/Python/compile.c#L7603
-                other_varints = (
-                    positions.end_lineno - positions.lineno,
-                    positions.col_offset + 1,
-                    positions.end_col_offset + 1,
-                )
-            else:
-                linetable.append(0b1_1101_000 + size - 1)
-            # encode signed int
-            if delta < 0:
-                delta = ((-delta) << 1) | 1
-            else:
-                delta <<= 1
-            # encode unsigned int
-            linetable.extend(encode_varint(delta))
-            for n in other_varints:
-                linetable.extend(encode_varint(n))
-
         if lineno_new is None:
             lineno_delta = 0
         else:
             lineno_delta = lineno_new - lineno
             lineno = lineno_new
         while inst_size > 8:
-            _update(lineno_delta, 8)
+            linetable.extend(_encode_location(positions, lineno_delta, 8))
             inst_size -= 8
-        _update(lineno_delta, inst_size)
+        linetable.extend(_encode_location(positions, lineno_delta, inst_size))
 
     return linetable, update
 
@@ -1422,10 +1416,12 @@ def fix_extended_args(instructions: list[Instruction]) -> int:
     return added
 
 
-def instruction_size(inst: Instruction) -> int:
-    import torch
+# Bytes taken by an instruction and its inline cache entries, by opcode.
+_INSTRUCTION_SIZES = [2 * (n + 1) for n in py_opcode_caches]
 
-    return 2 * (torch._C._dynamo.eval_frame.py_opcode_caches[inst.opcode] + 1)
+
+def instruction_size(inst: Instruction) -> int:
+    return _INSTRUCTION_SIZES[inst.opcode]
 
 
 def check_offsets(instructions: Sequence[Instruction]) -> None:

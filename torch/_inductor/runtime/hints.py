@@ -367,6 +367,7 @@ class InductorMeta(typing.TypedDict, total=False):
     coordinate_descent_tuning: bool
     coordinate_descent_search_radius: int
     coordinate_descent_check_all_directions: bool
+    coordinate_descent_compile_ahead: bool
     # Config-derived: reductions read the module's REDUCTION_ORDER global.
     per_kernel_reduction_order: bool
 
@@ -413,6 +414,11 @@ class InductorMeta(typing.TypedDict, total=False):
     # the combo kernel no-bench check, which fuses a sub-kernel only if its
     # heuristic returns at most 2 configs.
     skip_extra_autotune_configs: bool
+    # Compile the kernel on its first launch, not with the graph's other kernels
+    # (Kernel.compile_on_first_launch), with these settings from the compile that
+    # generated it.
+    compile_on_first_launch: bool
+    first_launch_config: dict[str, bool]
 
     # Injected at runtime (CachingAutotuner, reduction heuristics, combo kernels)
     warp_size: int | None

@@ -286,13 +286,13 @@ class TestIndexingSimplification(InductorTestCase):
                 features=SIMDKernelFeatures([], xnumel, rnumel),
                 override_persistent_reduction=False,
                 override_cooperative_reduction=False,
+                override_index_dtype=torch.int64,
             )
 
             with V.set_kernel_handler(kernel):
                 x_index = kernel.range_trees[0].full_range().symbol()
                 self.assertTrue(_index_expr_fits_in_int32(x_index))
                 self.assertFalse(_index_expr_fits_in_int32(x_index + 2**31))
-                kernel._index_dtype = torch.int64
                 with config.patch({"triton.mask_aware_index_simplification": True}):
                     narrowed = TritonKernelOverrides.value_expr(x_index, torch.int32)
                     out_of_range = TritonKernelOverrides.value_expr(
@@ -1312,6 +1312,34 @@ class TestIndexExprUpperBounds(InductorTestCase):
         )
         regular.indexing_node_schedule = [overflow]
         self.assertTrue(regular.any_index_expr_overflows_int32())
+
+
+class TestIntegerEquality(InductorTestCase):
+    def test_integers_do_not_build_a_relation(self):
+        sizevars = SizeVarAllocator()
+        values = [f(n) for n in (-1, 0, 1, 7, 2**40) for f in (int, sympy.Integer)]
+        for left in values:
+            with self.subTest(left=left):
+                size_one = bool(sizevars.guard_or_false(sympy.Eq(left, 1)))
+                equal = [
+                    sizevars.statically_known_true(sympy.Eq(left, right))
+                    for right in values
+                ]
+                with patch.object(sympy, "Eq", side_effect=AssertionError("built")):
+                    self.assertIs(sizevars.is_size_one_or_false(left), size_one)
+                    self.assertEqual(
+                        [sizevars.statically_known_equals(left, r) for r in values],
+                        equal,
+                    )
+
+    def test_symbolic_sizes_still_use_the_shape_env(self):
+        sizevars = SizeVarAllocator()
+        u0 = sizevars.shape_env.create_unbacked_symint().node.expr
+        self.assertFalse(sizevars.statically_known_equals(u0, 1))
+        self.assertFalse(sizevars.is_size_one_or_false(u0))
+        sizevars.check(sympy.Eq(u0, 1))
+        self.assertTrue(sizevars.statically_known_equals(u0, 1))
+        self.assertTrue(sizevars.is_size_one_or_false(u0))
 
 
 class TestEvaluateMinMax(InductorTestCase):
