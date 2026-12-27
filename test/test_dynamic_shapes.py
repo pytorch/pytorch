@@ -25,6 +25,7 @@ from torch._dynamo.testing import (
 )
 from torch._inductor.sizevars import SizeVarAllocator
 from torch._inductor.utils import fresh_cache
+from torch._prims_common import is_contiguous_for_memory_format_or_false
 from torch.fx.experimental import sym_node
 from torch.fx.experimental._size_hinting import consistent_hints, ConsistentHintState
 from torch.fx.experimental.proxy_tensor import make_fx
@@ -8116,6 +8117,70 @@ class ShapeEnvAxiomCacheInvalidationTest(TestCase):
             self.assertEqual(
                 shape_env._simplify_floor_div(expr), FloorDiv(difference, 2)
             )
+
+
+@skipIfTorchDynamo("Creating ShapeEnv fails for confusing reasons")
+class ShapeEnvLayoutCheckMemoTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    FORMATS = (torch.contiguous_format, torch.channels_last, torch.channels_last_3d)
+
+    def _check(self, x):
+        return [
+            is_contiguous_for_memory_format_or_false(x, memory_format=memory_format)
+            for memory_format in self.FORMATS
+        ]
+
+    def _dynamic(self, x, shape_env, strides=DimDynamic.INFER_STRIDE):
+        return create_fake_tensor_with_dynamic_size(
+            x, shape_env, [DimDynamic.DYNAMIC] * x.dim(), [strides] * x.dim()
+        )
+
+    def test_layout_is_checked_once(self):
+        shape_env = ShapeEnv()
+        x = self._dynamic(torch.randn(2, 3, 4, 5), shape_env)
+        layouts = (x, x.transpose(1, 2), x.permute(0, 2, 3, 1).contiguous())
+        layouts = (*layouts, layouts[-1].permute(0, 3, 1, 2))
+        expected = [self._check(t) for t in layouts]
+        self.assertEqual([r.count(True) for r in expected], [1, 0, 1, 1])
+        self.assertEqual([self._check(t) for t in layouts], expected)
+        guards = len(shape_env.guards)
+        with mock.patch(
+            "torch._prims_common.is_contiguous_for_memory_format",
+            side_effect=AssertionError("checked again"),
+        ):
+            self.assertEqual([self._check(t.detach()) for t in layouts], expected)
+        self.assertEqual(len(shape_env.guards), guards)
+
+    def test_answer_changes_with_the_shape_env(self):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            u0, u1, u2 = (shape_env.create_unbacked_symint() for _ in range(3))
+            x = torch.empty_strided((u0, u1), (u2, 1))
+            for _ in range(2):
+                self.assertFalse(self._check(x)[0])
+            torch._check(u1 >= 2)
+            torch._check(u2 == u1)
+            for _ in range(2):
+                self.assertTrue(self._check(x)[0])
+
+    def test_suppressed_guards_are_added_later(self):
+        def guards(suppress_first):
+            shape_env = ShapeEnv()
+            x = self._dynamic(torch.randn(3, 4), shape_env, DimDynamic.DYNAMIC)
+            if suppress_first:
+                with shape_env.suppress_guards():
+                    for _ in range(2):
+                        self.assertTrue(self._check(x)[0])
+                self.assertEqual(shape_env.guards, [])
+            for _ in range(2):
+                self.assertTrue(self._check(x)[0])
+            return [str(guard.expr) for guard in shape_env.guards]
+
+        self.assertNotEqual(guards(True), [])
+        self.assertEqual(guards(True), guards(False))
 
 
 class ShapeEnvFallbackCacheTest(TestCase):

@@ -4313,6 +4313,17 @@ class ShapeEnv:
         self._symop_cache: dict[Any, Any] = {}
         self._symop_cache_version = 0
 
+        # Note [layout check memo]
+        # Checking whether a tensor is contiguous takes several symbolic
+        # operations for each dimension. Tracing does that for every tensor, but
+        # most tensors of a graph have one of a few layouts, so remember the
+        # answers by the expressions of the sizes and strides. An answer comes
+        # from guard_or_false and guard_or_true, so like theirs it is only good
+        # until the ShapeEnv learns something new; see NOTE [evaluate_expr
+        # caching with fallback_value].
+        self._layout_check_memo: dict[tuple[object, ...], bool] = {}
+        self._layout_check_memo_version = 0
+
         # Each time divisible is changed this should be set to True, this is set in _update_version_counter.
         self._resimplify_floor_div_axioms = True
 
@@ -4517,6 +4528,8 @@ class ShapeEnv:
             "_replacements_version_counter",
             "_symop_cache",
             "_symop_cache_version",
+            "_layout_check_memo",
+            "_layout_check_memo_version",
             "_resimplify_floor_div_axioms",
             "_expr_sym_node_id",
             "specialization_stacks",
@@ -4924,6 +4937,22 @@ class ShapeEnv:
             self._symop_cache.clear()
             self._symop_cache_version = self._replacements_version_counter
         return self._symop_cache
+
+    def _memoize_layout_check(self, check: Callable[[], bool], *key: object) -> bool:
+        """Returns check(); see Note [layout check memo]."""
+        memo = self._layout_check_memo
+        if self._layout_check_memo_version != self._version_counter:
+            memo.clear()
+            self._layout_check_memo_version = self._version_counter
+        # The rest of the state that guard_or_false and guard_or_true depend on
+        key = (*key, self._suppress_guards_tls(), config.backed_size_oblivious)
+        result = memo.get(key)
+        if result is None:
+            result = check()
+            # Don't keep an answer from before check() added guards
+            if self._layout_check_memo_version == self._version_counter:
+                memo[key] = result
+        return result
 
     def _update_version_counter(self) -> None:
         # if the change to shape env effects self.divisible set
