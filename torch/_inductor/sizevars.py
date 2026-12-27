@@ -347,7 +347,7 @@ class SizeVarAllocator:
 
     def simplify(self, expr: Expr):
         if isinstance(expr, (sympy.Integer, sympy.Symbol)):
-            # nothing to expand
+            # expand is slow even for these. An int must still become an Integer.
             return self.replacements.get(expr, expr)
         return sympy.expand(expr).xreplace(self.replacements)
 
@@ -1705,7 +1705,8 @@ def _match_product(
 ) -> dict[sympy.Wild, Expr] | None:
     """
     term.match(scale * function). Solving for the factors of a product is slow,
-    but most terms are an integer times a ModularIndexing or FloorDiv.
+    but most terms are an integer times a ModularIndexing or FloorDiv. A Wild scale
+    must accept any nonzero integer, and must not be part of the function.
     """
     term_scale, term_function = term.as_coeff_Mul()
     if (

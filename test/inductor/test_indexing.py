@@ -760,7 +760,9 @@ class TestIndexingSimplification(InductorTestCase):
         i0, i1 = sympy.symbols("i0 i1", integer=True, nonnegative=True)
         low = 3 * ModularIndexing(i0, 2, 32)
         other = 5 * ModularIndexing(i1, 7, 9) + 2 * FloorDiv(i1, 3)
-        with patch.object(sympy.Mul, "match", side_effect=AssertionError("slow")):
+        with patch.object(sympy.Mul, "matches", side_effect=AssertionError("slow")):
+            pair = ModularIndexing(i0, 2, 32) + 32 * ModularIndexing(i0, 64, 4)
+            self.assertEqual(join_dimensions(pair), ModularIndexing(i0, 2, 128))
             joined = join_dimensions(low + 96 * ModularIndexing(i0, 64, 4) + other)
             self.assertEqual(joined, 3 * ModularIndexing(i0, 2, 128) + other)
             joined = join_dimensions(low + 96 * FloorDiv(i0, 64) + other)
@@ -1368,6 +1370,8 @@ class TestIntegerEquality(InductorTestCase):
             for expr, expected in cases:
                 with self.subTest(expr=expr):
                     self.assertEqual(sizevars.simplify(expr), expected)
+            for expr in (sympy.Integer(8), y):
+                self.assertIs(sizevars.simplify(expr), expr)
         self.assertIsInstance(sizevars.simplify(8), sympy.Integer)
         self.assertEqual(sizevars.simplify(y * (x + 1)), 2 * y**2 + y)
 
