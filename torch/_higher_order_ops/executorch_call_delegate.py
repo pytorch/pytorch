@@ -14,7 +14,7 @@ from typing import Any, cast
 
 import torch
 import torch.utils._pytree as pytree
-from torch._higher_order_ops.utils import register_fake
+from torch._higher_order_ops.utils import register_fake, unique_graph_name_with_root
 from torch._ops import HigherOrderOperator
 from torch.fx.experimental.proxy_tensor import (
     disable_proxy_modes_tracing,
@@ -165,17 +165,7 @@ def get_lowered_module_name(
     name of the module added.
     """
     # Find a qualifying name for the lowered submodule
-    qualname = None
-    i = 0
-    while True:
-        qualname = f"lowered_module_{i}"
-        if not hasattr(root, qualname):
-            break
-        i += 1
-    if qualname is None:
-        raise AssertionError(
-            "qualname must not be None after finding unused module slot"
-        )
+    _, qualname = unique_graph_name_with_root(root, "lowered_module")
 
     root.add_module(qualname, lowered_module)
     return qualname

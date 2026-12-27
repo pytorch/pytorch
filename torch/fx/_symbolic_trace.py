@@ -1,3 +1,4 @@
+import bisect
 import builtins
 import collections
 import contextlib
@@ -417,33 +418,32 @@ class Tracer(TracerBase):
         """
         return cls()
 
-    _qualname_counter: dict[str, int] = collections.defaultdict(int)
-
     @compatibility(is_backward_compatible=True)
     def get_fresh_qualname(self, prefix: str) -> str:
         """
         Gets a fresh name for a prefix and returns it. This function ensures
         that it will not clash with an existing attribute on the graph.
+
+        The returned index may not be the smallest free index when there are
+        gaps, and the name is not reserved: register it on ``self.root`` before
+        calling again.
         """
-        # The idea here is that if the module doesn't have this prefix at all we
-        # should reset the counter to start from the beginning
-        # It's a ... little bit hacky (doesn't cover all cases) but the precise
-        # naming of the prefixes isn't a correctness issue, just a niceness
-        # issue
         qualname = f"{prefix}0"
         if not hasattr(self.root, qualname):
-            self._qualname_counter[prefix] = 0
             return qualname
 
-        i = self._qualname_counter[prefix]
-        while True:
-            qualname = f"{prefix}{i}"
-            i += 1
-            if not hasattr(self.root, qualname):
-                break
-        self._qualname_counter[prefix] = i
-
-        return qualname
+        # Stateless exponential search + binary search avoids both O(N) linear
+        # probing and counter resets across nested tracers sharing a prefix.
+        hi = 1
+        while hasattr(self.root, f"{prefix}{hi}"):
+            hi *= 2
+        i = bisect.bisect_left(
+            range(hi),
+            True,
+            lo=hi // 2,
+            key=lambda idx: not hasattr(self.root, f"{prefix}{idx}"),
+        )
+        return f"{prefix}{i}"
 
     @compatibility(is_backward_compatible=True)
     def create_arg(self, a: Any) -> "Argument":
