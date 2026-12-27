@@ -68,6 +68,22 @@ class TestConfigModule(TestCase):
         ):
             config.does_not_exist
 
+    def test_attribute_lookup(self):
+        for module in (config, implied_config):
+            with self.subTest(module=module.__name__):
+                # ModuleType's lookup formats an error before each read of a config.
+                self.assertIs(type(module).__getattribute__, object.__getattribute__)
+                self.assertIsInstance(module, ModuleType)
+                self.assertIs(sys.modules[module.__name__], module)
+                self.assertTrue(os.path.exists(module.__file__))
+                self.assertIsInstance(module.get_hash(), bytes)
+                for name in module._config:
+                    self.assertTrue(hasattr(module, name))
+                self.assertFalse(hasattr(module, "missing"))
+                error = f"{module.__name__}.missing does not exist"
+                with self.assertRaisesRegex(AttributeError, error):
+                    module.missing
+
     def test_type_loading(self):
         self.assertEqual(config.get_type("e_optional"), bool | None)
         self.assertEqual(config.get_type("e_none"), bool | None)
