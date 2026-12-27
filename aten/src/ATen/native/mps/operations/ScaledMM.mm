@@ -498,7 +498,7 @@ TORCH_IMPL_FUNC(_scaled_mm_mps_v2_out)
   // MPP tensors take int32 strides
   const bool native = !few_rows && k_contiguous && has_metal_4_1() && std::in_range<int32_t>(mat_a.stride(0)) &&
       std::in_range<int32_t>(mat_b.stride(1));
-  // Without Metal 4.1, K-contiguous operands are staged a row per thread with vector loads
+  // Otherwise (no Metal 4.1, or strides beyond int32), K-contiguous operands are staged a row per thread
   const bool rows = !few_rows && !native && k_contiguous && has_mpp();
   const auto kernel_name = few_rows ? fmt::format("scaled_mm_few_rows_{}_{}", m, type_str)
       : native                      ? fmt::format("scaled_mm_native_{}", type_str)

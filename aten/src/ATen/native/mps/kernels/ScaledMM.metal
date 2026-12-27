@@ -334,8 +334,9 @@ inline void scaled_mm_decode_chunk(device const uchar* data, thread float* v) {
 
 // Kernel buffers of the block-scaled recipes. A is row-major and B
 // column-major (both K-contiguous); scale_a and scale_b hold one scale per
-// block of K for each row of A and column of B. The optional tensor-wise scales
-// (two-level NVFP4) are applied by the store.
+// block of K for each row of A and column of B, or are null for fp8_format.
+// The optional tensor-wise scales (two-level NVFP4, or fp8's tensor or row
+// scales) are applied by the store.
 template <typename T>
 struct ScaledMMBlockwiseArgs {
   device const uchar* a;
@@ -951,6 +952,7 @@ REGISTER_SCALED_MM_BLOCKWISE_MPP_WITH_OUT_T(bfloat);
 struct fp8_format {
   using stage_t = half;
   static constexpr constant bool block_scales = false;
+  // Only sizes the loader's unused scale array
   static constexpr constant uint block = mxfp8_format::block;
   static constexpr constant uint values_per_byte = 1;
   static constexpr constant uint chunk_bytes = mxfp8_format::chunk_bytes;
