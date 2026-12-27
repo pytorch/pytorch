@@ -628,13 +628,10 @@ def unlift_tokens(
             if meta_key not in output_node.meta:
                 continue
             meta_val = output_node.meta[meta_key]
-            if isinstance(meta_val, (list, tuple)) and len(meta_val) == len(
-                old_out_args
-            ):
-                trimmed = [v for v, keep in zip(meta_val, keep_mask) if keep]
-                output_node.meta[meta_key] = (
-                    tuple(trimmed) if isinstance(meta_val, tuple) else trimmed
-                )
+            if isinstance(meta_val, list) and len(meta_val) == len(old_out_args):
+                output_node.meta[meta_key] = [
+                    v for v, keep in zip(meta_val, keep_mask) if keep
+                ]
             elif len(new_out_args) != len(old_out_args):
                 output_node.meta.pop(meta_key, None)
 
