@@ -1,4 +1,5 @@
 # mypy: allow-untyped-defs
+import dataclasses
 import itertools
 import logging
 from typing import TYPE_CHECKING
@@ -27,6 +28,7 @@ from ..utils import (
     use_cutlass_template,
     use_nv_universal_gemm_template,
     use_triton_template,
+    use_triton_xpu_bmm_template,
 )
 from ..virtualized import ops, V
 from .mm_common import (
@@ -105,7 +107,7 @@ def _use_bmm_shared_a(mat1, mat2, layout) -> bool:
     return True
 
 
-def _bmm_shared_a_configs(dtype):
+def _bmm_shared_a_configs(dtype, allow_tf32):
     """Hand-tuned config space for the shared-A template.
 
     BLOCK_Q batches share one A tile and are laid side by side in the dot, so
@@ -113,7 +115,6 @@ def _bmm_shared_a_configs(dtype):
     BLOCK_M x BLOCK_N x BLOCK_Q floats; the bound below keeps that in registers.
     """
     acc = acc_type(dtype)
-    allow_tf32 = torch.backends.cuda.matmul.allow_tf32
 
     for block_m, block_n, block_k, block_q, warps, stages in itertools.product(
         (64, 128), (32, 64), (32, 64), (2, 4, 8), (4, 8), (1, 2, 3)
@@ -135,10 +136,101 @@ def _bmm_shared_a_configs(dtype):
         }
 
 
+@SymbolicGridFn
+def blackwell_bmm_grid(*args, cdiv, max, min):
+    # The BMM template supports both [B, M, N] and flattened [B * M, N]
+    # outputs.  Read the logical problem from its compile-time mapping instead
+    # of inferring it from the output layout passed before ``meta``.
+    # Flatten logical batches and matrix tiles into one global persistent queue.
+    meta = args[-1]
+    b = meta["BATCH_SIZE"]
+    m = meta["LOGICAL_M"]
+    n = meta["LOGICAL_N"]
+    grid_m = cdiv(m, meta["BLOCK_M"])
+    if meta["TWO_CTAS"]:
+        grid_m = cdiv(grid_m, 2) * 2
+    tiles = b * grid_m * cdiv(n, meta["BLOCK_N"])
+    # Under 2CTA both tiles and NUM_SMS are even, so every CTA has a partner.
+    # The kernel strides by NUM_SMS, so the grid must not round it further.
+    grid_x = min(meta["NUM_SMS"], tiles)
+    return (grid_x, 1, 1)
+
+
+blackwell_ws_persistent_tma_bmm_template = TritonTemplate(
+    name="blackwell_bmm",
+    grid=blackwell_bmm_grid,
+    source=load_kernel_template("triton_blackwell_ws_persistent_tma_bmm")
+    + load_kernel_template("triton_gemm_helpers"),
+    cache_codegen_enabled_for_template=True,
+)
+
+
+@SymbolicGridFn
+def persistent_bmm_grid(b, m, n, meta, *, cdiv, min):
+    tiles = b * cdiv(m, meta["BLOCK_M"]) * cdiv(n, meta["BLOCK_N"])
+    return (min(meta["NUM_SMS"], tiles), 1, 1)
+
+
+# Intel XPU persistent bmm over per-batch rank-2 descriptors (see the jinja source).
+xpu_persistent_bmm_template = TritonTemplate(
+    name="bmm_xpu_persistent",
+    grid=persistent_bmm_grid,
+    source=load_kernel_template("triton_xpu_persistent_bmm"),
+)
+
+# Same source as the persistent template; NUM_SMS makes each tile its own work-group.
+xpu_non_persistent_bmm_template = TritonTemplate(
+    name="bmm_xpu_non_persistent",
+    grid=persistent_bmm_grid,
+    source=load_kernel_template("triton_xpu_persistent_bmm"),
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class BlackwellBMMConfig:
+    block_m: int
+    block_n: int
+    block_k: int
+    num_stages: int
+    num_warps: int
+    epilogue_subtile: int = 1
+    data_partition_factor: int = 1
+    separate_epilogue_store: bool = True
+    two_ctas: bool = False
+
+
+def is_blackwell_bmm_2cta_compatible(
+    *,
+    output_batch_rows: int,
+    block_m: int,
+    flatten_output: bool,
+    tma_store: bool,
+) -> bool:
+    """Whether the current paired-CTA output contract is safe.
+
+    The 2CTA template pairs adjacent M tiles. A flattened rank-2 output is safe
+    only when every physical batch contains complete CTA pairs; otherwise the
+    padded tile aliases the following batch. A rank-3 TMA output keeps the batch
+    boundary explicit and safely suppresses the padded partner tile.
+    """
+    return (
+        output_batch_rows > 1
+        and tma_store
+        and (not flatten_output or output_batch_rows % (2 * block_m) == 0)
+    )
+
+
+BLACKWELL_BMM_MAX_AUTOTUNE_CONFIGS = (
+    BlackwellBMMConfig(64, 64, 128, 5, 4),
+    BlackwellBMMConfig(128, 128, 128, 3, 8),
+    BlackwellBMMConfig(128, 256, 64, 4, 8),
+)
+
+
 aten_bmm = ExternKernelChoice(torch.bmm, "at::bmm_out", op_overload=aten.bmm.out)
 aten_bmm_dtype = ExternKernelChoice(
     torch.bmm,
-    "at::_bmm_out_dtype_xpu" if torch.xpu._is_compiled() else "at::_bmm_out_dtype_cuda",
+    "at::bmm_dtype_out",
     name="bmm_dtype",
     op_overload=aten.bmm.dtype_out,
 )
@@ -258,7 +350,10 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
             args = [make_pointwise(_to_dtype)(x) for x in args]
 
         mul_pointwise = make_pointwise(ops.dot)(*args)
-        dot_reduction = make_reduction("dot")(mul_pointwise, 2)
+        # Else bmm(x_bf16, y_bf16, out_dtype=torch.float32) would return bf16.
+        dot_reduction = make_reduction("dot", override_return_dtype=out_dtype)(
+            mul_pointwise, 2
+        )
 
         return dot_reduction
 
@@ -319,6 +414,11 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
 
     if use_triton_template(layout, check_max_autotune=False):
         templates_to_use.append(bmm_template)
+        if (
+            inductor_config.max_autotune or inductor_config.max_autotune_gemm
+        ) and use_triton_xpu_bmm_template(mat1, mat2, layout=layout):
+            templates_to_use.append(xpu_persistent_bmm_template)
+            templates_to_use.append(xpu_non_persistent_bmm_template)
 
     # Single unified call for all templates
     choices.extend(
@@ -343,7 +443,13 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
             n,
             k,
         )
-        for config in _bmm_shared_a_configs(mat1.get_dtype()):
+        # Imported here: the heuristics package imports this module's templates.
+        from ..heuristics.template.triton import mm_allow_tf32
+
+        allow_tf32 = mm_allow_tf32(
+            m, n, k, mat1.get_device(), mat1.get_dtype(), batched=True
+        )
+        for config in _bmm_shared_a_configs(mat1.get_dtype(), allow_tf32):
             bmm_shared_a_template.maybe_append_choice(
                 choices,
                 input_nodes=(mat1, mat2),
@@ -396,17 +502,23 @@ def tuned_baddbmm(inp, mat1, mat2, *, alpha=1, beta=1, layout=None):
         template_inp = zero_addmm_input(inp, mat1, mat2)
 
     if use_native_matmul(mat1, mat2):
-        if beta == 0:
-            arg1 = 0
-        else:
-            arg1 = lowerings[aten.mul](beta, inp)
-
         if alpha == 0:
-            arg2 = 0
+            # Skip mat1 @ mat2 but keep its [B, M, N] shape: inp may broadcast.
+            product = lowerings[aten.full](
+                [*mat1.get_size()[:2], mat2.get_size()[2]],
+                0,
+                dtype=mat1.get_dtype(),
+                device=mat1.get_device(),
+            )
         else:
-            arg2 = lowerings[aten.mul](alpha, lowerings[aten.bmm](mat1, mat2))
-
-        return lowerings[aten.add](arg1, arg2)
+            product = lowerings[aten.bmm](mat1, mat2)
+            if alpha != 1:
+                product = lowerings[aten.mul](alpha, product)
+        if beta == 0:
+            return product
+        if beta != 1:
+            inp = lowerings[aten.mul](beta, inp)
+        return lowerings[aten.add](inp, product)
 
     # TODO(coconutruben): integrate into MMKernelInputs when all callsites use that
     m, n, k, layout, mat1, mat2, inp = mm_args(mat1, mat2, inp, layout=layout)
@@ -454,6 +566,11 @@ def tuned_baddbmm(inp, mat1, mat2, *, alpha=1, beta=1, layout=None):
 
     if use_triton_template(layout, check_max_autotune=False):
         templates_to_use.append(bmm_template)
+        if (
+            inductor_config.max_autotune or inductor_config.max_autotune_gemm
+        ) and use_triton_xpu_bmm_template(mat1, mat2, layout=layout):
+            templates_to_use.append(xpu_persistent_bmm_template)
+            templates_to_use.append(xpu_non_persistent_bmm_template)
         if beta == 0:
             # bmm_template reads inp, and autotuning benchmarks every baddbmm
             # choice on the same inputs, so ATen gets the zeros too.

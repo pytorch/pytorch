@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, cast, Literal, NoReturn, overload, TYPE_CHECKING
 from typing_extensions import deprecated
 
@@ -14,12 +15,19 @@ from torch.distributed._composable import contract
 
 from ._fsdp_api import (
     AllGather,
+    AllReduce,
     DataParallelMeshDims,
     MixedPrecisionPolicy,
     OffloadPolicy,
     ReduceScatter,
 )
-from ._fsdp_common import _dynamo_disable, FSDPMeshInfo, ShardPlacementFnResult
+from ._fsdp_collectives import _default_reduce_scatter_input_fn, DefaultAllReduce
+from ._fsdp_common import (
+    _dynamo_disable,
+    DDPMeshInfo,
+    FSDPMeshInfo,
+    ShardPlacementFnResult,
+)
 from ._fsdp_init import (
     _apply_to_module,
     _get_device_from_mesh,
@@ -221,15 +229,23 @@ def fully_shard(
               ``fully_shard``.
             - :class:`Shard`: Shard the parameter on the specified dimension
               using the mesh passed to ``fully_shard``.
-            - :class:`ShardPlacementResult`: Specify both the shard placement
-              and a custom :class:`FSDPMeshInfo`. This allows different
+            - ``ShardPlacementResult``: Specify both the shard placement
+              (``placement``) and a custom ``FSDPMeshInfo`` (``mesh_info``).
+              Both are currently private types. This allows different
               parameters to be sharded across different process groups, enabling
               use cases like Mixture of Experts where expert params use a
               different mesh than regular params.
 
-            If sharding on a nonzero dim, we currently require even sharding,
-            i.e. the tensor dim size on that dim must be divisible by the FSDP
-            shard mesh size.
+            Any dim may be sharded unevenly, as ``torch.chunk`` splits it, so later
+            ranks may hold fewer or no rows. On a nonzero dim, all-gather
+            extensions of such parameters need the 5-argument
+            ``fsdp_pre_all_gather``, must pad their inputs on those ranks, and
+            must drop the padding in ``fsdp_post_all_gather`` (see
+            :class:`~torch.distributed.fsdp.experimental.AllGatherInput`).
+            Inputs left unpadded raise on those ranks only, while the others
+            wait in the all-gather.
+            :func:`~torch.distributed.fsdp.experimental.reduce_scatter_input_fn_with_native_copy`
+            does not support such parameters.
         mp_policy (MixedPrecisionPolicy): This controls the mixed precision
             policy, which offers parameter/reduction mixed precision for this
             module. See :class:`MixedPrecisionPolicy` for details.
@@ -314,17 +330,24 @@ def _unimplemented_deepcopy(*args: Any, **kwargs: Any) -> NoReturn:
     )
 
 
-_enable_fsdp_module_new_init: bool = True
+_fsdp_module_new_init_disabled: ContextVar[bool] = ContextVar(
+    "_fsdp_module_new_init_disabled", default=False
+)
 
 
 @contextmanager
 def disable_fsdp_module_new_init() -> Iterator[None]:
-    global _enable_fsdp_module_new_init
-    prev, _enable_fsdp_module_new_init = _enable_fsdp_module_new_init, False
+    """Make ``FSDPModule.__new__`` return an uninitialized instance of the
+    wrapper class itself, for rebuilding a module from saved state.
+
+    Do not call an FSDP class inside this context: Python would run the original
+    ``__init__`` on that instance, returning a wrapper with no FSDP state.
+    """
+    token = _fsdp_module_new_init_disabled.set(True)
     try:
         yield
     finally:
-        _enable_fsdp_module_new_init = prev
+        _fsdp_module_new_init_disabled.reset(token)
 
 
 class FSDPModule:
@@ -337,11 +360,16 @@ class FSDPModule:
         """
         Override ``__new__`` to remove the FSDP class and directly construct
         the original class for cases like indexing into a container module.
+        Under ``disable_fsdp_module_new_init``, return an uninitialized
+        instance of ``cls`` itself, so a module rebuilt from guard state keeps
+        the wrapper type its guards match.
         """
         orig_cls = cls.__mro__[cls._orig_cls_mro_index]
+        if _fsdp_module_new_init_disabled.get():
+            # pyrefly: ignore [no-matching-overload]
+            return orig_cls.__new__(cls)
         self = orig_cls.__new__(orig_cls, *args, **kwargs)
-        if _enable_fsdp_module_new_init:
-            self.__init__(*args, **kwargs)
+        self.__init__(*args, **kwargs)
         return self
 
     def reshard(self) -> None:
@@ -349,7 +377,8 @@ class FSDPModule:
         Reshards the module's parameters and registers the sharded parameters
         to the module. This method is *not* recursive. By default, this frees
         the unsharded parameter storage; call :meth:`set_keep_unsharded_storage`
-        to preserve it.
+        to preserve it. A parameter-major all-gather output is the comm's memory,
+        so FSDP calls ``AllGather.release_output`` on it instead of freeing it.
         """
         state = self._get_fsdp_state()
         for fsdp_param_group in state._fsdp_param_groups:
@@ -361,7 +390,9 @@ class FSDPModule:
         Keeping the storage preserves its data pointers across reshard and
         unshard, which is useful for CUDA graph capture, at the cost of higher
         memory usage. By default, FSDP frees the unsharded parameter storage
-        when resharding.
+        when resharding, or calls ``AllGather.release_output`` on a
+        parameter-major all-gather output; keeping the storage skips that call,
+        but CUDA graph capture is not supported yet for such groups.
 
         Args:
             keep (bool): Whether to keep the unsharded parameter storage after
@@ -380,8 +411,9 @@ class FSDPModule:
 
     def unshard(self, async_op: bool = False) -> UnshardHandle | None:
         """
-        Unshards the module's parameters by allocating memory and all-gathering
-        the parameters. This method is *not* recursive. The unshard follows the
+        Unshards the module's parameters by allocating memory, or reusing a
+        parameter-major all-gather output, and all-gathering the parameters.
+        This method is *not* recursive. The unshard follows the
         :class:`MixedPrecisionPolicy`, so it will all-gather following
         ``param_dtype`` if set.
 
@@ -754,7 +786,12 @@ class FSDPModule:
         """
         Overrides the default ``all_gather`` communication behavior,
         to have better control over the communication and memory usage.
-        See `Comm` and `ReduceScatter` for details.
+        See `Comm` and `ReduceScatter` for details. A comm that sets
+        ``AllGather.supports_parameter_major_output`` gets parameter-major calls
+        for a group only if set before the lazy initialization (the first forward
+        or an explicit :meth:`unshard`) that precedes the group's first
+        all-gather, and rank-major calls otherwise; it must not be replaced once
+        the unsharded parameters view its output.
 
         Args:
             comm (AllGather): Custom all-gather communication.
@@ -787,6 +824,39 @@ class FSDPModule:
             )
         for fsdp_param_group in state._fsdp_param_groups:
             fsdp_param_group._reduce_scatter_comm = comm
+
+    def set_custom_all_reduce(self, comm: AllReduce) -> None:
+        """Override HSDP or ``replicate_with_fsdp`` all-reduce communication.
+
+        See ``AllReduce`` for the in-place reduction and stream contract. The
+        primitive runs on FSDP's internal all-reduce stream, which is distinct
+        from the compute stream. FSDP handles gradient scaling, accumulation,
+        and buffer lifetime, and runs the optional all-reduce hook afterward.
+        ``set_requires_all_reduce(False)`` suppresses this collective.
+
+        This applies to this module's parameter group, not child FSDP modules.
+
+        .. warning::
+            This API is experimental and may change without backward
+            compatibility.
+
+        Args:
+            comm (Optional[AllReduce]): Custom all-reduce communication.
+                ``None`` restores ``DefaultAllReduce``.
+        """
+        state = self._get_fsdp_state()
+        if not state._fsdp_param_groups:
+            return
+        if len(state._fsdp_param_groups) > 1:
+            raise ValueError(
+                "set_custom_all_reduce is not supported with multiple param groups"
+            )
+        for fsdp_param_group in state._fsdp_param_groups:
+            if not isinstance(fsdp_param_group.mesh_info, DDPMeshInfo):
+                raise ValueError("set_custom_all_reduce requires a replication mesh")
+            fsdp_param_group._all_reduce_comm = (
+                DefaultAllReduce() if comm is None else comm
+            )
 
     def set_all_reduce_hook(
         self,
@@ -877,6 +947,42 @@ class FSDPModule:
         for fsdp_param_group in state._fsdp_param_groups:
             fsdp_param_group.force_sum_reduction_for_comms = enable
 
+    def set_reduce_scatter_input_fn(
+        self, fn: Callable | None, /, *, recurse: bool = True
+    ) -> None:
+        r"""Set the function that prepares reduce-scatter inputs.
+
+        .. warning::
+            This API is experimental. The callback signature and supported FSDP
+            internals may change without backward compatibility.
+
+        ``copy_in = fn(unsharded_grads, shard_dims=shard_dims,
+        world_size=world_size)`` runs before FSDP allocates the reduce-scatter
+        input and may replace entries of ``unsharded_grads``, e.g. with
+        reordered copies.
+        ``copy_in(reduce_scatter_input)`` then fills that flat buffer so that,
+        viewed as ``(world_size, -1)``, row ``r`` holds each gradient's padded
+        shard ``r`` in order, cast from any gradient dtype to the buffer's. Both
+        run under ``torch.no_grad()`` on the current stream, also when
+        ``world_size`` is 1. FSDP frees ``copy_in`` and the gradients afterward,
+        so keep neither. See :mod:`torch.distributed.fsdp.experimental` for a
+        native implementation.
+
+        Args:
+            fn (Optional[Callable]): Function returning the copy-in function, or
+                ``None`` to restore the default.
+            recurse (bool): Whether to also set the function for all nested FSDP
+                modules. Defaults to ``True``.
+        """
+        fn = _default_reduce_scatter_input_fn if fn is None else fn
+        self_module = cast(nn.Module, self)
+        modules = list(self_module.modules()) if recurse else [self_module]
+        for module in modules:
+            if isinstance(module, FSDPModule):
+                state = module._get_fsdp_state()
+                for fsdp_param_group in state._fsdp_param_groups:
+                    fsdp_param_group._prepare_reduce_scatter_inputs = fn
+
     def set_reduce_scatter_unused_params(
         self, reduce_scatter_unused_params: bool, *, recurse: bool = True
     ) -> None:
@@ -924,6 +1030,14 @@ class FSDPModule:
         of extra peak memory for the retained buffers. The copy-in stays on the
         compute stream; there is no extra stream and no ``record_stream``. This
         helps only when the reduce-scatter is exposed.
+
+        With :meth:`set_reduce_buffers_in_current_stream`, and without an
+        all-reduce, an all-reduce hook, CPU offload, or post-accumulate-grad
+        hooks in the backward, each retained entry also holds the
+        reduce-scatter output and the cast and padding copies, which FSDP
+        allocates on the compute stream. The entry is then released after the
+        post-reduce ops (division, casts, accumulation) finish, not only the
+        reduce-scatter.
 
         Args:
             max_input_buffers (int): Max reduce-scatter input buffers retained in
@@ -1062,6 +1176,146 @@ class FSDPModule:
         state = self._get_fsdp_state()
         for fsdp_param_group in state._fsdp_param_groups:
             fsdp_param_group.set_symm_mem(backend)
+
+    def set_unshard_in_current_stream(
+        self, unshard_in_current_stream: bool, *, recurse: bool = True
+    ) -> None:
+        """
+        Sets whether FSDP issues its pre-forward and pre-backward all-gathers
+        on the current stream instead of on its separate all-gather streams.
+        The current stream is the one that is current when FSDP issues the
+        unshard, normally the one the module's forward and backward run on, so
+        the all-gather buffers share that stream's memory. Defaults to
+        ``False``.
+
+        Setting this to ``True`` avoids inter-stream memory fragmentation: the
+        CUDA caching allocator does not reuse memory freed on one stream for
+        allocations on another. In return, the copy-in and dtype cast before
+        each all-gather run on the current stream and do not overlap with
+        compute.
+
+        With this set, FSDP's own unshards run like your own :meth:`unshard`
+        calls, on the current stream: the pre-forward and pre-backward unshard
+        like ``unshard(async_op=False)``, and a prefetch like
+        ``unshard(async_op=True)``.
+
+        An all-gather issued on the current stream overlaps with compute only
+        if it is issued ahead of time. In forward, configure explicit
+        prefetching with :meth:`set_modules_to_forward_prefetch` or call
+        :meth:`unshard` with ``async_op=True``; otherwise each module's
+        all-gather is exposed. Backward prefetching needs no configuration.
+
+        Args:
+            unshard_in_current_stream (bool): Whether to issue the all-gathers
+                on the current stream.
+            recurse (bool): Whether to set for all FSDP submodules or just the
+                passed-in module.
+        """
+        self_module = cast(nn.Module, self)
+        modules = list(self_module.modules()) if recurse else [self_module]
+        for module in modules:
+            if isinstance(module, FSDPModule):
+                state = module._get_fsdp_state()
+                for fsdp_param_group in state._fsdp_param_groups:
+                    fsdp_param_group.unshard_async_op = unshard_in_current_stream
+
+    def set_reduce_buffers_in_current_stream(
+        self, reduce_buffers_in_current_stream: bool, *, recurse: bool = True
+    ) -> None:
+        """
+        Sets whether FSDP allocates its gradient reduction buffers on the
+        current stream instead of on its reduce-scatter and all-reduce streams
+        (experimental). The current stream is the one that is current when
+        FSDP reduces the gradients, normally the one backward runs on. The
+        reduce-scatter and all-reduce still run on their own streams.
+        Defaults to ``False``.
+
+        The CUDA caching allocator does not reuse memory freed on one stream
+        for allocations on another. With this set, the reduce-scatter output,
+        the dtype cast and padding copies, and the sharded gradients that FSDP
+        creates can reuse memory that the current stream freed, e.g.
+        activations. FSDP holds these buffers until the current stream waits
+        for the reduction to finish. Without an all-reduce or an all-reduce
+        hook, a buffer that does not become a gradient, e.g. a cast copy that
+        is accumulated into an existing gradient, stays alive as long as FSDP
+        retains the reduce-scatter input (see
+        :meth:`set_reduce_scatter_max_input_buffers`), by default until the next
+        FSDP module's reduction. This can raise peak
+        active memory by one module's reduce buffers per retained input. After
+        a non-last microbatch backward, the buffers of the last reductions stay
+        alive through the next forward.
+        Some buffers stay on FSDP's streams: all new buffers of a backward in
+        which a parameter of the root module has a post-accumulate-grad hook
+        (e.g. optimizer in backward), since a hook may free the gradients of
+        any FSDP module; all of them with CPU offload; the reduce-scatter
+        output of an HSDP backward that skips the all-reduce; with an
+        all-reduce or all-reduce hook, the copies of an FSDP module unless all
+        of its gradients are ``None``; and the cast buffer of a run where every
+        parameter needs padding. In a backward with such hooks, FSDP holds the
+        existing gradients that this option allocated until the current stream
+        waits for the reduction, even if this is unset later.
+        The sharded gradients belong to the current stream: if you use them on
+        another stream, make the current stream wait on that stream before
+        dropping them. Before FSDP waits for the reduction, only
+        post-accumulate-grad hooks of the root module's parameters may free
+        them. With several FSDP roots, e.g. one per pipeline stage, a hook on
+        another root must not free them before this root waits for its
+        reduction.
+
+        This helps when the sharded gradients are created after the activation
+        peak, e.g. in eager mode with gradient accumulation and deferred
+        gradient reduction, or when a CUDA graph capture creates them in the
+        graph's memory pool. Do not set it when long-lived gradients are
+        created in eager mode and a CUDA graph is captured later: they then
+        split cached blocks outside the graph's memory pool, and the graph
+        cannot reuse the rest of those blocks.
+
+        Args:
+            reduce_buffers_in_current_stream (bool): Whether to allocate the
+                gradient reduction buffers on the current stream.
+            recurse (bool): Whether to set for all FSDP submodules or just the
+                passed-in module.
+        """
+        self_module = cast(nn.Module, self)
+        modules = list(self_module.modules()) if recurse else [self_module]
+        for module in modules:
+            if isinstance(module, FSDPModule):
+                state = module._get_fsdp_state()
+                for fsdp_param_group in state._fsdp_param_groups:
+                    fsdp_param_group.reduce_buffers_in_current_stream = (
+                        reduce_buffers_in_current_stream
+                    )
+
+    def get_all_gather_copy_in_stream(self) -> torch.Stream:
+        """
+        Returns the stream FSDP issues its all-gather copy-ins on. A copy-in
+        copies the parameter shards into the all-gather input; under
+        :class:`CPUOffloadPolicy`, it first copies them host-to-device.
+
+        Waiting on this stream orders work after the copy-ins issued so far.
+        For example, FSDP issues the previous module's prefetch in each
+        pre-backward hook, so other host-to-device copies issued after that
+        hook can wait on this stream to load after FSDP's parameter shards
+        instead of sharing the bandwidth with them.
+
+        FSDP uses this stream for its pre-forward and pre-backward unshards
+        and their prefetches. With :meth:`set_unshard_in_current_stream`, or
+        with a single rank, those copy-ins run on the current stream instead,
+        and this stream carries none of them.
+
+        The stream is shared by the FSDP modules under one root, and created
+        at lazy initialization, in the root module's first forward.
+
+        Raises:
+            RuntimeError: If called before lazy initialization.
+        """
+        state = self._get_fsdp_state()
+        if state._is_root is None:
+            raise RuntimeError(
+                "The all-gather copy-in stream is created at lazy initialization. "
+                "Call this after the root FSDP module's first forward."
+            )
+        return state._comm_ctx.all_gather_copy_in_stream
 
     def _set_unshard_async_op(self, async_op: bool):
         """
