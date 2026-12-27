@@ -1271,7 +1271,8 @@ class NestedReduction:
             if (
                 upstream is not None
                 and upstream.is_reduction()
-                and upstream.is_gpu()  # CPU nodes have no flat group
+                # The groups of CPU nodes have another format.
+                and upstream.get_device() == reduction.get_device()
                 and V.graph.sizevars.statically_known_equals(
                     sympy_product(upstream.group[1]), full_numel
                 )
@@ -6809,7 +6810,8 @@ class Scheduler:
         self._tiling_memory_cache: dict[tuple[Any, ...], Any] = {}
         # buffer name -> reuse key, see _single_user_read_reuse_keys
         self._fusion_reuse_keys: dict[str, Any] = {}
-        # The fusion search compares the same deps for many pairs of nodes.
+        # The fusion search compares the same deps for many pairs of nodes. The result
+        # only depends on the dep and the replacements, as no hints are overridden yet.
         self._normalize_with_stride_order: Callable[[Dep], Dep] = (
             V.graph.sizevars._lru_cache(lambda dep: dep.normalize_with_stride_order())
         )

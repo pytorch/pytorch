@@ -231,12 +231,12 @@ class TestPersistentReductionLanes(TestCase):
             value = (x * y * scale[:, None]).to(torch.bfloat16)
             return value, value.float().abs().amax(-1) + value[:, 7].float()
 
-        weight = torch.randn(256, 32)
+        weight = torch.randint(-4, 5, (256, 32)).float()
         inputs = [torch.randn(256, 32, device=device) for _ in range(2)]
         torch._dynamo.reset()
         metrics.reset()
         actual = torch.compile(fn, fullgraph=True)(weight, *inputs)
-        self.assertEqual(actual, fn(weight, *inputs))
+        self.assertEqual(actual, fn(weight, *inputs), atol=0, rtol=0)
         self.assertEqual(metrics.codegen_nested_reduction, 1)
 
     def test_single_group_is_not_forwarded(self, device):

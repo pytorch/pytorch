@@ -760,7 +760,9 @@ class TestIndexingSimplification(InductorTestCase):
         i0, i1 = sympy.symbols("i0 i1", integer=True, nonnegative=True)
         low = 3 * ModularIndexing(i0, 2, 32)
         other = 5 * ModularIndexing(i1, 7, 9) + 2 * FloorDiv(i1, 3)
-        with patch.object(sympy.Mul, "match", side_effect=AssertionError("slow")):
+        with patch.object(sympy.Mul, "matches", side_effect=AssertionError("slow")):
+            pair = ModularIndexing(i0, 2, 32) + 32 * ModularIndexing(i0, 64, 4)
+            self.assertEqual(join_dimensions(pair), ModularIndexing(i0, 2, 128))
             joined = join_dimensions(low + 96 * ModularIndexing(i0, 64, 4) + other)
             self.assertEqual(joined, 3 * ModularIndexing(i0, 2, 128) + other)
             joined = join_dimensions(low + 96 * FloorDiv(i0, 64) + other)
@@ -1368,6 +1370,8 @@ class TestIntegerEquality(InductorTestCase):
             for expr, expected in cases:
                 with self.subTest(expr=expr):
                     self.assertEqual(sizevars.simplify(expr), expected)
+            for expr in (sympy.Integer(8), y):
+                self.assertIs(sizevars.simplify(expr), expr)
         self.assertIsInstance(sizevars.simplify(8), sympy.Integer)
         self.assertEqual(sizevars.simplify(y * (x + 1)), 2 * y**2 + y)
 
@@ -1404,7 +1408,7 @@ class TestSymbolicEquality(InductorTestCase):
 
     def test_equal_hints_need_a_proof(self):
         s5, s10, sizevars = self.s5, self.s10, self.sizevars
-        self.assertTrue(sizevars.statically_known_equals(s5 * 2, s5 + s5))
+        self.assertTrue(sizevars.statically_known_equals(s5 * (s10 + 1), s5 * s10 + s5))
         self.assertFalse(sizevars.statically_known_equals(2 * s5, s10))
         self.assertFalse(sizevars.statically_known_equals(s5, 5))
         sizevars.check(sympy.Eq(2 * s5, s10))
@@ -1412,8 +1416,9 @@ class TestSymbolicEquality(InductorTestCase):
 
     def test_hints_that_can_not_be_evaluated(self):
         s5, s7 = self.s5, self.s7
-        division_by_zero = FloorDiv(s7, s5 - 5)
-        self.assertFalse(self.sizevars.statically_known_equals(division_by_zero, 3))
+        equals = self.sizevars.statically_known_equals
+        self.assertFalse(equals(FloorDiv(s7, s5 - 5), 3))
+        self.assertTrue(equals(FloorDiv(s7, s5 - 5), FloorDiv(s7, s5 - 5)))
 
 
 class TestEvaluateMinMax(InductorTestCase):

@@ -347,7 +347,7 @@ class SizeVarAllocator:
 
     def simplify(self, expr: Expr):
         if isinstance(expr, (sympy.Integer, sympy.Symbol)):
-            # nothing to expand
+            # expand is slow even for these. An int must still become an Integer.
             return self.replacements.get(expr, expr)
         return sympy.expand(expr).xreplace(self.replacements)
 
@@ -644,7 +644,8 @@ class SizeVarAllocator:
     def _hints_differ(self, left: Expr | int, right: Expr | int) -> bool:
         """
         Whether the sizes differ for the example inputs, so they can't always be equal.
-        Most symbolic sizes do. This is much faster than building and simplifying an Eq.
+        False if they are the same or not known. Most comparisons of symbolic sizes end
+        here, which is much faster than building and simplifying an Eq.
         """
         hints = self.backed_var_to_val
         try:
@@ -1726,7 +1727,8 @@ def _match_product(
 ) -> dict[sympy.Wild, Expr] | None:
     """
     term.match(scale * function). Solving for the factors of a product is slow,
-    but most terms are an integer times a ModularIndexing or FloorDiv.
+    but most terms are an integer times a ModularIndexing or FloorDiv. A Wild scale
+    must accept any nonzero integer, and must not be part of the function.
     """
     term_scale, term_function = term.as_coeff_Mul()
     if (
