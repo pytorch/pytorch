@@ -796,9 +796,7 @@ class _RuntimeForwardEpilogue:
                 else:
                     if not meta.mutates_data:
                         raise AssertionError("expected meta.mutates_data to be True")
-                if (
-                    meta.is_leaf and original_inpt.requires_grad
-                ) or _is_view_of_leaf_requiring_grad(original_inpt):
+                if meta.is_leaf and original_inpt.requires_grad:
                     # We can hit this situation in this case:
                     #   def f(x):
                     #       x.detach().mul_(2)
@@ -811,8 +809,6 @@ class _RuntimeForwardEpilogue:
                     # if all of the mutations to the leaf input were non-autograd-tracking mutations
                     # (aka mutations under no_grad(), or on detached views).
                     # In that case, we fully want to hide the mutation from autograd, so detaching is ok.
-                    # The same holds for a view of such a leaf (e.g. x[1:4]), which autograd
-                    # also refuses to mutate in place.
                     original_inpt.detach().copy_(updated_inpt)
                 else:
                     # Check if we have stream index information for this mutated input
@@ -826,7 +822,19 @@ class _RuntimeForwardEpilogue:
                             "Mutations on inputs with user-specified streams are not yet supported. "
                             "See: https://github.com/pytorch/pytorch/issues/172522"
                         )
-                    original_inpt.copy_(updated_inpt)
+                    if original_inpt.requires_grad and (
+                        original_inpt.is_leaf
+                        or (original_inpt._is_view() and original_inpt._base.is_leaf)
+                    ):
+                        # Same as the leaf case above, for inputs that only turn out
+                        # to be (views of) leaves that require grad at runtime: a view
+                        # of such a leaf (e.g. x[1:4]), or a synthetic base that is the
+                        # leaf itself. Autograd refuses an in-place copy_() on these,
+                        # so for Dynamo-traced inputs (where autograd would have seen
+                        # any tracked mutation) the mutation was hidden from autograd.
+                        original_inpt.detach().copy_(updated_inpt)
+                    else:
+                        original_inpt.copy_(updated_inpt)
 
     def _replay_output_aliases(
         self, orig_inputs: dict[int, Tensor], fw_outs: list[Any]
@@ -955,20 +963,6 @@ def _codegen_compiled_fn_invocation(
 _EpilogueApplyMutationsFn = Callable[[dict[int, Tensor], list[Any]], None]
 _EpilogueReplayAliasesFn = Callable[[dict[int, Tensor], list[Any]], list[Any]]
 
-
-
-def _is_view_of_leaf_requiring_grad(t: object) -> bool:
-    # Autograd refuses in-place ops on a view of a leaf that requires grad.
-    # If AOTAutograd still sees a data mutation on such an input, every
-    # mutation was hidden from autograd (e.g. x.detach().add_(1)), so the
-    # write-back can go through a detached alias, as for the leaf itself.
-    return (
-        isinstance(t, torch.Tensor)
-        and t._is_view()
-        and t._base is not None
-        and t._base.is_leaf
-        and t._base.requires_grad
-    )
 
 def _codegen_epilogue(
     buf: "PySourceBuilder",
@@ -1128,11 +1122,7 @@ def _create_runtime_wrapper(
             args="orig_inputs, updated_inputs",
             artifact_name="mutation_epilogue",
         )
-        buf.bind(
-            torch=torch,
-            _unwrap_tensoralias=_unwrap_tensoralias,
-            _is_view_of_leaf_requiring_grad=_is_view_of_leaf_requiring_grad,
-        )
+        buf.bind(torch=torch, _unwrap_tensoralias=_unwrap_tensoralias)
         wrote_body = False
         with buf.indent():
             for i, inpt_idx in enumerate(runtime_metadata.mutated_inp_runtime_indices):
@@ -1190,7 +1180,8 @@ def _create_runtime_wrapper(
                         else:
                             # See _RuntimeForwardEpilogue._apply_input_mutations.
                             buf.writeline(
-                                f"if _is_view_of_leaf_requiring_grad({oi}): "
+                                f"if {oi}.requires_grad and ({oi}.is_leaf or "
+                                f"({oi}._is_view() and {oi}._base.is_leaf)): "
                                 f"{oi}.detach().copy_({ui})"
                             )
                             buf.writeline(f"else: {oi}.copy_({ui})")
