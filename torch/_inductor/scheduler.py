@@ -6807,6 +6807,11 @@ class Scheduler:
         self._tiling_memory_cache: dict[tuple[Any, ...], Any] = {}
         # buffer name -> reuse key, see _single_user_read_reuse_keys
         self._fusion_reuse_keys: dict[str, Any] = {}
+        # The fusion search compares the same deps for many pairs of nodes. The result
+        # only depends on the dep and the replacements, as no hints are overridden yet.
+        self._normalize_with_stride_order: Callable[[Dep], Dep] = (
+            V.graph.sizevars._lru_cache(lambda dep: dep.normalize_with_stride_order())
+        )
         # Failed correctness check of memory timeline modeling disables fusion memory checks
         # for later fusion rounds.
         self._fusion_memory_guard_disabled = False
@@ -10678,10 +10683,8 @@ class Scheduler:
                 reasons[buf_name] = f"different offset: {lhs_off} v.s. {rhs_off}"
                 continue
 
-            if (
-                lhs_dep.normalize_with_stride_order()
-                == rhs_dep.normalize_with_stride_order()
-            ):
+            normalize = self._normalize_with_stride_order
+            if normalize(lhs_dep) == normalize(rhs_dep):
                 reasons[buf_name] = f"Mismatch loop orders: {lhs_dep} v.s. {rhs_dep}"
                 continue
 
@@ -11020,10 +11023,8 @@ class Scheduler:
                 buffer_name in node1_writes and buffer_name in node2_reads
             ) or (buffer_name in node2_writes and buffer_name in node1_reads)
 
-            if (
-                lhs_dep.normalize_with_stride_order()
-                == rhs_dep.normalize_with_stride_order()
-            ):
+            normalize = self._normalize_with_stride_order
+            if normalize(lhs_dep) == normalize(rhs_dep):
                 candidates.append(
                     (
                         is_write_read,
