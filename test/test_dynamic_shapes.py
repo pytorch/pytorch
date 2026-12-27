@@ -4224,7 +4224,11 @@ class TestGuardsExpressions(TestCase):
 
         def produce():
             refs = []
-            source_ref = lambda s: refs.append(s) or s.name  # noqa: E731
+
+            def source_ref(source):
+                refs.append(source)
+                return source.name
+
             guards = shape_env.produce_guards([x], [LocalSource("x")], source_ref)
             return guards, len(refs)
 
