@@ -133,29 +133,36 @@ def autograd_not_implemented(op: OperatorBase, deferred_error: bool) -> Callable
     return inner
 
 
+class _SubgraphInterpreter(torch.fx.Interpreter):
+    def __init__(self, module, keywords):
+        super().__init__(module)
+        self.keywords = keywords
+
+    def placeholder(self, target, args, kwargs):
+        # Let FX collect *args as a list. The **kwargs placeholder gets
+        # the dictionary left after consuming keyword-only parameters.
+        if isinstance(target, str) and target.startswith("*"):
+            if target.startswith("**"):
+                return self.keywords
+        elif target in self.keywords:
+            return self.keywords.pop(target)
+        return super().placeholder(target, args, kwargs)
+
+
 def _maybe_run_with_interpreter(fn):
     maybe_interpreted_fn = fn
     if isinstance(fn, torch.fx.GraphModule) and fx_traceback.has_preserved_node_meta():
         # Running graph with interpreter is needed for propagating the stack_trace
         def graph_with_interpreter(*args, **kwargs):
             with fx_traceback.preserve_node_meta():
-                interpreter = torch.fx.Interpreter(fn)
-                has_var_kwargs = any(
-                    str(node.target).startswith("**")
-                    for node in fn.graph.find_nodes(op="placeholder", sort=False)
-                )
-                if kwargs or has_var_kwargs:
+                if kwargs:
                     from torch.fx._lazy_graph_module import _LazyGraphModule
 
-                    # Materialize the forward signature before binding keywords.
                     _LazyGraphModule.force_recompile(fn)
                     bound = inspect.signature(fn.forward).bind(*args, **kwargs)
                     bound.apply_defaults()
-                    if has_var_kwargs or bound.kwargs:
-                        # Bind keyword-only placeholders directly. Interpreter.run
-                        # would turn a **kwargs dict into a list, even when empty.
-                        return interpreter.boxed_run(list(bound.arguments.values()))
-                    args = bound.args
+                    args, kwargs = bound.args, bound.kwargs
+                interpreter = _SubgraphInterpreter(fn, kwargs)
                 if getattr(fn, "_boxed_call", False):
                     boxed_args = (
                         args[0]

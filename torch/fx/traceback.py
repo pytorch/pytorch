@@ -344,8 +344,9 @@ def set_stack_trace(stack: list[str]) -> None:
 def annotate(annotation_dict: dict[str, Any]) -> Iterator[None]:
     """
     Temporarily adds custom annotations to the current tracing context.
-    The fx_node produced from this tracing context will have the
-    custom annotations in node.metadata["custom"] field.
+    Nodes produced in this context store their annotations in
+    ``node.meta["custom"]``. Calling ``annotate({})`` preserves any outer
+    annotations and leaves the ``"custom"`` key absent when there are none.
 
     This context manager allows you to insert arbitrary metadata into the PT2
     tracing system by updating the global `current_meta["custom"]` dictionary.

@@ -178,6 +178,24 @@ class TestInvokeSubgraph(TestCase):
             self.assertEqual(wrapped(x=x), body(x))
             self.assertEqual(wrapped(x), body(x))
 
+    def test_subgraph_wrapper_mixed_variadic_arguments(self):
+        from torch._higher_order_ops.utils import SubgraphCallableWrapper
+        from torch.fx.traceback import preserve_node_meta
+
+        def body(x, *args, **options):
+            return args, options
+
+        gm = torch.fx.symbolic_trace(body)
+        wrapped = SubgraphCallableWrapper(gm, gm)
+        with preserve_node_meta():
+            args, options = wrapped(1, 2, 3, bias=4)
+            # Match Interpreter.placeholder's list convention for *args.
+            self.assertIsInstance(args, list)
+            self.assertEqual(args, [2, 3])
+            self.assertEqual(options, {"bias": 4})
+            self.assertEqual(wrapped(1, 2, 3), ([2, 3], {}))
+            self.assertEqual(wrapped(1, 2, **{"*args": 3}), ([2], {"*args": 3}))
+
     def test_mempool_annotations_in_reused_region(self):
         from torch._higher_order_ops.passes.inline_invoke_subgraph import (
             inline_invoke_subgraph,
@@ -212,6 +230,7 @@ class TestInvokeSubgraph(TestCase):
         self.assertEqual(pool_annotations(first), pool)
         self.assertEqual(pool_annotations(second), {})
         body = gm.get_submodule(first.args[0].target)
+        self.assertIsNone(body.meta["captured_mempool"])
         (sin,) = body.graph.find_nodes(op="call_method", target="sin")
         (cos,) = body.graph.find_nodes(op="call_method", target="cos")
         self.assertEqual(pool_annotations(sin), {})
