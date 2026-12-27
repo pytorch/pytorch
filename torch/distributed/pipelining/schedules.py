@@ -27,6 +27,7 @@ from torch.utils.hooks import RemovableHandle
 
 from ._p2p import (
     _build_p2p_edge_groups,
+    _PP_EDGE_GROUPS,
     _preconnect_p2p_edge_groups,
     _preconnect_shared_p2p_edges,
     _stage_rank_assignment,
@@ -347,7 +348,10 @@ class _PipelineSchedule(ABC):
     def _maybe_get_loss(self, stage, mb_index):
         valid_index = 0 <= mb_index < len(self._internal_losses)
         if stage.is_last and self._loss_fn is not None and valid_index:
-            return self._internal_losses[mb_index]
+            backward_loss = self._internal_losses[mb_index]
+            # Keep a detached reporting value while the caller owns the loss graph.
+            self._internal_losses[mb_index] = backward_loss.detach()
+            return backward_loss
         elif len(self._internal_losses) != 0 and not valid_index:
             raise RuntimeError(
                 f"Loss for microbatch {mb_index} is not available. "
@@ -909,12 +913,14 @@ class _PipelineSchedule(ABC):
 
 
 def _batch_p2p(p2p_ops: list[dist.P2POp], desc: str | None = None) -> list[dist.Work]:
-    """
-    Wrapper over batch_isend_irecv that avoids coalescing for homogeneous
-    batches (all-send or all-recv).  Coalescing serializes ops on a single
-    CUDA stream, which causes head-of-line blocking when independent P2P ops
-    could otherwise overlap.  Mixed batches still use batch_isend_irecv for
-    deadlock avoidance.
+    """Wrapper over batch_isend_irecv that avoids coalescing homogeneous
+    batches (all-send or all-recv) on shared process groups. Coalescing can
+    cause head-of-line blocking when independent P2P ops could otherwise
+    overlap.
+
+    On a directed pipeline edge, batch transfers already assigned to the
+    same communicator to reduce kernel launches. Mixed batches still use
+    batch_isend_irecv for deadlock avoidance.
     """
     if len(p2p_ops) == 0:
         return []
@@ -939,6 +945,11 @@ def _batch_p2p(p2p_ops: list[dist.P2POp], desc: str | None = None) -> list[dist.
         for _, group_ops in sorted(ops_by_group.items()):
             works += _batch_p2p(group_ops, desc=desc)
         return works
+
+    # A directed edge already has its own communicator. Grouping its
+    # transfers can reduce NCCL launches without changing the route.
+    if p2p_ops[0].group in _PP_EDGE_GROUPS:
+        return dist.batch_isend_irecv(p2p_ops)
 
     op_types = {p.op for p in p2p_ops}
     if op_types == {dist.isend}:

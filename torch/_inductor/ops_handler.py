@@ -7,7 +7,6 @@ import re
 import warnings
 from io import StringIO
 from typing import Any, Generic, Literal, NamedTuple, TYPE_CHECKING, TypeVar
-from unittest.mock import patch
 
 import sympy
 
@@ -205,6 +204,22 @@ class OpsHandler(Generic[T]):
     def round_to_int(self, x: T, dtype: torch.dtype) -> T:
         """
         Convert x to dtype with round-to-even semantics.  See also trunc_to_int.
+        """
+        raise NotImplementedError
+
+    def to_dtype_rounded(
+        self, x: T, dtype: torch.dtype, src_dtype: torch.dtype, rounding: str
+    ) -> T:
+        """
+        Convert x to another floating-point dtype with an IEEE 754 rounding
+        direction; see Tensor.to(..., round=...). rounding is one of
+        "to_nearest_even", "toward_zero", "toward_positive" and
+        "toward_negative". src_dtype is the dtype of the input buffer or
+        expression; x may hold it in the compute type, and fused float16 and
+        bfloat16 producers pass their unrounded result there unless
+        config.emulate_precision_casts is set. The result has type
+        upcast_compute_type(dtype), like to_dtype with use_compute_types: float32
+        for float16 and bfloat16 in Triton, dtype itself in C++.
         """
         raise NotImplementedError
 
@@ -1033,7 +1048,7 @@ class KernelFormatterHandler(DefaultHandler):
 
     @staticmethod
     def ir_to_string(ir_fn, index, rindex=None) -> str:
-        from .ir import FlexibleLayout
+        from .ir import allow_accessing_flexible_strides
         from .virtualized import V
 
         args = [index, rindex] if rindex is not None else [index]
@@ -1054,7 +1069,7 @@ class KernelFormatterHandler(DefaultHandler):
 
         with (
             V.set_ops_handler(formatter),
-            patch.object(FlexibleLayout, "allow_indexing", True),
+            allow_accessing_flexible_strides(),
         ):
             result = ir_fn(*args)
             return formatter.getvalue(result)

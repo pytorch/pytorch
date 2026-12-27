@@ -952,15 +952,18 @@ class Module:
             for module in self.children():
                 module._apply(fn)
 
-        # _apply is traced by dynamo at the bytecode level, and torch._subclasses
-        # is in dynamo's MOD_SKIPLIST, revisit later for c++
+        # Python FakeTensor needs its wrapper state preserved across conversion.
+        # Native fakes carry that state in TensorImpl and support the usual
+        # set_data path. Dynamo traces _apply and skips torch._subclasses, so
+        # match a Python FakeTensor with type() (isinstance also matches C++
+        # fakes) rather than is_python_fake_tensor.
         from torch._subclasses.fake_tensor import FakeTensor, is_fake
 
-        def must_overwrite(tensor: Tensor, tensor_applied: Tensor) -> bool:
+        def must_overwrite(tensor: Tensor, tensor_applied: Tensor, swap: bool) -> bool:
             # FakeTensorMode's memo puts weakrefs on fakes, which swap_tensors rejects.
             return any(
-                isinstance(t, FakeTensor)  # noqa: ISINSTANCE_FAKE_TENSOR
-                or (bool(weakref.getweakrefs(t)) and is_fake(t))
+                type(t) is FakeTensor
+                or (swap and bool(weakref.getweakrefs(t)) and is_fake(t))
                 for t in (tensor, tensor_applied)
             )
 
@@ -1003,16 +1006,16 @@ class Module:
             # `with torch.no_grad():`
             with torch.no_grad():
                 param_applied = fn(param)
-            p_must_overwrite = must_overwrite(param, param_applied)
+            # Some subclasses need swap_tensors because they may have multiple
+            # child tensors.
+            p_wants_swap = should_use_swap_tensors or is_traceable_wrapper_subclass(
+                param_applied
+            )
+            p_must_overwrite = must_overwrite(param, param_applied, p_wants_swap)
             p_should_use_set_data = compute_should_use_set_data(
                 param, param_applied, p_must_overwrite
             )
-
-            # Some subclasses need swap_tensors because they may have multiple
-            # child tensors.
-            p_should_use_swap_tensors = not p_must_overwrite and (
-                should_use_swap_tensors or is_traceable_wrapper_subclass(param_applied)
-            )
+            p_should_use_swap_tensors = p_wants_swap and not p_must_overwrite
 
             param_grad = param.grad
             if p_should_use_swap_tensors:
@@ -1051,16 +1054,18 @@ class Module:
             if param_grad is not None:
                 with torch.no_grad():
                     grad_applied = fn(param_grad)
-                g_must_overwrite = must_overwrite(param_grad, grad_applied)
+                # Decide for the gradient itself: a wrapper-subclass gradient
+                # on a plain parameter still needs swap_tensors.
+                g_wants_swap = should_use_swap_tensors or is_traceable_wrapper_subclass(
+                    grad_applied
+                )
+                g_must_overwrite = must_overwrite(
+                    param_grad, grad_applied, g_wants_swap
+                )
                 g_should_use_set_data = compute_should_use_set_data(
                     param_grad, grad_applied, g_must_overwrite
                 )
-                # Decide for the gradient itself: a wrapper-subclass gradient
-                # on a plain parameter still needs swap_tensors.
-                g_should_use_swap_tensors = not g_must_overwrite and (
-                    should_use_swap_tensors
-                    or is_traceable_wrapper_subclass(grad_applied)
-                )
+                g_should_use_swap_tensors = g_wants_swap and not g_must_overwrite
                 if g_should_use_swap_tensors:
                     grad_applied.requires_grad_(param_grad.requires_grad)
                     try:
