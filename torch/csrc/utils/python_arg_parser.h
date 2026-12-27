@@ -141,13 +141,15 @@ struct FunctionParameter {
       PyObject* obj,
       std::vector<PyObject*>& overloaded_args,
       int argnum,
-      py::object* failed_item = nullptr);
+      py::object* failed_item = nullptr,
+      std::vector<py::object>* pinned_overloaded_args = nullptr);
 
   bool _check(
       PyObject* obj,
       std::vector<PyObject*>& overloaded_args,
       int argnum,
-      py::object* failed_item = nullptr);
+      py::object* failed_item = nullptr,
+      std::vector<py::object>* pinned_overloaded_args = nullptr);
 
   void set_default_str(const std::string& str);
   TORCH_PYTHON_API std::string type_name() const;
@@ -193,7 +195,8 @@ struct FunctionSignature {
       // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
       PyObject* dst[],
       std::vector<PyObject*>& overloaded_args,
-      bool raise_exception);
+      bool raise_exception,
+      std::vector<py::object>* pinned_overloaded_args = nullptr);
 
   std::string toString() const;
 
@@ -259,13 +262,15 @@ struct TORCH_PYTHON_API PythonArgs {
       bool skip_torch_function,
       const FunctionSignature& signature,
       PyObject** args,
-      std::vector<PyObject*> overloaded_args)
+      std::vector<PyObject*> overloaded_args,
+      std::vector<py::object> pinned_overloaded_args = {})
       : idx(signature.index),
         traceable(traceable),
         skip_torch_function(skip_torch_function),
         signature(signature),
         args(args),
-        overloaded_args(std::move(overloaded_args)) {}
+        overloaded_args(std::move(overloaded_args)),
+        pinned_overloaded_args_(std::move(pinned_overloaded_args)) {}
 
   int idx;
   bool traceable;
@@ -273,8 +278,15 @@ struct TORCH_PYTHON_API PythonArgs {
   // NOLINTNEXTLINE(cppcoreguidelines-avoid-const-or-ref-data-members)
   const FunctionSignature& signature;
   PyObject** args;
-  std::vector<PyObject*> overloaded_args; // NOTE: borrowed references
+  std::vector<PyObject*>
+      overloaded_args; // NOTE: borrowed (int/SymInt list items pinned below)
 
+ private:
+  // Pins __torch_function__ elements discovered inside mutable int/SymInt
+  // PyLists so mutating callbacks cannot free them before dispatch.
+  std::vector<py::object> pinned_overloaded_args_;
+
+ public:
   inline bool has_torch_function();
   inline std::string get_func_name();
   inline at::Tensor tensor(int i);
@@ -552,6 +564,41 @@ inline void throw_intlist_exception(
           error));
 }
 
+namespace detail {
+
+// Fetch element idx of a PyList safely across Python callbacks and
+// free-threaded builds. Returns nullptr if idx is out of bounds (e.g. the list
+// shrank). On GIL builds, exact PyLong items are returned borrowed without
+// populating owned_out, assuming callers execute no Python on exact ints.
+inline PyObject* try_get_list_item(
+    PyObject* list,
+    Py_ssize_t idx,
+    py::object& owned_out) {
+#ifdef Py_GIL_DISABLED
+  PyObject* item = PyList_GetItemRef(list, idx);
+  if (!item) {
+    if (PyErr_ExceptionMatches(PyExc_IndexError)) {
+      PyErr_Clear();
+      return nullptr;
+    }
+    TORCH_CHECK_PYTHON(false);
+  }
+  owned_out = py::reinterpret_steal<py::object>(item);
+  return item;
+#else
+  if (C10_UNLIKELY(idx < 0 || idx >= PyList_GET_SIZE(list))) {
+    return nullptr;
+  }
+  PyObject* item = PyList_GET_ITEM(list, idx);
+  if (C10_UNLIKELY(!PyLong_CheckExact(item))) {
+    owned_out = py::reinterpret_borrow<py::object>(item);
+  }
+  return item;
+#endif
+}
+
+} // namespace detail
+
 inline std::vector<c10::SymInt> PythonArgs::symintlist(int i) {
   if (!args[i]) {
     return c10::fmap(signature.params[i].default_intlist, [](int64_t di) {
@@ -585,8 +632,10 @@ inline std::vector<c10::SymInt> PythonArgs::symintlist(int i) {
   std::vector<c10::SymInt> res;
   res.reserve(size2);
   for (const auto idx : c10::irange(size2)) {
-    PyObject* obj =
-        tuple ? PyTuple_GET_ITEM(arg, idx) : PyList_GET_ITEM(arg, idx);
+    py::object owned_item;
+    PyObject* obj = tuple ? PyTuple_GET_ITEM(arg, idx)
+                          : detail::try_get_list_item(arg, idx, owned_item);
+    TORCH_CHECK(obj != nullptr, "list changed size during argument parsing");
 
     // Elements of torch.Size are tensors during tracing, and we need to
     // record extra information before they are turned into an IntArrayRef
@@ -667,10 +716,13 @@ inline std::vector<int64_t> PythonArgs::intlistWithDefault(
   }
   // NOLINTNEXTLINE(bugprone-branch-clone)
   const auto size2 = tuple ? PyTuple_GET_SIZE(arg) : PyList_GET_SIZE(arg);
-  std::vector<int64_t> res(size2);
+  std::vector<int64_t> res;
+  res.reserve(size2);
   for (const auto idx : c10::irange(size2)) {
-    PyObject* obj =
-        tuple ? PyTuple_GET_ITEM(arg, idx) : PyList_GET_ITEM(arg, idx);
+    py::object owned_item;
+    PyObject* obj = tuple ? PyTuple_GET_ITEM(arg, idx)
+                          : detail::try_get_list_item(arg, idx, owned_item);
+    TORCH_CHECK(obj != nullptr, "list changed size during argument parsing");
     // Elements of torch.Size are tensors during tracing, and we need to
     // record extra information before they are turned into an IntArrayRef
     if (traceable && jit::tracer::isTracing() && THPVariable_Check(obj)) {
@@ -678,7 +730,7 @@ inline std::vector<int64_t> PythonArgs::intlistWithDefault(
       jit::tracer::ArgumentStash::stashIntArrayRefElem(
           signature.params[i].name, size2, idx, var);
       try {
-        res[idx] = var.item<int64_t>();
+        res.push_back(var.item<int64_t>());
         continue;
       } catch (std::exception& e) {
         throw_intlist_exception(this, i, obj, idx, e);
@@ -689,15 +741,15 @@ inline std::vector<int64_t> PythonArgs::intlistWithDefault(
       if (THPUtils_checkLongExact(obj)) {
         // Fast path for plain numbers
         try {
-          res[idx] = THPUtils_unpackLong(obj);
+          res.push_back(THPUtils_unpackLong(obj));
         } catch (std::exception& e) {
           throw_intlist_exception(this, i, obj, idx, e);
         }
       } else if (torch::is_symint(py::handle(obj))) {
-        res[idx] = py::cast<c10::SymInt>(py::handle(obj))
-                       .guard_int(__FILE__, __LINE__);
+        res.push_back(py::cast<c10::SymInt>(py::handle(obj))
+                          .guard_int(__FILE__, __LINE__));
       } else if (torch::is_dynint(py::handle(obj))) {
-        res[idx] = py::handle(obj).cast<int>();
+        res.push_back(py::handle(obj).cast<int>());
       } else if (THPVariable_Check(obj)) {
         auto& var = THPVariable_Unpack(obj);
         if (var.numel() != 1 ||
@@ -705,10 +757,10 @@ inline std::vector<int64_t> PythonArgs::intlistWithDefault(
                 var.dtype().toScalarType(), /*include_bool*/ true)) {
           throw_intlist_exception(this, i, obj, idx);
         }
-        res[idx] = var.item<int64_t>();
+        res.push_back(var.item<int64_t>());
       } else {
         try {
-          res[idx] = THPUtils_unpackIndex(obj);
+          res.push_back(THPUtils_unpackIndex(obj));
         } catch (std::exception& e) {
           throw_intlist_exception(this, i, obj, idx, e);
         }
