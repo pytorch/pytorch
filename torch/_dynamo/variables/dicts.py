@@ -137,12 +137,16 @@ def _guard_nan_key(key: VariableTracker, *, site_orig: str | None = None) -> Non
     # CONSTANT_MATCH accepts distinct NaNs, but dictionary lookups depend
     # on their identity, including NaNs nested inside tuple keys.
     if key.source and _contains_nan(_get_literal_key(key)):
+        guard_nan_identity(key, site_orig=site_orig)
+
+
+def guard_nan_identity(key: VariableTracker, *, site_orig: str | None = None) -> None:
+    if key.source and not is_constant_source(key.source):
         install_guard(
             key.make_guard(GuardBuilder.ID_MATCH),
             recompile_hint=(
                 f"`{site_orig or key.source.name}` requires a recompile: "
-                "the NaN-containing key changed identity. Distinct NaN instances can "
-                "hash differently because CPython uses object identity."
+                "the object's identity changed. CPython hashes NaNs by identity."
             ),
         )
 

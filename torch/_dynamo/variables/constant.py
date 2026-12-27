@@ -375,9 +375,9 @@ class ConstantVariable(VariableTracker):
         value_type = cast(Any, type(self.value))
         # NaN hashes depend on identity even when the enclosing key has no source.
         if (value_type is float or value_type is complex) and self.value != self.value:
-            from .dicts import _guard_nan_key
+            from .dicts import guard_nan_identity
 
-            _guard_nan_key(self)
+            guard_nan_identity(self)
 
         mro = value_type.__mro__
         base = next((c for c in mro if c in _CONSTANT_BASE_TYPES), value_type)

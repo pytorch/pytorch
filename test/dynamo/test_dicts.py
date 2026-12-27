@@ -808,16 +808,33 @@ class DictTests(torch._dynamo.test_case.TestCase):
                 list(actual_mapping.items()), list(expected_mapping.items())
             )
 
-    def test_dict_lookup_with_constructed_nan_tuple(self):
+    @parametrize("key_type", [tuple, frozenset])
+    @parametrize("number", [float, complex])
+    def test_dict_lookup_with_constructed_nan_key(self, key_type, number):
         def fn(x, mapping, n):
-            return x + ((0, (n,)) in mapping)
+            return x + ((0, key_type((n,))) in mapping)
 
-        present, absent = float("nan"), float("nan")
-        mapping = {(0, (present,)): None}
+        present, absent = number("nan"), number("nan")
+        mapping = {(0, key_type((present,))): None}
         x = torch.zeros(1)
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
         for n in (present, absent, present):
             self.assertEqual(compiled(x, mapping, n), fn(x, mapping, n))
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_dict_lookup_with_assumed_constant_nan(self):
+        @torch._dynamo.assume_constant_result
+        def get_nan():
+            return float("nan")
+
+        def fn(x, mapping):
+            return x + ((get_nan(),) in mapping)
+
+        x = torch.zeros(1)
+        mapping = {(float("nan"),): None}
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, mapping), fn(x, mapping))
 
     @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
     @parametrize("with_default", [False, True])
@@ -4608,12 +4625,7 @@ class DictGuardTests(LoggingTestCase):
 
         self.assertEqual(len(failures), 1)
         self.assertIn("___check_obj_id(lookup_key,", failures[0])
-        self.assertIn(
-            "requires a recompile: the NaN-containing key changed identity. "
-            "Distinct NaN instances can hash differently because CPython uses "
-            "object identity.",
-            failures[0],
-        )
+        self.assertIn("CPython hashes NaNs by identity.", failures[0])
 
     @parametrize("operation", ["getitem", "get", "get_default", "pop", "pop_default"])
     def test_missing_key_recompilation_hint(self, operation):
