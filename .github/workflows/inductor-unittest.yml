@@ -41,8 +41,10 @@ jobs:
       build-environment: linux-jammy-cuda13.2-py3.11-gcc11-sm86
       docker-image-name: ci-image:pytorch-linux-jammy-cuda13.2-cudnn9-py3-gcc11-inductor-benchmarks
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       cuda-arch-list: '8.6'
       runner_prefix: "${{ needs.get-label-type.outputs.label-type }}"
+      lf_runners: "${{ needs.get-label-type.outputs.lf-runners }}"
       test-matrix: |
         { include: [
           # No `inductor` config: trunk.yml runs it for CUDA 13.2 on L4, which is
@@ -79,7 +81,9 @@ jobs:
       build-environment: linux-jammy-py3.12-gcc11-halide
       docker-image-name: ci-image:pytorch-linux-jammy-py3.12-halide
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       runner_prefix: "${{ needs.get-label-type.outputs.label-type }}"
+      lf_runners: "${{ needs.get-label-type.outputs.lf-runners }}"
       test-matrix: |
         { include: [
           { config: "inductor-halide", shard: 1, num_shards: 1, runner: "${{ needs.get-label-type.outputs.label-type }}l-x86iavx512-48-384" },
@@ -110,7 +114,9 @@ jobs:
       build-environment: linux-jammy-py3.12-gcc11-triton-cpu
       docker-image-name: ci-image:pytorch-linux-jammy-py3.12-triton-cpu
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       runner_prefix: "${{ needs.get-label-type.outputs.label-type }}"
+      lf_runners: "${{ needs.get-label-type.outputs.lf-runners }}"
       test-matrix: |
         { include: [
           { config: "inductor-triton-cpu", shard: 1, num_shards: 1, runner: "${{ needs.get-label-type.outputs.label-type }}l-x86iamx-32-128" },
@@ -141,7 +147,9 @@ jobs:
       build-environment: linux-jammy-py3.11-gcc11-build
       docker-image-name: ci-image:pytorch-linux-jammy-py3-gcc11-inductor-benchmarks
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       runner_prefix: "${{ needs.get-label-type.outputs.label-type }}"
+      lf_runners: "${{ needs.get-label-type.outputs.lf-runners }}"
       test-matrix: |
         { include: [
           { config: "inductor_amx", shard: 1, num_shards: 7, runner: "${{ needs.get-label-type.outputs.label-type }}l-x86iamx-8-64" },
@@ -186,9 +194,11 @@ jobs:
         python-version: ['3.11', '3.12', '3.13']
     with:
       runner_prefix: "${{ needs.get-label-type.outputs.label-type }}"
+      lf_runners: "${{ needs.get-label-type.outputs.lf-runners }}"
       build-environment: linux-jammy-py${{ matrix.python-version }}-clang21
       docker-image-name: ci-image:pytorch-linux-jammy-py${{ matrix.python-version }}-clang21
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       test-matrix: |
         { include: [
           { config: "inductor_core", shard: 1, num_shards: 2, runner: "${{ needs.get-label-type.outputs.label-type }}l-x86iavx512-8-64" },
@@ -207,7 +217,8 @@ jobs:
         python-version: ['3.11', '3.12', '3.13']
     with:
       build-environment: linux-jammy-py${{ matrix.python-version }}-clang21
-      docker-image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:pytorch-linux-jammy-py${{ matrix.python-version }}-clang21-${{ needs.get-label-type.outputs.ci-docker-hash }}
+      # Same image as inductor-cpu-core-build; see _linux-build.yml
+      docker-image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/${{ needs.get-label-type.outputs.ci-docker-prefix }}ci-image:pytorch-linux-jammy-py${{ matrix.python-version }}-clang21-${{ needs.get-label-type.outputs.ci-docker-hash }}
       test-matrix: ${{ needs.inductor-cpu-core-build.outputs.test-matrix }}
       python-version: "${{ matrix.python-version }}"
       compiler: clang21

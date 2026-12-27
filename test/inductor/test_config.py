@@ -1,6 +1,10 @@
 # Owner(s): ["module: inductor"]
+import contextlib
 import functools
 import math
+import os
+import sys
+import types
 import unittest
 import unittest.mock
 
@@ -10,12 +14,13 @@ from torch._inductor import config
 from torch._inductor.choices import InductorChoices
 from torch._inductor.pattern_matcher import PatternMatcherPass
 from torch._inductor.test_case import run_tests, TestCase
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
 )
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_CPU, HAS_TRITON
-from torch.testing._internal.triton_utils import requires_gpu
+from torch.testing._internal.inductor_utils import HAS_CPU, HAS_TRITON
 
 
 def dummy_fn(x):
@@ -27,7 +32,7 @@ class DummyModule(torch.nn.Module):
         return dummy_fn(x)
 
 
-class TestInductorConfig(TestCase):
+class TestInductorConfigBase(TestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -36,6 +41,10 @@ class TestInductorConfig(TestCase):
     def tearDown(self):
         super().tearDown()
         config.load_config(self._saved_config)
+
+
+class TestInductorConfigGeneric(TestInductorConfigBase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_set(self):
         config.max_fusion_size = 13337
@@ -91,6 +100,75 @@ class TestInductorConfig(TestCase):
                 with self.assertWarns(FutureWarning):
                     self.assertFalse(triton_utils.use_block_ptr_enabled())
 
+    @staticmethod
+    def _patch_compile_iq(env, *, flags=None, fbtriton=True):
+        """Patch `env` into os.environ, fbtriton detection, and a stub triton.magnon
+        package.
+
+        `flags` maps triton.magnon.flags function names to their return values; None
+        makes importing triton.magnon.flags fail.
+        """
+        magnon = types.ModuleType("triton.magnon")
+        magnon.__path__ = []
+        modules = {"triton.magnon": magnon, "triton.magnon.flags": None}
+        if flags is not None:
+            magnon.flags = types.ModuleType("triton.magnon.flags")
+            for name, value in flags.items():
+                setattr(magnon.flags, name, lambda value=value: value)
+            modules["triton.magnon.flags"] = magnon.flags
+        stack = contextlib.ExitStack()
+        stack.enter_context(unittest.mock.patch.dict(os.environ, env))
+        stack.enter_context(unittest.mock.patch.dict(sys.modules, modules))
+        stack.enter_context(
+            unittest.mock.patch(
+                "torch.utils._triton.has_triton_compile_iq", return_value=fbtriton
+            )
+        )
+        return stack
+
+    @parametrize("env_var", ["TRITON_COMPILE_IQ_COLLECT", "TRITON_COMPILE_IQ_APPLY"])
+    def test_static_cuda_launcher_default_off_for_compile_iq(self, env_var):
+        with self._patch_compile_iq({env_var: "1"}):
+            self.assertFalse(config.static_cuda_launcher_default())
+
+    @parametrize("env_var", ["TRITON_COMPILE_IQ_COLLECT", "TRITON_COMPILE_IQ_APPLY"])
+    def test_static_cuda_launcher_default_ignores_compile_iq_without_fbtriton(
+        self, env_var
+    ):
+        with self._patch_compile_iq(
+            {env_var: "1", "TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER": "1"},
+            fbtriton=False,
+        ):
+            self.assertTrue(config.static_cuda_launcher_default())
+
+    @parametrize("env_var", ["TRITON_COMPILE_IQ_COLLECT", "TRITON_COMPILE_IQ_APPLY"])
+    def test_compile_iq_overrides_static_cuda_launcher_env(self, env_var):
+        with (
+            self._patch_compile_iq(
+                {env_var: "1", "TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER": "1"}
+            ),
+            self.assertLogs("torch._inductor.config", level="WARNING") as logs,
+        ):
+            self.assertFalse(config.static_cuda_launcher_default())
+        self.assertIn("TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER=1", logs.output[0])
+
+    def test_static_cuda_launcher_default_follows_magnon_flag_parsing(self):
+        with self._patch_compile_iq(
+            {
+                "TRITON_COMPILE_IQ_COLLECT": "0",
+                "TRITON_COMPILE_IQ_APPLY": "false",
+                "TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER": "1",
+            },
+            flags={"collect_enabled": False, "apply_enabled": False},
+        ):
+            self.assertTrue(config.static_cuda_launcher_default())
+
+    def test_static_cuda_launcher_default_tolerates_partial_magnon_flags(self):
+        with self._patch_compile_iq(
+            {"TRITON_COMPILE_IQ_APPLY": "1"}, flags={"collect_enabled": False}
+        ):
+            self.assertFalse(config.static_cuda_launcher_default())
+
     def test_hasattr(self):
         self.assertTrue(hasattr(config, "max_fusion_size"))
         self.assertFalse(hasattr(config, "missing_name"))
@@ -121,6 +199,20 @@ class TestInductorConfig(TestCase):
             with config.patch("cpp.threads", 8999):
                 self.assertEqual(config.cpp.threads, 8999)
             self.assertEqual(config.cpp.threads, 9000)
+
+    @parametrize("subconfig", ("cuda", "xpu"))
+    def test_cutlass_options_aliases(self, subconfig):
+        name = f"{subconfig}.cutlass_max_profiling_configs"
+        with config.patch({name: 2}):
+            self.assertEqual(config.cutlass.cutlass_max_profiling_configs, 2)
+        with config.patch({"cutlass.cutlass_max_profiling_configs": 3}):
+            alias_config = getattr(config, subconfig)
+            self.assertEqual(alias_config.cutlass_max_profiling_configs, 3)
+
+        opts = {name: 2}
+        compiler_config = torch.compile(dummy_fn, options=opts).get_compiler_config()
+        self.assertEqual(compiler_config["cutlass.cutlass_max_profiling_configs"], 2)
+        self.assertNotIn(name, compiler_config)
 
     @unittest.skipIf(not HAS_CPU, "requires C++ compiler")
     def test_compile_api(self):
@@ -417,7 +509,7 @@ class TestInductorConfig(TestCase):
                 torch.ops.quantized.embedding_bag_byte_unpack.default, decomp_table
             )
 
-    @unittest.skipIf(not HAS_TRITON, "requires triton")
+    @unittest.skipIf(not HAS_CPU, "requires C++ compiler")
     def test_options_do_something(self):
         """
         Verify that we can populate and load functions from the cache.
@@ -477,41 +569,6 @@ class TestInductorConfig(TestCase):
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 0)
         self.assertEqual(counters["inductor"]["fxgraph_lookup_write_file"], 0)
 
-    @requires_gpu
-    @torch._inductor.config.patch(fx_graph_cache=False)
-    def test_config_read_in_backwards(self):
-        @torch.compile
-        def f(x, y):
-            z = x @ y
-            return z.sin().sum()
-
-        called = False
-
-        def my_pass(graph):
-            nonlocal called
-            called = True
-
-        x, y = (
-            torch.randn(3, 3, device=GPU_TYPE, requires_grad=True),
-            torch.randn(3, 3, device=GPU_TYPE),
-        )
-        z = f(x, y)
-        z.backward()
-        self.assertFalse(called)
-        torch._dynamo.reset()
-        z = f(x, y)
-        with torch._inductor.config.patch(post_grad_custom_pre_pass=my_pass):
-            z.backward()
-
-        self.assertTrue(called)
-
-        called = False
-        torch._dynamo.reset()
-        z = f(x, y)
-        with torch._inductor.config.patch(post_grad_custom_pre_pass=my_pass):
-            torch.autograd.grad(z, x)
-        self.assertTrue(called)
-
     @torch._inductor.config.patch(fx_graph_cache=False)
     def test_config_read_in_grad_fn(self):
         @torch.compile
@@ -540,8 +597,51 @@ class TestInductorConfig(TestCase):
         self.assertFalse(called)
 
 
-instantiate_parametrized_tests(TestInductorConfig)
+instantiate_parametrized_tests(TestInductorConfigGeneric)
 
+
+class TestInductorConfigDevice(TestInductorConfigBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @unittest.skipIf(not HAS_TRITON, "requires triton")
+    @torch._inductor.config.patch(fx_graph_cache=False)
+    def test_config_read_in_backwards(self, device):
+        @torch.compile
+        def f(x, y):
+            z = x @ y
+            return z.sin().sum()
+
+        called = False
+
+        def my_pass(graph):
+            nonlocal called
+            called = True
+
+        x, y = (
+            torch.randn(3, 3, device=device, requires_grad=True),
+            torch.randn(3, 3, device=device),
+        )
+        z = f(x, y)
+        z.backward()
+        self.assertFalse(called)
+        torch._dynamo.reset()
+        z = f(x, y)
+        with torch._inductor.config.patch(post_grad_custom_pre_pass=my_pass):
+            z.backward()
+
+        self.assertTrue(called)
+
+        called = False
+        torch._dynamo.reset()
+        z = f(x, y)
+        with torch._inductor.config.patch(post_grad_custom_pre_pass=my_pass):
+            torch.autograd.grad(z, x)
+        self.assertTrue(called)
+
+
+instantiate_device_type_tests(
+    TestInductorConfigDevice, globals(), allow_xpu=True, except_for="cpu"
+)
 
 if __name__ == "__main__":
     run_tests()
