@@ -788,20 +788,26 @@ getCurrentCUDAStream(), &cond_node, nullptr, 1, cudaStreamSetCaptureDependencies
     bool committed = false;
     ~RollbackGuard() {
       if (!committed) {
-        if (rerouted) {
-          c10::cuda::CUDACachingAllocator::endAllocateToPool(
-              self->capture_dev_, self->mempool_id_);
-          at::getHostAllocator(at::kCUDA)->end_allocate_to_pool(
-              self->mempool_id_);
-        }
-        self->conditional_node_handles_.pop();
-        self->conditional_graph_capture_ids_.pop();
-        self->conditional_node_raw_streams_.pop();
-        if (rerouted) {
-          self->route_pool_to_innermost_capture();
-        }
-        if (child_capture_started) {
-          self->abandoned_parent_capture_ = true;
+        try {
+          if (rerouted) {
+            c10::cuda::CUDACachingAllocator::endAllocateToPool(
+                self->capture_dev_, self->mempool_id_);
+            at::getHostAllocator(at::kCUDA)->end_allocate_to_pool(
+                self->mempool_id_);
+          }
+          self->conditional_node_handles_.pop();
+          self->conditional_graph_capture_ids_.pop();
+          self->conditional_node_raw_streams_.pop();
+          if (rerouted) {
+            self->route_pool_to_innermost_capture();
+          }
+          if (child_capture_started) {
+            self->abandoned_parent_capture_ = true;
+          }
+        } catch (const std::exception& e) {
+          TORCH_WARN("RollbackGuard ignoring cleanup error: ", e.what());
+        } catch (...) {
+          TORCH_WARN("RollbackGuard ignoring unknown cleanup error");
         }
       }
     }
@@ -809,8 +815,8 @@ getCurrentCUDAStream(), &cond_node, nullptr, 1, cudaStreamSetCaptureDependencies
 
   c10::cuda::CUDACachingAllocator::endAllocateToPool(capture_dev_, mempool_id_);
   at::getHostAllocator(at::kCUDA)->end_allocate_to_pool(mempool_id_);
-  route_pool_to_innermost_capture();
   rollback.rerouted = true;
+  route_pool_to_innermost_capture();
 
   AT_CUDA_CHECK(cudaStreamBeginCaptureToGraph(
       child_stream,
