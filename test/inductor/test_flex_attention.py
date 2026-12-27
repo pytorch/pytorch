@@ -1052,7 +1052,7 @@ class TestFlexAttentionTDMEndToEnd(InductorTestCase):
     def test_tdm_flex_ignores_generic_tma_probe(
         self, device, backend, operands, rejected_by
     ):
-        """A true can_use_tma must not route ROCm through NVIDIA's rules.
+        """A true flex_tma_compatible must not route ROCm through NVIDIA's rules.
 
         has_triton_tma_device() excludes HIP only in its CUDA arm, so it can
         read true on a ROCm host. USE_TMA=True is required to reach the bypass:
@@ -1080,13 +1080,13 @@ class TestFlexAttentionTDMEndToEnd(InductorTestCase):
         with contextlib.ExitStack() as stack:
             stack.enter_context(
                 mock.patch(
-                    "torch._inductor.kernel.flex.flex_attention.can_use_tma",
+                    "torch._inductor.kernel.flex.flex_attention.flex_tma_compatible",
                     return_value=True,
                 )
             )
             stack.enter_context(
                 mock.patch(
-                    "torch._inductor.kernel.flex.flex_decoding.can_use_tma",
+                    "torch._inductor.kernel.flex.flex_decoding.flex_tma_compatible",
                     return_value=True,
                 )
             )
@@ -9019,12 +9019,14 @@ class GraphModule(torch.nn.Module):
     @skip_on_xpu
     @skipIfRocm
     @skipCUDAIf(not has_triton_tma_device(), "Requires TMA enabled CUDA device")
-    @common_utils.parametrize("layout", ["row_stride", "transposed", "offset"])
+    @common_utils.parametrize(
+        "layout", ["aligned", "row_stride", "transposed", "offset"]
+    )
     def test_tma_with_customer_kernel_options_misaligned_grad_out(self, device, layout):
         """The backward kernels TMA-load grad_out, which the loss decides: a padded
         cat gives it a 130-byte row stride or a 2-byte offset, and a matmul of the
         transposed output puts its unit stride on the sequence dim. None of these
-        can be read through a descriptor."""
+        can be read through a descriptor; an aligned cat, the control, can."""
         B, H, S, D = 2, 4, 256, 64
         q, k, v = (
             torch.randn(
@@ -9039,7 +9041,9 @@ class GraphModule(torch.nn.Module):
 
         def fn(q, k, v):
             out = flex_attention(q, k, v, kernel_options={"USE_TMA": True})
-            if layout == "row_stride":
+            if layout == "aligned":
+                out = torch.cat([ones(8), out, ones(8)], -1)
+            elif layout == "row_stride":
                 out = torch.cat([out, ones(1)], -1)
             elif layout == "offset":
                 out = torch.cat([ones(1), out, ones(7)], -1)
@@ -9054,7 +9058,14 @@ class GraphModule(torch.nn.Module):
         )
         for a, e in zip(actual, expected):
             torch.testing.assert_close(a, e, atol=2e-2, rtol=2e-2)
-        self.assertNotRegex("\n".join(code), _descriptor_load_pattern("do"))
+        code = "\n".join(code)
+        if layout == "aligned":
+            self.assertRegex(code, _descriptor_load_pattern("do"))
+        else:
+            self.assertRegex(
+                code, r"\bload_checked_2d(?:_\w+)?\(\s*(?:DO2|do_ptrs)\s*,"
+            )
+            self.assertNotRegex(code, _descriptor_load_pattern("do"))
 
     @supported_platform
     @skip_on_cpu
