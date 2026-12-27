@@ -66,15 +66,12 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils.checkpoint import CheckpointPolicy
 
 from . import config
-from ._activation_checkpointing.graph_info_provider import GraphInfoProvider
 from ._activation_checkpointing.knapsack import (
     dp_knapsack,
     dp_knapsack_sliding_hirschberg,
     greedy_knapsack,
     ilp_knapsack,
 )
-from ._activation_checkpointing.knapsack_evaluator import KnapsackEvaluator
-from ._activation_checkpointing.min_cut import minimum_cut
 from ._aot_autograd.descriptors import (
     AOTInput,
     AOTOutput,
@@ -556,29 +553,22 @@ def _extract_graph_with_inputs_outputs(
         env[node] = new_node
 
     for node in joint_graph.nodes:
-        if not ignore_must_be_in_fw_bw:
-            if (
-                _must_be_in_backward(node)
-                and subgraph != "backward"
-                and node not in inputs
-            ):
-                env[node] = InvalidNode  # type: ignore[assignment]
-                continue
-
-            if (
-                _must_be_in_forward(node)
-                and subgraph != "forward"
-                and node not in inputs
-            ):
-                env[node] = InvalidNode  # type: ignore[assignment]
-                continue
-
         if node in env:
             # Node must be one of our inputs. (Any member of env which wasn't an
             # input to start must have been created by this loop and won't be in
             # joint_graph.nodes).
             continue
-        elif node.op == "placeholder":
+
+        if not ignore_must_be_in_fw_bw:
+            if _must_be_in_backward(node) and subgraph != "backward":
+                env[node] = InvalidNode  # type: ignore[assignment]
+                continue
+
+            if _must_be_in_forward(node) and subgraph != "forward":
+                env[node] = InvalidNode  # type: ignore[assignment]
+                continue
+
+        if node.op == "placeholder":
             env[node] = InvalidNode  # type: ignore[assignment]
         elif node.op == "call_function":
             if (
@@ -612,13 +602,7 @@ def _extract_graph_with_inputs_outputs(
                     env[node] = InvalidNode  # type: ignore[assignment]
                 continue
 
-            all_args = pytree.arg_tree_leaves(*node.args, **node.kwargs)
-            all_args = [
-                isinstance(env[x], InvalidNodeBase)
-                for x in all_args
-                if isinstance(x, fx.Node)
-            ]
-            if any(all_args):
+            if any(isinstance(env[x], InvalidNodeBase) for x in node.all_input_nodes):
                 if node.target is control_deps_hop:
                     # During backward extraction, eliminate forward sync
                     # control_deps entirely -- their subgraphs reference
@@ -831,16 +815,12 @@ def _remove_by_name(saved_values: list[fx.Node], name: str) -> None:
 def _find_saved_tensors_vc_fw_insert_idx(
     fw_outputs: Sequence[fx.Node],
     num_fwd_outputs: int,
-    *,
-    start_idx: int | None = None,
 ) -> int:
-    # Scan backward from the tail (or start_idx when symints are already accounted for)
-    # to the end of SAVED_TENSORS_VC, never crossing num_fwd_outputs.
-    idx = (
-        len(fw_outputs)
-        if start_idx is None
-        else min(len(fw_outputs), max(num_fwd_outputs, start_idx))
-    )
+    # Forward outputs place saved activations as:
+    #   [...fwd_outputs, saved_tensors_vc, saved_tensors_no_vc, saved_opaque, saved_symints]
+    # (matching ViewAndMutationMeta.tensors_saved_for_backwards_with_vc_check_slice).
+    # Scan backward from the tail to the end of saved_tensors_vc, never crossing num_fwd_outputs.
+    idx = len(fw_outputs)
     while idx > num_fwd_outputs:
         node = fw_outputs[idx - 1]
         if (
@@ -860,8 +840,10 @@ def _find_saved_tensors_vc_fw_insert_idx(
 def _find_saved_tensors_vc_bw_insert_before(
     bw_placeholders: Sequence[fx.Node],
 ) -> fx.Node | None:
-    # Return the first placeholder after SAVED_TENSORS_VC so extra saved tensors
-    # stay before no_vc, opaque, tangents, seed/offset, and BackwardState inputs.
+    # Backward inputs place saved activations as:
+    #   [saved_symints, saved_tensors_vc, saved_tensors_no_vc, saved_opaque, tangents, ...]
+    # Return the first placeholder after saved_tensors_vc so extra saved tensors stay
+    # before no_vc, opaque, trailing symints, tangents, seed/offset, BackwardState, and RNG inputs.
     seen_non_sym = False
     for node in bw_placeholders:
         if not seen_non_sym and is_sym_node(node):
@@ -880,12 +862,48 @@ def _find_saved_tensors_vc_bw_insert_before(
     return None
 
 
+def _splice_saved_vc_output_meta(
+    output_node: fx.Node,
+    prev_len: int,
+    insert_idx: int,
+    num_added: int,
+) -> None:
+    # Keep output desc / output_stack_traces in sync when inserting extra saved
+    # tensors into saved_tensors_vc; popping desc would disable Inductor's
+    # _has_saved_lowp_output_use precision emulation on other saved activations.
+    if num_added <= 0:
+        return
+    old_desc = output_node.meta.get("desc")
+    if isinstance(old_desc, list) and len(old_desc) == prev_len:
+        next_idx = sum(
+            isinstance(
+                d, (SavedForBackwardsAOTOutput, SavedForBackwardsNoVcCheckAOTOutput)
+            )
+            for d in old_desc
+        )
+        new_descs = [SavedForBackwardsAOTOutput(next_idx + i) for i in range(num_added)]
+        output_node.meta["desc"] = (
+            old_desc[:insert_idx] + new_descs + old_desc[insert_idx:]
+        )
+    else:
+        output_node.meta.pop("desc", None)
+
+    old_traces = output_node.meta.get("output_stack_traces")
+    if isinstance(old_traces, list) and len(old_traces) == prev_len:
+        output_node.meta["output_stack_traces"] = (
+            old_traces[:insert_idx] + [None] * num_added + old_traces[insert_idx:]
+        )
+    else:
+        output_node.meta.pop("output_stack_traces", None)
+
+
 def calculate_quantization_scaling(
     graph: torch.fx.Graph,
     node: torch.fx.Node,
     max: float = 57344.0,
     min: float = 1e-12,
     position: int = 0,
+    *,
     insert_after: torch.fx.Node | None = None,
 ) -> torch.fx.Node:
     with graph.inserting_after(insert_after or node):
@@ -1108,7 +1126,7 @@ def quantize_activation_fw(graph: torch.fx.Graph, num_fwd_outputs: int = 0) -> N
     quant_type = get_quant_type()
     clamp_min, clamp_max = calculate_range(quant_type)
     position_to_quant = dict()
-    placeholders = [n for n in graph.nodes if n.op == "placeholder"]
+    placeholders = list(graph.find_nodes(op="placeholder"))
     last_placeholder = placeholders[-1] if placeholders else None
     tensor_scale_nodes: list[fx.Node] = []
     for position, node in enumerate(fwd_outputs):
@@ -1167,11 +1185,11 @@ def quantize_activation_fw(graph: torch.fx.Graph, num_fwd_outputs: int = 0) -> N
     ]
     idx = _find_saved_tensors_vc_fw_insert_idx(output_updated_args, num_fwd_outputs)
     if tensor_scale_nodes:
+        prev_len = len(output_updated_args)
         output_updated_args = (
             output_updated_args[:idx] + tensor_scale_nodes + output_updated_args[idx:]
         )
-        output.meta.pop("desc", None)
-        output.meta.pop("output_stack_traces", None)
+        _splice_saved_vc_output_meta(output, prev_len, idx, len(tensor_scale_nodes))
 
     output.update_arg(0, tuple(output_updated_args))
     counters["inductor"]["activation_quantization_fwd_aten_pass"] += 1
@@ -1892,7 +1910,6 @@ def default_partition(
                 joint_module,
                 fw_module,
                 bw_module,
-                len(saved_sym_nodes),
                 num_fwd_outputs=num_fwd_outputs,
             )
         bw_module = reordering_to_mimic_autograd_engine(bw_module)
@@ -2189,8 +2206,8 @@ def functionalize_rng_ops(
     joint_module: fx.GraphModule,
     fw_module: fx.GraphModule,
     bw_module: fx.GraphModule,
-    num_sym_nodes: int,
-    num_fwd_outputs: int = 0,
+    *,
+    num_fwd_outputs: int,
 ) -> tuple[fx.GraphModule, fx.GraphModule]:
     # During user-driven activation checkpointing, we have to ensure that a rng
     # op in fwd yields the same output as the recomputed rng op in the bwd.  To
@@ -2202,11 +2219,13 @@ def functionalize_rng_ops(
     # Step 2 - Modify the fwd pass such that
     #   1) Replace rand with run_and_save_rng_state wrapper
     #   2) Replace the users of the original op with the output[1] of this op.
-    #   3) Collect all the rng_state - output[0] of each op, and make them
-    #   output nodes. Special care needs to be taken here because fwd outputs
-    #   has symints at the very end.
+    #   3) Collect all the rng_state - output[0] of each op, and append them to
+    #   the version-counter-checked saved tensors segment (before no_vc, opaque,
+    #   and symint outputs, and never before num_fwd_outputs).
     # Step 3 - Modify the bwd pass such that
-    #   1) Add the input nodes just before the tangents for the stashed rng states
+    #   1) Add the input nodes for the stashed rng states at the end of the
+    #   version-counter-checked saved tensors segment (before no_vc, opaque,
+    #   tangents, seed/offset, and BackwardState placeholders)
     #   2) Replace rand with run_with_save_rng_state wrappers
     #   3) Use the stashed states as inputs to these ops
 
@@ -2278,7 +2297,8 @@ def functionalize_rng_ops(
     bw_insert_before_node = _find_saved_tensors_vc_bw_insert_before(bw_placeholders)
     if bw_insert_before_node is None:
         raise RuntimeError(
-            "Couldn't find post-SAVED_TENSORS_VC placeholder in backward graph inputs. "
+            "Couldn't find a post-saved-tensors placeholder (e.g. no_vc, opaque, "
+            "or tangent) in backward graph inputs. "
             "This is unexpected, please file a bug if you see this"
         )
 
@@ -2390,23 +2410,21 @@ def functionalize_rng_ops(
                 bw_node.replace_all_uses_with(rng_output)
                 bw_graph.erase_node(bw_node)
 
-    # Add the rng states at the end of SAVED_TENSORS_VC (before no_vc, opaque,
-    # and symints, and never before num_fwd_outputs).
+    # Add the rng states at the end of the version-counter-checked saved tensors
+    # segment (before no_vc, opaque, and symints, and never before num_fwd_outputs).
     if fw_rng_state_outputs:
         fw_output_node = next(iter(fw_module.graph.find_nodes(op="output")))
         fw_outputs = fw_output_node.args[0]
-        insert_idx = _find_saved_tensors_vc_fw_insert_idx(
-            fw_outputs,
-            num_fwd_outputs,
-            start_idx=len(fw_outputs) - num_sym_nodes,
-        )
+        insert_idx = _find_saved_tensors_vc_fw_insert_idx(fw_outputs, num_fwd_outputs)
         outputs = (
             fw_outputs[:insert_idx]
             + tuple(fw_rng_state_outputs)
             + fw_outputs[insert_idx:]
         )
-        fw_module.graph.output(outputs)
-        fw_module.graph.erase_node(fw_output_node)
+        _splice_saved_vc_output_meta(
+            fw_output_node, len(fw_outputs), insert_idx, len(fw_rng_state_outputs)
+        )
+        fw_output_node.update_arg(0, outputs)
     fw_module.recompile()
     bw_module.recompile()
     return fw_module, bw_module
@@ -2832,6 +2850,8 @@ def solve_min_cut(
 
     try:
         import networkx as nx
+
+        from ._activation_checkpointing.min_cut import minimum_cut
     except ImportError as e:
         raise RuntimeError(
             "Need networkx installed to perform smart recomputation heuristics"
@@ -3693,6 +3713,9 @@ def _optimize_runtime_with_given_memory(
             "It does not guarantee performance improvements. "
             "Additionally, it is not guaranteed to be stable."
         )
+        from ._activation_checkpointing.graph_info_provider import GraphInfoProvider
+        from ._activation_checkpointing.knapsack_evaluator import KnapsackEvaluator
+
         graph_info_provider = GraphInfoProvider.inialize_from_graph(
             joint_graph=joint_graph,
             all_recomputable_banned_nodes=all_recomputable_banned_nodes,
@@ -4665,7 +4688,6 @@ def min_cut_rematerialization_partition(
                 joint_module,
                 fw_module,
                 bw_module,
-                len(saved_sym_nodes),
                 num_fwd_outputs=num_fwd_outputs,
             )
     bw_module = reordering_to_mimic_autograd_engine(bw_module)
