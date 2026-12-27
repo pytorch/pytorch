@@ -2,6 +2,7 @@
 import contextlib
 import inspect
 import operator
+import re
 import sys
 import unittest
 from collections import defaultdict
@@ -2468,6 +2469,21 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
         self._check_cuda_use_mem_pool(backend="eager")
 
     @unittest.skipIf(not torch.cuda.is_available(), "requires cuda")
+    def test_cuda_use_mem_pool_decorator(self):
+        torch.cuda.empty_cache()
+        pool = torch.cuda.MemPool()
+
+        @torch.cuda.use_mem_pool(pool)
+        def alloc():
+            return torch.ones(16, device="cuda") + 1
+
+        res = torch.compile(lambda: alloc(), backend="eager", fullgraph=True)()
+        torch.cuda.synchronize()
+        self.assertEqual(res, torch.full((16,), 2.0, device="cuda"))
+        self.assertGreater(len(torch.cuda.memory.memory_snapshot(pool.id)), 0)
+        self.assertEqual(pool.use_count(), 1)
+
+    @unittest.skipIf(not torch.cuda.is_available(), "requires cuda")
     def test_cuda_mem_pool_id(self):
         def fn(pool):
             return pool.id
@@ -4865,7 +4881,12 @@ class GraphModule(torch.nn.Module):
         y = ctx.__enter__()
         self.assertEqual(y, x.cos() + 1)
 
-        with self.assertRaisesRegex(AttributeError, "args"):
+        # CPython gh-163064 changed the error for re-entering from AttributeError
+        # to RuntimeError, so take the expected error from eager.
+        with self.assertRaises((AttributeError, RuntimeError)) as eager:
+            fn(x, ctx)
+        err = eager.exception
+        with self.assertRaisesRegex(type(err), re.escape(str(err))):
             torch.compile(backend="eager", fullgraph=False)(fn)(x, ctx)
 
     def test_disable_ctx_manager(self):

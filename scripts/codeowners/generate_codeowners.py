@@ -5,7 +5,7 @@
 #   "pyyaml==6.0.2",
 # ]
 # ///
-"""Generate CODEOWNERS from OWNERSHIP.yaml.
+"""Generate CODEOWNERS and the label_parents rules of .github/label_to_label.yml from OWNERSHIP.yaml.
 
 usage: generate_codeowners.py [--check | --lintrunner]
 """
@@ -18,12 +18,26 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
+from check_taxonomy import CODEOWNERS_PATH
 
 
 SECTION_MARKER = "# Grouped review-surface definitions:"
 LINTER_CODE = "CODEOWNERS_GENERATED"
-TOP_LEVEL_KEYS = {"planned_labels", "sections", "section_notes", "ownership"}
-GROUP_KEYS = {"name", "labels", "owners", "section", "paths"}
+TOP_LEVEL_KEYS = {
+    "planned_labels",
+    "label_parents",
+    "sections",
+    "section_notes",
+    "ownership",
+}
+GROUP_KEYS = {"name", "labels", "owners", "section", "paths", "review_request"}
+# How Auto PR Triage requests reviews for a group's paths: everyone on the matching
+# path's handles (the default, as GitHub's CODEOWNERS did).
+REVIEW_REQUESTS = ("path_handles",)
+GITHUB_LABELS = "tools/linter/adapters/pytorch_labels.json"
+LABEL_RULES = ".github/label_to_label.yml"
+LABEL_RULES_BEGIN = "# BEGIN label_parents rules, generated from OWNERSHIP.yaml by scripts/codeowners/generate_codeowners.py"
+LABEL_RULES_END = "# END label_parents rules"
 
 
 @dataclass(frozen=True)
@@ -44,11 +58,15 @@ class LabelGroup:
     # CODEOWNERS section the group's rules are written under (kept for owners.py).
     section: str
     paths: tuple[PathRule, ...]
+    # One of REVIEW_REQUESTS.
+    review_request: str = "path_handles"
 
 
 @dataclass(frozen=True)
 class OwnershipFile:
     planned_labels: tuple[str, ...]
+    # Child label -> parent label; the label bot adds the parent to issues.
+    label_parents: dict[str, str]
     sections: tuple[str, ...]
     section_notes: dict[str, tuple[str, ...]]
     groups: tuple[LabelGroup, ...]
@@ -58,6 +76,17 @@ def string_list(value, *, where: str) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
         raise ValueError(f"{where} must be a list of non-empty strings, got {value!r}")
     return tuple(value)
+
+
+def check_handles(handles: tuple[str, ...], *, where: str) -> None:
+    # Auto PR Triage requests owners with the workflow token, which can't request
+    # a team or map an email to a login, so every handle must be a user login.
+    emails = [h for h in handles if "@" in h]
+    if emails:
+        raise ValueError(f"{where}: list GitHub logins instead of emails {emails}")
+    teams = [h for h in handles if "/" in h]
+    if teams:
+        raise ValueError(f"{where}: list people instead of teams {teams}")
 
 
 def mapping(value, *, where: str) -> dict:
@@ -74,6 +103,7 @@ def parse_path_rule(entry, *, where: str) -> PathRule:
         notify = string_list(handles, where=f"{where} {path}")
         if not notify:
             raise ValueError(f"{where} {path}: write a quiet path as a bare string")
+        check_handles(notify, where=f"{where} {path}")
     else:
         raise ValueError(
             f"{where}: expected '/path' or '/path: [handles]', got {entry!r}"
@@ -97,19 +127,53 @@ def parse_group(entry, *, sections: tuple[str, ...]) -> LabelGroup:
         raise ValueError(f"{where}: missing keys {sorted(missing)}")
     labels = string_list(entry.get("labels", []), where=f"{where} labels")
     owners = string_list(entry["owners"], where=f"{where} owners")
+    check_handles(owners, where=f"{where} owners")
     if owners and not labels:
         raise ValueError(f"{where}: a group without labels can't have owners")
     if entry["section"] not in sections:
         raise ValueError(f"{where}: section {entry['section']!r} is not in `sections`")
     if not isinstance(entry["paths"], list) or not entry["paths"]:
         raise ValueError(f"{where}: paths must be a non-empty list")
+    paths = tuple(parse_path_rule(rule, where=where) for rule in entry["paths"])
+    review_request = entry.get("review_request", "path_handles")
+    if review_request not in REVIEW_REQUESTS:
+        raise ValueError(f"{where}: review_request must be one of {REVIEW_REQUESTS}")
     return LabelGroup(
         name=name,
         labels=labels,
         owners=owners,
         section=entry["section"],
-        paths=tuple(parse_path_rule(rule, where=where) for rule in entry["paths"]),
+        paths=paths,
+        review_request=review_request,
     )
+
+
+def parse_label_parents(
+    value, *, github_labels: set[str], planned_labels: tuple[str, ...]
+) -> dict[str, str]:
+    parents = mapping(value, where="label_parents")
+    for child, parent in parents.items():
+        if not all(isinstance(label, str) and label for label in (child, parent)):
+            raise ValueError(
+                f"label_parents: expected 'label: parent', got {child!r}: {parent!r}"
+            )
+        if child not in github_labels and child not in planned_labels:
+            raise ValueError(
+                f"label_parents: {child!r} is not in {GITHUB_LABELS}; add labels not "
+                "yet on GitHub to planned_labels"
+            )
+        # The bot adding a missing label would create it on GitHub.
+        if parent not in github_labels:
+            raise ValueError(
+                f"label_parents: parent {parent!r} is not in {GITHUB_LABELS}"
+            )
+        seen, ancestor = {child}, parent
+        while ancestor in parents:
+            if ancestor in seen:
+                raise ValueError(f"label_parents: cycle through {ancestor!r}")
+            seen.add(ancestor)
+            ancestor = parents[ancestor]
+    return parents
 
 
 def check_consistency(ownership: OwnershipFile) -> None:
@@ -129,10 +193,19 @@ def check_consistency(ownership: OwnershipFile) -> None:
             label_sets[key] = group.name
 
 
-def load_ownership(path: Path) -> OwnershipFile:
+def load_ownership(path: Path, github_labels: set[str]) -> OwnershipFile:
     """Load and validate OWNERSHIP.yaml; every problem is a ValueError."""
+    return parse_ownership(path.read_text(), github_labels=github_labels)
+
+
+def parse_ownership(text: str, *, github_labels: set[str]) -> OwnershipFile:
+    """Parse and validate OWNERSHIP.yaml's text; every problem is a ValueError.
+
+    github_labels are the labels that exist on GitHub; label_parents may only
+    name those, or planned labels as children.
+    """
     try:
-        document = yaml.safe_load(path.read_text())
+        document = yaml.safe_load(text)
     except yaml.YAMLError as error:
         raise ValueError(f"not valid YAML: {error}") from error
     document = mapping(document, where="OWNERSHIP.yaml")
@@ -154,8 +227,14 @@ def load_ownership(path: Path) -> OwnershipFile:
         )
     if not isinstance(document["ownership"], list):
         raise ValueError("ownership must be a list")
+    planned_labels = string_list(document["planned_labels"], where="planned_labels")
     ownership = OwnershipFile(
-        planned_labels=string_list(document["planned_labels"], where="planned_labels"),
+        planned_labels=planned_labels,
+        label_parents=parse_label_parents(
+            document["label_parents"],
+            github_labels=github_labels,
+            planned_labels=planned_labels,
+        ),
         sections=sections,
         section_notes=section_notes,
         groups=tuple(
@@ -167,8 +246,8 @@ def load_ownership(path: Path) -> OwnershipFile:
 
 
 def handle(name: str) -> str:
-    """Handles are stored without "@" (as in merge_rules.yaml); emails keep theirs."""
-    return name if "@" in name else f"@{name}"
+    """Handles are stored without "@" (as in merge_rules.yaml)."""
+    return f"@{name}"
 
 
 def render_rule(rule: PathRule) -> str:
@@ -192,12 +271,13 @@ def render_header(ownership: OwnershipFile) -> list[str]:
         "# the script (or `spin fixlint`) instead of editing this file.",
         "",
         "# IMPORTANT:",
-        "# This file is ONLY used to subscribe for notifications for PRs",
-        "# related to a specific file path. Approvals from people in this",
-        "# file are not required for merges.",
+        "# GitHub doesn't read this file; it lives outside the paths GitHub reads",
+        "# CODEOWNERS from. Auto PR Triage (scripts/auto_pr_triage) requests reviews",
+        "# from these owners, reading the same rules from OWNERSHIP.yaml. Approvals",
+        "# from people in this file are not required for merges.",
         "",
         "# CODEOWNERS semantics:",
-        "# - GitHub uses the last matching pattern for each path.",
+        "# - The last matching pattern for each path wins, as in GitHub's CODEOWNERS.",
         "# - Active rules name who gets review requests. A commented rule adds no",
         "#   notification of its own; the path follows the last matching active rule,",
         "#   if there is one. Commenting a rule says nothing about ownership.",
@@ -215,8 +295,8 @@ def render_header(ownership: OwnershipFile) -> list[str]:
         '#   as a set) appears on exactly one "# label:" line. When a list extends a',
         "#   sibling's, the shared labels come first and the distinguishing label last.",
         "# - A label line leaves out an oncall label when one of its module labels",
-        "#   implies it; .github/label_to_label.yml records which modules imply which",
-        "#   oncall.",
+        "#   implies it; label_parents in OWNERSHIP.yaml records which labels imply",
+        "#   which.",
         *planned,
         "#",
         "# For module labels => owners mapping, please see https://github.com/pytorch/pytorch/issues/24422.",
@@ -304,22 +384,57 @@ def check_unlabeled_order(groups: list[LabelGroup]) -> None:
                     )
 
 
-def render_codeowners(ownership: OwnershipFile) -> str:
-    lines = render_header(ownership)
+def ordered_groups(ownership: OwnershipFile) -> list[tuple[str, list[LabelGroup]]]:
+    """Return each section with its groups in CODEOWNERS order.
+
+    This is the order the last matching rule is taken from, so CODEOWNERS and Auto
+    PR Triage (scripts/auto_pr_triage/trusted_config.py) both read rules this way.
+    Within a section, groups without labels come first, then label blocks.
+    """
+    sections = []
     for section in ownership.sections:
-        lines.append(f"# [{section}]")
-        lines.extend(ownership.section_notes.get(section, ()))
         groups = [group for group in ownership.groups if group.section == section]
         check_unlabeled_order(groups)
+        unlabeled = [group for group in groups if not group.labels]
+        labeled = order_blocks([group for group in groups if group.labels])
+        sections.append((section, unlabeled + labeled))
+    return sections
+
+
+def render_codeowners(ownership: OwnershipFile) -> str:
+    lines = render_header(ownership)
+    for section, groups in ordered_groups(ownership):
+        lines.append(f"# [{section}]")
+        lines.extend(ownership.section_notes.get(section, ()))
         for group in groups:
-            if not group.labels:
-                lines.extend(map(render_rule, group.paths))
-        for group in order_blocks([group for group in groups if group.labels]):
-            lines.append(f"# label: {', '.join(group.labels)}")
-            lines.append(f"# owner: {' '.join(map(handle, group.owners)) or 'none'}")
+            if group.labels:
+                owners = " ".join(map(handle, group.owners)) or "none"
+                lines.append(f"# label: {', '.join(group.labels)}")
+                lines.append(f"# owner: {owners}")
             lines.extend(map(render_rule, group.paths))
         lines.append("#")
     return "\n".join(lines) + "\n"
+
+
+def splice_label_rules(current: str, ownership: OwnershipFile) -> str:
+    """Replace the generated block of label_to_label.yml with one rule per parent."""
+    children: dict[str, list[str]] = {}
+    for child, parent in ownership.label_parents.items():
+        children.setdefault(parent, []).append(child)
+    rules = []
+    for parent, labels in children.items():
+        rules += ["- any:", *(f"  - {json.dumps(label)}" for label in labels)]
+        rules += ["  then:", f"  - {json.dumps(parent)}"]
+    lines = current.splitlines()
+    begins = [i for i, line in enumerate(lines) if line == LABEL_RULES_BEGIN]
+    ends = [i for i, line in enumerate(lines) if line == LABEL_RULES_END]
+    if len(begins) != 1 or len(ends) != 1 or begins[0] > ends[0]:
+        raise ValueError(
+            f"{LABEL_RULES} needs one line {LABEL_RULES_BEGIN!r} followed by one line "
+            f"{LABEL_RULES_END!r}"
+        )
+    begin, end = begins[0], ends[0]
+    return "\n".join([*lines[: begin + 1], *rules, *lines[end:]]) + "\n"
 
 
 def emit_lint_error(
@@ -344,7 +459,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
-        "--check", action="store_true", help="fail if CODEOWNERS is stale"
+        "--check", action="store_true", help="fail if a generated file is stale"
     )
     mode.add_argument("--lintrunner", action="store_true")
     args = parser.parse_args()
@@ -357,7 +472,14 @@ def main() -> int:
         ).stdout.strip()
     )
     try:
-        generated = render_codeowners(load_ownership(repo / "OWNERSHIP.yaml"))
+        github_labels = set(json.loads((repo / GITHUB_LABELS).read_text()))
+        ownership = load_ownership(repo / "OWNERSHIP.yaml", github_labels)
+        outputs = (CODEOWNERS_PATH, LABEL_RULES)
+        current = {name: (repo / name).read_text() for name in outputs}
+        generated = {
+            CODEOWNERS_PATH: render_codeowners(ownership),
+            LABEL_RULES: splice_label_rules(current[LABEL_RULES], ownership),
+        }
     except ValueError as error:
         if args.lintrunner:
             emit_lint_error(
@@ -369,32 +491,32 @@ def main() -> int:
             return 0
         print(f"error: OWNERSHIP.yaml is invalid: {error}", file=sys.stderr)
         return 1
-    codeowners = repo / "CODEOWNERS"
-    current = codeowners.read_text()
+    stale = [name for name in generated if current[name] != generated[name]]
     if args.lintrunner:
-        if current != generated:
+        for name in stale:
             emit_lint_error(
-                path="CODEOWNERS",
+                path=name,
                 description=(
-                    "CODEOWNERS is generated from OWNERSHIP.yaml, so direct edits to "
-                    "CODEOWNERS are discarded. Make the change in OWNERSHIP.yaml, then "
-                    "run `spin fixlint` or "
+                    f"{name} is generated from OWNERSHIP.yaml, so direct edits to its "
+                    "generated part are discarded. Make the change in OWNERSHIP.yaml, "
+                    "then run `spin fixlint` or "
                     "`python scripts/codeowners/generate_codeowners.py` to regenerate it."
                 ),
-                original=current,
-                replacement=generated,
+                original=current[name],
+                replacement=generated[name],
             )
         return 0
     if args.check:
-        if current != generated:
+        if stale:
             print(
-                "CODEOWNERS is out of date. Direct edits to CODEOWNERS are discarded: "
-                "make the change in OWNERSHIP.yaml, then run "
+                f"Out of date: {', '.join(stale)}. Direct edits to generated content "
+                "are discarded: make the change in OWNERSHIP.yaml, then run "
                 "scripts/codeowners/generate_codeowners.py"
             )
             return 1
         return 0
-    codeowners.write_text(generated)
+    for name in stale:
+        (repo / name).write_text(generated[name])
     return 0
 
 

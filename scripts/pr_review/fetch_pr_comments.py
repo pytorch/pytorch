@@ -9,6 +9,11 @@ variable, so it is one line of compact JSON capped at ``MAX_TOTAL_BYTES``.
 ``labels`` are the names of the labels on the PR when the file was made, at most
 ``MAX_LABELS`` of them; ``labels_truncated`` is set when there were more.
 
+``pr_author_is_maintainer`` is whether the PR author has triage access or above.
+The author's items and reactions keep the role ``author``; this says whether
+their thumbs-down on an earlier finding counts as a maintainer's. A failed check
+leaves it false and logs a workflow warning.
+
 Kept: issue comments, reviews and inline review comments written by the PR
 author or by a user with triage access or above, and this workflow's own
 earlier findings (role ``automated_review``): its inline findings still on the
@@ -83,9 +88,10 @@ NON_HUMAN_LOGINS = frozenset(
     {"facebook-github-bot", "pytorch-bot", "pytorchbot", "pytorchmergebot"}
 )
 # How post_review.py marks this workflow's reviews: their author and the first
-# line of their body. Pinned to post_review.py's values by a test; the author
-# can be overridden by the same REVIEW_AUTHOR environment variable.
+# line of their body. Pinned to post_review.py's values by a test; the
+# REVIEW_AUTHOR environment variable adds a login, as it does there.
 REVIEW_AUTHOR = "github-actions[bot]"
+REVIEW_AUTHORS = (REVIEW_AUTHOR, "pytorch-pr-review[bot]")
 MARKER = "<!-- hardened-pr-review -->"
 # A line of post_review.py's too-large notice, which reviewed nothing, so the
 # verdict before it stays the latest. Model text cannot forge it (`<` escaped).
@@ -189,6 +195,16 @@ def is_maintainer(api: Api, repo: str, login: str) -> bool:
     return any(perms.get(p) is True for p in MAINTAINER_PERMISSIONS)
 
 
+def author_is_maintainer(api: Api, repo: str, author: str | None) -> bool:
+    if author is None:
+        return False
+    try:
+        return is_maintainer(api, repo, author)
+    except (RuntimeError, ValueError) as e:
+        warn(f"could not check the PR author's access: {e}")
+        return False
+
+
 def cap(text: str | None, limit: int) -> str:
     text = text or ""
     return text if len(text) <= limit else text[:limit] + " [truncated]"
@@ -259,6 +275,7 @@ def collect(api: Api, repo: str, pr: int, head_sha: str = "") -> dict[str, Any]:
     labels = [cap_encoded(name, MAX_LABEL_BYTES) for name in names[:MAX_LABELS]]
     head = {
         "pr_author": author,
+        "pr_author_is_maintainer": author_is_maintainer(api, repo, author),
         "head_sha": head_sha,
         "title": pull.get("title") or "",
         "labels": labels,
@@ -270,11 +287,11 @@ def collect(api: Api, repo: str, pr: int, head_sha: str = "") -> dict[str, Any]:
         "review": paginate(api, f"repos/{repo}/pulls/{pr}/reviews"),
         "review_comment": paginate(api, f"repos/{repo}/pulls/{pr}/comments"),
     }
-    bot = os.environ.get("REVIEW_AUTHOR", REVIEW_AUTHOR)
+    bots = {*REVIEW_AUTHORS, os.environ.get("REVIEW_AUTHOR", REVIEW_AUTHOR)}
     marked = [
         r
         for r in sources["review"]
-        if (r.get("user") or {}).get("login") == bot
+        if (r.get("user") or {}).get("login") in bots
         and (r.get("body") or "").startswith(MARKER)
     ]
     ours = {r.get("id") for r in marked}
@@ -316,14 +333,15 @@ def collect(api: Api, repo: str, pr: int, head_sha: str = "") -> dict[str, Any]:
     for kind, raw in sources.items():
         for obj in raw:
             limit = MAX_BODY
+            poster = (obj.get("user") or {}).get("login")
             if obj is latest:
-                login, role, limit = bot, AUTOMATED, MAX_REVIEW_BODY
+                login, role, limit = poster, AUTOMATED, MAX_REVIEW_BODY
             elif (
                 kind == "review_comment"
-                and (obj.get("user") or {}).get("login") == bot
+                and poster in bots
                 and obj.get("pull_request_review_id") in ours
             ):
-                login, role = bot, AUTOMATED
+                login, role = poster, AUTOMATED
             elif kind == "review" and obj.get("id") in ours:
                 continue  # an older verdict, superseded by the latest
             else:
