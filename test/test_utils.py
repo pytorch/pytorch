@@ -1551,6 +1551,12 @@ def f(x):
             "test_captured_traceback", "".join(CapturedTraceback.extract().format())
         )
 
+    def test_captured_traceback_innermost_frame(self):
+        tb = CapturedTraceback.extract()
+        self.assertEqual(tb.innermost_frame(), tb.summary()[-1])
+        tb.cleanup()
+        self.assertIsNone(tb.innermost_frame())
+
     def test_captured_traceback_format_all(self):
         rs = CapturedTraceback.format_all(
             [CapturedTraceback.extract(), CapturedTraceback.extract()]
