@@ -505,6 +505,8 @@ def _multi_tensor_radam(
             ]
             del num
             del rho_t_list
+            rectified = [torch.where(rect > 0, 1.0, 0.0) for rect in rect]
+            unrectified = [torch.where(rect > 0, 0.0, 1.0) for rect in rect]
             unrect_step_size = [torch.where(rect > 0, 0.0, 1.0) for rect in rect]
             torch._foreach_mul_(unrect_step_size, lr)
 
@@ -525,6 +527,10 @@ def _multi_tensor_radam(
             torch._foreach_neg_(bias_correction2)
             torch._foreach_div_(bias_correction2, bias_correction1)
             del bias_correction1
+            safe_bias_correction2 = [
+                torch.where(bc == 0, torch.ones_like(bc), bc)
+                for bc in bias_correction2
+            ]
         else:
             rect = [
                 (  # type: ignore[misc]
@@ -538,7 +544,8 @@ def _multi_tensor_radam(
                 else 0
                 for rho_t in rho_t_list
             ]
-            unrectified = [0 if rect > 0 else 1.0 for rect in rect]
+            rectified = [1.0 if rect > 0 else 0.0 for rect in rect]
+            unrectified = [1.0 - r for r in rectified]
 
             bias_correction1 = [
                 1 - beta1 ** _get_value(step) for step in grouped_state_steps
@@ -553,11 +560,17 @@ def _multi_tensor_radam(
                     grouped_state_steps, rect, bias_correction1, strict=True
                 )
             ]
+            safe_bias_correction2 = [bc if bc != 0 else 1.0 for bc in bias_correction2]
 
         buffer = torch._foreach_sqrt(grouped_exp_avg_sqs)
         torch._foreach_add_(buffer, eps)
-        torch._foreach_div_(buffer, bias_correction2)
+        # Keep unrectified entries away from 0/0 and 0*inf when eps underflows
+        # in low precision or a zero gradient gives a zero denominator.
+        torch._foreach_mul_(buffer, rectified)
+        torch._foreach_add_(buffer, unrectified)
+        torch._foreach_div_(buffer, safe_bias_correction2)
         torch._foreach_reciprocal_(buffer)
+        torch._foreach_mul_(buffer, rectified)
         torch._foreach_add_(buffer, unrect_step_size)
 
         # Here, buffer = sqrt(1 - beta2^t) * rect_step_size / (sqrt(v) + eps) + unrect_step_size
