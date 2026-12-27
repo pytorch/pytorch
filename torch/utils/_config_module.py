@@ -572,6 +572,10 @@ class ConfigModule(ModuleType):
             if config.hide:
                 config.hide = False
 
+    # Configs are only found by __getattr__. ModuleType's lookup first formats an
+    # AttributeError for each of them, and object's doesn't.
+    __getattribute__ = object.__getattribute__
+
     def __getattr__(self, name: str) -> Any:
         try:
             config = self._config[name]
@@ -1457,6 +1461,8 @@ class _ImplicationConfigModule(ConfigModule):
         return super().__getattr__(name)
 
     def __getattr__(self, name: str) -> Any:
+        if name not in self._implications:
+            return super().__getattr__(name)
         return self._get_resolved_value(name, {})
 
     def __setattr__(self, name: str, value: object) -> None:
