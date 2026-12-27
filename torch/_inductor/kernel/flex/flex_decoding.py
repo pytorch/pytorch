@@ -449,7 +449,10 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
             # Intel GPU enables TMA by default
             cur_kernel_options.setdefault("USE_TMA", bool(torch.xpu.is_available()))
 
-            if cur_kernel_options["USE_TMA"] and not can_use_tma(query, key, value):
+            # Only key and value are TMA-loaded here.
+            if cur_kernel_options["USE_TMA"] and not can_use_tma(
+                key, value, add_guards=True
+            ):
                 cur_kernel_options["USE_TMA"] = False
 
         # Add ROCm-specific parameters if they exist in the config

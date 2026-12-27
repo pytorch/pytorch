@@ -8905,6 +8905,91 @@ class GraphModule(torch.nn.Module):
 
     @supported_platform
     @skip_on_cpu
+    @skip_on_xpu
+    @skipIfRocm
+    @skipCUDAIf(not has_triton_tma_device(), "Requires TMA enabled CUDA device")
+    @common_utils.parametrize("unbacked", [False, True])
+    def test_tma_with_customer_kernel_options_dynamic_row_stride(
+        self, device, unbacked
+    ):
+        """q, k and v are views with a dynamic row width W, whose row stride the
+        TMA descriptors assume is 16-byte aligned. Another aligned W reuses the
+        kernel; a misaligned W recompiles without TMA. An unbacked W can't be
+        guarded, so it never uses TMA and only has to stay correct."""
+        B, H, S, D, W_MAX = 2, 4, 256, 64, 136
+        flat = [
+            torch.randn(B * H * S * W_MAX, device=device, dtype=torch.bfloat16)
+            for _ in range(3)
+        ]
+
+        def views(tensors, w):
+            return [
+                torch.as_strided(t, (B, H, S, D), (H * S * w, S * w, w, 1))
+                for t in tensors
+            ]
+
+        def fn(f0, f1, f2, w):
+            if unbacked:
+                width = w.item()
+                torch._check(width >= D)
+                torch._check(width <= W_MAX)
+            else:
+                width = w.size(0)
+            return flex_attention(
+                *views((f0, f1, f2), width), kernel_options={"USE_TMA": True}
+            )
+
+        def width(w):
+            if unbacked:
+                return torch.tensor(w)
+            t = torch.empty(w)
+            torch._dynamo.mark_dynamic(t, 0)
+            return t
+
+        # Two aligned widths, then one 2 bytes off. References first: they
+        # compile frames of their own.
+        widths = (128, 136, 129)
+        refs = [flex_attention(*views(flat, w)) for w in widths]
+        compiled = torch.compile(fn, fullgraph=True)
+        frames = []
+        with torch._dynamo.config.patch(capture_scalar_outputs=True):
+            for w, ref in zip(widths, refs):
+                out = compiled(*flat, width(w))
+                frames.append(torch._dynamo.utils.counters["stats"]["unique_graphs"])
+                torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+        if not unbacked:
+            self.assertEqual(frames[1], frames[0])
+            self.assertEqual(frames[2], frames[1] + 1)
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_xpu
+    @skipIfRocm
+    @skipCUDAIf(not has_triton_tma_device(), "Requires TMA enabled CUDA device")
+    def test_tma_with_customer_kernel_options_misaligned_grad_out(self, device):
+        """The backward kernels TMA-load grad_out. A loss over a padded cat of
+        the output gives grad_out a 130-byte row stride, which TMA can't read,
+        so the backward must not use TMA for it."""
+        B, H, S, D = 2, 4, 256, 64
+        q, k, v = (
+            torch.randn(
+                B, H, S, D, device=device, dtype=torch.bfloat16, requires_grad=True
+            )
+            for _ in range(3)
+        )
+
+        def fn(q, k, v):
+            out = flex_attention(q, k, v, kernel_options={"USE_TMA": True})
+            pad = torch.ones(B, H, S, 1, device=device, dtype=out.dtype)
+            return torch.cat([out, pad], -1).float().pow(2).sum()
+
+        expected = torch.autograd.grad(fn(q, k, v), (q, k, v))
+        actual = torch.autograd.grad(torch.compile(fn)(q, k, v), (q, k, v))
+        for a, e in zip(actual, expected):
+            torch.testing.assert_close(a, e, atol=2e-2, rtol=2e-2)
+
+    @supported_platform
+    @skip_on_cpu
     @expected_not_implemented_on_mps  # no backward yet
     def test_large_batch_heads_grid_dimension(self, device):
         B, H, S, D = 22720, 3, 64, 32

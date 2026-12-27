@@ -719,7 +719,10 @@ def flex_attention(
             # Intel GPU enables TMA by default
             cur_kernel_options.setdefault("USE_TMA", bool(torch.xpu.is_available()))
 
-            if cur_kernel_options["USE_TMA"] and not can_use_tma(query, key, value):
+            # Without guards, a graph is reused for a misaligned dynamic stride.
+            if cur_kernel_options["USE_TMA"] and not can_use_tma(
+                query, key, value, add_guards=True
+            ):
                 cur_kernel_options["USE_TMA"] = False
 
         # ROCm specific kernargs
@@ -1398,7 +1401,10 @@ def flex_attention_backward(
         # Intel GPU enables TMA by default
         cur_kernel_options.setdefault("USE_TMA", bool(torch.xpu.is_available()))
 
-        if cur_kernel_options["USE_TMA"] and not can_use_tma(query, key, value):
+        # The backward kernels also TMA-load grad_out.
+        if cur_kernel_options["USE_TMA"] and not can_use_tma(
+            query, key, value, grad_out, add_guards=True
+        ):
             cur_kernel_options["USE_TMA"] = False
 
         # Shrink default tiles to fit smaller pow2 sparse block sizes;
