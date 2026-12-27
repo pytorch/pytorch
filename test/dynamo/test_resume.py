@@ -1,17 +1,12 @@
 # Owner(s): ["module: dynamo"]
 
-import dataclasses
-import dis
 from unittest import mock
 
 import torch
 import torch._dynamo.test_case
 import torch._dynamo.testing
 from torch._dynamo import resume_execution
-from torch._dynamo.bytecode_transformation import (
-    cleaned_instructions,
-    create_instruction,
-)
+from torch._dynamo.bytecode_transformation import _cached_cleaned_instructions
 
 
 def fn_creator():
@@ -98,38 +93,32 @@ class ResumeFunctionTests(torch._dynamo.test_case.TestCase):
         # Only the two resume functions should need bytecode assembly.
         self.assertEqual(transform.call_count, 2)
 
-    def test_deepcopy_instructions(self):
+    def test_cached_instructions_not_modified(self):
         def fn(x, flag):
             with torch.no_grad():
                 if flag:
                     x = x + 1
-            return x
+                torch._dynamo.graph_break()
+                x = x + 2
+                torch._dynamo.graph_break()
+            return x + 3
 
-        insts = cleaned_instructions(fn.__code__)
-        copies = resume_execution._deepcopy_instructions(insts)
-        self.assertEqual(len(insts), len(copies))
-        copy_of = dict(zip(insts, copies))
-        immutable = (int, str, dis.Positions, type(None))
-        self.assertTrue(any(inst.target for inst in insts))
-        for inst, new in copy_of.items():
-            self.assertIsNot(inst, new)
-            for field in dataclasses.fields(inst):
-                old_value, value = getattr(inst, field.name), getattr(new, field.name)
-                if field.name == "target":
-                    self.assertIs(value, copy_of[old_value] if old_value else None)
-                elif field.name == "exn_tab_entry":
-                    if old_value is not None:
-                        self.assertIsNot(value, old_value)
-                        self.assertIs(value.target, copy_of[old_value.target])
-                else:
-                    self.assertEqual(value, old_value)
-                    # The copy shares these, so they must be immutable.
-                    if field.name != "argval":
-                        self.assertIsInstance(value, immutable)
+        def snapshot():
+            insts = _cached_cleaned_instructions(fn.__code__, False)
+            index = {inst: i for i, inst in enumerate(insts)}
+            return [
+                (inst.opname, inst.arg, inst.offset, inst.starts_line, inst.positions)
+                + (index[inst.target] if inst.target else None,)
+                + (index[inst.exn_tab_entry.target] if inst.exn_tab_entry else None,)
+                for inst in insts
+            ]
 
-        mutable = create_instruction("LOAD_CONST", argval=[1])
-        (new,) = resume_execution._deepcopy_instructions([mutable])
-        self.assertIsNot(new.argval, mutable.argval)
+        before = snapshot()
+        x = torch.ones(2)
+        counter = torch._dynamo.testing.CompileCounter()
+        self.assertEqual(torch.compile(fn, backend=counter)(x, True), fn(x, True))
+        self.assertEqual(counter.frame_count, 3)
+        self.assertEqual(snapshot(), before)
 
 
 if __name__ == "__main__":

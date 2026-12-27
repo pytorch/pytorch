@@ -1011,9 +1011,18 @@ def _extract_stack_with_positions() -> StackSummary:
     # f_lasti + co_positions(). This means traceback.format_list() never
     # renders caret annotations for stacks captured this way. We do it
     # manually here so that "stack above dynamo" frames get carets.
-    stack = StackSummary()
+    frames: list[types.FrameType] = []
     frame = sys._getframe(1)
     while frame is not None:
+        # filter_stack would drop this frame and all those it called.
+        if "convert_frame" in frame.f_code.co_filename:
+            frames.clear()
+        else:
+            frames.append(frame)
+        frame = frame.f_back
+
+    stack = StackSummary()
+    for frame in reversed(frames):
         code = frame.f_code
         kwargs: dict[str, Any] = {}
         lineno = frame.f_lineno
@@ -1038,8 +1047,6 @@ def _extract_stack_with_positions() -> StackSummary:
                 **kwargs,
             )
         )
-        frame = frame.f_back
-    stack.reverse()
     return stack
 
 

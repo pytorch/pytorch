@@ -1495,6 +1495,8 @@ def _autowrap_check(
     """
     if patcher.visit_once(frame_dict):
         _resolve_lazy_imports(patcher, frame_dict)
+        if not function_ids and not patcher.importable_fn_ids:
+            return
         for name, value in frame_dict.items():
             if not callable(value):
                 continue
