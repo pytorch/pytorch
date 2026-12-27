@@ -6326,11 +6326,19 @@ for dtype, tol in {tols}.items():
         for x in cases:
             check(x)
 
+        empty = torch.empty(0, 3, dtype=dtype)
         if dtype.is_floating_point:
-            # empty: NaN global, empty outputs on non-zero dim, raise on zero dim
-            empty = torch.empty(0, 3, dtype=dtype)
+            # empty: NaN global, empty outputs on non-zero dim
             self.assertTrue(op(empty.to('mps')).isnan())
             self.assertEqual(op(empty, dim=1), op(empty.to('mps'), dim=1))
+            self.assertEqual(op(empty, dim=0), op(empty.to('mps'), dim=0))
+
+            values, indices = op(empty.to('mps'), dim=0)
+            self.assertEqual(values.shape, (3,))
+            self.assertEqual(indices.shape, (3,))
+            self.assertTrue(values.isnan().all())
+            self.assertEqual(indices, torch.zeros_like(indices))
+        else:
             self.assertRaises(IndexError, lambda: op(empty.to('mps'), dim=0))
 
     def test_any(self):

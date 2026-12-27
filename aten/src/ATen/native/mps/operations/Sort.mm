@@ -32,6 +32,9 @@
 #include <ATen/ops/topk_native.h>
 #include <ATen/ops/zeros.h>
 #endif
+
+#include <limits>
+
 namespace at::native {
 namespace {
 
@@ -600,7 +603,9 @@ static std::tuple<Tensor&, Tensor&> median_with_indices_impl_mps(Tensor& values,
   checkSameType("median", {values, "values", 0}, {self, "self", 2});
 
   std::vector<int64_t> out_shape = self.sizes().vec();
-  zero_numel_check_dims(self, dim, "median()");
+  if (!self.is_floating_point()) {
+    zero_numel_check_dims(self, dim, "median()");
+  }
   if (self.dim() > 0) {
     if (keepdim) {
       out_shape[dim] = 1;
@@ -612,9 +617,18 @@ static std::tuple<Tensor&, Tensor&> median_with_indices_impl_mps(Tensor& values,
   resize_output(values, out_shape);
   resize_output(indices, out_shape);
 
+  if (self.is_floating_point()) {
+    if (self.dim() > 0 && self.size(dim) == 0) {
+      values.fill_(std::numeric_limits<double>::quiet_NaN());
+      indices.zero_();
+      return std::forward_as_tuple(values, indices);
+    }
+  }
+
   if (self.numel() == 0) {
     return std::forward_as_tuple(values, indices);
   }
+
   if (self.dim() == 0) {
     values.copy_(self);
     indices.zero_();

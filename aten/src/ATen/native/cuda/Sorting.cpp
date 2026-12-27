@@ -25,6 +25,9 @@
 #include <ATen/ops/index.h>
 #endif
 
+#include <limits>
+#include <tuple>
+
 namespace at::native {
 namespace {
 
@@ -98,7 +101,9 @@ std::tuple<Tensor&, Tensor&> median_with_indices_impl(
       " dimensions");
 
   std::vector<int64_t> out_shape = self.sizes().vec();
-  zero_numel_check_dims(self, dim, "median()");
+  if (!self.is_floating_point()) {
+    zero_numel_check_dims(self, dim, "median()");
+  }
   if (self.dim() > 0) {
     assert(dim >= 0);
     assert(dim < static_cast<int64_t>(out_shape.size()));
@@ -113,6 +118,18 @@ std::tuple<Tensor&, Tensor&> median_with_indices_impl(
   values.resize_(out_shape);
   indices.resize_(out_shape);
 
+  if (self.is_floating_point()) {
+    if (self.dim() > 0 && self.size(dim) == 0) {
+      values.fill_(std::numeric_limits<double>::quiet_NaN());
+      indices.zero_();
+
+      return std::forward_as_tuple(values, indices);
+    }
+  }
+
+  if (self.numel() == 0) {
+    return std::forward_as_tuple(values, indices);
+  }
   // Only launch kernel for non-empty tensors
   if (self.numel() > 0) {
     // Ensure #dim is the same for all tensors required for reduction
