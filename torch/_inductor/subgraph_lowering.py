@@ -57,8 +57,9 @@ class PointwiseSubgraphLowering(torch.fx.Interpreter):
         self.additional_lowerings = additional_lowerings
         self._current_op = None
 
+        # Seeded from the root graph so we don't inline buffers it mutated
+        self.mutated_buffers = OrderedSet(root_graph_lowering.mutated_buffers)
         # Used to track buffers created during lowering
-        self.mutated_buffers = OrderedSet()
         self.buffers = []
 
     @contextmanager
@@ -100,6 +101,16 @@ class PointwiseSubgraphLowering(torch.fx.Interpreter):
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.root_graph, name)
+
+    def fetch_args_kwargs_from_env(
+        self, n: torch.fx.Node
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        from .lowering import fetch_symint_args_kwargs, symint_lowerings
+
+        additional = self.additional_lowerings or {}
+        if n.target in symint_lowerings and n.target not in additional:
+            return fetch_symint_args_kwargs(self.env, n)
+        return super().fetch_args_kwargs_from_env(n)
 
     def call_function(
         self,

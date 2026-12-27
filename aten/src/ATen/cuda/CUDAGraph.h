@@ -33,6 +33,30 @@ namespace cuda {
 // to CUDAGraph::capture_begin
 TORCH_CUDA_CPP_API MempoolId_t graph_pool_handle();
 
+#if !defined(USE_ROCM)
+inline constexpr uint32_t kGraphFillBlockSize = 128;
+
+// Graph fill kernel resolved via cudaGetFuncBySymbol in `device`'s primary
+// context.
+TORCH_CUDA_CPP_API cudaFunction_t get_graph_fill_kernel(c10::DeviceIndex device);
+
+inline constexpr uint32_t kGraphMemcpyBlockSize = 256;
+inline constexpr uint32_t kGraphMemcpyBulkShift = 15; // 32 KiB per bulk block
+
+// Intra-device D2D graph memcpy kernels resolved via cudaGetFuncBySymbol in
+// `device`'s primary context.
+struct TORCH_CUDA_CPP_API CUDAGraphMemcpyKernels {
+  cudaFunction_t small_1b = nullptr;
+  cudaFunction_t small_4b = nullptr;
+  cudaFunction_t small_16b = nullptr;
+  cudaFunction_t aligned_128b = nullptr;
+  cudaFunction_t misaligned_128b = nullptr;
+};
+
+TORCH_CUDA_CPP_API CUDAGraphMemcpyKernels
+get_graph_memcpy_kernels(c10::DeviceIndex device);
+#endif // !defined(USE_ROCM)
+
 // Returns true if any CUDAGraph capture is currently active in this process.
 // Used by ProcessGroupNCCL's ROCm watchdog workaround to avoid calling
 // hipEventQuery during active capture on HIP runtimes without the
@@ -100,6 +124,9 @@ struct TORCH_CUDA_CPP_API CUDAGraph {
   void enable_debug_mode();
   cudaGraph_t raw_cuda_graph();
   cudaGraphExec_t raw_cuda_graph_exec();
+  // Adopt an exec instantiated from raw_cuda_graph(). The caller owns the
+  // replaced exec; reset/destruction owns the installed exec. Null clears it.
+  void set_raw_cuda_graph_exec(cudaGraphExec_t graph_exec);
 
   static CUDAGraph* get_currently_capturing_graph();
   void begin_capture_to_if_node(const Tensor& scalar_cuda_pred_tensor);
@@ -127,6 +154,7 @@ struct TORCH_CUDA_CPP_API CUDAGraph {
   void begin_capture_to_conditional_node(
       const Tensor& scalar_cuda_pred_tensor,
       cudaGraphConditionalNodeType conditional_type);
+  void route_pool_to_innermost_capture();
 #endif // !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 12040
 
  protected:
@@ -174,6 +202,8 @@ struct TORCH_CUDA_CPP_API CUDAGraph {
   // know you'll replay those graphs in the same order you captured them.
   MempoolId_t mempool_id_;
   std::vector<MempoolId_t> retained_mempool_ids_;
+  // Host pools retained by retain_pool(), released on reset.
+  std::vector<MempoolId_t> retained_host_mempool_ids_;
 
   // Stream on which capture began
   at::cuda::CUDAStream capture_stream_;

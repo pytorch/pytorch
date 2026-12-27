@@ -5,6 +5,7 @@ import itertools
 import torch
 from torch.distributed.tensor import distribute_tensor, DTensor, Replicate, Shard
 from torch.distributed.tensor._dtensor_spec import DTensorSpec
+from torch.distributed.tensor.debug import _clear_sharding_prop_cache
 from torch.distributed.tensor.experimental import register_sharding
 from torch.testing._internal.common_utils import run_tests
 from torch.testing._internal.distributed._tensor.common_dtensor import (
@@ -182,6 +183,69 @@ class TestRegisterSharding(DTensorTestBase):
 
         self.assertIsInstance(result, DTensor)
         self.assertEqual(result.full_tensor(), x)
+
+    @with_comms
+    def test_inplace_custom_op_with_mutable_kwarg(self):
+        def foo_(x, *, buf):
+            x.add_(1)
+            buf.fill_(3)
+            return x
+
+        def foo_sharding(x, *, buf):
+            return [([Replicate()], [Replicate(), Replicate()])]
+
+        mesh = self.build_device_mesh()
+        x = torch.ones(4, device=self.device_type)
+        buf = torch.zeros_like(x)
+        x_dt = distribute_tensor(x, mesh, [Replicate()])
+        buf_dt = distribute_tensor(buf, mesh, [Replicate()])
+        propagator = DTensor._op_dispatcher.sharding_propagator
+
+        with torch.library._scoped_library("test_dtensor", "FRAGMENT") as lib:
+            lib.define("foo_(Tensor(a!) x, *, Tensor(b!) buf) -> Tensor(a!)")
+            torch.library.impl(
+                "test_dtensor::foo_", (self.device_type, "meta"), foo_, lib=lib
+            )
+            op = torch.ops.test_dtensor.foo_.default
+            try:
+                register_sharding(op)(foo_sharding)
+                result = op(x_dt, buf=buf_dt)
+
+                self.assertEqual(x_dt.to_local(), torch.full_like(x, 2))
+                self.assertEqual(buf_dt.to_local(), torch.full_like(buf, 3))
+                self.assertIs(result, x_dt)
+            finally:
+                propagator.op_strategy_funcs.pop(op, None)
+                propagator.op_to_schema_info.pop(op, None)
+                _clear_sharding_prop_cache()
+
+    @with_comms
+    def test_register_sharding_bool_float_args_in_cache_key(self):
+        @torch.library.custom_op("test_dtensor::bool_float_args", mutates_args=())
+        def bool_float_op(x: torch.Tensor, flag: bool, *, alpha: float) -> torch.Tensor:
+            return x.clone()
+
+        @bool_float_op.register_fake
+        def _(x, flag, *, alpha):
+            return x.clone()
+
+        @register_sharding(torch.ops.test_dtensor.bool_float_args.default)
+        def bool_float_args_sharding(x, flag, *, alpha):
+            placement = Replicate() if flag or alpha > 0 else Shard(0)
+            return [([placement], [placement, None])]
+
+        mesh = self.build_device_mesh()
+        x = torch.randn(4, 4, device=self.device_type)
+        x_dt = distribute_tensor(x, mesh, [Shard(0)])
+
+        # Each call differs from the previous one only in a bool or a float arg.
+        for flag, alpha, expected in (
+            (True, 0.0, Replicate()),
+            (False, 0.0, Shard(0)),
+            (False, 1.0, Replicate()),
+        ):
+            result = torch.ops.test_dtensor.bool_float_args(x_dt, flag, alpha=alpha)
+            self.assertEqual(result.placements, (expected,))
 
 
 if __name__ == "__main__":

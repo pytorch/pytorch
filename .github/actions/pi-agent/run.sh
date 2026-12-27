@@ -51,6 +51,8 @@ while IFS= read -r skill; do
   [[ -z "$skill" ]] || skills+=(--skill "$skill")
 done <<< "$PI_SKILLS"
 export PI_ALLOWED_TOOLS="$tools"
+system_prompt=()
+[[ -z "$PI_APPEND_SYSTEM_PROMPT" ]] || system_prompt=(--append-system-prompt "$PI_APPEND_SYSTEM_PROMPT")
 
 # Ignore everything discoverable from the checkout (.pi/ config, extensions,
 # skills, AGENTS.md/CLAUDE.md): only files passed with -e and --skill load.
@@ -73,11 +75,15 @@ fi
 echo "pi $(pi --version) | amazon-bedrock/$PI_MODEL | thinking=$PI_THINKING | tools=$tools"
 started=$(date +%s)
 set +e
-pi --mode json "${isolation[@]}" "${extensions[@]}" ${skills[@]+"${skills[@]}"} \
+pi --mode json "${isolation[@]}" "${extensions[@]}" ${skills[@]+"${skills[@]}"} ${system_prompt[@]+"${system_prompt[@]}"} \
   --session-dir "$out/session" --provider amazon-bedrock --model "$PI_MODEL" \
   --thinking "$PI_THINKING" --tools "$tools" "@$out/prompt.md" 2> "$out/stderr.log" \
   | tee "$out/events.jsonl" \
-  | jq --unbuffered -Rr 'fromjson? | objects | select(.type == "tool_execution_start") | "→ \(.toolName) \(.args | tostring | .[0:240])"'
+  | jq --unbuffered -Rr 'fromjson? | objects | select(.type == "tool_execution_start")
+      | "→ \(.toolName) \(.args | tostring | .[0:240])"
+      # Tool calls can quote PR text. Keep each on one line, since the runner
+      # parses `::command::` at the start of a line and `##[command]` anywhere.
+      | gsub("[\\r\\n]"; " ") | gsub("::"; "\\u003a\\u003a") | gsub("##\\["; "\\u0023\\u0023[")'
 rc=${PIPESTATUS[0]}
 set -e
 duration_ms=$((($(date +%s) - started) * 1000))
@@ -131,9 +137,16 @@ elif [[ -n "$PI_RESULT_SCHEMA" && ! -s "$out/result.json" ]]; then
 fi
 
 # Claude-compatible logs must reflect the action's final outcome, not just pi's.
-jq -s --arg version "$(pi --version)" --arg model "$PI_MODEL" --argjson duration_ms "$duration_ms" \
-  --arg error "$error" -f "$PI_ACTION_PATH/claude-execution.jq" "$events" > "$out/execution.json" \
-  || rm -f "$out/execution.json"
+# The result is read from a file: as one argument it can exceed the kernel's
+# per-argument limit.
+result_file=/dev/null
+[[ -n "$error" || ! -s "$out/result.json" ]] || result_file="$out/result.json"
+if ! jq -s --arg version "$(pi --version)" --arg model "$PI_MODEL" --argjson duration_ms "$duration_ms" \
+  --arg error "$error" --slurpfile results "$result_file" \
+  -f "$PI_ACTION_PATH/claude-execution.jq" "$events" > "$out/execution.json"; then
+  rm -f "$out/execution.json"
+  error="${error:-could not convert pi events to execution.json}"
+fi
 
 {
   if [[ -z "$error" ]]; then

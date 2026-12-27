@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/cuda/Exceptions.h>
+#include <c10/cuda/CUDAGuard.h>
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -8,6 +9,8 @@
 namespace at::cuda {
 
 inline Device getDeviceFromPtr(void* ptr) {
+  c10::cuda::OptionalCUDAGuard guard(
+      c10::cuda::getDeviceIndexWithPrimaryContext());
   cudaPointerAttributes attr{};
 
   AT_CUDA_CHECK(cudaPointerGetAttributes(&attr, ptr));

@@ -239,14 +239,13 @@ struct C10_API BackendMeta : intrusive_ptr_target {
 // A fake can record the dispatch keys of the real tensor it stands for
 // (ExtraMeta::fake_dispatch_keys_, Python's FakeTensor.dispatch_keys), so that
 // guards built from the fake check the real tensor's keys rather than the
-// fake's own. Python also derives is_mkldnn and layout from them; here only
-// guards read them, so a fake recorded with an mkldnn tensor's keys still
-// reports its own layout.
+// fake's own. Python's is_mkldnn and layout properties also read them, while
+// native queries continue to see the fake's strided Meta backing.
 // Python keeps them on the output of a top-level alias or detach (dispatched,
 // through functionalization, or by calling fast_detach directly), but not of
-// other views. Here ExtraMeta's copy constructor copies them, so every shallow
-// copy, such as detach, keeps them, while views, including alias, drop them;
-// matching Python is left to the C++ fake dispatch path (later in this stack).
+// other views. The fake fallback (FakeFallbackKernel.cpp) does the same for a
+// dispatched op. A shallow copy made outside dispatch keeps them, as
+// ExtraMeta's copy constructor copies them.
 // Functionalization's alias/detach handling currently covers only a Python
 // FakeTensor. Unlike Python, fake.data = other gives the fake other's keys, as
 // set_data replaces the whole ExtraMeta.
@@ -256,7 +255,7 @@ struct C10_API ExtraMeta {
   std::optional<std::string> custom_data_ptr_error_msg_ = std::nullopt;
   std::optional<std::string> custom_storage_error_msg_ = std::nullopt;
   std::optional<c10::Device> fake_device_ = std::nullopt;
-  std::shared_ptr<FakeTensorModeHandle> fake_tensor_mode_ = nullptr;
+  std::shared_ptr<FakeTensorMode> fake_tensor_mode_ = nullptr;
   // The real tensor this fake shadows, when propagate_real_tensors is on.
   c10::intrusive_ptr<c10::TensorImpl> real_tensor_ = nullptr;
   // See Note [C++ fake dispatch keys]
@@ -1511,7 +1510,7 @@ struct C10_API TensorImpl : public c10::intrusive_ptr_target {
     return extra_meta_->fake_device_;
   }
 
-  void set_fake_tensor_mode(std::shared_ptr<FakeTensorModeHandle> mode) {
+  void set_fake_tensor_mode(std::shared_ptr<FakeTensorMode> mode) {
     auto& extra_meta = get_extra_meta();
     // python validates allow_meta against the mode that owns the tensor, which
     // is only known here: set_fake_device may run before the mode is attached
@@ -1519,13 +1518,13 @@ struct C10_API TensorImpl : public c10::intrusive_ptr_target {
     if (mode && extra_meta.fake_device_.has_value() &&
         extra_meta.fake_device_->type() == c10::DeviceType::Meta) {
       TORCH_CHECK(
-          mode->mode->allow_meta_,
+          mode->allow_meta_,
           "device.type must not be 'meta' when allow_meta is False");
     }
     extra_meta.fake_tensor_mode_ = std::move(mode);
   }
 
-  std::shared_ptr<FakeTensorModeHandle> fake_tensor_mode() const {
+  std::shared_ptr<FakeTensorMode> fake_tensor_mode() const {
     if (!extra_meta_) {
       return nullptr;
     }
@@ -2538,7 +2537,7 @@ struct C10_API TensorImpl : public c10::intrusive_ptr_target {
     }
 #ifdef DEBUG
     TORCH_INTERNAL_ASSERT(
-        compute_numel() == numel_,
+        safe_compute_numel() == numel_,
         "If you are seeing this error, that means empty_tensor_restride was "
         "called before setting correct numel");
 #endif
@@ -2705,26 +2704,12 @@ struct C10_API TensorImpl : public c10::intrusive_ptr_target {
   }
 
   /**
-   * Compute the number of elements based on the sizes of a tensor.
+   * Compute the number of elements from the tensor sizes, checking for
+   * overflow.
    */
   // NB: This is ONLY called when sizes_and_strides_ is used directly; if
   // we are virtualizing, then numel calls are virtualized as well, and this
   // should never get called
-  int64_t compute_numel() const {
-    TORCH_INTERNAL_ASSERT_DEBUG_ONLY(!has_symbolic_sizes_strides_);
-#if C10_HAS_BUILTIN_OVERFLOW()
-    // Use overflow checks if supported by the compiler
-    return safe_compute_numel();
-#else
-    return c10::multiply_integers(sizes_and_strides_.sizes_arrayref());
-#endif
-  }
-
-  /**
-   * Compute the number of elements based on the sizes of a
-   * tensor. Catches integer overflow that may occur when a tensor
-   * using a sparse layout has multiple dimensions with large sizes.
-   */
   int64_t safe_compute_numel() const {
     TORCH_INTERNAL_ASSERT_DEBUG_ONLY(!has_symbolic_sizes_strides_);
     uint64_t n = 1;
@@ -2760,10 +2745,6 @@ struct C10_API TensorImpl : public c10::intrusive_ptr_target {
    * Recompute the cached numel of a tensor.  Call this if you modify
    * sizes.
    *
-   * For tensors with sparse layouts, use safe_refresh_numel() instead
-   * because it will catch integer overflow that may occur for tensors
-   * with sparse layouts and large dimensions.
-   *
    * NB: We may uselessly recompute cached numel even in situations where
    * it is completely never used (e.g., if CustomSizes for Python).  However,
    * we still must keep it up to date in case the Python overload
@@ -2775,24 +2756,12 @@ struct C10_API TensorImpl : public c10::intrusive_ptr_target {
     if (has_symbolic_sizes_strides_) {
       symbolic_shape_meta().refresh_numel();
     } else {
-      numel_ = compute_numel();
+      numel_ = safe_compute_numel();
     }
   }
 
-  /**
-   * Recompute the cached numel of a tensor.  Call this if you modify
-   * sizes. Use only for tensors with sparse layouts because only
-   * sparse tensor are likely to have sizes that may lead to integer
-   * overflow when computing numel.
-   */
   void safe_refresh_numel() {
-    if (has_symbolic_sizes_strides_) {
-      // NB: sym numel is done with symbolic integers, which handle overflow
-      // checking
-      symbolic_shape_meta().refresh_numel();
-    } else {
-      numel_ = safe_compute_numel();
-    }
+    refresh_numel();
   }
 
  private:

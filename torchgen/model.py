@@ -365,6 +365,17 @@ def is_xpu_dispatch_key(dk: DispatchKey) -> bool:
     }
 
 
+def is_mps_dispatch_key(dk: DispatchKey) -> bool:
+    return dk in {
+        DispatchKey.MPS,
+        DispatchKey.QuantizedMPS,
+        DispatchKey.SparseMPS,
+        DispatchKey.SparseCsrMPS,
+        DispatchKey.NestedTensorMPS,
+        DispatchKey.AutogradMPS,
+    }
+
+
 # Structured kernel generation is only supported for certain key types;
 # otherwise use old-style
 def is_structured_dispatch_key(dk: DispatchKey) -> bool:
@@ -1111,8 +1122,9 @@ class NativeFunction:
         # but is not actually random, feel free to amend this to special case.
         # The stateless _philox_* ops are fully determined by their key input
         # (e.g. _philox_randint_), so they are intentionally not tagged.
+        is_philox = "_philox_" in str(self.func.name)
         if (
-            ("rand" in str(self.func.name) and "_philox_" not in str(self.func.name))
+            ("rand" in str(self.func.name) and not is_philox)
             or (
                 (
                     "dropout" in str(self.func.name)
@@ -1123,6 +1135,7 @@ class NativeFunction:
                 # Backwards of dropout is typically deterministic
                 and "backward" not in str(self.func.name)
                 and str(self.func.name.name) != "_cudnn_init_dropout_state"
+                and not is_philox
             )
             or self.func.arguments.has_generator_arg()
         ):
