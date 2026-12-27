@@ -1399,6 +1399,34 @@ class TestScheduler(TestCase):
         self.assertNotIn(node1, fused_nodes)
         self.assertNotIn(node2, fused_nodes)
 
+    @parametrize("reverse", (False, True))
+    def test_fusion_peak_memory_check(self, reverse):
+        def snode(num_reads):
+            node = Mock()
+            node.read_writes.reads = [StarDep(f"buf{i}") for i in range(num_reads)]
+            return node
+
+        small, large = snode(2), snode(100)
+        nodes = (large, small) if reverse else (small, large)
+        graph = Mock(sizevars=SizeVarAllocator())
+        scheduler = object.__new__(Scheduler)
+        scheduler.score_fusion_memory = Mock(return_value=4)
+
+        def check(small_keys, large_keys):
+            keys = {small: OrderedSet(small_keys), large: OrderedSet(large_keys)}
+            reuse_keys = Mock(side_effect=lambda node: keys[node].copy())
+            scheduler._single_user_read_reuse_keys = reuse_keys
+            with V.set_graph_handler(graph):
+                result = Scheduler.can_fusion_increase_peak_memory(scheduler, *nodes)
+            return result, [c.args[0] for c in reuse_keys.call_args_list]
+
+        big, other, tiny = [("cpu", torch.float32, size) for size in ("999", "5", "7")]
+        # Nothing to reuse in the small node: the large one isn't looked at.
+        self.assertEqual(check([], [big]), (False, [small]))
+        self.assertEqual(check([other], [big]), (False, [small, large]))
+        self.assertEqual(check([tiny], [big, tiny]), (False, [small, large]))
+        self.assertEqual(check([tiny, big], [big, tiny]), (True, [small, large]))
+
     @skipIf(not IS_BIG_GPU, "we can't use Triton only as a backend for max autotune")
     @inductor_config.patch(
         max_autotune=True,

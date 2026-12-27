@@ -10307,10 +10307,13 @@ class Scheduler:
         """
 
         # Check inputs that can be potentially reused
-        lhs_reuse_keys = self._single_user_read_reuse_keys(node1)
-        rhs_reuse_keys = self._single_user_read_reuse_keys(node2)
-
-        common_reuse_keys = lhs_reuse_keys.intersection(rhs_reuse_keys)
+        # A foreach node can have thousands of reads, so start from the other node.
+        fewer, more = sorted((node1, node2), key=lambda n: len(n.read_writes.reads))
+        common_reuse_keys = self._single_user_read_reuse_keys(fewer)
+        if common_reuse_keys:
+            common_reuse_keys &= self._single_user_read_reuse_keys(more)
+        if not common_reuse_keys:
+            return False
 
         memory_overhead = 0
         for key in common_reuse_keys:
