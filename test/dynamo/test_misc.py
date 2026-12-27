@@ -11586,8 +11586,9 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
 
         torch._dynamo.reset()
         torch.compile(lambda x: x + 1, backend="eager")(WrapperTensor(torch.ones(3)))
-        self.assertTrue(flags)
-        self.assertTrue(all(flags))
+        # Dynamo does not trace the dispatch hook of a non-traceable subclass,
+        # so the hook runs as it does in eager.
+        self.assertEqual(flags, [False])
         self.assertFalse(torch.compiler.is_compiling())
         self.assertFalse(torch.compiler.is_exporting())
 
