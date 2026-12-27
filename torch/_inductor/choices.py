@@ -282,7 +282,8 @@ class InductorChoices:
         decode: bool = False,
     ) -> bool:
         flex_heuristics = self.get_config_heuristics(device_type)
-        return flex_heuristics.use_flex_head_dim_tiling(head_dim, dtype, decode=decode)
+        use_tiling = getattr(flex_heuristics, "use_flex_head_dim_tiling", None)
+        return use_tiling is not None and use_tiling(head_dim, dtype, decode=decode)
 
     def get_flex_decode_split_kv(
         self,
@@ -291,7 +292,8 @@ class InductorChoices:
         device_type: str | None = "cuda",
     ) -> int:
         flex_heuristics = self.get_config_heuristics(device_type)
-        return flex_heuristics.get_flex_decode_split_kv(split_kv, seq_len_kv)
+        adjust = getattr(flex_heuristics, "get_flex_decode_split_kv", None)
+        return split_kv if adjust is None else adjust(split_kv, seq_len_kv)
 
     def append_flex_attention_choices(
         self,

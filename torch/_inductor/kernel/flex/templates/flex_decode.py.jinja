@@ -87,7 +87,7 @@
     offs_hq = offs_g + off_hkv * G
     off_m = tl.arange(0, BLOCK_M_PER_HQ) + off_block_m * BLOCK_M_PER_HQ
     offs_m = tl.ravel(tl.broadcast_to(off_m[None, :], [G, BLOCK_M_PER_HQ])) # [BLOCK_M]
-    offs_d = tl.arange(0, QK_HEAD_DIM_ROUNDED)
+    offs_d = tl.arange(0, QK_HEAD_DIM_CHUNK0)
     offs_vd = tl.arange(0, V_HEAD_DIM_ROUNDED)
 
     # Get HZ offsets for KV_NUM_BLKS and KV_IDX
@@ -103,23 +103,6 @@
     sparse_full_idx_zhm_offset = sparse_idx_z * stride_full_kv_z + sparse_idx_h * stride_full_kv_h + sparse_idx_m * stride_full_kv_row
     {%- endif %}
 
-    {%- if USE_HEAD_DIM_TILING and USE_TMA %}
-    offs_d0 = tl.arange(0, QK_HEAD_DIM_CHUNK0)
-    offs_d1 = QK_HEAD_DIM_CHUNK0 + tl.arange(0, QK_HEAD_DIM_CHUNK1)
-    q_range_zh = stride_qg * off_g[:, None, None] + stride_qm * off_m[None, :, None]
-    q_range0 = q_range_zh + stride_qk * offs_d0[None, None, :]
-    q_range1 = q_range_zh + stride_qk * offs_d1[None, None, :]
-
-    if SAFE_M_BOUNDARY:
-        q = tl.load(Q + q_offset + q_range0)
-        q1 = tl.load(Q + q_offset + q_range1)
-    else:
-        q = tl.load(Q + q_offset + q_range0, mask=off_m[None, :, None] < Q_LEN)
-        q1 = tl.load(Q + q_offset + q_range1, mask=off_m[None, :, None] < Q_LEN)
-
-    q = tl.reshape(q, [BLOCK_M, QK_HEAD_DIM_CHUNK0])
-    q1 = tl.reshape(q1, [BLOCK_M, QK_HEAD_DIM_CHUNK1])
-    {%- else %}
     q_range = stride_qg * off_g[:, None, None] + stride_qm * off_m[None, :, None] + stride_qk * offs_d[None, None, :]
 
     if not SAFE_M_BOUNDARY and not SAFE_HEAD_DIM:
@@ -131,7 +114,19 @@
     else:
         q = tl.load(Q + q_offset + q_range)
 
-    q = tl.reshape(q, [BLOCK_M, QK_HEAD_DIM_ROUNDED])
+    q = tl.reshape(q, [BLOCK_M, QK_HEAD_DIM_CHUNK0])
+
+    # Second QK chunk, only used when the QK head dim is split in two
+    q1 = None
+    desc_k1 = None
+    {%- if QK_HEAD_DIM_CHUNK1 %}
+    offs_d1 = QK_HEAD_DIM_CHUNK0 + tl.arange(0, QK_HEAD_DIM_CHUNK1)
+    q_range1 = stride_qg * off_g[:, None, None] + stride_qm * off_m[None, :, None] + stride_qk * offs_d1[None, None, :]
+    if SAFE_M_BOUNDARY:
+        q1 = tl.load(Q + q_offset + q_range1)
+    else:
+        q1 = tl.load(Q + q_offset + q_range1, mask=off_m[None, :, None] < Q_LEN)
+    q1 = tl.reshape(q1, [BLOCK_M, QK_HEAD_DIM_CHUNK1])
     {%- endif %}
 
 
@@ -169,11 +164,7 @@
 
     desc_k = None
     desc_v = None
-    {%- if USE_HEAD_DIM_TILING and USE_TMA %}
-    desc_k1 = None
-    {%- endif %}
     {%- if USE_TMA %}
-    {%- if USE_HEAD_DIM_TILING %}
     desc_k = tl.make_tensor_descriptor(
         base=K,
         shape=[KV_LEN, QK_HEAD_DIM],
@@ -181,26 +172,20 @@
         block_shape=[BLOCK_N, QK_HEAD_DIM_CHUNK0],
     )
 
-    desc_k1 = tl.make_tensor_descriptor(
-        base=K,
-        shape=[KV_LEN, QK_HEAD_DIM],
-        strides=[stride_kn, 1],
-        block_shape=[BLOCK_N, QK_HEAD_DIM_CHUNK1],
-    )
-    {%- else %}
-    desc_k = tl.make_tensor_descriptor(
-        base=K,
-        shape=[KV_LEN, QK_HEAD_DIM],
-        strides=[stride_kn, 1],
-        block_shape=[BLOCK_N, QK_HEAD_DIM_ROUNDED],
-    )
-    {%- endif %}
-
     desc_v = tl.make_tensor_descriptor(
         base=V,
         shape=[KV_LEN, V_HEAD_DIM],
         strides=[stride_vn, 1],
         block_shape=[BLOCK_N, V_HEAD_DIM_ROUNDED],
+    )
+    {%- endif %}
+    {%- if QK_HEAD_DIM_CHUNK1 %}
+
+    desc_k1 = tl.make_tensor_descriptor(
+        base=K,
+        shape=[KV_LEN, QK_HEAD_DIM],
+        strides=[stride_kn, 1],
+        block_shape=[BLOCK_N, QK_HEAD_DIM_CHUNK1],
     )
     {%- endif %}
 
@@ -218,9 +203,7 @@
         MATMUL_PRECISION,
         stride_kk, stride_kn, stride_vn, stride_vk,
         IS_FULL_BLOCKS=False,
-        {%- if USE_HEAD_DIM_TILING and USE_TMA %}
         q1=q1, desc_k1=desc_k1,
-        {%- endif %}
     )
 
 
@@ -256,9 +239,7 @@
             MATMUL_PRECISION,
             stride_kk, stride_kn, stride_vn, stride_vk,
             IS_FULL_BLOCKS=True,
-            {%- if USE_HEAD_DIM_TILING and USE_TMA %}
             q1=q1, desc_k1=desc_k1,
-            {%- endif %}
         )
 
     m_offset = off_t * stride_mt + off_z * stride_mz

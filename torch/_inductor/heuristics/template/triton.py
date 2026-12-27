@@ -728,7 +728,9 @@ class FlexAttentionConfigContext:
     is_noop_block_mask: bool
     score_mod_reads_buffers: bool
     kernel_options: Mapping[str, Any] = dataclasses.field(hash=False)
-    inputs_tma_compatible: bool = True
+    # None when descriptor use is decided per config (ROCm).
+    use_tma: bool | None = None
+    qk_head_dim_split: bool = False
 
 
 class BaseHeuristicSingleton(type):
@@ -2965,15 +2967,11 @@ class XPUConfigHeuristic(BaseConfigHeuristic):
     ) -> list[FlexConfig]:
         # Without TMA the default above 256 runs or compiles slower, and does not
         # fit shared memory for unaligned inputs; keep the smaller config.
-        kernel_options = context.kernel_options
-        use_tma = context.inputs_tma_compatible and kernel_options.get(
-            "fwd_USE_TMA", kernel_options.get("USE_TMA", True)
-        )
         if (
             not config.max_autotune
             and context.qk_head_dim_rounded > 256
             and context.dtype != torch.float32
-            and not use_tma
+            and not context.use_tma
         ):
             return [FlexConfig(64, 32, 1, 8)]
         # Untiled bf16 above 512 with V up to 512 runs faster with a narrower BLOCK_N.
@@ -2982,7 +2980,7 @@ class XPUConfigHeuristic(BaseConfigHeuristic):
             and context.dtype == torch.bfloat16
             and context.qk_head_dim_rounded > 512
             and context.v_head_dim_rounded <= 512
-            and not kernel_options.get("USE_HEAD_DIM_TILING", False)
+            and not context.qk_head_dim_split
         ):
             return [FlexConfig(128, 32, 1, 16)]
         return configs

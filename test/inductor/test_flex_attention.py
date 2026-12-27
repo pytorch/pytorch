@@ -30,6 +30,7 @@ from torch._dynamo.testing import CompileCounterWithBackend, normalize_gm
 from torch._higher_order_ops.inline_asm_elementwise import inline_asm_elementwise
 from torch._inductor import config, metrics
 from torch._inductor.exc import InductorError
+from torch._inductor.heuristics.template.triton import XPUConfigHeuristic
 from torch._inductor.runtime.hints import DeviceProperties, get_warp_size
 from torch._inductor.runtime.triton_compat import HAS_WARP_SPEC
 from torch._inductor.test_case import TestCase as InductorTestCase
@@ -4926,6 +4927,41 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
     @dtypesIfXPU(*device_configs["xpu"].dtypes_fast)
     def test_non_pow_2_headdim(self, device, dtype, head_dim):
         self.run_test(_rel_bias, dtype, device, B, H, S, head_dim, B, H, S, head_dim)
+
+    @onlyXPU
+    @supported_platform
+    @common_utils.parametrize(
+        "head_dim,v_head_dim,dtype,split,use_tma,chunk1",
+        [
+            (96, 96, torch.float16, True, True, 32),
+            (576, 576, torch.float16, True, True, 64),
+            (576, 512, torch.bfloat16, False, True, 0),
+            (96, 96, torch.float16, True, False, 0),
+        ],
+    )
+    def test_qk_head_dim_split(
+        self, device, head_dim, v_head_dim, dtype, split, use_tma, chunk1
+    ):
+        q = torch.randn(1, 4, 512, head_dim, device=device, dtype=dtype)
+        k = torch.randn(1, 4, 512, head_dim, device=device, dtype=dtype)
+        v = torch.randn(1, 4, 512, v_head_dim, device=device, dtype=dtype)
+
+        def fn(q, k, v):
+            return flex_attention(q, k, v, kernel_options={"USE_TMA": use_tma})
+
+        # Force the split decision, so the test does not depend on the heuristic.
+        with patch.object(
+            XPUConfigHeuristic, "use_flex_head_dim_tiling", return_value=split
+        ):
+            out, code = run_and_get_code(torch.compile(fn, fullgraph=True), q, k, v)
+
+        code = "\n".join(code)
+        self.assertIn(f"QK_HEAD_DIM_CHUNK1 : tl.constexpr = {chunk1}\n", code)
+        for name, uses_descriptor in (("k", use_tma), ("k1", chunk1 > 0)):
+            check = self.assertRegex if uses_descriptor else self.assertNotRegex
+            check(code, _descriptor_load_pattern(name))
+        ref = flex_attention(q.float(), k.float(), v.float())
+        self.assertEqual(out, ref.to(dtype), atol=5e-3, rtol=1e-2)
 
     @supported_platform
     @skip_on_cpu

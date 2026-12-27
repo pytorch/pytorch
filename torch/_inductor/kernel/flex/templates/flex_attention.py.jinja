@@ -82,24 +82,15 @@
     desc_q = None
     desc_k = None
     desc_v = None
-    {%- if USE_HEAD_DIM_TILING and USE_TMA %}
-    desc_q1 = None
+    # Second QK chunk, only used when the QK head dim is split in two
+    q1 = None
     desc_k1 = None
-    {%- endif %}
     {%- if USE_TMA %}
-    {%- if USE_HEAD_DIM_TILING %}
     desc_q = tl.make_tensor_descriptor(
         base=Q,
         shape=[Q_LEN, QK_HEAD_DIM],
         strides=[stride_qm, 1],
         block_shape=[BLOCK_M, QK_HEAD_DIM_CHUNK0],
-    )
-
-    desc_q1 = tl.make_tensor_descriptor(
-        base=Q,
-        shape=[Q_LEN, QK_HEAD_DIM],
-        strides=[stride_qm, 1],
-        block_shape=[BLOCK_M, QK_HEAD_DIM_CHUNK1],
     )
 
     desc_k = tl.make_tensor_descriptor(
@@ -109,33 +100,27 @@
         block_shape=[BLOCK_N, QK_HEAD_DIM_CHUNK0],
     )
 
-    desc_k1 = tl.make_tensor_descriptor(
-        base=K,
-        shape=[KV_LEN, QK_HEAD_DIM],
-        strides=[stride_kn, 1],
-        block_shape=[BLOCK_N, QK_HEAD_DIM_CHUNK1],
-    )
-    {%- else %}
-    desc_q = tl.make_tensor_descriptor(
-        base=Q,
-        shape=[Q_LEN, QK_HEAD_DIM],
-        strides=[stride_qm, 1],
-        block_shape=[BLOCK_M, QK_HEAD_DIM_ROUNDED],
-    )
-
-    desc_k = tl.make_tensor_descriptor(
-        base=K,
-        shape=[KV_LEN, QK_HEAD_DIM],
-        strides=[stride_kn, 1],
-        block_shape=[BLOCK_N, QK_HEAD_DIM_ROUNDED],
-    )
-    {%- endif %}
-
     desc_v = tl.make_tensor_descriptor(
         base=V,
         shape=[KV_LEN, V_HEAD_DIM],
         strides=[stride_vn, 1],
         block_shape=[BLOCK_N, V_HEAD_DIM_ROUNDED],
+    )
+    {%- endif %}
+    {%- if QK_HEAD_DIM_CHUNK1 %}
+
+    desc_q1 = tl.make_tensor_descriptor(
+        base=Q,
+        shape=[Q_LEN, QK_HEAD_DIM],
+        strides=[stride_qm, 1],
+        block_shape=[BLOCK_M, QK_HEAD_DIM_CHUNK1],
+    )
+
+    desc_k1 = tl.make_tensor_descriptor(
+        base=K,
+        shape=[KV_LEN, QK_HEAD_DIM],
+        strides=[stride_kn, 1],
+        block_shape=[BLOCK_N, QK_HEAD_DIM_CHUNK1],
     )
     {%- endif %}
 
@@ -177,20 +162,17 @@
     sparse_full_kv_idx_offset = sparse_idx_z * stride_full_kv_idx_z + sparse_idx_hq * stride_full_kv_idx_h + sparse_q_block * stride_full_kv_idx_m
     {%- endif %}
 
-    {%- if USE_HEAD_DIM_TILING and USE_TMA %}
+    {%- if USE_TMA %}
     q = tl.load_tensor_descriptor(
         desc_q,
         [(q_start * BLOCK_M).to(tl.int32), 0],
     )
+    {%- if QK_HEAD_DIM_CHUNK1 %}
     q1 = tl.load_tensor_descriptor(
         desc_q1,
         [(q_start * BLOCK_M).to(tl.int32), QK_HEAD_DIM_CHUNK0],
     )
-    {%- elif USE_TMA %}
-    q = tl.load_tensor_descriptor(
-        desc_q,
-        [(q_start * BLOCK_M).to(tl.int32), 0],
-    )
+    {%- endif %}
     {%- else %}
     offs_m = q_start * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_k = tl.arange(0, QK_HEAD_DIM_ROUNDED)
@@ -223,9 +205,7 @@
         MATMUL_PRECISION,
         stride_kk, stride_kn, stride_vn, stride_vk,
         IS_FULL_BLOCKS=False,
-        {%- if USE_HEAD_DIM_TILING and USE_TMA %}
         q1=q1, desc_k1=desc_k1,
-        {%- endif %}
     )
 
     # ~~~~~~~~~~~~~~ "full" blocks ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -252,9 +232,7 @@
             MATMUL_PRECISION,
             stride_kk, stride_kn, stride_vn, stride_vk,
             IS_FULL_BLOCKS=True,
-            {%- if USE_HEAD_DIM_TILING and USE_TMA %}
             q1=q1, desc_k1=desc_k1,
-            {%- endif %}
         )
 
 

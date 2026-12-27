@@ -457,11 +457,7 @@ def contiguous_last_dim(x):
 
 
 def set_head_dim_values(
-    kernel_options: dict[str, Any],
-    qk_head_dim,
-    v_head_dim,
-    graph_sizevars,
-    allow_head_dim_tiling: bool = False,
+    kernel_options: dict[str, Any], qk_head_dim, v_head_dim, graph_sizevars
 ):
     """
     Mutates kernel options, adding head dimension calculations.
@@ -471,8 +467,6 @@ def set_head_dim_values(
         qk_head_dim: Query/Key head dimension
         v_head_dim: Value head dimension
         graph_sizevars: Graph size variables object with guard_int method
-        allow_head_dim_tiling: Allow splitting a QK head dim that is the sum of
-            two powers of two into two chunks (USE_HEAD_DIM_TILING)
 
     """
     # QK dimensions
@@ -481,16 +475,6 @@ def set_head_dim_values(
     kernel_options.setdefault(
         "QK_HEAD_DIM_ROUNDED", next_power_of_two(qk_head_dim_static)
     )
-
-    chunks = (
-        exact_power_of_2_split(qk_head_dim_static) if allow_head_dim_tiling else None
-    )
-    if chunks is None:
-        kernel_options["USE_HEAD_DIM_TILING"] = False
-    else:
-        kernel_options.setdefault("USE_HEAD_DIM_TILING", True)
-        kernel_options.setdefault("QK_HEAD_DIM_CHUNK0", chunks[0])
-        kernel_options.setdefault("QK_HEAD_DIM_CHUNK1", chunks[1])
 
     # V dimensions
     v_head_dim_static = graph_sizevars.guard_int(v_head_dim)
@@ -531,6 +515,34 @@ def exact_power_of_2_split(n):
     if not is_power_of_2(c1) or c1 < MIN_HEAD_DIM_CHUNK:
         return None
     return (c0, c1)
+
+
+def set_qk_head_dim_chunks(kernel_options: dict[str, Any], allow_split: bool) -> None:
+    """
+    Sets the widths of the QK tile: two exact chunks when allow_split is set and
+    the head dim splits, else one padded chunk (QK_HEAD_DIM_CHUNK1 == 0). The
+    widths follow from QK_HEAD_DIM, so any user-passed values are overwritten.
+    """
+    chunks = (
+        exact_power_of_2_split(kernel_options["QK_HEAD_DIM"]) if allow_split else None
+    )
+    if chunks is None:
+        chunks = (kernel_options["QK_HEAD_DIM_ROUNDED"], 0)
+    else:
+        # Exact chunks never read past the head dim.
+        kernel_options["SAFE_HEAD_DIM"] = True
+    kernel_options["QK_HEAD_DIM_CHUNK0"], kernel_options["QK_HEAD_DIM_CHUNK1"] = chunks
+
+
+def resolve_fwd_kernel_options(kernel_options: dict[str, Any]) -> dict[str, Any]:
+    """Returns a copy with the fwd_ overrides applied and the bwd_ options dropped."""
+    resolved = kernel_options.copy()
+    for k in kernel_options:
+        if k.startswith("fwd_"):
+            resolved[k[4:]] = resolved.pop(k)
+        elif k.startswith("bwd_"):
+            resolved.pop(k)
+    return resolved
 
 
 def next_power_of_two(n):
