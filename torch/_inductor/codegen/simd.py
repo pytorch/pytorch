@@ -6695,10 +6695,11 @@ class SIMDScheduling(BaseScheduling):
 
         self.free_buffers_in_scheduler()
 
-    @classmethod
-    @functools.lru_cache(None)  # until Scheduler.codegen is done
+    @staticmethod
+    # Cleared when loops are reordered or reindexed, and after Scheduler.codegen.
+    # merge_loops keeps the results, because it doesn't affect the tiling decision.
+    @functools.lru_cache(None)
     def candidate_tilings(
-        cls,
         node,
         numel,
         reduction_numel,
@@ -6740,7 +6741,7 @@ class SIMDScheduling(BaseScheduling):
             # Default to no tiling.
             tilings = [
                 CandidateTiling(
-                    tiling=cls.create_partial_tiling(
+                    tiling=SIMDScheduling.create_partial_tiling(
                         [collapse_ranges(ranges)], is_pointwise
                     ),
                     name="none",
@@ -6795,7 +6796,7 @@ class SIMDScheduling(BaseScheduling):
                 ):
                     tilings.append(
                         CandidateTiling(
-                            tiling=cls.create_partial_tiling(
+                            tiling=SIMDScheduling.create_partial_tiling(
                                 [
                                     collapse_ranges(ranges[:split]),
                                     collapse_ranges(ranges[split:]),
@@ -6835,7 +6836,7 @@ class SIMDScheduling(BaseScheduling):
         # Fill in the missing ranges.
         full_tilings = [
             CandidateTiling(
-                tiling=cls.complete_partial_tiling(
+                tiling=SIMDScheduling.complete_partial_tiling(
                     tiling.tiling, numel, reduction_numel
                 ),
                 score=tiling.score,
@@ -7312,17 +7313,18 @@ class SIMDScheduling(BaseScheduling):
         ):
             return False
         # The nodes of a large kernel usually have only a few different ranges.
-        all_ranges = OrderedSet(
-            tuple(tuple(ranges) for ranges in node.get_ranges())
-            for node in node_schedule
-            if isinstance(node, scheduler.SchedulerNode)
-        )
-        return all(
-            SIMDKernel.is_compatible(
-                tiling.values(), ranges, reduction_numel=reduction_numel
-            )
-            for ranges in all_ranges
-        )
+        compatible = OrderedSet[tuple[tuple[sympy.Expr, ...], ...]]()
+        for node in node_schedule:
+            if not isinstance(node, scheduler.SchedulerNode):
+                continue
+            ranges = tuple(tuple(r) for r in node.get_ranges())
+            if ranges not in compatible:
+                if not SIMDKernel.is_compatible(
+                    tiling.values(), ranges, reduction_numel=reduction_numel
+                ):
+                    return False
+                compatible.add(ranges)
+        return True
 
     @classmethod
     def get_first_compatible_tiling(
