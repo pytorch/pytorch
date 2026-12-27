@@ -989,53 +989,79 @@ static bool is_int_or_symint(PyObject* obj) {
   return false;
 }
 
+static bool check_intlist_item(
+    PyObject* item_ptr,
+    Py_ssize_t idx,
+    bool& has_torch_func,
+    py::object* failed_item,
+    std::vector<PyObject*>* overloaded_args,
+    py::object* owned_item = nullptr,
+    std::vector<py::object>* pinned_overloaded_args = nullptr) {
+  const bool exact_long = PyLong_CheckExact(item_ptr);
+  if (!exact_long && overloaded_args &&
+      check_has_torch_function(item_ptr, /*ignore_mode*/ true)) {
+    append_overloaded_arg(overloaded_args, item_ptr, /*obj_is_type*/ false);
+    if (owned_item && *owned_item && pinned_overloaded_args) {
+      pinned_overloaded_args->emplace_back(std::move(*owned_item));
+    }
+    has_torch_func = true;
+  }
+  if (idx == 0 && !exact_long && !is_int_or_symint(item_ptr)) {
+    // NOTE: JIT tracer allows arbitrary scalar tensors to act as ints
+    // in an intlist argument. Even float or complex scalar tensors.
+    const bool r =
+        (jit::tracer::isTracing() && THPVariable_Check(item_ptr) &&
+         THPVariable_Unpack(item_ptr).sizes().empty());
+    if (!r && failed_item != nullptr) {
+      *failed_item = py::reinterpret_borrow<py::object>(item_ptr);
+    }
+    if (!r && !has_torch_func) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static bool is_int_or_symint_list(
     PyObject* obj,
     int broadcast_size,
     py::object* failed_item = nullptr,
-    std::vector<PyObject*>* overloaded_args = nullptr) {
-  const bool is_tuple = PyTuple_Check(obj);
-  if (is_tuple || PyList_Check(obj)) {
-    const auto size = is_tuple ? PyTuple_GET_SIZE(obj) : PyList_GET_SIZE(obj);
-    if (size == 0) {
-      return true;
-    }
-
-    // Check all elements, not just the first one, when looking for torch
-    // functions
+    std::vector<PyObject*>* overloaded_args = nullptr,
+    std::vector<py::object>* pinned_overloaded_args = nullptr) {
+  if (PyTuple_Check(obj)) {
+    const Py_ssize_t size = PyTuple_GET_SIZE(obj);
     bool has_torch_func = false;
-
-    for (Py_ssize_t idx = 0; idx < size; idx++) {
-      PyObject* item_ptr =
-          is_tuple ? PyTuple_GET_ITEM(obj, idx) : PyList_GET_ITEM(obj, idx);
-
-      // Check if this element has torch function
-      if (overloaded_args &&
-          check_has_torch_function(item_ptr, /*ignore_mode*/ true)) {
-        append_overloaded_arg(overloaded_args, item_ptr, /*obj_is_type*/ false);
-        has_torch_func = true;
-      }
-
-      // For the first element, do the original type checking
-      if (idx == 0) {
-        if (is_int_or_symint(item_ptr)) {
-          continue;
-        }
-
-        // NOTE: JIT tracer allows arbitrary scalar tensors to act as ints
-        // in an intlist argument. Even float or complex scalar tensors.
-        bool r =
-            (jit::tracer::isTracing() && THPVariable_Check(item_ptr) &&
-             THPVariable_Unpack(item_ptr).sizes().empty());
-        if (!r && failed_item != nullptr) {
-          *failed_item = py::reinterpret_borrow<py::object>(item_ptr);
-        }
-        if (!r && !has_torch_func) {
-          return false;
-        }
+    for (Py_ssize_t idx = 0; idx < size; ++idx) {
+      if (!check_intlist_item(
+              PyTuple_GET_ITEM(obj, idx),
+              idx,
+              has_torch_func,
+              failed_item,
+              overloaded_args)) {
+        return false;
       }
     }
-
+    return true;
+  }
+  if (PyList_Check(obj)) {
+    const Py_ssize_t size = PyList_GET_SIZE(obj);
+    bool has_torch_func = false;
+    for (Py_ssize_t idx = 0; idx < size; ++idx) {
+      py::object owned_item;
+      PyObject* item_ptr = detail::try_get_list_item(obj, idx, owned_item);
+      TORCH_CHECK(
+          item_ptr != nullptr, "list changed size during argument parsing");
+      if (!check_intlist_item(
+              item_ptr,
+              idx,
+              has_torch_func,
+              failed_item,
+              overloaded_args,
+              &owned_item,
+              pinned_overloaded_args)) {
+        return false;
+      }
+    }
     return true;
   }
 
@@ -1049,8 +1075,10 @@ auto FunctionParameter::check(
     PyObject* obj,
     std::vector<PyObject*>& overloaded_args,
     int argnum,
-    py::object* failed_item) -> bool {
-  if (_check(obj, overloaded_args, argnum, failed_item)) {
+    py::object* failed_item,
+    std::vector<py::object>* pinned_overloaded_args) -> bool {
+  if (_check(
+          obj, overloaded_args, argnum, failed_item, pinned_overloaded_args)) {
     return true;
   }
   // NB: This will not detect torch function inside elements of a list.  So
@@ -1070,7 +1098,8 @@ auto FunctionParameter::_check(
     PyObject* obj,
     std::vector<PyObject*>& overloaded_args,
     int argnum,
-    py::object* failed_item) -> bool {
+    py::object* failed_item,
+    std::vector<py::object>* pinned_overloaded_args) -> bool {
   switch (type_) {
     case ParameterType::TENSOR: {
       if (is_tensor_and_append_overloaded(obj, &overloaded_args)) {
@@ -1163,7 +1192,8 @@ auto FunctionParameter::_check(
     // Allow SymInt where int is expected; we'll guard in this case
     case ParameterType::INT_LIST:
     case ParameterType::SYM_INT_LIST:
-      return is_int_or_symint_list(obj, size, failed_item, &overloaded_args);
+      return is_int_or_symint_list(
+          obj, size, failed_item, &overloaded_args, pinned_overloaded_args);
     case ParameterType::DISPATCH_KEY_SET:
       return py::isinstance<c10::DispatchKeySet>(py::handle(obj));
     default:
@@ -1616,7 +1646,8 @@ bool FunctionSignature::parse(
     PyObject* kwargs,
     PyObject* dst[], // NOLINT
     std::vector<PyObject*>& overloaded_args,
-    bool raise_exception) {
+    bool raise_exception,
+    std::vector<py::object>* pinned_overloaded_args) {
   Py_ssize_t nargs = args ? PyTuple_GET_SIZE(args) : 0;
   auto remaining_kwargs = kwargs ? PyDict_Size(kwargs) : 0;
   size_t arg_pos = 0;
@@ -1679,7 +1710,12 @@ bool FunctionSignature::parse(
         missing_args(*this, i);
       }
       return false;
-    } else if (param.check(obj, overloaded_args, i, &failed_item)) {
+    } else if (param.check(
+                   obj,
+                   overloaded_args,
+                   i,
+                   &failed_item,
+                   pinned_overloaded_args)) {
       dst[i++] = obj;
       // XXX: the Variable check is necessary because sizes become tensors when
       // tracer is enabled. This behavior easily leads to ambiguities, and we
@@ -1687,7 +1723,11 @@ bool FunctionSignature::parse(
     } else if (
         varargs_eligible &&
         (is_int_or_symint_list(
-            args, param.size, &failed_item, &overloaded_args))) {
+            args,
+            param.size,
+            &failed_item,
+            &overloaded_args,
+            pinned_overloaded_args))) {
       // take all positional arguments as this parameter
       // e.g. permute(1, 2, 3) -> permute((1, 2, 3))
       dst[i++] = args;
@@ -1806,27 +1846,44 @@ PythonArgs PythonArgParser::raw_parse(
   if (signatures_.size() == 1) {
     auto& signature = signatures_[0];
     std::vector<PyObject*> overloaded_args;
-    signature.parse(self, args, kwargs, parsed_args, overloaded_args, true);
+    std::vector<py::object> pinned_overloaded_args;
+    signature.parse(
+        self,
+        args,
+        kwargs,
+        parsed_args,
+        overloaded_args,
+        true,
+        &pinned_overloaded_args);
     check_deprecated(signature);
     return PythonArgs(
         traceable,
         skip_torch_function,
         signature,
         parsed_args,
-        std::move(overloaded_args));
+        std::move(overloaded_args),
+        std::move(pinned_overloaded_args));
   }
 
   for (auto& signature : signatures_) {
     std::vector<PyObject*> overloaded_args;
+    std::vector<py::object> pinned_overloaded_args;
     if (signature.parse(
-            self, args, kwargs, parsed_args, overloaded_args, false)) {
+            self,
+            args,
+            kwargs,
+            parsed_args,
+            overloaded_args,
+            false,
+            &pinned_overloaded_args)) {
       check_deprecated(signature);
       return PythonArgs(
           traceable,
           skip_torch_function,
           signature,
           parsed_args,
-          std::move(overloaded_args));
+          std::move(overloaded_args),
+          std::move(pinned_overloaded_args));
     }
   }
 
@@ -1853,7 +1910,15 @@ void PythonArgParser::print_error(
   if (plausible_idxs.size() == 1) {
     auto& signature = signatures_[plausible_idxs[0]];
     std::vector<PyObject*> overloaded_args;
-    signature.parse(self, args, kwargs, parsed_args, overloaded_args, true);
+    std::vector<py::object> pinned_overloaded_args;
+    signature.parse(
+        self,
+        args,
+        kwargs,
+        parsed_args,
+        overloaded_args,
+        true,
+        &pinned_overloaded_args);
   }
 
   // Say why each plausible overload did not match with its own parse() error;
@@ -1867,7 +1932,15 @@ void PythonArgParser::print_error(
     if (num_args >= signature.min_args && num_args <= signature.max_args) {
       try {
         std::vector<PyObject*> overloaded_args;
-        signature.parse(self, args, kwargs, parsed_args, overloaded_args, true);
+        std::vector<py::object> pinned_overloaded_args;
+        signature.parse(
+            self,
+            args,
+            kwargs,
+            parsed_args,
+            overloaded_args,
+            true,
+            &pinned_overloaded_args);
       } catch (const c10::Error& e) {
         reason = e.what_without_backtrace();
       }

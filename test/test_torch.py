@@ -9598,6 +9598,172 @@ class TestTorch(TestCase):
         self.assertIn("didn't match because: std(): argument 'unbiased' (position 3) must be bool, not str", msg)
         self.assertIn("didn't match because: std() takes", msg)
 
+    @skipIfTorchDynamo("tests mutating a Python list inside __index__ during C++ arg parsing")
+    def test_parsing_intlist_mutated_during_index(self):
+        class MutatingIdx:
+            def __init__(self, target, val, action):
+                self.target = target
+                self.val = val
+                self.action = action
+
+            def __index__(self):
+                self.action(self.target)
+                return self.val
+
+        a = torch.arange(6)
+        # Clearing the list during __index__ must raise instead of reading out of bounds
+        # or silently truncating (is_int_or_symint_list, symintlist, intlistWithDefault).
+        lst = []
+        lst.extend([MutatingIdx(lst, 2, list.clear), 3])
+        with self.assertRaisesRegex(RuntimeError, "list changed size during argument parsing"):
+            a.view(lst)
+
+        lst2 = []
+        lst2.extend([1, MutatingIdx(lst2, 2, list.clear), 3])
+        with self.assertRaisesRegex(RuntimeError, "list changed size during argument parsing"):
+            a.view(lst2)
+
+        # A shrunk list whose remaining prefix happens to be a valid shape must
+        # still raise instead of silently succeeding with a truncated shape.
+        short_ok = []
+        short_ok.extend([1, MutatingIdx(short_ok, 2, list.clear), 1])
+        with self.assertRaisesRegex(RuntimeError, "list changed size during argument parsing"):
+            torch.zeros(2).view(short_ok)
+
+        # Under JIT tracing, shrinking a list must raise rather than feeding
+        # uninitialized memory into ArgumentStash's stashed IntArrayRef slots.
+        traced_lst = []
+        traced_lst.extend([torch.tensor(2), MutatingIdx(traced_lst, 3, list.clear), 1])
+        with self.assertRaisesRegex(RuntimeError, "list changed size during argument parsing"):
+            torch.jit._get_trace_graph(lambda x: x.view(traced_lst), a)
+
+        # Clearing before unpacking the second element of intlistWithDefault (permute).
+        m = torch.zeros(2, 3, 4)
+        p = []
+        p.extend([1, MutatingIdx(p, 0, list.clear), 2])
+        with self.assertRaisesRegex(RuntimeError, "list changed size during argument parsing"):
+            m.permute(p)
+
+        # Appending during __index__ must stay bounded by the initial list length.
+        g = []
+        g.extend([2, MutatingIdx(g, 3, lambda x: x.append(99))])
+        self.assertEqual(a.view(g).shape, (2, 3))
+        self.assertEqual(len(g), 3)
+
+        # Unreferenced element clearing lst and failing must stay pinned through error formatting.
+        # Renaming the class in __del__ makes an unpinned object produce "Freed" instead.
+        def make_clear_and_return_non_int():
+            class ClearAndReturnNonInt:
+                def __init__(self, target):
+                    self.target = target
+
+                def __index__(self):
+                    self.target.clear()
+                    return "not_an_int"  # noqa: PLE0305
+
+                def __del__(self):
+                    type(self).__name__ = "Freed"
+
+            return ClearAndReturnNonInt
+
+        class ClearAndRaise:
+            def __init__(self, target):
+                self.target = target
+
+            def __index__(self):
+                self.target.clear()
+                raise ValueError("idx boom")
+
+            def __del__(self):
+                type(self).__name__ = "Freed"
+
+        lst_fail0 = []
+        lst_fail0.append(ClearAndRaise(lst_fail0))
+        lst_fail0.append(3)
+        with self.assertRaisesRegex(TypeError, "ClearAndRaise"):
+            torch.Tensor._make_wrapper_subclass(torch.Tensor, lst_fail0)
+
+        # Returning a non-int drops __index__'s frame before CPython raises TypeError,
+        # exercising owned_item pinning in symintlist and intlistWithDefault directly.
+        cls1 = make_clear_and_return_non_int()
+        lst_fail1 = [2]
+        lst_fail1.append(cls1(lst_fail1))
+        with self.assertRaisesRegex(TypeError, "ClearAndReturnNonInt"):
+            a.view(lst_fail1)
+
+        cls2 = make_clear_and_return_non_int()
+        p_fail1 = [1]
+        p_fail1.append(cls2(p_fail1))
+        p_fail1.append(2)
+        with self.assertRaisesRegex(TypeError, "ClearAndReturnNonInt"):
+            m.permute(p_fail1)
+
+        err_events = []
+
+        class ErrMeta(type):
+            def __subclasscheck__(cls, sub):
+                err_events.append("subcheck")
+                return super().__subclasscheck__(sub)
+
+        class TF1(metaclass=ErrMeta):
+            def __init__(self, target):
+                self.target = target
+                self.n = 0
+
+            def __index__(self):
+                self.n += 1
+                if self.n >= 2:
+                    self.target[0] = 0
+                return 0
+
+            def __del__(self):
+                err_events.append("del1")
+
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                return NotImplemented
+
+        class TF2:
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                return NotImplemented
+
+        err_lst = []
+        err_lst.extend([TF1(err_lst), TF2()])
+        with self.assertRaisesRegex(TypeError, "sum"):
+            torch.sum(torch.zeros(2, 3), err_lst, dtype="bad")
+        self.assertEqual(err_events, ["subcheck", "subcheck", "del1"])
+
+    @skipIfCrossRef
+    @skipIfTorchDynamo("tests CPython __index__ list mutation during PythonArgParser intlist parsing")
+    def test_parsing_intlist_mutated_torch_function_pinned(self):
+        # Unreferenced __torch_function__ element evicted from lst during __index__
+        # must stay alive until dispatch and be released immediately afterwards.
+        a = torch.arange(6)
+        events = []
+
+        class ReplaceWithTorchFunction:
+            def __init__(self, target):
+                self.target = target
+
+            def __index__(self):
+                self.target[0] = 0
+                return 2
+
+            def __del__(self):
+                events.append("del")
+
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                events.append(("tf", cls in types))
+                return "handled"
+
+        tf_lst = []
+        tf_lst.append(ReplaceWithTorchFunction(tf_lst))
+        tf_lst.append(3)
+        self.assertEqual(a.view(tf_lst), "handled")
+        self.assertEqual(events, [("tf", True), "del"])
+
     def test_from_buffer(self):
         a = bytearray([1, 2, 3, 4])
         self.assertEqual(torch.ByteStorage.from_buffer(a).tolist(), [1, 2, 3, 4])
