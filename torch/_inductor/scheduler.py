@@ -948,9 +948,10 @@ class NestedReduction:
     @classmethod
     def is_candidate(cls, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
         """Cheap filter for dependent reductions with different reduction sizes."""
-        if not cls._is_enabled_for(
+        # Most nodes aren't reductions, so check that first.
+        if not cls._is_dependent_reduction_pair(
             node1, node2
-        ) or not cls._is_dependent_reduction_pair(node1, node2):
+        ) or not cls._is_enabled_for(node1, node2):
             return False
         _, (_, rnumel1) = node1.group
         _, (_, rnumel2) = node2.group
@@ -1270,10 +1271,10 @@ class NestedReduction:
             if (
                 upstream is not None
                 and upstream.is_reduction()
-                and cls.is_candidate(upstream, reduction)
                 and V.graph.sizevars.statically_known_equals(
                     sympy_product(upstream.group[1]), full_numel
                 )
+                and cls.is_candidate(upstream, reduction)
             ):
                 return None
         return grouping
