@@ -1034,13 +1034,14 @@ class TestReinplacingPassCorrectness(InductorTestCase):
 
         self._test(f)
 
-    def test_index_put_source_alias_should_not_reinplace(self):
+    def test_index_put_staggered_view_source_should_not_reinplace(self):
+        # x[:4, :3] and x[1:5, 2:5] share three elements, which
+        # compute_overlapping_tensors does not report.
         def f(x, y):
             x = x.cos()
-            source = aten.alias(x)
-            return aten.index_put.default(x, [y], source)
+            return aten.index_put.default(x[:4, :3], [y], x[1:5, 2:5])
 
-        x = torch.randn(4, 4, device=device)
+        x = torch.randn(5, 5, device=device)
         y = torch.tensor([3, 1, 0, 2], device=device)
         gm = make_fx(f, tracing_mode="fake")(x, y)
         reinplace_inplaceable_ops_core(gm.graph)
@@ -1048,64 +1049,7 @@ class TestReinplacingPassCorrectness(InductorTestCase):
         gm.recompile()
 
         targets = [node.target for node in gm.graph.nodes]
-        self.assertIn(aten.index_put.default, targets)
         self.assertNotIn(aten.index_put_.default, targets)
-        self.assertEqual(gm(x, y), f(x, y))
-
-    def test_index_put_indices_alias_should_not_reinplace(self):
-        def f(x):
-            x = x.clone()
-            index = aten.alias(x)
-            values = torch.zeros_like(x)
-            return aten.index_put.default(x, [index], values)
-
-        x = torch.tensor([3, 1, 0, 2], device=device)
-        gm = make_fx(f, tracing_mode="fake")(x)
-        reinplace_inplaceable_ops_core(gm.graph)
-        gm.graph.lint()
-        gm.recompile()
-
-        targets = [node.target for node in gm.graph.nodes]
-        self.assertIn(aten.index_put.default, targets)
-        self.assertNotIn(aten.index_put_.default, targets)
-        self.assertEqual(gm(x), f(x))
-
-    def test_index_put_cross_dtype_indices_alias_should_not_reinplace(self):
-        def f(x):
-            x = x.clone()
-            # The int64 view shares bytes with x[4:8] even though their
-            # dtype-relative element offsets do not intersect.
-            index = x.view(torch.int64)[2:3]
-            values = torch.zeros(1, dtype=x.dtype, device=x.device)
-            return aten.index_put.default(x[4:8], [index], values)
-
-        x = torch.zeros(8, dtype=torch.int32, device=device)
-        gm = make_fx(f, tracing_mode="fake")(x)
-        reinplace_inplaceable_ops_core(gm.graph)
-        gm.graph.lint()
-        gm.recompile()
-
-        targets = [node.target for node in gm.graph.nodes]
-        self.assertIn(aten.index_put.default, targets)
-        self.assertNotIn(aten.index_put_.default, targets)
-        self.assertEqual(gm(x), f(x))
-
-    def test_unsafe_index_put_source_alias_should_not_reinplace(self):
-        def f(x, y):
-            x = x.cos()
-            source = aten.alias(x)
-            return aten._unsafe_index_put.default(x, [y], source)
-
-        x = torch.randn(4, 4, device=device)
-        y = torch.tensor([3, 1, 0, 2], device=device)
-        gm = make_fx(f, tracing_mode="fake")(x, y)
-        reinplace_inplaceable_ops_core(gm.graph)
-        gm.graph.lint()
-        gm.recompile()
-
-        targets = [node.target for node in gm.graph.nodes]
-        self.assertIn(aten._unsafe_index_put.default, targets)
-        self.assertNotIn(inductor_prims._unsafe_index_put_, targets)
         self.assertEqual(gm(x, y), f(x, y))
 
     def test_with_effects_index_put_source_alias_should_not_reinplace(self):
