@@ -1,4 +1,5 @@
 #include <c10/core/Allocator.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 
@@ -56,6 +57,12 @@ at::Allocator* GetAllocator(const at::DeviceType& t) {
   auto* alloc = allocator_array[static_cast<int>(t)];
   TORCH_INTERNAL_ASSERT_DEBUG_ONLY(alloc, "Allocator for ", t, " is not set.");
   return alloc;
+}
+
+bool IsRegisteredAllocator(const at::Allocator* alloc) {
+  return alloc != nullptr &&
+      std::find(allocator_array.begin(), allocator_array.end(), alloc) !=
+      allocator_array.end();
 }
 
 namespace {

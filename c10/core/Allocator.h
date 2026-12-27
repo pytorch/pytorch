@@ -306,6 +306,9 @@ struct C10_API InefficientStdFunctionContext {
 C10_API void SetAllocator(DeviceType t, Allocator* alloc, uint8_t priority = 0);
 C10_API Allocator* GetAllocator(const DeviceType& t);
 
+// Compares addresses only, so `alloc` may be an arbitrary, invalid pointer.
+C10_API bool IsRegisteredAllocator(const Allocator* alloc);
+
 template <DeviceType t>
 struct AllocatorRegisterer {
   explicit AllocatorRegisterer(Allocator* alloc) {
