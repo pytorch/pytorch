@@ -8193,9 +8193,10 @@ If not, they are drawn without replacement, which means that when a
 sample index is drawn for a row, it cannot be drawn again for that row.
 
 .. note::
-    When drawn without replacement, :attr:`num_samples` must be lower than
-    number of non-zero elements in :attr:`input` (or the min number of non-zero
-    elements in each row of :attr:`input` if it is a matrix).
+    When drawn without replacement, :attr:`num_samples` must not exceed the
+    number of elements in :attr:`input` (or in each row of :attr:`input` if it
+    is a matrix). If it exceeds the number of non-zero elements, no error is
+    raised and the remaining samples are indices of zero-probability elements.
 
 Args:
     input (Tensor): the input tensor containing probabilities
