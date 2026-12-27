@@ -19,9 +19,14 @@ from ..select_algorithm import (
     autotune_select_algorithm,
     ExternKernelChoice,
     realize_inputs,
+    SymbolicGridFn,
     TritonTemplate,
 )
 from ..utils import (
+    _commit_xpu_descriptor_conditions,
+    _descriptor_max_offset,
+    _use_xpu_descriptor_template,
+    _xpu_descriptor_operand_conditions,
     flydsl_device_properties,
     flydsl_xcc_count,
     GPU_ALIGN_BYTES,
@@ -55,6 +60,26 @@ triton_scaled_grouped_mm_template = TritonTemplate(
     name="scaled_grouped_mm",
     grid=persistent_grouped_mm_grid,
     source=load_kernel_template("triton_mm_grouped"),
+)
+
+
+@SymbolicGridFn
+def xpu_grouped_mm_grid(g, m, n, meta, *, cdiv):
+    """One program per output tile. Group sizes are only known on device, so a ragged
+    M or N launches an upper bound in which every group adds at most one partial tile."""
+    m_tiles = cdiv(m, meta["BLOCK_M"])
+    n_tiles = cdiv(n, meta["BLOCK_N"])
+    if meta["A_IS_2D"] and not meta["B_IS_2D"]:
+        return ((m_tiles + g) * n_tiles, 1, 1)
+    if meta["B_IS_2D"] and not meta["A_IS_2D"]:
+        return (m_tiles * (n_tiles + g), 1, 1)
+    return (g * m_tiles * n_tiles, 1, 1)
+
+
+triton_xpu_grouped_mm_template = TritonTemplate(
+    name="grouped_mm_xpu",
+    grid=xpu_grouped_mm_grid,
+    source=load_kernel_template("triton_mm_grouped_xpu"),
 )
 
 cutedsl_grouped_mm_template = CuteDSLTemplate(
@@ -190,7 +215,30 @@ def get_flydsl_grouped_mm_template_kwargs(
     ]
 
 
-def has_grouped_mm_triton_support() -> bool:
+def _xpu_grouped_mm_operands_compatible(mat_a: TensorBox, mat_b: TensorBox) -> bool:
+    """Whether `mat_a` and `mat_b` satisfy the XPU tensor-descriptor load contract
+    (unit inner stride, 16-byte aligned row/batch strides and storage offset, and
+    int32 shapes and max offsets). Odd inner widths are kept: XPU grouped_mm has no
+    pointer-based Triton fallback template, and Triton lowers odd-width descriptors
+    to masked gathers."""
+    conditions = []
+    int32_shapes = []
+    for mat in (mat_a, mat_b):
+        mat_conditions = _xpu_descriptor_operand_conditions(mat)
+        if mat_conditions is None:
+            return False
+        conditions.extend(mat_conditions)
+        size = mat.get_size()
+        int32_shapes.append([*size, _descriptor_max_offset(size, mat.get_stride())])
+    return _commit_xpu_descriptor_conditions(conditions, int32_shapes)
+
+
+def has_grouped_mm_triton_support(
+    device: torch.device | None = None, dtype: torch.dtype = torch.bfloat16
+) -> bool:
+    """Whether `device` and `dtype` support a Triton grouped_mm template."""
+    if device is not None and device.type == "xpu":
+        return _use_xpu_descriptor_template(device, dtype)
     if not torch.cuda.is_available():
         return False
     if torch.version.hip:
@@ -330,7 +378,9 @@ def can_use_triton_kernel(
     bias: TensorBox | None,
     scale_result: TensorBox | None,
 ) -> bool:
-    if not has_grouped_mm_triton_support():
+    device = mat_a.get_device_or_error()
+    # Grouped mm outputs mat_a's dtype.
+    if not has_grouped_mm_triton_support(device, mat_a.get_dtype()):
         return False
     if not has_triton():
         return False
@@ -485,7 +535,21 @@ def _tuned_grouped_mm_common(
 
     scaled = scale_a is not None
 
-    if (
+    if layout.device.type == "xpu":
+        if (
+            is_nonzero
+            and not scaled
+            and use_triton_template(layout)
+            and can_use_triton_kernel(mat_a, mat_b, offs, bias, scale_result)
+            and _xpu_grouped_mm_operands_compatible(mat_a, mat_b)
+        ):
+            kernel_inputs = GroupedMMKernelInputs(input_nodes, layout, g)
+            choices.extend(
+                V.choices.get_template_configs(
+                    kernel_inputs, [triton_xpu_grouped_mm_template], algorithm_name
+                )
+            )
+    elif (
         is_nonzero
         and use_triton_template(layout)
         and can_use_triton_kernel(mat_a, mat_b, offs, bias, scale_result)

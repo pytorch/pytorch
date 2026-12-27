@@ -3125,6 +3125,14 @@ def use_flex_tdm_descriptor(
     return True
 
 
+def _descriptor_max_offset(
+    sizes: Sequence[sympy.Expr], strides: Sequence[sympy.Expr]
+) -> sympy.Expr | int:
+    """The largest element offset a descriptor over `sizes` and `strides` addresses,
+    which can overflow int32 even when every size fits."""
+    return sum((size - 1) * stride for size, stride in zip(sizes, strides))
+
+
 def _tma_descriptor_max_offset_fits_in_int32(
     mat: IRNode, add_guards: bool = False
 ) -> bool:
@@ -3132,9 +3140,7 @@ def _tma_descriptor_max_offset_fits_in_int32(
     # descriptor's max addressable offset even when every per-dim size
     # fits.
     int32_max = torch.iinfo(torch.int32).max
-    max_offset = sum(
-        (size - 1) * stride for size, stride in zip(mat.get_size(), mat.get_stride())
-    )
+    max_offset = _descriptor_max_offset(mat.get_size(), mat.get_stride())
     if isinstance(max_offset, (int, sympy.Integer)):
         return max_offset <= int32_max
 
@@ -3146,6 +3152,53 @@ def _tma_descriptor_max_offset_fits_in_int32(
         if add_guards
         else V.graph.sizevars.statically_known_true(condition)
     )
+
+
+def _xpu_descriptor_operand_conditions(mat: IRNode) -> list[sympy.Expr] | None:
+    """Symbolic layout conditions (unit inner stride, 16-byte aligned outer and
+    leading strides and storage offset) for loading a rank-2 or rank-3 operand
+    through an XPU tensor descriptor, or None if rejected on hints."""
+    from .virtualized import V
+
+    sizevars = V.graph.sizevars
+    strides = mat.get_stride()
+    rank = len(strides)
+    if rank not in (2, 3) or mat.get_name() in V.graph.unaligned_buffers:
+        return None
+    row_major = tdm_descriptor_row_major(mat, rank)
+    if row_major is None:
+        return None
+    inner, outer = (
+        (strides[-1], strides[-2]) if row_major else (strides[-2], strides[-1])
+    )
+    conditions: list[sympy.Expr] = [sympy.Eq(inner, 1)]
+    itemsize = mat.get_dtype().itemsize
+    for nbytes in (
+        outer * itemsize,
+        *(stride * itemsize for stride in strides[:-2]),
+        mat.get_layout().offset * itemsize,
+    ):
+        if not _bytes_aligned(sizevars.replace_backed_symbols_with_hints(nbytes)):
+            return None
+        conditions.append(sympy.Eq(Mod(nbytes, TMA_ALIGNMENT), 0))
+    return conditions
+
+
+def _commit_xpu_descriptor_conditions(
+    conditions: Sequence[sympy.Expr],
+    int32_shapes: Sequence[Sequence[sympy.Expr]],
+) -> bool:
+    from .virtualized import V
+
+    sizevars = V.graph.sizevars
+    aot_mode = V.graph.aot_mode
+    if not _descriptor_shapes_fit_in_int32(int32_shapes, add_guards=not aot_mode):
+        return False
+    condition = sympy.And(*conditions)
+    if sizevars.statically_known_true(condition):
+        return True
+    # AOTI does not check Inductor's guards at runtime.
+    return not aot_mode and sizevars.guard_or_false(condition)
 
 
 def _xpu_descriptor_operands_compatible(
@@ -3166,63 +3219,45 @@ def _xpu_descriptor_operands_compatible(
     from .virtualized import V
 
     sizevars = V.graph.sizevars
-    aot_mode = V.graph.aot_mode
-    conditions = []
+    conditions: list[sympy.Expr] = []
     for mat in matrices:
-        strides = mat.get_stride()
-        if len(strides) != rank or mat.get_name() in V.graph.unaligned_buffers:
+        if len(mat.get_stride()) != rank:
             return False
-        row_major = tdm_descriptor_row_major(mat, rank)
-        if row_major is None:
+        mat_conditions = _xpu_descriptor_operand_conditions(mat)
+        if mat_conditions is None:
             return False
-        inner, outer = (
-            (strides[-1], strides[-2]) if row_major else (strides[-2], strides[-1])
-        )
-        conditions.append(sympy.Eq(inner, 1))
-        itemsize = mat.get_dtype().itemsize
+        conditions.extend(mat_conditions)
         if rank == 3:
             # Xe2 2D block loads need a 4-byte aligned surface width; the mm
             # template trims odd K itself (K_MAIN), the bmm template does not.
+            row_major = bool(tdm_descriptor_row_major(mat, rank))
             inner_size = mat.get_size()[-1] if row_major else mat.get_size()[-2]
-            inner_bytes = inner_size * itemsize
+            inner_bytes = inner_size * mat.get_dtype().itemsize
             if not _bytes_aligned(
                 sizevars.replace_backed_symbols_with_hints(inner_bytes), alignment=4
             ):
                 return False
             conditions.append(sympy.Eq(Mod(inner_bytes, 4), 0))
-        for nbytes in (
-            outer * itemsize,
-            *(stride * itemsize for stride in strides[:-2]),
-            mat.get_layout().offset * itemsize,
-        ):
-            if not _bytes_aligned(sizevars.replace_backed_symbols_with_hints(nbytes)):
-                return False
-            conditions.append(sympy.Eq(Mod(nbytes, TMA_ALIGNMENT), 0))
 
-    if not _descriptor_shapes_fit_in_int32(
-        [mat.get_size()[-2:] for mat in matrices], add_guards=not aot_mode
-    ):
-        return False
-    condition = sympy.And(*conditions)
-    if sizevars.statically_known_true(condition):
-        return True
-    return not aot_mode and sizevars.guard_or_false(condition)
+    return _commit_xpu_descriptor_conditions(
+        conditions, [mat.get_size()[-2:] for mat in matrices]
+    )
 
 
-def _use_xpu_descriptor_template_for_layout(layout: Layout) -> bool:
+def _use_xpu_descriptor_template(device: torch.device, dtype: torch.dtype) -> bool:
     """Config, device, dtype and arch gate shared by the XPU descriptor templates."""
     if not config.triton.enable_xpu_mm_templates:
         return False
-    if layout.device.type != "xpu" or layout.dtype not in (
-        torch.bfloat16,
-        torch.float16,
-    ):
+    if device.type != "xpu" or dtype not in (torch.bfloat16, torch.float16):
         return False
     from torch.utils._triton import has_triton_stable_tma_api
     from torch.xpu._utils import get_xpu_arch, XPUArch
 
-    arch = get_xpu_arch(layout.device)
-    return has_triton_stable_tma_api() and arch >= XPUArch.Xe2
+    return has_triton_stable_tma_api() and get_xpu_arch(device) >= XPUArch.Xe2
+
+
+def _use_xpu_descriptor_template_for_layout(layout: Layout) -> bool:
+    return _use_xpu_descriptor_template(layout.device, layout.dtype)
 
 
 def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
@@ -3256,26 +3291,21 @@ def xpu_descriptor_store_compatible(layout: Layout) -> bool:
     from .virtualized import V
 
     sizevars = V.graph.sizevars
-    aot_mode = V.graph.aot_mode
     strides = layout.stride
     if len(strides) not in (2, 3):
         return False
     if sizevars.replace_backed_symbols_with_hints(strides[-1]) != 1:
         return False
     itemsize = layout.dtype.itemsize
-    conditions = [sympy.Eq(strides[-1], 1)]
+    conditions: list[sympy.Expr] = [sympy.Eq(strides[-1], 1)]
     byte_pitches = [stride * itemsize for stride in strides[:-1]]
     for nbytes in (*byte_pitches, layout.offset * itemsize):
         if not _bytes_aligned(sizevars.replace_backed_symbols_with_hints(nbytes)):
             return False
         conditions.append(sympy.Eq(Mod(nbytes, TMA_ALIGNMENT), 0))
-    if not _descriptor_shapes_fit_in_int32([layout.size], add_guards=not aot_mode):
-        return False
-    condition = sympy.And(*conditions)
-    if sizevars.statically_known_true(condition):
-        return True
-    # AOTI does not check Inductor's guards at runtime.
-    return not aot_mode and sizevars.guard_or_false(condition)
+    return _commit_xpu_descriptor_conditions(
+        conditions, [[*layout.size, _descriptor_max_offset(layout.size, layout.stride)]]
+    )
 
 
 def use_triton_tma_template(

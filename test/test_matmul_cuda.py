@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import unittest
+import unittest.mock
 import warnings
 from collections.abc import Callable
 from functools import partial, wraps
@@ -1319,8 +1320,18 @@ print("DONE", flush=True)
     @parametrize("b_row_major", [False, True])
     @parametrize("max_autotune", [False, True])
     def test_grouped_gemm_compiled(self, device, op, a_row_major, b_row_major, max_autotune):
-        if max_autotune and torch.device(device).type == "xpu":
-            self.skipTest("XPU has no Triton grouped_mm template, only the ATEN kernel")
+        dev = torch.device(device)
+        if max_autotune and dev.type == "xpu":
+            from torch.xpu._utils import XPUArch
+
+            # The XPU template is gated to Xe2+; force it so PVC CI runners cover it.
+            self.enterContext(
+                unittest.mock.patch(
+                    "torch.xpu._utils.get_xpu_arch", return_value=XPUArch.Xe2
+                )
+            )
+        if max_autotune and not has_grouped_mm_triton_support(dev):
+            self.skipTest("No Triton grouped_mm template on this device")
         dtype_AB = torch.bfloat16
         dtype_offset = torch.int32
 
