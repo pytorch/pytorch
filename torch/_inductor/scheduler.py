@@ -948,9 +948,10 @@ class NestedReduction:
     @classmethod
     def is_candidate(cls, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
         """Cheap filter for dependent reductions with different reduction sizes."""
-        if not cls._is_enabled_for(
+        # Most nodes aren't reductions, so check that first.
+        if not cls._is_dependent_reduction_pair(
             node1, node2
-        ) or not cls._is_dependent_reduction_pair(node1, node2):
+        ) or not cls._is_enabled_for(node1, node2):
             return False
         _, (_, rnumel1) = node1.group
         _, (_, rnumel2) = node2.group
@@ -1270,10 +1271,10 @@ class NestedReduction:
             if (
                 upstream is not None
                 and upstream.is_reduction()
-                and cls.is_candidate(upstream, reduction)
                 and V.graph.sizevars.statically_known_equals(
                     sympy_product(upstream.group[1]), full_numel
                 )
+                and cls.is_candidate(upstream, reduction)
             ):
                 return None
         return grouping
@@ -6807,6 +6808,10 @@ class Scheduler:
         self._tiling_memory_cache: dict[tuple[Any, ...], Any] = {}
         # buffer name -> reuse key, see _single_user_read_reuse_keys
         self._fusion_reuse_keys: dict[str, Any] = {}
+        # The fusion search compares the same deps for many pairs of nodes.
+        self._normalize_with_stride_order: Callable[[Dep], Dep] = (
+            V.graph.sizevars._lru_cache(lambda dep: dep.normalize_with_stride_order())
+        )
         # Failed correctness check of memory timeline modeling disables fusion memory checks
         # for later fusion rounds.
         self._fusion_memory_guard_disabled = False
@@ -10678,10 +10683,8 @@ class Scheduler:
                 reasons[buf_name] = f"different offset: {lhs_off} v.s. {rhs_off}"
                 continue
 
-            if (
-                lhs_dep.normalize_with_stride_order()
-                == rhs_dep.normalize_with_stride_order()
-            ):
+            normalize = self._normalize_with_stride_order
+            if normalize(lhs_dep) == normalize(rhs_dep):
                 reasons[buf_name] = f"Mismatch loop orders: {lhs_dep} v.s. {rhs_dep}"
                 continue
 
@@ -11020,10 +11023,8 @@ class Scheduler:
                 buffer_name in node1_writes and buffer_name in node2_reads
             ) or (buffer_name in node2_writes and buffer_name in node1_reads)
 
-            if (
-                lhs_dep.normalize_with_stride_order()
-                == rhs_dep.normalize_with_stride_order()
-            ):
+            normalize = self._normalize_with_stride_order
+            if normalize(lhs_dep) == normalize(rhs_dep):
                 candidates.append(
                     (
                         is_write_read,
