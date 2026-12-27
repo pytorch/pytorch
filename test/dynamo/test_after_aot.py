@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -80,6 +81,85 @@ def _make_test_graph():
 
 @instantiate_parametrized_tests
 class TestAfterAot(torch._dynamo.test_case.TestCase):
+    def test_repro_builtin_ops(self):
+        gm = torch.fx.symbolic_trace(lambda x: torch.ops.aten.sin.default(x))
+        self.assertEqual(after_aot._custom_op_diagnostics(gm), "")
+
+    def test_repro_nested_ops(self):
+        with torch.library._scoped_library("repro_test", "DEF") as lib:
+            lib.define("scale.special(Tensor x) -> Tensor")
+            lib.impl("scale.special", lambda x: x * 2, "CPU")
+            lib.define("unused(Tensor x) -> Tensor")
+            op = torch.ops.repro_test.scale.special
+            inner = torch.fx.symbolic_trace(lambda x: op(op(x)))
+            graph = torch.fx.Graph()
+            graph.output(graph.call_module("inner", (graph.placeholder("x"),)))
+            gm = torch.fx.GraphModule({"inner": inner}, graph)
+            code = after_aot._custom_op_diagnostics(gm)
+            self.assertEqual(code.count("repro_test::scale.special"), 1)
+            self.assertNotIn("unused", code)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                exec(code, {"torch": torch})
+
+        with self.assertWarnsRegex(UserWarning, r"'repro_test::scale\.special'"):
+            exec(code, {"torch": torch})
+
+    def test_repro_wrapped_ops(self):
+        from torch._higher_order_ops.auto_functionalize import (
+            auto_functionalized,
+            auto_functionalized_v2,
+        )
+        from torch._higher_order_ops.effects import with_effects
+
+        with torch.library._scoped_library("repro_wrapped", "DEF") as lib:
+            lib.define("update(Tensor(a!) x) -> ()")
+            op = torch.ops.repro_wrapped.update.default
+            for target, args in (
+                (auto_functionalized, (op,)),
+                (auto_functionalized_v2, (op,)),
+                (with_effects, (None, op)),
+            ):
+                graph = torch.fx.Graph()
+                x = graph.placeholder("x")
+                graph.output(graph.call_function(target, args, {"x": x}))
+                gm = torch.fx.GraphModule({}, graph)
+                code = after_aot._custom_op_diagnostics(gm)
+                self.assertIn("repro_wrapped::update", code)
+
+    def test_repro_operator_packet(self):
+        with torch.library._scoped_library("repro_packet", "DEF") as lib:
+            lib.define("scale.special(Tensor x) -> Tensor")
+            gm = torch.fx.symbolic_trace(lambda x: torch.ops.repro_packet.scale(x))
+            code = after_aot._custom_op_diagnostics(gm)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                exec(code, {"torch": torch})
+
+        with self.assertWarnsRegex(UserWarning, "'repro_packet::scale'"):
+            exec(code, {"torch": torch})
+
+    def test_repro_operator_registration(self):
+        with torch.library._scoped_library("repro_example", "IMPL") as impl:
+            impl.impl("clone", lambda x: x.clone(), "CPU")
+            with torch.library._scoped_library("repro_example", "DEF") as lib:
+                lib.define("clone(Tensor x) -> Tensor")
+                gm = torch.fx.symbolic_trace(
+                    lambda x: torch.ops.repro_example.clone.default(x)
+                )
+                buf = io.StringIO()
+                save_graph_repro(buf, gm, [torch.ones(2)], "inductor")
+                source = buf.getvalue()
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error")
+                    exec(source, {"__compile_source__": source})
+
+            # An implementation alone leaves a dispatcher entry without a schema.
+            with self.assertWarnsRegex(
+                UserWarning, "Operator 'repro_example::clone' is not registered"
+            ):
+                exec(source, {"__compile_source__": source})
+
     @patch("torch.cuda.is_available", lambda: False)
     def test_save_args_dynamic_shapes(self):
         import torch._functorch.config as functorch_config
