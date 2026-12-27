@@ -80,6 +80,20 @@ class VerificationInfoTest(common_utils.TestCase):
             )
             self.assertEqual(info.max_abs_diff, 6.0)
 
+    def test_from_tensors_bool_complex_dtype_combinations(self):
+        bool_value = torch.tensor([True, False])
+        complex_value = torch.tensor([1 + 2j, 0 + 3j])
+        for expected, actual in (
+            (bool_value, complex_value),
+            (complex_value, bool_value),
+        ):
+            info = _verification.VerificationInfo.from_tensors(
+                "mixed_bool_complex", expected, actual
+            )
+            self.assertEqual(info.max_abs_diff, 3.0)
+            self.assertEqual(info.expected_dtype, expected.dtype)
+            self.assertEqual(info.actual_dtype, actual.dtype)
+
     def test_asdict(self):
         # Test the asdict method
         expected = torch.tensor([1.0, 2.0, 3.0])

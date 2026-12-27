@@ -129,15 +129,15 @@ def _compare_tensors(
     actual = actual.detach().cpu()
     if expected.numel() == 0 or actual.numel() == 0:
         return math.inf, math.inf, torch.tensor(math.inf), torch.tensor(math.inf)
-    if expected.dtype == torch.bool:
-        expected = expected.to(torch.float32)
-        actual = actual.to(torch.float32)
     if torch.is_complex(expected) or torch.is_complex(actual):
         # Compare both tensors using the same real-valued representation. Promote
         # first so real/complex dtype combinations have matching shapes and precision.
         dtype = torch.promote_types(expected.dtype, actual.dtype)
         expected = torch.view_as_real(expected.to(dtype))
         actual = torch.view_as_real(actual.to(dtype))
+    elif expected.dtype == torch.bool:
+        expected = expected.to(torch.float32)
+        actual = actual.to(torch.float32)
     abs_diff = torch.abs(expected - actual)
     eps = 1e-7
     normalizer = torch.abs(expected) + eps
