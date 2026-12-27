@@ -62,7 +62,6 @@ from ..source import (
 from ..utils import (
     get_type_mro_no_user_code,
     has_custom_metaclass_accessor,
-    is_nan_literal,
     iter_mro_static_attrs,
     iter_mro_static_dicts,
     specialize_symnode,
@@ -110,13 +109,6 @@ def vt_identity_compare(
     right_known = right_val is not NO_SUCH_SUBOBJ
 
     if left_known and right_known:
-        if is_nan_literal(left_val) and is_nan_literal(right_val):
-            from ..symbolic_convert import InstructionTranslator
-
-            for item in (left, right):
-                value = item.unwrap()
-                if ConstantVariable.is_constant_vt(value) and value.source:
-                    value.guard_nan_identity(InstructionTranslator.current_tx())
         return (
             ConstantVariable.create(True)
             if left_val is right_val
@@ -557,7 +549,7 @@ def pymapping_size(
     if obj.tp_as_sequence.sq_length is not None:
         raise_type_error(tx, f"{obj.python_type_name()} is not a mapping")
 
-    raise_type_error(tx, f"object of type {obj.python_type_name()} has no len()")
+    raise_type_error(tx, f"object of type '{obj.python_type_name()}' has no len()")
 
 
 def generic_size(
@@ -1067,8 +1059,8 @@ def pynumber_float(
     # Fast path: if the value is already a float constant, return it directly.
     # Mirrors PyFloat_CheckExact fast path at the top of PyNumber_Float
     # (abstract.c:1641-1643).
-    if obj.is_python_constant() and type(obj.as_python_constant()) is float:
-        return obj
+    if obj.is_python_constant() and isinstance(obj.as_python_constant(), float):
+        return ConstantVariable.create(float(obj.as_python_constant()))
 
     if obj.tp_as_number.nb_float is not None:
         res = obj.nb_float_impl(tx)
@@ -1826,8 +1818,8 @@ def pysequence_repeat(
 ) -> VariableTracker:
     """Mirrors CPython's sequence_repeat helper.
 
-    Validates that ``n`` is index-like, converts it to an int, and dispatches
-    to ``seq.sq_repeat_impl(tx, count)``.
+    Validates that ``n`` is index-like, converts it with PyNumber_AsSsize_t
+    (OverflowError on overflow), and dispatches to ``seq.sq_repeat_impl``.
 
     https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1156-L1174
     """
@@ -2427,7 +2419,7 @@ def generic_issubclass(
 
     # Step 3: tuple of classes — abstract.c L2783-2799.  Check for
     # TupleVariable instead of tuple to make the type checker happy.
-    from .lists import TupleVariable
+    from .tuples import TupleVariable
 
     if isinstance(cls, TupleVariable):
         for item in cls.items:
@@ -2893,8 +2885,6 @@ def generic_getattr(
     to obj.tp_getattro_impl(tx, name).  On NotImplementedError, falls back
     to GetAttrVariable (deferred resolution).
     """
-    from .user_defined import is_data_descriptor
-
     # NOTE [Tensor "grad" and "_grad" attr]
     if obj.is_tensor() and name == "_grad":
         name = "grad"
@@ -2920,6 +2910,8 @@ def generic_getattr(
         if tx.output.side_effects.has_pending_mutation_of_attr(
             obj, name, AttrMutationKind.INSTANCE_DICT
         ):
+            from .user_defined import is_data_descriptor
+
             value = tx.output.side_effects.load_attr(obj, name, deleted_ok=True)
             type_attr = obj.lookup_class_mro_attr(name)
             if not isinstance(value, variables.DeletedVariable) and (

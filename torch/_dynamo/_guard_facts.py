@@ -244,7 +244,6 @@ def _object_identity(value: object) -> str:
 _SHAPE_BEARING_GUARD_TYPES = frozenset(
     {
         "BOOL_MATCH",
-        "COMPOSITE_KEY_CONTAINS",
         "CONSTANT_MATCH",
         "CONSTANT_SUBCLASS_MATCH",
         "COUNT_ITERATOR_MATCH",
@@ -261,7 +260,6 @@ _SHAPE_BEARING_GUARD_TYPES = frozenset(
         "HASATTR",
         "LIST_REVERSEITERATOR_LEN",
         "MAPPING_KEYS_CHECK",
-        "NAN_KEY_ALIAS",
         "NATIVE_METHOD_MATCH",
         "NATIVE_SUBSCRIPT_MATCH",
         "NONE_MATCH",

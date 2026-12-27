@@ -43,7 +43,7 @@ from torch._dynamo.testing import (
 from torch._dynamo.utils import counters, ifdynstaticdefault, range_iterator, same
 from torch._dynamo.variables import ConstantVariable, SkipFunctionVariable
 from torch._dynamo.variables.functions import WrappedMethodDescriptorVariable
-from torch._dynamo.variables.lists import RangeVariable
+from torch._dynamo.variables.ranges import RangeVariable
 from torch.nn import functional as F
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
@@ -4137,6 +4137,38 @@ partial_fn = functools.partial(fn, scale=2)
         x = torch.randn(3)
         self.assertEqual(torch.compile(fn, backend="eager")(gru, x), fn(gru, x))
 
+    def test_match_sequence_without_len(self):
+        class NoLen:
+            pass
+
+        collections.abc.Sequence.register(NoLen)
+
+        def fn(x):
+            try:
+                match NoLen():
+                    case []:
+                        return x + 1
+            except TypeError as e:
+                return x, str(e)
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_match_sequence_len_override(self):
+        class Len3(list):
+            def __len__(self):
+                return 3
+
+        def fn(x):
+            match Len3([1, 2]):
+                case [_, _, _]:
+                    return x + 3
+                case _:
+                    return x - 1
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     @parametrize("name, expected", (("ceil", 42), ("floor", 7), ("trunc", 3)))
     def test_math_ceil_floor_trunc_custom_object(self, name, expected):
         class C:
@@ -6318,6 +6350,16 @@ class GraphModule(torch.nn.Module):
             args = self.gen_random_range_args()
             print("testing :", args)
             test(*args)
+
+    def test_call_star_range(self):
+        def g(*args):
+            return args
+
+        def fn(x):
+            return x + 1, g(*range(2, 9, 3))
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_indexed_range(self):
         def test(range, index, expected=None):

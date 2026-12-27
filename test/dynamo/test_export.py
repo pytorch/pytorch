@@ -95,14 +95,6 @@ class ExportTests(torch._dynamo.test_case.TestCase):
         dynamo_result = out_graph()
         self.assertTrue(torch._dynamo.utils.same(real_result, dynamo_result))
 
-    def test_return_nan_input(self):
-        def fn(x, n):
-            return x * n, {"value": n}
-
-        args = (torch.ones(2), float("nan"))
-        graph, _ = torch._dynamo.export(fn)(*args)
-        self.assertEqual(graph(*args), fn(*args), equal_nan=True)
-
     def test_no_tensor_computation_fail(self):
         with self.assertRaisesRegex(
             AssertionError,
@@ -1202,6 +1194,28 @@ def forward(self, x, y):
             self.assertNotEqual(sin_nodes[0].stack_trace, sin_nodes[1].stack_trace)
             self.assertIs(sin_nodes[2].stack_trace, sin_nodes[3].stack_trace)
             self.assertIs(sin_nodes[3].stack_trace, sin_nodes[4].stack_trace)
+
+    def test_fx_stack_trace_skips_nn_modules_frames(self):
+        class Mod(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(2, 2)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        graphs = []
+
+        def backend(gm, _inputs):
+            graphs.append(gm)
+            return gm.forward
+
+        torch.compile(Mod(), backend=backend)(torch.randn(1, 2))
+        (node,) = graphs[0].graph.find_nodes(
+            op="call_function", target=torch._C._nn.linear
+        )
+        self.assertIn("return self.linear(x)", node.stack_trace)
+        self.assertNotIn("modules", node.stack_trace)
 
     def test_fx_stack_trace_cache_distinct_callers(self):
         def inner(x):

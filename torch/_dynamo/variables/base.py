@@ -3348,7 +3348,7 @@ class VariableTracker(metaclass=VariableTrackerMeta):
         """tp_as_sequence->sq_repeat slot.
 
         Implements sequence repetition (e.g. ``[1, 2] * 3``).  ``count`` is
-        an int VariableTracker already produced by ``nb_index_impl``.
+        an int VariableTracker already produced by ``pynumber_as_ssize_t``.
         """
         unimplemented(
             gb_type="sq_repeat_impl not implemented",
@@ -3695,6 +3695,7 @@ def print_cpython_to_vt_mapping() -> None:
         builtin,
         constant,
         ctx_manager,
+        deques,
         dicts,
         distributed,
         functions,
@@ -3704,10 +3705,13 @@ def print_cpython_to_vt_mapping() -> None:
         lists,
         misc,
         nn_module,
+        ranges,
+        sets,
         streams,
         tensor,
         torch,
         torch_function,
+        tuples,
         user_defined,
     )
 

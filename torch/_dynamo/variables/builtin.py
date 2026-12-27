@@ -74,7 +74,6 @@ from ..utils import (
     dict_methods,
     extract_fake_example_value,
     has_torch_function,
-    is_nan_literal,
     is_safe_constant,
     is_torch_class,
     istype,
@@ -98,8 +97,9 @@ from .base import (
     VariableTracker,
 )
 from .constant import ConstantVariable
+from .deques import DequeVariable
 from .dicts import ConstDictVariable, DictItemsVariable, DictKeysVariable
-from .lists import BaseListVariable, ListVariable, TupleIteratorVariable, TupleVariable
+from .lists import ListVariable
 from .misc import CellVariable, NullVariable
 from .object_protocol import (
     _is_skipped_constant_property,
@@ -156,6 +156,7 @@ from .object_protocol import (
     type_is_immutable,
     vt_identity_compare,
 )
+from .ranges import RangeVariable
 from .sets import FrozensetVariable, SetVariable
 from .tensor import (
     FakeItemVariable,
@@ -164,6 +165,7 @@ from .tensor import (
     TensorVariable,
     UnspecializedPythonVariable,
 )
+from .tuples import TupleIteratorVariable, TupleVariable
 from .user_defined import (
     _CONSTANT_BASE_TYPES,
     is_data_descriptor,
@@ -1184,7 +1186,7 @@ class BuiltinVariable(TypeVariable):
                     ],
                     _HandlerCallback,
                 ]
-            ] = []
+            ] = [((ConstantVariable, ConstantVariable), compare_by_value)]
 
             if op in _OPERATOR_TO_DUNDER:
                 # For constants, speedup the comparison instead of going
@@ -1236,6 +1238,8 @@ class BuiltinVariable(TypeVariable):
                 result.append(((VariableTracker, VariableTracker), handler))
                 return result
 
+            result = [((ConstantVariable, ConstantVariable), compare_by_value)]
+
             if op in supported_const_comparison_ops.values() and op.__name__.startswith(
                 "is_"
             ):
@@ -1256,7 +1260,10 @@ class BuiltinVariable(TypeVariable):
                     TensorVariable,
                     SymNodeVariable,
                     NNModuleVariable,
-                    BaseListVariable,
+                    ListVariable,
+                    TupleVariable,
+                    DequeVariable,
+                    RangeVariable,
                     UserDefinedVariable,
                     BaseUserFunctionVariable,
                     ConstDictVariable,
@@ -1310,8 +1317,6 @@ class BuiltinVariable(TypeVariable):
                         tx, is_same if op.__name__ == "is_" else not is_same
                     )
 
-                # User-defined constants also match the never-None handlers.
-                result.insert(0, ((ConstantVariable, ConstantVariable), handle_is))
                 result.append(((VariableTracker, VariableTracker), handle_is))  # type: ignore[arg-type]
 
             return result
@@ -1983,7 +1988,7 @@ class BuiltinVariable(TypeVariable):
             if fn in IN_PLACE_DESUGARING_MAP and isinstance(
                 args[0], variables.ConstantVariable
             ):
-                # In-place operators like += usually mustate tensor
+                # In-place operators like += usually mutate tensor
                 # values, but in the edge case of immutable values they
                 # re-bind the variable.
                 #
@@ -1991,6 +1996,15 @@ class BuiltinVariable(TypeVariable):
                 # scenario is to de-sugar eagerly.
                 fn = IN_PLACE_DESUGARING_MAP[fn]
                 args = [args[0], args[1]]  # type: ignore[assignment]
+
+            # Constants were already desugared above because in-place operators
+            # re-bind immutable values. Remaining in-place operators mutate.
+            if (
+                fn in IN_PLACE_DESUGARING_MAP
+                and tx.output.side_effects.is_reconstructing_generator()
+                and args[0].is_tensor()
+            ):
+                tx.output.side_effects.check_allowed_side_effect(args[0])
 
             if fn is operator.getitem:
                 no_keywords(tx, "_operator.getitem", kwargs)
@@ -3803,8 +3817,6 @@ def constant_fold(
         )
     except Exception as e:
         raise_observed_exception(type(e), tx, args=list(e.args))
-    if is_nan_literal(res):
-        return ConstantVariable.create_folded(res, (*args, *kwargs.values()))
     return VariableTracker.build(tx, res)
 
 

@@ -185,7 +185,7 @@ class TpRichcompareTests(torch._dynamo.test_case.TestCase):
         self._assert_all_cmp_equals(1, "1", error_ops=self._ORDERING_OPS)
 
     # =====================================================================
-    # List / Tuple comparison (BaseListVariable)
+    # List / Tuple comparison
     # =====================================================================
 
     def test_list_cmp(self):
@@ -1644,30 +1644,6 @@ class TpRichcompareTests(torch._dynamo.test_case.TestCase):
     # NaN identity in containers (followups)
     # =====================================================================
 
-    def test_identity_of_constant_subclass(self):
-        class Index(int):
-            pass
-
-        def fn(x, value):
-            return x + (value is value)
-
-        x = torch.ones(1)
-        item = Index(5)
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(compiled(x, item), fn(x, item))
-
-    def test_nan_identity_changes(self):
-        def fn(x, a, b):
-            return x + 1 if a is b else x - 1
-
-        counter = torch._dynamo.testing.CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        x = torch.ones(1)
-        a, b = float("nan"), float("nan")
-        for left, right in ((a, a), (a, b), (b, b)):
-            self.assertEqual(compiled(x, left, right), fn(x, left, right))
-        self.assertEqual(counter.frame_count, 2)
-
     def test_list_nan_identity(self):
         """NaN element identity: [nan] == [nan] is True, [nan] <= [nan] is True."""
         nan = float("nan")
@@ -2214,6 +2190,15 @@ class TpRichcompareTests(torch._dynamo.test_case.TestCase):
             return t + 1, None
 
         self._assert_fn_matches_eager(fn, torch.ones(1), A())
+
+    def test_torch_version_compare_with_non_version(self):
+        # TorchVersion falls back to str comparison for a string that is not
+        # a version.
+        def fn(t):
+            v = torch.__version__
+            return t + 1, v == "parrot", v != "N/A", v >= "2.1"
+
+        self._assert_fn_matches_eager(fn, torch.ones(1))
 
 
 # =====================================================================

@@ -15,7 +15,6 @@ This is an internal module that provides shared functionality used across the Dy
 from __future__ import annotations
 
 import atexit
-import cmath
 import collections
 import contextlib
 import copy
@@ -1267,10 +1266,6 @@ def istype(obj: object, allowed_types: Any) -> bool:
     return type(obj) is allowed_types
 
 
-def is_nan_literal(value: object) -> bool:
-    return (type(value) is float or type(value) is complex) and value != value
-
-
 def constant_bits(value: Any, /) -> bytes | None:
     if type(value) is float:
         return struct.pack(">d", value)
@@ -1547,6 +1542,14 @@ def is_function(
     )
 
 
+def fast_getattr_static(obj: Any, name: str, default: Any = None) -> Any:
+    """inspect.getattr_static, for the attributes that Dynamo sets on functions."""
+    # Function types can't be subclassed, so getattr runs no user code for them
+    if is_function(obj):
+        return getattr(obj, name, default)
+    return inspect.getattr_static(obj, name, default)
+
+
 cmp_name_to_op_mapping = {
     "__eq__": operator.eq,
     "__ne__": operator.ne,
@@ -1612,12 +1615,9 @@ def unwrap_if_wrapper(fn: Any) -> Any:
 def unwrap_with_attr_name_if_wrapper(fn: Any) -> tuple[Any, str | None]:
     # TODO(anijain2305) - Investigate if we can get rid of this function
     # unpack @torch._dynamo.optimize()(fn) wrapped function
-    if is_function(fn) and inspect.getattr_static(fn, "_torchdynamo_inline", False):
-        fn = inspect.getattr_static(fn, "_torchdynamo_inline", fn)
-        attr_name = "_torchdynamo_inline"
-    else:
-        attr_name = None
-    return fn, attr_name
+    if is_function(fn) and (inner := fast_getattr_static(fn, "_torchdynamo_inline")):
+        return inner, "_torchdynamo_inline"
+    return fn, None
 
 
 def is_numpy_ndarray(value: object) -> TypeGuard[np.ndarray]:  # type: ignore[type-arg]
@@ -1961,6 +1961,27 @@ def add_compilation_metrics_to_chromium(c: CompilationMetrics) -> None:
     )
 
 
+# The last snapshot of each config, and the JSON made from it.
+_logged_configs: dict[str, tuple[dict[str, Any], str]] = {}
+
+
+def _config_to_json(
+    name: str, snapshot: dict[str, Any], to_json: Callable[[dict[str, Any]], str]
+) -> str:
+    last = _logged_configs.get(name)
+    # Snapshots share the values of options that didn't change. Don't compare with ==,
+    # which doesn't tell True from 1.
+    if (
+        last is not None
+        and last[0].keys() == snapshot.keys()
+        and all(last[0][key] is value for key, value in snapshot.items())
+    ):
+        return last[1]
+    result = to_json(dict(snapshot))
+    _logged_configs[name] = snapshot, result
+    return result
+
+
 def _get_dynamo_config_for_logging() -> str | None:
     def clean_for_json(d: dict[str, Any]) -> dict[str, Any]:
         blocklist = {
@@ -1999,8 +2020,11 @@ def _get_dynamo_config_for_logging() -> str | None:
             if key not in blocklist
         }
 
-    config_dict = clean_for_json(config.get_config_copy())
-    return json.dumps(config_dict, sort_keys=True)
+    return _config_to_json(
+        "dynamo",
+        config.get_config_copy(readonly_values=True),
+        lambda d: json.dumps(clean_for_json(d), sort_keys=True),
+    )
 
 
 def _compiler_config_for_logging() -> str | None:
@@ -2019,12 +2043,17 @@ def _compiler_config_for_logging() -> str | None:
         return None
 
     try:
-        compiler_config_copy = torch.compiler.config.get_config_copy()  # type: ignore[attr-defined]
+        compiler_config_copy = torch.compiler.config.get_config_copy(  # type: ignore[attr-defined]
+            readonly_values=True
+        )
     except (TypeError, AttributeError):
         return "Compiler Config cannot be pickled"
 
-    config_dict = clean_for_json(compiler_config_copy)
-    return json.dumps(config_dict, sort_keys=True)
+    return _config_to_json(
+        "compiler",
+        compiler_config_copy,
+        lambda d: json.dumps(clean_for_json(d), sort_keys=True),
+    )
 
 
 def _scrubbed_inductor_config_for_logging() -> str | None:
@@ -2032,16 +2061,34 @@ def _scrubbed_inductor_config_for_logging() -> str | None:
     Method to parse and scrub uninteresting configs from inductor config
     """
 
-    # TypeSafeSerializer for json.dumps()
-    # Skips complex types as values in config dict
-    class TypeSafeSerializer(json.JSONEncoder):
-        def default(self, o: Any) -> Any:
-            try:
-                return super().default(o)
-            except Exception:
-                return "Value is not JSON serializable"
+    def to_json(inductor_config_copy: dict[str, Any]) -> str:
+        # TypeSafeSerializer for json.dumps()
+        # Skips complex types as values in config dict
+        class TypeSafeSerializer(json.JSONEncoder):
+            def default(self, o: Any) -> Any:
+                try:
+                    return super().default(o)
+                except Exception:
+                    return "Value is not JSON serializable"
 
-    keys_to_scrub: set[Any] = set()
+        keys_to_scrub: set[Any] = set()
+        for key, val in inductor_config_copy.items():
+            if not isinstance(key, str):
+                keys_to_scrub.add(key)
+            # Convert set() to list for json.dumps()
+            if isinstance(val, set):
+                inductor_config_copy[key] = list(val)
+        # Evict unwanted keys
+        for key in keys_to_scrub:
+            del inductor_config_copy[key]
+        # Stringify Inductor config
+        return json.dumps(
+            inductor_config_copy,
+            cls=TypeSafeSerializer,
+            skipkeys=True,
+            sort_keys=True,
+        )
+
     inductor_conf_str = None
     inductor_config_copy = None
 
@@ -2049,27 +2096,16 @@ def _scrubbed_inductor_config_for_logging() -> str | None:
         try:
             # Skips entries excluded from saved configs, such as custom passes,
             # which can hold arbitrary objects.
-            inductor_config_copy = torch._inductor.config.get_serializable_config_copy()
+            inductor_config_copy = torch._inductor.config.get_serializable_config_copy(
+                readonly_values=True
+            )
         except (TypeError, AttributeError, RuntimeError, AssertionError):
             inductor_conf_str = "Inductor Config cannot be pickled"
 
     if inductor_config_copy is not None:
         try:
-            for key, val in inductor_config_copy.items():
-                if not isinstance(key, str):
-                    keys_to_scrub.add(key)
-                # Convert set() to list for json.dumps()
-                if isinstance(val, set):
-                    inductor_config_copy[key] = list(val)
-            # Evict unwanted keys
-            for key in keys_to_scrub:
-                del inductor_config_copy[key]
-            # Stringify Inductor config
-            inductor_conf_str = json.dumps(
-                inductor_config_copy,
-                cls=TypeSafeSerializer,
-                skipkeys=True,
-                sort_keys=True,
+            inductor_conf_str = _config_to_json(
+                "inductor", inductor_config_copy, to_json
             )
         except Exception:
             # Don't crash because of runtime logging errors
@@ -2083,7 +2119,9 @@ def _functorch_config_for_logging() -> str | None:
         return None
 
     try:
-        functorch_config_copy = torch._functorch.config.get_serializable_config_copy()
+        functorch_config_copy = torch._functorch.config.get_serializable_config_copy(
+            readonly_values=True
+        )
     except (TypeError, AttributeError, RuntimeError, AssertionError):
         return None
 
@@ -2626,10 +2664,9 @@ class CleanupHook:
     token: object = dataclasses.field(compare=False, repr=False)
 
     def __call__(self, *args: Any) -> None:
-        # Code objects can outlive the module globals during shutdown.
-        if CleanupManager is None or _cleanup_owners is None:
-            return
-        CleanupManager.count -= 1
+        # Make sure we're not shutting down
+        if CleanupManager is not None:
+            CleanupManager.count -= 1
         # Hooks fire when the owning code object is collected, which can happen
         # after something else has taken over this name -- CompilePackage.install()
         # rebinds one a pre-reset compile still owns, and an aot_compile load claims
@@ -3094,117 +3131,6 @@ if has_triton_package():
 
     common_constant_types.add(triton.language.dtype)
 
-
-_KEY_ENTRY_FIELDS: dict[type, str] = {
-    pytree.MappingKey: "key",
-    pytree.SequenceKey: "idx",
-    pytree.GetAttrKey: "name",
-}
-_KEY_LEAF_TYPES = common_constant_types.difference(_KEY_ENTRY_FIELDS)
-
-
-def _key_parts(value: Any, *, tuple_subclasses: bool = False) -> Iterable[Any] | None:
-    cls = type(value)
-    if cls is tuple or cls is frozenset or cls is torch.Size:
-        return value
-    if tuple_subclasses and issubclass(cls, tuple):
-        return tuple.__iter__(value)
-    if type(cls) is type and cls in _KEY_ENTRY_FIELDS:
-        return (getattr(value, _KEY_ENTRY_FIELDS[cls]),)
-    return None
-
-
-_KeyField = tuple[object, type, str, object]
-
-
-def _track_key_fields(key: Any, fields: list[_KeyField]) -> bool:
-    """Collect PyTree fields and report whether their identities suffice for reuse."""
-    cls = type(key)
-    if cls is tuple or cls is frozenset or cls is torch.Size:
-        parts = key
-        stable = True
-    elif type(cls) is type and cls in _KEY_LEAF_TYPES:
-        return True
-    elif type(cls) is type and (field := _KEY_ENTRY_FIELDS.get(cls)) is not None:
-        value = getattr(key, field)
-        fields.append((key, cls, field, value))
-        return _track_key_fields(value, fields)
-    elif issubclass(cls, tuple):
-        parts = tuple.__iter__(key)
-        stable = False
-    else:
-        return False
-    for part in parts:
-        if not _track_key_fields(part, fields):
-            stable = False
-    return stable
-
-
-def _is_immutable_key(key: Any) -> bool:
-    cls = type(key)
-    if cls is tuple or cls is frozenset or cls is torch.Size:
-        return all(map(_is_immutable_key, key))
-    return type(cls) is type and cls in _KEY_LEAF_TYPES
-
-
-def _can_replay_key(key: Any) -> bool:
-    """A guard must not repeat a user-defined hash or comparison."""
-    cls = type(key)
-    if type(cls) is type and cls in _KEY_LEAF_TYPES:
-        return True
-    parts = _key_parts(key)
-    if parts is not None:
-        return all(map(_can_replay_key, parts))
-    if issubclass(cls, tuple):
-        return _inherits_key_methods(cls, tuple) and all(
-            map(_can_replay_key, tuple.__iter__(key))
-        )
-    return _inherits_key_methods(cls, object)
-
-
-def _inherits_key_methods(cls: type, base: type) -> bool:
-    return (
-        type(cls) is type
-        and next(iter_mro_static_attrs(cls, "__hash__"), None) is base.__hash__
-        and next(iter_mro_static_attrs(cls, "__eq__"), None) is base.__eq__
-    )
-
-
-def _key_needs_binding(key: Any) -> bool:
-    """Only inline dictionary keys whose repr is a valid guard expression."""
-    cls = type(key)
-    if cls is str or cls is int:
-        return False
-    if cls is float:
-        return is_nan_literal(key)
-    if cls is complex:
-        return not cmath.isfinite(key)
-    if (parts := _key_parts(key)) is not None:
-        return any(map(_key_needs_binding, parts))
-    return cls not in (
-        bool,
-        bytes,
-        type(None),
-        type(Ellipsis),
-        torch.device,
-        torch.dtype,
-        torch.layout,
-        torch.memory_format,
-    )
-
-
-def _key_nans(value: Any) -> Iterator[float | complex]:
-    if is_nan_literal(value):
-        yield value
-    elif (parts := _key_parts(value, tuple_subclasses=True)) is not None:
-        for item in parts:
-            yield from _key_nans(item)
-
-
-def _contains_nan(value: Any) -> bool:
-    return next(_key_nans(value), None) is not None
-
-
 """
     Difference between is_safe_constant and common_constant_types.
     * common_constant_types: Constants would be wrapped by VariableBuilder.wrap_literal
@@ -3425,8 +3351,6 @@ tuple_new = tuple.__new__
 tuple_methods = {method for method in tuple.__dict__.values() if callable(method)}
 list_methods = {method for method in list.__dict__.values() if callable(method)}
 list_getitem = list.__getitem__
-tuple_getitem = tuple.__getitem__
-deque_getitem = collections.deque.__getitem__
 
 deque_methods = {
     method for method in collections.deque.__dict__.values() if callable(method)
@@ -4517,10 +4441,7 @@ def get_fake_value(
         tx, (node.args, node.kwargs), allow_non_graph_fake
     )
 
-    if (
-        torch._dynamo.config.use_graph_deduplication
-        or torch._dynamo.config.track_nodes_for_deduplication
-    ):
+    if tx.output.track_nodes_for_deduplication:
         flat_args_kwargs = get_fake_values_from_nodes(
             tx, _get_flat_args(node, {}), allow_non_graph_fake
         )
@@ -4784,10 +4705,7 @@ def get_fake_value(
             ret_val,  # type: ignore[unbound-name]
         )
 
-    if (
-        torch._dynamo.config.use_graph_deduplication
-        or torch._dynamo.config.track_nodes_for_deduplication
-    ):
+    if tx.output.track_nodes_for_deduplication:
         tx.output.region_tracker.track_node_mutations(
             node,
             flat_args_kwargs,

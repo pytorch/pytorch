@@ -25,11 +25,10 @@ from torch.utils._ordered_set import OrderedSet
 
 from .. import variables
 from ..bytecode_transformation import create_call_function, create_instruction
-from ..exc import ObservedException, raise_observed_exception, raise_type_error
+from ..exc import raise_observed_exception, raise_type_error
 from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import is_constant_source, is_from_local_source
 from ..utils import (
-    _contains_nan,
     _item_debug_repr,
     check_positional,
     cmp_name_to_op_mapping,
@@ -43,7 +42,7 @@ from ..utils import (
 )
 from .base import Member, Method, readonly_setter, ValueMutationNew, VariableTracker
 from .constant import ConstantVariable
-from .dicts import _guard_composite_lookup, _read_key, DictViewSetSlots
+from .dicts import DictViewSetSlots
 from .hashable import HashableTracker, is_hashable
 from .iter import DictKeysIterator, DictViewIterator, SetIterator
 from .object_protocol import pyanyset_check, pyset_check, repr_guard
@@ -127,19 +126,16 @@ class BaseSetVariable(VariableTracker):
 
         super().__init__(**kwargs)
 
+        # Items can be either VariableTrackers or HashableTrackers (from set ops).
+        # For VariableTrackers, realize them to ensure aliasing guards are installed
+        # when the same object appears multiple times.
         hashable_items = []
         for item in items:
             if isinstance(item, HashableTracker):
+                # Already a HashableTracker from a set operation
                 hashable_items.append(item)
-            elif (
-                isinstance(item, variables.LazyVariableTracker)
-                and item.is_opaque_stored_key()
-            ):
-                if item.source and not is_constant_source(item.source):
-                    install_guard(item.source.make_guard(GuardBuilder.ID_MATCH))
-                hashable_items.append(HashableTracker(item))
             else:
-                # Realize to install aliasing guards for repeated objects.
+                # VariableTracker - realize to install guards, then wrap
                 # pyrefly: ignore [bad-argument-type]
                 hashable_items.append(HashableTracker(item.realize()))
         # Internal representation as dict allows for simple integration with
@@ -212,7 +208,7 @@ class BaseSetVariable(VariableTracker):
         return super().clone(**kwargs)
 
     def install_set_contains_guard(
-        self, tx: "InstructionTranslatorBase", item: VariableTracker, contains: bool
+        self, tx: "InstructionTranslatorBase", args: list[VariableTracker]
     ) -> None:
         if not self.source:
             return
@@ -220,14 +216,35 @@ class BaseSetVariable(VariableTracker):
         if tx.output.side_effects.is_modified(self):
             return
 
-        if _guard_composite_lookup(tx, self, item, contains):
-            return
-        if item.source is None and item.is_python_constant():
-            key = item.as_python_constant()
+        contains = args[0] in self
+        if args[0].source is None and args[0].is_python_constant():
             guard_fn = (
                 type(self).CONTAINS_GUARD if contains else type(self).NOT_CONTAINS_GUARD
             )
-            install_guard(self.make_guard(functools.partial(guard_fn, key=key)))
+            install_guard(
+                self.make_guard(
+                    functools.partial(
+                        guard_fn,
+                        key=args[0].as_python_constant(),
+                    )
+                )
+            )
+
+    def _fast_set_method(
+        self,
+        tx: "InstructionTranslatorBase",
+        fn: Any,
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        try:
+            res = fn(
+                *[x.as_python_constant() for x in [self, *args]],
+                **{k: v.as_python_constant() for k, v in kwargs.items()},
+            )
+        except Exception as exc:
+            raise_observed_exception(type(exc), tx, args=list(exc.args))
+        return VariableTracker.build(tx, res)
 
     def _iter_operand_keys(
         self, tx: "InstructionTranslatorBase", other: VariableTracker
@@ -303,8 +320,8 @@ class BaseSetVariable(VariableTracker):
             # container types, set allows membership testing with a set key, even
             # though it is not hashable.
             item = FrozensetVariable(item.items)  # type: ignore[missing-attribute]
-        contains = _read_key(tx, self, item) in self.items
-        self.install_set_contains_guard(tx, item, contains)
+        self.install_set_contains_guard(tx, [item])
+        contains = item in self
         return VariableTracker.build(tx, contains)
 
     def _try_fast_set_method(
@@ -323,32 +340,13 @@ class BaseSetVariable(VariableTracker):
         # OrderedSet is excluded because its methods are pure Python, so there
         # is no C fast path to mirror.
         if (
-            self.python_type() not in (set, frozenset)
-            or any(isinstance(a, (BaseSetVariable, ConstDictVariable)) for a in args)
-            or not check_constant_args(args, kwargs)
+            not any(isinstance(a, (BaseSetVariable, ConstDictVariable)) for a in args)
+            and check_constant_args(args, kwargs)
+            and self.python_type() in (set, frozenset)
         ):
-            return None
-        try:
-            values = [arg.as_python_constant() for arg in (self, *args)]
-            # Run the same builtin on trackers when folding would lose NaN
-            # identities. The builtin chooses which equal element to keep.
-            tracked = any(
-                istype(value, (set, list, tuple, frozenset))
-                and any(map(_contains_nan, value))
-                for value in values
-            )
-            if tracked:
-                values = [self.python_type()(self.items)]
-                values.extend(self._iter_operand_keys(tx, a) for a in args)
-            fn = getattr(self.python_type(), name)
-            res = fn(*values, **{k: v.as_python_constant() for k, v in kwargs.items()})
-        except ObservedException:
-            raise
-        except Exception as exc:
-            raise_observed_exception(type(exc), tx, args=list(exc.args))
-        if tracked and type(res) is not bool:
-            return self._new_set(res)
-        return VariableTracker.build(tx, res)
+            py_type = self.python_type()
+            return self._fast_set_method(tx, getattr(py_type, name), args, kwargs)
+        return None
 
     def isdisjoint(
         self,
@@ -951,7 +949,7 @@ class OrderedSetVariable(BaseSetVariable):  # noqa: RVT001
     # ``set.__contains__`` on an OrderedSet, and the guard manager expects a
     # dict at a key-order source.
     def install_set_contains_guard(
-        self, tx: "InstructionTranslatorBase", item: VariableTracker, contains: bool
+        self, tx: "InstructionTranslatorBase", args: list[VariableTracker]
     ) -> None:
         pass
 
@@ -1220,7 +1218,13 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
         )
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
-        codegen.add_push_null(lambda: codegen.load_import_from("builtins", "frozenset"))
+        codegen.add_push_null(
+            lambda: codegen.extend_output(
+                [
+                    codegen.create_load_global("frozenset"),
+                ]
+            )
+        )
         codegen.foreach([x.vt for x in self.set_items])
         codegen.extend_output(
             [
@@ -1328,7 +1332,7 @@ class DictKeySetVariable(DictViewSetSlots, BaseSetVariable):
             return "dict_keys([" + ", ".join(items) + "])"
 
     def install_set_contains_guard(
-        self, tx: "InstructionTranslatorBase", item: VariableTracker, contains: bool
+        self, tx: "InstructionTranslatorBase", args: list[VariableTracker]
     ) -> None:
         # Already EQUALS_MATCH guarded
         pass
