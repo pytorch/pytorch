@@ -1379,7 +1379,7 @@ class TestScheduler(TestCase):
         node1 = self._mock_base_snode("node1", device)
         node2 = self._mock_base_snode("node2", device)
         node3 = self._mock_base_snode("node3", device)
-        node3.get_nodes.return_value = [node1, node2]
+        node3.get_operation_names.return_value = OrderedSet(["node1", "node2"])
         backend = Mock()
         backend.fuse.return_value = node3
         scheduler.get_backend = Mock(return_value=backend)
@@ -1392,6 +1392,7 @@ class TestScheduler(TestCase):
             Scheduler.fuse_two_nodes(scheduler, node1, node2, fused_nodes), node3
         )
 
+        self.assertEqual(scheduler.name_to_fused_node, {"node1": node3, "node2": node3})
         self.assertEqual(scheduler.node_to_mempool[node3], (7, 0))
         self.assertEqual(scheduler.node_to_stream[node3], 0)
         self.assertIn(node3, fused_nodes)
