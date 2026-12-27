@@ -7,6 +7,7 @@ import unittest
 
 import torch
 import torch._dynamo.test_case
+import torch._dynamo.testing
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -100,6 +101,14 @@ class SeqWithReversed:
 
     def __reversed__(self):
         return iter(["custom"])
+
+
+class Index:
+    def __init__(self, value):
+        self.value = value
+
+    def __index__(self):
+        return self.value
 
 
 class NotReversible:
@@ -424,10 +433,8 @@ class TestIterators(torch._dynamo.test_case.TestCase):
         In CPython, _deque_iterator is not a subclass of list_iterator; the VTs
         mirror that.
         """
-        from torch._dynamo.variables.lists import (
-            DequeIteratorVariable,
-            ListIteratorVariable,
-        )
+        from torch._dynamo.variables.deques import DequeIteratorVariable
+        from torch._dynamo.variables.lists import ListIteratorVariable
 
         self.assertFalse(issubclass(DequeIteratorVariable, ListIteratorVariable))
 
@@ -449,7 +456,7 @@ class TestIterators(torch._dynamo.test_case.TestCase):
         """
         import collections
 
-        from torch._dynamo.variables.lists import (
+        from torch._dynamo.variables.deques import (
             DequeIteratorVariable,
             DequeReverseIteratorVariable,
         )
@@ -490,10 +497,8 @@ class TestIterators(torch._dynamo.test_case.TestCase):
         In CPython, tuple_iterator is not a subclass of list_iterator; the VTs
         should mirror that.
         """
-        from torch._dynamo.variables.lists import (
-            ListIteratorVariable,
-            TupleIteratorVariable,
-        )
+        from torch._dynamo.variables.lists import ListIteratorVariable
+        from torch._dynamo.variables.tuples import TupleIteratorVariable
 
         self.assertFalse(issubclass(TupleIteratorVariable, ListIteratorVariable))
         self.assertIs(TupleIteratorVariable._cpython_type, type(iter(())))
@@ -1054,6 +1059,29 @@ class TestIterators(torch._dynamo.test_case.TestCase):
         lst = ["a", "b"]
         result = list(enumerate(lst, start=100).__iter__())
         self.assertEqual(result, [(100, "a"), (101, "b")])
+
+    @make_dynamo_test
+    def test_enumerate_start_index_conversion(self):
+        """enumerate converts start with PyNumber_Index"""
+        self.assertEqual(list(enumerate("ab", Index(3))), [(3, "a"), (4, "b")])
+        first = next(enumerate("ab", True))[0]
+        self.assertIs(type(first), int)
+        self.assertEqual(first, 1)
+        with self.assertRaises(TypeError):
+            enumerate("ab", 1.5)
+
+    def test_enumerate_symint_start_no_recompile(self):
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        def fn(x):
+            i, v = next(enumerate([2], x.shape[0]))
+            return x + i * v
+
+        opt = torch.compile(fn, backend=cnt, dynamic=True, fullgraph=True)
+        for n in (3, 4, 5):
+            x = torch.ones(n)
+            self.assertEqual(opt(x), fn(x))
+        self.assertEqual(cnt.frame_count, 1)
 
     @make_dynamo_test
     def test_for_else_with_break(self):

@@ -399,7 +399,7 @@ class TransformerWithSharedParams(FSDPTestModel):
                 **fsdp_kwargs,
             )
             if device_init_mode == DEVICEInitMode.DEVICE_AFTER:
-                fsdp_model = fsdp_model.to(DEVICE_TYPE)
+                fsdp_model = fsdp_model.to(fsdp_kwargs.get("device_id", DEVICE_TYPE))
             return fsdp_model
         raise ValueError(f"Unsupported FSDP init mode: {fsdp_init_mode}")
 
@@ -496,7 +496,7 @@ class NestedWrappedModule(FSDPTestModel):
                 **fsdp_kwargs,
             )
             if device_init_mode == DEVICEInitMode.DEVICE_AFTER:
-                fsdp_model = fsdp_model.to(DEVICE_TYPE)
+                fsdp_model = fsdp_model.to(fsdp_kwargs.get("device_id", DEVICE_TYPE))
             return fsdp_model
         raise ValueError(f"Unsupported FSDP init mode: {fsdp_init_mode}")
 
@@ -1642,6 +1642,19 @@ class FSDPTestContinuous(FSDPTestMixin, MultiProcContinuousTest):
             dist.barrier()
         super().tearDown()
         torch._dynamo.reset()
+
+    @classmethod
+    def _run_test_given_id(cls, test_id: str, **kwargs) -> None:
+        from torch.distributed.tensor.debug import _clear_sharding_prop_cache
+
+        torch._dynamo.reset()
+        try:
+            super()._run_test_given_id(test_id, **kwargs)
+        finally:
+            # Clear cached DTensorSpec -> DeviceMesh entries (Python + C++ fast path)
+            # so later tests creating equal meshes do not inherit a prior test's mesh.
+            _clear_sharding_prop_cache()
+            torch._dynamo.reset()
 
     @property
     def process_group(self):

@@ -125,6 +125,19 @@ def _count_generated_stream_contexts(code):
     return len(re.findall(r"(?m)^\s*with (?:default_stream|stream\d+):", code))
 
 
+def _kernel_stream_contexts(code, kernel_name):
+    """Enclosing `with <stream>:` line (or None) of each launch of kernel_name in call()."""
+    ctx = None
+    contexts = []
+    for line in code[code.find("def call(") :].split("\n"):
+        match = re.match(r"\s*(with (?:default_stream|stream\d+)):", line)
+        if match:
+            ctx = match.group(1)
+        if kernel_name in line and ".run(" in line:
+            contexts.append(ctx)
+    return contexts
+
+
 class TestStreamUtils(InductorTestCase):
     """Tests for stream_utils module."""
 
@@ -209,7 +222,7 @@ class TestStreamCodegen(InductorTestCase):
                 CUDADeviceOpOverrides(),
                 """\
 with torch.cuda._DeviceGuard(0):
-    torch.cuda.set_device(0)
+    torch._C._cuda_setDevice(0)
     default_stream = torch.cuda.current_stream()
     stream1 = _get_stream_by_index(3)
     with stream1:
@@ -220,7 +233,7 @@ with torch.cuda._DeviceGuard(0):
                 XPUDeviceOpOverrides(),
                 """\
 with torch.xpu._DeviceGuard(0):
-    torch.xpu.set_device(0)
+    torch._C._xpu_setDevice(0)
     default_stream = torch.xpu.current_stream()
     stream1 = _get_stream_by_index(3)
     with stream1:
@@ -247,6 +260,41 @@ with torch.xpu._DeviceGuard(0):
                     EnterCudaStreamContextLine(stream_idx=1).codegen(code)
 
                 self.assertEqual(code.getvalue(), expected)
+
+    def test_device_exchange_codegen_uses_device_ops(self):
+        for device, device_ops in (
+            ("cuda", CUDADeviceOpOverrides()),
+            ("xpu", XPUDeviceOpOverrides()),
+        ):
+            with self.subTest(device=device):
+                graph = SimpleNamespace(
+                    cpp_wrapper=False, device_ops=device_ops, device_type=device
+                )
+                code = IndentedBuffer()
+                with V.set_graph_handler(graph):
+                    EnterDeviceContextManagerWithStreamInfoLine(
+                        device_idx=0,
+                        last_seen_device_guard_index=None,
+                        prev_device_var="_prev_device_0",
+                        num_streams=1,
+                    ).codegen(code)
+                    code.writeline("body()")
+                    ExitDeviceContextManagerWithStreamInfoLine(
+                        prev_device_var="_prev_device_0"
+                    ).codegen(code)
+
+                self.assertEqual(
+                    code.getvalue(),
+                    f"""\
+_prev_device_0 = _exchange_device(0)
+try:
+    torch._C._{device}_setDevice(0)
+    default_stream = torch.{device}.current_stream()
+    body()
+finally:
+    _maybe_exchange_device(_prev_device_0)
+""",
+                )
 
     def test_subgraph_raw_stream_uses_device_ops_stream_handle(self):
         cases = [
@@ -323,9 +371,12 @@ with torch.xpu._DeviceGuard(0):
                 return x + 1
 
         x = torch.ones(4, 4, device=GPU_TYPE)
+        # fn's side stream does not wait for the default stream that produced x.
+        torch.accelerator.synchronize()
         result, code = run_and_get_code(torch.compile(fn), x)
         FileCheck().check("_get_stream_by_index").run(code[0])
-        expected = fn(torch.ones(4, 4, device=GPU_TYPE))
+        expected = fn(x)
+        torch.accelerator.synchronize()
         torch.testing.assert_close(result, expected)
 
 
@@ -333,6 +384,31 @@ with torch.xpu._DeviceGuard(0):
 @xfailIfNoAcceleratorTriton
 class TestUserStreamCompile(InductorTestCase):
     """End-to-end tests for torch.compile with user stream contexts."""
+
+    def test_backward_streams_weak_only_input(self):
+        # The backward stream syncs read saved activations only as control_deps
+        # ordering deps, which memory planning used to reject.
+        def model(x, y):
+            stream_1 = torch.Stream(device=GPU_TYPE)
+            stream_2 = torch.Stream(device=GPU_TYPE)
+            current = device_module.current_stream()
+            stream_1.wait_stream(current)
+            stream_2.wait_stream(current)
+            with stream_1:
+                output_1 = 2 * x + y
+            with stream_2:
+                output_2 = 2 * x + y
+            current.wait_stream(stream_2)
+            return output_1, output_2
+
+        compiled_model = torch.compile(model, backend="inductor", fullgraph=True)
+        x = torch.ones((2, 2), device=GPU_TYPE, requires_grad=True)
+        y = torch.ones((2, 2), device=GPU_TYPE, requires_grad=True)
+        _, output = compiled_model(x, y)
+        output.sum().backward()
+
+        self.assertEqual(x.grad, torch.full((2, 2), 2.0, device=GPU_TYPE))
+        self.assertEqual(y.grad, torch.ones((2, 2), device=GPU_TYPE))
 
     def test_compile_with_user_stream_context(self):
         """Test that user code with stream context compiles and runs correctly."""
@@ -1456,6 +1532,8 @@ class TestUserStreamCompile(InductorTestCase):
         q = torch.randn(8, 64, 32, device=GPU_TYPE)
         k = torch.randn(8, 64, 32, device=GPU_TYPE)
         v = torch.randn(8, 64, 32, device=GPU_TYPE)
+        # fn's side stream does not wait for the default stream that produced q, k, v.
+        torch.accelerator.synchronize()
         expected = fn(q, k, v)
         result, (code,) = run_and_get_code(torch.compile(fn), q, k, v)
         self.assertEqual(result, expected)
@@ -2100,6 +2178,44 @@ class GraphModule(torch.nn.Module):
         # default -> side stream -> default; the bug added extra switches.
         self.assertEqual(_count_generated_stream_contexts(code), 3)
 
+    def test_foreach_in_side_stream_stays_on_side_stream(self):
+        # Foreach kernels are grouped before stream assignment and must still
+        # run on the side stream (#205704).
+        from torch._inductor.utils import run_and_get_code
+
+        s = device_module.Stream()
+
+        def fn(a, b, c, d):
+            x = a @ b
+            ev = device_module.Event()
+            ev.record()
+            with device_module.stream(s):
+                s.wait_event(ev)
+                t1, t2 = (c @ d).clone(), (c + d).clone()
+                torch._foreach_mul_([t1, t2], 2.0)
+                torch._foreach_add_([t1, t2], 0.5)
+                ev2 = device_module.Event()
+                ev2.record()
+            device_module.current_stream().wait_event(ev2)
+            return x + t1 + t2
+
+        args = [torch.randn(16, 16, device=GPU_TYPE) for _ in range(4)]
+        expected = fn(*args)
+        device_module.synchronize()
+        actual, (code,) = run_and_get_code(torch.compile(fn), *args)
+        device_module.synchronize()
+        self.assertEqual(actual, expected)
+
+        # Small inputs rarely expose the race in the output, so check where the
+        # foreach kernels are emitted: under the side stream, not default_stream.
+        contexts = _kernel_stream_contexts(code, "triton_for_fused")
+        self.assertTrue(contexts, "no foreach kernel launch found")
+        for ctx in contexts:
+            self.assertTrue(
+                ctx is not None and ctx.startswith("with stream"),
+                f"foreach kernel must run on the side stream, got: {ctx}",
+            )
+
 
 @unittest.skipUnless(TEST_CUDA, "requires CUDA")
 @xfailIfNoAcceleratorTriton
@@ -2551,9 +2667,13 @@ class TestStreamIdentity(InductorTestCase):
                 return x * 2
 
         x = torch.randn(1024, device="cuda")
+        # fn's side stream does not wait for the default stream that produced x.
+        torch.cuda.synchronize()
         result, (code,) = run_and_get_code(torch.compile(fn), x)
+        expected = fn(x)
+        torch.cuda.synchronize()
 
-        self.assertEqual(result, fn(x))
+        self.assertEqual(result, expected)
         self.assertIn("_get_stream_by_index", code)
         self.assertNotIn("torch.cuda.Stream(device=", code)
 

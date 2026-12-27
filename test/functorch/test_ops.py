@@ -1025,10 +1025,6 @@ class TestOperatorsDevice(TestCase):
                 # vmap 0). https://github.com/pytorch/pytorch/issues/196289
                 xfail("masked.softmax", device_type=("cuda", "xpu")),
                 xfail("masked.softmin", device_type=("cuda", "xpu")),
-                # XPU convolution_backward misreads a contiguous grad_output
-                # whose strides look channels-last, which vmap produces here.
-                # https://github.com/intel/torch-xpu-ops/issues/5640
-                xfail("nn.functional.conv3d", device_type="xpu"),
                 xfail("native_layer_norm"),  # vmap: inplace into a regular tensor
                 # got a batched tensor as input while the running_mean or running_var,
                 # which will be updated in place, were not batched.
@@ -1285,10 +1281,6 @@ class TestOperatorsDevice(TestCase):
                 xfail("as_strided"),
                 xfail("as_strided_copy"),
                 xfail("as_strided", "partial_views"),
-                # XPU convolution_backward misreads a contiguous grad_output
-                # whose strides look channels-last, which vmap produces here.
-                # https://github.com/intel/torch-xpu-ops/issues/5640
-                xfail("nn.functional.conv3d", device_type="xpu"),
             }
         ),
     )
@@ -1955,10 +1947,6 @@ class TestOperatorsDevice(TestCase):
     @skipOps(
         vjp_fail.union(
             {
-                # XPU convolution_backward misreads a contiguous grad_output
-                # whose strides look channels-last, which vmap produces here.
-                # https://github.com/intel/torch-xpu-ops/issues/5640
-                xfail("nn.functional.conv3d", device_type="xpu"),
                 # Following operators take too long, hence skipped
                 skip("atleast_1d"),
                 skip("atleast_2d"),
@@ -2112,6 +2100,12 @@ class TestOperatorsDevice(TestCase):
         "TestOperatorsDevice",
         "test_vmapjvpvjp",
         (
+            # Batched QR derivatives on GB300 can exceed 1e-4 absolute error.
+            tol1(
+                "linalg.qr",
+                {torch.float32: tol(atol=2e-04, rtol=1e-04)},
+                device_type="cuda",
+            ),
             tol1("linalg.svd", {torch.float32: tol(atol=5e-04, rtol=5e-04)}),
             # aarch64 reaches abs 5.2e-04 here, past the test default of 1e-04; cpu is
             # the narrowest device_type that covers it.

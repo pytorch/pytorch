@@ -25,7 +25,7 @@ done
 echo "Applying to templates"
 for i in .github/templates/*.yml.j2; do
     sed -i '/checkout_pr_head/!s#common.checkout(\([^)]*\))#common.checkout(\1, checkout_pr_head=False)#' $i;
-    sed -i -e s#main#"release/${RELEASE_VERSION}"# $i;
+    sed -i -e "s#@main#@release/${RELEASE_VERSION}#g" -e "s#refs/heads/main#refs/heads/release/${RELEASE_VERSION}#g" $i;
 done
 
 echo "Applying to changes to linux binary builds"

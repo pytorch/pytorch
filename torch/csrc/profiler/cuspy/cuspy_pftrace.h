@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -69,7 +70,7 @@ struct PftraceArrAnno {
 // top-level keys each become an annotation, a list/scalar/parse-failure becomes
 // a single "annotation".
 struct PftraceJsonAnno {
-  const int32_t* offsets; // length n + 1
+  const int64_t* offsets; // length n + 1
   const char* buffer;
 };
 
@@ -97,6 +98,18 @@ struct PftraceRenderExtra {
   std::string key;
   const int64_t* vals;
   bool skip_zero;
+};
+
+// offset indexes the concatenated render-stage rows.
+struct PftraceRenderEnumExtra {
+  std::string key;
+  size_t offset = 0;
+  const int64_t* vals = nullptr;
+  size_t count = 0;
+  // Dense table for small nonnegative enum values (empty = unmapped);
+  // out-of-range or empty-string mappings fall back to sparse_names.
+  std::vector<std::string> dense_names;
+  std::unordered_map<int64_t, std::string> sparse_names;
 };
 
 // A constant string extra_data (name=key, value=value) emitted on every
@@ -162,10 +175,14 @@ struct PftraceRenderStages {
   // event_wait_offsets[i+1]) -> GpuRenderStageEvent.event_wait_ids (field 18),
   // which the viewer draws as node->node flow arrows (the graph dependency
   // DAG).
-  const int32_t* event_wait_offsets;
+  const int64_t* event_wait_offsets;
   const uint64_t* event_wait_ids;
   std::vector<PftraceComputeArg> launch_args; // -> ComputeKernelLaunch.args
   std::vector<PftraceRenderExtra> extra; // -> GpuRenderStageEvent.extra_data
+  std::vector<PftraceRenderEnumExtra> enum_extra;
+  // Contiguous memcpy rows with recorded bytes; count == 0 disables bandwidth.
+  size_t memcpy_offset = 0;
+  size_t memcpy_count = 0;
   std::vector<PftraceConstExtra> const_extra; // trace-wide string extra_data
   std::vector<PftraceComputeName> compute_kernels; // -> InternedData field 1000
   std::vector<PftraceComputeName>
@@ -175,7 +192,7 @@ struct PftraceRenderStages {
   // the render stage as extra_data (mirrors the chrome path's
   // metadata-into-args, so consumers need no correlation-id join). meta_offsets
   // nullable (no metadata column).
-  const int32_t* meta_offsets; // nullable, length n + 1
+  const int64_t* meta_offsets; // nullable, length n + 1
   const char* meta_buffer;
 };
 
@@ -200,7 +217,7 @@ struct PftraceGroup {
   // gpu_corr_ids[gpu_corr_offsets[i], gpu_corr_offsets[i+1]) -- the
   // render-stage event_ids this host launch submitted (a graph launch links to
   // all its replay's nodes). Empty slice (offsets equal) = no link.
-  const int32_t* gpu_corr_offsets;
+  const int64_t* gpu_corr_offsets;
   const int64_t* gpu_corr_ids;
   // nullable: per-slice interned EventCategory iid (index into category_table +
   // 1), emitted as TrackEvent.category_iids so the viewer can tell cpu_op /
