@@ -851,6 +851,14 @@ def joint_graph_passes(
             ).apply_graph_pass(patterns.apply)
             count += maybe_count if maybe_count is not None else 0
 
+        if config.reverse_index_select_backward:
+            from .index_select_backward import fuse_index_select_backward
+
+            maybe_count = GraphTransformObserver(
+                graph, "index_select_backward"
+            ).apply_graph_pass(fuse_index_select_backward)
+            count += maybe_count if maybe_count is not None else 0
+
     if not config.fallback_random:
         # not trying into the bisector because decomps may have already affected rng reproducibility
         # we'll instead explicitly turn off the config

@@ -1601,6 +1601,10 @@ _fuse_ddp_communication_passes: list[Callable[..., None] | str] = [
 _micro_pipeline_tp: bool = False
 
 
+# Opt in to a source-oriented reduction for wide BF16 index_select gradients.
+reverse_index_select_backward = False
+
+
 # Enable/disable partitioned scatter optimization for atomic add kernels.
 # Improves kernel performance for high-contention accumulating scatters
 # (index_put, index_add, scatter_add, scatter_reduce) at the cost of
