@@ -36,8 +36,10 @@ from torch._inductor.utils import (
     run_and_get_code,
     run_and_get_kernels,
     run_and_get_triton_code,
+    sympy_index_symbol,
 )
 from torch._inductor.virtualized import V
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing import FileCheck
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -767,6 +769,42 @@ class TestIndexingSimplification(InductorTestCase):
             self.assertEqual(joined, 3 * FloorDiv(i0, 2) + other)
             unrelated = low + 95 * ModularIndexing(i0, 64, 4) + other
             self.assertEqual(join_dimensions(unrelated), unrelated)
+
+    def test_simplify_asks_shape_env_little(self):
+        shape_env = ShapeEnv()
+        s0 = shape_env.create_unbacked_symint().node.expr
+        shape_env.constrain_symbol_range(s0, 2, 100)
+        for _ in range(20):
+            shape_env.create_unbacked_symint()
+        sizevars = SizeVarAllocator(shape_env)
+        i0, i1 = sympy_index_symbol("i0"), sympy_index_symbol("i1")
+        ranges = {i0: s0, i1: sympy.Integer(8)}
+
+        asked, hashed = [], []
+        evaluate, hash_range = ShapeEnv._maybe_evaluate_static, ValueRanges.__hash__
+
+        def record_question(shape_env, expr, **kwargs):
+            asked.append(expr)
+            return evaluate(shape_env, expr, **kwargs)
+
+        def record_hash(value_range):
+            hashed.append(value_range)
+            return hash_range(value_range)
+
+        with (
+            patch.object(ShapeEnv, "_maybe_evaluate_static", record_question),
+            patch.object(ValueRanges, "__hash__", record_hash),
+        ):
+            plain = 8 * i0 + i1
+            self.assertEqual(sizevars.simplify_with_ranges(plain, ranges), plain)
+            self.assertEqual((asked, hashed), ([], []))
+
+            expr = FloorDiv(plain, 8) + ModularIndexing(plain, 1, 8)
+            self.assertEqual(sizevars.simplify_with_ranges(expr, ranges), i0 + i1)
+        self.assertGreater(len(asked), 0)
+        self.assertFalse([expr for expr in asked if expr in (True, False)])
+        # Not once per question. The worker hashes the ranges of a question's symbols.
+        self.assertLess(len(hashed), 21 * len(asked))
 
     def test_modular_indexing_pairs_merged(self):
         sizevars = SizeVarAllocator()
