@@ -58,7 +58,7 @@ from torch.utils._python_dispatch import (
     is_traceable_wrapper_subclass,
     TorchDispatchMode,
 )
-from torch.utils._pytree import tree_flatten
+from torch.utils._pytree import tree_iter
 
 from .. import config
 from .collect_metadata_analysis import run_functionalized_fw_and_collect_metadata
@@ -485,7 +485,7 @@ class _AnalyzeCustomOpInputOutputMode(TorchDispatchMode):
             kwargs = {}
 
         flat_tensor_args = filter(
-            lambda x: isinstance(x, torch.Tensor), tree_flatten((args, kwargs))[0]
+            lambda x: isinstance(x, torch.Tensor), tree_iter((args, kwargs))
         )
 
         # Defer this to subclass torchdispatch modes (probably shouldn't have fake tensor here tho)
