@@ -1212,26 +1212,49 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             self.assertIs(next(iter(vars(obj))), key)
             self.assertIs(vars(obj)[key], x)
 
+    def test_update_disjoint_frozen_keys(self):
+        def fn(dst, src):
+            dst.update(dict(src))
+            return dst[888888] + 1, tuple(dst)
+
+        x = torch.ones(1)
+        src = frozendict({888888: x})
+        compiled = torch.compile(fn, backend="eager")
+        for _ in range(2):
+            key = int("123456")
+            dst = {key: 0}
+            value, keys = compiled(dst, src)
+            self.assertEqual(value, x + 1)
+            self.assertEqual(keys, (key, 888888))
+            self.assertIs(keys[0], key)
+            self.assertIs(next(iter(dst)), key)
+            self.assertIs(dst[888888], x)
+        self.assert_unsupported(
+            fn, {123456: 0}, src, reason="dict merge from frozen keys"
+        )
+
     def test_init_after_unrelated_frozendict(self):
         counter = CompileCounter()
 
         @torch.compile(backend=counter, fullgraph=True)
-        def fn(x, dst):
+        def fn(x, dst, shared):
             frozen = frozendict({"a": x})
-            dst.__init__({"a": 1})
+            dst.__init__({"a": 1} if shared else {"b": 1})
             return frozen["a"] + 1
 
         x = torch.ones(1)
-        for initial in ({}, {"z": 2}):
+        for initial, shared in (({}, True), ({"z": 2}, False)):
             for _ in range(2):
                 dst = initial.copy()
-                self.assertEqual(fn(x, dst), x + 1)
-                self.assertEqual(dst, {**initial, "a": 1})
+                self.assertEqual(fn(x, dst, shared), x + 1)
+                self.assertEqual(dst, {**initial, "a" if shared else "b": 1})
         self.assertEqual(counter.frame_count, 2)
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "dict merge from frozen keys"
-        ):
-            fn(x, dst)
+        # A shared literal is tracked as a frozen key even for a disjoint write.
+        for dst in ({"z": 2}, {"a": 2}):
+            with self.assertRaisesRegex(
+                torch._dynamo.exc.Unsupported, "dict merge from frozen keys"
+            ):
+                fn(x, dst, True)
 
     def test_member_reflected_tensor(self):
         class Probe:

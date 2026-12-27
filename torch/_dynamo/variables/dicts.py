@@ -825,24 +825,12 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             and (self.source or type(self) is not ConstDictVariable)
             and FrozenDictVariable.has_member(tx, (key.vt for key in other.items))
         ):
-            # Only overlapping keys can keep an old identity. Check for overlap
-            # only with builtin keys to avoid invoking user equality twice.
-            if (
-                type(self) is not ConstDictVariable
-                or self.items
-                and (
-                    not all(
-                        isinstance(k.vt, ConstantVariable)
-                        and istype(k.vt.value, (str, int))
-                        for items in (self.items, other.items)
-                        for k in items
-                    )
-                    or not self.items.keys().isdisjoint(other.items)
-                )
-            ):
+            # Even a disjoint update can expose a destination key from the
+            # first trace when iteration reconstructs it without a source.
+            if type(self) is not ConstDictVariable or self.items:
                 FrozenDictVariable.unsupported("dict merge from frozen keys")
             self.install_dict_keys_match_guard(
-                recompile_hint="An equal destination key would retain its identity on merge."
+                recompile_hint="Merging frozen keys requires an empty input dict."
             )
         self.items.update(other.items)
 
