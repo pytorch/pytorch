@@ -1,10 +1,13 @@
 # Owner(s): ["oncall: distributed"]
 
 import functools
+import gc
 import os
+import pickle
 import sys
 import unittest
 import warnings
+import weakref
 from collections import namedtuple
 from contextlib import nullcontext
 from copy import deepcopy
@@ -22,7 +25,11 @@ from torch.distributed.fsdp import (
     ShardingStrategy,
 )
 from torch.distributed.fsdp._common_utils import clean_tensor_name
-from torch.distributed.fsdp._flat_param import _FSDP_USE_UNSAFE_SETATTR
+from torch.distributed.fsdp._flat_param import (
+    _FSDP_USE_UNSAFE_SETATTR,
+    ParamInfo,
+    SharedParamInfo,
+)
 from torch.distributed.fsdp._runtime_utils import HOMOGENEOUS_ATTR_NAMES
 from torch.distributed.fsdp.wrap import (
     always_wrap_policy,
@@ -44,11 +51,13 @@ from torch.testing._internal.common_fsdp import (
     TransformerWithSharedParams,
 )
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_LINUX,
     parametrize,
     run_tests,
     TEST_WITH_DEV_DBG_ASAN,
+    TestCase,
 )
 
 
@@ -716,6 +725,83 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
             nested_wrapped_module.module.module[0].buf, torch.zeros((3, 2))
         )
 
+    @skip_if_lt_x_gpu(2)
+    def test_flat_param_gc(self):
+        """
+        Tests that parameter-owning modules, FSDP wrappers, and
+        ``FlatParameter``s are reclaimed by ``gc.collect()`` after
+        forward+backward, mixed grad/``no_grad`` forward+backward, and
+        ``no_grad``/``inference_mode`` forward across sharding strategies,
+        ``use_orig_params`` settings, and shared parameters.
+        """
+        self.run_subtests(
+            {
+                "sharding_strategy": [
+                    ShardingStrategy.FULL_SHARD,
+                    ShardingStrategy.SHARD_GRAD_OP,
+                    ShardingStrategy.NO_SHARD,
+                ],
+                "use_orig_params": [False, True],
+                "mode": ["fwd_bwd", "fwd_nograd_bwd", "no_grad", "inference_mode"],
+            },
+            self._test_flat_param_gc,
+        )
+
+    def _test_flat_param_gc(
+        self,
+        sharding_strategy: ShardingStrategy,
+        use_orig_params: bool,
+        mode: str,
+    ):
+        class TiedLinear(nn.Module):
+            def __init__(self, device: torch.device) -> None:
+                super().__init__()
+                self.l1 = nn.Linear(16, 16, device=device)
+                self.l2 = nn.Linear(16, 16, bias=False, device=device)
+                self.l2.weight = self.l1.weight
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.l2(self.l1(x))
+
+        device = torch.device(device_type, torch.accelerator.current_device_index())
+
+        def run_once():
+            wrapped = TiedLinear(device)
+            fsdp_model = FSDP(
+                wrapped,
+                self.process_group,
+                sharding_strategy=sharding_strategy,
+                use_orig_params=use_orig_params,
+            )
+            inp = torch.randn((4, 16), device=device)
+            if mode == "fwd_bwd":
+                fsdp_model(inp).sum().backward()
+            elif mode == "fwd_nograd_bwd":
+                loss = fsdp_model(inp).sum()
+                with torch.no_grad():
+                    fsdp_model(inp)
+                loss.backward()
+            elif mode == "no_grad":
+                with torch.no_grad():
+                    fsdp_model(inp)
+            elif mode == "inference_mode":
+                with torch.inference_mode():
+                    fsdp_model(inp)
+            else:
+                raise ValueError(f"Unknown mode: {mode}")
+            return (
+                weakref.ref(wrapped),
+                weakref.ref(wrapped.l1),
+                weakref.ref(wrapped.l2),
+                weakref.ref(fsdp_model),
+                weakref.ref(fsdp_model._handle.flat_param),
+            )
+
+        refs = run_once()
+        gc.collect()
+        for ref in refs:
+            self.assertIsNone(ref())
+
 
 class TestFSDPMiscMultiThread(FSDPTestMultiThread):
     @property
@@ -935,8 +1021,10 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
             def __init__(self, rank):
                 super().__init__()
                 self.rank = rank
-                self.a = nn.Linear(1, 1).cuda(self.rank)
-                self.b = nn.Linear(1, 1).cuda((self.rank + 1) % dist.get_world_size())
+                self.a = nn.Linear(1, 1).to(torch.device(device_type, self.rank))
+                self.b = nn.Linear(1, 1).to(
+                    torch.device(device_type, (self.rank + 1) % dist.get_world_size())
+                )
 
         with self.assertRaisesRegex(
             RuntimeError, "FSDP only supports single device modules"
@@ -969,7 +1057,8 @@ class TestFSDPMiscMultiThread(FSDPTestMultiThread):
         context = (
             (
                 self.assertRaisesRegex(
-                    ValueError, f"Inconsistent.*cuda:{self.rank} vs cuda:0"
+                    ValueError,
+                    f"Inconsistent.*{device_type}:{self.rank} vs {device_type}:0",
                 )
             )
             if self.rank != 0
@@ -1151,7 +1240,7 @@ class TestFSDPMiscWorldSize1(FSDPTestMultiThread):
         with self.assertRaisesRegex(
             RuntimeError,
             "An FSDP-managed module unexpectedly has parameters on cpu. Make "
-            "sure to move the module to cuda:0 before training.",
+            f"sure to move the module to {device_type}:0 before training.",
         ):
             fsdp_model(inp)
 
@@ -1163,8 +1252,8 @@ class TestFSDPMiscWorldSize1(FSDPTestMultiThread):
         with self.assertRaisesRegex(
             RuntimeError,
             "An FSDP-managed module with parameter CPU offloading enabled has "
-            "parameters on cuda:0. Make sure to not move the module from CPU "
-            "when offloading parameters.",
+            f"parameters on {device_type}:0. Make sure to not move the module from "
+            "CPU when offloading parameters.",
         ):
             fsdp_model(inp)
 
@@ -1221,6 +1310,34 @@ class TestFSDPMiscWorldSize1(FSDPTestMultiThread):
         called_setattr_override = False
         fsdp_module(inp)
         self.assertTrue(called_setattr_override)
+
+
+class TestParamInfo(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_weakref_dead_module_and_pickle(self):
+        mod = nn.Linear(4, 4)
+        prim = nn.Linear(4, 4)
+        pi = ParamInfo("weight", mod, "mod")
+        spi = SharedParamInfo("weight", mod, "mod", "weight", prim, "prim")
+
+        # Pickling round-trips cleanly when the referenced modules are in the
+        # same payload.
+        mod2, pi2, prim2, spi2 = pickle.loads(pickle.dumps((mod, pi, prim, spi)))
+        self.assertIs(pi2.module, mod2)
+        self.assertIs(spi2.module, mod2)
+        self.assertIs(spi2.prim_module, prim2)
+
+        del mod, prim, mod2, pi2, prim2, spi2
+        gc.collect()
+        self.assertIn("module=None", repr(pi))
+        self.assertIn("prim_module=None", repr(spi))
+        with self.assertRaisesRegex(RuntimeError, "FSDP: module.*garbage-collected"):
+            _ = pi.module
+        with self.assertRaisesRegex(RuntimeError, "FSDP: module.*garbage-collected"):
+            _ = spi.module
+        with self.assertRaisesRegex(RuntimeError, "FSDP: module.*garbage-collected"):
+            _ = spi.prim_module
 
 
 instantiate_parametrized_tests(TestFSDPMiscMultiThread)

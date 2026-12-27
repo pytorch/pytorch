@@ -6,15 +6,21 @@ namespace test {
 
 namespace {
 __global__ void waitClocks(const uint64_t count) {
-  // Few AMD specific GPUs have different clock intrinsic
-#if defined(__GFX11__) && defined(USE_ROCM) && !defined(__CUDA_ARCH__)
+  // On AMD GPUs, clock64() counts shader clock cycles, so its rate follows the
+  // power state (and on gfx1250 it is per-CU and not synced across CUs);
+  // wall_clock64() has a fixed rate.
+#if defined(USE_ROCM) && !defined(__CUDA_ARCH__)
   clock_t start = wall_clock64();
 #else
   clock_t start = clock64();
 #endif
   clock_t offset = 0;
   while (offset < count) {
+#if defined(USE_ROCM) && !defined(__CUDA_ARCH__)
+    offset = wall_clock64() - start;
+#else
     offset = clock() - start;
+#endif
   }
 }
 

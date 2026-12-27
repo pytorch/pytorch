@@ -29,6 +29,7 @@ from torch._dynamo.exc import (
 from torch._dynamo.variables.base import SourceLocation
 from torch.testing._internal.common_device_type import skipIf
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     IS_FBCODE,
     munge_exc,
     skipIfWindows,
@@ -69,6 +70,8 @@ def _format_multiline_source_location() -> str:
 
 
 class ExcTests(LoggingTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     maxDiff = None
 
     @torch._dynamo.config.patch(suppress_errors=True)
@@ -142,6 +145,21 @@ class ExcTests(LoggingTestCase):
             pickle.loads(pickle.dumps(cases[3])).error_type,
             UserErrorType.INVALID_INPUT,
         )
+
+    def test_unsupported_error_pickles_without_input(self):
+        def fn(x):
+            return x.relu()
+
+        x = torch.ones(3).to_sparse()
+        x.non_pickleable = lambda: None
+        with self.assertRaises(Unsupported) as cm:
+            torch.compile(fn, backend="eager", fullgraph=True)(x)
+
+        err = cm.exception
+        restored = pickle.loads(pickle.dumps(err))
+        self.assertEqual(str(restored), str(err))
+        self.assertEqual(restored.gb_type, err.gb_type)
+        self.assertIsNone(restored.input_realization_failure)
 
     def test_unsupported_real_stack(self):
         # exercise Unsupported constructor and augment_exc_message
@@ -581,10 +599,9 @@ Failed Source Expressions:
 """,
         )
 
-        if sys.version_info >= (3, 11):
-            self.assertExpectedInline(
-                result,
-                """\
+        self.assertExpectedInline(
+            result,
+            """\
   File "<source_path>", line 1
     value = (
             ~
@@ -595,7 +612,7 @@ Failed Source Expressions:
     )
     ~
 """,
-            )
+        )
 
     def test_user_stack_repeated_frames_are_compacted(self):
         frame = traceback.FrameSummary("recursive.py", 1, "fn", line="return fn()")
