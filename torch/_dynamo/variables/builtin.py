@@ -3403,8 +3403,10 @@ class DictBuiltinVariable(TypeVariable):
         # Mirrors the stored-hash fast path in CPython's _PyDict_FromKeys.
         if pydict_checkexact(args[0]) or pyanyset_checkexact(args[0]):
             value = args[1] if len(args) == 2 else ConstantVariable.create(None)
+            if isinstance(args[0], SetVariable):
+                args[0].guard_iteration_order(tx)
             return ConstDictVariable(
-                dict.fromkeys(iter(args[0].items), value),  # type: ignore[arg-type]
+                dict.fromkeys(args[0].items, value),  # type: ignore[arg-type]
                 mutation_type=ValueMutationNew(),
             )
         return DictBuiltinVariable.call_custom_dict_fromkeys(tx, self, *args, **kwargs)
@@ -4206,10 +4208,7 @@ class FrozenSetBuiltinVariable(TypeVariable):
                 variables.ConstDictVariable,
             ),
         ):
-            # frozenset(set_obj) copies the set table, which can change
-            # iteration order when the source contains deleted slots.
-            keys = args[0].items
-            items = list(keys.copy() if isinstance(keys, set) else keys)
+            items = list(args[0].items)
         else:
             items = unpack_iterable(tx, args[0])
         return FrozensetVariable(items, mutation_type=ValueMutationNew())

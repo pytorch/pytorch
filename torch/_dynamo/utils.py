@@ -1457,14 +1457,10 @@ def lazily_unpack(
     tx: InstructionTranslatorBase,
     iterable: VariableTracker,
 ):
-    from .variables import IteratorVariable
     from .variables.object_protocol import generic_getiter, pyiter_next_or_none
 
     iterable = iterable.realize()
-    # Bulk unpacking an iterator exhausts it even if the consumer stops early.
-    if istype(iterable, _unpack_fast_types()) and not isinstance(
-        iterable, IteratorVariable
-    ):
+    if istype(iterable, _unpack_fast_types()):
         yield from iterable.unpack_var_sequence(tx)
         return
 
@@ -3161,7 +3157,7 @@ def is_torch_sym(value: object) -> TypeGuard[torch.SymBool | torch.SymInt]:
 
 
 def is_int_specialization_case(value: Any, source: Any) -> bool:
-    from .source import is_from_defaults, NonSerializableSetGetItemSource
+    from .source import is_from_defaults
 
     return not TracingContext.get().force_unspec_int_unbacked_size_like and (
         # Assume integers from global variables want to be specialized
@@ -3182,9 +3178,6 @@ def is_int_specialization_case(value: Any, source: Any) -> bool:
             and not config.allow_unspec_int_on_nn_module
         )
         or is_from_defaults(source)
-        # The set layout already specializes each stored hash. A popped
-        # integer has its own source and can still be a dynamic graph input.
-        or (isinstance(source, NonSerializableSetGetItemSource) and source.is_exact_set)
         # TODO: Delete this condition when rollout is done.  NB: this
         # condition never evaluates True in open source
         or (
