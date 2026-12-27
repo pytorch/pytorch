@@ -1397,6 +1397,18 @@ class TestIntegerEquality(InductorTestCase):
                         equal,
                     )
 
+    def test_simplify_does_not_expand_atoms(self):
+        sizevars = SizeVarAllocator()
+        x, y = sympy.symbols("x y", integer=True, positive=True)
+        sizevars.replacements[x] = 2 * y
+        cases = [(sympy.Integer(8), 8), (sympy.Integer(-1), -1), (x, 2 * y), (y, y)]
+        with patch.object(sympy, "expand", side_effect=AssertionError("expanded")):
+            for expr, expected in cases:
+                with self.subTest(expr=expr):
+                    self.assertEqual(sizevars.simplify(expr), expected)
+        self.assertIsInstance(sizevars.simplify(8), sympy.Integer)
+        self.assertEqual(sizevars.simplify(y * (x + 1)), 2 * y**2 + y)
+
     def test_symbolic_sizes_still_use_the_shape_env(self):
         sizevars = SizeVarAllocator()
         u0 = sizevars.shape_env.create_unbacked_symint().node.expr

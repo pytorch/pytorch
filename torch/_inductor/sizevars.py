@@ -363,6 +363,9 @@ class SizeVarAllocator:
         self._simplify_loops = self.make_simplify_loops_cache()
 
     def simplify(self, expr: Expr):
+        if isinstance(expr, (sympy.Integer, sympy.Symbol)):
+            # nothing to expand
+            return self.replacements.get(expr, expr)
         return sympy.expand(expr).xreplace(self.replacements)
 
     def make_simplify_with_ranges_cache(self) -> SimplifyWithRanges:
