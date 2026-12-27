@@ -8089,7 +8089,14 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
         }
         for what, text in hosted.items():
             with self.subTest(what=what):
-                self.assertEqual(sandbox[what], sandbox_paths(text))
+                expected = sandbox_paths(text)
+                if what == "A args":
+                    # Glob starts outside the pod's working directory. Permit only
+                    # this specific extra rule in the sandbox argument comparison.
+                    guide = "Read(//home/sandbox/trusted/REVIEW.md)"
+                    self.assertEqual(expected.count(guide), 1)
+                    expected = expected.replace(guide, "Read(//home/sandbox/trusted)," + guide)
+                self.assertEqual(sandbox[what], expected)
 
     def test_no_runner_path_or_runner_expression_reaches_the_pod(self):
         allowed = {"${{ needs.prepare.outputs.pr_number }}", "${{ github.repository }}"}
