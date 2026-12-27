@@ -1272,7 +1272,7 @@ class NestedReduction:
                 upstream is not None
                 and upstream.is_reduction()
                 # The groups of CPU nodes have another format.
-                and upstream.get_device() == reduction.get_device()
+                and upstream.is_gpu()
                 and V.graph.sizevars.statically_known_equals(
                     sympy_product(upstream.group[1]), full_numel
                 )

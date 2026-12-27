@@ -1190,8 +1190,6 @@ class TestScheduler(TestCase):
         upstream = Mock(spec=SchedulerNode, group=(None, (8, 128)))
         scheduler = Mock(name_to_node={"upstream": upstream})
         reduction = Mock(spec=SchedulerNode, scheduler=scheduler)
-        for node in (upstream, reduction):
-            node.get_device.return_value = torch.device("cuda")
         reduction.has_strict_reduction.return_value = False
         reduction.get_outputs.return_value = []
         groups = (sympy.Integer(64), sympy.Integer(16))
@@ -1226,7 +1224,7 @@ class TestScheduler(TestCase):
             is_candidate.assert_not_called()
 
             # The group of a CPU node has a range for each dimension.
-            upstream.get_device.return_value = torch.device("cpu")
+            upstream.is_gpu.return_value = False
             upstream.group = (None, ((8,), (128,)))
             self.assertIs(candidates("upstream", grouping), grouping)
             is_candidate.assert_not_called()
