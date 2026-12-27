@@ -3452,11 +3452,10 @@ class SubgraphLowering(GraphLowering):
         # both inherit the caller's pool for allocation and optimization.
         # Other pool annotations still select their own pools.
         #
-        # GraphModule.meta["captured_mempool"] records the ambient annotation
-        # at capture time: (pool_index, device_index) or None for no pool.
-        # Dynamo always records None for nested_compile_region and traces the
-        # body without the caller's pool. AOT clears it again on retrace so an
-        # explicit use_mem_pool of that same pool remains distinguishable.
+        # The presence of GraphModule.meta["captured_mempool"] marks a
+        # nested_compile_region body traced without the caller's pool. Dynamo
+        # always sets the value to None. AOT clears the ambient pool again on
+        # retrace so an explicit use_mem_pool of the same pool stays distinct.
         # Partitioning preserves this record. Each invoke_subgraph node mirrors
         # the module's value so we can restore the record if FX rebuilds the module.
         #
