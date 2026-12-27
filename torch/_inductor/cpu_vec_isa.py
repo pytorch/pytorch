@@ -1,22 +1,27 @@
 # mypy: allow-untyped-defs
+import ctypes
 import dataclasses
 import functools
 import os
 import platform
 import re
+import signal
 import subprocess
 import sys
+import time
 import warnings
 from collections.abc import Callable
 from typing import Any
 
 import torch
+import torch._utils_internal
 from torch._inductor import config
 from torch._inductor.utils import python_subprocess_env
 from torch._utils_internal import get_file_path
 
 
 _IS_WINDOWS = sys.platform == "win32"
+_PROBE_TIMEOUT = 60
 
 
 def _get_isa_dry_compile_fingerprint(isa_flags: str) -> str:
@@ -144,34 +149,113 @@ except OSError:
         )
         return env
 
+    def _fork_probe_load(
+        self, output_path: str, timeout: float = _PROBE_TIMEOUT
+    ) -> bool:
+        """Fork a child process that ``dlopen``s ``output_path`` via ctypes.
+
+        Fallback for embedded Python environments on POSIX where
+        ``sys.executable`` is empty or ``None`` and no custom probe command is
+        configured. Uses the same bounded wait as ``_probe_load`` to keep a
+        wedged ``dlopen`` from hanging the parent.
+        """
+        if sys.platform == "win32":
+            return False
+        try:
+            pid = os.fork()
+        except OSError:
+            return False
+
+        if pid == 0:
+            try:
+                try:
+                    devnull = os.open(os.devnull, os.O_WRONLY)
+                    try:
+                        if devnull != 2:
+                            os.dup2(devnull, 2)
+                    finally:
+                        if devnull != 2:
+                            os.close(devnull)
+                except OSError:
+                    pass
+                ctypes.cdll.LoadLibrary(output_path)
+            except BaseException:
+                os._exit(1)
+            os._exit(0)
+
+        deadline = time.monotonic() + timeout
+        poll_interval = 0.001
+        reaped = False
+        try:
+            while True:
+                waited_pid, status = os.waitpid(pid, os.WNOHANG)
+                if waited_pid == pid:
+                    reaped = True
+                    return os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(poll_interval, remaining))
+                poll_interval = min(poll_interval * 2, 0.05)
+        except ChildProcessError:
+            reaped = True
+            return False
+        finally:
+            if not reaped:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    os.waitpid(pid, 0)
+                except ChildProcessError:
+                    pass
+
+        warnings.warn(
+            f"VecISA dlopen probe for {self} hung after {timeout}s",
+            stacklevel=2,
+        )
+        return False
+
     def _probe_load(self, output_path: str) -> bool:
-        """Spawn a child Python that ``dlopen``s ``output_path``.
+        """Verify ``output_path`` can be ``dlopen``ed in an isolated child process.
+
+        Consults ``torch._utils_internal.get_vec_isa_probe_cmd`` first, then
+        falls back to spawning ``[sys.executable, "-c", ...]``, or to a
+        ``fork()``-based child probe on POSIX when ``sys.executable`` is unset
+        (e.g. embedded Python).
 
         Bound the dlopen probe so a stuck child cannot hang the parent for
         the whole 30-minute outer timeout (observed in CI). ``subprocess.run``
         kills the child on ``TimeoutExpired`` (``check_call`` leaks it).
         Returns ``False`` on timeout or load failure, ``True`` on success.
         """
-        probe_cmd = [
-            sys.executable,
-            "-c",
-            VecISA._avx_py_load.replace("__lib_path__", output_path),
-        ]
+        probe_cmd = torch._utils_internal.get_vec_isa_probe_cmd(output_path)
+        if probe_cmd is None:
+            if not sys.executable:
+                if not _IS_WINDOWS:
+                    return self._fork_probe_load(output_path)
+                return False
+            probe_cmd = [
+                sys.executable,
+                "-c",
+                VecISA._avx_py_load.replace("__lib_path__", output_path),
+            ]
         try:
             subprocess.run(
                 probe_cmd,
                 stderr=subprocess.DEVNULL,
                 env=self._build_probe_env(),
-                timeout=60,
+                timeout=_PROBE_TIMEOUT,
                 check=True,
             )
         except subprocess.TimeoutExpired:
             warnings.warn(
-                f"VecISA dlopen probe for {self} hung after 60s",
+                f"VecISA dlopen probe for {self} hung after {_PROBE_TIMEOUT}s",
                 stacklevel=2,
             )
             return False
-        except subprocess.CalledProcessError:
+        except (subprocess.CalledProcessError, OSError):
             return False
         return True
 
