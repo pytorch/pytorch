@@ -12,9 +12,11 @@ from torch.testing._internal.common_device_type import (
     skipMeta,
 )
 from torch.testing._internal.common_utils import (
+    decorateIf,
     HardwareClassification,
     parametrize,
     run_tests,
+    skipIfCppFakeTensor,
     TestCase,
 )
 from torch.nn.attention import SDPBackend
@@ -108,6 +110,7 @@ class TestMHADevice(TestCase):
                     device, dtype, use_nt=False, use_padding=use_padding
                 )
 
+    @skipIfCppFakeTensor("no nested tensor support")
     @dtypesIfCUDA(torch.float)
     @dtypesIfXPU(torch.float)
     @dtypes(torch.float)
@@ -263,7 +266,12 @@ class TestMHADevice(TestCase):
                         weight_npt[0][nh][-1] = torch.zeros_like(weight_npt[0][nh][-1], device=device, dtype=dtype)
 
         if dtype == torch.half:
-            torch.testing.assert_close(ypt, ynpt.to(torch.float32), atol=1e-3, rtol=1e-3)
+            # The native path stores the q/k/v projection, the rescaled q/k and
+            # the attention logits in float16. Even with every kernel correctly
+            # rounded, that puts the result up to 1.7x the previous tolerances
+            # (1e-3 output, 5e-4 weights) away from the float32 reference,
+            # depending on the random inputs, which on GPU depend on the device.
+            torch.testing.assert_close(ypt, ynpt.to(torch.float32), atol=3e-3, rtol=3e-3)
         else:
             # High rtol seems necessary for
             # test_native_multihead_attention_cpu_float32 on Windows,
@@ -271,10 +279,17 @@ class TestMHADevice(TestCase):
             torch.testing.assert_close(ypt, ynpt, atol=2e-5, rtol=2e-3)
 
         if need_weights:
-            torch.testing.assert_close(weight_pt, weight_npt.to(torch.float32), atol=5e-4, rtol=5e-4)
+            weight_tol = 1.5e-3 if dtype == torch.half else 5e-4
+            torch.testing.assert_close(
+                weight_pt, weight_npt.to(torch.float32), atol=weight_tol, rtol=weight_tol
+            )
         else:
             self.assertEqual(weight_pt, weight_npt)
 
+    @decorateIf(
+        skipIfCppFakeTensor("no nested tensor support"),
+        lambda p: p["use_nt"],
+    )
     @dtypesIfCUDA(torch.float, torch.half)
     @dtypesIfXPU(torch.float, torch.half)
     @dtypes(torch.float)

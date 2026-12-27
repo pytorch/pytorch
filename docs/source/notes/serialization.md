@@ -179,6 +179,7 @@ OrderedDict([('l0.weight', tensor([[ 0.1400, 0.4563, -0.0271, -0.4406],
 
 Since PyTorch 1.6.0, `torch.save` defaults to returning an uncompressed ZIP64
 archive unless the user sets `_use_new_zipfile_serialization=False`.
+Files in the older non-zip format can only be loaded with `weights_only=False`.
 
 In this archive, the files are ordered as such
 
@@ -257,6 +258,11 @@ offers a comprehensive example of using these features to manipulate a checkpoin
 
 Starting in version 2.6, `torch.load` will use `weights_only=True` if the `pickle_module`
 argument is not passed.
+
+`weights_only=True` only supports the zipfile format that `torch.save` has used by default
+since PyTorch 1.6. Checkpoints in the older format (saved before 1.6, or with
+`_use_new_zipfile_serialization=False`) are rejected. If such a checkpoint comes from a
+trusted source, load it once with `weights_only=False` and re-save it with `torch.save`.
 
 (weights-only-security)=
 

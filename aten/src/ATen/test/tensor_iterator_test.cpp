@@ -218,6 +218,51 @@ TEST(TensorIteratorTest, FailNonPromotingBinaryOp) {
   ASSERT_ANY_THROW(config.build());
 }
 
+TEST(TensorIteratorTest, UndefinedStaticDtypeInfersFromInput) {
+  Tensor out;
+  auto input = at::ones({2, 3}, kDouble);
+  auto iter = TensorIteratorConfig()
+                  .check_all_same_dtype(false)
+                  .declare_static_dtype(ScalarType::Undefined)
+                  .add_output(out)
+                  .add_const_input(input)
+                  .build();
+  EXPECT_EQ(iter.common_dtype(), kDouble);
+  EXPECT_EQ(iter.output().scalar_type(), kDouble);
+  EXPECT_EQ(iter.output().sizes(), input.sizes());
+}
+
+TEST(TensorIteratorTest, FastSetupScalarAndEmptyVector) {
+  Tensor out;
+  auto scalar = TensorIterator::unary_op(out, at::ones({}));
+  EXPECT_EQ(scalar.ndim(), 0);
+  EXPECT_EQ(scalar.numel(), 1);
+  EXPECT_TRUE(scalar.strides(0).empty());
+  EXPECT_TRUE(scalar.strides(1).empty());
+
+  auto empty = TensorIterator::unary_op(out, at::empty({0}, kDouble));
+  ASSERT_EQ(empty.ndim(), 1);
+  EXPECT_EQ(empty.numel(), 0);
+  EXPECT_EQ(empty.strides(0)[0], sizeof(double));
+  EXPECT_EQ(empty.strides(1)[0], sizeof(double));
+}
+
+TEST(TensorIteratorTest, MatchingInplaceAndBorrowedOperands) {
+  auto a = at::ones({3, 4}).narrow(0, 1, 2);
+  auto b = at::zeros_like(a);
+  auto iter = TensorIterator::borrowing_binary_op(a, a, b);
+  EXPECT_TRUE(iter.operand(0).is_read_write);
+  EXPECT_FALSE(iter.operand(0).will_resize);
+  EXPECT_TRUE(iter.output().is_same(a));
+  EXPECT_TRUE(iter.input(1).is_same(b));
+  EXPECT_EQ(iter.data_ptr(0), a.data_ptr());
+  EXPECT_EQ(iter.data_ptr(1), a.data_ptr());
+  EXPECT_EQ(iter.data_ptr(2), b.data_ptr());
+  EXPECT_EQ(iter.ndim(), 1);
+  EXPECT_EQ(iter.numel(), 8);
+  EXPECT_EQ(iter.strides(0)[0], a.element_size());
+}
+
 TEST(TensorIteratorTest, ForEachConstInput) {
   at::Tensor out = at::zeros({10});
   at::Tensor a = at::_lazy_clone(at::arange({10}).to(at::kFloat));
