@@ -773,6 +773,14 @@ torch.testing._internal.fake_config_module3.e_func = _warnings.warn""",
         d2 = config._get_dict(readonly_values=True)
         self.assertEqual(d1, d2)
 
+    def test_config_copy_readonly_values(self):
+        """The cached copies match the uncached ones, also after a config changed."""
+        for copy in (config.get_config_copy, config.get_serializable_config_copy):
+            for value in (1, 42):
+                config.e_int = value
+                self.assertEqual(copy(readonly_values=True), copy())
+                self.assertEqual(copy(readonly_values=True)["e_int"], value)
+
     def test_get_dict_readonly_values_cache_invalidation(self):
         """Mutating a config key should be reflected in subsequent cached calls."""
         d1 = config._get_dict(readonly_values=True)
@@ -865,6 +873,28 @@ torch.testing._internal.fake_config_module3.e_func = _warnings.warn""",
             revert()
         d3 = config._get_dict(readonly_values=True)
         self.assertEqual(d3["e_int"], 1)
+
+    def test_closure_patcher_invalidates_all_options(self):
+        """Every use of a patcher should be reflected in the hash and cached results."""
+        change_fn = config._make_closure_patcher(e_int=42, e_bool=False)
+        base, base_hash = config._get_dict(readonly_values=True), config.get_hash()
+        for _ in range(3):
+            revert = change_fn()
+            patched = config._get_dict(readonly_values=True)
+            self.assertEqual((patched["e_int"], patched["e_bool"]), (42, False))
+            self.assertNotEqual(config.get_hash(), base_hash)
+            revert()
+            self.assertEqual(config._get_dict(readonly_values=True), base)
+            self.assertEqual(config.get_hash(), base_hash)
+        # As with other changes, too many changed keys drop the cached results.
+        others = [key for key in base if key not in ("e_int", "e_bool", "e_float")]
+        for key in others[: config._GET_DICT_DIRTY_KEYS_CAP - 2]:
+            config._mark_get_dict_dirty(key)
+        self.assertEqual(
+            len(config._get_dict_dirty_keys_var.get()), config._GET_DICT_DIRTY_KEYS_CAP
+        )
+        config._make_closure_patcher(e_float=2.0)()()
+        self.assertIsNone(config._get_dict_dirty_keys_var.get())
 
     def test_get_hash_per_thread_isolation(self):
         """Each thread should compute its own hash based on its own config values."""
