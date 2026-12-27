@@ -4091,6 +4091,9 @@ emulate_precision_casts: bool = (
 # low-precision op into several nodes (e.g. peeling the bias off a
 # convolution), so a fused consumer sees the op's declared output precision
 # whether or not the output is saved.
+# It also gates rounding the bf16/fp16 operands of comparisons, saved or not:
+# a backward that compares a recomputed value with a saved one (amax, amin)
+# gives NaN gradients without it.
 emulate_precision_casts_on_saved_tensors: bool = (
     os.environ.get("TORCHINDUCTOR_EMULATE_PRECISION_CASTS_ON_SAVED_TENSORS", "1") == "1"
 )

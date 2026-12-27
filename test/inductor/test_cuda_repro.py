@@ -1894,14 +1894,25 @@ class CudaReproTests(TestCase):
 
     @parametrize("lowp_dtype", [torch.bfloat16, torch.float16])
     @parametrize("reduction", ["amax", "amin"])
+    @parametrize("shape_op", ["direct", "transposed", "alpha"])
     @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "requires CUDA or XPU")
-    def test_amax_amin_backward_lowp_exact_compare(self, lowp_dtype, reduction):
+    @config.patch(
+        emulate_precision_casts=False,
+        emulate_precision_casts_on_saved_tensors=True,
+    )
+    def test_amax_amin_backward_lowp_exact_compare(
+        self, lowp_dtype, reduction, shape_op
+    ):
         # The backward of amax/amin routes the gradient with an exact equality
-        # mask against the saved reduction result, which is stored in the low
-        # precision dtype.  The pointwise producer is recomputed in backward, so
-        # it must be rounded to that dtype too.  Otherwise the mask matches
-        # nothing, the match count is zero and every gradient becomes 0 / 0.
+        # mask against the saved reduction result.  The producer is recomputed in
+        # backward, so it must be rounded before the comparison, also when a view
+        # sits in between.  Otherwise every gradient becomes 0 / 0.
         def fn(x):
+            if shape_op == "alpha":
+                y = torch.add(torch.sin(x), x, alpha=2)
+                return getattr(y, reduction)(dim=1)
+            if shape_op == "transposed":
+                return getattr(torch.sin(x).t(), reduction)(dim=0)
             return getattr(torch.sin(x), reduction)(dim=1)
 
         opt_fn = torch.compile(fn, backend="inductor", dynamic=False)
@@ -1914,10 +1925,15 @@ class CudaReproTests(TestCase):
 
         fn(x).backward(grad_out)
         expected, x.grad = x.grad.clone(), None
-        opt_fn(x).backward(grad_out)
+        _, codes = run_and_get_code(lambda: opt_fn(x).backward(grad_out))
 
+        # sin is recomputed in the backward rather than saved.
+        self.assertGreaterEqual(sum("sin(" in code for code in codes), 2)
         self.assertTrue(torch.isfinite(x.grad).all())
-        torch.testing.assert_close(x.grad, expected, atol=1e-3, rtol=1e-3)
+        # The fused sin + alpha keeps sin in fp32, so ties can resolve
+        # differently from eager there; only the direct forms match it exactly.
+        if shape_op != "alpha":
+            torch.testing.assert_close(x.grad, expected, atol=1e-3, rtol=1e-3)
 
     @parametrize("lowp_dtype", [torch.bfloat16, torch.float16])
     @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "requires CUDA or XPU")
