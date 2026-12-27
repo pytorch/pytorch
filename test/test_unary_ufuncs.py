@@ -1991,6 +1991,20 @@ class TestUnaryUfuncs(TestCase):
         expected = torch.from_numpy(scipy.special.erfinv(x.cpu().numpy()))
         self.assertEqual(torch.special.erfinv(x), expected, atol=0, rtol=4 * torch.finfo(dtype).eps)
 
+    @skipIfNoSciPy
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    def test_erf_small_values(self, device, dtype):
+        max_k = -int(math.log2(torch.finfo(dtype).tiny))
+        values = [m * 2.0**-k for k in range(5, max_k + 1) for m in (1, 1.25, 1.5, 1.75)]
+        # Up to the 0.1 switch to the Abramowitz-Stegun branch.
+        below_switch = torch.nextafter(torch.tensor(0.1), torch.tensor(0.0)).item()
+        values += [0.0625, 0.078125, 0.09375, below_switch]
+        x = torch.tensor(values + [-v for v in values] + [-0.0], dtype=dtype)
+        expected = torch.from_numpy(scipy.special.erf(x.double().numpy())).to(dtype)
+        actual = torch.erf(x.to(device))
+        self.assertEqual(actual, expected, atol=0, rtol=2 * torch.finfo(dtype).eps)
+        self.assertEqual(actual.signbit().cpu(), x.signbit())
+
 
 class TestUnaryUfuncsCpuOnly(TestCase):
     hw_classification = HardwareClassification.CPU
