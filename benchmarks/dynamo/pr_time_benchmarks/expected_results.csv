@@ -82,11 +82,11 @@ mm_loop_inductor_dynamic_gpu,compile_time_instruction_count,6098000000,0.1
 
 
 
-basic_NestedModule_eager,compile_time_instruction_count,4389000000,0.1
+basic_NestedModule_eager,compile_time_instruction_count,4003000000,0.1
 
 
 
-basic_InlineMod_eager,compile_time_instruction_count,5961000000,0.1
+basic_InlineMod_eager,compile_time_instruction_count,5165000000,0.1
 
 
 

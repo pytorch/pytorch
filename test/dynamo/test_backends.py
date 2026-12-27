@@ -933,6 +933,16 @@ print([m for m in ("torch._inductor.debug", "torch._inductor.ir") if m in sys.mo
         out = subprocess.check_output([sys.executable, "-c", script], text=True)
         self.assertEqual(out.strip(), "[]")
 
+    def test_compile_does_not_import_dtensor_experimental(self):
+        script = """
+import sys
+import torch
+torch.compile(torch.nn.Linear(1, 1), backend="eager")(torch.ones(1))
+print("torch.distributed.tensor.experimental" in sys.modules)
+"""
+        out = subprocess.check_output([sys.executable, "-c", script], text=True)
+        self.assertEqual(out.strip(), "False")
+
 
 class TestDefaultBackend(torch._dynamo.test_case.TestCase):
     def test_set_default_backend(self):
