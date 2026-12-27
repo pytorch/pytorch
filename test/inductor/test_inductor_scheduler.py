@@ -41,6 +41,7 @@ from torch._inductor.scheduler import (
     FusedNestedReductions,
     FusionMemoryState,
     FusionResult,
+    get_scheduler_node_symbol_uses,
     MemoryDepMatch,
     NestedReduction,
     NodeUser,
@@ -1431,6 +1432,32 @@ class TestScheduler(TestCase):
         self.assertIn(node3, fused_nodes)
         self.assertNotIn(node1, fused_nodes)
         self.assertNotIn(node2, fused_nodes)
+
+    @inductor_config.patch(force_disable_caches=True)
+    @parametrize("dynamic", (False, True))
+    def test_graph_partition_symbol_inputs(self, device, dynamic):
+        symbols = []
+        get_symbol_inputs = Scheduler.get_graph_partition_symbol_inputs
+
+        def record(scheduler, *args):
+            result = get_symbol_inputs(scheduler, *args)
+            symbols.extend(result)
+            return result
+
+        def fn(x):
+            return x.sin().sum(0) * x.shape[0]
+
+        x = torch.randn(4, 8, device=device)
+        with (
+            patch.object(Scheduler, "get_graph_partition_symbol_inputs", record),
+            patch(
+                "torch._inductor.scheduler.get_scheduler_node_symbol_uses",
+                side_effect=get_scheduler_node_symbol_uses,
+            ) as symbol_uses,
+        ):
+            self.assertEqual(torch.compile(fn, dynamic=dynamic)(x), fn(x))
+        self.assertEqual(len(symbols), 2 if dynamic else 0)
+        self.assertEqual(symbol_uses.called, dynamic)
 
     @parametrize("reverse", (False, True))
     def test_fusion_peak_memory_check(self, reverse):
