@@ -118,6 +118,7 @@ from torch.utils._python_dispatch import (
     BaseTorchDispatchMode,
     TorchDispatchMode,
 )
+from torch.utils.dlpack import ReadOnlyTensorWrapper
 
 
 aten = torch.ops.aten
@@ -4079,12 +4080,14 @@ class TestFakeTensorConverter(TestCase):
         with self.assertRaisesRegex(ValueError, "uninitialized"):
             FakeTensorMode().from_tensor(wrapper)
 
+    # Dynamo would otherwise read is_nested before FakeTensor conversion.
+    @torch._dynamo.config.patch(nontraceable_tensor_subclasses={ReadOnlyTensorWrapper})
     def test_rejects_read_only_grad(self):
-        from torch.utils.dlpack import ReadOnlyTensorWrapper
-
         x = torch.nn.Parameter(torch.ones(2))
         x.grad = ReadOnlyTensorWrapper(torch.ones_like(x))
-        with self.assertRaisesRegex(RuntimeError, "ReadOnlyTensorWrapper"):
+        with self.assertRaisesRegex(
+            RuntimeError, "Cannot convert ReadOnlyTensorWrapper to a fake tensor"
+        ):
             FakeTensorMode().from_tensor(x)
 
     def test_fake_copy_rejects_lazy_buffers(self):
@@ -4104,11 +4107,12 @@ class TestFakeTensorConverter(TestCase):
         with self.assertRaisesRegex(RuntimeError, "ExpandedWeight"):
             torch.export.export(Linear(), (torch.randn(4, 2), weight), strict=False)
 
+    @torch._dynamo.config.patch(nontraceable_tensor_subclasses={ReadOnlyTensorWrapper})
     def test_make_fx_rejects_read_only_tensor(self):
-        from torch.utils.dlpack import ReadOnlyTensorWrapper
-
         x = ReadOnlyTensorWrapper(torch.randn(2))
-        with self.assertRaisesRegex(RuntimeError, "ReadOnlyTensorWrapper"):
+        with self.assertRaisesRegex(
+            RuntimeError, "Cannot convert ReadOnlyTensorWrapper to a fake tensor"
+        ):
             make_fx(lambda t: t + 1, tracing_mode="fake")(x)
 
     @unittest.skipUnless(dist.is_available(), "requires distributed")
