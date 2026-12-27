@@ -28,11 +28,13 @@ from torch._inductor.runtime.runtime_utils import triton_config_to_hashable
 from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import fresh_cache
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
 )
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
+from torch.testing._internal.inductor_utils import HAS_TRITON
 
 
 try:
@@ -73,6 +75,8 @@ def mock_compare_config_prefer_larger_XBLOCK(
 
 @instantiate_parametrized_tests
 class TestCoordinateDescentTuner(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @parametrize(
         "max_tiles,expected",
         [
@@ -582,124 +586,6 @@ class TestCoordinateDescentTuner(TestCase):
         neighbours = tuner.get_neighbour_values("num_warps", 2, radius=2)
         self.assertEqual(set(neighbours), {1, 4, 8})
 
-    def test_persistent_reduction(self):
-        def f(x):
-            return x / x.sum(dim=-1, keepdim=True)
-
-        with mock.patch.object(
-            CoordescTuner, "compare_config", mock_compare_config_prefer_larger_XBLOCK
-        ):
-            x = torch.ones(2, 256).to(GPU_TYPE)
-            expected = f(x)
-            # the first call get correct result when cache miss. Don't know why yet
-            _ = torch.compile(f)(x)
-            actual = torch.compile(f)(x)
-            self.assertTrue(
-                torch.allclose(expected, actual, atol=1e-4, rtol=1e-4),
-                lambda msg: f"{msg}\nExpected:\n{expected}\nActual:\n{actual}",
-            )
-
-    @unittest.skipIf(getattr(triton, "knobs", None) is None, "needs triton.knobs")
-    @parametrize("force_disable_caches", [False, True])
-    def test_coordesc_compiles_candidates_in_workers(self, force_disable_caches):
-        """With a ready compile pool, the workers compile the coordesc candidates and
-        this process loads each one from Triton's disk cache. The winner is the
-        serial one, and a candidate that fails to compile is skipped in both runs.
-        force_disable_caches compiles the kernel in a temporary cache dir, which is no
-        longer the cache dir when coordesc runs."""
-
-        def f(x):
-            return x.sum(dim=-1)
-
-        # As a torch.compile option, which is not set when the kernel first runs.
-        options = {"coordinate_descent_compile_ahead": True}
-
-        # Ones: the sum is exact under every config.
-        x = torch.ones(64, 4096, device=GPU_TYPE)
-        benchmarked_xblocks = []
-        failing_offers = []
-
-        # The same fake timings in both runs: fastest at XBLOCK=4, num_warps=2.
-        def bench(autotuner, launcher, *args, **kwargs):
-            config = launcher.config
-            benchmarked_xblocks.append(config.kwargs["XBLOCK"])
-            return (
-                1
-                + abs(math.log2(config.kwargs["XBLOCK"] / 4))
-                + abs(math.log2(config.num_warps / 2))
-            )
-
-        get_neighbour_configs = CoordescTuner.get_neighbour_configs
-
-        def neighbours_and_failing_config(tuner, config, field):
-            neighbours = get_neighbour_configs(tuner, config, field)
-            if field == "XBLOCK":
-                # tl.arange needs a power of 2, so XBLOCK=3 fails to compile.
-                failing = copy.deepcopy(config)
-                failing.kwargs["XBLOCK"] = 3
-                neighbours.append(failing)
-                failing_offers.append(failing)
-            return neighbours
-
-        coordinate_descent_tuning = CachingAutotuner.coordinate_descent_tuning
-        winners = []
-        cache_hits = []
-
-        def tune_and_record(autotuner, launcher, *args, **kwargs):
-            def listener(*, cache_hit, **compile_info):
-                cache_hits.append(cache_hit)
-
-            with triton.knobs.compilation.scope():
-                triton.knobs.compilation.listener = listener
-                winner = coordinate_descent_tuning(autotuner, launcher, *args, **kwargs)
-            winners.append(triton_config_to_hashable(winner.config))
-            return winner
-
-        def run(compile_threads):
-            winners.clear()
-            cache_hits.clear()
-            benchmarked_xblocks.clear()
-            failing_offers.clear()
-            counters.clear()
-            torch._dynamo.reset()
-            with config.patch(
-                compile_threads=compile_threads,
-                compile_worker_mode="process",
-                force_disable_caches=force_disable_caches,
-            ):
-                if compile_threads > 1:
-                    # Start the workers first: each job must carry fresh_cache's dirs.
-                    AsyncCompile.wait_pool_ready()
-                with fresh_cache():
-                    self.assertEqual(torch.compile(f, options=options)(x), f(x))
-            # XBLOCK=3 was tried and never benchmarked: it failed to compile.
-            self.assertTrue(failing_offers)
-            self.assertNotIn(3, benchmarked_xblocks)
-            return list(winners), counters["inductor"]["coordesc_tuning_precompile"]
-
-        with (
-            mock.patch.object(CachingAutotuner, "bench", bench),
-            mock.patch.object(
-                CachingAutotuner, "coordinate_descent_tuning", tune_and_record
-            ),
-            mock.patch.object(
-                CoordescTuner, "get_neighbour_configs", neighbours_and_failing_config
-            ),
-        ):
-            serial_winners, serial_precompiled = run(compile_threads=1)
-            worker_winners, worker_precompiled = run(compile_threads=4)
-
-        self.assertEqual(len(serial_winners), 1)
-        self.assertEqual(worker_winners, serial_winners)
-        self.assertEqual(serial_precompiled, 0)
-        self.assertGreater(worker_precompiled, 0)
-        # Each candidate's compile here found the binary a worker built. The search may
-        # first compile its starting config, if autotuning did not time it yet. That one
-        # misses under force_disable_caches: its binary is in the temporary cache dir.
-        candidate_hits = cache_hits[1:] if force_disable_caches else cache_hits
-        self.assertTrue(candidate_hits)
-        self.assertTrue(all(candidate_hits), cache_hits)
-
     def test_value_too_large(self):
         # Simulate a reduction
         size_hints = {"x": 2**20, "y": 2**20}
@@ -1127,14 +1013,138 @@ class TestCoordinateDescentTuner(TestCase):
             [8],
         )
 
+
+class TestCoordinateDescentTunerDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_persistent_reduction(self, device):
+        def f(x):
+            return x / x.sum(dim=-1, keepdim=True)
+
+        with mock.patch.object(
+            CoordescTuner, "compare_config", mock_compare_config_prefer_larger_XBLOCK
+        ):
+            x = torch.ones(2, 256).to(device)
+            expected = f(x)
+            # the first call get correct result when cache miss. Don't know why yet
+            _ = torch.compile(f)(x)
+            actual = torch.compile(f)(x)
+            self.assertTrue(
+                torch.allclose(expected, actual, atol=1e-4, rtol=1e-4),
+                lambda msg: f"{msg}\nExpected:\n{expected}\nActual:\n{actual}",
+            )
+
+    @unittest.skipIf(getattr(triton, "knobs", None) is None, "needs triton.knobs")
+    @parametrize("force_disable_caches", [False, True])
+    def test_coordesc_compiles_candidates_in_workers(
+        self, device, force_disable_caches
+    ):
+        """With a ready compile pool, the workers compile the coordesc candidates and
+        this process loads each one from Triton's disk cache. The winner is the
+        serial one, and a candidate that fails to compile is skipped in both runs.
+        force_disable_caches compiles the kernel in a temporary cache dir, which is no
+        longer the cache dir when coordesc runs."""
+
+        def f(x):
+            return x.sum(dim=-1)
+
+        # As a torch.compile option, which is not set when the kernel first runs.
+        options = {"coordinate_descent_compile_ahead": True}
+
+        # Ones: the sum is exact under every config.
+        x = torch.ones(64, 4096, device=device)
+        benchmarked_xblocks = []
+        failing_offers = []
+
+        # The same fake timings in both runs: fastest at XBLOCK=4, num_warps=2.
+        def bench(autotuner, launcher, *args, **kwargs):
+            config = launcher.config
+            benchmarked_xblocks.append(config.kwargs["XBLOCK"])
+            return (
+                1
+                + abs(math.log2(config.kwargs["XBLOCK"] / 4))
+                + abs(math.log2(config.num_warps / 2))
+            )
+
+        get_neighbour_configs = CoordescTuner.get_neighbour_configs
+
+        def neighbours_and_failing_config(tuner, config, field):
+            neighbours = get_neighbour_configs(tuner, config, field)
+            if field == "XBLOCK":
+                # tl.arange needs a power of 2, so XBLOCK=3 fails to compile.
+                failing = copy.deepcopy(config)
+                failing.kwargs["XBLOCK"] = 3
+                neighbours.append(failing)
+                failing_offers.append(failing)
+            return neighbours
+
+        coordinate_descent_tuning = CachingAutotuner.coordinate_descent_tuning
+        winners = []
+        cache_hits = []
+
+        def tune_and_record(autotuner, launcher, *args, **kwargs):
+            def listener(*, cache_hit, **compile_info):
+                cache_hits.append(cache_hit)
+
+            with triton.knobs.compilation.scope():
+                triton.knobs.compilation.listener = listener
+                winner = coordinate_descent_tuning(autotuner, launcher, *args, **kwargs)
+            winners.append(triton_config_to_hashable(winner.config))
+            return winner
+
+        def run(compile_threads):
+            winners.clear()
+            cache_hits.clear()
+            benchmarked_xblocks.clear()
+            failing_offers.clear()
+            counters.clear()
+            torch._dynamo.reset()
+            with config.patch(
+                compile_threads=compile_threads,
+                compile_worker_mode="process",
+                force_disable_caches=force_disable_caches,
+            ):
+                if compile_threads > 1:
+                    # Start the workers first: each job must carry fresh_cache's dirs.
+                    AsyncCompile.wait_pool_ready()
+                with fresh_cache():
+                    self.assertEqual(torch.compile(f, options=options)(x), f(x))
+            # XBLOCK=3 was tried and never benchmarked: it failed to compile.
+            self.assertTrue(failing_offers)
+            self.assertNotIn(3, benchmarked_xblocks)
+            return list(winners), counters["inductor"]["coordesc_tuning_precompile"]
+
+        with (
+            mock.patch.object(CachingAutotuner, "bench", bench),
+            mock.patch.object(
+                CachingAutotuner, "coordinate_descent_tuning", tune_and_record
+            ),
+            mock.patch.object(
+                CoordescTuner, "get_neighbour_configs", neighbours_and_failing_config
+            ),
+        ):
+            serial_winners, serial_precompiled = run(compile_threads=1)
+            worker_winners, worker_precompiled = run(compile_threads=4)
+
+        self.assertEqual(len(serial_winners), 1)
+        self.assertEqual(worker_winners, serial_winners)
+        self.assertEqual(serial_precompiled, 0)
+        self.assertGreater(worker_precompiled, 0)
+        # Each candidate's compile here found the binary a worker built. The search may
+        # first compile its starting config, if autotuning did not time it yet. That one
+        # misses under force_disable_caches: its binary is in the temporary cache dir.
+        candidate_hits = cache_hits[1:] if force_disable_caches else cache_hits
+        self.assertTrue(candidate_hits)
+        self.assertTrue(all(candidate_hits), cache_hits)
+
     @config.patch({"coordinate_descent_tuning": True})
-    def test_split_scan_respects_min_split_scan_rblock(self):
+    def test_split_scan_respects_min_split_scan_rblock(self, device):
         def fn(x):
             return torch.cumsum(x, dim=-1)
 
         # A single long row is split across blocks on every GPU, whatever its
         # SM/CU count. Small integers keep the float32 cumsum exact.
-        x = torch.randint(0, 4, (2**20,), device=GPU_TYPE).to(torch.float32)
+        x = torch.randint(0, 4, (2**20,), device=device).to(torch.float32)
         ref = fn(x)
         min_rblock = config.triton.min_split_scan_rblock
         observed_min_rblocks = []
@@ -1160,6 +1170,10 @@ class TestCoordinateDescentTuner(TestCase):
             self.assertEqual(meta_min_rblock, min_rblock)
 
 
+instantiate_device_type_tests(
+    TestCoordinateDescentTunerDevice, globals(), allow_xpu=True, except_for="cpu"
+)
+
 if __name__ == "__main__":
-    if HAS_GPU:
+    if HAS_TRITON:
         run_tests()
