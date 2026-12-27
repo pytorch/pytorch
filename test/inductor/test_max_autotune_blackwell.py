@@ -220,6 +220,33 @@ class TestMaxAutotuneBlackwell(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @unittest.skipIf(not meta_ws_enabled(), "Needs Meta Triton autoWS")
+    def test_blackwell_persistent_tma_smem_operand_ring_first(self):
+        # fp32 output: the wide epilogue is the case that needs operand-ring-first.
+        M, N, K = 2048, 2048, 2048
+        a = torch.randint(-1, 2, (M, K), device=GPU_TYPE).to(torch.bfloat16)
+        b = torch.randint(-1, 2, (K, N), device=GPU_TYPE).to(torch.bfloat16)
+        with config.patch(
+            {
+                "max_autotune": True,
+                "triton.enable_persistent_tma_matmul": True,
+                "triton.enable_template_autows": True,
+                "triton.enable_host_side_tma": False,
+                "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
+            }
+        ):
+            c_actual, code = run_and_get_code(
+                torch.compile(lambda a, b: torch.mm(a, b).float()), a, b
+            )
+        self.assertEqual(c_actual, (a.float() @ b.float()))
+        FileCheck().check("warp_specialize=WARP_SPECIALIZE").check(
+            "smem_operand_ring_first=True"
+        ).run(code[0])
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
     @largeTensorTest("20 GB", device=GPU_TYPE)
     def test_blackwell_mm_tma_store_large_output_int64_indexing(self):
         """An output past 2^31 elements makes the kernel index in int64; the
