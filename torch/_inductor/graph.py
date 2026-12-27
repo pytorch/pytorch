@@ -3394,6 +3394,11 @@ class GraphLowering(torch.fx.Interpreter):
     def get_output_names(self) -> list[str]:
         return self._get_output_names(self.graph_outputs)
 
+    @functools.cached_property
+    def final_output_names(self) -> OrderedSet[str]:
+        """The output names for codegen, which looks up each buffer that it reuses."""
+        return OrderedSet(self.get_output_names())
+
     def is_zero_dim_cpu_buffer(self, name: str) -> bool:
         """Check CPU scalar eligibility, not whether codegen unwraps the buffer.
 
