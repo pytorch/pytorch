@@ -2017,9 +2017,8 @@ class DeviceCachingAllocator {
     if (!block_found) {
       // Do garbage collection if the flag is set. Not during graph capture:
       // cudaFree invalidates it.
-      if (allowed_memory_maximum.has_value() &&
-          AcceleratorAllocatorConfig::garbage_collection_threshold() > 0.0 &&
-          !is_capture_context()) [[unlikely]] {
+      if (effective_gc_threshold() > 0.0 && !is_capture_context())
+          [[unlikely]] {
         garbage_collect_cached_blocks(context);
         drain_deferred_custom_frees_outside_lock(lock);
       }
@@ -2062,7 +2061,12 @@ class DeviceCachingAllocator {
         if (!block_found && C10_LIKELY(!is_capture_context())) {
           release_cached_blocks(context, {0, 0});
           drain_deferred_custom_frees_outside_lock(lock);
-          block_found = alloc_block(params, !hook_retried, context, lock);
+          // release_cached_blocks() starts with synchronize_and_free_events(),
+          // which returns blocks freed on other streams to the pool. Re-search
+          // the pool before attempting another cudaMalloc so a block that this
+          // call just reclaimed is not missed when the device is full.
+          block_found = get_free_block(params) ||
+              alloc_block(params, !hook_retried, context, lock);
         }
       }
     }
@@ -4398,12 +4402,24 @@ class DeviceCachingAllocator {
     }
   }
 
+  static constexpr double kDefaultIntegratedGcThreshold = 0.8;
+
+  double effective_gc_threshold() const {
+    const double thr =
+        AcceleratorAllocatorConfig::garbage_collection_threshold();
+    if (thr > 0.0) {
+      return thr;
+    }
+    if (device_prop.integrated) {
+      return kDefaultIntegratedGcThreshold;
+    }
+    return 0.0;
+  }
+
   bool get_free_block(AllocParams& p) {
     BlockPool& pool = *p.pool;
 
-    if (allowed_memory_maximum.has_value() &&
-        AcceleratorAllocatorConfig::garbage_collection_threshold() > 0.0)
-        [[unlikely]] {
+    if (effective_gc_threshold() > 0.0) [[unlikely]] {
       // Track block reuse interval only when garbage collection is enabled.
       ++pool.get_free_blocks_call_count;
     }
@@ -4444,17 +4460,29 @@ class DeviceCachingAllocator {
       }
     }
 
-    // Do not return an oversized block for a large request
-    if ((p.size() < AcceleratorAllocatorConfig::max_split_size()) &&
-        ((*it)->size >= AcceleratorAllocatorConfig::max_split_size()))
-      return false;
-    // Allow oversized block size to be rounded up but within a limit
-    if ((p.size() >= AcceleratorAllocatorConfig::max_split_size()) &&
-        ((*it)->size >=
-         p.size() + AcceleratorAllocatorConfig::max_non_split_rounding_size()))
-      return false;
+    // The oversize rules exist because splitting a standalone cudaMalloc'ed
+    // block keeps the whole block pinned until every piece of it is free again.
+    // A block inside an expandable segment is not a standalone allocation: its
+    // pages are mapped and unmapped independently, and should_split() already
+    // ignores max_split_size when expandable segments are active. Rejecting
+    // such blocks forces the segment to grow until the device is full.
+    if (!(*it)->expandable_segment_) {
+      // Do not return an oversized block for a large request
+      if ((p.size() < AcceleratorAllocatorConfig::max_split_size()) &&
+          ((*it)->size >= AcceleratorAllocatorConfig::max_split_size()))
+        return false;
+      // Allow oversized block size to be rounded up but within a limit
+      if ((p.size() >= AcceleratorAllocatorConfig::max_split_size()) &&
+          ((*it)->size >=
+           p.size() +
+               AcceleratorAllocatorConfig::max_non_split_rounding_size()))
+        return false;
+    }
     p.block = *it;
     pool.erase_from_blocks(p.block);
+    // A pool hit is a successful allocation; clear any stale error left by a
+    // failed alloc_block() earlier in the same retry chain.
+    p.err = cudaSuccess;
     return true;
   }
 
@@ -4473,17 +4501,45 @@ class DeviceCachingAllocator {
     // Unlike release_cached_blocks(), this does not enforce synchronization and
     // therefore should be of less overheads.
 
-    if (!allowed_memory_maximum.has_value()) {
+    const double gc_thr = effective_gc_threshold();
+    if (gc_thr <= 0.0) {
       return;
     }
-    size_t gc_threshold = static_cast<size_t>(
-        AcceleratorAllocatorConfig::garbage_collection_threshold() *
-        static_cast<double>(allowed_memory_maximum.value()));
+    const size_t max_allowed =
+        allowed_memory_maximum.value_or(device_prop.totalGlobalMem);
+    if (max_allowed == 0) {
+      return;
+    }
+    const size_t gc_threshold =
+        static_cast<size_t>(gc_thr * static_cast<double>(max_allowed));
+
+    size_t target_size = 0;
+    if (total_allocated_memory > gc_threshold) {
+      target_size = total_allocated_memory - gc_threshold;
+    } else if (
+        device_prop.integrated && !allowed_memory_maximum.has_value() &&
+        AcceleratorAllocatorConfig::garbage_collection_threshold() == 0.0 &&
+        !large_blocks.blocks.empty()) {
+      // On integrated GPUs device memory comes from host RAM, so
+      // total_allocated_memory alone can stay below the threshold while
+      // physical memory is nearly exhausted.
+      size_t device_free = 0;
+      size_t device_total = 0;
+      if (cudaMemGetInfo(&device_free, &device_total) == cudaSuccess &&
+          device_total > 0) {
+        const size_t min_free = static_cast<size_t>(
+            (1.0 - gc_thr) * static_cast<double>(device_total));
+        if (device_free < min_free) {
+          target_size = std::min(total_allocated_memory, min_free - device_free);
+        }
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
     // No need to trigger GC yet
-    if (total_allocated_memory <= gc_threshold) {
+    if (target_size == 0) {
       return;
     }
-    const auto target_size = total_allocated_memory - gc_threshold;
     size_t gc_reclaimed = 0;
 
     // Calculate the total age of the free-able blocks. We'll use it later to
