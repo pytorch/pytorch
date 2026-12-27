@@ -841,24 +841,21 @@ class TestScheduler(TestCase):
     @skipIf(not HAS_GPU, "candidate_tilings is used by the GPU scheduling backends")
     @inductor_config.patch(force_disable_caches=True, loop_ordering_after_fusion=True)
     def test_candidate_tilings_are_computed_once_per_node(self):
-        def analyses(n):
-            def fn(x):
-                return [(x * (i + 2)).sin() for i in range(n)]
+        def fn(x):
+            return [(x * (i + 2)).sin() for i in range(40)]
 
-            read_writes = SchedulerNode.pointwise_or_reduction_read_writes
-            x = torch.randn(4, 8, 16, device=GPU_TYPE)[:, :, ::2]
-            with patch.object(
-                SchedulerNode,
-                "pointwise_or_reduction_read_writes",
-                autospec=True,
-                side_effect=read_writes,
-            ) as analyzed:
-                self.assertEqual(torch.compile(fn)(x), fn(x))
-            return analyzed.call_count
-
-        few = analyses(10)
-        self.assertGreater(few, 0)
-        self.assertEqual(analyses(40), 4 * few)
+        # The strides make the loops of all nodes get reordered before the fusion.
+        x = torch.randn(4, 8, 16, device=GPU_TYPE)[:, :, ::2]
+        with patch.object(
+            SchedulerNode,
+            "pointwise_or_reduction_read_writes",
+            autospec=True,
+            side_effect=SchedulerNode.pointwise_or_reduction_read_writes,
+        ) as analyzed:
+            self.assertEqual(torch.compile(fn)(x), fn(x))
+        nodes = [call.args[0] for call in analyzed.call_args_list]
+        self.assertGreaterEqual(len(nodes), 40)
+        self.assertEqual(len(nodes), len(OrderedSet(nodes)))
 
     def test_tiling_checks_each_range_once(self):
         def snode(*ranges):
