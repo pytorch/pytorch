@@ -25,6 +25,7 @@ from torch._inductor.codegen.wrapper import pexpr
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.runtime.benchmarking import benchmarker
 from torch._inductor.sizevars import (
+    _join_dimensions_cached,
     join_dimensions,
     simplify_index_in_vec_range,
     SizeVarAllocator,
@@ -740,6 +741,34 @@ class TestIndexingSimplification(InductorTestCase):
         # the matching term has no FloorDiv
         expr8 = ModularIndexing(64 * i0, 1, 64, evaluate=False) + 64 * i0
         self.assertEqual(join_dimensions(expr8), 64 * i0)
+
+    def test_join_terms_with_other_factors(self):
+        i0, i1, i2 = sympy.symbols("i0 i1 i2", integer=True)
+        expr = ModularIndexing(i0, 1, 32) + 32 * ModularIndexing(i0, 32, 4)
+        joined = ModularIndexing(i0, 1, 128)
+        for scale in (i1, i1 * i2, 4 * i1, sympy.Rational(1, 2)):
+            with self.subTest(scale=scale):
+                scaled = sympy.expand(scale * expr + i2)
+                self.assertEqual(join_dimensions(scaled), scale * joined + i2)
+
+        wrong_scale = ModularIndexing(i0, 1, 32) + 64 * ModularIndexing(i0, 32, 4)
+        self.assertEqual(join_dimensions(wrong_scale), wrong_scale)
+
+    def test_join_does_not_solve_products(self):
+        _join_dimensions_cached.cache_clear()
+        self.addCleanup(_join_dimensions_cached.cache_clear)
+        i0, i1 = sympy.symbols("i0 i1", integer=True, nonnegative=True)
+        low = 3 * ModularIndexing(i0, 2, 32)
+        other = 5 * ModularIndexing(i1, 7, 9) + 2 * FloorDiv(i1, 3)
+        with patch.object(sympy.Mul, "matches", side_effect=AssertionError("slow")):
+            pair = ModularIndexing(i0, 2, 32) + 32 * ModularIndexing(i0, 64, 4)
+            self.assertEqual(join_dimensions(pair), ModularIndexing(i0, 2, 128))
+            joined = join_dimensions(low + 96 * ModularIndexing(i0, 64, 4) + other)
+            self.assertEqual(joined, 3 * ModularIndexing(i0, 2, 128) + other)
+            joined = join_dimensions(low + 96 * FloorDiv(i0, 64) + other)
+            self.assertEqual(joined, 3 * FloorDiv(i0, 2) + other)
+            unrelated = low + 95 * ModularIndexing(i0, 64, 4) + other
+            self.assertEqual(join_dimensions(unrelated), unrelated)
 
     def test_modular_indexing_pairs_merged(self):
         sizevars = SizeVarAllocator()
