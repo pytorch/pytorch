@@ -637,7 +637,29 @@ class SizeVarAllocator:
         integer = (int, sympy.Integer)
         if isinstance(left, integer) and isinstance(right, integer):
             return int(left) == int(right)
+        if self._hints_differ(left, right):
+            return False
         return self.statically_known_true(sympy.Eq(left, right))  # type: ignore[arg-type]
+
+    def _hints_differ(self, left: Expr | int, right: Expr | int) -> bool:
+        """
+        Whether the sizes differ for the example inputs, so they can't always be equal.
+        False if they are the same or not known. Most comparisons of symbolic sizes end
+        here, which is much faster than building and simplifying an Eq.
+        """
+        hints = self.backed_var_to_val
+        try:
+            left, right = (
+                size if isinstance(size, int) else size.xreplace(hints)
+                for size in (left, right)
+            )
+        except Exception:
+            # e.g. a division by zero
+            return False
+        integer = (int, sympy.Integer)
+        if not (isinstance(left, integer) and isinstance(right, integer)):
+            return False
+        return int(left) != int(right)
 
     def statically_known_list_equals(
         self, left: Sequence[Expr], right: Sequence[Expr]
