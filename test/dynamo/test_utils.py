@@ -475,6 +475,30 @@ class TestUtils(TestCase):
         self.assertIsInstance(parsed, dict)
         self.assertNotIn("ignore_logging_functions", parsed)
 
+    def test_config_json_for_logging(self):
+        def logged():
+            return (
+                utils._get_dynamo_config_for_logging(),
+                utils._scrubbed_inductor_config_for_logging(),
+                utils._compiler_config_for_logging(),
+            )
+
+        before = logged()
+        with patch.object(utils.json, "dumps", side_effect=AssertionError):
+            self.assertEqual(logged(), before)
+
+        with (
+            dynamo_config.patch(recompile_limit=17),
+            # Equal to the default, True, but a different value in JSON.
+            inductor_config.patch(pattern_matcher=1),
+            compiler_config.patch(job_id="some job"),
+        ):
+            dynamo, inductor, compiler = logged()
+            self.assertIn('"recompile_limit": 17', dynamo)
+            self.assertIn('"pattern_matcher": 1', inductor)
+            self.assertIn('"job_id": "some job"', compiler)
+        self.assertEqual(logged(), before)
+
     def test_enumerate_items_with_dict_position_snapshots(self):
         # VariableBuilder wraps a dict by consuming this generator lazily inside
         # dict(...). When the dict is a frame-globals dict, Dynamo can add or
