@@ -231,6 +231,7 @@ GENERATED_CPP = [
     "RegisterQuantizedMeta_0.cpp",
     "RegisterNestedTensorMeta_0.cpp",
     "RegisterSparseMeta_0.cpp",
+    "RegisterSparseCsrMeta_0.cpp",
     "RegisterCompositeExplicitAutograd_0.cpp",
     "RegisterCompositeExplicitAutogradNonFunctional_0.cpp",
     "CompositeViewCopyKernels.cpp",

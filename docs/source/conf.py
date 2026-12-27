@@ -48,9 +48,31 @@ import pytorch_sphinx_theme2
 html_theme = "pytorch_sphinx_theme2"
 html_theme_path = [pytorch_sphinx_theme2.get_html_theme_path()]
 
-# Add the source directory to sys.path so that redirects.py can be imported
+# Add the source directory to sys.path so that redirects.py can be imported.
+# sphinx_reredirects reads the `redirects` config value set by this import.
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
-from redirects import redirects  # noqa: F401
+from redirects import redirects
+
+
+def _check_redirect_targets(redirects):
+    # sphinx-reredirects writes the redirect for "a/b" to a/b.html with the target
+    # as-is, and the browser resolves it relative to that page's folder. A target
+    # for a key in a subfolder therefore needs one "../" per folder level to start
+    # from the docs root (https://github.com/pytorch/pytorch/issues/208533).
+    bad = [
+        f"{src!r}: {dst!r}"
+        for src, dst in redirects.items()
+        if "://" not in dst and not dst.startswith("../" * src.count("/"))
+    ]
+    if bad:
+        raise ValueError(
+            "These redirect targets are resolved relative to the redirect page's "
+            "folder and need one '../' per folder level in the key:\n  "
+            + "\n  ".join(bad)
+        )
+
+
+_check_redirect_targets(redirects)
 
 
 # -- General configuration ------------------------------------------------
@@ -266,6 +288,8 @@ autosummary_filename_map = {
     "torch.cpu.Stream": "torch.cpu.Stream_class",
     "torch.cuda.stream": "torch.cuda.stream_function",
     "torch.cuda.Stream": "torch.cuda.Stream_class",
+    "torch.mps.stream": "torch.mps.stream_function",
+    "torch.mps.Stream": "torch.mps.Stream_class",
     "torch.xpu.stream": "torch.xpu.stream_function",
     "torch.xpu.Stream": "torch.xpu.Stream_class",
 }
@@ -411,16 +435,6 @@ coverage_ignore_functions = [
     "get_default_qconfig_dict",
     # torch.ao.quantization.quantize
     "get_default_custom_config_dict",
-    # torch.ao.quantization.quantize_jit
-    "convert_dynamic_jit",
-    "convert_jit",
-    "fuse_conv_bn_jit",
-    "prepare_dynamic_jit",
-    "prepare_jit",
-    "quantize_dynamic_jit",
-    "quantize_jit",
-    "script_qconfig",
-    "script_qconfig_dict",
     # torch.ao.quantization.quantize_pt2e
     "convert_pt2e",
     "prepare_pt2e",
@@ -462,8 +476,6 @@ coverage_ignore_functions = [
     "unique_id",
     # torch.cuda.profiler
     "init",
-    # torch.distributed.checkpoint.default_planner
-    "create_default_local_load_plan",
     # torch.distributed.checkpoint.utils
     "find_state_dict_object",
     "find_tensor_shard",
@@ -475,7 +487,7 @@ coverage_ignore_functions = [
     "recv",
     "reduce",
     "reduce_scatter",
-    # deprecated aliases of all_gather_single / reduce_scatter_single /
+    # back-compat aliases of all_gather_single / reduce_scatter_single /
     # gather_single
     "all_gather_into_tensor",
     "gather_into_tensor",
@@ -558,8 +570,6 @@ coverage_ignore_functions = [
     # torch.distributed.rpc.internal
     "deserialize",
     "serialize",
-    # torch.distributed.tensor.parallel.style
-    "make_sharded_output_tensor",
     # torch.fx.passes.dialect.common.cse_pass
     "get_CSE_banned_ops",
     # torch.fx.passes.graph_manipulation
@@ -1004,12 +1014,6 @@ coverage_ignore_functions = [
     "get_file_pathnames_from_root",
     "match_masks",
     "validate_pathname_binary_tuple",
-    # torch.utils.data.datapipes.utils.decoder
-    "audiohandler",
-    "extension_extract_fn",
-    "imagehandler",
-    "mathandler",
-    "videohandler",
     # torch.utils.data.graph_settings
     "apply_random_seed",
     "apply_sharding",
@@ -1408,8 +1412,6 @@ coverage_ignore_classes = [
     # torch.distributed.argparse_util
     "check_env",
     "env",
-    # torch.distributed.checkpoint.api
-    "CheckpointException",
     # torch.distributed.checkpoint.default_planner
     "DefaultLoadPlanner",
     "DefaultSavePlanner",
@@ -1421,20 +1423,11 @@ coverage_ignore_classes = [
     "HuggingFaceStorageWriter",
     # torch.distributed.checkpoint.quantized_hf_storage
     "QuantizedHuggingFaceStorageReader",
-    # torch.distributed.checkpoint.metadata
-    "BytesStorageMetadata",
-    "ChunkStorageMetadata",
-    "Metadata",
-    "MetadataIndex",
     # torch.distributed.checkpoint.planner
-    "LoadItemType",
     "LoadPlanner",
     "SavePlanner",
-    "WriteItemType",
     # torch.distributed.checkpoint.state_dict
     "DistributedStateDictOptions",
-    # torch.distributed.checkpoint.storage
-    "WriteResult",
     # torch.distributed.collective_utils
     "SyncPayload",
     # torch.distributed.distributed_c10d
@@ -1463,10 +1456,8 @@ coverage_ignore_classes = [
     "WorkerSpec",
     # torch.distributed.elastic.events.api
     "Event",
-    "RdzvEvent",
     # torch.distributed.elastic.metrics.api
     "ConsoleMetricHandler",
-    "MetricData",
     "MetricHandler",
     "MetricStream",
     "MetricsConfig",
@@ -1475,8 +1466,6 @@ coverage_ignore_classes = [
     "MultiprocessContext",
     "PContext",
     "RunProcsResult",
-    "SignalException",
-    "Std",
     "SubprocessContext",
     "SubprocessHandler",
     # torch.distributed.elastic.multiprocessing.tail_log
@@ -1515,16 +1504,8 @@ coverage_ignore_classes = [
     "CyclingIterator",
     # torch.distributed.elastic.utils.data.elastic_distributed_sampler
     "ElasticDistributedSampler",
-    # torch.distributed.fsdp.api
-    "StateDictType",
     # torch.distributed.fsdp.fully_sharded_data_parallel
     "FullyShardedDataParallel",
-    "OptimStateKeyType",
-    # torch.distributed.fsdp.sharded_grad_scaler
-    "ShardedGradScaler",
-    # torch.distributed.fsdp.wrap
-    "CustomPolicy",
-    "ModuleWrapPolicy",
     # torch.distributed.launcher.api
     "LaunchConfig",
     "elastic_launch",
@@ -1547,8 +1528,6 @@ coverage_ignore_classes = [
     "RRefProxy",
     # torch.distributed.tensor.parallel.fsdp
     "DTensorExtensions",
-    # torch.distributed.tensor.parallel.style
-    "ParallelStyle",
     # torch.distributions.logistic_normal
     "LogisticNormal",
     # torch.distributions.one_hot_categorical
@@ -2023,8 +2002,6 @@ coverage_ignore_classes = [
     "BatcherIterDataPipe",
     "GrouperIterDataPipe",
     "UnBatcherIterDataPipe",
-    # torch.utils.data.datapipes.iter.routeddecoder
-    "RoutedDecoderIterDataPipe",
     # torch.utils.data.datapipes.iter.selecting
     "FilterIterDataPipe",
     # torch.utils.data.datapipes.iter.sharding
@@ -2043,10 +2020,6 @@ coverage_ignore_classes = [
     "BatcherMapDataPipe",
     # torch.utils.data.datapipes.map.utils
     "SequenceWrapperMapDataPipe",
-    # torch.utils.data.datapipes.utils.decoder
-    "Decoder",
-    "ImageHandler",
-    "MatHandler",
     # torch.utils.data.dataset
     "ConcatDataset",
     # torch.utils.data.distributed
@@ -2183,7 +2156,8 @@ language = "en"
 # List of patterns, relative to source directory, that match files and
 # directories to ignore when looking for source files.
 # This patterns also effect to html_static_path and html_extra_path
-exclude_patterns = []
+# Stale autosummary stubs from before torchrun moved to generated/.
+exclude_patterns = ["distributed/elastic/generated"]
 
 # The name of the Pygments (syntax highlighting) style to use.
 pygments_style = "sphinx"
