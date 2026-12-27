@@ -527,11 +527,8 @@ def get_verbose_code_part(code_part: str, guard: Guard | None) -> str:
                         extra = f"  # {format_frame(fs)}"
                     break
         elif guard.stack:
-            summary = guard.stack.summary()
-            if len(summary) > 0:
-                extra = f"  # {format_frame(summary[-1])}"
-            else:
-                extra = "  # <unknown>"
+            frame = guard.stack.innermost_frame()
+            extra = f"  # {format_frame(frame)}" if frame else "  # <unknown>"
     return f"{code_part:<60}{extra}"
 
 

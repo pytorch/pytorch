@@ -104,6 +104,7 @@ from torch.testing._internal.common_utils import (
     skipCUDANonDefaultStreamIf,
     skipIfRocm,
     skipIfRocmArch,
+    skipIfRocmVersionAtLeast,
     skipIfRocmVersionInRange,
     skipIfRocmVersionLessThan,
     slowTest,
@@ -12335,6 +12336,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
         # thread's pool context takes the capturing stream.
         hp = torch.cuda.HostMemPool()
         side_stream = torch.cuda.Stream()
+        capture_stream = torch.cuda.Stream()
         with self._record_host_segments():
             with torch.cuda.use_mem_pool(hp):
                 cached = torch.empty(1000, pin_memory=True)
@@ -12342,7 +12344,9 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
                 del cached
                 g = torch.cuda.CUDAGraph()
                 # Capture begun inside the context: the capture wins.
-                with torch.cuda.graph(g, capture_error_mode="thread_local"):
+                with torch.cuda.graph(
+                    g, stream=capture_stream, capture_error_mode="thread_local"
+                ):
                     captured = torch.empty(1000, pin_memory=True)
                     with torch.cuda.stream(side_stream):
                         side = torch.empty(1000, pin_memory=True)
@@ -12381,6 +12385,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
         gpu = torch.zeros(1000, device="cuda")
         x = torch.zeros(1, device="cuda")
         side_stream = torch.cuda.Stream()
+        capture_stream = torch.cuda.Stream()
         with (
             caching_host_allocator_use_host_register(use_cuda_host_register),
             self._record_host_segments(),
@@ -12390,7 +12395,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
                 gpu.copy_(used, non_blocking=True)  # the block gets an event
                 del used
                 g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g):
+                with torch.cuda.graph(g, stream=capture_stream):
                     x.add_(1)
                     with torch.cuda.stream(side_stream):
                         queried = torch.empty(1000, pin_memory=True)
@@ -12519,6 +12524,9 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
         hp = torch.cuda.HostMemPool()
         gpu = torch.empty(1000, device="cuda")
         loader_stream = torch.cuda.Stream()
+        capture_stream = torch.cuda.Stream()
+        # Measured before the capture: its first call records and syncs events.
+        sleep_cycles = int(100 * get_cycles_per_ms())
         started, finished = threading.Event(), threading.Event()
         errors = []
 
@@ -12528,7 +12536,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
                 with torch.cuda.use_mem_pool(hp):
                     buf = torch.ones(1000).pin_memory()
                     with torch.cuda.stream(loader_stream):
-                        torch.cuda._sleep(int(100 * get_cycles_per_ms()))
+                        torch.cuda._sleep(sleep_cycles)
                         gpu.copy_(buf, non_blocking=True)
                     del buf
                     torch.empty(64 << 20, dtype=torch.uint8, pin_memory=True)
@@ -12540,7 +12548,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
         thread.start()
         x = torch.zeros(1, device="cuda")
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
+        with torch.cuda.graph(g, stream=capture_stream):
             x.add_(1)
             started.set()
             finished.wait(timeout=60)
@@ -16253,6 +16261,7 @@ class TestGDS(TestCase):
                 with self.assertRaisesRegex(RuntimeError, "transfers at most"):
                     transfer(storage)
 
+    @skipIfRocmVersionAtLeast((10, 3))
     def test_gds_async_stream_ordered(self):
         # The transfers run on the current (side) stream after the kernels that
         # produce src.

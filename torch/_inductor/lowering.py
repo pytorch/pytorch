@@ -14,7 +14,6 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, cast, Literal, TYPE_CHECKING, TypeGuard, TypeVar
 from typing_extensions import ParamSpec
-from unittest.mock import patch
 
 import sympy
 
@@ -4767,8 +4766,9 @@ def tensor(data, *, dtype=None, device=None, layout=None, pin_memory=False):
             return result
 
     elif isinstance(data, (float, int)):
-        if _truncate_fp and isinstance(data, float):
-            data = cast(float, round_scalar_to_dtype(data, dtype))
+        if _truncate_fp:
+            # Integers too: bf16 can't hold 257.
+            data = cast(float, round_scalar_to_dtype(float(data), dtype))
 
         def inner_fn(index):
             return ops.constant(data, dtype)
@@ -8515,7 +8515,7 @@ def get_constant_value(x: ir.IRNode) -> ir.Constant | None:
     handler = torch._inductor.ops_handler.ExtractConstantsHandler(x.get_device())
     with (
         V.set_ops_handler(handler),
-        patch.object(ir.FlexibleLayout, "allow_indexing", True),
+        ir.allow_accessing_flexible_strides(),
     ):
         out = x.inner_fn(*x.inner_fn_args())
 
@@ -9769,14 +9769,7 @@ for method in magic_methods:
     op = method_to_operator(method)
     register_lowering(op, symint_args=True)(op)
 
-
-@register_lowering(torch.sym_sum)
-def sym_sum(*args):
-    # sym_sum can be called as sym_sum([a, b]) or sym_sum(a, b).
-    # Normalize to a flat list before summing.
-    if len(args) == 1 and isinstance(args[0], (list, tuple)):
-        args = args[0]
-    return sympy.Add(*args)
+register_lowering(torch.sym_sum, symint_args=True)(torch.sym_sum)
 
 
 @register_lowering(aten._foobar)

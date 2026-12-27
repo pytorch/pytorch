@@ -286,13 +286,13 @@ class TestIndexingSimplification(InductorTestCase):
                 features=SIMDKernelFeatures([], xnumel, rnumel),
                 override_persistent_reduction=False,
                 override_cooperative_reduction=False,
+                override_index_dtype=torch.int64,
             )
 
             with V.set_kernel_handler(kernel):
                 x_index = kernel.range_trees[0].full_range().symbol()
                 self.assertTrue(_index_expr_fits_in_int32(x_index))
                 self.assertFalse(_index_expr_fits_in_int32(x_index + 2**31))
-                kernel._index_dtype = torch.int64
                 with config.patch({"triton.mask_aware_index_simplification": True}):
                     narrowed = TritonKernelOverrides.value_expr(x_index, torch.int32)
                     out_of_range = TritonKernelOverrides.value_expr(
