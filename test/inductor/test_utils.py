@@ -26,6 +26,7 @@ from torch._dynamo.utils import detect_fake_mode
 from torch._inductor import (
     comms,
     config as inductor_config,
+    fx_utils,
     ir,
     utils as inductor_utils,
 )
@@ -1617,6 +1618,35 @@ class TestFakeTensorUpdater(TestCase):
                 (old_argument,),
             )
         )
+
+    def test_targeted_metadata_refresh_foreach_is_linear(self):
+        def storage_lookups(n):
+            def f(xs, ys):
+                return [x.view(-1) for x in torch._foreach_add(xs, ys)]
+
+            xs = [torch.randn(2, 2) for _ in range(n)]
+            gm = make_fx(f, tracing_mode="fake")(xs, xs)
+            updater = FakeTensorUpdater(gm)
+            root = next(
+                node for node in gm.graph.nodes if node.target is aten._foreach_add.List
+            )
+            items = list(root.users)
+            views = [next(iter(item.users)) for item in items]
+            self.assertEqual(len(items), n)
+            root.target = aten._foreach_mul.List
+            fake_mode = detect_fake_mode([root.meta["val"][0]])
+            count_lookups = mock.patch.object(
+                fx_utils, "get_storage", wraps=fx_utils.get_storage
+            )
+            with V.set_fake_mode(fake_mode), count_lookups as get_storage:
+                updated = updater.incremental_update_from_nodes([root])
+            self.assertEqual(set(updated), {root, *items, *views})
+            for value, item, view in zip(root.meta["val"], items, views, strict=True):
+                self.assertIs(item.meta["val"], value)
+                self.assertEqual(get_node_storage(view), get_node_storage(item))
+            return get_storage.call_count
+
+        self.assertLess(storage_lookups(32), 5 * storage_lookups(8))
 
     def test_targeted_metadata_refresh_tracks_revert_after_full_update(self):
         def f(x):

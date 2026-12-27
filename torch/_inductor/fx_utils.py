@@ -1169,17 +1169,19 @@ class FakeTensorUpdater:
             metadata_same = "val" in node.meta and self._same_fake_tensor_metadata(
                 new_fake_tensor, node.meta["val"], node=node
             )
-            if (
-                node not in roots
-                and metadata_same
-                and self.same_storage_aliasing(
-                    new_fake_tensor,
-                    node.meta["val"],
-                    (args, kwargs),
-                    (old_args, old_kwargs),
-                )
-            ):
-                return False
+            if node not in roots and metadata_same:
+                new_arguments: Any = (args, kwargs)
+                old_arguments: Any = (old_args, old_kwargs)
+                if node.target is operator.getitem and isinstance(
+                    args[0], (list, tuple)
+                ):
+                    # The output is one of the items, so the other items don't matter.
+                    # A foreach op has a getitem for each item, so don't look at them.
+                    new_arguments, old_arguments = new_fake_tensor, node.meta["val"]
+                if self.same_storage_aliasing(
+                    new_fake_tensor, node.meta["val"], new_arguments, old_arguments
+                ):
+                    return False
 
             if "val" in node.meta:
                 old_values.setdefault(node, node.meta["val"])
@@ -1385,11 +1387,12 @@ def get_fake_args_kwargs(
     weren't resolved from gm.
     """
     args, kwargs = tree_map(partial(get_fake, gm=gm), (x.args, x.kwargs))
-    if any(
-        isinstance(a, torch.fx.Node) for a in pytree.arg_tree_leaves(*args, **kwargs)
-    ):
-        return False, args, kwargs
-    return True, args, kwargs
+    # Check the nodes, not the leaves of their values: the value of a foreach op is a
+    # long list, and each of its getitems gets all of it.
+    is_valid = not any(
+        isinstance(get_fake(node, gm), torch.fx.Node) for node in x.all_input_nodes
+    )
+    return is_valid, args, kwargs
 
 
 def is_node_realized(node: torch.fx.Node) -> bool:
