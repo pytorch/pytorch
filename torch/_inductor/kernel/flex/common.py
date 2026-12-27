@@ -30,7 +30,10 @@ from ...ir import (
     get_fill_order,
     InputBuffer,
     IRNode,
+    is_unaligned,
     MutationLayoutSHOULDREMOVE,
+    NonOwningLayout,
+    ReinterpretView,
     Scatter,
     StorageBox,
     Subgraph,
@@ -44,7 +47,7 @@ from ...lowering import (
     to_dtype,
 )
 from ...select_algorithm import realize_inputs
-from ...utils import load_template
+from ...utils import can_use_tma, load_template
 
 
 SubgraphResults = list[ComputedBuffer | None] | ComputedBuffer | None
@@ -514,3 +517,26 @@ load_flex_template = partial(load_template, template_dir=_FLEX_TEMPLATE_DIR)
 
 
 # Template strings have been moved to templates/common.py.jinja
+
+
+def _flex_tma_unaligned(node: IRNode) -> bool:
+    if is_unaligned(node):
+        return True
+    # is_unaligned doesn't follow a buffer that aliases a view, e.g. a cat input.
+    while isinstance(node, (TensorBox, StorageBox, ReinterpretView)):
+        node = node.data
+    layout = node.maybe_get_layout()
+    return isinstance(layout, NonOwningLayout) and _flex_tma_unaligned(layout.view)
+
+
+def flex_tma_compatible(*nodes: IRNode) -> bool:
+    """Whether the flex TMA descriptors can read nodes. They take a view's offset
+    as the base and hard-code a unit last stride, which can_use_tma doesn't
+    require. Offsets must be statically aligned; on CUDA, dynamic strides are
+    guarded so a misaligned one doesn't reuse the graph."""
+    sizevars = V.graph.sizevars
+    return all(
+        sizevars.statically_known_equals(node.get_stride()[-1], 1)
+        and not _flex_tma_unaligned(node)
+        for node in nodes
+    ) and can_use_tma(*nodes, add_guards=True)

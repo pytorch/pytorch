@@ -42,7 +42,7 @@ from ...select_algorithm import (
     SymbolicGridFn,
     TritonTemplate,
 )
-from ...utils import _rocm_native_device_arch_name, can_use_tma, use_flex_tdm_descriptor
+from ...utils import _rocm_native_device_arch_name, use_flex_tdm_descriptor
 from .common import (
     _flex_kernel_options_example,
     _flex_kernel_tuning_options,
@@ -52,6 +52,7 @@ from .common import (
     create_indices_fake,
     create_num_blocks_fake_generator,
     create_placeholder,
+    flex_tma_compatible,
     freeze_irnodes,
     get_fwd_subgraph_outputs,
     get_gqa_shared_heads,
@@ -719,9 +720,8 @@ def flex_attention(
             # Intel GPU enables TMA by default
             cur_kernel_options.setdefault("USE_TMA", bool(torch.xpu.is_available()))
 
-            # Without guards, a graph is reused for a misaligned dynamic stride.
-            if cur_kernel_options["USE_TMA"] and not can_use_tma(
-                query, key, value, add_guards=True
+            if cur_kernel_options["USE_TMA"] and not flex_tma_compatible(
+                query, key, value
             ):
                 cur_kernel_options["USE_TMA"] = False
 
@@ -1402,8 +1402,8 @@ def flex_attention_backward(
         cur_kernel_options.setdefault("USE_TMA", bool(torch.xpu.is_available()))
 
         # The backward kernels also TMA-load grad_out.
-        if cur_kernel_options["USE_TMA"] and not can_use_tma(
-            query, key, value, grad_out, add_guards=True
+        if cur_kernel_options["USE_TMA"] and not flex_tma_compatible(
+            query, key, value, grad_out
         ):
             cur_kernel_options["USE_TMA"] = False
 

@@ -8905,17 +8905,16 @@ class GraphModule(torch.nn.Module):
 
     @supported_platform
     @skip_on_cpu
+    @skip_on_mps
     @skip_on_xpu
     @skipIfRocm
     @skipCUDAIf(not has_triton_tma_device(), "Requires TMA enabled CUDA device")
-    @common_utils.parametrize("unbacked", [False, True])
-    def test_tma_with_customer_kernel_options_dynamic_row_stride(
-        self, device, unbacked
-    ):
+    def test_tma_with_customer_kernel_options_dynamic_row_stride(self, device):
         """q, k and v are views with a dynamic row width W, whose row stride the
         TMA descriptors assume is 16-byte aligned. Another aligned W reuses the
-        kernel; a misaligned W recompiles without TMA. An unbacked W can't be
-        guarded, so it never uses TMA and only has to stay correct."""
+        TMA kernel; a misaligned W recompiles with pointer loads."""
+        from torch._inductor.graph import GraphLowering
+
         B, H, S, D, W_MAX = 2, 4, 256, 64, 136
         flat = [
             torch.randn(B * H * S * W_MAX, device=device, dtype=torch.bfloat16)
@@ -8929,47 +8928,103 @@ class GraphModule(torch.nn.Module):
             ]
 
         def fn(f0, f1, f2, w):
-            if unbacked:
-                width = w.item()
-                torch._check(width >= D)
-                torch._check(width <= W_MAX)
-            else:
-                width = w.size(0)
             return flex_attention(
-                *views((f0, f1, f2), width), kernel_options={"USE_TMA": True}
+                *views((f0, f1, f2), w.size(0)), kernel_options={"USE_TMA": True}
             )
 
-        def width(w):
-            if unbacked:
-                return torch.tensor(w)
-            t = torch.empty(w)
-            torch._dynamo.mark_dynamic(t, 0)
-            return t
-
-        # Two aligned widths, then one 2 bytes off. References first: they
-        # compile frames of their own.
+        # 128 compiles a dynamic-stride graph that 136 reuses; 129, 2 bytes off,
+        # recompiles.
         widths = (128, 136, 129)
         refs = [flex_attention(*views(flat, w)) for w in widths]
         compiled = torch.compile(fn, fullgraph=True)
-        frames = []
-        with torch._dynamo.config.patch(capture_scalar_outputs=True):
-            for w, ref in zip(widths, refs):
-                out = compiled(*flat, width(w))
-                frames.append(torch._dynamo.utils.counters["stats"]["unique_graphs"])
-                torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
-        if not unbacked:
-            self.assertEqual(frames[1], frames[0])
-            self.assertEqual(frames[2], frames[1] + 1)
+        frames, codes = [], []
+        for w, ref in zip(widths, refs):
+            width = torch.empty(w)
+            torch._dynamo.mark_dynamic(width, 0)
+            code = []
+            # Unlike run_and_get_code, this doesn't reset Dynamo between calls.
+            with mock.patch.object(GraphLowering, "save_output_code", code.append):
+                out = compiled(*flat, width)
+            frames.append(torch._dynamo.utils.counters["stats"]["unique_graphs"])
+            codes.append("\n".join(code))
+            torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+        self.assertEqual(frames[1], frames[0])
+        self.assertEqual(frames[2], frames[1] + 1)
+        self.assertEqual(codes[1], "")
+        for name in ("q", "k", "v"):
+            self.assertRegex(codes[0], _descriptor_load_pattern(name))
+            self.assertRegex(codes[2], _pointer_load_pattern(name))
+            self.assertNotRegex(codes[2], _descriptor_load_pattern(name))
 
     @supported_platform
     @skip_on_cpu
+    @skip_on_mps
     @skip_on_xpu
     @skipIfRocm
     @skipCUDAIf(not has_triton_tma_device(), "Requires TMA enabled CUDA device")
-    def test_tma_with_customer_kernel_options_misaligned_grad_out(self, device):
-        """The backward kernels TMA-load grad_out. A loss over a padded cat of
-        the output gives grad_out a 130-byte row stride, which TMA can't read,
-        so the backward must not use TMA for it."""
+    def test_tma_with_customer_kernel_options_column_major_query(self, device):
+        """The descriptors hard-code a unit last stride, so a query whose unit
+        stride is on the sequence dim must use pointer loads."""
+        B, H, S, D = 2, 4, 256, 64
+        q = torch.randn(B, H, D, S, device=device, dtype=torch.bfloat16)
+        q = q.transpose(-2, -1)
+        k, v = (
+            torch.randn(B, H, S, D, device=device, dtype=torch.bfloat16)
+            for _ in range(2)
+        )
+
+        def fn(q, k, v):
+            return flex_attention(q, k, v, kernel_options={"USE_TMA": True})
+
+        out, code = run_and_get_code(torch.compile(fn), q, k, v)
+        torch.testing.assert_close(out, fn(q, k, v), atol=2e-2, rtol=2e-2)
+        code = "\n".join(code)
+        self.assertRegex(code, _pointer_load_pattern("q"))
+        self.assertNotRegex(code, _descriptor_load_pattern("q"))
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_mps
+    @skip_on_xpu
+    @skipIfRocm
+    @skipCUDAIf(not has_triton_tma_device(), "Requires TMA enabled CUDA device")
+    def test_tma_with_customer_kernel_options_query_in_cat(self, device):
+        """A query also written into a cat buffer aliases it at a 2-byte offset,
+        which the descriptor base can't take."""
+        B, H, S, D = 2, 4, 256, 64
+        x, v = (
+            torch.randn(B, H, S, D, device=device, dtype=torch.bfloat16)
+            for _ in range(2)
+        )
+        pads = [
+            torch.randn(B, H, S, w, device=device, dtype=torch.bfloat16) for w in (1, 7)
+        ]
+
+        def fn(x, v, pad_l, pad_r):
+            q = x * 2
+            packed = torch.cat([pad_l, q, pad_r], -1)
+            return flex_attention(
+                q, packed[..., 8:], v, kernel_options={"USE_TMA": True}
+            )
+
+        out, code = run_and_get_code(torch.compile(fn), x, v, *pads)
+        torch.testing.assert_close(out, fn(x, v, *pads), atol=2e-2, rtol=2e-2)
+        code = "\n".join(code)
+        self.assertRegex(code, _pointer_load_pattern("q"))
+        self.assertNotRegex(code, _descriptor_load_pattern("q"))
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_mps
+    @skip_on_xpu
+    @skipIfRocm
+    @skipCUDAIf(not has_triton_tma_device(), "Requires TMA enabled CUDA device")
+    @common_utils.parametrize("layout", ["row_stride", "transposed", "offset"])
+    def test_tma_with_customer_kernel_options_misaligned_grad_out(self, device, layout):
+        """The backward kernels TMA-load grad_out, which the loss decides: a padded
+        cat gives it a 130-byte row stride or a 2-byte offset, and a matmul of the
+        transposed output puts its unit stride on the sequence dim. None of these
+        can be read through a descriptor."""
         B, H, S, D = 2, 4, 256, 64
         q, k, v = (
             torch.randn(
@@ -8977,16 +9032,29 @@ class GraphModule(torch.nn.Module):
             )
             for _ in range(3)
         )
+        w = torch.randn(S, 32, device=device, dtype=torch.bfloat16) / 16
+
+        def ones(width):
+            return torch.ones(B, H, S, width, device=device, dtype=torch.bfloat16)
 
         def fn(q, k, v):
             out = flex_attention(q, k, v, kernel_options={"USE_TMA": True})
-            pad = torch.ones(B, H, S, 1, device=device, dtype=out.dtype)
-            return torch.cat([out, pad], -1).float().pow(2).sum()
+            if layout == "row_stride":
+                out = torch.cat([out, ones(1)], -1)
+            elif layout == "offset":
+                out = torch.cat([ones(1), out, ones(7)], -1)
+            else:
+                out = out.transpose(-2, -1) @ w
+            return out.float().pow(2).sum()
 
         expected = torch.autograd.grad(fn(q, k, v), (q, k, v))
-        actual = torch.autograd.grad(torch.compile(fn)(q, k, v), (q, k, v))
+        compiled = torch.compile(fn)
+        actual, code = run_and_get_code(
+            lambda: torch.autograd.grad(compiled(q, k, v), (q, k, v))
+        )
         for a, e in zip(actual, expected):
             torch.testing.assert_close(a, e, atol=2e-2, rtol=2e-2)
+        self.assertNotRegex("\n".join(code), _descriptor_load_pattern("do"))
 
     @supported_platform
     @skip_on_cpu
