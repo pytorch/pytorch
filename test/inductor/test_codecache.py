@@ -5892,6 +5892,132 @@ class TestFxGraphCacheHashing(TestCase):
 
             self.assertNotEqual(h_pure, h_mut)
 
+    @unittest.skipUnless(HAS_TRITON, "requires Triton")
+    def test_reduce_graph_module_normalizes_only_triton_wrapper_indices(self):
+        from torch._higher_order_ops.triton_kernel_wrap import (
+            kernel_side_table,
+            triton_kernel_wrapper_mutation,
+        )
+
+        @triton.jit
+        def _dummy_kernel(x_ptr):
+            pass
+
+        def make_triton_gm(
+            kernel_idx, constant_args_idx, custom_op, custom_kwargs, nested=False
+        ):
+            def make_inner():
+                g = torch.fx.Graph()
+                x = g.placeholder("x")
+                g.call_function(
+                    triton_kernel_wrapper_mutation,
+                    kwargs={
+                        "kernel_idx": kernel_idx,
+                        "constant_args_idx": constant_args_idx,
+                        "grid": [(1,)],
+                        "tma_descriptor_metadata": {},
+                        "kwargs": {},
+                    },
+                )
+                out = g.call_function(custom_op, args=(x,), kwargs=custom_kwargs)
+                out.meta["val"] = None
+                g.output(out)
+                return torch.fx.GraphModule({}, g)
+
+            inner = make_inner()
+            if not nested:
+                return inner
+            outer_g = torch.fx.Graph()
+            x = outer_g.placeholder("x")
+            sub_out = outer_g.call_module("sub", args=(x,))
+            outer_g.output(sub_out)
+            return torch.fx.GraphModule({"sub": inner}, outer_g)
+
+        with torch.library._scoped_library("mylib", "DEF") as lib:
+            lib.define(
+                "scale_idx(Tensor x, *, int kernel_idx, "
+                "int constant_args_idx, int my_kernel_idx) -> Tensor"
+            )
+            op = torch.ops.mylib.scale_idx.default
+
+            kidx_a = kernel_side_table.add_kernel(_dummy_kernel)
+            cidx_a = kernel_side_table.add_constant_args({})
+            kidx_b = max(kernel_side_table.id_to_kernel) + 1
+            cidx_b = max(kernel_side_table.constant_args) + 1
+
+            with (
+                mock.patch.dict(
+                    kernel_side_table.id_to_kernel, {kidx_b: _dummy_kernel}
+                ),
+                mock.patch.dict(kernel_side_table.constant_args, {cidx_b: {}}),
+            ):
+                base_kwargs = {
+                    "kernel_idx": 2,
+                    "constant_args_idx": 10,
+                    "my_kernel_idx": 4,
+                }
+                for nested in (False, True):
+                    with self.subTest(nested=nested):
+                        gm_a = make_triton_gm(
+                            kidx_a, cidx_a, op, base_kwargs, nested=nested
+                        )
+                        gm_diff_table = make_triton_gm(
+                            kidx_b, cidx_b, op, base_kwargs, nested=nested
+                        )
+                        gm_diff_kidx = make_triton_gm(
+                            kidx_a,
+                            cidx_a,
+                            op,
+                            {**base_kwargs, "kernel_idx": 3},
+                            nested=nested,
+                        )
+                        gm_diff_cidx = make_triton_gm(
+                            kidx_a,
+                            cidx_a,
+                            op,
+                            {**base_kwargs, "constant_args_idx": 11},
+                            nested=nested,
+                        )
+                        gm_diff_suffix = make_triton_gm(
+                            kidx_a,
+                            cidx_a,
+                            op,
+                            {**base_kwargs, "my_kernel_idx": 5},
+                            nested=nested,
+                        )
+
+                        def hash_gm(gm):
+                            details = FxGraphHashDetails(gm, [], {}, [])
+                            pickler = FxGraphCachePickler(
+                                gm, has_user_defined_triton_kernels=True
+                            )
+                            return pickler.get_hash(details)
+
+                        # Side-table index differences normalize to the same hash even
+                        # in nested GraphModules, while custom op kwargs remain keyed.
+                        h_a = hash_gm(gm_a)
+                        self.assertEqual(h_a, hash_gm(gm_diff_table))
+                        self.assertNotEqual(h_a, hash_gm(gm_diff_kidx))
+                        self.assertNotEqual(h_a, hash_gm(gm_diff_cidx))
+                        self.assertNotEqual(h_a, hash_gm(gm_diff_suffix))
+
+                        # Pickling must not mutate the live GraphModule's indices.
+                        target_gm = gm_diff_table.sub if nested else gm_diff_table
+                        wrapper_node = next(
+                            iter(
+                                target_gm.graph.find_nodes(
+                                    op="call_function",
+                                    target=triton_kernel_wrapper_mutation,
+                                )
+                            )
+                        )
+                        self.assertEqual(wrapper_node.kwargs["kernel_idx"], kidx_b)
+                        self.assertEqual(
+                            wrapper_node.kwargs["constant_args_idx"], cidx_b
+                        )
+                        self.assertIn(f"kernel_idx = {kidx_b}", target_gm.code)
+                        self.assertIn(f"constant_args_idx = {cidx_b}", target_gm.code)
+
 
 class TestCudaCompileCommand(TestCase):
     def setUp(self):

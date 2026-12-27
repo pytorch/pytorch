@@ -830,10 +830,14 @@ class FxGraphCachePickler(pickle.Pickler):
             }
         )
         if has_user_defined_triton_kernels:
-            # Need to use runtime type as GraphModule generates a singleton in __new__ function
-            self.dispatch_table[gm.__class__] = functools.partial(
-                self._reduce_graph_module
-            )
+            # Need to use runtime type as GraphModule generates a singleton in __new__
+            # function. Register every nested GraphModule too, since each gets its own
+            # runtime class.
+            for module in gm.modules():
+                if isinstance(module, torch.fx.GraphModule):
+                    self.dispatch_table[module.__class__] = functools.partial(
+                        self._reduce_graph_module
+                    )
 
         # Run with pickler.fast so it doesn't intern strings, making the hash result more predictable
         # TODO: pickler.fast is technically deprecated. Will this work on new python versions?
@@ -1000,11 +1004,43 @@ class FxGraphCachePickler(pickle.Pickler):
         for hashing purposes since we included the source code into the cache
         key and the numbers are prone to give false negatives due to ordering.
         """
+        from torch._higher_order_ops.triton_kernel_wrap import (
+            triton_kernel_wrapper_functional,
+            triton_kernel_wrapper_mutation,
+        )
+        from torch.fx.experimental import _config as fx_experimental_config
+
         fn, (data, imports) = gm.__reduce__()
-        code = data["_code"]
-        code = re.sub(r"kernel_idx = \d+", "", code)
-        code = re.sub(r"constant_args_idx = \d+", "", code)
-        data["_code"] = code
+        saved_kwargs: list[tuple[torch.fx.Node, dict[str, Any]]] = []
+        for node in itertools.chain(
+            gm.graph.find_nodes(
+                op="call_function", target=triton_kernel_wrapper_functional
+            ),
+            gm.graph.find_nodes(
+                op="call_function", target=triton_kernel_wrapper_mutation
+            ),
+        ):
+            if "kernel_idx" in node.kwargs or "constant_args_idx" in node.kwargs:
+                saved_kwargs.append((node, node.kwargs))
+
+        if not saved_kwargs:
+            return fn, (data, imports)
+
+        try:
+            for node, orig_kwargs in saved_kwargs:
+                new_kwargs = dict(orig_kwargs)
+                if "kernel_idx" in new_kwargs:
+                    new_kwargs["kernel_idx"] = 0
+                if "constant_args_idx" in new_kwargs:
+                    new_kwargs["constant_args_idx"] = 0
+                node.kwargs = new_kwargs
+            data["_code"] = gm.graph.python_code(
+                root_module="self",
+                record_func=fx_experimental_config.enrich_profiler_metadata,
+            ).src
+        finally:
+            for node, orig_kwargs in saved_kwargs:
+                node.kwargs = orig_kwargs
         return fn, (data, imports)
 
     def _reduce_fake_script_object(
