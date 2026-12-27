@@ -48,7 +48,7 @@ jobs:
       issue_owner: ${{ github.event.pull_request.user.login || github.event.issue.user.login }}
       curr_branch: ${{ github.head_ref || github.ref_name }}
       curr_ref_type: ${{ github.ref_type }}
-      check_experiments: lf
+      opt_out_experiments: lf
 
   manywheel-build:
     name: ${{ matrix.build_name }}-build
@@ -102,6 +102,24 @@ jobs:
             docker_image: "manylinuxs390x-builder"
             docker_image_tag_prefix: "cpu-s390x"
             build_name: "manywheel-py3_14t-cpu-s390x"
+            timeout_minutes: 420
+            pytorch_extra_install_requirements: ""
+          - desired_python: "3.15"
+            desired_cuda: "cpu"
+            gpu_arch_version: ""
+            gpu_arch_type: "cpu-s390x"
+            docker_image: "manylinuxs390x-builder"
+            docker_image_tag_prefix: "cpu-s390x"
+            build_name: "manywheel-py3_15-cpu-s390x"
+            timeout_minutes: 420
+            pytorch_extra_install_requirements: ""
+          - desired_python: "3.15t"
+            desired_cuda: "cpu"
+            gpu_arch_version: ""
+            gpu_arch_type: "cpu-s390x"
+            docker_image: "manylinuxs390x-builder"
+            docker_image_tag_prefix: "cpu-s390x"
+            build_name: "manywheel-py3_15t-cpu-s390x"
             timeout_minutes: 420
             pytorch_extra_install_requirements: ""
     with:
@@ -174,6 +192,22 @@ jobs:
             docker_image_tag_prefix: "cpu-s390x"
             build_name: "manywheel-py3_14t-cpu-s390x"
             runs_on: "linux.s390x"
+          - desired_python: "3.15"
+            desired_cuda: "cpu"
+            gpu_arch_version: ""
+            gpu_arch_type: "cpu-s390x"
+            docker_image: "manylinuxs390x-builder"
+            docker_image_tag_prefix: "cpu-s390x"
+            build_name: "manywheel-py3_15-cpu-s390x"
+            runs_on: "linux.s390x"
+          - desired_python: "3.15t"
+            desired_cuda: "cpu"
+            gpu_arch_version: ""
+            gpu_arch_type: "cpu-s390x"
+            docker_image: "manylinuxs390x-builder"
+            docker_image_tag_prefix: "cpu-s390x"
+            build_name: "manywheel-py3_15t-cpu-s390x"
+            runs_on: "linux.s390x"
     with:
       PYTORCH_ROOT: /pytorch
       PACKAGE_TYPE: manywheel
@@ -240,6 +274,20 @@ jobs:
             docker_image: "manylinuxs390x-builder"
             docker_image_tag_prefix: "cpu-s390x"
             build_name: "manywheel-py3_14t-cpu-s390x"
+          - desired_python: "3.15"
+            desired_cuda: "cpu"
+            gpu_arch_version: ""
+            gpu_arch_type: "cpu-s390x"
+            docker_image: "manylinuxs390x-builder"
+            docker_image_tag_prefix: "cpu-s390x"
+            build_name: "manywheel-py3_15-cpu-s390x"
+          - desired_python: "3.15t"
+            desired_cuda: "cpu"
+            gpu_arch_version: ""
+            gpu_arch_type: "cpu-s390x"
+            docker_image: "manylinuxs390x-builder"
+            docker_image_tag_prefix: "cpu-s390x"
+            build_name: "manywheel-py3_15t-cpu-s390x"
     with:
       PYTORCH_ROOT: /pytorch
       PACKAGE_TYPE: manywheel

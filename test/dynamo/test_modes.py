@@ -996,6 +996,37 @@ class TorchFunctionModeTests(torch._dynamo.test_case.TestCase):
         with BaseTorchFunctionMode():
             self.assertEqual(opt_fn(x), fn(x))
 
+    def test_device_constructor_dispatches_to_mode(self):
+        class MetaDeviceMode(BaseTorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                if func is torch.device:
+                    return func("meta")
+                return super().__torch_function__(func, types, args, kwargs or {})
+
+        def fn(x):
+            return x + 1, torch.device("cpu", 0)
+
+        def fn_with_mode(x):
+            with MetaDeviceMode():
+                return fn(x)
+
+        x = torch.zeros(2)
+        opt_fn_with_mode = torch.compile(fn_with_mode, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn_with_mode(x), fn_with_mode(x))
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        with MetaDeviceMode():
+            self.assertEqual(opt_fn(x), fn(x))
+
+    def test_device_constructor_under_default_device(self):
+        def fn(x):
+            return x + 1, torch.device("cpu", 0)
+
+        x = torch.zeros(2)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        with torch.device("cpu"):
+            self.assertEqual(opt_fn(x), fn(x))
+
     def test_handle_torch_function_explicit_dispatch(self):
         from torch.overrides import handle_torch_function, has_torch_function_unary
 
@@ -2084,7 +2115,8 @@ class outer_fn(torch.nn.Module):
             out.sum().backward()
 
     @unittest.skipUnless(
-        IS_FLEX_ATTENTION_CUDA_PLATFORM_SUPPORTED,
+        IS_FLEX_ATTENTION_CUDA_PLATFORM_SUPPORTED
+        or IS_FLEX_ATTENTION_XPU_PLATFORM_SUPPORTED,
         "Requires CUDA with SM >= 8.0, and Triton",
     )
     def test_nested_compile_transformer_with_flex_attention_compiled_layers(
@@ -2243,6 +2275,8 @@ class outer_fn(torch.nn.Module):
 
         fake_store = FakeStore()
         dist.init_process_group("fake", store=fake_store, rank=0, world_size=2)
+        # A leaked default group would make CI's in-process rerun mask the real error.
+        self.addCleanup(dist.destroy_process_group)
         device_mesh = init_device_mesh(device_type, (2,))
 
         with (
@@ -2334,8 +2368,6 @@ class outer_fn(torch.nn.Module):
 
             out = wrapped_fn(x)
             out.sum().backward()
-
-        dist.destroy_process_group()
 
     @unittest.skipUnless(
         IS_FLEX_ATTENTION_CUDA_PLATFORM_SUPPORTED

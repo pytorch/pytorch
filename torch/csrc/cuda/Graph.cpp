@@ -24,9 +24,54 @@ void THCPGraph_init(PyObject* module) {
   auto torch_C_m = py::handle(module).cast<py::module>();
 
   torch_C_m.def("_graph_pool_handle", &::at::cuda::graph_pool_handle);
+#if !defined(USE_ROCM)
+  torch_C_m.attr("_cuda_graph_fill_block_size") =
+      ::at::cuda::kGraphFillBlockSize;
+  torch_C_m.attr("_cuda_graph_memcpy_block_size") =
+      ::at::cuda::kGraphMemcpyBlockSize;
+  torch_C_m.attr("_cuda_graph_memcpy_bulk_shift") =
+      ::at::cuda::kGraphMemcpyBulkShift;
+#endif
+  torch_C_m.def(
+      "_cuda_get_graph_fill_kernel",
+      [](c10::DeviceIndex device) -> uintptr_t {
+#if !defined(USE_ROCM)
+        return reinterpret_cast<uintptr_t>(
+            ::at::cuda::get_graph_fill_kernel(device));
+#else
+        TORCH_CHECK(
+            false,
+            "_cuda_get_graph_fill_kernel is only supported on Nvidia CUDA");
+#endif
+      },
+      py::arg("device"),
+      py::call_guard<py::gil_scoped_release>());
+  torch_C_m.def(
+      "_cuda_get_graph_memcpy_kernels",
+      [](c10::DeviceIndex device)
+          -> std::tuple<uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t> {
+#if !defined(USE_ROCM)
+        auto k = ::at::cuda::get_graph_memcpy_kernels(device);
+        return std::make_tuple(
+            reinterpret_cast<uintptr_t>(k.small_1b),
+            reinterpret_cast<uintptr_t>(k.small_4b),
+            reinterpret_cast<uintptr_t>(k.small_16b),
+            reinterpret_cast<uintptr_t>(k.aligned_128b),
+            reinterpret_cast<uintptr_t>(k.misaligned_128b));
+#else
+        TORCH_CHECK(
+            false,
+            "_cuda_get_graph_memcpy_kernels is only supported on Nvidia CUDA");
+#endif
+      },
+      py::arg("device"),
+      py::call_guard<py::gil_scoped_release>());
 
   shared_ptr_class_<::at::cuda::CUDAGraph>(torch_C_m, "_CUDAGraph")
-      .def(py::init<bool>(), py::arg("keep_graph") = false)
+      .def(
+          py::init<bool, int64_t>(),
+          py::arg("keep_graph") = false,
+          py::arg("num_rng_states") = 8)
       .def(
           "capture_begin",
           [](::at::cuda::CUDAGraph& self,
@@ -80,6 +125,10 @@ void THCPGraph_init(PyObject* module) {
           "replay",
           torch::wrap_pybind_function_no_gil(&at::cuda::CUDAGraph::replay))
       .def(
+          "_get_rng_state_buffers",
+          torch::wrap_pybind_function(
+              &at::cuda::CUDAGraph::get_rng_state_buffers))
+      .def(
           "reset",
           torch::wrap_pybind_function_no_gil(&at::cuda::CUDAGraph::reset))
       .def(
@@ -116,6 +165,14 @@ void THCPGraph_init(PyObject* module) {
             // compile error.
             return reinterpret_cast<uintptr_t>(graph_exec);
           },
+          py::call_guard<py::gil_scoped_release>())
+      .def(
+          "set_raw_cuda_graph_exec",
+          [](::at::cuda::CUDAGraph& self, uintptr_t graph_exec) {
+            self.set_raw_cuda_graph_exec(
+                reinterpret_cast<cudaGraphExec_t>(graph_exec));
+          },
+          py::arg("graph_exec"),
           py::call_guard<py::gil_scoped_release>())
       .def_static(
           "get_currently_capturing_graph",
