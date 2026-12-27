@@ -6339,7 +6339,7 @@ for dtype, tol in {tols}.items():
             self.assertTrue(values.isnan().all())
             self.assertEqual(indices, torch.zeros_like(indices))
         else:
-            self.assertRaises(IndexError, lambda: op(empty.to('mps'), dim=0))
+            self.assertRaisesRegex(IndexError, "Expected reduction dim", lambda: op(empty.to('mps'), dim=0))
 
     def test_any(self):
         def helper(shape):

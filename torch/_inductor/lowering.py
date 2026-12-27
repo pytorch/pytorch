@@ -8990,6 +8990,8 @@ def median_dim(self, dim, keepdim=False):
     sorted_vals, sorted_idxs = sort_stable(self, stable=True, dim=dim)
     n = shape[dim]
     k = (n - 1) // 2
+    if n == 0:
+        k = -1
     values = select(sorted_vals, dim, k)
     indices = select(sorted_idxs, dim, k)
     if keepdim:

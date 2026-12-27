@@ -1,3 +1,4 @@
+#include "c10/core/SymBool.h"
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/native/ReduceOps.h>
 
@@ -2326,7 +2327,7 @@ Tensor value_selecting_reduction_backward_symint(const Tensor& grad, int64_t dim
   if (!sizes.empty()) {
     dim = at::maybe_wrap_dim(dim, static_cast<int64_t>(sizes.size()));
 
-    if (sizes[dim] == 0) {
+    if (TORCH_GUARD_OR_FALSE(sizes[dim].sym_eq(0))) {
       return grad.new_zeros_symint(sizes);
     }
   }

@@ -3542,50 +3542,41 @@ class TestReductionsDevice(TestCase):
                 self.assertEqual(result.shape, (2, 4), msg=error_msg)
                 self.assertTrue(result.isnan().all())
 
-    def test_median_nanmedian_empty_reduction_dim(self, device):
+    @dtypes(*floating_types_and(torch.float16, torch.bfloat16))
+    def test_median_nanmedian_empty_reduction_dim(self, device, dtype):
         shape = (2, 0, 4)
-        master_input = torch.empty(shape, device=device)
+        master_input = torch.empty(shape, device=device, dtype=dtype)
         test_functions = [
             ('median', torch.median),
             ('nanmedian', torch.nanmedian),
         ]
 
         for name, fn in test_functions:
-            error_msg = f"test function: {name}"
+            error_msg = f"test function: {name}, dtype: {dtype}"
             values, indices = fn(master_input, dim=1, keepdim=False)
             self.assertEqual(values.shape, (2, 4), msg=error_msg)
             self.assertEqual(indices.shape, (2, 4), msg=error_msg)
-            self.assertTrue(values.isnan().all())
+            self.assertEqual(values.dtype, dtype, msg=error_msg)
+            self.assertTrue(values.isnan().all(), msg=error_msg)
             self.assertEqual(indices, torch.zeros_like(indices))
 
             values, indices = fn(master_input, dim=1, keepdim=True)
             self.assertEqual(values.shape, (2, 1, 4), msg=error_msg)
             self.assertEqual(indices.shape, (2, 1, 4), msg=error_msg)
-            self.assertTrue(values.isnan().all())
+            self.assertTrue(values.isnan().all(), msg=error_msg)
             self.assertEqual(indices, torch.zeros_like(indices))
 
             values, indices = fn(master_input, dim=-2, keepdim=False)
             self.assertEqual(values.shape, (2, 4), msg=error_msg)
             self.assertEqual(indices.shape, (2, 4), msg=error_msg)
-            self.assertTrue(values.isnan().all())
+            self.assertTrue(values.isnan().all(), msg=error_msg)
             self.assertEqual(indices, torch.zeros_like(indices))
 
             values, indices = fn(master_input, dim=0, keepdim=False)
             self.assertEqual(values.shape, (0, 4), msg=error_msg)
             self.assertEqual(indices.shape, (0, 4), msg=error_msg)
-            self.assertEqual(indices, torch.zeros_like(indices))
 
-            master_int = torch.empty((2, 0, 4), dtype=torch.int64, device=device)
-            self.assertRaisesRegex(IndexError, "Expected reduction dim", lambda: fn(master_int, dim=1))
-            self.assertRaisesRegex(IndexError, "Expected reduction dim", lambda: fn(master_int, dim=1, keepdim=True))
-            self.assertRaisesRegex(IndexError, "Expected reduction dim", lambda: fn(master_int, dim=-2))
-
-            values, indices = fn(master_int, dim=0)
-            self.assertEqual(values.shape, (0, 4), msg=error_msg)
-            self.assertEqual(indices.shape, (0, 4), msg=error_msg)
-            self.assertEqual(indices, torch.zeros_like(indices))
-
-            master_grad = torch.empty((2, 0, 4), device=device, requires_grad=True)
+            master_grad = torch.empty((2, 0, 4), device=device, dtype=dtype, requires_grad=True)
             values, _ = fn(master_grad, dim=1)
             values.sum().backward()
             self.assertEqual(master_grad.grad, torch.zeros_like(master_grad), msg=error_msg)
@@ -3593,8 +3584,21 @@ class TestReductionsDevice(TestCase):
             _, tangent_out = torch.func.jvp(
                 lambda x: fn(x, dim=1).values, (master_input,), (torch.ones_like(master_input),)
             )
-            self.assertEqual(tangent_out.shape, (2, 4))
-            self.assertEqual(tangent_out, torch.zeros_like(tangent_out))
+            self.assertEqual(tangent_out.shape, (2, 4), msg=error_msg)
+            self.assertEqual(tangent_out, torch.zeros_like(tangent_out), msg=error_msg)
+
+    @dtypes(*integral_types())
+    def test_median_nanmedian_empty_reduction_dim_integral(self, device, dtype):
+        master_int = torch.empty((2, 0, 4), dtype=dtype, device=device)
+        for name, fn in (('median', torch.median), ('nanmedian', torch.nanmedian)):
+            error_msg = f"Test function: {name}, dtype: {dtype}"
+            self.assertRaisesRegex(IndexError, "Expected reduction dim", lambda: fn(master_int, dim=1))
+            self.assertRaisesRegex(IndexError, "Expected reduction dim", lambda: fn(master_int, dim=1, keepdim=True))
+            self.assertRaisesRegex(IndexError, "Expected reduction dim", lambda: fn(master_int, dim=-2))
+
+            values, indices = fn(master_int, dim=0)
+            self.assertEqual(values.shape, (0, 4), msg=error_msg)
+            self.assertEqual(indices.shape, (0, 4), msg=error_msg)
 
     # Tests to ensure that reduction of zero-dim tensors (i.e. empty tensors) using comparison operators
     # raises an error if no `dim` parameter is specified. This exists separately from tests in

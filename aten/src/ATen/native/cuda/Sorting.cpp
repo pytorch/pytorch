@@ -127,9 +127,6 @@ std::tuple<Tensor&, Tensor&> median_with_indices_impl(
     }
   }
 
-  if (self.numel() == 0) {
-    return std::forward_as_tuple(values, indices);
-  }
   // Only launch kernel for non-empty tensors
   if (self.numel() > 0) {
     // Ensure #dim is the same for all tensors required for reduction
