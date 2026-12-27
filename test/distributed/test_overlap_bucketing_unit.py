@@ -676,18 +676,13 @@ class TestOverlapPreservingBucketing(InductorTestCase):
         self.assertIn("reduce_scatter_tensor_coalesced", graph_str)
         self.assertNotIn("cat.default", graph_str)
 
-    def test_all_gather_coalesced_mode_falls_back(self, device):
-        """
-        Test that 'coalesced' bucket mode falls back to default bucketing
-        for all_gather (coalesced is only supported for reduce_scatter).
-        """
-
+    def test_all_gather_coalesced_mode(self, device):
         def func(a, b):
             group_name = "0"
             group_size = 2
 
             ag1 = torch.ops._c10d_functional.all_gather_into_tensor(
-                a, group_size, group_name
+                a.to(torch.float16), group_size, group_name
             )
             ag2 = torch.ops._c10d_functional.all_gather_into_tensor(
                 b, group_size, group_name
@@ -700,13 +695,8 @@ class TestOverlapPreservingBucketing(InductorTestCase):
 
         with FakeTensorMode():
             a = torch.ones(4, 4, device=device)
-            b = torch.ones(4, 4, device=device) * 2
+            b = torch.ones(3, 4, device=device, dtype=torch.float16)
             traced = make_fx(func)(a, b)
-
-        ag1, ag2 = traced.graph.find_nodes(
-            op="call_function",
-            target=torch.ops._c10d_functional.all_gather_into_tensor.default,
-        )
 
         hiding_annotations = {}
         collective_info = build_collective_info(traced.graph, hiding_annotations)
@@ -724,10 +714,16 @@ class TestOverlapPreservingBucketing(InductorTestCase):
         )
         bucketer.bucket_collectives()
 
-        # Should use default bucketing (cat + single all_gather), not coalesced
-        graph_str = str(traced.graph)
-        self.assertIn("cat.default", graph_str)
-        self.assertNotIn("all_gather_into_tensor_coalesced", graph_str)
+        traced.graph.lint()
+        (gather,) = traced.graph.find_nodes(
+            op="call_function",
+            target=torch.ops._c10d_functional.all_gather_into_tensor_coalesced.default,
+        )
+        inputs = gather.args[0]
+        self.assertEqual([n.meta["val"].dtype for n in inputs], [torch.float16] * 2)
+        self.assertEqual([t.shape for t in gather.meta["val"]], [(8, 4), (6, 4)])
+        self.assertEqual(len(gather.users), 2)
+        self.assertNotIn("cat.default", str(traced.graph))
 
     def test_reduce_scatter_coalesced_mode_single_rs(self, device):
         """

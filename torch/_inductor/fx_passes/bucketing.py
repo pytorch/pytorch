@@ -1430,6 +1430,21 @@ def all_gather_merge_fn_to_trace_custom_ops(
     )
 
 
+def all_gather_merge_fn_coalesced(
+    ag_ins: list[torch.Tensor],
+    group_name: Any,
+    group_size: int,
+    dtype: torch.dtype,
+    out_dtypes: list[torch.dtype],
+    rank: int,
+    config: dict[str, Any] | None = None,
+) -> list[torch.Tensor]:
+    outputs = torch.ops._c10d_functional.all_gather_into_tensor_coalesced(
+        ag_ins, group_size, group_name, **_config_kwargs(config)
+    )
+    return [torch.ops.c10d_functional.wait_tensor(out) for out in outputs]
+
+
 def all_gather_merge_fn_to_trace(
     ag_ins: list[torch.Tensor],
     group_name: Any,
@@ -1605,7 +1620,12 @@ def _insert_fn_trace_before_node(  # type: ignore[no-untyped-def]
         return replacements, new_nodes
 
 
-def has_mergeable_all_gather_convert_dtype(n: torch.fx.Node) -> bool:
+def has_mergeable_all_gather_convert_dtype(
+    n: torch.fx.Node, mode: BucketMode | None = None
+) -> bool:
+    # Coalesced all-gather has no packing copy to perform the conversion.
+    if mode == "coalesced":
+        return False
     node_in = n.args[0]
     return (
         is_all_gather_into_tensor(n)
@@ -1689,6 +1709,7 @@ def process_collective_bucket(
     wait_insertion_point: torch.fx.Node | None = None,
     extra_graph_inps: list[torch.fx.Node] | None = None,
     input_transform: Callable[[torch.fx.Node], torch.fx.Node] | None = None,
+    mode: BucketMode | None = None,
 ) -> tuple[list[torch.fx.Node], dict[torch.fx.Node, torch.fx.Node]]:
     """
     Process a single bucket of collective operation nodes with flexible insertion control.
@@ -1706,6 +1727,7 @@ def process_collective_bucket(
             as an opaque input.
         input_transform: Optional mapping from each collective input to the
             tensor that the merged collective should consume.
+        mode: Bucketing mode used to decide whether input casts can be fused.
 
     Returns:
         new_nodes: List of all newly inserted nodes
@@ -1723,7 +1745,7 @@ def process_collective_bucket(
 
         # Handle convert_element_type operations (for all_gather)
         node_in = n.args[0]
-        if has_mergeable_all_gather_convert_dtype(n):
+        if has_mergeable_all_gather_convert_dtype(n, mode):
             # pyrefly: ignore [bad-argument-type]
             ag_node_to_pre_nodes[n].append(node_in)
             # pyrefly: ignore [missing-attribute]
@@ -1984,7 +2006,7 @@ def merge_all_gather_bucket(
     # Choose merge function based on mode
     ag_merge_fn = all_gather_merge_fn_to_trace
     if mode == "coalesced":
-        logger.info("coalesced bucket_mode not supported for all_gather, using default")
+        ag_merge_fn = all_gather_merge_fn_coalesced
     elif mode and "custom_ops" in mode:
         ag_merge_fn = all_gather_merge_fn_to_trace_custom_ops  # type: ignore[assignment]
     ag_merge_fn = functools.partial(ag_merge_fn, config=config)
@@ -2011,6 +2033,7 @@ def merge_all_gather_bucket(
         ag_nodes,
         ag_merge_fn,
         create_trace_args,
+        mode=mode,
         insert_before=insert_before,
         wait_insertion_point=wait_insertion_point,
         extra_graph_inps=(
