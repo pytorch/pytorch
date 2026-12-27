@@ -692,7 +692,6 @@ class TestUnaryUfuncs(TestCase):
         )
         self.compare_with_numpy(torch.digamma, scipy.special.digamma, tensor)
 
-    @onlyAccelerator
     @dtypes(torch.float, torch.half, torch.bfloat16)
     def test_digamma_near_negative_integers(self, device, dtype):
         # The reflection term -pi / tan(pi * r) is ill-conditioned next to a pole, so
