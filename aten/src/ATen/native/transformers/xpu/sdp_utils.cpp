@@ -33,7 +33,11 @@ bool check_flash_attention_hardware_support(
           sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc,
           sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc_vg,
           sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g21,
-          sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g31});
+          sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g31,
+#if SYCL_COMPILER_VERSION >= 20260200
+          sycl::ext::oneapi::experimental::architecture::intel_gpu_cri,
+#endif
+      });
   auto* device_prop = at::xpu::getCurrentDeviceProperties();
   auto device_architecture = device_prop->architecture;
 
@@ -43,9 +47,16 @@ bool check_flash_attention_hardware_support(
           device_architecture) == supported_architectures.end()) {
     if (debug) {
       TORCH_WARN(
+#if SYCL_COMPILER_VERSION >= 20260200
           "XPU device architecture does not support flash attention. Supported "
           "architectures are: intel_gpu_pvc, intel_gpu_pvc_vg, intel_gpu_bmg_g21, "
-          "intel_gpu_bmg_g31.");
+          "intel_gpu_bmg_g31, intel_gpu_cri."
+#else
+          "XPU device architecture does not support flash attention. Supported "
+          "architectures are: intel_gpu_pvc, intel_gpu_pvc_vg, intel_gpu_bmg_g21, "
+          "intel_gpu_bmg_g31."
+#endif
+      );
     }
     return false;
   }
@@ -81,7 +92,11 @@ inline bool check_nested_flash_hardware_support(
   constexpr auto supported_architectures =
       std::to_array<sycl::ext::oneapi::experimental::architecture>({
           sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g21,
-          sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g31});
+          sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g31,
+#if SYCL_COMPILER_VERSION >= 20260200
+          sycl::ext::oneapi::experimental::architecture::intel_gpu_cri,
+#endif
+      });
   auto* device_prop = at::xpu::getCurrentDeviceProperties();
   if (std::find(
           supported_architectures.begin(),
@@ -89,8 +104,15 @@ inline bool check_nested_flash_hardware_support(
           device_prop->architecture) == supported_architectures.end()) {
     if (debug) {
       TORCH_WARN(
+#if SYCL_COMPILER_VERSION >= 20260200
+          "XPU nested flash attention fallback requires a BMG G21/G31 or CRI "
+          "device. Supported architectures are: intel_gpu_bmg_g21, "
+          "intel_gpu_bmg_g31, intel_gpu_cri."
+#else
           "XPU nested flash attention fallback requires a BMG G21/G31 device. "
-          "Supported architectures are: intel_gpu_bmg_g21, intel_gpu_bmg_g31.");
+          "Supported architectures are: intel_gpu_bmg_g21, intel_gpu_bmg_g31."
+#endif
+      );
     }
     return false;
   }

@@ -52,8 +52,15 @@ PLATFORM_SUPPORTS_SYCL_TLA: bool = LazyVal(
     and get_xpu_codename() in _SYCL_TLA_SUPPORTED_CODENAMES
 )
 
-# Flash attention on XPU is currently backed by SYCL-TLA.
-PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU: bool = PLATFORM_SUPPORTS_SYCL_TLA
+# Flash attention on XPU is backed by SYCL-TLA and Linux-only (PVC is excluded
+# due to https://github.com/intel/torch-xpu-ops/issues/4094).
+_FLASH_ATTENTION_XPU_SUPPORTED_CODENAMES = (XPUCodename.BMG, XPUCodename.CRI)
+
+PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU: bool = LazyVal(
+    lambda: TEST_XPU
+    and not IS_WINDOWS
+    and get_xpu_codename() in _FLASH_ATTENTION_XPU_SUPPORTED_CODENAMES
+)
 
 # Importing this module should NOT eagerly initialize XPU
 if not XPU_ALREADY_INITIALIZED_ON_IMPORT:
