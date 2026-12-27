@@ -110,6 +110,11 @@ from torch.utils._python_dispatch import (
     is_traceable_wrapper_subclass_type,
     TraceableWrapperSubclass,
 )
+from torch.utils._triton import (
+    has_triton,
+    has_triton_experimental_host_tma,
+    has_triton_tensor_descriptor_host_tma,
+)
 from torch.utils.weak import TensorWeakRef
 
 from .. import config, graph_break_hints, mutation_guard, replay_record, trace_rules
@@ -180,6 +185,7 @@ from ..utils import (
     common_constant_types,
     dict_keys,
     enumerate_items_with_dict_position,
+    fast_getattr_static,
     find_bound_builtin_method_descriptor,
     get_fake_value,
     get_locals_to_steal,
@@ -238,6 +244,7 @@ from .ctx_manager import (
     PreserveVersionContextVariable,
     RecordFunctionVariable,
 )
+from .deques import DequeVariable
 from .descriptors import (
     BoundBuiltinMethodVariable,
     ClassMethodDescriptorVariable,
@@ -282,17 +289,12 @@ from .higher_order_ops import (
 from .iter import CountIteratorVariable, ItertoolsVariable
 from .lazy import LazyConstantVariable, LazyVariableTracker
 from .lists import (
-    BaseListVariable,
     ByteArrayVariable,
-    DequeVariable,
     ListIteratorVariable,
     ListReverseIteratorVariable,
     ListVariable,
-    RangeVariable,
-    SizeVariable,
+    sequence_cls_for,
     SliceVariable,
-    TupleIteratorVariable,
-    TupleVariable,
 )
 from .memory import CUDAMemPoolVariable
 from .misc import (
@@ -317,6 +319,8 @@ from .misc import (
     TypingVariable,
     WeakRefVariable,
 )
+from .ranges import RangeVariable
+from .tuples import SizeVariable, TupleIteratorVariable, TupleVariable
 
 
 if sys.version_info >= (3, 15):
@@ -799,6 +803,63 @@ def _tensor_input_realization_failure(
     )
 
 
+# Cached because VariableBuilder needs these for every value it wraps, and
+# creating the placeholder classes is slow.
+@functools.cache
+def _triton_runtime_objects(
+    use_triton: bool, use_experimental_tma: bool, use_tensor_descriptor: bool
+) -> tuple[Any, ...]:
+    # Triton runtime types are shared across backends, including CPU.
+    if use_triton:
+        from triton.runtime.autotuner import Autotuner
+        from triton.runtime.jit import JITFunction
+    else:
+
+        class JITFunction:
+            pass
+
+        class Autotuner:
+            pass
+
+    # default implementations, in case we don't have triton (or the wrong triton version)
+    def create_1d_tma_descriptor() -> None:
+        pass
+
+    def create_2d_tma_descriptor() -> None:
+        pass
+
+    class TensorDescriptor:
+        @staticmethod
+        def from_tensor() -> None:
+            pass
+
+    def set_allocator() -> None:
+        pass
+
+    if use_experimental_tma:
+        from triton.tools.experimental_descriptor import (
+            create_1d_tma_descriptor,
+            create_2d_tma_descriptor,
+        )
+    if use_tensor_descriptor:
+        from triton.tools.tensor_descriptor import TensorDescriptor
+    # The allocator hook is shared across Triton backends, including CPU.
+    if use_triton:
+        import triton as triton_mod
+
+        if hasattr(triton_mod, "set_allocator"):
+            set_allocator = triton_mod.set_allocator
+
+    return (
+        JITFunction,
+        Autotuner,
+        TensorDescriptor,
+        create_1d_tma_descriptor,
+        create_2d_tma_descriptor,
+        set_allocator,
+    )
+
+
 class VariableBuilder:
     """Wrap a python value in a VariableTracker() instance"""
 
@@ -1229,58 +1290,24 @@ class VariableBuilder:
 
     def _wrap(self, value: object) -> VariableTracker:
         # import here to avoid circular dependencies
-        from torch.utils._triton import (
-            has_triton,
-            has_triton_experimental_host_tma,
-            has_triton_tensor_descriptor_host_tma,
-        )
-
         from ..decorators import (
             CudagraphOverrideContextManager,
             DynamoConfigPatchProxy,
             ErrorOnGraphBreakDecoratorContextManager,
         )
 
-        # Triton runtime types are shared across backends, including CPU.
-        if has_triton(include_cpu=True):
-            from triton.runtime.autotuner import Autotuner
-            from triton.runtime.jit import JITFunction
-        else:
-
-            class JITFunction:
-                pass
-
-            class Autotuner:
-                pass
-
-        # default implementations, in case we don't have triton (or the wrong triton version)
-        def create_1d_tma_descriptor() -> None:
-            pass
-
-        def create_2d_tma_descriptor() -> None:
-            pass
-
-        class TensorDescriptor:
-            @staticmethod
-            def from_tensor() -> None:
-                pass
-
-        def set_allocator() -> None:
-            pass
-
-        if has_triton_experimental_host_tma():
-            from triton.tools.experimental_descriptor import (
-                create_1d_tma_descriptor,
-                create_2d_tma_descriptor,
-            )
-        if has_triton_tensor_descriptor_host_tma():
-            from triton.tools.tensor_descriptor import TensorDescriptor
-        # The allocator hook is shared across Triton backends, including CPU.
-        if has_triton(include_cpu=True):
-            import triton as triton_mod
-
-            if hasattr(triton_mod, "set_allocator"):
-                set_allocator = triton_mod.set_allocator
+        (
+            JITFunction,
+            Autotuner,
+            TensorDescriptor,
+            create_1d_tma_descriptor,
+            create_2d_tma_descriptor,
+            set_allocator,
+        ) = _triton_runtime_objects(
+            has_triton(include_cpu=True),
+            has_triton_experimental_host_tma(),
+            has_triton_tensor_descriptor_host_tma(),
+        )
 
         # Handle exact type() match
         type_dispatch = self._type_dispatch().get(type(value))
@@ -2058,7 +2085,7 @@ class VariableBuilder:
             return self.tx.output.side_effects.track_object_existing(value, result)
         elif value is sys.exc_info or value is sys.exception:
             return SysFunctionVariable(value, source=self.source)
-        elif is_function_or_wrapper(value) and inspect.getattr_static(
+        elif is_function_or_wrapper(value) and fast_getattr_static(
             value, "_torchdynamo_inline", False
         ):
             self.install_guards(GuardBuilder.TYPE_MATCH)
@@ -2841,10 +2868,7 @@ class VariableBuilder:
                 source=self.source,
             )
         else:
-            # type: ignore[arg-type]
-            result = BaseListVariable.cls_for_instance(value)(
-                output, source=self.source
-            )
+            result = sequence_cls_for(type(value))(output, source=self.source)
         if istype(value, (list, collections.deque)):
             return self.tx.output.side_effects.track_mutable(value, result)
         return result
