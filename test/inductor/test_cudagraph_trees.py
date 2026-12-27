@@ -6524,6 +6524,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             if case == "add_first":
                 # The fill broadcast can still replay when the add runs outside capture.
+                self.assertEqual(self.get_manager().new_graph_id().id, 2)
                 self.assertIs(self.get_manager().path_state, ExecutionState.EXECUTION)
 
         @torch._inductor.config.patch("graph_partition", True)
