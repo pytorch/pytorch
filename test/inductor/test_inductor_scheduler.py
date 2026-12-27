@@ -1433,7 +1433,8 @@ class TestScheduler(TestCase):
         self.assertNotIn(node1, fused_nodes)
         self.assertNotIn(node2, fused_nodes)
 
-    @inductor_config.patch(force_disable_caches=True)
+    # graph_partition is off by default in fbcode.
+    @inductor_config.patch(force_disable_caches=True, graph_partition=True)
     @parametrize("dynamic", (False, True))
     def test_graph_partition_symbol_inputs(self, device, dynamic):
         symbols = []
@@ -1441,7 +1442,7 @@ class TestScheduler(TestCase):
 
         def record(scheduler, *args):
             result = get_symbol_inputs(scheduler, *args)
-            symbols.extend(result)
+            symbols.append(len(result))
             return result
 
         def fn(x):
@@ -1456,7 +1457,7 @@ class TestScheduler(TestCase):
             ) as symbol_uses,
         ):
             self.assertEqual(torch.compile(fn, dynamic=dynamic)(x), fn(x))
-        self.assertEqual(len(symbols), 2 if dynamic else 0)
+        self.assertEqual(symbols, [2 if dynamic else 0])
         self.assertEqual(symbol_uses.called, dynamic)
 
     @parametrize("reverse", (False, True))

@@ -13108,6 +13108,15 @@ class Scheduler:
         ):
             return "cross-device ops"
 
+        # Triton receives CPU scalars by value. Replay would reuse the value
+        # read at capture time if the scalar could not be moved to the GPU.
+        if isinstance(node, SchedulerNode) and any(
+            V.graph.is_unspec_arg(self.mutation_real_name.get(read.name, read.name))
+            for read in node.read_writes.reads
+            if not isinstance(read, WeakDep)
+        ):
+            return "CPU scalar reads"
+
         if isinstance(node.node, ir.Switch):
             return "Switch ops"
 
@@ -13252,7 +13261,8 @@ class Scheduler:
           for recording cudagraphs for tensors with dynamic shapes.
         """
         # All of these symbols are from the ShapeEnv, which has none for static shapes.
-        if not V.graph.sizevars.shape_env.var_to_range:
+        # Not every symbol has a range, but all of them have a name.
+        if not V.graph.sizevars.shape_env.name_to_symbol:
             return OrderedSet()
 
         def get_input_node_symbols(
