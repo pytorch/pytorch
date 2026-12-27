@@ -14,9 +14,8 @@
 #include <c10/util/irange.h>
 #include <array>
 #include <c10/util/Exception.h>
-#include <c10/util/string_view.h>
-
 #include <algorithm>
+#include <string_view>
 #include <vector>
 
 #if AT_CUDNN_ENABLED()
@@ -29,6 +28,7 @@
 #include <c10/core/SymBool.h>
 #include <c10/core/SymInt.h>
 #include <cstdint>
+#include <limits>
 
 #if USE_ROCM
 #if defined(USE_FLASH_ATTENTION) || defined(USE_MEM_EFF_ATTENTION)
@@ -67,8 +67,8 @@
 namespace sdp {
 namespace {
 
-constexpr long kMinCuDNNFrontendVersionForD256 = 12400;
 #if AT_CUDNN_ENABLED() && defined(CUDNN_FRONTEND_VERSION)
+constexpr long kMinCuDNNFrontendVersionForD256 = 12400;
 constexpr bool kCuDNNFrontendSupportsD256 =
     CUDNN_FRONTEND_VERSION >= kMinCuDNNFrontendVersionForD256;
 #else
@@ -169,7 +169,7 @@ inline int aotriton_max_hdim() {
     // Do not lift the cap on an AOTriton bump alone; hdim > 256 has to be
     // revalidated on gfx11xx hardware first.
     auto dprops = at::cuda::getCurrentDeviceProperties();
-    const c10::basic_string_view<char> arch(dprops->gcnArchName);
+    const std::string_view arch(dprops->gcnArchName);
     if (arch.starts_with("gfx11")) {
       return 256;
     }
@@ -428,44 +428,35 @@ bool check_data_ptr_alignment_mem_efficient(sdp_params const& params, bool debug
 #if defined(USE_ROCM)
   return true;
 #else
-  if (!has_only_dense_inputs(params)) {
-    return true;
-  }
   auto dprops = at::cuda::getCurrentDeviceProperties();
   if (dprops->major < 8) {
     return true;
   }
   const int64_t alignment_bytes =
       minimum_gemm_alignment(params) * params.query.element_size();
-  // The CUDA caching allocator returns base pointers aligned to >= 256 bytes,
-  // which exceeds the alignment_bytes the CUTLASS kernels require. So pointer
-  // alignment is fully determined by storage_offset * element_size. Computing
-  // it symbolically avoids touching data_ptr() (which calls numel() and would
-  // throw on FakeTensors with symbolic shapes during tracing).
-  const auto offset_bytes = [](const at::Tensor& tensor) {
-    return tensor.sym_storage_offset() * tensor.element_size();
-  };
-  // Empty tensors need no alignment. For symbolic offsets (FakeTensors),
-  // assume aligned so the chooser does not regress tracing; the eager runtime
-  // call re-checks.
   const auto is_aligned = [&](const at::Tensor& tensor) {
-    const auto offset_is_aligned =
-        (offset_bytes(tensor) % alignment_bytes).sym_eq(0);
-    return TORCH_GUARD_OR_FALSE(tensor.sym_numel().sym_eq(0)) ||
-        TORCH_GUARD_OR_TRUE(offset_is_aligned);
+    return is_aligned_for_sdpa(tensor, alignment_bytes, /*check_strides=*/true);
   };
   if (!is_aligned(params.query) || !is_aligned(params.key) ||
       !is_aligned(params.value)) {
     if (debug) {
       TORCH_WARN(
-          "Mem efficient attention on sm80 or newer requires q, k, and v storage offsets * element_size to be aligned to ",
+          "Mem efficient attention on sm80 or newer requires q, k, and v storage offsets and strides * element_size to be aligned to ",
           alignment_bytes,
-          " bytes. Got query.storage_offset() * element_size % alignment_bytes: ",
-          offset_bytes(params.query) % alignment_bytes,
-          ", key.storage_offset() * element_size % alignment_bytes: ",
-          offset_bytes(params.key) % alignment_bytes,
-          ", value.storage_offset() * element_size % alignment_bytes: ",
-          offset_bytes(params.value) % alignment_bytes,
+          " bytes. Got query storage offset ",
+          params.query.sym_storage_offset(),
+          " and strides ",
+          params.query.sym_strides(),
+          ", key storage offset ",
+          params.key.sym_storage_offset(),
+          " and strides ",
+          params.key.sym_strides(),
+          ", value storage offset ",
+          params.value.sym_storage_offset(),
+          " and strides ",
+          params.value.sym_strides(),
+          ", with element_size ",
+          params.query.element_size(),
           ".");
     }
     return false;
@@ -620,6 +611,9 @@ bool check_mem_efficient_hardware_support(sdp_params const& params, bool debug) 
 bool check_requires_grad_and_head_dim_gt192_constraints_on_sm86_89_or_120_121(
     sdp_params const& params,
     bool debug) {
+#if USE_ROCM
+  return true;
+#else
   // Flash Attention will raise an error in the backward pass if the head_dim
   // is unsupported on SM86-SM89 or SM120-SM121.
   using sm86 = SMVersion<8, 6>;
@@ -651,6 +645,7 @@ bool check_requires_grad_and_head_dim_gt192_constraints_on_sm86_89_or_120_121(
     return false;
   }
   return true;
+#endif
 }
 
 bool check_flash_causal_non_square_seqlens(sdp_params const& params, bool debug) {
@@ -699,6 +694,31 @@ bool check_cudnn_dropout(sdp_params const& params, bool debug) {
       TORCH_WARN("cuDNN dropout probability resolution is limited to 1/16."
                  "Use a dropout probability that is a multiple of 1/16 to "
                  "select the cuDNN backend");
+    }
+    return false;
+  }
+  return true;
+}
+
+bool check_flash_attention_grid_size(sdp_params const& params, bool debug) {
+  // Flash forward and backward auxiliary kernels put batch/heads in grid.y/z.
+#ifdef USE_ROCM
+  if (!is_gfx12_or_later()) {
+    return true;
+  }
+  constexpr int64_t max_grid_size = kGfx12MaxGridYZ;
+#else
+  constexpr int64_t max_grid_size = 65535;
+#endif
+  const auto batch_size = params.query.sym_size(0);
+  const auto num_heads = params.query.sym_size(1);
+  if (!(TORCH_GUARD_OR_FALSE(batch_size.sym_le(max_grid_size)) &&
+        TORCH_GUARD_OR_FALSE(num_heads.sym_le(max_grid_size)))) {
+    if (debug) {
+      TORCH_WARN(
+          "Flash attention does not support batch size or num_heads greater than ",
+          max_grid_size,
+          ". Got batch size: ", batch_size, ", num_heads: ", num_heads);
     }
     return false;
   }
@@ -787,6 +807,27 @@ bool check_cudnn_tensor_shapes(sdp_params const& params, bool debug) {
     }
     return false;
   }
+  // cuDNN can produce NaNs in the query gradient for masked SDPA on SM100/103
+  // with both head dimensions 256 and fewer than 128 keys. Treat unknown
+  // symbolic sizes as potentially affected. See #206817.
+  const auto* query_dprops =
+      at::cuda::getDeviceProperties(params.query.get_device());
+  if (head_dim_limit == 256 && (query_dprops->major == 10 &&
+      (query_dprops->minor == 0 ||
+       query_dprops->minor == 3)) &&
+      params.attn_mask.has_value() &&
+      params.query.requires_grad() && at::GradMode::is_enabled() &&
+      TORCH_GUARD_OR_TRUE(d_qk.sym_eq(256)) &&
+      TORCH_GUARD_OR_TRUE(d_v.sym_eq(256)) &&
+      TORCH_GUARD_OR_TRUE(s_k.sym_ge(2)) &&
+      TORCH_GUARD_OR_TRUE(s_k.sym_lt(128))) {
+    if (debug) {
+      TORCH_WARN(
+          "cuDNN SDPA on SM100/103 can produce NaNs in the query gradient with "
+          "an attention mask, head dimensions of 256, and fewer than 128 keys.");
+    }
+    return false;
+  }
   if (!(TORCH_GUARD_OR_FALSE((d_qk % 8).sym_eq(0)) &&
         TORCH_GUARD_OR_FALSE((d_v % 8).sym_eq(0)))) {
     if (debug) {
@@ -818,9 +859,14 @@ bool check_cudnn_tensor_shapes(sdp_params const& params, bool debug) {
       return false;
     }
   }
-  if (!TORCH_GUARD_OR_FALSE(s_k.sym_ne(1))) {
+  // cuDNN >= 9.14.0 supports s_k == 1 in forward only; backward still fails (see #138529).
+  if ((input_requires_grad(params) || cudnn_version < 91400) &&
+      !TORCH_GUARD_OR_FALSE(s_k.sym_ne(1))) {
     if (debug) {
-      TORCH_WARN_ONCE("cudnn SDPA does not support key/value sequence length 1.");
+      TORCH_WARN(
+          "cudnn SDPA does not support key/value sequence length 1 ",
+          cudnn_version < 91400 ? "with cuDNN < 9.14.0."
+                                : "with gradients enabled.");
     }
     return false;
   }
@@ -992,6 +1038,13 @@ bool check_cudnn_hardware_support(sdp_params const& params, bool debug) {
     }
     return false;
   }
+  if (dprops->major == 10 && dprops->minor == 7 &&
+      at::detail::getCUDAHooks().versionRuntimeCuDNN() < 92500) {
+    if (debug) {
+      TORCH_WARN("cuDNN SDPA on SM 10.7 requires cuDNN 9.25.0 or newer.");
+    }
+    return false;
+  }
   return true;
 }
 
@@ -1063,6 +1116,17 @@ bool check_cudnn_deterministic(const sdp_params& params, bool debug) {
 }
 
 } // namespace
+
+#ifdef USE_ROCM
+bool is_gfx12_or_later() {
+  // On ROCm, major is the gfx major version, e.g. 9 for gfx942, 12 for gfx1201.
+  return at::cuda::getCurrentDeviceProperties()->major >= 12;
+}
+
+int64_t rocm_max_grid_yz() {
+  return is_gfx12_or_later() ? kGfx12MaxGridYZ : std::numeric_limits<int64_t>::max();
+}
+#endif
 
 // See #193893 and #194927 for reasoning
 // TODO: Remove this and all associated calls/imports when fixed
@@ -1207,6 +1271,7 @@ bool can_use_flash_attention(sdp_params const& params, bool debug) {
   if (has_only_dense_inputs(params)) {
     constexpr auto dense_constraints = std::to_array<bool (*)(sdp_params const&, bool)>({
         check_batch_size_and_num_heads_dense<backend_supports_grouped_query_attention, true, true /*supports_mqa*/>,
+        check_flash_attention_grid_size,
         check_nonzero_sequence_lengths_dense,
         check_last_dim_stride_equals_1_dense<true /*ignore_singleton_dim=*/>});
     for (auto& constraint : dense_constraints) {
@@ -1243,8 +1308,7 @@ bool can_use_mem_efficient_attention(sdp_params const& params, bool debug) {
       check_all_tensors_on_device,
       check_mem_efficient_hardware_support,
       check_tensor_shapes,
-      check_head_dim_size_mem_efficient,
-      check_data_ptr_alignment_mem_efficient
+      check_head_dim_size_mem_efficient
   });
   for (auto& constraint : general_constraints) {
     if (!constraint(params, debug)) {
@@ -1267,16 +1331,21 @@ bool can_use_mem_efficient_attention(sdp_params const& params, bool debug) {
   }
   if (has_only_dense_inputs(params)) {
 #ifdef USE_ROCM
-    constexpr bool supports_gqa = false;
-    constexpr bool supports_mqa = false;
+    // AOTriton infers Hq/Hk from the tensors; the CK backend requires Hq == Hk.
+    const bool is_ck =
+        at::globalContext().getROCmFAPreferredBackend() == at::ROCmFABackend::Ck;
+    const auto check_num_heads = is_ck
+        ? check_batch_size_and_num_heads_dense<false, true, false>
+        : check_batch_size_and_num_heads_dense<true, true, true>;
 #else
-    constexpr bool supports_gqa = true;
-    constexpr bool supports_mqa = true;
+    const auto check_num_heads =
+        check_batch_size_and_num_heads_dense<true, true, true>;
 #endif
-    constexpr auto dense_constraints = std::to_array<bool (*)(sdp_params const&, bool)>({
+    const auto dense_constraints = std::to_array<bool (*)(sdp_params const&, bool)>({
         check_nonzero_sequence_lengths_dense,
         check_last_dim_stride_equals_1_dense<false /*ignore_singleton_dim=*/>,
-        check_batch_size_and_num_heads_dense<supports_gqa, true, supports_mqa>});
+        check_num_heads,
+        check_data_ptr_alignment_mem_efficient});
     for (auto& constraint : dense_constraints) {
       if (!constraint(params, debug)) {
         return false;

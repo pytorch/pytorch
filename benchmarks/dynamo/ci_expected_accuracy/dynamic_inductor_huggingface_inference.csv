@@ -6,7 +6,7 @@ AlbertForMaskedLM,pass,0
 
 
 
-AllenaiLongformerBase,pass,4
+AllenaiLongformerBase,pass,1
 
 
 
@@ -30,7 +30,7 @@ DistilBertForMaskedLM,pass,0
 
 
 
-DistillGPT2,pass,3
+DistillGPT2,pass,1
 
 
 
@@ -83,6 +83,10 @@ PegasusForCausalLM,pass,0
 
 
 Qwen/Qwen3-0.6B,pass,0
+
+
+
+Qwen/Qwen3.5-0.8B,pass,0
 
 
 

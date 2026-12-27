@@ -21,17 +21,13 @@ CUDA_VERSION=""
 ROCM_VERSION=""
 EXTRA_BUILD_ARGS=""
 if [[ "${DOCKER_TAG_PREFIX}" == cuda* ]]; then
-    # extract cuda version from image name and tag.  e.g. manylinux2_28-builder:cuda12.8 returns 12.8
+    # extract cuda version from image name and tag.  e.g. manylinux2_28-builder:cuda13.2 returns 13.2
     CUDA_VERSION=$(echo "${DOCKER_TAG_PREFIX}" | awk -F'cuda' '{print $2}')
     EXTRA_BUILD_ARGS="--build-arg CUDA_VERSION=${CUDA_VERSION}"
 elif [[ "${DOCKER_TAG_PREFIX}" == rocm* ]]; then
     # extract rocm version from image name and tag.  e.g. manylinux2_28-builder:rocm6.2.4 returns 6.2.4
     ROCM_VERSION=$(echo "${DOCKER_TAG_PREFIX}" | awk -F'rocm' '{print $2}')
-    if [[ "${ROCM_VERSION}" == "7.14" ]]; then
-        THEROCK_INDEX_URL="https://repo.amd.com/rocm/whl-multi-arch/"
-    else
-        THEROCK_INDEX_URL="https://stable.repo.amd.com/rocm/whl-next/"
-    fi
+    THEROCK_INDEX_URL="https://stable.repo.amd.com/rocm/whl-next/"
     EXTRA_BUILD_ARGS="--build-arg ROCM_VERSION=${ROCM_VERSION} --build-arg THEROCK_INDEX_URL=${THEROCK_INDEX_URL}"
 fi
 

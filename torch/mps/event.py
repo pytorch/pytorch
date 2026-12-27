@@ -1,11 +1,25 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
+
+
+if TYPE_CHECKING:
+    from .streams import Stream
+
+
+__all__ = [
+    "Event",
+]
 
 
 class Event:
     r"""Wrapper around an MPS event.
 
-    MPS events are synchronization markers that can be used to monitor the
-    device's progress, to accurately measure timing, and to synchronize MPS streams.
+    MPS events can monitor device progress, measure elapsed time, and synchronize
+    MPS streams. With ``enable_timing=True``, each :meth:`record` inserts a small
+    GPU memory fill and synchronization barriers into the stream.
 
     Args:
         enable_timing (bool, optional): indicates if the event should measure time
@@ -20,13 +34,29 @@ class Event:
         if hasattr(torch._C, "_mps_releaseEvent") and self.__eventId > 0:
             torch._C._mps_releaseEvent(self.__eventId)
 
-    def record(self) -> None:
-        r"""Records the event in the default stream."""
-        torch._C._mps_recordEvent(self.__eventId)
+    def record(self, stream: Stream | None = None) -> None:
+        r"""Records the event in a given stream.
 
-    def wait(self) -> None:
-        r"""Makes all future work submitted to the default stream wait for this event."""
-        torch._C._mps_waitForEvent(self.__eventId)
+        Args:
+            stream (torch.mps.Stream, torch.Stream, optional): Uses ``torch.mps.current_stream()`` if no stream is specified.
+        """
+        if stream is None:
+            stream = torch.mps.current_stream()
+        elif stream.device.type != "mps":
+            raise RuntimeError(f"expected an MPS stream, but got {stream.device.type}")
+        torch._C._mps_recordEvent(self.__eventId, stream.stream_id)
+
+    def wait(self, stream: Stream | None = None) -> None:
+        r"""Makes all future work submitted to the given stream wait for this event.
+
+        Args:
+            stream (torch.mps.Stream, torch.Stream, optional): Uses ``torch.mps.current_stream()`` if no stream is specified.
+        """
+        if stream is None:
+            stream = torch.mps.current_stream()
+        elif stream.device.type != "mps":
+            raise RuntimeError(f"expected an MPS stream, but got {stream.device.type}")
+        torch._C._mps_waitForEvent(self.__eventId, stream.stream_id)
 
     def query(self) -> bool:
         r"""Returns True if all work currently captured by event has completed."""
@@ -38,8 +68,16 @@ class Event:
         """
         torch._C._mps_synchronizeEvent(self.__eventId)
 
-    def elapsed_time(self, end_event: "Event") -> float:
-        r"""Returns the time elapsed in milliseconds after the event was
-        recorded and before the end_event was recorded.
+    def elapsed_time(self, end_event: Event) -> float:
+        r"""Returns the elapsed time in milliseconds between this event and ``end_event``.
+
+        If MPS cannot encode a timing marker, the event still supports
+        synchronization, but this method raises :class:`RuntimeError`.
+
+        .. note::
+            Recording timing events adds GPU work that can dominate short intervals.
+            After warming up, run the workload several times between two events and
+            divide the elapsed time by the iteration count. This estimates average
+            time per iteration, not isolated kernel latency.
         """
         return torch._C._mps_elapsedTimeOfEvents(self.__eventId, end_event.__eventId)

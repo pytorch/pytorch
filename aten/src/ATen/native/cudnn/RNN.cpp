@@ -515,6 +515,9 @@ struct RNNDescriptors {
       Tensor hx,
       Tensor cx) {
     rnn_desc = fn.rnn.descriptor(handle, fn.dropout.descriptor(handle));
+    TORCH_INTERNAL_ASSERT(
+        x.is_contiguous() && y.is_contiguous(),
+        "rnn: RNN descriptors assume packed x/y");
     x_descs = fn.tensors.descriptors(x);
     y_descs = fn.tensors.descriptors(y);
     hx_desc.set(hx, 5);
@@ -1817,7 +1820,7 @@ std::tuple<Tensor, Tensor, Tensor> _cudnn_rnn_backward_input(
 
   auto x = input.contiguous();
   auto dy = grad_output.contiguous();
-  auto y = output;
+  auto y = output.contiguous();
   auto w = weight_buf;
   auto dx = at::empty(
       input.sizes(), input.options()); // TODO: more compact way of saying this
@@ -2060,7 +2063,7 @@ std::vector<Tensor> _cudnn_rnn_backward_weight(
   TORCH_CHECK(!cx.defined() || cx.is_contiguous(), "rnn: cx is not contiguous");
 
   auto x = input.contiguous();
-  const auto& y = output;
+  auto y = output.contiguous();
   auto dw = at::zeros(weight_buf.sizes(), weight_buf.options());
 
   cudnnRNNAlgo_t algo = get_algo(fn.rnn, fn.tensors, input, false);
@@ -2597,7 +2600,7 @@ std::pair<Tensor, hidden_type> _cudnn_impl(
       bidirectional);
 
   IntArrayRef batch_sizes{
-      _batch_sizes.data_ptr<int64_t>(),
+      _batch_sizes.const_data_ptr<int64_t>(),
       static_cast<size_t>(_batch_sizes.size(0))};
 
   auto& dropout_state = get_dropout_state(dropout_p, train, input.options());

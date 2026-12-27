@@ -1,13 +1,6 @@
+#include <ATen/native/mps/kernels/MultiTensorApply.h>
+#include <c10/metal/utils.h>
 #include <metal_stdlib>
-
-using metal::max;
-bfloat max(bfloat a, bfloat b) {
-  return a > b ? a : b;
-}
-
-#define kmaxThreadGroups 32
-#define kmaxTensors 32
-#define chunk_size 65536
 
 constexpr constant uint kParamIdx = 0;
 constexpr constant uint kGradIdx = kParamIdx + kmaxTensors;
@@ -54,14 +47,11 @@ struct SgdMomentumArguments {
       [[id(kMomentumBufferListIdx)]];
 };
 
-struct MetadataArguments {
-  ulong numels[kmaxTensors];
-  ulong threadgroup_to_tensor[kmaxThreadGroups];
-  ulong threadgroup_to_chunk[kmaxThreadGroups];
-};
-
 enum ADAM_MODE : uint8_t { ORIGINAL = 0, ADAMW = 1 };
 
+// TODO: Load all inputs as float and round each output once on store, as
+// CUDA's fused_adam_utils.cuh does. grad, exp_avg and the param update are
+// still rounded to T mid-computation, here and in adam_math.
 template <typename T, typename state_steps_t, ADAM_MODE adam_mode>
 inline void adam_math_amsgrad(
     device T& param,
@@ -77,6 +67,13 @@ inline void adam_math_amsgrad(
     const float eps,
     const uint8_t maximize,
     device const float* grad_scale) {
+  const float casted_state_steps = static_cast<float>(state_steps);
+  const auto bias_correction1 =
+      1 - metal::precise::pow(beta1, casted_state_steps);
+  const auto step_size = lr / bias_correction1;
+  const auto bias_correction2 =
+      1 - metal::precise::pow(beta2, casted_state_steps);
+  const auto bias_correction2_sqrt = metal::precise::sqrt(bias_correction2);
   T grad_ = grad;
   if (grad_scale) {
     grad_ = T(static_cast<float>(grad_) / *grad_scale);
@@ -100,24 +97,22 @@ inline void adam_math_amsgrad(
   }
 
   exp_avg = T(beta1 * exp_avg + (1 - beta1) * grad);
-  exp_avg_sq = T(beta2 * exp_avg_sq + (1 - beta2) * grad * grad);
-  const float casted_state_steps = static_cast<float>(state_steps);
-  const auto bias_correction1 =
-      1 - metal::precise::pow(beta1, casted_state_steps);
-  const auto step_size = lr / bias_correction1;
-  const auto bias_correction2 =
-      1 - metal::precise::pow(beta2, casted_state_steps);
-  const auto bias_correction2_sqrt = metal::precise::sqrt(bias_correction2);
-  max_exp_avg_sq = max(max_exp_avg_sq, exp_avg_sq);
+  const float exp_avg_sq_ = beta2 * exp_avg_sq + (1 - beta2) * grad * grad;
+  exp_avg_sq = T(exp_avg_sq_);
+  const float max_exp_avg_sq_ =
+      c10::metal::max(static_cast<float>(max_exp_avg_sq), exp_avg_sq_);
+  max_exp_avg_sq = T(max_exp_avg_sq_);
 
   const auto denom =
-      (metal::precise::sqrt(max_exp_avg_sq) / bias_correction2_sqrt) + eps;
+      (metal::precise::sqrt(max_exp_avg_sq_) / bias_correction2_sqrt) + eps;
   param -= T(step_size * exp_avg / denom);
   grad = grad_;
 }
 
+// Without always_inline this gets outlined (a call per element), which makes
+// the half and bfloat Adam kernels 1.5x slower
 template <typename T, typename state_steps_t, ADAM_MODE adam_mode>
-inline void adam_math(
+inline __attribute__((always_inline)) void adam_math(
     device T& param,
     device T& grad,
     device T& exp_avg,
@@ -187,7 +182,7 @@ kernel void fused_adam_amsgrad(
   }
   const uint32_t tensor_loc = metadata_args.threadgroup_to_tensor[tgid];
   const uint32_t chunk_idx = metadata_args.threadgroup_to_chunk[tgid];
-  const uint32_t chunk_offset = chunk_idx * chunk_size;
+  const uint32_t chunk_offset = chunk_idx * kMultiTensorChunkSize;
   const uint32_t numel = metadata_args.numels[tensor_loc] - chunk_offset;
 
   const auto step_count = args.state_steps[tensor_loc];
@@ -199,7 +194,8 @@ kernel void fused_adam_amsgrad(
   auto exp_avg_sq = args.exp_avg_sqs[tensor_loc] + chunk_offset;
   auto max_exp_avg_sq = args.max_exp_avg_sqs[tensor_loc] + chunk_offset;
 
-  for (uint32_t i_start = tid; i_start < numel && i_start < chunk_size;
+  for (uint32_t i_start = tid;
+       i_start < numel && i_start < kMultiTensorChunkSize;
        i_start += tptg) {
     adam_math_amsgrad<T, state_steps_t, adam_mode>(
         *(param + i_start),
@@ -238,7 +234,7 @@ kernel void fused_adam(
   }
   const uint32_t tensor_loc = metadata_args.threadgroup_to_tensor[tgid];
   const uint32_t chunk_idx = metadata_args.threadgroup_to_chunk[tgid];
-  const uint32_t chunk_offset = chunk_idx * chunk_size;
+  const uint32_t chunk_offset = chunk_idx * kMultiTensorChunkSize;
   const uint32_t numel = metadata_args.numels[tensor_loc] - chunk_offset;
 
   const auto step_count = args.state_steps[tensor_loc];
@@ -249,7 +245,8 @@ kernel void fused_adam(
   auto exp_avg = args.exp_avgs[tensor_loc] + chunk_offset;
   auto exp_avg_sq = args.exp_avg_sqs[tensor_loc] + chunk_offset;
 
-  for (uint32_t i_start = tid; i_start < numel && i_start < chunk_size;
+  for (uint32_t i_start = tid;
+       i_start < numel && i_start < kMultiTensorChunkSize;
        i_start += tptg) {
     adam_math<T, state_steps_t, adam_mode>(
         *(param + i_start),
@@ -409,14 +406,15 @@ kernel void fused_sgd(
   }
   const uint32_t tensor_loc = metadata_args.threadgroup_to_tensor[tgid];
   const uint32_t chunk_idx = metadata_args.threadgroup_to_chunk[tgid];
-  const uint32_t chunk_offset = chunk_idx * chunk_size;
+  const uint32_t chunk_offset = chunk_idx * kMultiTensorChunkSize;
   const uint32_t numel = metadata_args.numels[tensor_loc] - chunk_offset;
 
   // each chunk is a threadgroup
   auto param = args.params[tensor_loc] + chunk_offset;
   auto grad = args.grads[tensor_loc] + chunk_offset;
 
-  for (uint32_t i_start = tid; i_start < numel && i_start < chunk_size;
+  for (uint32_t i_start = tid;
+       i_start < numel && i_start < kMultiTensorChunkSize;
        i_start += tptg) {
     sgd_math<T>(
         *(param + i_start),
@@ -449,7 +447,7 @@ kernel void fused_sgd(
   }
   const uint32_t tensor_loc = metadata_args.threadgroup_to_tensor[tgid];
   const uint32_t chunk_idx = metadata_args.threadgroup_to_chunk[tgid];
-  const uint32_t chunk_offset = chunk_idx * chunk_size;
+  const uint32_t chunk_offset = chunk_idx * kMultiTensorChunkSize;
   const uint32_t numel = metadata_args.numels[tensor_loc] - chunk_offset;
 
   // each chunk is a threadgroup
@@ -458,7 +456,8 @@ kernel void fused_sgd(
   auto momentum_buffer_list =
       args.momentum_buffer_list[tensor_loc] + chunk_offset;
 
-  for (uint32_t i_start = tid; i_start < numel && i_start < chunk_size;
+  for (uint32_t i_start = tid;
+       i_start < numel && i_start < kMultiTensorChunkSize;
        i_start += tptg) {
     sgd_momentum_math<T>(
         *(param + i_start),
