@@ -22,12 +22,14 @@ from torch._decomp.decompositions import (
     _index_add,
     adaptive_max_pool3d as decomp_adaptive_max_pool3d,
     embedding_dense_backward as decomp_embedding_dense_backward,
+    fill_tensor as decomp_fill_tensor,
     pw_cast_for_opmath,
     pw_cast_for_opmath_non_tensor_args,
 )
 from torch._decomp.decompositions_for_rng import extra_random_decomps
 from torch._dynamo.utils import counters
 from torch._environment import is_fbcode
+from torch._functorch import config as functorch_config
 from torch._higher_order_ops.out_dtype import out_dtype
 from torch._inductor.utils import pad_listlike, round_scalar_to_dtype
 from torch._prims_common import (
@@ -133,6 +135,7 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten.clamp_max,
     aten.clamp_min,
     aten.embedding_dense_backward,  # we fall back on xpu
+    aten.fill.Tensor,  # we conditionally call this decomp
     aten.native_layer_norm,  # we fall back on mtia
     aten.index_add,  # we conditionally call this decomp
     aten.glu,  # inductor lowers this directly
@@ -484,6 +487,46 @@ def full(
     return NotImplemented
 
 
+def _fill_can_overflow(src: torch.dtype, dst: torch.dtype) -> bool:
+    if torch.bool in (src, dst):
+        return False
+    if src.is_complex and not dst.is_complex:
+        return True  # A nonzero imaginary part is an error.
+    if src.is_floating_point and dst.is_floating_point and dst.itemsize == 1:
+        # Float8 formats can have equal finite ranges but differ in support for inf.
+        return True
+    if src.is_floating_point and not (dst.is_floating_point or dst.is_complex):
+        return True  # Even if all finite values fit, NaN and infinity do not.
+
+    def limits(dtype: torch.dtype) -> torch.finfo | torch.iinfo:
+        if dtype.is_floating_point or dtype.is_complex:
+            return torch.finfo(dtype)
+        return torch.iinfo(dtype)
+
+    source, dest = limits(src), limits(dst)
+    return source.min < dest.min or source.max > dest.max
+
+
+@register_decomposition(aten.fill.Tensor)
+def fill_tensor(self: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+    # Native cross-device fill extracts a scalar and checks for overflow.
+    # Keep the fusible copy decomposition when the conversion cannot overflow.
+    if (
+        self.device != value.device
+        and self.dtype != value.dtype
+        and _fill_can_overflow(value.dtype, self.dtype)
+    ):
+        # Convert a CPU scalar once with native overflow checks and rounding.
+        # Broadcasting the converted scalar can then fuse with its consumers.
+        # A copy into an empty output could eliminate the overflow check.
+        if value.device.type == "cpu" and statically_known_true(self.numel() > 1):
+            # A one-element vector avoids a zero-fill kernel for a 0-d empty.
+            scalar = aten.fill.Tensor(self.new_empty((1,)), value)
+            return aten.copy(self, scalar)
+        return NotImplemented
+    return decomp_fill_tensor(self, value)
+
+
 @register_decomposition([aten.index_add])
 def index_add(
     x: torch.Tensor,
@@ -829,6 +872,13 @@ def add(
     x_is_complex_tensor = torch.is_tensor(x) and x.is_complex()
     y_is_complex_tensor = torch.is_tensor(y) and y.is_complex()
     if not x_is_complex_tensor or not y_is_complex_tensor:
+        return NotImplemented
+
+    # The view(real dtype) below assumes interleaved complex storage. Forward and
+    # inference graphs are later retraced with ComplexTensor, which keeps the real
+    # and imaginary parts as separate tensors, so keep aten.add for it to decompose.
+    # Post-grad handles complex adds left in the partitioned backward graph.
+    if functorch_config.enable_complex_wrapper:
         return NotImplemented
 
     def _requires_fallback(tensor: torch.Tensor) -> bool:

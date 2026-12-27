@@ -52,6 +52,7 @@ from torch.testing._internal.common_utils import (
     run_tests,
     skipIfCrossRef,
     skipIfTorchDynamo,
+    TEST_CUDA,
     TEST_CUDA_GRAPH_CONDITIONAL_NODES,
     TEST_WITH_CROSSREF,
     TEST_WITH_TORCHDYNAMO,
@@ -932,16 +933,14 @@ def forward(self, x_1):
             """\
 def forward(self, pred_1, a_1, b_1, c_1):
     sym_size_int = torch.ops.aten.sym_size.int(a_1, 0)
-    sym_size_int_1 = torch.ops.aten.sym_size.int(b_1, 0)
-    sym_size_int_2 = torch.ops.aten.sym_size.int(c_1, 0)
     true_graph_0 = self.true_graph_0
     false_graph_0 = self.false_graph_0
-    cond = torch.ops.higher_order.cond(pred_1, true_graph_0, false_graph_0, (a_1, b_1, sym_size_int, sym_size_int_1, c_1, sym_size_int_2));  true_graph_0 = false_graph_0 = None
+    cond = torch.ops.higher_order.cond(pred_1, true_graph_0, false_graph_0, (a_1, b_1, sym_size_int, sym_size_int, c_1, sym_size_int));  true_graph_0 = false_graph_0 = None
     getitem = cond[0];  cond = None
     ones_like = torch.ops.aten.ones_like.default(getitem, pin_memory = False);  getitem = None
     true_graph_1 = self.true_graph_1
     false_graph_1 = self.false_graph_1
-    cond_1 = torch.ops.higher_order.cond(pred_1, true_graph_1, false_graph_1, (a_1, b_1, sym_size_int, sym_size_int_1, c_1, sym_size_int_2, ones_like));  pred_1 = true_graph_1 = false_graph_1 = a_1 = b_1 = sym_size_int = sym_size_int_1 = c_1 = sym_size_int_2 = ones_like = None
+    cond_1 = torch.ops.higher_order.cond(pred_1, true_graph_1, false_graph_1, (a_1, b_1, sym_size_int, sym_size_int, c_1, sym_size_int, ones_like));  pred_1 = true_graph_1 = false_graph_1 = a_1 = b_1 = sym_size_int = c_1 = ones_like = None
     getitem_1 = cond_1[0]
     getitem_2 = cond_1[1]
     getitem_3 = cond_1[2];  cond_1 = getitem_3 = None
@@ -2984,13 +2983,11 @@ class GraphModule(torch.nn.Module):
             gm.code.strip(),
             """\
 def forward(self, fct_1, init_1, xs_1):
-    flip = torch.ops.aten.flip.default(xs_1, [0])
+    flip = torch.ops.aten.flip.default(xs_1, [0]);  xs_1 = None
     sym_size_int = torch.ops.aten.sym_size.int(init_1, 1)
     sym_size_int_1 = torch.ops.aten.sym_size.int(init_1, 2)
-    sym_size_int_2 = torch.ops.aten.sym_size.int(xs_1, 1)
-    sym_size_int_3 = torch.ops.aten.sym_size.int(xs_1, 2);  xs_1 = None
     scan_combine_graph_0 = self.scan_combine_graph_0
-    scan = torch.ops.higher_order.scan(scan_combine_graph_0, [init_1], [flip], (sym_size_int, sym_size_int_1, sym_size_int_2, sym_size_int_3));  scan_combine_graph_0 = init_1 = flip = sym_size_int = sym_size_int_1 = sym_size_int_2 = sym_size_int_3 = None
+    scan = torch.ops.higher_order.scan(scan_combine_graph_0, [init_1], [flip], (sym_size_int, sym_size_int_1, sym_size_int, sym_size_int_1));  scan_combine_graph_0 = init_1 = flip = sym_size_int = sym_size_int_1 = None
     getitem = scan[0]
     getitem_1 = scan[1];  scan = None
     flip_1 = torch.ops.aten.flip.default(getitem_1, [0]);  getitem_1 = None
@@ -7052,7 +7049,6 @@ class AssociativeScanTestsDevice(TestCase):
             and (
                 params["device"] == "cpu"
                 or params["compile_mode"] == "compile_dynamic_shape"
-                or torch.version.hip
             )
         ),
     )
@@ -7110,7 +7106,6 @@ class AssociativeScanTestsDevice(TestCase):
             and (
                 params["device"] == "cpu"
                 or params["compile_mode"] == "compile_dynamic_shape"
-                or torch.version.hip
             )
         ),
     )
@@ -8437,10 +8432,9 @@ def forward(self, L_pred_ : torch.Tensor, L_x_ : torch.Tensor):
             self.assertEqual(x, torch.ones_like(x))
             self.assertEqual(iteration, torch.zeros_like(iteration))
 
-    @unittest.skipIf(
-        not TEST_CUDA_GRAPH_CONDITIONAL_NODES,
-        "CUDA 12.4 or greater is required for CUDA Graphs with conditional nodes",
-    )
+    # The kwargs check runs before any graph capture, so this does not need
+    # conditional-node support.
+    @unittest.skipIf(not TEST_CUDA, "requires CUDA")
     def test_while_loop_cudagraph_kwargs_error(self):
         def cond_fn(iteration):
             return iteration < 1
@@ -8885,13 +8879,10 @@ class GraphModule(torch.nn.Module):
             gm.code.strip("\n"),
             """\
 def forward(self, arg0_1, arg1_1, arg2_1, arg3_1):
-    sym_size_int = torch.ops.aten.sym_size.int(arg3_1, 1)
-    sym_size_int_1 = torch.ops.aten.sym_size.int(arg2_1, 1)
-    sym_size_int_2 = torch.ops.aten.sym_size.int(arg2_1, 0)
-    sym_size_int_3 = torch.ops.aten.sym_size.int(arg3_1, 0)
+    sym_size_int = torch.ops.aten.sym_size.int(arg2_1, 0)
     while_loop_cond_graph_0 = self.while_loop_cond_graph_0
     while_loop_body_graph_0 = self.while_loop_body_graph_0
-    while_loop = torch.ops.higher_order.while_loop(while_loop_cond_graph_0, while_loop_body_graph_0, (arg0_1, arg1_1, arg2_1, arg3_1), (sym_size_int, sym_size_int_1, sym_size_int_2, sym_size_int_3));  while_loop_cond_graph_0 = while_loop_body_graph_0 = arg0_1 = arg1_1 = arg2_1 = arg3_1 = sym_size_int = sym_size_int_1 = sym_size_int_2 = sym_size_int_3 = None
+    while_loop = torch.ops.higher_order.while_loop(while_loop_cond_graph_0, while_loop_body_graph_0, (arg0_1, arg1_1, arg2_1, arg3_1), (sym_size_int, sym_size_int, sym_size_int, sym_size_int));  while_loop_cond_graph_0 = while_loop_body_graph_0 = arg0_1 = arg1_1 = arg2_1 = arg3_1 = sym_size_int = None
     getitem = while_loop[0]
     getitem_1 = while_loop[1]
     getitem_2 = while_loop[2]
@@ -9077,12 +9068,10 @@ def forward(self, a_1, b_1):
     sum_1 = torch.ops.aten.sum.default(a_1)
     gt = torch.ops.aten.gt.Scalar(sum_1, 0);  sum_1 = None
     sym_size_int = torch.ops.aten.sym_size.int(a_1, 1)
-    sym_size_int_1 = torch.ops.aten.sym_size.int(b_1, 0)
-    sym_size_int_2 = torch.ops.aten.sym_size.int(b_1, 1)
-    sym_size_int_3 = torch.ops.aten.sym_size.int(a_1, 0)
+    sym_size_int_1 = torch.ops.aten.sym_size.int(a_1, 0)
     true_graph_0 = self.true_graph_0
     false_graph_0 = self.false_graph_0
-    cond = torch.ops.higher_order.cond(gt, true_graph_0, false_graph_0, (a_1, b_1, sym_size_int, sym_size_int_1, sym_size_int_2, sym_size_int_3));  gt = true_graph_0 = false_graph_0 = a_1 = b_1 = sym_size_int = sym_size_int_1 = sym_size_int_2 = sym_size_int_3 = None
+    cond = torch.ops.higher_order.cond(gt, true_graph_0, false_graph_0, (a_1, b_1, sym_size_int, sym_size_int_1, sym_size_int, sym_size_int_1));  gt = true_graph_0 = false_graph_0 = a_1 = b_1 = sym_size_int = sym_size_int_1 = None
     getitem = cond[0];  cond = None
     return getitem""",
         )
@@ -14939,6 +14928,56 @@ class TestControlFlowAndRNGCUDA(TestCase):
         for _ in range(3):
             out = compiled_func(pred, x)
             self.assertEqual(out.shape, x.shape)
+
+
+class TestUniqueGraphName(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_unique_graph_name_with_root_and_collision(self):
+        from torch._higher_order_ops.utils import unique_graph_name_with_root
+
+        root = torch.fx.GraphModule(torch.nn.Module(), torch.fx.Graph())
+        for i in range(6):
+            expected = (i, f"scan_body_{i}")
+            self.assertEqual(unique_graph_name_with_root(root, "scan_body"), expected)
+            # Nothing is reserved until the name is registered.
+            self.assertEqual(unique_graph_name_with_root(root, "scan_body"), expected)
+            root.register_module(expected[1], torch.nn.Module())
+
+        for prefix, taken, free in (
+            ("a", (1,), 2),
+            ("b", (0, 1, 3), 2),
+            ("c", (0, 1, 2), 3),
+        ):
+            for i in taken:
+                root.register_module(f"{prefix}_{i}", torch.nn.Module())
+            self.assertEqual(
+                unique_graph_name_with_root(root, prefix), (free, f"{prefix}_{free}")
+            )
+
+    @torch._dynamo.disable
+    def test_make_fx_many_scan_ops(self):
+        from torch._higher_order_ops.scan import scan_op
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def combine(carry, x):
+            nxt = carry * 0.5 + x
+            return [nxt, nxt.sin()]
+
+        def f(init, xs):
+            c = init
+            for _ in range(25):
+                c, _ = scan_op(combine, [c], [xs], ())
+            return c
+
+        init = torch.randn(4)
+        xs = torch.randn(3, 4)
+        gm = make_fx(f, tracing_mode="fake")(init, xs)
+        self.assertEqual(gm(init, xs), f(init, xs))
+        submodules = {name for name, _ in gm.named_modules()}
+        self.assertTrue(
+            {f"scan_combine_graph_{i}" for i in range(25)}.issubset(submodules)
+        )
 
 
 only_for = ("cpu", "cuda", "xpu")

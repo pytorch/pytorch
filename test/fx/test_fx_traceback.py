@@ -1,5 +1,7 @@
 # Owner(s): ["module: fx"]
 
+from unittest.mock import patch
+
 import torch
 from torch._functorch.aot_autograd import aot_export_module
 from torch.export import default_decompositions
@@ -50,12 +52,30 @@ class TestFXNodeSource(TestCase):
                     "name": "",
                     "target": "",
                     "graph_id": -1,
+                    "graph_uid": -1,
                     "pass_name": "ancestor_pass",
                     "action": CREATE_STR,
                     "from_node": [],
                 }
             ],
         )
+
+    def test_graph_uid_is_not_reused(self):
+        x = torch.fx.Graph().placeholder("x")
+        y = torch.fx.Graph().placeholder("y")
+        # Give both graphs the same id(), as when one is allocated at the address
+        # of another that was freed.
+        with patch.object(torch.fx.traceback, "id", lambda graph: 0, create=True):
+            source_x, source_y = NodeSource(x), NodeSource(y)
+        self.assertEqual(source_x.graph_id, source_y.graph_id)
+        self.assertNotEqual(source_x.graph_uid, source_y.graph_uid)
+        same_graph = NodeSource(x.graph.placeholder("z"))
+        self.assertEqual(source_x.graph_uid, same_graph.graph_uid)
+
+        # Records serialized before graph_uid existed match no graph.
+        old_format = source_x.to_dict().copy()
+        del old_format["graph_uid"]
+        self.assertEqual(NodeSource._from_dict(old_format).graph_uid, -1)
 
     def test_node_source(self):
         node_source = NodeSource(
@@ -71,6 +91,7 @@ class TestFXNodeSource(TestCase):
             "pass_name": "test_pass",
             "action": CREATE_STR,
             "graph_id": -1,
+            "graph_uid": -1,
             "from_node": [],
         }
         self.assertEqual(
@@ -109,6 +130,7 @@ class TestFXNodeSource(TestCase):
                 "pass_name": "test_pass",
                 "action": CREATE_STR,
                 "graph_id": graph_id,
+                "graph_uid": torch.fx.traceback._graph_uid(node.graph),
                 "from_node": [dummy_source_dict],
             },
         )

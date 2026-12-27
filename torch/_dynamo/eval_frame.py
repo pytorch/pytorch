@@ -498,14 +498,25 @@ def _create_delayed_compile_callback(
 ) -> Callable[..., Any]:
     def callback_fn(*args: Any, **kwargs: Any) -> convert_frame.ConvertFrameReturn:
         frame = args[0]
+        # Check if Dynamo is disabled or if the frame is in Dynamo's skipfiles list.
+        # This prevents Dynamo from inspecting locals, converting to meta, and
+        # triggering proxy tracing on skipfile frames (such as make_fx internals).
+        if config.disable or trace_rules.check(frame.f_code, frame=frame):
+            return callback(*args, **kwargs)  # type: ignore[operator]
+
         example_inputs = _get_or_add_example_inputs(frame)
 
         if len(example_inputs) == 1:
             if stance == "eager_then_compile":
+                # Keep nested frames off callback_fn on the eager pass so
+                # internal frames (e.g. FlexAttention HOP helpers) are not
+                # compiled standalone. apply_to_code=False avoids persisting
+                # RUN_ONLY onto this code object for the compiled call #2+.
                 return ConvertFrameReturn(
                     frame_exec_strategy=FrameExecStrategy(
-                        FrameAction.DEFAULT, FrameAction.DEFAULT
-                    )
+                        FrameAction.DEFAULT, FrameAction.RUN_ONLY
+                    ),
+                    apply_to_code=False,
                 )
             elif stance == "aot_eager_then_compile":
                 aot_eager_fn = get_compiler_fn("aot_eager")
