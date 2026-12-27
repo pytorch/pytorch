@@ -5205,6 +5205,34 @@ def meta_fill(self, val):
     return torch.empty_like(self)
 
 
+@register_meta(aten.relu)
+@out_wrapper()
+def meta_relu(self):
+    return elementwise_meta(
+        self, type_promotion=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
+
+
+@register_meta(aten.threshold)
+@out_wrapper()
+def meta_threshold(self, threshold, value):
+    return elementwise_meta(
+        self, type_promotion=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
+
+
+@register_meta(aten.gelu)
+@out_wrapper()
+def meta_gelu(self: Tensor, *, approximate: str = "none") -> Tensor:
+    torch._check(
+        approximate in ("none", "tanh"),
+        lambda: "approximate argument must be either none or tanh.",
+    )
+    return elementwise_meta(
+        self, type_promotion=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
+
+
 @register_meta(aten.relu_.default)
 def meta_relu_(self):
     return self
@@ -9114,17 +9142,17 @@ def meta_local_scalar_dense(self: Tensor):
 @register_meta(aten.silu)
 @out_wrapper(exact_dtype=True)
 def silu(self: Tensor) -> Tensor:
-    return torch.empty_like(self)
+    return elementwise_meta(
+        self, type_promotion=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
 
 
 @register_meta(aten.sigmoid)
 @out_wrapper()
 def sigmoid(self: Tensor) -> Tensor:
-    _, result_dtype = elementwise_dtypes(
-        self,
-        type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
+    return elementwise_meta(
+        self, type_promotion=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT
     )
-    return torch.empty_like(self, dtype=result_dtype)
 
 
 def _create_grouped_mm_output_tensor(mat1, mat2, offs, out_dtype):
