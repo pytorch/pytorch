@@ -1215,6 +1215,14 @@ TRACE FX call mul from test_logging.py:N in fn (LoggingTests.test_trace_call_pre
                     ~~^~~""",
         )
 
+    def test_trace_call_off_does_not_parse_source_files(self):
+        def fn(x):
+            return x.sin()
+
+        torch._dynamo.funcname_cache.clearcache()
+        torch.compile(fn, backend="eager")(torch.randn(3))
+        self.assertEqual(torch._dynamo.funcname_cache.cache, {})
+
     @skipIfNotPy311
     @make_logging_test(trace_call=True)
     def test_trace_call_inline_call(self, records):
