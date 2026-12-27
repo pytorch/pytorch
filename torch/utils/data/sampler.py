@@ -4,6 +4,7 @@ from collections.abc import Iterable, Iterator, Sequence, Sized
 from typing import Generic, TypeVar
 
 import torch
+from torch.testing._internal.common_dtype import highest_precision_float
 
 
 # Note: For benchmarking changes to samplers, see:
@@ -261,7 +262,8 @@ class WeightedRandomSampler(Sampler[int]):
                 f"replacement should be a boolean value, but got replacement={replacement}"
             )
 
-        weights_tensor = torch.as_tensor(weights, dtype=torch.double)
+        device = weights.device if isinstance(weights, torch.Tensor) else None
+        weights_tensor = torch.as_tensor(weights, dtype=highest_precision_float(device))
         if len(weights_tensor.shape) != 1:
             raise ValueError(
                 "weights should be a 1d sequence but given "

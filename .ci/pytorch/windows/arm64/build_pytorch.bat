@@ -6,7 +6,7 @@ set CMAKE_C_COMPILER_LAUNCHER=sccache
 set CMAKE_CXX_COMPILER_LAUNCHER=sccache
 set libuv_ROOT=%DEPENDENCIES_DIR%\libuv\install
 set INSTALL_TEST=0
-set MSSdk=1
+set USE_MKLDNN=0
 if defined PYTORCH_BUILD_VERSION (
   set PYTORCH_BUILD_VERSION=%PYTORCH_BUILD_VERSION%
   set PYTORCH_BUILD_NUMBER=1
@@ -21,7 +21,7 @@ if %ENABLE_APL% == 1 (
 )
 
 :: activate visual studio
-call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" arm64
+for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -find VC\Auxiliary\Build\vcvarsall.bat`) do call "%%i" arm64
 where cl.exe
 
 :: change to source directory
@@ -31,14 +31,21 @@ cd %PYTORCH_ROOT%
 copy %libuv_ROOT%\bin\uv.dll torch\lib\uv.dll
 
 :: create virtual environment
-python -m venv .venv
-echo * > .venv\.gitignore
-call .\.venv\Scripts\activate
+if not defined DESIRED_PYTHON_EXE set DESIRED_PYTHON_EXE=python
+:: build_all.sh sets a VENV_DIR per Python: CMake's FindPython re-probes its
+:: cached results only when the interpreter's path changes.
+if not defined VENV_DIR set VENV_DIR=.venv
+"%DESIRED_PYTHON_EXE%" -m venv "%VENV_DIR%"
+if errorlevel 1 exit /b 1
+echo * > "%VENV_DIR%\.gitignore"
+call "%VENV_DIR%\Scripts\activate"
 where python
 
 :: python install dependencies
 python -m pip install --upgrade pip
-pip install -r requirements.txt
+if errorlevel 1 exit /b 1
+python -m pip install --only-binary=numpy -c "%PYTORCH_ROOT%\.ci\pytorch\windows\arm64\requirements-build-constraints.txt" -r requirements.txt
+if errorlevel 1 exit /b 1
 :: DISTUTILS_USE_SDK should be set after psutil dependency
 set DISTUTILS_USE_SDK=1
 
@@ -49,6 +56,7 @@ sccache --show-stats
 
 :: Call PyTorch build script
 python -m build --wheel --no-isolation --outdir "%PYTORCH_FINAL_PACKAGE_DIR%"
+if errorlevel 1 exit /b 1
 
 :: show sccache stats
 sccache --show-stats
