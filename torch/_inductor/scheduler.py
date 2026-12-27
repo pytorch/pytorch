@@ -13260,9 +13260,6 @@ class Scheduler:
         - free symbols in partition input/node shapes, strides, and offsets. This is needed
           for recording cudagraphs for tensors with dynamic shapes.
         """
-        # All of these symbols are from the ShapeEnv, which has none for static shapes.
-        if not V.graph.sizevars.shape_env.var_to_range:
-            return OrderedSet()
 
         def get_input_node_symbols(
             node: ir.IRNode | sympy.Expr | ir.TorchBindObject,
