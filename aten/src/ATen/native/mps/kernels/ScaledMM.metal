@@ -948,9 +948,18 @@ REGISTER_SCALED_MM_BLOCKWISE_MPP_WITH_OUT_T(bfloat);
 // TensorWise and RowWise fp8 as a format of the row loader. There are no block
 // scales: the store applies the tensor or row scales. e4m3 values are exact in
 // half.
-struct fp8_format : mxfp8_format {
+struct fp8_format {
   using stage_t = half;
   static constexpr constant bool block_scales = false;
+  static constexpr constant uint block = mxfp8_format::block;
+  static constexpr constant uint values_per_byte = 1;
+  static constexpr constant uint chunk_bytes = mxfp8_format::chunk_bytes;
+  static float element(device const uchar* data, uint k) {
+    return mxfp8_format::element(data, k);
+  }
+  static void decode_chunk(thread const uint4* raw, thread float* v) {
+    mxfp8_format::decode_chunk(raw, v);
+  }
   static float scale(uchar) {
     return 1.0f;
   }
