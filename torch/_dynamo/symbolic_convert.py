@@ -37,7 +37,6 @@ import itertools
 import linecache
 import logging
 import operator
-import re
 import sys
 import threading
 import traceback
@@ -5204,8 +5203,7 @@ class InstructionTranslatorBase(
 
     def is_co_filename_from_nn_modules(self) -> bool:
         filename = getattr(self.f_code, "co_filename", "<unknown>")
-        nn_modules_pattern = re.compile(r".*torch/nn/modules.*")
-        return nn_modules_pattern.match(normalize_path_separator(filename)) is not None
+        return "torch/nn/modules" in normalize_path_separator(filename)
 
     def store_global_weakref_by_id(self, prefix: str, value: object) -> str:
         global_name = self.output.install_global_by_id(prefix, weakref.ref(value))

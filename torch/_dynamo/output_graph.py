@@ -4808,10 +4808,11 @@ class SubgraphTracer(fx.Tracer):
                     frame_summaries.append(tx.frame_summary())
                 tx = getattr(tx, "parent", None)
 
+            skipped_files = uninteresting_files()
             filtered_frame_summaries = [
                 frame
                 for frame in frame_summaries
-                if frame.filename not in uninteresting_files()
+                if frame.filename not in skipped_files
             ]
 
             # Reverse the frame_summaries, such that the innermost frame is at the last
