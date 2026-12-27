@@ -65,7 +65,10 @@ from fx.test_fx_split import (  # noqa: F401
     TestSplitByTags,
     TestSplitOutputType,
 )
-from fx.test_fx_traceback import TestFXNodeSource  # noqa: F401
+from fx.test_fx_traceback import (  # noqa: F401
+    TestFXNodeSource,
+    TestFXTracebackThreadLocalState,
+)
 
 from fx.test_gradual_type import (  # noqa: F401  # noqa: F401
     AnnotationsTest,

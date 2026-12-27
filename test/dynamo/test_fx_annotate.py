@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 
 import collections
+import threading
 import warnings
 
 import torch
@@ -484,15 +485,42 @@ class AnnotateTests(torch._dynamo.test_case.TestCase):
             opt_fn(x)
 
         # Exiting preserve_node_meta rebinds current_meta to a new dict.
-        old_meta = fx_traceback.current_meta
+        old_meta = fx_traceback.get_current_meta()
         with fx_traceback.preserve_node_meta():
             pass
-        self.assertIsNot(fx_traceback.current_meta, old_meta)
+        self.assertIsNot(fx_traceback.get_current_meta(), old_meta)
 
         with fx_traceback.annotate({"tag": "b"}):
             opt_fn(x)  # recompiles
         with fx_traceback.annotate({"tag": "a"}):
             opt_fn(x)  # reuses the first graph, so the guard read the new dict
+        self.assertEqual(cnt.frame_count, 2)
+
+    def test_frame_guards_on_calling_threads_annotation(self):
+        def fn(x):
+            return torch.sin(x)
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt)
+        x = torch.randn(10)
+
+        def call_in_thread(annotation):
+            def target():
+                with fx_traceback.annotate(annotation):
+                    opt_fn(x)
+
+            thread = threading.Thread(target=target)
+            thread.start()
+            thread.join()
+
+        with fx_traceback.annotate({"tag": "a"}):
+            opt_fn(x)
+            # Another thread has its own annotation, so it recompiles ...
+            call_in_thread({})
+            self.assertEqual(cnt.frame_count, 2)
+            # ... unless its annotation matches a cached graph.
+            call_in_thread({"tag": "a"})
+            opt_fn(x)
         self.assertEqual(cnt.frame_count, 2)
 
     def test_frame_guards_on_tensor_valued_annotation(self):

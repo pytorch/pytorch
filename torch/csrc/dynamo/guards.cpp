@@ -1,5 +1,6 @@
 #include <ATen/PythonTorchFunctionTLS.h>
 #include <ATen/SavedTensorHooks.h>
+#include <ATen/ThreadLocalPythonObjects.h>
 #include <ATen/autocast_mode.h>
 #include <ATen/core/functional.h>
 #include <c10/core/SafePyObject.h>
@@ -17,6 +18,7 @@
 #include <torch/csrc/Device.h>
 #include <torch/csrc/DynamicTypes.h>
 #include <torch/csrc/autograd/grad_mode.h>
+#include <torch/csrc/autograd/graph_task.h>
 #include <torch/csrc/autograd/utils/wrap_outputs.h>
 #include <torch/csrc/dynamo/guards.h>
 #include <torch/csrc/inductor/inductor_ops.h>
@@ -3026,16 +3028,18 @@ class FX_ANNOTATION : public LeafGuard {
             root_guard_manager,
             std::move(verbose_code_parts),
             std::move(user_stack)),
-        // traceback.py rebinds current_meta, so keep its module dict instead.
-        _traceback_dict(
-            py::module::import("torch.fx.traceback").attr("__dict__")),
+        _traceback_tls(
+            py::module::import("torch.fx.traceback").attr("_traceback_tls")),
         _expected(std::move(expected)) {}
 
   template <typename T>
   bool check_nopybind_template(T* value) { // borrowed ref
-    static PyObject* current_meta_str = THPUtils_internString("current_meta");
-    py::object meta = get_item(_traceback_dict.ptr(), current_meta_str);
-    if (!meta || !PyDict_Check(meta.ptr())) {
+    py::object meta = current_meta();
+    if (!meta) {
+      // This thread has no traceback state yet, so nothing is annotated.
+      return _expected.is_none();
+    }
+    if (!PyDict_Check(meta.ptr())) {
       return false;
     }
 
@@ -3071,7 +3075,39 @@ class FX_ANNOTATION : public LeafGuard {
     return py::reinterpret_steal<py::object>(item);
   }
 
-  py::object _traceback_dict;
+  static py::object get_attr(PyObject* obj, PyObject* name) {
+    PyObject* attr = nullptr;
+    if (PyObject_GetOptionalAttr(obj, name, &attr) < 0) {
+      PyErr_Clear();
+    }
+    return py::reinterpret_steal<py::object>(attr);
+  }
+
+  // Mirrors torch.fx.traceback._get_current_state().current_meta: the state of
+  // the calling thread, or the one its preservation context published to the
+  // autograd engine while a GraphTask runs. An empty object means no state.
+  py::object current_meta() const {
+    static PyObject* state_str = THPUtils_internString("state");
+    static PyObject* current_meta_str = THPUtils_internString("current_meta");
+    // _AUTOGRAD_ENGINE_STATE_KEY in torch/fx/traceback.py
+    static const std::string engine_state_key =
+        "fx_traceback_autograd_engine_state";
+    py::object state;
+    if (torch::autograd::get_current_graph_task_id() != -1 &&
+        at::impl::ThreadLocalPythonObjects::contains(engine_state_key)) {
+      state = py::reinterpret_borrow<py::object>(
+          at::impl::ThreadLocalPythonObjects::get(engine_state_key)
+              ->ptr(getPyInterpreter()));
+    } else {
+      state = get_attr(_traceback_tls.ptr(), state_str);
+    }
+    if (!state) {
+      return state;
+    }
+    return get_attr(state.ptr(), current_meta_str);
+  }
+
+  py::object _traceback_tls;
   py::object _expected;
 };
 
