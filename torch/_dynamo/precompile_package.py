@@ -65,7 +65,7 @@ from .package import CompilePackage
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Sequence
     from typing import Any
 
     from torch.compiler._precompile_types import PrecompileSummary
@@ -502,6 +502,7 @@ class PrecompileSession(Generic[_P, _R]):
         fn: Callable[_P, _R],
         *,
         backend: str | Callable[..., Any] = "inductor",
+        options: dict[str, Any] | None = None,
         guard_filter_fn: Callable[[Sequence[GuardFilterEntry]], Sequence[bool]]
         | None = None,
         recompile_limit: int = 256,
@@ -510,7 +511,10 @@ class PrecompileSession(Generic[_P, _R]):
         self._fn = fn
         self._backend = backend
         # The options of a capture given mode= or options=.
-        self._options: dict[str, Any] | None = None
+        self._options = options
+        if options:
+            # The backend takes them as it does under torch.compile.
+            self._backend = torch._TorchCompileWrapper(backend, None, options, dynamic)
         if isinstance(backend, str):
             self._backend_name = backend
         elif isinstance(backend, torch._TorchCompileInductorWrapper):
@@ -531,7 +535,7 @@ class PrecompileSession(Generic[_P, _R]):
         self._cudagraph_options: dict[str, bool] = {}
         self.tunes_at_replay = False
         if self._backend_name == "inductor":
-            options: Mapping[str, object] = self._options or {}
+            options = self._options or {}
             # Decided once, from incremental_autotune as the compiles see it. An
             # ambient value is held too, so every kernel gets the plugin (or
             # not) that the decision assumed.
@@ -666,9 +670,11 @@ class PrecompileSession(Generic[_P, _R]):
     ) -> tuple[_DynamoCacheEntry, frozenset[tuple[str, str, int]]]:
         """The entry to render, and the frames it serves eagerly.
 
-        A frame Dynamo compiled on its own can hold no graph at all, e.g. a
-        ``WeakKeyDictionary`` lookup called from a non-recursively disabled
-        frame. Its variants fold what they read into constants behind guards,
+        A frame Dynamo compiled on its own can hold no graph at all. Dynamo
+        skips most frames that trace no ops, under a capture as under
+        torch.compile, and those are eager fallbacks with no variant; it still
+        compiles one whose locals hold an nn.Module class, for example. Such a
+        frame's variants fold what they read into constants behind guards,
         so one that lost a guard to the filter, or whose guards could not be
         serialized at all (a bypass), could serve a stale answer or none.
         Running its original bytecode instead is always correct and gives up
@@ -766,7 +772,7 @@ class PrecompileSession(Generic[_P, _R]):
             custom_ops=sections.ops,
             custom_op_keys=sections.keys,
             cudagraph_config=self._cudagraph_config(backends),
-            inductor_options=options,
+            options=options,
         )
 
     def _cudagraph_config(
@@ -850,6 +856,7 @@ def precompile_capture(
     fn: Callable[_P, _R],
     *,
     backend: str | Callable[..., Any] = "inductor",
+    options: dict[str, Any] | None = None,
     guard_filter_fn: Callable[[Sequence[GuardFilterEntry]], Sequence[bool]]
     | None = None,
     recompile_limit: int = 256,
@@ -888,6 +895,7 @@ def precompile_capture(
     return PrecompileSession(
         fn,
         backend=backend,
+        options=options,
         guard_filter_fn=guard_filter_fn,
         recompile_limit=recompile_limit,
         dynamic=dynamic,
