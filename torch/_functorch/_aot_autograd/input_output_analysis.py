@@ -276,6 +276,12 @@ def create_synthetic_base_metadata(
         mutation_inductor_storage_resize = all(
             m.input_info[x].mutation_inductor_storage_resize for x in outer_indices
         )
+        # Views of a leaf that requires grad share that leaf as their _base,
+        # so a synthetic base built from them is the leaf itself.
+        is_leaf = any_leaf or (
+            len(outer_indices) > 1
+            and any(m.input_info[x].is_view_of_leaf for x in outer_indices)
+        )
 
         inpt_info = InputAliasInfo(
             # If len(outer_indices) > 1, then this input is a synthetic base.
@@ -299,9 +305,13 @@ def create_synthetic_base_metadata(
             ),
             mutations_under_no_grad_or_inference_mode=mutations_under_no_grad_or_inference_mode,
             mutation_inductor_storage_resize=mutation_inductor_storage_resize,
-            is_leaf=any_leaf,
+            is_leaf=is_leaf,
             requires_grad=requires_grad,
             keep_input_mutations=m.keep_input_mutations,
+            is_view_of_leaf=(
+                len(outer_indices) == 1
+                and m.input_info[outer_indices[0]].is_view_of_leaf
+            ),
         )
         input_infos.append(inpt_info)
 

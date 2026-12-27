@@ -796,7 +796,9 @@ class _RuntimeForwardEpilogue:
                 else:
                     if not meta.mutates_data:
                         raise AssertionError("expected meta.mutates_data to be True")
-                if meta.is_leaf and original_inpt.requires_grad:
+                if (
+                    meta.is_leaf or meta.is_view_of_leaf
+                ) and original_inpt.requires_grad:
                     # We can hit this situation in this case:
                     #   def f(x):
                     #       x.detach().mul_(2)
@@ -809,6 +811,8 @@ class _RuntimeForwardEpilogue:
                     # if all of the mutations to the leaf input were non-autograd-tracking mutations
                     # (aka mutations under no_grad(), or on detached views).
                     # In that case, we fully want to hide the mutation from autograd, so detaching is ok.
+                    # The same holds when the input was traced as a view of such a leaf
+                    # (e.g. x[1:4]), which autograd also refuses to mutate in place.
                     original_inpt.detach().copy_(updated_inpt)
                 else:
                     # Check if we have stream index information for this mutated input
@@ -822,19 +826,7 @@ class _RuntimeForwardEpilogue:
                             "Mutations on inputs with user-specified streams are not yet supported. "
                             "See: https://github.com/pytorch/pytorch/issues/172522"
                         )
-                    if original_inpt.requires_grad and (
-                        original_inpt.is_leaf
-                        or (original_inpt._is_view() and original_inpt._base.is_leaf)
-                    ):
-                        # Same as the leaf case above, for inputs that only turn out
-                        # to be (views of) leaves that require grad at runtime: a view
-                        # of such a leaf (e.g. x[1:4]), or a synthetic base that is the
-                        # leaf itself. Autograd refuses an in-place copy_() on these,
-                        # so for Dynamo-traced inputs (where autograd would have seen
-                        # any tracked mutation) the mutation was hidden from autograd.
-                        original_inpt.detach().copy_(updated_inpt)
-                    else:
-                        original_inpt.copy_(updated_inpt)
+                    original_inpt.copy_(updated_inpt)
 
     def _replay_output_aliases(
         self, orig_inputs: dict[int, Tensor], fw_outs: list[Any]
@@ -1158,7 +1150,8 @@ def _create_runtime_wrapper(
                             raise AssertionError(
                                 f"expected mutates_data for input {inpt_idx}"
                             )
-                    if meta.is_leaf:
+                    if meta.is_leaf or meta.is_view_of_leaf:
+                        # See _RuntimeForwardEpilogue._apply_input_mutations.
                         buf.writeline(
                             f"if {oi}.requires_grad: {oi}.detach().copy_({ui})"
                         )
@@ -1178,13 +1171,7 @@ def _create_runtime_wrapper(
                             )
                             buf.writeline(f"raise RuntimeError({msg_name})")
                         else:
-                            # See _RuntimeForwardEpilogue._apply_input_mutations.
-                            buf.writeline(
-                                f"if {oi}.requires_grad and ({oi}.is_leaf or "
-                                f"({oi}._is_view() and {oi}._base.is_leaf)): "
-                                f"{oi}.detach().copy_({ui})"
-                            )
-                            buf.writeline(f"else: {oi}.copy_({ui})")
+                            buf.writeline(f"{oi}.copy_({ui})")
             if not wrote_body:
                 buf.writeline("pass")
 
