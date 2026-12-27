@@ -5,7 +5,6 @@ import ctypes
 import importlib
 import inspect
 import sys
-import threading
 import types
 import weakref
 from collections.abc import Callable, Iterator, MutableMapping
@@ -22,7 +21,11 @@ from torch._C import (
     DispatchKey,
     DispatchKeySet,
 )
-from torch._functorch.pyfunctorch import dispatch_functorch, TransformType
+from torch._functorch.pyfunctorch import (
+    _get_backend_state,
+    dispatch_functorch,
+    TransformType,
+)
 from torch.utils._python_dispatch import TorchDispatchMode
 
 
@@ -577,6 +580,10 @@ class HigherOrderOperator(OperatorBase, abc.ABC):
                 with _pop_mode_temporarily(functionality_key) as mode:
                     return handler(mode, *args, **kwargs)
 
+            backend = _get_backend_state()
+            if backend is not None:
+                return backend.run(self, *args, **kwargs)
+
         final_key = resolve_key(self, dispatch_key)
 
         # This can current fail due to backend fallbacks.  You just have to
@@ -672,6 +679,10 @@ def key_extractor(tensors, key_mask):
     return key_set
 
 
+# Backend functorch dispatch uses PreDispatch only when this stack is empty.
+# Popping the last mode must keep the key enabled while a backend is active.
+# See Note [Suspended functorch layers in Dynamo backends].
+#
 # Mode stack for PreDispatchKey
 # it should always have three keys with
 # priority given to FunctionalTensorMode and
@@ -713,11 +724,6 @@ class _ModeStackStateForPreDispatch:
 _mode_stack_state_for_pre_dispatch = _ModeStackStateForPreDispatch()
 
 
-# A suspended backend must remain active when a nested pre-dispatch mode
-# exits. Unlike the mode stack, this state belongs to the compiling thread.
-_backend_functorch = threading.local()
-
-
 def unset_mode_pre_dispatch(mode_key, schema_check=False):
     current_mode_stack_pre_dispatch = mode_stack_state_for_pre_dispatch()
     valid_keys = (
@@ -755,7 +761,7 @@ def unset_mode_pre_dispatch(mode_key, schema_check=False):
     # active mode left on the PreDispatch key. If there is nothing
     # active, we need to remove PreDispatch key from local dispatch include
     # set.
-    if new_pre_dispatch_len == 0 and getattr(_backend_functorch, "state", None) is None:
+    if new_pre_dispatch_len == 0 and _get_backend_state() is None:
         torch._C._dispatch_tls_set_dispatch_key_included(DispatchKey.PreDispatch, False)
 
     return current_mode
@@ -1138,7 +1144,7 @@ class OpOverload(OperatorBase, Generic[_P, _T]):
             curr_stack_len = _len_torch_dispatch_stack_pre_dispatch()
             if (
                 not curr_stack_len
-                and (backend := getattr(_backend_functorch, "state", None)) is not None
+                and (backend := _get_backend_state()) is not None
                 and not torch._C._dispatch_tls_is_dispatch_key_excluded(
                     DispatchKey.FuncTorchDynamicLayerFrontMode
                 )

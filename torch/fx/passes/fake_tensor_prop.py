@@ -1,6 +1,8 @@
 from typing import Any
 
 import torch.fx
+from torch._C._functorch import is_functorch_wrapped_tensor
+from torch._functorch.pyfunctorch import _get_backend_state
 from torch._subclasses.fake_tensor import (
     CppFakeTensorMode,
     FakeTensorMode,
@@ -9,7 +11,6 @@ from torch._subclasses.fake_tensor import (
     maybe_get_fake_mode,
     maybe_set_fake_device,
 )
-from torch._subclasses.meta_utils import _backend_functorch_layers
 from torch.fx import Node
 from torch.fx._compatibility import compatibility
 from torch.fx.experimental.proxy_tensor import py_sym_types, snapshot_fake
@@ -94,7 +95,8 @@ class FakeTensorProp(torch.fx.Interpreter):
             # fake. Re-converting it loses grad history and view metadata.
             if is_fake_tensor(obj) or (
                 isinstance(obj, torch.Tensor)
-                and _backend_functorch_layers(obj) is not None
+                and is_functorch_wrapped_tensor(obj)
+                and _get_backend_state() is not None
                 and maybe_get_fake_mode(obj) is self._mode
             ):
                 return snapshot_fake(obj)

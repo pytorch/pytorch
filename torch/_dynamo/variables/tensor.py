@@ -623,9 +623,14 @@ class TensorVariable(VariableTracker):
                 for s in value.size()
             )
             props["stride"] = tuple(value.stride())
-            if torch._C._functorch.is_batchedtensor(value):
-                # Batched tensors does not support contiguity patterns, so
-                # we refrain from computing the `is_contiguous` property
+            if torch._C._functorch.is_batchedtensor(value) or (
+                torch._C._functorch.is_functionaltensor(value)
+                and torch._C._functorch.is_batchedtensor(
+                    torch._C._functorch.get_unwrapped(value)
+                )
+            ):
+                # Batched tensors don't support memory format queries, even
+                # through the functional wrapper in vmap(functionalize(fn)).
                 props["is_contiguous"] = None
             else:
                 props["is_contiguous"] = tuple(

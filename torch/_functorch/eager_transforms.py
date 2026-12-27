@@ -33,6 +33,7 @@ from torch._functorch.predispatch import (
     _jvp_increment_nesting,
     _unwrap_for_grad,
 )
+from torch._functorch.pyfunctorch import _restore_backend_layers
 from torch._functorch.utils import argnums_t, exposed_in
 from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.fx.experimental import const_fold
@@ -48,11 +49,7 @@ from torch.utils._pytree import (
 )
 
 from .apis import _wraps_without_dynamo_attrs, vmap
-from .vmap import (
-    _restore_backend_layers,
-    doesnt_support_saved_tensors_hooks,
-    get_chunk_sizes,
-)
+from .vmap import doesnt_support_saved_tensors_hooks, get_chunk_sizes
 
 
 if TYPE_CHECKING:

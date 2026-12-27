@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any, TYPE_CHECKING
 
@@ -13,6 +15,12 @@ from torch._C._functorch import (
     CInterpreter,
     CJvpInterpreterPtr,
     CVmapInterpreterPtr,
+    get_dynamic_layer_stack_depth,
+    get_unwrapped,
+    is_functorch_wrapped_tensor,
+    is_gradtrackingtensor,
+    maybe_get_level,
+    peek_interpreter_stack,
     pop_dynamic_layer_stack,
     push_dynamic_layer_stack,
     RandomnessType,
@@ -22,7 +30,9 @@ from torch.autograd.forward_ad import _set_fwd_grad_enabled
 
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
+
+    from torch._C._functorch import DynamicLayer
 
 
 """
@@ -101,8 +111,8 @@ def temporarily_pop_interpreter_stack() -> Generator[None, None, None]:
 
 
 @contextlib.contextmanager
-def temporarily_clear_interpreter_stack() -> Generator[list[Any], None, None]:
-    stack: list[Any] = []
+def temporarily_clear_interpreter_stack() -> Generator[list[DynamicLayer], None, None]:
+    stack: list[DynamicLayer] = []
     try:
         while torch._C._functorch.peek_interpreter_stack() is not None:
             stack.append(pop_dynamic_layer_stack())
@@ -114,9 +124,9 @@ def temporarily_clear_interpreter_stack() -> Generator[list[Any], None, None]:
 
 @contextlib.contextmanager
 def temporarily_restore_interpreter_stack(
-    stack: list[Any] | None,
+    stack: list[DynamicLayer] | None,
 ) -> Generator[None, None, None]:
-    pushed: list[Any] = []
+    pushed: list[DynamicLayer] = []
     if stack is None:
         return
     try:
@@ -129,6 +139,206 @@ def temporarily_restore_interpreter_stack(
             # TODO: would be nice to assert that the layers are the same, but
             # Python object identity is not preserved
             pop_dynamic_layer_stack()
+
+
+# Note [Suspended functorch layers in Dynamo backends]
+# During a synchronous backend call, factories and other operations on plain
+# tensors run without the caller's transforms. Wrapped tensors still refer to
+# their original levels. The outermost call uses PreDispatch to restore the
+# owning stack before autograd and functionalization see those tensors.
+#
+# Stacks are saved innermost first. New transforms reserve the suspended
+# levels, so nested backends share their parent's outer prefix. We can lower
+# a local transform one level at a time and select the prefix again using
+# the unwrapped arguments. Only operations that need a caller layer restore it.
+_BACKEND_STATE_KEY = "functorch_backend_state"
+_PRE_DISPATCH = torch._C.DispatchKeySet(torch._C.DispatchKey.PreDispatch)
+
+
+def _get_backend_state() -> _BackendFunctorchState | None:
+    # Like the dispatch keys, this state follows work onto autograd threads.
+    if torch._C._is_key_in_tls(_BACKEND_STATE_KEY):
+        return torch._C._get_obj_in_tls(_BACKEND_STATE_KEY)
+    return None
+
+
+def _restore_backend_layers() -> contextlib.AbstractContextManager[None]:
+    # A backend can run eager transforms while is_compiling() is true.
+    # Only skip the TLS lookup while Dynamo is tracing the transform.
+    if torch.compiler.is_dynamo_compiling():
+        return contextlib.nullcontext()
+    state = _get_backend_state()
+    if state is None or peek_interpreter_stack() is not None:
+        return contextlib.nullcontext()
+    # Reserve the caller's levels before allocating a backend-local layer.
+    return temporarily_restore_interpreter_stack(state.layers)
+
+
+def _backend_functorch_layers(t: torch.Tensor) -> list[DynamicLayer] | None:
+    state = _get_backend_state()
+    if state is not None and is_functorch_wrapped_tensor(t):
+        owner = state.owner(maybe_get_level(t))
+        if owner is not None:
+            return owner.layers
+    return None
+
+
+@dataclass
+class _BackendFunctorchState:
+    layers: list[DynamicLayer]
+    parent: _BackendFunctorchState | None
+    graph_nesting: int = 0
+    graph_layers: contextlib.ExitStack = field(default_factory=contextlib.ExitStack)
+
+    def enter_graph_transform(self) -> None:
+        # FX graphs use literal levels. Reserve the caller's prefix before
+        # the first increment, just as for eager transforms.
+        if self.graph_nesting == 0 and peek_interpreter_stack() is None:
+            self.graph_layers.enter_context(
+                temporarily_restore_interpreter_stack(self.layers)
+            )
+            # An exception in the graph may skip its matching decrement.
+            self.graph_layers.callback(
+                torch._C._functorch.pop_dynamic_layer_stack_and_undo_to_depth,
+                len(self.layers),
+            )
+        self.graph_nesting += 1
+
+    def exit_graph_transform(self) -> None:
+        # A HOP rule can lower the interpreter and reuse its level in a
+        # nested vmap. Only the matching outer exit releases the prefix.
+        self.graph_nesting -= 1
+        if self.graph_nesting == 0:
+            self.graph_layers.close()
+
+    def owner(self, level: int) -> _BackendFunctorchState | None:
+        # Nested backends suspend stacks with a shared prefix. Pick the
+        # outermost one that contains the tensor's level.
+        if not 0 < level <= len(self.layers):
+            return None
+        state = self
+        while state.parent is not None and level <= len(state.parent.layers):
+            state = state.parent
+        return state
+
+    def dispatch(
+        self, op: torch._ops.OpOverload
+    ) -> torch._C.DispatchKey | Callable[..., Any]:
+        # Backward may use a wrapped scalar saved by a local transform. Sending
+        # it through Python tries to read the wrapper's nonexistent data pointer.
+        if (
+            torch._C._current_graph_task_id() != -1
+            and get_dynamic_layer_stack_depth() > len(self.layers)
+        ):
+            return torch._C.DispatchKey.FuncTorchDynamicLayerFrontMode
+        return functools.partial(self.run, op)
+
+    def run(
+        self,
+        func: torch._ops.OpOverload | torch._ops.HigherOrderOperator,
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        depth = get_dynamic_layer_stack_depth()
+        stack = None
+        local = False
+        functional_level = None
+        # Most operators have only positional tensor arguments.
+        tensors = (
+            args
+            if not kwargs and all(isinstance(a, torch.Tensor) for a in args)
+            else torch._ops._get_tensors(args, kwargs)
+        )
+        for arg in tensors:
+            # Saved tensors can outlive the grad layers that wrapped them.
+            # Look through expired wrappers only to select the caller's stack.
+            while is_gradtrackingtensor(arg) and maybe_get_level(arg) < 0:
+                arg = get_unwrapped(arg)
+            if not is_functorch_wrapped_tensor(arg):
+                continue
+            level = maybe_get_level(arg)
+            owner = self.owner(level)
+            if owner is None:
+                local = True
+                continue
+            # Two suspended functionalization layers cannot share a base tensor.
+            if self.parent is not None and torch._is_functional_tensor(arg):
+                if functional_level is not None and level != functional_level:
+                    raise RuntimeError(
+                        f"{func} cannot combine functional tensors from levels "
+                        f"{functional_level} and {level} in different suspended "
+                        "functorch stacks. Check whether a nested compile mixes "
+                        "inputs from two functionalize calls."
+                    )
+                functional_level = level
+            if stack is None or len(owner.layers) > len(stack.layers):
+                # The deepest stack also contains all the outer levels.
+                stack = owner
+
+        if depth > len(self.layers):
+            if isinstance(func, torch._ops.HigherOrderOperator):
+                return dispatch_functorch(func, args, kwargs)
+            # The local transform handles dual creation and vmap randomness
+            # even when the only wrapped argument belongs to the caller.
+            if (
+                local
+                or stack is None
+                or func is torch.ops.aten._make_dual.default
+                or torch.Tag.nondeterministic_seeded in func.tags
+            ):
+                return func._op_dk(
+                    torch._C.DispatchKey.FuncTorchDynamicLayerFrontMode, *args, **kwargs
+                )
+
+        # Redispatch into the enclosing backend for a nested transform.
+        # At the outermost level, let the native dispatcher handle the op.
+        target: list[DynamicLayer] = stack.layers if stack is not None else []
+        parent = stack.parent if stack is not None else None
+        with (
+            parent.activate()
+            if parent is not None
+            else torch._C._ExcludeDispatchKeyGuard(_PRE_DISPATCH)
+        ):
+            if parent is None and (depth == len(target) or local):
+                return func(*args, **kwargs)
+            with (
+                temporarily_clear_interpreter_stack(),
+                temporarily_restore_interpreter_stack(target),
+            ):
+                return func(*args, **kwargs)
+
+    @contextlib.contextmanager
+    def activate(self) -> Generator[_BackendFunctorchState, None, None]:
+        prior = _get_backend_state()
+        torch._C._stash_obj_in_tls(_BACKEND_STATE_KEY, self)
+        try:
+            yield self
+        finally:
+            if prior is None:
+                torch._C._remove_obj_from_tls(_BACKEND_STATE_KEY)
+            else:
+                torch._C._stash_obj_in_tls(_BACKEND_STATE_KEY, prior)
+
+
+@contextlib.contextmanager
+def suspend_functorch_for_backend() -> Generator[None, None, None]:
+    """Isolate synchronous backend work while preserving caller-owned tensors."""
+    if peek_interpreter_stack() is None:
+        yield
+        return
+
+    prior = _get_backend_state()
+    with (
+        temporarily_clear_interpreter_stack() as layers,
+        _BackendFunctorchState(layers, prior).activate() as state,
+        state.graph_layers,
+    ):
+        if prior is not None:
+            yield
+            return
+        with torch._C._EnablePreDispatch(), torch._C._EnablePythonDispatcher():
+            yield
 
 
 class VmapInterpreter(FuncTorchInterpreter):

@@ -24,6 +24,7 @@ from torch._functorch.predispatch import (
     _vmap_increment_nesting,
     lazy_load_decompositions,
 )
+from torch._functorch.pyfunctorch import _restore_backend_layers
 from torch.utils._pytree import (
     _broadcast_to_and_flatten,
     tree_flatten,
@@ -477,20 +478,6 @@ def _check_randomness_arg(randomness: str) -> None:
         raise RuntimeError(
             f"Only allowed values for randomness are 'error', 'different', or 'same'. Got {randomness}"
         )
-
-
-def _restore_backend_layers() -> contextlib.AbstractContextManager[None]:
-    # A backend can run eager transforms while is_compiling() is true.
-    # Only skip the TLS lookup while Dynamo is tracing the transform.
-    if torch.compiler.is_dynamo_compiling():
-        return contextlib.nullcontext()
-    state = getattr(torch._ops._backend_functorch, "state", None)
-    if state is None or torch._C._functorch.peek_interpreter_stack() is not None:
-        return contextlib.nullcontext()
-    # Reserve the caller's levels before allocating a backend-local layer.
-    return torch._functorch.pyfunctorch.temporarily_restore_interpreter_stack(
-        state.layers
-    )
 
 
 @contextlib.contextmanager

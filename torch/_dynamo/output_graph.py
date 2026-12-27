@@ -63,6 +63,7 @@ from torch import fx, Tensor
 from torch._C._dynamo import guards
 from torch._dynamo import graph_break_hints
 from torch._dynamo.exc import ShortenTraceback, TensorifyScalarRestartAnalysis
+from torch._functorch.pyfunctorch import suspend_functorch_for_backend
 from torch._guards import (
     CompileContext,
     CompileId,
@@ -79,7 +80,6 @@ from torch._subclasses.fake_tensor import (
     maybe_get_item_memo,
     maybe_set_fake_device,
 )
-from torch._subclasses.meta_utils import suspend_functorch_for_backend
 from torch._utils_internal import signpost_event
 from torch.export.dynamic_shapes import _ConstraintTarget
 from torch.fx._lazy_graph_module import _make_graph_module  # type: ignore[attr-defined]
@@ -3595,7 +3595,7 @@ class OutputGraph(OutputGraphCommon):
             _step_logger()(logging.INFO, f"calling compiler function {name}")
             if config.verify_correctness:
                 compiler_fn = WrapperBackend(compiler_fn)
-            with suspend_functorch_for_backend(example_inputs, gm):
+            with suspend_functorch_for_backend():
                 compiled_fn = compiler_fn(gm, example_inputs)
             _step_logger()(logging.INFO, f"done compiler function {name}")
             if not callable(compiled_fn):
@@ -4516,6 +4516,14 @@ class SubgraphTracer(fx.Tracer):
         name: str | None = None,
         type_expr: Any | None = None,
     ) -> fx.Node:
+        # Unlike vmap and jvp, grad normally emits C++ calls directly.
+        # A graph traced under a transform must reserve its caller's levels
+        # when the backend executes it with the interpreter stack suspended.
+        if self.output_graph.functorch_layers:
+            if target is torch._C._functorch._grad_increment_nesting:
+                target = torch._functorch.predispatch._grad_increment_nesting
+            elif target is torch._C._functorch._grad_decrement_nesting:
+                target = torch._functorch.predispatch._grad_decrement_nesting
         check_pt2_compliant_op(self.output_graph, kind, target, args, kwargs)
         if self.parent is not None:
             flat_args = pytree.arg_tree_leaves(*args, **kwargs)

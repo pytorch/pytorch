@@ -27,6 +27,7 @@ from torch._C._functorch import (
     _vmap_decrement_nesting as _vmap_decrement_nesting_impl,
     _vmap_increment_nesting as _vmap_increment_nesting_impl,
 )
+from torch._functorch.pyfunctorch import _get_backend_state
 from torch._VF import (  # type: ignore[attr-defined]
     _make_dual as _make_dual_impl,
     _unpack_dual as _unpack_dual_impl,
@@ -76,6 +77,28 @@ def _remove_batch_dim(
     return res
 
 
+def _enter_graph_transform() -> None:
+    state = _get_backend_state()
+    if state is not None:
+        state.enter_graph_transform()
+
+
+def _exit_graph_transform(level: int) -> int:
+    state = _get_backend_state()
+    if state is not None:
+        state.exit_graph_transform()
+    return level
+
+
+def _grad_increment_nesting() -> int:
+    _enter_graph_transform()
+    return torch._C._functorch._grad_increment_nesting()
+
+
+def _grad_decrement_nesting() -> int:
+    return _exit_graph_transform(torch._C._functorch._grad_decrement_nesting())
+
+
 def _vmap_increment_nesting(batch_size: int, randomness: str) -> int:
     """
     Thin wrapper around torch._C._vmap_increment_nesting that is used
@@ -89,8 +112,8 @@ def _vmap_increment_nesting(batch_size: int, randomness: str) -> int:
         return torch.overrides.handle_torch_function(
             _vmap_increment_nesting, (batch_size,), batch_size, randomness
         )
-    res = _vmap_increment_nesting_impl(batch_size, randomness)
-    return res
+    _enter_graph_transform()
+    return _vmap_increment_nesting_impl(batch_size, randomness)
 
 
 def _vmap_decrement_nesting() -> int:
@@ -107,7 +130,7 @@ def _vmap_decrement_nesting() -> int:
             _vmap_decrement_nesting,
             (),
         )
-    return _vmap_decrement_nesting_impl()
+    return _exit_graph_transform(_vmap_decrement_nesting_impl())
 
 
 # Global variables for lazy_load_decompositions
@@ -226,6 +249,7 @@ def _jvp_increment_nesting() -> int:
             _jvp_increment_nesting,
             (),
         )
+    _enter_graph_transform()
     return _jvp_increment_nesting_impl()
 
 
@@ -243,7 +267,7 @@ def _jvp_decrement_nesting() -> int:
             _jvp_decrement_nesting,
             (),
         )
-    return _jvp_decrement_nesting_impl()
+    return _exit_graph_transform(_jvp_decrement_nesting_impl())
 
 
 def _unwrap_for_grad(tensor: torch.Tensor, level: int) -> torch.Tensor:
@@ -316,6 +340,8 @@ _jvp_predispatch_functions = frozenset(
 # The export verifier allows them.
 _functorch_predispatch_functions = _jvp_predispatch_functions | {
     lazy_load_decompositions,
+    _grad_increment_nesting,
+    _grad_decrement_nesting,
     _vmap_increment_nesting,
     _vmap_decrement_nesting,
     _add_batch_dim,
