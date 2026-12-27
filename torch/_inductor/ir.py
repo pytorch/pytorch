@@ -12231,6 +12231,7 @@ class Subgraph(IRNode):
 def _require_exact_strides_for_subgraph_output(
     output: IRNode, strides: Sequence[_IntLike]
 ) -> IRNode:
+    # See Note [CUDA MemPool inheritance in subgraphs].
     # After lowering the subgraph, the caller's pool is current again. A
     # stride-fixup copy belongs to the output producer, even through a view.
     buffer = output

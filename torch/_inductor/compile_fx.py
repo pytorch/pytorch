@@ -713,6 +713,7 @@ def _propagate_invoke_subgraph_metadata(gm: GraphModule) -> None:
         if isinstance(subgraph, GraphModule):
             if nested_config is not None:
                 subgraph.meta.setdefault("nested_region_config", nested_config)
+            # See Note [CUDA MemPool inheritance in subgraphs].
             if "captured_mempool" in node.meta:
                 subgraph.meta.setdefault(
                     "captured_mempool", node.meta["captured_mempool"]

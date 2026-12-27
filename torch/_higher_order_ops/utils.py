@@ -2,6 +2,7 @@
 import bisect
 import contextlib
 import functools
+import inspect
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager, contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
@@ -136,9 +137,25 @@ def _maybe_run_with_interpreter(fn):
     maybe_interpreted_fn = fn
     if isinstance(fn, torch.fx.GraphModule) and fx_traceback.has_preserved_node_meta():
         # Running graph with interpreter is needed for propagating the stack_trace
-        def graph_with_interpreter(*args):
+        def graph_with_interpreter(*args, **kwargs):
             with fx_traceback.preserve_node_meta():
                 interpreter = torch.fx.Interpreter(fn)
+                has_var_kwargs = any(
+                    str(node.target).startswith("**")
+                    for node in fn.graph.find_nodes(op="placeholder", sort=False)
+                )
+                if kwargs or has_var_kwargs:
+                    from torch.fx._lazy_graph_module import _LazyGraphModule
+
+                    # Materialize the forward signature before binding keywords.
+                    _LazyGraphModule.force_recompile(fn)
+                    bound = inspect.signature(fn.forward).bind(*args, **kwargs)
+                    bound.apply_defaults()
+                    if has_var_kwargs or bound.kwargs:
+                        # Bind keyword-only placeholders directly. Interpreter.run
+                        # would turn a **kwargs dict into a list, even when empty.
+                        return interpreter.boxed_run(list(bound.arguments.values()))
+                    args = bound.args
                 if getattr(fn, "_boxed_call", False):
                     boxed_args = (
                         args[0]

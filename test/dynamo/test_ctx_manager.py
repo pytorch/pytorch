@@ -1269,7 +1269,10 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
 
     @requires_cuda_and_triton
     @parametrize("inner_pool", (False, True))
+    @torch._inductor.config.patch(comprehensive_padding=True, force_disable_caches=True)
     def test_cuda_use_mem_pool_cond_padded_output_inductor(self, inner_pool):
+        from torch._inductor import metrics
+
         pool = torch.cuda.MemPool()
 
         def add_in_pool(t):
@@ -1286,7 +1289,9 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
         # An unaligned row above padding_stride_threshold forces a copy
         # to restore the branch output's original strides.
         x = torch.randn(15, 19500, device="cuda")
+        metrics.reset()
         result = fn(torch.tensor(True, device="cuda"), x)
+        self.assertGreater(metrics.num_comprehensive_padding, 0)
         self.assertEqual(result, x + 1)
         self.assertEqual(result.stride(), x.stride())
         self._assert_tensor_in_pool(result, pool)
@@ -1294,7 +1299,10 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
 
     @requires_cuda_and_triton
     @parametrize("shape", ((16,), (15, 19500)))
+    @torch._inductor.config.patch(comprehensive_padding=True, force_disable_caches=True)
     def test_cuda_use_mem_pool_while_loop_inductor(self, shape):
+        from torch._inductor import metrics
+
         pool = torch.cuda.MemPool()
 
         @torch.compile(backend="inductor", fullgraph=True)
@@ -1305,11 +1313,14 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
                 )[1]
 
         x = torch.randn(shape, device="cuda")
+        metrics.reset()
         for steps in (0, 2):
             result = fn(torch.tensor(steps, device="cuda"), x)
             self.assertEqual(result, x + steps)
             self.assertEqual(result.stride(), x.stride())
             self._assert_tensor_in_pool(result, pool)
+        if shape == (15, 19500):
+            self.assertGreater(metrics.num_comprehensive_padding, 0)
         self.assertEqual(pool.use_count(), 1)
 
     @requires_cuda_and_triton
