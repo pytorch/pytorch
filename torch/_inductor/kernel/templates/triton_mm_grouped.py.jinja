@@ -250,9 +250,17 @@ def do_mma(a, b, accumulator):
             # Move across tiles
             while tidx >= iterated_tiles and tidx < iterated_tiles + num_tiles:
                 gidx = tidx - iterated_tiles
+{%- if GROUP_M | default(1) > 1 %}
+                width = GROUP_M * num_n_tiles
+                band_id = gidx // width
+                band_m = tl.minimum(num_m_tiles - band_id * GROUP_M, GROUP_M)
+                tile_m_idx = band_id * GROUP_M + (gidx % band_m)
+                tile_n_idx = (gidx % width) // band_m
+{%- else %}
                 # Split M first and N second.
                 tile_m_idx = gidx % num_m_tiles
                 tile_n_idx = gidx // num_m_tiles
+{%- endif %}
 
                 accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
@@ -329,6 +337,15 @@ def do_mma(a, b, accumulator):
                     b_ptrs += BLOCK_K
 {%- endif %}
 
+{%- if BLOCK_INDEXED_M_STORE | default(False) and M_IS_VARYING and not SCALED %}
+                # See Note [store_output shape_override] in select_algorithm.py: with
+                # tma_store=True, the descriptor ends at the group's last row so the 2D
+                # block store drops rows of the next group; otherwise block_indexing
+                # masks rows past m_end_offset for the pointer store.
+                m_row_offset = m_start_offset + m_tile_offset
+                {{store_output(("m_row_offset", "n_tile_offset"), "accumulator", indent_width=16, val_shape=("BLOCK_M", "BLOCK_N"), block_indexing=True, shape_override=("m_end_offset", None))}}
+{%- else %}
+
                 offs_am = tile_m_idx * BLOCK_M + tl.arange(0, BLOCK_M).to(INDEX_DTYPE)
                 offs_bn = tile_n_idx * BLOCK_N + tl.arange(0, BLOCK_N).to(INDEX_DTYPE)
 {%- if SCALED %}
@@ -374,6 +391,11 @@ def do_mma(a, b, accumulator):
                 {{store_output(("idx_m", "idx_n"), "c", "mask", indent_width=16, val_shape=("BLOCK_M", "BLOCK_N"))}}
 {%- else %}
                 {{store_output(("g", "idx_m", "idx_n"), "c", "mask", indent_width=16, val_shape=("BLOCK_M", "BLOCK_N"))}}
+{%- endif %}
+{%- endif %}
+{%- if TILE_BARRIER | default(False) %}
+                # Without SLM staging nothing else keeps a work-group's warps on the same tile.
+                tl.debug_barrier()
 {%- endif %}
                 tidx += NUM_SMS
 
