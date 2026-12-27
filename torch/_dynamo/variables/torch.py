@@ -312,6 +312,11 @@ ops_consuming_unbacked_scalars: frozenset[Callable[..., Any]] = frozenset(
         torch.baddbmm,
         torch.addcmul,
         torch.addcdiv,
+        # Mixed scalar and tensor bounds select the Scalar overload.
+        torch.clamp,
+        torch.clamp_,
+        torch.clip,
+        torch.clip_,
         # foreach ops with scalar/alpha arguments
         torch._foreach_add,
         torch._foreach_add_,

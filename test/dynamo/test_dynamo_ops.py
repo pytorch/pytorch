@@ -17,7 +17,7 @@ from torch.testing._internal.common_device_type import (
     skipOps,
 )
 from torch.testing._internal.common_methods_invocations import op_db
-from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.common_utils import HardwareClassification, parametrize
 
 
 # Ops that fail the inplace requires_grad propagation test for known reasons
@@ -173,7 +173,53 @@ class TestTensorMetaProp(torch._dynamo.test_case.TestCase):
             )
 
 
+class TestScalarArguments(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @parametrize("op", ["clamp", "clip", "clamp_", "clip_"])
+    @parametrize("method", [False, True])
+    @parametrize("tensor_min", [False, True])
+    def test_clamp_mixed_bounds(self, device, op, method, tensor_min):
+        def fn(x, lower, upper):
+            if method:
+                return getattr(x, op)(min=lower, max=upper)
+            return getattr(torch, op)(x, lower, upper)
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.tensor([-1.0, 0.5, 3.0], device=device)
+        bound = torch.tensor(0.25, device=device)
+        bounds = (bound, 1.0) if tensor_min else (0.0, bound)
+        self.assertEqual(compiled(x.clone(), *bounds), fn(x.clone(), *bounds))
+        bound.fill_(0.75)
+        self.assertEqual(compiled(x.clone(), *bounds), fn(x.clone(), *bounds))
+
+    @parametrize("op", ["clamp", "add"])
+    def test_item_constraint_after_scalar_arg(self, device, op):
+        def fn(x, z):
+            b = z.sum()
+            if op == "clamp":
+                y = torch.clamp(x, 0, b)
+            else:
+                # Reuse the same implicit scalar before its first explicit item().
+                y = (
+                    torch.add(x, x, alpha=b),
+                    x.subtract(x, alpha=b),
+                    torch.threshold(x, b, 0),
+                )
+            n = b.item()
+            torch.ops.aten.sym_constrain_range_for_size.default(n, min=0, max=3)
+            return y, torch.ones(n, device=device)
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.tensor([-1.0, 0.5, 3.0], device=device)
+        z = torch.tensor([2], device=device)
+        self.assertEqual(compiled(x, z), fn(x, z))
+        with self.assertRaisesRegex(RuntimeError, "Runtime assertion failed.*<= 3"):
+            compiled(x, torch.tensor([6], device=device))
+
+
 instantiate_device_type_tests(TestTensorMetaProp, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestScalarArguments, globals(), allow_xpu=True)
 
 
 if __name__ == "__main__":

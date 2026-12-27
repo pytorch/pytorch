@@ -62,6 +62,7 @@ from torch._subclasses.fake_tensor import (
 )
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import (
+    compute_unbacked_bindings,
     DimDynamic,
     free_symbols,
     free_unbacked_symbols,
@@ -1104,6 +1105,23 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
                         static_shapes=True,
                     )
                     self.assertIsNone(maybe_get_item_memo(scalar))
+
+    @parametrize("ignore_first", [False, True])
+    def test_item_memo_binding(self, ignore_first):
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            x = torch.empty((), dtype=torch.int64)
+            with (
+                shape_env.ignore_fresh_unbacked_symbols()
+                if ignore_first
+                else contextlib.nullcontext()
+            ):
+                n = x.item()
+            value = x.item()
+            self.assertTrue(statically_known_true(value == n))
+            self.assertTrue(compute_unbacked_bindings(shape_env, value, peek=True))
+            self.assertTrue(compute_unbacked_bindings(shape_env, value))
+            self.assertIsNone(compute_unbacked_bindings(shape_env, x.item()))
 
     def test_scalar_tensor_item_memo_invalidates_on_epoch(self):
         shape_env = ShapeEnv()

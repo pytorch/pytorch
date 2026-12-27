@@ -67,6 +67,8 @@ from torch.utils._stats import count_label
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    import sympy
+
     from torch._subclasses.fake_tensor import FakeTensorMode
     from torch.types import IntLikeType
 
@@ -1682,22 +1684,36 @@ def ctc_loss_tensor(
 def local_scalar_dense(
     fake_mode: FakeTensorMode, func: OpOverload, arg: FakeTensor
 ) -> int | float | bool | torch.SymInt | torch.SymFloat | torch.SymBool:
+    shape_env = fake_mode.shape_env
     if (r := maybe_get_item_memo(arg)) is not None:
+        if (
+            shape_env is not None
+            and shape_env.unbound_item_symbols
+            and isinstance(r, torch.types.py_sym_types)
+            and not shape_env._ignore_fresh_unbacked_symbols_tls()
+        ):
+            # An implicit conversion can consume the scalar without returning
+            # it. Retry binding the original symbol until an output exposes it.
+            expr = typing_cast("sympy.Basic", r.node._expr)
+            for s in expr.free_symbols & shape_env.unbound_item_symbols:
+                shape_env.pending_fresh_unbacked_symbols.append(s)
+                shape_env.ignorable_fresh_unbacked_symbols.append(s)
         return r
-    if fake_mode.shape_env is None or (
-        not fake_mode.shape_env.allow_scalar_outputs
-        and not fake_mode.allow_scalar_outputs
+    if shape_env is None or (
+        not shape_env.allow_scalar_outputs and not fake_mode.allow_scalar_outputs
     ):
         # Without symints/symfloats, cannot handle this
         raise DataDependentOutputException(func)
     if is_float_dtype(arg.dtype):
-        r = fake_mode.shape_env.create_unbacked_symfloat()
+        r = shape_env.create_unbacked_symfloat()
     elif is_integer_dtype(arg.dtype):
-        r = fake_mode.shape_env.create_unbacked_symint()
+        r = shape_env.create_unbacked_symint()
     elif is_boolean_dtype(arg.dtype):
-        r = fake_mode.shape_env.create_unbacked_symbool()
+        r = shape_env.create_unbacked_symbool()
     else:
         raise NotImplementedError(f"local_scalar_dense/item NYI for {arg.dtype}")
+    if shape_env._ignore_fresh_unbacked_symbols_tls():
+        shape_env.unbound_item_symbols.update(r.node.expr.free_symbols)
     maybe_set_item_memo(arg, r)
     return r
 
