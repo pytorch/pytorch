@@ -68,7 +68,14 @@ from .autograd_cache import (
     should_use_remote_autograd_cache,
 )
 from .codegen import aggregate_runtime_wrapper_sources
-from .descriptors import AOTInput, AOTOutput, ForwardTokenAOTInput, PlainAOTOutput
+from .descriptors import (
+    AOTInput,
+    AOTOutput,
+    ForwardTokenAOTInput,
+    PlainAOTOutput,
+    SavedForBackwardsAOTOutput,
+    SavedForBackwardsNoVcCheckAOTOutput,
+)
 from .graph_capture import aot_dispatch_autograd_graph, aot_dispatch_base_graph
 from .input_output_analysis import (
     _storage_overlap_partition,
@@ -2073,8 +2080,26 @@ def maybe_inline_graph_saved_tensors_hooks(
         )
     )
     fw_out_n.args = (tuple(fw_new_outs),)
-    fw_out_n.meta.pop("desc", None)
-    fw_out_n.meta.pop("output_stack_traces", None)
+    old_desc = fw_out_n.meta.get("desc")
+    if isinstance(old_desc, list) and len(old_desc) == len(fw_outs):  # type: ignore[arg-type]
+        fw_out_n.meta["desc"] = old_desc[:num_inner_fwd_outputs] + [
+            SavedForBackwardsNoVcCheckAOTOutput(i)
+            if isinstance(n, torch.fx.Node)
+            and n.meta.get("saved_tensor_with_no_vc_check", False)
+            else SavedForBackwardsAOTOutput(i)
+            for i, n in enumerate(fw_new_outs[num_inner_fwd_outputs:])
+        ]
+    else:
+        fw_out_n.meta.pop("desc", None)
+
+    old_traces = fw_out_n.meta.get("output_stack_traces")
+    if isinstance(old_traces, list) and len(old_traces) == len(fw_outs):  # type: ignore[arg-type]
+        fw_out_n.meta["output_stack_traces"] = old_traces[:num_inner_fwd_outputs] + [
+            n.meta.get("stack_trace") if isinstance(n, torch.fx.Node) else None
+            for n in fw_new_outs[num_inner_fwd_outputs:]
+        ]
+    else:
+        fw_out_n.meta.pop("output_stack_traces", None)
 
     # Assert that saved tensors and symints in forward outputs are aligned with backward inputs
     _fw_n = num_inner_fwd_outputs
