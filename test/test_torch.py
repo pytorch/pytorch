@@ -9683,6 +9683,14 @@ class TestTorch(TestCase):
         with self.assertRaisesRegex(TypeError, "ClearAndRaise"):
             torch.Tensor._make_wrapper_subclass(torch.Tensor, lst_fail0)
 
+        # Single-signature fastcall binding must still raise TypeError (never
+        # dispatch on a mutated second pass) when element 0 clears the list and fails.
+        lst_fail0_fc = []
+        lst_fail0_fc.append(ClearAndRaise(lst_fail0_fc))
+        lst_fail0_fc.append(3)
+        with self.assertRaisesRegex(TypeError, "permute"):
+            m.permute(lst_fail0_fc)
+
         # Returning a non-int drops __index__'s frame before CPython raises TypeError,
         # exercising owned_item pinning in symintlist and intlistWithDefault directly.
         cls1 = make_clear_and_return_non_int()
@@ -9827,6 +9835,90 @@ class TestTorch(TestCase):
             torch.add(a, b, alpha=1 << 64)
         with self.assertRaisesRegex(OverflowError, "int too large to convert to float"):
             a.clone().uniform_(0, 1 << 1050)
+
+    def test_fastcall_arg_parsing_and_dunders(self):
+        a = torch.arange(6, dtype=torch.float32)
+        b = torch.ones(6, dtype=torch.float32)
+        out = torch.empty(6, dtype=torch.float32)
+
+        # Interned, non-interned, str-subclass, and NumPy alias kwargs.
+        self.assertEqual(torch.add(a, b, alpha=2), a + 2 * b)
+        non_interned_out = "".join(["o", "u", "t"])
+        self.assertIs(torch.add(a, b, **{non_interned_out: out}), out)
+        self.assertEqual(out, a + b)
+
+        class KwStr(str):
+            __slots__ = ()
+
+        self.assertEqual(torch.add(a, b, **{KwStr("alpha"): 3}), a + 3 * b)
+
+        class ExplodingKey(str):
+            __slots__ = ()
+
+            def __eq__(self, other):
+                raise ValueError("boom key")
+
+            def __hash__(self):
+                return super().__hash__()
+
+        with self.assertRaisesRegex(ValueError, "boom key"):
+            torch.add(a, b, **{ExplodingKey("alpha"): 2})
+
+        m = a.view(2, 3)
+        self.assertEqual(torch.sum(m, axis=0), torch.sum(m, dim=0))
+        with self.assertRaisesRegex(TypeError, "unexpected keyword argument 'axis'"):
+            torch.sum(m, dim=0, axis=0)
+
+        # Varargs IntArrayRef / SymIntArrayRef vs tuple, list, Size, 0-d tensor.
+        self.assertEqual(a.view(2, 3).shape, (2, 3))
+        self.assertEqual(a.view((2, 3)).shape, (2, 3))
+        self.assertEqual(a.view([2, 3]).shape, (2, 3))
+        self.assertEqual(a.view(torch.Size([2, 3])).shape, (2, 3))
+        self.assertEqual(torch.ones(1).view(()).shape, ())
+        self.assertEqual(a.view(torch.tensor(6)).shape, (6,))
+        e1 = torch.empty(2, 3, dtype=torch.float64)
+        self.assertEqual((e1.shape, e1.dtype), ((2, 3), torch.float64))
+
+        # Single-signature error fallback must still raise TypeError even if a
+        # stateful keyword __eq__ flips to True on the second pass.
+        calls = [0]
+
+        class FlipStr(str):
+            __slots__ = ()
+
+            def __eq__(self, other):
+                calls[0] += 1
+                return calls[0] > 1 and super().__eq__(other)
+
+            def __hash__(self):
+                return super().__hash__()
+
+        with self.assertRaisesRegex(TypeError, "permute"):
+            torch.ones(()).permute(**{FlipStr("dims"): ()})
+        calls[0] = 0
+        with self.assertRaisesRegex(TypeError, "concat"):
+            torch.concat(dim=0, **{FlipStr("tensors"): ()})
+
+        # Error formatting paths (missing, extra, duplicate, invalid element).
+        with self.assertRaisesRegex(TypeError, "missing 1 required positional"):
+            torch.empty()
+        with self.assertRaisesRegex(TypeError, "received an invalid combination"):
+            a.view()
+        with self.assertRaisesRegex(TypeError, "failed to unpack.*pos 2"):
+            a.view(2, "bad")
+        with self.assertRaisesRegex(TypeError, "got multiple values for argument"):
+            torch.add(a, b, input=a)
+        with self.assertRaisesRegex(TypeError, "unexpected keyword argument"):
+            torch.add(a, b, bogus=1)
+
+        # Dunder TypeError -> NotImplemented + __eq__ fastcall (including NumPy array).
+        self.assertIs(a.__add__("bad"), NotImplemented)
+        self.assertIs(a.__eq__("bad"), NotImplemented)
+        self.assertEqual(a.__eq__(np.zeros(6, dtype=np.float32)), a == 0)
+        self.assertEqual(1 + a, a + 1)
+        t = a.clone()
+        t += b
+        self.assertEqual(t, a + b)
 
     def test_from_buffer(self):
         a = bytearray([1, 2, 3, 4])
