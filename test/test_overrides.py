@@ -1022,6 +1022,44 @@ class TestTorchFunctionOverride(TestCase):
         self.assertIs(seen[2][1][0], s)
         self.assertIs(seen[2][1][1], b)
 
+    @skipIfTorchDynamo("tests exact eager __torch_function__ call counts and redispatch")
+    def test_fast_path_parameter_subclass_and_redispatch(self):
+        p = torch.nn.Parameter(torch.ones(3))
+        self.assertEqual(torch.add(p, p), torch.full((3,), 2.0))
+
+        seen = []
+
+        class ParamSub(torch.nn.Parameter):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                seen.append(func.__name__)
+                with torch._C.DisableTorchFunctionSubclass():
+                    return func(*args, **(kwargs or {}))
+
+        ps = ParamSub(torch.ones(3))
+        self.assertEqual(torch.add(ps, ps), torch.full((3,), 2.0))
+        self.assertEqual(ps.add(p), torch.full((3,), 2.0))
+        self.assertEqual(seen, ["add", "add"])
+
+        mode_seen = []
+
+        class Mode(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                mode_seen.append(func.__name__)
+                return func(*args, **(kwargs or {}))
+
+        a = torch.arange(3, dtype=torch.float32)
+        b = torch.ones(3, dtype=torch.float32)
+        # Outside Mode: directly exercises can_use_fast_path's !peek_skip_next() guard.
+        r0 = torch.overrides.redispatch_function(torch.add, (), (a, b), {})
+        self.assertEqual(r0, a + b)
+        with Mode():
+            r1 = torch.add(a, b)
+            r2 = torch.overrides.redispatch_function(torch.add, (), (a, b), {})
+        self.assertEqual(r1, a + b)
+        self.assertEqual(r2, a + b)
+        self.assertEqual(mode_seen, ["add"])
+
 
 def generate_tensor_like_override_tests(cls):
     from torch.testing._internal.generated.annotated_fn_args import annotated_args
