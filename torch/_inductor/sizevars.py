@@ -644,6 +644,10 @@ class SizeVarAllocator:
         """
         Returns a bool indicating if it is sound to optimize as if left and right are equal.
         """
+        # Most sizes are integers, and a sympy.Eq is slow to build.
+        integer = (int, sympy.Integer)
+        if isinstance(left, integer) and isinstance(right, integer):
+            return int(left) == int(right)
         return self.statically_known_true(sympy.Eq(left, right))  # type: ignore[arg-type]
 
     def statically_known_list_equals(
@@ -1077,6 +1081,8 @@ class SizeVarAllocator:
 
         Unbacked symbolic sizes return False without introducing a guard.
         """
+        if isinstance(size, (int, sympy.Integer)):
+            return int(size) == 1
         return self.guard_or_false(sympy.Eq(size, 1))
 
     def evaluate_min(self, left: Expr, right: Expr) -> Expr:
