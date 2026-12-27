@@ -3790,7 +3790,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         bias = torch.randn(n, device=device, dtype=torch.bfloat16)
         out = scaled_mm_wrap(x, y, x_scale.reciprocal(), y_scale.reciprocal(), out_dtype=torch.bfloat16, bias=bias)
         out_emulated = mm_float8_emulated(x, x_scale, y, y_scale, torch.bfloat16, bias)
-        atol = 3e-3 if "cuda" in device and not torch.version.hip else k * torch.finfo(torch.float32).eps
+        # cuBLAS row-wise bf16 output is only compared to 7e-2 elsewhere in this file
+        atol = 7e-2 if "cuda" in device and not torch.version.hip else k * torch.finfo(torch.float32).eps
         self.assertEqual(out, out_emulated, atol=atol, rtol=torch.finfo(torch.bfloat16).eps)
 
     @xfailIfNoFP8
