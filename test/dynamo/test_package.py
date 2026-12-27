@@ -423,20 +423,13 @@ def _pkg_nt_scale_fn(cls, x):
     return x * cls.SCALE if len(cls._fields) == 1 else x + 1
 
 
-def _pkg_nt_base_new_fn(base, cls, x):
-    # Reading _fields realizes cls, so the __new__ frame can inspect it.
-    weight = len(cls._fields)
-    record = base.__new__(cls, x.sin(), weight)
-    return record.value * record.weight
-
-
 class PkgRecordingNew:
     def __init__(self):
         self.owners = []
 
     def __get__(self, obj, owner):
         self.owners.append(owner)
-        return PkgRecord.__new__
+        raise AssertionError("custom __new__ descriptor ran")
 
 
 pkg_recording_new = PkgRecordingNew()
@@ -2199,11 +2192,38 @@ print(out.item(), torch._dynamo.utils.counters["frames"]["total"])
 
     def test_namedtuple_lookup_does_not_run_a_new_descriptor(self):
         pkg_recording_new.owners.clear()
-        ctx = DiskDynamoStore()
-        self._save_unnamed_scope_package(
-            ctx, _pkg_nt_base_new_fn, PkgRecord, PkgDescriptorRecord, torch.randn(4)
-        )
-        # Eager execution never looks up cls.__new__ here.
+        scope = {"VAL": 5}
+        exec("def helper(cls, x):\n    return x + VAL\n", scope)
+
+        def fn(cls, x, helper):
+            _ = cls.__name__  # realize cls before inlining helper
+            return helper(cls, x)
+
+        lookup = InliningInstructionTranslator._unnamed_scope_source_from_new_cls
+        results = []
+
+        def checked_lookup(tx):
+            before = len(pkg_recording_new.owners)
+            result = lookup(tx)
+            results.append(result)
+            self.assertEqual(pkg_recording_new.owners[before:], [])
+            return result
+
+        package = CompilePackage(fn)
+        compiled_fn = torch._dynamo.optimize(
+            backend="eager", package=package, guard_filter_fn=default_guard_filter_fn
+        )(fn)
+        x = torch.ones(1)
+        with patch.object(
+            InliningInstructionTranslator,
+            "_unnamed_scope_source_from_new_cls",
+            autospec=True,
+            side_effect=checked_lookup,
+        ):
+            out = compiled_fn(PkgDescriptorRecord, x, scope["helper"])
+        self.assertEqual(out, fn(PkgDescriptorRecord, x, scope["helper"]))
+        self.assertTrue(results)
+        self.assertEqual(results, [None] * len(results))
         self.assertEqual(pkg_recording_new.owners, [])
 
     def test_install_records_no_source_rooted_at_an_unnamed_scope_key(self):

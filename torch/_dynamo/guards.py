@@ -5008,10 +5008,9 @@ def _is_nested_named_tuple_type(obj: object) -> bool:
     if obj.__qualname__ != obj.__name__ or obj.__module__ == "__main__":
         return True
     # The static lookup first: _fqn_resolves can run a module __getattr__.
-    return (
-        _namedtuple_identity_key(obj) is None
-        and not FunctionPicklerBase._fqn_resolves(obj)
-    )
+    if _namedtuple_identity_key(obj) is not None:
+        return False
+    return not FunctionPicklerBase._fqn_resolves(obj)
 
 
 def _needs_namedtuple_class_guard(value: object) -> bool:
@@ -5058,19 +5057,21 @@ def _resolve_namedtuple_identity(module: str, qualname: str) -> type | None:
             return None
     # A path rebound to a different class must not collapse two captured ids.
     meta = type(value)
+    if not issubclass(meta, type):
+        return None
+    cls = cast(type, value)
     if (
-        issubclass(meta, type)
         # abc.ABC and the like are fine; reducer_override refuses a nested one.
-        and meta.__qualname__ == meta.__name__
+        meta.__qualname__ == meta.__name__
         and next(iter_mro_static_attrs(meta, "__getattribute__"), None)
         is type.__getattribute__
-        and issubclass(value, tuple)
-        and type(value.__module__) is str
-        and value.__module__ == module
-        and type(value.__qualname__) is str
-        and value.__qualname__ == qualname
+        and issubclass(cls, tuple)
+        and type(cls.__module__) is str
+        and cls.__module__ == module
+        and type(cls.__qualname__) is str
+        and cls.__qualname__ == qualname
     ):
-        return value
+        return cls
     return None
 
 
