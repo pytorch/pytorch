@@ -627,16 +627,47 @@ def gen_composite_out_kernel(g: NativeFunctionsGroup) -> str | None:
 
     copy_outs = []
     out_name = "tmp_output"
+    num_out_args = len(g.out.func.arguments.out)
+    num_returns = len(g.functional.func.returns)
     for i, out_arg in enumerate(g.out.func.arguments.out):
         functional_return_name = (
             out_name
-            if len(g.functional.func.returns) == 1
+            if num_returns == 1
             else f"std::get<{i}>({out_name})"
         )
         copy_outs.append(
             f"""\
   resize_out_helper({out_arg.name}, {functional_return_name});
   copy_arg({out_arg.name}, {functional_return_name});"""
+        )
+
+    # A generated out= kernel must also propagate mutations of non-out mutable
+    # inputs back to the caller. The functional variant returns those updates
+    # after the original returns (named "<arg>_out" when return names exist).
+    out_arg_names = {a.name for a in g.out.func.arguments.out}
+    non_out_mutable_names = [
+        name
+        for name in g.out.func.arguments.mutable_arg_names()
+        if name not in out_arg_names
+    ]
+    return_index_by_name = {
+        r.name: i
+        for i, r in enumerate(g.functional.func.returns)
+        if r.name is not None
+    }
+    for j, mutable_name in enumerate(non_out_mutable_names):
+        idx = return_index_by_name.get(f"{mutable_name}_out", num_out_args + j)
+        if idx >= num_returns:
+            raise AssertionError(
+                f"Expected a trailing functional return for mutable input "
+                f"{mutable_name} of {g.out.func.name}"
+            )
+        functional_return_name = (
+            out_name if num_returns == 1 else f"std::get<{idx}>({out_name})"
+        )
+        copy_outs.append(
+            f"""\
+  copy_arg({mutable_name}, {functional_return_name});"""
         )
 
     rets = []

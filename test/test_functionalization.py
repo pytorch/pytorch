@@ -424,8 +424,8 @@ def forward(self, arg0_1):
     def test_out_op_with_mutated_inputs(self):
         # Regression test for out= variants whose canonical op also mutates
         # non-out inputs. The functional variant returns the canonical op's
-        # outputs first, so out0/out1 must be mapped to output/mask, not to the
-        # trailing mutated-input updates (scale_out/zero_point_out).
+        # original returns first, so out0/out1 must be mapped to output/mask,
+        # not to the trailing mutated-input updates (scale_out/zero_point_out).
         # See Note [out= variants whose canonical op also mutates inputs] in
         # torchgen/gen_functionalization_type.py.
         def f(
@@ -468,6 +468,46 @@ def forward(self, arg0_1):
             torch.zeros(1, dtype=torch.int32),
             torch.empty(4, 4),
             torch.empty(4, 4, dtype=torch.bool),
+        )
+
+    def test_out_op_with_mutated_inputs_handwritten(self):
+        # Like the test above, but for an out= variant with a handwritten
+        # kernel (_native_batch_norm_legit.out) whose eager implementation
+        # updates the non-out running inputs.
+        def f(
+            input,
+            weight,
+            bias,
+            running_mean,
+            running_var,
+            out,
+            save_mean,
+            save_invstd,
+        ):
+            return torch.ops.aten._native_batch_norm_legit.out(
+                input,
+                weight,
+                bias,
+                running_mean,
+                running_var,
+                True,
+                0.1,
+                1e-5,
+                out=out,
+                save_mean=save_mean,
+                save_invstd=save_invstd,
+            )
+
+        self.assert_functionalization(
+            f,
+            torch.randn(2, 3, 4, 4),
+            torch.ones(3),
+            torch.zeros(3),
+            torch.zeros(3),
+            torch.ones(3),
+            torch.empty(2, 3, 4, 4),
+            torch.empty(3),
+            torch.empty(3),
         )
 
     def test_tensor_ctr(self):
