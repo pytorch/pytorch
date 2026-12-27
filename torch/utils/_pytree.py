@@ -28,7 +28,7 @@ import threading
 import types
 import warnings
 from collections import defaultdict, deque, namedtuple, OrderedDict
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from enum import Enum
 from typing import (
     Any,
@@ -1394,7 +1394,10 @@ class TreeSpec:
         child_pytrees = []
         for child_spec in self._children:
             end += child_spec.num_leaves
-            child_pytrees.append(child_spec.unflatten(leaves[start:end]))
+            if child_spec is _LEAF_SPEC:
+                child_pytrees.append(leaves[start])
+            else:
+                child_pytrees.append(child_spec.unflatten(leaves[start:end]))
             start = end
 
         return unflatten_fn(child_pytrees, self._context)
@@ -1540,27 +1543,30 @@ def tree_flatten(
     to reconstruct the pytree.
     """
 
-    def helper(node: PyTree, leaves: list[Any]) -> TreeSpec:
-        if tree_is_leaf(node, is_leaf=is_leaf):
-            leaves.append(node)
-            return _LEAF_SPEC
-
-        node_type = _get_node_type(node)
-        flatten_fn = SUPPORTED_NODES[node_type].flatten_fn
-        children, context = flatten_fn(node)
-
-        # Recursively flatten the children
-        # pyrefly: ignore [not-callable]
-        subspecs = [helper(child, leaves) for child in children]
-        return TreeSpec(node_type, context, subspecs)
-
+    if tree_is_leaf(tree, is_leaf):
+        return [tree], _LEAF_SPEC
     leaves: list[Any] = []
-    try:
-        treespec = helper(tree, leaves)
-    finally:
-        # Clear the recursive closure's cell to avoid a reference cycle.
-        helper = None  # type: ignore[assignment]
-    return leaves, treespec
+    return leaves, _flatten_node(tree, leaves, is_leaf, _LEAF_SPEC, TreeSpec)
+
+
+def _flatten_node(
+    node: PyTree,
+    leaves: list[Any],
+    is_leaf: Callable[[PyTree], bool] | None,
+    leaf_spec: Any,
+    make_spec: Callable[[Any, Context, list[Any]], Any],
+) -> Any:
+    """Append the leaves of a node that isn't a leaf itself, and return its spec."""
+    node_type = _get_node_type(node)
+    children, context = SUPPORTED_NODES[node_type].flatten_fn(node)
+    specs = []
+    for child in children:
+        if tree_is_leaf(child, is_leaf):
+            leaves.append(child)
+            specs.append(leaf_spec)
+        else:
+            specs.append(_flatten_node(child, leaves, is_leaf, leaf_spec, make_spec))
+    return make_spec(node_type, context, specs)
 
 
 def tree_unflatten(leaves: Iterable[Any], treespec: TreeSpec) -> PyTree:
@@ -1592,7 +1598,10 @@ def tree_iter(
 
         # Recursively flatten the children
         for child in child_pytrees:
-            yield from tree_iter(child, is_leaf=is_leaf)
+            if tree_is_leaf(child, is_leaf):
+                yield child
+            else:
+                yield from tree_iter(child, is_leaf=is_leaf)
 
 
 def tree_leaves(
@@ -1600,7 +1609,11 @@ def tree_leaves(
     is_leaf: Callable[[PyTree], bool] | None = None,
 ) -> list[Any]:
     """Get a list of leaves of a pytree."""
-    return list(tree_iter(tree, is_leaf=is_leaf))
+    if tree_is_leaf(tree, is_leaf):
+        return [tree]
+    leaves: list[Any] = []
+    _flatten_node(tree, leaves, is_leaf, None, _make_tuple_spec)
+    return leaves
 
 
 def tree_structure(
@@ -1650,9 +1663,34 @@ def tree_map(
         ``func(x, *xs)`` where ``x`` is the value at the corresponding leaf in ``tree`` and ``xs``
         is the tuple of values at corresponding nodes in ``rests``.
     """
+    if not rests:
+        if tree_is_leaf(tree, is_leaf):
+            return func(tree)
+        # A TreeSpec is slow to build, and nobody would see this one, so use tuples.
+        leaves: list[Any] = []
+        spec = _flatten_node(tree, leaves, is_leaf, None, _make_tuple_spec)
+        return _unflatten_tuple_spec(spec, iter(list(map(func, leaves))))
     leaves, treespec = tree_flatten(tree, is_leaf=is_leaf)
     flat_args = [leaves] + [treespec.flatten_up_to(r) for r in rests]
     return treespec.unflatten(map(func, *flat_args))
+
+
+def _make_tuple_spec(
+    node_type: Any, context: Context, children: list[Any]
+) -> tuple[Any, Context, list[Any]]:
+    """The same as a TreeSpec, but with None for the leaves among the children."""
+    return node_type, context, children
+
+
+def _unflatten_tuple_spec(
+    spec: tuple[Any, Context, list[Any]], leaves: Iterator[Any]
+) -> PyTree:
+    node_type, context, children = spec
+    values = [
+        next(leaves) if child is None else _unflatten_tuple_spec(child, leaves)
+        for child in children
+    ]
+    return SUPPORTED_NODES[node_type].unflatten_fn(values, context)
 
 
 def tree_map_(
