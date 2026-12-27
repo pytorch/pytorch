@@ -66,11 +66,11 @@ import torch
 import torch.fx as fx
 import torch.nn as nn
 from torch._dynamo.debug_utils import (
-    _cuda_system_info_comment,
     AccuracyError,
     backend_accuracy_fails,
     BuckTargetWriter,
     cast_to_fp64,
+    device_system_info_comment,
     extra_deps,
     extra_imports,
     generate_config_string,
@@ -86,6 +86,7 @@ from torch._dynamo.debug_utils import (
 )
 from torch._dynamo.utils import clone_inputs, counters, same
 from torch._environment import is_fbcode
+from torch._functorch.fx_minifier import symbolic_meta_leaves
 from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
 from torch._inductor.cpp_builder import normalize_path_separator
 from torch._library.fake_class_registry import FakeScriptObject
@@ -220,7 +221,7 @@ def setup_fake_process_groups(
         group_info: dict mapping group_name -> {'size': group_size, 'rank': rank}
     """
     import torch.distributed as dist
-    from torch.testing._internal.distributed.fake_pg import FakeStore
+    from torch.distributed._backends.fake import FakeStore
 
     if not group_info:
         return
@@ -303,7 +304,7 @@ def wrap_compiler_debug(
         compile_region_name: str | None = None,
         **kwargs: Unpack[_CompileFxKwargs],
     ) -> OutputCode:
-        from torch._subclasses import FakeTensorMode
+        from torch._subclasses.fake_tensor import FakeTensorMode
 
         is_inference = kwargs.get("is_inference", False)
         compiler_fn = functools.partial(
@@ -555,7 +556,6 @@ def generate_compiler_repro_string(
         distributed_imports = textwrap.dedent(
             """
 import torch.distributed as dist
-from torch.testing._internal.distributed.fake_pg import FakeStore
         """
         ).strip()
 
@@ -611,7 +611,7 @@ if "__compile_source__" in globals():
             model_str += f"# torch cuda version: {torch.version.cuda}\n"
         if hasattr(torch.version, "git_version"):
             model_str += f"# torch git version: {torch.version.git_version}\n\n\n"
-        model_str += _cuda_system_info_comment()
+        model_str += device_system_info_comment(args)
 
     kernel_side_table_prefix = (
         "torch._higher_order_ops.triton_kernel_wrap.kernel_side_table"
@@ -760,10 +760,21 @@ if "__compile_source__" in globals():
     used_syms = {}
 
     # Extract from graph placeholders and their corresponding arguments
+    placeholder_nodes = [node for node in gm.graph.nodes if node.op == "placeholder"]
     placeholder_targets = fx_placeholder_targets(gm)
-    for placeholder, arg in zip(placeholder_targets, args):
+    for placeholder_node, placeholder, arg in zip(
+        placeholder_nodes, placeholder_targets, args
+    ):
         if isinstance(arg, (int, torch.SymInt)):
-            writer.symint(placeholder, arg)
+            placeholder_val = placeholder_node.meta.get("val")
+            if (
+                isinstance(arg, int)
+                and isinstance(placeholder_val, torch.SymInt)
+                and placeholder_val.node.hint == arg
+            ):
+                writer.symint(placeholder, placeholder_val)
+            else:
+                writer.symint(placeholder, arg)
         elif isinstance(arg, torch.Tensor):
             # TODO: improve these names with FQN
             writer.tensor(placeholder, arg)
@@ -904,6 +915,10 @@ def save_graph_repro(
         tracing_mode = "real"
         if any(
             has_free_symbols(a) for a in args if not isinstance(a, FakeScriptObject)
+        ) or any(
+            has_free_symbols(symbolic_meta_leaves(node.meta.get(meta_name)))
+            for node in gm.graph.nodes
+            for meta_name in ("val", "example_value")
         ):
             tracing_mode = "symbolic"
     fd.write("if __name__ == '__main__':\n")
@@ -1308,18 +1323,19 @@ def _get_compile_args(mod: torch.fx.GraphModule, args: Sequence[Any]) -> Sequenc
     For tracing_mode='real', concrete args are fine — we must NOT extract
     FakeTensor metadata because different nodes may have FakeTensors from
     different FakeTensorModes, causing a FakeTensorMode mismatch assertion
-    in Inductor.  We detect symbolic tracing by checking for SymInt values,
+    in Inductor.  We detect symbolic tracing by checking for free symbols in
+    the placeholder metadata (SymInt inputs or symbolic FakeTensor shapes),
     which only exist when tracing_mode='symbolic'.
     """
     placeholders = [n for n in mod.graph.nodes if n.op == "placeholder"]
     if not placeholders:
         return args
     # Only extract metadata if the graph was traced with symbolic mode.
-    # SymInt values in placeholder metadata are the reliable indicator —
     # FakeTensors appear in both real and symbolic modes, but only symbolic
-    # tracing creates SymInts for integer inputs.
-    has_symint = any(isinstance(n.meta.get("val"), torch.SymInt) for n in placeholders)
-    if not has_symint:
+    # tracing gives them symbolic sizes or creates SymInts for integer inputs.
+    if not any(
+        has_free_symbols(symbolic_meta_leaves(n.meta.get("val"))) for n in placeholders
+    ):
         return args
     return [n.meta.get("val", a) for n, a in zip(placeholders, args)]
 
@@ -1455,7 +1471,7 @@ def repro_analyze(options: ReproOptions, mod: nn.Module, load_args: Any) -> None
         if new_args:
             raise AssertionError("new_args should be empty after compiled() call")
 
-    def compare_tuples(t1: tuple[Unpack[_Ts]], t2: tuple[Unpack[_Ts]]) -> str | None:
+    def compare_tuples(t1: tuple[*_Ts], t2: tuple[*_Ts]) -> str | None:
         diff_indices = [i for i in range(len(t1)) if t1[i] != t2[i]]
         diff_values = [(t1[i], t2[i]) for i in diff_indices]
 

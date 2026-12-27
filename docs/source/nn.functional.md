@@ -241,9 +241,31 @@ scaled_dot_product_attention.
 
     ScalingType
     SwizzleType
+    ScalingAlgorithm
+    quantize_tensor
+    quantize_tensor_dual
     grouped_mm
     scaled_mm
     scaled_addmm
     scaled_addmm_
     scaled_grouped_mm
+```
+
+## FlexGEMM functions
+
+```{eval-rst}
+.. autosummary::
+    :toctree: generated
+    :nosignatures:
+
+    flex_mm
+    flex_bmm
+    flex_scaled_mm
+    flex_grouped_mm
+```
+
+```{eval-rst}
+.. autoclass:: FlexGemmKernelOptions
+    :members:
+    :undoc-members:
 ```

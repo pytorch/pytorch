@@ -11,6 +11,11 @@
 namespace c10::impl {
 
 namespace {
+// Process-wide generation counter so schema registrations and deregistrations
+// produce monotonically increasing generations across the process (and as
+// defense-in-depth against generation collisions on entry recreation).
+std::atomic<uint64_t> next_schema_generation{1};
+
 #ifndef STRIP_ERROR_MESSAGES
   std::string toString(std::optional<DispatchKey> k) {
     if (k.has_value()) {
@@ -130,11 +135,11 @@ const AnnotatedKernel& OperatorEntry::ambiguousAutogradOtherKernel() const {
 
 void OperatorEntry::assertSignatureIsCorrect(const CppSignature& call_signature, bool has_symint) const {
   if (has_symint) {
-    if (C10_UNLIKELY(sym_cpp_signature_.has_value() && (call_signature != sym_cpp_signature_->signature))) {
+    if (sym_cpp_signature_.has_value() && (call_signature != sym_cpp_signature_->signature)) [[unlikely]] {
       reportSignatureError(call_signature, *sym_cpp_signature_);
     }
   } else {
-    if (C10_UNLIKELY(cpp_signature_.has_value() && (call_signature != cpp_signature_->signature))) {
+    if (cpp_signature_.has_value() && (call_signature != cpp_signature_->signature)) [[unlikely]] {
       reportSignatureError(call_signature, *cpp_signature_);
     }
   }
@@ -152,15 +157,19 @@ void OperatorEntry::registerSchema(FunctionSchema&& schema, std::string&& debug,
   // NB: don't register schema until after we've checked everything!
   dispatchKeyExtractor_.registerSchema(schema);
   schema_ = AnnotatedSchema(std::move(schema), std::move(debug));
-  #ifndef C10_MOBILE
-    tags_ = std::move(tags);
-  #endif
+  tags_ = std::move(tags);
+  schema_generation_.store(
+      next_schema_generation.fetch_add(1, std::memory_order_relaxed),
+      std::memory_order_release);
 }
 
 void OperatorEntry::deregisterSchema() {
   TORCH_INTERNAL_ASSERT(schema_.has_value());
   schema_ = std::nullopt;
   dispatchKeyExtractor_.deregisterSchema();
+  schema_generation_.store(
+      next_schema_generation.fetch_add(1, std::memory_order_relaxed),
+      std::memory_order_release);
 }
 
 OperatorEntry::AnnotatedKernelContainerIterator OperatorEntry::registerKernel(
@@ -206,11 +215,7 @@ OperatorEntry::AnnotatedKernelContainerIterator OperatorEntry::registerKernel(
   // Redirect catchAll registrations to CompositeImplicitAutograd.
   auto& k = dispatch_key.has_value() ? kernels_[*dispatch_key] : kernels_[DispatchKey::CompositeImplicitAutograd];
 
-#ifdef C10_DISPATCHER_ONE_KERNEL_PER_DISPATCH_KEY
-  if (k[0].kernel.isValid()) {
-#else
   if (!k.empty()) {
-#endif
     // Suppress the warning for Meta key as we are overriding C++ meta functions with python meta functions
     // for some ops
     // Also suppress the warning for MTIA, as MTIA achieves CPU fallback by overriding registration.
@@ -226,13 +231,7 @@ OperatorEntry::AnnotatedKernelContainerIterator OperatorEntry::registerKernel(
     }
   }
 
-#ifdef C10_DISPATCHER_ONE_KERNEL_PER_DISPATCH_KEY
-  k[0].kernel = std::move(kernel);
-  k[0].inferred_function_schema = std::move(inferred_function_schema);
-  k[0].debug = std::move(debug);
-#else
   k.emplace_front(std::move(kernel), std::move(inferred_function_schema), std::move(debug));
-#endif
   AnnotatedKernelContainerIterator inserted = k.begin();
   // update the dispatch table, i.e. re-establish the invariant
   // that the dispatch table points to the newest kernel
@@ -254,11 +253,7 @@ void OperatorEntry::deregisterKernel_(
   auto found = kernels_.find(dk);
   TORCH_INTERNAL_ASSERT(found != kernels_.end(), "Tried to deregister a kernel for dispatch key ", toString(dispatch_key), " but there are no kernels registered for this dispatch key. The operator is ", toString(name_));
   auto& k = found->second;
-#ifdef C10_DISPATCHER_ONE_KERNEL_PER_DISPATCH_KEY
-  // We are about to remove the array from the map, no need to do anything.
-#else
   k.erase(kernel);
-#endif
   if (k.empty()) {
     // the invariant says we don't want empty lists but instead remove the list from the map
     kernels_.erase(found);
@@ -352,11 +347,7 @@ SafeKernelFunction OperatorEntry::getComputedKernelForDispatchKey(
 }
 
 const std::vector<at::Tag>& OperatorEntry::getTags() const {
-  #if defined C10_MOBILE
-    TORCH_CHECK(false, "tags are not saved for Mobile");
-  #else
-    return tags_;
-  #endif
+  return tags_;
 }
 
 std::pair<const AnnotatedKernel&, const char*> OperatorEntry::computeDispatchTableEntryWithDebug(const c10::Dispatcher& dispatcher, DispatchKey dispatch_key) const {
@@ -387,7 +378,7 @@ std::pair<const AnnotatedKernel&, const char*> OperatorEntry::computeDispatchTab
   //    backend key. See Note [Refresh Runtime Autograd entries in dispatchTable_]
   //  (3) Use fallthrough kernel that are registered as fallback.
   // Alias Key Precedence:
-  //   CompositExplicitAutogradNonFunctional > CompositeExplicitAutograd > CompositeImplicitAutograd > Autograd
+  //   CompositeExplicitAutogradNonFunctional > CompositeExplicitAutograd > CompositeImplicitAutograd > Autograd
   // Note [CompositeExplicitAutograd and CompositeImplicitAutograd]
   //   When there're registrations to both CompositeExplicitAutograd & CompositeImplicitAutograd & Autograd, from (2.2) we know CompositeExplicitAutograd
   //   and Autograd kernels will be picked up and CompositeImplicitAutograd is overridden.
@@ -488,7 +479,7 @@ std::pair<const AnnotatedKernel&, const char*> OperatorEntry::computeDispatchTab
 // This function should be considered a private helper for updateDispatchTable_()
 void OperatorEntry::updateDispatchTableEntry_(const c10::Dispatcher& dispatcher, DispatchKey dispatch_key) {
   const auto dispatch_ix = getDispatchTableIndexForDispatchKey(dispatch_key);
-  if (C10_UNLIKELY(dispatch_ix == -1)) {
+  if (dispatch_ix == -1) [[unlikely]] {
     return;
   }
   dispatchTable_[dispatch_ix] = computeDispatchTableEntry(dispatcher, dispatch_key);
@@ -569,7 +560,7 @@ void OperatorEntry::checkInvariants() const {
   for (auto k : allDispatchKeysInFullSet()) {
     auto expected_k = computeDispatchTableEntry(c10::Dispatcher::singleton(), k);
     auto idx = getDispatchTableIndexForDispatchKey(k);
-    if (C10_UNLIKELY(idx == -1)) {
+    if (idx == -1) [[unlikely]] {
       continue;
     }
     TORCH_INTERNAL_ASSERT(expected_k._equalsBoxedAndUnboxed(dispatchTable_[idx]),

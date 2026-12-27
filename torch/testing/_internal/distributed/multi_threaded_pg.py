@@ -17,6 +17,7 @@ from torch._C._distributed_c10d import (
     BroadcastOptions,
     FlightRecorderHook,
     ReduceOp,
+    ReduceOptions,
     ReduceScatterOptions,
     ScatterOptions,
     Store,
@@ -236,6 +237,17 @@ class AllReduce:
             for src_rank in range(len(data)):
                 # See Note [Hide collectives mutation from autograd]
                 data[src_rank][i].detach().copy_(res.to(data[src_rank][i].device))
+
+
+class Reduce(AllReduce):
+    def __init__(self, op, dst):
+        super().__init__(op)
+        self.dst = dst
+
+    def work(self, data):
+        super().work(
+            [d if r == self.dst else [t.clone() for t in d] for r, d in enumerate(data)]
+        )
 
 
 class AllGather:
@@ -507,6 +519,12 @@ class ProcessLocalGroup(dist.ProcessGroup):
         ProcessLocalGroup._end_coll(coll, self)
         return res
 
+    def reduce(self, tensor_list, opts=ReduceOptions()):
+        coll = ProcessLocalGroup._start_coll(Reduce(opts.reduceOp, opts.rootRank), self)
+        res = coll.join(self._rank, tensor_list)
+        ProcessLocalGroup._end_coll(coll, self)
+        return res
+
     def barrier(self, opts=BarrierOptions()):
         return self.allreduce(tensor_list=[torch.ones(1)])
 
@@ -641,6 +659,7 @@ class WorldData:
     )
     pg_backend_config: dict[dist.ProcessGroup, str] = field(default_factory=dict)
     group_count: int = 0
+    _local_sync_group_counts: dict[tuple[int, ...], int] = field(default_factory=dict)
     tags_to_pg: dict[str, list[dist.ProcessGroup]] = field(default_factory=dict)
     pg_to_tag: dict[dist.ProcessGroup, str] = field(default_factory=dict)
     pg_coalesce_state: dict[dist.ProcessGroup, list[_CollOp | P2POp]] = field(
@@ -691,6 +710,10 @@ class ThreadLocalWorld:
     @group_count.setter
     def group_count(self, value):
         self._get_world().group_count = value
+
+    @property
+    def _local_sync_group_counts(self) -> dict[tuple[int, ...], int]:
+        return self._get_world()._local_sync_group_counts
 
     @property
     def tags_to_pg(self):

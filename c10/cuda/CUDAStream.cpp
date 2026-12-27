@@ -24,18 +24,15 @@ constexpr int kStreamTypeBits = 4;
 int max_stream_priorities;
 
 // Non-default streams
-// Note: the number of CUDA devices is determined at run time,
-// and the low and high priority pools are lazily initialized
-// when the first stream is requested for a device.
-// The device flags track the initialization of each device, while
-// the low and high priority counters track, for each device, the next stream
-// in the pool to be returned when a stream is requested (round-robin fashion
-// , see the note in CUDAStream.h).
-// The streams are "leaked": they are created but never destroyed because the
-// destruction of global variables could happen after the CUDA runtime has
-// already been destroyed and thus invoking cudaStreamDestroy could lead to a
-// crash. It's likely an issue in CUDA, but to be safe - let's just "forget"
-// the destruction.
+// Note: The number of devices and priority pools is determined at runtime, with
+// up to four priority pools per device. On CUDA, the first pool request for a
+// device initializes its pools. On ROCm/HIP, each pooled stream is initialized
+// on first use. Each device and priority has a counter for round-robin
+// selection (see the note in CUDAStream.h). The streams are "leaked": they are
+// created but never destroyed because the destruction of global variables could
+// happen after the CUDA runtime has already been destroyed and thus invoking
+// cudaStreamDestroy could lead to a crash. It's likely an issue in CUDA, but to
+// be safe - let's just "forget" the destruction.
 #if !defined(USE_ROCM)
 // CUDA-only: used to initializes the stream pools (once)
 std::array<c10::once_flag, C10_COMPILE_TIME_MAX_GPUS> device_flags;
@@ -205,14 +202,14 @@ void initSingleStream(int p, DeviceIndex device_index, int i) {
 
   C10_CUDA_CHECK(cudaStreamCreateWithPriority(&stream, kDefaultFlags, pri));
   const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
-  if (C10_UNLIKELY(interp)) {
+  if (interp) [[unlikely]] {
     (*interp)->trace_gpu_stream_creation(
         c10::kCUDA, reinterpret_cast<uintptr_t>(stream));
   }
 }
 
-// Creates the low and high priority stream pools for the specified device
-// Warning: only call once per device!
+// Creates the stream pools for all supported priorities on the specified
+// device. Warning: only call once per device!
 void initDeviceStreamState(DeviceIndex device_index) {
   for (const auto i : c10::irange(kStreamsPerPool)) {
     for (const auto p : c10::irange(max_stream_priorities)) {
@@ -340,8 +337,8 @@ cudaStream_t CUDAStream::stream() const {
 }
 
 // Returns a stream from the requested pool
-// Note: when called the first time on a device, this will create the
-// stream pools for that device.
+// On CUDA, the first call for a device creates its stream pools
+// (see Note [HIP Lazy Streams]).
 CUDAStream getStreamFromPool(const int priority, DeviceIndex device_index) {
   initCUDAStreamsOnce();
   if (device_index == -1) {

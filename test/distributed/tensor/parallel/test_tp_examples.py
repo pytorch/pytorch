@@ -38,7 +38,8 @@ from torch.testing._internal.common_utils import (
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
-    DTensorTestBase,
+    DTensorContinuousTestBase,
+    LocalDTensorContinuousTestBase,
     MLPModule,
     ModelArgs,
     NUM_DEVICES,
@@ -62,7 +63,9 @@ class ExpCommCounts(NamedTuple):
     optim: dict | None = None
 
 
-class DistTensorParallelExampleTest(DTensorTestBase):
+class DistTensorParallelExampleTest(DTensorContinuousTestBase):
+    world_size = NUM_DEVICES
+
     def _check_module(self, m1, m2, check_grad=False):
         named_parameters = dict(m1.named_parameters())
         for name, param_m2 in m2.named_parameters():
@@ -519,11 +522,13 @@ class DistTensorParallelExampleTest(DTensorTestBase):
         test_setup = [
             (2, (8, channel_size), (8,)),  # calling aten.nll_loss_forward
             (3, (8, channel_size, 12), (8, 12)),  # calling aten.nll_loss2d_forward
+            (4, (8, channel_size, 6, 5), (8, 6, 5)),  # calling aten.nll_loss2d_forward
         ]
         weight = torch.rand(channel_size, device=self.device_type)
         for input_ndim, input_size, target_size in test_setup:
             x = torch.rand(*input_size, device=self.device_type, requires_grad=True)
             target = torch.randint(channel_size, target_size, device=self.device_type)
+            target.view(-1)[0] = -100  # default ignore_index
 
             shard_dims = list(range(input_ndim))
             reductions = ["none", "mean", "sum"]
@@ -869,6 +874,7 @@ instantiate_parametrized_tests(DistTensorParallelExampleTest)
 
 DistTensorParallelExampleTestWithLocalTensor = create_local_tensor_test_class(
     DistTensorParallelExampleTest,
+    base_class=LocalDTensorContinuousTestBase,
 )
 
 if __name__ == "__main__":
