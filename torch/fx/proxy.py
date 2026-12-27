@@ -18,7 +18,7 @@ from torch._C import _fx_map_arg as map_arg
 from torch._library.opaque_object import is_opaque_constant_type
 from torch._logging import getArtifactLogger
 from torch._utils import normalize_path_separator
-from torch.utils._pytree import tree_map_
+from torch.utils._pytree import tree_leaves, tree_map, tree_map_
 from torch.utils._traceback import CapturedTraceback
 
 from ._compatibility import compatibility
@@ -826,8 +826,9 @@ class MetaProxy(Proxy):
         args = args if args else ()
         kwargs = kwargs if kwargs else {}
 
+        # Search nested args too, e.g. the tensor lists of a foreach op.
         meta_proxy = None
-        for arg in args:
+        for arg in tree_leaves(args):
             if isinstance(arg, MetaProxy):
                 meta_proxy = arg
                 break
@@ -838,11 +839,11 @@ class MetaProxy(Proxy):
             )
 
         proxy = super().__torch_function__(orig_method, types, args, kwargs)
+        arg_vals = tree_map(
+            lambda a: a.node.meta["val"] if isinstance(a, Proxy) else a, args
+        )
         with meta_proxy.fake_mode:
-            proxy.node.meta["val"] = orig_method(
-                *[a.node.meta["val"] if isinstance(a, Proxy) else a for a in args],
-                **kwargs,
-            )
+            proxy.node.meta["val"] = orig_method(*arg_vals, **kwargs)
         return MetaProxy(proxy.node, proxy.tracer, meta_proxy.fake_mode)
 
 
