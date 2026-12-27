@@ -1,10 +1,25 @@
 from collections.abc import Callable
+from typing import Literal, overload
 
 import torch
 from torch.types import Device
 
 
-def _get_device_index(device: Device, optional: bool = False) -> int:
+@overload
+def _get_device_index(
+    device: Device, optional: bool = False, *, resolve_current: Literal[True] = True
+) -> int: ...
+
+
+@overload
+def _get_device_index(
+    device: Device, optional: bool, *, resolve_current: Literal[False]
+) -> int | None: ...
+
+
+def _get_device_index(
+    device: Device, optional: bool = False, *, resolve_current: bool = True
+) -> int | None:
     if isinstance(device, int):
         return device
     if isinstance(device, str):
@@ -24,7 +39,7 @@ def _get_device_index(device: Device, optional: bool = False) -> int:
             raise ValueError(
                 f"Expected a torch.device with a specified index or an integer, but got:{device}"
             )
-        return torch.accelerator.current_device_index()
+        return torch.accelerator.current_device_index() if resolve_current else None
     return device_index
 
 
