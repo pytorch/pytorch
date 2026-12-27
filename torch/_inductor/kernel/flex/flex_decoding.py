@@ -20,7 +20,7 @@ from ...select_algorithm import (
     SymbolicGridFn,
     TritonTemplate,
 )
-from ...utils import can_use_tma, use_flex_tdm_descriptor
+from ...utils import use_flex_tdm_descriptor
 from .common import (
     _flex_kernel_options_example,
     _flex_kernel_tuning_options,
@@ -28,6 +28,7 @@ from .common import (
     contiguous_last_dim,
     create_indices_fake,
     create_num_blocks_fake_generator,
+    flex_tma_compatible,
     freeze_irnodes,
     get_fwd_subgraph_outputs,
     get_gqa_shared_heads,
@@ -449,7 +450,8 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
             # Intel GPU enables TMA by default
             cur_kernel_options.setdefault("USE_TMA", bool(torch.xpu.is_available()))
 
-            if cur_kernel_options["USE_TMA"] and not can_use_tma(query, key, value):
+            # Only key and value are TMA-loaded here.
+            if cur_kernel_options["USE_TMA"] and not flex_tma_compatible(key, value):
                 cur_kernel_options["USE_TMA"] = False
 
         # Add ROCm-specific parameters if they exist in the config
