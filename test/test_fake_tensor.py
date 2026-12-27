@@ -2688,7 +2688,8 @@ def forward(self, x_1):
 
         if isinstance(mode, CppFakeTensorMode):
             label = "slow native fast path fallback"
-        op = getattr(torch.ops.aten, name).Tensor
+        packet = getattr(torch.ops.aten, name)
+        op = packet.Tensor if hasattr(packet, "Tensor") else packet.default
         fast = fake_impls.get_fast_op_impls()[op]
         with patch.object(fake_impls, "count_label") as count:
             result = fast(mode, x, y)
@@ -2707,9 +2708,9 @@ def forward(self, x_1):
             self.assertEqual(actual.storage_offset(), expected.storage_offset())
             self.assertIs(maybe_get_fake_mode(actual), mode)
 
-    @parametrize("name", ["lt", "gt", "ge"])
+    @parametrize("name", ["lt", "gt", "ge", "logical_and", "logical_or", "logical_xor"])
     @parametrize("transpose", [False, True])
-    def test_fast_ordered_comparison(self, name, transpose):
+    def test_fast_boolean_result(self, name, transpose):
         shape_env = ShapeEnv()
         mode = FakeTensorMode(shape_env=shape_env)
         size = shape_env.create_unbacked_symint()
