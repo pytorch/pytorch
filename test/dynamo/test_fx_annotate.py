@@ -461,6 +461,21 @@ class AnnotateTests(torch._dynamo.test_case.TestCase):
             [{"tag": "inner"}],
         )
 
+    def test_clearing_mempool_omits_empty_custom(self):
+        with fx_traceback.annotate({}):
+            self.assertNotIn("custom", fx_traceback.get_current_meta())
+
+        pool = {"mempool": 1, "mempool_device": 0}
+        with fx_traceback.annotate(pool):
+            with fx_traceback._annotate_mempool(None):
+                self.assertNotIn("custom", fx_traceback.get_current_meta())
+            self.assertEqual(fx_traceback.get_current_meta()["custom"], pool)
+            with fx_traceback.annotate({"tag": "keep"}):
+                with fx_traceback._annotate_mempool(None):
+                    self.assertEqual(
+                        fx_traceback.get_current_meta()["custom"], {"tag": "keep"}
+                    )
+
     def test_empty_annotation_reuses_unannotated_frame(self):
         def fn(x):
             return torch.sin(x)

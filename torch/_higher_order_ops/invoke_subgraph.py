@@ -1488,6 +1488,7 @@ def _(proxy_mode: ProxyTorchDispatchMode, subgraph, identifier, *operands):
         "call_function", invoke_subgraph, proxy_args, {}
     )
 
+    # See Note [CUDA MemPool inheritance in subgraphs].
     if "captured_mempool" in graph.meta:
         out_proxy.node.meta["captured_mempool"] = graph.meta["captured_mempool"]
 

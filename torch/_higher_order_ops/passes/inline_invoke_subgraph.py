@@ -111,6 +111,7 @@ def inline_invoke_subgraph_nodes(gm: GraphModule, invoke_nodes: list["Node"]) ->
                 if sub_node.op in ("placeholder", "output"):
                     continue
                 new_node = gm.graph.node_copy(sub_node, lambda n: env[n])
+                # See Note [CUDA MemPool inheritance in subgraphs].
                 # Inlining removes the call that would have entered the pool.
                 # Restore it on inherited nodes only, leaving explicit scopes intact.
                 if caller_pool is not None:

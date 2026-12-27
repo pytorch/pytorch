@@ -310,7 +310,8 @@ def _partition_hop(
             f"expected joint_hop_gm to be GraphModule, got {type(joint_hop_gm)}"
         )
 
-    # Save the pool before prepare_for_partitioner rebuilds the joint module.
+    # Prefer the forward module's capture record. Its call site and the
+    # joint graph carry copies in case a graph rebuild dropped the original.
     # See Note [CUDA MemPool inheritance in subgraphs].
     capture_meta = next(
         (
@@ -380,6 +381,7 @@ def _propagate_meta_info(
     # Copy all the fields from the old call_function node. And then override
     # the `val` meta field with the outputs of new_hop_gm.
     new_call_function_node.meta = copy.copy(old_call_function_node.meta)
+    # See Note [CUDA MemPool inheritance in subgraphs].
     if "captured_mempool" in new_hop_gm.meta:
         new_call_function_node.meta["captured_mempool"] = new_hop_gm.meta[
             "captured_mempool"

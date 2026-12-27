@@ -137,6 +137,47 @@ class TestInvokeSubgraph(TestCase):
         num_hops = len([n for n in joint.graph.nodes if n.target is hop])
         self.assertEqual(num_hops, 2)
 
+    def test_subgraph_wrapper_kwargs_preserve_metadata(self):
+        from torch._higher_order_ops.utils import SubgraphCallableWrapper
+        from torch.fx._lazy_graph_module import _LazyGraphModule
+        from torch.fx.experimental.proxy_tensor import make_fx
+        from torch.fx.traceback import preserve_node_meta
+
+        def body(x, scale=2, bias=0):
+            return x.sin() * scale + bias
+
+        gm = torch.fx.symbolic_trace(body)
+        (sin,) = gm.graph.find_nodes(op="call_method", target="sin")
+        sin.meta["custom"] = {"mempool": 1, "mempool_device": 0}
+        wrapped = SubgraphCallableWrapper(gm, gm)
+        x = torch.randn(4)
+        with preserve_node_meta():
+            traced = make_fx(lambda t: wrapped(t, bias=3))(x)
+            self.assertEqual(wrapped(bias=3, x=x, scale=4), body(x, 4, 3))
+            lazy = _LazyGraphModule.from_graphmodule(gm)
+            self.assertEqual(SubgraphCallableWrapper(lazy, lazy)(x=x), body(x))
+        self.assertEqual(traced(x), body(x, bias=3))
+        (replayed,) = traced.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.sin.default
+        )
+        self.assertEqual(replayed.meta["custom"]["mempool"], 1)
+        self.assertEqual(replayed.meta["custom"]["mempool_device"], 0)
+
+    def test_subgraph_wrapper_variadic_kwargs(self):
+        from torch._higher_order_ops.utils import SubgraphCallableWrapper
+        from torch.fx.traceback import preserve_node_meta
+
+        def body(x, **options):
+            return x + options.get("bias", 0)
+
+        gm = torch.fx.symbolic_trace(body)
+        wrapped = SubgraphCallableWrapper(gm, gm)
+        x = torch.randn(4)
+        with preserve_node_meta():
+            self.assertEqual(wrapped(x, bias=3), body(x, bias=3))
+            self.assertEqual(wrapped(x=x), body(x))
+            self.assertEqual(wrapped(x), body(x))
+
     def test_mempool_annotations_in_reused_region(self):
         from torch._higher_order_ops.passes.inline_invoke_subgraph import (
             inline_invoke_subgraph,
@@ -144,6 +185,10 @@ class TestInvokeSubgraph(TestCase):
         from torch.fx.traceback import annotate
 
         pool = {"mempool": 1, "mempool_device": 0}
+
+        def pool_annotations(node):
+            custom = node.meta.get("custom", {})
+            return {key: custom[key] for key in pool if key in custom}
 
         @nested_compile_region
         def region(x):
@@ -154,7 +199,8 @@ class TestInvokeSubgraph(TestCase):
         def fn(x):
             with annotate(pool):
                 a = region(x)
-            return a, region(x + 1)
+            with annotate({"tag": "other"}):
+                return a, region(x + 1)
 
         backend = EagerAndRecordGraphs()
         torch.compile(fn, backend=backend, fullgraph=True)(torch.randn(4))
@@ -163,22 +209,22 @@ class TestInvokeSubgraph(TestCase):
             op="call_function", target=torch.ops.higher_order.invoke_subgraph
         )
         self.assertEqual(first.args[1], second.args[1])
-        self.assertEqual(first.meta["custom"], pool)
-        self.assertNotIn("custom", second.meta)
+        self.assertEqual(pool_annotations(first), pool)
+        self.assertEqual(pool_annotations(second), {})
         body = gm.get_submodule(first.args[0].target)
         (sin,) = body.graph.find_nodes(op="call_method", target="sin")
         (cos,) = body.graph.find_nodes(op="call_method", target="cos")
-        self.assertNotIn("custom", sin.meta)
-        self.assertEqual(cos.meta["custom"], pool)
+        self.assertEqual(pool_annotations(sin), {})
+        self.assertEqual(pool_annotations(cos), pool)
 
         # Without a call to enter the pool, only the inherited allocation
         # should change with the call site.
         inline_invoke_subgraph(gm)
         left, right = gm.graph.find_nodes(op="call_method", target="sin")
-        self.assertEqual(left.meta["custom"], pool)
-        self.assertNotIn("custom", right.meta)
+        self.assertEqual(pool_annotations(left), pool)
+        self.assertEqual(pool_annotations(right), {})
         for node in gm.graph.find_nodes(op="call_method", target="cos"):
-            self.assertEqual(node.meta["custom"], pool)
+            self.assertEqual(pool_annotations(node), pool)
 
     def test_captured_mempool_survives_wrapping_and_module_rebuild(self):
         from torch._higher_order_ops.utils import SubgraphCallableWrapper
