@@ -1255,6 +1255,12 @@ class NestedReduction:
             for node in nodes
         ):
             return None
+        # Most nodes can't be grouped, and there can be many ancestors below.
+        grouping = cls._sub_parent_epilogue_candidate_nodes(
+            nodes, numel, rnumel, persistent_factor=factor
+        )
+        if grouping is None:
+            return None
         reduction = reductions[0]
         # Leave reductions that the outer + grouped planner can own to it; it
         # needs an upstream reduction over the same full domain.
@@ -1270,9 +1276,7 @@ class NestedReduction:
                 )
             ):
                 return None
-        return cls._sub_parent_epilogue_candidate_nodes(
-            nodes, numel, rnumel, persistent_factor=factor
-        )
+        return grouping
 
     @staticmethod
     def _order_sub_parent_parent_nodes(
