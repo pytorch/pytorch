@@ -537,6 +537,24 @@ class TestFakeDistributedSingleProc(torch._dynamo.test_case.TestCase):
         for n, p in model.named_parameters():
             self.assertEqual(before[n], p.detach())
 
+    def test_ddp_optimizer_reused_parameter(self):
+        opt = DDPOptimizer(
+            bucket_bytes_cap=256,
+            first_bucket_cap=256,
+            backend_compile_fn=lambda gm, inputs: gm.forward,
+        )
+
+        def f(x, shared, other):
+            return ((x @ shared).relu() @ shared).relu() @ other
+
+        x = torch.randn(2, 8)
+        shared = nn.Parameter(torch.randn(8, 8))
+        other = nn.Parameter(torch.randn(8, 8))
+        compiled = torch.compile(f, backend=opt.compile_fn, fullgraph=True)
+        self.assertEqual(compiled(x, shared, other), f(x, shared, other))
+        self.assertEqual([b.size for b in opt.buckets], [256, 256])
+        self.assertEqual(len({pid for b in opt.buckets for pid in b.param_ids}), 2)
+
     @patch.object(config, "optimize_ddp", True)
     def test_ddp_optimizer_fakify_first_call_scoping(self):
         import gc

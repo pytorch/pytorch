@@ -489,6 +489,9 @@ class DDPOptimizer:
         return hasattr(parameter, "_ddp_ignored") and parameter._ddp_ignored
 
     def add_param(self, bucket: Bucket, param: torch.nn.Parameter, name: str) -> None:
+        if id(param) in self._processed_param_ids:
+            return
+        self._processed_param_ids.add(id(param))
         bucket.size += param.untyped_storage().nbytes()
         bucket.params.append(name)
         bucket.param_ids.append(id(param))
@@ -533,6 +536,9 @@ class DDPOptimizer:
         """
         # 1: compute the partition map according to DDP bucket logic
         buckets = [Bucket()]  # (size, param_names)
+        # A tied parameter contributes one gradient to the reducer, even when
+        # its uses land in different buckets during the reverse traversal.
+        self._processed_param_ids: set[int] = set()
         processed_modules: set[torch.nn.Module] = set()
         for node in reversed(gm.graph.nodes):
             if node.op in ("output", "placeholder"):
