@@ -27,6 +27,7 @@ from torch._C._functorch import (
     _add_batch_dim,
     _unwrap_functional_tensor,
     _wrap_functional_tensor,
+    get_dynamic_layer_stack_depth,
     get_unwrapped,
     is_batchedtensor,
     is_functorch_wrapped_tensor,
@@ -38,7 +39,9 @@ from torch._C._functorch import (
 )
 from torch._custom_class_base import CustomClassBase
 from torch._dispatch.python import enable_python_dispatcher
+from torch._functorch import pyfunctorch
 from torch._logging import trace_structured
+from torch._ops import _backend_functorch
 from torch.utils._mode_utils import no_dispatch
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 from torch.utils._typing_utils import not_none
@@ -136,6 +139,117 @@ def disable_inference_mode_for_fake_prop() -> Generator[None, None, None]:
         tls.disable_inference_mode = prior
 
 
+def _backend_functorch_layers(t: torch.Tensor) -> list[Any] | None:
+    state = getattr(_backend_functorch, "state", None)
+    if state is not None and is_functorch_wrapped_tensor(t):
+        owner = state.owner(maybe_get_level(t))
+        if owner is not None:
+            return owner.layers
+    return None
+
+
+@dataclass
+class _BackendFunctorchState:
+    layers: list[Any]
+    parent: _BackendFunctorchState | None
+
+    def owner(self, level: int) -> _BackendFunctorchState | None:
+        # Nested backends suspend stacks with a shared prefix. Pick the
+        # outermost one that contains the tensor's level.
+        if not 0 < level <= len(self.layers):
+            return None
+        state = self
+        while state.parent is not None and level <= len(state.parent.layers):
+            state = state.parent
+        return state
+
+    def dispatch(
+        self, op: torch._ops.OpOverload
+    ) -> torch._C.DispatchKey | Callable[..., Any]:
+        # Backward may use a wrapped scalar saved by a local transform. Sending
+        # it through Python tries to read the wrapper's nonexistent data pointer.
+        if (
+            torch._C._current_graph_task_id() != -1
+            and get_dynamic_layer_stack_depth() > len(self.layers)
+        ):
+            return torch._C.DispatchKey.FuncTorchDynamicLayerFrontMode
+        return functools.partial(self.run, op)
+
+    def run(self, func: torch._ops.OpOverload, /, *args: Any, **kwargs: Any) -> Any:
+        depth = get_dynamic_layer_stack_depth()
+        stack = None
+        local = False
+        functional_level = None
+        # Most operators have only positional tensor arguments.
+        tensors = (
+            args
+            if not kwargs and all(isinstance(a, torch.Tensor) for a in args)
+            else torch._ops._get_tensors(args, kwargs)
+        )
+        for arg in tensors:
+            # Saved tensors can outlive the grad layers that wrapped them.
+            # Look through expired wrappers only to select the caller's stack.
+            while is_gradtrackingtensor(arg) and maybe_get_level(arg) < 0:
+                arg = get_unwrapped(arg)
+            if not is_functorch_wrapped_tensor(arg):
+                continue
+            level = maybe_get_level(arg)
+            owner = self.owner(level)
+            if owner is None:
+                local = True
+                continue
+            # Two suspended functionalization layers cannot share a base tensor.
+            if self.parent is not None and torch._is_functional_tensor(arg):
+                if functional_level is not None and level != functional_level:
+                    raise RuntimeError(
+                        "Cannot combine functional tensors from "
+                        "different suspended functorch stacks"
+                    )
+                functional_level = level
+            if stack is None or len(owner.layers) > len(stack.layers):
+                # The deepest stack also contains all the outer levels.
+                stack = owner
+
+        # Creating a dual starts the local JVP even when its primal is a caller input.
+        if depth > len(self.layers) and (
+            local or stack is None or func is torch.ops.aten._make_dual.default
+        ):
+            # Run one local layer, then reconsider the unwrapped arguments at
+            # PreDispatch. Only caller-owned tensors need the suspended prefix.
+            return func._op_dk(
+                torch._C.DispatchKey.FuncTorchDynamicLayerFrontMode, *args, **kwargs
+            )
+
+        # Redispatch into the enclosing backend for a nested transform.
+        # At the outermost level, let the native dispatcher handle the op.
+        target = stack.layers if stack is not None else []
+        parent = stack.parent if stack is not None else None
+        with (
+            parent.activate()
+            if parent is not None
+            else torch._C._ExcludeDispatchKeyGuard(_PRE_DISPATCH)
+        ):
+            if parent is None and (depth == len(target) or local):
+                return func(*args, **kwargs)
+            with (
+                pyfunctorch.temporarily_clear_interpreter_stack(),
+                pyfunctorch.temporarily_restore_interpreter_stack(target),
+            ):
+                return func(*args, **kwargs)
+
+    @contextmanager
+    def activate(self) -> Generator[None, None, None]:
+        prior = getattr(_backend_functorch, "state", None)
+        _backend_functorch.state = self
+        try:
+            yield
+        finally:
+            _backend_functorch.state = prior
+
+
+_PRE_DISPATCH = torch._C.DispatchKeySet(torch._C.DispatchKey.PreDispatch)
+
+
 @contextmanager
 def suspend_functorch_for_backend(
     example_inputs: list[torch.Tensor], gm: torch.nn.Module | None = None
@@ -144,32 +258,17 @@ def suspend_functorch_for_backend(
         yield
         return
 
-    # A nested compiler can receive both outer inputs and tensors wrapped
-    # by the backend. Their level numbers can overlap.
-    prior = getattr(tls, "backend_functorch", None)
-    # Share the weak map so wrappers created by a nested conversion can
-    # still be described after returning to the outer backend.
-    by_tensor = WeakIdKeyDictionary() if prior is None else prior[1]
-    with torch._functorch.pyfunctorch.temporarily_clear_interpreter_stack() as layers:
-
-        def remember(t: torch.Tensor) -> None:
-            while is_functorch_wrapped_tensor(t):
-                by_tensor.setdefault(t, layers)
-                t = get_unwrapped(t)
-
-        for t in example_inputs:
-            if isinstance(t, torch.Tensor):
-                remember(t)
-        if gm is not None:
-            for t in gm.buffers():
-                remember(t)
-            for p in gm.parameters():
-                remember(p)
-        tls.backend_functorch = layers, by_tensor
-        try:
+    prior = getattr(_backend_functorch, "state", None)
+    with (
+        pyfunctorch.temporarily_clear_interpreter_stack() as layers,
+        _BackendFunctorchState(layers, prior).activate(),
+    ):
+        if prior is not None:
             yield
-        finally:
-            tls.backend_functorch = prior
+            return
+        # Restore layers before autograd and Functionalize handle wrapped inputs.
+        with torch._C._EnablePreDispatch(), enable_python_dispatcher():
+            yield
 
 
 def assert_metadata_eq(
@@ -398,12 +497,9 @@ class MetaTensorDescriber:
         # Resolve the stack for each wrapper, including recursive descriptions
         # of gradients and subclass attributes. A backend-local transform keeps
         # its own stack unless the wrapper came from a suspended caller.
-        maybe_functorch_stack = None
-        if is_functorch_wrapped and (state := getattr(tls, "backend_functorch", None)):
-            layers, by_tensor = state
-            maybe_functorch_stack = by_tensor.get(t)
-            if maybe_functorch_stack is None and peek_interpreter_stack() is None:
-                maybe_functorch_stack = layers
+        maybe_functorch_stack = (
+            _backend_functorch_layers(t) if is_functorch_wrapped else None
+        )
         current_level = None
         if is_batchedtensor_v or is_gradtrackingtensor_v:
             unwrapped = self.describe_tensor(get_unwrapped(t), trace=trace)
@@ -1964,12 +2060,6 @@ class MetaConverter(Generic[_TensorT]):
                                             "t.data must not be None when copy_data is True"
                                         )
                                     _safe_copy(real_tensor, t.data)
-                        # FakeTensorProp may convert the new wrapper again.
-                        if t.functorch_stack and (
-                            state := getattr(tls, "backend_functorch", None)
-                        ):
-                            _, by_tensor = state
-                            by_tensor.setdefault(r, t.functorch_stack)
                         # pyrefly: ignore [bad-return]
                         return r
 

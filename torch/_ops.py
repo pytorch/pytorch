@@ -5,6 +5,7 @@ import ctypes
 import importlib
 import inspect
 import sys
+import threading
 import types
 import weakref
 from collections.abc import Callable, Iterator, MutableMapping
@@ -712,6 +713,11 @@ class _ModeStackStateForPreDispatch:
 _mode_stack_state_for_pre_dispatch = _ModeStackStateForPreDispatch()
 
 
+# A suspended backend must remain active when a nested pre-dispatch mode
+# exits. Unlike the mode stack, this state belongs to the compiling thread.
+_backend_functorch = threading.local()
+
+
 def unset_mode_pre_dispatch(mode_key, schema_check=False):
     current_mode_stack_pre_dispatch = mode_stack_state_for_pre_dispatch()
     valid_keys = (
@@ -749,7 +755,7 @@ def unset_mode_pre_dispatch(mode_key, schema_check=False):
     # active mode left on the PreDispatch key. If there is nothing
     # active, we need to remove PreDispatch key from local dispatch include
     # set.
-    if new_pre_dispatch_len == 0:
+    if new_pre_dispatch_len == 0 and getattr(_backend_functorch, "state", None) is None:
         torch._C._dispatch_tls_set_dispatch_key_included(DispatchKey.PreDispatch, False)
 
     return current_mode
@@ -1130,6 +1136,18 @@ class OpOverload(OperatorBase, Generic[_P, _T]):
         functionality_key = torch._C._to_functionality_key(key)  # type: ignore[attr-defined]
         if functionality_key == DispatchKey.PreDispatch:
             curr_stack_len = _len_torch_dispatch_stack_pre_dispatch()
+            if (
+                not curr_stack_len
+                and (backend := getattr(_backend_functorch, "state", None)) is not None
+                and not torch._C._dispatch_tls_is_dispatch_key_excluded(
+                    DispatchKey.FuncTorchDynamicLayerFrontMode
+                )
+                and not torch._C._dispatch_tls_is_dispatch_key_excluded(
+                    DispatchKey.Python
+                )
+            ):
+                return backend.dispatch(self)
+
             # The check for Python in the exclude set is so we properly respect `with no_dispatch()`
             # calls inside of a mode.
             if (

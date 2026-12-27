@@ -479,15 +479,30 @@ def _check_randomness_arg(randomness: str) -> None:
         )
 
 
+def _restore_backend_layers() -> contextlib.AbstractContextManager[None]:
+    # A backend can run eager transforms while is_compiling() is true.
+    # Only skip the TLS lookup while Dynamo is tracing the transform.
+    if torch.compiler.is_dynamo_compiling():
+        return contextlib.nullcontext()
+    state = getattr(torch._ops._backend_functorch, "state", None)
+    if state is None or torch._C._functorch.peek_interpreter_stack() is not None:
+        return contextlib.nullcontext()
+    # Reserve the caller's levels before allocating a backend-local layer.
+    return torch._functorch.pyfunctorch.temporarily_restore_interpreter_stack(
+        state.layers
+    )
+
+
 @contextlib.contextmanager
 def vmap_increment_nesting(
     batch_size: int, randomness: str
 ) -> Generator[int, None, None]:
-    try:
-        vmap_level = _vmap_increment_nesting(batch_size, randomness)
-        yield vmap_level
-    finally:
-        _vmap_decrement_nesting()
+    with _restore_backend_layers():
+        try:
+            vmap_level = _vmap_increment_nesting(batch_size, randomness)
+            yield vmap_level
+        finally:
+            _vmap_decrement_nesting()
 
 
 def _flat_vmap(

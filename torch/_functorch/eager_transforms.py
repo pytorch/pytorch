@@ -48,7 +48,11 @@ from torch.utils._pytree import (
 )
 
 from .apis import _wraps_without_dynamo_attrs, vmap
-from .vmap import doesnt_support_saved_tensors_hooks, get_chunk_sizes
+from .vmap import (
+    _restore_backend_layers,
+    doesnt_support_saved_tensors_hooks,
+    get_chunk_sizes,
+)
 
 
 if TYPE_CHECKING:
@@ -403,7 +407,7 @@ def _vjp_with_argnums(
     #
     # Returns the same two elements as :func:`vjp` but the function returned, vjp_fn, returns a tuple of VJPs
     # for only the primal elements given by argnums.
-    with grad_increment_nesting() as level:
+    with _restore_backend_layers(), grad_increment_nesting() as level:
         # See NOTE [grad and vjp interaction with no_grad]
         with torch.enable_grad():
             primals = _wrap_all_tensors(primals, level)
@@ -1200,7 +1204,7 @@ def _jvp_with_argnums(
 
     global JVP_NESTING
 
-    with jvp_increment_nesting() as level:
+    with _restore_backend_layers(), jvp_increment_nesting() as level:
         with fwAD._set_fwd_grad_enabled(True):
             ctx = fwAD.dual_level if JVP_NESTING == 1 else contextlib.nullcontext
             with ctx():
@@ -1480,7 +1484,7 @@ def grad_and_value_impl(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> tuple[Any, Any]:
-    with grad_increment_nesting() as level:
+    with _restore_backend_layers(), grad_increment_nesting() as level:
         output, aux, grad_input = None, None, None
         # See NOTE [grad and vjp interaction with no_grad]
         with torch.enable_grad():
@@ -1771,10 +1775,16 @@ def functionalize(
             " replaced with their non-aliasing counterparts, {view}_copy.\n"
         )
 
+    @contextlib.contextmanager
+    def increment_nesting() -> Generator[int, None, None]:
+        try:
+            yield _func_increment_nesting(reapply_views)
+        finally:
+            _func_decrement_nesting()
+
     @_wraps_without_dynamo_attrs(func)
     def wrapped(*args: Any, **kwargs: Any) -> Any:
-        try:
-            func_level = _func_increment_nesting(reapply_views)
+        with _restore_backend_layers(), increment_nesting() as func_level:
             func_args = _wrap_all_tensors_to_functional(args, func_level)
             func_kwargs = _wrap_all_tensors_to_functional(kwargs, func_level)
 
@@ -1810,8 +1820,6 @@ def functionalize(
                     _propagate_functional_input_mutation(unwrapped, wrapped)
 
             return outputs
-        finally:
-            _func_decrement_nesting()
 
     return wrapped
 

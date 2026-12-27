@@ -6470,20 +6470,107 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(runtime_states, [True, False, True])
 
     def test_functionalize_backend_fake_tensor_prop(self):
+        from torch._C._functorch import maybe_get_level
         from torch._subclasses.fake_tensor import FakeTensorMode
         from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
         def fn(x):
-            return x.cos() + 1
+            return x.cos().view(-1) + 1
 
         def backend(gm, inputs):
             FakeTensorProp(gm, mode=FakeTensorMode()).propagate(*inputs)
+            for node in gm.graph.nodes:
+                if node.op != "output":
+                    self.assertEqual(maybe_get_level(node.meta["val"]), 1)
             self.assertEqual(torch._C._functorch.get_dynamic_layer_stack_depth(), 0)
             return gm.forward
 
         x = torch.randn(4)
         compiled = torch.compile(fn, backend=backend, fullgraph=True, dynamic=False)
         self.assertEqual(torch.func.functionalize(compiled)(x), fn(x))
+
+    def test_backend_preserves_wrapper_after_nested_suspension(self):
+        from torch._C._functorch import get_unwrapped, maybe_get_level
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch._subclasses.meta_utils import suspend_functorch_for_backend
+        from torch.testing._internal.two_tensor import TwoTensor
+
+        def outer(x):
+            wrapper = TwoTensor(x, x)
+            converted = []
+
+            def inner(y):
+                with suspend_functorch_for_backend([y]):
+                    converted.append(FakeTensorMode().from_tensor(wrapper))
+                return y
+
+            with suspend_functorch_for_backend([wrapper]):
+                torch.func.functionalize(inner)(torch.randn(3))
+                # The caller's grad layer must outlive the local transform.
+                fake = converted[0].a
+                self.assertEqual(maybe_get_level(fake), 2)
+                self.assertEqual(maybe_get_level(get_unwrapped(fake)), 1)
+            return x.sum()
+
+        x = torch.randn(3)
+        grad = torch.func.grad(torch.func.functionalize(outer))
+        self.assertEqual(grad(x), torch.ones_like(x))
+
+    def test_backend_preserves_grad_during_local_transform(self):
+        from torch._C._functorch import maybe_get_level
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch._subclasses.meta_utils import suspend_functorch_for_backend
+
+        p = torch.nn.Parameter(torch.ones(3))
+
+        def caller(g):
+            p.grad = g
+
+            def backend(y):
+                fake = FakeTensorMode().from_tensor(p)
+                self.assertEqual(maybe_get_level(fake.grad), 1)
+                return y.sum()
+
+            with suspend_functorch_for_backend([p]):
+                torch.func.grad(torch.func.functionalize(backend))(torch.randn(3))
+            return g
+
+        x = torch.randn(3)
+        self.assertEqual(torch.func.functionalize(caller)(x), x)
+
+    def test_functionalize_backend_executes_graph_with_grad(self):
+        from torch._C._functorch import get_unwrapped, maybe_get_level
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+        def backend(gm, inputs):
+            def check(out):
+                self.assertEqual(maybe_get_level(out), 2)
+                self.assertEqual(maybe_get_level(get_unwrapped(out)), 1)
+
+            result = gm(*inputs)[0]
+            check(result)
+            # Only the VJP that depends on the graph result keeps its layers.
+            y = torch.ones(4)
+            _, pullback = torch.func.vjp(lambda a, b: (a.sin(), b * result), y, y)
+            local, dependent = pullback((y, y))
+            self.assertEqual(maybe_get_level(local), -1)
+            check(dependent)
+            with FakeTensorMode() as mode, torch._C.DisableTorchFunction():
+                check(gm(mode.from_tensor(inputs[0]))[0])
+            out = FakeTensorProp(gm, mode=FakeTensorMode()).propagate(*inputs)[0]
+            check(out)
+            self.assertFalse(get_unwrapped(out).is_leaf)
+            self.assertEqual(torch._C._functorch.get_dynamic_layer_stack_depth(), 0)
+            return gm.forward
+
+        def fn(x):
+            return x.sin().view(-1).sum()
+
+        compiled = torch.compile(fn, backend=backend, fullgraph=True, dynamic=False)
+        x = torch.randn(4)
+        grad = torch.func.grad(torch.func.functionalize(compiled))
+        self.assertEqual(grad(x), x.cos())
 
     def test_functionalize_backend_graph_buffer(self):
         from torch._subclasses.fake_tensor import FakeTensorMode
@@ -6557,11 +6644,12 @@ class GraphModule(torch.nn.Module):
 
         def compile_input(x):
             def backend(y):
-                # This transform reuses level 1 while x belongs to level 2.
+                # The backend transform nests above the caller's two layers.
                 with suspend_functorch_for_backend([x, y]):
                     fake = FakeTensorMode().from_tensor(x)
                     local = FakeTensorMode().from_tensor(y)
-                    self.assertEqual(maybe_get_level(local), 1)
+                    self.assertEqual(maybe_get_level(y), 3)
+                    self.assertEqual(maybe_get_level(local), maybe_get_level(y))
                 fake = FakeTensorMode().from_tensor(fake)
                 self.assertEqual(maybe_get_level(fake), maybe_get_level(x))
                 self.assertEqual(maybe_get_level(get_unwrapped(fake)), 1)

@@ -6,8 +6,10 @@ from torch._subclasses.fake_tensor import (
     FakeTensorMode,
     is_fake_tensor,
     maybe_get_fake_device,
+    maybe_get_fake_mode,
     maybe_set_fake_device,
 )
+from torch._subclasses.meta_utils import _backend_functorch_layers
 from torch.fx import Node
 from torch.fx._compatibility import compatibility
 from torch.fx.experimental.proxy_tensor import py_sym_types, snapshot_fake
@@ -88,7 +90,13 @@ class FakeTensorProp(torch.fx.Interpreter):
         rebind_unbacked(self._mode.shape_env, n, result)
 
         def extract_val(obj: Any) -> Any:
-            if is_fake_tensor(obj):
+            # A functorch wrapper around one of our fake tensors is already
+            # fake. Re-converting it loses grad history and view metadata.
+            if is_fake_tensor(obj) or (
+                isinstance(obj, torch.Tensor)
+                and _backend_functorch_layers(obj) is not None
+                and maybe_get_fake_mode(obj) is self._mode
+            ):
                 return snapshot_fake(obj)
             elif isinstance(obj, torch.Tensor):
                 # TODO: How is it possible that we get a non fake tensor?  We
