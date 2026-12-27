@@ -19,6 +19,7 @@
 #endif
 
 #if AT_MKL_ENABLED()
+#include <ATen/mkl/Utils.h>
 #include <mkl.h>
 #endif
 
@@ -199,6 +200,9 @@ void invoke_parallel(
 } // namespace internal
 
 void init_num_threads() {
+#if AT_MKL_ENABLED()
+  at::mkl::init_vml_dispatch();
+#endif
 #ifdef _OPENMP
   omp_set_num_threads(1);
 #endif

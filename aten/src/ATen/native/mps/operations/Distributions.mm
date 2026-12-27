@@ -8,6 +8,8 @@
 #include <ATen/native/TensorFactories.h>
 #include <ATen/native/UnaryOps.h>
 #include <ATen/native/mps/OperationUtils.h>
+#include <ATen/native/mps/kernels/Distributions.h>
+#include <c10/util/safe_conv.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -93,9 +95,9 @@ static void distribution_kernel_mps_impl(TensorIteratorBase& iter,
   }
 
   // After `with_32bit_indexing` decomposition `iter.numel()` fits in uint32,
-  // but `checked_convert` keeps us honest if anything ever reaches the kernel
+  // but `safe_conv` keeps us honest if anything ever reaches the kernel
   // with a count that would silently truncate.
-  const uint32_t numel = c10::checked_convert<uint32_t>(iter.numel(), "uint32_t");
+  const uint32_t numel = c10::safe_conv<uint32_t>(iter.numel(), "number of generated samples");
   const int64_t threads = at::ceil_div<int64_t>(numel, elements_per_thread);
 
   auto mps_gen = get_generator_or_default<MPSGeneratorImpl>(gen, at::mps::detail::getDefaultMPSGenerator());
@@ -189,10 +191,10 @@ static Tensor& bernoulli_tensor_mps_impl(Tensor& self, const Tensor& p_, std::op
       @autoreleasepool {
         auto computeEncoder = stream->commandEncoder();
         [computeEncoder setComputePipelineState:pso];
-        const auto numel = c10::checked_convert<uint32_t>(output.numel(), "uint32_t");
+        const auto numel = c10::safe_conv<uint32_t>(output.numel(), "output.numel()");
         mtl_setArgs(
             computeEncoder, output, p_float, std::array<long, 2>{seed, base_offset}, numel, stream->getErrorBuffer());
-        mtl_dispatch1DJob(computeEncoder, pso, at::ceil_div(numel, 4u));
+        mtl_dispatch1DJob(computeEncoder, pso, at::ceil_div<int64_t>(numel, 4));
       }
     });
   }
@@ -268,7 +270,7 @@ static void random_int_dispatch(TensorIteratorBase& iter,
                                 int64_t base,
                                 int64_t range_param,
                                 std::optional<Generator> gen) {
-  const int64_t elts_per_thread = (iter.element_size(0) == 8) ? 2 : 4;
+  const int64_t elts_per_thread = random_int_elems_per_thread(iter.element_size(0));
   distribution_kernel_mps_impl(iter,
                                std::array<long, 2>{base, range_param},
                                "random_int",
@@ -349,14 +351,12 @@ Tensor _s_gamma_mps(const Tensor& alpha, std::optional<Generator> gen) {
 
     int64_t seed;
     int64_t base_offset;
-    // Each thread may consume up to GAMMA_RANDOMS_STRIDE random numbers
-    constexpr int64_t GAMMA_RANDOMS_STRIDE = 32;
     {
       // See Note [Acquire lock when using random generators]
       std::lock_guard<std::mutex> lock(mps_gen->mutex_);
       seed = static_cast<int64_t>(mps_gen->current_seed());
       base_offset = static_cast<int64_t>(mps_gen->get_offset());
-      mps_gen->set_offset(base_offset + GAMMA_RANDOMS_STRIDE * ret.numel());
+      mps_gen->set_offset(base_offset + kRandomsStridePerElement * ret.numel());
     }
 
     dispatch_sync_with_rethrow(stream->queue(), ^() {
@@ -389,14 +389,12 @@ Tensor _s_poisson_mps(const Tensor& lambda, std::optional<Generator> gen) {
 
     int64_t seed;
     int64_t base_offset;
-    // Each thread may consume up to POISSON_RANDOMS_STRIDE random numbers
-    constexpr int64_t POISSON_RANDOMS_STRIDE = 32;
     {
       // See Note [Acquire lock when using random generators]
       std::lock_guard<std::mutex> lock(mps_gen->mutex_);
       seed = static_cast<int64_t>(mps_gen->current_seed());
       base_offset = static_cast<int64_t>(mps_gen->get_offset());
-      mps_gen->set_offset(base_offset + POISSON_RANDOMS_STRIDE * ret.numel());
+      mps_gen->set_offset(base_offset + kRandomsStridePerElement * ret.numel());
     }
 
     dispatch_sync_with_rethrow(stream->queue(), ^() {
@@ -433,13 +431,12 @@ Tensor _s_dirichlet_mps(const Tensor& alpha, std::optional<Generator> gen) {
 
     int64_t seed;
     int64_t base_offset;
-    constexpr int64_t GAMMA_RANDOMS_STRIDE = 32;
     {
       // See Note [Acquire lock when using random generators]
       std::lock_guard<std::mutex> lock(mps_gen->mutex_);
       seed = static_cast<int64_t>(mps_gen->current_seed());
       base_offset = static_cast<int64_t>(mps_gen->get_offset());
-      mps_gen->set_offset(base_offset + GAMMA_RANDOMS_STRIDE * ret.numel());
+      mps_gen->set_offset(base_offset + kRandomsStridePerElement * ret.numel());
     }
 
     dispatch_sync_with_rethrow(stream->queue(), ^() {
@@ -543,13 +540,12 @@ Tensor _s_binomial_mps(const Tensor& count, const Tensor& prob, std::optional<Ge
 
     int64_t seed;
     int64_t base_offset;
-    constexpr int64_t BINOMIAL_RANDOMS_STRIDE = 32;
     {
       // See Note [Acquire lock when using random generators]
       std::lock_guard<std::mutex> lock(mps_gen->mutex_);
       seed = static_cast<int64_t>(mps_gen->current_seed());
       base_offset = static_cast<int64_t>(mps_gen->get_offset());
-      mps_gen->set_offset(base_offset + BINOMIAL_RANDOMS_STRIDE * ret.numel());
+      mps_gen->set_offset(base_offset + kRandomsStridePerElement * ret.numel());
     }
 
     dispatch_sync_with_rethrow(stream->queue(), ^() {
@@ -584,11 +580,12 @@ Tensor& randperm_out_mps(int64_t n, std::optional<Generator> generator, Tensor& 
 
   // Small-n fast path: single-threadgroup Fisher-Yates kernel writes the
   // permutation directly into `result`, skipping the keys + argsort + copy
-  // pipeline. Threadgroup memory caps us at 4096 uint indices, but the swap
+  // pipeline. Threadgroup memory caps us at kRandpermSmallMaxN indices, but the swap
   // loop runs serially on thread 0 — measurement (M4 Max) puts the crossover
   // with the parallel sort path near n = 384 (past that the serial swap loop
   // costs more than launching the sort).
   constexpr int64_t kRandpermSmallThreshold = 384;
+  static_assert(kRandpermSmallThreshold <= kRandpermSmallMaxN);
   const auto stype = result.scalar_type();
   const bool small_path_supported = (stype == kInt || stype == kLong) && result.is_contiguous();
   if (n <= kRandpermSmallThreshold && small_path_supported) {
