@@ -2847,7 +2847,6 @@ def forward(self, x_1):
             self.assertEqual(unique.shape[dim], 0)
         else:
             self.assertTrue(free_unbacked_symbols(unique.shape[dim]))
-        
         self.assertEqual(inverse.shape, (x.shape[dim],))
         self.assertEqual(counts.shape, (unique.shape[dim],))
 
