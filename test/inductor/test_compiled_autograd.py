@@ -5534,6 +5534,7 @@ known_graph_breaks_tests = {
     "test_post_accumulate_grad_hook_returns_not_None",  # throws
     "test_custom_function_cycle",  # assertEqual
     "test_custom_function_double_backward_saved_intermediate_allowed",  # assertIsNone
+    "test_custom_function_saved_intermediate_enable_grad_in_backward",  # requires_grad setter
     "test_mark_non_differentiable_mixed",  # assertTrue
     "test_materialize_grads",  # assertEqual
     "test_return_leaf",  # assertEqual
@@ -5685,6 +5686,7 @@ xfail_by_backend = {
         "test_naughty_autograd_function_stashing_ctx",  # error not raised
         "test_custom_function_double_backward_through_saved_intermediate",  # error not raised
         "test_custom_function_double_backward_through_saved_view",  # error not raised
+        "test_custom_function_double_backward_cast_inputs",  # error not raised
         "test_unrelated_inputs",  # batched gradients
         "test_nested_checkpoint_early_stop_False",  # unpack hook grad_fn semantics
         "test_nested_checkpoint_early_stop_True",  # unpack hook grad_fn semantics

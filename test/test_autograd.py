@@ -10779,21 +10779,73 @@ Done""",
         class SubTensor(torch.Tensor):
             pass
 
-        class Double(Function):
+        sub = torch.full((3,), 2.0).as_subclass(SubTensor)
+        param = torch.nn.Parameter(torch.full((3,), 2.0), requires_grad=False)
+
+        class Quadruple(Function):
             @staticmethod
             def forward(ctx, x):
-                ctx.save_for_backward(torch.full_like(x, 2).as_subclass(SubTensor))
-                return 2 * x
+                ctx.save_for_backward(sub, param)
+                return 4 * x
 
             @staticmethod
             def backward(ctx, grad_output):
-                (two,) = ctx.saved_tensors
+                two, two_param = ctx.saved_tensors
                 self.assertIs(type(two), SubTensor)
-                return grad_output * two
+                self.assertIs(type(two_param), torch.nn.Parameter)
+                return grad_output * two * two_param
 
         x = torch.randn(3, requires_grad=True)
         for create_graph in (False, True):
-            torch.autograd.grad(Double.apply(x).sum(), x, create_graph=create_graph)
+            torch.autograd.grad(Quadruple.apply(x).sum(), x, create_graph=create_graph)
+
+    def test_custom_function_saved_intermediate_enable_grad_in_backward(self):
+        class Cube(Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.save_for_backward(x.clone())
+                return x**3
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                # The graph that backward builds for itself starts at x.
+                with torch.enable_grad():
+                    (x,) = ctx.saved_tensors
+                    x.requires_grad = True
+                    out = x**3
+                out.backward(grad_output)
+                return x.grad
+
+        x = torch.randn(3, dtype=torch.double, requires_grad=True)
+        (gx,) = torch.autograd.grad(Cube.apply(x).sum(), x)
+        self.assertEqual(gx, 3 * x**2)
+
+    def test_custom_function_double_backward_cast_inputs(self):
+        class Square(Function):
+            @staticmethod
+            @torch.amp.custom_fwd(device_type="cpu", cast_inputs=torch.float32)
+            def forward(ctx, x):
+                self.assertEqual(x.dtype, torch.float32)
+                ctx.save_for_backward(x)
+                return x**2
+
+            @staticmethod
+            @torch.amp.custom_bwd(device_type="cpu")
+            def backward(ctx, grad_output):
+                (x,) = ctx.saved_tensors
+                return grad_output * 2 * x
+
+        def double_backward(x):
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                out = Square.apply(x)
+            (gx,) = torch.autograd.grad(out.sum(), x, create_graph=True)
+            return torch.autograd.grad(gx.sum(), x)
+
+        # Without a cast, forward saves the input itself.
+        x = torch.randn(3, requires_grad=True)
+        self.assertEqual(double_backward(x)[0], torch.full_like(x, 2))
+        with self.assertRaisesRegex(RuntimeError, r"custom_fwd\(cast_inputs=\.\.\.\)"):
+            double_backward(torch.randn(3, dtype=torch.bfloat16, requires_grad=True))
 
     def test_custom_function_saved_constant_forward_over_reverse(self):
         class Mul(Function):

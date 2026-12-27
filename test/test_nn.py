@@ -16149,6 +16149,8 @@ class TestNNDeviceType(NNTestCase):
             grads = torch.autograd.grad(fn(out), [inp, lw], create_graph=True)
             self.assertEqual(grads, expected)
 
+        # The upstream grad must require grad for the grads to have a graph.
+        grads = torch.autograd.grad((out ** 2).sum(), [inp, lw], create_graph=True)
         with self.assertRaisesRegex(RuntimeError, "marked with @once_differentiable"):
             grads[0].sum().backward()
 

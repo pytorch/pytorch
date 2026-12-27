@@ -423,3 +423,9 @@ with autocast(device_type='cuda', dtype=torch.float16):
     # func will run in float32, regardless of the surrounding autocast state
     output = func(input)
 ```
+
+If `cast_inputs` changes the dtype of an input, `forward` saves the cast copy, and autograd
+does not know that the copy depends on the input. Double backward through it, for example
+for a gradient penalty, raises an error. To support double backward, do not use
+`cast_inputs`. Save the input itself. Then disable autocast and cast the input in both
+`forward` and `backward`.
