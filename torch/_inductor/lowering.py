@@ -89,7 +89,7 @@ from .ir import (
     validate_ir,
     View,
 )
-from .ops_handler import register_pointwise_op
+from .ops_handler import DefaultHandler, register_pointwise_op
 from .utils import (
     ceildiv,
     convert_symint_to_expr,
@@ -109,7 +109,7 @@ from .utils import (
     sympy_product,
     use_scatter_fallback,
 )
-from .virtualized import ops, V
+from .virtualized import ops, OpsValue, V
 
 
 if TYPE_CHECKING:
@@ -375,6 +375,236 @@ def _get_pointwise_device(
     return device
 
 
+# fp64 ops that are slow per GPU thread and supported directly in both the
+# Python (`math`) and C++ (`<cmath>`) wrappers. Cheap ops (mul, add, sub, neg)
+# stay inlined when they appear without an expensive fp64 op.
+_HOST_SCALAR_UNARY_EXPENSIVE_OPS: frozenset[str] = frozenset(
+    (
+        "reciprocal",
+        "sqrt",
+        "rsqrt",
+        "exp",
+        "exp2",
+        "expm1",
+        "log",
+        "log2",
+        "log10",
+        "log1p",
+        "sin",
+        "cos",
+        "tan",
+        "asin",
+        "acos",
+        "atan",
+        "sinh",
+        "cosh",
+        "tanh",
+        "asinh",
+        "acosh",
+        "atanh",
+        "sigmoid",
+        "erf",
+        "erfc",
+    )
+)
+
+_HOST_SCALAR_BINARY_EXPENSIVE_OPS: frozenset[str] = frozenset(
+    (
+        "pow",
+        "truediv",
+        "div_rn",
+        "atan2",
+        "hypot",
+        "fmod",
+        "remainder",
+        "ldexp",
+    )
+)
+
+_HOST_SCALAR_UNARY_CHEAP_FP64_OPS: frozenset[str] = frozenset(
+    ("neg", "abs", "floor", "ceil", "trunc", "round")
+)
+_HOST_SCALAR_PRED_FP64_OPS: frozenset[str] = frozenset(("isinf", "isnan"))
+_HOST_SCALAR_BINARY_CHEAP_FP64_OPS: frozenset[str] = frozenset(
+    ("add", "sub", "mul", "maximum", "minimum")
+)
+_HOST_SCALAR_CMP_OPS: frozenset[str] = frozenset(("eq", "ne", "lt", "le", "gt", "ge"))
+_HOST_SCALAR_BOOL_BINARY_OPS: frozenset[str] = frozenset(
+    ("logical_and", "logical_or", "bitwise_and", "bitwise_or", "bitwise_xor")
+)
+_HOST_SCALAR_DTYPES: frozenset[torch.dtype] = frozenset(
+    (torch.float64, torch.float32, torch.int64, torch.int32, torch.bool)
+)
+
+
+class _UnsupportedHostScalar(Exception):
+    """Internal sentinel raised when a 0-D CPU Pointwise cannot be lowered to HostScalar."""
+
+
+class _HostScalarExtractor(DefaultHandler):
+    """Ops handler that extracts a 0-D CPU Pointwise into a `HostScalarExpr`.
+
+    Raises `_UnsupportedHostScalar` on any op, dtype, or non-scalar load that
+    the wrapper cannot evaluate directly.
+    """
+
+    def __init__(self) -> None:
+        self.has_expensive_fp64 = False
+        self.inputs: dict[str, ir.IRNode] = {}
+        self.free_symbols: OrderedSet[sympy.Symbol] = OrderedSet()
+
+    def load(self, name: str, index: sympy.Expr) -> ir.HostScalarExpr:
+        if index != 0 or not V.graph.is_zero_dim_cpu_buffer(name):
+            raise _UnsupportedHostScalar
+        buf = V.graph.try_get_buffer(name)
+        dtype = V.graph.get_dtype(name)
+        if buf is None or dtype not in _HOST_SCALAR_DTYPES:
+            raise _UnsupportedHostScalar
+        if name not in self.inputs:
+            self.inputs[name] = buf
+        return ir.HostScalarExpr("load", (name,), dtype)
+
+    def constant(self, value: Any, dtype: torch.dtype) -> ir.HostScalarExpr:
+        if dtype not in _HOST_SCALAR_DTYPES:
+            raise _UnsupportedHostScalar
+        return ir.HostScalarExpr("const", (value,), dtype)
+
+    def index_expr(self, expr: sympy.Expr, dtype: torch.dtype) -> ir.HostScalarExpr:
+        if dtype not in _HOST_SCALAR_DTYPES:
+            raise _UnsupportedHostScalar
+        self.free_symbols.update(expr.free_symbols)
+        return ir.HostScalarExpr("sym", (expr,), dtype)
+
+    value_expr = index_expr
+
+    def to_dtype(
+        self,
+        x: Any,
+        dtype: torch.dtype,
+        src_dtype: torch.dtype | None = None,
+        use_compute_types: bool = True,
+    ) -> ir.HostScalarExpr:
+        if isinstance(x, OpsValue):
+            x = x.value
+        if not isinstance(x, ir.HostScalarExpr) or dtype not in _HOST_SCALAR_DTYPES:
+            raise _UnsupportedHostScalar
+        if x.dtype == dtype:
+            return x
+        return ir.HostScalarExpr("cast", (x,), dtype)
+
+    def masked(self, mask: Any, body: Callable[[], Any], other: Any) -> Any:
+        raise _UnsupportedHostScalar
+
+    def indirect_indexing(self, *args: Any, **kwargs: Any) -> sympy.Expr:
+        raise _UnsupportedHostScalar
+
+    def _default(
+        self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> ir.HostScalarExpr:
+        if kwargs:
+            raise _UnsupportedHostScalar
+        unwrapped = tuple(a.value if isinstance(a, OpsValue) else a for a in args)
+        if not all(isinstance(a, ir.HostScalarExpr) for a in unwrapped):
+            raise _UnsupportedHostScalar
+        args = unwrapped
+
+        if name in _HOST_SCALAR_UNARY_EXPENSIVE_OPS:
+            if len(args) != 1 or args[0].dtype != torch.float64:
+                raise _UnsupportedHostScalar
+            self.has_expensive_fp64 = True
+            return ir.HostScalarExpr(name, args, torch.float64)
+
+        if name in _HOST_SCALAR_BINARY_EXPENSIVE_OPS:
+            if len(args) != 2 or args[0].dtype != torch.float64:
+                raise _UnsupportedHostScalar
+            if name == "ldexp":
+                if args[1].dtype not in (torch.int64, torch.int32):
+                    raise _UnsupportedHostScalar
+            elif args[1].dtype != torch.float64:
+                raise _UnsupportedHostScalar
+            self.has_expensive_fp64 = True
+            return ir.HostScalarExpr(name, args, torch.float64)
+
+        # neg and abs of an fp32 value held as fp64 are exact.
+        if name in ("neg", "abs") and len(args) == 1 and args[0].dtype == torch.float32:
+            return ir.HostScalarExpr(name, args, torch.float32)
+
+        if name in _HOST_SCALAR_UNARY_CHEAP_FP64_OPS:
+            if len(args) != 1 or args[0].dtype != torch.float64:
+                raise _UnsupportedHostScalar
+            return ir.HostScalarExpr(name, args, torch.float64)
+
+        if name in _HOST_SCALAR_PRED_FP64_OPS:
+            if len(args) != 1 or args[0].dtype != torch.float64:
+                raise _UnsupportedHostScalar
+            return ir.HostScalarExpr(name, args, torch.bool)
+
+        if name in _HOST_SCALAR_BINARY_CHEAP_FP64_OPS:
+            if (
+                len(args) != 2
+                or args[0].dtype != torch.float64
+                or args[1].dtype != torch.float64
+            ):
+                raise _UnsupportedHostScalar
+            return ir.HostScalarExpr(name, args, torch.float64)
+
+        if name in _HOST_SCALAR_CMP_OPS:
+            if len(args) != 2 or args[0].dtype != args[1].dtype:
+                raise _UnsupportedHostScalar
+            return ir.HostScalarExpr(name, args, torch.bool)
+
+        if name in _HOST_SCALAR_BOOL_BINARY_OPS:
+            if (
+                len(args) != 2
+                or args[0].dtype != torch.bool
+                or args[1].dtype != torch.bool
+            ):
+                raise _UnsupportedHostScalar
+            return ir.HostScalarExpr(name, args, torch.bool)
+
+        if name in ("logical_not", "bitwise_not"):
+            if len(args) != 1 or args[0].dtype != torch.bool:
+                raise _UnsupportedHostScalar
+            return ir.HostScalarExpr("logical_not", args, torch.bool)
+
+        if name == "where":
+            if (
+                len(args) != 3
+                or args[0].dtype != torch.bool
+                or args[1].dtype != torch.float64
+                or args[2].dtype != torch.float64
+            ):
+                raise _UnsupportedHostScalar
+            return ir.HostScalarExpr(name, args, torch.float64)
+
+        raise _UnsupportedHostScalar
+
+
+def _try_extract_host_scalar(
+    pw: ir.Pointwise, device: torch.device
+) -> tuple[ir.HostScalarExpr, list[ir.IRNode], OrderedSet[sympy.Symbol]] | None:
+    """Extract a 0-D CPU Pointwise with an expensive fp64 op into a HostScalarExpr."""
+    if pw.get_dtype() not in _HOST_SCALAR_DTYPES:
+        return None
+    extractor = _HostScalarExtractor()
+    try:
+        with (
+            ir.allow_accessing_flexible_strides(),
+            V.graph.set_current_device(device),
+            V.set_ops_handler(extractor),
+        ):
+            expr = pw.inner_fn(())
+    except _UnsupportedHostScalar:
+        return None
+    if isinstance(expr, OpsValue):
+        expr = expr.value
+    if not extractor.has_expensive_fp64 or not isinstance(expr, ir.HostScalarExpr):
+        return None
+    if expr.dtype != pw.get_dtype():
+        expr = ir.HostScalarExpr("cast", (expr,), pw.get_dtype())
+    return expr, list(extractor.inputs.values()), extractor.free_symbols
+
+
 def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
     """Prepare CPU scalar operands for pointwise codegen on another device.
 
@@ -382,6 +612,19 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
     to Triton. Realized zero-dimensional CPU buffers can instead be registered
     by the scheduler and unwrapped by `should_unwrap_unspec_arg`. Immutable
     tensor constants are already safe: codegen loads a copy on the kernel's device.
+
+    A 0-D CPU expression read by a GPU Triton kernel:
+
+        reads non-scalar CPU storage (v[0] * 2.0)  -> realized on CPU
+        runs an expensive fp64 op (s ** -0.5)      -> computed once in the wrapper
+        only cheap ops (1.0 - lr * wd)             -> inlined into the GPU kernel
+
+    Wrapper hoisting also requires:
+    (a) `config.hoist_fp64_cpu_scalar_compute` on and a GPU Triton backend,
+    (b) CUDA graphs off (the wrapper only runs during capture; see
+        `_compute_fp64_gpu_scalar_once`),
+    (c) no FX wrapper (which launches only Triton kernels), and
+    (d) a value that changes between calls: reads a 0-D CPU buffer or uses a symbol.
     """
     cur_device = x.get_device()
     if not isinstance(x.data, ir.ReinterpretView):
@@ -391,21 +634,75 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
             and device.type != "cpu"
             and len(x.get_size()) == 0
             and not ir.is_storage_and_layout(x)
-            and any(
+        ):
+            read_names = x.get_read_names()
+            needs_non_scalar_cpu = any(
                 (
                     name not in V.graph.constants
                     or V.graph.allocated_constant_name.get(name, name)
                     in V.graph.mutated_named_buffers
                 )
                 and not V.graph.is_zero_dim_cpu_buffer(name)
-                for name in x.get_read_names()
+                for name in read_names
             )
-        ):
-            if isinstance(x.data, ir.StorageBox):
-                x.realize()
-            else:
-                # Preserve the scalar view's shape, not its backing buffer's.
-                return ir.ExternKernel.copy_input(x)
+            if needs_non_scalar_cpu:
+                if isinstance(x.data, ir.StorageBox):
+                    x.realize()
+                else:
+                    # Preserve the scalar view's shape, not its backing buffer's.
+                    return ir.ExternKernel.copy_input(x)
+                return x
+
+            # `GraphLowering` excludes `PointwiseSubgraphLowering`, whose
+            # `register_buffer` raises.
+            from .graph import GraphLowering
+
+            can_hoist_to_wrapper = (
+                config.hoist_fp64_cpu_scalar_compute
+                # Unwrapping 0-D CPU buffers (`should_unwrap_unspec_arg`) is
+                # Triton-only; non-Triton GPU backends would pass a CPU pointer.
+                and is_gpu(device.type)
+                and is_triton(device)
+                and isinstance(V.graph, GraphLowering)
+                # WrapperFxCodegen rejects raw wrapper lines (no HostScalarLine).
+                and not (config.fx_wrapper or V.graph.fx_wrapper)
+                # Under CUDA graphs or custom per-partition wrappers, the main
+                # wrapper runs once at capture or passes values across partitions.
+                and not config.triton.cudagraphs
+                and not V.graph.partition_plan.cudagraphs_per_partition
+                and not (V.graph.aot_mode and config.aot_inductor.cudagraphs)
+            )
+
+            if (
+                can_hoist_to_wrapper
+                and isinstance(x.data, ir.StorageBox)
+                and isinstance(x.data.data, ir.Pointwise)
+                # Hoist only values that change between calls: the expression
+                # reads a 0-D CPU buffer or uses a symbol (e.g. an int `step`).
+                and (
+                    any(V.graph.is_zero_dim_cpu_buffer(name) for name in read_names)
+                    or bool(x.data.data.inner_fn_free_symbols())
+                )
+            ):
+                extracted = _try_extract_host_scalar(x.data.data, device)
+                if extracted is not None:
+                    expr, inputs, free_symbols = extracted
+                    pw = x.data.data
+                    hs = ir.HostScalar(
+                        dtype=pw.get_dtype(),
+                        inputs=inputs,
+                        expr=expr,
+                        free_symbols=free_symbols,
+                    )
+                    hs.name = V.graph.register_buffer(hs)
+                    V.graph.register_operation(hs)
+                    V.graph.never_reuse_but_free_buffers.add(hs.name)
+                    hs.origins = x.data.origins
+                    hs.origin_node = pw.get_origin_node()
+                    hs.traceback = pw.get_traceback()
+                    # Mutate the shared StorageBox in place so all consumers
+                    # reuse this single wrapper-computed scalar.
+                    x.data.data = hs
         return x
     if has_free_unbacked_symbols(x.get_size()):
         return x
@@ -418,6 +715,60 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
     ):
         return TensorBox(ir.StorageBox(ir.DeviceCopy.create(x, cur_device, False)))
     return x
+
+
+def _compute_fp64_gpu_scalar_once(x: TensorBox) -> None:
+    """Give a 0-D GPU expression with an expensive fp64 op its own one-element kernel.
+
+    CUDA graphs replay kernels only, so `maybe_copy_cpu_scalar` can't compute a Python
+    float expression in the wrapper. Those floats arrive as elements of an fp64 GPU buffer:
+
+        add_(m, alpha=-lr / (1 - 0.9**t)), m and the output of shape [N]
+        inlined   N threads run libdevice.pow and an fp64 division
+        realized  1 thread runs them, N threads load the fp64 result
+
+    Equal expressions, such as one per optimizer parameter, share one kernel. A mutation
+    of a buffer they read, such as `_foreach_add_([step], 1)`, starts a new one.
+    """
+    storage = x.data
+    if not isinstance(storage, ir.StorageBox):
+        return
+    pointwise = storage.data
+    if not (
+        isinstance(pointwise, ir.Pointwise)
+        # A CPU expression would get a CPU buffer, which CUDA graphs can't replay.
+        and pointwise.get_device() != torch.device("cpu")
+        and len(x.get_size()) == 0
+        and any(V.graph.get_dtype(name) == torch.float64 for name in x.get_read_names())
+        and pointwise.inner_fn_opcount().used_ops
+        & (_HOST_SCALAR_UNARY_EXPENSIVE_OPS | _HOST_SCALAR_BINARY_EXPENSIVE_OPS)
+    ):
+        return
+
+    expression = V.KernelFormatterHandler.ir_to_string(pointwise.inner_fn, ())
+    key = (pointwise.get_dtype(), expression)
+    operations = V.graph.operations
+    if key in V.graph.fp64_gpu_scalars:
+        buffer, dependencies, num_checked = V.graph.fp64_gpu_scalars[key]
+        if not any(
+            name in dependencies
+            for operation in operations[num_checked:]
+            for output in operation.get_outputs()
+            for name in output.get_mutation_names()
+        ):
+            storage.data = buffer
+            V.graph.fp64_gpu_scalars[key] = (buffer, dependencies, len(operations))
+            return
+
+    dependencies = x.get_read_names()
+    storage.realize()
+    name = storage.data.get_name()
+    V.graph.no_fuse_buffer_names.add(name)
+    V.graph.fp64_gpu_scalars[key] = (
+        storage.data,
+        dependencies | OrderedSet([name]),
+        len(operations),
+    )
 
 
 def transform_args(
@@ -463,6 +814,22 @@ def transform_args(
 
         for k in kwargs_indices:
             kwargs[k] = maybe_copy_cpu_scalar(kwargs[k], device)
+
+        from .graph import GraphLowering
+
+        tensor_args = [args[i] for i in args_indices] + [
+            kwargs[k] for k in kwargs_indices
+        ]
+        if (
+            config.hoist_fp64_cpu_scalar_compute
+            and config.triton.cudagraphs
+            and is_gpu(device.type)
+            and is_triton(device)
+            and isinstance(V.graph, GraphLowering)
+            and any(len(arg.get_size()) > 0 for arg in tensor_args)
+        ):
+            for arg in tensor_args:
+                _compute_fp64_gpu_scalar_once(arg)
 
         # sometimes args are an immutable list so we can't mutate them
         def promote(arg: Any) -> Any:
@@ -1509,6 +1876,10 @@ def where(cond, a, b):
         args[1], args[2], type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
     )
     indices = [i for i, x in enumerate(args) if isinstance(x, TensorBox)]
+    # Before the broadcast, which hides that a CPU scalar is 0-D.
+    device = _get_pointwise_device([args[i] for i in indices])
+    for i in indices:
+        args[i] = maybe_copy_cpu_scalar(args[i], device)
     for i, x in zip(indices, broadcast_tensors(*[args[i] for i in indices])):
         args[i] = x
     for i in range(len(args)):
