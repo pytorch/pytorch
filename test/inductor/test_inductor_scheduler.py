@@ -1132,6 +1132,39 @@ class TestScheduler(TestCase):
         ):
             self.assertEqual(NestedReduction.is_candidate(node1, node2), expected)
 
+    @inductor_config.patch({"triton.persistent_reductions": True})
+    def test_persistent_lane_candidates(self):
+        """The ancestors are only checked for nodes that can be grouped."""
+        upstream = Mock(spec=SchedulerNode, group=(None, (8, 128)))
+        scheduler = Mock(name_to_node={"upstream": upstream})
+        reduction = Mock(spec=SchedulerNode, scheduler=scheduler)
+        reduction.has_strict_reduction.return_value = False
+        reduction.get_outputs.return_value = []
+        groups = (sympy.Integer(64), sympy.Integer(16))
+        group_nodes, is_candidate = Mock(), Mock(return_value=True)
+
+        def candidates(ancestor, grouping):
+            reduction.ancestors = OrderedSet([ancestor])
+            group_nodes.return_value = grouping
+            is_candidate.reset_mock()
+            return NestedReduction._persistent_lane_epilogue_candidates(
+                [reduction], *groups
+            )
+
+        with (
+            V.set_graph_handler(Mock(sizevars=SizeVarAllocator())),
+            patch.object(
+                NestedReduction, "_sub_parent_epilogue_candidate_nodes", group_nodes
+            ),
+            patch.object(NestedReduction, "is_candidate", is_candidate),
+        ):
+            self.assertIsNone(candidates("upstream", None))
+            is_candidate.assert_not_called()
+            grouping = Mock()
+            self.assertIsNone(candidates("upstream", grouping))
+            is_candidate.assert_called_once_with(upstream, reduction)
+            self.assertIs(candidates("other", grouping), grouping)
+
     @parametrize(
         "outer_group,grouped_group,group_size,expected",
         [
