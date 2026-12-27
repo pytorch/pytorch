@@ -1662,6 +1662,43 @@ if cxx_pytree.tree_leaves(foo) != [foo]:
             )
             self.assertEqual(actual, tree)
 
+    def test_tree_map_and_leaves_match_tree_flatten(self):
+        Point = namedtuple("Point", ["x", "y"])
+        trees = [
+            0,
+            None,
+            (),
+            [],
+            {},
+            [None, (), {"b": 1, "a": [2]}, [[], 3]],
+            (Point(1, [2, 3]), OrderedDict([("b", 4), ("a", (5,))])),
+            defaultdict(list, {"b": deque([1, 2], maxlen=3), "a": None}),
+            torch.return_types.max((torch.tensor(1.0), torch.tensor(0))),
+            (immutable_list([1, 2]), slice(1, 2), "abc", {1, 2}),
+        ]
+        for tree in [*trees, trees]:
+            for is_leaf in (None, lambda x: isinstance(x, (dict, Point))):
+                calls = []
+
+                def func(x):
+                    calls.append(x)
+                    return len(calls)
+
+                leaves, spec = python_pytree.tree_flatten(tree, is_leaf)
+                self.assertEqual(spec.num_leaves, len(leaves))
+                expected = spec.unflatten(range(1, len(leaves) + 1))
+                result = python_pytree.tree_map(func, tree, is_leaf=is_leaf)
+                self.assertEqual(result, expected)
+                self.assertIs(type(result), type(expected))
+                self.assertEqual(python_pytree.tree_structure(result), spec)
+                for other in (
+                    calls,
+                    python_pytree.tree_leaves(tree, is_leaf),
+                    list(python_pytree.tree_iter(tree, is_leaf)),
+                ):
+                    self.assertEqual(len(other), len(leaves))
+                    self.assertTrue(all(a is b for a, b in zip(other, leaves)))
+
     def test_tree_leaves_with_path(self):
         class ANamedTuple(NamedTuple):
             x: torch.Tensor

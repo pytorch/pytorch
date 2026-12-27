@@ -5803,6 +5803,33 @@ class TestFakeTensorDispatchCache(_TestFakeTensorDispatchCacheHelpers, TestCase)
             empty_strided.assert_not_called()
             self._assert_symbolic_cache_hit(before_hit, actual, expected)
 
+    @parametrize("transpose", (False, True))
+    def test_cache_symbolic_output_is_not_derived_again(self, transpose):
+        from torch.fx.experimental.sym_node import SymNode
+
+        fake_mode, x = self._symbolic_cache_input()
+        fake_mode.cache_crosscheck_enabled = False
+
+        with fake_mode:
+            if transpose:
+                x = aten.transpose.int(x, 0, 1)
+            FakeTensorMode.cache_clear()
+            expected = aten.sin.default(x)
+            before_hit = FakeTensorMode.cache_info()
+            with patch.object(SymNode, "mul", side_effect=AssertionError("mul")):
+                actual = aten.sin.default(x)
+
+            self._assert_symbolic_cache_hit(before_hit, actual, expected)
+            self.assertFalse(actual._is_view())
+            self.assertNotEqual(
+                actual.untyped_storage()._cdata, expected.untyped_storage()._cdata
+            )
+            nbytes = actual.untyped_storage().nbytes()
+            self.assertEqual(
+                nbytes.node.expr, expected.untyped_storage().nbytes().node.expr
+            )
+            self.assertEqual(actual.numel(), expected.numel())
+
     def test_cache_contiguous_output_preserves_stride_expressions(self):
         shape_env = ShapeEnv()
         fake_mode = FakeTensorMode(shape_env=shape_env)
@@ -5823,7 +5850,7 @@ class TestFakeTensorDispatchCache(_TestFakeTensorDispatchCacheHelpers, TestCase)
             ) as empty_strided:
                 actual = aten.stack.default([x, x], 0)
 
-            empty_strided.assert_called_once()
+            empty_strided.assert_not_called()
             self.assertEqual(
                 tuple(
                     s.node.expr if isinstance(s, torch.SymInt) else s
@@ -5851,7 +5878,7 @@ class TestFakeTensorDispatchCache(_TestFakeTensorDispatchCacheHelpers, TestCase)
             ) as empty_strided:
                 actual = aten.clone.default(x, memory_format=torch.preserve_format)
 
-            empty_strided.assert_called_once()
+            empty_strided.assert_not_called()
             self._assert_symbolic_cache_hit(before_hit, actual, expected)
 
     def test_cache_symbolic_view_output_preserves_strides_and_storage_offset(self):
@@ -5941,7 +5968,7 @@ class TestFakeTensorDispatchCache(_TestFakeTensorDispatchCacheHelpers, TestCase)
             ) as empty_strided:
                 actual = aten.clone.default(x, memory_format=torch.preserve_format)
 
-            empty_strided.assert_called_once()
+            empty_strided.assert_not_called()
             self._assert_symbolic_cache_hit(before_hit, actual, expected)
 
             FakeTensorMode.cache_clear()
