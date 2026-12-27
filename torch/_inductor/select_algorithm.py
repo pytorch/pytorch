@@ -1837,6 +1837,10 @@ class TritonTemplateKernel(TritonKernel):
     #   `tma_load_for_template_epilogue`, `indexing()` also substitutes it into
     #   block descriptor shapes so elements past the bound are neither loaded nor
     #   stored.
+    # - `_has_constant_mask` returns False on any range tree whose block offset is
+    #   in `output_shape_override`, so `filter_masks` never drops the runtime bound
+    #   from pointer epilogue loads/stores even when the full tensor size is a
+    #   multiple of `max_block` (ragged tile origins are not `BLOCK_M`-aligned).
     # - Each non-None entry must be a plain identifier without an Inductor `SymT`
     #   prefix so sizevars/renaming do not treat it as an Inductor symbol.
     # - Bounded descriptors set `can_lift = False` because the bound is defined in
@@ -2287,6 +2291,17 @@ class TritonTemplateKernel(TritonKernel):
             f"{texpr(self.rename_indexing(s))} * {i}" for s, i in zip(stride, indices)
         )
         return f"tl.load({name} + ({index}), {mask}, other=0.0)"
+
+    def _has_constant_mask(self, tree: "IterationRangesRoot") -> bool:
+        # See Note [store_output shape_override]: ragged tile origins are not
+        # block-aligned, so a shape_override mask must never be elided even when
+        # the full tensor extent is a multiple of max_block.
+        if (
+            self.output_shape_override
+            and TritonSymbols.get_block_offset(tree) in self.output_shape_override
+        ):
+            return False
+        return super()._has_constant_mask(tree)
 
     def indexing(
         self,
@@ -3552,8 +3567,6 @@ class TritonTemplate(KernelTemplate):
                         f"num_warps={num_warps}",
                     ]
                 )
-                if tma_store:
-                    extra_parts.append("tma_store=True")
                 if HAS_WARP_SPEC:
                     extra_parts.extend(
                         [

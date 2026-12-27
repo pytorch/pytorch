@@ -5620,6 +5620,9 @@ class XPUGroupedMMTemplateConfigHeuristic(
 ):
     """Grouped MM template heuristic for XPU; configs are tuned on Xe2 (BMG)."""
 
+    # Same K-step threshold as XPUPersistentMM/BMMTemplateConfigHeuristic.
+    TILE_BARRIER_MIN_K_STEPS = 1024
+
     def _tiles(
         self, g: Any, m: Any, n: Any, k: Any, a_is_2d: bool, b_is_2d: bool
     ) -> tuple[list[BaseConfig], bool]:
@@ -5640,11 +5643,13 @@ class XPUGroupedMMTemplateConfigHeuristic(
             if has_free_symbols((n,))
             else int(n // g if (not a_is_2d and b_is_2d) else n)
         )
-        k_static = None if (a_is_2d and b_is_2d or has_free_symbols((k,))) else int(k)
         k_avg = (
             None
             if has_free_symbols((k,))
             else int(k // g if (a_is_2d and b_is_2d) else k)
+        )
+        fit_k = not (a_is_2d and b_is_2d) and not V.graph.sizevars.statically_known_lt(
+            k, 32
         )
         m_avg = int(m // g if (a_is_2d and not b_is_2d) else m)
         large_gemm = (
@@ -5672,7 +5677,7 @@ class XPUGroupedMMTemplateConfigHeuristic(
                     )
                 )
                 and not (m_avg >= 4096 and c.num_stages > 3)
-                and (k_static is None or k_static < 32 or c.block_k <= k_static)
+                and (not fit_k or _tdm_descriptor_block_fits_k(k, c.block_k))
             ],
             small_problem,
         )
@@ -5699,11 +5704,10 @@ class XPUGroupedMMTemplateConfigHeuristic(
             "USE_FAST_ACCUM": False,
             "USE_TMA_LOAD": True,
             "USE_EXPERIMENTAL_MAKE_TENSOR_DESCRIPTOR": False,
-            "BLOCK_INDEXED_M_STORE": True,
-            "TILE_BARRIER": True,
+            "TILE_BARRIER_MIN_K_STEPS": self.TILE_BARRIER_MIN_K_STEPS,
         }
         # Each tile also gets a config that stores a ragged-M output tile through a
-        # per-group descriptor (tma_store=True), when the output allows it.
+        # per-group descriptor (tma_store=True / TMA_STORE=True), when the output allows it.
         layout = kernel_inputs.output_layout()
         use_desc_store = _use_xpu_grouped_mm_descriptor_store(layout, a_is_2d, b_is_2d)
         g = kernel_inputs.num_groups()
@@ -5740,6 +5744,7 @@ class XPUGroupedMMTemplateConfigHeuristic(
                     "num_stages": c.num_stages,
                     "num_warps": c.num_warps,
                     "tma_store": desc_store,
+                    "TMA_STORE": desc_store,
                 }
 
 

@@ -197,9 +197,10 @@ def get_flydsl_grouped_mm_template_kwargs(
 def _xpu_grouped_mm_operands_compatible(mat_a: TensorBox, mat_b: TensorBox) -> bool:
     """Whether `mat_a` and `mat_b` satisfy the XPU tensor-descriptor load contract
     (unit inner stride, 16-byte aligned row/batch strides and storage offset, and
-    int32 shapes and max offsets). Odd inner widths are kept: XPU grouped_mm has no
-    pointer-based Triton fallback template, and Triton lowers odd-width descriptors
-    to masked gathers."""
+    int32 shapes and max offsets). Unlike `use_triton_xpu_bmm_template` (which
+    defers odd-width 3D inputs to `bmm_template`), `XPUGroupedMMTemplateConfigHeuristic`
+    always sets `USE_TMA_LOAD=True`, so odd inner widths are kept here and rely on
+    Triton lowering unaligned-width XPU descriptor loads to masked gathers."""
     conditions = []
     int32_shapes = []
     for mat in (mat_a, mat_b):
@@ -215,7 +216,12 @@ def _xpu_grouped_mm_operands_compatible(mat_a: TensorBox, mat_b: TensorBox) -> b
 def has_grouped_mm_triton_support(
     device: torch.device | None = None, dtype: torch.dtype = torch.bfloat16
 ) -> bool:
-    """Whether `device` and `dtype` support a Triton grouped_mm template."""
+    """Whether Triton grouped_mm templates are supported.
+
+    When `device` is an XPU device, checks XPU descriptor template support for
+    `(device, dtype)`; otherwise checks whether ROCm or SM90+ CUDA is available
+    on the current CUDA device.
+    """
     if device is not None and device.type == "xpu":
         return _use_xpu_descriptor_template(device, dtype)
     if not torch.cuda.is_available():

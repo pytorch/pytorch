@@ -246,6 +246,11 @@ def do_mma(a, b, accumulator):
             num_m_tiles = tl.cdiv(m_size, BLOCK_M)
             num_n_tiles = tl.cdiv(n_size, BLOCK_N)
             num_tiles = num_m_tiles * num_n_tiles
+{%- if TILE_BARRIER_MIN_K_STEPS | default(0) %}
+            # Without SLM staging nothing else keeps a work-group's warps on the same tile;
+            # hoisted out of the persistent while loop so short-K groups pay no per-tile branch.
+            do_tile_barrier = tl.cdiv(G * num_tiles, NUM_SMS) * tl.cdiv(k_size, BLOCK_K) >= TILE_BARRIER_MIN_K_STEPS
+{%- endif %}
 
             # Move across tiles
             while tidx >= iterated_tiles and tidx < iterated_tiles + num_tiles:
@@ -337,11 +342,11 @@ def do_mma(a, b, accumulator):
                     b_ptrs += BLOCK_K
 {%- endif %}
 
-{%- if BLOCK_INDEXED_M_STORE | default(False) and M_IS_VARYING and not SCALED %}
+{%- if TMA_STORE | default(False) and M_IS_VARYING and USE_TMA_LOAD and not SCALED %}
                 # See Note [store_output shape_override] in select_algorithm.py: with
-                # tma_store=True, the descriptor ends at the group's last row so the 2D
-                # block store drops rows of the next group; otherwise block_indexing
-                # masks rows past m_end_offset for the pointer store.
+                # TMA_STORE=True (paired with tma_store=True), the descriptor ends at
+                # the group's last row so the 2D block store drops rows of the next
+                # group; TMA_STORE=False uses the masked pointer store path below.
                 m_row_offset = m_start_offset + m_tile_offset
                 {{store_output(("m_row_offset", "n_tile_offset"), "accumulator", indent_width=16, val_shape=("BLOCK_M", "BLOCK_N"), block_indexing=True, shape_override=("m_end_offset", None))}}
 {%- else %}
@@ -393,9 +398,9 @@ def do_mma(a, b, accumulator):
                 {{store_output(("g", "idx_m", "idx_n"), "c", "mask", indent_width=16, val_shape=("BLOCK_M", "BLOCK_N"))}}
 {%- endif %}
 {%- endif %}
-{%- if TILE_BARRIER | default(False) %}
-                # Without SLM staging nothing else keeps a work-group's warps on the same tile.
-                tl.debug_barrier()
+{%- if TILE_BARRIER_MIN_K_STEPS | default(0) %}
+                if do_tile_barrier:
+                    tl.debug_barrier()
 {%- endif %}
                 tidx += NUM_SMS
 

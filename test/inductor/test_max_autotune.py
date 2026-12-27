@@ -345,7 +345,7 @@ class TestMaxAutotune(TestCase):
 
         torch.testing.assert_close(c_actual, c_expected, atol=1e-2, rtol=1e-2)
 
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     @parametrize("template", ("mm_xpu_persistent", "mm_xpu_non_persistent"))
     @parametrize("a_transposed", (False, True))
@@ -403,7 +403,7 @@ class TestMaxAutotune(TestCase):
         checker.run(code[0])
         torch.testing.assert_close(c_actual, mm(a, b), atol=1e-2, rtol=1e-2)
 
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     def test_max_autotune_xpu_persistent_mm_executes_barrier(self):
         from torch.xpu._utils import XPUArch
@@ -476,7 +476,7 @@ class TestMaxAutotune(TestCase):
                 clear_preprocessing_fns(clear_defaults=False)
         return results
 
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     def test_max_autotune_xpu_mm_templates_reject_misaligned_k(self):
         M, N, K = 168, 248, 90
@@ -503,7 +503,7 @@ class TestMaxAutotune(TestCase):
         )
         torch.testing.assert_close(results[True], a @ b, atol=1e-2, rtol=1e-2)
 
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     def test_max_autotune_xpu_mm_templates_aoti_dynamic_k(self):
         from torch._inductor import aoti_compile_and_package, aoti_load_package
@@ -545,7 +545,7 @@ class TestMaxAutotune(TestCase):
         b = torch.randn(90, 248, dtype=torch.bfloat16, device=GPU_TYPE)
         torch.testing.assert_close(fn(a, b), a @ b, atol=1e-2, rtol=1e-2)
 
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     @parametrize("dtype", (torch.bfloat16, torch.float16))
     def test_max_autotune_xpu_mm_templates_prune_triton_mm(self, dtype: torch.dtype):
@@ -587,7 +587,7 @@ class TestMaxAutotune(TestCase):
         # Without them, the default pool is untouched and strictly larger.
         self.assertTrue(companion_configs < triton_mm_configs[False])
 
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     @parametrize("template", ("mm_xpu_persistent", "mm_xpu_non_persistent"))
     @parametrize("bias_1d", (False, True))
@@ -642,7 +642,7 @@ class TestMaxAutotune(TestCase):
             c_actual, torch.addmm(bias, a, b), atol=1e-2, rtol=1e-2
         )
 
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     @parametrize(
         "template,split_k",
@@ -702,7 +702,7 @@ class TestMaxAutotune(TestCase):
             c_actual, torch.addmm(bias, a, b), atol=1e-2, rtol=1e-2
         )
 
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     def test_max_autotune_xpu_addmm_split_k_shared_workspace(self):
         from torch._inductor.heuristics.template.triton import (
@@ -779,7 +779,7 @@ class TestMaxAutotune(TestCase):
         expected = fn(*(t.float() for t in args))
         torch.testing.assert_close(actual.float(), expected, atol=0.5, rtol=2e-2)
 
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     @parametrize("cpp_wrapper", (False, True))
     def test_max_autotune_xpu_addmm_unbacked_descriptor_store(self, cpp_wrapper: bool):
@@ -834,7 +834,7 @@ class TestMaxAutotune(TestCase):
             actual, fn(mask, a, pool, w, bias), atol=2e-2, rtol=2e-2
         )
 
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     @parametrize("template", ("bmm_xpu_persistent", "bmm_xpu_non_persistent"))
     def test_max_autotune_xpu_bmm_templates(self, template: str):
@@ -873,7 +873,7 @@ class TestMaxAutotune(TestCase):
         FileCheck().check_not("tl.store(out_ptr").run(code[0])
         torch.testing.assert_close(c_actual, torch.bmm(a, b), atol=1e-2, rtol=1e-2)
 
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     @parametrize("template", ("bmm_xpu_persistent", "bmm_xpu_non_persistent"))
     @parametrize("inp_shape", ("full", "row", "matrix", "cancel"))
@@ -931,7 +931,7 @@ class TestMaxAutotune(TestCase):
             FileCheck().check_not("tma_descriptor0.store([").run(code[0])
         torch.testing.assert_close(c_actual, baddbmm(inp, a, b), atol=1e-2, rtol=1e-2)
 
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     @parametrize("layout", ("tn", "nt"))
     def test_max_autotune_xpu_bmm_templates_transposed(self, layout: str):
@@ -970,7 +970,7 @@ class TestMaxAutotune(TestCase):
         ).check("tma_descriptor0.store([").run(code[0])
         torch.testing.assert_close(c_actual, torch.bmm(a, b), atol=1e-2, rtol=1e-2)
 
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     def test_max_autotune_xpu_bmm_templates_pointer_store_fallback(self):
         from torch.xpu._utils import XPUArch
@@ -1006,7 +1006,7 @@ class TestMaxAutotune(TestCase):
         FileCheck().check_not("tma_descriptor0.store([").run(code[0])
         torch.testing.assert_close(c_actual, torch.bmm(a, b), atol=1e-2, rtol=1e-2)
 
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     def test_max_autotune_xpu_bmm_templates_rejects_odd_inner_dim(self):
         from torch.xpu._utils import XPUArch
@@ -1088,7 +1088,7 @@ class TestMaxAutotune(TestCase):
 
         self.assertTrue(xpu_bmm_choices)
 
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     @parametrize("template", ("bmm_xpu_persistent", "bmm_xpu_non_persistent"))
     def test_max_autotune_xpu_bmm_templates_block_k_fits_k(self, template: str):
@@ -1143,15 +1143,23 @@ class TestMaxAutotune(TestCase):
     @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     @parametrize("b_k_major", (False, True))
-    @parametrize("epilogue", ("none", "relu", "add", "add_discontig"))
+    @parametrize("epilogue", ("none", "relu", "add", "add_ptr", "add_discontig"))
     def test_max_autotune_xpu_grouped_mm_descriptor_store(
         self, b_k_major: bool, epilogue: str
     ):
         from torch.xpu._utils import XPUArch
 
-        # Ragged M (640 = 5 * 128) with an empty group and groups ending mid-tile,
-        # and K not a tile multiple.
-        sizes = torch.tensor([100, 0, 257, 3, 280], dtype=torch.int32, device=GPU_TYPE)
+        # M=4096 is a multiple of max_block("x") (4096), so with ragged groups
+        # ending mid-tile this also verifies that constant-mask elision never
+        # drops `xmask = xindex < m_end_offset` on pointer epilogue loads.
+        if epilogue == "add_ptr":
+            sizes = torch.tensor(
+                [1000, 1100, 900, 1096], dtype=torch.int32, device=GPU_TYPE
+            )
+        else:
+            sizes = torch.tensor(
+                [100, 0, 257, 3, 280], dtype=torch.int32, device=GPU_TYPE
+            )
         offs = sizes.cumsum(0, dtype=torch.int32)
         G, M, N, K = len(sizes), int(offs[-1]), 256, 520
         a = torch.randn(M, K, dtype=torch.bfloat16, device=GPU_TYPE)
@@ -1160,7 +1168,7 @@ class TestMaxAutotune(TestCase):
         else:
             b = torch.randn(G, K, N, dtype=torch.bfloat16, device=GPU_TYPE)
         c: torch.Tensor | None = None
-        if epilogue == "add":
+        if epilogue in ("add", "add_ptr"):
             c = torch.randn(M, N, dtype=torch.bfloat16, device=GPU_TYPE)
         elif epilogue == "add_discontig":
             # Reshaping a discontiguous [5, 128, N] view folds xoffset into
@@ -1173,24 +1181,24 @@ class TestMaxAutotune(TestCase):
             out = torch._grouped_mm(a, b, offs=offs)
             if epilogue == "relu":
                 return out.relu()
-            if epilogue == "add":
+            if epilogue in ("add", "add_ptr"):
                 return out + c
             if epilogue == "add_discontig":
                 return out + c.reshape(M, N)
             return out
 
         # The template is gated to Xe2 or later; force it so CI on PVC runs it.
+        patch_cfg: dict[str, object] = {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            "benchmark_template_fusion": False,
+            "test_configs.autotune_choice_desc_regex": "TMA_STORE=True",
+        }
+        if epilogue != "add_ptr":
+            patch_cfg["triton.use_tensor_descriptor"] = True
         with (
             mock.patch("torch.xpu._utils.get_xpu_arch", return_value=XPUArch.Xe2),
-            config.patch(
-                {
-                    "max_autotune": True,
-                    "max_autotune_gemm_backends": "TRITON",
-                    "benchmark_template_fusion": False,
-                    "triton.use_tensor_descriptor": True,
-                    "test_configs.autotune_choice_desc_regex": "tma_store=True",
-                }
-            ),
+            config.patch(patch_cfg),
         ):
             out, code = run_and_get_code(torch.compile(grouped_mm), a, b, offs, c)
 
@@ -1199,10 +1207,10 @@ class TestMaxAutotune(TestCase):
             FileCheck().check("make_tensor_descriptor(in_ptr").check_same(
                 f"shape=[m_end_offset, {N}]"
             ).check_same(".load(").run(code[0])
-        elif epilogue == "add_discontig":
+        elif epilogue in ("add_ptr", "add_discontig"):
             FileCheck().check_not("make_tensor_descriptor(in_ptr").check(
-                "tl.load(in_ptr"
-            ).run(code[0])
+                "xmask = xindex < m_end_offset"
+            ).check("tl.load(in_ptr").check_same("xmask").run(code[0])
         FileCheck().check("make_tensor_descriptor(out_ptr").check_same(
             f"shape=[m_end_offset, {N}]"
         ).check_same(".store(").run(code[0])
@@ -1247,29 +1255,40 @@ class TestMaxAutotune(TestCase):
             clear_preprocessing_fns(clear_defaults=False)
 
         self.assertTrue(any("triton_grouped_mm" in name for name in names))
-        self.assertFalse([d for d in descriptions if "tma_store=True" in d])
+        self.assertFalse([d for d in descriptions if "TMA_STORE=True" in d])
         self.assertEqual(out, torch._grouped_mm(a, b, offs=offs), atol=2e-1, rtol=2e-2)
 
     @fresh_cache()
     @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
-    @parametrize("case", ("aligned", "a_offset", "b_offset", "b_batch_stride"))
+    @parametrize(
+        "case",
+        ("aligned", "odd_inner_padded", "a_offset", "b_offset", "b_batch_stride"),
+    )
     def test_max_autotune_xpu_grouped_mm_unaligned_operand(self, case: str):
         from torch.xpu._utils import XPUArch
 
         # Triton does not check a descriptor's base on device, so an unaligned
-        # storage offset or 3D batch stride must be rejected at admission.
-        G, M, K, N = 4, 64, 64, 128
+        # storage offset or 3D batch stride must be rejected at admission, while
+        # padded odd inner extents (16-byte aligned outer strides) are admitted.
+        G, M = 4, 64
+        K = 65 if case == "odd_inner_padded" else 64
+        N = 128
         offs = torch.arange(M, (G + 1) * M, M, dtype=torch.int32, device=GPU_TYPE)
         start_a = 1 if case == "a_offset" else 0
         start_b = 1 if case == "b_offset" else 0
-        a = torch.randn(G * M, K + 8, dtype=torch.bfloat16, device=GPU_TYPE)
+        a = torch.randn(G * M, 72, dtype=torch.bfloat16, device=GPU_TYPE)
         a = a[:, start_a : start_a + K]
-        b_raw = torch.randn(G * (K * N + 8), dtype=torch.bfloat16, device=GPU_TYPE)
-        if case == "b_batch_stride":
-            b = torch.as_strided(b_raw, size=(G, K, N), stride=(K * N + 4, N, 1))
+        if case == "odd_inner_padded":
+            b = torch.randn(G, N, 72, dtype=torch.bfloat16, device=GPU_TYPE)[
+                :, :, :K
+            ].mT
         else:
-            b = b_raw[start_b : start_b + G * K * N].view(G, K, N)
+            b_raw = torch.randn(G * (K * N + 8), dtype=torch.bfloat16, device=GPU_TYPE)
+            if case == "b_batch_stride":
+                b = torch.as_strided(b_raw, size=(G, K, N), stride=(K * N + 4, N, 1))
+            else:
+                b = b_raw[start_b : start_b + G * K * N].view(G, K, N)
 
         with (
             mock.patch("torch.xpu._utils.get_xpu_arch", return_value=XPUArch.Xe2),
@@ -1277,7 +1296,7 @@ class TestMaxAutotune(TestCase):
                 {"max_autotune": True, "max_autotune_gemm_backends": "TRITON"}
             ),
         ):
-            if case == "aligned":
+            if case in ("aligned", "odd_inner_padded"):
                 out, code = run_and_get_code(
                     torch.compile(torch._grouped_mm), a, b, offs=offs
                 )
@@ -1289,7 +1308,7 @@ class TestMaxAutotune(TestCase):
                 )
             else:
                 with self.assertRaisesRegex(
-                    BackendCompilerFailed, "NoValidChoicesError"
+                    BackendCompilerFailed, "No choices exist for backend"
                 ):
                     torch.compile(torch._grouped_mm)(a, b, offs=offs)
 
