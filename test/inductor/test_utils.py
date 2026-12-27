@@ -27,6 +27,7 @@ from torch._inductor import (
     comms,
     config as inductor_config,
     fx_utils,
+    graph as inductor_graph,
     ir,
     utils as inductor_utils,
 )
@@ -89,6 +90,7 @@ from torch.testing._internal.common_utils import (
 from torch.testing._internal.inductor_utils import GPU_TYPE
 from torch.utils import _triton as triton_utils
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._pytree import tree_leaves
 from torch.utils._sympy.functions import Identity
 
 
@@ -822,6 +824,36 @@ class TestUtils(TestCase):
     def test_get_device_tflops(self, dtype):
         ret = get_device_tflops(dtype)
         self.assertTrue(type(ret) is float)
+
+
+class TestGetitemOrigins(TestCase):
+    def _lower(self, n):
+        def f(*xs):
+            return tuple(x.sin() for x in torch._foreach_add(xs, 1.0))
+
+        gm = make_fx(f, tracing_mode="fake")(*[torch.randn(4) for _ in range(n)])
+        inputs = [
+            node.meta["val"] for node in gm.graph.nodes if node.op == "placeholder"
+        ]
+        gather_origins = mock.patch.object(
+            inductor_graph, "gather_origins", wraps=inductor_utils.gather_origins
+        )
+        with V.set_fake_mode(detect_fake_mode(inputs)), gather_origins as gathered:
+            graph = inductor_graph.GraphLowering(gm)
+            with V.set_graph_handler(graph):
+                graph.run(*inputs)
+        return graph, sum(len(tree_leaves(c.args)) for c in gathered.call_args_list)
+
+    def test_origins_of_items(self):
+        graph, _ = self._lower(3)
+        origins = [
+            {node.name for node in output.origins} for output in graph.graph_outputs
+        ]
+        expected = [{f"sin{suffix}", "_foreach_add"} for suffix in ("", "_1", "_2")]
+        self.assertEqual(origins, expected)
+
+    def test_gathering_is_linear(self):
+        self.assertLess(self._lower(32)[1], 5 * self._lower(8)[1])
 
 
 class TestDeviceTflopsTritonFallback(TestCase):
