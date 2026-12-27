@@ -25,6 +25,7 @@ from torch._inductor.codegen.wrapper import pexpr
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.runtime.benchmarking import benchmarker
 from torch._inductor.sizevars import (
+    _join_dimensions_cached,
     join_dimensions,
     simplify_index_in_vec_range,
     SizeVarAllocator,
@@ -35,8 +36,10 @@ from torch._inductor.utils import (
     run_and_get_code,
     run_and_get_kernels,
     run_and_get_triton_code,
+    sympy_index_symbol,
 )
 from torch._inductor.virtualized import V
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing import FileCheck
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -740,6 +743,68 @@ class TestIndexingSimplification(InductorTestCase):
         # the matching term has no FloorDiv
         expr8 = ModularIndexing(64 * i0, 1, 64, evaluate=False) + 64 * i0
         self.assertEqual(join_dimensions(expr8), 64 * i0)
+
+    def test_join_terms_with_other_factors(self):
+        i0, i1, i2 = sympy.symbols("i0 i1 i2", integer=True)
+        expr = ModularIndexing(i0, 1, 32) + 32 * ModularIndexing(i0, 32, 4)
+        joined = ModularIndexing(i0, 1, 128)
+        for scale in (i1, i1 * i2, 4 * i1, sympy.Rational(1, 2)):
+            with self.subTest(scale=scale):
+                scaled = sympy.expand(scale * expr + i2)
+                self.assertEqual(join_dimensions(scaled), scale * joined + i2)
+
+        wrong_scale = ModularIndexing(i0, 1, 32) + 64 * ModularIndexing(i0, 32, 4)
+        self.assertEqual(join_dimensions(wrong_scale), wrong_scale)
+
+    def test_join_does_not_solve_products(self):
+        _join_dimensions_cached.cache_clear()
+        self.addCleanup(_join_dimensions_cached.cache_clear)
+        i0, i1 = sympy.symbols("i0 i1", integer=True, nonnegative=True)
+        low = 3 * ModularIndexing(i0, 2, 32)
+        other = 5 * ModularIndexing(i1, 7, 9) + 2 * FloorDiv(i1, 3)
+        with patch.object(sympy.Mul, "match", side_effect=AssertionError("slow")):
+            joined = join_dimensions(low + 96 * ModularIndexing(i0, 64, 4) + other)
+            self.assertEqual(joined, 3 * ModularIndexing(i0, 2, 128) + other)
+            joined = join_dimensions(low + 96 * FloorDiv(i0, 64) + other)
+            self.assertEqual(joined, 3 * FloorDiv(i0, 2) + other)
+            unrelated = low + 95 * ModularIndexing(i0, 64, 4) + other
+            self.assertEqual(join_dimensions(unrelated), unrelated)
+
+    def test_simplify_asks_shape_env_little(self):
+        shape_env = ShapeEnv()
+        s0 = shape_env.create_unbacked_symint().node.expr
+        shape_env.constrain_symbol_range(s0, 2, 100)
+        for _ in range(20):
+            shape_env.create_unbacked_symint()
+        sizevars = SizeVarAllocator(shape_env)
+        i0, i1 = sympy_index_symbol("i0"), sympy_index_symbol("i1")
+        ranges = {i0: s0, i1: sympy.Integer(8)}
+
+        asked, hashed = [], []
+        evaluate, hash_range = ShapeEnv._maybe_evaluate_static, ValueRanges.__hash__
+
+        def record_question(shape_env, expr, **kwargs):
+            asked.append(expr)
+            return evaluate(shape_env, expr, **kwargs)
+
+        def record_hash(value_range):
+            hashed.append(value_range)
+            return hash_range(value_range)
+
+        with (
+            patch.object(ShapeEnv, "_maybe_evaluate_static", record_question),
+            patch.object(ValueRanges, "__hash__", record_hash),
+        ):
+            plain = 8 * i0 + i1
+            self.assertEqual(sizevars.simplify_with_ranges(plain, ranges), plain)
+            self.assertEqual((asked, hashed), ([], []))
+
+            expr = FloorDiv(plain, 8) + ModularIndexing(plain, 1, 8)
+            self.assertEqual(sizevars.simplify_with_ranges(expr, ranges), i0 + i1)
+        self.assertGreater(len(asked), 0)
+        self.assertFalse([expr for expr in asked if expr in (True, False)])
+        # Not once per question. The worker hashes the ranges of a question's symbols.
+        self.assertLess(len(hashed), 21 * len(asked))
 
     def test_modular_indexing_pairs_merged(self):
         sizevars = SizeVarAllocator()
