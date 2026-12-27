@@ -1143,18 +1143,15 @@ class TestMaxAutotune(TestCase):
     @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     @parametrize("b_k_major", (False, True))
-    @parametrize("relu", (False, True))
+    @parametrize("epilogue", ("none", "relu", "add", "add_discontig"))
     def test_max_autotune_xpu_grouped_mm_descriptor_store(
-        self, b_k_major: bool, relu: bool
+        self, b_k_major: bool, epilogue: str
     ):
         from torch.xpu._utils import XPUArch
 
-        def grouped_mm(a, b, offs):
-            out = torch._grouped_mm(a, b, offs=offs)
-            return out.relu() if relu else out
-
-        # Ragged M with an empty group and groups ending mid-tile, K not a tile multiple.
-        sizes = torch.tensor([100, 0, 257, 3, 300], dtype=torch.int32, device=GPU_TYPE)
+        # Ragged M (640 = 5 * 128) with an empty group and groups ending mid-tile,
+        # and K not a tile multiple.
+        sizes = torch.tensor([100, 0, 257, 3, 280], dtype=torch.int32, device=GPU_TYPE)
         offs = sizes.cumsum(0, dtype=torch.int32)
         G, M, N, K = len(sizes), int(offs[-1]), 256, 520
         a = torch.randn(M, K, dtype=torch.bfloat16, device=GPU_TYPE)
@@ -1162,6 +1159,25 @@ class TestMaxAutotune(TestCase):
             b = torch.randn(G, N, K, dtype=torch.bfloat16, device=GPU_TYPE).mT
         else:
             b = torch.randn(G, K, N, dtype=torch.bfloat16, device=GPU_TYPE)
+        c: torch.Tensor | None = None
+        if epilogue == "add":
+            c = torch.randn(M, N, dtype=torch.bfloat16, device=GPU_TYPE)
+        elif epilogue == "add_discontig":
+            # Reshaping a discontiguous [5, 128, N] view folds xoffset into
+            # xoffset // 128, exercising shape_override's pointer-load fallback.
+            c = torch.randn(5, 136, N, dtype=torch.bfloat16, device=GPU_TYPE)[
+                :, :128, :
+            ]
+
+        def grouped_mm(a, b, offs, c):
+            out = torch._grouped_mm(a, b, offs=offs)
+            if epilogue == "relu":
+                return out.relu()
+            if epilogue == "add":
+                return out + c
+            if epilogue == "add_discontig":
+                return out + c.reshape(M, N)
+            return out
 
         # The template is gated to Xe2 or later; force it so CI on PVC runs it.
         with (
@@ -1171,19 +1187,26 @@ class TestMaxAutotune(TestCase):
                     "max_autotune": True,
                     "max_autotune_gemm_backends": "TRITON",
                     "benchmark_template_fusion": False,
-                    "test_configs.autotune_choice_desc_regex": "USE_DESC_STORE=True",
+                    "triton.use_tensor_descriptor": True,
+                    "test_configs.autotune_choice_desc_regex": "tma_store=True",
                 }
             ),
         ):
-            out, code = run_and_get_code(torch.compile(grouped_mm), a, b, offs)
+            out, code = run_and_get_code(torch.compile(grouped_mm), a, b, offs, c)
 
-        # One kernel, so a relu is fused, and its store also takes the descriptor
-        # ending at the group's last row.
         FileCheck().check_count("def triton_", 1, exactly=True).run(code[0])
-        FileCheck().check("make_tensor_descriptor(out_ptr").check(
+        if epilogue == "add":
+            FileCheck().check("make_tensor_descriptor(in_ptr").check_same(
+                f"shape=[m_end_offset, {N}]"
+            ).check_same(".load(").run(code[0])
+        elif epilogue == "add_discontig":
+            FileCheck().check_not("make_tensor_descriptor(in_ptr").check(
+                "tl.load(in_ptr"
+            ).run(code[0])
+        FileCheck().check("make_tensor_descriptor(out_ptr").check_same(
             f"shape=[m_end_offset, {N}]"
-        ).check(".store(").run(code[0])
-        self.assertEqual(out, grouped_mm(a, b, offs), atol=2e-1, rtol=2e-2)
+        ).check_same(".store(").run(code[0])
+        self.assertEqual(out, grouped_mm(a, b, offs, c), atol=2e-1, rtol=2e-2)
 
     @fresh_cache()
     @requires_xpu
@@ -1198,13 +1221,16 @@ class TestMaxAutotune(TestCase):
             a = torch.randn(1, 64, dtype=torch.bfloat16, device=GPU_TYPE)
             b = torch.randn(2, 64, 256, dtype=torch.bfloat16, device=GPU_TYPE)
         else:
-            # The output row pitch of 14 bytes rules out the descriptor store.
+            # K-major B is descriptor-loadable, while the 14-byte output row pitch
+            # rules out the descriptor store.
             offs = torch.tensor([100, 100, 357], dtype=torch.int32, device=GPU_TYPE)
             a = torch.randn(357, 64, dtype=torch.bfloat16, device=GPU_TYPE)
-            b = torch.randn(3, 64, 8, dtype=torch.bfloat16, device=GPU_TYPE)[..., :7]
+            b = torch.randn(3, 7, 64, dtype=torch.bfloat16, device=GPU_TYPE).mT
+        names: list[str] = []
         descriptions: list[str] = []
 
         def record_choices(choices):
+            names.extend(choice.name for choice in choices)
             descriptions.extend(choice.description for choice in choices)
             return choices
 
@@ -1220,37 +1246,52 @@ class TestMaxAutotune(TestCase):
         finally:
             clear_preprocessing_fns(clear_defaults=False)
 
-        self.assertTrue(descriptions)
-        self.assertFalse([d for d in descriptions if "USE_DESC_STORE=True" in d])
+        self.assertTrue(any("grouped_mm_xpu" in name for name in names))
+        self.assertFalse([d for d in descriptions if "tma_store=True" in d])
         self.assertEqual(out, torch._grouped_mm(a, b, offs=offs), atol=2e-1, rtol=2e-2)
 
     @fresh_cache()
     @requires_xpu
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
-    @parametrize("operand", ("a", "b"))
-    def test_max_autotune_xpu_grouped_mm_unaligned_operand(self, operand: str):
+    @parametrize("case", ("aligned", "a_offset", "b_offset", "b_batch_stride"))
+    def test_max_autotune_xpu_grouped_mm_unaligned_operand(self, case: str):
         from torch.xpu._utils import XPUArch
 
-        # Triton does not check a descriptor's base, so an operand that starts 2 bytes
-        # into its storage must not reach the template.
+        # Triton does not check a descriptor's base on device, so an unaligned
+        # storage offset or 3D batch stride must be rejected at admission.
         G, M, K, N = 4, 64, 64, 128
         offs = torch.arange(M, (G + 1) * M, M, dtype=torch.int32, device=GPU_TYPE)
-        start_a, start_b = (1, 0) if operand == "a" else (0, 1)
+        start_a = 1 if case == "a_offset" else 0
+        start_b = 1 if case == "b_offset" else 0
         a = torch.randn(G * M, K + 8, dtype=torch.bfloat16, device=GPU_TYPE)
         a = a[:, start_a : start_a + K]
-        b = torch.randn(G * K * N + 8, dtype=torch.bfloat16, device=GPU_TYPE)
-        b = b[start_b : start_b + G * K * N].view(G, K, N)
+        b_raw = torch.randn(G * (K * N + 8), dtype=torch.bfloat16, device=GPU_TYPE)
+        if case == "b_batch_stride":
+            b = torch.as_strided(b_raw, size=(G, K, N), stride=(K * N + 4, N, 1))
+        else:
+            b = b_raw[start_b : start_b + G * K * N].view(G, K, N)
 
         with (
-            self.assertRaises(BackendCompilerFailed) as context,
             mock.patch("torch.xpu._utils.get_xpu_arch", return_value=XPUArch.Xe2),
             config.patch(
                 {"max_autotune": True, "max_autotune_gemm_backends": "TRITON"}
             ),
         ):
-            torch.compile(torch._grouped_mm)(a, b, offs=offs)
-
-        self.assertIn("NoValidChoicesError", str(context.exception))
+            if case == "aligned":
+                out, code = run_and_get_code(
+                    torch.compile(torch._grouped_mm), a, b, offs=offs
+                )
+                FileCheck().check("def triton_tem_fused__grouped_mm").check(
+                    "a_desc = tl.make_tensor_descriptor"
+                ).run(code[0])
+                self.assertEqual(
+                    out, torch._grouped_mm(a, b, offs=offs), atol=2e-1, rtol=2e-2
+                )
+            else:
+                with self.assertRaisesRegex(
+                    BackendCompilerFailed, "NoValidChoicesError"
+                ):
+                    torch.compile(torch._grouped_mm)(a, b, offs=offs)
 
     def test_use_triton_tma_template_rejects_descriptor_shapes_exceeding_int32(self):
         from torch._inductor.utils import use_triton_tma_template

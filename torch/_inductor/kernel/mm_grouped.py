@@ -12,14 +12,7 @@ from torch.nn.functional import ScalingType, SwizzleType
 from torch.utils._triton import has_triton
 
 from ..codegen.wrapper import PythonWrapperCodegen
-from ..ir import (
-    ChoiceCaller,
-    FixedLayout,
-    FlexibleLayout,
-    is_unaligned,
-    Layout,
-    TensorBox,
-)
+from ..ir import ChoiceCaller, FlexibleLayout, is_unaligned, Layout, TensorBox
 from ..kernel_inputs import GroupedMMKernelInputs
 from ..lowering import fallback_handler, register_lowering
 from ..select_algorithm import (
@@ -30,9 +23,10 @@ from ..select_algorithm import (
     TritonTemplate,
 )
 from ..utils import (
+    _commit_xpu_descriptor_conditions,
     _descriptor_max_offset,
-    _descriptor_shapes_fit_in_int32,
-    _use_xpu_descriptor_template_for_layout,
+    _use_xpu_descriptor_template,
+    _xpu_descriptor_operand_conditions,
     flydsl_device_properties,
     flydsl_xcc_count,
     GPU_ALIGN_BYTES,
@@ -222,25 +216,29 @@ def get_flydsl_grouped_mm_template_kwargs(
 
 
 def _xpu_grouped_mm_operands_compatible(mat_a: TensorBox, mat_b: TensorBox) -> bool:
-    # The XPU template only loads through tensor descriptors. Triton does not check
-    # a descriptor's base, and an unaligned one silently loads wrong data. One range
-    # check installs at most one guard, and none if it fails. Under AOTI the range
-    # must hold without a guard, since AOTI does not check Inductor's guards at runtime.
-    if is_unaligned(mat_a) or is_unaligned(mat_b):
-        return False
-    operands = [(mat.get_size(), mat.get_stride()) for mat in (mat_a, mat_b)]
-    return _descriptor_shapes_fit_in_int32(
-        [[*size, _descriptor_max_offset(size, stride)] for size, stride in operands],
-        add_guards=not V.graph.aot_mode,
-    )
+    """Whether `mat_a` and `mat_b` satisfy the XPU tensor-descriptor load contract
+    (unit inner stride, 16-byte aligned row/batch strides and storage offset, and
+    int32 shapes and max offsets). Odd inner widths are kept: XPU grouped_mm has no
+    pointer-based Triton fallback template, and Triton lowers odd-width descriptors
+    to masked gathers."""
+    conditions = []
+    int32_shapes = []
+    for mat in (mat_a, mat_b):
+        mat_conditions = _xpu_descriptor_operand_conditions(mat)
+        if mat_conditions is None:
+            return False
+        conditions.extend(mat_conditions)
+        size = mat.get_size()
+        int32_shapes.append([*size, _descriptor_max_offset(size, mat.get_stride())])
+    return _commit_xpu_descriptor_conditions(conditions, int32_shapes)
 
 
 def has_grouped_mm_triton_support(
     device: torch.device | None = None, dtype: torch.dtype = torch.bfloat16
 ) -> bool:
+    """Whether `device` and `dtype` support a Triton grouped_mm template."""
     if device is not None and device.type == "xpu":
-        # The XPU gate takes a layout but reads only its device and dtype.
-        return _use_xpu_descriptor_template_for_layout(FixedLayout(device, dtype, [1]))
+        return _use_xpu_descriptor_template(device, dtype)
     if not torch.cuda.is_available():
         return False
     if torch.version.hip:

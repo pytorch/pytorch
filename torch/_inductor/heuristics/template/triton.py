@@ -52,7 +52,6 @@ from ...runtime.hints import DeviceProperties
 from ...runtime.runtime_utils import next_power_of_2
 from ...runtime.triton_compat import tl
 from ...utils import (
-    _descriptor_max_offset,
     _descriptor_shape_fits_in_int32,
     _rocm_version_tuple,
     _TDM_DIRECT_PATH_RELATIVE_POLICY_BYTES,
@@ -5605,16 +5604,12 @@ def _use_xpu_grouped_mm_descriptor_store(
     store can, letting the hardware drop rows past the group. Beyond
     xpu_descriptor_store_compatible, that needs more than one output row, since a
     single row drops out of the store index and leaves a 1D descriptor for the 2D
-    tile, and an int32 max offset."""
+    tile."""
     return (
         a_is_2d
         and not b_is_2d
-        and xpu_descriptor_store_compatible(layout)
         and not V.graph.sizevars.statically_known_equals(layout.size[-2], 1)
-        and _descriptor_shape_fits_in_int32(
-            [_descriptor_max_offset(layout.size, layout.stride)],
-            add_guards=not V.graph.aot_mode,
-        )
+        and xpu_descriptor_store_compatible(layout)
     )
 
 
@@ -5629,6 +5624,8 @@ class XPUGroupedMMTemplateConfigHeuristic(
     ) -> list[BaseConfig]:
         if has_free_symbols((g, m)):
             return self.xpu_grouped_mm_configs
+        if g == 0:
+            return []
         tiles = self.xpu_grouped_mm_configs
         if not has_free_symbols((n,)):
             # Ragged M or N gives a 2D output, otherwise it is [g, m, n].
@@ -5653,16 +5650,18 @@ class XPUGroupedMMTemplateConfigHeuristic(
         if not isinstance(kernel_inputs, GroupedMMKernelInputs):
             raise AssertionError("Expect GroupedMMKernelInputs")
         mat_a, mat_b = kernel_inputs.mat1mat2()
-        a_is_2d = len(mat_a.get_size()) == 2
-        b_is_2d = len(mat_b.get_size()) == 2
+        a_rank = len(mat_a.get_size())
+        b_rank = len(mat_b.get_size())
+        a_is_2d = a_rank == 2
+        b_is_2d = b_rank == 2
         template_kwargs = {
             "A_IS_2D": a_is_2d,
             "B_IS_2D": b_is_2d,
-            "A_IS_K_MAJOR": mat_a.get_stride()[-1] == 1,
-            "B_IS_K_MAJOR": mat_b.get_stride()[-2] == 1,
+            "A_IS_K_MAJOR": bool(tdm_descriptor_row_major(mat_a, rank=a_rank)),
+            "B_IS_K_MAJOR": not tdm_descriptor_row_major(mat_b, rank=b_rank),
         }
         # Each tile also gets a config that stores a ragged-M output tile through a
-        # per-group descriptor (USE_DESC_STORE), when the output allows it.
+        # per-group descriptor (tma_store=True), when the output allows it.
         layout = kernel_inputs.output_layout()
         use_desc_store = _use_xpu_grouped_mm_descriptor_store(layout, a_is_2d, b_is_2d)
         g = kernel_inputs.num_groups()
@@ -5674,7 +5673,6 @@ class XPUGroupedMMTemplateConfigHeuristic(
                     "BLOCK_M": c.block_m,
                     "BLOCK_N": c.block_n,
                     "BLOCK_K": c.block_k,
-                    "USE_DESC_STORE": desc_store,
                     "num_stages": c.num_stages,
                     "num_warps": c.num_warps,
                     "call_sizes": (g, m, n),

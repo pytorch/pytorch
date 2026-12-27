@@ -200,7 +200,8 @@ def do_mma(a, b, accumulator):
 
                 m_tile_offset = tile_m_idx * BLOCK_M
                 n_tile_offset = tile_n_idx * BLOCK_N
-                m_offset = (m_start_offset + m_tile_offset).to(tl.int32)
+                m_row_offset = m_start_offset + m_tile_offset
+                m_offset = m_row_offset.to(tl.int32)
                 n_offset = (n_start_offset + n_tile_offset).to(tl.int32)
                 g_offset = g.to(tl.int32)
 
@@ -239,26 +240,24 @@ def do_mma(a, b, accumulator):
 {%- endif %}
                     accumulator = do_mma(a, b, accumulator)
 
-{%- if M_IS_VARYING and USE_DESC_STORE %}
-                # The descriptor ends at the group's last row, so the 2D block store
-                # drops rows of the next group instead of masking them.
-                {{store_output(("m_offset", "n_offset"), "accumulator", indent_width=16, val_shape=("BLOCK_M", "BLOCK_N"), block_indexing=True, shape_override=("m_end_offset", None))}}
+{%- if M_IS_VARYING %}
+                # See Note [store_output shape_override] in select_algorithm.py: with
+                # tma_store=True, the descriptor ends at the group's last row so the 2D
+                # block store drops rows of the next group; otherwise block_indexing
+                # masks rows past m_end_offset for the pointer store.
+                {{store_output(("m_row_offset", "n_tile_offset"), "accumulator", indent_width=16, val_shape=("BLOCK_M", "BLOCK_N"), block_indexing=True, shape_override=("m_end_offset", None))}}
 {%- else %}
 
                 offs_am = m_tile_offset + tl.arange(0, BLOCK_M).to(INDEX_DTYPE)
                 offs_bn = n_tile_offset + tl.arange(0, BLOCK_N).to(INDEX_DTYPE)
-{%- if M_IS_VARYING %}
-                idx_m = (m_start_offset + offs_am[:, None])
-{%- else %}
                 idx_m = offs_am[:, None]
-{%- endif %}
 {%- if N_IS_VARYING %}
                 idx_n = (n_start_offset + offs_bn[None, :])
 {%- else %}
                 idx_n = offs_bn[None, :]
 {%- endif %}
                 mask = (offs_am[:, None] < m_size) & (offs_bn[None, :] < n_size)
-{%- if M_IS_VARYING or N_IS_VARYING %}
+{%- if N_IS_VARYING %}
                 {{store_output(("idx_m", "idx_n"), "accumulator", "mask", indent_width=16, val_shape=("BLOCK_M", "BLOCK_N"))}}
 {%- else %}
                 {{store_output(("g", "idx_m", "idx_n"), "accumulator", "mask", indent_width=16, val_shape=("BLOCK_M", "BLOCK_N"))}}

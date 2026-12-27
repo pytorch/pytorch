@@ -1829,6 +1829,22 @@ class TritonTemplateKernel(TritonKernel):
         """
         return f"{output_name} = {index_name} < {shape_val}"
 
+    # Note [store_output shape_override]
+    # `shape_override` lets a `block_indexing=True` template bound an output
+    # dimension at a kernel-local runtime variable (e.g. a group's end row in a
+    # ragged-M grouped GEMM) instead of the full tensor size:
+    # - Epilogue masks use the override directly; under `tma_store` or
+    #   `tma_load_for_template_epilogue`, `indexing()` also substitutes it into
+    #   block descriptor shapes so elements past the bound are neither loaded nor
+    #   stored.
+    # - Each non-None entry must be a plain identifier without an Inductor `SymT`
+    #   prefix so sizevars/renaming do not treat it as an Inductor symbol.
+    # - Bounded descriptors set `can_lift = False` because the bound is defined in
+    #   the kernel body, not at entry.
+    # - If an epilogue descriptor folds a bounded block offset into a composite
+    #   expression (e.g. `xoffset // K` from a reshaped discontiguous view), the
+    #   descriptor shape cannot represent the row bound, so `indexing()` falls
+    #   back to masked pointer indexing.
     def store_output(
         self,
         indices: list[Any] | tuple[Any],
@@ -1856,10 +1872,8 @@ class TritonTemplateKernel(TritonKernel):
             subtile_loop (Optional[Tuple[str, str]]): (index, count) of an enclosing unrolled
                 `tl.static_range` loop in which this call stores subtile `index` of `count`
                 subtiles that split the output tile's columns.
-            shape_override (Optional[Tuple[Optional[str], ...]]): With block_indexing, per output
-                dim None or a kernel variable that ends the output there for this store, e.g. at a
-                group's last row in a grouped GEMM. The epilogue masks and block descriptors use
-                it as the size of that dim, so elements past it are neither loaded nor stored.
+            shape_override (Optional[Tuple[Optional[str], ...]]): Per output dim, None or a
+                kernel variable name that ends this store there. See Note [store_output shape_override].
         """
         subgraph_idx = next(self.store_output_ctr)
         subgraph_name = self._get_store_output_subgraph_name(subgraph_idx)
@@ -2305,6 +2319,7 @@ class TritonTemplateKernel(TritonKernel):
             tma_compatibility_checker=tma_compatibility_checker,
             **kwargs,
         )
+        # See Note [store_output shape_override].
         bounds = self.output_shape_override
         if not bounds or not isinstance(result, BlockDescriptorOptions):
             return result
@@ -3537,6 +3552,8 @@ class TritonTemplate(KernelTemplate):
                         f"num_warps={num_warps}",
                     ]
                 )
+                if tma_store:
+                    extra_parts.append("tma_store=True")
                 if HAS_WARP_SPEC:
                     extra_parts.extend(
                         [
