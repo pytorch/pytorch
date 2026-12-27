@@ -5,6 +5,8 @@
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 #include <ATen/Dispatch_v2.h>
+#include <ATen/EmptyTensor.h>
+#include <ATen/MemoryOverlap.h>
 #include <ATen/Parallel.h>
 #include <ATen/WrapDimUtils.h>
 #include <ATen/WrapDimUtilsMulti.h>
@@ -373,6 +375,18 @@ TORCH_META_FUNC(aminmax)
       ", but got ",
       max.dtype(),
       " instead");
+  if (min.defined() && max.defined()) {
+    // The two outputs are written independently, so overlapping storage makes
+    // whichever write lands last clobber the other, silently.
+    // Only Partial and Full are rejected. TooHard covers non-dense outputs and
+    // symbolic shapes, where overlap cannot be proven either way; requiring No
+    // there would reject non-contiguous out= tensors that do not overlap.
+    const auto overlap = at::get_overlap_status(min, max);
+    TORCH_CHECK_VALUE(
+        overlap != at::MemOverlapStatus::Partial &&
+            overlap != at::MemOverlapStatus::Full,
+        "aminmax(): the `min` and `max` out= tensors must not overlap.");
+  }
 
   DimVector shape;
   if (dim_opt.has_value()) {
@@ -490,7 +504,19 @@ Tensor& _logcumsumexp_out_cpu(const Tensor& self, int64_t dim, Tensor& result) {
   return result;
 }
 
+// Checked in the composites rather than in the backend kernels:
+// _logcumsumexp_out_cuda short-circuits 0-d and empty inputs before any dtype
+// dispatch, so without this the supported dtypes would differ between CPU and
+// CUDA. Mirrored by the logcumsumexp meta registration.
+static void check_logcumsumexp_dtype(const Tensor& self) {
+  TORCH_CHECK_NOT_IMPLEMENTED(
+      at::isFloatingType(self.scalar_type()) || at::isComplexType(self.scalar_type()),
+      "logcumsumexp(): input dtype should be either floating point or complex. "
+      "Got ", self.scalar_type(), " instead.");
+}
+
 Tensor logcumsumexp(const Tensor& self, int64_t dim) {
+  check_logcumsumexp_dtype(self);
   auto result = [&]() {
     return at::_logcumsumexp(self, dim);
   }();
@@ -498,6 +524,7 @@ Tensor logcumsumexp(const Tensor& self, int64_t dim) {
 }
 
 Tensor& logcumsumexp_out(const Tensor& self, int64_t dim, Tensor& result) {
+  check_logcumsumexp_dtype(self);
   check_scalar_type_device_layout_equal(result, self);
   {
     at::_logcumsumexp_out(result, self.toType(result.scalar_type()), dim);
@@ -1894,7 +1921,7 @@ static double std_var_all_cpu(const Tensor& self, double correction, bool take_s
   const double sum_dx2 = at::parallel_reduce(
       0, iter.numel(), at::internal::GRAIN_SIZE, 0.0, reduction, std::plus<>{});
 
-  const auto var = [&] () __ubsan_ignore_float_divide_by_zero__ {
+  const auto var = [&] () {
     return sum_dx2 / std::max(0.0, self.numel() - correction);
   }();
   const auto result = take_sqrt ? std::sqrt(var) : var;
@@ -1993,8 +2020,8 @@ static std::tuple<Tensor&, Tensor&> std_var_mean_out(
     at::OptionalIntArrayRef dim, const std::optional<Scalar>& correction_opt,
     bool keepdim, bool take_sqrt) {
   AT_ASSERT(result1.defined() && result2.defined());
-  TORCH_CHECK(self.device().is_cpu() || self.is_cuda() || self.is_xpu() || self.is_privateuseone(),
-              fname, " supports tensors on a CPU, CUDA, XPU or PrivateUse1 device only, got: ",
+  TORCH_CHECK(self.device().is_cpu() || self.is_cuda() || self.is_xpu() || self.is_mps() || self.is_privateuseone(),
+              fname, " supports tensors on a CPU, CUDA, XPU, MPS or PrivateUse1 device only, got: ",
               self.device().type());
   TORCH_CHECK(self.layout() == Layout::Strided,
               fname, " only supports strided layout, got: ", self.layout());
@@ -2367,6 +2394,67 @@ Tensor sum_sparse_compressed(
       "Currently the only compressed sparse format supported for sum.dim_IntList is CSR, but got layout ",
       layout)
   return at::_sparse_csr_sum(self, *dim, keepdim, dtype);
+}
+
+static Tensor cum_op_meta(
+    const Tensor& self,
+    int64_t dim,
+    std::optional<ScalarType> dtype) {
+  maybe_wrap_dim(dim, self.dim());
+  const auto out_dtype =
+      at::native::get_dtype_from_self(self, dtype, /*promote_integers=*/true);
+  return Tensor(at::detail::empty_symint_meta(
+      self.sym_sizes(),
+      out_dtype,
+      std::nullopt,
+      kMeta,
+      std::nullopt,
+      std::nullopt));
+}
+
+static Tensor& cum_op_inplace_meta(
+    Tensor& self,
+    int64_t dim,
+    std::optional<ScalarType> dtype) {
+  maybe_wrap_dim(dim, self.dim());
+  if (dtype.has_value()) {
+    TORCH_CHECK(
+        *dtype == self.scalar_type(),
+        "Bad in-place call: input tensor dtype ",
+        self.dtype(),
+        " and output tensor dtype ",
+        c10::scalarTypeToTypeMeta(*dtype),
+        " should match");
+  }
+  return self;
+}
+
+Tensor cumsum_meta(
+    const Tensor& self,
+    int64_t dim,
+    std::optional<ScalarType> dtype) {
+  return cum_op_meta(self, dim, dtype);
+}
+
+Tensor& cumsum__meta(
+    Tensor& self,
+    int64_t dim,
+    std::optional<ScalarType> dtype) {
+  return cum_op_inplace_meta(self, dim, dtype);
+}
+
+Tensor cumprod_meta(
+    const Tensor& self,
+    int64_t dim,
+    std::optional<ScalarType> dtype) {
+  return cum_op_meta(self, dim, dtype);
+}
+
+Tensor& cumprod__meta(
+    Tensor& self,
+    int64_t dim,
+    std::optional<ScalarType> dtype) {
+  return cum_op_inplace_meta(self, dim, dtype);
 }
 
 } // namespace at::native

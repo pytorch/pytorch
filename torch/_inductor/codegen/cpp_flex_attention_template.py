@@ -516,8 +516,8 @@ FLEX_ATTENTION_TEMPLATE = r"""
       }
       bool is_skip_kv = kv_indice_num > 0 ? false : true;
 {%- if has_full_kv_block %}
-      auto full_kv_logical_num_data = full_kv_num_blocks_data + i_kvi * num_kviStrideB +
-                              j_kvi * num_kviStrideH + k;
+      auto full_kv_logical_num_data = full_kv_num_blocks_data + i_kvi * full_num_kviStrideB +
+                              j_kvi * full_num_kviStrideH + k;
       int full_kv_indice_num = *full_kv_logical_num_data;
       std::vector<int> full_kv_indice_list(full_kv_indice_num);
       for(int kv_i = 0; kv_i < full_kv_indice_num; kv_i++){
@@ -886,18 +886,25 @@ FLEX_DECODING_TEMPLATE = r"""
   // Go into a fast path if independent
   bool bs_head_independent_mod = true;
   int64_t first_num_kvblocks = kv_num_blocks[0];
+{%- if has_full_kv_block %}
   int64_t first_full_num_kvblocks = full_kv_num_blocks[0];
+{%- else %}
+  int64_t first_full_num_kvblocks = 0;
+{%- endif %}
   for (const auto& b : c10::irange(batchSize_kvi)) {
     for (const auto& h : c10::irange(num_head_kvi)) {
       if (*(kv_num_blocks + b * num_kviStrideB + h * num_kviStrideH) != first_num_kvblocks
-          || *(full_kv_num_blocks + b * full_num_kviStrideB + h * full_num_kviStrideH) != first_full_num_kvblocks) {
+{%- if has_full_kv_block %}
+          || *(full_kv_num_blocks + b * full_num_kviStrideB + h * full_num_kviStrideH) != first_full_num_kvblocks
+{%- endif %}
+      ) {
         bs_head_independent_mod = false;
         break;
       }
     }
   }
 
-  int64_t num_kvblocks_per_seq = kv_num_blocks[0] + full_kv_num_blocks[0];
+  int64_t num_kvblocks_per_seq = first_num_kvblocks + first_full_num_kvblocks;
   int64_t num_kvblocks_per_partition = PARTITION_SIZE / kvBlockSize;
   int64_t num_partitions = (num_kvblocks_per_seq + num_kvblocks_per_partition - 1) / num_kvblocks_per_partition;
   if (!bs_head_independent_mod) {
@@ -952,8 +959,8 @@ FLEX_DECODING_TEMPLATE = r"""
         kv_indice_list[kv_i] = *kv_logical_data;
       }
 {%- if has_full_kv_block %}
-      auto full_kv_logical_num_data = full_kv_num_blocks_data + i_kvi * num_kviStrideB +
-                              j_kvi * num_kviStrideH;
+      auto full_kv_logical_num_data = full_kv_num_blocks_data + i_kvi * full_num_kviStrideB +
+                              j_kvi * full_num_kviStrideH;
       int64_t full_kv_indice_num = *full_kv_logical_num_data;
       std::vector<int64_t> full_kv_indice_list(full_kv_indice_num);
       for(int64_t kv_i = 0; kv_i < full_kv_indice_num; kv_i++){
@@ -1262,6 +1269,8 @@ class CppFlexAttentionTemplate(CppTemplate):
     and configuration settings.
     """
 
+    supports_epilogue_fusion = False
+
     def __init__(
         self,
         input_nodes,
@@ -1427,6 +1436,15 @@ class CppFlexAttentionTemplate(CppTemplate):
         for name in self.extra_sizevars:
             args.sizevars[name] = f"k{name}"
 
+        var_q_symbol, var_kv_symbol = self.block_vars
+        # See [Note] Handle the case where the split sizes are not statically known.
+        # We don't know the value of qBlockSize and rkvBlockSize during compilation time
+        # thus we've represented them by symbols.
+        # We change the symbol strings back to "cur_qSplitSize" and "cur_kvSplitSize"
+        # in the generated code thus they'll be filled with the real value during runtime.
+        args.sizevars[var_q_symbol] = "cur_qSplitSize"
+        args.sizevars[var_kv_symbol] = "cur_kvSplitSize"
+
         kernel_group.args = args
 
         cpp_kernel_proxy = CppKernelProxy(kernel_group)
@@ -1479,24 +1497,7 @@ class CppFlexAttentionTemplate(CppTemplate):
             cpp_kernel_proxy.loop_nest, "max_parallel_depth", max_parallel_depth
         ):
             kernel_group.finalize_kernel(cpp_kernel_proxy, [])
-        output_code = kernel_group.loops_code.getvalue()
-
-        var_q_symbol, var_kv_symbol = self.block_vars
-        # See [Note] Handle the case where the split sizes are not statically known.
-        # We don't know the value of qBlockSize and rkvBlockSize during compilation time
-        # thus we've represented them by symbols.
-        # We change the symbol strings back to "cur_qSplitSize" and "cur_kvSplitSize"
-        # in the generated code thus they'll be filled with the real value during runtime.
-        if var_q_symbol in kernel_group.args.sizevars:
-            output_code = output_code.replace(
-                kernel_group.args.sizevars[var_q_symbol], "cur_qSplitSize"
-            )
-        if var_kv_symbol in kernel_group.args.sizevars:
-            output_code = output_code.replace(
-                kernel_group.args.sizevars[var_kv_symbol], "cur_kvSplitSize"
-            )
-
-        return output_code
+        return kernel_group.loops_code.getvalue()
 
     @staticmethod
     def add_choices(
@@ -1551,14 +1552,15 @@ class CppFlexAttentionTemplate(CppTemplate):
 
     def choose_flex_template(
         self,
-        query: ir.Buffer,
-        key: ir.Buffer,
+        query: ir.IRNode,
+        key: ir.IRNode,
         num_threads,
     ):
         # choose from FLEX_ATTENTION or FLEX_DECODING
         FLEX_TEMPLATE = FLEX_ATTENTION_TEMPLATE
-        q_batch_size, q_num_heads, q_seq_len, _ = query.data.data.layout.size  # type: ignore[attr-defined]
-        k_seq_len = key.data.data.layout.size[2]  # type: ignore[attr-defined]
+        # Logical (B, H, S, D) sizes; the backing buffer may have a different shape.
+        q_batch_size, q_num_heads, q_seq_len, _ = query.get_size()
+        k_seq_len = key.get_size()[2]
         if all(
             sympy.sympify(val).is_number
             for val in [q_batch_size, q_num_heads, q_seq_len, k_seq_len, num_threads]
@@ -1641,7 +1643,9 @@ class CppFlexAttentionTemplate(CppTemplate):
                 stack.enter_context(
                     patch.object(V.graph, "get_dtype", self._fake_get_dtype(buf))
                 )
-            FLEX_TEMPLATE = self.choose_flex_template(query, key, num_threads)
+            FLEX_TEMPLATE = self.choose_flex_template(
+                self.input_nodes[0], self.input_nodes[1], num_threads
+            )
             return self._template_from_string(INIT_PARAMS + FLEX_TEMPLATE).render(
                 **options
             )

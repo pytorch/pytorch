@@ -2049,6 +2049,7 @@ def normalize_cat_default_aten(match: Match, *args, **kwargs):
     CallFunction(
         torch.ops.aten.cat,
         ListOf(CallFunctionVarArgs(torch.ops.aten.unsqueeze)),
+        dim=Ignored(),
         _users=MULTIPLE,
     ),
     pass_dict=construct_pattern_matcher_pass("unbind_stack_aten_pass"),
@@ -2311,7 +2312,7 @@ def construct_cat_args(
     new_cat_args_meta = []  # type: ignore[var-annotated]
     for input in inputs:
         if input.target != operator.getitem:
-            # update the last arg based on getitem_indices and parents_seens
+            # update the last arg based on getitem_indices and parents_seen
             if len(parents_seen) > 0:
                 run_update_func(  # type: ignore[arg-type, union-attr]
                     graph,

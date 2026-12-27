@@ -8,6 +8,8 @@ import operator
 from collections.abc import Callable
 from typing import Any, cast
 
+import sympy
+
 import torch
 from torch._inductor.codegen.cutedsl.cutedsl_op_overrides import (
     CuteDSLArg,
@@ -359,6 +361,9 @@ def _cute_call(
     return op(*args, **kwargs)
 
 
+ALIASED_VIEW_OPS = ("view", "reshape", "squeeze")
+
+
 def lower_gemm_epilogue_fx_node(
     kernel: "GemmEpilogueCuteDSLKernel",
     env: dict[torch.fx.Node, Any],
@@ -367,7 +372,7 @@ def lower_gemm_epilogue_fx_node(
     context: str,
 ) -> Any:
     """Lower one ordinary FX expression through the shared CuTeDSL frontend."""
-    if _cute_op_name(node.target) in ("view", "reshape", "squeeze"):
+    if _cute_op_name(node.target) in ALIASED_VIEW_OPS:
         return _cute_arg(node.args[0], env, context)
     if node.target is operator.getitem:
         source = _cute_arg(node.args[0], env, context)
@@ -436,6 +441,20 @@ class GemmEpilogueCuteDSLKernel:
 
 class GemmEpilogueCuteDSLOpOverrides(CuteDSLOpOverrides):
     """Normalize ATen spellings before emitting CuTeDSL expressions."""
+
+    @staticmethod
+    def index_expr(expr: Any, dtype: torch.dtype) -> Any:
+        # GemmEpilogueCuteDSLKernel takes no symbolic size arguments, so only a
+        # constant can be emitted. Declining lets the caller skip the fusion.
+        if not (isinstance(expr, int) or getattr(expr, "is_Integer", False)):
+            raise NotImplementedError(
+                f"CuTeDSL GEMM epilogue cannot emit symbolic index_expr {expr}"
+            )
+        return CuteDSLOpOverrides.index_expr(expr, dtype)
+
+    @staticmethod
+    def value_expr(expr: sympy.Expr, dtype: torch.dtype) -> CuteDSLArg:
+        return GemmEpilogueCuteDSLOpOverrides.index_expr(expr, dtype)
 
     @staticmethod
     def add(a: Any, b: Any, *, alpha: Any = 1) -> Any:
