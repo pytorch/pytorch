@@ -1419,6 +1419,41 @@ class TestIntegerEquality(InductorTestCase):
         self.assertTrue(sizevars.is_size_one_or_false(u0))
 
 
+class TestSymbolicEquality(InductorTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sizevars = SizeVarAllocator()
+        symbols = [
+            self.sizevars.shape_env.create_symbolic_sizes_strides_storage_offset(
+                torch.empty(size), source=ConstantSource(f"x{size}")
+            )[0][0].node.expr
+            for size in (5, 7, 10)
+        ]
+        self.s5, self.s7, self.s10 = symbols
+
+    def test_different_hints_do_not_build_a_relation(self):
+        s5, s7, s10 = self.s5, self.s7, self.s10
+        pairs = [(s5, s7), (s5, 1), (6, s5), (2 * s5, s7), (s5 * s7, 36), (s10, s5)]
+        with patch.object(sympy, "Eq", side_effect=AssertionError("built")):
+            for left, right in pairs:
+                with self.subTest(left=left, right=right):
+                    self.assertFalse(self.sizevars.statically_known_equals(left, right))
+                    self.assertFalse(self.sizevars.statically_known_equals(right, left))
+
+    def test_equal_hints_need_a_proof(self):
+        s5, s10, sizevars = self.s5, self.s10, self.sizevars
+        self.assertTrue(sizevars.statically_known_equals(s5 * 2, s5 + s5))
+        self.assertFalse(sizevars.statically_known_equals(2 * s5, s10))
+        self.assertFalse(sizevars.statically_known_equals(s5, 5))
+        sizevars.check(sympy.Eq(2 * s5, s10))
+        self.assertTrue(sizevars.statically_known_equals(2 * s5, s10))
+
+    def test_hints_that_can_not_be_evaluated(self):
+        s5, s7 = self.s5, self.s7
+        division_by_zero = FloorDiv(s7, s5 - 5)
+        self.assertFalse(self.sizevars.statically_known_equals(division_by_zero, 3))
+
+
 class TestEvaluateMinMax(InductorTestCase):
     def test_evaluate_min_multiple(self):
         """min(u0, k*u0) resolves via GCD: gcd(u0, k*u0)=u0.
