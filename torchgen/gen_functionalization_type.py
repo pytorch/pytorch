@@ -570,36 +570,45 @@ def wrap_propagate_mutations_and_return(
     # The functional variant's returns follow FunctionSchema.signature(): the
     # canonical op's original returns, followed by the updates for mutable
     # inputs that were not already returned, in self_arg, out,
-    # post_self_positional order. (For inplace-derived out= ops, out stands in
-    # for self, so the leading return is the updated self.) When the canonical
-    # op also mutates non-out inputs (e.g.
+    # post_self_positional order. In the generated wrapper, the leading returns
+    # (the original returns) correspond to the mutable arguments aliased by
+    # those returns (the out buffers, or self for inplace ops), in return
+    # order; the trailing returns are the "<arg>_out" updates for the remaining
+    # mutable inputs. When the canonical op also mutates non-out inputs (e.g.
     # _fused_moving_avg_obs_fq_helper.out, whose canonical op mutates
     # running_min/running_max/scale/zero_point), pairing the mutable arguments
     # in plain schema order with the trailing functional returns pairs the out
     # buffers with the wrong values (out0 would receive scale_out instead of
-    # output, out1 zero_point_out instead of mask). Mirror the signature()
-    # ordering for the mutable inputs: pair the out arguments with the leading
-    # returns and the remaining mutable inputs with the trailing updates.
+    # output, out1 zero_point_out instead of mask). Pair the arguments aliased
+    # by the returns first (in return order), then the remaining mutable
+    # inputs in signature() order.
+    out_arg_names = [a.name for a in f.func.arguments.out]
+    aliased_return_arg_names = [
+        name for name in f.func.aliased_return_names() if name is not None
+    ]
     mutable_arg_candidates = []
     if f.func.arguments.self_arg is not None:
         mutable_arg_candidates.append(f.func.arguments.self_arg.argument)
     mutable_arg_candidates.extend(f.func.arguments.out)
     mutable_arg_candidates.extend(f.func.arguments.post_self_positional)
-    ordered_mutable_arg_names = [
-        a.name
-        for a in mutable_arg_candidates
-        if a.annotation is not None and a.annotation.is_write
+    signature_ordered_mutable_arg_names = [
+        a.name for a in mutable_arg_candidates if a.is_write
     ]
-    if set(ordered_mutable_arg_names) != set(mutable_arg_names):
+    ordered_mutable_arg_names = aliased_return_arg_names + [
+        name
+        for name in signature_ordered_mutable_arg_names
+        if name not in aliased_return_arg_names
+    ]
+    if sorted(ordered_mutable_arg_names) != sorted(mutable_arg_names):
         raise AssertionError(
-            f"Expected signature() mutable arguments {ordered_mutable_arg_names} "
-            f"to match flat_all mutable arguments {mutable_arg_names}"
+            f"{f.func.name}: expected signature() mutable arguments "
+            f"{ordered_mutable_arg_names} to match flat_all mutable arguments "
+            f"{mutable_arg_names}"
         )
-    out_arg_names = [a.name for a in f.func.arguments.out]
     non_out_mutable_arg_names = [
         name for name in ordered_mutable_arg_names if name not in out_arg_names
     ]
-    # The trailing functional returns for the non-out mutable arguments are
+    # The trailing functional returns for the non-aliased mutable arguments are
     # named "<arg>_out" when return names are available; verify the ordering
     # matches the functional variant's schema before emitting the pairings.
     if non_out_mutable_arg_names:
@@ -609,8 +618,8 @@ def wrap_propagate_mutations_and_return(
             actual_trailing = [r.name for r in trailing_returns]
             if actual_trailing != expected_trailing:
                 raise AssertionError(
-                    f"Expected trailing functional returns {expected_trailing}, "
-                    f"got {actual_trailing}"
+                    f"{f.func.name}: expected trailing functional returns "
+                    f"{expected_trailing}, got {actual_trailing}"
                 )
     (
         aliased_outer_rets,
@@ -642,7 +651,7 @@ def wrap_propagate_mutations_and_return(
         non_aliased_wrapped_ret_names.append(ret_name)
 
     # Next, take all of the mutated outputs from the inner call corresponding to mutated inputs,
-    # and propagate the mutations. The out= arguments come first in the inner returns
+    # and propagate the mutations. The arguments aliased by the outer returns come first
     # (see Note [out= variants whose canonical op also mutates inputs]).
     for outer_arg, inner_ret in zip(
         ordered_mutable_arg_names,

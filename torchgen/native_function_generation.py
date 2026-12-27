@@ -627,7 +627,6 @@ def gen_composite_out_kernel(g: NativeFunctionsGroup) -> str | None:
 
     copy_outs = []
     out_name = "tmp_output"
-    num_out_args = len(g.out.func.arguments.out)
     num_returns = len(g.functional.func.returns)
     for i, out_arg in enumerate(g.out.func.arguments.out):
         functional_return_name = (
@@ -643,7 +642,7 @@ def gen_composite_out_kernel(g: NativeFunctionsGroup) -> str | None:
 
     # A generated out= kernel must also propagate mutations of non-out mutable
     # inputs back to the caller. The functional variant returns those updates
-    # after the original returns (named "<arg>_out" when return names exist).
+    # after the original returns, named "<arg>_out".
     out_arg_names = {a.name for a in g.out.func.arguments.out}
     non_out_mutable_names = [
         name
@@ -655,19 +654,17 @@ def gen_composite_out_kernel(g: NativeFunctionsGroup) -> str | None:
         for i, r in enumerate(g.functional.func.returns)
         if r.name is not None
     }
-    for j, mutable_name in enumerate(non_out_mutable_names):
-        idx = return_index_by_name.get(f"{mutable_name}_out", num_out_args + j)
-        if idx >= num_returns:
+    for mutable_name in non_out_mutable_names:
+        functional_return_name_str = f"{mutable_name}_out"
+        if functional_return_name_str not in return_index_by_name:
             raise AssertionError(
-                f"Expected a trailing functional return for mutable input "
-                f"{mutable_name} of {g.out.func.name}"
+                f"Expected a functional return named {functional_return_name_str} "
+                f"for mutable input {mutable_name} of {g.out.func.name}"
             )
-        functional_return_name = (
-            out_name if num_returns == 1 else f"std::get<{idx}>({out_name})"
-        )
+        idx = return_index_by_name[functional_return_name_str]
         copy_outs.append(
             f"""\
-  copy_arg({mutable_name}, {functional_return_name});"""
+  copy_arg({mutable_name}, std::get<{idx}>({out_name}));"""
         )
 
     rets = []
