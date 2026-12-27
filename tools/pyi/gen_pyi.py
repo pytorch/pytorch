@@ -212,7 +212,8 @@ arithmetic_ops = (
     "imul",
     "isub",
     "ifloordiv",
-    "imod",  # inplace ops
+    "imod",
+    "ipow",  # inplace ops
 )
 # `@` is the only binary operator that never accepts a Python scalar: matmul
 # between a Tensor and an int/float/bool raises TypeError at runtime, so it must
@@ -254,6 +255,15 @@ def sig_for_ops(opname: str) -> list[str]:
     if name == "rpow":
         return [  # somehow required to make mypy ci happy?
             f"def {opname}(self, other: Tensor | Number | _complex) -> Tensor: ...  # type: ignore[has-type]"
+        ]
+    elif name in ("floordiv", "ifloordiv", "rfloordiv"):
+        # floor_divide / floor_divide_ do not accept complex.
+        suffix = "  # noqa: PYI034" if name == "ifloordiv" else ""
+        return [f"def {opname}(self, other: Tensor | Number) -> Tensor: ...{suffix}"]
+    elif name in ("pow", "ipow"):
+        suffix = "  # noqa: PYI034" if name == "ipow" else ""
+        return [
+            f"def {opname}(self, exponent: Tensor | Number | _complex) -> Tensor: ...{suffix}"
         ]
     elif name in arithmetic_ops:
         if name.startswith("i"):

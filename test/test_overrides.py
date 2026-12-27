@@ -1093,6 +1093,91 @@ class TestTorchFunctionOverride(TestCase):
             _ = a > 1
         self.assertEqual(mode_seen, ["add", "__eq__", "gt"])
 
+    @skipIfTorchDynamo("Dynamo does not trace custom __torch_function__ returning tuples/strings or TorchRefsMode")
+    def test_pow_ipow_floordiv_c_dunder_torch_function(self):
+        seen = []
+
+        class Sub(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                seen.append((func, len(args)))
+                if func in (torch.Tensor.__pow__, torch.Tensor.__ipow__) and len(args) == 3:
+                    return ("pow3", func.__name__)
+                with torch._C.DisableTorchFunctionSubclass():
+                    return func(*args, **(kwargs or {}))
+
+        s = torch.tensor([6.0, 8.0]).as_subclass(Sub)
+        b = torch.tensor([2.0, 4.0])
+        self.assertEqual((s // b).as_subclass(torch.Tensor), torch.tensor([3.0, 2.0]))
+        self.assertEqual((s**b).as_subclass(torch.Tensor), torch.tensor([36.0, 4096.0]))
+        self.assertEqual(pow(s, b, 2), ("pow3", "__pow__"))
+        self.assertEqual(s.__ipow__(b, 2), ("pow3", "__ipow__"))
+        s2 = torch.tensor([2.0, 4.0]).as_subclass(Sub)
+        s2 **= 2
+        self.assertEqual(s2.as_subclass(torch.Tensor), torch.tensor([4.0, 16.0]))
+        self.assertEqual(
+            seen,
+            [
+                (torch.Tensor.__floordiv__, 2),
+                (torch.Tensor.__pow__, 2),
+                (torch.Tensor.__pow__, 3),
+                (torch.Tensor.__ipow__, 3),
+                (torch.Tensor.__ipow__, 2),
+            ],
+        )
+
+        # TorchRefsMode sees torch.Tensor.__floordiv__ and torch.Tensor.__pow__ as the outer func.
+        from torch._prims.context import TorchRefsMode
+
+        refs_seen = []
+
+        class RecordingRefsMode(TorchRefsMode):
+            def __torch_function__(self, orig_func, types, args=(), kwargs=None):
+                refs_seen.append(orig_func)
+                return super().__torch_function__(orig_func, types, args, kwargs)
+
+        a = torch.tensor([6.0, 8.0])
+        with RecordingRefsMode(strict=True):
+            r_div = a // b
+        self.assertIs(refs_seen[0], torch.Tensor.__floordiv__)
+        refs_seen.clear()
+        with RecordingRefsMode(strict=True):
+            r_pow = a**b
+        self.assertIs(refs_seen[0], torch.Tensor.__pow__)
+        self.assertEqual(r_div, torch.tensor([3.0, 2.0]))
+        self.assertEqual(r_pow, torch.tensor([36.0, 4096.0]))
+
+        # Distinct subclass reflected fallback continues to work natively.
+        class NothingImpl(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                return NotImplemented
+
+        class ReflectedOnly(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                if func in (torch.Tensor.__rfloordiv__, torch.Tensor.__rpow__):
+                    return func.__name__
+                return NotImplemented
+
+        x = torch.tensor([6.0, 8.0]).as_subclass(NothingImpl)
+        y = torch.tensor([2.0, 4.0]).as_subclass(ReflectedOnly)
+        self.assertEqual(x // y, "__rfloordiv__")
+        self.assertEqual(x**y, "__rpow__")
+
+        # skip_next must be consumed before scanning args so raising __class__ cannot leak TLS state.
+        class RaisingClass:
+            @property
+            def __class__(self):
+                raise RuntimeError("boom class")
+
+        torch._C._set_skip_next_torch_function(True)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "boom class"):
+                _ = a // RaisingClass()
+            self.assertFalse(torch._C._peek_should_skip_torch_function())
+        finally:
+            torch._C._set_skip_next_torch_function(False)
 
 def generate_tensor_like_override_tests(cls):
     from torch.testing._internal.generated.annotated_fn_args import annotated_args

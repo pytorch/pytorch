@@ -1129,17 +1129,25 @@ static PyObject * THPVariable_bool_scalar(PyObject* self, PyObject* args) {
   return THPVariable_is_nonzero(self, args);
 }
 
+static inline bool is_exact_tensor_or_scalar_fast_call(
+    PyObject* self,
+    PyObject* const* args,
+    Py_ssize_t nargs,
+    PyObject* kwnames) {
+  return C10_LIKELY(
+      nargs == 1 && kwnames == nullptr &&
+      (THPVariable_CheckExact(args[0]) || PyLong_CheckExact(args[0]) ||
+       PyFloat_CheckExact(args[0]) || PyBool_Check(args[0])) &&
+      torch::fast_parse::can_use_fast_path(self));
+}
+
 static PyObject * THPVariable___eq__(PyObject* self_, PyObject* const* args, Py_ssize_t nargs, PyObject* kwnames)
 {
   HANDLE_TH_ERRORS
 #ifdef USE_NUMPY
   // Exact Tensor/scalar args cannot be NumPy arrays; can_use_fast_path(self_)
   // keeps __torch_function__ subclasses/modes seeing Tensor.__eq__ below.
-  if (C10_LIKELY(
-          nargs == 1 && kwnames == nullptr &&
-          (THPVariable_CheckExact(args[0]) || PyLong_CheckExact(args[0]) ||
-           PyFloat_CheckExact(args[0]) || PyBool_Check(args[0])) &&
-          torch::fast_parse::can_use_fast_path(self_))) {
+  if (is_exact_tensor_or_scalar_fast_call(self_, args, nargs, kwnames)) {
     return THPVariable_eq(self_, args, nargs, kwnames);
   }
   if (torch::utils::is_numpy_available()) {
@@ -1172,6 +1180,54 @@ static PyObject * THPVariable___eq__(PyObject* self_, PyObject* const* args, Py_
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
+
+// C METH_FASTCALL dispatcher for __pow__, __ipow__, and __floordiv__. Reports
+// the dunder itself (preserving `func is torch.Tensor.__pow__`/`__ipow__`/
+// `__floordiv__` identity for __torch_function__ handlers and modes) and
+// consumes skip_next before scanning args so a raising __class__ cannot leak
+// TLS skip state.
+template <
+    PyObject* (*FallbackFunc)(PyObject*, PyObject* const*, Py_ssize_t, PyObject*),
+    const char* DunderName>
+static PyObject* THPVariable_dunder_dispatch(
+    PyObject* self,
+    PyObject* const* args,
+    Py_ssize_t nargs,
+    PyObject* kwnames) {
+  if (is_exact_tensor_or_scalar_fast_call(self, args, nargs, kwnames)) {
+    return FallbackFunc(self, args, nargs, kwnames);
+  }
+  if (torch::consume_should_skip_torch_function()) {
+    return FallbackFunc(self, args, nargs, kwnames);
+  }
+  HANDLE_TH_ERRORS
+  std::vector<PyObject*> overloaded_args;
+  torch::is_tensor_and_append_overloaded(self, &overloaded_args);
+  const Py_ssize_t nkw = kwnames ? PyTuple_GET_SIZE(kwnames) : 0;
+  for (Py_ssize_t i = 0; i < nargs + nkw; ++i) {
+    torch::is_tensor_and_append_overloaded(args[i], &overloaded_args);
+  }
+  if (overloaded_args.empty() && !at::impl::torch_function_mode_enabled()) {
+    return FallbackFunc(self, args, nargs, kwnames);
+  }
+  py::object func = PyObject_FastGetAttrString(THPVariableClass, DunderName);
+  TORCH_INTERNAL_ASSERT(
+      func.ptr() != nullptr, "torch API function must exist: ", DunderName);
+  auto [py_args, py_kwargs] =
+      torch::detail::materialize_fastcall_args(args, nargs, kwnames, self);
+  return handle_torch_function_no_python_arg_parser(
+      overloaded_args,
+      py_args.ptr(),
+      py_kwargs.ptr(),
+      DunderName,
+      func.ptr(),
+      "torch.Tensor");
+  END_HANDLE_TH_ERRORS
+}
+
+static constexpr char kDunderFloordiv[] = "__floordiv__";
+static constexpr char kDunderPow[] = "__pow__";
+static constexpr char kDunderIpow[] = "__ipow__";
 
 // set_ has to be defined in the template because the c10::Storage object
 // does not have a type, and we need to make sure the Python storage object's
@@ -1285,7 +1341,9 @@ PyMethodDef variable_methods[] = {
   {"__isub__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_sub_>), METH_FASTCALL | METH_KEYWORDS, nullptr},
   {"__div__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_div>), METH_FASTCALL | METH_KEYWORDS, nullptr},
   {"__truediv__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_div>), METH_FASTCALL | METH_KEYWORDS, nullptr},
-  {"__floordiv__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_floor_divide>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__floordiv__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_dunder_dispatch<THPVariable_floor_divide, kDunderFloordiv>>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__pow__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_dunder_dispatch<THPVariable_pow, kDunderPow>>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__ipow__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_dunder_dispatch<THPVariable_pow_, kDunderIpow>>), METH_FASTCALL | METH_KEYWORDS, nullptr},
   {"__idiv__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_div_>), METH_FASTCALL | METH_KEYWORDS, nullptr},
   {"__ifloordiv__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_floor_divide_>), METH_FASTCALL | METH_KEYWORDS, nullptr},
   {"__mod__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_remainder>), METH_FASTCALL | METH_KEYWORDS, nullptr},
