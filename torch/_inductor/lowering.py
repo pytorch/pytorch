@@ -879,6 +879,32 @@ def _has_lowp_pointwise_barrier(node: torch.fx.Node | None) -> bool:
     )
 
 
+_EXACT_COMPARE_TARGETS = (
+    aten.eq.Tensor,
+    aten.eq.Scalar,
+    aten.ne.Tensor,
+    aten.ne.Scalar,
+)
+
+
+def _has_exact_compare_use(node: torch.fx.Node | None) -> bool:
+    """Whether a low-precision pointwise result is compared with ``==``/``!=``.
+
+    The backward of value-selecting reductions (``amax``, ``amin``, ...) routes
+    gradients with an exact equality mask against the reduced value.  The
+    forward saves that value in the reduction dtype, so the backward must see
+    the compared operand rounded to the same dtype, as eager does.  Otherwise a
+    fused fp32 intermediate never equals the rounded value, the match count is
+    zero and the gradient becomes ``0 / 0``.
+    """
+    if node is None:
+        return False
+    return any(
+        user.op == "call_function" and user.target in _EXACT_COMPARE_TARGETS
+        for user in node.users
+    )
+
+
 def emulate_lowp_output_cast(x: TensorBox) -> TensorBox:
     """Round a low-precision value in registers without materializing it.
 
@@ -1016,8 +1042,17 @@ def make_pointwise(
             and dtype in low_pr_fp
             and _has_saved_lowp_output_use(current_node)
         )
+        truncate_exact_compare = (
+            config.emulate_precision_casts_on_saved_tensors
+            and not emulate_precision_casts
+            and dtype in low_pr_fp
+            and _has_exact_compare_use(current_node)
+        )
         emulate_output_cast = (
-            emulate_precision_casts or truncate_saved_output or force_output_cast
+            emulate_precision_casts
+            or truncate_saved_output
+            or truncate_exact_compare
+            or force_output_cast
         ) and dtype in low_pr_fp
 
         def inner_fn(index):

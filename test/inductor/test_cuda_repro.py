@@ -1893,6 +1893,33 @@ class CudaReproTests(TestCase):
         self.assertEqual(ref, res)
 
     @parametrize("lowp_dtype", [torch.bfloat16, torch.float16])
+    @parametrize("reduction", ["amax", "amin"])
+    @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "requires CUDA or XPU")
+    def test_amax_amin_backward_lowp_exact_compare(self, lowp_dtype, reduction):
+        # The backward of amax/amin routes the gradient with an exact equality
+        # mask against the saved reduction result, which is stored in the low
+        # precision dtype.  The pointwise producer is recomputed in backward, so
+        # it must be rounded to that dtype too.  Otherwise the mask matches
+        # nothing, the match count is zero and every gradient becomes 0 / 0.
+        def fn(x):
+            return getattr(torch.sin(x), reduction)(dim=1)
+
+        opt_fn = torch.compile(fn, backend="inductor", dynamic=False)
+
+        torch.manual_seed(0)
+        x = torch.randn(
+            127, 33, device=device_type, dtype=lowp_dtype, requires_grad=True
+        )
+        grad_out = torch.ones(127, device=device_type, dtype=lowp_dtype)
+
+        fn(x).backward(grad_out)
+        expected, x.grad = x.grad.clone(), None
+        opt_fn(x).backward(grad_out)
+
+        self.assertTrue(torch.isfinite(x.grad).all())
+        torch.testing.assert_close(x.grad, expected, atol=1e-3, rtol=1e-3)
+
+    @parametrize("lowp_dtype", [torch.bfloat16, torch.float16])
     @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "requires CUDA or XPU")
     @config.patch(
         emulate_precision_casts=False,
