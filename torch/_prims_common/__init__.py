@@ -354,9 +354,31 @@ def is_channels_last_contiguous_or_false_3d(a: Tensor) -> bool:
 def is_contiguous_for_memory_format_or_false(  # type: ignore[return]
     a: Tensor, *, memory_format: torch.memory_format
 ) -> bool:
-    return is_contiguous_for_memory_format(
-        a, memory_format=memory_format, false_if_dde=True
-    )
+    if not getattr(a, "_has_symbolic_sizes_strides", False):
+        return is_contiguous_for_memory_format(
+            a, memory_format=memory_format, false_if_dde=True
+        )
+
+    from torch.fx.experimental.sym_node import SymNode
+
+    def check() -> bool:
+        return is_contiguous_for_memory_format(
+            a, memory_format=memory_format, false_if_dde=True
+        )
+
+    shape_env = None
+    layout: list[object] = []
+    for x in (*a.shape, *a.stride()):
+        if isinstance(x, torch.SymInt):
+            # The node of a nested int isn't a SymNode
+            if not isinstance(x.node, SymNode):
+                return check()
+            shape_env = x.node.shape_env
+            x = x.node.expr
+        layout.append(x)
+    if shape_env is None:
+        return check()
+    return shape_env._memoize_layout_check(check, memory_format, tuple(layout))
 
 
 # NOTE: that tensors with no elements and channels last is ???
