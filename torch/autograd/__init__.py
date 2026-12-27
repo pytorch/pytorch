@@ -638,9 +638,40 @@ def grad(
                 disallow_implicit_grad_accumulation=disallow_implicit_grad_accumulation,
             )
 
-        result = _vmap_internals._vmap(vjp, 0, 0, allow_none_pass_through=True)(
-            grad_outputs_
-        )
+        if create_graph and all(is_tensor_like(inp) for inp in inputs_tuple):
+            # Legacy vmap attaches autograd metadata to its BatchedTensor wrapper,
+            # which a custom Function output loses when the next batched op unwraps it.
+            from torch.func import vmap as func_vmap
+
+            unused: list[int] = []
+
+            def vjp_with_placeholders(gO):
+                grads = vjp(gO)
+                padded = []
+                for i, (grad, inp) in enumerate(
+                    zip(grads, inputs_tuple, strict=True)
+                ):
+                    if grad is None:
+                        unused.append(i)
+                        grad = torch.zeros((), dtype=inp.dtype, device=inp.device)
+                    padded.append(grad)
+                return tuple(padded)
+
+            result = func_vmap(
+                vjp_with_placeholders,
+                in_dims=0,
+                out_dims=0,
+            )(grad_outputs_)
+            if unused:
+                unused_set = set(unused)
+                result = tuple(
+                    None if i in unused_set else grad
+                    for i, grad in enumerate(result)
+                )
+        else:
+            result = _vmap_internals._vmap(vjp, 0, 0, allow_none_pass_through=True)(
+                grad_outputs_
+            )
     else:
         result = _engine_run_backward(
             outputs,

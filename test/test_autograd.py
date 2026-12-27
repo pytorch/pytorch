@@ -2034,6 +2034,66 @@ class TestAutograd(TestCase):
                 is_grads_batched=True,
             )
 
+    def test_grad_batched_grad_create_graph_custom_function(self):
+        class SquareBackward(Function):
+            generate_vmap_rule = True
+
+            @staticmethod
+            def forward(g, x):
+                return 2 * g * x
+
+            @staticmethod
+            def setup_context(ctx, inputs, output):
+                ctx.save_for_backward(*inputs)
+
+            @staticmethod
+            def backward(ctx, gg):
+                g, x = ctx.saved_tensors
+                return 2 * gg * x, 2 * gg * g
+
+        class Square(Function):
+            generate_vmap_rule = True
+
+            @staticmethod
+            def forward(x):
+                return x * x
+
+            @staticmethod
+            def setup_context(ctx, inputs, output):
+                ctx.save_for_backward(*inputs)
+
+            @staticmethod
+            def backward(ctx, g):
+                return SquareBackward.apply(g, *ctx.saved_tensors)
+
+        x = torch.tensor([3.0], requires_grad=True)
+        unused = torch.ones(1, requires_grad=True)
+        y = Square.apply(x) * x
+        v = torch.ones(1, 1)
+        grad, unused_grad = torch.autograd.grad(
+            y,
+            (x, unused),
+            v,
+            create_graph=True,
+            allow_unused=True,
+            is_grads_batched=True,
+        )
+        self.assertEqual(grad, torch.tensor([[27.0]]))
+        self.assertIsNone(unused_grad)
+        (grad_grad,) = torch.autograd.grad(grad.sum(), x, retain_graph=True)
+        self.assertEqual(grad_grad, torch.tensor([18.0]))
+
+        x = torch.tensor([3.0], requires_grad=True)
+        jac = torch.autograd.functional.jacobian(
+            lambda t: Square.apply(t) * t,
+            x,
+            vectorize=True,
+            create_graph=True,
+        )
+        self.assertEqual(jac, torch.tensor([[27.0]]))
+        (jac_grad,) = torch.autograd.grad(jac.sum(), x)
+        self.assertEqual(jac_grad, torch.tensor([18.0]))
+
     def test_hooks(self):
         x = torch.ones(5, 5, requires_grad=True)
         y = torch.ones(5, 5) * 4
