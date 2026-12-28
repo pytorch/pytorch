@@ -167,9 +167,7 @@ class ROCmTemplateKernel(ROCmKernel):
             kernel_args.append(arg)
 
         # add size args
-        size_args = [
-            f"{V.graph.sizevars.simplify(sarg)}" for sarg in node.template.size_args()
-        ]
+        size_args = [wrapper.codegen_sizevar(s) for s in node.template.size_args()]
 
         if V.graph.cpp_wrapper:
             kernel_args.extend(size_args)
