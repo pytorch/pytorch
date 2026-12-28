@@ -429,6 +429,30 @@ class CompileEventLogger:
         )
 
     @staticmethod
+    def _get_metrics_context_for(
+        event_name: str, log_level: CompileEventLogLevel, toplevel_method: str
+    ) -> MetricsContext:
+        """
+        The metrics context to update when logging to event_name at level COMPILATION_METRIC
+        """
+        if log_level != CompileEventLogLevel.COMPILATION_METRIC:
+            raise AssertionError(
+                f"Expected log_level to be COMPILATION_METRIC, got {log_level}"
+            )
+        if event_name != get_chromium_event_logger().get_outermost_event():
+            raise RuntimeError(
+                "Log level is COMPILATION_METRIC, but event_name isn't the toplevel event. "
+                "CompilationMetrics must be logged to the toplevel event. "
+                f"Consider using `{toplevel_method}` directly."
+            )
+        metrics_context = get_metrics_context()
+        if not metrics_context.in_progress():
+            raise RuntimeError(
+                "No metrics context is in progress. Please only call this function within a metrics context/dynamo_timed."
+            )
+        return metrics_context
+
+    @staticmethod
     def add_data(
         event_name: str,
         log_level: CompileEventLogLevel,
@@ -441,7 +465,6 @@ class CompileEventLogger:
         depending on log level.
         """
         chromium_log = get_chromium_event_logger()
-        pt2_compile_substack = chromium_log.get_pt2_compile_substack()
 
         if log_level == CompileEventLogLevel.CHROMIUM:
             chromium_log.add_event_data(event_name, **metadata)
@@ -449,30 +472,15 @@ class CompileEventLogger:
             pt2_compile_substack = chromium_log.get_pt2_compile_substack()
             if event_name not in pt2_compile_substack:
                 raise RuntimeError(
-                    "Error: specified log level PT2_COMPILE, but the event %s"
+                    f"Error: specified log level PT2_COMPILE, but the event {event_name}"
                     " is not logged to pt2_compile_events. Make sure the event is active and you passed "
-                    "log_pt2_compile_event=True to dynamo_timed",
-                    event_name,
+                    "log_pt2_compile_event=True to dynamo_timed"
                 )
             chromium_log.add_event_data(event_name, **metadata)
         else:
-            if log_level != CompileEventLogLevel.COMPILATION_METRIC:
-                raise AssertionError(
-                    f"Expected log_level to be COMPILATION_METRIC, got {log_level}"
-                )
-            top_event = chromium_log.get_outermost_event()
-
-            if event_name != top_event:
-                raise RuntimeError(
-                    "Log level is COMPILATION_METRIC, but event_name isn't the toplevel event. "
-                    "CompilationMetrics must be logged to the toplevel event. Consider using `log_toplevel_event_data` directly."
-                )
-            metrics_context = get_metrics_context()
-            if not metrics_context.in_progress():
-                raise RuntimeError(
-                    "No metrics context is in progress. Please only call this function within a metrics context."
-                )
-
+            metrics_context = CompileEventLogger._get_metrics_context_for(
+                event_name, log_level, "add_toplevel"
+            )
             # TODO: should we assert that the keys of metadata are in CompilationMetrics?
             metrics_context.update(metadata, overwrite)
             chromium_log.add_event_data(event_name, **metadata)
@@ -505,23 +513,9 @@ class CompileEventLogger:
         ):
             chromium_log.increment(event_name, key, value)
         else:
-            if log_level != CompileEventLogLevel.COMPILATION_METRIC:
-                raise AssertionError(
-                    f"Expected log_level to be COMPILATION_METRIC, got {log_level}"
-                )
-            top_event = chromium_log.get_outermost_event()
-            if event_name != top_event:
-                raise RuntimeError(
-                    "Log level is COMPILATION_METRIC, but event_name isn't the toplevel event. "
-                    "CompilationMetrics must be logged to the toplevel event. Consider using `increment_toplevel` directly."
-                )
-
-            metrics_context = get_metrics_context()
-            if not metrics_context.in_progress():
-                raise RuntimeError(
-                    "No metrics context is in progress. Please only call this function within a metrics context/dynamo_timed."
-                )
-
+            metrics_context = CompileEventLogger._get_metrics_context_for(
+                event_name, log_level, "increment_toplevel"
+            )
             metrics_context.increment(key, value)
             chromium_log.increment(event_name, key, value)
 
@@ -556,23 +550,9 @@ class CompileEventLogger:
         ):
             chromium_log.add_to_set(event_name, key, value)
         else:
-            if log_level != CompileEventLogLevel.COMPILATION_METRIC:
-                raise AssertionError(
-                    f"Expected log_level to be COMPILATION_METRIC, got {log_level}"
-                )
-            top_event = chromium_log.get_outermost_event()
-            if event_name != top_event:
-                raise RuntimeError(
-                    "Log level is COMPILATION_METRIC, but event_name isn't the toplevel event. "
-                    "CompilationMetrics must be logged to the toplevel event. Consider using `add_to_set_metric` directly."
-                )
-
-            metrics_context = get_metrics_context()
-            if not metrics_context.in_progress():
-                raise RuntimeError(
-                    "No metrics context is in progress. Please only call this function within a metrics context/dynamo_timed."
-                )
-
+            metrics_context = CompileEventLogger._get_metrics_context_for(
+                event_name, log_level, "add_to_set_toplevel"
+            )
             metrics_context.add_to_set(key, value)
             chromium_log.add_to_set(event_name, key, value)
 
@@ -2304,6 +2284,15 @@ class ChromiumEventLogger:
         # TODO: log to init/id tlparse after I add support for it
         log.info("ChromiumEventLogger initialized with id %s", self.id_)
 
+    def _get_data_of_active_event(self, event_name: str) -> dict[str, Any]:
+        if event_name not in self.get_stack():
+            raise RuntimeError(
+                f"Event {repr(event_name)} not in {self.get_stack()}. "
+                "Cannot add metadata to events that aren't in progress. "
+                "Please make sure the event has started and hasn't ended."
+            )
+        return self.get_event_data().setdefault(event_name, {})
+
     def try_add_event_data(self, event_name: str, **kwargs: Any) -> None:
         """
         Same as add_event_data, but will silently not log if the event isn't in the stack.
@@ -2321,34 +2310,14 @@ class ChromiumEventLogger:
         Adds additional metadata info to an in-progress event
         This metadata is recorded in the END event
         """
-        if event_name not in self.get_stack():
-            raise RuntimeError(
-                f"Event {repr(event_name)} not in {self.get_stack()}. "
-                "Cannot add metadata to events that aren't in progress. "
-                "Please make sure the event has started and hasn't ended."
-            )
-        event_data = self.get_event_data()
-        if event_name not in event_data:
-            event_data[event_name] = {}
-        event_data[event_name].update(kwargs)
+        self._get_data_of_active_event(event_name).update(kwargs)
 
     def increment(self, event_name: str, key: str, value: int) -> None:
         """
         Increment an integer event data field by the given amount
         """
-        if event_name not in self.get_stack():
-            raise RuntimeError(
-                f"Event {repr(event_name)} not in {self.get_stack()}. "
-                "Cannot add metadata to events that aren't in progress. "
-                "Please make sure the event has started and hasn't ended."
-            )
-
-        event_data = self.get_event_data()
-        if event_name not in event_data:
-            event_data[event_name] = {}
-        if key not in event_data[event_name]:
-            event_data[event_name][key] = 0
-        event_data[event_name][key] += value
+        event_data = self._get_data_of_active_event(event_name)
+        event_data[key] = event_data.get(key, 0) + value
 
     def add_to_set(
         self,
@@ -2359,18 +2328,8 @@ class ChromiumEventLogger:
         """
         Add a value to a set within a event_name's metadata if it exists
         """
-        if event_name not in self.get_stack():
-            raise RuntimeError(
-                f"Event {repr(event_name)} not in {self.get_stack()}. "
-                "Cannot add metadata to events that aren't in progress. "
-                "Please make sure the event has started and hasn't ended."
-            )
-        event_data = self.get_event_data()
-        if event_name not in event_data:
-            event_data[event_name] = {}
-        if key not in event_data[event_name]:
-            event_data[event_name][key] = set()
-        event_data[event_name][key].add(value)
+        event_data = self._get_data_of_active_event(event_name)
+        event_data.setdefault(key, set()).add(value)
 
     def log_event_start(
         self,
