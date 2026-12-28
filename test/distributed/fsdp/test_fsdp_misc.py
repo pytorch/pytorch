@@ -750,8 +750,9 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
             nested_wrapped_module.module.module[0].buf, torch.zeros((3, 2))
         )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_flat_param_gc(self):
+    def test_flat_param_gc(self, device):
         """
         Tests that parameter-owning modules, FSDP wrappers, and
         ``FlatParameter``s are reclaimed by ``gc.collect()`` after
@@ -768,6 +769,7 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
                 ],
                 "use_orig_params": [False, True],
                 "mode": ["fwd_bwd", "fwd_nograd_bwd", "no_grad", "inference_mode"],
+                "device_type": [torch.device(device).type],
             },
             self._test_flat_param_gc,
         )
@@ -777,6 +779,7 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
         sharding_strategy: ShardingStrategy,
         use_orig_params: bool,
         mode: str,
+        device_type: str,
     ):
         class TiedLinear(nn.Module):
             def __init__(self, device: torch.device) -> None:
