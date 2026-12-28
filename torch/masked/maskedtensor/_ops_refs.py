@@ -6,6 +6,7 @@ from functools import partial
 from typing import Any, TYPE_CHECKING
 
 import torch
+from torch._prims_common import canonicalize_dim
 
 from .binary import _apply_native_binary, NATIVE_BINARY_FNS, NATIVE_INPLACE_BINARY_FNS
 from .core import (
@@ -398,12 +399,19 @@ def _softmax_backward_data(func, *args, **kwargs):
                 f"__torch_dispatch__, {func}: expected the masks of grad and output to match"
             )
         grad_data = _get_data(grad)
-        new_grad_data = torch.ops.aten._masked_softmax_backward(
-            grad_data,
-            _get_data(output),
-            ~_maybe_get_mask(grad),
-            dim % grad_data.ndim,
-        )
+        output_data = _get_data(output)
+        mask = ~_maybe_get_mask(grad)
+        dim = canonicalize_dim(grad_data.ndim, dim)
+        if grad_data.ndim == 0:
+            # _masked_softmax_backward needs at least one dim, so run it on
+            # 1-element views and squeeze the result back to 0-D.
+            new_grad_data = torch.ops.aten._masked_softmax_backward(
+                grad_data.unsqueeze(0), output_data.unsqueeze(0), mask.unsqueeze(0), 0
+            ).squeeze(0)
+        else:
+            new_grad_data = torch.ops.aten._masked_softmax_backward(
+                grad_data, output_data, mask, dim
+            )
         res = MaskedTensor(new_grad_data, _maybe_get_mask(grad))
         return res
     else:

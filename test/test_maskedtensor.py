@@ -180,6 +180,29 @@ class TestBasicsDevice(TestCase):
 
         _compare_forward_backward(data, mask, lambda t: torch.softmax(t, -1))
 
+    def test_softmax_backward_0d(self, device):
+        for dim in (0, -1):
+            data = torch.tensor(2.0, device=device)
+            mask = torch.tensor(True, device=device)
+            mt = masked_tensor(data.clone(), mask, requires_grad=True)
+            out = torch.softmax(mt, dim)
+            out.backward(masked_tensor(torch.tensor(1.0, device=device), mask))
+
+            ref = data.clone().requires_grad_()
+            ref_out = torch.softmax(ref, dim)
+            ref_out.backward(torch.tensor(1.0, device=device))
+
+            _compare_mts(out, masked_tensor(ref_out.detach(), mask))
+            _compare_mts(mt.grad, masked_tensor(ref.grad, mask))
+
+            # A masked-out 0-D value stays masked out in the output and the grad.
+            mask = torch.tensor(False, device=device)
+            mt = masked_tensor(data.clone(), mask, requires_grad=True)
+            out = torch.softmax(mt, dim)
+            out.backward(masked_tensor(torch.tensor(1.0, device=device), mask))
+            self.assertFalse(out.get_mask().item())
+            self.assertFalse(mt.grad.get_mask().item())
+
     def test_where(self, device):
         data = torch.tensor([-10.0, -5, 0, 5, 10, 50, 60, 70, 80, 90, 100], device=device)
         mask = data < 0
