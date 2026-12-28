@@ -86,15 +86,16 @@ class detail::MPSActivityProfilerSession final : public IActivityProfilerSession
     auto pending = pending_;
     dispatch_group_enter(pending);
     [stream->commandBuffer() addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-      activity->startTime = offset + toNs(cb.GPUStartTime);
-      activity->endTime = offset + toNs(cb.GPUEndTime);
+      if (cb.status == MTLCommandBufferStatusCompleted) {
+        activity->startTime = offset + toNs(cb.GPUStartTime);
+        activity->endTime = offset + toNs(cb.GPUEndTime);
+      }
       dispatch_group_leave(pending);
     }];
   }
 
   void processTrace(ActivityLogger& logger, getLinkedActivityCallback lookup, int64_t start, int64_t end) override {
     trace_->span = TraceSpan(start, end, kMPSName);
-    trace_->span.opCount = trace_->gpuOpCount;
     for (size_t i = 0; i < opIds_.size(); ++i) {
       if (opIds_[i]) {
         trace_->activities[i]->linked = lookup(opIds_[i]);
@@ -105,7 +106,11 @@ class detail::MPSActivityProfilerSession final : public IActivityProfilerSession
 
   void processTrace(ActivityLogger& logger) override {
     for (const auto& activity : trace_->activities) {
-      activity->log(logger);
+      // Failed command buffers leave the activity timestamps unset.
+      if (activity->startTime != 0) {
+        ++trace_->span.opCount;
+        activity->log(logger);
+      }
     }
   }
 

@@ -307,6 +307,13 @@ class profile:
                 warn("XPU is not available, disabling XPU profiling", stacklevel=2)
                 self.use_device = None
 
+            if (
+                self.use_device == "mps"
+                and ProfilerActivity.MPS not in _supported_activities()
+            ):
+                warn("MPS profiling is unavailable, disabling it", stacklevel=2)
+                self.use_device = None
+
             if self.use_device == "hpu" and not (
                 hasattr(torch, "hpu") and torch.hpu.is_available()
             ):
@@ -332,10 +339,6 @@ class profile:
                 )
             self.kineto_activities.add(ProfilerActivity.XPU)
         elif self.use_device == "mps":
-            if ProfilerActivity.MPS not in _supported_activities():
-                raise RuntimeError(
-                    "MPS profiling is unavailable. Check torch.profiler.supported_activities()."
-                )
             self.kineto_activities.add(ProfilerActivity.MPS)
         elif self.use_device == "mtia":
             if not (use_kineto and ProfilerActivity.MTIA in _supported_activities()):
