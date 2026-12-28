@@ -1326,9 +1326,7 @@ if(USE_XPU)
     # Set cached ${ATen_XPU_INCLUDE_DIRS} to torch
     include_directories(SYSTEM ${ATen_XPU_INCLUDE_DIRS})
     message(INFO "Install ${TORCH_XPU_OPS_DIR}/src/ATen/xpu to ${TORCH_INSTALL_INCLUDE_DIR}/ATen/xpu")
-    install(DIRECTORY "${TORCH_XPU_OPS_DIR}/src/ATen/xpu"
-        DESTINATION ${TORCH_INSTALL_INCLUDE_DIR}/ATen/
-        FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp")
+    torch_install_headers(DIRECTORY "${TORCH_XPU_OPS_DIR}/src/ATen/xpu" DESTINATION ATen PATTERNS "*.h" "*.hpp")
 
   endif()
 endif()
@@ -1427,20 +1425,20 @@ if(CUPTI_STUBS_GENERATED)
 endif()
 
 # Kineto installs its own public headers to include/kineto.
-install(DIRECTORY
+torch_install_headers(DIRECTORY
   "${TORCH_SRC_DIR}/csrc"
   "${TORCH_SRC_DIR}/headeronly"
-  DESTINATION ${TORCH_INSTALL_INCLUDE_DIR}/torch
-  FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
-  REGEX "/csrc/profiler/kineto$" EXCLUDE)
+  DESTINATION torch
+  PATTERNS "*.h" "*.hpp"
+  EXCLUDE "profiler/kineto")
 
-install(FILES
+torch_install_headers(FILES
   "${TORCH_SRC_DIR}/script.h"
   "${TORCH_SRC_DIR}/extension.h"
   "${TORCH_SRC_DIR}/custom_class.h"
   "${TORCH_SRC_DIR}/library.h"
   "${TORCH_SRC_DIR}/custom_class_detail.h"
-  DESTINATION ${TORCH_INSTALL_INCLUDE_DIR}/torch)
+  DESTINATION torch)
 if(BUILD_TEST)
   add_subdirectory(${TORCH_ROOT}/test/cpp/jit ${CMAKE_BINARY_DIR}/test_jit)
   add_subdirectory(${TORCH_ROOT}/test/cpp/lazy ${CMAKE_BINARY_DIR}/test_lazy)

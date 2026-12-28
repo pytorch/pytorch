@@ -98,10 +98,9 @@ add_subdirectory(test)
 
 foreach(file ${C10_CUDA_HEADERS})
   get_filename_component( dir ${file} DIRECTORY )
-  install( FILES ${file} DESTINATION include/c10/cuda/${dir} )
+  torch_install_headers(FILES ${file} DESTINATION c10/cuda/${dir})
 endforeach()
-install(FILES ${CMAKE_BINARY_DIR}/c10/cuda/impl/cuda_cmake_macros.h
-  DESTINATION include/c10/cuda/impl)
+torch_install_headers(FILES ${CMAKE_BINARY_DIR}/c10/cuda/impl/cuda_cmake_macros.h DESTINATION c10/cuda/impl)
 
 if(MSVC AND C10_CUDA_BUILD_SHARED_LIBS)
   install(FILES $<TARGET_PDB_FILE:c10_cuda> DESTINATION lib OPTIONAL)
