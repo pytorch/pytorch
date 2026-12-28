@@ -2122,7 +2122,14 @@ class GraphLowering(torch.fx.Interpreter):
             return None
         if is_call_function:
             args, kwargs = self.fetch_args_kwargs_from_env(n)
-            origins |= gather_origins(args, kwargs)
+            origin_args = args
+            if n.target is operator.getitem and isinstance(
+                args[0], (list, tuple, dict)
+            ):
+                # The other items don't matter. A foreach op has a getitem for each of
+                # its items, so gathering the origins of all of them is quadratic.
+                origin_args = (args[0][args[1]],)
+            origins |= gather_origins(origin_args, kwargs)
             self._realize_inputs_at_context_boundaries(n)
         node_mempool = self._get_node_mempool(n)
         if node_mempool is not None and self.disable_cudagraphs_reason is None:
@@ -3387,6 +3394,11 @@ class GraphLowering(torch.fx.Interpreter):
 
     def get_output_names(self) -> list[str]:
         return self._get_output_names(self.graph_outputs)
+
+    @functools.cached_property
+    def final_output_names(self) -> OrderedSet[str]:
+        """The output names for codegen, which looks up each buffer that it reuses."""
+        return OrderedSet(self.get_output_names())
 
     def is_zero_dim_cpu_buffer(self, name: str) -> bool:
         """Check CPU scalar eligibility, not whether codegen unwraps the buffer.
