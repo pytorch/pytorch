@@ -204,9 +204,20 @@ class TestNumPyInterop(TestCase):
         def f(x):
             return x * x.numpy()[0]
 
+        def f_view(x):
+            # A view has a nonzero storage offset, so its data_ptr() isn't null.
+            return x * x[1:].numpy()[0]
+
         x = torch.arange(1.0, 5.0, device=device)
+        for fn in (f, f_view):
+            with self.assertRaisesRegex(RuntimeError, "unallocated storage"):
+                torch.func.functionalize(fn)(x)
+
+        # Same for a view of an eager tensor whose storage was freed.
+        t = torch.arange(4.0, device=device)[1:]
+        t.untyped_storage().resize_(0)
         with self.assertRaisesRegex(RuntimeError, "unallocated storage"):
-            torch.func.functionalize(f)(x)
+            t.numpy()
 
     @skipIfTorchDynamo("conj bit not implemented in TensorVariable yet")
     def test_to_numpy_force_argument(self, device) -> None:

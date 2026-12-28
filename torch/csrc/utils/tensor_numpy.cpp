@@ -163,12 +163,15 @@ PyObject* tensor_to_numpy(const at::Tensor& tensor, bool force /*=false*/) {
 
   auto prepared_tensor = tensor.detach().cpu().resolve_conj().resolve_neg();
 
-  // A null data pointer would make PyArray_New allocate a new, uninitialized
-  // buffer, e.g. for a FunctionalTensorWrapper inside functionalize. A
-  // ZeroTensor has no storage either, but it is zero-filled below.
+  // Check the storage's data pointer: data_ptr() adds the storage offset, so it
+  // isn't null for a view of a storage with a null data pointer. Passing such a
+  // pointer to PyArray_New either allocates a new, uninitialized buffer or
+  // wraps an invalid address, e.g. for a FunctionalTensorWrapper inside
+  // functionalize. A ZeroTensor also has a storage with a null data pointer,
+  // but it is zero-filled below.
   TORCH_CHECK(
-      prepared_tensor.numel() == 0 || at::_is_zerotensor(tensor) ||
-          prepared_tensor.data_ptr() != nullptr,
+      at::_is_zerotensor(tensor) ||
+          prepared_tensor.unsafeGetTensorImpl()->storage_initialized(),
       "numpy() shouldn't be called on a tensor with unallocated storage");
 
   auto dtype = aten_to_numpy_dtype(prepared_tensor.scalar_type());
