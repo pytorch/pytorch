@@ -740,7 +740,10 @@ class MixOrderReduction:
 
     @classmethod
     def _is_statically_too_small(cls, node: BaseSchedulerNode) -> bool:
-        """Return whether _within_size_thresholds fails for any input, without guards."""
+        """
+        Return whether the size is known to be too small for _within_size_thresholds.
+        False can also mean that it isn't known. The number of rows isn't checked.
+        """
         if config.triton.mix_order_reduction_non_strict_mode:
             return False
         nrow, ncol = cls.get_numel_rnumel(node)
@@ -791,8 +794,8 @@ class MixOrderReduction:
         mixed = cls.has_mix_reduction_orders(node1, node2)
         if not (mixed or cls.row_groups_enabled(device)):
             return None
-        # Both nodes have the same number of elements, so either can stand in for the
-        # row side, which is only known after the checks below.
+        # Two nodes in mixed order have the same number of elements, so either can stand
+        # in for the row side, which is only known after the checks below.
         if mixed and cls._is_statically_too_small(node1):
             return None
 

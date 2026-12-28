@@ -159,6 +159,7 @@ class SkipPatternTest(TestBase):
                 torch.compile(f)(x)
                 self.assertEqual(compared_reads.called, large_enough)
 
+    @inductor_config.patch({"triton.mix_order_reduction": True})
     def test_only_reductions_are_checked_further(self):
         reduction, pointwise = (
             mock.create_autospec(BaseSchedulerNode, instance=True) for _ in range(2)
@@ -167,8 +168,9 @@ class SkipPatternTest(TestBase):
         pointwise.is_reduction.return_value = False
         for nodes in ((reduction, pointwise), (pointwise, reduction)):
             self.assertFalse(MixOrderReduction.can_fuse(*nodes))
-        reduction.is_gpu.assert_not_called()
-        pointwise.is_gpu.assert_not_called()
+        for node in (reduction, pointwise):
+            for call in node.mock_calls:
+                self.assertEqual(call, mock.call.is_reduction())
 
 
 # Cooperative reductions disable split reductions, which are necessary for mix order
