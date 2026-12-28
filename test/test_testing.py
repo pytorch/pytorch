@@ -698,6 +698,48 @@ if __name__ == '__main__':
 
     @unittest.skipIf(IS_WINDOWS, "Skipping because doesn't work for windows")
     @unittest.skipIf(IS_SANDCASTLE, "Skipping because doesn't work on sandcastle")
+    def test_device_test_target(self):
+        # The process that runs _PYTORCH_TEST_DEVICE_TARGET's test makes only that one.
+        source = """\
+import json
+from unittest import defaultTestLoader
+
+import torch
+from torch.testing._internal.common_utils import TestCase
+from torch.testing._internal.common_device_type import dtypes, instantiate_device_type_tests
+
+class TestA(TestCase):
+    def test_x(self, device):
+        pass
+
+    @dtypes(torch.float32, torch.int64)
+    def test_x_y(self, device, dtype):
+        pass
+
+class TestB(TestCase):
+    @dtypes(torch.float32)
+    def test_x_y(self, device, dtype):
+        pass
+
+instantiate_device_type_tests(TestA, globals(), only_for="cpu")
+instantiate_device_type_tests(TestB, globals(), only_for="cpu")
+print(json.dumps([defaultTestLoader.getTestCaseNames(cls) for cls in (TestACPU, TestBCPU)]))
+"""
+        script, test = "test_target.py", "test_x_y_cpu_float32"
+        target = f"{script}::TestACPU::{test}"
+        env = {**_FIXTURE_CHILD_ENV, "_PYTORCH_TEST_DEVICE_TARGET": target}
+        every = [["test_x_cpu", test, "test_x_y_cpu_int64"], [test]]
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, script).write_text(source)
+            for args, made in (([target], [[test], []]), ([], every)):
+                with self.subTest(args=args):
+                    command = [sys.executable, script, *args]
+                    result = subprocess.run(command, cwd=tmp, env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, msg=result.stderr)
+                    self.assertEqual(json.loads(result.stdout), made)
+
+    @unittest.skipIf(IS_WINDOWS, "Skipping because doesn't work for windows")
+    @unittest.skipIf(IS_SANDCASTLE, "Skipping because doesn't work on sandcastle")
     def test_inductor_run_cpu_env_var(self):
         # PYTORCH_TEST_INDUCTOR_RUN_CPU=1 brings back inductor's RUN_CPU test classes
         # when ONLY_FOR leaves CPU out (CI's nogpu_NO_AVX2 job), but not when EXCEPT_FOR
