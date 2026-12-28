@@ -44,7 +44,6 @@ import torch.nn
 import torch.utils._pytree as _pytree
 from torch._C import DispatchKeySet
 from torch._dynamo.variables.constant import ConstantVariable
-from torch._dynamo.variables.streams import StreamVariable
 from torch._guards import Source, TracingContext
 from torch._logging import warning_once
 from torch._subclasses.fake_tensor import is_fake_tensor, maybe_get_item_memo
@@ -57,17 +56,10 @@ from ..create_parameter_op import (
     new_parameter_placeholder,
     tracable_create_parameter,
 )
-from ..device_interface import (
-    DeviceInterface,
-    get_device_type_for_current_stream,
-    get_registered_device_interfaces,
-)
 from ..exc import (
-    CompileOnOneRankUnsupported,
     raise_observed_exception,
     raise_type_error,
     unimplemented,
-    Unsupported,
     UserError,
     UserErrorType,
 )
@@ -80,7 +72,6 @@ from ..guards import (
 from ..source import (
     AttrSource,
     CallFunctionNoArgsSource,
-    ImportSource,
     is_constant_source,
     SyntheticLocalSource,
     TensorProperty,
@@ -125,7 +116,6 @@ from .torch_function import (
     can_dispatch_torch_function,
     dispatch_torch_function,
     TensorWithTFOverrideVariable,
-    TorchFunctionModeStackVariable,
 )
 from .torch_schema import detect_generator_reconstruction_tensor_mutations
 
@@ -912,6 +902,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
         from . import (
             _torch_handlers_autograd,
             _torch_handlers_checks,
+            _torch_handlers_devices,
             _torch_handlers_global_state,
             _torch_handlers_overrides,
             _torch_handlers_symbolic_shapes,
@@ -920,24 +911,16 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
         registry = TorchHandlerRegistry()
         registry.update(_torch_handlers_autograd.registry)
         registry.update(_torch_handlers_checks.registry)
+        registry.update(_torch_handlers_devices.registry)
         registry.update(_torch_handlers_global_state.registry)
         registry.update(_torch_handlers_overrides.registry)
         registry.update(_torch_handlers_symbolic_shapes.registry)
         register = registry.register
 
-        def as_python_device(device: VariableTracker, /) -> Any:
-            """Preserve CooR's indexless device when unwrapping device arguments."""
-            from .tensor import CurrentDeviceVariable
-
-            if isinstance(device, CurrentDeviceVariable):
-                return device.value
-            return device.as_python_constant()
-
         from torch.backends.cuda import SDPAParams
 
         from . import (
             ConstantVariable,
-            StreamContextVariable,
             SymNodeVariable,
             TensorVariable,
             UserDefinedObjectVariable,
@@ -1394,17 +1377,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             install_guard(arg.source.make_guard(guard_fn))
             return VariableTracker.build(tx, is_fake)
 
-        @register(
-            *dict.fromkeys(  # remove duplicates
-                device_interface.stream
-                for _, device_interface in get_registered_device_interfaces()
-            )
-        )
-        def handle_device_interface_stream(
-            self, tx: "InstructionTranslatorBase", stream: "StreamVariable"
-        ) -> StreamContextVariable:
-            return StreamContextVariable.create(tx, stream)
-
         @register(torch.from_numpy)
         def handle_from_numpy(
             self, tx: "InstructionTranslatorBase", *args: VariableTracker
@@ -1447,26 +1419,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             self, tx: "InstructionTranslatorBase", the_type: Any, the_value: V
         ) -> V:
             return the_value
-
-        @register(torch.backends.cudnn.is_acceptable)
-        def handle_cudnn_is_acceptable(
-            self, tx: "InstructionTranslatorBase", tensor: Any, *extra: Any
-        ) -> ConstantVariable:
-            # is_acceptable(tensor) returns true if
-            #   (a) tensor dtype/device are supported by cudnn
-            #   (b) cudnn is available
-            #   (c) some initialization has completed
-            # technically, it depends on some global state from (c) (torch.backends.cudnn.__cudnn_version)
-            if extra:
-                raise AssertionError("Expect 1 input to cudnn.is_acceptable")
-            if not tensor.is_tensor():
-                raise AssertionError(
-                    "Expect input to cudnn.is_acceptable to be a tensor"
-                )
-            tensor_inp = torch.tensor(0, dtype=tensor.dtype, device=tensor.device)
-            return VariableTracker.build(
-                tx, torch.backends.cudnn.is_acceptable(tensor_inp)
-            )
 
         @register(torch.nn.Parameter)
         def handle_parameter(
@@ -1977,268 +1929,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             else:
                 return None
 
-        @register(torch.get_device_module.__wrapped__)
-        def handle_get_device_module(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            if len(args) + len(kwargs) > 1 or (kwargs and "device" not in kwargs):
-                unimplemented(
-                    gb_type="improper torch.get_device_module arguments",
-                    context=f"args={args}, kwargs={kwargs}",
-                    explanation="torch.get_device_module accepts 1 optional argument `device`",
-                    hints=[
-                        *graph_break_hints.USER_ERROR,
-                    ],
-                )
-            try:
-                if kwargs:
-                    device = as_python_device(kwargs["device"])
-                elif args:
-                    device = as_python_device(args[0])
-                else:
-                    device = None
-                module = torch.get_device_module(device)
-            except Exception as e:
-                unimplemented(
-                    gb_type="bad device argument to torch.get_device_module",
-                    context=f"args={args}, kwargs={kwargs}",
-                    explanation="Expected valid string/torch.device argument ('cpu', 'cuda', etc.)",
-                    hints=[*graph_break_hints.USER_ERROR],
-                    from_exc=e,
-                )
-
-            # need to guard only on no-arg get_device_module
-            if device is None:
-                source = CallFunctionNoArgsSource(self.source)
-                install_guard(source.make_guard(GuardBuilder.ID_MATCH))
-            # assumes `module` is in the form `torch.xyz`
-            torch_source = ImportSource("torch")
-            install_guard(torch_source.make_guard(GuardBuilder.ID_MATCH))
-            new_source = AttrSource(
-                torch_source,
-                module.__name__.rsplit(".", maxsplit=1)[-1],
-            )
-            return VariableTracker.build(tx, module, new_source)
-
-        @register(
-            torch.accelerator.current_stream,
-            torch.cuda.current_stream,
-            torch.mtia.current_stream,
-            torch.xpu.current_stream,
-        )
-        def handle_current_stream(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> StreamVariable:
-            from .streams import _get_stream_variable_cls
-
-            if len(args) + len(kwargs) > 1 or (kwargs and "device" not in kwargs):
-                unimplemented(
-                    gb_type="unsupported arguments to torch.accelerator.current_stream",
-                    context=f"args={args}, kwargs={kwargs}",
-                    explanation="torch.accelerator.current_stream accepts one optional argument `device`",
-                    hints=[
-                        *graph_break_hints.USER_ERROR,
-                    ],
-                )
-
-            # `except Unsupported` passes the mismatch check below through
-            # rather than re-wrapping it as a bad-argument break. The check is
-            # best-effort: reverse lookup by function identity misses wrapper
-            # implementations (None -> skipped rather than false-break).
-            try:
-                if kwargs:
-                    arg = as_python_device(kwargs["device"])
-                elif args:
-                    arg = as_python_device(args[0])
-                else:
-                    arg = None
-                device = torch.device(arg) if arg is not None else None
-
-                # Fail loudly rather than silently return the tracked stream
-                # of a different device. The check compares against the top
-                # of the tracked stack only: a cross-device call breaks even
-                # when an explicit device argument could still be resolved
-                # deeper in the stack (cur_stream searches all entries);
-                # erroring on the type mismatch is the chosen, conservative
-                # trade-off.
-                if isinstance(arg, (str, torch.device)):
-                    requested_type = torch.device(arg).type
-                elif self.value is torch.accelerator.current_stream:
-                    # torch.accelerator dispatches dynamically; the reverse
-                    # lookup cannot resolve it.
-                    acc = torch.accelerator.current_accelerator()
-                    requested_type = acc.type if acc is not None else None
-                else:
-                    # no-arg call or int device index: the device type of the
-                    # module whose current_stream was called
-                    requested_type = get_device_type_for_current_stream(self.value)
-                tracked_type = tx.symbolic_stream_state.tracked_device_type()
-                if requested_type and tracked_type and requested_type != tracked_type:
-                    unimplemented(
-                        gb_type="current_stream device mismatch",
-                        context=f"requested={requested_type}, tracking={tracked_type}",
-                        explanation=(
-                            f"Dynamo stream mismatch: Requested '{requested_type}' stream, "
-                            f"but SymbolicStreamState is tracking '{tracked_type}'. "
-                            "Dynamo only tracks streams of the default accelerator "
-                            "(plus stream contexts entered during tracing). "
-                            "Please ensure you are using the default accelerator."
-                        ),
-                        hints=[*graph_break_hints.SUPPORTABLE],
-                    )
-
-                stream_var = tx.symbolic_stream_state.cur_stream(device, tx=tx)
-                stream_variable_cls = _get_stream_variable_cls(self.value)
-                if stream_variable_cls is not None and not isinstance(
-                    stream_var, stream_variable_cls
-                ):
-                    stream_var = stream_variable_cls(
-                        stream_var.proxy,
-                        stream_var.value,
-                        stream_var.user_object_index,
-                        current_device=stream_var.current_device,
-                        source=stream_var.source,
-                    )
-                return stream_var
-            except (CompileOnOneRankUnsupported, Unsupported):
-                raise
-            except Exception as e:
-                unimplemented(
-                    gb_type="bad device argument to torch.accelerator.current_stream",
-                    context=f"args={args}, kwargs={kwargs}",
-                    explanation="Expected valid string/torch.device argument ('cpu', 'cuda', etc.)",
-                    hints=[*graph_break_hints.USER_ERROR],
-                    from_exc=e,
-                )
-
-        _synchronize_fn_to_device_type = {
-            torch.cuda.synchronize: "cuda",
-            torch.mtia.synchronize: "mtia",
-            torch.xpu.synchronize: "xpu",
-            torch.mps.synchronize: "mps",
-            torch.cpu.synchronize: "cpu",
-        }
-
-        @register(
-            torch.accelerator.synchronize,
-            torch.cuda.synchronize,
-            torch.mtia.synchronize,
-            torch.xpu.synchronize,
-            torch.mps.synchronize,
-            torch.cpu.synchronize,
-        )
-        def handle_synchronize(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            device_arg = None
-            if kwargs and "device" in kwargs:
-                device_arg = as_python_device(kwargs["device"])
-            elif args:
-                device_arg = as_python_device(args[0])
-            # An explicit None means "current device", same as no argument.
-            device = None if device_arg is None else torch.device(device_arg)
-
-            if device is None:
-                device_type = _synchronize_fn_to_device_type.get(self.value)
-                if device_type is None:
-                    # torch.accelerator.synchronize with no args
-                    accelerator = torch.accelerator.current_accelerator()
-                    if accelerator is None:
-                        raise AssertionError(
-                            "No accelerator available for torch.accelerator.synchronize"
-                        )
-                    device_type = accelerator.type
-                device = torch.device(device_type)
-
-            # CPU synchronize is a no-op, skip emitting the op
-            if device.type == "cpu":
-                return ConstantVariable.create(None)
-
-            device_index = device.index
-            if device_index is None:
-                from torch.fx.experimental.proxy_tensor import _coor_enabled
-
-                # Under compile-on-one-rank the index must stay None so the runtime
-                # resolves it per rank and one artifact serves them all.
-                if not _coor_enabled():
-                    # Everywhere else it has to be resolved here, at trace time, and
-                    # guarded. Inductor wraps the call in
-                    # `with torch.cuda._DeviceGuard(<graph device>):`, so an index
-                    # deferred to run time would resolve against the graph's device
-                    # rather than the caller's -- synchronizing whichever device the
-                    # graph happens to be laid out for.
-                    torch_source = ImportSource("torch")
-                    install_guard(torch_source.make_guard(GuardBuilder.ID_MATCH))
-                    current_device_source = CallFunctionNoArgsSource(
-                        AttrSource(
-                            AttrSource(torch_source, "accelerator"),
-                            "current_device_index",
-                        )
-                    )
-                    install_guard(
-                        current_device_source.make_guard(GuardBuilder.EQUALS_MATCH)
-                    )
-                    try:
-                        device_index = torch.accelerator.current_device_index()
-                    except RuntimeError as e:
-                        # No visible accelerator. Break rather than surface this as
-                        # an InternalTorchDynamoError telling the user to file a bug;
-                        # running the call eagerly reproduces the same error eager
-                        # would have raised.
-                        unimplemented(
-                            gb_type="synchronize with no accelerator available",
-                            context=f"device={device}",
-                            explanation=(
-                                "torch.accelerator.current_device_index() failed while "
-                                "resolving an index-less device for synchronize, so the "
-                                "index cannot be baked into the graph."
-                            ),
-                            hints=[
-                                "Pass an explicit device index to synchronize.",
-                                "Make an accelerator visible to the process.",
-                            ],
-                            from_exc=e,
-                        )
-
-            tx.output.create_proxy(
-                "call_function",
-                torch.ops.streams.synchronize_device,
-                (device.type, device_index),
-                {},
-            )
-            return ConstantVariable.create(None)
-
-        @register(torch.set_default_device)
-        def handle_set_default_device(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            # Today this is inserted in the graph, once TF mode
-            # handling is complete, we can trace the device context
-            # like any other TF mode and remove this special handling
-            # Insert the TF mode representing the device context at
-            # the bottom of the stack to match the eager semantics
-            # Running the graph will ensure that the DeviceContext mode is
-            # at the correct position in the stack
-            TorchFunctionModeStackVariable.register_mutation(tx)
-            if args[0].is_constant_none():
-                TorchFunctionModeStackVariable.clear_default_device(tx)
-            else:
-                TorchFunctionModeStackVariable.register_device_context_insertion(tx)
-
-            return ConstantVariable.create(None)
-
         from torch._prims_common import elementwise_dtypes
 
         @register(elementwise_dtypes)
@@ -2272,101 +1962,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             )
             return SourcelessBuilder.create(tx, result)
 
-        def exchange_device_helper(
-            tx: "InstructionTranslatorBase",
-            args: list[VariableTracker],
-            kwargs: dict[str, VariableTracker],
-            fn: Callable[[int], int | None],
-            device_type: str = "cuda",
-        ) -> VariableTracker:
-            if len(args) != 1 or kwargs:
-                raise_type_error(
-                    tx,
-                    f"{fn.__name__} takes exactly one argument ({len(args)} given)",
-                )
-            torch_source = ImportSource("torch")
-            install_guard(torch_source.make_guard(GuardBuilder.ID_MATCH))
-            current_device_source = CallFunctionNoArgsSource(
-                AttrSource(AttrSource(torch_source, device_type), "current_device")
-            )
-            install_guard(current_device_source.make_guard(GuardBuilder.EQUALS_MATCH))
-            arg = args[0].as_python_constant()
-            device_module = torch.get_device_module(device_type)
-            prior_device = device_module.current_device()
-            prev = fn(arg)
-            tx.output.create_node(
-                "call_function",
-                fn,
-                (arg,),
-                {},
-            )
-            tx.output.add_cleanup_hook(
-                lambda: device_module._maybe_exchange_device(prior_device)
-            )
-            return VariableTracker.build(tx, prev)
-
-        @register(torch.cuda._exchange_device)
-        def handle_exchange_device(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            return exchange_device_helper(
-                tx, list(args), kwargs, torch.cuda._exchange_device
-            )
-
-        @register(torch.cuda._maybe_exchange_device)
-        def handle_maybe_exchange_device(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            return exchange_device_helper(
-                tx, list(args), kwargs, torch.cuda._maybe_exchange_device
-            )
-
-        @register(torch.xpu._exchange_device)
-        def handle_xpu_exchange_device(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            return exchange_device_helper(
-                tx, list(args), kwargs, torch.xpu._exchange_device, "xpu"
-            )
-
-        @register(torch.xpu._maybe_exchange_device)
-        def handle_xpu_maybe_exchange_device(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            return exchange_device_helper(
-                tx, list(args), kwargs, torch.xpu._maybe_exchange_device, "xpu"
-            )
-
-        # Register current_stream for third-party PrivateUse1 backends (e.g.
-        # torch_npu) that register a DeviceInterface at import time. Runs last
-        # so the explicit @register entries above always win. _get_handlers is
-        # @functools.cache'd (register before the first torch.compile(); only
-        # _get_handlers.cache_clear() clears it), and backends must also route
-        # their current_stream to TorchInGraphFunctionVariable via trace rules
-        # or Dynamo inlines it and this handler is bypassed.
-        for _, device_interface in get_registered_device_interfaces():
-            # Skip undefined current_stream, the abstract base stub, and
-            # backends already covered by an explicit @register above.
-            current_stream_fn = getattr(device_interface, "current_stream", None)
-            if (
-                current_stream_fn is not None
-                and current_stream_fn is not DeviceInterface.current_stream
-                and current_stream_fn not in registry.handlers
-            ):
-                registry.handlers[current_stream_fn] = handle_current_stream
-
+        _torch_handlers_devices.register_device_interface_handlers(registry)
         return registry.handlers
 
     def tp_getattro_impl(
