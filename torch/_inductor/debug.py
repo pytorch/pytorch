@@ -354,7 +354,7 @@ def enable_aot_logging() -> Iterator[None]:
 # _inductor_triton_kernel_to_post_grad_node_info's Debug Context
 _inductor_post_to_pre_grad_nodes: dict[str, dict[str, list[str]]] = {}
 _inductor_triton_kernel_to_post_grad_node_info: dict[str, list[str]] = {}
-_pre_grad_graph_id: int | None = None
+_pre_grad_graph_uid: int | None = None
 _inductor_pre_grad_node_stack_trace: dict[str, str] = {}
 _inductor_kernel_stack_trace: dict[str, list[str]] = {}
 _inductor_kernel_module_fqn: dict[str, list[str]] = {}
@@ -442,7 +442,7 @@ def reset_inductor_kernel_provenance_debug_handle() -> None:
 def reset_provenance_globals() -> Iterator[None]:
     """Context manager that resets provenance tracking globals upon entering
     and restores their original values when exiting."""
-    global _pre_grad_graph_id
+    global _pre_grad_graph_uid
     global _inductor_post_to_pre_grad_nodes
     global _inductor_triton_kernel_to_post_grad_node_info
     global _inductor_pre_grad_node_stack_trace
@@ -453,7 +453,7 @@ def reset_provenance_globals() -> Iterator[None]:
     global _inductor_kernel_extern_info
 
     # Store original values
-    original_pre_grad_graph_id = _pre_grad_graph_id
+    original_pre_grad_graph_uid = _pre_grad_graph_uid
     original_post_to_pre_grad_nodes = _inductor_post_to_pre_grad_nodes.copy()
     original_triton_kernel_to_post_grad_node_info = (
         _inductor_triton_kernel_to_post_grad_node_info.copy()
@@ -470,7 +470,7 @@ def reset_provenance_globals() -> Iterator[None]:
     original_inductor_kernel_extern_info = dict(_inductor_kernel_extern_info)
 
     # Reset to default values
-    _pre_grad_graph_id = -1
+    _pre_grad_graph_uid = -1
     _inductor_post_to_pre_grad_nodes = {}
     _inductor_triton_kernel_to_post_grad_node_info = {}
     _inductor_pre_grad_node_stack_trace = {}
@@ -487,7 +487,7 @@ def reset_provenance_globals() -> Iterator[None]:
         yield
     finally:
         # Restore original values
-        _pre_grad_graph_id = original_pre_grad_graph_id
+        _pre_grad_graph_uid = original_pre_grad_graph_uid
         _inductor_post_to_pre_grad_nodes = original_post_to_pre_grad_nodes
         _inductor_triton_kernel_to_post_grad_node_info = (
             original_triton_kernel_to_post_grad_node_info
@@ -787,7 +787,9 @@ class DebugFormatter:
                         layout.device,
                         dtype=layout.dtype,
                         size=V.graph.sizevars.optimization_hints(layout.size),
-                        stride=V.graph.sizevars.optimization_hints(layout.stride),
+                        stride=V.graph.sizevars.optimization_hints(
+                            layout.stride_hint()
+                        ),
                         offset=V.graph.sizevars.optimization_hint(
                             layout.offset, fallback=0
                         ),
@@ -807,7 +809,7 @@ class DebugFormatter:
                 pass
             try:
                 node_info["stride"] = str(
-                    V.graph.sizevars.optimization_hints(node.get_stride())
+                    V.graph.sizevars.optimization_hints(node.get_stride_hint())
                 )
             except Exception:
                 pass
@@ -1005,12 +1007,15 @@ save_args_cnt = itertools.count()
 
 
 def create_mapping_pre_post_grad_nodes(
-    pre_grad_graph_id: int | None,
+    pre_grad_graph_uid: int | None,
     post_to_pre_grad_nodes_json: dict[str, Any],
 ) -> dict[str, dict[str, list[str]]]:
     """
     Create bidirectional mappings between pre_grad graph nodes
     and post_grad graph code nodes, and vice versa.
+
+    pre_grad_graph_uid is the NodeSource.graph_uid of the pre_grad graph,
+    not id() of the graph.
     """
     # return a dummy dict if there's any error
     empty_return: dict[str, dict[str, list[str]]] = {
@@ -1024,8 +1029,8 @@ def create_mapping_pre_post_grad_nodes(
         )
         return empty_return
 
-    if not isinstance(pre_grad_graph_id, int):
-        # pre_grad_graph_id may be empty if there's no pre_grad graph
+    if not isinstance(pre_grad_graph_uid, int):
+        # pre_grad_graph_uid may be empty if there's no pre_grad graph
         # and there's only a backward graph from backward pass engine
         return empty_return
 
@@ -1057,17 +1062,17 @@ def create_mapping_pre_post_grad_nodes(
                 if not check_format(node):
                     return empty_return
                 # Check the current node first
-                if node.get("graph_id") == pre_grad_graph_id:
+                if node.get("graph_uid") == pre_grad_graph_uid:
                     pre_to_post[node["name"]].add(outer_key)
                     post_to_pre[outer_key].add(node["name"])
 
-                # Check nested from_node array recursively, add node with the right graph_id to the map
+                # Check nested from_node array recursively, add node with the right graph_uid to the map
                 stack = [(n, outer_key) for n in node.get("from_node", [])]
                 while stack:
                     current_node, parent_key = stack.pop()
                     if not check_format(current_node):
                         return empty_return
-                    if current_node.get("graph_id") == pre_grad_graph_id:
+                    if current_node.get("graph_uid") == pre_grad_graph_uid:
                         pre_to_post[current_node["name"]].add(parent_key)
                         post_to_pre[parent_key].add(current_node["name"])
                     stack.extend(
@@ -1099,7 +1104,7 @@ def create_mapping_pre_post_grad_nodes(
             },
         )
         log.error("post_to_pre_grad_nodes_json:  %s", post_to_pre_grad_nodes_json)
-        log.error("pre_grad_graph_id:  %s", pre_grad_graph_id)
+        log.error("pre_grad_graph_uid:  %s", pre_grad_graph_uid)
         return empty_return
 
 
@@ -1165,11 +1170,11 @@ def create_node_mapping_kernel_to_post_grad(
 
 def dump_inductor_provenance_info() -> dict[str, Any]:
     try:
-        global _pre_grad_graph_id
+        global _pre_grad_graph_uid
         global _inductor_post_to_pre_grad_nodes
         global _inductor_triton_kernel_to_post_grad_node_info
         node_mapping: dict[str, Any] = {}
-        if _pre_grad_graph_id:
+        if _pre_grad_graph_uid:
             node_mapping_kernel = create_node_mapping_kernel_to_post_grad(
                 _inductor_triton_kernel_to_post_grad_node_info
             )
