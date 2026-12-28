@@ -1195,6 +1195,28 @@ def forward(self, x, y):
             self.assertIs(sin_nodes[2].stack_trace, sin_nodes[3].stack_trace)
             self.assertIs(sin_nodes[3].stack_trace, sin_nodes[4].stack_trace)
 
+    def test_fx_stack_trace_skips_nn_modules_frames(self):
+        class Mod(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(2, 2)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        graphs = []
+
+        def backend(gm, _inputs):
+            graphs.append(gm)
+            return gm.forward
+
+        torch.compile(Mod(), backend=backend)(torch.randn(1, 2))
+        (node,) = graphs[0].graph.find_nodes(
+            op="call_function", target=torch._C._nn.linear
+        )
+        self.assertIn("return self.linear(x)", node.stack_trace)
+        self.assertNotIn("modules", node.stack_trace)
+
     def test_fx_stack_trace_cache_distinct_callers(self):
         def inner(x):
             return x.sin()

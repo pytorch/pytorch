@@ -1560,6 +1560,11 @@ class Source:
         return self
 
 
+@functools.lru_cache(maxsize=1024)
+def _compile_expression(expression: str) -> CodeType:
+    return compile(expression, "<string>", "eval")
+
+
 # Subclasses can be found in torch/_dynamo/source.py
 @dataclass_with_cached_hash(frozen=True)
 class ChainedSource(Source):
@@ -1606,7 +1611,8 @@ class ChainedSource(Source):
         base_value = self.base.get_value(globals, locals, cache, on_error=on_error)
         locals[tmpvar] = base_value
         try:
-            value = eval(self._name_template.format(tmpvar), globals, locals)
+            code = _compile_expression(self._name_template.format(tmpvar))
+            value = eval(code, globals, locals)
         except Exception as error:
             if on_error is not None:
                 on_error(self, base_value, error)
