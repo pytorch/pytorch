@@ -1185,7 +1185,11 @@ class TestCompileOnOneRankDeviceAsParameter(_CompileOnOneRankCodegenBase):
 
 
 instantiate_device_type_tests(
-    TestCompileOnOneRankDeviceAsParameter, globals(), except_for=["cpu"], allow_xpu=True
+    TestCompileOnOneRankDeviceAsParameter,
+    globals(),
+    except_for=["cpu"],
+    allow_mps=True,
+    allow_xpu=True,
 )
 
 
