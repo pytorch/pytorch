@@ -14,6 +14,9 @@
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 #include <algorithm>
+#include <ranges>
+#include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -158,6 +161,13 @@ int smCount([[maybe_unused]] uint32_t deviceId) {
 }
 
 #ifdef HAS_CUPTI
+std::set<std::string> deviceNames() {
+  const auto names = deviceProps() |
+      std::views::transform(
+          [](const auto& props) { return std::string{props.name}; });
+  return {names.begin(), names.end()};
+}
+
 float blocksPerSm(const CUpti_ActivityKernelType& kernel) {
   int sm_count = smCount(kernel.deviceId);
   if (sm_count == 0) {
