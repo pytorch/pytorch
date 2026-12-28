@@ -25,6 +25,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorContinuousTestBase,
     LocalDTensorContinuousTestBase,
     NUM_DEVICES,
+    register_cpu_fallback,
     with_comms,
 )
 
@@ -448,7 +449,12 @@ DTensorConstructorTestWithLocalTensor = create_local_tensor_test_class(
     ],
 )
 instantiate_device_type_tests(DTensorInitOpsTest, globals(), allow_xpu=True)
-instantiate_device_type_tests(DTensorConstructorTest, globals(), allow_xpu=True)
+excluded = register_cpu_fallback(
+    globals(), DTensorConstructorTest.world_size, DTensorConstructorTest
+)
+instantiate_device_type_tests(
+    DTensorConstructorTest, globals(), except_for=excluded, allow_xpu=True
+)
 instantiate_device_type_tests(
     DTensorConstructorTestWithLocalTensor, globals(), allow_xpu=True
 )
