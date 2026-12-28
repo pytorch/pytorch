@@ -89,7 +89,8 @@ _PACK = """
 """
 
 
-# CTAs for unused slots do no gradient loads or stores.
+# CTAs for unused slots do no gradient loads or stores. Only the integer
+# table is shared among gradients. Each gradient has its own FP32 partials.
 _PARTIAL = """
 {{def_kernel("CURSOR", "TASKS", "ORDER", "GRAD")}}
     pid = tl.program_id(0)
@@ -174,7 +175,29 @@ def _emit(kind, inputs, length, sizes, dtype=torch.int32, mutated=(), **meta):
     return choice.output_node()
 
 
-def _build_reverse_index(index, rows):
+def _metadata(x):
+    if not isinstance(x, torch.Tensor):
+        return False
+    if x.is_meta or is_fake(x):
+        return True
+    raise RuntimeError("index_select backward requires an Inductor lowering")
+
+
+def _capacity(count):
+    return max(1, count // _GROUP)
+
+
+def reverse_index_meta(index, rows):
+    count = index.numel()
+    return tuple(
+        index.new_empty((n,), dtype=torch.int32)
+        for n in (rows, rows, rows, count, 2, _capacity(count))
+    )
+
+
+def reverse_index(index, rows):
+    if _metadata(index):
+        return reverse_index_meta(index, rows)
     device = index.get_device()
     index = ExternKernel.require_contiguous(index)
     index.realize()
@@ -190,9 +213,7 @@ def _build_reverse_index(index, rows):
         "offsets", [counts], rows, [rows], mutated=[cursor, first], GROUP=_GROUP
     )
     start.realize()
-    tasks = empty_strided(
-        [max(1, count // _GROUP)], None, dtype=torch.int32, device=device
-    )
+    tasks = empty_strided([_capacity(count)], None, dtype=torch.int32, device=device)
     order = _emit(
         "pack",
         [index, rank, counts, start, first],
@@ -205,15 +226,12 @@ def _build_reverse_index(index, rows):
     return counts, start, first, order, cursor, tasks
 
 
-def index_select_backward(index, grad, rows):
-    if isinstance(grad, torch.Tensor):
-        if grad.is_meta or is_fake(grad):
-            return grad.new_empty((rows, *grad.shape[1:]))
-        raise RuntimeError("index_select backward requires an Inductor lowering")
-
-    counts, start, first, order, cursor, tasks = _build_reverse_index(index, rows)
+def gather_reduce(counts, start, first, order, cursor, tasks, grad):
+    if _metadata(grad):
+        return grad.new_empty((counts.shape[0], *grad.shape[1:]))
     grad = ExternKernel.require_contiguous(grad)
     grad.realize()
+    rows = int(counts.get_size()[0])
     cap = int(tasks.get_size()[0])
     shape = [rows, *grad.get_size()[1:]]
     width = int(math.prod(shape[1:]))
@@ -241,4 +259,5 @@ def index_select_backward(index, grad, rows):
     return view(flat, shape)
 
 
-index_select_backward._inductor_lowering_function = True  # type: ignore[attr-defined]
+reverse_index._inductor_lowering_function = True  # type: ignore[attr-defined]
+gather_reduce._inductor_lowering_function = True  # type: ignore[attr-defined]

@@ -7,7 +7,7 @@ import torch
 from torch._dynamo.utils import counters
 from torch._inductor import config
 from torch._inductor.fx_passes import index_select_backward as opt
-from torch._inductor.kernel.index_select_backward import index_select_backward
+from torch._inductor.kernel.index_select_backward import gather_reduce, reverse_index
 from torch._inductor.pattern_matcher import joint_fwd_bwd
 from torch._inductor.test_case import run_tests, TestCase
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
@@ -41,27 +41,52 @@ def _rewrite(graph):
 class TestIndexSelectBackward(TestCase):
     hw_classification = HardwareClassification.CPU
 
-    def test_multiple_independent_reductions(self):
+    def test_share_index_across_widths(self):
         def fn(x, y, z, w, i, j):
             return _select(x, i), _select(y, i), _select(z, j), _select(w, i)
 
-        args = (
-            _leaf(),
-            _leaf(width=1057),
-            _leaf(),
-            _leaf(rows=31),
-            torch.randperm(23),
-            torch.randperm(23),
-        )
+        # Equal values in distinct tensors do not imply a shared index.
+        i = torch.randperm(23)
+        args = (_leaf(), _leaf(width=1057), _leaf(), _leaf(rows=31), i, i.clone())
         g = joint_fwd_bwd(fn, args).graph
         self.assertEqual(opt.fuse_index_select_backward(g), 0)
         with config.patch(deterministic=True):
             self.assertEqual(_rewrite(g), 0)
         self.assertEqual(_rewrite(g), 4)
         self.assertEqual(_rewrite(g), 0)
-        reductions = [n for n in g.nodes if n.target is index_select_backward]
+        builds = [n for n in g.nodes if n.target is reverse_index]
+        reductions = [n for n in g.nodes if n.target is gather_reduce]
+        self.assertEqual(len(builds), 3)
         self.assertEqual(len(reductions), 4)
-        self.assertEqual(sorted(n.args[2] for n in reductions), [23, 23, 23, 31])
+        self.assertEqual(sorted(n.args[1] for n in builds), [23, 23, 31])
+        wide = next(n for n in reductions if n.meta["val"].size(1) == 1057)
+        # Both users share the entire table, but not their gradient inputs.
+        peers = [n for n in reductions if n.args[:-1] == wide.args[:-1]]
+        self.assertEqual(len(peers), 2)
+        self.assertIsNot(peers[0].args[-1], peers[1].args[-1])
+
+    def test_no_reuse_across_alias_write(self):
+        def fn(x, y, i):
+            return _select(x, i), _select(y, i)
+
+        args = (_leaf(), _leaf(), torch.randperm(23))
+        g = joint_fwd_bwd(fn, args).graph
+        # Place a write between two otherwise legal forward/backward pairs.
+        aten = torch.ops.aten
+        first, second = [n for n in g.nodes if n.target is aten.index_add.default]
+        forward = next(
+            n
+            for n in g.nodes
+            if n.target is aten.index.Tensor
+            and n.meta["seq_nr"] == second.meta["seq_nr"]
+        )
+        second.prepend(forward)
+        with g.inserting_before(forward):
+            alias = g.call_function(aten.view.default, (first.args[2], [-1]))
+            g.call_function(aten.zero_.default, (alias,))
+        g.lint()
+        self.assertEqual(_rewrite(g), 2)
+        self.assertEqual(sum(n.target is reverse_index for n in g.nodes), 2)
 
     def test_decomposed_index_add(self):
         from torch._decomp.decompositions import index_add
@@ -120,11 +145,20 @@ class TestIndexSelectBackward(TestCase):
     def test_size_threshold(self):
         with (
             patch.object(opt, "_supported_device", return_value=True),
-            patch.object(opt, "_MIN_ELEMENTS", 23 * 1024),
+            patch.object(opt, "_MIN_ELEMENTS", 16 * 1024),
         ):
-            for rows, count, hits in ((22, 23, 0), (23, 22, 0), (23, 23, 1)):
+            for rows, count, hits in ((23, 24, 0), (24, 23, 0), (24, 24, 1)):
                 args = (_leaf(rows=rows), torch.arange(count) % rows)
                 g = joint_fwd_bwd(_select, args).graph
+                self.assertEqual(opt.fuse_index_select_backward(g), hits)
+                g.lint()
+
+            # An ineligible second user cannot lower the first user's threshold.
+            for width, hits in ((1023, 0), (1024, 2)):
+                args = (_leaf(), _leaf(width=width), torch.randperm(23))
+                g = joint_fwd_bwd(
+                    lambda x, y, i: (_select(x, i), _select(y, i)), args
+                ).graph
                 self.assertEqual(opt.fuse_index_select_backward(g), hits)
                 g.lint()
 
@@ -161,11 +195,11 @@ class TestReverseIndexCUDA(TestCase):
             patch.object(opt, "_MIN_ELEMENTS", 0),
             config.patch(reverse_index_select_backward=True, force_disable_caches=True),
         ):
-            before = _reductions()
+            before = _counts()
             y = torch.compile(_select, fullgraph=True, dynamic=False)(x, index)
             grad = torch.randn_like(y)
             (dx,) = torch.autograd.grad(y, x, grad)
-            self.assertEqual(_reductions(), before + 1)
+            self.assertEqual(_counts(), (before[0] + 1, before[1] + 1))
             ref = torch.zeros_like(x, dtype=torch.float32).index_add_(
                 0, index, grad.float()
             )
@@ -186,10 +220,10 @@ class TestReverseIndexCUDA(TestCase):
             patch.object(opt, "_MIN_ELEMENTS", 0),
             config.patch(reverse_index_select_backward=True, force_disable_caches=True),
         ):
-            before = _reductions()
+            before = _counts()
             y = torch.compile(_select, fullgraph=True, dynamic=False)(x, i)
             (dx,) = torch.autograd.grad(y, x, torch.ones_like(y))
-            self.assertEqual(_reductions(), before + 1)
+            self.assertEqual(_counts(), (before[0] + 1, before[1] + 1))
             expected = torch.zeros_like(x)
             expected[0].fill_(512)
             self.assertEqual(dx, expected, rtol=0, atol=0)
@@ -240,7 +274,7 @@ class TestReverseIndexCUDA(TestCase):
                 force_disable_caches=True,
             ),
         ):
-            before = _reductions()
+            builds, reductions = _counts()
             compiled = torch.compile(
                 fn, backend="inductor", dynamic=False, fullgraph=True
             )
@@ -252,12 +286,15 @@ class TestReverseIndexCUDA(TestCase):
                 ref = step(fn, orders)
                 got = step(compiled, orders)
                 self.assertEqual(got, ref, rtol=0, atol=0)
+                b, r = _counts()
                 matched = mode not in ("disabled", "negative")
-                self.assertEqual(_reductions() - before, count if matched else 0)
+                self.assertEqual(b - builds, len(indices) if matched else 0)
+                self.assertEqual(r - reductions, count if matched else 0)
 
 
-def _reductions():
-    return counters["inductor"]["index_select_reverse_reductions"]
+def _counts():
+    c = counters["inductor"]
+    return c["index_select_reverse_builds"], c["index_select_reverse_reductions"]
 
 
 instantiate_device_type_tests(TestReverseIndexCUDA, globals(), only_for="cuda")

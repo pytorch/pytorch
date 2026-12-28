@@ -1,6 +1,7 @@
 """Opt-in source-oriented reduction for wide dim-0 index_select gradients."""
 
 import math
+import operator
 
 import torch
 from torch._dynamo.utils import counters
@@ -11,9 +12,9 @@ from .. import config
 
 aten = torch.ops.aten
 
-# Building a reverse index costs several launches. For now, require at
-# least 192 MiB of BF16 data on both sides to amortize the setup.
-_MIN_ELEMENTS = 96 * 1024 * 1024
+# Shared consumers amortize the cost of building a reverse index.
+# Require at least 128 MiB per side, or 192 MiB for an unshared index.
+_MIN_ELEMENTS = 64 * 1024 * 1024
 
 
 def _supported_device(device):
@@ -127,6 +128,20 @@ def _gradient(node, index, src):
     return grad
 
 
+def _make_reverse(graph, index, rows):
+    from ..kernel.index_select_backward import reverse_index, reverse_index_meta
+
+    rev = graph.call_function(reverse_index, (index, rows))
+    vals = reverse_index_meta(index.meta["val"], rows)
+    rev.meta.update(val=vals, partitioner_tag="is_backward", autograd_backward=True)
+    result = []
+    for i, val in enumerate(vals):
+        part = graph.call_function(operator.getitem, (rev, i))
+        part.meta.update(rev.meta, val=val)
+        result.append(part)
+    return tuple(result)
+
+
 def fuse_index_select_backward(graph):
     if (
         torch.version.hip is not None
@@ -137,18 +152,24 @@ def fuse_index_select_backward(graph):
     ):
         return 0
 
-    from ..kernel.index_select_backward import index_select_backward
+    from ..kernel.index_select_backward import gather_reduce
 
     # Pair each backward with its forward before partitioning. Advanced
     # indexing has different negative-index semantics, even when the
     # decomposed gradient is identical. Skip ambiguous sequence numbers.
     forwards = {}
-    matches = []
+    # A reverse index depends on the source row count, not the feature
+    # shape. Reuse requires the same FX value within a side-effect-free
+    # region. Even an unchanged node can refer to mutated storage.
+    groups = {}
+    epoch = 0
+    hits = builds = 0
     for node in graph.nodes:
         if node.op != "call_function":
             continue
         if node.is_impure(impure_random=False):
             # A write through an alias may have changed the index.
+            epoch += 1
             forwards.clear()
             continue
         seq = node.meta.get("seq_nr")
@@ -166,17 +187,28 @@ def fuse_index_select_backward(graph):
         grad = _gradient(node, index, src)
         if grad is None:
             continue
-        matches.append((node, index, src.size(0)))
+        groups.setdefault((epoch, index, src.size(0)), []).append(node)
 
-    for node, index, rows in matches:
-        # Earlier rewrites can have updated the incoming gradient.
-        grad = node.args[3 if node.target is aten.index_add.default else 2]
-        with graph.inserting_before(node):
-            result = graph.call_function(index_select_backward, (index, grad, rows))
-            result.meta.update(node.meta)
-        node.replace_all_uses_with(result)
-        graph.erase_node(node)
-    if matches:
+    for (_, index, rows), nodes in groups.items():
+        # Count only eligible consumers when applying the size threshold.
+        if len(nodes) == 1:
+            width = math.prod(nodes[0].meta["val"].shape[1:])
+            if min(index.meta["val"].numel(), rows) * width < _MIN_ELEMENTS * 3 // 2:
+                continue
+        with graph.inserting_before(nodes[0]):
+            table = _make_reverse(graph, index, rows)
+            builds += 1
+        for node in nodes:
+            # Earlier rewrites can have updated the incoming gradient.
+            grad = node.args[3 if node.target is aten.index_add.default else 2]
+            with graph.inserting_before(node):
+                result = graph.call_function(gather_reduce, (*table, grad))
+                result.meta.update(node.meta)
+            node.replace_all_uses_with(result)
+            graph.erase_node(node)
+            hits += 1
+    if hits:
         graph.eliminate_dead_code()
-        counters["inductor"]["index_select_reverse_reductions"] += len(matches)
-    return len(matches)
+        counters["inductor"]["index_select_reverse_builds"] += builds
+        counters["inductor"]["index_select_reverse_reductions"] += hits
+    return hits
