@@ -1847,12 +1847,8 @@ void merge_overlapping_bucket(
   // (https://github.com/pytorch/pytorch/issues/206650), the first
   // `candidates.size() >= 2` condition can go.
   if (candidates.size() >= 2) {
-    candidates.erase(
-        std::remove_if(
-            candidates.begin(),
-            candidates.end(),
-            [&](int64_t i) { return Meta::numel(tensors[i]) == 0; }),
-        candidates.end());
+    std::erase_if(
+        candidates, [&](int64_t i) { return Meta::numel(tensors[i]) == 0; });
   }
   if (candidates.size() < 2) {
     return;
@@ -1888,12 +1884,8 @@ void merge_overlapping_bucket(
   });
   std::vector<const Range*> active;
   for (const auto& range : ranges) {
-    active.erase(
-        std::remove_if(
-            active.begin(),
-            active.end(),
-            [&](const Range* other) { return other->last < range.first; }),
-        active.end());
+    std::erase_if(
+        active, [&](const Range* other) { return other->last < range.first; });
     for (const auto* other : active) {
       // A pair already in one group can't change the partition.
       if (components.find(range.index) != components.find(other->index)) {
