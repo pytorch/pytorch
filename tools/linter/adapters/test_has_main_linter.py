@@ -15,6 +15,7 @@ Takes ~2 minuters to run without the multiprocessing, probably overkill.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import multiprocessing as mp
 from enum import Enum
@@ -25,6 +26,46 @@ import libcst.matchers as m
 
 
 LINTER_CODE = "TEST_HAS_MAIN"
+
+
+def _is_main_test(node: ast.expr) -> bool:
+    match node:
+        case ast.Compare(left=left, ops=[ast.Eq()], comparators=[right]):
+            pass
+        case _:
+            return False
+    match left, right:
+        case (ast.Name(id="__name__"), ast.Constant(value="__main__")) | (
+            ast.Constant(value="__main__"),
+            ast.Name(id="__name__"),
+        ):
+            return True
+    return False
+
+
+def has_main(source: str) -> bool:
+    """Look for a valid main block with ast, which is much faster than libcst.
+
+    A False result is not conclusive: ast cannot parse syntax that is newer than
+    the running Python.
+    """
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return False
+    for statement in tree.body:
+        if not isinstance(statement, ast.If) or not _is_main_test(statement.test):
+            continue
+        for node in ast.walk(statement):
+            match node:
+                case ast.Raise():
+                    return True
+                case ast.Call(
+                    func=ast.Name(id="run_tests" | "run_rank")
+                    | ast.Attribute(attr="run_tests" | "run_rank")
+                ):
+                    return True
+    return False
 
 
 class HasMainVisiter(cst.CSTVisitor):
@@ -87,6 +128,8 @@ def check_file(filename: str) -> list[LintMessage]:
 
     with open(filename) as f:
         file = f.read()
+        if has_main(file):
+            return lint_messages
         v = HasMainVisiter()
         cst.parse_module(file).visit(v)
         if not v.found:
