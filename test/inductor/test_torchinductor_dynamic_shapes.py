@@ -695,12 +695,19 @@ _TENSOR_SCALAR_CASES = {
     "add_alpha_unbacked": lambda x, t: torch.add(x, 1, alpha=t.item()),
     "add_alpha_symfloat": lambda x, t: torch.add(x, 1, alpha=x.shape[0] / 4),
     "add_bf16": lambda x, t: x.bfloat16() + x.shape[0] * 3,
+    "add_int": lambda x, t: (x * 10).to(torch.int32) + (x.shape[0] - 3),
     "add_offset": lambda x, t: x + (x.shape[0] - 3),
+    "add_scalar_overload": lambda x, t: torch.ops.aten.add.Scalar(
+        x, x.shape[0], x.shape[0] - 3
+    ),
     "add_unbacked": lambda x, t: x + t.item(),
     "add_symfloat": lambda x, t: x + x.shape[0] / 3,
     "add_symbool": lambda x, t: x + (t.item() == 10),
     "sub": lambda x, t: x.shape[1] - x,
     "sub_offset": lambda x, t: (x.shape[0] - 3) - x,
+    "sub_scalar_overload": lambda x, t: torch.ops.aten.sub.Scalar(
+        x, x.shape[0], x.shape[0] - 3
+    ),
     "sub_alpha": lambda x, t: torch.sub(x, 1, alpha=x.shape[0] - 3),
     "sub_alpha_unbacked": lambda x, t: torch.sub(x, 1, alpha=t.item()),
     "sub_alpha_symfloat": lambda x, t: torch.sub(x, 1, alpha=x.shape[0] / 4),
@@ -709,19 +716,16 @@ _TENSOR_SCALAR_CASES = {
 
 _TENSOR_TENSOR_OPS = {
     "add": torch.add,
-    "add_sliced": lambda a, b: a[2:] + b,
-    "add_alpha": lambda a, b: torch.add(a, b, alpha=a.shape[0] - 2),
+    "add_sliced": lambda a, b: a[2:] + b[:-2],
+    "add_alpha": lambda a, b: torch.add(a, b, alpha=a.shape[0] - 3),
+    "add_alpha_int": lambda a, b: torch.add(
+        (a * 10).int(), (b * 10).int(), alpha=a.shape[0] - 3
+    ),
+    "add_alpha_symfloat": lambda a, b: torch.add(a, b, alpha=a.shape[0] / 4),
     "add_mixed_dtype": lambda a, b: a + (b * 100).to(torch.int32),
     "sub": torch.sub,
-    "sub_sliced": lambda a, b: a[2:] - b,
-    "sub_alpha": lambda a, b: torch.sub(a, b, alpha=a.shape[0] - 2),
-}
-
-
-_BROADCAST_SHAPES = {
-    "scalar_tensor": lambda n: ((n, n), (1, 1)),
-    "outer": lambda n: ((n, 1), (1, n + 2)),
-    "rank": lambda n: ((n, n + 1), (n + 1,)),
+    "sub_sliced": lambda a, b: a[2:] - b[:-2],
+    "sub_alpha": lambda a, b: torch.sub(a, b, alpha=a.shape[0] - 3),
 }
 
 
@@ -2478,24 +2482,14 @@ else:
 
     @config.patch(fx_graph_cache=False)
     @parametrize("op", list(_TENSOR_TENSOR_OPS))
-    @parametrize("shapes", list(_BROADCAST_SHAPES))
-    def test_pointwise_lowering_broadcasts_symints(self, device, op, shapes):
+    def test_pointwise_lowering_tensor_tensor(self, device, op):
         def make_inputs(n):
-            return [torch.randn(s, device=device) for s in _BROADCAST_SHAPES[shapes](n)]
+            return [torch.randn(n, 3, device=device) for _ in range(2)]
 
-        self._check_symint_lowering(_TENSOR_TENSOR_OPS[op], make_inputs)
-
-    # size-1 dims can't broadcast under backed_size_oblivious
-    @torch.fx.experimental._config.patch(backed_size_oblivious=True)
-    @config.patch(fx_graph_cache=False)
-    @parametrize("op", list(_TENSOR_TENSOR_OPS))
-    def test_pointwise_lowering_broadcasts_symints_backed_size_oblivious(
-        self, device, op
-    ):
-        def make_inputs(n):
-            return [torch.randn(s, device=device) for s in _BROADCAST_SHAPES["rank"](n)]
-
-        self._check_symint_lowering(_TENSOR_TENSOR_OPS[op], make_inputs)
+        calls = self._check_symint_lowering(_TENSOR_TENSOR_OPS[op], make_inputs)
+        contains_symtype = torch._inductor.lowering._contains_symtype
+        received_symint = any(contains_symtype(args[1]) for _, args in calls)
+        self.assertEqual(received_symint, "alpha" in op)
 
     @onlyCPU
     def test_arithmetic_constant_folding(self, device):

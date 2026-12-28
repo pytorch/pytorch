@@ -33,7 +33,12 @@ from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import ops
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import HardwareClassification, skipIfRocm
-from torch.testing._internal.inductor_utils import HAS_CPU, HAS_TRITON, requires_triton
+from torch.testing._internal.inductor_utils import (
+    HAS_CPU,
+    HAS_TRITON,
+    patch_lowering,
+    requires_triton,
+)
 from torch.utils._ordered_set import OrderedSet
 
 
@@ -140,6 +145,16 @@ class TestCustomLowering(InductorTestCase):
             self.assertNotIn(op, symint_lowerings)
         self.assertIn(op, symint_lowerings)
         self.assertNotIn(op, fallbacks)
+
+    def test_patch_lowering_restores_symint_lowering(self):
+        op = torch.ops.aten.add.Tensor
+        original = lowerings[op]
+        self.assertIn(op, symint_lowerings)
+        with patch_lowering({op: (lambda x, y: x, True, None, False)}):
+            self.assertIsNot(lowerings[op], original)
+            self.assertNotIn(op, symint_lowerings)
+        self.assertIs(lowerings[op], original)
+        self.assertIn(op, symint_lowerings)
 
     @config.patch(fx_graph_cache=False)
     def test_user_lowering_of_symint_args_op_receives_sympy(self):
