@@ -1,7 +1,6 @@
 #include <torch/csrc/jit/passes/requires_grad_analysis.h>
 
 #include <c10/util/irange.h>
-#include <torch/csrc/autograd/variable.h>
 #include <torch/csrc/jit/ir/constants.h>
 #include <torch/csrc/jit/ir/ir.h>
 
