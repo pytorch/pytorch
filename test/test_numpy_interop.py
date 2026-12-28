@@ -197,6 +197,17 @@ class TestNumPyInterop(TestCase):
             for i in range(10):
                 self.assertEqual(y[i], 0)
 
+    @onlyCPU
+    def test_to_numpy_functionalize_raises(self, device) -> None:
+        # Inside functionalize the tensor has no allocated storage, so numpy()
+        # used to return an array of uninitialized memory instead of raising.
+        def f(x):
+            return x * x.numpy()[0]
+
+        x = torch.arange(1.0, 5.0, device=device)
+        with self.assertRaisesRegex(RuntimeError, "unallocated storage"):
+            torch.func.functionalize(f)(x)
+
     @skipIfTorchDynamo("conj bit not implemented in TensorVariable yet")
     def test_to_numpy_force_argument(self, device) -> None:
         for force in [False, True]:
