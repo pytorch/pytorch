@@ -1664,7 +1664,25 @@ class GraphModule(torch.nn.Module):
 """,
         )
 
-    def test_disable_saved_tensors_hooks_decorator_graph_break(self):
+    def _compile_and_check_saved_tensors_hooks_restored(
+        self, fn, nested_graph_breaks, fullgraph
+    ):
+        x = torch.ones(1)
+        eager = EagerAndRecordGraphs()
+        with torch._dynamo.config.patch(nested_graph_breaks=nested_graph_breaks):
+            for backend in (eager, "aot_eager"):
+                torch._dynamo.reset()
+                result = torch.compile(fn, backend=backend, fullgraph=fullgraph)(x)
+                self.assertIsNone(
+                    torch._C._autograd._saved_tensors_hooks_get_disabled_error_message()
+                )
+                self.assertEqual(result, fn(x))
+        return [normalize_gm(gm.print_readable(False)) for gm in eager.graphs]
+
+    @parametrize("nested_graph_breaks", (False, True))
+    def test_disable_saved_tensors_hooks_decorator_graph_break_before_call(
+        self, nested_graph_breaks
+    ):
         def fn(x):
             @torch.autograd.graph.disable_saved_tensors_hooks("This is not supported")
             def f(x):
@@ -1674,18 +1692,54 @@ class GraphModule(torch.nn.Module):
             torch._dynamo.graph_break()
             return f(y)
 
-        eager = EagerAndRecordGraphs()
-        x = torch.ones(1)
-        self.assertEqual(torch.compile(fn, backend=eager)(x), fn(x))
-        self.assertEqual(len(eager.graphs), 2)
-        for gm in eager.graphs:
-            self.assertEqual(gm.graph.output_node(), list(gm.graph.nodes)[-1])
-        # Decorating f does not disable the hooks, so nothing has to restore them.
-        self.assertIsNone(
-            torch._C._autograd._saved_tensors_hooks_get_disabled_error_message()
+        graphs = self._compile_and_check_saved_tensors_hooks_restored(
+            fn, nested_graph_breaks, fullgraph=False
+        )
+        self.assertEqual(len(graphs), 2)
+        self.assertExpectedInline(
+            graphs[0],
+            """\
+class GraphModule(torch.nn.Module):
+    def forward(self, L_x_: "f32[1]"):
+        l_x_ = L_x_
+
+        mul: "f32[1]" = l_x_ * 2;  l_x_ = None
+        return (mul,)
+""",
+        )
+        self.assertExpectedInline(
+            graphs[1],
+            """\
+class GraphModule(torch.nn.Module):
+    def forward(self, L_x_: "f32[1]"):
+        l_x_ = L_x_
+
+        add: "f32[1]" = l_x_ + 1;  l_x_ = None
+        return (add,)
+""",
         )
 
-    def test_disable_saved_tensors_hooks_decorator_called_twice(self):
+    @parametrize("nested_graph_breaks", (False, True))
+    def test_disable_saved_tensors_hooks_decorator_graph_break_in_call(
+        self, nested_graph_breaks
+    ):
+        def fn(x):
+            @torch.autograd.graph.disable_saved_tensors_hooks("This is not supported")
+            def f(x):
+                y = x + 1
+                torch._dynamo.graph_break()
+                return y * 2
+
+            return f(x)
+
+        self._compile_and_check_saved_tensors_hooks_restored(
+            fn, nested_graph_breaks, fullgraph=False
+        )
+
+    @parametrize("nested_graph_breaks", (False, True))
+    def test_disable_saved_tensors_hooks_decorator_called_twice(
+        self, nested_graph_breaks
+    ):
         def fn(x):
             @torch.autograd.graph.disable_saved_tensors_hooks("This is not supported")
             def f(x):
@@ -1693,14 +1747,33 @@ class GraphModule(torch.nn.Module):
 
             return f(f(x))
 
-        x = torch.ones(1)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(opt_fn(x), fn(x))
-        self.assertIsNone(
-            torch._C._autograd._saved_tensors_hooks_get_disabled_error_message()
+        graphs = self._compile_and_check_saved_tensors_hooks_restored(
+            fn, nested_graph_breaks, fullgraph=True
+        )
+        self.assertEqual(len(graphs), 1)
+        self.assertExpectedInline(
+            graphs[0],
+            """\
+class GraphModule(torch.nn.Module):
+    def forward(self, L_x_: "f32[1]"):
+        l_x_ = L_x_
+
+        _saved_tensors_hooks_disable = torch._C._autograd._saved_tensors_hooks_disable('This is not supported');  _saved_tensors_hooks_disable = None
+
+        add: "f32[1]" = l_x_ + 1;  l_x_ = None
+
+        _saved_tensors_hooks_enable = torch._C._autograd._saved_tensors_hooks_enable();  _saved_tensors_hooks_enable = None
+        _saved_tensors_hooks_disable_1 = torch._C._autograd._saved_tensors_hooks_disable('This is not supported');  _saved_tensors_hooks_disable_1 = None
+
+        add_1: "f32[1]" = add + 1;  add = None
+
+        _saved_tensors_hooks_enable_1 = torch._C._autograd._saved_tensors_hooks_enable();  _saved_tensors_hooks_enable_1 = None
+        return (add_1,)
+""",
         )
 
-    def test_disable_saved_tensors_hooks_decorator_recursive(self):
+    @parametrize("nested_graph_breaks", (False, True))
+    def test_disable_saved_tensors_hooks_decorator_recursive(self, nested_graph_breaks):
         def fn(x):
             @torch.autograd.graph.disable_saved_tensors_hooks("This is not supported")
             def f(x, n):
@@ -1708,11 +1781,31 @@ class GraphModule(torch.nn.Module):
 
             return f(x, 2)
 
-        x = torch.ones(1)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(opt_fn(x), fn(x))
-        self.assertIsNone(
-            torch._C._autograd._saved_tensors_hooks_get_disabled_error_message()
+        graphs = self._compile_and_check_saved_tensors_hooks_restored(
+            fn, nested_graph_breaks, fullgraph=True
+        )
+        self.assertEqual(len(graphs), 1)
+        self.assertExpectedInline(
+            graphs[0],
+            """\
+class GraphModule(torch.nn.Module):
+    def forward(self, L_x_: "f32[1]"):
+        l_x_ = L_x_
+
+        _saved_tensors_hooks_disable = torch._C._autograd._saved_tensors_hooks_disable('This is not supported');  _saved_tensors_hooks_disable = None
+
+        add: "f32[1]" = l_x_ + 1;  l_x_ = None
+
+        _saved_tensors_hooks_disable_1 = torch._C._autograd._saved_tensors_hooks_disable('This is not supported');  _saved_tensors_hooks_disable_1 = None
+
+        add_1: "f32[1]" = add + 1;  add = None
+
+        _saved_tensors_hooks_disable_2 = torch._C._autograd._saved_tensors_hooks_disable('This is not supported');  _saved_tensors_hooks_disable_2 = None
+        _saved_tensors_hooks_disable_3 = torch._C._autograd._saved_tensors_hooks_disable('This is not supported');  _saved_tensors_hooks_disable_3 = None
+        _saved_tensors_hooks_disable_4 = torch._C._autograd._saved_tensors_hooks_disable('This is not supported');  _saved_tensors_hooks_disable_4 = None
+        _saved_tensors_hooks_enable = torch._C._autograd._saved_tensors_hooks_enable();  _saved_tensors_hooks_enable = None
+        return (add_1,)
+""",
         )
 
     def test__saved_tensors_hooks_disable(self):

@@ -1095,6 +1095,11 @@ class TorchFunctionDisableVariable(ContextWrappingVariable):
 class DisabledSavedTensorsHooksVariable(ContextWrappingVariable):
     """represents torch.autograd.graph.disable_saved_tensors_hook."""
 
+    _nonvar_fields = {
+        "prev_messages",
+        *ContextWrappingVariable._nonvar_fields,
+    }
+
     @staticmethod
     def create(
         tx: "InstructionTranslatorBase", target_value: str | None, **kwargs: Any
@@ -1107,23 +1112,22 @@ class DisabledSavedTensorsHooksVariable(ContextWrappingVariable):
     def __init__(
         self,
         target_values: Sequence[str | None],
-        initial_values: Sequence[str | None] | None = None,
+        prev_messages: Sequence[str | None] = (),
         **kwargs: Any,
     ) -> None:
         super().__init__(target_values=target_values, **kwargs)
-        # pyrefly: ignore[bad-override]
-        self.initial_values: list[str | None] = list(initial_values or ())
+        # Messages to restore on exit, one per active entry. A decorated function
+        # enters on every call, and a recursive call enters before the outer exits.
+        self.prev_messages: list[str | None] = list(prev_messages)
 
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        # A decorated function enters this on every call, and a recursive call
-        # enters it again before the outer call exits. Keep one message per entry.
-        self.initial_values.append(
+        self.prev_messages.append(
             torch._C._autograd._saved_tensors_hooks_get_disabled_error_message()
         )
         self._call_func(tx, self.target_values)
 
         def cleanup() -> None:
-            if self.initial_values:
+            if self.prev_messages:
                 self.exit(tx)
 
         tx.output.add_cleanup_hook(cleanup)
@@ -1132,7 +1136,7 @@ class DisabledSavedTensorsHooksVariable(ContextWrappingVariable):
     def exit(
         self, tx: "InstructionTranslatorBase", *args: VariableTracker
     ) -> VariableTracker:
-        self._call_func(tx, [self.initial_values.pop()])
+        self._call_func(tx, [self.prev_messages.pop()])
         return variables.ConstantVariable.create(None)
 
     def _call_func(
