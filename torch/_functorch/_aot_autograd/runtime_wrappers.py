@@ -68,7 +68,7 @@ from torch.utils._python_dispatch import (
     is_traceable_wrapper_subclass,
     TorchDispatchMode,
 )
-from torch.utils._pytree import tree_flatten
+from torch.utils._pytree import tree_iter
 
 from .. import config
 from .collect_metadata_analysis import run_functionalized_fw_and_collect_metadata
@@ -347,7 +347,7 @@ def _make_symbolic_view_meta_recipe(
     if any(
         isinstance(value, torch.SymInt) and not parameters_available(value.node.expr)
         for vm in sequence
-        for value in tree_flatten(vm.as_tuple())[0]
+        for value in tree_iter(vm.as_tuple())
     ):
         return None
     printer = RuntimeViewMetaPrinter(symbol_to_source, source_ref, symbol_to_source)
@@ -714,7 +714,7 @@ class _AnalyzeCustomOpInputOutputMode(TorchDispatchMode):
             kwargs = {}
 
         flat_tensor_args = filter(
-            lambda x: isinstance(x, torch.Tensor), tree_flatten((args, kwargs))[0]
+            lambda x: isinstance(x, torch.Tensor), tree_iter((args, kwargs))
         )
 
         # Defer this to subclass torchdispatch modes (probably shouldn't have fake tensor here tho)
@@ -3534,6 +3534,7 @@ class _AutogradBackwardCompiler:
     bw_compiler: Callable[..., Any] | None
     aot_config: AOTConfig
     fw_metadata: ViewAndMutationMeta
+    maybe_subclass_meta: SubclassMeta | None
     try_save_cache_entry: Callable[..., Any] | None
     backward_input_signature: tuple[Any, ...] | None = None
     compiler_fw_metadata: ViewAndMutationMeta | None = None
@@ -3750,34 +3751,23 @@ class _AutogradBackwardCompiler:
                 )
             ddp_ctx = self.lazy_backward_info.saved_context.ddp_optimizer_ctx
             if ddp_ctx is not None:
-                if ddp_ctx.curr_bucket < 0:
-                    raise AssertionError(
-                        "expected same # of fw and bw compiles, "
-                        f"but found bucket {ddp_ctx.curr_bucket}"
-                    )
-                curr_fw_meta = ddp_ctx.metadata_per_bucket[ddp_ctx.curr_bucket]
                 # Note [DDPOptimizer and fw_metadata]
-                # When using the DDPOptimizer, we have a single dynamo graph (and TracingContext),
-                # but multiple AOTDispatcher graph.
-                #
-                # One consequence is that there will be **multiple** fw_metadata objects, one per AOT graph,
-                # which we stash the fw_metadata on the TracingContext.
-                #
-                # Normally what happens is that as we compile AOT graphs 1...N, we clobber the fw_metadata
-                # for graph i-1 when we start running AOT for graph i.
-                # Ordinarily this is fine, because inductor no longer needs the metadata from graph i-1.
-                #
-                # However, this is a problem for lazy compilation of the backward. During backward compilation,
-                # we compile the backward lazily at backward runtime, meaning that we will first compile
-                # backward graph N, N-1, ..., 1.
-                # We need to ensure that at the time inductor compiles bw graph N-1, it can access
-                # the corresponding fw_metadata for graph N-1.
-                #
-                # We do this by stashing a DDPOptimizerContext, which tracks:
-                # - the metadata of all N graphs
-                # - the graph we are currently compiling in our DDPOptimizer region.
-                ddp_ctx.curr_bucket -= 1
-                self.lazy_backward_info.saved_context.fw_metadata = curr_fw_meta
+                # The DDPOptimizer splits one dynamo graph (and TracingContext) into several
+                # AOT graphs, each with its own fw_metadata. Compiling AOT graph i clobbers the
+                # fw_metadata stashed on the shared TracingContext for graph i-1, so a lazily
+                # compiled backward must restore its OWN forward's fw_metadata before inductor
+                # reads it (e.g. bw_donated_idxs). Bind the owning graph's metadata directly
+                # instead of inferring graph identity from a reverse-order countdown: a backward
+                # that saves symints is compiled eagerly at forward-compile time and never joins
+                # the lazy reverse order, which desynchronizes such a countdown and can make a
+                # backward pick up another graph's metadata, marking parameters as donated
+                # buffers and overwriting them in place.
+                bw_metadata = (
+                    self.fw_metadata
+                    if self.maybe_subclass_meta is None
+                    else self.maybe_subclass_meta.fw_metadata
+                )
+                self.lazy_backward_info.saved_context.fw_metadata = bw_metadata
 
         if not saved_tensors_use_once:
             self.fw_metadata.bw_donated_idxs = []
@@ -3838,7 +3828,7 @@ def _nullable_gradient_replacements(
             ):
                 continue
             val = n.meta.get("val")
-            values = tree_flatten(val)[0]
+            values = list(tree_iter(val))
             if not values or any(
                 not isinstance(value, Tensor) or value.layout != torch.strided
                 for value in values
@@ -3853,7 +3843,7 @@ def _nullable_gradient_replacements(
     for n in gm.graph.nodes:
         if n.op in ("placeholder", "output") or n in disabled:
             continue
-        leaves = tree_flatten((n.args, n.kwargs))[0]
+        leaves = list(tree_iter((n.args, n.kwargs)))
         resolved = [resolve(a) if isinstance(a, fx.Node) else a for a in leaves]
         undefined = [
             a
@@ -4674,6 +4664,7 @@ class _AOTDispatchAutogradFunctionFactory:
             bw_compiler=self.spec.bw_compiler,
             aot_config=self.spec.aot_config,
             fw_metadata=self.spec.fw_metadata,
+            maybe_subclass_meta=self.spec.maybe_subclass_meta,
             try_save_cache_entry=self.spec.try_save_cache_entry,
             backward_input_signature=self.spec.backward_input_signature,
             compiler_fw_metadata=(
@@ -4996,10 +4987,11 @@ class _AOTDispatchAutogradFunctionFactory:
                 )
                 CompiledFunction.compiled_bw = compiled_bw
 
+                # Reading a config is slow for a per-call path, so do it last.
                 if (
-                    torch._functorch.config.donated_buffer
-                    and not saved_tensors_use_once
+                    not saved_tensors_use_once
                     and fw_metadata.bw_donated_idxs != []
+                    and torch._functorch.config.donated_buffer
                 ):
                     torch._check(
                         False,
