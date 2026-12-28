@@ -3,6 +3,7 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <cmath>
 #include <cstdint>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <c10/util/TypeCast.h>
@@ -1612,14 +1613,22 @@ static void upsample_gen2d_aa_out_cuda_template(
   }
 }
 
+template <typename scalar_t, typename accscalar_t>
+struct BilinearAAAxis {
+  int input_size;
+  accscalar_t scale;
+  accscalar_t support;
+  PackedTensorAccessor64<int, 2> spans;
+  PackedTensorAccessor64<scalar_t, 2> weights;
+};
+
 // Share the forward filter spans and normalized weights across all N*C planes.
 template <typename scalar_t, typename accscalar_t>
 __global__ void bilinear_aa_weights(
-    int input_size,
-    accscalar_t scale,
-    accscalar_t support,
-    PackedTensorAccessor64<int, 2> spans,
-    PackedTensorAccessor64<scalar_t, 2> weights) {
+    BilinearAAAxis<scalar_t, accscalar_t> height,
+    BilinearAAAxis<scalar_t, accscalar_t> width) {
+  auto& [input_size, scale, support, spans, weights] =
+      blockIdx.y == 0 ? height : width;
   const int64_t out =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (out >= weights.size(0)) {
@@ -1711,15 +1720,18 @@ static void upsample_bilinear2d_aa_backward_deterministic(
               std::min<double>(in, 2 * std::ceil(support) + 1));
           auto spans = at::empty({2, out}, grad_input.options().dtype(at::kInt));
           auto weights = at::empty({out, pitch}, grad_input.options());
-          bilinear_aa_weights<scalar_t, accscalar_t>
-              <<<gather_num_blocks(out, threads), threads, 0, stream>>>(
-                  in, scale, support, spans.packed_accessor64<int, 2>(),
-                  weights.packed_accessor64<scalar_t, 2>());
-          C10_CUDA_KERNEL_LAUNCH_CHECK();
-          return std::make_pair(spans, weights);
+          BilinearAAAxis<scalar_t, accscalar_t> params{
+              in, scale, support, spans.packed_accessor64<int, 2>(),
+              weights.packed_accessor64<scalar_t, 2>()};
+          return std::make_tuple(spans, weights, params);
         };
-        const auto [ys, wy] = axis(2, scales_h);
-        const auto [xs, wx] = axis(3, scales_w);
+        const auto [ys, wy, height] = axis(2, scales_h);
+        const auto [xs, wx, width] = axis(3, scales_w);
+        const dim3 grid(
+            gather_num_blocks(std::max(wy.size(0), wx.size(0)), threads), 2);
+        bilinear_aa_weights<scalar_t, accscalar_t>
+            <<<grid, threads, 0, stream>>>(height, width);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
         const auto numel = grad_input.numel();
         upsample_bilinear2d_aa_backward_gather<scalar_t, accscalar_t>
             <<<gather_num_blocks(numel, threads), threads, 0, stream>>>(
