@@ -150,7 +150,7 @@ def _pftrace_render_stage_extra(packets):
 class TestCuspyRecordsCUDA(TestCase):
     """Pure Cuspy + metadata unit tests (no GPU)."""
 
-    hw_classification = HardwareClassification.CUDA
+    hw_classification = HardwareClassification.GENERIC
 
     def setUp(self):
         # Cuspy is a process-wide singleton; drop it so each test builds a fresh one.
@@ -284,46 +284,6 @@ class TestCuspyRecordsCUDA(TestCase):
         self.assertFalse(m._started)
         self.assertIsNone(m.push_external_correlation_id())
         self.assertIsNone(m.pop_external_correlation_id())
-
-    @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
-    def test_kernel_latency_timestamps_track_the_field_union(self):
-        # The per-subscriber latency-timestamp attribute is only wanted while some
-        # observer selects the QUEUED kernel field. It used to latch on and never
-        # come back off, so one observer asking for QUEUED left the feature enabled
-        # for the rest of the process -- including after that observer unregistered.
-        from cupti.cupti import ActivityKind
-
-        from torch.profiler._cuspy.core import Cuspy
-        from torch.profiler._cuspy.records import Kernel
-
-        m = Cuspy()
-        calls = []
-
-        with patch.object(
-            type(m._cupti),
-            "enable_kernel_latency_timestamps",
-            lambda _self, _sub, enable: calls.append(enable) or True,
-        ):
-            timing = m.register(
-                {ActivityKind.CONCURRENT_KERNEL: [Kernel.START.id, Kernel.END.id]},
-                lambda columns: None,
-            )
-            self.assertEqual(calls, [], "no observer wants QUEUED yet")
-            self.assertFalse(m._latency_enabled)
-
-            queued = m.register(
-                {ActivityKind.CONCURRENT_KERNEL: [Kernel.START.id, Kernel.QUEUED.id]},
-                lambda columns: None,
-            )
-            self.assertEqual(calls, [True], "QUEUED selected -> enable once")
-            self.assertTrue(m._latency_enabled)
-
-            # Dropping the QUEUED observer must turn it back off, not leave it armed.
-            m.unregister(queued)
-            self.assertEqual(calls, [True, False])
-            self.assertFalse(m._latency_enabled)
-
-            m.unregister(timing)
 
     def test_external_correlation_id_mirror(self):
         # The native per-thread mirror of CUPTI's external-correlation stack lets
@@ -3447,6 +3407,46 @@ class TestCuspyCUDA(TestCase):
         self.assertGreater(counts.get(int(ActivityKind.CONCURRENT_KERNEL), 0), 0)
         self.assertGreater(stats["buffers_completed"], 0)
 
+    @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
+    def test_kernel_latency_timestamps_track_the_field_union(self):
+        # The per-subscriber latency-timestamp attribute is only wanted while some
+        # observer selects the QUEUED kernel field. It used to latch on and never
+        # come back off, so one observer asking for QUEUED left the feature enabled
+        # for the rest of the process -- including after that observer unregistered.
+        from cupti.cupti import ActivityKind
+
+        from torch.profiler._cuspy.core import Cuspy
+        from torch.profiler._cuspy.records import Kernel
+
+        m = Cuspy()
+        calls = []
+
+        with patch.object(
+            type(m._cupti),
+            "enable_kernel_latency_timestamps",
+            lambda _self, _sub, enable: calls.append(enable) or True,
+        ):
+            timing = m.register(
+                {ActivityKind.CONCURRENT_KERNEL: [Kernel.START.id, Kernel.END.id]},
+                lambda columns: None,
+            )
+            self.assertEqual(calls, [], "no observer wants QUEUED yet")
+            self.assertFalse(m._latency_enabled)
+
+            queued = m.register(
+                {ActivityKind.CONCURRENT_KERNEL: [Kernel.START.id, Kernel.QUEUED.id]},
+                lambda columns: None,
+            )
+            self.assertEqual(calls, [True], "QUEUED selected -> enable once")
+            self.assertTrue(m._latency_enabled)
+
+            # Dropping the QUEUED observer must turn it back off, not leave it armed.
+            m.unregister(queued)
+            self.assertEqual(calls, [True, False])
+            self.assertFalse(m._latency_enabled)
+
+            m.unregister(timing)
+
 
 def _graph_node_created_key():
     """The ``(domain, cbid)`` the registry tests exercise: RESOURCE / GRAPHNODE_CREATED.
@@ -3748,6 +3748,18 @@ class TestCuspyTraceExport(TestCase):
             prof.export_chrome_trace("trace.pftrace.zst")
         prof.profiler.export_chrome_trace.assert_not_called()
 
+    def test_cuspy_async_export_requires_backend(self):
+        # cuspy_async_export is a cuspy-only option: setting it without
+        # the backend is a misconfiguration, not a silent no-op. (Pure config
+        # validation -- raises at construction, no CUDA/cupti needed.)
+        with self.assertRaisesRegex(ValueError, "cuspy_async_export"):
+            profile(
+                activities=[ProfilerActivity.CPU],
+                experimental_config=_ExperimentalConfig(
+                    custom_profiler_config='{"cuspy_async_export":false}'
+                ),
+            )
+
 
 @unittest.skipIf(IS_WINDOWS, "Test is flaky on Windows")
 @unittest.skipIf(not TEST_CUDA, "CUDA is required")
@@ -3759,10 +3771,6 @@ class TestCuspyProfilerCUDA(TestCase):
 
     def setUp(self):
         # Cuspy is a process-wide singleton; drop it so each test builds a fresh one.
-        # The class also hosts CUPTI-free config-validation tests, so Cuspy module
-        # (which needs cupti-python) may be unimportable; there is nothing to reset then.
-        if not TEST_CUPTI_PYTHON:
-            return
         from torch.profiler._cuspy import core as cuspy_core
 
         cuspy_core._reset_for_test()
@@ -4267,18 +4275,6 @@ cuspy_core.enable_hes_early()
             prof.wait_for_exports()
             self.assertTrue(
                 os.path.exists(trace_path + ".gz") or os.path.exists(trace_path)
-            )
-
-    def test_cuspy_async_export_requires_backend(self):
-        # cuspy_async_export is a cuspy-only option: setting it without
-        # the backend is a misconfiguration, not a silent no-op. (Pure config
-        # validation -- raises at construction, no CUDA/cupti needed.)
-        with self.assertRaisesRegex(ValueError, "cuspy_async_export"):
-            profile(
-                activities=[ProfilerActivity.CPU],
-                experimental_config=_ExperimentalConfig(
-                    custom_profiler_config='{"cuspy_async_export":false}'
-                ),
             )
 
     @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
@@ -5790,7 +5786,7 @@ class TestCuspyClockCUDA(TestCase):
     the native clock through an injected callable), so no CUDA / live CUPTI session is needed;
     a lambda returning CLOCK_REALTIME stands in for cuptiGetTimestamp."""
 
-    hw_classification = HardwareClassification.CUDA
+    hw_classification = HardwareClassification.GENERIC
 
     @staticmethod
     def _realtime():
