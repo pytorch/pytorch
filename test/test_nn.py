@@ -11149,14 +11149,6 @@ class TestNNDeviceType(NNTestCase):
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("mode", [0, 1, 2])
     @parametrize_test("padding_mode", [0, 1, 2])
-    # https://github.com/intel/torch-xpu-ops/issues/6939
-    @parametrize_test("mode,padding_mode", [
-        subtest((0, 0), decorators=[expectedFailure("xpu", torch.bfloat16)]), (0, 1), (0, 2),
-        (1, 0), (1, 1), (1, 2),
-        subtest((2, 0), decorators=[expectedFailure("xpu", torch.half), expectedFailure("xpu", torch.bfloat16)]),
-        subtest((2, 1), decorators=[expectedFailure("xpu", torch.bfloat16)]),
-        subtest((2, 2), decorators=[expectedFailure("xpu", torch.bfloat16)]),
-    ])
     @parametrize_test("input_requires_grad", [False, True])
     def test_grid_sample_2d_backward_channel_oob(
             self, device, dtype, mode, padding_mode, input_requires_grad):
