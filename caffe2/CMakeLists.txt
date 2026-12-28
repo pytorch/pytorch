@@ -240,12 +240,8 @@ configure_file("${TORCH_SRC_DIR}/headeronly/version.h.in"
   "${TORCH_SRC_DIR}/headeronly/version.h"
   @ONLY)
 
-set(GENERATED_CXX_TORCH
-  "${TORCH_SRC_DIR}/csrc/autograd/generated/Functions.cpp"
-  "${TORCH_SRC_DIR}/csrc/autograd/generated/ViewFuncs.cpp"
-  )
-
-append_filelist("libtorch_generated_sources('{}', only_type_vars=True)" GENERATED_CXX_TORCH)
+set(GENERATED_CXX_TORCH)
+append_filelist("libtorch_generated_source_names" GENERATED_CXX_TORCH)
 list(APPEND GENERATED_CXX_TORCH
   "${TORCH_SRC_DIR}/csrc/inductor/aoti_torch/generated/c_shim_cpu.cpp"
   "${TORCH_SRC_DIR}/csrc/inductor/aoti_torch/generated/c_shim_aten.cpp"
@@ -834,7 +830,6 @@ if(USE_PRECOMPILED_HEADERS AND NOT MSVC AND NOT BUILD_LIBTORCHLESS AND CPU_CAPAB
         PROPERTIES COMPILE_FLAGS "${cap_flags} -DCPU_CAPABILITY=${cap} -DCPU_CAPABILITY_${cap}")
     # Mirror torch_cpu (still being defined), so the settings cannot drift.
     # OBJECT libraries are not linked: link libraries only give usage requirements.
-    torch_compile_options(${kernel_lib})
     set_target_properties(${kernel_lib} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_link_libraries(${kernel_lib} PRIVATE $<TARGET_PROPERTY:torch_cpu,LINK_LIBRARIES>)
     target_compile_definitions(${kernel_lib} PRIVATE $<TARGET_PROPERTY:torch_cpu,COMPILE_DEFINITIONS>
