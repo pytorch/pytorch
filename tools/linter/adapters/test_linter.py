@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import concurrent.futures
 import fnmatch
 import json
 import logging
@@ -83,6 +84,7 @@ if TYPE_CHECKING:
 
 
 LINTER_CODE = "TEST_LINTER"
+CHUNK_SIZE = 16
 HW_CLASSIFICATION_ATTR = "hw_classification"
 INSTANTIATE_FN_NAME = "instantiate_device_type_tests"
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -955,6 +957,23 @@ def regenerate_allowlist() -> None:
     print(f"wrote {len(new.refactor_required)} entries to {ALLOWLIST_REL_PATH}")
 
 
+def _default_num_workers() -> int | None:
+    # On shared CI runners os.cpu_count() reports the host CPUs, not the pod's
+    # cgroup limit, so respect MAX_JOBS to cap parallelism.
+    max_jobs = os.environ.get("MAX_JOBS")
+    if max_jobs and max_jobs.isdigit() and int(max_jobs) > 0:
+        return int(max_jobs)
+    return os.cpu_count()
+
+
+def _check_file_or_log(filename: str) -> list[LintMessage]:
+    try:
+        return check_file(filename)
+    except Exception:
+        logging.critical('Failed at "%s".', filename)
+        raise
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Ensure test classes declare hw_classification.",
@@ -995,12 +1014,15 @@ def main() -> None:
     )
     filenames = [x for x in candidates if _is_test_file(x)]
 
-    for filename in filenames:
-        try:
-            messages = check_file(filename)
-        except Exception:
-            logging.critical('Failed at "%s".', filename)
-            raise
+    # Starting processes only pays off when checking many files.
+    if len(filenames) > CHUNK_SIZE:
+        with concurrent.futures.ProcessPoolExecutor(_default_num_workers()) as executor:
+            results = list(
+                executor.map(_check_file_or_log, filenames, chunksize=CHUNK_SIZE)
+            )
+    else:
+        results = map(_check_file_or_log, filenames)
+    for messages in results:
         for lint_message in messages:
             print(json.dumps(lint_message._asdict()), flush=True)
 
