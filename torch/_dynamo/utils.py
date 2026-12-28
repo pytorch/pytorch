@@ -467,10 +467,9 @@ class CompileEventLogger:
             pt2_compile_substack = chromium_log.get_pt2_compile_substack()
             if event_name not in pt2_compile_substack:
                 raise RuntimeError(
-                    "Error: specified log level PT2_COMPILE, but the event %s"
+                    f"Error: specified log level PT2_COMPILE, but the event {event_name}"
                     " is not logged to pt2_compile_events. Make sure the event is active and you passed "
-                    "log_pt2_compile_event=True to dynamo_timed",
-                    event_name,
+                    "log_pt2_compile_event=True to dynamo_timed"
                 )
             chromium_log.add_event_data(event_name, **metadata)
         else:
