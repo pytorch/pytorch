@@ -10,6 +10,7 @@ import unittest
 import torch
 import torch._dynamo.test_case
 from torch._dynamo import bytecode_analysis, bytecode_transformation
+from torch._dynamo.convert_frame import first_real_inst_idx
 from torch._dynamo.testing import skipIfNotPy311, skipIfNotPy312
 
 
@@ -29,6 +30,24 @@ def coalesced_co_lines(code):
 
 
 class BytecodeTests(torch._dynamo.test_case.TestCase):
+    def test_first_real_inst_idx(self):
+        def plain(x):
+            return x + 1
+
+        def make_closure(x):
+            def closure(y):
+                return x + y
+
+            return closure
+
+        def generator(x):
+            yield x
+
+        for fn in (plain, make_closure, make_closure(1), generator):
+            code = fn.__code__
+            resume = next(i for i in dis.get_instructions(code) if i.opname == "RESUME")
+            self.assertEqual(first_real_inst_idx(code), resume.offset // 2)
+
     def test_instruction_compares_by_identity(self):
         a, b = (
             bytecode_transformation.create_instruction("LOAD_CONST", argval=1)

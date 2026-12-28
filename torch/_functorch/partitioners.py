@@ -66,15 +66,12 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils.checkpoint import CheckpointPolicy
 
 from . import config
-from ._activation_checkpointing.graph_info_provider import GraphInfoProvider
 from ._activation_checkpointing.knapsack import (
     dp_knapsack,
     dp_knapsack_sliding_hirschberg,
     greedy_knapsack,
     ilp_knapsack,
 )
-from ._activation_checkpointing.knapsack_evaluator import KnapsackEvaluator
-from ._activation_checkpointing.min_cut import minimum_cut
 from ._aot_autograd.descriptors import (
     AOTInput,
     AOTOutput,
@@ -556,29 +553,22 @@ def _extract_graph_with_inputs_outputs(
         env[node] = new_node
 
     for node in joint_graph.nodes:
-        if not ignore_must_be_in_fw_bw:
-            if (
-                _must_be_in_backward(node)
-                and subgraph != "backward"
-                and node not in inputs
-            ):
-                env[node] = InvalidNode  # type: ignore[assignment]
-                continue
-
-            if (
-                _must_be_in_forward(node)
-                and subgraph != "forward"
-                and node not in inputs
-            ):
-                env[node] = InvalidNode  # type: ignore[assignment]
-                continue
-
         if node in env:
             # Node must be one of our inputs. (Any member of env which wasn't an
             # input to start must have been created by this loop and won't be in
             # joint_graph.nodes).
             continue
-        elif node.op == "placeholder":
+
+        if not ignore_must_be_in_fw_bw:
+            if _must_be_in_backward(node) and subgraph != "backward":
+                env[node] = InvalidNode  # type: ignore[assignment]
+                continue
+
+            if _must_be_in_forward(node) and subgraph != "forward":
+                env[node] = InvalidNode  # type: ignore[assignment]
+                continue
+
+        if node.op == "placeholder":
             env[node] = InvalidNode  # type: ignore[assignment]
         elif node.op == "call_function":
             if (
@@ -2764,6 +2754,8 @@ def solve_min_cut(
 
     try:
         import networkx as nx
+
+        from ._activation_checkpointing.min_cut import minimum_cut
     except ImportError as e:
         raise RuntimeError(
             "Need networkx installed to perform smart recomputation heuristics"
@@ -3625,6 +3617,9 @@ def _optimize_runtime_with_given_memory(
             "It does not guarantee performance improvements. "
             "Additionally, it is not guaranteed to be stable."
         )
+        from ._activation_checkpointing.graph_info_provider import GraphInfoProvider
+        from ._activation_checkpointing.knapsack_evaluator import KnapsackEvaluator
+
         graph_info_provider = GraphInfoProvider.inialize_from_graph(
             joint_graph=joint_graph,
             all_recomputable_banned_nodes=all_recomputable_banned_nodes,
