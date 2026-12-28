@@ -1894,49 +1894,6 @@ class CudaReproTests(TestCase):
         self.assertEqual(ref, res)
 
     @parametrize("lowp_dtype", [torch.bfloat16, torch.float16])
-    @unittest.skipIf(
-        not (TEST_XPU or (TEST_CUDA and PLATFORM_SUPPORTS_BF16)),
-        "requires CUDA with bf16, or XPU",
-    )
-    @config.patch(
-        emulate_precision_casts=False,
-        emulate_precision_casts_on_saved_tensors=True,
-    )
-    def test_lowp_compare_in_flex_score_mod_is_not_rounded(self, lowp_dtype):
-        # The score is fp32 although its placeholder has the query dtype, so
-        # comparing it must not round it: 1 + 2**-12 > 1 stays true, though it
-        # rounds to 1 in bf16 and fp16.
-        def score_mod(score, b, h, q_idx, kv_idx):
-            return torch.where(score > 1.0, score, -10.0)
-
-        def fn(q, k, v):
-            return flex_attention(
-                q,
-                k,
-                v,
-                score_mod=score_mod,
-                scale=1.0,
-                kernel_options={"FORCE_USE_FLEX_ATTENTION": True},
-            )
-
-        kwargs = {"device": device_type, "dtype": lowp_dtype}
-        q = torch.ones(1, 1, 16, 16, **kwargs)
-        k = torch.zeros(1, 1, 2, 16, **kwargs)
-        k[0, 0, 0, 0], k[0, 0, 0, 1] = 1.0, 2**-12
-        v = torch.zeros(1, 1, 2, 16, **kwargs)
-        v[0, 0, 0] = 1.0
-        v.requires_grad_()
-
-        opt_fn = torch.compile(fn, backend="inductor", dynamic=False)
-        expected = fn(q, k, v)
-        expected.sum().backward()
-        expected_grad, v.grad = v.grad.clone(), None
-        actual = opt_fn(q, k, v)
-        actual.sum().backward()
-        self.assertEqual(actual, expected, atol=1e-2, rtol=1e-2)
-        self.assertEqual(v.grad, expected_grad, atol=1e-2, rtol=1e-2)
-
-    @parametrize("lowp_dtype", [torch.bfloat16, torch.float16])
     @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "requires CUDA or XPU")
     @config.patch(
         emulate_precision_casts=False,

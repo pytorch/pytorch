@@ -1298,6 +1298,16 @@ def logit_backward(
         )
 
 
+def _dropout_sample(like: Tensor) -> Tensor:
+    # Eager compares the unrounded uniform with p. Draw it in the input's dtype,
+    # which fixes the random stream, then widen it so that a bf16/fp16
+    # comparison does not round it.
+    sample = torch.rand_like(like)
+    if like.dtype in (torch.bfloat16, torch.float16):
+        return sample.to(torch.float32)
+    return sample
+
+
 @register_decomposition(aten.dropout)
 @aten.dropout.default.py_impl(DispatchKey.CompositeImplicitAutograd)
 @aten.dropout.default.py_impl(DispatchKey.Autograd)
@@ -1308,7 +1318,7 @@ def dropout(input: Tensor, p: float, train: bool | None):
             # real-valued mask math so grad flows through the (complex-safe) mul.
             if p == 1:
                 return torch.zeros_like(input)
-            bool_mask = torch.rand_like(input.real) > p
+            bool_mask = _dropout_sample(input.real) > p
             return bool_mask * input * (1.0 / (1.0 - p))
         return aten.native_dropout(input, p, train)[0]
     else:
@@ -1325,7 +1335,7 @@ def native_dropout(input: Tensor, p: float, train: bool | None):
             raise RuntimeError(
                 "result type Float can't be cast to the desired output type Long"
             )
-        bool_mask = torch.rand_like(input) > p
+        bool_mask = _dropout_sample(input) > p
         res = bool_mask * input * float(1.0 / (1.0 - p))
         return (res, bool_mask)
     else:
@@ -2507,7 +2517,7 @@ def _fused_dropout_decomposition(input, p, generator=None):
         input, type_promotion_kind=utils.ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
     )
     input_acc = input.to(computation_dtype)
-    mask = (torch.rand_like(input_acc) < p).to(dtype=torch.uint8)
+    mask = (_dropout_sample(input_acc) < p).to(dtype=torch.uint8)
     scale = torch.scalar_tensor(1.0, dtype=computation_dtype, device=input.device) / p
     res = mask.to(computation_dtype) * input_acc * scale
     return (res.to(result_dtype), mask)

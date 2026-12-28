@@ -1,5 +1,7 @@
 # Owner(s): ["module: inductor"]
 
+import re
+
 import torch
 from torch._inductor import config
 from torch._inductor.test_case import run_tests, TestCase
@@ -8,10 +10,14 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
 )
-from torch.testing._internal.common_utils import parametrize
+from torch.testing._internal.common_utils import HardwareClassification, parametrize
 
 
 LOWP_COMPARE_OPS = [torch.eq, torch.ne, torch.lt, torch.le, torch.gt, torch.ge]
+
+
+# A cast to bf16/fp16 in Triton and in C++ generated code.
+LOWP_ROUND = r"\.to\(tl\.(bfloat16|float16)\)|convert<at::(BFloat16|Half),1,float"
 
 
 def _compare_inputs(device, dtype):
@@ -22,6 +28,8 @@ def _compare_inputs(device, dtype):
 
 
 class TestLowpCompare(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @dtypes(torch.bfloat16, torch.float16)
     @parametrize("op", LOWP_COMPARE_OPS, name_fn=lambda op: op.__name__)
     @config.patch(
@@ -37,17 +45,22 @@ class TestLowpCompare(TestCase):
         self.assertEqual(opt_fn(x, t), fn(x, t))
 
     @dtypes(torch.bfloat16, torch.float16)
-    @config.patch(
-        emulate_precision_casts=False,
-        emulate_precision_casts_on_saved_tensors=False,
-    )
-    def test_compare_operands_are_not_rounded_when_disabled(self, device, dtype):
+    @parametrize("enabled", [True, False])
+    def test_compare_operand_rounding_follows_flag(self, device, dtype, enabled):
         def fn(x, t):
             return torch.sin(x) >= t
 
         x, t = _compare_inputs(device, dtype)
-        opt_fn = torch.compile(fn, backend="inductor", dynamic=False)
-        self.assertTrue((opt_fn(x, t) != fn(x, t)).any())
+        with config.patch(
+            emulate_precision_casts=False,
+            emulate_precision_casts_on_saved_tensors=enabled,
+        ):
+            opt_fn = torch.compile(fn, backend="inductor", dynamic=False)
+            _, codes = run_and_get_code(opt_fn, x, t)
+
+        # sin is computed in fp32, so rounding it is a cast back to dtype.
+        rounded = re.search(LOWP_ROUND, "".join(codes))
+        self.assertEqual(rounded is not None, enabled)
 
     @dtypes(torch.bfloat16, torch.float16)
     @parametrize("reduction", ["amax", "amin"])
@@ -87,11 +100,11 @@ class TestLowpCompare(TestCase):
         # The fused sin + alpha keeps sin in fp32, so ties can resolve
         # differently from eager there; only the direct forms match it exactly.
         if shape_op != "alpha":
-            torch.testing.assert_close(x.grad, expected, atol=1e-3, rtol=1e-3)
+            self.assertEqual(x.grad, expected)
 
 
 instantiate_device_type_tests(
-    TestLowpCompare, globals(), only_for=("cpu", "cuda", "xpu"), allow_xpu=True
+    TestLowpCompare, globals(), except_for=("mps",), allow_xpu=True
 )
 
 

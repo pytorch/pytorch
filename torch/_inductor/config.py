@@ -4083,7 +4083,8 @@ emulate_precision_casts: bool = (
 )
 
 
-# Targeted variant of emulate_precision_casts for saved low-precision outputs.
+# Targeted variant of emulate_precision_casts for saved low-precision outputs
+# and comparison operands.
 # When a low-precision pointwise result is saved for backward and also used by
 # later forward math, this inserts a downcast-upcast at the saved value so
 # forward and backward consume the same precision.  It also gates the

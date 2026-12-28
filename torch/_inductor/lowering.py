@@ -1025,11 +1025,11 @@ def make_pointwise(
         emulate_output_cast = (
             emulate_precision_casts or truncate_saved_output or force_output_cast
         ) and dtype in low_pr_fp
-        # A fused bf16/fp16 operand is still fp32 here.  Python scalars are not
-        # handled here: promote_constants already rounds them.  Pointwise
-        # subgraphs are left unrounded.  This is a workaround for flex attention,
-        # which declares its fp32 score with the query dtype; foreach_map and
-        # scan bodies are left unrounded along with it.
+        # A fused bf16/fp16 operand is still fp32 here.  Python numbers were
+        # already rounded by promote_constants, so rounding them again is a no-op.
+        # TODO: pointwise subgraphs are left unrounded.  This is a workaround for
+        # flex attention, which declares its fp32 score with the query dtype;
+        # foreach_map and scan bodies stay unrounded along with it.
         round_inputs = False
         if round_lowp_inputs and config.emulate_precision_casts_on_saved_tensors:
             from .subgraph_lowering import PointwiseSubgraphLowering
