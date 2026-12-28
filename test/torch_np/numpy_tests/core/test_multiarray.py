@@ -5865,6 +5865,45 @@ class TestChoose(TestCase):
         )
         assert_equal(A, expected)
 
+    def test_invalid_index(self):
+        choices = [np.array([10, 20, 30]), np.array([1, 2, 3])]
+        assert_raises_regex(
+            ValueError,
+            "invalid entry in choice array",
+            np.choose,
+            np.array([-1, 0, 1]),
+            choices,
+        )
+        assert_raises_regex(
+            ValueError,
+            "invalid entry in choice array",
+            np.choose,
+            np.array([2, 0, 1]),
+            choices,
+        )
+
+    def test_empty_choices(self):
+        assert_raises_regex(
+            ValueError, "0-length sequence", np.choose, np.array([0]), []
+        )
+
+    def test_index_dtype(self):
+        choices = [np.array([10, 20, 30]), np.array([1, 2, 3])]
+        assert_raises(TypeError, np.choose, np.array([0.0, 1.0, 0.0]), choices)
+        for a in (
+            np.array([False, True, False]),
+            np.array([0, 1, 0], dtype=np.int8),
+            np.array([0, 1, 0], dtype=np.uint8),
+        ):
+            assert_array_equal(np.choose(a, choices), [10, 2, 30])
+
+    def test_out(self):
+        choices = [np.array([10, 20, 30]), np.array([1, 2, 3])]
+        out = np.zeros(3, dtype=np.int64)
+        ret = np.choose(np.array([0, 1, 0]), choices, out=out)
+        assert_(ret is out)
+        assert_array_equal(out, [10, 2, 30])
+
 
 class TestRepeat(TestCase):
     def setUp(self):
