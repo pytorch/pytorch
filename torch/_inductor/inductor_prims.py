@@ -228,6 +228,41 @@ rand_eager_offsets = _prims._make_prim(
 )
 
 
+def _as_strided_rel(self: Tensor, size, stride, rel) -> Tensor:
+    return torch.as_strided(self, size, stride, self.storage_offset() + rel)
+
+
+as_strided_rel = _prims._make_prim(
+    schema="inductor_as_strided_rel(Tensor(a) self, SymInt[] size, SymInt[] stride, SymInt rel) -> Tensor(a)",
+    return_type=_prims.RETURN_TYPE.VIEW,
+    meta=_as_strided_rel,
+    impl_aten=_as_strided_rel,
+    doc=(
+        "as_strided with a storage offset relative to self's first element, so it does "
+        "not depend on where self sits in its allocation"
+    ),
+)
+
+
+def _as_flat_storage(self: Tensor, size, stride, storage_offset, length) -> Tensor:
+    return torch.as_strided(self, [length], [1], 0)
+
+
+as_flat_storage = _prims._make_prim(
+    schema=(
+        "inductor_as_flat_storage(Tensor(a) self, SymInt[] size, SymInt[] stride, "
+        "SymInt storage_offset, SymInt length) -> Tensor(a)"
+    ),
+    return_type=_prims.RETURN_TYPE.VIEW,
+    meta=_as_flat_storage,
+    impl_aten=_as_flat_storage,
+    doc=(
+        "self's whole allocation as a flat contiguous tensor. self must have the given "
+        "eager size, stride and storage_offset, which Inductor enforces where self is defined"
+    ),
+)
+
+
 force_stride_order = make_prim(
     "inductor_force_stride_order(Tensor input, SymInt[] stride) -> Tensor",
     eager_force_stride,

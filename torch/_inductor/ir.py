@@ -8598,8 +8598,14 @@ class ExternKernel(InputsKernel):
             )
             raise NotImplementedError
 
+        # index is in terms of the underlying storage; don't nest over an inner
+        # ReinterpretView (its make_loader would compare against the inner view's dtype)
+        data = x.data
+        inner = data.data if isinstance(data, TensorBox) else data
+        if isinstance(inner, ReinterpretView):
+            data = inner.data
         return ReinterpretView(
-            data=x.data,
+            data=data,
             layout=FixedLayout(
                 device=x.get_device_or_error(),
                 dtype=x.get_dtype(),

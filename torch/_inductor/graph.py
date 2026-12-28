@@ -65,7 +65,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.numbers import int_oo
 from torch.utils._typing_utils import not_none
 
-from . import config, ir
+from . import config, inductor_prims, ir
 from .codegen.common import (
     _uses_gpu_cpp_wrapper,
     BackendFeature,
@@ -84,7 +84,7 @@ from .exc import (
     MissingOperatorWithDecomp,
     MissingOperatorWithoutDecomp,
 )
-from .fx_utils import count_flops_fx, get_mutated_storages
+from .fx_utils import count_flops_fx, get_mutated_storages, get_node_storage
 from .ir import (
     assign_origin_node,
     Constant,
@@ -613,6 +613,7 @@ class GraphLowering(torch.fx.Interpreter):
         self.nodes_prefer_channels_last = (
             self.find_nodes_prefer_channels_last() if self.layout_opt else OrderedSet()
         )
+        self.storage_owners = self.find_storage_owners()
         self._warned_fallback = OrderedSet(["aten.convolution_backward"])
         self.user_visible_output_strides = get_user_visible_output_strides(gm.graph)
         mark_nodes_dislike_padding(gm.graph, self.user_visible_output_strides)
@@ -1049,6 +1050,42 @@ class GraphLowering(torch.fx.Interpreter):
             name=self.qualify_name(subgraph_name),
             partition_plan=GraphPartitionPlan.no_partition(),
         )
+
+    def find_storage_owners(self) -> OrderedSet[Node]:
+        """
+        Nodes whose storage is addressed in eager's coordinates (as_strided_rel,
+        as_flat_storage, or a fallback op mutating a view of it) must be laid out with
+        their eager strides. The requirement goes on the node that allocates the storage
+        (the first node with the same fake storage), never on a view, which a layout
+        requirement would copy.
+        """
+        first_with_storage: dict[int, Node] = {}
+        owners: OrderedSet[Node] = OrderedSet()
+
+        def add(x: Any, views_only: bool = False) -> None:
+            owner = first_with_storage.get(get_node_storage(x))  # type: ignore[arg-type]
+            if owner is not None and owner.op != "placeholder":
+                if not (views_only and owner is x):
+                    owners.add(owner)
+
+        for n in self.module.graph.nodes:  # type: ignore[union-attr]
+            storage = get_node_storage(n)
+            if storage is not None:
+                first_with_storage.setdefault(storage, n)
+            if n.target in (
+                inductor_prims.as_strided_rel,
+                inductor_prims.as_flat_storage,
+            ):
+                add(n.args[0])
+            elif isinstance(n.target, torch._ops.OpOverload):
+                for i, arg in enumerate(n.target._schema.arguments):
+                    if arg.alias_info is None or not arg.alias_info.is_write:
+                        continue
+                    v = n.args[i] if i < len(n.args) else n.kwargs.get(arg.name)
+                    for x in v if isinstance(v, (list, tuple)) else [v]:
+                        if isinstance(x, Node):
+                            add(x, views_only=True)
+        return owners
 
     def find_nodes_prefer_channels_last(self) -> OrderedSet[Node]:
         """
@@ -2221,8 +2258,9 @@ class GraphLowering(torch.fx.Interpreter):
             ]
             is_output = any(user.op == "output" for user in n.users)
             is_user_visible = n in self.user_visible_output_strides
-            is_input_for_as_strided = any(
-                user.target in as_strided_ops for user in n.users
+            is_input_for_as_strided = (
+                any(user.target in as_strided_ops for user in n.users)
+                or n in self.storage_owners
             )
 
             if n.meta.get("inductor_realize_to_strides", False) and isinstance(

@@ -1259,7 +1259,9 @@ def _convert_element_type(x: TensorBox, dtype: torch.dtype):
     return to_dtype(x, dtype, copy=True, use_compute_types=use_compute_types)
 
 
-def to_dtype_bitcast(x: TensorBox, dtype: torch.dtype, *, copy=False):
+def to_dtype_bitcast(
+    x: TensorBox, dtype: torch.dtype, *, copy=False, stride: Sequence[Any] | None = None
+):
     x_dtype = x.get_dtype()
     if x_dtype == dtype:
         return clone(x) if copy else x
@@ -1277,7 +1279,12 @@ def to_dtype_bitcast(x: TensorBox, dtype: torch.dtype, *, copy=False):
     dst_bits = _get_primitive_bitwidth(dtype)
     if src_bits != dst_bits:
         # fallback to aten eager implementation for differing bitwidths
-        x_cont = ir.ExternKernel.require_contiguous_strides(x)
+        if stride is not None:
+            # eager only needs x's own layout. Requiring contiguity would copy a strided
+            # view (e.g. a column slice), and the result would alias the copy, not x.
+            x_cont = ir.ExternKernel.require_exact_strides(x, stride)
+        else:
+            x_cont = ir.ExternKernel.require_contiguous_strides(x)
         return fallback_handler(aten.view.dtype)(x_cont, dtype)
     else:
         return TensorBox(DtypeView.create(x, dtype))
@@ -1289,7 +1296,11 @@ def _view_dtype(x: TensorBox, dtype: torch.dtype):
         return TensorBox.create(
             ir.ComplexView.create(torch.ops.aten.view.dtype, x, dtype)
         )
-    return to_dtype_bitcast(x, dtype)
+    node = V.graph.current_node
+    stride = None
+    if node is not None and node.target is aten.view.dtype:
+        stride = node.args[0].meta["val"].stride()
+    return to_dtype_bitcast(x, dtype, stride=stride)
 
 
 def to_device(x: TensorBox, device: torch.device, *, copy=False, non_blocking=False):
@@ -2040,6 +2051,41 @@ def as_strided(
         # this lowering, so the deferred half does not survive a cache hit -- backed
         # shapes fail loudly either way, an unbacked over-extent may not.
         V.graph.sizevars.check_leq(needed, allocated)
+    return TensorBox(ir.ReinterpretView(data=storage, layout=new_layout))
+
+
+@register_lowering(inductor_prims.as_strided_rel, type_promotion_kind=None)
+def as_strided_rel(x, size, stride, rel):
+    # rel is relative to x's first element, wherever x ended up in its buffer
+    storage = x.data
+    while isinstance(storage, (ir.BaseView, TensorBox)):
+        storage = storage.data
+    storage.realize()
+    storage, _ = ir.as_storage_and_layout(storage, freeze=True)
+    offset = x.make_indexer()([sympy.S.Zero] * len(x.get_size()))
+    layout = ir.FixedLayout(
+        x.get_device(),
+        x.get_dtype(),
+        [convert_symint_to_expr(s) for s in size],
+        [convert_symint_to_expr(s) for s in stride],
+        offset + convert_symint_to_expr(rel),
+    )
+    return TensorBox(ir.ReinterpretView(data=storage, layout=layout))
+
+
+@register_lowering(inductor_prims.as_flat_storage, type_promotion_kind=None)
+def as_flat_storage(x, size, stride, storage_offset, length):
+    # x was given its eager strides where it is defined (GraphLowering pins storage
+    # owners); its allocation starts storage_offset elements before its first element
+    x.realize()
+    storage, layout = ir.as_storage_and_layout(x, freeze=True)
+    new_layout = ir.FixedLayout(
+        layout.device,
+        layout.dtype,
+        [convert_symint_to_expr(length)],
+        [sympy.S.One],
+        layout.offset - convert_symint_to_expr(storage_offset),
+    )
     return TensorBox(ir.ReinterpretView(data=storage, layout=new_layout))
 
 
@@ -8272,6 +8318,24 @@ def mutate_to(changed, val, unsafe_alias=False, share_value=True):
         changed_data = changed.data
     else:
         changed_data = changed
+    # writing through a dtype view writes the base's bits. A dtype view of a realized
+    # buffer is a ReinterpretView whose dtype differs from its storage's.
+    base = None
+    if isinstance(changed_data, ir.DtypeView):
+        base = changed_data.data
+    elif isinstance(changed_data, ir.ReinterpretView):
+        dtype = changed_data.data.get_dtype()
+        if (
+            dtype != changed_data.dtype
+            and dtype.itemsize == changed_data.dtype.itemsize
+        ):
+            base = ir.DtypeView.create(changed_data, dtype)
+    if base is not None:
+        val = _view_dtype(
+            val if isinstance(val, TensorBox) else TensorBox(val), base.get_dtype()
+        )
+        mutate_to(TensorBox(base), val, unsafe_alias, share_value)
+        return changed
     if isinstance(val, TensorBox):
         val = val.data
 
@@ -9702,6 +9766,13 @@ def sym_stride(a, dim):
         return expr
     else:
         return int(val)
+
+
+@register_lowering(aten.sym_storage_offset)
+def sym_storage_offset(a):
+    # eager's offset into the allocation, which Inductor's layouts don't track
+    val = V.graph.current_node.meta["val"]
+    return val.node.expr if isinstance(val, torch.SymInt) else int(val)
 
 
 @register_lowering(aten.sym_numel)
