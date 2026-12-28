@@ -307,6 +307,8 @@ struct Attr : public dnnl::primitive_attr {
       } else {
         scales_.reset(new scale_map(rhs.get_all_scales()));
       }
+    } else {
+      scales_.reset();
     }
     if (rhs.has_zero_points()) {
       if (zero_points_) {
@@ -314,6 +316,8 @@ struct Attr : public dnnl::primitive_attr {
       } else {
         zero_points_.reset(new zero_point_map(rhs.get_all_zero_points()));
       }
+    } else {
+      zero_points_.reset();
     }
     return *this;
   }
