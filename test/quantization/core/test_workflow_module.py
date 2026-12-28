@@ -7,7 +7,6 @@ import copy
 import io
 import itertools
 import math
-import unittest
 
 import numpy as np
 import torch
@@ -43,7 +42,6 @@ from torch.testing._internal.common_device_type import onlyAccelerator, instanti
     deviceCountAtLeast
 
 hu.assert_deadline_disabled()
-from torch.testing._internal.common_cuda import TEST_CUDA, TEST_MULTIGPU
 
 from torch.testing._internal.common_quantization import (
     AnnotatedSingleLayerLinearModel,
@@ -1053,6 +1051,7 @@ class TestFusedModule(QuantizationTestCase):
 
 
 class TestDistributed(QuantizationTestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_observers_preserve_buffers(self):
         """
@@ -1105,16 +1104,19 @@ class TestDistributed(QuantizationTestCase):
             buffer_ids_after,
             msg="FakeQuant: Buffers must be modified in place")
 
-    @unittest.skipIf(not TEST_MULTIGPU, "multi-GPU not supported")
-    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
-    def test_qat_data_parallel(self):
+
+class TestDistributedCudaOnly(QuantizationTestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @deviceCountAtLeast(2)
+    def test_qat_data_parallel(self, devices):
         """
         Tests that doing QAT in nn.DataParallel does not crash.
         """
         if 'fbgemm' not in torch.backends.quantized.supported_engines:
             return
         with override_quantized_engine('fbgemm'):
-            device = torch.device('cuda')
+            device_ids = [torch.device(d) for d in devices[:2]]
 
             model = nn.Sequential(
                 torch.ao.quantization.QuantStub(),
@@ -1132,12 +1134,12 @@ class TestDistributed(QuantizationTestCase):
 
             model.qconfig = torch.ao.quantization.get_default_qat_qconfig('fbgemm')
             torch.ao.quantization.prepare_qat(model, inplace=True)
-            model = nn.DataParallel(model, device_ids=[0, 1])
-            model.to(device)
+            model = nn.DataParallel(model, device_ids=device_ids)
+            model.to(device_ids[0])
             model.train()
 
             for epoch in range(3):
-                inputs = torch.rand(2, 3, 28, 28).to(device)
+                inputs = torch.rand(2, 3, 28, 28).to(device_ids[0])
                 model(inputs)
                 if epoch >= 1:
                     model.apply(torch.ao.quantization.disable_observer)
@@ -1147,6 +1149,10 @@ class TestDistributed(QuantizationTestCase):
                 quant_model = torch.ao.quantization.convert(quant_model.eval().cpu(), inplace=False)
                 with torch.no_grad():
                     out = quant_model(torch.rand(1, 3, 28, 28))
+
+
+class TestDistributedSyncBatchNorm(QuantizationTestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_qat_convbn_fused_syncbn_replacement(self):
         """
@@ -1197,10 +1203,14 @@ class TestDistributed(QuantizationTestCase):
             hasattr(m[1], "qconfig"),
             "missing qconfig after SyncBatchNorm conversion")
 
-    @unittest.skipIf(not TEST_MULTIGPU, "multi-GPU not supported")
-    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
+
+class TestDistributedAccelerator(QuantizationTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @onlyAccelerator
+    @deviceCountAtLeast(2)
     @override_qengines
-    def test_device_affinity(self):
+    def test_device_affinity(self, devices):
         """
         Tests that converting a model to QAT respects device affinity
         """
@@ -1220,7 +1230,7 @@ class TestDistributed(QuantizationTestCase):
 
         model = Model()
         model.qconfig = torch.ao.quantization.get_default_qat_qconfig(torch.backends.quantized.engine)
-        device = torch.device('cuda:0')
+        device = torch.device(devices[0])
         model.to(device)
         torch.ao.quantization.prepare_qat(model, inplace=True)
         model_devices = {p.device for p in model.parameters()} | \
@@ -1229,17 +1239,14 @@ class TestDistributed(QuantizationTestCase):
         model_device = next(iter(model_devices))
         self.assertEqual(model_device, device)
 
-        # ensure that running an input on CUDA works without any needed changes
+        # ensure that running an input on the accelerator works without any needed changes
         input = torch.randn(4, 1, 4, 4, device=device)
         model(input)
 
-class TestFusedObsFakeQuantModule(TestCase):
-    @given(
-        device=st.sampled_from(
-            ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
-        )
-    )
-    @settings(deadline=None)
+
+class TestFusedObsFakeQuantModuleAccelerator(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def test_fused_obs_fq_module(self, device):
         # Set up the parameters
         x = torch.randn(5, 5, device=device)
@@ -1283,12 +1290,6 @@ class TestFusedObsFakeQuantModule(TestCase):
             running_max_op, mod.activation_post_process.max_val
         )
 
-    @given(
-        device=st.sampled_from(
-            ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
-        )
-    )
-    @settings(deadline=None)
     def test_fused_obs_fq_moving_avg_module(self, device):
         # Set up the parameters
         running_min_op = torch.tensor(float("inf"), device=device)
@@ -1338,12 +1339,6 @@ class TestFusedObsFakeQuantModule(TestCase):
                 running_max_op, mod.activation_post_process.max_val
             )
 
-    @given(
-        device=st.sampled_from(
-            ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
-        )
-    )
-    @settings(deadline=None)
     def test_compare_fused_obs_fq_oss_module(self, device):
         mod = FusedMovingAvgObsFakeQuantize()
         torch.ao.quantization.enable_fake_quant(mod)
@@ -1369,65 +1364,67 @@ class TestFusedObsFakeQuantModule(TestCase):
                 mod.activation_post_process.max_val,
             )
 
-    def test_fused_mod_per_channel(self):
-        devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+    def test_fused_mod_per_channel(self, device):
         m = 5
         n = 10
-        for device in devices:
-            running_min_op = torch.empty(m, device=device).fill_(float("inf"))
-            running_max_op = torch.empty(m, device=device).fill_(float("-inf"))
-            avg_const = 0.001
-            scale = torch.empty(m, device=device).fill_(0.1)
-            zero_point = torch.empty(m, dtype=torch.int, device=device).fill_(0)
-            obs = FusedMovingAvgObsFakeQuantize.with_args(
-                averaging_constant=avg_const,
-                observer=MovingAveragePerChannelMinMaxObserver,
+        running_min_op = torch.empty(m, device=device).fill_(float("inf"))
+        running_max_op = torch.empty(m, device=device).fill_(float("-inf"))
+        avg_const = 0.001
+        scale = torch.empty(m, device=device).fill_(0.1)
+        zero_point = torch.empty(m, dtype=torch.int, device=device).fill_(0)
+        obs = FusedMovingAvgObsFakeQuantize.with_args(
+            averaging_constant=avg_const,
+            observer=MovingAveragePerChannelMinMaxObserver,
+        )
+        mod = obs()
+        mod.to(device)
+
+        for i in range(10):
+            x = torch.randn(m, n, device=device)
+            if i > 2:
+                mod.observer_enabled[0] = 1
+            if i > 4:
+                mod.fake_quant_enabled[0] = 1
+            # Run the forward on the Module
+            out = mod(x)
+
+            # Run the operator directly
+            pt_op = torch.fused_moving_avg_obs_fake_quant
+
+            out_ref = pt_op(
+                x,
+                mod.observer_enabled,
+                mod.fake_quant_enabled,
+                running_min_op,
+                running_max_op,
+                scale,
+                zero_point,
+                avg_const,
+                0,
+                255,
+                0,
+                True,
+                False,
             )
-            mod = obs()
-            mod.to(device)
-
-            for i in range(10):
-                x = torch.randn(m, n, device=device)
-                if i > 2:
-                    mod.observer_enabled[0] = 1
-                if i > 4:
-                    mod.fake_quant_enabled[0] = 1
-                # Run the forward on the Module
-                out = mod(x)
-
-                # Run the operator directly
-                pt_op = torch.fused_moving_avg_obs_fake_quant
-
-                out_ref = pt_op(
-                    x,
-                    mod.observer_enabled,
-                    mod.fake_quant_enabled,
-                    running_min_op,
-                    running_max_op,
-                    scale,
-                    zero_point,
-                    avg_const,
-                    0,
-                    255,
-                    0,
-                    True,
-                    False,
+            # Compare params with reference
+            torch.testing.assert_close(out, out_ref)
+            if mod.observer_enabled[0]:
+                torch.testing.assert_close(
+                    running_min_op, mod.activation_post_process.min_val
                 )
-                # Compare params with reference
-                torch.testing.assert_close(out, out_ref)
-                if mod.observer_enabled[0]:
-                    torch.testing.assert_close(
-                        running_min_op, mod.activation_post_process.min_val
-                    )
-                    torch.testing.assert_close(
-                        running_max_op, mod.activation_post_process.max_val
-                    )
-                if mod.fake_quant_enabled:
-                    torch.testing.assert_close(scale, mod.scale)
-                    torch.testing.assert_close(zero_point, mod.zero_point)
+                torch.testing.assert_close(
+                    running_max_op, mod.activation_post_process.max_val
+                )
+            if mod.fake_quant_enabled:
+                torch.testing.assert_close(scale, mod.scale)
+                torch.testing.assert_close(zero_point, mod.zero_point)
 
-            torch.testing.assert_close(mod.state_dict()['activation_post_process.min_val'], running_min_op)
-            torch.testing.assert_close(mod.state_dict()['activation_post_process.max_val'], running_max_op)
+        torch.testing.assert_close(mod.state_dict()['activation_post_process.min_val'], running_min_op)
+        torch.testing.assert_close(mod.state_dict()['activation_post_process.max_val'], running_max_op)
+
+
+class TestFusedObsFakeQuantModule(TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_fused_mod_reduce_range(self):
         obs = FusedMovingAvgObsFakeQuantize(quant_min=0, quant_max=255, dtype=torch.quint8, reduce_range=True)
@@ -1563,6 +1560,9 @@ class TestFusedObsFakeQuantModule(TestCase):
 
 instantiate_device_type_tests(TestObserverAccelerator, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestFakeQuantizeAccelerator, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestDistributedAccelerator, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestDistributedCudaOnly, globals(), only_for="cuda")
+instantiate_device_type_tests(TestFusedObsFakeQuantModuleAccelerator, globals(), allow_xpu=True)
 
 if __name__ == '__main__':
     raise RuntimeError("This test file is not meant to be run directly, use:\n\n"
