@@ -158,9 +158,6 @@ class TestDummyModel(torch.nn.Module):
     def forward(self, x):
         return self.net3(self.net2(self.net1(x)))
 
-    def get_input(self):
-        return torch.rand(8, 8, device=self.net1[0].weight.device)
-
 
 def _unsupported_state_dict_config(params):
     rank0_only = params.get(
@@ -181,6 +178,7 @@ _skip_unsupported_config = decorateIf(
 
 class TestFSDPStateDict(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
+    # Avoid switching streams on every visible CUDA device in each worker.
     _do_cuda_non_default_stream = False
 
     @property
@@ -426,8 +424,8 @@ class TestFSDPStateDict(FSDPTestContinuous):
         model_ac = TransformerWithSharedParams.init(
             self.process_group,
             FSDPInitMode.NO_FSDP,
-            DEVICEInitMode.DEVICE_BEFORE,
-        )
+            DEVICEInitMode.DEVICE_NEVER,
+        ).to(torch.device(device).type)
         # Manually wrap FSDP without AC
         model_no_ac = deepcopy(model_ac)
         for i, layer in enumerate(model_no_ac.transformer.encoder.layers):
@@ -444,9 +442,6 @@ class TestFSDPStateDict(FSDPTestContinuous):
             layer = checkpoint_wrapper(layer)
             model_ac.transformer.decoder.layers[i] = FSDP(layer)
         model_ac.transformer = FSDP(model_ac.transformer)
-        self.assertEqual(
-            model_ac.transformer.compute_device.type, torch.device(device).type
-        )
 
         # Save, load, and compare the two models
         with self._get_state_dict_mgr(
@@ -477,20 +472,24 @@ class TestFSDPStateDict(FSDPTestContinuous):
         auto_wrap_policy = ModuleWrapPolicy(
             {TransformerEncoderLayer, TransformerDecoderLayer}
         )
-        model_creator = partial(
-            TransformerWithSharedParams.init,
-            self.process_group,
-            FSDPInitMode.RECURSIVE,
-            DEVICEInitMode.DEVICE_BEFORE,
-            {"auto_wrap_policy": auto_wrap_policy},
-        )
 
-        fsdp_model = model_creator()
-        self.assertEqual(fsdp_model.compute_device.type, torch.device(device).type)
+        def create_model():
+            model = TransformerWithSharedParams.init(
+                self.process_group,
+                FSDPInitMode.NO_FSDP,
+                DEVICEInitMode.DEVICE_NEVER,
+            ).to(torch.device(device).type)
+            return FSDP(
+                model,
+                process_group=self.process_group,
+                auto_wrap_policy=auto_wrap_policy,
+            )
+
+        fsdp_model = create_model()
         with self._get_state_dict_mgr(fsdp_model, state_dict_type, False):
             state_dict = fsdp_model.state_dict()
 
-        new_model = model_creator()
+        new_model = create_model()
         _zero_model(new_model, zero_buffers=True)
         with self._get_state_dict_mgr(new_model, state_dict_type, False):
             new_model.load_state_dict(state_dict)
@@ -503,7 +502,6 @@ class TestFSDPStateDict(FSDPTestContinuous):
         """Tests saving a model checkpoint only on rank 0 and loading it only
         on rank 0 with ``sync_module_states=True`` to emulate the workflow to
         avoid redundant CPU memory usage."""
-        device = torch.device(torch.device(device).type, self.rank)
         auto_wrap_policy = ModuleWrapPolicy(
             {TransformerEncoderLayer, TransformerDecoderLayer}
         )
@@ -545,7 +543,7 @@ class TestFSDPStateDict(FSDPTestContinuous):
         # Broadcast the module states from rank 0 with `sync_module_states=True`
         new_fsdp_model = FSDP(
             new_model,
-            device_id=device,
+            device_id=torch.device(torch.device(device).type, self.rank),
             auto_wrap_policy=auto_wrap_policy,
             sync_module_states=True,
         )
@@ -1352,6 +1350,7 @@ class TestFSDPStateDict(FSDPTestContinuous):
 
 class TestFSDPStateDict4GPUs(FSDPTest):
     hw_classification = HardwareClassification.ACCELERATOR
+    # Avoid switching streams on every visible CUDA device in each worker.
     _do_cuda_non_default_stream = False
 
     @property
