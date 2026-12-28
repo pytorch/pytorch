@@ -264,6 +264,8 @@ class TestForeachDevice(TestCase):
                         device=device,
                         expect_fastpath=expect_fastpath,
                     )
+            except AssertionError:
+                raise
             except Exception as e:
                 with self.assertRaises(type(e)):
                     ref([ref_input, *sample.ref_args], **ref_kwargs)
