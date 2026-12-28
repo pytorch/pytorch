@@ -116,6 +116,7 @@ def get_filtered_export_db_tests():
 
 
 @unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo doesn't support")
+@instantiate_parametrized_tests
 class TestSerialize(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -587,34 +588,38 @@ def forward(self, x):
 
         json.loads(json_bytes, parse_constant=parse_constant)
 
-    def test_multi_return_some_unused(self) -> None:
-        """
-        Make sure the serialized output matches the op schema, even if some of
-        the arguments are never used in the graph.
-        """
-
+    @parametrize("use_mean", [False, True])
+    def test_multi_return_some_unused(self, use_mean: bool) -> None:
         class MyModule(torch.nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-
             def forward(self, x):
-                return torch.ops.aten.var_mean.correction(x, [1])[0]
+                var, mean = torch.ops.aten.var_mean.correction(x, [1])
+                return var + mean if use_mean else var
 
-        exported_module = export(
-            MyModule(), (torch.ones([512, 512], requires_grad=True),), strict=True
-        ).run_decompositions()
+        x = torch.ones([8, 8], requires_grad=True)
+        exported_module = export(MyModule(), (x,), strict=True).run_decompositions()
 
         serialized = ExportedProgramSerializer().serialize(exported_module)
-        node = serialized.exported_program.graph_module.graph.nodes[-1]
-        self.assertEqual(node.target, "torch.ops.aten.var_mean.correction")
+        (node,) = [
+            node
+            for node in serialized.exported_program.graph_module.graph.nodes
+            if node.target == "torch.ops.aten.var_mean.correction"
+        ]
         self.assertEqual(len(node.outputs), 2)
+        self.assertEqual(len({output.as_tensor.name for output in node.outputs}), 2)
 
-        # check the names are unique
-        seen = set()
-        for output in node.outputs:
-            name = output.as_tensor.name
-            self.assertNotIn(name, seen)
-            seen.add(name)
+        buffer = io.BytesIO()
+        save(exported_module, buffer)
+        buffer.seek(0)
+        loaded = load(buffer)
+        (producer,) = loaded.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.var_mean.correction
+        )
+        self.assertEqual(len(producer.meta["val"]), 2)
+        self.assertCountEqual(
+            [user.args[1] for user in producer.users if user.target is operator.getitem],
+            [0, 1] if use_mean else [0],
+        )
+        self.assertEqual(loaded.module()(x), exported_module.module()(x))
 
     def test_multi_return_list_tensor_unused(self) -> None:
         """
@@ -659,8 +664,12 @@ def forward(self, x):
             for t in node.outputs[1].as_tensors:
                 self.assertIn("_unused_", t.name)
 
-            # Roundtrip: deserialize and verify functional correctness
+            # Roundtrip: the unused list and all its getitems stay absent.
             deserialized_ep = deserialize(serialize(exported_module))
+            getitems = deserialized_ep.graph.find_nodes(
+                op="call_function", target=operator.getitem
+            )
+            self.assertEqual([node.args[1] for node in getitems], [0])
             inp = torch.randn(3)
             self.assertTrue(
                 torch.allclose(

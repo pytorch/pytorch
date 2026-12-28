@@ -2360,6 +2360,7 @@ class GraphModuleDeserializer(metaclass=Final):
         self.serialized_name_to_meta: LazyMap = LazyMap()  # str -> MetaType
         self.graph = torch.fx.Graph()
         self.module = torch.nn.Module()
+        self._output_getitems: list[torch.fx.Node] = []
 
     @contextmanager
     def save_graph_module(self) -> Iterator[None]:
@@ -2369,12 +2370,14 @@ class GraphModuleDeserializer(metaclass=Final):
             self.serialized_name_to_node,
             self.serialized_name_to_meta,
             self.unbacked_symbols,
+            self._output_getitems,
         )
         self.graph = torch.fx.Graph()
         self.module = torch.nn.Module()
         self.serialized_name_to_node = {}
         self.serialized_name_to_meta = LazyMap()
         self.unbacked_symbols: set[sympy.Symbol] = set()
+        self._output_getitems = []
         try:
             yield
         finally:
@@ -2384,7 +2387,20 @@ class GraphModuleDeserializer(metaclass=Final):
                 self.serialized_name_to_node,
                 self.serialized_name_to_meta,
                 self.unbacked_symbols,
+                self._output_getitems,
             ) = saved
+
+    def _prune_unused_output_getitems(
+        self, preserved: frozenset[torch.fx.Node] = frozenset()
+    ) -> None:
+        # Visit leaves before their parent getitems for nested results.
+        for node in reversed(self._output_getitems):
+            if (
+                not node.users
+                and node not in preserved
+                and not node.meta.get("unbacked_bindings")
+            ):
+                self.graph.erase_node(node)
 
     def deserialize_extension_operator(self, serialized_target: str):
         namespace, op_name = serialized_target.split(":")
@@ -3057,6 +3073,16 @@ class GraphModuleDeserializer(metaclass=Final):
                 module_call_graph = self.deserialize_module_call_graph(
                     serialized_graph_module.module_call_graph
                 )
+            # Preserved module signatures can refer to values with no FX users.
+            self._prune_unused_output_getitems(
+                frozenset(
+                    node
+                    for entry in module_call_graph
+                    if entry.signature is not None
+                    for arg in (*entry.signature.inputs, *entry.signature.outputs)
+                    if (node := self.serialized_name_to_node.get(arg.name)) is not None
+                )
+            )
             graph_module = ep._create_graph_module_for_export(self.module, self.graph)
             meta = {}
             if custom := serialized_graph_module.metadata.get("custom"):
@@ -3171,6 +3197,7 @@ class GraphModuleDeserializer(metaclass=Final):
                 )
             with self.save_graph_module():
                 self.deserialize_graph(value.graph)
+                self._prune_unused_output_getitems()
                 submodule = ep._create_graph_module_for_export(self.module, self.graph)
             self.module.register_module(value.name, submodule)
             return self.graph.create_node(
@@ -3364,6 +3391,7 @@ class GraphModuleDeserializer(metaclass=Final):
             (fx_node, idx),
             name=name,
         )
+        self._output_getitems.append(individual_output)
         self.sync_fx_node(name, individual_output)
         meta_val.append(self.serialized_name_to_meta[name])
         # The derived `getitem` nodes should have the same stacktrace as the
@@ -3407,6 +3435,7 @@ class GraphModuleDeserializer(metaclass=Final):
                     operator.getitem,
                     (fx_node, idx),
                 )
+                self._output_getitems.append(list_output)
                 meta_val.append([])
                 self.generate_getitems(
                     meta_val[-1], list_output, arg.value, deserialized_metadata
@@ -3420,6 +3449,7 @@ class GraphModuleDeserializer(metaclass=Final):
                     (fx_node, idx),
                     name="as_none",
                 )
+                self._output_getitems.append(individual_output)
                 meta_val.append(None)
                 individual_output.meta["val"] = None
                 individual_output.meta.update(deserialized_metadata)
