@@ -442,6 +442,8 @@ class TestAddmmRedistribution(DTensorOpTestBase):
 
     def test_addmm_partial_redistribute(self, device):
         device_type = torch.device(device).type
+        if device_type != "cpu":
+            self.skipTest("This test uses a CPU generator")
         mesh = DeviceMesh(device_type, torch.arange(self.world_size))
         # bias/mat1/mat2 are the GLOBAL (unsharded) tensors, distributed below;
         # the final assert checks full_tensor() against the global addmm. Every
