@@ -170,7 +170,12 @@ def get_artifacts_urls(results, suites, is_rocm=False):
     return urls
 
 
+TP_SUITE = "inductor_huggingface_tp"
+
+
 def normalize_suite_filename(suite_name):
+    if suite_name == TP_SUITE:
+        return "huggingface"
     strs = suite_name.split("_")
     subsuite = strs[-1]
     if "timm" in subsuite:
@@ -186,12 +191,14 @@ def download_single_artifact(suite, shard, url_candidates):
     (suite, phase) -> DataFrame, or None if download failed.
     """
     subsuite = normalize_suite_filename(suite)
+    is_tp = suite == TP_SUITE
+    phases = ("prefill", "decode") if is_tp else ("training", "inference")
     for url in url_candidates:
         try:
             resp = urlopen(url)
             artifact = ZipFile(BytesIO(resp.read()))
             result = {}
-            for phase in ("training", "inference"):
+            for phase in phases:
                 # Try both paths - CUDA uses test/test-reports/, ROCm uses test-reports/
                 possible_names = [
                     f"test/test-reports/{phase}_{subsuite}.csv",
@@ -201,15 +208,17 @@ def download_single_artifact(suite, shard, url_candidates):
                 for name in possible_names:
                     try:
                         df = pd.read_csv(artifact.open(name))
-                        for col in METRIC_COLUMNS:
-                            if col in df.columns:
-                                df[col] = df[col].fillna(0).astype(int)
+                        # Preserve missing TP metrics until the report is validated.
+                        if not is_tp:
+                            for col in METRIC_COLUMNS:
+                                if col in df.columns:
+                                    df[col] = df[col].fillna(0).astype(int)
                         result[(suite, phase)] = df
                         found = True
                         break
                     except KeyError:
                         continue
-                if not found and phase == "inference":
+                if not found and phase != "training":
                     # No warning for training, since it's expected to be missing for some tests
                     print(
                         f"Warning: Unable to find {phase}_{subsuite}.csv in artifacts file from {url}, continuing"
@@ -250,6 +259,30 @@ def download_artifacts_and_extract_csvs(urls):
 
 def write_filtered_csvs(root_path, dataframes):
     for (suite, phase), df in dataframes.items():
+        if suite == TP_SUITE:
+            # Failed jobs also upload reports. Only a completed comparison can
+            # replace a known baseline, never a launcher or worker failure.
+            if not {"name", "accuracy", "phase", "tp_size", "graph_breaks"}.issubset(
+                df.columns
+            ):
+                print(f"Warning: ignoring incomplete {suite} {phase} report")
+                continue
+            valid = (
+                (df["phase"] == phase)
+                & (df["tp_size"] == 2)
+                & df["accuracy"].isin(["pass", "fail_accuracy"])
+                & df.filter(items=METRIC_COLUMNS).notna().all(axis=1)
+                & df["name"].fillna("").str.strip().ne("")
+                & ~df["name"].duplicated(keep=False)
+            )
+            if not valid.all():
+                skipped = df.loc[~valid, "name"].tolist()
+                print(
+                    f"Warning: ignoring invalid {suite} {phase} results for {skipped}"
+                )
+                df = df.loc[valid].copy()
+            if df.empty:
+                continue
         out_fn = os.path.join(root_path, f"{suite}_{phase}.csv")
         # Read existing CSV and merge with new data to preserve entries
         # from shards that failed to download
@@ -316,6 +349,7 @@ if __name__ == "__main__":
             ["huggingface", "timm", "torchbench"],
         )
     }
+    suites.add(TP_SUITE)
 
     root_path = "benchmarks/dynamo/ci_expected_accuracy/"
     if not os.path.exists(root_path):
