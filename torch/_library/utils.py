@@ -105,10 +105,13 @@ def lookup_op(qualname: str) -> OpOverload:
     return getattr(packet, overload)
 
 
+BUILTIN_NAMESPACES = frozenset({"aten", "prim", "prims"})
+
+
 def is_builtin(op: OpOverload) -> bool:
     if not isinstance(op, OpOverload):
         raise AssertionError(f"op must be OpOverload, got {type(op)}")
-    return op.namespace in {"aten", "prim", "prims"}
+    return op.namespace in BUILTIN_NAMESPACES
 
 
 def is_out(op: OpOverload) -> bool:
