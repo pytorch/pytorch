@@ -5987,6 +5987,21 @@ def forward(self, arg0_1: "i64[2][1]cpu", arg1_1: "Sym(u2)", arg2_1: "Sym(u3)", 
         x = torch.rand(10)
         f(x, 4, 4096, 3920)
 
+    def test_trunc_int_div_negative_dividend(self):
+        # https://github.com/pytorch/pytorch/issues/211242
+        def f(x, y):
+            d = x.shape[0] - y.shape[0]
+            return x.sum() + 1 if int(d / 2) == d // 2 else x.sum() - 1
+
+        compiled = torch.compile(f, backend="eager", dynamic=True)
+        self.assertEqual(
+            compiled(torch.zeros(6), torch.zeros(4)),
+            f(torch.zeros(6), torch.zeros(4)),
+        )
+        # d = -3: int(-3 / 2) == -1, while -3 // 2 == -2
+        pair = (torch.zeros(2), torch.zeros(5))
+        self.assertEqual(compiled(*pair), f(*pair))
+
     @skipIfTorchDynamo("not allowed to trace mark_unbacked")
     @torch._dynamo.config.patch("capture_scalar_outputs", True)
     def test_unbacked_reshape3(self):

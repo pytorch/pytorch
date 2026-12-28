@@ -7804,8 +7804,28 @@ class ShapeEnv:
                     if Mod(base, divisor) == 0:
                         trunc_replacements[atom] = CleanDiv(base, divisor)
                     else:
-                        # TruncToInt(IntTrueDiv(a,b)) == FloorDiv(a, b)
-                        trunc_replacements[atom] = FloorDiv(base, divisor)
+                        try:
+                            base_range = bound_sympy(base, range_env)
+                            divisor_range = bound_sympy(divisor, range_env)
+                            nonneg_quotient = (
+                                bool(base_range.lower >= 0)
+                                and bool(divisor_range.lower > 0)
+                            ) or (
+                                bool(base_range.upper <= 0)
+                                and bool(divisor_range.upper < 0)
+                            )
+                        except (
+                            AssertionError,
+                            AttributeError,
+                            KeyError,
+                            NotImplementedError,
+                            TypeError,
+                        ):
+                            nonneg_quotient = False
+                        if nonneg_quotient:
+                            # TruncToInt(IntTrueDiv(a, b)) == FloorDiv(a, b)
+                            # when quotient >= 0 (float64 > 2**53 aside).
+                            trunc_replacements[atom] = FloorDiv(base, divisor)
             if trunc_replacements:
                 expr = expr.xreplace(trunc_replacements)
 
