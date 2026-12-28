@@ -222,10 +222,13 @@ class StackSize:
         self.fixed_point.value = False
 
     def offset_of(self, other: "StackSize", n: int) -> None:
-        prior = (self.low, self.high)
-        self.low = min(self.low, other.low + n)
-        self.high = max(self.high, other.high + n)
-        if (self.low, self.high) != prior:
+        low = other.low + n
+        if low < self.low:
+            self.low = low
+            self.fixed_point.value = False
+        high = other.high + n
+        if high > self.high:
+            self.high = high
             self.fixed_point.value = False
 
     def exn_tab_jump(self, depth: int) -> None:

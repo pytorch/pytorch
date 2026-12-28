@@ -1,6 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
 # Owner(s): ["oncall: distributed"]
 
+import unittest
 
 import torch
 import torch.distributed as dist
@@ -21,8 +22,13 @@ LR = 0.001
 
 class DistOtherOpsTest(DTensorContinuousTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
-
     world_size = 2
+
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type != "cpu" and torch.accelerator.device_count() < cls.world_size:
+            raise unittest.SkipTest(f"Requires {cls.world_size} accelerators")
+        return cls.world_size
 
     @with_comms
     def test_slice(self, device):
