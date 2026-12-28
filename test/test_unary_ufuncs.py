@@ -3,6 +3,7 @@
 import math
 import random
 import unittest
+from fractions import Fraction
 from numbers import Number
 
 import numpy as np
@@ -64,7 +65,7 @@ from torch.testing._internal.common_utils import (
 )
 from torch.utils import _pytree as pytree
 
-from torch.testing._internal.common_utils import IS_WINDOWS, slowTestIf
+from torch.testing._internal.common_utils import IS_MACOS, IS_WINDOWS, slowTestIf
 
 if TEST_SCIPY:
     import scipy
@@ -1307,6 +1308,24 @@ class TestUnaryUfuncs(TestCase):
         )
 
     @dtypes(torch.complex64, torch.complex128)
+    @parametrize("x", [-3 / 32, -0.5, -(2.0**-61)])
+    def test_log1p_complex_unit_circle(self, device, dtype, x):
+        # Compute |1 + z|**2 - 1 exactly for the rounded input (#210513).
+        z = torch.tensor(complex(x, math.sqrt(-x * (2 + x))), device=device, dtype=dtype)
+        x, y = Fraction(x), Fraction(z.imag.item())
+        r = x * (2 + x) + y * y
+        expected = 0.5 * math.log1p(float(r))
+        eps = torch.finfo(dtype).eps
+        # The generic CPU implementation relies on the platform's complex log.
+        atol = eps if self.device_type == "cpu" and not IS_MACOS else 0
+        self.assertEqual(torch.log1p(z).real, expected, atol=atol, rtol=4 * eps)
+
+    @dtypes(torch.complex64, torch.complex128)
+    def test_log1p_complex_signed_zero(self, device, dtype):
+        z = torch.tensor([complex(-0.0, 0.0), complex(-0.0, -0.0)], device=device, dtype=dtype)
+        self.assertEqual(torch.view_as_real(torch.log1p(z)).signbit(), torch.view_as_real(z).signbit())
+
+    @dtypes(torch.complex64, torch.complex128)
     def test_log1p_complex(self, device, dtype):
         # The output values here were obtained using arbitrary precision math (mpmath)
         # and double checked with WolframAlpha.
@@ -1973,6 +1992,20 @@ class TestUnaryUfuncs(TestCase):
         x.copy_(torch.tensor(values, device=device, dtype=dtype))
         expected = torch.from_numpy(scipy.special.erfinv(x.cpu().numpy()))
         self.assertEqual(torch.special.erfinv(x), expected, atol=0, rtol=4 * torch.finfo(dtype).eps)
+
+    @skipIfNoSciPy
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    def test_erf_small_values(self, device, dtype):
+        max_k = -int(math.log2(torch.finfo(dtype).tiny))
+        values = [m * 2.0**-k for k in range(5, max_k + 1) for m in (1, 1.25, 1.5, 1.75)]
+        # Up to the 0.1 switch to the Abramowitz-Stegun branch.
+        below_switch = torch.nextafter(torch.tensor(0.1), torch.tensor(0.0)).item()
+        values += [0.0625, 0.078125, 0.09375, below_switch]
+        x = torch.tensor(values + [-v for v in values] + [-0.0], dtype=dtype)
+        expected = torch.from_numpy(scipy.special.erf(x.double().numpy())).to(dtype)
+        actual = torch.erf(x.to(device))
+        self.assertEqual(actual, expected, atol=0, rtol=2 * torch.finfo(dtype).eps)
+        self.assertEqual(actual.signbit().cpu(), x.signbit())
 
 
 def _polygamma_inf_parity(x, order):
