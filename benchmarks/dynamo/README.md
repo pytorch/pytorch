@@ -150,8 +150,10 @@ CSV `abs_latency` and `eager_latency` are milliseconds for all
 decode reports `output_tokens_per_second`, both counting all batch elements.
 Single-device CSV rows omit the inference mode, prompt length and decode
 length. Write each mode and input size to its own file. Default output and
-profiler trace names get a `_prefill` or `_decode` suffix. For both single-device
-and tensor-parallel runs, JSON `benchmark.extra_info` includes `phase` and the
+profiler trace names get a `_prefill` or `_decode` suffix. With `--inductor`,
+accuracy filenames also get an `accuracy_` prefix to keep the two report
+formats separate. For both single-device and tensor-parallel runs,
+JSON `benchmark.extra_info` includes `phase` and the
 effective `batch_size`, `prompt_length` and `decode_length` (zero for prefill),
 including when the corresponding command-line options are omitted.
 
@@ -175,8 +177,35 @@ single-GPU-to-TP memory savings.
 Both phases support `meta-llama/Llama-3.2-1B`, `Qwen/Qwen3-0.6B`, and
 `Qwen/Qwen3.5-0.8B`.
 
-Launch it with torchrun, one worker per GPU. `--only` is required and
-`WORLD_SIZE` must equal `N` on one node:
+```
+./benchmarks/dynamo/huggingface.py --performance --inference --bfloat16 \
+  --backend=inductor --nopython --disable-cudagraphs --hf-inference-mode=decode \
+  --tp-size=2 --prompt-length=1000 --decode-length=128 --batch-size=1 \
+  --only=Qwen/Qwen3-0.6B
+```
+
+Without torchrun, the script launches one `torchrun --standalone
+--nproc-per-node=N` worker group for each selected model (`--only`, or every
+supported model that passes `--filter`). Each group must exit successfully and
+report one row for its model with an accuracy status or a finite positive
+speedup and latency. If the group crashes, times out or leaves invalid output,
+the driver replaces that group's CSV and JSON results with a single failure
+row and its corresponding JSON metrics. Performance failures get zero speedup
+and latency. The driver continues through the remaining models, then exits
+unsuccessfully if any group failed. Reported
+accuracy statuses, including `fail_accuracy`, count as results. To judge them
+with `check_accuracy.py`, supply an expected CSV for the same phase and TP size.
+There is no checked-in TP baseline. The checker matches only model names, so a
+single-device CSV would silently compare different workloads.
+
+The driver stops torchrun on timeout or interruption (SIGINT, SIGTERM,
+SIGHUP or SIGQUIT). It preserves signals the parent explicitly ignored.
+SIGKILL prevents cleanup. For each model, budget `--timeout` plus up to
+`30 * (tp_size + 1) + 5` seconds for shutdown (95 seconds for two ranks).
+This gives torchrun time to stop the group and reap each surviving rank.
+
+The script can also run as a torchrun worker directly, which
+requires `--only` and `WORLD_SIZE == N` on one node:
 
 ```
 torchrun --nproc-per-node=2 benchmarks/dynamo/huggingface.py --performance \
@@ -207,7 +236,9 @@ CUDA reports peak allocated memory. CPU reports each process's resident
 memory at the end of warmup. Both use decimal GB.
 Each `*_peak_mem_per_rank` value is a semicolon-separated
 string in rank order, stored in `metric.extra_info.benchmark_values` in JSON.
-Default output names get a `_<phase>_tp<N>` suffix. Profiler traces and
+Default output names get a `_<phase>_tp<N>` suffix. With `--inductor`,
+accuracy results use an `accuracy_` prefix to separate them from performance
+results. Use distinct `.csv` paths when overriding `--output`. Profiler traces and
 memory snapshots get per-rank names.
 Accuracy runs agree on comparison outcomes across ranks. Exceptions during
 loading or execution, including the FP64 reference, terminate the worker
@@ -224,4 +255,5 @@ graphs are validated with it. It also rejects `--caching-precompile`,
 Multi-node runs, several TP groups, and other parallelism styles are
 unsupported. Inductor TP requires CUDA/NCCL. With a CPU-only PyTorch build,
 `-dcpu` supports TP diagnostics with `--backend=eager` or
-`--backend=aot_eager`.
+`--backend=aot_eager`. Select a model with `--only` or pass `--no-skip`
+for a CPU sweep. The default CPU skip list excludes all TP models.
