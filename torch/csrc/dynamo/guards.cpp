@@ -2785,6 +2785,242 @@ class EQUALS_MATCH : public LeafGuard {
   PyTypeObject* _value_type;
 };
 
+// Iteration exposes element types and order in dictionary keys.
+class DICT_KEY_MATCH : public LeafGuard {
+ public:
+  using Snapshot = std::tuple<py::object, py::type, py::object, py::object>;
+
+  DICT_KEY_MATCH(
+      RootGuardManager* root_guard_manager,
+      py::object key,
+      py::object verbose_code_parts,
+      py::object user_stack,
+      std::vector<Snapshot> snapshots)
+      : LeafGuard(
+            root_guard_manager,
+            std::move(verbose_code_parts),
+            std::move(user_stack)),
+        _key(std::move(key)),
+        _snapshots(std::move(snapshots)) {
+    for (const auto& [obj, cls, slot, field] : _snapshots) {
+      auto [it, inserted] = _parts.try_emplace(obj.ptr());
+      if (!inserted) {
+        continue;
+      }
+      auto& part = it->second;
+      TORCH_CHECK(
+          slot.is_none() || Py_IS_TYPE(slot.ptr(), &PyMemberDescr_Type),
+          "Expected a PyTree entry slot");
+      part.slot = slot.ptr();
+      part.value = field.ptr();
+      if (PyFrozenSet_CheckExact(obj.ptr())) {
+        // The loading process may use a different hash seed. Reuse its set
+        // entries' hashes without invoking user __hash__ methods again.
+        std::unordered_map<PyObject*, Py_hash_t> hashes;
+        Py_ssize_t pos = 0;
+        while (const auto* entry = next(obj.ptr(), pos)) {
+          hashes.emplace(entry->key, entry->hash);
+        }
+        TORCH_CHECK(
+            PyTuple_CheckExact(field.ptr()), "Expected a saved key order");
+        for (auto item : py::reinterpret_borrow<py::tuple>(field)) {
+          auto member = hashes.find(item.ptr());
+          // Pickle does not memoize ints and floats.
+          TORCH_CHECK(
+              member != hashes.end() || PyLong_CheckExact(item.ptr()) ||
+                  PyFloat_CheckExact(item.ptr()),
+              "Missing frozenset member in saved dictionary key");
+          const auto hash = member == hashes.end() ? PyObject_Hash(item.ptr())
+                                                   : member->second;
+          part.order.push_back({item.ptr(), hash});
+        }
+      }
+    }
+  }
+
+  bool check_nopybind(PyObject* value) override {
+    // Reusing an immutable container doesn't imply that its members still
+    // have the same class or that a PyTree entry still has its original field.
+    for (const auto& [obj, cls, slot, field] : _snapshots) {
+      if (reinterpret_cast<PyObject*>(Py_TYPE(obj.ptr())) != cls.ptr()) {
+        return false;
+      }
+      if (!slot.is_none()) {
+        THPObjectPtr current(
+            PyMemberDescr_Type.tp_descr_get(slot.ptr(), obj.ptr(), cls.ptr()));
+        if (!current) {
+          PyErr_Clear();
+          return false;
+        }
+        if (current.get() != field.ptr()) {
+          return false;
+        }
+      }
+    }
+    return matches(value, _key.ptr());
+  }
+
+ private:
+  bool matches(PyObject* value, PyObject* expected, bool compare_objects = true)
+      const {
+    if (value == expected) {
+      return true;
+    }
+    if (Py_TYPE(value) != Py_TYPE(expected)) {
+      return false;
+    }
+    if (PyLong_CheckExact(value) || PyUnicode_CheckExact(value)) {
+      // Both operands have the same exact builtin type.
+      auto result = py::reinterpret_steal<py::object>(
+          Py_TYPE(value)->tp_richcompare(value, expected, Py_EQ));
+      if (!result) {
+        PyErr_Clear();
+        return false;
+      }
+      return result.ptr() == Py_True;
+    }
+    if (PyTuple_Check(value) || PyFrozenSet_CheckExact(value)) {
+      if (compare_objects && PyTuple_Check(value) &&
+          Py_TYPE(value)->tp_richcompare != PyTuple_Type.tp_richcompare) {
+        // Respect subclass equality without calling its members' __eq__ twice.
+        if (!py_equals(value, expected, /*false_on_error=*/true)) {
+          return false;
+        }
+        compare_objects = false;
+      }
+      return match_container(value, expected, compare_objects);
+    }
+    if (PyFloat_CheckExact(value)) {
+      return same_number(PyFloat_AS_DOUBLE(value), PyFloat_AS_DOUBLE(expected));
+    }
+    if (PyComplex_CheckExact(value)) {
+      const auto a = PyComplex_AsCComplex(value);
+      const auto b = PyComplex_AsCComplex(expected);
+      return same_number(a.real, b.real) && same_number(a.imag, b.imag);
+    }
+    if (!_parts.empty()) {
+      // A frozenset compares its members in the opposite direction.
+      auto it = _parts.find(expected);
+      const bool reversed = it == _parts.end();
+      if (reversed) {
+        it = _parts.find(value);
+      }
+      if (it != _parts.end() && it->second.slot != Py_None) {
+        if (Py_EnterRecursiveCall(" in dictionary key comparison")) {
+          PyErr_Clear();
+          return false;
+        }
+        auto leave = c10::make_scope_exit([] { Py_LeaveRecursiveCall(); });
+        const auto& part = it->second;
+        THPObjectPtr current(PyMemberDescr_Type.tp_descr_get(
+            part.slot, reversed ? expected : value, nullptr));
+        if (!current) {
+          PyErr_Clear();
+          return false;
+        }
+        return reversed ? matches(part.value, current.get(), compare_objects)
+                        : matches(current.get(), part.value, compare_objects);
+      }
+      if (!compare_objects && it != _parts.end() &&
+          PyType_HasFeature(Py_TYPE(value), Py_TPFLAGS_HEAPTYPE)) {
+        // The enclosing tuple already compared user objects. Identity-only
+        // members must still match the original pointer.
+        return Py_TYPE(value)->tp_richcompare !=
+            PyBaseObject_Type.tp_richcompare;
+      }
+    }
+    return py_equals(value, expected, /*false_on_error=*/true);
+  }
+
+  // Separate NaNs have distinct identities. Signed zeros have distinct bits.
+  static bool same_number(double a, double b) {
+    return a == b && EQUALS_MATCH::bits_of(a) == EQUALS_MATCH::bits_of(b);
+  }
+
+  bool match_container(
+      PyObject* value,
+      PyObject* expected,
+      bool compare_objects) const {
+    if (Py_EnterRecursiveCall(" in dictionary key comparison")) {
+      PyErr_Clear();
+      return false;
+    }
+    auto leave = c10::make_scope_exit([] { Py_LeaveRecursiveCall(); });
+    if (PyTuple_Check(value)) {
+      const auto size = PyTuple_GET_SIZE(value);
+      if (size != PyTuple_GET_SIZE(expected)) {
+        return false;
+      }
+      for (auto i : c10::irange(size)) {
+        if (!matches(
+                PyTuple_GET_ITEM(value, i),
+                PyTuple_GET_ITEM(expected, i),
+                compare_objects)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    // Like frozenset equality, reject unequal hashes before calling any
+    // member's __eq__. Exact frozensets compute their hash from stored hashes.
+    if (PySet_GET_SIZE(value) != PySet_GET_SIZE(expected) ||
+        PyObject_Hash(value) != PyObject_Hash(expected)) {
+      return false;
+    }
+    Py_ssize_t i = 0, j = 0;
+    while (const auto* item = next_in_order(value, i)) {
+      const auto* other = next_in_order(expected, j);
+      // A frozenset compares against the stored key only on a hash match.
+      if (!other || item->hash != other->hash ||
+          !matches(other->key, item->key, compare_objects)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const setentry* next_in_order(PyObject* set, Py_ssize_t& pos) const {
+    if (!_parts.empty()) {
+      auto it = _parts.find(set);
+      if (it != _parts.end()) {
+        const auto& order = it->second.order;
+        return pos < static_cast<Py_ssize_t>(order.size()) ? &order[pos++]
+                                                           : nullptr;
+      }
+    }
+    return next(set, pos);
+  }
+
+  // Mirror CPython's set_next on immutable exact frozensets to avoid
+  // allocating iterators. In cpython/setobject.h unused slots have a null
+  // key and dummy slots have hash -1. Checked on 3.11 through 3.15 beta,
+  // including free-threaded builds from 3.13.
+  static const setentry* next(PyObject* set, Py_ssize_t& pos) {
+#if IS_PYTHON_3_16_PLUS
+    TORCH_CHECK(false, "Python 3.16+ frozenset key guards are not supported");
+#else
+    const auto* storage = reinterpret_cast<const PySetObject*>(set);
+    while (pos <= storage->mask) {
+      const auto& entry = storage->table[pos++];
+      if (entry.key && entry.hash != -1) {
+        return &entry;
+      }
+    }
+    return nullptr;
+#endif
+  }
+
+  py::object _key;
+  std::vector<Snapshot> _snapshots;
+  // References in the index are owned by _snapshots.
+  struct Part {
+    PyObject* slot{nullptr};
+    PyObject* value{nullptr};
+    std::vector<setentry> order;
+  };
+  std::unordered_map<PyObject*, Part> _parts;
+};
+
 class RANGE_ITERATOR_MATCH : public LeafGuard {
  public:
   RANGE_ITERATOR_MATCH(
@@ -9020,6 +9256,9 @@ PyObject* torch_c_dynamo_guards_init() {
       py_m, "EQUALS_MATCH")
       .def(py::init<RootGuardManager*, py::object, py::list, py::object>())
       .def("__call__", &EQUALS_MATCH::check);
+  py::class_<DICT_KEY_MATCH, LeafGuard, std::shared_ptr<DICT_KEY_MATCH>>(
+      py_m, "DICT_KEY_MATCH")
+      .def("__call__", &DICT_KEY_MATCH::check);
   py::class_<LENGTH_CHECK, LeafGuard, std::shared_ptr<LENGTH_CHECK>>(
       py_m, "LENGTH_CHECK")
       .def(py::init<RootGuardManager*, py::object, py::list, py::object>())
@@ -9460,6 +9699,21 @@ PyObject* torch_c_dynamo_guards_init() {
                 std::move(value),
                 std::move(verbose_code_parts),
                 std::move(user_stack)));
+          })
+      .def(
+          "add_dict_key_match_guard",
+          [](GuardManager& self,
+             py::object value,
+             py::object verbose_code_parts,
+             py::object user_stack,
+             std::vector<DICT_KEY_MATCH::Snapshot> snapshots) -> void {
+            SKIP_IF_GUARD_ALREADY_PRESENT("DICT_KEY_MATCH");
+            self.add_leaf_guard(std::make_shared<DICT_KEY_MATCH>(
+                self.get_root(),
+                std::move(value),
+                std::move(verbose_code_parts),
+                std::move(user_stack),
+                std::move(snapshots)));
           })
       .def(
           "add_length_check_guard",

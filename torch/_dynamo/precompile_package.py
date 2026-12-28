@@ -92,13 +92,11 @@ def default_guard_filter_fn(guard_entries: Sequence[GuardFilterEntry]) -> list[b
     nested nor local and whose reduction (its ``copyreg.dispatch_table``
     entry, else ``__reduce_ex__``) names that global, such as
     ``typing.List``. A ``<locals>`` class, a module missing from
-    ``sys.modules``, a ``functools.wraps`` wrapper, a NamedTuple class nested
-    in a class (the guard-state pickler rebuilds it as a fresh class) and a
-    singleton stored as a class attribute are still dropped, and so is a class
-    whose metaclass is nested or local. An object defined in
-    ``__main__`` is kept like any other and resolves against the loading
-    process's ``__main__``: a serving script that does not define it fails the
-    load with an ``AttributeError`` rather than serving without the guard.
+    ``sys.modules``, a ``functools.wraps`` wrapper, a singleton stored as a
+    class attribute and a class with a nested or local metaclass are still
+    dropped. Objects defined in ``__main__`` resolve against the loading
+    process's ``__main__``. Loading raises ``AttributeError`` if a serving
+    script does not define the referenced object.
     A CLOSURE_MATCH on a plain function is kept when
     ``is_portable_function_guard`` finds that an importable module owns the
     function's globals: the save rewrites it into a FUNCTION_CODE_MATCH, which
@@ -140,10 +138,10 @@ def default_guard_filter_fn(guard_entries: Sequence[GuardFilterEntry]) -> list[b
     guards. The serializer accepts those two by their own type; in particular,
     BUILTIN_MATCH normally derives ID_MATCH but still has a serializable guard.
 
-    Passing this filter does not mean the artifact serializes: the pre-check
-    also refuses a kept TYPE_MATCH on a local-scope type, which cannot be
-    pickled by name. The filter keeps such a guard on purpose, so serialization
-    fails loudly; dropping the TYPE_MATCH on an ``nn.Module`` of a local class
+    Serialization also refuses a TYPE_MATCH on a local type and a DICT_KEY_MATCH or
+    DICT_KEYS_MATCH on a key whose identity cannot survive loading.
+    The filter keeps these guards so serialization fails loudly.
+    Dropping the TYPE_MATCH on an ``nn.Module`` of a local class
     would ship an artifact that serves a module of any class whose guarded
     attributes match
     (``test_default_guard_filter_keeps_local_type_guards_for_a_loud_refusal``).
