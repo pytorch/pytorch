@@ -12933,7 +12933,13 @@ op_db: list[OpInfo] = [
                     sample_inputs_sparse_bsc_func=partial(sample_inputs_sparse_mul, layout=torch.sparse_bsc)),
     BinaryUfuncInfo('sub',
                     # NumPy has no builtin reference for the alpha kwarg, but it is easy enough to emulate
-                    ref=lambda input, other, *, alpha=1: np.subtract(input, np.multiply(alpha, other)),
+                    # NumPy 1.x promotes 1 * <0-d unsigned array> to a signed type, so skip the multiply when alpha is 1.
+                    # Complex inputs keep it, because it turns some infs into nans, as torch.sub does.
+                    ref=lambda input, other, *, alpha=1: (
+                        np.subtract(input, other)
+                        if alpha == 1 and not np.iscomplexobj(other)
+                        else np.subtract(input, np.multiply(alpha, other))
+                    ),
                     aliases=('subtract',),
                     dtypes=all_types_and_complex_and(torch.bfloat16, torch.float16, torch.chalf,
                                                      *barebones_unsigned_types()),

@@ -35,6 +35,7 @@ from torch.testing._internal.common_dtype import (
     all_types_and,
     all_types_and_complex_and,
     all_types_complex_float8_and,
+    barebones_unsigned_types,
     highest_precision_float,
 )
 from torch.testing._internal.common_utils import (
@@ -79,6 +80,16 @@ class TestIndexing(TestCase):
         idx = torch.full((idx_dim,), -tgt_dim - 1, device=device)
         with self.assertRaises(IndexError):
             a.index_copy_(1, idx, c)
+
+    def test_index_reduce_mean_unsupported_dtypes(self):
+        # "mean" isn't supported for these dtypes, so it must raise without changing self
+        for dtype in barebones_unsigned_types():
+            with self.subTest(dtype=dtype):
+                dest = torch.full((2, 3), 7, dtype=dtype)
+                src = torch.full((2, 3), 5, dtype=dtype)
+                with self.assertRaises(NotImplementedError):
+                    dest.index_reduce_(0, torch.tensor([0, 1]), src, "mean")
+                self.assertEqual(dest, torch.full_like(dest, 7))
 
     @skipIfTorchDynamo("Minimal wrapper subclass only implements eager indexing ops")
     def test_basic_indexing_uses_sym_sizes(self):
