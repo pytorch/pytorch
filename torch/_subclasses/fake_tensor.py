@@ -9,6 +9,7 @@ import logging
 import math
 import operator
 import os
+import sys
 import threading
 import traceback
 import types
@@ -1276,6 +1277,44 @@ def tree_flatten_only(ty: type[T], tree: PyTree) -> list[T]:
     return [elem for elem in flat_vals if isinstance(elem, ty)]
 
 
+@functools.cache
+def _non_traceable_tensor_types() -> tuple[type[Tensor], ...]:
+    # Shared with Dynamo. These subclasses reject metadata reads through
+    # __torch_function__. Import lazily to avoid a cycle with torch.nn.
+    from torch.nn.utils._expanded_weights import ExpandedWeight
+
+    return (
+        torch.nn.parameter.UninitializedBuffer,
+        torch.nn.parameter.UninitializedParameter,
+        ExpandedWeight,
+    )
+
+
+def _check_fakifiable(t: Tensor) -> None:
+    if type(t) is Tensor or type(t) is torch.nn.Parameter:
+        return
+
+    from torch.utils.dlpack import ReadOnlyTensorWrapper
+
+    if torch.nn.parameter.is_lazy(t):
+        raise ValueError(
+            "Attempted to use an uninitialized parameter or buffer. "
+            "Run a forward pass to initialize the module before conversion."
+        )
+
+    # Avoid importing distributed, including on builds without it.
+    sharded = sys.modules.get("torch.distributed._shard.sharded_tensor")
+    if isinstance(
+        t,
+        (
+            _non_traceable_tensor_types(),
+            ReadOnlyTensorWrapper,
+            getattr(sharded, "ShardedTensor", ()),
+        ),
+    ):
+        raise RuntimeError(f"Cannot convert {type(t).__name__} to a fake tensor")
+
+
 def _is_plain_tensor(t: object) -> bool:
     return (
         type(t) is Tensor
@@ -1310,6 +1349,9 @@ class FakeTensorConverter:
         self, *, copy_data: bool = False, export: bool = False, cpp_fakes: bool = False
     ) -> None:
         self.meta_converter = MetaConverter(copy_data=copy_data, cpp_fakes=cpp_fakes)
+        # Wrapper attributes, gradients and view bases are described recursively
+        # without passing through from_real_tensor again.
+        self.meta_converter.describer.check_tensor = _check_fakifiable
         self.export = export
 
         # map from to storage to corresponding constant tensors
@@ -1448,95 +1490,110 @@ class FakeTensorConverter:
                         )
                     source = symbolic_context.tensor_source
 
-        # A memo hit preserves the existing fake, including its constant status.
-        maybe_memo = self._get_memo(t)
-        if maybe_memo is not None:
-            if t.is_mkldnn and not maybe_memo.is_mkldnn:
-                maybe_set_fake_dispatch_keys(maybe_memo, torch._C._dispatch_keys(t))
-            return maybe_memo
-        # not yet supported in metatensors
-        if t.is_quantized:
-            raise UnsupportedFakeTensorException(
-                "quantized nyi in meta tensors", quantized_input=True
-            )
-        if type(t) is torch.nn.Parameter:
-            if make_constant:
-                raise AssertionError("make_constant must be False for nn.Parameter")
-        # The C++ mode records a constant on the fake itself, which a wrapper of
-        # C++ fakes is not, and only for a real constant, on a memo miss.
-        if make_constant and cpp_fakes and not _is_plain_tensor(t):
-            msg = "constants that are not plain tensors nyi in C++ fake tensors"
-            raise UnsupportedFakeTensorException(msg)
-        if make_constant and cpp_fakes and is_fake_tensor(t):
-            msg = "fake constants nyi in C++ fake tensors"
-            raise UnsupportedFakeTensorException(msg)
+        # Non-strict export can bypass Dynamo. Reject unsupported subclasses
+        # before disabling the __torch_function__ checks they rely on.
+        _check_fakifiable(t)
 
-        constant = t if make_constant else None
-
-        # This callback is used by both subclass and inner tensors. Require the
-        # caller to explicitly specify the device in case outer and inner tensors
-        # have different devices.
-        def mk_fake_tensor(
-            make_meta_t: Callable[[], Tensor], device: torch.device | str
-        ) -> Tensor:
-            # NB: don't use in_kernel_invocation_manager. to
-            # ensure FakeTensor can internally do constant computation
-            # as necessary.  Invocation manager is "more correct" as
-            # it works for more operators in make_meta_t, but
-            # invariant is that make_meta_t only calls factories
-            # for which it is not strictly necessary to use the
-            # invocation manager (I think!)
-            with no_dispatch():
-                if isinstance(fake_mode, CppFakeTensorMode):
-                    return torch._C._from_meta_and_device(
-                        make_meta_t(), torch.device(device), fake_mode
-                    )
-                return FakeTensor(
-                    fake_mode,
-                    make_meta_t(),
-                    # pyrefly: ignore [bad-argument-type]
-                    device,
-                    # TODO: callback might be used in recursive contexts, in
-                    # which case using t is wrong!  BUG!
-                    constant=constant,
+        # Converting a real tensor to a fake must not run a subclass's
+        # __torch_function__ (gh-205666): the conversion reads metadata such as
+        # `_base` and property getters (`is_quantized`, `is_mkldnn`,
+        # `requires_grad`, `is_leaf`), and an override that runs ops would
+        # otherwise run them on real tensors while a FakeTensorMode is active.
+        # The guard also covers the meta conversion and metadata propagation,
+        # so user hooks invoked there (__tensor_flatten__ and
+        # __tensor_unflatten__ of traceable wrapper subclasses) see
+        # torch._C._is_torch_function_enabled() return False. TorchFunctionModes
+        # and __torch_dispatch__ still run.
+        with torch._C.DisableTorchFunctionSubclass():
+            # A memo hit preserves the existing fake, including its constant status.
+            maybe_memo = self._get_memo(t)
+            if maybe_memo is not None:
+                if t.is_mkldnn and not maybe_memo.is_mkldnn:
+                    maybe_set_fake_dispatch_keys(maybe_memo, torch._C._dispatch_keys(t))
+                return maybe_memo
+            # not yet supported in metatensors
+            if t.is_quantized:
+                raise UnsupportedFakeTensorException(
+                    "quantized nyi in meta tensors", quantized_input=True
                 )
+            if type(t) is torch.nn.Parameter:
+                if make_constant:
+                    raise AssertionError("make_constant must be False for nn.Parameter")
+            # The C++ mode records a constant on the fake itself, which a wrapper of
+            # C++ fakes is not, and only for a real constant, on a memo miss.
+            if make_constant and cpp_fakes and not _is_plain_tensor(t):
+                msg = "constants that are not plain tensors nyi in C++ fake tensors"
+                raise UnsupportedFakeTensorException(msg)
+            if make_constant and cpp_fakes and is_fake_tensor(t):
+                msg = "fake constants nyi in C++ fake tensors"
+                raise UnsupportedFakeTensorException(msg)
 
-        out = self.meta_converter(
-            t,
-            shape_env=shape_env,
-            callback=mk_fake_tensor,
-            source=source,
-            symbolic_context=symbolic_context,
-            trace=trace,
-        )
-        if out is NotImplemented:
-            raise UnsupportedFakeTensorException("meta converter nyi")
-        if t.is_mkldnn:
-            maybe_set_fake_dispatch_keys(out, torch._C._dispatch_keys(t))
+            constant = t if make_constant else None
 
-        # Propagate grad_dtype here rather than in meta_converter because
-        # meta tensors don't carry autograd metadata.
-        # Unwrap FunctionalTensor because accessing is_leaf/grad_fn on a
-        # FunctionalTensor view whose base was mutated (e.g. via set_())
-        # triggers lazy view replay through __torch_dispatch__, which
-        # errors without an active FunctionalTensorMode.
-        inner_t = (
-            torch._from_functional_tensor(t.elem)
-            if isinstance(t, torch._subclasses.functional_tensor.FunctionalTensor)
-            else t
-        )
-        if (
-            inner_t.requires_grad
-            and inner_t.is_leaf
-            and inner_t.grad_dtype != inner_t.dtype
-            and out.is_leaf
-        ):
-            out.grad_dtype = inner_t.grad_dtype
+            # This callback is used by both subclass and inner tensors. Require the
+            # caller to explicitly specify the device in case outer and inner tensors
+            # have different devices.
+            def mk_fake_tensor(
+                make_meta_t: Callable[[], Tensor], device: torch.device | str
+            ) -> Tensor:
+                # NB: don't use in_kernel_invocation_manager. to
+                # ensure FakeTensor can internally do constant computation
+                # as necessary.  Invocation manager is "more correct" as
+                # it works for more operators in make_meta_t, but
+                # invariant is that make_meta_t only calls factories
+                # for which it is not strictly necessary to use the
+                # invocation manager (I think!)
+                with no_dispatch():
+                    if isinstance(fake_mode, CppFakeTensorMode):
+                        return torch._C._from_meta_and_device(
+                            make_meta_t(), torch.device(device), fake_mode
+                        )
+                    return FakeTensor(
+                        fake_mode,
+                        make_meta_t(),
+                        # pyrefly: ignore [bad-argument-type]
+                        device,
+                        # TODO: callback might be used in recursive contexts, in
+                        # which case using t is wrong!  BUG!
+                        constant=constant,
+                    )
 
-        # Propagate backend-specific metadata (e.g. PrivateUse1 BackendMeta) from
-        # the (unwrapped) real tensor onto the fake tensor. for_fake lets the
-        # backend drop data that is invalid on a fake; a no-op when there is none.
-        torch._utils.copy_backend_meta(inner_t, out, for_fake=True)
+            out = self.meta_converter(
+                t,
+                shape_env=shape_env,
+                callback=mk_fake_tensor,
+                source=source,
+                symbolic_context=symbolic_context,
+                trace=trace,
+            )
+            if out is NotImplemented:
+                raise UnsupportedFakeTensorException("meta converter nyi")
+            if t.is_mkldnn:
+                maybe_set_fake_dispatch_keys(out, torch._C._dispatch_keys(t))
+
+            # Propagate grad_dtype here rather than in meta_converter because
+            # meta tensors don't carry autograd metadata.
+            # Unwrap FunctionalTensor because accessing is_leaf/grad_fn on a
+            # FunctionalTensor view whose base was mutated (e.g. via set_())
+            # triggers lazy view replay through __torch_dispatch__, which
+            # errors without an active FunctionalTensorMode.
+            inner_t = (
+                torch._from_functional_tensor(t.elem)
+                if isinstance(t, torch._subclasses.functional_tensor.FunctionalTensor)
+                else t
+            )
+            if (
+                inner_t.requires_grad
+                and inner_t.is_leaf
+                and inner_t.grad_dtype != inner_t.dtype
+                and out.is_leaf
+            ):
+                out.grad_dtype = inner_t.grad_dtype
+
+            # Propagate backend-specific metadata (e.g. PrivateUse1 BackendMeta) from
+            # the (unwrapped) real tensor onto the fake tensor. for_fake lets the
+            # backend drop data that is invalid on a fake; a no-op when there is none.
+            torch._utils.copy_backend_meta(inner_t, out, for_fake=True)
 
         from torch._dynamo.source import RandomValueSource
 
