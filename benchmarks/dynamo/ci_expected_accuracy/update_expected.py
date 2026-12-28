@@ -208,9 +208,11 @@ def download_single_artifact(suite, shard, url_candidates):
                 for name in possible_names:
                     try:
                         df = pd.read_csv(artifact.open(name))
-                        for col in METRIC_COLUMNS:
-                            if col in df.columns:
-                                df[col] = df[col].fillna(0).astype(int)
+                        # Preserve missing TP metrics until the report is validated.
+                        if not is_tp:
+                            for col in METRIC_COLUMNS:
+                                if col in df.columns:
+                                    df[col] = df[col].fillna(0).astype(int)
                         result[(suite, phase)] = df
                         found = True
                         break
@@ -260,15 +262,16 @@ def write_filtered_csvs(root_path, dataframes):
         if suite == TP_SUITE:
             # Failed jobs also upload reports. Only a completed comparison can
             # replace a known baseline, never a launcher or worker failure.
-            if not {"name", "accuracy", "phase", "tp_size"}.issubset(df.columns):
+            if not {"name", "accuracy", "phase", "tp_size", "graph_breaks"}.issubset(
+                df.columns
+            ):
                 print(f"Warning: ignoring incomplete {suite} {phase} report")
                 continue
             valid = (
                 (df["phase"] == phase)
                 & (df["tp_size"] == 2)
-                & df["accuracy"].isin(
-                    ["pass", "fail_accuracy", "eager_two_runs_differ"]
-                )
+                & df["accuracy"].isin(["pass", "fail_accuracy"])
+                & df.filter(items=METRIC_COLUMNS).notna().all(axis=1)
                 & df["name"].fillna("").str.strip().ne("")
                 & ~df["name"].duplicated(keep=False)
             )

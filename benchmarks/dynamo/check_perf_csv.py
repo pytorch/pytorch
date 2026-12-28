@@ -15,8 +15,14 @@ def check_complete_results(actual, expected):
         raise ValueError(
             f"Incomplete performance results: {results.tolist()}, expected {names.tolist()}"
         )
-    speedups = actual["speedup"].astype(float)
-    if not ((speedups > 0) & (speedups < float("inf"))).any():
+    # A failed worker writes two zeros. A truncated row is not a failure report.
+    metrics = actual[["speedup", "abs_latency"]].astype(float)
+    succeeded = ((metrics > 0) & (metrics < float("inf"))).all(axis=1)
+    failed = (metrics == 0).all(axis=1)
+    invalid = results[~(succeeded | failed)]
+    if not invalid.empty:
+        raise ValueError(f"Invalid speedup or latency for {invalid.tolist()}")
+    if not succeeded.any():
         raise ValueError("No successful performance results")
 
 
@@ -88,7 +94,11 @@ if __name__ == "__main__":
     check.add_argument(
         "--require-complete",
         metavar="EXPECTED_CSV",
-        help="check coverage against this model list without a speedup threshold",
+        help=(
+            "require one row per name in EXPECTED_CSV (only the name column is read), "
+            "with finite positive speedup and latency for at least one model "
+            "and two zeros for failed models"
+        ),
     )
     check.add_argument(
         "--threshold", "-t", type=float, help="threshold speedup value to check against"
@@ -97,17 +107,19 @@ if __name__ == "__main__":
         "--threshold-scale",
         "-s",
         type=float,
-        default=1.0,
-        help="multiply threshold by this value to relax the check",
+        help="multiply --threshold by this value (default: 1.0)",
     )
     args = parser.parse_args()
-    if args.require_complete:
+    if args.require_complete is not None:
+        if args.threshold_scale is not None:
+            parser.error("--threshold-scale requires --threshold")
         try:
             check_complete_results(
                 pd.read_csv(args.file, dtype=str),
                 pd.read_csv(args.require_complete, dtype=str),
             )
-        except (FileNotFoundError, KeyError, ValueError) as exc:
+        except (OSError, KeyError, ValueError) as exc:
             sys.exit(f"Cannot validate {args.file}: {exc}")
     else:
-        check_perf_csv(args.file, args.threshold, args.threshold_scale)
+        scale = 1.0 if args.threshold_scale is None else args.threshold_scale
+        check_perf_csv(args.file, args.threshold, scale)

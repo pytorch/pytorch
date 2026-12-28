@@ -150,8 +150,10 @@ CSV `abs_latency` and `eager_latency` are milliseconds for all
 decode reports `output_tokens_per_second`, both counting all batch elements.
 Single-device CSV rows omit the inference mode, prompt length and decode
 length. Write each mode and input size to its own file. Default output and
-profiler trace names get a `_prefill` or `_decode` suffix. For both single-device
-and tensor-parallel runs, JSON `benchmark.extra_info` includes `phase` and the
+profiler trace names get a `_prefill` or `_decode` suffix. With `--inductor`,
+accuracy filenames also get an `accuracy_` prefix to keep the two report
+formats separate. For both single-device and tensor-parallel runs,
+JSON `benchmark.extra_info` includes `phase` and the
 effective `batch_size`, `prompt_length` and `decode_length` (zero for prefill),
 including when the corresponding command-line options are omitted.
 
@@ -230,8 +232,10 @@ logical tokens only (`iterations * batch_size * prompt_length` or
 `decode_length`), never multiplied by `N`. Rank 0 writes the results.
 The CSV includes `phase`, `tp_size`, `prompt_length`, and `decode_length`
 columns. JSON records those fields in `benchmark.extra_info`. Both formats
-report the maximum peak memory across ranks in `eager_peak_mem` and
-`dynamo_peak_mem`. Each `*_peak_mem_per_rank` value is a semicolon-separated
+report the maximum across ranks in `eager_peak_mem` and `dynamo_peak_mem`.
+CUDA reports peak allocated memory. CPU reports each process's resident
+memory at the end of warmup. Both use decimal GB.
+Each `*_peak_mem_per_rank` value is a semicolon-separated
 string in rank order, stored in `metric.extra_info.benchmark_values` in JSON.
 Default output names get a `_<phase>_tp<N>` suffix. With `--inductor`,
 accuracy results use an `accuracy_` prefix to separate them from performance
@@ -259,9 +263,10 @@ The multi-GPU `inductor_distributed` job runs CUDA TP tests and end-to-end
 Hugging Face launches. The CPU `inductor_benchmark_runner` job covers
 timeouts, signals and worker failures. The periodic `inductor_huggingface_tp`
 job checks accuracy and `inductor_huggingface_tp_perf` measures performance.
-Each performance phase must have one row per expected model and at least one
-finite positive speedup. A failed model can have a zero speedup.
-Both use `--tp-size=2` and full-graph compilation on multi-GPU A10G runners.
+Both jobs use `--tp-size=2` and full-graph compilation on multi-GPU A10G runners.
+Each performance phase requires one row per expected model and at least one
+success. Successful models report finite positive speedup and latency.
+Failed models must report zero for both metrics.
 Accuracy checks require exactly one result matching the baseline for each
 supported model. Worker crashes, timeouts, out-of-memory errors and eager
 failures also fail the driver even if listed in a baseline. Only completed
@@ -269,7 +274,8 @@ comparisons such as `fail_accuracy` can be accepted this way.
 Update both phase baselines with
 `python benchmarks/dynamo/ci_expected_accuracy/update_expected.py <commit-sha>`,
 using a SHA with completed `inductor-periodic` accuracy artifacts. The updater
-merges completed comparisons for the matching phase and TP degree and preserves
-previous rows for worker failures and duplicate results. When dropping a model, remove its baseline row manually.
+merges completed comparisons for the matching phase and TP degree. It preserves
+previous rows for worker failures, eager mismatches, missing metrics and
+duplicate results. When dropping a model, remove its baseline row manually.
 The performance job uploads CSVs ending in `_<phase>_tp2_performance.csv`
 in its test reports artifact.

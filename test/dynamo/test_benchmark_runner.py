@@ -395,8 +395,8 @@ class BenchmarkRunnerTests(TestCase):
 
 class TestHuggingFaceLLMPerformance(TestCase):
     @skipIfTorchDynamo("run_performance_test calls set_stance")
-    @parametrize("prefill", (False, True))
-    def test_compilation_latency_uses_matched_work(self, prefill):
+    @parametrize("prefill, device", [(False, "cuda"), (True, "cuda"), (True, "cpu")])
+    def test_compilation_latency_uses_matched_work(self, prefill, device):
         test_case = self
         calls = collections.Counter()
         clock = [0.0]
@@ -455,7 +455,8 @@ class TestHuggingFaceLLMPerformance(TestCase):
             ["-dcpu", "--backend=eager", "--performance", "--inference", "--only=model"]
         )
         with (
-            mock.patch.object(common, "current_device", "cuda"),
+            mock.patch.object(common, "current_device", device),
+            mock.patch.object(common.psutil, "Process") as process,
             mock.patch.object(common, "synchronize"),
             mock.patch.object(common, "reset_rng_state"),
             mock.patch.object(common, "timed", side_effect=measure_warmup),
@@ -476,6 +477,10 @@ class TestHuggingFaceLLMPerformance(TestCase):
             mock.patch.object(torch.cuda, "reset_peak_memory_stats"),
             mock.patch.object(common, "speedup_experiment", experiment),
         ):
+            process.return_value.memory_info.side_effect = [
+                types.SimpleNamespace(rss=10**9),
+                types.SimpleNamespace(rss=5 * 10**9),
+            ]
             runner.run_performance_test(
                 "model", Model(), (), optimize_ctx, functools.partial(experiment, None)
             )
@@ -1201,6 +1206,7 @@ class TestHuggingFaceTensorParallelOptions(HuggingFaceLLMPhaseTestCase):
         "extra, message",
         [
             ("--tp-size=0", "--tp-size must be positive"),
+            ("--output=results.json", "expected a .csv output file"),
             ("--device-index=0", "does not support --device-index"),
             ("--warm-start-latency", "does not support --warm-start-latency"),
             ("--caching-precompile", "does not support --caching-precompile"),
@@ -1407,7 +1413,7 @@ class TestHuggingFaceTensorParallelOptions(HuggingFaceLLMPhaseTestCase):
     @parametrize(
         "tp_size, accuracy, filename",
         [
-            (1, True, "inductor_prefill.csv"),
+            (1, True, "accuracy_inductor_prefill.csv"),
             (1, False, "inductor_prefill.csv"),
             (2, True, "accuracy_inductor_prefill_tp2.csv"),
             (2, False, "inductor_prefill_tp2.csv"),
@@ -1432,6 +1438,7 @@ class TestHuggingFaceTensorParallelOptions(HuggingFaceLLMPhaseTestCase):
             torch._dynamo.config.patch(base_dir=tmp),
             torch._inductor.config.patch(fallback_random=True),
             mock.patch.dict(vars(common)),
+            mock.patch.dict(os.environ),
             mock.patch.object(torch.cuda, "device_count", return_value=2),
             mock.patch.object(common, "setup_determinism"),
             mock.patch.object(runner, "iter_model_names", return_value=[]),
@@ -2372,7 +2379,9 @@ class TestTensorParallelResults(TestCase):
                     f"unreported,missing_result,0,1,{phase},2\n"
                     f"stalled,timeout,0,1,{phase},2\n"
                     f"duplicate,pass,0,1,{phase},2\n"
-                    f"duplicate,fail_accuracy,1,1,{phase},2\n",
+                    f"duplicate,fail_accuracy,1,1,{phase},2\n"
+                    f"eager,eager_two_runs_differ,0,1,{phase},2\n"
+                    f"incomplete,pass,,1,{phase},2\n",
                 )
         job = {
             "workflowName": "inductor-periodic",
@@ -2398,6 +2407,7 @@ class TestTensorParallelResults(TestCase):
             for phase in ("prefill", "decode"):
                 (root / f"inductor_huggingface_tp_{phase}.csv").write_text(
                     "name,accuracy,graph_breaks\nold,pass,2\n"
+                    "eager,pass,3\nincomplete,pass,4\n"
                 )
             original_dir = os.getcwd()
             try:
@@ -2413,6 +2423,8 @@ class TestTensorParallelResults(TestCase):
                 self.assertEqual(
                     result.to_dict("records"),
                     [
+                        {"name": "eager", "accuracy": "pass", "graph_breaks": 3},
+                        {"name": "incomplete", "accuracy": "pass", "graph_breaks": 4},
                         {"name": "model", "accuracy": status, "graph_breaks": 0},
                         {"name": "old", "accuracy": "pass", "graph_breaks": 2},
                     ],
@@ -2674,7 +2686,8 @@ class TestTensorParallelResults(TestCase):
                 self.assertEqual(info["batch_size"], int(row["batch_size"]))
 
     @parametrize("source", ("actual", "expected"))
-    def test_accuracy_rejects_missing_names(self, source):
+    @parametrize("name", ("", float("nan")))
+    def test_accuracy_rejects_missing_names(self, source, name):
         import pandas as pd
 
         from benchmarks.dynamo.check_accuracy import check_accuracy
@@ -2682,7 +2695,7 @@ class TestTensorParallelResults(TestCase):
         actual = pd.DataFrame({"name": ["model"], "accuracy": ["pass"]})
         expected = actual.copy()
         data = actual if source == "actual" else expected
-        data.loc[0, "name"] = ""
+        data.loc[0, "name"] = name
         with self.assertRaisesRegex(ValueError, f"Every {source} result"):
             check_accuracy(actual, expected, "expected.csv", require_complete=True)
 
@@ -2692,7 +2705,13 @@ class TestTensorParallelResults(TestCase):
         from benchmarks.dynamo.check_perf_csv import check_complete_results
 
         expected = pd.DataFrame({"name": ["first", "second"]})
-        actual = pd.DataFrame({"name": ["second", "first"], "speedup": [0.0, 1.2]})
+        actual = pd.DataFrame(
+            {
+                "name": ["second", "first"],
+                "speedup": [0.0, 1.2],
+                "abs_latency": [0.0, 3.0],
+            }
+        )
         check_complete_results(actual, expected)
         for names in ([], ["first"], ["first", "first"], ["first", "extra"]):
             with (
@@ -2700,12 +2719,19 @@ class TestTensorParallelResults(TestCase):
                 self.assertRaisesRegex(ValueError, "Incomplete"),
             ):
                 check_complete_results(pd.DataFrame({"name": names}), expected)
-        for speedup in (0, -1, float("nan"), float("inf")):
-            with (
-                self.subTest(speedup=speedup),
-                self.assertRaisesRegex(ValueError, "No successful"),
-            ):
-                check_complete_results(actual.assign(speedup=speedup), expected)
+        with self.assertRaisesRegex(ValueError, "No successful"):
+            check_complete_results(actual.assign(speedup=0, abs_latency=0), expected)
+        for column in ("speedup", "abs_latency"):
+            for value in (0, -1, float("nan"), float("inf")):
+                with (
+                    self.subTest(column=column, value=value),
+                    self.assertRaisesRegex(ValueError, "Invalid speedup or latency"),
+                ):
+                    # One success must not hide a malformed or truncated row.
+                    partial = actual.copy()
+                    partial.loc[0, ["speedup", "abs_latency"]] = [1.2, 3.0]
+                    partial.loc[0, column] = value
+                    check_complete_results(partial, expected)
         for names in ([], ["first", "first"], ["first", ""], ["first", None]):
             with (
                 self.subTest(names=names),
