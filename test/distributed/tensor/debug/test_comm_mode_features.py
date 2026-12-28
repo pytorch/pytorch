@@ -15,12 +15,9 @@ from torch.testing._internal.common_device_type import (
     expectedFailureXPU,
     instantiate_device_type_tests,
     onlyAccelerator,
+    skipHPU,
 )
-from torch.testing._internal.common_utils import (
-    HardwareClassification,
-    run_tests,
-    skipIfHpu,
-)
+from torch.testing._internal.common_utils import HardwareClassification, run_tests
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     MLPModule,
@@ -120,7 +117,7 @@ class TestCommModeFeatures(DTensorTestBase):
         )
         self.check_same_set_of_keys(module_sharding_dict, comm_mode.get_sharding_info())
 
-    @skipIfHpu
+    @skipHPU
     @with_comms
     def test_MLPStacked_distributed_sharding_display(self, device):
         """
@@ -225,7 +222,7 @@ class TestCommModeFeatures(DTensorTestBase):
         )
 
     @onlyAccelerator
-    @skipIfHpu
+    @skipHPU
     @skip_unless_torch_gpu
     @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/1555
     @with_comms

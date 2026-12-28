@@ -1,7 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 from collections import OrderedDict
 from copy import deepcopy
-from unittest import SkipTest
 
 import torch
 from torch.distributed.tensor import DeviceMesh, DTensor, Replicate, Shard
@@ -23,6 +22,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     map_local_tensor_for_rank,
     MLPModule,
     MLPStacked,
+    register_cpu_fallback,
     with_comms,
 )
 
@@ -40,12 +40,6 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
 
     _gpu_num = torch.accelerator.device_count()
     world_size = _gpu_num if _gpu_num % 2 == 0 and _gpu_num > 4 else 4
-
-    @classmethod
-    def _get_world_size(cls, device_type):
-        if device_type != "cpu" and torch.accelerator.device_count() < cls.world_size:
-            raise SkipTest(f"Requires {cls.world_size} accelerators")
-        return cls.world_size
 
     def _compare_params(
         self,
@@ -84,7 +78,7 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
         local_optim = torch.optim.SGD(local_module.parameters(), lr=LR)
         dist_optim = torch.optim.SGD(dist_module.parameters(), lr=LR)
         torch.manual_seed(0)
-        inp = torch.rand(*inp_size, device=self.device_type)
+        inp = torch.rand(*inp_size, device=next(local_module.parameters()).device)
         self._compare_params(local_module, dist_module, rank0_only)
 
         # check forward correctness
@@ -446,7 +440,12 @@ TensorParallelAPITestsWithLocalTensor = create_local_tensor_test_class(
         "test_parallelize_module_src_data_rank",
     ],
 )
-instantiate_device_type_tests(TensorParallelAPITests, globals(), allow_xpu=True)
+excluded = register_cpu_fallback(
+    globals(), TensorParallelAPITests.world_size, TensorParallelAPITests
+)
+instantiate_device_type_tests(
+    TensorParallelAPITests, globals(), except_for=excluded, allow_xpu=True
+)
 instantiate_device_type_tests(
     TensorParallelAPITestsWithLocalTensor, globals(), allow_xpu=True
 )
