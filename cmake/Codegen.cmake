@@ -285,24 +285,22 @@ if(INTERN_BUILD_ATEN_OPS)
         --output-dependencies ${CMAKE_BINARY_DIR}/aten/src/ATen/generated_${gen_type}.cmake
     )
 
+    # Ninja builds lists that are out of date and then reconfigures itself, so
+    # there the dry run only bootstraps missing lists. Makefiles would finish the
+    # build with the old lists.
+    if(CMAKE_GENERATOR MATCHES "Ninja")
+      set(gen_lists_stale FALSE)
+    else()
+      set(gen_lists_stale TRUE)
+    endif()
     set(gen_depfiles)
     set(depfile_prefixes "" "core_" "cpu_vec_" "cuda_" "ops_")
     if(USE_XPU)
       list(APPEND depfile_prefixes "xpu_")
     endif()
     foreach(prefix IN LISTS depfile_prefixes)
-      list(APPEND gen_depfiles
-           "${CMAKE_BINARY_DIR}/aten/src/ATen/${prefix}generated_${gen_type}.cmake")
-    endforeach()
-
-    # Ninja builds lists that are out of date and then reconfigures itself, so
-    # there the dry run only bootstraps missing lists. Makefiles would finish the
-    # build with the old lists.
-    set(gen_lists_stale TRUE)
-    if(CMAKE_GENERATOR MATCHES "Ninja")
-      set(gen_lists_stale FALSE)
-    endif()
-    foreach(depfile IN LISTS gen_depfiles)
+      set(depfile "${CMAKE_BINARY_DIR}/aten/src/ATen/${prefix}generated_${gen_type}.cmake")
+      list(APPEND gen_depfiles "${depfile}")
       if(NOT EXISTS "${depfile}")
         set(gen_lists_stale TRUE)
       endif()
@@ -478,11 +476,6 @@ if(INTERN_BUILD_ATEN_OPS)
         set(EXTRA_FLAGS "-DCPU_CAPABILITY=${CPU_CAPABILITY} -DCPU_CAPABILITY_${CPU_CAPABILITY}")
       endif(MSVC)
 
-      # Only parallelize the SortingKernel for now to avoid side effects
-      if(${NAME} STREQUAL "native/cpu/SortingKernel.cpp" AND NOT MSVC AND USE_OMP)
-        string(APPEND EXTRA_FLAGS " -D_GLIBCXX_PARALLEL")
-      endif()
-
       # Disable certain warnings for GCC-9.X
       if(CMAKE_COMPILER_IS_GNUCXX)
         if(("${NAME}" STREQUAL "native/cpu/GridSamplerKernel.cpp") AND ("${CPU_CAPABILITY}" STREQUAL "DEFAULT"))
@@ -508,33 +501,24 @@ if(INTERN_BUILD_ATEN_OPS)
   list(APPEND ATen_CPU_SRCS ${cpu_kernel_cpp})
 endif()
 
-# Evaluates build_variables.bzl once and records every list variable as a global
+# Evaluate build_variables.bzl once and record every list variable as a global
 # property, so append_filelist does not start a Python process per call.
-function(_load_build_variables)
-  set(_rootdir "${CMAKE_SOURCE_DIR}/")
-  # configure_file adds its input to the list of CMAKE_RERUN dependencies
-  configure_file(
-      ${PROJECT_SOURCE_DIR}/build_variables.bzl
-      ${PROJECT_BINARY_DIR}/caffe2/build_variables.bzl)
-  set(_script "${PROJECT_BINARY_DIR}/caffe2/build_variables.cmake")
-  execute_process(
-    COMMAND "${Python_EXECUTABLE}" -c
-            "exec(open('${PROJECT_SOURCE_DIR}/build_variables.bzl').read())\nfor k, v in list(globals().items()):\n  if isinstance(v, list) and all(isinstance(x, str) for x in v):\n    print('set_property(GLOBAL PROPERTY BV_%s \"%s\")' % (k, ';'.join('${_rootdir}' + x for x in v)))"
-    WORKING_DIRECTORY "${_rootdir}"
-    RESULT_VARIABLE _retval
-    OUTPUT_FILE "${_script}")
-  if(NOT _retval EQUAL 0)
-    message(FATAL_ERROR "Failed to read build_variables.bzl")
-  endif()
-  include("${_script}")
-  set_property(GLOBAL PROPERTY BV_LOADED TRUE)
-endfunction()
+# configure_file adds its input to the list of CMAKE_RERUN dependencies
+configure_file(
+    ${PROJECT_SOURCE_DIR}/build_variables.bzl
+    ${PROJECT_BINARY_DIR}/caffe2/build_variables.bzl)
+execute_process(
+  COMMAND "${Python_EXECUTABLE}" -c
+          "exec(open('${PROJECT_SOURCE_DIR}/build_variables.bzl').read())\nfor k, v in list(globals().items()):\n  if isinstance(v, list) and all(isinstance(x, str) for x in v):\n    print('set_property(GLOBAL PROPERTY BV_%s \"%s\")' % (k, ';'.join('${CMAKE_SOURCE_DIR}/' + x for x in v)))"
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  RESULT_VARIABLE _retval
+  OUTPUT_FILE "${PROJECT_BINARY_DIR}/caffe2/build_variables.cmake")
+if(NOT _retval EQUAL 0)
+  message(FATAL_ERROR "Failed to read build_variables.bzl")
+endif()
+include("${PROJECT_BINARY_DIR}/caffe2/build_variables.cmake")
 
 function(append_filelist name outputvar)
-  get_property(_loaded GLOBAL PROPERTY BV_LOADED)
-  if(NOT _loaded)
-    _load_build_variables()
-  endif()
   get_property(_found GLOBAL PROPERTY "BV_${name}" SET)
   if(NOT _found)
     message(FATAL_ERROR "No list named ${name} in build_variables.bzl")
