@@ -507,15 +507,39 @@ class TestOptimRenewed(TestCase):
                     self.assertEqual(counter.count, 0)
                 self.assertEqual(params, params_ref)
 
+    @onlyAccelerator
     def test_sgd_capturable_tensor_lr_add_param_group(self, device):
-        if _get_device_type(device) == "cpu":
-            self.skipTest("Test needs params on another device than a CPU lr")
         lr = torch.tensor(0.1, device=device)
         params = [torch.zeros(2, device=device, requires_grad=True) for _ in range(2)]
         optimizer = SGD(params[:1], lr=lr, capturable=True)
         with self.assertRaisesRegex(ValueError, "lr is on cpu and a param is on"):
             optimizer.add_param_group({"params": params[1:], "lr": lr.cpu()})
         self.assertEqual(len(optimizer.param_groups), 1)
+
+    @onlyAccelerator
+    def test_sgd_capturable_tensor_lr_load_state_dict(self, device):
+        def params(*devices):
+            return [torch.zeros(2, device=d, requires_grad=True) for d in devices]
+
+        lr = torch.tensor(0.1, requires_grad=True)
+        saved = SGD(params("cpu", "cpu"), lr=lr, capturable=True).state_dict()
+
+        # lr moves to the params' device and stays a leaf, which deepcopy needs.
+        optimizer = SGD(params(device, device), lr=0.5)
+        optimizer.load_state_dict(saved)
+        loaded_lr = optimizer.param_groups[0]["lr"]
+        self.assertEqual(
+            loaded_lr.device, optimizer.param_groups[0]["params"][0].device
+        )
+        self.assertTrue(loaded_lr.is_leaf and loaded_lr.requires_grad)
+        optimizer.load_state_dict(optimizer.state_dict())
+
+        # A failed load does not change the optimizer.
+        optimizer = SGD(params(device, "cpu"), lr=0.5)
+        with self.assertRaisesRegex(ValueError, "span several devices"):
+            optimizer.load_state_dict(saved)
+        self.assertEqual(optimizer.param_groups[0]["lr"], 0.5)
+        self.assertFalse(optimizer.param_groups[0]["capturable"])
 
     @parametrize("with_lrsched", [True, False])
     @optims(

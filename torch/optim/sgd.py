@@ -30,7 +30,7 @@ def _check_capturable_lr(group: dict[str, Any]) -> None:
     lr = group["lr"]
     # A CPU lr is read on the host, so a captured step() would keep its value
     # from capture time. fused ignores capturable.
-    if group["capturable"] and not group["fused"] and isinstance(lr, Tensor):
+    if group.get("capturable") and not group.get("fused") and isinstance(lr, Tensor):
         for p in group["params"]:
             if p.device != lr.device:
                 raise ValueError(
@@ -93,6 +93,25 @@ class SGD(Optimizer):
                 raise RuntimeError("`fused` and `foreach` cannot be `True` together.")
 
     def __setstate__(self, state):
+        # Done before the state is replaced, so that a load_state_dict that fails
+        # here does not change the optimizer.
+        for group in state["param_groups"]:
+            lr = group["lr"]
+            if (
+                group.get("capturable")
+                and not group.get("fused")
+                and isinstance(lr, Tensor)
+                and group["params"]
+                and lr.device != group["params"][0].device
+            ):
+                # load_state_dict keeps the saved lr, which can be on another
+                # device, e.g. after torch.load(map_location="cpu"). Keep it a leaf.
+                group["lr"] = (
+                    lr.detach()
+                    .to(group["params"][0].device)
+                    .requires_grad_(lr.requires_grad)
+                )
+            _check_capturable_lr(group)
         super().__setstate__(state)
         for group in self.param_groups:
             group.setdefault("nesterov", False)
@@ -101,17 +120,6 @@ class SGD(Optimizer):
             group.setdefault("capturable", False)
             group.setdefault("differentiable", False)
             group.setdefault("fused", False)
-            lr = group["lr"]
-            if (
-                group["capturable"]
-                and not group["fused"]
-                and isinstance(lr, Tensor)
-                and group["params"]
-            ):
-                # load_state_dict keeps the saved lr, which can be on another
-                # device, e.g. after torch.load(map_location="cpu").
-                group["lr"] = lr.to(group["params"][0].device)
-            _check_capturable_lr(group)
 
     @torch._disable_dynamo
     def add_param_group(self, param_group: dict[str, Any]) -> None:
