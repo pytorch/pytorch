@@ -674,7 +674,8 @@ def custom_fwd(
             floating-point Tensors to the target dtype (non-floating-point Tensors are not affected),
             then executes ``forward`` with autocast disabled.
             If ``None``, ``forward``'s internal ops execute with the current autocast state.
-            Double backward through a saved input that was cast raises an error.
+            Double backward through a saved input that was cast raises an error. To support
+            it, do not use ``cast_inputs``: see :ref:`amp-custom-examples`.
 
     .. note::
         If the decorated ``forward`` is called outside an autocast-enabled region,

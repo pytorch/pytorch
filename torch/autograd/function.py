@@ -156,7 +156,8 @@ class FunctionCtx:
         attribute. Before returning them to the user, a check is made to ensure
         they weren't used in any in-place operation that modified their content.
         If :func:`backward` runs with ``create_graph=True``, intermediary tensors
-        are returned as new non-leaf tensors that require grad.
+        are returned as new non-leaf tensors that require grad. They keep the type
+        of the saved tensor, but not the attributes that were set on it.
 
         Arguments can also be ``None``. This is a no-op.
 

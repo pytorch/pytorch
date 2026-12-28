@@ -10726,6 +10726,39 @@ Done""",
         # Reading the saved tensor outside of backward is not affected.
         self.assertFalse(Square.apply(x).grad_fn.saved_tensors[0].requires_grad)
 
+        # Nor is a pre-hook in a nested backward without create_graph.
+        seen = []
+
+        class Nested(Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x.clone()
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                with torch.enable_grad():
+                    y = torch.ones(3, requires_grad=True)
+                    out = Square.apply(y)
+                    node = out.grad_fn
+
+                    @torch.enable_grad()
+                    def pre_hook(grads):
+                        seen.append(node.saved_tensors[0].requires_grad)
+
+                    node.register_prehook(pre_hook)
+                    torch.autograd.grad(out.sum(), y)
+                return grad_output
+
+        torch.autograd.grad(Nested.apply(x), x, v, create_graph=True)
+        self.assertEqual(seen, [False])
+
+        # The node that raises fires the node creation hooks, once per backward.
+        out = Square.apply(x)
+        names = []
+        with torch.autograd.graph.node_creation_hook(lambda n: names.append(n.name())):
+            torch.autograd.grad(out, x, v, create_graph=True)
+        self.assertEqual(names.count("torch::autograd::Error"), 1)
+
     def test_custom_function_double_backward_through_saved_view(self):
         class Square(Function):
             @staticmethod

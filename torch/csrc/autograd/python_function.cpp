@@ -108,8 +108,9 @@ PyObject* materialize_needs_input_grad(THPFunction* self) {
   return Py_NewRef(self->needs_input_grad);
 }
 
-// Whether the engine runs the current Python node with create_graph=True.
-static thread_local bool backward_creates_graph = false;
+// The Python node whose backward the engine runs with create_graph=True, if
+// any.
+static thread_local const Node* node_creating_graph = nullptr;
 
 static bool are_functorch_transforms_active() {
   auto include_set = c10::impl::tls_local_dispatch_key_set().included_;
@@ -135,6 +136,11 @@ static bool has_gradient_edge(const Variable& var) {
 // when the derivative with respect to something the inputs depend on is
 // requested. Reading saved_tensors outside of backward returns the tensor as it
 // was saved.
+//
+// We do not know which inputs the tensor depends on, so the error can also be
+// raised for one that it does not depend on. For example, if forward saves
+// weight.contiguous(), the second derivative with respect to another input
+// raises too.
 //
 // The engine must have been called with create_graph=True as well. Otherwise
 // grad mode is enabled because backward enabled it, for a graph of its own.
@@ -183,7 +189,7 @@ static PyObject* unpack_saved_variables(
   // because we will never hit this line of code if the buffers are freed--
   // and in any case saved_for will be non-NULL.)
   TORCH_INTERNAL_ASSERT(saved_for);
-  const bool guard_intermediates = backward_creates_graph &&
+  const bool guard_intermediates = node_creating_graph == saved_for.get() &&
       GradMode::is_enabled() && get_current_node() == saved_for &&
       !are_functorch_transforms_active();
   c10::intrusive_ptr<Node> error_fn;
@@ -193,19 +199,21 @@ static PyObject* unpack_saved_variables(
     if (guard_intermediates && self->is_saved_intermediate[i] &&
         (saved_variables[i].has_hooks() || !has_gradient_edge(unpacked_var))) {
       if (!error_fn) {
-        error_fn = c10::make_intrusive<Error>(
+        // Qualified, because c10::Error is visible here too in some builds.
+        error_fn = c10::make_intrusive<torch::autograd::Error>(
             saved_for->name() +
                 ": cannot differentiate through backward, because it uses a "
                 "tensor that was saved with save_for_backward but is neither "
                 "an input nor an output of forward. This includes copies, "
-                "casts and views of an input, such as the casts of "
-                "torch.amp.custom_fwd(cast_inputs=...). Autograd does not know "
-                "how this tensor depends on the inputs. To support double "
-                "backward, save the inputs and recompute the tensor from them "
-                "in backward, or return it as an output of forward. Call "
-                ".detach() on it in backward only if it does not depend on the "
-                "inputs. If backward is not meant to be differentiated, "
-                "decorate it with @once_differentiable.",
+                "casts and views of an input. Autograd does not know how this "
+                "tensor depends on the inputs. To support double backward, save "
+                "the inputs and recompute the tensor from them in backward, or "
+                "return it as an output of forward. With "
+                "torch.amp.custom_fwd(cast_inputs=...), the saved inputs are "
+                "casts: remove cast_inputs and cast the inputs in both forward "
+                "and backward. Call .detach() on the tensor in backward only if "
+                "it does not depend on the inputs. If backward is not meant to "
+                "be differentiated, decorate it with @once_differentiable.",
             edge_list(saved_for->next_edges()));
       }
       unpacked_var = error_on_double_backward(unpacked_var, error_fn);
@@ -217,6 +225,9 @@ static PyObject* unpack_saved_variables(
       value = unpack_fn(unpacked_var);
     }
     PyTuple_SET_ITEM(saved.get(), i, value.release());
+  }
+  if (error_fn) {
+    fire_node_creation_hooks(error_fn);
   }
   return saved.release();
   END_HANDLE_TH_ERRORS
@@ -256,10 +267,10 @@ auto PyNode::apply(variable_list&& inputs) -> variable_list {
   auto* py_fn = reinterpret_cast<THPFunction*>(pyobj());
 
   // See Note [Double backward through saved intermediates]
-  const bool prev_creates_graph =
-      std::exchange(backward_creates_graph, GradMode::is_enabled());
-  auto restore_creates_graph = c10::make_scope_exit(
-      [&] { backward_creates_graph = prev_creates_graph; });
+  const Node* prev_creating_graph = std::exchange(
+      node_creating_graph, GradMode::is_enabled() ? this : nullptr);
+  auto restore_creating_graph =
+      c10::make_scope_exit([&] { node_creating_graph = prev_creating_graph; });
 
   // Massage a C++ variable_list into a Python arguments tuple
   THPObjectPtr pyInputs(to_py_args(inputs, &_device_guard));
