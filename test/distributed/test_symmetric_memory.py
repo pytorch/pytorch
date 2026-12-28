@@ -2743,6 +2743,102 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
     def test_fused_flydsl_rowwise_compile(self) -> None:
         self._check_flydsl_rowwise(use_compile=True)
 
+    @skip_if_lt_x_gpu(4)
+    @skip_if_no_flydsl
+    @mock.patch.dict(os.environ, {_FLY_ENV: "1"})
+    @parametrize("k,n_ag,n_rs", [(2048, 1280, 1024), (1200, 1328, 1872)])
+    def test_fused_flydsl_fp8_random(self, k: int, n_ag: int, n_rs: int) -> None:
+        """Random row-wise FP8 data, which differs along K: widths of whole tiles, and widths that are zero-padded.
+        Eager, then replays of one CUDA graph with new inputs."""
+        self._init_flydsl()
+        tp, m = self.world_size, 8192
+        lm, group, fp8 = m // tp, dist.group.WORLD.group_name, torch.float8_e4m3fn
+        kind, plain = ScalingType.RowWise.value, SwizzleType.NO_SWIZZLE.value
+
+        # Positive, so the relative errors of the bf16 outputs stay bounded.
+        def quantized(rows):
+            t = torch.rand(rows, k, device=device_type)
+            scale = t.amax(-1, keepdim=True) / torch.finfo(fp8).max
+            return (t / scale).to(fp8), scale
+
+        a, sa = quantized(m)
+        w, sw = quantized(max(n_ag, n_rs))
+        inputs = (a, sa, w, sw)
+
+        def run():
+            full, (up,) = torch.ops.symm_mem.fused_all_gather_scaled_matmul(
+                a[:lm],
+                [w[:n_ag].t()],
+                sa[:lm],
+                kind,
+                plain,
+                [sw[:n_ag].t().contiguous()],
+                kind,
+                plain,
+                0,
+                group,
+                [None],
+                [torch.bfloat16],
+                [False],
+            )
+            down = torch.ops.symm_mem.fused_scaled_matmul_reduce_scatter(
+                a,
+                w[:n_rs].t(),
+                sa,
+                kind,
+                plain,
+                sw[:n_rs].t().contiguous(),
+                kind,
+                plain,
+                "sum",
+                0,
+                0,
+                group,
+                [m, n_rs],
+                out_dtype=torch.bfloat16,
+            )
+            return full, up, down
+
+        def check(full, up, down):
+            data = torch.empty_like(a, dtype=torch.uint8)
+            scales = torch.empty_like(sa)
+            dist.all_gather_into_tensor(data, a[:lm].view(torch.uint8))
+            dist.all_gather_into_tensor(scales, sa[:lm])
+            self.assertEqual(full.view(torch.uint8), data, exact_stride=True)
+
+            def mm(x, sx, n):
+                return torch._scaled_mm(
+                    x, w[:n].t(), sx, sw[:n].t(), out_dtype=torch.bfloat16
+                )
+
+            expected = mm(data.view(fp8), scales, n_ag)
+            self.assertEqual(up.stride(), expected.stride())
+            torch.testing.assert_close(up, expected, rtol=0.02, atol=0)
+            reduced = torch.empty_like(down)
+            dist.reduce_scatter_tensor(reduced, mm(a, sa, n_rs))
+            self.assertEqual(down.stride(), reduced.stride())
+            torch.testing.assert_close(down, reduced, rtol=0.02, atol=0)
+
+        with (
+            mock.patch.object(
+                _fused_flydsl, "_ag_2d", wraps=_fused_flydsl._ag_2d
+            ) as ag,
+            mock.patch.object(
+                _fused_flydsl, "_rs_2d", wraps=_fused_flydsl._rs_2d
+            ) as rs,
+        ):
+            check(*run())
+            self.assertEqual((ag.call_count, rs.call_count), (1, 1))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run()
+        for _ in range(3):
+            fresh = (*quantized(m), *quantized(w.size(0)))
+            for old, new in zip(inputs, fresh, strict=True):
+                old.copy_(new)
+            graph.replay()
+            check(*captured)
+
     def _check_flydsl_rowwise(self, *, use_compile: bool) -> None:
         self._init_flydsl()
         tp = self.world_size
@@ -3060,10 +3156,11 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
                     ag, mm = self._fly_ag(A_shard, [B], 0, True)
                 self._fly_check_ag(A_shard, [B], 0, ag, mm, True)
                 self.assertEqual(picked, [tile])
-                # ("ag", K, N, TP, B column-major, rows per rank, group, device, tile, dtype)
+                # ("ag", K, N, output columns, TP, B column-major, rows per rank, group, device, tile, dtype)
                 key = (
                     "ag",
                     k,
+                    n,
                     n,
                     self.world_size,
                     lay == "col",
@@ -3180,7 +3277,7 @@ class FlyDSLAsyncTPPredicateTest(TestCase):
                 # Local N, independent of TP. Check both sides of each cap.
                 for k, n, row, tensor in (
                     (8192, 7168, True, True),
-                    (8192, 7296, False, False),
+                    (8192, 7296, True, False),  # padded to 7424 columns
                     (8192, 16384, True, True),
                     (8192, 16640, True, False),
                     (8192, 24576, True, False),
@@ -3203,6 +3300,45 @@ class FlyDSLAsyncTPPredicateTest(TestCase):
                             ),
                             expected,
                         )
+
+    def test_fp8_padding(self) -> None:
+        padded, fp8 = _fused_flydsl._padded, torch.float8_e4m3fn
+        for k, n, w, ag, want in (
+            (6272, 17248, 4, True, (6400, 17408)),
+            (3920, 6272, 8, False, (4096, 7168)),  # N % 1024
+            (7840, 6272, 4, False, (7936, 6400)),
+            (8192, 8192, 8, False, (8192, 8192)),
+            (512, 128, 8, True, (512, 128)),  # twice the work
+        ):
+            self.assertEqual(padded(k, n, w, ag=ag), want)
+        with torch.device("meta"):
+            for tp in (4, 8):
+                for ag, k, n, row, tensor in (
+                    (True, 1200, 1328, True, False),
+                    (True, 1280, 1536, True, True),
+                    (True, 1200, 1332, False, False),  # N % 8
+                    (True, 1200, 128, False, False),
+                    (False, 1200, 1872, True, True),
+                    (False, 1200, 128, False, False),
+                ):
+                    rows = 8192 // tp if ag else 8192
+                    a = torch.empty(rows, k, dtype=fp8)
+                    b = torch.empty(n, k, dtype=fp8).t()
+                    scalar = torch.empty(())
+                    for sa, sb, rowwise, want in (
+                        (torch.empty(rows, 1), torch.empty(1, n), True, row),
+                        (scalar, scalar, False, tensor),
+                    ):
+                        got = _fused_flydsl._scaled_meta(
+                            a, b, sa, sb, tp, rowwise=rowwise, ag=ag
+                        )
+                        self.assertEqual(got, want, f"TP {tp}: AG {ag} K {k} N {n}")
+        for t in (torch.rand(3, 5), torch.rand(5, 3).t()):
+            p = _fused_flydsl._pad(t, 4, 8)
+            self.assertEqual(p.stride(1) == 1, t.stride(1) == 1)
+            self.assertEqual(p[:3, :5], t)
+            self.assertEqual(p.sum(), t.sum())
+            self.assertIs(_fused_flydsl._pad(t, 3, 5), t)
 
     def test_fp8_size_limits(self) -> None:
         fp8 = torch.float8_e4m3fn

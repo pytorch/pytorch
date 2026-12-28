@@ -70,14 +70,21 @@ tensor-wise scalars or both row-wise (`[rows, 1]` for activations,
 implementation. For all-gather, use the same activation scalar
 on every rank for compatibility with the stock path, or shard row scales
 like the activation. Use dimension zero, no bias, and no fast
-accumulation. For all-gather, the output width `N` **per rank** must be a
-multiple of 256. For contraction dimension `K`, the FlyDSL width limits are
-`min(24576, 8*K)` for row-wise scales and `min(16384, 6*K)` for tensor-wise
-scales.
+accumulation. For contraction dimension `K` and output width `N`
+**per rank**, `K` is at most 16384, and `N` at most 16384 for reduce-scatter
+and `min(24576, 8*K)` (row-wise scales) or `min(16384, 6*K)` (tensor-wise
+scales) for all-gather.
+
+The kernels take `K` and `N` in multiples of 256 (`N` in multiples of 1024 for
+reduce-scatter at TP8). Other widths are zero-padded to the next multiple and
+the outputs trimmed, which costs copies of the operands and temporary memory
+for them. Calls where padding would add more than 25% of multiplication work,
+tensor-wise all-gathers of such widths, and all-gathers with `N` not a multiple
+of 8 use the stock implementation.
 
 Reduce-scatter requires sum without reshaping and scales
-each local product before reduction. Only complete supported tile shapes
-are eligible. The kernels use MXFP8 matrix instructions with unit exponents
+each local product before reduction. The rows must fill whole tiles on every
+rank. The kernels use MXFP8 matrix instructions with unit exponents
 and apply the FP32 row and column scales after accumulation. This does not
 change the input scale format or add backward support.
 

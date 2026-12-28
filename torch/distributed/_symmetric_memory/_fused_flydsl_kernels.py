@@ -908,7 +908,8 @@ def fused_hti_kernel(
 
 def _launch(out, a, b, scale_a, scale_b, comm, param, stream, rs_world, name):
     m = fx.Int32(fx.get_scalar(a.shape[0]))
-    n = fx.Int32(fx.get_scalar(b.shape[1]))
+    # out's N, not b's: b may be zero-padded to whole tiles, and the stores skip the columns from n on.
+    n = fx.Int32(fx.get_scalar(out.shape[1]))
     k = fx.Int32(fx.get_scalar(a.shape[1]))
     a_leading_stride = fx.Int32(
         fx.get_scalar(a.stride[1] if const_expr(param.a_is_transposed) else a.stride[0])
