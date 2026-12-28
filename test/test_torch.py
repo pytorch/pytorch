@@ -8345,6 +8345,18 @@ class TestTorchCUDA(MemoryFormatTestHelpers, TestCase):
                torch.float32: 1e-5, torch.float64: 1e-12}[dtype]
         self.assertEqual(first.cpu(), expected.to(dtype), atol=tol, rtol=tol)
 
+    @parametrize("scale_factor", [1.4, (1.4, 2.0)])
+    def test_deterministic_interpolate_bilinear_aa_unchanged_dim(self, device, scale_factor):
+        # A scale of 1.4 keeps a size-2 axis at size 2 but changes its weights.
+        x = torch.randn(1, 1, 2, 2, device=device, dtype=torch.double, requires_grad=True)
+
+        def interpolate(t):
+            return torch.nn.functional.interpolate(
+                t, scale_factor=scale_factor, mode="bilinear", antialias=True, align_corners=False)
+
+        with DeterministicGuard(True):
+            self.assertTrue(torch.autograd.gradcheck(interpolate, (x,)))
+
     @skipIfTorchDynamo("checks native allocations")
     @skipIfTorchInductor("checks native allocations")
     @parametrize("arena_factor,shared_out,src_dtype", ((1, False, torch.float32), (4, False, torch.float32),

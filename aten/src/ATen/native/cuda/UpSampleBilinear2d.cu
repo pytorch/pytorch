@@ -1700,7 +1700,11 @@ static void upsample_bilinear2d_aa_backward_deterministic(
     bool align_corners,
     std::optional<double> scales_h,
     std::optional<double> scales_w) {
-  if (grad_input.sizes() == grad_output.sizes()) {
+  // An explicit scale can change the filter weights even if the size rounds down
+  // to the input size. With align_corners, only the sizes determine the mapping.
+  if (grad_input.sizes() == grad_output.sizes() &&
+      (align_corners ||
+       (scales_h.value_or(1.0) == 1.0 && scales_w.value_or(1.0) == 1.0))) {
     grad_input.copy_(grad_output);
     return;
   }
