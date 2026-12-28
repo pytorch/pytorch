@@ -2135,7 +2135,7 @@ class TritonHOPifier(UserKernelHOPifier):
         if perf_model:
             # we assert top_k is a float before calling this
             if isinstance(top_k, float) and top_k <= 1.0:
-                top_k = int(len(configs) * top_k)
+                top_k = max(1, int(len(configs) * top_k))
             elif not isinstance(top_k, int):
                 """
                 Slice index must be an integer, SupportsIndex or None

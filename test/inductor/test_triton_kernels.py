@@ -34,6 +34,7 @@ from torch._higher_order_ops.triton_kernel_wrap import (
     maybe_unpack_host_tma_descriptor,
     triton_kernel_wrapper_functional,
     triton_kernel_wrapper_mutation,
+    TritonHOPifier,
 )
 from torch._higher_order_ops.user_kernel_hop import (
     _user_kernel_hops,
@@ -8977,8 +8978,15 @@ else:
     @requires_gpu
     @common_utils.parametrize("non_strict", [True, False])
     @common_utils.parametrize("backend", ["eager", "aot_eager", "inductor"])
-    @common_utils.parametrize("with_perf_model", [True, False])
-    def test_triton_kernel_prune_configs_by(self, backend, with_perf_model, non_strict):
+    @common_utils.parametrize(
+        "with_perf_model,top_k", [(True, 1), (True, 0.1), (False, None)]
+    )
+    def test_triton_kernel_prune_configs_by(
+        self, backend, with_perf_model, top_k, non_strict
+    ):
+        if non_strict and backend == "eager" and top_k == 0.1:
+            self.skipTest("runs triton's own pruning, not ours")
+
         # for non-strict mode
         libname = "my_cool_namespace"
         opname = "my_triton_operator"
@@ -9000,7 +9008,7 @@ else:
             return kwargs["BLOCK_SIZE"] * -1
 
         if with_perf_model:
-            prune_configs_by = {"perf_model": perf_model, "top_k": 1}
+            prune_configs_by = {"perf_model": perf_model, "top_k": top_k}
         else:
             prune_configs_by = {"early_config_prune": early_config_prune}
 
@@ -9066,6 +9074,75 @@ else:
             self.assertTrue(records["run_early_config_prune"])
             self.assertTrue(records["capture_kwargs"])
             self.assertTrue(records["capture_named_args"])
+
+    def test_do_prune_configs_top_k(self):
+        class Config:
+            def __init__(self, idx):
+                self.idx = idx
+
+            def all_kwargs(self):
+                return {"idx": self.idx}
+
+        def perf_model(idx):
+            return -idx
+
+        def drop_last(configs, named_args):
+            return configs[:-1]
+
+        for n, top_k, early_config_prune, expected in [
+            (1, 0.9, None, [0]),
+            (2, 0.1, None, [1]),
+            (3, 0.5, None, [2]),
+            (4, 0.5, None, [3, 2]),
+            (3, 1.0, None, [0, 1, 2]),
+            (3, 2, None, [2, 1]),
+            (5, 0.5, drop_last, [3, 2]),
+            (2, 0.5, drop_last, [0]),
+        ]:
+            with self.subTest(n=n, top_k=top_k, early=early_config_prune is not None):
+                pruned = TritonHOPifier.do_prune_configs(
+                    None,
+                    early_config_prune,
+                    perf_model,
+                    top_k,
+                    [Config(i) for i in range(n)],
+                    {},
+                    {},
+                )
+                self.assertEqual([config.idx for config in pruned], expected)
+
+    @requires_gpu
+    @common_utils.parametrize("backend", ["aot_eager", "inductor"])
+    def test_triton_kernel_prune_configs_by_special_params(self, backend):
+        def perf_model(*args, **kwargs):
+            return kwargs["BLOCK_SIZE"] * -1
+
+        @triton.autotune(
+            configs=[
+                triton.Config({"BLOCK_SIZE": 32}, num_warps=4),
+                triton.Config({"BLOCK_SIZE": 128}, num_warps=4),
+            ],
+            key=["N"],
+            prune_configs_by={"perf_model": perf_model, "top_k": 1},
+        )
+        @triton.jit
+        def kernel(dst, src, N, BLOCK_SIZE: tl.constexpr, num_warps: tl.constexpr):
+            offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            x = tl.load(src + offsets, mask=offsets < N)
+            tl.store(dst + offsets, x + BLOCK_SIZE, mask=offsets < N)
+
+        @torch.library.triton_op(
+            "my_cool_namespace::prune_special_params", mutates_args={"dst"}
+        )
+        def f(dst: torch.Tensor, src: torch.Tensor, N: int) -> None:
+            grid = lambda META: (triton.cdiv(N, META["BLOCK_SIZE"]),)
+            torch.library.wrap_triton(kernel)[grid](dst, src, N=N)
+
+        N = 1024
+        src = torch.randn(N, device=GPU_TYPE)
+        dst = torch.empty(N, device=GPU_TYPE)
+        torch.compile(f, backend=backend)(dst, src, N)
+        self.assertEqual(src + 128, dst)
 
     @requires_gpu
     @common_utils.parametrize("backend", ["eager", "aot_eager", "inductor"])
