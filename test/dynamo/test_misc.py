@@ -6894,9 +6894,8 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             result1, result2, _ = opt_fn()
             self.assertAlmostEqual(orig1 + 1 * i, result1)
             self.assertTrue(torch.allclose(orig2 + 10 * i, result2))
-            self.assertEqual(cnts.frame_count, 1)
-            self.assertEqual(cnts.op_count, 3)
-            cnts.clear()
+        self.assertEqual(cnts.frame_count, 1)
+        self.assertEqual(cnts.op_count, 3)
 
     def test_delete_deref(self):
         # `del y` on a cell variable (captured by nested `g`) -> DELETE_DEREF

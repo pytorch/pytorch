@@ -1223,6 +1223,33 @@ def forward(self, L_x_ : torch.Tensor):
         finally:
             hook_handle.remove()
 
+    def test_unused_dict_entry_order_keeps_symbols(self):
+        sources = []
+
+        def backend(gm, example_inputs):
+            shape_env = torch._guards.TracingContext.get().fake_mode.shape_env
+            sources.append(
+                {str(k): v[0].name for k, v in shape_env.var_to_sources.items()}
+            )
+            return gm
+
+        def fn(d):
+            def inner():
+                return d["input"].sin()
+
+            return inner()
+
+        mod = torch.nn.Sigmoid()
+        mod.register_forward_pre_hook(lambda mod, args: (args[0]["input"],))
+        x = torch.arange(13.0)
+        unused = torch.arange(11.0)
+        for f in (mod, fn):
+            sources.clear()
+            for d in ({"unused": unused, "input": x}, {"input": x, "unused": unused}):
+                torch._dynamo.reset()
+                torch.compile(f, backend=backend, fullgraph=True, dynamic=True)(d)
+            self.assertEqual(sources[0], sources[1])
+
     def test_register_hook_on_intermediate_stride_dependent(self):
         def hook(grad):
             if grad.is_contiguous():
