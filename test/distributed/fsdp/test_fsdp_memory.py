@@ -1,7 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 
 import sys
-import unittest
 
 import torch
 import torch.nn as nn
@@ -109,14 +108,6 @@ def create_model(with_fsdp, with_checkpoint, model_hidden_dim):
 
 class TestFSDPMemory(FSDPTest):
     hw_classification = HardwareClassification.ACCELERATOR
-
-    @classmethod
-    def setUpClass(cls):
-        if cls.device_type == "hpu":
-            raise unittest.SkipTest(
-                "Memory will be different for CUDA and HPU, skipping"
-            )
-        super().setUpClass()
 
     @property
     def world_size(self):
@@ -246,8 +237,9 @@ class TestFSDPMemory(FSDPTest):
         )
 
 
+# HPU memory usage differs from the expected values in this test.
 instantiate_device_type_tests(
-    TestFSDPMemory, globals(), except_for=("cpu",), allow_xpu=True
+    TestFSDPMemory, globals(), except_for=("cpu", "hpu"), allow_xpu=True
 )
 if __name__ == "__main__":
     run_tests()
