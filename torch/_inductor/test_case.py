@@ -19,6 +19,8 @@ from torch.utils._ordered_set import OrderedSet
 # everywhere.
 STRICT_FLEXIBLE_LAYOUT_STRIDES_FILES = OrderedSet(
     [
+        "test_flex_attention",
+        "test_flex_decoding",
         "test_fused_attention",
         "test_layout_freezing",
         "test_lookup_table",
