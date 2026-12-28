@@ -75,6 +75,7 @@ from torch.testing._internal.common_utils import (
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     MLPModule,
+    register_cpu_fallback,
     with_comms,
 )
 from torch.testing._internal.distributed.fake_pg import FakeStore
@@ -3646,27 +3647,27 @@ class TestDTensorACCompile(DTensorTestBase):
             checkpoint_fn=checkpoint,
             use_reentrant=False,
         )
-        self.enterContext(
-            torch._dynamo.config.patch(
-                skip_fwd_side_effects_in_bwd_under_checkpoint=True
-            )
-        )
+        with torch._dynamo.config.patch(
+            skip_fwd_side_effects_in_bwd_under_checkpoint=True
+        ):
+            model.block.compile(backend="aot_eager", fullgraph=True)
 
-        model.block.compile(backend="aot_eager", fullgraph=True)
+            ids1 = torch.randint(0, 32, (4, 20), device=device_type)
+            out1 = model(ids1)
+            out1.sum().backward()
+            model.zero_grad()
 
-        ids1 = torch.randint(0, 32, (4, 20), device=device_type)
-        out1 = model(ids1)
-        out1.sum().backward()
-        model.zero_grad()
-
-        # Different seq_len triggers dynamic-shape recompilation where
-        # the DTensor inner symbol gets lifted through the AC HOP.
-        ids2 = torch.randint(0, 32, (4, 25), device=device_type)
-        out2 = model(ids2)
-        out2.sum().backward()
+            # Different seq_len triggers dynamic-shape recompilation where
+            # the DTensor inner symbol gets lifted through the AC HOP.
+            ids2 = torch.randint(0, 32, (4, 25), device=device_type)
+            out2 = model(ids2)
+            out2.sum().backward()
 
 
-instantiate_device_type_tests(TestDTensorCompileE2E, globals(), allow_xpu=True)
+excluded = register_cpu_fallback(globals(), 4, TestDTensorCompileE2E)
+instantiate_device_type_tests(
+    TestDTensorCompileE2E, globals(), except_for=excluded, allow_xpu=True
+)
 instantiate_device_type_tests(
     TestDTensorACCompile, globals(), except_for=["cpu"], allow_xpu=True
 )
