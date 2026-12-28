@@ -185,7 +185,7 @@ class TpRichcompareTests(torch._dynamo.test_case.TestCase):
         self._assert_all_cmp_equals(1, "1", error_ops=self._ORDERING_OPS)
 
     # =====================================================================
-    # List / Tuple comparison (BaseListVariable)
+    # List / Tuple comparison
     # =====================================================================
 
     def test_list_cmp(self):
@@ -2190,6 +2190,15 @@ class TpRichcompareTests(torch._dynamo.test_case.TestCase):
             return t + 1, None
 
         self._assert_fn_matches_eager(fn, torch.ones(1), A())
+
+    def test_torch_version_compare_with_non_version(self):
+        # TorchVersion falls back to str comparison for a string that is not
+        # a version.
+        def fn(t):
+            v = torch.__version__
+            return t + 1, v == "parrot", v != "N/A", v >= "2.1"
+
+        self._assert_fn_matches_eager(fn, torch.ones(1))
 
 
 # =====================================================================

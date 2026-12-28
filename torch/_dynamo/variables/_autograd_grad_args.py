@@ -31,7 +31,7 @@ def _check_for_gradient_edge(var: VariableTracker, arg_name: str) -> None:
     cannot be traced through.
     """
     from .dicts import ConstDictVariable
-    from .lists import BaseListVariable
+    from .lists import BaseListVariable, TupleVariable
 
     if isinstance(var, UserDefinedTupleVariable) and type(var.value) is GradientEdge:
         # Try to get source info for context
@@ -55,7 +55,7 @@ def _check_for_gradient_edge(var: VariableTracker, arg_name: str) -> None:
                 *graph_break_hints.SUPPORTABLE,
             ],
         )
-    elif isinstance(var, BaseListVariable):
+    elif isinstance(var, (BaseListVariable, TupleVariable)):
         for i, item in enumerate(var.items):
             _check_for_gradient_edge(item, f"{arg_name}[{i}]")
     elif isinstance(var, ConstDictVariable):
@@ -110,7 +110,7 @@ def _collect_tensors_with_sources(
 
     from .dicts import ConstDictVariable
     from .lazy import LazyVariableTracker
-    from .lists import BaseListVariable
+    from .lists import BaseListVariable, TupleVariable
     from .tensor import TensorVariable
 
     results: list[tuple[torch.Tensor, str | None]] = []
@@ -144,7 +144,7 @@ def _collect_tensors_with_sources(
     elif isinstance(var, LazyVariableTracker):
         # Realize the lazy var to get the actual TensorVariable
         results.extend(_collect_tensors_with_sources(var.realize()))
-    elif isinstance(var, BaseListVariable):
+    elif isinstance(var, (BaseListVariable, TupleVariable)):
         for item in var.items:
             results.extend(_collect_tensors_with_sources(item))
     elif isinstance(var, ConstDictVariable):
@@ -174,7 +174,7 @@ def _collect_placeholder_nodes(var: "VariableTracker") -> list[torch.fx.Node]:
     See NOTE [Detecting lost autograd linkage in closure-captured tensors].
     """
     from .lazy import LazyVariableTracker
-    from .lists import BaseListVariable
+    from .lists import BaseListVariable, TupleVariable
     from .tensor import TensorVariable
 
     result: list[torch.fx.Node] = []
@@ -184,7 +184,7 @@ def _collect_placeholder_nodes(var: "VariableTracker") -> list[torch.fx.Node]:
             result.append(node)
     elif isinstance(var, LazyVariableTracker):
         result.extend(_collect_placeholder_nodes(var.realize()))
-    elif isinstance(var, BaseListVariable):
+    elif isinstance(var, (BaseListVariable, TupleVariable)):
         for item in var.items:
             result.extend(_collect_placeholder_nodes(item))
     else:
