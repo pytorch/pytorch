@@ -2121,8 +2121,9 @@ class TestOrder(TestCase):
 
     def test_unsupported_operands(self):
         for op in (operator.or_, operator.and_, operator.isub, operator.iand):
-            with self.subTest(op=op.__name__), self.assertRaises(TypeError):
-                op(OrderedSet([1]), 1)
+            for elems, other in (([1], 1), ([], 1), ([], None)):
+                with self.subTest(op=op.__name__, elems=elems, other=other):
+                    self.assertRaises(TypeError, op, OrderedSet(elems), other)
 
 
 class TestGraphs(TestCase):

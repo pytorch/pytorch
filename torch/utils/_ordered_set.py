@@ -154,6 +154,8 @@ class OrderedSet(MutableSet[T], Reversible[T]):
 
     def __iand__(self, other: Iterable[T]) -> Self:
         other = self._wrap_iter_in_set(other)
+        if not isinstance(other, AbstractSet):
+            return NotImplemented
         keep = other._dict if isinstance(other, OrderedSet) else other
         for elem in [elem for elem in self._dict if elem not in keep]:
             del self._dict[elem]
