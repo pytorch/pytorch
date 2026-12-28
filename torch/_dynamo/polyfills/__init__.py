@@ -687,6 +687,21 @@ def foreach_lerp_inplace(
     return self
 
 
+def addcdiv_tensor_value(
+    self: torch.Tensor,
+    tensor1: torch.Tensor,
+    tensor2: torch.Tensor,
+    value: torch.Tensor | float | int,
+) -> torch.Tensor:
+    from torch._inductor import inductor_prims
+
+    if not isinstance(value, torch.Tensor):
+        # A symbolic number in a double tensor, like eager's Scalar. Tensorify lifts
+        # a symbolic float through mul instead of specializing it.
+        value = torch.ones((), dtype=torch.float64) * value
+    return inductor_prims.addcdiv(self, tensor1, tensor2, value)
+
+
 def foreach_pow_scalar(
     scalar: Any, exps: Sequence[bool | complex | float | int]
 ) -> tuple[torch.Tensor, ...]:
