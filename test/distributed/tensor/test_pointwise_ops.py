@@ -40,6 +40,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     LocalDTensorContinuousTestBase,
     LocalDTensorOpTestBase,
     map_local_for_rank,
+    register_cpu_fallback,
     skip_unless_torch_gpu,
     with_comms,
 )
@@ -1909,8 +1910,7 @@ class DistPartialNaNInfTest(DTensorTestBase):
         # the inf-norm rules, which break on every backend, by
         # test_inf_norm_of_pending_partial in test_math_ops.py.
         nan, inf = float("nan"), float("inf")
-        device_type = torch.device(device).type
-        mesh = init_device_mesh(device_type, (self.world_size,))
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
 
         def pending(reduce_op, rank0, other_ranks, dtype=torch.float32):
             # Pending Partial(reduce_op) whose local value is rank0 on rank 0
@@ -1918,7 +1918,7 @@ class DistPartialNaNInfTest(DTensorTestBase):
             rows = torch.tensor(
                 [rank0] + [other_ranks] * (self.world_size - 1),
                 dtype=dtype,
-                device=device_type,
+                device=self.device_type,
             )
             sharded = distribute_tensor(rows, mesh, [Shard(0)])
             reduce = {"sum": torch.sum, "max": torch.amax, "min": torch.amin}
@@ -1927,7 +1927,7 @@ class DistPartialNaNInfTest(DTensorTestBase):
             return out
 
         def replicate(values, dtype=torch.float32):
-            t = torch.tensor(values, dtype=dtype, device=device_type)
+            t = torch.tensor(values, dtype=dtype, device=self.device_type)
             return distribute_tensor(t, mesh, [Replicate()])
 
         # The op maps rank 0's NaN to a number. The reduction drops the NaN
@@ -2025,7 +2025,6 @@ instantiate_device_type_tests(DistPartialNaNInfTest, globals(), allow_xpu=True)
 
 class DistPartialWriteTest(DTensorContinuousTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
-
     world_size = 4
     _meshes: dict[tuple[object, int], DeviceMesh] = {}
 
@@ -2168,7 +2167,12 @@ class DistPartialWriteTest(DTensorContinuousTestBase):
 DistPartialWriteTestWithLocalTensor = create_local_tensor_test_class(
     DistPartialWriteTest, base_class=LocalDTensorContinuousTestBase
 )
-instantiate_device_type_tests(DistPartialWriteTest, globals(), allow_xpu=True)
+excluded = register_cpu_fallback(
+    globals(), DistPartialWriteTest.world_size, DistPartialWriteTest
+)
+instantiate_device_type_tests(
+    DistPartialWriteTest, globals(), except_for=excluded, allow_xpu=True
+)
 instantiate_device_type_tests(
     DistPartialWriteTestWithLocalTensor, globals(), allow_xpu=True
 )
