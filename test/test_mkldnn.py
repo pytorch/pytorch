@@ -2125,7 +2125,7 @@ packed = counters["inductor"]["mkldnn_linear_weight_pack_matcher_count"]
 print(f"frames={cnt.frame_count} packed={packed} max_rel_err={((out.float() - ref).abs().max() / ref.abs().max()).item():.3e}")
 """
 
-# An AOTInductor package keeps the weights packed at compile time, and a later process can load it
+# An AOTInductor package holds the weights as packed at compile time, and a later process can load it
 # with the switch in the other state. argv: compile or run, the switch (0 or 1), the package path.
 _FP16_AOTI_LINEAR = """
 import sys, torch
@@ -2142,7 +2142,10 @@ with torch.no_grad():
         torch._inductor.aoti_compile_and_package(ep, package_path=pkg, inductor_configs=configs)
         print(f"packed={counters['inductor']['mkldnn_linear_weight_pack_matcher_count']}")
     else:
-        out = torch._inductor.aoti_load_package(pkg)(x)
+        loaded = torch._inductor.aoti_load_package(pkg)
+        with torch.backends.mkldnn.verbose(torch.backends.mkldnn.VERBOSE_ON):
+            print("@@@ call", flush=True)
+            out = loaded(x)
         ref = torch.nn.functional.linear(x.float(), mod.weight.float(), mod.bias.float())
         print(f"max_rel_err={((out.float() - ref).abs().max() / ref.abs().max()).item():.3e}")
 """
@@ -2291,6 +2294,36 @@ class TestMkldnnFp16Accumulation(TestCase):
             proc = subprocess.run(cmd + ["run", load_switch, pkg], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertLess(float(proc.stdout.split("=")[-1]), 1e-2, proc.stdout)
+
+    @unittest.skipIf(IS_FBCODE, "Subprocess spawning doesn't work in fbcode Buck environment")
+    @unittest.skipUnless(_onednn_fp16_native(), "requires AVX512-FP16 and oneDNN fp16 support")
+    @parametrize("loaded_with_switch", (True, False))
+    def test_aoti_linear_weight_is_repacked_for_switch_at_load(self, loaded_with_switch):
+        # A package compiled with the switch in the other state runs, once loaded, what a package
+        # compiled with the switch as it is at load runs: the same implementation on the same
+        # weight layout, and no reorder of the weight on each call.
+        self._skip_without_cpp_compiler()
+        cmd = [sys.executable, "-c", _FP16_AOTI_LINEAR]
+        load_switch = str(int(loaded_with_switch))
+        execs = {}
+        for compile_switch in (load_switch, str(int(not loaded_with_switch))):
+            with TemporaryFileName(suffix=".pt2") as pkg:
+                proc = subprocess.run(cmd + ["compile", compile_switch, pkg], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                proc = subprocess.run(cmd + ["run", load_switch, pkg], capture_output=True, text=True)
+            if "Failed to set MKLDNN into verbose mode" in proc.stderr:
+                self.skipTest("MKLDNN verbose is not supported in this build")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            lines = proc.stdout.split("@@@ call")[-1].splitlines()
+            fields = [line.split(",") for line in lines if line.startswith("onednn_verbose,v1,primitive,exec,")]
+            # primitive kind, implementation, and for the inner product its weight descriptor
+            execs[compile_switch] = [
+                f[5:7] + [d for d in f[8].split() if d.startswith("wei:")]
+                for f in fields
+                if f[5] in ("reorder", "inner_product")
+            ]
+        self.assertTrue(execs[load_switch], "the package ran no oneDNN inner product")
+        self.assertEqual(execs[str(int(not loaded_with_switch))], execs[load_switch])
 
 
 instantiate_parametrized_tests(TestMkldnn)

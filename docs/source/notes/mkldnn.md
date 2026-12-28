@@ -127,6 +127,6 @@ To toggle the flag in C++, you can do
 at::globalContext().setAllowFP16AccumulationOneDNN(true);
 ```
 
-Linear weights that are packed ahead of time, for example by {func}`torch.compile` with freezing or by
-AOTInductor, are packed for the value the flag has at that time, so set it before compiling or exporting
-a model.
+Linear weights that are packed ahead of time, for example by {func}`torch.compile` with freezing, are
+packed for the value the flag has at that time, so set it before compiling a model. An AOTInductor
+package follows the value the flag has when the package is loaded, so set it before loading the package.

@@ -82,7 +82,7 @@ static mkldnn::MkldnnMemory fp16_weight_for_accumulation_mode(
     TORCH_WARN_ONCE(
         "An fp16 linear weight packed while torch.backends.mkldnn.matmul.allow_fp16_accumulation "
         "was True is used with it False, so it is unpacked on every call. Set it to the value "
-        "used when the model was compiled or exported.");
+        "it had when the model was compiled or loaded.");
     return w.to_public(nullptr, w.get_data_type());
   }
 #endif

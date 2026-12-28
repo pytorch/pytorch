@@ -57,6 +57,16 @@ MkldnnMemory::desc inner_product_forward_expected_weights_desc(
     dnnl::prop_kind prop_kind = dnnl::prop_kind::forward,
     const Attr& attr = Attr());
 
+// For packed weights that were loaded rather than packed by this process, so
+// possibly under another `attr` (e.g. accumulation mode). An opaque layout is
+// read by one implementation only: if the weights are in one and oneDNN now
+// expects another layout, or the reverse, returns them repacked (for the
+// default batch size, as the one they were packed for is not known);
+// otherwise returns `weights`. Blocked layouts are left as they are.
+MkldnnMemory inner_product_forward_repack_weights(
+    const MkldnnMemory& weights,
+    const Attr& attr);
+
 // Ported from ideep::inner_product_backward_data::compute.
 void inner_product_backward_data(
     const MkldnnMemory& diff_dst,

@@ -5,6 +5,8 @@
 
 #if AT_MKLDNN_ENABLED()
 
+#include <ATen/native/mkldnn/Utils.h>
+#include <ATen/native/mkldnn/detail/InnerProduct.h>
 #include <dnnl.hpp>
 
 namespace at::native {
@@ -90,6 +92,15 @@ at::Tensor mkldnn_tensor_from_data_ptr(
 #endif
 
   auto a = mkldnn::MkldnnMemory(deserialized_ideep_desc, data_ptr);
+#if defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))
+  // The only packed 2-D fp16 tensor is a linear weight. Its layout follows the fp16 accumulation
+  // setting of the process that packed it, which need not be this one's.
+  if (dtype == at::kHalf && dims.size() == 2) {
+    mkldnn::Attr attr;
+    set_onednn_fp16_accumulation(attr, dtype);
+    a = mkldnn::inner_product_forward_repack_weights(a, attr);
+  }
+#endif
   return at::native::new_with_mkldnn_memory(std::move(a), dtype, device);
 }
 

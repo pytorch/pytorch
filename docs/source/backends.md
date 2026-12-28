@@ -418,8 +418,8 @@ These backends include:
     Linear weights that are packed ahead of time, for example by
     :func:`torch.compile` with freezing, are packed for the value the setting
     has at that time. :func:`torch.compile` recompiles when the setting changes.
-    An AOTInductor package keeps the weights as packed when it was compiled, so
-    use the same value when compiling and when running the package.
+    An AOTInductor package follows the value the setting has when the package
+    is loaded, so set it before loading the package.
 ```
 
 ## torch.backends.nnpack
