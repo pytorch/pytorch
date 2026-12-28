@@ -271,6 +271,109 @@ class TestCodegenTriton(InductorTestCase):
         self._stack.close()
         super().tearDown()
 
+    def test_cse_index_dtype_flag_mismatch_marks_body_not_reusable(self):
+        """CSE.generate returns the variable already made for the same code. When that
+        variable does not follow the index dtype but the new request does, its
+        earlier uses were never checked, so the kernel's body is marked not reusable
+        for the int64 version. The reverse case marks nothing."""
+        from torch._inductor.codegen.common import CSE
+        from torch._inductor.utils import IndentedBuffer
+
+        reasons = []
+        kernel = SimpleNamespace(
+            current_node=None,
+            create_cse_var=CSEVariable,
+            mark_body_not_reusable=reasons.append,
+        )
+        with V.set_kernel_handler(kernel):
+            cse = CSE()
+            buf = IndentedBuffer()
+            first = cse.generate(buf, "x + 1", dtype=torch.int32)
+            again = cse.generate(
+                buf, "x + 1", dtype=torch.int32, index_dtype_derived=True
+            )
+            self.assertIs(again, first)
+            self.assertFalse(again.index_dtype_derived)
+            self.assertEqual(len(reasons), 1)
+
+            reasons.clear()
+            flagged = cse.generate(
+                buf, "y + 1", dtype=torch.int32, index_dtype_derived=True
+            )
+            self.assertIs(cse.generate(buf, "y + 1", dtype=torch.int32), flagged)
+            self.assertEqual(reasons, [])
+
+    def test_index_dtype_propagation_rules(self):
+        from torch._inductor.codegen.common import CSE, CSEProxy
+        from torch._inductor.utils import IndentedBuffer
+
+        reasons = []
+        kernel = SimpleNamespace(
+            write_index_dtype_as_placeholder=True,
+            cse=CSE(),
+            compute=IndentedBuffer(),
+            current_node=None,
+            create_cse_var=CSEVariable,
+            mark_body_not_reusable=reasons.append,
+            record_op_trace=Mock(),
+        )
+        index = CSEVariable("idx", ValueRanges.unknown(), torch.int32, ("XBLOCK",))
+        index.index_dtype_derived = True
+        fixed = CSEVariable("fixed", ValueRanges.unknown(), torch.int32, ("XBLOCK",))
+        wide = CSEVariable("wide", ValueRanges.unknown(), torch.int64, ("XBLOCK",))
+        proxy = CSEProxy(kernel, TritonKernelOverrides)
+        with (
+            V.set_kernel_handler(kernel),
+            patch(
+                "torch._inductor.codegen.common.get_current_backend",
+                return_value="triton",
+            ),
+            patch.object(
+                self._graph,
+                "get_current_device_or_throw",
+                return_value=torch.device("cuda"),
+            ),
+        ):
+            self.assertTrue(proxy.add(index, fixed).index_dtype_derived)
+            self.assertFalse(proxy.add(index, wide).index_dtype_derived)
+            comparison = proxy.lt(index, fixed)
+            self.assertFalse(comparison.index_dtype_derived)
+            self.assertTrue(proxy.where(comparison, index, fixed).index_dtype_derived)
+            self.assertTrue(proxy.where(comparison, fixed, index).index_dtype_derived)
+            self.assertFalse(proxy.where(comparison, fixed, fixed).index_dtype_derived)
+            self.assertEqual(reasons, [])
+
+    @unittest.skipIf(not HAS_GPU, "requires a GPU")
+    def test_dual_index_dtype_kernel_attributes_safe_to_copy(self):
+        """SIMDKernel.make_version_from_shared_body knows how to copy every attribute
+        of the kernels built here. If someone adds an attribute it does not know, the
+        int64 kernel stops reusing the body, and this test fails with the attribute's
+        name and type."""
+        from torch._inductor.codegen.simd import SIMDKernel
+
+        found = []
+        is_reusable = SIMDKernel.is_generated_body_reusable
+
+        def record(self):
+            if self.write_index_dtype_as_placeholder:
+                found.append(self._find_attribute_unsafe_to_copy())
+            return is_reusable(self)
+
+        def fn(x):
+            return torch.softmax(x, -1) + torch.cat([x, x], 0)[: x.shape[0]]
+
+        torch._dynamo.reset()
+        with (
+            inductor_config.patch(dual_index_dtype_kernels=True),
+            patch.object(SIMDKernel, "is_generated_body_reusable", record),
+        ):
+            torch.compile(fn, dynamic=True)(torch.randn(64, 512, device=GPU_TYPE))
+        self.assertTrue(found)
+        unknown = OrderedSet(f for f in found if f is not None)
+        self.assertFalse(
+            unknown, f"make_version_from_shared_body cannot copy: {', '.join(unknown)}"
+        )
+
     def test_tma_store_can_use_descriptor_local_int32_indexing(self):
         layout = SimpleNamespace(offset=0, stride=[512, 1])
         buffer = Mock(spec=ir.Buffer)
@@ -1798,7 +1901,9 @@ def helper(x):
         expr = CeilToInt(2 * FloorToInt(x))
         self.assertIs(expr.func, CeilToInt)
 
-        with V.set_kernel_handler(SimpleNamespace(index_dtype="tl.int32")):
+        with V.set_kernel_handler(
+            SimpleNamespace(index_dtype_or_placeholder="tl.int32")
+        ):
             self.assertEqual(
                 texpr(expr),
                 "triton_helpers.rounding_to_int(2*triton_helpers.rounding_to_int(x, tl.int32, 'floor'), tl.int32, 'ceil')",
