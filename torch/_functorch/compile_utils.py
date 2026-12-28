@@ -78,7 +78,7 @@ def fx_graph_cse(
         tuple[Any, Hashable | None, int], dict[str, Any]
     ] = {}  # map from hash to token
 
-    from torch._inductor.pattern_matcher import (
+    from torch._inductor.fx_utils import (
         compute_mutation_region_ids,
         same_mutation_regions,
     )
