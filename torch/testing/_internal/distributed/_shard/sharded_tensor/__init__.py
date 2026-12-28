@@ -26,8 +26,9 @@ class ShardedTensorTestBase(MultiProcessTestCase):
 
     def init_pg(self, backend=None):
         # Resolve the backend from the instantiated device type unless the caller
-        # passed one explicitly. Callers without a device_type (legacy tests used
-        # to call self.init_pg() directly) keep the historical nccl default.
+        # passed one explicitly. Non-instantiated legacy subclasses (e.g.
+        # TestDistributedCheckpointing, TestShardedTensorBinaryOps) have no
+        # device_type attribute and keep the historical nccl default.
         if backend is None:
             device_type = getattr(self, "device_type", None)
             if device_type is None:
@@ -120,23 +121,38 @@ class ShardedTensorTestBase(MultiProcessTestCase):
 
 
 # wrapper to initialize comms (processgroup + rpc)
-def with_comms(func=None, init_rpc=True, backend=None):
+def with_comms(func=None, init_rpc=True, backend=None, *, backend_override=False):
+    """Initialize comms (process group + optional RPC) around a test method.
+
+    For a per-device variant (a class instantiated with
+    ``instantiate_device_type_tests``, which carries ``device_type``), the
+    backend is resolved from ``self.backend(device_type)``; a ``backend=``
+    argument is only honoured when ``backend_override=True`` is also passed.
+    This keeps import-time ``backend=...`` call sites from pinning every
+    per-device variant to one backend. Legacy callers without ``device_type``
+    keep using ``backend`` (defaulting to ``"nccl"``). ``init_rpc=False``
+    skips the RPC agent.
+    """
+    if backend_override and backend is None:
+        raise ValueError(
+            "with_comms(backend_override=True) requires an explicit backend"
+        )
     if func is None:
         return partial(
             with_comms,
             init_rpc=init_rpc,
             backend=backend,
+            backend_override=backend_override,
         )
 
     @wraps(func)
     def wrapper(self, *args, **kwargs):
         device_type = getattr(self, "device_type", None)
         backend_name = backend
-        # For a per-device variant an explicit backend wins; otherwise resolve the
-        # variant's default backend. Callers without a device_type keep the
-        # backend they passed, which is their admission contract.
         if device_type is not None:
-            if backend_name is None:
+            if backend_override:
+                backend_name = backend
+            else:
                 try:
                     backend_name = self.backend(device_type)
                 except ValueError:
@@ -145,6 +161,9 @@ def with_comms(func=None, init_rpc=True, backend=None):
             # rather than in init_pg so the variant is skipped.
             if not dist.is_backend_available(backend_name):
                 sys.exit(TEST_SKIPS["backend_unavailable"].exit_code)
+        elif backend_name is None:
+            # Legacy callers without device_type keep the historical nccl default.
+            backend_name = "nccl"
         if backend_name != dist.Backend.GLOO:
             # Count the devices of the test's own type: torch.accelerator reports
             # PrivateUse1 whenever it is registered, which is the wrong count for

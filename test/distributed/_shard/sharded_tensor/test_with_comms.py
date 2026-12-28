@@ -77,7 +77,15 @@ class _FakeInitPgCase:
 
 
 class _FakeLegacyInitPgCase:
-    """Stand-in for a legacy caller that has no device_type attribute."""
+    """Stand-in for a non-instantiated ShardedTensorTestBase subclass.
+
+    Legacy subclasses that do not call ``instantiate_device_type_tests``
+    (e.g. ``TestDistributedCheckpointing`` in
+    ``test/distributed/checkpoint/test_checkpoint.py`` and
+    ``TestShardedTensorBinaryOps`` in
+    ``test/distributed/_shard/sharded_tensor/ops/test_binary_cmp.py``) have no
+    ``device_type`` attribute, so ``getattr(self, "device_type", None)`` is None.
+    """
 
     world_size = 4
     rank = 2
@@ -110,8 +118,8 @@ class TestWithCommsContract(TestCase):
         fake.destroy_comms.assert_called_once_with(destroy_rpc=False)
         self.assertEqual(fake.body_calls, 1)
 
-    def test_explicit_backend_overrides_device_default(self):
-        fake = _FakeShardedTensorTest("gloo")
+    def test_explicit_backend_is_ignored_without_override(self):
+        fake = _FakeShardedTensorTest("nccl")
         device_module = _FakeDeviceModule(fake.world_size)
         with (
             mock.patch.object(
@@ -120,11 +128,31 @@ class TestWithCommsContract(TestCase):
             mock.patch("torch.get_device_module", return_value=device_module) as m_dev,
         ):
             _call_comms(fake, init_rpc=False, backend="custom_backend")
+        m_avail.assert_called_once_with("nccl")
+        m_dev.assert_called_once_with(fake.device_type)
+        fake.init_comms.assert_called_once_with(init_rpc=False, backend="nccl")
+
+    def test_explicit_backend_override_opt_in(self):
+        fake = _FakeShardedTensorTest("nccl")
+        device_module = _FakeDeviceModule(fake.world_size)
+        with (
+            mock.patch.object(
+                dist, "is_backend_available", return_value=True
+            ) as m_avail,
+            mock.patch("torch.get_device_module", return_value=device_module) as m_dev,
+        ):
+            _call_comms(
+                fake, init_rpc=False, backend="custom_backend", backend_override=True
+            )
         m_avail.assert_called_once_with("custom_backend")
         m_dev.assert_called_once_with(fake.device_type)
         fake.init_comms.assert_called_once_with(
             init_rpc=False, backend="custom_backend"
         )
+
+    def test_backend_override_requires_backend(self):
+        with self.assertRaisesRegex(ValueError, "requires an explicit backend"):
+            with_comms(init_rpc=False, backend_override=True)
 
     def test_missing_default_backend_skips(self):
         fake = _FakeShardedTensorTest(ValueError("no default backend"))
@@ -170,21 +198,6 @@ class TestWithCommsContract(TestCase):
         m_avail.assert_called_once_with("nccl")
         m_dev.assert_called_once_with(fake.device_type)
         fake.init_comms.assert_not_called()
-
-    def test_enough_devices_run_the_body(self):
-        fake = _FakeShardedTensorTest("nccl")
-        device_module = _FakeDeviceModule(fake.world_size)
-        with (
-            mock.patch.object(
-                dist, "is_backend_available", return_value=True
-            ) as m_avail,
-            mock.patch("torch.get_device_module", return_value=device_module) as m_dev,
-        ):
-            _call_comms(fake, init_rpc=False)
-        m_avail.assert_called_once_with("nccl")
-        m_dev.assert_called_once_with(fake.device_type)
-        fake.init_comms.assert_called_once_with(init_rpc=False, backend="nccl")
-        self.assertEqual(fake.body_calls, 1)
 
 
 class TestInitPgContract(TestCase):
