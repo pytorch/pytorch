@@ -1282,24 +1282,32 @@ def unfold_backward(
 
 
 @register_decomposition(aten.logit_backward.default)
-@pw_cast_for_opmath
 def logit_backward(
     grad_output: Tensor, self: Tensor, eps: float | None = None
 ) -> Tensor:
-    if eps is not None:
-        lo = eps
-        hi = 1.0 - lo
-        return torch.where(
-            torch.logical_and(self >= lo, self <= hi),
-            grad_output / (self * (1.0 - self)),
-            0.0,
-        )
-    else:
-        return torch.where(
-            torch.logical_and(self >= 0.0, self <= 1.0),
-            grad_output / (self * (1.0 - self)),
-            self.new_full((), float("nan")),
-        )
+    # The CPU kernel computes in the input dtype and its vectorized body keeps the
+    # gradient where lo <= x <= hi; the CUDA kernel computes in opmath and replaces
+    # x < lo or x > hi.
+    if self.device.type == "cpu":
+        dtype = torch.result_type(grad_output, self)
+        return _logit_backward(grad_output.to(dtype), self.to(dtype), eps, True)
+    return pw_cast_for_opmath(_logit_backward)(grad_output, self, eps, False)
+
+
+def _logit_backward(
+    grad_output: Tensor, self: Tensor, eps: float | None, in_range_form: bool
+) -> Tensor:
+    gradient = grad_output / (self * (1.0 - self))
+    # eps (None means -1) is converted to the computation dtype, and a negative eps
+    # means no clamping, with NaN outside [0, 1].
+    eps_t = self.new_full((), -1.0 if eps is None else eps)
+    no_clamp = eps_t < 0
+    lo = torch.where(no_clamp, 0.0, eps_t)
+    hi = 1.0 - lo
+    fill = torch.where(no_clamp, self.new_full((), float("nan")), 0.0)
+    if in_range_form:
+        return torch.where((self >= lo) & (self <= hi), gradient, fill)
+    return torch.where((self < lo) | (self > hi), fill, gradient)
 
 
 @register_decomposition(aten.dropout)
