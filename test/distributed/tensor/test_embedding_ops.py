@@ -1,6 +1,7 @@
 # Owner(s): ["oncall: distributed"]
 
 import sys
+import unittest
 
 import torch
 from torch.distributed.tensor import (
@@ -41,6 +42,12 @@ class TestEmbeddingOp(DTensorContinuousTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     world_size = NUM_DEVICES
+
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type != "cpu" and torch.accelerator.device_count() < cls.world_size:
+            raise unittest.SkipTest(f"Requires {cls.world_size} accelerators")
+        return cls.world_size
 
     def _apply_sharding(self, embedding_mod, shard_dim, device_mesh):
         def shard_embedding_fn(name, module, device_mesh):

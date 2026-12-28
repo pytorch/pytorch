@@ -1,6 +1,8 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
 # Owner(s): ["oncall: distributed"]
 
+import unittest
+
 import torch
 from torch.distributed._local_tensor import (
     maybe_disable_local_tensor_mode,
@@ -27,7 +29,15 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 )
 
 
-class DTensorInitOpsTest(DTensorContinuousTestBase):
+class _DTensorInitTestBase(DTensorContinuousTestBase):
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type != "cpu" and torch.accelerator.device_count() < cls.world_size:
+            raise unittest.SkipTest(f"Requires {cls.world_size} accelerators")
+        return cls.world_size
+
+
+class DTensorInitOpsTest(_DTensorInitTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     world_size = NUM_DEVICES
@@ -68,7 +78,7 @@ class DTensorInitOpsTest(DTensorContinuousTestBase):
         self.assertEqual(expected, dtensor.to_local())
 
 
-class DTensorConstructorTest(DTensorContinuousTestBase):
+class DTensorConstructorTest(_DTensorInitTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     world_size = 4
