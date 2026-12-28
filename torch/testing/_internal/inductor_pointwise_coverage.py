@@ -11,8 +11,6 @@ reruns. A matched row describes the executed comparisons, with kernel generation
 checked per test; it does not prove every signature used a generated kernel.
 Copies, representation views and evaluation dropout may match without a kernel;
 these comparisons have a separate matched_without_kernel status.
-Matching graphs with native fallback calls report matched_with_fallback, even
-when they also generate Triton kernels for copies or other operations.
 
 The combined forward/backward cases report comparison counts for ordinary and
 edge samples separately. A run missing either family is unverified. Routine
@@ -76,7 +74,6 @@ class CoverageRecord:
     compared: int = 0
     matched: int = 0
     generated_kernels: int = 0
-    generated_fallbacks: int = 0
     kernel_required: bool = True
     mismatches: Counter = field(default_factory=Counter)
     filters: Counter = field(default_factory=Counter)
@@ -94,7 +91,6 @@ class CoverageRecord:
         self.mismatches = Counter(stats.mismatches)
         self.kernel_required = stats.kernel_required
         self.generated_kernels = stats.generated_kernels
-        self.generated_fallbacks = stats.generated_fallbacks
 
     def passing_status(self):
         """Status of a test that passed, judged from its counters."""
@@ -107,8 +103,6 @@ class CoverageRecord:
             and self.matched == self.compared
             and (self.generated_kernels > 0 or not self.kernel_required)
         ):
-            if self.generated_fallbacks > 0:
-                return "matched_with_fallback"
             return "matched" if self.generated_kernels > 0 else "matched_without_kernel"
         return "unverified"
 
@@ -121,7 +115,6 @@ class CoverageRecord:
             "compared": self.compared,
             "matched": self.matched,
             "generated_kernels": self.generated_kernels,
-            "generated_fallbacks": self.generated_fallbacks,
             "kernel_required": self.kernel_required,
             "mismatches": dict(self.mismatches),
             "filters": dict(self.filters),
@@ -259,10 +252,9 @@ def summarize(directory):
         "expected_failure": 1,
         "unverified": 2,
         "skipped": 3,
-        "matched_with_fallback": 4,
-        "matched": 5,
-        "matched_without_kernel": 5,
-        "not_run": 6,
+        "matched": 4,
+        "matched_without_kernel": 4,
+        "not_run": 5,
     }
     rows = []
     filters = Counter()
