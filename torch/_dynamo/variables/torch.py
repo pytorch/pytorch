@@ -897,8 +897,8 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
     def _get_handlers() -> dict[Callable[..., Any], Callable[..., Any]]:
         """Build a dict from function -> method to handle it so that we are O(1)
         in terms of the number of function with special handling."""
-        # These modules import builder.py and look up functions all over torch, so
-        # they can't be imported before both are loaded.
+        # These modules import from this package, which is still being loaded when it
+        # imports torch.py, and they look up functions all over torch.
         from . import (
             _torch_handlers_autograd,
             _torch_handlers_checks,
