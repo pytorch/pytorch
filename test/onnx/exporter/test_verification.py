@@ -8,7 +8,7 @@ import json
 import torch
 from torch.onnx._internal.exporter import _verification
 from torch.testing._internal import common_utils
-from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.common_utils import HardwareClassification, parametrize
 
 
 class VerificationInfoTest(common_utils.TestCase):
@@ -52,10 +52,9 @@ class VerificationInfoTest(common_utils.TestCase):
         self.assertEqual(verification_info.expected_dtype, torch.int64)
         self.assertEqual(verification_info.actual_dtype, torch.int64)
 
-    def test_from_tensors_integer_overflow(self):
-        # Integer subtraction must not wrap before the absolute difference is
-        # computed. Cover signed and unsigned integer widths.
-        cases = (
+    @parametrize(
+        "dtype, expected_value, actual_value, expected_diff",
+        [
             (torch.int8, 127, -128, 255.0),
             (torch.uint8, 0, 255, 255.0),
             (torch.int16, 32767, -32768, 65535.0),
@@ -67,13 +66,17 @@ class VerificationInfoTest(common_utils.TestCase):
                 float(torch.iinfo(torch.int64).max)
                 - float(torch.iinfo(torch.int64).min),
             ),
-        )
-        for dtype, expected_value, actual_value, expected_diff in cases:
-            with self.subTest(dtype=dtype):
-                expected = torch.tensor([expected_value], dtype=dtype)
-                actual = torch.tensor([actual_value], dtype=dtype)
-                max_abs_diff, _, _, _ = _verification._compare_tensors(expected, actual)
-                self.assertAlmostEqual(max_abs_diff, expected_diff)
+        ],
+    )
+    def test_from_tensors_integer_overflow(
+        self, dtype, expected_value, actual_value, expected_diff
+    ):
+        # Integer subtraction must not wrap before the absolute difference is
+        # computed. Cover signed and unsigned integer widths.
+        expected = torch.tensor([expected_value], dtype=dtype)
+        actual = torch.tensor([actual_value], dtype=dtype)
+        max_abs_diff, _, _, _ = _verification._compare_tensors(expected, actual)
+        self.assertAlmostEqual(max_abs_diff, expected_diff)
 
     def test_asdict(self):
         # Test the asdict method
