@@ -40,23 +40,6 @@ def handle_sym_stride(
     return None
 
 
-@register(torch.fx.experimental.symbolic_shapes.guarding_hint_or_throw)
-def handle_guarding_hint_or_throw(
-    self,
-    tx: "InstructionTranslatorBase",
-    expr: VariableTracker,
-) -> VariableTracker | None:
-    if isinstance(expr, SymNodeVariable):
-        return VariableTracker.build(
-            tx,
-            torch.fx.experimental.symbolic_shapes.guarding_hint_or_throw(expr.sym_num),
-        )
-    elif expr.is_python_constant():
-        return expr
-    else:
-        return None
-
-
 @register(torch.fx.experimental.symbolic_shapes.optimization_hint)
 def handle_optimization_hint(
     self,
@@ -79,67 +62,19 @@ def handle_optimization_hint(
 
 
 @register(torch.fx.experimental.symbolic_shapes.guard_size_oblivious)  # type: ignore[deprecated]
-def handle_guard_size_oblivious(
+@register(
+    torch.fx.experimental.symbolic_shapes.guard_or_false,
+    torch.fx.experimental.symbolic_shapes.guard_or_true,
+    torch.fx.experimental.symbolic_shapes.guarding_hint_or_throw,
+    torch.fx.experimental.symbolic_shapes.statically_known_false,
+    torch.fx.experimental.symbolic_shapes.statically_known_true,
+)
+def handle_symbolic_shape_query(
     self, tx: "InstructionTranslatorBase", expr: VariableTracker
 ) -> VariableTracker | None:
     if isinstance(expr, SymNodeVariable):
         # TODO: this probably should be folded somewhere else but I'm not sure where
-        # TODO: some of the other symbolic_shapes special tools can also get this treatment too
-        return VariableTracker.build(
-            tx,
-            torch.fx.experimental.symbolic_shapes.guard_size_oblivious(  # type: ignore[deprecated]
-                expr.sym_num
-            ),
-        )
-    elif expr.is_python_constant():
-        return expr
-    else:
-        return None
-
-
-@register(torch.fx.experimental.symbolic_shapes.guard_or_true)
-def handle_guard_or_true(
-    self, tx: "InstructionTranslatorBase", expr: VariableTracker
-) -> VariableTracker | None:
-    if isinstance(expr, SymNodeVariable):
-        # TODO: this probably should be folded somewhere else but I'm not sure where
-        # TODO: some of the other symbolic_shapes special tools can also get this treatment too
-        return VariableTracker.build(
-            tx,
-            torch.fx.experimental.symbolic_shapes.guard_or_true(expr.sym_num),
-        )
-    elif expr.is_python_constant():
-        return expr
-    else:
-        return None
-
-
-@register(torch.fx.experimental.symbolic_shapes.guard_or_false)
-def handle_guard_or_false(
-    self, tx: "InstructionTranslatorBase", expr: VariableTracker
-) -> VariableTracker | None:
-    if isinstance(expr, SymNodeVariable):
-        # TODO: this probably should be folded somewhere else but I'm not sure where
-        # TODO: some of the other symbolic_shapes special tools can also get this treatment too
-        return VariableTracker.build(
-            tx,
-            torch.fx.experimental.symbolic_shapes.guard_or_false(expr.sym_num),
-        )
-    elif expr.is_python_constant():
-        return expr
-    else:
-        return None
-
-
-@register(torch.fx.experimental.symbolic_shapes.statically_known_false)
-def handle_statically_known_false(
-    self, tx: "InstructionTranslatorBase", expr: VariableTracker
-) -> VariableTracker | None:
-    if isinstance(expr, SymNodeVariable):
-        return VariableTracker.build(
-            tx,
-            torch.fx.experimental.symbolic_shapes.statically_known_false(expr.sym_num),
-        )
+        return VariableTracker.build(tx, self.value(expr.sym_num))
     elif expr.is_python_constant():
         return expr
     else:
@@ -183,21 +118,6 @@ def guard_scalar(
         # pyrefly: ignore [bad-argument-type, unbound-name]
         torch.fx.experimental.symbolic_shapes.guard_scalar(val),
     )
-
-
-@register(torch.fx.experimental.symbolic_shapes.statically_known_true)
-def handle_statically_known_true(
-    self, tx: "InstructionTranslatorBase", expr: VariableTracker
-) -> VariableTracker | None:
-    if isinstance(expr, SymNodeVariable):
-        return VariableTracker.build(
-            tx,
-            torch.fx.experimental.symbolic_shapes.statically_known_true(expr.sym_num),
-        )
-    elif expr.is_python_constant():
-        return expr
-    else:
-        return None
 
 
 @register(torch.fx.experimental.symbolic_shapes.sym_and)

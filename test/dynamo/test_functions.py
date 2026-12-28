@@ -4384,6 +4384,24 @@ partial_fn = functools.partial(fn, scale=2)
         opt = torch.compile(func, backend="eager", fullgraph=True)
         self.assertEqual(opt(x), func(x))
 
+    @parametrize("name", ("gcd", "lcm"))
+    def test_math_gcd_lcm_index_objects(self, name):
+        class IndexLike:
+            def __init__(self, value):
+                self.value = value
+
+            def __index__(self):
+                return self.value
+
+        fn = getattr(math, name)
+
+        def func(x):
+            return x + 1, fn(IndexLike(12), 18), fn(IndexLike(4), IndexLike(6), 10)
+
+        x = torch.rand(10)
+        opt = torch.compile(func, backend="eager", fullgraph=True)
+        self.assertEqual(opt(x), func(x))
+
     def test_math_ceil_floor_trunc_unchanged(self):
         @torch.compile(backend="eager", fullgraph=True)
         def constant(x):

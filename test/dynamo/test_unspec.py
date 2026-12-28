@@ -1588,6 +1588,34 @@ else:
         o1_2 = opt_model(x2, 2)
         self.assertEqual(o1_2_ref, o1_2)
 
+    @parametrize(
+        "name, dynamic, unbacked, always, never",
+        (
+            ("guard_or_false", True, False, True, False),
+            ("guard_or_true", True, True, True, False),
+            ("guard_size_oblivious", True, None, True, False),
+            ("guarding_hint_or_throw", True, None, True, False),
+            ("statically_known_false", False, False, False, True),
+            ("statically_known_true", False, False, True, False),
+        ),
+    )
+    def test_symbolic_shape_queries(self, name, dynamic, unbacked, always, never):
+        query = getattr(torch.fx.experimental.symbolic_shapes, name)
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x, y):
+            size = x.shape[0]
+            of_dynamic = query(size > 3), query(size >= 0), query(size < 0)
+            of_unbacked = None if unbacked is None else query(y.shape[0] > 3)
+            return x + 1, of_dynamic, of_unbacked, query(True), query(False)
+
+        x, y = torch.ones(5), torch.ones(7)
+        torch._dynamo.mark_dynamic(x, 0)
+        torch._dynamo.decorators.mark_unbacked(y, 0)
+        out, *results = fn(x, y)
+        self.assertEqual(out, x + 1)
+        self.assertEqual(results, [(dynamic, always, never), unbacked, True, False])
+
     def test_float_guard_source_on_recompile(self):
         # Regression test: when a float attribute triggers recompilation and
         # becomes dynamic, the guard produced by produce_guards_verbose should
