@@ -49,7 +49,6 @@ from typing import (
     TypedDict,
     Union,
 )
-from typing_extensions import ParamSpec, TypeVar
 
 import sympy
 
@@ -4456,26 +4455,14 @@ class DynamoTracerOutput:
 
 _compile_id_counter = itertools.count()
 
-P = ParamSpec("P")
-R = TypeVar("R")
-
 
 class LazyProxy:
-    def __init__(
-        self,
-        tracer: "SubgraphTracer",
-        fn: Callable[P, R],
-        *args: P.args,
-        **kwargs: P.kwargs,
-    ) -> None:
+    def __init__(self, tracer: "SubgraphTracer", fn: Callable[[], fx.Proxy]) -> None:
         self.tracer = tracer
-        # pyrefly: ignore [invalid-type-var]
         self.fn = fn
-        self.args = args
-        self.kwargs = kwargs
 
-    def __call__(self) -> Any:
-        return self.fn(*self.args, **self.kwargs)
+    def __call__(self) -> fx.Proxy:
+        return self.fn()
 
 
 class SubgraphTracer(fx.Tracer):
@@ -4955,84 +4942,45 @@ class SubgraphTracer(fx.Tracer):
                 and s.node.expr not in self.bound_symbols
             )
 
-        def _proxy_with_example_value(
-            example_value: Any, *args: Any, **kwargs: Any
-        ) -> fx.Proxy:
-            # We need to insert proxy for creating sym_size/sym_stride/sym_storage right after e_proxy
-            nonlocal e_proxy
-            e_proxy = e_proxy() if isinstance(e_proxy, LazyProxy) else e_proxy
-            if not isinstance(e_proxy, torch.fx.Proxy):
-                raise AssertionError(
-                    f"e_proxy must be an fx.Proxy, got {type(e_proxy)}"
-                )
-            with tracer.graph.inserting_after(e_proxy.node):
-                proxy = tracer.create_proxy(*args, **kwargs)
-                set_example_value(proxy.node, example_value)
-                return proxy
+        def bind(s: Any, method: str, op: Any, *op_args: int) -> None:
+            log.debug(
+                "track_produced_symints %s for %s.%s%s at debug_level %s",
+                s,
+                e_proxy,
+                method,
+                list(op_args) or "",
+                tracer.debug_level,
+            )
+
+            def create_symint_proxy() -> fx.Proxy:
+                # We need to insert proxy for creating sym_size/sym_stride/sym_storage right after e_proxy
+                if not isinstance(e_proxy, torch.fx.Proxy):
+                    raise AssertionError(
+                        f"e_proxy must be an fx.Proxy, got {type(e_proxy)}"
+                    )
+                with tracer.graph.inserting_after(e_proxy.node):
+                    proxy = tracer.create_proxy(
+                        "call_function", op, (e_proxy, *op_args), {}, type_expr=type(s)
+                    )
+                    set_example_value(proxy.node, s)
+                    return proxy
+
+            self.track_produced_symints(s, LazyProxy(tracer, create_symint_proxy))
 
         if isinstance(example_value, torch.Tensor):
+            aten = torch.ops.aten
             for i, s in enumerate(example_value.size()):
                 if need_bind(s):
-                    log.debug(
-                        "track_produced_symints %s for %s.size()[%s] at debug_level %s",
-                        s,
-                        e_proxy,
-                        i,
-                        tracer.debug_level,
-                    )
-                    lazy_proxy = LazyProxy(
-                        tracer,
-                        _proxy_with_example_value,
-                        s,
-                        "call_function",
-                        torch.ops.aten.sym_size.int,
-                        (e_proxy, i),
-                        {},
-                        type_expr=type(s),
-                    )
-                    self.track_produced_symints(s, lazy_proxy)
+                    bind(s, "size()", aten.sym_size.int, i)
 
             storage_offset = example_value.storage_offset()
             if need_bind(storage_offset):
-                log.debug(
-                    "track_produced_symints %s for %s.storage_offset() at debug_level %s",
-                    storage_offset,
-                    e_proxy,
-                    tracer.debug_level,
-                )
-                lazy_proxy = LazyProxy(
-                    tracer,
-                    _proxy_with_example_value,
-                    storage_offset,
-                    "call_function",
-                    torch.ops.aten.sym_storage_offset,
-                    (e_proxy,),
-                    {},
-                    type_expr=type(storage_offset),
-                )
-                self.track_produced_symints(storage_offset, lazy_proxy)
+                bind(storage_offset, "storage_offset()", aten.sym_storage_offset)
 
             if example_value.layout is torch.strided:
                 for i, s in enumerate(example_value.stride()):
                     if need_bind(s):
-                        log.debug(
-                            "track_produced_symints %s for %s.stride()[%s] at debug_level %s",
-                            s,
-                            e_proxy,
-                            i,
-                            tracer.debug_level,
-                        )
-                        lazy_proxy = LazyProxy(
-                            tracer,
-                            _proxy_with_example_value,
-                            s,
-                            "call_function",
-                            torch.ops.aten.sym_stride.int,
-                            (e_proxy, i),
-                            {},
-                            type_expr=type(s),
-                        )
-                        self.track_produced_symints(s, lazy_proxy)
+                        bind(s, "stride()", aten.sym_stride.int, i)
 
             elif example_value.layout is torch.sparse_coo:
                 self.track_produced_symints(example_value._indices(), e_proxy)
