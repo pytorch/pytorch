@@ -3,12 +3,14 @@
 
 import functools
 import itertools
+from contextlib import nullcontext
 
 import torch
 import torch.distributed._functional_collectives as funcol
 import torch.distributed.tensor._random as random
 from torch.distributed._local_tensor import (
     LocalTensor,
+    LocalTensorMode,
     maybe_disable_local_tensor_mode,
     maybe_run_for_local_tensor,
 )
@@ -35,6 +37,7 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    parametrize,
     run_tests,
     TestCase,
 )
@@ -126,7 +129,7 @@ class DistTensorRandomInitTest(DTensorTestBase):
         """Test multinomial with sharded batch dimension."""
         device_mesh = _build_mesh(device, self.world_size)
         # Create a probability tensor with shape [8, 4] (batch_size=8, categories=4)
-        probs = torch.rand(8, 4, device=self.device_type)
+        probs = torch.rand(8, 4, device=device_mesh.device_type)
         probs = probs / probs.sum(dim=-1, keepdim=True)  # normalize to valid probs
 
         # Shard on batch dim (dim 0) — should work
@@ -156,7 +159,7 @@ class DistTensorRandomInitTest(DTensorTestBase):
     def test_init_with_user_generator(self, device):
         device_mesh = _build_mesh(device, self.world_size)
         torch.manual_seed(42)
-        rng = torch.Generator(device=self.device_type).manual_seed(42)
+        rng = torch.Generator(device=device_mesh.device_type).manual_seed(42)
         t1 = torch.distributed.tensor.empty(
             (8, 3), device_mesh=device_mesh, placements=[Shard(0)]
         )
@@ -406,22 +409,21 @@ class DistTensorRandomOpTest(DTensorTestBase):
 
     @with_comms
     def test_rng_tracker_init(self, device):
+        device_type = torch.device(device).type
         torch.manual_seed(self.rank)
         seed_local = (
-            torch.zeros_like(torch.empty(1), device=self.device_type)
-            + torch.initial_seed()
+            torch.zeros_like(torch.empty(1), device=device_type) + torch.initial_seed()
         )
         torch.distributed.broadcast(seed_local, src=0)
         # if local tensor, it should automatically reconcile after the broadcast
         # since all virtual ranks should have rank 0's initial_seed()
         seed_from_rank_0 = seed_local
 
-        device_type = torch.device(device).type
         device_mesh = DeviceMesh(device_type, torch.arange(self.world_size))
         # seed synchronization now does NOT happen after the first `distribute_tensor`
         # call
         dt = distribute_tensor(
-            torch.empty([self.world_size], device=self.device_type),
+            torch.empty([self.world_size], device=device_type),
             device_mesh,
             [Shard(0)],
         )
@@ -433,7 +435,7 @@ class DistTensorRandomOpTest(DTensorTestBase):
         # We do not maintain the copy of the seed in dtensor, but we do mutate the global rng state
         # since we now always pull it fresh from the local device generator
         self.assertEqual(
-            seed_from_rank_0, get_generator_seed_for_device_type(self.device_type)
+            seed_from_rank_0, get_generator_seed_for_device_type(device_type)
         )
 
     @with_comms
@@ -792,7 +794,8 @@ class DistTensorRandomOpTest(DTensorTestBase):
 class TestPhiloxState(TestCase):
     hw_classification = HardwareClassification.CPU
 
-    def test_philox_state_seed_roundtrip(self, device):
+    @parametrize("use_local_tensor", [False, True])
+    def test_philox_state_seed_roundtrip(self, device, use_local_tensor):
         """
         Test that _PhiloxState seed can be read and re-set without error.
 
@@ -803,6 +806,10 @@ class TestPhiloxState(TestCase):
         The fix ensures the seed getter returns a tensor, preventing any
         int conversion issues when the high bit is set.
         """
+        with LocalTensorMode(2) if use_local_tensor else nullcontext():
+            self._check_seed_roundtrip(device)
+
+    def _check_seed_roundtrip(self, device):
         from torch.distributed.tensor._random import _PhiloxState
 
         state = torch.zeros(16, dtype=torch.uint8, device=device)
@@ -816,7 +823,7 @@ class TestPhiloxState(TestCase):
 class TestDTensorRandomCPU(TestCase):
     hw_classification = HardwareClassification.CPU
 
-    def test_run_dtensor_rng_op_rejects_non_accelerator(self, device):
+    def test_run_dtensor_rng_op_rejects_non_accelerator(self):
         """run_dtensor_rng_op only supports the current accelerator device."""
         from torch._prims.rng_prims import run_dtensor_rng_op
 
@@ -824,7 +831,7 @@ class TestDTensorRandomCPU(TestCase):
             RuntimeError, "run_dtensor_rng_op only supports the current accelerator"
         ):
             run_dtensor_rng_op(
-                0, 4, torch.ops.aten.rand_like.default, torch.empty(8, device=device)
+                0, 4, torch.ops.aten.rand_like.default, torch.empty(8, device="cpu")
             )
 
 
@@ -1235,7 +1242,6 @@ instantiate_device_type_tests(
     allow_xpu=True,
 )
 instantiate_device_type_tests(TestPhiloxState, globals(), only_for=["cpu"])
-instantiate_device_type_tests(TestDTensorRandomCPU, globals(), only_for=["cpu"])
 
 
 if __name__ == "__main__":
