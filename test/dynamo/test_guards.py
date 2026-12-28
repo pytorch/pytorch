@@ -2,6 +2,7 @@
 import dataclasses
 import types
 import unittest
+import unittest.mock
 
 import torch
 import torch._dynamo.testing
