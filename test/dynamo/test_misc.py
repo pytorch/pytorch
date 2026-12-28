@@ -19760,7 +19760,7 @@ A.last
             return x + 2, foo0
 
         res, foo = run(torch.zeros(1), Foo(0))
-        self.assertTrue(res, torch.ones(1))
+        self.assertEqual(res, torch.ones(1))
         self.assertEqual(foo.x, 1)
 
     def test_dataclass_replace_sourceless_instance(self):
