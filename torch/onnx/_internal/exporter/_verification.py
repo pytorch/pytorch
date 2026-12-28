@@ -132,6 +132,15 @@ def _compare_tensors(
     if expected.dtype == torch.bool:
         expected = expected.to(torch.float32)
         actual = actual.to(torch.float32)
+    elif (
+        not expected.is_floating_point()
+        and not expected.is_complex()
+        and not actual.is_floating_point()
+        and not actual.is_complex()
+    ):
+        # Promote integer tensors before subtraction to avoid overflow.
+        expected = expected.to(torch.float64)
+        actual = actual.to(torch.float64)
     if torch.is_complex(expected):
         expected = torch.view_as_real(expected)
     abs_diff = torch.abs(expected - actual)

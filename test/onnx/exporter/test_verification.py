@@ -52,6 +52,29 @@ class VerificationInfoTest(common_utils.TestCase):
         self.assertEqual(verification_info.expected_dtype, torch.int64)
         self.assertEqual(verification_info.actual_dtype, torch.int64)
 
+    def test_from_tensors_integer_overflow(self):
+        # Integer subtraction must not wrap before the absolute difference is
+        # computed. Cover signed and unsigned integer widths.
+        cases = (
+            (torch.int8, 127, -128, 255.0),
+            (torch.uint8, 0, 255, 255.0),
+            (torch.int16, 32767, -32768, 65535.0),
+            (torch.int32, 2147483647, -2147483648, 4294967295.0),
+            (
+                torch.int64,
+                torch.iinfo(torch.int64).max,
+                torch.iinfo(torch.int64).min,
+                float(torch.iinfo(torch.int64).max)
+                - float(torch.iinfo(torch.int64).min),
+            ),
+        )
+        for dtype, expected_value, actual_value, expected_diff in cases:
+            with self.subTest(dtype=dtype):
+                expected = torch.tensor([expected_value], dtype=dtype)
+                actual = torch.tensor([actual_value], dtype=dtype)
+                max_abs_diff, _, _, _ = _verification._compare_tensors(expected, actual)
+                self.assertAlmostEqual(max_abs_diff, expected_diff)
+
     def test_asdict(self):
         # Test the asdict method
         expected = torch.tensor([1.0, 2.0, 3.0])
