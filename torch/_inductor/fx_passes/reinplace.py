@@ -914,6 +914,9 @@ def reinplace_inplaceable_ops_core(
     def can_inplace(node, mutated_arg):
         # ls should be a list of tensors that all shares the same storage.
         def _overlap(ls) -> bool:
+            # compute_overlapping_tensors compares ranges in elements, not bytes
+            if len(OrderedSet([t.element_size() for t in ls])) > 1:
+                return True
             try:
                 return len(compute_overlapping_tensors(ls)) != 0
             except GuardOnDataDependentSymNode:
