@@ -1,4 +1,7 @@
 # Owner(s): ["module: PrivateUse1"]
+import subprocess
+import sys
+import textwrap
 import unittest
 
 import numpy as np
@@ -167,6 +170,200 @@ class PrivateUse1BackendTest(TestCase):
         torch._dynamo.disable(self.assertTrue)(
             np.allclose(unwrap(res), np.array([2.0, 8.0]))
         )
+
+    def test_accelerator_synchronize_lazy_init_contracts(self):
+        with self.assertRaisesRegex(TypeError, "incompatible function arguments"):
+            torch._C._accelerator_synchronizeDevice(device_index=0)  # type: ignore[call-arg]
+
+        sync_err = "Backend doesn't support synchronizing all streams on device."
+        cases = {
+            "lazy_init_without_context_lazy_init": textwrap.dedent(
+                f"""\
+                import torch
+                from torch.utils.backend_registration import (
+                    _setup_privateuseone_for_python_backend,
+                )
+
+                class LazyBackend:
+                    def __init__(self):
+                        self.initialized = False
+                        self.lazy_init_calls = 0
+
+                    def _lazy_init(self):
+                        self.lazy_init_calls += 1
+                        self.initialized = True
+
+                    def init(self):
+                        self._lazy_init()
+
+                    def is_initialized(self):
+                        return self.initialized
+
+                mod = LazyBackend()
+                _setup_privateuseone_for_python_backend("myacc", backend_module=mod)
+                for arg in (None, "myacc", torch.device("myacc"), 0):
+                    torch.accelerator.synchronize(arg)
+                torch.accelerator.synchronize()
+                if mod.lazy_init_calls != 0:
+                    raise AssertionError(f"expected 0 _lazy_init calls, got {{mod.lazy_init_calls}}")
+                try:
+                    torch.accelerator.synchronize("cpu")
+                    raise AssertionError("expected ValueError for cpu")
+                except ValueError as e:
+                    if "doesn't match the current accelerator" not in str(e):
+                        raise
+                mod.init()
+                for call in (
+                    lambda: torch.accelerator.synchronize(),
+                    lambda: torch.accelerator.synchronize("myacc"),
+                    lambda: torch.accelerator.synchronize(0),
+                ):
+                    try:
+                        call()
+                        raise AssertionError("expected RuntimeError after mod.init()")
+                    except RuntimeError as e:
+                        if {sync_err!r} not in str(e):
+                            raise
+                """
+            ),
+            "eager_dummy_backend_module": textwrap.dedent(
+                f"""\
+                import torch
+                from torch.utils.backend_registration import (
+                    _setup_privateuseone_for_python_backend,
+                )
+
+                _setup_privateuseone_for_python_backend("myacc")
+                for call in (
+                    lambda: torch.accelerator.synchronize(),
+                    lambda: torch.accelerator.synchronize(0),
+                ):
+                    try:
+                        call()
+                        raise AssertionError("expected RuntimeError for eager backend")
+                    except RuntimeError as e:
+                        if {sync_err!r} not in str(e):
+                            raise
+                """
+            ),
+            "no_lazy_init_with_is_initialized_false": textwrap.dedent(
+                """\
+                import torch
+                from torch.utils.backend_registration import (
+                    _setup_privateuseone_for_python_backend,
+                )
+
+                class UninitBackend:
+                    def is_initialized(self):
+                        return False
+
+                _setup_privateuseone_for_python_backend(
+                    "myacc", backend_module=UninitBackend()
+                )
+                torch.accelerator.synchronize()
+                torch.accelerator.synchronize(0)
+                """
+            ),
+            "no_lazy_init_without_is_initialized": textwrap.dedent(
+                f"""\
+                import torch
+                from torch.utils.backend_registration import (
+                    _setup_privateuseone_for_python_backend,
+                )
+
+                class BareBackend:
+                    pass
+
+                _setup_privateuseone_for_python_backend(
+                    "myacc", backend_module=BareBackend()
+                )
+                try:
+                    torch.accelerator.synchronize()
+                    raise AssertionError("expected RuntimeError for bare eager backend")
+                except RuntimeError as e:
+                    if {sync_err!r} not in str(e):
+                        raise
+                """
+            ),
+            "is_initialized_exception_propagates": textwrap.dedent(
+                """\
+                import torch
+                from torch.utils.backend_registration import (
+                    _setup_privateuseone_for_python_backend,
+                )
+
+                class BrokenBackend:
+                    def is_initialized(self):
+                        raise RuntimeError("is_initialized boom")
+
+                _setup_privateuseone_for_python_backend(
+                    "myacc", backend_module=BrokenBackend()
+                )
+                try:
+                    torch.accelerator.synchronize()
+                    raise AssertionError("expected RuntimeError from is_initialized()")
+                except RuntimeError as e:
+                    if "is_initialized boom" not in str(e):
+                        raise
+                """
+            ),
+            "moduleless_privateuse1": textwrap.dedent(
+                """\
+                import sys
+                import torch
+                from torch.utils.backend_registration import (
+                    _DummyDeviceGuard,
+                    _DummyPrivateUse1Hook,
+                )
+
+                torch.utils.rename_privateuse1_backend("myacc")
+                torch._C._acc.register_python_privateuseone_hook(_DummyPrivateUse1Hook())
+                torch._C._acc.register_python_privateuseone_device_guard(
+                    _DummyDeviceGuard()
+                )
+                if torch.accelerator.current_accelerator() != torch.device("myacc"):
+                    raise AssertionError("expected renamed PrivateUse1 accelerator")
+                torch.accelerator.synchronize()
+                torch.accelerator.synchronize(0)
+                torch.accelerator.graphs._init_accelerator_if_registered()
+                sys.modules["torch.myacc"] = None
+                torch.accelerator.synchronize()
+                torch.accelerator.graphs._init_accelerator_if_registered()
+                """
+            ),
+            "lazy_init_attr_error_propagates": textwrap.dedent(
+                """\
+                import torch
+                from torch.utils.backend_registration import (
+                    _setup_privateuseone_for_python_backend,
+                )
+
+                class BrokenLazyInitBackend:
+                    @property
+                    def _lazy_init(self):
+                        raise RuntimeError("lazy_init boom")
+
+                _setup_privateuseone_for_python_backend(
+                    "myacc", backend_module=BrokenLazyInitBackend()
+                )
+                try:
+                    torch.accelerator.synchronize()
+                    raise AssertionError("expected RuntimeError from _lazy_init lookup")
+                except RuntimeError as e:
+                    if "lazy_init boom" not in str(e):
+                        raise
+                """
+            ),
+        }
+
+        for name, script in cases.items():
+            with self.subTest(case=name):
+                proc = subprocess.run(
+                    [sys.executable, "-c", script],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
 
 if __name__ == "__main__":

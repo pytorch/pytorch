@@ -1,3 +1,4 @@
+#include <ATen/Context.h>
 #include <ATen/DeviceIPC.h>
 #include <c10/core/AllocatorConfig.h>
 #include <torch/csrc/DeviceAccelerator.h>
@@ -80,6 +81,69 @@ c10::CachingAllocator::SettingKey settingKey(
   return result;
 }
 
+// Check whether the accelerator runtime is initialized without modifying
+// torch::utils::is_device_initialized (so Python _lazy_init() is never skipped
+// or prematurely marked complete while draining _queued_calls) and without
+// triggering initialization or importing missing PrivateUse1/HPU modules.
+bool isAcceleratorInitialized(c10::DeviceType device_type) {
+  if (!torch::utils::is_device_lazy_init_supported(device_type)) {
+    return true;
+  }
+  if (torch::utils::is_device_in_bad_fork(device_type)) {
+    return false;
+  }
+  if (torch::utils::is_device_initialized(device_type) ||
+      at::globalContext().isDeviceInitialized(device_type)) {
+    return true;
+  }
+  if (device_type == at::kPrivateUse1 || device_type == at::kHPU) {
+    std::string module_name =
+        "torch." + at::DeviceTypeName(device_type, /*lower_case=*/true);
+    PyObject* raw_module = PyImport_GetModule(py::str(module_name).ptr());
+    if (!raw_module) {
+      if (PyErr_Occurred()) {
+        throw py::error_already_set();
+      }
+      return false;
+    }
+    auto module = py::reinterpret_steal<py::object>(raw_module);
+    if (module.is_none()) {
+      return false;
+    }
+    PyObject* raw_is_initialized = nullptr;
+    int has_is_initialized = PyObject_GetOptionalAttrString(
+        module.ptr(), "is_initialized", &raw_is_initialized);
+    if (has_is_initialized < 0) {
+      throw py::error_already_set();
+    }
+    if (has_is_initialized == 1) {
+      auto is_initialized_fn =
+          py::reinterpret_steal<py::object>(raw_is_initialized);
+      PyObject* raw_res = PyObject_CallNoArgs(is_initialized_fn.ptr());
+      if (!raw_res) {
+        throw py::error_already_set();
+      }
+      auto res = py::reinterpret_steal<py::object>(raw_res);
+      int truth = PyObject_IsTrue(res.ptr());
+      if (truth < 0) {
+        throw py::error_already_set();
+      }
+      return truth == 1;
+    }
+    if (device_type == at::kPrivateUse1) {
+      // Match device_lazy_init(): a registered PrivateUse1 module without
+      // _lazy_init (and without is_initialized) does not use lazy init.
+      int has_lazy_init =
+          PyObject_HasAttrStringWithError(module.ptr(), "_lazy_init");
+      if (has_lazy_init < 0) {
+        throw py::error_already_set();
+      }
+      return has_lazy_init == 0;
+    }
+  }
+  return false;
+}
+
 } // namespace
 
 void initModule(PyObject* module) {
@@ -146,18 +210,23 @@ void initModule(PyObject* module) {
     return at::accelerator::getCurrentStream(device_index);
   });
 
-  m.def("_accelerator_synchronizeDevice", [](c10::DeviceIndex device_index) {
-    const auto device_type = at::accelerator::getAccelerator(true).value();
-    if (torch::utils::is_device_lazy_init_supported(device_type) &&
-        !torch::utils::is_device_initialized(device_type)) {
-      return;
-    }
-    torch::utils::maybe_initialize_device(device_type);
-    {
-      py::gil_scoped_release no_gil;
-      at::accelerator::synchronizeDevice(device_index);
-    }
-  });
+  m.def(
+      "_accelerator_synchronizeDevice",
+      [](std::optional<c10::DeviceIndex> device_index) {
+        const auto device_type = at::accelerator::getAccelerator(true).value();
+        if (!isAcceleratorInitialized(device_type)) {
+          return;
+        }
+        const c10::DeviceIndex idx = device_index.has_value()
+            ? *device_index
+            : at::accelerator::getDeviceIndex();
+        {
+          py::gil_scoped_release no_gil;
+          at::accelerator::synchronizeDevice(idx);
+        }
+      },
+      py::arg("device_index") = std::nullopt,
+      py::pos_only());
 
   m.def("_accelerator_exchangeDevice", [](c10::DeviceIndex device_index) {
     const auto device_type = at::accelerator::getAccelerator(true).value();

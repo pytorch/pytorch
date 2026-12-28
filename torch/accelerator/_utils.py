@@ -4,12 +4,22 @@ import torch
 from torch.types import Device
 
 
-def _get_device_index(device: Device, optional: bool = False) -> int:
+def _get_optional_device_index(device: Device = None, /) -> int | None:
+    r"""Parse a device into an optional index without initializing the runtime.
+
+    Integers (including ``bool``) are returned as-is. Strings are converted via
+    :class:`torch.device`, and :class:`torch.device` values are validated against
+    :func:`torch.accelerator.current_accelerator` without triggering lazy
+    initialization, raising :exc:`RuntimeError` if no accelerator is built or
+    registered or :exc:`ValueError` if the device type does not match. Returns
+    ``None`` for unindexed devices, ``None``, and unrecognized non-``Device``
+    values (which :func:`_get_device_index` rejects with :exc:`ValueError` when
+    ``optional=False``).
+    """
     if isinstance(device, int):
         return device
     if isinstance(device, str):
         device = torch.device(device)
-    device_index: int | None = None
     if isinstance(device, torch.device):
         acc = torch.accelerator.current_accelerator()
         if acc is None:
@@ -18,7 +28,12 @@ def _get_device_index(device: Device, optional: bool = False) -> int:
             raise ValueError(
                 f"{device.type} doesn't match the current accelerator {acc}."
             )
-        device_index = device.index
+        return device.index
+    return None
+
+
+def _get_device_index(device: Device, optional: bool = False) -> int:
+    device_index = _get_optional_device_index(device)
     if device_index is None:
         if not optional:
             raise ValueError(

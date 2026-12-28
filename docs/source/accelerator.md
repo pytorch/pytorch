@@ -27,6 +27,15 @@ per-backend modules, the following APIs are delegated to each backend:
   Each backend owns its init flag and callback queue. If a backend does not
   provide `_lazy_call` (e.g., MPS), the callback executes immediately.
 
+Separately, `torch.accelerator.synchronize()` is a no-op when a
+lazy-initialized accelerator is not yet initialized or is in a bad fork state,
+avoiding accidental runtime initialization. For out-of-tree `PrivateUse1` and
+`HPU` backends whose initialization does not go through
+`at::Context::lazyInitDevice()` or `torch::utils::device_lazy_init()`,
+`synchronize()` probes the loaded backend module's `is_initialized()` (or,
+when `is_initialized()` is not defined, treats a `PrivateUse1` module without
+`_lazy_init` as eager) without importing missing modules.
+
 
 ```{eval-rst}
 .. automodule:: torch.accelerator

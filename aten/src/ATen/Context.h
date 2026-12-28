@@ -181,7 +181,7 @@ class TORCH_API Context {
             opt_device_type.value())) { // passed device not an accelerator
       return false;
     }
-    if (!init_[static_cast<int8_t>(opt_device_type.value())].test_once()) {
+    if (!isDeviceInitialized(opt_device_type.value())) {
       // If the device is not initialized, no pointer can be pinned for it
       return false;
     }
@@ -204,6 +204,15 @@ class TORCH_API Context {
         getAcceleratorHooksInterface(device_type).init();
       });
     }
+  }
+
+  // Note: init_ only tracks Context::lazyInitDevice() calls (so backends that
+  // do not initialize via lazyInitDevice(), such as MPS on normal paths, return
+  // false) and is a c10::once_flag that does not reset across fork().
+  bool isDeviceInitialized(c10::DeviceType device_type) const {
+    TORCH_INTERNAL_ASSERT(c10::isValidDeviceType(device_type));
+    return device_type == at::kCPU ||
+        init_[static_cast<int8_t>(device_type)].test_once();
   }
 
   static bool hasOpenMP();

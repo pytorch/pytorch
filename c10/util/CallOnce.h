@@ -39,7 +39,7 @@ class once_flag {
   once_flag(once_flag&&) = delete;
   once_flag& operator=(once_flag&&) = delete;
   ~once_flag() = default;
-  bool test_once() {
+  bool test_once() const {
     return init_.load(std::memory_order_acquire);
   }
 

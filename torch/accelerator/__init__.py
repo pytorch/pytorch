@@ -10,7 +10,7 @@ import torch
 from torch.types import Device
 
 from . import random
-from ._utils import _get_device_index
+from ._utils import _get_device_index, _get_optional_device_index
 from .graphs import Graph
 from .memory import (
     empty_cache,
@@ -274,7 +274,7 @@ def synchronize(device: Device = None, /) -> None:
         >>> torch.accelerator.synchronize()
         >>> elapsed_time_ms = start_event.elapsed_time(end_event)
     """
-    device_index = _get_device_index(device, optional=True)
+    device_index = _get_optional_device_index(device)
     torch._C._accelerator_synchronizeDevice(device_index)
 
 

@@ -1,8 +1,15 @@
 import gc
+import sys
 from typing import Literal, Self
 
 import torch
 from torch._C import _acceleratorGraph
+
+
+def _init_accelerator_if_registered() -> None:
+    acc = torch.accelerator.current_accelerator()
+    if acc is not None and sys.modules.get(f"torch.{acc.type}") is not None:
+        torch._C._accelerator_init()
 
 
 class Graph(_acceleratorGraph):
@@ -79,6 +86,7 @@ class Graph(_acceleratorGraph):
         All operations on the current stream after this call will be recorded into the graph until
         ``capture_end`` is called, using the memory pool and capture error mode provided at construction time.
         """
+        _init_accelerator_if_registered()
         super().capture_begin(
             pool=self.graph_pool, capture_error_mode=self.capture_error_mode
         )
@@ -159,6 +167,7 @@ class Graph(_acceleratorGraph):
         return super().debug_dump(path)
 
     def __enter__(self) -> None:
+        _init_accelerator_if_registered()
         torch.accelerator.synchronize()
         if torch.compiler.config.force_cudagraph_gc:
             # We previously always ran garbage collection here. While this can help
