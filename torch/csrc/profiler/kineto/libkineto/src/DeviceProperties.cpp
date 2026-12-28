@@ -162,9 +162,10 @@ int smCount([[maybe_unused]] uint32_t deviceId) {
 
 #ifdef HAS_CUPTI
 std::set<std::string> deviceNames() {
-  const auto names = deviceProps() |
-      std::views::transform(
-          [](const auto& props) { return std::string{props.name}; });
+  const auto names =
+      deviceProps() | std::views::transform([](const auto& props) {
+        return std::string{props.name};
+      });
   return {names.begin(), names.end()};
 }
 
