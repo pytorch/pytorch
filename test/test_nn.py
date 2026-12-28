@@ -12695,9 +12695,7 @@ class TestNNDeviceType(NNTestCase):
                     self.assertRaisesRegex(RuntimeError, r"grid_sampler\(\): expected .*" + message):
                 bw(grad_output, inp, grid, 0, 0, False, mask)
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @parametrize_test("channel_lane", ["on", "off"])
     def test_grid_sample_2d_backward_rocm_routes(self, device, channel_lane):
@@ -12745,9 +12743,7 @@ class TestNNDeviceType(NNTestCase):
         # Make sure the force-on fixtures actually include channel launches.
         self.assertEqual(channel_routes > 0, enabled)
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @parametrize_test("channel_lane", ["on", "off"])
     def test_grid_sample_2d_backward_rocm_channel_lane_policy(self, device, channel_lane):
@@ -12840,9 +12836,7 @@ class TestNNDeviceType(NNTestCase):
             self.skipTest(f"copy and value checks passed; {len(unchecked)} kernel checks "
                           "need GPU kernel events (Kineto)")
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     def test_grid_sample_2d_backward_rocm_channel_lane_override(self, device):
         # PYTORCH_ROCM_GRID_SAMPLER_CHANNEL_LANE is read on each call that
