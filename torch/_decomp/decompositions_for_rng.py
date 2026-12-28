@@ -3,6 +3,7 @@
 import functools
 from collections import defaultdict
 from collections.abc import Callable
+from typing import Any
 
 import torch
 import torch._decomp as decomp
@@ -75,16 +76,15 @@ class PhiloxState:
         self.reset()
 
     def reset(self):
-        self.seed = torch.tensor(())
-        self.base_offset = torch.tensor(())
+        self.seed: Any = None
+        self.base_offset: Any = None
         self.relative_offset = 0
         self.offset_advanced_at_least_once = False
 
     def validate_state(self):
-        if self.seed.numel() == 0 or self.base_offset.numel() == 0:
+        if self.seed is None or self.base_offset is None:
             raise AssertionError(
-                f"seed and base_offset must not be empty, got "
-                f"seed.numel()={self.seed.numel()}, base_offset.numel()={self.base_offset.numel()}"
+                f"seed and base_offset must be set, got {self.seed} and {self.base_offset}"
             )
 
     def advance_offset(self, consumed_offset):
