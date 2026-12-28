@@ -114,12 +114,30 @@ if(WIN32 AND BUILD_PYTHON)
       "${_cuda_bin}/cusolver*64_*.dll"
       "${_cuda_bin}/nvrtc*64_*.dll"
       "${_cuda_bin}/nvJitLink_*.dll"
-      "${CUDA_TOOLKIT_ROOT_DIR}/bin/cudnn*64_*.dll"
       "${CUDA_TOOLKIT_ROOT_DIR}/extras/CUPTI/lib/x64/cupti64_*.dll"
       "${CUDA_TOOLKIT_ROOT_DIR}/extras/CUPTI/lib/x64/nvperf_host*.dll"
       "${CUDA_TOOLKIT_ROOT_DIR}/extras/CUPTI/lib64/cupti64_*.dll"
       "${CUDA_TOOLKIT_ROOT_DIR}/extras/CUPTI/lib64/nvperf_host*.dll"
     )
+    if(USE_CUDNN AND NOT CUDNN_STATIC)
+      # Follow the selected import library, not a different cuDNN in the toolkit.
+      # The installer mirrors lib/<cuda>/x64 in bin/<cuda>/x64, while archives
+      # use bin/x64 or a flat bin.
+      get_filename_component(_cudnn_lib_dir "${CUDNN_LIBRARY_PATH}" DIRECTORY)
+      if(_cudnn_lib_dir MATCHES "^(.+)/[Ll][Ii][Bb](64)?(/[0-9.]+)?(/[^/]+)?$")
+        set(_cudnn_bin "${CMAKE_MATCH_1}/bin${CMAKE_MATCH_3}")
+        set(_cudnn_arch "${CMAKE_MATCH_4}")
+        if(NOT _cudnn_arch)
+          set(_cudnn_arch "/x64")
+        endif()
+        foreach(_dir "${_cudnn_bin}${_cudnn_arch}" "${_cudnn_bin}" "${_cudnn_lib_dir}")
+          if(EXISTS "${_dir}/cudnn64_${CUDNN_VERSION_MAJOR}.dll")
+            list(APPEND _cuda_dll_patterns "${_dir}/cudnn*64_${CUDNN_VERSION_MAJOR}.dll")
+            break()
+          endif()
+        endforeach()
+      endif()
+    endif()
     foreach(_pattern ${_cuda_dll_patterns})
       file(GLOB _dlls "${_pattern}")
       if(_dlls)
