@@ -2295,6 +2295,37 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
                 opt = torch.compile(fn, backend="eager", fullgraph=True)
                 self.assertEqual(opt(torch.zeros(1)), fn(None))
 
+    def test_min_max_number_and_one_element_tensor(self):
+        # Eager min/max return the winning argument itself, so a Python number
+        # comes back as that number and a tensor as the same tensor object.
+        # Lowering to torch.clamp/maximum turned the number into a new tensor.
+        t = torch.tensor(1.0)
+        t1 = torch.tensor([3.0])
+        cases = {
+            "max_number_wins": lambda: max(4, t),
+            "max_iterable": lambda: max([4, t]),
+            "min_float_wins": lambda: min(0.5, t),
+            "max_tensor_wins": lambda: max(t, 0),
+            "min_tensor_wins": lambda: min([5, t, 2]),
+            "max_shape_1_tensor": lambda: max(t1, 2),
+            "min_shape_1_tensor": lambda: min(2, t1),
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                return x + 1, case()
+
+            with self.subTest(name):
+                torch._dynamo.reset()
+                x = torch.ones(2)
+                expected = fn(x)[1]
+                actual = torch.compile(fn, backend="eager")(x)[1]
+                self.assertIs(type(actual), type(expected))
+                if isinstance(expected, torch.Tensor):
+                    self.assertIs(actual, expected)
+                else:
+                    self.assertEqual(actual, expected)
+
     def test_constant_folded_class_call_raises_observed_exception(self):
         class Color(enum.Enum):
             RED = 1

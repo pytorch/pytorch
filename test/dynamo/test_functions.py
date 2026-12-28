@@ -3373,8 +3373,11 @@ partial_fn = functools.partial(fn, scale=2)
         c = a + b
         a = a.sum()
         b = b.sum()
-        a = min(max(a, 0), 1)
-        b = max(0, min(1, b))
+        # 0-d tensor bounds: min/max with a Python number returns that number
+        # when it wins, which depends on tensor data and graph breaks.
+        zero, one = torch.zeros(()), torch.ones(())
+        a = min(max(a, zero), one)
+        b = max(zero, min(one, b))
         return max(a, b) - min(a, b) + c
 
     @make_test

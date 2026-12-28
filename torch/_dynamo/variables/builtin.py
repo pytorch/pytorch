@@ -2291,12 +2291,43 @@ class BuiltinVariable(TypeVariable):
                 return default
             raise_value_error(tx, f"{name}() iterable argument is empty")
 
-        if key is not None or not all(
-            i.is_tensor() or isinstance(i, (SymNodeVariable, ConstantVariable))
-            for i in items
+        if (
+            key is not None
+            or not all(
+                i.is_tensor() or isinstance(i, (SymNodeVariable, ConstantVariable))
+                for i in items
+            )
+            or self._mixes_number_and_one_element_tensor(items)
         ):
             return self._call_min_max_richcompare(tx, items, key)
         return self._call_min_max_seq(tx, items)
+
+    @staticmethod
+    def _mixes_number_and_one_element_tensor(items: list[VariableTracker]) -> bool:
+        # In eager, min/max over a Python number and a one-element tensor return
+        # whichever argument wins, so the result is the number itself when it
+        # wins. Lowering to torch.clamp/maximum would turn it into a new tensor,
+        # so compare like CPython instead (and graph break, since the
+        # comparison depends on tensor data). Tensors with more than one element
+        # keep the elementwise lowering; eager raises on them.
+        def is_one_element_tensor(item: VariableTracker) -> bool:
+            return (
+                isinstance(item, TensorVariable)
+                and not isinstance(
+                    item,
+                    (
+                        FakeItemVariable,
+                        UnspecializedPythonVariable,
+                        variables.NumpyNdarrayVariable,
+                    ),
+                )
+                and item.size is not None
+                and all(type(s) is int and s == 1 for s in item.size)
+            )
+
+        return any(
+            isinstance(i, (SymNodeVariable, ConstantVariable)) for i in items
+        ) and any(is_one_element_tensor(i) for i in items)
 
     def _call_min_max_seq(
         self, tx: "InstructionTranslatorBase", items: list[VariableTracker]
