@@ -49,7 +49,7 @@ class ResumeFunctionTests(torch._dynamo.test_case.TestCase):
                 "    return x + 1",
             ]
         )
-        self._check_compiled_src(src, *args)
+        return self._check_compiled_src(src, *args)
 
     def _check_compiled_src(self, src, *args):
         scope = {"torch": torch}
@@ -90,6 +90,36 @@ class ResumeFunctionTests(torch._dynamo.test_case.TestCase):
         code = resume.__code__
         start = dis.Bytecode(code).exception_entries[0].start
         self.assertEqual(code.co_code[start], dis.EXTENDED_ARG)
+
+    def test_resume_function_drops_dead_code(self):
+        body = ["    x = x + 1"] * 100
+        scope = self._check_graph_break_in_generated_fn(body, torch.ones(2), True)
+        code = scope["fn"].__code__
+        (resume,) = resume_execution.ContinueExecutionCache.cache[code].values()
+        self.assertLess(len(resume.co_code), len(code.co_code) // 4)
+
+    def test_graph_breaks_before_dead_code(self):
+        # After the first break the else branch is dead. It comes after the second
+        # break, so that break only finds its original offset if both sides drop it.
+        def fn(x, flag):
+            with torch.no_grad():
+                if flag:
+                    x = x + 1
+                    torch._dynamo.graph_break()
+                    x = x * 2
+                    torch._dynamo.graph_break()
+                    x = x - 3
+                else:
+                    x = x.sin().cos()
+            return x + 4
+
+        x = torch.ones(2, requires_grad=True)
+        counter = torch._dynamo.testing.CompileCounter()
+        actual = torch.compile(fn, backend=counter)(x, True)
+        self.assertEqual(actual, fn(x, True))
+        self.assertFalse(actual.requires_grad)
+        self.assertTrue(torch.is_grad_enabled())
+        self.assertEqual(counter.frame_count, 3)
 
     def test_resume_offset_lookup_does_not_assemble(self):
         def fn(x):

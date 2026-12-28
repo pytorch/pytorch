@@ -19,6 +19,7 @@ import dataclasses
 import sys
 from typing import Any, cast, TYPE_CHECKING
 
+from .bytecode_analysis import remove_dead_code
 from .bytecode_transformation import (
     _cached_cleaned_instructions,
     add_push_null,
@@ -614,8 +615,17 @@ class ContinueExecutionCache:
                             inst.exn_tab_entry.target
                         ]
 
-            # TODO(jansel): add dead code elimination here
-            instructions[:] = prefix + instructions
+            # Keep only the code that can still run after the graph break.
+            live = remove_dead_code(prefix + instructions)
+            live_set = set(live)
+            # generate_based_on_original_code_object matches these with the end of
+            # the resume code, so drop the same instructions here.
+            meta.instructions = [
+                original
+                for original, inst in zip(meta.instructions, instructions, strict=True)
+                if inst in live_set
+            ]
+            instructions[:] = live
 
         new_code, _ = transform_code_object(code, update)
         if nested_code_objs:
