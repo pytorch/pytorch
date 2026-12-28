@@ -2916,13 +2916,13 @@ class TestTracking(_CompileOnOneRankCodegenBase):
 
 
 instantiate_parametrized_tests(TestCompileOnOneRankDeviceAsParameter)
-
-instantiate_device_type_tests(TestStreams, globals(), except_for="cpu", allow_xpu=True)
-instantiate_device_type_tests(TestIndex, globals(), except_for="cpu", allow_xpu=True)
+_accelerator_options = {"except_for": ["cpu"], "allow_mps": True, "allow_xpu": True}
+instantiate_device_type_tests(TestStreams, globals(), **_accelerator_options)
+instantiate_device_type_tests(TestIndex, globals(), **_accelerator_options)
 instantiate_device_type_tests(TestCooRCudaGraphs, globals(), only_for=["cuda"])
-instantiate_device_type_tests(TestCooRRun, globals(), except_for="cpu", allow_xpu=True)
+instantiate_device_type_tests(TestCooRRun, globals(), **_accelerator_options)
 instantiate_device_type_tests(TestCooRCudaArtifacts, globals(), only_for=["cuda"])
-instantiate_device_type_tests(TestTracking, globals(), except_for="cpu", allow_xpu=True)
+instantiate_device_type_tests(TestTracking, globals(), **_accelerator_options)
 
 
 def _baked_pg_constants(gm):
