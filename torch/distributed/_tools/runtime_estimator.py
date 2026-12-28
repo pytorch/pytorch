@@ -84,7 +84,8 @@ class RuntimeEstimator(TorchDispatchMode):
                 ``"NVIDIA H100"``) to pin the roofline peak FLOPS and DRAM
                 bandwidth to instead of querying the current device. This
                 makes ``operator-level-cost-model`` estimates deterministic
-                and hardware-independent. Only affects the roofline estimator.
+                and hardware-independent, even on CPU-only machines.
+                Only affects the roofline estimator.
         """
         super().__init__()
         self._gpu_type = gpu_type
@@ -251,7 +252,8 @@ class RuntimeEstimator(TorchDispatchMode):
         """
         if cls.gpu_type is None and not torch.accelerator.is_available():
             raise AssertionError(
-                "Roofline estimation needs to access CUDA capabilities to make estimations"
+                "Roofline estimation requires an accelerator or a GPU datasheet. "
+                "On a CPU-only machine, pass gpu_type to RuntimeEstimator."
             )
 
         # Roofline Cost Model Explanation
