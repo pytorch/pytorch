@@ -284,7 +284,7 @@ def _get_full_tensor_slice_scatter_chain(
     non_blocking = []
     state_nodes = OrderedSet([current, *slice_scatters[:-1]])
     copy_view_nodes = OrderedSet[torch.fx.Node]()
-    for matched_slice_scatter, args in zip(
+    for _matched_slice_scatter, args in zip(
         slice_scatters, slice_scatter_args, strict=True
     ):
         node_dim = args["dim"]

@@ -316,7 +316,7 @@ def _unwrap(expression: str) -> str:
     """Drop the parentheses clang-format adds around a wrapped throw operand."""
     while expression.startswith("("):
         depth = 0
-        for end, char in enumerate(expression):
+        for end, char in enumerate(expression):  # noqa: B007
             depth += (char == "(") - (char == ")")
             if depth == 0:
                 break

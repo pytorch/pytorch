@@ -1689,7 +1689,7 @@ class GemmSm120(GemmSm90):
         if const_expr(copy_sf_block is not None):
             copy_sf_block(stage, 0)
 
-        for k_tile in cutlass.range(k_tile_cnt - 1, unroll=1):
+        for _ in cutlass.range(k_tile_cnt - 1, unroll=1):
             for k in cutlass.range_constexpr(num_k_blocks):
                 k_next = 0 if k + 1 == num_k_blocks else k + 1
                 if const_expr(k == num_k_blocks - 1):

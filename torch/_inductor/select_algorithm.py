@@ -6177,7 +6177,7 @@ class AlgorithmSelectorCache(PersistentCache):
 
             total_time = 0.0
 
-            for i in range(nruns):
+            for _ in range(nruns):
                 torch.accelerator.synchronize()
 
                 start_evt = torch.Event(enable_timing=True)

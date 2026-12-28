@@ -803,7 +803,7 @@ class TestFullyShardAllGatherExtensionsMultiThread(
 
         inp = torch.randn((2, 9), device=device_type)
         dist.broadcast(inp, src=0)
-        for payload in ("tensor", "record"):
+        for payload in ("tensor", "record"):  # noqa: B007
             model = nn.Linear(9, 2, bias=False, device=device_type)
             dist.broadcast(model.weight.detach(), src=0)
             ref_model = copy.deepcopy(model)
@@ -922,14 +922,14 @@ class TestFullyShardAllGatherExtensionsMultiThread(
             layouts = fsdp_param.all_gather_output_layouts
             self.assertIs(cached_layouts.setdefault(payload, layouts), layouts)
         # A fifth combination exceeds the cache, so an earlier one is checked again
-        for payload in ("column", "tensor"):
+        for payload in ("column", "tensor"):  # noqa: B007
             self.assertEqual(model(inp), ref_model(inp))
         layouts = fsdp_param.all_gather_output_layouts
         self.assertIsNot(layouts, cached_layouts["tensor"])
         # dims 1.0 and tensor(1) are rejected also while dim True (1) is cached
         payload = "bool_dim"
         self.assertEqual(model(inp), ref_model(inp))
-        for payload, msg in (
+        for payload, msg in (  # noqa: B007
             ("float_dim", "has dim 1.0, which is invalid"),
             ("tensor_dim", r"has dim tensor\(1\), which is invalid"),
             ("int32", "must keep the dtype torch.float32"),
@@ -1030,7 +1030,7 @@ class TestFullyShardAllGatherExtensionsMultiThread(
                 model, reshard_after_forward=True, shard_placement_fn=lambda _: Shard(1)
             )
             self._patch_extension(model, fsdp_pre_all_gather, fsdp_post_all_gather)
-            for byte_shape in byte_shapes:
+            for _ in byte_shapes:
                 self.assertEqual(model(inp), ref_model(inp))
 
     @skip_if_lt_x_gpu(1)
@@ -1166,7 +1166,7 @@ class TestFullyShardAllGatherExtensionsMultiThread(
         # An input that requires grad saves the weight for backward, which all-gathers
         # it again in place, so this also checks every output's version counter
         inp = torch.randn((2, 8), device=device_type, requires_grad=True)
-        for num_tags in (4, 2):
+        for _ in (4, 2):
             output = model(inp)
             self.assertEqual(output, ref_model(inp))
             output.sum().backward()
