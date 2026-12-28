@@ -143,6 +143,7 @@ from .source import (
     AttrSource,
     DictGetItemSource,
     get_global_source_name,
+    GetItemSource,
     GlobalSource,
     GlobalWeakRefSource,
     ImportModuleSource,
@@ -150,6 +151,7 @@ from .source import (
     LocalSource,
     SkipGuardSource,
     Source,
+    TypeMROSource,
     TypeSource,
 )
 from .trace_rules import is_builtin_constant, is_forbidden
@@ -165,7 +167,7 @@ from .utils import (
     get_type_mro_no_user_code,
     graph_break_dup_warning_checker,
     istype,
-    iter_mro_static_attrs,
+    iter_mro_static_dicts,
     LazyString,
     proxy_args_kwargs,
     unpack_iterable,
@@ -6462,18 +6464,26 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         if key is None or "torch_package" in key[0]:
             return None
         mod_name, qualname = key
-        new_fn = next(iter_mro_static_attrs(cls, "__new__"), None)
-        if type(new_fn) is staticmethod:
-            new_fn = new_fn.__func__
-        if (
-            type(new_fn) is not types.FunctionType
-            or new_fn.__globals__ is not self.f_globals
-            or _namedtuple_new_globals_name(new_fn) is None
-        ):
-            return None
-        return self.output.get_chained_attr_source(
-            ImportModuleSource(mod_name), f"{qualname}.__new__.__globals__"
-        )
+        for idx, (_, namespace) in enumerate(iter_mro_static_dicts(cls)):
+            if "__new__" not in namespace:
+                continue
+            new_fn = namespace["__new__"]
+            if type(new_fn) is staticmethod:
+                new_fn = new_fn.__func__
+            if (
+                type(new_fn) is types.FunctionType
+                and new_fn.__globals__ is self.f_globals
+                and _namedtuple_new_globals_name(new_fn) is not None
+            ):
+                base_source = self.output.get_chained_attr_source(
+                    ImportModuleSource(mod_name), qualname
+                )
+                if idx > 0:
+                    base_source = GetItemSource(TypeMROSource(base_source), idx)
+                return self.output.get_chained_attr_source(
+                    base_source, "__new__.__globals__"
+                )
+        return None
 
     def get_globals_source_and_value(
         self, name: str

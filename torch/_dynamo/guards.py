@@ -5114,7 +5114,11 @@ def _resolves_by_reference(value: object) -> bool:
             and isinstance(value.name, str)
             and getattr(owner, value.name, None) is value
         )
-    if _is_nested_named_tuple_type(value):
+    if _is_nested_named_tuple_type(value) and not (
+        isinstance(value, type)
+        and value.__module__ == "__main__"
+        and FunctionPicklerBase._fqn_resolves(value)
+    ):
         # GuardsStatePickler.reducer_override rebuilds it as a fresh class.
         return False
     if isinstance(value, type) and type(value).__qualname__ != type(value).__name__:
@@ -5404,7 +5408,7 @@ class CheckFunctionManager:
                         ret.append(True)
                     elif (
                         g.guard_type == "CLASS_MATCH"
-                        and _namedtuple_identity_key(g.value) is not None
+                        and _needs_namedtuple_class_guard(g.value)
                     ):
                         # Equal constructor code does not imply equal class identity.
                         ret.append(True)

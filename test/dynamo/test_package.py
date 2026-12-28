@@ -1964,6 +1964,14 @@ print(out.item(), torch._dynamo.utils.counters["frames"]["total"])
             with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
                 compiled_fn(PkgRecordTwin, x)
 
+        # Reverse warm order: PkgRecordTwin (non-identifiable) before PkgRecord.
+        torch._dynamo.reset()
+        compiled_fn = torch._dynamo.optimize(backend="eager")(_pkg_nt_local_arg_fn)
+        compiled_fn(PkgRecordTwin, x)
+        with torch.compiler.set_stance("fail_on_recompile"):
+            with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
+                compiled_fn(PkgRecord, x)
+
         # Cold: nor is the reloaded one.
         torch._dynamo.reset()
         ctx = DiskDynamoStore()
@@ -2054,6 +2062,82 @@ print(out.item(), torch._dynamo.utils.counters["frames"]["total"])
         entry = package._codes[fn.__code__]
         self.assertFalse(entry.bypassed)
         self.assertEqual(len(entry.guarded_codes), 1)
+
+    def test_frozenset_hash_does_not_rerun_user_hash_or_fail_on_lazy_key(self):
+        from typing import NamedTuple
+
+        calls = [0]
+
+        class CountingNT(NamedTuple):
+            x: int
+
+            def __hash__(self):
+                calls[0] += 1
+                return tuple.__hash__(self)
+
+        def hash_nt_frozenset(t):
+            fs = frozenset({CountingNT(1)})
+            h1 = hash(fs)
+            h2 = hash(fs)
+            return t + calls[0] + (0 if h1 == h2 else 1)
+
+        with torch._dynamo.config.patch(caching_precompile=True):
+            compiled = torch.compile(hash_nt_frozenset, backend="eager", fullgraph=True)
+            out = compiled(torch.zeros(1))
+        self.assertEqual(out.item(), 1.0)
+        self.assertEqual(calls[0], 1)
+
+        class Obj:
+            pass
+
+        def hash_dict_frozenset(d, t):
+            fs = frozenset(d)
+            return t + (1 if hash(fs) != 0 else 0)
+
+        d = {Obj.__subclasses__: 1}
+        with torch._dynamo.config.patch(caching_precompile=True):
+            compiled_d = torch.compile(
+                hash_dict_frozenset, backend="eager", fullgraph=True
+            )
+            self.assertEqual(
+                compiled_d(d, torch.zeros(1)), hash_dict_frozenset(d, torch.zeros(1))
+            )
+
+    def test_namedtuple_subclass_custom_new_precompile_cache_hit(self):
+        from typing import NamedTuple
+
+        class BaseNT(NamedTuple):
+            x: torch.Tensor
+
+        class SubNT(BaseNT):
+            def __new__(cls, x):
+                return super().__new__(cls, x)
+
+        mod = types.ModuleType("_pkg_nt_sub_mod")
+        mod.__spec__ = importlib.util.spec_from_loader(mod.__name__, loader=None)
+        mod.SubNT = SubNT
+        mod.BaseNT = BaseNT
+        SubNT.__module__ = mod.__name__
+        SubNT.__qualname__ = "SubNT"
+        BaseNT.__module__ = mod.__name__
+        BaseNT.__qualname__ = "BaseNT"
+        sys.modules[mod.__name__] = mod
+        self.addCleanup(sys.modules.pop, mod.__name__, None)
+
+        def fn(cls, x):
+            return cls(x + 1).x
+
+        x = torch.randn(4)
+        ctx = DiskDynamoStore()
+        saved_fn, names = self._save_unnamed_scope_package(
+            ctx, fn, SubNT, x, guard_filter_fn=None, packaged=True
+        )
+        self.assertTrue(names)
+        _, _, reloaded_fn = self._install_unnamed_scope_package(
+            ctx, saved_fn, names, pop_import_sources=True
+        )
+        with torch.compiler.set_stance("fail_on_recompile"):
+            self.assertEqual(reloaded_fn(SubNT, x), fn(SubNT, x))
 
     def test_import_module_source_on_an_unavailable_module(self):
         source = ImportModuleSource("_pkg_nt_no_such_module")

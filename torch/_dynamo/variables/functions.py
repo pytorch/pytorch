@@ -1953,11 +1953,19 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
         # CPython method_hash: hash(self) ^ hash(func)
         # https://github.com/python/cpython/blob/e76aa128fe/Objects/classobject.c#L304
         if self.source:
+            from ..guards import _needs_namedtuple_class_guard
+
             real_val = tx.output.resolve_source_value(self.source)
             # A method's hash mixes in the identity of the class it is bound to.
-            im_self = self.im_self.realize()
-            if isinstance(im_self, variables.UserDefinedClassVariable):
-                im_self.bypass_package_on_hash(tx)
+            if (
+                tx.output.package is not None
+                and not tx.output._in_hashable_tracker
+                and isinstance(real_val, (types.MethodType, types.BuiltinMethodType))
+                and _needs_namedtuple_class_guard(real_val.__self__)
+            ):
+                tx.output.bypass_package(
+                    "hash() on a namedtuple class is process-local"
+                )
             return hash(real_val), False
         # Sourceless: compute method_hash from components.
         from .object_protocol import generic_hash_impl

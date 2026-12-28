@@ -1025,12 +1025,6 @@ class CompilePackage:
             return
         runtime_global_scope = sys.modules[python_module].__dict__
         output_graph = guards_state.output_graph
-        if builtin_dict_name := output_graph.name_of_builtins_dict_key_in_fglobals:
-            _seed_builtins_dict(runtime_global_scope, builtin_dict_name)
-        # After the builtins dict above, which a recorded source can be rooted at.
-        self._installation.bind_unnamed_scopes(
-            module, runtime_global_scope, output_graph.unnamed_scope_sources
-        )
         if not isinstance(guards_state, torch._dynamo.guards.GuardsState):
             raise AssertionError(f"Expected GuardsState, got {type(guards_state)}")
         try:
@@ -1041,6 +1035,12 @@ class CompilePackage:
         except skippable:
             logger.warning(skip_msg, target_code.co_name, exc_info=True)
             return
+        if builtin_dict_name := output_graph.name_of_builtins_dict_key_in_fglobals:
+            _seed_builtins_dict(runtime_global_scope, builtin_dict_name)
+        # After the builtins dict above, which a recorded source can be rooted at.
+        self._installation.bind_unnamed_scopes(
+            module, runtime_global_scope, output_graph.unnamed_scope_sources
+        )
         _load_precompile_entry(
             target_code,
             guard_manager,
