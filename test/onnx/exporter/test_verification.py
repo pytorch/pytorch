@@ -11,6 +11,7 @@ from torch.testing._internal import common_utils
 from torch.testing._internal.common_utils import HardwareClassification, parametrize
 
 
+@common_utils.instantiate_parametrized_tests
 class VerificationInfoTest(common_utils.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -58,7 +59,9 @@ class VerificationInfoTest(common_utils.TestCase):
             (torch.int8, 127, -128, 255.0),
             (torch.uint8, 0, 255, 255.0),
             (torch.int16, 32767, -32768, 65535.0),
+            (torch.uint16, 0, 65535, 65535.0),
             (torch.int32, 2147483647, -2147483648, 4294967295.0),
+            (torch.uint32, 0, 4294967295, 4294967295.0),
             (
                 torch.int64,
                 torch.iinfo(torch.int64).max,
@@ -66,17 +69,22 @@ class VerificationInfoTest(common_utils.TestCase):
                 float(torch.iinfo(torch.int64).max)
                 - float(torch.iinfo(torch.int64).min),
             ),
+            (torch.int64, 2**53 + 1, 2**53, 1.0),
+            (torch.uint64, 2**53 + 1, 2**53, 1.0),
+            (torch.uint64, torch.iinfo(torch.uint64).max, 0, float(2**64 - 1)),
         ],
     )
     def test_from_tensors_integer_overflow(
         self, dtype, expected_value, actual_value, expected_diff
     ):
-        # Integer subtraction must not wrap before the absolute difference is
-        # computed. Cover signed and unsigned integer widths.
+        # Integer subtraction must not wrap, and promotion must not hide
+        # differences between adjacent int64/uint64 values above 2**53.
         expected = torch.tensor([expected_value], dtype=dtype)
         actual = torch.tensor([actual_value], dtype=dtype)
-        max_abs_diff, _, _, _ = _verification._compare_tensors(expected, actual)
-        self.assertAlmostEqual(max_abs_diff, expected_diff)
+        verification_info = _verification.VerificationInfo.from_tensors(
+            "integer_overflow", expected, actual
+        )
+        self.assertEqual(verification_info.max_abs_diff, expected_diff)
 
     def test_asdict(self):
         # Test the asdict method

@@ -129,6 +129,7 @@ def _compare_tensors(
     actual = actual.detach().cpu()
     if expected.numel() == 0 or actual.numel() == 0:
         return math.inf, math.inf, torch.tensor(math.inf), torch.tensor(math.inf)
+    integer_mismatch = None
     if expected.dtype == torch.bool:
         expected = expected.to(torch.float32)
         actual = actual.to(torch.float32)
@@ -138,12 +139,21 @@ def _compare_tensors(
         and not actual.is_floating_point()
         and not actual.is_complex()
     ):
-        # Promote integer tensors before subtraction to avoid overflow.
+        # Preserve exact equality before promoting to avoid integer overflow.
+        integer_mismatch = expected != actual
         expected = expected.to(torch.float64)
         actual = actual.to(torch.float64)
     if torch.is_complex(expected):
         expected = torch.view_as_real(expected)
     abs_diff = torch.abs(expected - actual)
+    if integer_mismatch is not None:
+        # float64 cannot distinguish every int64/uint64 value. Keep any real
+        # integer mismatch visible even when promotion rounds its difference to 0.
+        abs_diff = torch.where(
+            (abs_diff == 0) & integer_mismatch,
+            torch.ones_like(abs_diff),
+            abs_diff,
+        )
     eps = 1e-7
     normalizer = torch.abs(expected) + eps
     rel_diff = abs_diff / normalizer
