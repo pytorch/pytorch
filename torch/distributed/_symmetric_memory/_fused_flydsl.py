@@ -292,7 +292,7 @@ def _scaled_meta(a, b, sa, sb, world, *, rowwise, ag):
     ):
         return False
     (rows, k), n = a.shape, b.size(1)
-    if not (0 < rows <= 262144 and 256 <= k <= 10240 and k % 256 == 0):
+    if not (0 < rows <= 262144 and 256 <= k <= 16384 and k % 256 == 0):
         return False
     if rowwise:
         if sa.shape != (rows, 1) or sb.shape != (1, n):
@@ -310,7 +310,7 @@ def _scaled_meta(a, b, sa, sb, world, *, rowwise, ag):
             and _ag_fits(rows, k, n, world, 1)
             and n <= _fp8_ag_max_n(k, rowwise)
         )
-    return n <= 8192 and _rs_fits(rows, k, n, world, 1)
+    return n <= 16384 and _rs_fits(rows, k, n, world, 1)
 
 
 _scaled_devices: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()

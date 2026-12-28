@@ -3204,6 +3204,30 @@ class FlyDSLAsyncTPPredicateTest(TestCase):
                             expected,
                         )
 
+    def test_fp8_size_limits(self) -> None:
+        fp8 = torch.float8_e4m3fn
+        with torch.device("meta"):
+            for tp in (4, 8):
+                for ag, k, n, admitted in (
+                    (True, 16384, 4608, True),
+                    (True, 16640, 4608, False),
+                    (False, 16384, 16384, True),
+                    (False, 16640, 16384, False),
+                    (False, 4096, 17408, False),
+                ):
+                    a = torch.empty(65536 // tp if ag else 65536, k, dtype=fp8)
+                    b = torch.empty(n, k, dtype=fp8).t()
+                    got = _fused_flydsl._scaled_meta(
+                        a,
+                        b,
+                        torch.empty(a.size(0), 1),
+                        torch.empty(1, n),
+                        tp,
+                        rowwise=True,
+                        ag=ag,
+                    )
+                    self.assertEqual(got, admitted, f"TP {tp}: AG {ag} K {k} N {n}")
+
     def test_rowwise_fallback(self) -> None:
         t = torch.empty(2, 2)
         rowwise, plain = ScalingType.RowWise.value, SwizzleType.NO_SWIZZLE.value
