@@ -168,9 +168,10 @@ PyObject* tensor_to_numpy(const at::Tensor& tensor, bool force /*=false*/) {
   // pointer to PyArray_New either allocates a new, uninitialized buffer or
   // wraps an invalid address, e.g. for a FunctionalTensorWrapper inside
   // functionalize. A ZeroTensor also has a storage with a null data pointer,
-  // but it is zero-filled below.
+  // but it is zero-filled below. A tensor with no storage at all (e.g. inside
+  // vmap) keeps the error that data_ptr() raises below.
   TORCH_CHECK(
-      at::_is_zerotensor(tensor) ||
+      at::_is_zerotensor(tensor) || !prepared_tensor.has_storage() ||
           prepared_tensor.unsafeGetTensorImpl()->storage_initialized(),
       "numpy() shouldn't be called on a tensor with unallocated storage");
 

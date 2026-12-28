@@ -198,6 +198,7 @@ class TestNumPyInterop(TestCase):
                 self.assertEqual(y[i], 0)
 
     @onlyCPU
+    @skipIfTorchDynamo("Dynamo traces Tensor.numpy() through torch._numpy")
     def test_to_numpy_functionalize_raises(self, device) -> None:
         # Inside functionalize the tensor has no allocated storage, so numpy()
         # used to return an array of uninitialized memory instead of raising.
@@ -206,7 +207,10 @@ class TestNumPyInterop(TestCase):
 
         def f_view(x):
             # A view has a nonzero storage offset, so its data_ptr() isn't null.
-            return x * x[1:].numpy()[0]
+            # Don't read the array: without the check it points at an invalid
+            # address.
+            x[1:].numpy()
+            return x
 
         x = torch.arange(1.0, 5.0, device=device)
         for fn in (f, f_view):
