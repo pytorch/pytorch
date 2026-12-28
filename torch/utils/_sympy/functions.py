@@ -944,6 +944,15 @@ class MinMaxBase(Expr, LatticeOp):  # type: ignore[misc]
                             (a0 > T) if other == Max else (a0 < T)
                         ) == True:
                             args[i] = cls.identity  # type: ignore[attr-defined]
+                # Drop identities here; _find_localzeros only folds them into
+                # a sympy.Number, not into an unevaluated nested Min/Max.
+                filtered = [
+                    a
+                    for a in args
+                    if a != cls.identity  # type: ignore[attr-defined]
+                ]
+                if filtered:
+                    args = filtered
 
         # remove redundant symbolic args
         def do(ai: sympy.Expr, a: sympy.Expr) -> sympy.Expr:
