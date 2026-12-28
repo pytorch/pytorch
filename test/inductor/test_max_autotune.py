@@ -1187,7 +1187,7 @@ class TestMaxAutotune(TestCase):
                 return out + c.reshape(M, N)
             return out
 
-        # The template is gated to Xe2 or later; force it so CI on PVC runs it.
+        # The template is gated to Xe2+; force it so pre-Xe2 XPU CI runners cover it.
         patch_cfg: dict[str, object] = {
             "max_autotune": True,
             "max_autotune_gemm_backends": "TRITON",

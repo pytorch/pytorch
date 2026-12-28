@@ -1830,25 +1830,14 @@ class TritonTemplateKernel(TritonKernel):
         return f"{output_name} = {index_name} < {shape_val}"
 
     # Note [store_output shape_override]
-    # `shape_override` lets a `block_indexing=True` template bound an output
-    # dimension at a kernel-local runtime variable (e.g. a group's end row in a
-    # ragged-M grouped GEMM) instead of the full tensor size:
-    # - Epilogue masks use the override directly; under `tma_store` or
-    #   `tma_load_for_template_epilogue`, `indexing()` also substitutes it into
-    #   block descriptor shapes so elements past the bound are neither loaded nor
-    #   stored.
-    # - `_has_constant_mask` returns False on any range tree whose block offset is
-    #   in `output_shape_override`, so `filter_masks` never drops the runtime bound
-    #   from pointer epilogue loads/stores even when the full tensor size is a
-    #   multiple of `max_block` (ragged tile origins are not `BLOCK_M`-aligned).
-    # - Each non-None entry must be a plain identifier without an Inductor `SymT`
-    #   prefix so sizevars/renaming do not treat it as an Inductor symbol.
-    # - Bounded descriptors set `can_lift = False` because the bound is defined in
-    #   the kernel body, not at entry.
-    # - If an epilogue descriptor folds a bounded block offset into a composite
-    #   expression (e.g. `xoffset // K` from a reshaped discontiguous view), the
-    #   descriptor shape cannot represent the row bound, so `indexing()` falls
-    #   back to masked pointer indexing.
+    # Bounds an output dim of a `block_indexing=True` store at a kernel-local
+    # runtime variable (e.g. `m_end_offset` for ragged-M grouped_mm) instead of
+    # the full tensor size:
+    # - Applies to both epilogue masks and TMA/block descriptor shapes (`can_lift=False`).
+    # - `_has_constant_mask` keeps the mask even when the full tensor size divides
+    #   `max_block`, since ragged tile origins are not block-aligned.
+    # - `indexing()` falls back to masked pointer loads if a view folds the
+    #   bounded offset into another dim (e.g. `xoffset // K`).
     def store_output(
         self,
         indices: list[Any] | tuple[Any],

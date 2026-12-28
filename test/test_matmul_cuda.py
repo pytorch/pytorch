@@ -1324,7 +1324,7 @@ print("DONE", flush=True)
         if max_autotune and dev.type == "xpu":
             from torch.xpu._utils import XPUArch
 
-            # The XPU template is gated to Xe2+; force it so PVC CI runners cover it.
+            # The XPU template is gated to Xe2+; force it so pre-Xe2 XPU CI runners cover it.
             self.enterContext(
                 unittest.mock.patch(
                     "torch.xpu._utils.get_xpu_arch", return_value=XPUArch.Xe2
