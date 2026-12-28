@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 import torch
 import torch._inductor.config
@@ -40,6 +40,22 @@ def find_first_sym_node(
     return idx
 
 
+def _insert_call_after(
+    graph: fx.Graph,
+    node: fx.Node,
+    target: torch._ops.OpOverload,
+    args: tuple[Any, ...],
+    name: str | None = None,
+) -> fx.Node:
+    """Insert a call after node, with the metadata of its result."""
+    with graph.inserting_after(node):
+        call = graph.call_function(target, args=args, name=name)
+    val = target(*(a.meta["val"] if isinstance(a, fx.Node) else a for a in args))
+    call.meta["val"] = val
+    call.meta["tensor_meta"] = extract_tensor_metadata(val)
+    return call
+
+
 def calculate_quantization_scaling(
     graph: torch.fx.Graph,
     node: torch.fx.Node,
@@ -47,75 +63,20 @@ def calculate_quantization_scaling(
     min: float = 1e-12,
     position: int = 0,
 ) -> torch.fx.Node:
-    with graph.inserting_after(node):
-        abs_node = graph.call_function(
-            torch.ops.aten.abs.default,
-            args=(node,),
-        )
-        abs_node.meta["val"] = torch.ops.aten.abs.default(node.meta["val"])
-        abs_node.meta["tensor_meta"] = extract_tensor_metadata(abs_node.meta["val"])
-    with graph.inserting_after(abs_node):
-        amax_node = graph.call_function(
-            torch.ops.aten.amax.default,
-            args=(abs_node, [-1], True),
-        )
-        amax_node.meta["val"] = torch.ops.aten.amax.default(
-            abs_node.meta["val"], [-1], True
-        )
-        amax_node.meta["tensor_meta"] = extract_tensor_metadata(amax_node.meta["val"])
-    with graph.inserting_after(amax_node):
-        amax_64_node = graph.call_function(
-            torch.ops.prims.convert_element_type.default,
-            args=(amax_node, torch.float64),
-        )
-        amax_64_node.meta["val"] = torch.ops.prims.convert_element_type.default(
-            amax_node.meta["val"], torch.float64
-        )
-        amax_64_node.meta["tensor_meta"] = extract_tensor_metadata(
-            amax_64_node.meta["val"]
-        )
-    with graph.inserting_after(amax_64_node):
-        clamp_min_node = graph.call_function(
-            torch.ops.aten.clamp_min.default,
-            args=(amax_64_node, min),
-        )
-        clamp_min_node.meta["val"] = torch.ops.aten.clamp_min.default(
-            amax_64_node.meta["val"], min
-        )
-        clamp_min_node.meta["tensor_meta"] = extract_tensor_metadata(
-            clamp_min_node.meta["val"]
-        )
-    with graph.inserting_after(clamp_min_node):
-        reciprocal_node = graph.call_function(
-            torch.ops.aten.reciprocal.default,
-            args=(clamp_min_node,),
-        )
-        reciprocal_node.meta["val"] = torch.ops.aten.reciprocal.default(
-            clamp_min_node.meta["val"]
-        )
-        reciprocal_node.meta["tensor_meta"] = extract_tensor_metadata(
-            reciprocal_node.meta["val"]
-        )
-    with graph.inserting_after(reciprocal_node):
-        mul_node = graph.call_function(
-            torch.ops.aten.mul.Tensor,
-            args=(reciprocal_node, max),
-        )
-        mul_node.meta["val"] = torch.ops.aten.mul.Tensor(
-            reciprocal_node.meta["val"], max
-        )
-        mul_node.meta["tensor_meta"] = extract_tensor_metadata(mul_node.meta["val"])
-    with graph.inserting_after(mul_node):
-        scale_node = graph.call_function(
-            torch.ops.prims.convert_element_type.default,
-            args=(mul_node, torch.float32),
-            name=f"fp8_scale_pos_{position}_{node.name}",
-        )
-        scale_node.meta["val"] = torch.ops.prims.convert_element_type.default(
-            mul_node.meta["val"], torch.float32
-        )
-        scale_node.meta["tensor_meta"] = extract_tensor_metadata(scale_node.meta["val"])
-    return scale_node
+    convert = torch.ops.prims.convert_element_type.default
+    calls: list[tuple[torch._ops.OpOverload, tuple[Any, ...]]] = [
+        (torch.ops.aten.abs.default, ()),
+        (torch.ops.aten.amax.default, ([-1], True)),
+        (convert, (torch.float64,)),
+        (torch.ops.aten.clamp_min.default, (min,)),
+        (torch.ops.aten.reciprocal.default, ()),
+        (torch.ops.aten.mul.Tensor, (max,)),
+    ]
+    cur = node
+    for target, args in calls:
+        cur = _insert_call_after(graph, cur, target, (cur, *args))
+    name = f"fp8_scale_pos_{position}_{node.name}"
+    return _insert_call_after(graph, cur, convert, (cur, torch.float32), name)
 
 
 def perform_quantization(
@@ -127,65 +88,17 @@ def perform_quantization(
     clamp_max: float,
     position: int,
 ) -> torch.fx.Node:
-    with graph.inserting_after(scale_node):
-        target_node_32 = graph.call_function(
-            torch.ops.prims.convert_element_type.default,
-            args=(node, torch.float32),
-        )
-        target_node_32.meta["val"] = torch.ops.prims.convert_element_type.default(
-            node.meta["val"], torch.float32
-        )
-        target_node_32.meta["tensor_meta"] = extract_tensor_metadata(
-            target_node_32.meta["val"]
-        )
-    with graph.inserting_after(target_node_32):
-        scaled_target_node = graph.call_function(
-            torch.ops.aten.mul.Tensor,
-            args=(target_node_32, scale_node),
-        )
-        scaled_target_node.meta["val"] = torch.ops.aten.mul.Tensor(
-            target_node_32.meta["val"], scale_node.meta["val"]
-        )
-        scaled_target_node.meta["tensor_meta"] = extract_tensor_metadata(
-            scaled_target_node.meta["val"]
-        )
-    with graph.inserting_after(scaled_target_node):
-        clamp_min_scaled_node = graph.call_function(
-            torch.ops.aten.clamp_min.default,
-            args=(scaled_target_node, clamp_min),
-        )
-        clamp_min_scaled_node.meta["val"] = torch.ops.aten.clamp_min.default(
-            scaled_target_node.meta["val"], clamp_min
-        )
-        clamp_min_scaled_node.meta["tensor_meta"] = extract_tensor_metadata(
-            clamp_min_scaled_node.meta["val"]
-        )
-    with graph.inserting_after(clamp_min_scaled_node):
-        clamp_max_scaled_node = graph.call_function(
-            torch.ops.aten.clamp_max.default,
-            args=(clamp_min_scaled_node, clamp_max),
-        )
-        clamp_max_scaled_node.meta["val"] = torch.ops.aten.clamp_max.default(
-            clamp_min_scaled_node.meta["val"], clamp_max
-        )
-        clamp_max_scaled_node.meta["tensor_meta"] = extract_tensor_metadata(
-            clamp_max_scaled_node.meta["val"]
-        )
-    with graph.inserting_after(clamp_max_scaled_node):
-        quant_activation_node = graph.call_function(
-            torch.ops.prims.convert_element_type.default,
-            args=(clamp_max_scaled_node, quant_type),
-            name=f"fp8_quant_pos_{position}_{node.name}",
-        )
-        quant_activation_node.meta["val"] = (
-            torch.ops.prims.convert_element_type.default(
-                clamp_max_scaled_node.meta["val"], quant_type
-            )
-        )
-        quant_activation_node.meta["tensor_meta"] = extract_tensor_metadata(
-            quant_activation_node.meta["val"]
-        )
-    return quant_activation_node
+    convert = torch.ops.prims.convert_element_type.default
+    cur = _insert_call_after(graph, scale_node, convert, (node, torch.float32))
+    calls: list[tuple[torch._ops.OpOverload, Any]] = [
+        (torch.ops.aten.mul.Tensor, scale_node),
+        (torch.ops.aten.clamp_min.default, clamp_min),
+        (torch.ops.aten.clamp_max.default, clamp_max),
+    ]
+    for target, arg in calls:
+        cur = _insert_call_after(graph, cur, target, (cur, arg))
+    name = f"fp8_quant_pos_{position}_{node.name}"
+    return _insert_call_after(graph, cur, convert, (cur, quant_type), name)
 
 
 def calculate_tensor_size(tensor: torch.Tensor) -> float:
@@ -269,6 +182,7 @@ def quantize_activation_fw(graph: torch.fx.Graph, num_fwd_outputs: int = 0) -> N
     position_to_quant = dict()
     tensor_scale_nodes: list[fx.Node] = []
     sym_scale_nodes: list[fx.Node] = []
+    convert = torch.ops.prims.convert_element_type.default
     for position, node in enumerate(fwd_outputs):
         # Don't quantize user-visible forward outputs. A tensor may appear as
         # both a user output and a saved-for-backward activation (same FX node
@@ -299,20 +213,10 @@ def quantize_activation_fw(graph: torch.fx.Graph, num_fwd_outputs: int = 0) -> N
                     sym_scale_nodes.append(scale_node)
             else:
                 # case: do not use scaling
-                with graph.inserting_after(node):
-                    quant_node = graph.call_function(
-                        torch.ops.prims.convert_element_type.default,
-                        args=(node, quant_type),
-                        name=f"fp8_quant_pos_{position}_{node.name}",
-                    )
-                    quant_node.meta["val"] = (
-                        torch.ops.prims.convert_element_type.default(
-                            node.meta["val"], quant_type
-                        )
-                    )
-                    quant_node.meta["tensor_meta"] = extract_tensor_metadata(
-                        quant_node.meta["val"]
-                    )
+                name = f"fp8_quant_pos_{position}_{node.name}"
+                quant_node = _insert_call_after(
+                    graph, node, convert, (node, quant_type), name
+                )
 
             position_to_quant[position] = quant_node
 
@@ -336,6 +240,7 @@ def quantize_activation_fw(graph: torch.fx.Graph, num_fwd_outputs: int = 0) -> N
 
 def quantize_activation_bw(graph: torch.fx.Graph) -> None:
     bw_inputs = [node for node in graph.nodes if node.op == "placeholder"]
+    convert = torch.ops.prims.convert_element_type.default
     activation_node = None
     for node in bw_inputs:
         if node.meta.get("saved_for_quantization", False):
@@ -345,67 +250,28 @@ def quantize_activation_bw(graph: torch.fx.Graph) -> None:
             if torch._inductor.config.post_grad_fusion_options[
                 "activation_quantization_aten_pass"
             ].get("use_scaling", False):
-                # case: use scaling
-                with graph.inserting_after(node):
-                    # find corresponding scale node
-                    scale_name = "fp8_scale_" + node.name.replace("fp8_quant_", "")
-                    scale_node = next(
-                        bwd_input
-                        for bwd_input in bw_inputs
-                        if bwd_input.name == scale_name
-                    )
-                with graph.inserting_after(scale_node):
-                    activation_node = graph.call_function(
-                        torch.ops.prims.convert_element_type.default,
-                        args=(node, dequant_type),
-                    )
-                    activation_node.meta["val"] = (
-                        torch.ops.prims.convert_element_type.default(
-                            node.meta["val"], dequant_type
-                        )
-                    )
-                    activation_node.meta["tensor_meta"] = extract_tensor_metadata(
-                        activation_node.meta["val"]
-                    )
-                with graph.inserting_after(activation_node):
-                    divided_target_node_32 = graph.call_function(
-                        torch.ops.aten.div.Tensor,
-                        args=(activation_node, scale_node),
-                    )
-                    divided_target_node_32.meta["val"] = torch.ops.aten.div.Tensor(
-                        activation_node.meta["val"], scale_node.meta["val"]
-                    )
-                    divided_target_node_32.meta["tensor_meta"] = (
-                        extract_tensor_metadata(divided_target_node_32.meta["val"])
-                    )
-                with graph.inserting_after(divided_target_node_32):
-                    dequant_node = graph.call_function(
-                        torch.ops.prims.convert_element_type.default,
-                        args=(divided_target_node_32, dequant_type),
-                    )
-                    dequant_node.meta["val"] = (
-                        torch.ops.prims.convert_element_type.default(
-                            divided_target_node_32.meta["val"], dequant_type
-                        )
-                    )
-                    dequant_node.meta["tensor_meta"] = extract_tensor_metadata(
-                        dequant_node.meta["val"]
-                    )
+                # case: use scaling, find corresponding scale node
+                scale_name = "fp8_scale_" + node.name.replace("fp8_quant_", "")
+                scale_node = next(
+                    bwd_input for bwd_input in bw_inputs if bwd_input.name == scale_name
+                )
+                activation_node = _insert_call_after(
+                    graph, scale_node, convert, (node, dequant_type)
+                )
+                divided_node = _insert_call_after(
+                    graph,
+                    activation_node,
+                    torch.ops.aten.div.Tensor,
+                    (activation_node, scale_node),
+                )
+                dequant_node = _insert_call_after(
+                    graph, divided_node, convert, (divided_node, dequant_type)
+                )
             else:
-                with graph.inserting_after(node):
-                    dequant_node = graph.call_function(
-                        torch.ops.prims.convert_element_type.default,
-                        args=(node, dequant_type),
-                        name="dequant_" + str(node.name),
-                    )
-                    dequant_node.meta["val"] = (
-                        torch.ops.prims.convert_element_type.default(
-                            node.meta["val"], dequant_type
-                        )
-                    )
-                    dequant_node.meta["tensor_meta"] = extract_tensor_metadata(
-                        dequant_node.meta["val"]
-                    )
+                name = "dequant_" + str(node.name)
+                dequant_node = _insert_call_after(
+                    graph, node, convert, (node, dequant_type), name
+                )
             # find the users of the node and replace them with the new node except the dequant_node
             for user in list(node.users.keys()):
                 if user != dequant_node and user != activation_node:
