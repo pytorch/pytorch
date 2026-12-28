@@ -478,6 +478,9 @@ class TestUtils(TestCase):
                     call("not_outer")
                 with self.assertRaisesRegex(RuntimeError, "No metrics context is in"):
                     call("outer")
+            pt2_compile = utils.CompileEventLogLevel.PT2_COMPILE
+            with self.assertRaisesRegex(RuntimeError, "but the event outer is not"):
+                logger.add_data("outer", pt2_compile, ir_count=3)
 
             expected = {"ir_count": 3, "n": 4, "s": {1}}
             with context:
