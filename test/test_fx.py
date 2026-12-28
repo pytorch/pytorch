@@ -52,8 +52,8 @@ import torch
 
 from functorch.experimental import control_flow
 
+from fx import test_common_passes
 from fx.named_tup import MyNamedTup
-from fx.test_common_passes import TestCommonPass  # noqa: F401
 from fx.test_cse_pass import TestCSEPass  # noqa: F401
 from fx.test_dce_pass import TestDCE  # noqa: F401
 from fx.test_fx_const_fold import TestConstFold  # noqa: F401
@@ -85,6 +85,7 @@ from torch.testing._internal.common_cuda import blas_library_context
 from torch.testing._internal.common_utils import (
     find_library_location,
     HardwareClassification,
+    import_device_type_tests,
     IS_FBCODE,
     IS_MACOS,
     IS_ARM64,
@@ -113,6 +114,9 @@ except ImportError:
     HAS_TORCHVISION = False
 skipIfNoTorchVision = unittest.skipIf(not HAS_TORCHVISION, "no torchvision")
 from torch.testing._internal.common_quantization import skipIfNoDynamoSupport
+
+
+import_device_type_tests(test_common_passes, "TestCommonPass", globals())
 
 
 class SimpleTest(torch.nn.Module):

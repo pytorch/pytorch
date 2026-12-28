@@ -794,6 +794,26 @@ def validate_test_name(name):
             'dtypes, or sanitize the generated name (e.g. .replace(".", "_")).')
 
 
+def import_device_type_tests(
+    module: types.ModuleType, template_name: str, scope: dict[str, Any]
+) -> None:
+    """Import generated device tests into scope, rejecting existing names.
+
+    The source module must have called instantiate_device_type_tests with
+    globals(). An unknown template raises ImportError, but a registered
+    template with no selected devices imports nothing.
+    """
+    namespace = vars(module)
+    registry = namespace.get("_device_test_registry", {})
+    if template_name not in registry:
+        raise ImportError(f"No device test template {template_name!r} registered in {module.__name__}")
+    class_names = registry[template_name]
+    collisions = scope.keys() & class_names
+    if collisions:
+        raise RuntimeError(f"Device test names already exist in target scope: {sorted(collisions)}")
+    scope.update({name: namespace[name] for name in class_names})
+
+
 def instantiate_parametrized_tests(generic_cls):
     """
     Instantiates tests that have been decorated with a parametrize_fn. This is generally performed by a
