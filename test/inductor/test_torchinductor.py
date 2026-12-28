@@ -1662,7 +1662,9 @@ class TestLowPrecisionComparisons(TestCase):
         y = torch.zeros_like(x)
         with (
             config.patch(joint_custom_post_pass=check_graph),
-            patch.object(joint_graph, "_preserve_lowp_backward_comparisons") as preserve,
+            patch.object(
+                joint_graph, "_preserve_lowp_backward_comparisons"
+            ) as preserve,
         ):
             self.assertEqual(torch.compile(torch.eq, fullgraph=True)(x, y), x == y)
         self.assertTrue(seen)
@@ -22933,7 +22935,8 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         b = torch.full_like(x, 3, requires_grad=True)
         ctx = (
             torch._dynamo.compiled_autograd._enable(
-                lambda gm: torch.compile(gm, fullgraph=True, dynamic=False), dynamic=False
+                lambda gm: torch.compile(gm, fullgraph=True, dynamic=False),
+                dynamic=False,
             )
             if use_compiled_autograd
             else contextlib.nullcontext()
