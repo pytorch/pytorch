@@ -518,6 +518,24 @@ class TestPythonRegistration(TestCase):
 
         _collect_all_valid_cia_ops_for_namespace(namespace)
 
+    @skipIfTorchDynamo("isinstance(m, _OpNamespace) is False in compiled code")
+    def test_collect_all_valid_cia_ops(self):
+        from torch._export import utils
+
+        ops = utils._collect_all_valid_cia_ops()
+        namespaces = [getattr(torch.ops, name) for name in torch.ops._dir]
+        ops_by_namespace = [
+            utils._collect_all_valid_cia_ops_for_namespace(n)
+            for n in namespaces
+            if isinstance(n, torch._ops._OpNamespace)
+        ]
+        self.assertEqual(ops, set().union(*ops_by_namespace))
+
+        materialize = utils._materialize_cpp_cia_ops
+        with patch.object(utils, "_materialize_cpp_cia_ops", wraps=materialize) as mock:
+            self.assertEqual(utils._collect_all_valid_cia_ops(), ops)
+        mock.assert_called_once_with()
+
     def test_finalizer_no_getattr_into_cpp(self):
         # Regression test: _clear_torch_ops_cache must not call __getattr__ on
         # _OpNamespace (which invokes _jit_get_operation in C++). During
