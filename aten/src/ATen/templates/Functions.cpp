@@ -1,9 +1,7 @@
 #include <array>
 
-#include <ATen/Context.h>
 #include <ATen/Functions.h>
 #include <ATen/Utils.h>
-#include <ATen/core/LegacyTypeDispatch.h>
 #include <c10/core/Allocator.h>
 
 namespace at {
