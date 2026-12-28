@@ -9,9 +9,13 @@ from test_c10d_spawn import _torch_dist_nn_available, TestDistributedNNFunctions
 import torch
 import torch.distributed as c10d
 import torch.nn as nn
-from torch.testing._internal.common_cuda import TEST_CUDA
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+)
 from torch.testing._internal.common_distributed import requires_gloo, skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     run_tests,
     skip_but_pass_in_sandcastle_if,
     TEST_WITH_DEV_DBG_ASAN,
@@ -23,6 +27,8 @@ from torch.testing._internal.common_utils import (
 
 
 class DistributedDataParallelSingleProcessTest(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def setUp(self):
         super().setUp()
         self.rank = 0
@@ -41,9 +47,10 @@ class DistributedDataParallelSingleProcessTest(TestCase):
         c10d.init_process_group(
             backend="gloo", store=store, rank=self.rank, world_size=self.world_size
         )
+        self.addCleanup(c10d.destroy_process_group)
         process_group = c10d.distributed_c10d._get_default_group()
-        if inp[0].is_cuda:
-            device_ids = [torch.cuda.current_device()]
+        if inp[0].device.type != "cpu":
+            device_ids = [torch.accelerator.current_device_index()]
         else:
             device_ids = None
 
@@ -72,17 +79,12 @@ class DistributedDataParallelSingleProcessTest(TestCase):
                 self.assertTrue(i.allclose(j))
 
     @requires_gloo()
-    def test_cpu(self):
-        self._test_base(nn.Linear(2, 2), [torch.randn(30, 2)])
+    def test_linear(self, device):
+        self._test_base(nn.Linear(2, 2).to(device), [torch.randn(30, 2).to(device)])
 
     @requires_gloo()
-    @skip_but_pass_in_sandcastle_if(not TEST_CUDA, "At least 1 CUDA GPUS needed")
-    def test_cuda(self):
-        self._test_base(nn.Linear(2, 2).to(0), [torch.randn(30, 2).to(0)])
-
-    @requires_gloo()
-    @skip_but_pass_in_sandcastle_if(not TEST_CUDA, "At least 1 CUDA GPUS needed")
-    def test_rnn(self):
+    @onlyAccelerator
+    def test_rnn(self, device):
         # This test is inspired by the bug reported in
         # https://github.com/pytorch/pytorch/issues/36268
         BATCH_SIZE = 12  # Divisible by 2, 3, 4
@@ -112,10 +114,10 @@ class DistributedDataParallelSingleProcessTest(TestCase):
                 loss = nn.functional.mse_loss(output, y)
                 return loss
 
-        net = Net(INPUT_DIM, HIDDEN_DIM, OUTPUT_DIM, N_LAYERS).to(0)
+        net = Net(INPUT_DIM, HIDDEN_DIM, OUTPUT_DIM, N_LAYERS).to(device)
         inp = [
-            torch.randn((BATCH_SIZE, SEQ_LEN, INPUT_DIM)).to(0),
-            torch.rand((BATCH_SIZE, SEQ_LEN, OUTPUT_DIM)).to(0),
+            torch.randn((BATCH_SIZE, SEQ_LEN, INPUT_DIM)).to(device),
+            torch.rand((BATCH_SIZE, SEQ_LEN, OUTPUT_DIM)).to(device),
         ]
 
         # Not checking result allclose as the parameter inconsistency exist
@@ -123,93 +125,84 @@ class DistributedDataParallelSingleProcessTest(TestCase):
         self._test_base(net, inp, check_allclose=False)
 
 
+instantiate_device_type_tests(DistributedDataParallelSingleProcessTest, globals())
+
+
 # Skip dev-asan as torch + multiprocessing spawn have known issues
 if not TEST_WITH_DEV_DBG_ASAN:
 
     class TestDistributedNNFunctionsGloo(TestDistributedNNFunctions):
+        hw_classification = HardwareClassification.ACCELERATOR
+
         # Test Common Ops First.
         @requires_gloo()
         @skip_if_lt_x_gpu(2)
+        @onlyAccelerator
         @skip_but_pass_in_sandcastle_if(
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
-        def test_broadcast(self):
+        def test_broadcast(self, device):
             self._test_broadcast("gloo")
 
         @requires_gloo()
-        @skip_but_pass_in_sandcastle_if(
-            not _torch_dist_nn_available, "torch.distributed.nn is not available"
-        )
-        def test_broadcast_subgroup_with_nonzero_global_src(self):
-            store = c10d.FileStore(self.file_name, self.world_size)
-            c10d.init_process_group(
-                store=store,
-                rank=self.rank,
-                world_size=self.world_size,
-                backend="gloo",
-            )
-            group = c10d.new_group([1])
-
-            if self.rank == 1:
-                x = torch.ones(5, 5, requires_grad=True)
-                y = torch.distributed.nn.broadcast(x, 1, group=group)
-                y.sum().backward()
-                self.assertEqual(x.grad, torch.ones_like(x))
-
-        @requires_gloo()
         @skip_if_lt_x_gpu(2)
+        @onlyAccelerator
         @skip_but_pass_in_sandcastle_if(
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
-        def test_reduce(self):
+        def test_reduce(self, device):
             self._test_reduce("gloo")
 
         @requires_gloo()
         @skip_if_lt_x_gpu(2)
+        @onlyAccelerator
         @skip_but_pass_in_sandcastle_if(
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
-        def test_allreduce(self):
+        def test_allreduce(self, device):
             self._test_allreduce("gloo")
 
         @requires_gloo()
         @skip_if_lt_x_gpu(2)
+        @onlyAccelerator
         @skip_but_pass_in_sandcastle_if(
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
-        def test_all_gather(self):
+        def test_all_gather(self, device):
             self._test_all_gather("gloo")
 
         @requires_gloo()
         @skip_if_lt_x_gpu(2)
+        @onlyAccelerator
         @skip_but_pass_in_sandcastle_if(
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
-        def test_all_to_all(self):
+        def test_all_to_all(self, device):
             self._test_all_to_all("gloo")
 
         @requires_gloo()
         @skip_if_lt_x_gpu(2)
+        @onlyAccelerator
         @skip_but_pass_in_sandcastle_if(
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
-        def test_all_to_all_single(self):
+        def test_all_to_all_single(self, device):
             self._test_all_to_all_single("gloo")
 
-        # Test Ops only supported in GLOO.
         @requires_gloo()
         @skip_if_lt_x_gpu(2)
+        @onlyAccelerator
         @skip_but_pass_in_sandcastle_if(
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
-        def test_gather(self):
+        def test_gather(self, device):
+            device = torch.device(torch.device(device).type, self.rank)
             store = c10d.FileStore(self.file_name, self.world_size)
             # This is required because these functions calls directly to the .dist and needs
             # the world to be initialized
             c10d.init_process_group(
                 store=store, rank=self.rank, world_size=self.world_size, backend="gloo"
             )
-            device = torch.device(f"cuda:{self.rank}")
             x = torch.ones(5, 5, device=device) + self.rank
             x.requires_grad = True
             tensors = torch.distributed.nn.gather(x, 1)
@@ -230,17 +223,18 @@ if not TEST_WITH_DEV_DBG_ASAN:
 
         @requires_gloo()
         @skip_if_lt_x_gpu(2)
+        @onlyAccelerator
         @skip_but_pass_in_sandcastle_if(
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
-        def test_scatter(self):
+        def test_scatter(self, device):
+            device = torch.device(torch.device(device).type, self.rank)
             store = c10d.FileStore(self.file_name, self.world_size)
             # This is required because these functions calls directly to the .dist and needs
             # the world to be initialized
             c10d.init_process_group(
                 store=store, rank=self.rank, world_size=self.world_size, backend="gloo"
             )
-            device = torch.device(f"cuda:{self.rank}")
             x0 = torch.ones(5, 5, device=device)
             x1 = torch.ones(5, 5, device=device) + 1
             x0.requires_grad = True
@@ -262,6 +256,16 @@ if not TEST_WITH_DEV_DBG_ASAN:
                 self.assertEqual(x1.grad, x1_s)
             if self.rank == 0:
                 self.assertEqual(x0.grad, torch.zeros(5, 5, device=device))
+
+        @requires_gloo()
+        @skip_if_lt_x_gpu(2)
+        @skip_but_pass_in_sandcastle_if(
+            not _torch_dist_nn_available, "torch.distributed.nn is not available"
+        )
+        def test_broadcast_subgroup_with_nonzero_global_src(self, device):
+            self._test_broadcast_subgroup_with_nonzero_global_src("gloo")
+
+    instantiate_device_type_tests(TestDistributedNNFunctionsGloo, globals())
 
 
 if __name__ == "__main__":

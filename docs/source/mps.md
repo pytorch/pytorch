@@ -14,6 +14,8 @@
     :nosignatures:
 
     is_available
+    is_initialized
+    device
     device_count
     synchronize
     get_rng_state
