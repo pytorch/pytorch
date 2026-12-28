@@ -2025,8 +2025,8 @@ def fn(x):
 
     @torch._dynamo.config.patch(nested_graph_breaks=False)
     def test_same_code_after_a_graph_break_in_two_modules(self):
-        # A resume function only has the code after the break, so these two differ
-        # in nothing but their module. Each module needs its own package entry.
+        # The code after the break is the same in both modules. The package still has
+        # to tell the two resume functions apart.
         step = """
 import torch
 

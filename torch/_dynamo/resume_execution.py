@@ -16,6 +16,7 @@ Python semantics and execution state.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import sys
 from typing import Any, cast, TYPE_CHECKING
 
@@ -346,8 +347,6 @@ class ContinueExecutionCache:
         # its result to the stack? If so, and we are not the leaf resume, then we need to pop
         # the result of calling the next resume function.
         pop_nested_resume_result: bool,
-        # keeps the resume functions of different modules distinct
-        module_name: str | None,
     ) -> types.CodeType:
         if resume_offset is None:
             raise AssertionError("resume_offset must not be None")
@@ -376,7 +375,6 @@ class ContinueExecutionCache:
                 null_idxes,
                 nested_code_objs,
                 pop_nested_resume_result,
-                module_name,
             )
 
         meta = ResumeFunctionMetadata(code, resume_offset)
@@ -631,16 +629,26 @@ class ContinueExecutionCache:
             instructions[:] = live
 
         new_code, _ = transform_code_object(code, update)
-        # Equal code objects share a package entry, which belongs to one module, and
-        # package restores lose live resume metadata. Trailing constants survive both
-        # and leave operand indices unchanged when added after assembly.
-        tags = [module_name]
+        # Caches and compile packages compare code objects by value. Keep two resume
+        # functions different if only their dead code or their resume offset differs.
+        # new_code still has the names and constants of the original code.
+        tables = (code.co_code, code.co_linetable, code.co_exceptiontable)
+        origin = (
+            resume_offset,
+            code.co_varnames,
+            code.co_cellvars,
+            code.co_freevars,
+            *(hashlib.sha256(table).digest() for table in tables),
+        )
+        new_code = new_code.replace(co_consts=(*new_code.co_consts, origin))
         if nested_code_objs:
             from .pgo import _nested_resume_name
 
-            # CodeId.make reads this name from the last constant.
-            tags.append(_nested_resume_name(new_code, resume_offset, nested_code_objs))
-        new_code = new_code.replace(co_consts=(*new_code.co_consts, *tags))
+            # Package restores lose live resume metadata, and equal code objects
+            # share a package entry. A trailing constant survives both and leaves
+            # operand indices unchanged when added after assembly.
+            name = _nested_resume_name(new_code, resume_offset, nested_code_objs)
+            new_code = new_code.replace(co_consts=(*new_code.co_consts, name))
         ContinueExecutionCache.generated_code_metadata[new_code] = meta
         return new_code
 

@@ -98,18 +98,18 @@ class ResumeFunctionTests(torch._dynamo.test_case.TestCase):
         (resume,) = resume_execution.ContinueExecutionCache.cache[code].values()
         self.assertLess(len(resume.co_code), len(code.co_code) // 4)
 
-    def test_resume_functions_of_two_modules_differ(self):
-        # Equal code objects would share an entry in a compile package.
-        src = "def fn(x):\n    torch._dynamo.graph_break()\n    return x + 1"
+    def test_resume_functions_with_other_dead_code_differ(self):
+        # Caches and compile packages compare code objects.
         codes = []
-        for name in ("module_a", "module_b"):
-            scope = {"torch": torch, "__name__": name}
-            exec(src, scope)
-            torch.compile(scope["fn"], backend="eager")(torch.ones(2))
-            cache = resume_execution.ContinueExecutionCache.cache
-            codes += cache[scope["fn"].__code__].values()
-        a, b = codes
-        self.assertNotEqual(a, b)
+        for op in "+-":
+            src = f"def fn(x):\n    x = x {op} 1\n    torch._dynamo.graph_break()\n    return x * 2"
+            code = self._check_compiled_src(src, torch.ones(2))["fn"].__code__
+            codes += resume_execution.ContinueExecutionCache.cache[code].values()
+        self.assertNotEqual(*codes)
+
+    def test_unhashable_module_name(self):
+        src = "__name__ = []\ndef fn(x):\n    x = x + 1\n    torch._dynamo.graph_break()\n    return x + 1"
+        self._check_compiled_src(src, torch.ones(2))
 
     def test_graph_breaks_before_dead_code(self):
         # After the first break the else branch is dead. It comes after the second

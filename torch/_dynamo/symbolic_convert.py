@@ -3589,7 +3589,6 @@ class InstructionTranslatorBase(
             tuple(meta.stack_null_idxes),
             tuple(resume_codes),
             not self.current_instruction_push,
-            self.f_globals.get("__name__"),
         )
 
         # Add original GraphModule context to the resume function to handle
