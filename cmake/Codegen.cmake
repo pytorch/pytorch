@@ -515,22 +515,50 @@ if(INTERN_BUILD_ATEN_OPS)
   list(APPEND ATen_CPU_SRCS ${cpu_kernel_cpp})
 endif()
 
-function(append_filelist name outputvar)
+# Evaluates build_variables.bzl once and records every list variable as a global
+# property, so append_filelist does not start a Python process per call.
+function(_load_build_variables)
   set(_rootdir "${CMAKE_SOURCE_DIR}/")
   # configure_file adds its input to the list of CMAKE_RERUN dependencies
   configure_file(
       ${PROJECT_SOURCE_DIR}/build_variables.bzl
       ${PROJECT_BINARY_DIR}/caffe2/build_variables.bzl)
+  set(_script "${PROJECT_BINARY_DIR}/caffe2/build_variables.cmake")
   execute_process(
     COMMAND "${Python_EXECUTABLE}" -c
-            "exec(open('${PROJECT_SOURCE_DIR}/build_variables.bzl').read());print(';'.join(['${_rootdir}' + x for x in ${name}]))"
+            "exec(open('${PROJECT_SOURCE_DIR}/build_variables.bzl').read())\nfor k, v in list(globals().items()):\n  if isinstance(v, list) and all(isinstance(x, str) for x in v):\n    print('set_property(GLOBAL PROPERTY BV_%s \"%s\")' % (k, ';'.join('${_rootdir}' + x for x in v)))"
     WORKING_DIRECTORY "${_rootdir}"
     RESULT_VARIABLE _retval
-    OUTPUT_VARIABLE _tempvar)
+    OUTPUT_FILE "${_script}")
   if(NOT _retval EQUAL 0)
-    message(FATAL_ERROR "Failed to fetch filelist ${name} from build_variables.bzl")
+    message(FATAL_ERROR "Failed to read build_variables.bzl")
   endif()
-  string(REPLACE "\n" "" _tempvar "${_tempvar}")
+  include("${_script}")
+  set_property(GLOBAL PROPERTY BV_LOADED TRUE)
+endfunction()
+
+function(append_filelist name outputvar)
+  get_property(_loaded GLOBAL PROPERTY BV_LOADED)
+  if(NOT _loaded)
+    _load_build_variables()
+  endif()
+  get_property(_found GLOBAL PROPERTY "BV_${name}" SET)
+  if(_found)
+    get_property(_tempvar GLOBAL PROPERTY "BV_${name}")
+  else()
+    # Not a plain list variable (e.g. a function call): evaluate it directly.
+    set(_rootdir "${CMAKE_SOURCE_DIR}/")
+    execute_process(
+      COMMAND "${Python_EXECUTABLE}" -c
+              "exec(open('${PROJECT_SOURCE_DIR}/build_variables.bzl').read());print(';'.join(['${_rootdir}' + x for x in ${name}]))"
+      WORKING_DIRECTORY "${_rootdir}"
+      RESULT_VARIABLE _retval
+      OUTPUT_VARIABLE _tempvar)
+    if(NOT _retval EQUAL 0)
+      message(FATAL_ERROR "Failed to fetch filelist ${name} from build_variables.bzl")
+    endif()
+    string(REPLACE "\n" "" _tempvar "${_tempvar}")
+  endif()
   list(APPEND ${outputvar} ${_tempvar})
   set(${outputvar} "${${outputvar}}" PARENT_SCOPE)
 endfunction()
