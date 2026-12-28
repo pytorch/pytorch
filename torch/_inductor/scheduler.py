@@ -948,9 +948,10 @@ class NestedReduction:
     @classmethod
     def is_candidate(cls, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
         """Cheap filter for dependent reductions with different reduction sizes."""
-        if not cls._is_enabled_for(
+        # Most nodes aren't reductions, so check that first.
+        if not cls._is_dependent_reduction_pair(
             node1, node2
-        ) or not cls._is_dependent_reduction_pair(node1, node2):
+        ) or not cls._is_enabled_for(node1, node2):
             return False
         _, (_, rnumel1) = node1.group
         _, (_, rnumel2) = node2.group
@@ -1255,6 +1256,12 @@ class NestedReduction:
             for node in nodes
         ):
             return None
+        # Most nodes can't be grouped, and there can be many ancestors below.
+        grouping = cls._sub_parent_epilogue_candidate_nodes(
+            nodes, numel, rnumel, persistent_factor=factor
+        )
+        if grouping is None:
+            return None
         reduction = reductions[0]
         # Leave reductions that the outer + grouped planner can own to it; it
         # needs an upstream reduction over the same full domain.
@@ -1264,15 +1271,15 @@ class NestedReduction:
             if (
                 upstream is not None
                 and upstream.is_reduction()
-                and cls.is_candidate(upstream, reduction)
+                # The groups of CPU nodes have another format.
+                and upstream.is_gpu()
                 and V.graph.sizevars.statically_known_equals(
                     sympy_product(upstream.group[1]), full_numel
                 )
+                and cls.is_candidate(upstream, reduction)
             ):
                 return None
-        return cls._sub_parent_epilogue_candidate_nodes(
-            nodes, numel, rnumel, persistent_factor=factor
-        )
+        return grouping
 
     @staticmethod
     def _order_sub_parent_parent_nodes(
@@ -4965,6 +4972,16 @@ class SchedulerNode(BaseSchedulerNode):
         return super().has_side_effects()
 
 
+def _merge_unmet_dependencies(
+    group_snode: FusedSchedulerNode | GroupedSchedulerNode,
+    parts: Sequence[BaseSchedulerNode],
+) -> OrderedSet[Dep]:
+    buffer_names = group_snode.get_buffer_names()
+    unmet = OrderedSet.union(*[part.unmet_dependencies for part in parts])
+    unmet = OrderedSet([dep for dep in unmet if dep.name not in buffer_names])
+    return dependencies.without_deps(unmet, group_snode.read_writes.writes)
+
+
 def refresh_group_node_dependencies(
     group_snode: FusedSchedulerNode | GroupedSchedulerNode,
 ) -> None:
@@ -4973,14 +4990,7 @@ def refresh_group_node_dependencies(
         dependencies.ReadWrites.merge_list([x.read_writes for x in snodes])
     )
 
-    group_snode.unmet_dependencies = (
-        OrderedSet(
-            dep
-            for dep in OrderedSet.union(*[x.unmet_dependencies for x in snodes])
-            if dep.name not in group_snode.get_buffer_names()
-        )
-        - group_snode.read_writes.writes
-    )
+    group_snode.unmet_dependencies = _merge_unmet_dependencies(group_snode, snodes)
 
 
 def init_group_node(
@@ -5132,6 +5142,10 @@ class FusedSchedulerNode(BaseSchedulerNode):
 
     def get_first_name(self) -> str:
         return self.snodes[0].get_name()
+
+    @cache_on_self
+    def get_operation_names(self) -> OrderedSet[str]:
+        return OrderedSet.union(*[x.get_operation_names() for x in self.snodes])
 
     @cache_on_self
     def get_buffer_names(self) -> OrderedSet[str]:
@@ -5835,21 +5849,12 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
             self.node = None
             self.users: list[NodeUser] = []
 
-            self.set_read_writes(
-                dependencies.ReadWrites.merge_list(
-                    [prev_node_1.read_writes, prev_node_2.read_writes]
-                )
+            # Not set_read_writes, which walks all reads to set unmet_dependencies.
+            self.read_writes = dependencies.ReadWrites.merge_list(
+                [prev_node_1.read_writes, prev_node_2.read_writes]
             )
-
-            self.unmet_dependencies = (
-                OrderedSet(
-                    dep
-                    for dep in OrderedSet.union(
-                        prev_node_1.unmet_dependencies, prev_node_2.unmet_dependencies
-                    )
-                    if dep.name not in self.get_buffer_names()
-                )
-                - self.read_writes.writes
+            self.unmet_dependencies = _merge_unmet_dependencies(
+                self, [prev_node_1, prev_node_2]
             )
 
             self.min_order = min([prev_node_1.min_order, prev_node_2.min_order])
@@ -6805,6 +6810,11 @@ class Scheduler:
         self._tiling_memory_cache: dict[tuple[Any, ...], Any] = {}
         # buffer name -> reuse key, see _single_user_read_reuse_keys
         self._fusion_reuse_keys: dict[str, Any] = {}
+        # The fusion search compares the same deps for many pairs of nodes. The result
+        # only depends on the dep and the replacements, as no hints are overridden yet.
+        self._normalize_with_stride_order: Callable[[Dep], Dep] = (
+            V.graph.sizevars._lru_cache(lambda dep: dep.normalize_with_stride_order())
+        )
         # Failed correctness check of memory timeline modeling disables fusion memory checks
         # for later fusion rounds.
         self._fusion_memory_guard_disabled = False
@@ -9150,7 +9160,8 @@ class Scheduler:
         node2: BaseSchedulerNode,
         fused_nodes: OrderedSet[BaseSchedulerNode],
     ) -> BaseSchedulerNode:
-        fusion_log.debug("fusing %s with %s", node1.get_name(), node2.get_name())
+        if fusion_log.isEnabledFor(logging.DEBUG):
+            fusion_log.debug("fusing %s with %s", node1.get_name(), node2.get_name())
 
         device = node1.get_device()
         if node2.get_device() != device:
@@ -9161,7 +9172,9 @@ class Scheduler:
         fused_nodes.remove(node1)
         fused_nodes.remove(node2)
         fused_nodes.add(node3)
-        self.name_to_fused_node.update({n.get_name(): node3 for n in node3.get_nodes()})
+        self.name_to_fused_node.update(
+            dict.fromkeys(node3.get_operation_names(), node3)
+        )
 
         # Propagate stream assignment to the fused node so that subsequent
         # fusion rounds still respect stream boundaries.
@@ -10306,10 +10319,13 @@ class Scheduler:
         """
 
         # Check inputs that can be potentially reused
-        lhs_reuse_keys = self._single_user_read_reuse_keys(node1)
-        rhs_reuse_keys = self._single_user_read_reuse_keys(node2)
-
-        common_reuse_keys = lhs_reuse_keys.intersection(rhs_reuse_keys)
+        # A foreach node can have thousands of reads, so start from the other node.
+        fewer, more = sorted((node1, node2), key=lambda n: len(n.read_writes.reads))
+        common_reuse_keys = self._single_user_read_reuse_keys(fewer)
+        if common_reuse_keys:
+            common_reuse_keys &= self._single_user_read_reuse_keys(more)
+        if not common_reuse_keys:
+            return False
 
         memory_overhead = 0
         for key in common_reuse_keys:
@@ -10670,10 +10686,8 @@ class Scheduler:
                 reasons[buf_name] = f"different offset: {lhs_off} v.s. {rhs_off}"
                 continue
 
-            if (
-                lhs_dep.normalize_with_stride_order()
-                == rhs_dep.normalize_with_stride_order()
-            ):
+            normalize = self._normalize_with_stride_order
+            if normalize(lhs_dep) == normalize(rhs_dep):
                 reasons[buf_name] = f"Mismatch loop orders: {lhs_dep} v.s. {rhs_dep}"
                 continue
 
@@ -11012,10 +11026,8 @@ class Scheduler:
                 buffer_name in node1_writes and buffer_name in node2_reads
             ) or (buffer_name in node2_writes and buffer_name in node1_reads)
 
-            if (
-                lhs_dep.normalize_with_stride_order()
-                == rhs_dep.normalize_with_stride_order()
-            ):
+            normalize = self._normalize_with_stride_order
+            if normalize(lhs_dep) == normalize(rhs_dep):
                 candidates.append(
                     (
                         is_write_read,
@@ -13099,6 +13111,15 @@ class Scheduler:
             and fx_node_crosses_devices(fx_node)
         ):
             return "cross-device ops"
+
+        # Triton receives CPU scalars by value. Replay would reuse the value
+        # read at capture time if the scalar could not be moved to the GPU.
+        if isinstance(node, SchedulerNode) and any(
+            V.graph.is_unspec_arg(self.mutation_real_name.get(read.name, read.name))
+            for read in node.read_writes.reads
+            if not isinstance(read, WeakDep)
+        ):
+            return "CPU scalar reads"
 
         if isinstance(node.node, ir.Switch):
             return "Switch ops"

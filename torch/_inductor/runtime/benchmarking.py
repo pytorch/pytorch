@@ -868,6 +868,29 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
             flush = buffer.zero_
         return flush, memory_warmup_iters
 
+    def _pre_start_sleep_ms(
+        self: Self, device_type: str | torch.device | None, estimated_ms: float
+    ) -> float:
+        """See config.benchmark_pre_start_sleep_us; CUDA only (untested on ROCm)."""
+        sleep_us = inductor_config.benchmark_pre_start_sleep_us
+        if (
+            sleep_us <= 0
+            or not (inductor_config.max_autotune or inductor_config.max_autotune_gemm)
+            or _normalize_gpu_device_type(device_type) != "cuda"
+            or _is_rocm_device(device_type)
+        ):
+            return 0.0
+        return max(sleep_us / 1000.0, estimated_ms)
+
+    def _pre_start_sleep(self: Self, sleep_ms: float) -> None:
+        if sleep_ms > 0:
+            # The device's peak clock keeps the sleep from running short; fbcode's
+            # max_clock_rate is fixed at the A100 peak.
+            khz = torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).clock_rate
+            torch.cuda._sleep(int(sleep_ms * khz))
+
     def get_event_pairs(
         self: Self, iters: int, device_type: str | torch.device | None = None
     ) -> list[tuple[Any, Any]]:
@@ -983,6 +1006,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         )
 
         # estimate the runtime of `_callable`
+        estimation_sleep_ms = self._pre_start_sleep_ms(device_type, 0.0)
         event_pairs = self.get_event_pairs(estimation_iters, device_type=device_type)
         for start_event, end_event in event_pairs:
             # Clear gradients before timing (matches triton.testing.do_bench)
@@ -990,6 +1014,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
                 for x in grad_to_none:
                     x.grad = None
             flush()
+            self._pre_start_sleep(estimation_sleep_ms)
             start_event.record()
             _callable()
             end_event.record()
@@ -997,10 +1022,21 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         estimated_timing = self.get_event_pairs_min_timing(event_pairs)
 
         # adjust `benchmark_iters` to fit in the maximum benchmarking duration
-        if estimated_timing > 0:
+        benchmark_sleep_ms = self._pre_start_sleep_ms(device_type, estimated_timing)
+        if estimated_timing + benchmark_sleep_ms > 0:
             benchmark_iters = max(
-                min(benchmark_iters, int(max_benchmark_duration // estimated_timing)), 1
+                min(
+                    benchmark_iters,
+                    int(
+                        max_benchmark_duration
+                        // (estimated_timing + benchmark_sleep_ms)
+                    ),
+                ),
+                1,
             )
+        # stretched runs drop the estimation samples, so keep at least as many
+        if benchmark_sleep_ms > estimation_sleep_ms:
+            benchmark_iters = max(benchmark_iters, estimation_iters)
 
         # do the memory warmup
         for _ in range(memory_warmup_iters):
@@ -1014,6 +1050,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
                 for x in grad_to_none:
                     x.grad = None
             flush()
+            self._pre_start_sleep(benchmark_sleep_ms)
             start_event.record()
             _callable()
             end_event.record()
@@ -1033,6 +1070,9 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
             return all_timings
         elif return_mode == "min":
             benchmarked_timing = self.get_event_pairs_min_timing(event_pairs)
+            # Estimation samples ran without the stretched sleep, so they can't compete.
+            if benchmark_sleep_ms > estimation_sleep_ms:
+                return benchmarked_timing
             # return the minimum of `estimated_timing` and `benchmarked_timing`,
             # we just want the minimum timing overall so we might as well check both
             return min(estimated_timing, benchmarked_timing)
