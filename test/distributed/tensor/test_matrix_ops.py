@@ -559,11 +559,11 @@ class DistMMTest(_MatrixOpsTestBase):
         self.assertEqual(out.placements, expected_placements)
 
 
-# Preserve the suite names and dtype suffix matching for #190087 and #190088.
 class DistMatrixOpsTest(_MatrixOpsTestBase):
-    hw_classification = HardwareClassification.CUDA
+    hw_classification = HardwareClassification.ACCELERATOR
 
-    @dtypes(torch.bfloat16)
+    @dtypes(torch.bfloat16)  # Match the disabled tests in #190087 and #190088.
+    @skipCPUIf(True, "This test exercises FP8 on an accelerator mesh")
     @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/180006")
     @with_comms
     @unittest.skipIf(
@@ -1310,9 +1310,9 @@ instantiate_device_type_tests(DistMMTestWithLocalTensor, globals(), allow_xpu=Tr
 DistMatrixOpsTestWithLocalTensor = create_local_tensor_test_class(
     DistMatrixOpsTest, base_class=LocalDTensorContinuousTestBase
 )
-instantiate_device_type_tests(DistMatrixOpsTest, globals(), only_for=["cuda"])
+instantiate_device_type_tests(DistMatrixOpsTest, globals(), allow_xpu=True)
 instantiate_device_type_tests(
-    DistMatrixOpsTestWithLocalTensor, globals(), only_for=["cuda"]
+    DistMatrixOpsTestWithLocalTensor, globals(), allow_xpu=True
 )
 
 DistMatmulTestWithLocalTensor = create_local_tensor_test_class(
