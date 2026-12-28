@@ -2855,6 +2855,21 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertTrue(dtensor_result.placements[0].is_replicate())
 
     @with_comms
+    def test_prims_addcdiv(self):
+        # Strict CUDA numerics trace addcdiv with a tensor value (e.g. Adagrad) to it.
+        from torch._inductor import inductor_prims
+
+        device_mesh = self.build_device_mesh()
+        tensors = [torch.randn(12, 8) for _ in range(3)]
+        value = torch.tensor(-0.5)
+        local_result = inductor_prims.addcdiv(*tensors, value)
+        for placement in (Shard(0), Replicate()):
+            dtensors = [distribute_tensor(t, device_mesh, [placement]) for t in tensors]
+            dtensor_result = inductor_prims.addcdiv(*dtensors, value)
+            self.assertEqual(dtensor_result.full_tensor(), local_result)
+            self.assertEqual(dtensor_result.placements, (placement,))
+
+    @with_comms
     def test_prims_view_of(self):
         device_mesh = self.build_device_mesh()
         x = torch.randn(12, 8)

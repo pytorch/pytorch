@@ -771,14 +771,22 @@ class TestPatternMatcher(TestCase):
     def test_addcdiv_fma_keeps_add_alpha(self):
         # https://github.com/pytorch/pytorch/issues/199839
         args = [torch.randn(8, device=GPU_TYPE) for _ in range(3)]
-        for alpha, fuses in ((1, True), (0.1, False)):
+        # Strict numerics on CUDA Triton keep eager's separately rounded ops.
+        strict_fuses = GPU_TYPE != "cuda" or torch.version.hip is not None
+        cases = (
+            (1, "default", True),
+            (0.1, "default", False),
+            (1, "strict", strict_fuses),
+        )
+        for alpha, numerics, fuses in cases:
 
             def fn(m, t1, t2):
                 return torch.add(m, t1 / t2 * 0.01, alpha=alpha)
 
             torch._dynamo.reset()
             counters.clear()
-            torch.testing.assert_close(torch.compile(fn)(*args), fn(*args))
+            with inductor_config.patch(numerics=numerics):
+                torch.testing.assert_close(torch.compile(fn)(*args), fn(*args))
             self.assertEqual(counters["inductor"]["addcdiv_fma_fused"], int(fuses))
 
     def test_addmm_symbolic_scalar(self):
