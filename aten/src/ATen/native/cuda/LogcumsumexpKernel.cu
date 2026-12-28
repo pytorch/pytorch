@@ -116,6 +116,13 @@ __host__ __device__ c10::complex<scalar_t> _log_add_exp_helper(const c10::comple
   }
 }
 
+// cub's scan inlines the operator at every combine; out of line, its kernels are
+// ~8x smaller and 1-D scans faster. scan_dim's own kernels prefer it inlined.
+template <typename scalar_t>
+__host__ __device__ __noinline__ scalar_t _log_add_exp_outlined(const scalar_t& x, const scalar_t& y) {
+  return _log_add_exp_helper(x, y);
+}
+
 void launch_logcumsumexp_cuda_kernel(const TensorBase& result, const TensorBase& self, int64_t dim) {
   AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND2(ScalarType::Half, ScalarType::BFloat16,
       self.scalar_type(), "logcumsumexp_cuda",
@@ -126,7 +133,10 @@ void launch_logcumsumexp_cuda_kernel(const TensorBase& result, const TensorBase&
           const opmath_t x{x_}, y{y_};
           return _log_add_exp_helper(x, y);
         };
-        scan_dim<scalar_t>(self, result, dim, init, log_add_exp);
+        auto log_add_exp_outlined = [] C10_HOST_DEVICE (const scalar_t x, const scalar_t y) -> scalar_t {
+          return _log_add_exp_outlined<opmath_t>(x, y);
+        };
+        scan_dim<scalar_t>(self, result, dim, init, log_add_exp, log_add_exp_outlined);
       });
 }
 
