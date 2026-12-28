@@ -316,6 +316,8 @@ COMPILE_IGNORED_MARKER = "@compile_ignored"
 # Gets all the keys (i.e. assignments) with a @compile_ignored comment
 def get_assignments_with_compile_ignored_comments(module: ModuleType) -> set[str]:
     source_code = inspect.getsource(module)
+    if COMPILE_IGNORED_MARKER not in source_code:
+        return set()
     assignments = set()
 
     # Tokenize the source code to retrieve comments

@@ -6403,7 +6403,7 @@ class LocalMapWrappedHigherOrderVariable(WrapHigherOrderVariable):
 
     @classmethod
     def should_wrap_in_hop(cls, value: Any) -> bool:
-        if not torch.distributed.is_available():
+        if not cls._enabled or not torch.distributed.is_available():
             return False
 
         from torch.distributed.tensor.experimental._func_map import _local_map_wrapped
@@ -6412,7 +6412,7 @@ class LocalMapWrappedHigherOrderVariable(WrapHigherOrderVariable):
         if type(value) is not type(_local_map_wrapped):
             return False
 
-        return value is _local_map_wrapped and cls._enabled
+        return value is _local_map_wrapped
 
     @staticmethod
     # pyrefly: ignore[bad-override]

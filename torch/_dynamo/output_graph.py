@@ -4701,9 +4701,10 @@ class SubgraphTracer(fx.Tracer):
                 and cur_inst.positions.lineno is not None
             ):
                 tx_code = tx.f_code
-                header = tx.get_line_of_code_header(lineno=cur_inst.positions.lineno)
+                get_header = tx.get_line_of_code_header
 
                 def get_trace_call_log_str() -> str:
+                    header = get_header(lineno=cur_inst.positions.lineno)
                     line = get_instruction_source_311(tx_code, cur_inst).rstrip()
                     return f"TRACE FX call {rv.node.name} from {header}\n{line}"
 
@@ -4807,10 +4808,11 @@ class SubgraphTracer(fx.Tracer):
                     frame_summaries.append(tx.frame_summary())
                 tx = getattr(tx, "parent", None)
 
+            skipped_files = uninteresting_files()
             filtered_frame_summaries = [
                 frame
                 for frame in frame_summaries
-                if frame.filename not in uninteresting_files()
+                if frame.filename not in skipped_files
             ]
 
             # Reverse the frame_summaries, such that the innermost frame is at the last

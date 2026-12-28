@@ -18,6 +18,7 @@ variable tracking system.
 """
 
 import collections
+import importlib
 import operator
 import sys
 from typing import Any, NoReturn, Optional, TYPE_CHECKING
@@ -2619,3 +2620,24 @@ class ListReverseIteratorVariable(IteratorVariable):
             )
             codegen(self.source_seq)
             codegen.extend_output(create_call_function(1, False))
+
+
+# Out-of-tree code (e.g. helion) imports these classes from this module. They are
+# resolved lazily because their new modules import this one.
+_MOVED_CLASSES = {
+    "DequeIteratorVariable": ".deques",
+    "DequeReverseIteratorVariable": ".deques",
+    "DequeVariable": ".deques",
+    "RangeIteratorVariable": ".ranges",
+    "RangeVariable": ".ranges",
+    "SizeVariable": ".tuples",
+    "TupleIteratorVariable": ".tuples",
+    "TupleVariable": ".tuples",
+}
+
+
+def __getattr__(name: str) -> Any:
+    if name in _MOVED_CLASSES:
+        module = importlib.import_module(_MOVED_CLASSES[name], __package__)
+        return getattr(module, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
