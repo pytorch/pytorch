@@ -12,6 +12,7 @@ def pip_install(package):
 
 try:
     from transformers import (
+        AutoConfig,
         AutoModelForCausalLM,
         AutoTokenizer,
         WhisperForConditionalGeneration,
@@ -22,6 +23,7 @@ except ModuleNotFoundError:
     pip_install("git+https://github.com/huggingface/transformers.git#egg=transformers")
 finally:
     from transformers import (
+        AutoConfig,
         AutoModelForCausalLM,
         AutoTokenizer,
         WhisperForConditionalGeneration,
@@ -87,6 +89,8 @@ class TextGenerationBenchmark(Benchmark):
         prompt_length=None,
         inference_mode="generate",
         decode_length=None,
+        dtype=None,
+        tp_size=1,
     ):
         if inference_mode not in ("generate", *INFERENCE_PHASES):
             raise ValueError(f"unsupported inference mode: {inference_mode}")
@@ -95,8 +99,16 @@ class TextGenerationBenchmark(Benchmark):
         if decode_length is None:
             decode_length = TextGenerationBenchmark.DECODE_LENGTH
         tokenizer = AutoTokenizer.from_pretrained(model_name)
-        model = AutoModelForCausalLM.from_pretrained(model_name, device_map=device)
-        model.eval()
+        if tp_size > 1:
+            model = load_tensor_parallel_model(model_name, dtype, tp_size)
+            # HF places the shard on LOCAL_RANK, regardless of the caller's device.
+            device = model.device
+        else:
+            # Older Transformers versions used for generate do not accept dtype.
+            kwargs = {"dtype": dtype} if dtype is not None else {}
+            model = AutoModelForCausalLM.from_pretrained(
+                model_name, device_map=device, **kwargs
+            )
 
         model.generation_config.do_sample = False
         model.generation_config.use_cache = True
@@ -116,6 +128,7 @@ class TextGenerationBenchmark(Benchmark):
                 prompt_length=prompt_length,
                 cache_capacity=cache_capacity,
             )
+        model.eval()
 
         input_ids = torch.randint(
             low=0,
@@ -130,7 +143,58 @@ class TextGenerationBenchmark(Benchmark):
             example_inputs["decode_ids"] = _decode_ids(
                 tokenizer.vocab_size, batch_size, decode_length, device
             )
+        if tp_size > 1:
+            # Broadcast a dense buffer even when decode columns have padding.
+            for tensor in example_inputs.values():
+                buffer = tensor.contiguous()
+                torch.distributed.broadcast(buffer, src=0)
+                if buffer is not tensor:
+                    tensor.copy_(buffer)
         return model, example_inputs
+
+
+def load_tensor_parallel_model(model_name, dtype, tp_size):
+    config = AutoConfig.from_pretrained(model_name)
+    text_config = config.get_text_config(decoder=True)
+    num_heads = text_config.num_attention_heads
+    num_kv_heads = getattr(text_config, "num_key_value_heads", None) or num_heads
+    if num_heads % tp_size or num_kv_heads % tp_size:
+        raise ValueError(
+            f"tp_size={tp_size} must divide {model_name}'s {num_heads} attention "
+            f"heads and {num_kv_heads} KV heads"
+        )
+    with torch.device("meta"):
+        meta_model = AutoModelForCausalLM.from_config(config)
+    # A tied weight such as lm_head's is the replicated input embedding, so
+    # gathering the output of a module planned as sharded would duplicate it.
+    tp_plan = {
+        name: style
+        for name, style in meta_model.tp_plan.items()
+        if f"{name}.weight" not in meta_model.all_tied_weights_keys
+    }
+    # tp_plan shards onto the already initialized process group and places each
+    # rank's shard on its LOCAL_RANK device; it rejects device_map.
+    model = AutoModelForCausalLM.from_pretrained(
+        model_name, dtype=dtype, tp_plan=tp_plan, tp_size=tp_size
+    )
+    # This hook layout is specific to the pinned Transformers release below.
+    tp_module = "transformers.integrations.tensor_parallel"
+    tp_forward_hooks = [
+        hook
+        for module in model.modules()
+        for hook in module._forward_hooks.values()
+        if hook.__module__ == tp_module
+    ]
+    if model.tp_size != tp_size or not tp_forward_hooks:
+        raise RuntimeError(f"{model_name} was not loaded tensor-parallel")
+    # The TP plan registers module backward hooks that all-reduce gradients of
+    # replicated parameters such as q_norm. They do nothing without autograd, and
+    # Dynamo cannot trace module backward hooks unless compiled autograd is on.
+    for module in model.modules():
+        for key, hook in list(module._backward_hooks.items()):
+            if hook.__module__ == tp_module:
+                del module._backward_hooks[key]
+    return model
 
 
 # See .ci/docker/ci_commit_pins/huggingface-requirements.txt.
@@ -146,6 +210,16 @@ class TextGenerationCacheModel(torch.nn.Module):
         self.prompt_length = prompt_length
         self.cache_capacity = cache_capacity
         self.cache = None
+
+    def copy_sharing_weights(self):
+        # Copies share parameters and module hooks, including HF's TP hooks; each
+        # copy allocates its own cache, so requests on one cannot disturb another.
+        copy = TextGenerationCacheModel(
+            self.model, self.batch_size, self.prompt_length, self.cache_capacity
+        )
+        # train() would also change the shared model and its submodules.
+        copy.training = self.training
+        return copy
 
     def prepare_for_prefill(self, input_ids):
         from transformers import StaticCache
