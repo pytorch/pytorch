@@ -4402,6 +4402,46 @@ class TestConvolutionNNCPU(NNTestCase):
                     weight_format=weight_format,
                 )
 
+    @dtypes(torch.float, torch.double)
+    def test_slow_conv2d_backward_weight_input_layout(self, device, dtype):
+        # grad_weight must not depend on the input's memory layout. It used to
+        # be wrong when the channels-last path got an NCHW input (it read the
+        # NCHW data as NHWC) or when the input was not contiguous.
+        def nchw(*size):
+            return torch.randn(*size, dtype=dtype, device=device)
+
+        def channels_last(*size):
+            return nchw(*size).to(memory_format=torch.channels_last)
+
+        def transposed(n, c, h, w):
+            return nchw(n, c, w, h).transpose(2, 3)
+
+        cases = [
+            # input, weight, kernel_size, stride, padding
+            (nchw(1, 3, 4, 4), channels_last(2, 3, 3, 3), [3, 3], [1, 1], [1, 1]),
+            (nchw(2, 3, 5, 5), channels_last(4, 3, 1, 1), [1, 1], [1, 1], [0, 0]),
+            (nchw(2, 3, 5, 6), channels_last(2, 3, 3, 3), [3, 3], [2, 2], [1, 1]),
+            (transposed(2, 3, 4, 5), nchw(2, 3, 3, 3), [3, 3], [1, 1], [1, 1]),
+            (transposed(2, 3, 4, 5), channels_last(2, 3, 3, 3), [3, 3], [1, 1], [1, 1]),
+        ]
+        for input, weight, kernel_size, stride, padding in cases:
+            grad_output = torch.randn_like(
+                F.conv2d(input, weight, stride=stride, padding=padding)
+            )
+            args = (kernel_size, stride, padding, [True, True, False])
+            backward = torch.ops.aten._slow_conv2d_backward
+            grad_input, grad_weight, _ = backward(grad_output, input, weight, *args)
+            # clone, not contiguous(): a 1x1 channels-last weight is already
+            # contiguous, so contiguous() would keep its channels-last strides.
+            ref_grad_input, ref_grad_weight, _ = backward(
+                grad_output,
+                input.clone(memory_format=torch.contiguous_format),
+                weight.clone(memory_format=torch.contiguous_format),
+                *args,
+            )
+            self.assertEqual(grad_input, ref_grad_input)
+            self.assertEqual(grad_weight, ref_grad_weight)
+
     # Test that faster algorithms used for inference produce the same results
     # Validates depthwise3x3 bug reported in https://github.com/pytorch/pytorch/issues/60176
     @dtypes(torch.float)

@@ -483,7 +483,7 @@ void slow_conv2d_backward_weight_frame(
 
 void slow_conv2d_backward_weight_out_cpu_template(
     Tensor& grad_weight,
-    const Tensor& input,
+    const Tensor& input_,
     const Tensor& grad_output_,
     IntArrayRef kernel_size,
     IntArrayRef stride,
@@ -495,10 +495,12 @@ void slow_conv2d_backward_weight_out_cpu_template(
   const int64_t stride_height = stride[0];
   const int64_t stride_width = stride[1];
 
-  bool use_channels_last = thnn_conv_use_channels_last(input, grad_weight);
+  bool use_channels_last = thnn_conv_use_channels_last(input_, grad_weight);
   auto memory_format = use_channels_last ? at::MemoryFormat::ChannelsLast : at::MemoryFormat::Contiguous;
 
   TORCH_CHECK(grad_weight.is_contiguous(memory_format), "slow_conv2d: grad_weight must be contiguous");
+  // compute_columns2d reads input's raw data in this memory format.
+  const Tensor input = input_.contiguous(memory_format);
   Tensor grad_weight_2d = view_weight_2d(grad_weight, memory_format);
 
   slow_conv2d_shape_check(
