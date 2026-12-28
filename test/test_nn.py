@@ -9387,19 +9387,6 @@ class TestNNDeviceType(NNTestCase):
     # (ih, iw), (oh, ow), (scales_h, scales_w), channels.
     # scales None => size-based scale. Ratio is 4 * o_numel / i_numel.
     @parametrize_test("input_hw, output_hw, scales, channels", [
-    # NCHW half/bf16 expectedFailure per case: https://github.com/intel/torch-xpu-ops/issues/6940
-    @parametrize_test("memory_format,align_corners,input_hw,output_hw,scales,channels", [subtest(
-        (fmt, align, *case.arg_values),
-        name=f"memory_format{idx}_align_corners_{align}_{case.name}",
-        decorators=[expectedFailure("xpu", dtype) for dtype in {
-            ("downsample", True): (torch.half, torch.bfloat16),
-            ("explicit_scales", False): (torch.half, torch.bfloat16),
-            ("anisotropic", True): (torch.bfloat16,),
-            ("anisotropic", False): (torch.bfloat16,),
-        }.get((case.name, align), ())] if fmt == torch.contiguous_format else [],
-    ) for case in [
-        # (ih, iw), (oh, ow), (scales_h, scales_w), channels.
-        # scales None => size-based scale. Ratio is 4 * o_numel / i_numel.
         # 18.3: above every gather cut on the tuned archs (gfx942 bf16/fp32
         # is 16), and low enough that the bf16 atomic scatter elsewhere stays
         # within tolerance; at ratio 64 it missed it in a few percent of runs.
