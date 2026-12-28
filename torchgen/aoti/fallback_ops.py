@@ -124,6 +124,7 @@ inductor_fallback_ops: dict[str, dict[str, str | dict[str, list[str] | str]]] = 
     "aten.cumprod.default": {},
     "aten.cumsum.default": {},
     "aten.exponential.default": {},
+    "aten.fill.Tensor": {"since": "TORCH_VERSION_2_17_0"},
     "aten.fill_.Scalar": {},
     "aten.fractional_max_pool2d_backward.default": {},
     "aten.fractional_max_pool2d.default": {},
