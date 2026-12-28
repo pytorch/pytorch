@@ -2442,6 +2442,29 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
                 compiled = torch.compile(fn, fullgraph=True, dynamic=dynamic)
                 self.assertEqual(compiled(x, y.clone()), fn(x, y.clone()))
 
+    def test_mutate_view_of_cloned_intermediate_dynamic(self):
+        # y's old value is read before the op, so its base is cloned; the clone traces
+        # sym nodes that the eager_input_vals graph doesn't have
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("bump(Tensor x, Tensor(a!) buf) -> Tensor")
+
+            def bump_impl(x, buf):
+                buf.add_(1)
+                return x.clone()
+
+            lib.impl("bump", bump_impl, "CompositeExplicitAutograd")
+            lib.impl("bump", lambda x, buf: torch.empty_like(x), "Meta")
+
+            def f(x, b):
+                y = b * 2
+                before = y * 1
+                out = torch.ops.mylib.bump(x, y[1:].unsqueeze(0))
+                return before, y * 1, out
+
+            x, b = torch.randn(4), torch.randn(5, 6)
+            compiled = torch.compile(f, fullgraph=True, dynamic=True)
+            self.assertEqual(compiled(x, b), f(x, b))
+
 
 instantiate_parametrized_tests(AutoFunctionalizeTests)
 
