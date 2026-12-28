@@ -2885,8 +2885,6 @@ def generic_getattr(
     to obj.tp_getattro_impl(tx, name).  On NotImplementedError, falls back
     to GetAttrVariable (deferred resolution).
     """
-    from .user_defined import is_data_descriptor
-
     # NOTE [Tensor "grad" and "_grad" attr]
     if obj.is_tensor() and name == "_grad":
         name = "grad"
@@ -2912,6 +2910,8 @@ def generic_getattr(
         if tx.output.side_effects.has_pending_mutation_of_attr(
             obj, name, AttrMutationKind.INSTANCE_DICT
         ):
+            from .user_defined import is_data_descriptor
+
             value = tx.output.side_effects.load_attr(obj, name, deleted_ok=True)
             type_attr = obj.lookup_class_mro_attr(name)
             if not isinstance(value, variables.DeletedVariable) and (
