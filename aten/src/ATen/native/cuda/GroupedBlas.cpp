@@ -1209,7 +1209,13 @@ Tensor& out) {
       at::hip::detail::group_gemm_ck_tile(mat_a, mat_b, offs, bias, out);
       return;
     case GroupedMMKernel::Ck:
-      at::hip::detail::group_gemm_ck(mat_a, mat_b, offs, bias, out);
+      if (at::hip::detail::group_gemm_ck(mat_a, mat_b, offs, bias, out)) {
+        return;
+      }
+      // CK does not support this argument (e.g. a 2D x 2D grouped GEMM whose
+      // per-group K is not a multiple of 8, or mixes K <= 32 and K > 32).
+      // Fall back to the default grouped GEMM instead of failing.
+      _grouped_mm_fallback(mat_a, mat_b, offs, bias, out_dtype, out);
       return;
 #endif
     default:

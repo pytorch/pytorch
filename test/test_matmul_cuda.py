@@ -1760,6 +1760,41 @@ print("DONE", flush=True)
         toward_zero = (out.double().abs() < ref.abs())[diff].float().mean().item()
         self.assertLess(toward_zero, 0.6)  # round-to-nearest gives about 0.5, truncation about 1.0
 
+    @skipCUDAIfNotRocm
+    @skipXPU
+    def test_grouped_gemm_ck_fallback_on_unsupported_argument(self):
+        # The opt-in legacy CK grouped GEMM (ROCM_ALLOW_GROUP_GEMM_CK=1) does not
+        # support every shape: e.g. a 2D x 2D grouped GEMM whose per-group K is
+        # not a multiple of 8, or mixes groups with K <= 32 and K > 32. The dW
+        # call in the backward of F.grouped_mm(x, w.transpose(1, 2)) is such a
+        # 2D x 2D GEMM. Instead of asserting in IsSupportedArgument it must fall
+        # back to the default grouped GEMM (issue #209439).
+        if not isRocmArchAnyOf(MI300_ARCH + MI350_ARCH):
+            raise unittest.SkipTest("legacy CK grouped gemm is only dispatched on gfx942 and gfx950")
+        torch.manual_seed(42)
+        m, k, n = 4096, 2048, 1024
+        kw = dict(device="cuda", dtype=torch.bfloat16)
+        x = torch.randn(m, k, **kw, requires_grad=True)
+        w = torch.randn(256, n, k, **kw, requires_grad=True)
+        grad = torch.randn(m, n, **kw)
+        splits = torch.randint(0, m, (255,), device="cuda", dtype=torch.int32).sort().values
+        splits[:3] = 0
+        offs = F.pad(splits, (0, 1), value=m)
+
+        with rocm_group_gemm_ck_env("0", var="ROCM_ALLOW_GROUP_GEMM_CK_TILE"):
+            with rocm_group_gemm_ck_env("0", var="ROCM_ALLOW_GROUP_GEMM_CK"):
+                y_ref = F.grouped_mm(x, w.transpose(1, 2), offs=offs)
+                gx_ref, gw_ref = torch.autograd.grad(y_ref, (x, w), grad)
+            with rocm_group_gemm_ck_env("1", var="ROCM_ALLOW_GROUP_GEMM_CK"):
+                y = F.grouped_mm(x, w.transpose(1, 2), offs=offs)
+                gx, gw = torch.autograd.grad(y, (x, w), grad)
+
+        # The CK path and the default grouped GEMM (hipBLASLt) accumulate in a
+        # different order, so compare in float with bf16-appropriate tolerances.
+        # dW is the fallback path; dX and the forward may still run through CK.
+        for got, want in ((y, y_ref), (gx, gx_ref), (gw, gw_ref)):
+            torch.testing.assert_close(got.float(), want.float(), rtol=2e-2, atol=1e-2)
+
     @onlyCUDA
     @parametrize("input_dtype", [torch.float32, torch.float16, torch.bfloat16])
     @parametrize("M", [1, 32, 64])
