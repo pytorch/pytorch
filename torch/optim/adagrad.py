@@ -309,6 +309,15 @@ def adagrad(
             "API has changed, `state_steps` argument must contain a list of singleton tensors"
         )
 
+    # Check every grad before any state is updated, so a failed step leaves
+    # the step counts, sums and params unchanged.
+    if weight_decay != 0:
+        for grad in grads:
+            if grad.is_sparse:
+                raise RuntimeError(
+                    "weight_decay option is not compatible with sparse gradients"
+                )
+
     # Respect when the user inputs False/True for foreach or fused. We only want to change
     # the default when neither have been user-specified. Note that we default to foreach
     # and pass False to use_fused. This is not a mistake--we want to give the fused impl
