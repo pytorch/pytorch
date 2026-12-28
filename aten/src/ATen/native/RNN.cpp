@@ -1,6 +1,5 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/native/RNN.h>
-#include <ATen/detail/CUDAHooksInterface.h>
 
 #include <ATen/core/Tensor.h>
 #include <ATen/core/List.h>
