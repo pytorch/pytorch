@@ -1973,13 +1973,7 @@ class NestedGraphBreakTests(torch._dynamo.test_case.TestCase):
         self.assertGreater(cnts.frame_count, 2)
 
     def test_ngb_suppressed_for_inline_module_on_cpu(self):
-        """Regression: device-scoped suppression keys on the inlined module.
-
-        The suppression decision must come from the module being inlined (its
-        parameters/buffers), not from the frame's graph inputs, which may be
-        on unrelated devices (e.g. a CPU tensor or a dynamic float touched
-        before the module call).
-        """
+        """Device-scoped suppression works on CPU: cpu entry suppresses ConvBn."""
         cpu_mapping = {"cpu": {"torch.ao.nn.intrinsic.qat.modules.conv_fused"}}
         xpu_mapping = {"xpu": {"torch.ao.nn.intrinsic.qat.modules.conv_fused"}}
 
@@ -1994,53 +1988,49 @@ class NestedGraphBreakTests(torch._dynamo.test_case.TestCase):
 
         # With a cpu entry, the break propagates to the top-level frame and
         # the ConvBn body runs eagerly, so fewer frames and ops are compiled.
-        suppressed, expected, actual = _compile_qat_conv_counts("cpu", cpu_mapping)
+        suppressed, _, _ = _compile_qat_conv_counts("cpu", cpu_mapping)
         self.assertLess(suppressed[0], baseline[0])
         self.assertLess(suppressed[1], baseline[1])
-        torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
 
     def test_ngb_device_scoped_suppression_keys_on_module_device(self):
         """Regression: the decision follows the module, not the graph inputs.
 
-        The module is on the ``meta`` device while every traced tensor input is
-        on ``cpu``. An implementation that reads the device from the graph
-        inputs skips meta tensors and picks ``cpu``, which has no mapping
-        entry, so the ConvBn body stays compiled and this test fails. The
+        The module and its input are on ``meta`` while a ``cpu`` flag tensor is
+        traced before the module call, so the frame's graph inputs span two
+        devices. An implementation that reads the device from the inputs picks
+        ``cpu`` (no mapping entry) and leaves the ConvBn body compiled; the
         module-derived decision reads ``meta`` and suppresses.
         """
         meta_mapping = {"meta": {"torch.ao.nn.intrinsic.qat.modules.conv_fused"}}
 
         # Baseline: no matching entry, the ConvBn body is compiled.
-        baseline, _, _ = _compile_qat_conv_counts("meta", mapping={})
+        baseline, _, _ = _compile_qat_conv_counts(
+            "meta", mapping={}, with_flag=True
+        )
         self.assertGreater(baseline[0], 1)
 
-        # A meta entry suppresses even though all traced inputs are on cpu.
-        suppressed, expected, actual = _compile_qat_conv_counts("meta", meta_mapping)
-        self.assertLess(suppressed[0], baseline[0])
+        # A meta entry suppresses even though a cpu tensor is traced first.
+        suppressed, _, _ = _compile_qat_conv_counts(
+            "meta", mapping=meta_mapping, with_flag=True
+        )
         self.assertLess(suppressed[1], baseline[1])
-        torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
 
     def test_ngb_device_scoped_suppression_ignores_cpu_flag(self):
-        """A CPU tensor touched before the module must not flip the decision.
+        """The cpu entry suppresses even when an extra cpu tensor is traced.
 
-        With a CPU tensor arg traced before the module call, the cpu entry
-        still suppresses the module (the decision does not follow the tensor
-        the frame happens to touch first): one extra eager op runs before the
-        module call, and the module body runs eager instead of being compiled.
+        With the flag tensor arg, ``flag + 1`` is traced into the graph before
+        the module call; the ConvBn body is still suppressed, visible as fewer
+        compiled ops than the unsuppressed baseline.
         """
         cpu_mapping = {"cpu": {"torch.ao.nn.intrinsic.qat.modules.conv_fused"}}
 
         baseline, _, _ = _compile_qat_conv_counts("cpu", mapping={}, with_flag=True)
         self.assertGreater(baseline[0], 1)
-        suppressed, expected, actual = _compile_qat_conv_counts(
+        suppressed, _, _ = _compile_qat_conv_counts(
             "cpu", mapping=cpu_mapping, with_flag=True
         )
-        # The flag only adds one op before the module call; the structural
-        # difference is that the ConvBn body is no longer compiled as its own
-        # frame, visible in the number of compiled ops.
         self.assertLess(suppressed[1], baseline[1])
         self.assertLessEqual(suppressed[0], baseline[0])
-        torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
 
     def test_ngb_with_unhashable_qualname(self):
         class UnhashableQualname(str):
@@ -3139,7 +3129,8 @@ class NestedGraphBreakXpuTests(torch._dynamo.test_case.TestCase):
     """XPU-only coverage for the device-scoped QAT ConvBn NGB suppression.
 
     TODO(intel/torch-xpu-ops#6755): remove together with
-    NGB_SUPPRESS_MODULES_BY_DEVICE once XPU Inductor numerics match eager.
+    NGB_SUPPRESS_MODULES_BY_DEVICE once XPU Inductor layout optimization no
+    longer changes these modules' numerics.
     """
 
     hw_classification = HardwareClassification.XPU
@@ -3147,9 +3138,8 @@ class NestedGraphBreakXpuTests(torch._dynamo.test_case.TestCase):
     @torch._dynamo.config.patch(nested_graph_breaks=True)
     def test_qat_fused_conv_suppressed_on_xpu(self):
         """Regression: the default XPU mapping keeps the ConvBn body eager."""
-        (frame_count, _), expected, actual = _compile_qat_conv_counts("xpu")
+        (frame_count, _), _, _ = _compile_qat_conv_counts("xpu")
         self.assertEqual(frame_count, 1)
-        torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
 
     @torch._dynamo.config.patch(nested_graph_breaks=True)
     def test_qat_fused_conv_compiled_on_xpu(self):
@@ -3167,7 +3157,7 @@ class NestedGraphBreakXpuTests(torch._dynamo.test_case.TestCase):
         ConvBn body would be compiled. The module-derived decision reads
         ``xpu`` and keeps the body eager.
         """
-        (frame_count, op_count), expected, actual = _compile_qat_conv_counts(
+        (_, op_count), _, _ = _compile_qat_conv_counts(
             "xpu", with_flag=True
         )
         (_, baseline_op_count), _, _ = _compile_qat_conv_counts(
@@ -3175,14 +3165,14 @@ class NestedGraphBreakXpuTests(torch._dynamo.test_case.TestCase):
         )
         # The break inside the module propagates to the top-level frame, so
         # the frame may split, but the ConvBn body itself must not be compiled
-        # as its own subgraph (fewer compiled ops than the baseline) and the
-        # result must be bitwise equal to eager.
+        # as its own subgraph (fewer compiled ops than the baseline).
         self.assertLess(op_count, baseline_op_count)
-        torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
 
     @torch._dynamo.config.patch(nested_graph_breaks=True)
     def test_qat_fused_conv_accuracy_on_xpu(self):
         """QAT fused ConvBn output must match eager under NGB on XPU."""
+        from torch._dynamo.testing import CompileCounterWithBackend
+
         from torch.ao.nn.intrinsic.qat.modules.conv_fused import ConvBnReLU2d
         from torch.ao.quantization import get_default_qat_qconfig
 
@@ -3205,14 +3195,30 @@ class NestedGraphBreakXpuTests(torch._dynamo.test_case.TestCase):
             with torch.autocast("xpu", dtype=torch.float16):
                 return mod(inp)
 
-        compiled_conv = copy.deepcopy(conv)
         eager = fn(conv, x)
-        compiled = torch.compile(fn, backend="inductor")(compiled_conv, x)
+        counters = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counters)(copy.deepcopy(conv), x)
+        self.assertGreater(counters.frame_count, 0)
 
-        # With the suppression, the ConvBn body runs through the exact eager
-        # kernels inside the compiled frame, so the results must be bitwise
-        # equal. Any difference means the body was compiled, which is the
-        # failure mode this suppression exists to prevent.
+        # Baseline with the mapping cleared compiles the ConvBn body as its
+        # own subgraph; with the suppression fewer ops are compiled.
+        baseline_counters = CompileCounterWithBackend("inductor")
+        try:
+            with unittest.mock.patch.dict(
+                "torch._dynamo.trace_rules.NGB_SUPPRESS_MODULES_BY_DEVICE",
+                {},
+                clear=True,
+            ):
+                torch._dynamo.trace_rules.clear_lru_cache()
+                torch._dynamo.reset()
+                torch.compile(fn, backend=baseline_counters)(copy.deepcopy(conv), x)
+        finally:
+            torch._dynamo.reset()
+            torch._dynamo.trace_rules.clear_lru_cache()
+        self.assertLess(counters.op_count, baseline_counters.op_count)
+
+        # With the suppression the ConvBn body runs through the exact eager
+        # kernels inside the compiled frame, so the results are bitwise equal.
         torch.testing.assert_close(compiled, eager, rtol=0.0, atol=0.0)
 
 

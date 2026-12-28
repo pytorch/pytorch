@@ -5955,6 +5955,50 @@ _binary_op_lookup = [
 ]
 
 
+def _get_module_device_type(module: torch.nn.Module) -> str | None:
+    """Return the device type of ``module`` from its parameters/buffers."""
+    for name in ("weight", "bias"):
+        tensor = getattr(module, name, None)
+        if isinstance(tensor, torch.Tensor):
+            return tensor.device.type
+    for tensor in itertools.chain(module.parameters(), module.buffers()):
+        if isinstance(tensor, torch.Tensor):
+            return tensor.device.type
+    return None
+
+
+def _is_ngb_suppressed_on_device(
+    func: BaseUserFunctionVariable, arg0: VariableTracker | None
+) -> bool:
+    """Whether the device-scoped NGB suppression applies to this inline call.
+
+    Decided from the inlined module (the first argument when inlining a module
+    method), not from the frame's graph inputs, which may be on unrelated
+    devices (e.g. a CPU step counter). Called once per inline call.
+    """
+    if arg0 is None:
+        return False
+    trace_rules = torch._dynamo.trace_rules
+    filename = func.get_filename()
+    if not trace_rules.is_ngb_suppress_module_candidate(filename):
+        return False
+    if isinstance(arg0, LazyVariableTracker):
+        if not arg0.is_realized():
+            if not issubclass(arg0.peek_type(), torch.nn.Module):
+                return False
+            arg0 = arg0.realize()
+        else:
+            arg0 = arg0.unwrap()
+    if not isinstance(arg0, (NNModuleVariable, UnspecializedNNModuleVariable)):
+        return False
+    module = arg0.value
+    if not isinstance(module, torch.nn.Module):
+        return False
+    return trace_rules.is_ngb_suppressed_module_on_device(
+        filename, _get_module_device_type(module), type(module).__name__
+    )
+
+
 class InliningInstructionTranslator(InstructionTranslatorBase):
     """Trace and inline a called method"""
 
@@ -6172,6 +6216,13 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
             raise AssertionError(
                 "expected not isinstance(func, SkipFunctionVariable) to be true"
             )
+        if allow_nested_graph_breaks:
+            # Decide once per inline call (the inlined function's own rules and
+            # the device-scoped suppression), not on every empty-stack check.
+            allow_nested_graph_breaks = (
+                func.should_allow_nested_graph_breaks()
+                and not _is_ngb_suppressed_on_device(func, args[0] if args else None)
+            )
         tracer: InliningInstructionTranslator
         if is_generator(code):
             tracer = InliningGeneratorInstructionTranslator(
@@ -6357,7 +6408,6 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         return (
             config.nested_graph_breaks
             and self._allow_nested_graph_breaks
-            and self.funcvar.should_allow_nested_graph_breaks(tx=self)
             and self._can_compile_inline_stack(self.parent)
             and self.output.current_tracer.parent is None
         )
@@ -6365,11 +6415,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
     @staticmethod
     def _can_compile_inline_stack(tx: InstructionTranslatorBase) -> bool:
         while isinstance(tx, InliningInstructionTranslator):
-            if (
-                not tx._allow_nested_graph_breaks
-                or not tx.funcvar.should_allow_nested_graph_breaks(tx=tx)
-                or not tx._can_compile_partial_graph()
-            ):
+            if not tx._allow_nested_graph_breaks or not tx._can_compile_partial_graph():
                 return False
             tx = tx.parent
         return tx._can_compile_partial_graph()

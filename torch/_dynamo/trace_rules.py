@@ -3676,17 +3676,27 @@ NGB_SUPPRESS_MODULES: set[str] = set()
 # on specific device types. Keys are torch device types (e.g. "xpu").
 #
 # TODO(intel/torch-xpu-ops#6755): This is the first device-scoped tracing rule in Dynamo. It is a
-# workaround for an XPU Inductor numerics drift:
+# workaround for XPU Inductor layout optimization:
 # under NGB, resuming the QAT fused ConvBn frame compiles its scaled-weight
-# conv + batch-norm body into separate Inductor graphs whose low-precision
-# numerics differ from eager on XPU. Remove this once the XPU lowering matches
-# eager numerics.
+# conv + batch-norm body into separate Inductor graphs. Inductor's layout
+# optimization reorders those convs to channels_last, and oneDNN returns
+# slightly different results for that layout than for eager NCHW; Adam and the
+# QAT observer updates amplify the difference. Remove this once the Inductor
+# layout choice for these modules matches eager (or the numerics agree).
 NGB_SUPPRESS_MODULES_BY_DEVICE: dict[str, set[str]] = {
     # QAT fused ConvBn modules call a Dynamo-skipped fake-quant function. Keep
-    # the body eager on XPU, matching pre-NGB behavior.
+    # the body eager on XPU, matching pre-NGB behavior. Only the ConvBn
+    # variants are suppressed (see NGB_SUPPRESS_CLASS_PREFIXES_BY_DEVICE);
+    # ConvReLU1d/2d/3d live in the same file but have no BatchNorm.
     "xpu": {
         "torch.ao.nn.intrinsic.qat.modules.conv_fused",
     },
+}
+
+# Narrow the device-scoped suppression to module classes whose name starts with
+# one of these prefixes. Missing device keys suppress every class in the module.
+NGB_SUPPRESS_CLASS_PREFIXES_BY_DEVICE: dict[str, tuple[str, ...]] = {
+    "xpu": ("ConvBn",),
 }
 
 # NGB-only module/qualname matching avoids importing test-only modules.
@@ -4285,9 +4295,14 @@ def is_ngb_suppress_module_candidate(filename: str) -> bool:
 
 @functools.cache
 def is_ngb_suppressed_module_on_device(
-    filename: str, device_type: str | None
+    filename: str, device_type: str | None, class_name: str | None = None
 ) -> bool:
     if device_type is None:
+        return False
+    prefixes = NGB_SUPPRESS_CLASS_PREFIXES_BY_DEVICE.get(device_type)
+    if prefixes and (
+        class_name is None or not class_name.startswith(prefixes)
+    ):
         return False
     paths = get_ngb_suppress_module_paths_by_device(device_type)
     if not paths:

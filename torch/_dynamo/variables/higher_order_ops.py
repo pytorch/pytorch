@@ -3884,9 +3884,7 @@ class FunctorchHigherOrderVariable(UserFunctionVariable):
     ) -> VariableTracker:
         return super().call_function(tx, args, kwargs)
 
-    def should_allow_nested_graph_breaks(
-        self, tx: Optional["InstructionTranslatorBase"] = None
-    ) -> bool:
+    def should_allow_nested_graph_breaks(self) -> bool:
         return False
 
 
