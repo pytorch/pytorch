@@ -806,6 +806,32 @@ class TestCKBackend(TestCase):
         self.assertEqual(metrics.num_comprehensive_padding > 0, case == "padded")
         torch.testing.assert_close(actual, fn(a, b), atol=0.5, rtol=2e-2)
 
+    @unittest.skipIf(not torch.version.hip, "ROCM only")
+    @unittest.mock.patch.dict(os.environ, _test_env)
+    @parametrize("cpp_wrapper", (False, True))
+    def test_bmm_dynamic_batch_stride(self, cpp_wrapper):
+        """M == N makes the output batch stride s**2, which must be printed as C++"""
+        opts = {"device": "cuda", "dtype": torch.bfloat16}
+        a = torch.randn(4, 256, 512, **opts)
+        b = torch.randn(4, 256, 512, **opts)
+
+        def fn(a, b):
+            return torch.bmm(a, b.transpose(1, 2))
+
+        with config.patch(
+            {
+                "max_autotune": True,
+                "max_autotune_gemm_backends": "CK",
+                "compile_threads": 2,
+                "rocm.ck_max_profiling_configs": 2,
+                "rocm.ck_dir": self.ck_dir,
+                "cpp_wrapper": cpp_wrapper,
+            }
+        ):
+            actual, codes = run_and_get_code(torch.compile(fn, dynamic=True), a, b)
+        FileCheck().check("rocm_").run(codes[0])
+        torch.testing.assert_close(actual, fn(a, b), atol=0.5, rtol=2e-2)
+
 
 _LEGACY_PIPELINE_HEADER = """
 template <typename ADataType_,
