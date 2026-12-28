@@ -501,6 +501,24 @@ class TraceRuleTests(torch._dynamo.test_case.TestCase):
                 torch._dynamo.trace_rules.SKIP_DIRS = skip_dirs_backup
                 torch._dynamo.trace_rules.SKIP_DIRS_RE = skip_dirs_re_backup
 
+    def test_add_updates_skipped_files(self):
+        import wave
+
+        from torch._dynamo import trace_rules
+
+        self.assertFalse(trace_rules.check_file(wave.__file__).skipped)
+        with (
+            unittest.mock.patch.object(
+                trace_rules, "SKIP_DIRS", [*trace_rules.SKIP_DIRS]
+            ),
+            unittest.mock.patch.object(
+                trace_rules, "SKIP_DIRS_RE", trace_rules.SKIP_DIRS_RE
+            ),
+        ):
+            trace_rules.add(wave)
+            self.assertTrue(trace_rules.check_file(wave.__file__).skipped)
+        self.assertFalse(trace_rules.check_file(wave.__file__).skipped)
+
     def test_no_special_handlers_for_torch_non_c_bindings(self):
         handlers = TorchInGraphFunctionVariable._get_handlers()
         # These handlers are manually audited to be safe

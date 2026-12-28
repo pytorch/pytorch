@@ -62,6 +62,7 @@ import typing
 from dataclasses import dataclass
 from enum import auto, Enum
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 from traceback import format_exc, format_list, FrameSummary, StackSummary
 from typing import Any, NoReturn, TYPE_CHECKING
@@ -1010,17 +1011,28 @@ def _extract_stack_with_positions() -> StackSummary:
     # f_lasti + co_positions(). This means traceback.format_list() never
     # renders caret annotations for stacks captured this way. We do it
     # manually here so that "stack above dynamo" frames get carets.
-    stack = StackSummary()
+    frames: list[types.FrameType] = []
     frame = sys._getframe(1)
     while frame is not None:
+        # filter_stack would drop this frame and all those it called.
+        if "convert_frame" in frame.f_code.co_filename:
+            frames.clear()
+        else:
+            frames.append(frame)
+        frame = frame.f_back
+
+    stack = StackSummary()
+    for frame in reversed(frames):
         code = frame.f_code
         kwargs: dict[str, Any] = {}
         lineno = frame.f_lineno
         if frame.f_lasti >= 0:
-            positions = list(code.co_positions())
+            # Take the one entry instead of listing them all: this runs for every
+            # frame of the stack, and long functions have thousands of entries.
             idx = frame.f_lasti // 2
-            if idx < len(positions):
-                start_lineno, end_lineno, colno, end_colno = positions[idx]
+            position = next(islice(code.co_positions(), idx, None), None)
+            if position is not None:
+                start_lineno, end_lineno, colno, end_colno = position
                 if start_lineno is not None:
                     lineno = start_lineno
                 kwargs["end_lineno"] = end_lineno
@@ -1035,8 +1047,6 @@ def _extract_stack_with_positions() -> StackSummary:
                 **kwargs,
             )
         )
-        frame = frame.f_back
-    stack.reverse()
     return stack
 
 
