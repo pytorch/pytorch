@@ -34,7 +34,7 @@ from torch.testing._internal.inductor_pointwise_coverage import (
 CASE = "test_pointwise_bitwise_relu_cuda_float32"
 
 
-def sweep_stats(opinfo=0, edges=0, matched=0, kernels=0, fallbacks=0, required=True):
+def sweep_stats(opinfo=0, edges=0, matched=0, kernels=0, required=True):
     """The SweepStats fields that CoverageRecord.load reads."""
     return SimpleNamespace(
         filters=Counter(rng_call=1),
@@ -43,7 +43,6 @@ def sweep_stats(opinfo=0, edges=0, matched=0, kernels=0, fallbacks=0, required=T
         mismatches=Counter(),
         kernel_required=required,
         generated_kernels=kernels,
-        generated_fallbacks=fallbacks,
     )
 
 
@@ -53,10 +52,6 @@ PASSING = {
     "matched_without_kernel": (
         sweep_stats(1, 1, 2, required=False),
         "matched_without_kernel",
-    ),
-    "matched_with_fallback": (
-        sweep_stats(1, 1, 2, kernels=1, fallbacks=1),
-        "matched_with_fallback",
     ),
     "missing_kernel": (sweep_stats(1, 1, 2), "unverified"),
     "missing_edges": (sweep_stats(1, 0, 1, kernels=1), "unverified"),
@@ -259,9 +254,7 @@ class TestPointwiseCoverage(TestCase):
             "1": [
                 CoverageRecord(cases[0], status="failed", reason="value mismatch"),
                 known,
-                CoverageRecord(
-                    cases[4], status="matched_with_fallback", generated_fallbacks=1
-                ),
+                CoverageRecord(cases[4], status="unverified"),
             ],
             "2": [
                 CoverageRecord(cases[0], status="matched"),
@@ -283,15 +276,14 @@ class TestPointwiseCoverage(TestCase):
                 "expected_failure": 1,
                 "skipped": 1,
                 "not_run": 1,
-                "matched_with_fallback": 1,
+                "unverified": 1,
             },
         )
         rows = {row["op"]: row for row in summary["rows"]}
         self.assertEqual(rows["relu"]["attempts"], 2)
         self.assertEqual(rows["relu"]["attempt_statuses"], ["failed", "matched"])
-        self.assertEqual(rows["batch_norm"]["generated_fallbacks"], 1)
         self.assertEqual(
-            rows["batch_norm"]["attempt_statuses"], ["matched_with_fallback", "matched"]
+            rows["batch_norm"]["attempt_statuses"], ["unverified", "matched"]
         )
         self.assertEqual(
             summary["filter_events_across_attempts"], {"backward_requires_reduction": 2}
