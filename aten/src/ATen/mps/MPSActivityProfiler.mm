@@ -8,7 +8,7 @@
 #include <libkineto.h>
 
 #include <atomic>
-#include <cmath>
+#include <chrono>
 #include <mutex>
 #include <set>
 #include <vector>
@@ -23,6 +23,10 @@ class MPSActivityProfilerSession;
 std::atomic<MPSActivityProfilerSession*> activeSession{nullptr};
 std::mutex sessionMutex;
 thread_local std::vector<uint64_t> correlationIds;
+
+int64_t toNs(CFTimeInterval seconds) {
+  return std::chrono::round<std::chrono::nanoseconds>(std::chrono::duration<double>(seconds)).count();
+}
 
 class MPSActivityProfilerSession final : public IActivityProfilerSession {
  public:
@@ -76,8 +80,8 @@ class MPSActivityProfilerSession final : public IActivityProfilerSession {
     auto pending = pending_;
     dispatch_group_enter(pending);
     [stream->commandBuffer() addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-      activity->startTime = offset + std::llround(cb.GPUStartTime * 1e9);
-      activity->endTime = offset + std::llround(cb.GPUEndTime * 1e9);
+      activity->startTime = offset + toNs(cb.GPUStartTime);
+      activity->endTime = offset + toNs(cb.GPUEndTime);
       dispatch_group_leave(pending);
     }];
   }
@@ -104,6 +108,7 @@ class MPSActivityProfilerSession final : public IActivityProfilerSession {
   }
 
   std::unique_ptr<DeviceInfo> getDeviceInfo() override {
+    // id, sortIndex, name, label
     return std::make_unique<DeviceInfo>(DeviceInfo{0, 0, "MPS", "GPU"});
   }
 
@@ -172,12 +177,13 @@ bool isMPSActivityProfilerEnabled() {
 }
 
 bool recordMPSKernel(const void* handle, MPSStream* stream) {
-  if (!isMPSActivityProfilerEnabled() || [(id)handle isKindOfClass:[MPSGraph class]]) {
+  id obj = (__bridge id)handle;
+  if (!isMPSActivityProfilerEnabled() || [obj isKindOfClass:[MPSGraph class]]) {
     return false;
   }
   std::lock_guard lock(sessionMutex);
   if (auto* session = activeSession.load()) {
-    auto name = [(id)handle label] ?: NSStringFromClass([(id)handle class]);
+    auto name = [obj label] ?: NSStringFromClass([obj class]);
     session->record(name.UTF8String, stream);
     return true;
   }
