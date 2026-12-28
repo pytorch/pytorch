@@ -18,6 +18,7 @@ try:
         test_functions,
         test_global,
         test_hooks,
+        test_itertools,
         test_list,
         test_misc,
         test_modules,
@@ -36,6 +37,7 @@ except ImportError:
     import test_functions
     import test_global
     import test_hooks
+    import test_itertools
     import test_list
     import test_misc
 
@@ -82,6 +84,7 @@ tests = [
     test_functions.DefaultsTests,
     test_global.TestGlobals,
     test_hooks.HooksTests,
+    test_itertools.ItertoolsTests,
     test_list.TupleTests,
     test_misc.MiscTests,
     test_modules.NNModuleTests,

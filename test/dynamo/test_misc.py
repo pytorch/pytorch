@@ -3614,7 +3614,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
 
         def fn(x):
             result = torch.max(x, dim=0)
-            s = repr(result)
+            repr(result)
             return result.values
 
         x = torch.randn(3, 2)
@@ -3623,7 +3623,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             torch.compile(fn, fullgraph=True, backend="eager")(x)
 
         opt_fn = torch._dynamo.optimize(cnts)(fn)
-        result = opt_fn(x)
+        self.assertEqual(opt_fn(x), fn(x))
         self.assertEqual(cnts.frame_count, 1)
 
     def test_range_input(self):
@@ -4923,6 +4923,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
     def test_numpy_as_global(self):
         global x
         x = np.arange(10)
+        self.addCleanup(globals().pop, "x")
 
         @torch.compile(fullgraph=True, backend="eager")
         def fn(y):
@@ -4931,7 +4932,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         r = fn(np.arange(10))
         self.assertEqual(type(r), np.ndarray)
         self.assertEqual(r, x * 3)
-        del x
 
     def test_numpy_gt(self):
         x = np.arange(10)
@@ -5051,8 +5051,8 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         cnts2 = torch._dynamo.testing.CompileCounter()
         opt_fn2 = torch.compile(fn2, backend=cnts2)
 
-        r2 = fn2()
-        self.assertEqual(cnts.frame_count, 0)
+        r2 = opt_fn2()
+        self.assertEqual(cnts2.frame_count, 0)
         if r2 not in ("L", "U"):
             raise AssertionError(f"Expected r2 to be 'L' or 'U', got {r2}")
 
@@ -5147,6 +5147,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             opt_val = opt_fn(dtyp)
 
             self.assertEqual(cnts.frame_count, 1)  # no graph break
+            self.assertEqual(opt_val, val)
 
     # setting the config value makes the PRNG identical to numpy's
     # NB this may involve a graph break
@@ -8568,7 +8569,8 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
 
     def test_set_discard(self):
         def fn(y):
-            x = set(["bar"])
+            items = ["bar"]
+            x = set(items)
             x.discard("bar")
             x.discard("foo")
             return y + len(x)
@@ -8589,7 +8591,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         int_list = [1, 2, 1]
         res = run(torch.ones(1), int_set, int_list)
         self.assertTrue(same(res, torch.ones(1) + 1))
-        self.assertEqual(int_set, set([1, 2]))
+        self.assertEqual(int_set, {1, 2})
         self.assertEqual(int_list, [1, 2, 1])
 
     def test_frozenset_torch_func_contains(self):
@@ -12026,8 +12028,9 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
 
     def test_no_guard_for_unused_sym_node_fstring(self):
         def fn(x):
+            y = x.sin()
             f"{x.shape[0]}"
-            return x.sin()
+            return y
 
         guard_failure = None
 
@@ -15806,7 +15809,8 @@ def ___make_guard_fn():
 
     def test_remove_set(self):
         def fn(x):
-            set_a = set((4, 5))
+            items = (4, 5)
+            set_a = set(items)
             set_a.remove(4)
             return x * len(set_a)
 
@@ -15843,10 +15847,12 @@ def ___make_guard_fn():
 
         x = torch.randn(10, 10)
         y = torch.randn(2, 2)
+        eager_result = foo([x, x, x, x, y], y)
 
         counter = CompileCounter()
         foo = torch.compile(foo, backend=counter)
         result = foo([x, x, x, x, y], y)
+        self.assertEqual(result, eager_result)
 
     def test_set_aliasing_recompiles(self):
         g1 = torch.randn(10)
@@ -15990,8 +15996,8 @@ def ___make_guard_fn():
                 )
 
             @classmethod
-            def __torch_dispatch__(cls, func, types, args=(), kwargs={}):
-                return func(*args, **kwargs)
+            def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+                return func(*args, **(kwargs or {}))
 
         @torch.compile(backend="eager", fullgraph=True)
         def fn(x):
@@ -16756,391 +16762,6 @@ def ___make_guard_fn():
         ):
             compiled_fn(x)
 
-    def test_itertools_islice(self):
-        counters.clear()
-
-        def fn(x):
-            return itertools.islice(x, 2, 5, 2)
-
-        x = torch.randn([0, 1, 2, 3, 4, 5])
-        eager = fn(x)
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled = compiled_fn(x)
-
-        self.assertEqual(list(eager), list(compiled))
-        self.assertEqual(len(counters["graph_break"]), 0)
-
-    def test_itertools_islice_default_step(self):
-        counters.clear()
-
-        def fn(x):
-            return itertools.islice(x, 2, 5)
-
-        x = torch.randn([0, 1, 2, 3, 4, 5])
-        eager = fn(x)
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled = compiled_fn(x)
-
-        self.assertEqual(list(eager), list(compiled))
-        self.assertEqual(len(counters["graph_break"]), 0)
-
-    def test_itertools_islice_default_end(self):
-        counters.clear()
-
-        def fn(x):
-            return itertools.islice(x, 2)
-
-        x = torch.randn([0, 1, 2, 3, 4, 5])
-        eager = fn(x)
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled = compiled_fn(x)
-
-        self.assertEqual(list(eager), list(compiled))
-        self.assertEqual(len(counters["graph_break"]), 0)
-
-    def test_itertools_repeat(self):
-        counters.clear()
-
-        def fn(x):
-            r = itertools.repeat(100.0, 5)
-            for i in r:
-                x += i
-            return x
-
-        x = torch.randn([2, 5])
-        eager = fn(x)
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled = compiled_fn(x)
-
-        self.assertEqual(list(eager), list(compiled))
-        self.assertEqual(len(counters["graph_break"]), 0)
-
-    def test_itertools_infinite_repeat(self):
-        counters.clear()
-
-        def fn(x):
-            r = itertools.repeat(100.0)
-            idx = 0
-            for i in r:
-                x += i
-                idx += 1
-                if idx > 10:
-                    break
-            return x
-
-        x = torch.randn([2, 5])
-        eager = fn(x)
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled = compiled_fn(x)
-
-        self.assertEqual(list(eager), list(compiled))
-        self.assertEqual(len(counters["graph_break"]), 0)
-
-    def test_itertools_infinite_repeat_mutation(self):
-        counters.clear()
-
-        def fn(x):
-            r = itertools.repeat(x)
-            idx = 0
-            for i in r:
-                x += i
-                i += 1
-                idx += 1
-                if idx > 10:
-                    break
-            return x
-
-        x = torch.randn([2, 5])
-        eager = fn(x)
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled = compiled_fn(x)
-
-        self.assertEqual(list(eager), list(compiled))
-        self.assertEqual(len(counters["graph_break"]), 0)
-
-    def test_itertools_repeat_length_hint(self):
-        def fn():
-            return (
-                operator.length_hint(itertools.repeat(None, 50)),
-                operator.length_hint(itertools.repeat(None, 0)),
-                operator.length_hint(itertools.repeat(None, -3)),
-                operator.length_hint(itertools.repeat(None), 12),
-            )
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(), compiled_fn())
-        self.assertEqual(compiled_fn(), (50, 0, 0, 12))
-
-    def test_itertools_repeat_repr(self):
-        def fn():
-            r = itertools.repeat("a", -1)
-            bounded = repr(r)
-            unbounded = repr(itertools.repeat(1 + 0j))
-            return bounded, unbounded
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(), compiled_fn())
-        self.assertEqual(compiled_fn(), ("repeat('a', 0)", "repeat((1+0j))"))
-
-    def test_itertools_repeat_bounded_exhausts(self):
-        def fn():
-            return list(itertools.repeat("a", 3)) + list(itertools.repeat("b", -2))
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(), compiled_fn())
-        self.assertEqual(compiled_fn(), ["a", "a", "a"])
-
-    def test_itertools_repeat_partial_iteration(self):
-        def fn():
-            r = itertools.repeat("a", 3)
-            next(r)
-            return operator.length_hint(r), repr(r)
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(), compiled_fn())
-        self.assertEqual(compiled_fn(), (2, "repeat('a', 2)"))
-
-    def test_itertools_infinite_count(self):
-        for args in ([], [10], [5, -1]):
-            counters.clear()
-
-            def fn(x):
-                r = itertools.count(*args)
-                idx = 0
-                for i in r:
-                    x += i
-                    idx += 1
-                    if idx > 10:
-                        break
-                return x
-
-            x = torch.randn([2, 5])
-            eager = fn(x)
-
-            compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-            compiled = compiled_fn(x)
-
-            self.assertEqual(list(eager), list(compiled))
-            self.assertEqual(len(counters["graph_break"]), 0)
-
-    def test_itertools_count_from_uncompiled_region(self):
-        counters.clear()
-        counter = itertools.count()
-
-        def fn(x):
-            return x * (next(counter) + 1)
-
-        x = torch.randn([2, 5])
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-
-        self.assertEqual(compiled_fn(x), x)
-        self.assertEqual(compiled_fn(x), x * 2)
-        self.assertEqual(next(counter), 2)
-        self.assertEqual(len(counters["graph_break"]), 0)
-
-    def test_itertools_count_already_advanced(self):
-        counters.clear()
-        counter = itertools.count()
-        # Advance the counter before entering the compiled region
-        next(counter)  # 0
-        next(counter)  # 1
-
-        def fn(x):
-            return x * (next(counter) + 1)
-
-        x = torch.randn([2, 5])
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-
-        self.assertEqual(compiled_fn(x), x * 3)  # next(counter) = 2
-        self.assertEqual(compiled_fn(x), x * 4)  # next(counter) = 3
-        self.assertEqual(next(counter), 4)
-        self.assertEqual(len(counters["graph_break"]), 0)
-
-    def test_itertools_count_kwargs(self):
-        counters.clear()
-
-        def fn():
-            return (
-                list(zip("abc", itertools.count(start=2, step=3))),
-                list(zip("abc", itertools.count(step=-1))),
-                list(zip("abc", itertools.count(2, step=3))),
-            )
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(compiled_fn(), fn())
-        self.assertEqual(len(counters["graph_break"]), 0)
-
-    def test_itertools_count_repr(self):
-        counters.clear()
-
-        def fn():
-            c = itertools.count(3)
-            r0 = repr(c)
-            next(c)
-            r1 = repr(c)
-            d = itertools.count(3, 5)
-            r2 = repr(d)
-            next(d)
-            r3 = repr(d)
-            # step==1 (int) is suppressed; a float step (even 1.0) is shown.
-            r4 = repr(itertools.count(10.5, 1))
-            r5 = repr(itertools.count(10, 1.0))
-            return r0, r1, r2, r3, r4, r5
-
-        expected = (
-            "count(3)",
-            "count(4)",
-            "count(3, 5)",
-            "count(8, 5)",
-            "count(10.5)",
-            "count(10, 1.0)",
-        )
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(compiled_fn(), fn())
-        self.assertEqual(compiled_fn(), expected)
-        self.assertEqual(len(counters["graph_break"]), 0)
-
-    def test_itertools_infinite_cycle(self):
-        counters.clear()
-
-        def fn(x):
-            for iterator in (
-                iter([]),
-                iter([10, 11.0]),
-                itertools.repeat(-1, 3),
-                itertools.count(10),
-            ):
-                r = itertools.cycle(iterator)
-                idx = 0
-                x += 1
-                for i in r:
-                    x += i
-                    idx += 1
-                    if idx > 10:
-                        break
-            return x
-
-        x = torch.randn([2, 5])
-        eager = fn(x)
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled = compiled_fn(x)
-
-        self.assertEqual(list(eager), list(compiled))
-        self.assertEqual(len(counters["graph_break"]), 0)
-
-    def test_itertools_cycle_reuses_initial_iterator(self):
-        counters.clear()
-
-        class Iterable:
-            def __init__(self):
-                self.calls = 0
-
-            def __iter__(self):
-                self.calls += 1
-                return iter([self.calls, self.calls + 10])
-
-        def fn(x):
-            data = Iterable()
-            values = itertools.cycle(data)
-            return x + next(values) + next(values) + next(values), data.calls
-
-        x = torch.tensor(0)
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(x), (x + 13, 1))
-        self.assertEqual(compiled(x), fn(x))
-        self.assertEqual(len(counters["graph_break"]), 0)
-
-    def test_itertools_accumulate_symint_default_sum(self):
-        # https://github.com/pytorch/pytorch/issues/110287
-        counters.clear()
-
-        def fn(x):
-            r = itertools.accumulate([x.size(0), x.size(1)])
-            for i in r:
-                x *= i
-            return x
-
-        x = torch.randn(2, 3)
-        eager = fn(x)
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled = compiled_fn(x)
-
-        self.assertEqual(list(eager), list(compiled))
-        self.assertEqual(len(counters["graph_break"]), 0)
-
-    def test_itertools_accumulate_tensors_default_sum(self):
-        counters.clear()
-
-        def fn(a, b, c, d, x):
-            l = [a, b, c, d, x]
-            for i, t in enumerate(l):
-                l[i] = t * x
-            return itertools.accumulate(l)
-
-        t_list = [torch.tensor([i + 1]) for i in range(4)]
-        x = torch.tensor([[1, 2], [3, 4]])
-        eager = fn(*t_list, x)
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled = compiled_fn(*t_list, x)
-
-        self.assertEqual(list(eager), list(compiled))
-        self.assertEqual(len(counters["graph_break"]), 0)
-
-    def test_itertools_accumulate_tensors_builtins(self):
-        for builtin_op in [operator.mul, operator.sub, operator.pow]:
-            counters.clear()
-
-            def fn(a, b, c, d, x):
-                l = [a, b, c, d, x]
-                for i, t in enumerate(l):
-                    l[i] = t * x
-                return itertools.accumulate(l, builtin_op)
-
-            t_list = [torch.tensor([i + 1]) for i in range(4)]
-            x = torch.tensor([[1, 2], [3, 4]])
-            eager = fn(*t_list, x)
-
-            compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-            compiled = compiled_fn(*t_list, x)
-
-            self.assertEqual(list(eager), list(compiled))
-            self.assertEqual(len(counters["graph_break"]), 0)
-
-    def test_itertools_accumulate_tensors_kwargs(self):
-        from torch._dynamo.utils import counters
-
-        for kwargs in [
-            {"func": operator.mul},
-            {"initial": 100},
-            {"func": operator.sub, "initial": -1},
-        ]:
-            counters.clear()
-
-            def fn(a, b, c, d, x):
-                l = [a, b, c, d, x]
-                for i, t in enumerate(l):
-                    l[i] = t * x
-                return itertools.accumulate(l, **kwargs)
-
-            t_list = [torch.tensor([i + 1]) for i in range(4)]
-            x = torch.tensor([[1, 2], [3, 4]])
-
-            compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-            compiled = compiled_fn(*t_list, x)
-            eager = fn(*t_list, x)
-
-            self.assertEqual(list(eager), list(compiled))
-            self.assertEqual(len(counters["graph_break"]), 0)
-
     def test_packaging_version_parse(self):
         from packaging import version
 
@@ -17166,245 +16787,6 @@ def ___make_guard_fn():
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         x = torch.randn(3, 3)
         self.assertEqual(fn(x), opt_fn(x))
-
-    def test_itertools_accumulate_tensors_user_defined(self):
-        def udo_fn_0(a, b):
-            return -1
-
-        rando = random.randint(0, 1)
-
-        def udo_fn_1(a, b):
-            return a * rando + b * rando
-
-        for udo_fn in [udo_fn_0, udo_fn_1]:
-            counters.clear()
-            torch._dynamo.reset()
-
-            def fn(a, b, c, d, x):
-                l = [a, b, c, d, x]
-                for i, t in enumerate(l):
-                    l[i] = t * x
-                return itertools.accumulate(l, udo_fn)
-
-            t_list = [torch.tensor([i]) for i in range(4)]
-            x = torch.tensor([[1, 2], [3, 4]])
-            eager = fn(*t_list, x)
-
-            compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-            compiled = compiled_fn(*t_list, x)
-
-            self.assertEqual(list(eager), list(compiled))
-            self.assertEqual(len(counters["graph_break"]), 0)
-
-    def test_itertools_accumulate_tensors_user_defined_mutation(self):
-        def udo_fn(a, b):
-            a.sin_()
-            return a + b
-
-        def fn(a, b, c, d, x):
-            l = [a, b, c, d, x]
-            return itertools.accumulate(l, udo_fn)
-
-        t_list = [torch.tensor([i]) for i in range(4)]
-        x = torch.tensor([[1, 2], [3, 4]])
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-
-        with self.assertRaisesRegex(
-            Unsupported,
-            "Cannot reconstruct a generator with variable mutations",
-        ):
-            compiled_fn(*t_list, x)
-
-    def test_itertools_accumulate_user_defined_generator_mutation(self):
-        seen = []
-
-        def gen(a):
-            yield a
-            seen.append(a)
-            yield a + 1
-
-        def udo_fn(a, b):
-            return gen(a + b)
-
-        def fn(a, b):
-            l = [a, b]
-            return itertools.accumulate(l, udo_fn)
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-
-        with self.assertRaisesRegex(
-            Unsupported,
-            "Cannot reconstruct a generator with variable mutations",
-        ):
-            list(compiled_fn(torch.tensor([1]), torch.tensor([2])))
-
-    def test_itertools_accumulate_user_defined_input_mutation(self):
-        def fn(a, b, seen):
-            def udo_fn(x, y):
-                seen.append(x)
-                return x + y
-
-            return itertools.accumulate([a, b], udo_fn)
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-
-        with self.assertRaisesRegex(
-            Unsupported,
-            "Cannot reconstruct a generator with variable mutations",
-        ):
-            compiled_fn(torch.tensor([1]), torch.tensor([2]), [])
-
-    def test_itertools_accumulate_user_defined_closure_mutation(self):
-        seen = []
-
-        def udo_fn(a, b):
-            seen.append(a)
-            return a + b
-
-        def fn(a, b):
-            return itertools.accumulate([a, b], udo_fn)
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-
-        with self.assertRaisesRegex(
-            Unsupported,
-            "Cannot reconstruct a generator with variable mutations",
-        ):
-            compiled_fn(torch.tensor([1]), torch.tensor([2]))
-        self.assertEqual(seen, [])
-
-    def test_itertools_accumulate_assume_constant_result_mutation(self):
-        seen = []
-
-        @torch._dynamo.assume_constant_result
-        def get_seen():
-            return seen
-
-        def udo_fn(a, b):
-            get_seen().append(a)
-            return a + b
-
-        def fn(a, b):
-            return itertools.accumulate([a, b], udo_fn)
-
-        with self.assertRaisesRegex(
-            Unsupported,
-            "Cannot reconstruct a generator with variable mutations",
-        ):
-            torch.compile(fn, backend="eager", fullgraph=True)(
-                torch.tensor([1]), torch.tensor([2])
-            )
-        self.assertEqual(seen, [])
-
-    def test_itertools_accumulate_user_defined_local_mutation(self):
-        def fn(a, b):
-            seen = []
-
-            def udo_fn(x, y):
-                seen.append(x)
-                return x + y * len(seen)
-
-            return itertools.accumulate([a, b], udo_fn)
-
-        eager = fn(torch.tensor([1]), torch.tensor([2]))
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled = compiled_fn(torch.tensor([1]), torch.tensor([2]))
-        self.assertEqual(list(eager), list(compiled))
-
-    def test_itertools_accumulate_user_defined_escaping_local_mutation(self):
-        def fn(a, b):
-            seen = []
-
-            def udo_fn(x, y):
-                seen.append(x)
-                return x + y
-
-            return itertools.accumulate([a, b], udo_fn), seen
-
-        eager, seen = fn(torch.tensor([1]), torch.tensor([2]))
-        self.assertEqual(seen, [])
-        self.assertEqual(len(list(eager)), 2)
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        with self.assertRaisesRegex(
-            Unsupported,
-            "Cannot reconstruct a generator with variable mutations",
-        ):
-            compiled_fn(torch.tensor([1]), torch.tensor([2]))
-
-    def test_pure_python_accumulate(self):
-        def accumulate(iterable, func=lambda x, y: x + y):
-            it = iter(iterable)
-            try:
-                # Initialize the accumulator with the first value from the iterable
-                accumulator = next(it)
-            except StopIteration:
-                # If the iterable is empty, return an empty generator
-                return
-            yield accumulator
-
-            for element in it:
-                accumulator = func(accumulator, element)
-                yield accumulator
-
-        def fn(it):
-            return accumulate(it)
-
-        t_list = [torch.tensor([i]) for i in range(4)]
-        eager = fn(t_list)
-
-        counter = CompileCounter()
-        compiled_fn = torch.compile(fn, backend=counter)
-        compiled = compiled_fn(t_list)
-
-        self.assertEqual(list(eager), list(compiled))
-        self.assertEqual(counter.frame_count, 1)
-
-    def test_itertools_groupby_pure_python_default_identify_func(self):
-        counters.clear()
-
-        def fn(l):
-            return [(k, list(g)) for k, g in itertools.groupby(l)]
-
-        l = [1, 2, 2, 3, 4, 4, 4, 1, 2]
-        eager = fn(l)
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled = compiled_fn(l)
-
-        self.assertEqual(eager, compiled)
-        self.assertEqual(len(counters["graph_break"]), 0)
-
-    def test_itertools_groupby_pure_python_key_func(self):
-        counters.clear()
-
-        def fn(l):
-            return [(k, list(g)) for k, g in itertools.groupby(l, key=operator.neg)]
-
-        l = [1, 2, -2, 3, 4, 4, -4, 0, -2]
-        eager = fn(l)
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled = compiled_fn(l)
-
-        self.assertEqual(eager, compiled)
-        self.assertEqual(len(counters["graph_break"]), 0)
-
-    def test_itertools_tee(self):
-        counters.clear()
-
-        def fn(l):
-            a, b = itertools.tee(l)
-            return list(a), list(b)
-
-        l = [1, 2, 2, 3, 4, 4, 4, 1, 2]
-        eager = fn(l)
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled = compiled_fn(l)
-
-        self.assertEqual(eager, compiled)
-        self.assertEqual(len(counters["graph_break"]), 0)
 
     def test_list_iterator_contains(self):
         def fn(x):
@@ -17508,6 +16890,8 @@ def ___make_guard_fn():
         actual = fn_opt(*inps)
         expected = fn(*inps)
 
+        self.assertEqual(actual, expected)
+
     def test_nested_dataclass_reconstruct(self):
         @dataclasses.dataclass(frozen=True)
         class NestedDataClass:
@@ -17525,8 +16909,12 @@ def ___make_guard_fn():
 
         fn_opt = torch.compile(backend="eager")(fn)
         inps = (torch.ones(2, 2),)
-        actual = fn_opt(*inps)
-        expected = fn(*inps)
+        actual, actual_dc = fn_opt(*inps)
+        expected, expected_dc = fn(*inps)
+
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual_dc.y, expected_dc.y)
+        self.assertEqual(actual_dc.ndc, expected_dc.ndc)
 
     def test_frozen_dataclass_default_value(self):
         @dataclasses.dataclass(frozen=True)
@@ -20091,8 +19479,6 @@ A.last
         self.assertEqual(cnts.frame_count, 1)
 
     def test_namedtuple_class(self):
-        import collections
-
         cnts = torch._dynamo.testing.CompileCounter()
 
         def fn(x):
@@ -20368,7 +19754,8 @@ A.last
         @torch.compile(backend="eager", fullgraph=True)
         def run(x, foo0):
             if dataclasses.is_dataclass(foo0):
-                foo1 = dataclasses.replace(foo0, **{"x": 1})
+                changes = {"x": 1}
+                foo1 = dataclasses.replace(foo0, **changes)
                 return x + 1, foo1
             return x + 2, foo0
 
@@ -20410,7 +19797,8 @@ A.last
             # Dynamo must have the same representation for `foo0` and `foo1`,
             # otherwise the update to `foo0.x` won't be reflected in the read of
             # `foo1.x`.
-            foo1 = list(s)[0]
+            elements = list(s)
+            foo1 = elements[0]
             foo0.x += 1
             return x + 1, foo1.x
 
@@ -20877,7 +20265,6 @@ A.last
         # attribute (to None, then to a fresh list), so an entry that read it
         # through orig_guard would see the later build, not the one inspected.
         from torch._dynamo.guards import make_guard_filter_entry
-        from torch._dynamo.source import LocalSource
         from torch._guards import Guard
 
         guard = Guard(LocalSource("x"), lambda *a: None)

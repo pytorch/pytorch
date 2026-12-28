@@ -15,6 +15,7 @@ try:
         test_export,
         test_functions,
         test_higher_order_ops,
+        test_itertools,
         test_misc,
         test_modules,
         test_repros,
@@ -27,6 +28,7 @@ except ImportError:
     import test_export
     import test_functions
     import test_higher_order_ops
+    import test_itertools
     import test_misc
 
     import test_modules
@@ -71,6 +73,7 @@ def make_dynamic_cls(cls):
 tests = [
     test_ctx_manager.CtxManagerTests,
     test_functions.FunctionTests,
+    test_itertools.ItertoolsTests,
     test_misc.MiscTests,
     test_repros.ReproTests,
     test_modules.NNModuleTests,
