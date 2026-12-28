@@ -625,6 +625,8 @@ class DistMathOpsCPUTest(_DistMathOpsTestBase):
 
     @with_comms
     def test_binary_cross_entropy_domain_check(self, device):
+        if self.device_type != "cpu":
+            self.skipTest("only the CPU kernel raises a catchable range error")
         device_mesh = self._get_mesh(device)
         x = torch.rand(2 * self.world_size, 3, device=self.device_type)
         target = torch.rand(2 * self.world_size, 3, device=self.device_type)
