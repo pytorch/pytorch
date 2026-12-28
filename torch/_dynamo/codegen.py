@@ -209,7 +209,7 @@ class PyCodegen:
             if (
                 allow_cache
                 and value.source is not None
-                and not self._needs_mutated_view_output(value)
+                and not self._needs_reconstruction_after_mutation(value)
                 and (
                     self.value_from_source
                     or isinstance(value.mutation_type, ValueMutationExisting)
@@ -244,8 +244,28 @@ class PyCodegen:
             return value.mutated_view_output(self.tx)
         return None
 
-    def _needs_mutated_view_output(self, value: VariableTracker) -> bool:
-        if not self.tx.output.mutated_view_outputs:
+    def _needs_reconstruction_after_mutation(self, value: VariableTracker) -> bool:
+        output = self.tx.output
+        # A saved shape or complex view belongs to the time of the read.
+        source = value.source
+        while output.input_view_snapshot_ids and isinstance(source, ChainedSource):
+            attr = source
+            source = source.base
+            if not isinstance(attr, AttrSource) or attr.member not in (
+                "shape",
+                "real",
+                "imag",
+            ):
+                continue
+            tensor = output.input_source_to_var.get(source)
+            if not isinstance(tensor, TensorVariable):
+                continue
+            fake = tensor.proxy.node.meta.get("example_value")
+            if id(fake) in output.input_view_snapshot_ids:
+                # AOT replays complex views with view_as_real, which rejects conjugates.
+                if attr.member == "shape" or (fake.is_complex() and not fake.is_conj()):
+                    return True
+        if not output.mutated_view_outputs:
             return False
         if (
             type(value) is DelayGraphBreakVariable
@@ -401,7 +421,7 @@ class PyCodegen:
         if (
             value.source is not None
             and allow_cache
-            and not self._needs_mutated_view_output(value)
+            and not self._needs_reconstruction_after_mutation(value)
             and not (
                 value.is_realized() and isinstance(value, LocalGeneratorObjectVariable)
             )

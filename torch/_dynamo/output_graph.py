@@ -863,6 +863,9 @@ class OutputGraph(OutputGraphCommon):
         # Ids of graph inputs whose metadata was snapshotted for guard
         # construction after a traced inplace view.
         self.input_view_snapshot_ids: set[int] = set()
+        self.pending_input_rank_checks: dict[
+            int, tuple[torch.Tensor, torch._ops.OpOverload]
+        ] = {}
 
         shape_env = ShapeEnv(
             # Reference Cycle!
@@ -3501,6 +3504,16 @@ class OutputGraph(OutputGraphCommon):
         representation of the generated Python code if generate_pycode_prologue
         is enabled, otherwise None.
         """
+        # Rank can be restored during generator cleanup as well as in the
+        # frame body. Reject persistent growth before submitting any prefix.
+        for key, (fake, op) in self.pending_input_rank_checks.items():
+            if fake.ndim > self.input_view_metadata[key].dim():
+                from .variables.torch import _unsupported_input_view
+
+                with torch._guards.TracingContext.clear_frame():
+                    self.run_compiler_collective()
+                _unsupported_input_view(op, skip_frame=True)
+
         with torch._guards.TracingContext.clear_frame():
             from .eval_frame import _disable_compiled_graph
 
@@ -4334,6 +4347,7 @@ class OutputGraph(OutputGraphCommon):
         self.leaf_var_creation_order.clear()
         self.unspec_variable_map.clear()
         self.backward_state.clear()
+        self.pending_input_rank_checks.clear()
         self._pending_event_record_violations.clear()
 
     def add_graph_finalizer(

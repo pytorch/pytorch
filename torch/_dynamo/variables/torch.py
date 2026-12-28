@@ -413,8 +413,10 @@ def _inplace_view_op_targets_input(tx, tensor_var) -> bool:
     return False
 
 
-def _shape_setter_raises_rank(op, args, kwargs, input_rank) -> bool:
-    """Check the rank-increase fallback for a shape-setting inplace op."""
+def _inplace_view_raises_rank(op, input_rank, args, kwargs) -> bool | None:
+    """Return None if only the live template rank would trigger a break."""
+    if input_rank is None:
+        return True
     name = op.name()
     if name in ("aten::set_", "aten::set_.source_Storage"):
         # set_() and set_(storage) install a one-dimensional size. The no-arg
@@ -444,31 +446,17 @@ def _shape_setter_raises_rank(op, args, kwargs, input_rank) -> bool:
         return len(items) > input_rank
     from .tensor import TensorVariable
 
-    # A previous native inplace op can change the template's rank without
-    # updating its tracker. Read the live fake rank before the cached ndim so
-    # a growing template still takes the fallback instead of falling through
-    # to guard creation.
+    # A native inplace op can change the template's rank without updating its
+    # tracker. A later op may restore the input's entry rank in the same graph.
+    rank = getattr(arg, "ndim", None)
     if key in ("source", "the_template") and isinstance(arg, TensorVariable):
         fake = arg.as_proxy().node.meta.get("example_value")
         if is_fake_tensor(fake):
-            return fake.ndim > input_rank
-    rank = getattr(arg, "ndim", None)
-    if rank is None or rank <= input_rank:
-        return False
-    return True
-
-
-def _inplace_view_raises_rank(op, input_rank, args, kwargs) -> bool:
-    """Whether an inplace view op would raise its operand's rank.
-
-    Guard creation indexes the input's original shape, so a rank increase is
-    the case that fails with ``IndexError``; rank-preserving or shrinking
-    views are safe to trace. ``input_rank`` is the live (possibly snapshot)
-    rank, not the tensor variable's cached rank.
-    """
-    if input_rank is None:
-        return True
-    return _shape_setter_raises_rank(op, args, kwargs, input_rank)
+            if fake.ndim <= input_rank:
+                return False
+            if rank is None or rank <= input_rank:
+                return None
+    return rank is not None and rank > input_rank
 
 
 def _inplace_view_op_on_input(
@@ -478,9 +466,8 @@ def _inplace_view_op_on_input(
 
     Tensor method descriptors keep the source-based #198103 break for every
     tagged op. Native ATen views can trace, snapshotting the entry metadata so
-    guard construction uses the original ranks; rank-raising shape setters
-    still break. Breaking unnecessarily can lose a prior sourced-view mutation
-    when the frame resumes.
+    guard construction uses the original ranks. Breaking unnecessarily can
+    lose a prior sourced-view mutation when the frame resumes.
     """
     from .tensor import TensorVariable
 
@@ -524,13 +511,18 @@ def _inplace_view_op_on_input(
         snapshotted = id(fake) in tx.output.input_view_snapshot_ids
         # A later shape setter can restore the entry rank without exceeding it.
         input_rank = snapshots[id(fake)].dim() if snapshotted else tensor_var.ndim
-        if not _inplace_view_raises_rank(op, input_rank, args, kwargs):
-            if (
-                op.namespace != "aten"
-                or tensor_var.python_type() is not torch.Tensor
-                or fake.layout is not torch.strided
-                or fake.is_nested
-            ):
+        raises_rank = _inplace_view_raises_rank(op, input_rank, args, kwargs)
+        can_snapshot = (
+            op.namespace == "aten"
+            and tensor_var.python_type() is torch.Tensor
+            and fake.layout is torch.strided
+            and not fake.is_nested
+        )
+        defer_rank_check = (
+            raises_rank is None and can_snapshot and tx.output.is_root_tracer()
+        )
+        if raises_rank is False or defer_rank_check:
+            if not can_snapshot:
                 return None
             from torch.fx.experimental.recording import FakeTensorMeta
 
@@ -538,12 +530,23 @@ def _inplace_view_op_on_input(
             # dimensions or changed the offset by the time we see squeeze_.
             if id(fake) not in snapshots:
                 snapshots[id(fake)] = FakeTensorMeta.from_fake(fake)
+            if defer_rank_check:
+                tx.output.pending_input_rank_checks[id(fake)] = (fake, op)
             return fake
 
+    _unsupported_input_view(op)
+
+
+def _unsupported_input_view(
+    op: torch._ops.OpOverload, *, skip_frame: bool = False
+) -> NoReturn:
     unimplemented(
         gb_type="Inplace op on input tensor",
         context=str(op),
         explanation="Attempted to trace an inplace view op on input tensor.",
+        skip_frame=skip_frame,
+        preserve_skip_frame_after_inline=skip_frame,
+        apply_to_code=not skip_frame,
         hints=[
             *graph_break_hints.SUPPORTABLE,
             "Avoid mutating a graph input's tensor metadata with in-place view ops. "

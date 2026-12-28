@@ -4149,6 +4149,76 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         out = torch.compile(fn, backend="eager", fullgraph=True)(x.clone())
         self.assertEqual(out, ref)
 
+    def test_inplace_view_resize_as_rank_restored_by_squeeze_via_ops_api(self):
+        # A shape setter whose template temporarily has a higher rank than the
+        # input must not graph-break when a later op restores the entry rank:
+        # breaking here would resume from x.real and lose the earlier t_.
+        def fn(x, y):
+            a = x.real
+            torch.ops.aten.t_.default(a)
+            template = y.clone()
+            torch.ops.aten.unsqueeze_.default(template, 1)
+            torch.ops.aten.resize_as_.default(y, template)
+            out = a @ y.clone()
+            torch.ops.aten.squeeze_.dim(y, 1)
+            return out
+
+        def run(runner):
+            leaf = torch.arange(4.0).to(torch.complex64).requires_grad_()
+            out = runner((leaf * 1).view(2, 2), torch.ones(2))
+            out.square().sum().backward()
+            return out.detach(), leaf.grad.real.detach()
+
+        ref = run(fn)
+        # This pins the static-shape guard behaviour. Under dynamic shapes an
+        # unrelated pre-existing Dynamo bug ("Guard failed on the same frame"
+        # from guards recorded after mutating an input's metadata) masks it, and
+        # whether it fires depends on what else ran in the process, so keep the
+        # compile static in both the static and the dynamic test class.
+        out = run(torch.compile(fn, backend="aot_eager", fullgraph=True, dynamic=False))
+        for expected, actual in zip(ref, out):
+            self.assertEqual(actual, expected)
+
+    def test_inplace_view_saved_shape_and_view_before_mutation_via_ops_api(self):
+        # A shape or complex view read before an inplace view mutation must be
+        # reconstructed from the state at the time of the read, not re-read
+        # from the input after the mutation.
+        def fn(x):
+            saved_shape, saved_view = x.shape, x.real
+            torch.ops.aten.unsqueeze_.default(x, 0)
+            return saved_shape, saved_view
+
+        # This pins the static-shape guard behaviour (see the metadata tests
+        # above): keep the compile static in the dynamic test class too.
+        run = torch.compile(fn, backend="eager", fullgraph=True, dynamic=False)
+        for n in (2, 4, 5):
+            x = torch.ones(n, 3, dtype=torch.complex64)
+            ref_shape, ref_view = fn(x.clone())
+            shape, view = run(x.clone())
+            self.assertEqual(tuple(shape), tuple(ref_shape))
+            self.assertEqual(tuple(view.shape), tuple(ref_view.shape))
+            self.assertEqual(view, ref_view)
+
+    def test_inplace_view_deferred_rank_persistent_growth_via_ops_api(self):
+        # A shape setter whose template was grown by a traced inplace op and is
+        # never restored keeps the entry rank higher at compile time; the deferred
+        # check must skip-frame (non-fullgraph eager) / Unsupported (fullgraph).
+        def fn(x, y):
+            template = x.clone()
+            torch.ops.aten.unsqueeze_.default(template, 0)
+            torch.ops.aten.set_.source_Tensor(y, template)
+            return y + 1
+
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "inplace view op on input tensor"
+        ):
+            compiled = torch.compile(fn, backend="eager", fullgraph=True)
+            compiled(torch.arange(6.0), torch.zeros(6))
+        x, y = torch.arange(6.0), torch.zeros(6)
+        ref = fn(x.clone(), y.clone())
+        out = torch.compile(fn, backend="eager")(x.clone(), y.clone())
+        self.assertEqual(out, ref)
+
     def test_inplace_unsqueeze_input(self):
         def backend(gm, example_inputs):
             tensor_inputs = [x for x in example_inputs if isinstance(x, torch.Tensor)]
