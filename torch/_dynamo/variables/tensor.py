@@ -2394,6 +2394,17 @@ class TensorVariable(VariableTracker):
         value: VariableTracker | None = None,
     ) -> VariableTracker | None:
         if value is not None and config.enable_dynamo_decompositions:
+            from .torch import _is_strict_cuda_addcdiv
+
+            if _is_strict_cuda_addcdiv(tx, [self, tensor1, tensor2]):
+                # Strict numerics keep aten.addcdiv_ for a constant value; other
+                # values go through torch.addcdiv, like handle_addcdiv, and copy_.
+                if value.is_python_constant():
+                    return None
+                result = VariableTracker.build(tx, torch.addcdiv).call_function(
+                    tx, [self, tensor1, tensor2], {"value": value}
+                )
+                return self.call_method(tx, "copy_", [result], {})
             result = _create_internal_torch_function(torch.div).call_function(
                 tx, [tensor1, tensor2], {}
             )
