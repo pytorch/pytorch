@@ -390,8 +390,8 @@ class BenchmarkRunnerTests(TestCase):
 
 class TestHuggingFaceLLMPerformance(TestCase):
     @skipIfTorchDynamo("run_performance_test calls set_stance")
-    @parametrize("prefill", (False, True))
-    def test_compilation_latency_uses_matched_work(self, prefill):
+    @parametrize("prefill, device", [(False, "cuda"), (True, "cuda"), (True, "cpu")])
+    def test_compilation_latency_uses_matched_work(self, prefill, device):
         test_case = self
         calls = collections.Counter()
         clock = [0.0]
@@ -450,7 +450,8 @@ class TestHuggingFaceLLMPerformance(TestCase):
             ["-dcpu", "--backend=eager", "--performance", "--inference", "--only=model"]
         )
         with (
-            mock.patch.object(common, "current_device", "cuda"),
+            mock.patch.object(common, "current_device", device),
+            mock.patch.object(common.psutil, "Process") as process,
             mock.patch.object(common, "synchronize"),
             mock.patch.object(common, "reset_rng_state"),
             mock.patch.object(common, "timed", side_effect=measure_warmup),
@@ -471,6 +472,10 @@ class TestHuggingFaceLLMPerformance(TestCase):
             mock.patch.object(torch.cuda, "reset_peak_memory_stats"),
             mock.patch.object(common, "speedup_experiment", experiment),
         ):
+            process.return_value.memory_info.side_effect = [
+                types.SimpleNamespace(rss=10**9),
+                types.SimpleNamespace(rss=5 * 10**9),
+            ]
             runner.run_performance_test(
                 "model", Model(), (), optimize_ctx, functools.partial(experiment, None)
             )
@@ -1196,6 +1201,7 @@ class TestHuggingFaceTensorParallelOptions(HuggingFaceLLMPhaseTestCase):
         "extra, message",
         [
             ("--tp-size=0", "--tp-size must be positive"),
+            ("--output=results.json", "expected a .csv output file"),
             ("--device-index=0", "does not support --device-index"),
             ("--warm-start-latency", "does not support --warm-start-latency"),
             ("--caching-precompile", "does not support --caching-precompile"),
