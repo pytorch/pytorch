@@ -165,8 +165,8 @@ def addmm_patterns_init():
         return True
 
     def check_concat_weights(match):
-        is_cpu = match.kwargs["inp"].meta["val"].is_cpu
-        if is_cpu and not config.cpp.enable_concat_linear:
+        inp_val = match.kwargs["inp"].meta["val"]
+        if inp_val.is_cpu and not config.cpp.enable_concat_linear:
             return False
 
         weight_inputs = ["w1", "w2"]
@@ -191,6 +191,24 @@ def addmm_patterns_init():
                 for inp in inps
             ):
                 return False
+
+        if inp_val.is_cuda and torch.cuda.is_initialized():
+            packed_bytes = sum(
+                match.kwargs[name].meta["val"].nbytes
+                for group in equal_shape_inputs
+                for name in group
+            )
+            for cat in match.graph.find_nodes(
+                op="call_function", target=aten.cat.default, sort=False
+            ):
+                if cat.all_input_nodes and all(
+                    n.op == "get_attr" for n in cat.all_input_nodes
+                ):
+                    val = cat.meta["val"]
+                    if val.device == inp_val.device:
+                        packed_bytes += val.nbytes
+            # Reserve half of free memory until execution peak is known.
+            return packed_bytes <= torch.cuda.mem_get_info(inp_val.device)[0] // 2
         return True
 
     def int8_woq_fusion_pattern(inp, w1, w2, w3, s1, s2, s3):
