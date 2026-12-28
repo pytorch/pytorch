@@ -143,7 +143,10 @@ def _get_module_device_type(module: Any) -> str | None:
     return None
 
 
-def _get_inlined_module(fn: types.FunctionType, tx: Any) -> Any:
+def _get_inlined_module(
+    fn: types.FunctionType,
+    tx: Optional["InstructionTranslatorBase"],
+) -> Any:
     """Return the nn.Module this inlined frame is a method of, if any.
 
     Dynamo decomposes method calls into plain function calls with ``self`` as
@@ -166,7 +169,9 @@ def _get_inlined_module(fn: types.FunctionType, tx: Any) -> Any:
 
 
 def _is_ngb_suppressed_on_device(
-    filename: str, fn: types.FunctionType, tx: Any
+    filename: str,
+    fn: types.FunctionType,
+    tx: Optional["InstructionTranslatorBase"],
 ) -> bool:
     """Whether ``filename`` is device-suppressed for the module of ``fn``."""
     trace_rules = torch._dynamo.trace_rules
@@ -675,7 +680,9 @@ class BaseUserFunctionVariable(VariableTracker):
     # Override to set whether or not nested graph breaks should be allowed
     # if we create an inlining tx for this BaseUserFunctionVariable.
     # See symbolic_convert.py for where this function is called.
-    def should_allow_nested_graph_breaks(self, tx: Any = None) -> bool:
+    def should_allow_nested_graph_breaks(
+        self, tx: Optional["InstructionTranslatorBase"] = None
+    ) -> bool:
         return True
 
     def is_dynamo_polyfill(self) -> bool:
@@ -795,7 +802,9 @@ class UserFunctionVariable(BaseUserFunctionVariable):
     def get_globals(self) -> dict[str, Any]:
         return self.fn.__globals__
 
-    def should_allow_nested_graph_breaks(self, tx: Any = None) -> bool:
+    def should_allow_nested_graph_breaks(
+        self, tx: Optional["InstructionTranslatorBase"] = None
+    ) -> bool:
         trace_rules = torch._dynamo.trace_rules
         filename = self.get_filename()
         if trace_rules._is_builtin_inline_when_called(
@@ -1649,7 +1658,9 @@ class LocalGeneratorObjectVariable(VariableTracker):
         return self
 
     # no nested graph breaks in generators
-    def should_allow_nested_graph_breaks(self, tx: Any = None) -> Literal[False]:
+    def should_allow_nested_graph_breaks(
+        self, tx: Optional["InstructionTranslatorBase"] = None
+    ) -> Literal[False]:
         return False
 
     def _setup_exception(
@@ -2066,7 +2077,9 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
     ) -> dict[str, VariableTracker]:
         return self.im_func.bind_args(parent, args, kwargs)
 
-    def should_allow_nested_graph_breaks(self, tx: Any = None) -> bool:
+    def should_allow_nested_graph_breaks(
+        self, tx: Optional["InstructionTranslatorBase"] = None
+    ) -> bool:
         return self.im_func.should_allow_nested_graph_breaks(tx)
 
     @property
