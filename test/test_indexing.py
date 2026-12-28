@@ -2213,6 +2213,12 @@ class TestIndexingDevice(TestCase):
                     ref_index_copy(dest2, dim, idx, src)
                     self.assertEqual(dest, dest2)
 
+    def test_index_copy_strided_singleton(self, device):
+        x = torch.zeros(4, device=device)
+        idx = torch.tensor([0], device=device)
+        x[::2][:1].index_copy_(0, idx, torch.tensor([7.0], device=device))
+        self.assertEqual(x, torch.tensor([7.0, 0.0, 0.0, 0.0]))
+
     # skipXLA due to an XLA error:
     # https://github.com/pytorch/pytorch/issues/53256
     @skipXLA

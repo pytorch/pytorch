@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs
 import contextlib
+import functools
 import inspect
 import os.path
 import tempfile
@@ -130,6 +131,7 @@ def report_compile_source_on_error():
         raise exc.with_traceback(tb_next)  # noqa: B904
 
 
+@functools.lru_cache(maxsize=1024)
 def shorten_filename(fn, *, base=None):
     """Shorten a source filepath, with the assumption that torch/ subdirectories don't need to be shown to user."""
     if base is None:

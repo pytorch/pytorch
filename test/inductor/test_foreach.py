@@ -1627,6 +1627,20 @@ class ForeachTests(TestCase):
         for eager, compiled in zip(eager_result, compiled_result):
             self.assertEqual(eager, compiled, atol=atol, rtol=rtol)
 
+        # Test with value=-1, which should also use one FMA
+        eager_result_neg = torch._foreach_addcmul(
+            self_tensors, tensor1_list, tensor2_list, value=-1
+        )
+
+        @torch.compile(fullgraph=True)
+        def fn_neg(s, t1, t2):
+            return torch._foreach_addcmul(s, t1, t2, value=-1)
+
+        for eager, compiled in zip(
+            eager_result_neg, fn_neg(self_tensors, tensor1_list, tensor2_list)
+        ):
+            self.assertEqual(eager, compiled, atol=atol, rtol=rtol)
+
         # Test with value != 1
         eager_result2 = torch._foreach_addcmul(
             self_tensors, tensor1_list, tensor2_list, value=2.5

@@ -829,18 +829,54 @@ class GetItemTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(fn(x), self._compile(fn, x))
 
     def test_str_subscript_symbolic_index(self):
-        # A non-constant key must fall through to the generic "unsupported
-        # subscript" graph break, not leak AsPythonConstantNotImplementedError.
+        # Like list indexing, a data-dependent key is specialized by
+        # PyNumber_AsSsize_t rather than leaking AsPythonConstantNotImplementedError.
         def fn(t):
             i = t.item()
             torch._check(i >= 0)
             torch._check(i < 3)
             return "abc"[i]
 
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "does not yet support subscripting 'str'"
-        ):
-            self._compile(fn, torch.tensor(1))
+        for i in range(3):
+            self.assertEqual(self._compile(fn, torch.tensor(i)), fn(torch.tensor(i)))
+
+    def test_str_bytes_subscript_index_dunder(self):
+        class Idx:
+            def __init__(self, value):
+                self.value = value
+
+            def __index__(self):
+                return self.value
+
+        class NoIndex:
+            pass
+
+        cases = {
+            "str_index": lambda: "abc"[Idx(1)],
+            "str_negative": lambda: "abc"[Idx(-1)],
+            "str_slice": lambda: "abcdef"[Idx(1) : Idx(5) : Idx(2)],
+            "str_out_of_range": lambda: "abc"[Idx(3)],
+            "str_overflow": lambda: "abc"[Idx(2**70)],
+            "str_bad_key": lambda: "abc"[NoIndex()],
+            "str_bad_slice": lambda: "abc"[NoIndex() :],
+            "str_zero_step": lambda: "abc"[:: Idx(0)],
+            "str_dunder": lambda: "abc".__getitem__(Idx(2)),
+            "bytes_index": lambda: b"abc"[Idx(1)],
+            "bytes_slice": lambda: b"abcdef"[Idx(1) :],
+            "bytes_overflow": lambda: b"abc"[Idx(-(2**70))],
+            "bytes_bad_key": lambda: b"abc"[NoIndex()],
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    return case()
+                except (IndexError, TypeError, ValueError) as e:
+                    return type(e), str(e)
+
+            with self.subTest(name):
+                torch._dynamo.reset()
+                self.assertEqual(self._compile(fn, torch.zeros(1)), fn(None))
 
     # ===================================================================
     # Explicit __getitem__ dunder call path tests

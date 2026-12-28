@@ -140,6 +140,7 @@ from .torch_function import (
     TensorWithTFOverrideVariable,
     TorchFunctionModeStackVariable,
 )
+from .torch_schema import detect_generator_reconstruction_tensor_mutations
 
 
 try:
@@ -3357,6 +3358,8 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             )
             install_guard(current_device_source.make_guard(GuardBuilder.EQUALS_MATCH))
             arg = args[0].as_python_constant()
+            device_module = torch.get_device_module(device_type)
+            prior_device = device_module.current_device()
             prev = fn(arg)
             tx.output.create_node(
                 "call_function",
@@ -3364,8 +3367,9 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 (arg,),
                 {},
             )
-            device_module = torch.get_device_module(device_type)
-            tx.output.add_cleanup_hook(lambda: device_module.set_device(prev))
+            tx.output.add_cleanup_hook(
+                lambda: device_module._maybe_exchange_device(prior_device)
+            )
             return VariableTracker.build(tx, prev)
 
         @register(torch.cuda._exchange_device)
@@ -4127,7 +4131,7 @@ For now, dynamo will explicitly graph break when it encounters user code with th
             if tx.fake_mode and tx.fake_mode.shape_env:
                 ctx = tx.fake_mode.shape_env.ignore_fresh_unbacked_symbols
 
-        with ctx():
+        with ctx(), detect_generator_reconstruction_tensor_mutations(tx, args, kwargs):
             tensor_variable = wrap_fx_proxy(
                 tx=tx,
                 proxy=tx.output.create_proxy(

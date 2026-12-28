@@ -5117,6 +5117,20 @@ class FlexAttentionBackwardHighOrderVariable(TorchHigherOrderOperatorVariable):
             p_args = tuple(self.to_proxy(tx, arg) for arg in args)
             p_kwargs = {key: self.to_proxy(tx, arg) for key, arg in kwargs.items()}
         except (NotImplementedError, Unsupported) as err:
+            joint_graph = args[8] if len(args) > 8 else kwargs.get("joint_graph")
+            # Users can't act on this warning when compiled autograd makes the call
+            if (
+                joint_graph is not None
+                and not joint_graph.is_constant_none()
+                and not torch._dynamo.compiled_autograd.in_compiled_autograd_region
+            ):
+                torch._dynamo.utils.warn_once(
+                    "torch.compile graph-breaks on flex_attention_backward with a precomputed joint_graph "
+                    "and runs it eagerly with an unfused implementation that materializes the full scores "
+                    "matrix. Pass None positionally for joint_graph, with all 14 positional arguments "
+                    "(including the trailing buffer tuples), so torch.compile can derive the joint graph "
+                    "(and, with the inductor backend, generate a fused kernel)."
+                )
             unimplemented(
                 gb_type="failed to handle argument for FlexAttentionBackward HOP",
                 context=f"args: {args}, kwargs: {kwargs}",

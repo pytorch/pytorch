@@ -7,7 +7,7 @@ import sympy
 
 import torch
 from torch._inductor.codegen.cpp_utils import CppCSEVariable
-from torch._inductor.dependencies import MemoryDep
+from torch._inductor.dependencies import extract_read_writes, MemoryDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
     Buffer,
@@ -187,6 +187,19 @@ class TestDependencies(InductorTestCase):
                 self.assertFalse(
                     MemoryDep("buf", index, (row, col), (3, 12)).is_non_overlapping()
                 )
+
+    def test_read_writes_free_symbols_include_index_exprs(self):
+        # s0 is only used as a value via ops.index_expr, not in any load or store
+        # address; it must still be reported as a symbol use.
+        s0 = make_symbol(SymT.SIZE, 0, integer=True, positive=True)
+        buf = self._create_buffer("buf", (8,), torch.int64)
+
+        def fn(index):
+            value = ops.index_expr(index[0] + s0, torch.int64)
+            ops.store(buf.get_name(), index[0], value)
+
+        read_writes = extract_read_writes(fn, [sympy.Integer(8)])
+        self.assertIn(s0, read_writes.get_free_symbol_uses())
 
     def test_get_offset(self):
         x = sympy_index_symbol("x")

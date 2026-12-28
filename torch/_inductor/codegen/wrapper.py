@@ -830,6 +830,7 @@ def user_defined_triton_kernel_transitive_closure(
                     and (
                         symbol.__name__ == "triton"
                         or symbol.__name__.startswith("triton.")
+                        or symbol.__name__ == "math"
                     )
                 ):
                     # Module objects have __name__ but not __module__, so they
@@ -2657,9 +2658,10 @@ class PythonWrapperCodegen(CodeGen):
         self.kernel_autotune_defs = IndentedBuffer()
         self.kernel_autotune_calls = IndentedBuffer()
         self.subgraph_definitions = IndentedBuffer()
-        # Each module-level Triton kernel's (name in source, source), which
-        # AsyncCompile compiles it from; see PyCodeCache.load_by_key_path.
-        self.kernel_sources: dict[str, tuple[str, str]] = {}
+        # Each module-level Triton kernel's (name in source, source,
+        # compile_on_first_launch), which AsyncCompile builds it from; see
+        # PyCodeCache.load_by_key_path.
+        self.kernel_sources: dict[str, tuple[str, str, bool]] = {}
         # Cache keys of the kernel modules whose benchmark harness
         # emit_triton_kernel_definition cut from the module-level kernel.
         self.kernel_harness_modules: list[str] = []
@@ -3932,6 +3934,9 @@ class PythonWrapperCodegen(CodeGen):
         self.writeline(line)
 
     def generate_scatter_fallback(self, node: ir.ScatterFallback):
+        node.codegen_comment(
+            self, self.scatter_fallback_kernel_name(node.get_kernel_name())
+        )
         self.writeline(ScatterFallbackLine(self, node))
 
     def scatter_fallback_kernel_name(self, kernel_name: str) -> str:
@@ -3998,6 +4003,7 @@ class PythonWrapperCodegen(CodeGen):
             else:
                 indices.append(None)
 
+        node.codegen_comment(self)
         self.writeline(IndexPutFallbackLine(self, node, indices))
 
     def _generate_index_put_fallback(self, kernel, x, indices, values, accumulate):
@@ -4097,6 +4103,7 @@ class PythonWrapperCodegen(CodeGen):
             stack.enter_context(self.wrapper_call.indent())
             if config.profiler_mark_wrapper_call:
                 self.generate_profiler_mark_wrapper_call(stack)
+            self.generate_wrapper_call_locals()
             if config.profile_bandwidth:
                 self.generate_start_graph()
 
@@ -5086,6 +5093,7 @@ class PythonWrapperCodegen(CodeGen):
         metadata: str | None = None,
         pin_config: bool = False,
         optional: bool = False,
+        compile_on_first_launch: bool = False,
     ) -> None:
         """Bind ``kernel_name`` to a launchable Triton kernel at module scope.
 
@@ -5095,12 +5103,18 @@ class PythonWrapperCodegen(CodeGen):
         own launches the kernel with the config compile-time autotuning chose
         (KERNEL_CONFIGS). An ``optional`` kernel keeps the string form, so AsyncCompile
         returns its compile failure for MultiKernelCall to drop instead of raising it.
+        A ``compile_on_first_launch`` kernel is not compiled when the module loads, but
+        by its first launch (Kernel.compile_on_first_launch).
         """
         if optional or not self.defines_triton_kernels_as_code():
             self.define_kernel(
                 kernel_name,
                 self.async_compile_triton_body(
-                    subs_name, src_code, device_type, optional=optional
+                    subs_name,
+                    src_code,
+                    device_type,
+                    optional=optional,
+                    compile_on_first_launch=compile_on_first_launch,
                 ),
                 metadata,
             )
@@ -5113,10 +5127,21 @@ class PythonWrapperCodegen(CodeGen):
         # from this source rather than compiling itself in process, so the worker pool
         # can start on it now, as it does for a string kernel. It gets the source the
         # string form would have compiled, so both forms share every compile cache.
-        self.kernel_sources[kernel_name] = (subs_name, src_code)
+        # The int64 version of a dual kernel (compile_on_first_launch) is not sent to
+        # the compile pool: when the module loads, AsyncCompile builds it uncompiled
+        # from its kernel_sources entry, as in the string form, and its first launch
+        # compiles it.
+        self.kernel_sources[kernel_name] = (
+            subs_name,
+            src_code,
+            compile_on_first_launch,
+        )
         kernel_key = get_hash(src_code.strip())
         kernel_file = f"{kernel_key}.py"
-        if async_compile.AsyncCompile.use_process_pool():
+        if (
+            not compile_on_first_launch
+            and async_compile.AsyncCompile.use_process_pool()
+        ):
             async_compile.AsyncCompile().triton(subs_name, src_code)
         autotune_body = (
             self.async_compile_triton_body(
@@ -5187,11 +5212,24 @@ class PythonWrapperCodegen(CodeGen):
         src_code: str,
         device_type: str,
         optional: bool = False,
+        compile_on_first_launch: bool = False,
     ) -> str:
+        """The string-form definition of a Triton kernel, as text for the output
+        module:
+
+            async_compile.triton('<subs_name>', '''
+            <src_code>
+            ''', device_str='<device_type>')
+
+        with `, optional=True` or `, compile_on_first_launch=True` added to the call
+        when one is set (AsyncCompile.triton rejects both). Running that line in the
+        module returns the kernel's CachingAutotuner (AsyncCompile.triton)."""
         compile_wrapper = IndentedBuffer()
         compile_wrapper.writeline(f"async_compile.triton({subs_name!r}, '''")
         compile_wrapper.splice(src_code, strip=True)
         optional_arg = ", optional=True" if optional else ""
+        if compile_on_first_launch:
+            optional_arg += ", compile_on_first_launch=True"
         compile_wrapper.writeline(f"''', device_str='{device_type}'{optional_arg})")
         return compile_wrapper.getvalue()
 
@@ -5692,6 +5730,9 @@ class PythonWrapperCodegen(CodeGen):
             f"with record_function('graph_{V.graph.graph_id}_inductor_wrapper_call'):"
         )
         stack.enter_context(self.wrapper_call.indent())
+
+    def generate_wrapper_call_locals(self) -> None:
+        """Declare locals after the wrapper call's profiler record, so they are destroyed first."""
 
     def generate_start_graph(self):
         self.wrapper_call.writeline("start_graph()")
@@ -6598,12 +6639,13 @@ class PythonWrapperCodegen(CodeGen):
             self.make_comment(
                 f"{self.comment} [Provenance debug handles] {kernel_name}:{debug_handle}"
             )
-            if config.trace.provenance_profiler_markers and not V.graph.cpp_wrapper:
-                self.writeline(
-                    ProfilerMarkerLine(
-                        f"inductor_provenance:{kernel_name}:{debug_handle}"
-                    )
+            if config.trace.provenance_profiler_markers:
+                self.write_provenance_profiler_marker(
+                    f"inductor_provenance:{kernel_name}:{debug_handle}"
                 )
+
+    def write_provenance_profiler_marker(self, marker: str) -> None:
+        self.writeline(ProfilerMarkerLine(marker))
 
     def make_buffer_reuse(self, old: BufferLike, new: BufferLike, delete_old: bool):
         if old.get_dtype() != new.get_dtype():

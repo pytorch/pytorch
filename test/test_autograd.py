@@ -52,6 +52,7 @@ from torch.autograd.profiler_util import (
 )
 from torch.testing import make_tensor
 from torch.testing._internal.common_device_type import (
+    Capability,
     deviceCountAtLeast,
     dtypes,
     dtypesIfCUDA,
@@ -60,6 +61,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
     preserves_device_selection,
+    requires_capabilities,
     skipMeta,
     skipXPUIf,
 )
@@ -13378,6 +13380,35 @@ class TestAutogradDeviceType(TestCase):
             _, tangent = torch.func.jvp(partial(op, dim=0), (x,), (t,))
             self.assertEqual(tangent, torch.zeros_like(x), atol=0, rtol=0)
 
+    @dtypes(torch.float16)
+    def test_logcumsumexp_jvp_fp16_overflow(self, device, dtype):
+        primal = torch.zeros(3, dtype=dtype, device=device)
+        tangent = torch.tensor(
+            [-61440.0, -45056.0, 32768.0], dtype=dtype, device=device
+        )
+        _, jvp = torch.func.jvp(
+            partial(torch.logcumsumexp, dim=0), (primal,), (tangent,)
+        )
+        expected = torch.tensor(
+            [-61440.0, -53248.0, -24576.0], dtype=dtype, device=device
+        )
+        self.assertEqual(jvp, expected)
+
+    @dtypes(torch.float16)
+    def test_logcumsumexp_jvp_fp16_underflow(self, device, dtype):
+        x = torch.tensor([0.0, 20.0], dtype=dtype, device=device)
+        t = torch.tensor([5.0, 7.0], dtype=dtype, device=device)
+        _, jvp = torch.func.jvp(partial(torch.logcumsumexp, dim=0), (x,), (t,))
+        self.assertEqual(jvp, t, atol=0, rtol=0)
+
+    @dtypes(torch.bfloat16)
+    def test_logcumsumexp_jvp_bfloat16_constant_tangent(self, device, dtype):
+        # 257 and 771 round differently in bfloat16 before division.
+        x = torch.zeros(257, dtype=dtype, device=device)
+        t = torch.full_like(x, 3.0)
+        _, jvp = torch.func.jvp(partial(torch.logcumsumexp, dim=0), (x,), (t,))
+        self.assertEqual(jvp, t, atol=0, rtol=0)
+
     @parametrize("shape,dim", [((0,), None), ((3, 0), 1), ((0, 3), 0)])
     def test_mean_empty_double_backward(self, device, shape, dim):
         x = torch.empty(shape, device=device, requires_grad=True)
@@ -13961,6 +13992,24 @@ class TestAutogradDeviceType(TestCase):
             self.assertTrue(y.requires_grad)
             z = x.to(torch.bfloat16)
             self.assertTrue(z.requires_grad)
+
+    def test_forward_ad_view_across_levels(self, device):
+        base = torch.zeros(3, device=device)
+        view = base[1:]
+        primal = torch.ones_like(base)
+        tangent = torch.tensor([2.0, 3.0, 4.0], device=device)
+
+        # The view predates the level and picks up its tangent from the base.
+        with fwAD.dual_level() as level:
+            base.copy_(fwAD.make_dual(primal, tangent))
+            self.assertEqual(fwAD.unpack_dual(view * 2).tangent, tangent[1:] * 2)
+
+        # Pass the level explicitly so unpack_dual doesn't short-circuit in Python.
+        self.assertIsNone(fwAD.unpack_dual(view, level=level).tangent)
+        with fwAD.dual_level():
+            self.assertIsNone(fwAD.unpack_dual(view).tangent)
+            base.copy_(fwAD.make_dual(primal, -tangent))
+            self.assertEqual(fwAD.unpack_dual(view * 2).tangent, -tangent[1:] * 2)
 
     def test_copy_forward_ad_broadcasting(self, device):
         # copy_ allows the src to have a different shape from self as long as src is
@@ -15065,12 +15114,9 @@ class TestAutogradDeviceType(TestCase):
 
             self.assertTrue(gradcheck(func, x, fast_mode=True))
 
+    @requires_capabilities(Capability.dtype.bf16)
     def test_checkpointing_non_reentrant_autocast(self, device):
         device_type = torch.device(device).type
-        if (device_type == "cuda" and not torch.cuda.is_bf16_supported()) or (
-            device_type == "xpu" and not torch.xpu.is_bf16_supported()
-        ):
-            raise unittest.SkipTest("Test requires bf16 support")
         for enabled in [True, False]:
 
             def foo(x, y, z):
@@ -18342,6 +18388,43 @@ class TestAutogradMultipleDispatch(TestCase):
 
         TestFn.apply(inp, None).sum().backward()
         self.assertFalse(threads_eq)
+
+    def test_saved_tensor_hooks_tls_in_reentrant_backward(self, device):
+        from torch._dynamo.utils import _disable_saved_tensors_hooks_during_tracing
+
+        events = []
+
+        def pack(t):
+            events.append("pack")
+            return t.detach()
+
+        def unpack(t):
+            events.append("unpack")
+            return t
+
+        def run_backward(grad):
+            with torch.enable_grad():
+                t = grad.detach().requires_grad_()
+                with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+                    t.sin().backward()
+                # Only hooks propagated from the caller should be active here.
+                t.sin().backward()
+
+        x = torch.ones((), device=device, requires_grad=True)
+        x.register_hook(run_backward)
+        # Both contexts have an empty hook stack, but neither is the default state.
+        with torch.autograd.graph.disable_saved_tensors_hooks("hooks disabled"):
+            with self.assertRaisesRegex(RuntimeError, "hooks disabled"):
+                x.sum().backward()
+        with _disable_saved_tensors_hooks_during_tracing():
+            x.sum().backward()
+        self.assertEqual(events, [])
+        with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+            x.sum().backward()
+        self.assertEqual(events, ["pack", "unpack"] * 2)
+        events.clear()
+        x.sum().backward()
+        self.assertEqual(events, ["pack", "unpack"])
 
     @onlyAccelerator
     def test_backward_tls_stash(self, device):
