@@ -11,6 +11,11 @@
 namespace c10::impl {
 
 namespace {
+// Process-wide generation counter so schema registrations and deregistrations
+// produce monotonically increasing generations across the process (and as
+// defense-in-depth against generation collisions on entry recreation).
+std::atomic<uint64_t> next_schema_generation{1};
+
 #ifndef STRIP_ERROR_MESSAGES
   std::string toString(std::optional<DispatchKey> k) {
     if (k.has_value()) {
@@ -153,12 +158,18 @@ void OperatorEntry::registerSchema(FunctionSchema&& schema, std::string&& debug,
   dispatchKeyExtractor_.registerSchema(schema);
   schema_ = AnnotatedSchema(std::move(schema), std::move(debug));
   tags_ = std::move(tags);
+  schema_generation_.store(
+      next_schema_generation.fetch_add(1, std::memory_order_relaxed),
+      std::memory_order_release);
 }
 
 void OperatorEntry::deregisterSchema() {
   TORCH_INTERNAL_ASSERT(schema_.has_value());
   schema_ = std::nullopt;
   dispatchKeyExtractor_.deregisterSchema();
+  schema_generation_.store(
+      next_schema_generation.fetch_add(1, std::memory_order_relaxed),
+      std::memory_order_release);
 }
 
 OperatorEntry::AnnotatedKernelContainerIterator OperatorEntry::registerKernel(
