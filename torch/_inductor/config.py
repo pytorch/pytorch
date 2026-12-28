@@ -1382,6 +1382,9 @@ def deterministic_mode_enabled() -> bool:
 
 
 # Batch-invariant mode: stable per-sample compiled kernel across batch sizes. Implies deterministic.
+# Dynamo reads it while tracing, to mark dim 0 of user inputs unbacked, and does
+# not guard on it: set it before compiling rather than through torch.compile's
+# options, and call torch._dynamo.reset() after changing it.
 batch_invariant = os.getenv("TORCHINDUCTOR_BATCH_INVARIANT") == "1"
 
 # Default optimization size hint used for unbacked batch dims marked by

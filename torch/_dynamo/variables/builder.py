@@ -5019,7 +5019,9 @@ def _is_batch_invariant_auto_target_source(
 ) -> bool:
     """True when `source` is a forward input (a local argument or an element of
     one) rather than an nn.Module attribute, parameter or buffer, a global, a
-    closure, or a view base."""
+    closure, or a view base. After a graph break, every local live across it is
+    an input of the resume frame, so a tensor held in one (e.g. `b = self.buf`)
+    counts as an input there."""
     if isinstance(source, AttrSource) and source.member == "_base":
         return False
     local_name = get_local_source_name(source, only_allow_input=True)
