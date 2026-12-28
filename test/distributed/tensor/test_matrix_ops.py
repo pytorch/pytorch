@@ -416,8 +416,7 @@ class EinsumStrategiesTest(TestCase):
 class DistMMTest(_MatrixOpsTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(4)
+    @skip_if_lt_x_gpu(4, allow_cpu=True)
     @with_comms
     def test_mm_with_strided_input(self, device):
         # Case 1: 1D mesh with StridedShard
@@ -562,8 +561,7 @@ class DistMMTest(_MatrixOpsTestBase):
 class DistMatrixOpsTest(_MatrixOpsTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @dtypes(torch.bfloat16)  # Match the disabled tests in #190087 and #190088.
-    @skipCPUIf(True, "This test exercises FP8 on an accelerator mesh")
+    @dtypes(torch.bfloat16)  # Preserve CUDA disabled-test matching (#190087, #190088).
     @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/180006")
     @with_comms
     @unittest.skipIf(
@@ -908,7 +906,6 @@ class DistMatmulTest(_MatrixOpsTestBase):
         for spec in shard_specs_comb:
             test_placement_comb([spec[0]], [spec[1]])
 
-    @onlyAccelerator
     @with_comms
     def test_mm_partial_inputs(self, device):
         # mm with Partial inputs should produce Partial output via per-input
@@ -1046,6 +1043,7 @@ class DistMatmulTest(_MatrixOpsTestBase):
         #       Gaps include missing op support for aten.masked_fill_.Scalar.
         is_causal = True
         enable_gqa = False
+        # These fused SDPA capability probes currently support CUDA and XPU.
         params = torch.backends.cuda.SDPAParams(
             query, key, value, None, dropout_p, is_causal, enable_gqa
         )
@@ -1094,7 +1092,6 @@ class DistMatmulTest(_MatrixOpsTestBase):
                     key.grad.zero_()
                     value.grad.zero_()
 
-    @onlyAccelerator
     @with_comms()
     def test_dtensor_mm(self, device):
         """
@@ -1122,7 +1119,6 @@ class DistMatmulTest(_MatrixOpsTestBase):
                 dtensor_result.full_tensor(), mm_result, atol=1.5e-5, rtol=1e-6
             )
 
-    @onlyAccelerator
     @with_comms
     def test_tensordot_shampoo(self, device):
         """
@@ -1229,23 +1225,23 @@ class GroupedMMTest(_MatrixOpsTestBase):
         dtype = torch.bfloat16
         inp = torch.rand(
             *kwargs["inp_shape"],
-            device=self.device_type,
+            device=device_mesh.device_type,
             dtype=dtype,
             requires_grad=True,
         )
         w1 = torch.rand(
             *kwargs["w1_shape"],
-            device=self.device_type,
+            device=device_mesh.device_type,
             dtype=dtype,
             requires_grad=True,
         )
         w2 = torch.rand(
             *kwargs["w2_shape"],
-            device=self.device_type,
+            device=device_mesh.device_type,
             dtype=dtype,
             requires_grad=True,
         )
-        offs = torch.tensor([16, 64], device=self.device_type, dtype=torch.int32)
+        offs = torch.tensor([16, 64], device=device_mesh.device_type, dtype=torch.int32)
 
         prev = torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm
         torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm = backend == "cublaslt"
@@ -1295,39 +1291,27 @@ class GroupedMMTest(_MatrixOpsTestBase):
         self.assertEqual(dist_w2.grad.full_tensor(), w2.grad)
 
 
-DistAddMMTestWithLocalTensor = create_local_tensor_test_class(
-    DistAddMMTest, base_class=LocalDTensorContinuousTestBase
-)
+def _instantiate_local_tensor_tests(cls, **kwargs):
+    local_cls = create_local_tensor_test_class(
+        cls, base_class=LocalDTensorContinuousTestBase
+    )
+    globals()[local_cls.__name__] = local_cls
+    instantiate_device_type_tests(local_cls, globals(), **kwargs)
+
+
+_instantiate_local_tensor_tests(DistAddMMTest, allow_xpu=True)
+_instantiate_local_tensor_tests(DistMMTest, allow_xpu=True)
+_instantiate_local_tensor_tests(DistMatrixOpsTest, except_for=["cpu"], allow_xpu=True)
+_instantiate_local_tensor_tests(DistMatmulTest, allow_xpu=True)
+_instantiate_local_tensor_tests(GroupedMMTest, only_for=["cuda"])
+
 instantiate_device_type_tests(DistAddMMTest, globals(), allow_xpu=True)
-instantiate_device_type_tests(DistAddMMTestWithLocalTensor, globals(), allow_xpu=True)
-
-DistMMTestWithLocalTensor = create_local_tensor_test_class(
-    DistMMTest, base_class=LocalDTensorContinuousTestBase
-)
 instantiate_device_type_tests(DistMMTest, globals(), allow_xpu=True)
-instantiate_device_type_tests(DistMMTestWithLocalTensor, globals(), allow_xpu=True)
-
-DistMatrixOpsTestWithLocalTensor = create_local_tensor_test_class(
-    DistMatrixOpsTest, base_class=LocalDTensorContinuousTestBase
-)
-instantiate_device_type_tests(DistMatrixOpsTest, globals(), allow_xpu=True)
 instantiate_device_type_tests(
-    DistMatrixOpsTestWithLocalTensor, globals(), allow_xpu=True
-)
-
-DistMatmulTestWithLocalTensor = create_local_tensor_test_class(
-    DistMatmulTest, base_class=LocalDTensorContinuousTestBase
+    DistMatrixOpsTest, globals(), except_for=["cpu"], allow_xpu=True
 )
 instantiate_device_type_tests(DistMatmulTest, globals(), allow_xpu=True)
-instantiate_device_type_tests(DistMatmulTestWithLocalTensor, globals(), allow_xpu=True)
-
-GroupedMMTestWithLocalTensor = create_local_tensor_test_class(
-    GroupedMMTest, base_class=LocalDTensorContinuousTestBase
-)
 instantiate_device_type_tests(GroupedMMTest, globals(), only_for=["cuda"])
-instantiate_device_type_tests(
-    GroupedMMTestWithLocalTensor, globals(), only_for=["cuda"]
-)
 
 
 if __name__ == "__main__":
