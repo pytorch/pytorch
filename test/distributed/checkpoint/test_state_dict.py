@@ -1249,5 +1249,44 @@ class TestFlattenOptimNestedState(TestCase):
         new_optim.step()
 
 
+
+class TestIgnoreFrozenParams(TestCase):
+    class _TiedModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(4, 3)
+            self.lm_head = nn.Linear(3, 4, bias=False)
+            self.lm_head.weight = self.embed.weight
+            self.proj = nn.Linear(3, 3)
+
+    def test_ignore_frozen_tied_params(self) -> None:
+        model = self._TiedModel()
+        model.embed.weight.requires_grad_(False)
+        state_dict = get_model_state_dict(
+            model, options=StateDictOptions(ignore_frozen_params=True)
+        )
+        self.assertEqual(set(state_dict.keys()), {"proj.weight", "proj.bias"})
+
+    def test_ignore_frozen_params_with_submodules(self) -> None:
+        model = self._TiedModel()
+        model.proj.weight.requires_grad_(False)
+        state_dict = get_model_state_dict(
+            model,
+            submodules={model.embed},
+            options=StateDictOptions(ignore_frozen_params=True),
+        )
+        self.assertEqual(set(state_dict.keys()), {"embed.weight"})
+
+        model.embed.weight.requires_grad_(False)
+        model.proj.weight.requires_grad_(True)
+        state_dict = get_model_state_dict(
+            model,
+            submodules={model.proj},
+            options=StateDictOptions(
+                ignore_frozen_params=True, keep_submodule_prefixes=False
+            ),
+        )
+        self.assertEqual(set(state_dict.keys()), {"weight", "bias"})
+
 if __name__ == "__main__":
     run_tests()

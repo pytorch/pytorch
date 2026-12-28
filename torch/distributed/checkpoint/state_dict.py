@@ -532,6 +532,17 @@ def _get_model_state_dict(
                 raise RuntimeError(f"An unexpected key, {key}, exists. FQN is {fqn}")
             state_dict[fqn] = state_dict.pop(key)
 
+    if info.ignore_frozen_params:
+        # remove_duplicate=False so that every name of a shared (tied) frozen
+        # parameter is dropped, not only the first one. This runs before the
+        # submodules filter so that the FQNs still match the state_dict keys.
+        for key, param in model.named_parameters(remove_duplicate=False):
+            if param.requires_grad:
+                continue
+            fqns = _get_fqns(model, key)
+            for fqn in fqns:
+                state_dict.pop(fqn)
+
     if info.submodule_prefixes:
         new_state_dict: dict[str, ValueType] = {}
         # TODO: make this faster.
@@ -545,14 +556,6 @@ def _get_model_state_dict(
                     new_fqn = fqn[len(prefix) :]
                     new_state_dict[new_fqn] = state_dict[fqn]
         state_dict = new_state_dict
-
-    if info.ignore_frozen_params:
-        for key, param in model.named_parameters():
-            if param.requires_grad:
-                continue
-            fqns = _get_fqns(model, key)
-            for fqn in fqns:
-                state_dict.pop(fqn)
 
     return _maybe_full_or_cpu_state_dict(state_dict, info)
 
