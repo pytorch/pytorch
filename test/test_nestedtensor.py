@@ -7186,7 +7186,7 @@ torch.cuda.synchronize()
 
     @skipIfTorchDynamo("SDPA test compiles internally")
     @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
-    @xfailIfWindows
+    @decorateIf(xfailIfWindows, lambda params: params["device"].startswith("cuda"))
     @onlyAccelerator
     @dtypesIfXPU(torch.float16, torch.bfloat16, torch.float32)
     @dtypes(
@@ -7371,7 +7371,11 @@ torch.cuda.synchronize()
                 out, out_component, atol=output_ref_atol, rtol=output_ref_rtol
             )
 
-    @decorateIf(xfailIfWindows, lambda params: params["dtype"] == torch.float32)
+    @decorateIf(
+        xfailIfWindows,
+        lambda params: params["device"].startswith("cuda")
+        and params["dtype"] == torch.float32,
+    )
     @skipIfTorchDynamo("SDPA test compiles internally")
     @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "GPU capability is < SM70")
     @onlyAccelerator
