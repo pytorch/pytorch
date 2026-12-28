@@ -2653,11 +2653,12 @@ def can_use_tma(
             elif isinstance(m, ReinterpretView):
                 offset += m.layout.offset
                 m = m.data
-            elif isinstance(m.maybe_get_layout(), NonOwningLayout):
-                # A buffer written into a cat aliases the cat at its view's offset.
-                m = m.get_layout().view
             else:
-                return offset + m.get_layout().offset
+                layout = m.get_layout()
+                if not isinstance(layout, NonOwningLayout):
+                    return offset + layout.offset
+                # A buffer written into a cat aliases the cat at its view's offset.
+                m = layout.view
 
     def _is_tma_compatible_matrix(m: IRNode) -> bool:
         sizes = m.get_size()
