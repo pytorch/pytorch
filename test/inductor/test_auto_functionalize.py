@@ -913,9 +913,9 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
                         graph_inductor,
                         """\
 def forward(self, arg0_1: "f32[s77][1]cpu", arg1_1: "Sym(s77)"):
-        as_strided_default: "f32[][]cpu" = torch.ops.aten.as_strided.default(arg0_1, [], [], 0)
-        as_strided_default_1: "f32[][]cpu" = torch.ops.aten.as_strided.default(arg0_1, [], [], 1)
-        foo_default = torch.ops.mylib.foo.default(as_strided_default, as_strided_default_1);  as_strided_default = as_strided_default_1 = foo_default = None
+        inductor_as_strided_rel_default: "f32[][]cpu" = torch.ops.prims.inductor_as_strided_rel.default(arg0_1, [], [], 0)
+        inductor_as_strided_rel_default_1: "f32[][]cpu" = torch.ops.prims.inductor_as_strided_rel.default(arg0_1, [], [], 1)
+        foo_default = torch.ops.mylib.foo.default(inductor_as_strided_rel_default, inductor_as_strided_rel_default_1);  inductor_as_strided_rel_default = inductor_as_strided_rel_default_1 = foo_default = None
         copy_: "f32[s77][1]cpu" = torch.ops.aten.copy_.default(arg0_1, arg0_1);  arg0_1 = copy_ = None
         return ()""",
                         ignore_comments=True,
@@ -926,9 +926,9 @@ def forward(self, arg0_1: "f32[s77][1]cpu", arg1_1: "Sym(s77)"):
                         graph_inductor,
                         """\
 def forward(self, arg0_1: "f32[2][1]cpu"):
-        as_strided_default: "f32[][]cpu" = torch.ops.aten.as_strided.default(arg0_1, [], [], 0)
-        as_strided_default_1: "f32[][]cpu" = torch.ops.aten.as_strided.default(arg0_1, [], [], 1)
-        foo_default = torch.ops.mylib.foo.default(as_strided_default, as_strided_default_1);  as_strided_default = as_strided_default_1 = foo_default = None
+        inductor_as_strided_rel_default: "f32[][]cpu" = torch.ops.prims.inductor_as_strided_rel.default(arg0_1, [], [], 0)
+        inductor_as_strided_rel_default_1: "f32[][]cpu" = torch.ops.prims.inductor_as_strided_rel.default(arg0_1, [], [], 1)
+        foo_default = torch.ops.mylib.foo.default(inductor_as_strided_rel_default, inductor_as_strided_rel_default_1);  inductor_as_strided_rel_default = inductor_as_strided_rel_default_1 = foo_default = None
         copy_: "f32[2][1]cpu" = torch.ops.aten.copy_.default(arg0_1, arg0_1);  arg0_1 = copy_ = None
         return ()""",
                         ignore_comments=True,
@@ -993,9 +993,9 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
                     graph_inductor,
                     """\
 def forward(self, arg0_1: "f32[2][1]cpu"):
-        as_strided_default: "f32[][]cpu" = torch.ops.aten.as_strided.default(arg0_1, [], [], 0)
-        as_strided_default_1: "f32[][]cpu" = torch.ops.aten.as_strided.default(arg0_1, [], [], 1)
-        foo_default = torch.ops.mylib.foo.default(as_strided_default, as_strided_default_1);  as_strided_default = as_strided_default_1 = foo_default = None
+        inductor_as_strided_rel_default: "f32[][]cpu" = torch.ops.prims.inductor_as_strided_rel.default(arg0_1, [], [], 0)
+        inductor_as_strided_rel_default_1: "f32[][]cpu" = torch.ops.prims.inductor_as_strided_rel.default(arg0_1, [], [], 1)
+        foo_default = torch.ops.mylib.foo.default(inductor_as_strided_rel_default, inductor_as_strided_rel_default_1);  inductor_as_strided_rel_default = inductor_as_strided_rel_default_1 = foo_default = None
         copy_: "f32[2][1]cpu" = torch.ops.aten.copy_.default(arg0_1, arg0_1);  copy_ = None
         select_2: "f32[][]cpu" = torch.ops.aten.select.int(arg0_1, 0, 0)
         select_3: "f32[][]cpu" = torch.ops.aten.select.int(arg0_1, 0, 1);  arg0_1 = None
@@ -1129,9 +1129,9 @@ def forward(self, arg0_1: "f32[2][1]cpu", arg1_1: "f32[2][1]cpu", arg2_1: "f32[2
                     graph_inductor,
                     """\
 def forward(self, arg0_1: "f32[2][1]cpu", arg1_1: "f32[2][1]cpu", arg2_1: "f32[2][1]cpu"):
-        as_strided_default: "f32[][]cpu" = torch.ops.aten.as_strided.default(arg0_1, [], [], 0)
-        as_strided_default_1: "f32[][]cpu" = torch.ops.aten.as_strided.default(arg2_1, [], [], 0)
-        foo_default = torch.ops.mylib.foo.default(as_strided_default, [as_strided_default_1, arg1_1]);  as_strided_default = as_strided_default_1 = foo_default = None
+        inductor_as_strided_rel_default: "f32[][]cpu" = torch.ops.prims.inductor_as_strided_rel.default(arg0_1, [], [], 0)
+        inductor_as_strided_rel_default_1: "f32[][]cpu" = torch.ops.prims.inductor_as_strided_rel.default(arg2_1, [], [], 0)
+        foo_default = torch.ops.mylib.foo.default(inductor_as_strided_rel_default, [inductor_as_strided_rel_default_1, arg1_1]);  inductor_as_strided_rel_default = inductor_as_strided_rel_default_1 = foo_default = None
         copy_: "f32[2][1]cpu" = torch.ops.aten.copy_.default(arg0_1, arg0_1);  arg0_1 = copy_ = None
         copy__1: "f32[2][1]cpu" = torch.ops.aten.copy_.default(arg1_1, arg1_1);  arg1_1 = copy__1 = None
         copy__2: "f32[2][1]cpu" = torch.ops.aten.copy_.default(arg2_1, arg2_1);  arg2_1 = copy__2 = None
@@ -1717,6 +1717,16 @@ def forward(self, arg0_1: "f32[10, 10][10, 1]cpu"):
         t = torch.tensor([[1, 2], [3, 4]])
         self.assertEqual(try_use_slice(t, t[0]), None)
         self.assertEqual(try_use_slice(t, t[1]), None)
+
+        # base with a storage offset
+        t = torch.arange(20)[4:16].view(3, 4)
+        test_round_trip(t, t[1:])
+        test_round_trip(t, t[2:3])
+
+        # not within base
+        t = torch.arange(20)
+        self.assertEqual(try_use_slice(t[4:8], t[2:4]), None)
+        self.assertEqual(try_use_slice(t[4:8], t[6:10]), None)
 
         t = torch.tensor(
             [
@@ -2324,6 +2334,136 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
             expected = f(dout, weight, 8)
             got = torch.compile(f, fullgraph=True, dynamic=True)(dout, weight, 8)
             self.assertEqual(got, expected)
+
+    def test_mutate_same_size_dtype_view_of_diagonal_of_input(self):
+        # same-size view.dtype over a diagonal of a view.dtype of an input: the extern arg
+        # used to nest a ReinterpretView over a ReinterpretView and value-convert the input
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("bump(Tensor(a!) x) -> ()")
+
+            def bump_impl(x):
+                x.add_(1)
+
+            lib.impl("bump", bump_impl, "CompositeExplicitAutograd")
+
+            def f(b):
+                before = b * 1
+                torch.ops.mylib.bump(b.view(torch.int32).diagonal().view(torch.int32))
+                return before, b * 1
+
+            for dynamic in (False, True):
+                torch._dynamo.reset()
+                base = torch.randn(16)
+                b_eager = base.clone()[3:12].view(3, 3)
+                b_compiled = base.clone()[3:12].view(3, 3)
+                expected = f(b_eager)
+                got = torch.compile(f, fullgraph=True, dynamic=dynamic)(b_compiled)
+                self.assertEqual(got, expected)
+                self.assertEqual(b_compiled, b_eager)
+
+    @parametrize("dynamic", [False, True])
+    def test_mutate_slice_of_input_with_storage_offset(self, dynamic):
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("bump(Tensor x, Tensor(a!) state) -> Tensor")
+
+            def bump_impl(x, state):
+                state.add_(1)
+                return x.clone()
+
+            lib.impl("bump", bump_impl, "CompositeExplicitAutograd")
+            lib.impl("bump", lambda x, state: torch.empty_like(x), "Meta")
+
+            def f(x, buf):
+                torch.ops.mylib.bump(x, buf[x.shape[0] :])
+                return x + 1
+
+            x = torch.randn(6)
+            base = torch.zeros(35)
+            buf_eager, buf_compiled = base.clone(), base.clone()
+            f(x, buf_eager[3:])
+            torch.compile(f, fullgraph=True, dynamic=dynamic)(x, buf_compiled[3:])
+            self.assertEqual(buf_compiled, buf_eager)
+
+    def test_mutate_select_with_symbolic_offset(self):
+        # the view isn't a slice of its base, so it is regenerated with
+        # as_strided(base, ..., sym_storage_offset(view))
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("bump(Tensor(a!) x) -> ()")
+
+            def bump_impl(x):
+                x.add_(1)
+
+            lib.impl("bump", bump_impl, "CompositeExplicitAutograd")
+
+            def f(b):
+                y = b * 2
+                torch.ops.mylib.bump(y[y.shape[0] // 2])
+                return y + 0
+
+            b = torch.randn(8, 4)
+            self.assertEqual(torch.compile(f, fullgraph=True, dynamic=True)(b), f(b))
+
+    @parametrize("dynamic", [False, True])
+    def test_mutate_dtype_view_of_intermediate_slice(self, dynamic):
+        # the uint8 view has no _base, so it is its own auto_functionalized base, with
+        # an eager storage offset Inductor's buffer for it doesn't have
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("bump(Tensor x, Tensor(a!) buf) -> Tensor")
+
+            def bump_impl(x, buf):
+                buf.add_(1)
+                return x.clone()
+
+            lib.impl("bump", bump_impl, "CompositeExplicitAutograd")
+            lib.impl("bump", lambda x, buf: torch.empty_like(x), "Meta")
+
+            def f(x, y):
+                buf = (y * 2)[3:]
+                out = torch.ops.mylib.bump(x, buf.view(torch.uint8))
+                return buf.view(torch.int32) + 0, out
+
+            def g(x, y):
+                y = y.view(6, 8) * 2
+                out = torch.ops.mylib.bump(x, y[::2].view(torch.uint8)[:, 4:12])
+                return y.view(torch.int32) + 0, out
+
+            def h(x, y):
+                y = y.view(6, 8) * 2
+                out = torch.ops.mylib.bump(x, y.diagonal().view(torch.int32))
+                return y.view(torch.int32) + 0, out
+
+            x = torch.randn(6)
+            for fn, y in (
+                (f, torch.randn(16)),
+                (g, torch.randn(48)),
+                (h, torch.randn(48)),
+            ):
+                torch._dynamo.reset()
+                compiled = torch.compile(fn, fullgraph=True, dynamic=dynamic)
+                self.assertEqual(compiled(x, y.clone()), fn(x, y.clone()))
+
+    def test_mutate_view_of_cloned_intermediate_dynamic(self):
+        # y's old value is read before the op, so its base is cloned; the clone traces
+        # sym nodes that the eager_input_vals graph doesn't have
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("bump(Tensor x, Tensor(a!) buf) -> Tensor")
+
+            def bump_impl(x, buf):
+                buf.add_(1)
+                return x.clone()
+
+            lib.impl("bump", bump_impl, "CompositeExplicitAutograd")
+            lib.impl("bump", lambda x, buf: torch.empty_like(x), "Meta")
+
+            def f(x, b):
+                y = b * 2
+                before = y * 1
+                out = torch.ops.mylib.bump(x, y[1:].unsqueeze(0))
+                return before, y * 1, out
+
+            x, b = torch.randn(4), torch.randn(5, 6)
+            compiled = torch.compile(f, fullgraph=True, dynamic=True)
+            self.assertEqual(compiled(x, b), f(x, b))
 
 
 instantiate_parametrized_tests(AutoFunctionalizeTests)
