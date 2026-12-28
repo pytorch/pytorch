@@ -281,9 +281,6 @@ def _nll_loss_forward(
     mesh_dim: int,
 ) -> tuple[Tensor, Tensor]:
     n_dims = x.dim()
-    channel_dim = 1
-    if n_dims < 2:
-        channel_dim = 0
 
     def _weight_view(weight: Tensor) -> Tensor:
         if n_dims > 1:
@@ -448,6 +445,9 @@ def _nll_loss_forward_handler(
 # Also note that the _log_softmax_backward_handler does not perform computation.
 # The implementation resembles _nll_loss_backward and _log_softmax_backward_data
 # from torch._decomp.decomposition.
+# Both _nll_loss_forward and _nll_loss_and_log_softmax_backward honor any
+# caller-supplied non-negative channel_dim in [0, x.dim()); the in-tree
+# handlers pass 0 for 1-D inputs and 1 for >= 2-D inputs.
 def _nll_loss_and_log_softmax_backward(
     grad_output: Tensor,
     x: Tensor,
@@ -485,7 +485,10 @@ def _nll_loss_and_log_softmax_backward(
     if x.dim() == 1:
         grad_input[masked_safe_target] = grad_update
     elif x.dim() == 2:
-        grad_input[arange_1d, masked_safe_target] = grad_update
+        if channel_dim == 0:
+            grad_input[masked_safe_target, arange_1d] = grad_update
+        else:
+            grad_input[arange_1d, masked_safe_target] = grad_update
     else:
         grad_input_t = grad_input.movedim(channel_dim, -1)
         intermidate_shape = grad_input_t.shape

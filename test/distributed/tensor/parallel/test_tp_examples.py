@@ -29,6 +29,10 @@ from torch.distributed.tensor.parallel import (
     RowwiseParallel,
 )
 from torch.distributed.tensor.parallel.input_reshard import input_reshard
+from torch.distributed.tensor.parallel.loss import (
+    _nll_loss_and_log_softmax_backward,
+    Reduction,
+)
 from torch.testing._internal.common_device_type import skipXPUIf
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
@@ -871,44 +875,59 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
 
     @with_comms
     def test_nll_loss_and_log_softmax_backward_respects_channel_dim(self):
-        from torch.distributed.tensor.parallel.loss import (
-            _nll_loss_and_log_softmax_backward,
-            Reduction,
-        )
-
         device_mesh = self.build_device_mesh()
         torch.manual_seed(0)
-        channel_dim = 2
         channel_size = self.world_size * 2
-        x = torch.randn(2, 3, channel_size, device=self.device_type)
-        log_probs = F.log_softmax(x, dim=channel_dim)
-        target = torch.randint(0, channel_size, (2, 3), device=self.device_type)
-        grad_output = torch.rand(2, 3, device=self.device_type)
-
-        ref_nll = torch.zeros_like(log_probs)
-        ref_nll.scatter_(channel_dim, target.unsqueeze(channel_dim), -1.0)
-        expected_full = (ref_nll + torch.exp(log_probs)) * grad_output.unsqueeze(
-            channel_dim
-        )
-
-        local_log_probs = log_probs.chunk(self.world_size, dim=channel_dim)[self.rank]
-        expected_local = expected_full.chunk(self.world_size, dim=channel_dim)[
-            self.rank
+        cases = [
+            (2, (channel_size, 3), (3,), 0),
+            (3, (2, 3, channel_size), (2, 3), 2),
         ]
-        actual = _nll_loss_and_log_softmax_backward(
-            grad_output,
-            local_log_probs,
-            target,
-            None,
-            Reduction.NONE.value,
-            -100,
-            torch.tensor(1.0, device=self.device_type),
-            log_probs.shape,
-            channel_dim,
-            device_mesh,
-            0,
-        )
-        self.assertEqual(actual, expected_local)
+        for _, input_shape, target_shape, channel_dim in cases:
+            x = torch.randn(*input_shape, device=self.device_type)
+            log_probs = F.log_softmax(x, dim=channel_dim)
+            target = torch.randint(
+                0, channel_size, target_shape, device=self.device_type
+            )
+            target.view(-1)[0] = -100
+            weight = torch.rand(channel_size, device=self.device_type)
+            grad_output = torch.rand(target_shape, device=self.device_type)
+
+            safe_target = torch.where(target != -100, target, 0)
+            ref_nll = torch.zeros_like(log_probs)
+            ref_nll.scatter_(channel_dim, safe_target.unsqueeze(channel_dim), -1.0)
+            w_target = weight[safe_target].unsqueeze(channel_dim)
+            valid = (target != -100).unsqueeze(channel_dim)
+            expected_full = torch.where(
+                valid,
+                (ref_nll + torch.exp(log_probs))
+                * grad_output.unsqueeze(channel_dim)
+                * w_target,
+                0.0,
+            )
+
+            local_log_probs = distribute_tensor(
+                log_probs, device_mesh, [Shard(channel_dim)]
+            ).to_local()
+            actual_local = _nll_loss_and_log_softmax_backward(
+                grad_output=grad_output,
+                x=local_log_probs,
+                target=target,
+                weight=weight,
+                reduction=Reduction.NONE.value,
+                ignore_index=-100,
+                total_weight=torch.tensor(1.0, device=self.device_type),
+                input_shape=log_probs.shape,
+                channel_dim=channel_dim,
+                mesh=device_mesh,
+                mesh_dim=0,
+            )
+            actual_full = DTensor.from_local(
+                actual_local,
+                device_mesh,
+                [Shard(channel_dim)],
+                run_check=False,
+            ).full_tensor()
+            self.assertEqual(actual_full, expected_full)
 
 
 instantiate_parametrized_tests(DistTensorParallelExampleTest)
