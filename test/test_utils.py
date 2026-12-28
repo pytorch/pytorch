@@ -47,6 +47,7 @@ from torch.utils._traceback import (
     CapturedTraceback,
     format_traceback_short,
     report_compile_source_on_error,
+    shorten_filename,
 )
 from torch.utils.checkpoint import (
     _infer_device_type,
@@ -1526,6 +1527,16 @@ def f(x):
         except RuntimeError as e:
             self.assertIn("HEYA", "".join(traceback.format_tb(e.__traceback__)))
 
+    def test_shorten_filename(self):
+        root = os.path.dirname(torch.__file__)
+        for _ in range(2):  # the second time is served from the cache
+            for name in ("nn/functional.py", "_dynamo/guards.py"):
+                self.assertEqual(shorten_filename(os.path.join(root, name)), name)
+            self.assertEqual(shorten_filename("/a/b/c.py", base="/a/b"), "c.py")
+            self.assertEqual(shorten_filename("/a/b/c.py", base="/a"), "b/c.py")
+            # Relative and absolute paths have no common path.
+            self.assertEqual(shorten_filename("<string>"), "<string>")
+
     def test_format_traceback_short(self):
         try:
             raise RuntimeError
@@ -1539,6 +1550,12 @@ def f(x):
         self.assertIn(
             "test_captured_traceback", "".join(CapturedTraceback.extract().format())
         )
+
+    def test_captured_traceback_innermost_frame(self):
+        tb = CapturedTraceback.extract()
+        self.assertEqual(tb.innermost_frame(), tb.summary()[-1])
+        tb.cleanup()
+        self.assertIsNone(tb.innermost_frame())
 
     def test_captured_traceback_format_all(self):
         rs = CapturedTraceback.format_all(
