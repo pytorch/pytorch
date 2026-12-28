@@ -1100,8 +1100,8 @@ class FxConverter:
 
         # Free the old buffer, if we allocated a new tensor.
         if (
-            old.get_name() not in V.graph.get_output_names()
-            and line.delete_old
+            line.delete_old
+            and old.get_name() not in V.graph.final_output_names
             and result_node is not old_node
         ):
             self._free(old)
