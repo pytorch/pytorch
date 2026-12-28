@@ -433,8 +433,10 @@ class TestIterators(torch._dynamo.test_case.TestCase):
         In CPython, _deque_iterator is not a subclass of list_iterator; the VTs
         mirror that.
         """
-        from torch._dynamo.variables.deques import DequeIteratorVariable
-        from torch._dynamo.variables.lists import ListIteratorVariable
+        from torch._dynamo.variables.lists import (
+            DequeIteratorVariable,
+            ListIteratorVariable,
+        )
 
         self.assertFalse(issubclass(DequeIteratorVariable, ListIteratorVariable))
 
@@ -456,7 +458,7 @@ class TestIterators(torch._dynamo.test_case.TestCase):
         """
         import collections
 
-        from torch._dynamo.variables.deques import (
+        from torch._dynamo.variables.lists import (
             DequeIteratorVariable,
             DequeReverseIteratorVariable,
         )
@@ -497,8 +499,10 @@ class TestIterators(torch._dynamo.test_case.TestCase):
         In CPython, tuple_iterator is not a subclass of list_iterator; the VTs
         should mirror that.
         """
-        from torch._dynamo.variables.lists import ListIteratorVariable
-        from torch._dynamo.variables.tuples import TupleIteratorVariable
+        from torch._dynamo.variables.lists import (
+            ListIteratorVariable,
+            TupleIteratorVariable,
+        )
 
         self.assertFalse(issubclass(TupleIteratorVariable, ListIteratorVariable))
         self.assertIs(TupleIteratorVariable._cpython_type, type(iter(())))
