@@ -22,6 +22,7 @@ try:
         test_list,
         test_misc,
         test_modules,
+        test_numpy,
         test_recompiles,
         test_repros,
         test_subgraphs,
@@ -42,6 +43,7 @@ except ImportError:
     import test_misc
 
     import test_modules
+    import test_numpy
     import test_recompiles
     import test_repros
     import test_subgraphs
@@ -88,6 +90,7 @@ tests = [
     test_list.TupleTests,
     test_misc.MiscTests,
     test_modules.NNModuleTests,
+    test_numpy.NumpyTests,
     test_recompiles.RecompileTests,
     test_repros.ReproTests,
     test_subgraphs.SubGraphTests,
