@@ -65,7 +65,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.numbers import int_oo
 from torch.utils._typing_utils import not_none
 
-from . import config, ir
+from . import config, inductor_prims, ir
 from .codegen.common import (
     _uses_gpu_cpp_wrapper,
     BackendFeature,
@@ -84,7 +84,7 @@ from .exc import (
     MissingOperatorWithDecomp,
     MissingOperatorWithoutDecomp,
 )
-from .fx_utils import count_flops_fx, get_mutated_storages
+from .fx_utils import count_flops_fx, get_mutated_storages, get_node_storage
 from .ir import (
     assign_origin_node,
     Constant,
@@ -613,6 +613,7 @@ class GraphLowering(torch.fx.Interpreter):
         self.nodes_prefer_channels_last = (
             self.find_nodes_prefer_channels_last() if self.layout_opt else OrderedSet()
         )
+        self.as_strided_rel_owners = self.find_as_strided_rel_owners()
         self._warned_fallback = OrderedSet(["aten.convolution_backward"])
         self.user_visible_output_strides = get_user_visible_output_strides(gm.graph)
         mark_nodes_dislike_padding(gm.graph, self.user_visible_output_strides)
@@ -1049,6 +1050,24 @@ class GraphLowering(torch.fx.Interpreter):
             name=self.qualify_name(subgraph_name),
             partition_plan=GraphPartitionPlan.no_partition(),
         )
+
+    def find_as_strided_rel_owners(self) -> OrderedSet[Node]:
+        """
+        inductor_prims.as_strided_rel(base, ...) addresses base's buffer with eager strides,
+        so the node that allocates base's storage (the first node with the same fake storage;
+        never a view, whose layout requirement would copy it) gets its eager strides.
+        """
+        first_with_storage: dict[int, Node] = {}
+        owners: OrderedSet[Node] = OrderedSet()
+        for n in self.module.graph.nodes:  # type: ignore[union-attr]
+            storage = get_node_storage(n)
+            if storage is not None:
+                first_with_storage.setdefault(storage, n)
+            if n.target is inductor_prims.as_strided_rel:
+                owner = first_with_storage.get(get_node_storage(n.args[0]))
+                if owner is not None and owner.op != "placeholder":
+                    owners.add(owner)
+        return owners
 
     def find_nodes_prefer_channels_last(self) -> OrderedSet[Node]:
         """
@@ -2221,8 +2240,9 @@ class GraphLowering(torch.fx.Interpreter):
             ]
             is_output = any(user.op == "output" for user in n.users)
             is_user_visible = n in self.user_visible_output_strides
-            is_input_for_as_strided = any(
-                user.target in as_strided_ops for user in n.users
+            is_input_for_as_strided = (
+                any(user.target in as_strided_ops for user in n.users)
+                or n in self.as_strided_rel_owners
             )
 
             if n.meta.get("inductor_realize_to_strides", False) and isinstance(

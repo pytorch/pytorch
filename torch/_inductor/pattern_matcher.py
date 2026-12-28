@@ -396,22 +396,25 @@ class Match:
                 # pyrefly: ignore [bad-argument-type]
                 replacement = trace_fn(graph_with_eager_vals, example_vals)
 
-                # propagate metadata from first graph to second
-                # NB: This assertion might not be true in general, but it is true for
-                # the auto_functionalized use cases we have
-                if len(graph_with_eager_vals.graph.nodes) != len(
-                    replacement.graph.nodes
-                ):
-                    raise AssertionError(
-                        "graph node count mismatch between eager and replacement"
-                    )
-                for old_node, new_node in zip(
-                    graph_with_eager_vals.graph.nodes, replacement.graph.nodes
-                ):
-                    if "eager_input_vals" in old_node.meta:
-                        new_node.meta["eager_input_vals"] = old_node.meta[
-                            "eager_input_vals"
-                        ]
+                # propagate metadata from first graph to second. The two traces can
+                # differ in nodes that don't carry it (e.g. sym nodes dedupe
+                # differently), so match the nodes that do by target and order.
+                old_nodes = graph_with_eager_vals.graph.nodes
+                for old_node in old_nodes:
+                    if "eager_input_vals" not in old_node.meta:
+                        continue
+                    key = (old_node.op, old_node.target)
+                    olds = [n for n in old_nodes if (n.op, n.target) == key]
+                    news = [
+                        n for n in replacement.graph.nodes if (n.op, n.target) == key
+                    ]
+                    if len(olds) != len(news):
+                        raise AssertionError(
+                            f"{old_node.target} count mismatch between eager and replacement"
+                        )
+                    news[olds.index(old_node)].meta["eager_input_vals"] = old_node.meta[
+                        "eager_input_vals"
+                    ]
 
             else:
                 example_vals = torch.fx.map_arg(
