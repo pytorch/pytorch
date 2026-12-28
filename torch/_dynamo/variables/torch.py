@@ -140,6 +140,7 @@ from .torch_function import (
     TensorWithTFOverrideVariable,
     TorchFunctionModeStackVariable,
 )
+from .torch_schema import detect_generator_reconstruction_tensor_mutations
 
 
 try:
@@ -2031,6 +2032,13 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 and fill_value.ndim == 0
                 and not fill_value.requires_grad
             ):
+                # Eager converts fill_value with item(), which fails for meta tensors.
+                if fill_value.device.type == "meta":
+                    raise_observed_exception(
+                        RuntimeError,
+                        tx,
+                        args=["Tensor.item() cannot be called on meta tensors"],
+                    )
                 dtype = kwargs.get("dtype")
                 out = kwargs.get("out")
                 if (
@@ -2438,7 +2446,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                         *graph_break_hints.SUPPORTABLE,
                     ],
                 )
-            if not isinstance(tensor_list, BaseListVariable):
+            if not isinstance(tensor_list, (BaseListVariable, TupleVariable)):
                 unimplemented(
                     gb_type="Attempted to use `nested_tensor` with non-list input",
                     context=f"tensor_list={tensor_list}",
@@ -3759,9 +3767,9 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             result = wrap_fx_proxy(tx=tx, proxy=proxy)
 
             if inputs_mapping_keys is not None:
-                if not isinstance(result, BaseListVariable):
+                if not isinstance(result, (BaseListVariable, TupleVariable)):
                     raise AssertionError(
-                        f"Expected BaseListVariable from autograd.grad with dict inputs, "
+                        f"Expected a list or tuple variable from autograd.grad with dict inputs, "
                         f"got {type(result)}"
                     )
                 items = dict(zip(inputs_mapping_keys, result.items, strict=True))
@@ -4130,7 +4138,7 @@ For now, dynamo will explicitly graph break when it encounters user code with th
             if tx.fake_mode and tx.fake_mode.shape_env:
                 ctx = tx.fake_mode.shape_env.ignore_fresh_unbacked_symbols
 
-        with ctx():
+        with ctx(), detect_generator_reconstruction_tensor_mutations(tx, args, kwargs):
             tensor_variable = wrap_fx_proxy(
                 tx=tx,
                 proxy=tx.output.create_proxy(
