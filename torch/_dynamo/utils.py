@@ -3773,17 +3773,18 @@ def deepcopy_to_fake_tensor(
 
 
 @torch.no_grad()
-def chunk_rmse(
+def rmse(
     ref: torch.Tensor, res: torch.Tensor, *, chunk_size: int = 1 << 24
 ) -> torch.Tensor:
     """
-    Calculate root mean squared error in chunks to avoid allocating full-size
-    temporaries for large fp64-promoting tensors. The default chunk_size
-    (2**24 elements) keeps each fp64 temporary around 128 MiB.
+    Calculate root mean squared error without tracking gradients.
 
-    Falls back to the unchunked expression for mismatched shapes, non-contiguous
-    inputs, a promoted dtype other than float64, or tensors with at most
-    ``chunk_size`` elements.
+    Returns a detached tensor. For large fp64-promoting inputs, computes the
+    result in chunks of ``chunk_size`` elements (2**24 elements by default,
+    keeping each fp64 temporary around 128 MiB) to avoid allocating full-size
+    temporaries. Falls back to the unchunked expression for mismatched shapes,
+    non-contiguous inputs, a promoted dtype other than float64, or tensors with
+    at most ``chunk_size`` elements.
     """
     if chunk_size <= 0:
         raise ValueError(f"chunk_size must be positive, got {chunk_size}")
@@ -3805,14 +3806,6 @@ def chunk_rmse(
         diff = ref_flat[start:end] - res_flat[start:end]
         sum_sq += torch.dot(diff, diff)
     return torch.sqrt(sum_sq / numel)
-
-
-@torch.no_grad()
-def rmse(ref: torch.Tensor, res: torch.Tensor) -> torch.Tensor:
-    """
-    Calculate root mean squared error without tracking gradients.
-    """
-    return chunk_rmse(ref, res)
 
 
 def bitwise_same(ref: Any, res: Any, equal_nan: bool = False) -> bool:
