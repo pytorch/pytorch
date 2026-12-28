@@ -1,5 +1,4 @@
 #include <ATen/Context.h>
-#include <ATen/detail/MPSHooksInterface.h>
 #include <torch/mps.h>
 
 namespace torch::mps {

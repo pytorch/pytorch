@@ -23,7 +23,6 @@
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
-#include <ATen/NativeFunctions.h>
 #else
 #include <ATen/ops/result_type.h>
 #include <ATen/ops/result_type_native.h>
