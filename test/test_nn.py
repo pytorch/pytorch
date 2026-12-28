@@ -53,7 +53,7 @@ from torch.testing._internal.common_nn import NNTestCase, NewModuleTest, Criteri
 from torch.testing._internal.common_device_type import dtypesIfMPS, instantiate_device_type_tests, dtypes, \
     dtypesIfCUDA, precisionOverride, onlyAccelerator, \
     skipCUDAIf, skipCUDAIfMiopen, skipCUDAIfNoCudnn, skipCUDAIfNotRocm, largeMPSBufferTest, skipMPS, \
-    skipXPU, skipXPUIf, deviceCountAtLeast, largeTensorTest, expectedFailureMeta, \
+    skipXPU, skipXPUIf, deviceCountAtLeast, largeTensorTest, expectedFailure, expectedFailureMeta, \
     expectedFailureMPS, expectedFailureXPU, skipMeta, skipCUDAIfNoSparseGeneric, toleranceOverride, tol
 from torch.testing import make_tensor
 from torch.testing._internal.common_modules import module_inputs_torch_nn_LinearCrossEntropyLoss
@@ -7558,9 +7558,12 @@ class TestNNDeviceType(NNTestCase):
 
     @skipMPS
     @onlyAccelerator
-    @skipXPUIf(True, "XPU LayerNorm Welford combine precision issue: https://github.com/intel/torch-xpu-ops/issues/6738")
     @dtypes(torch.float32, torch.bfloat16, torch.float16)
-    @parametrize_test("width", [11, 12, 16, 24, 244, 384, 1536])
+    @parametrize_test("width", [
+        11, 12, 16, 24,
+        subtest(244, decorators=[expectedFailure("xpu", torch.float32)]),
+        384, 1536,
+    ])
     def test_LayerNorm_constant_input_is_exactly_zero(self, device, dtype, width):
         # Regression test for the Welford combine in the GPU kernel: when both
         # partial means agree, the combined mean must not move, so a constant
