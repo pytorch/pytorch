@@ -3675,8 +3675,8 @@ NGB_SUPPRESS_MODULES: set[str] = set()
 # Modules in MOD_INLINELIST where nested graph breaks should be suppressed only
 # on specific device types. Keys are torch device types (e.g. "xpu").
 #
-# TODO(#6755): This is the first device-scoped tracing rule in Dynamo. It is a
-# workaround for an XPU Inductor numerics drift (intel/torch-xpu-ops#6755):
+# TODO(intel/torch-xpu-ops#6755): This is the first device-scoped tracing rule in Dynamo. It is a
+# workaround for an XPU Inductor numerics drift:
 # under NGB, resuming the QAT fused ConvBn frame compiles its scaled-weight
 # conv + batch-norm body into separate Inductor graphs whose low-precision
 # numerics differ from eager on XPU. Remove this once the XPU lowering matches
@@ -3701,21 +3701,21 @@ NGB_SUPPRESS_FUNCTION_NAMES: dict[str, set[str]] = {
 if torch.distributed.is_available():
     NGB_SUPPRESS_MODULES.add("torch.distributed")
 
-def _covered_by_inlinelist(modules: set[str]) -> bool:
-    """Whether each module is covered by a MOD_INLINELIST prefix entry."""
-    return all(any(m.startswith(p) for p in MOD_INLINELIST) for m in modules)
+def _uncovered_by_inlinelist(modules: set[str]) -> set[str]:
+    """Modules not covered by any MOD_INLINELIST prefix entry."""
+    return {m for m in modules if not any(m.startswith(p) for p in MOD_INLINELIST)}
 
 
-if not _covered_by_inlinelist(NGB_SUPPRESS_MODULES):
+if _uncovered_by_inlinelist(NGB_SUPPRESS_MODULES):
     raise AssertionError(
         "NGB_SUPPRESS_MODULES entries must also be in MOD_INLINELIST: "
-        f"{NGB_SUPPRESS_MODULES - MOD_INLINELIST}"
+        f"{_uncovered_by_inlinelist(NGB_SUPPRESS_MODULES)}"
     )
 for _device_type, _device_modules in NGB_SUPPRESS_MODULES_BY_DEVICE.items():
-    if not _covered_by_inlinelist(_device_modules):
+    if _uncovered_by_inlinelist(_device_modules):
         raise AssertionError(
             f"NGB_SUPPRESS_MODULES_BY_DEVICE[{_device_type!r}] entries must also "
-            f"be in MOD_INLINELIST: {_device_modules - MOD_INLINELIST}"
+            f"be in MOD_INLINELIST: {_uncovered_by_inlinelist(_device_modules)}"
         )
 
 
@@ -4258,21 +4258,22 @@ def _to_ngb_module_paths(modules: set[str]) -> set[str]:
     }
 
 
+@functools.cache
 def get_ngb_suppress_module_paths_by_device(device_type: str) -> set[str]:
-    """Not cached: ``NGB_SUPPRESS_MODULES_BY_DEVICE`` is mutable (tests patch
-    it), so path sets must be derived from the live mapping. Path construction
-    is cheap and only reached after the filename gate matches.
+    """Cached path set for ``device_type``.
+
+    ``NGB_SUPPRESS_MODULES_BY_DEVICE`` is mutable (tests patch it); callers
+    that mutate it must call ``clear_lru_cache()``.
     """
     return _to_ngb_module_paths(NGB_SUPPRESS_MODULES_BY_DEVICE.get(device_type, set()))
 
 
+@functools.cache
 def is_ngb_suppress_module_candidate(filename: str) -> bool:
     """Cheap filename gate: whether any device-scoped suppression path matches.
 
     Callers check this before computing the device type of the module being
-    inlined, so non-suppressed files skip the device lookup entirely. Not
-    cached: ``NGB_SUPPRESS_MODULES_BY_DEVICE`` is mutable (tests patch it), so
-    this must follow the live mapping.
+    inlined, so non-suppressed files skip the device lookup entirely.
     """
     filename = normalize_path_separator(filename)
     for device_type in NGB_SUPPRESS_MODULES_BY_DEVICE:
@@ -4282,6 +4283,7 @@ def is_ngb_suppress_module_candidate(filename: str) -> bool:
     return False
 
 
+@functools.cache
 def is_ngb_suppressed_module_on_device(
     filename: str, device_type: str | None
 ) -> bool:
@@ -4499,4 +4501,7 @@ def clear_lru_cache() -> None:
     torch._dynamo.trace_rules._is_builtin_inline_when_called.cache_clear()
     torch._dynamo.trace_rules.get_ngb_suppress_module_paths.cache_clear()
     torch._dynamo.trace_rules.is_ngb_suppressed_module.cache_clear()
+    torch._dynamo.trace_rules.get_ngb_suppress_module_paths_by_device.cache_clear()
+    torch._dynamo.trace_rules.is_ngb_suppress_module_candidate.cache_clear()
+    torch._dynamo.trace_rules.is_ngb_suppressed_module_on_device.cache_clear()
     torch._dynamo.trace_rules.dynamo_dir.cache_clear()

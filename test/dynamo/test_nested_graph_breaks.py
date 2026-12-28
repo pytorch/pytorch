@@ -3027,11 +3027,13 @@ def _compile_qat_conv_counts(device, mapping=None, with_flag=False):
         else:
             cm = contextlib.nullcontext()
         with cm, torch._dynamo.config.patch(nested_graph_breaks=True):
+            torch._dynamo.trace_rules.clear_lru_cache()
             opt_fn = torch.compile(fn, backend=cnts)
             expected = fn(conv, x, flag)
             actual = opt_fn(conv, x, flag)
     finally:
         torch._dynamo.reset()
+        torch._dynamo.trace_rules.clear_lru_cache()
     return (cnts.frame_count, cnts.op_count), expected, actual
 
 
@@ -3136,8 +3138,8 @@ class NestedGraphBreakSmokeTests(torch._dynamo.test_case.TestCase):
 class NestedGraphBreakXpuTests(torch._dynamo.test_case.TestCase):
     """XPU-only coverage for the device-scoped QAT ConvBn NGB suppression.
 
-    TODO(#6755): remove together with NGB_SUPPRESS_MODULES_BY_DEVICE once XPU
-    Inductor numerics match eager.
+    TODO(intel/torch-xpu-ops#6755): remove together with
+    NGB_SUPPRESS_MODULES_BY_DEVICE once XPU Inductor numerics match eager.
     """
 
     hw_classification = HardwareClassification.XPU
