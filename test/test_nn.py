@@ -9380,14 +9380,19 @@ class TestNNDeviceType(NNTestCase):
     @skipMPS
     @onlyAccelerator
     @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
-    @expectedFailure("xpu", torch.half)  # https://github.com/intel/torch-xpu-ops/issues/6940
-    @expectedFailure("xpu", torch.bfloat16)  # https://github.com/intel/torch-xpu-ops/issues/6940
     @toleranceOverride({
         torch.float: tol(atol=1e-5, rtol=1e-5),
         torch.half: tol(atol=1e-2, rtol=1e-2),
         torch.bfloat16: tol(atol=5e-2, rtol=5e-2),
     })
-    @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
+    @parametrize_test("memory_format", [
+        # XPU NCHW (contiguous) fails on half/bf16: https://github.com/intel/torch-xpu-ops/issues/6940
+        subtest(torch.contiguous_format, decorators=[
+            expectedFailure("xpu", torch.half),
+            expectedFailure("xpu", torch.bfloat16),
+        ]),
+        torch.channels_last,
+    ])
     @parametrize_test("align_corners", [True, False])
     # (ih, iw), (oh, ow), (scales_h, scales_w), channels.
     # scales None => size-based scale. Ratio is 4 * o_numel / i_numel.
@@ -9447,8 +9452,8 @@ class TestNNDeviceType(NNTestCase):
 
     @skipMPS
     @onlyAccelerator
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6318
     @largeTensorTest("3GB")
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6318
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
     @parametrize_test("align_corners", [True, False])
     def test_upsamplingBilinear2d_backward_gather_large_axis_deterministic(self, device, memory_format, align_corners):
