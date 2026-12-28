@@ -4458,10 +4458,10 @@ def forward(self, arg0_1, arg1_1):
             """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: input 1 (a) has ._base=None and cannot be rebuilt from the shared synthetic base (alias or synthetic base requires grad).""",
         )
 
-    def test_merge_view_inputs_mixed_base_states_requires_grad_base_only(self):
-        # Shared ._base requires grad while both aliases are non-grad leaves
-        # under no_grad; create_synthetic_base_metadata would otherwise hit
-        # any_leaf != all_leaf. Reject via the requires_grad check instead.
+    def test_merge_view_inputs_mixed_base_states_requires_grad_non_leaf_view(self):
+        # Non-leaf view of a requires_grad base alongside a detached leaf;
+        # create_synthetic_base_metadata would otherwise hit any_leaf != all_leaf.
+        # Reject via the requires_grad check instead.
         def f(v, a):
             with torch.no_grad():
                 v.add_(1)
@@ -4469,9 +4469,8 @@ def forward(self, arg0_1, arg1_1):
 
         def make_inputs():
             x = torch.arange(4.0, requires_grad=True)
-            with torch.no_grad():
-                v = x.view(-1)
-                a = x.detach()
+            v = x.view(-1)  # is_leaf=False, requires_grad=True
+            a = x.detach()  # is_leaf=True, requires_grad=False
             return [v, a]
 
         self._check_merge_view_inputs_error(
