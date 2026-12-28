@@ -39,6 +39,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     LocalDTensorContinuousTestBase,
     patched_distribute_tensor as _distribute_tensor,
+    register_cpu_fallback,
     skip_if_lt_x_gpu,
     with_comms,
 )
@@ -944,7 +945,10 @@ instantiate_device_type_tests(DistConvolutionOpsTest, globals(), allow_xpu=True)
 instantiate_device_type_tests(
     DistConvolutionOpsTestWithLocalTensor, globals(), allow_xpu=True
 )
-instantiate_device_type_tests(DistConvolution2DMeshTest, globals(), allow_xpu=True)
+excluded = register_cpu_fallback(globals(), 4, DistConvolution2DMeshTest)
+instantiate_device_type_tests(
+    DistConvolution2DMeshTest, globals(), except_for=excluded, allow_xpu=True
+)
 instantiate_device_type_tests(
     DistConvolution2DMeshTestWithLocalTensor, globals(), allow_xpu=True
 )
