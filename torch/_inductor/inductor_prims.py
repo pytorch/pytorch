@@ -342,6 +342,65 @@ torch.library.register_autograd(
 )
 
 
+def _addcdiv_meta(self: Tensor, tensor1: Tensor, tensor2: Tensor, value: Tensor):
+    tensors = (self, tensor1, tensor2)
+    out = torch.addcdiv(*(t.to("meta") for t in tensors))
+    # CPU scalars don't decide the device, as in TensorIterator.
+    devices = (t.device for t in tensors if t.device.type != "cpu" or t.dim())
+    return _prims.TensorMeta(out, device=next(devices, self.device))
+
+
+def _addcdiv_impl(self: Tensor, tensor1: Tensor, tensor2: Tensor, value: Tensor):
+    if value.device.type == "cpu":
+        return torch.addcdiv(self, tensor1, tensor2, value=value.item())
+    # A device value is not read on the host; compute the same expression in opmath.
+    tensors = (self, tensor1, tensor2)
+    dtype = torch.addcdiv(*(t.to("meta") for t in tensors)).dtype
+    opmath = torch._prims_common.get_computation_dtype(dtype)
+    s, t1, t2, v = (t.to(opmath) for t in (*tensors, value))
+    return (s + v * (t1 / t2)).to(dtype)
+
+
+addcdiv = _prims._make_prim(
+    schema="addcdiv(Tensor self, Tensor tensor1, Tensor tensor2, Tensor value) -> Tensor",
+    return_type=_prims.RETURN_TYPE.NEW,
+    meta=_addcdiv_meta,
+    impl_aten=_addcdiv_impl,
+    doc="torch.addcdiv with a 0-d tensor value, which eager reads as a Scalar",
+)
+
+
+def _addcdiv_setup_context(ctx, inputs, output):
+    self, tensor1, tensor2, value = inputs
+    ctx.self_shape = self.shape
+    ctx.save_for_backward(tensor1, tensor2, value)
+
+
+def _addcdiv_backward(ctx, grad):
+    # derivatives.yaml's addcdiv formulas. Eager's value / tensor2 fills a
+    # tensor2-like tensor with value; value * tensor1 multiplies in opmath.
+    tensor1, tensor2, value = ctx.saved_tensors
+    grad_self = grad_tensor1 = grad_tensor2 = None
+    if ctx.needs_input_grad[0]:
+        grad_self = grad.sum_to_size(ctx.self_shape)
+    if ctx.needs_input_grad[1]:
+        grad_tensor1 = grad * (value.to(tensor2.dtype) / tensor2)
+        grad_tensor1 = grad_tensor1.sum_to_size(tensor1.shape)
+    if ctx.needs_input_grad[2]:
+        opmath = torch._prims_common.get_computation_dtype(tensor1.dtype)
+        scaled = (tensor1.to(opmath) * value.to(opmath)).to(tensor1.dtype)
+        grad_tensor2 = -grad * (scaled / (tensor2 * tensor2))
+        grad_tensor2 = grad_tensor2.sum_to_size(tensor2.shape)
+    return grad_self, grad_tensor1, grad_tensor2, None
+
+
+torch.library.register_autograd(
+    addcdiv,
+    _addcdiv_backward,
+    setup_context=_addcdiv_setup_context,
+)
+
+
 # Register DTensor sharding strategies for inductor prims ops.
 # This must happen here (not in _pointwise_ops.py) because the ops
 # don't exist until make_prim() is called above.
