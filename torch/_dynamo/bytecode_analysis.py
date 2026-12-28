@@ -167,11 +167,11 @@ def livevars_analysis(
     # Nested walks are yielded to the loop below instead of recursing, so long
     # functions with many exception-table entries stay within the recursion limit.
     def walk(state: ReadsWrites, start: int) -> Iterator[tuple[ReadsWrites, int]]:
-        if start in state.visited:
-            return
-        state.visited.add(start)
-
         for i in range(start, len(instructions)):
+            # A second visit can't add reads: must.writes only grows.
+            if i in state.visited:
+                return
+            state.visited.add(i)
             inst = instructions[i]
             if inst.opcode in HASLOCAL or inst.opcode in HASFREE:
                 if "LOAD" in inst.opname or "DELETE" in inst.opname:
@@ -222,10 +222,13 @@ class StackSize:
         self.fixed_point.value = False
 
     def offset_of(self, other: "StackSize", n: int) -> None:
-        prior = (self.low, self.high)
-        self.low = min(self.low, other.low + n)
-        self.high = max(self.high, other.high + n)
-        if (self.low, self.high) != prior:
+        low = other.low + n
+        if low < self.low:
+            self.low = low
+            self.fixed_point.value = False
+        high = other.high + n
+        if high > self.high:
+            self.high = high
             self.fixed_point.value = False
 
     def exn_tab_jump(self, depth: int) -> None:

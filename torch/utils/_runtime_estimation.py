@@ -83,7 +83,7 @@ def flops_to_ns(
 ) -> float:
     """Convert a FLOPs count to estimated nanoseconds on the GPU.
 
-    Uses 75% of theoretical peak and converts FLOPs to MACs (divide by 2).
+    Uses 75% of theoretical peak.
 
     If ``gpu_type`` names a device in the datasheet, its pinned datasheet
     TFLOPS are used instead of querying ``device``, making the estimate
@@ -101,8 +101,7 @@ def flops_to_ns(
     peak_gpu_flops = tflops * 1e12
     if peak_gpu_flops == 0:
         return 0.0
-    macs = flops / 2
-    return (macs / (0.75 * peak_gpu_flops)) * 1e9
+    return (flops / (0.75 * peak_gpu_flops)) * 1e9
 
 
 def get_compute_time(
