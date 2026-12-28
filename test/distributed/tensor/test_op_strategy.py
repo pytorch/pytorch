@@ -2,6 +2,7 @@
 
 import itertools
 import random
+import unittest
 from itertools import chain
 from unittest.mock import patch
 
@@ -682,6 +683,12 @@ class DistTensorReplicateStrategyRegistrationTest(DTensorContinuousTestBase):
     world_size = NUM_DEVICES
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type != "cpu" and torch.accelerator.device_count() < cls.world_size:
+            raise unittest.SkipTest(f"Requires {cls.world_size} accelerators")
+        return cls.world_size
+
     @with_comms
     @patch("torch.distributed.tensor._sharding_prop._select_min_cost_strategy")
     def test_replicate_strategy_placement(self, mock_select_strategy, device):
@@ -822,16 +829,8 @@ class TestStrategyOperation(DTensorTestBase):
             self._test_op_on_dtensor(test_op, x_dt, y_dt)
 
 
-instantiate_device_type_tests(
-    TestCostModelLatency,
-    globals(),
-    only_for=["cpu"],
-)
-instantiate_device_type_tests(
-    TestStrategyOperation,
-    globals(),
-    allow_xpu=True,
-)
+instantiate_device_type_tests(TestCostModelLatency, globals(), only_for=["cpu"])
+instantiate_device_type_tests(TestStrategyOperation, globals(), allow_xpu=True)
 
 
 DistTensorReplicateStrategyRegistrationTestWithLocalTensor = (
@@ -846,24 +845,16 @@ TestStrategyHashingWithLocalTensor = create_local_tensor_test_class(
 )
 
 instantiate_device_type_tests(
-    DistTensorReplicateStrategyRegistrationTest,
-    globals(),
-    allow_xpu=True,
+    DistTensorReplicateStrategyRegistrationTest, globals(), allow_xpu=True
 )
 instantiate_device_type_tests(
     DistTensorReplicateStrategyRegistrationTestWithLocalTensor,
     globals(),
     allow_xpu=True,
 )
+instantiate_device_type_tests(TestStrategyHashing, globals(), allow_xpu=True)
 instantiate_device_type_tests(
-    TestStrategyHashing,
-    globals(),
-    allow_xpu=True,
-)
-instantiate_device_type_tests(
-    TestStrategyHashingWithLocalTensor,
-    globals(),
-    allow_xpu=True,
+    TestStrategyHashingWithLocalTensor, globals(), allow_xpu=True
 )
 
 

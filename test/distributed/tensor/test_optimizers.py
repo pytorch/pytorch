@@ -1,5 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 
+import unittest
 from copy import deepcopy
 
 import torch
@@ -69,6 +70,12 @@ class TestDTensorOptimizerGeneric(TestCase):
 class TestDTensorOptimizer(DTensorContinuousTestBase):
     world_size = NUM_DEVICES
     hw_classification = HardwareClassification.ACCELERATOR
+
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type != "cpu" and torch.accelerator.device_count() < cls.world_size:
+            raise unittest.SkipTest(f"Requires {cls.world_size} accelerators")
+        return cls.world_size
 
     def _assert_optimizer(
         self,
