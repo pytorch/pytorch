@@ -28,6 +28,12 @@ FORBIDDEN_WORDS = {
 
 MAX_FILE_SIZE: int = 1024 * 1024 * 1024  # 1GB in bytes
 
+# Loading codespell and its dictionaries takes far longer than checking a file.
+BATCH_SIZE: int = 100
+
+# codespell exits with os.EX_DATAERR, which Windows does not define.
+EXIT_MISSPELLED: int = 65
+
 
 class LintSeverity(str, Enum):
     ERROR = "error"
@@ -73,7 +79,7 @@ def format_error_message(
     )
 
 
-def run_codespell(path: Path) -> str:
+def run_codespell(paths: list[Path]) -> str:
     try:
         return subprocess.check_output(
             [
@@ -82,7 +88,7 @@ def run_codespell(path: Path) -> str:
                 "codespell_lib",
                 "--ignore-words",
                 str(DICTIONARY),
-                str(path),
+                *map(str, paths),
             ],
             stderr=subprocess.STDOUT,
             text=True,
@@ -101,6 +107,14 @@ def run_codespell(path: Path) -> str:
 
 
 def check_file(filename: str) -> list[LintMessage]:
+    try:
+        run_codespell([Path(filename).absolute()])
+    except Exception as err:
+        return [format_error_message(filename, err)]
+    return []
+
+
+def check_file_size(filename: str) -> list[LintMessage]:
     path = Path(filename).absolute()
 
     # Check if file is too large
@@ -135,11 +149,42 @@ def check_file(filename: str) -> list[LintMessage]:
             )
         ]
 
-    try:
-        run_codespell(path)
-    except Exception as err:
-        return [format_error_message(filename, err)]
     return []
+
+
+def check_files(filenames: list[str]) -> list[LintMessage]:
+    lint_messages = []
+    paths = {}
+    for filename in filenames:
+        if size_messages := check_file_size(filename):
+            lint_messages.extend(size_messages)
+        else:
+            paths[filename] = Path(filename).absolute()
+    if not paths:
+        return lint_messages
+
+    try:
+        run_codespell(list(paths.values()))
+        return lint_messages
+    except Exception as err:
+        cause = err.__cause__
+        output = ""
+        if (
+            isinstance(cause, subprocess.CalledProcessError)
+            and cause.returncode == EXIT_MISSPELLED
+        ):
+            output = cause.output
+
+    # Recheck individually to get one message per file. Unless codespell reported
+    # misspellings, it may have stopped early, so recheck every file.
+    misspelled = [
+        filename
+        for filename, path in paths.items()
+        if any(line.startswith(f"{path}:") for line in output.splitlines())
+    ]
+    for filename in misspelled or paths:
+        lint_messages.extend(check_file(filename))
+    return lint_messages
 
 
 def check_dictionary(filename: str) -> list[LintMessage]:
@@ -215,7 +260,11 @@ def main() -> None:
     with concurrent.futures.ProcessPoolExecutor(
         max_workers=num_workers,
     ) as executor:
-        futures = {executor.submit(check_file, x): x for x in args.filenames}
+        batches = [
+            args.filenames[i : i + BATCH_SIZE]
+            for i in range(0, len(args.filenames), BATCH_SIZE)
+        ]
+        futures = {executor.submit(check_files, x): ", ".join(x) for x in batches}
         futures[executor.submit(check_dictionary, str(DICTIONARY))] = str(DICTIONARY)
         for future in concurrent.futures.as_completed(futures):
             try:
