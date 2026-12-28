@@ -847,6 +847,44 @@ class TestTritonHeuristics(TestCase):
         self.assertIs(meta["max_autotune_pointwise"], max_autotune_pointwise)
 
     @parametrize(
+        "length,minimum,expected_extra",
+        [
+            (2048, 256, []),
+            (4096, 256, [(4096, 8)]),
+            (16384, 256, [(4096, 8), (8192, 16), (16384, 8)]),
+            (16384, 8192, [(16384, 8)]),
+        ],
+    )
+    def test_xpu_split_scan_configs(self, length, minimum, expected_extra):
+        heuristic = XPUReductionHeuristic()
+        kwargs = {
+            "size_hints": {"x": 1, "r0_": length},
+            "inductor_meta": {
+                "reduction_hint": ReductionHint.INNER,
+                "min_split_scan_rblock": minimum,
+            },
+            "triton_meta": {
+                "device": DeviceProperties(
+                    type="xpu", index=0, multi_processor_count=32, cc=0, warp_size=32
+                )
+            },
+        }
+
+        def candidates(configs):
+            return [
+                (cfg.kwargs["XBLOCK"], cfg.kwargs["R0_BLOCK"], cfg.num_warps)
+                for cfg in configs
+            ]
+
+        baseline = candidates(
+            ReductionHeuristic.get_split_scan_configs(heuristic, **kwargs)
+        )
+        actual = candidates(heuristic.get_split_scan_configs(**kwargs))
+        self.assertCountEqual(
+            actual, baseline + [(1, block, warps) for block, warps in expected_extra]
+        )
+
+    @parametrize(
         "heuristic_cls,device_type,warp_size,expected_max_configs",
         [
             (
