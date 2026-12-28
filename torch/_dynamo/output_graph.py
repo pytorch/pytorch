@@ -25,7 +25,6 @@ import copy
 import functools
 import inspect
 import itertools
-import linecache
 import logging
 import operator
 import re
@@ -50,7 +49,6 @@ from typing import (
     TypedDict,
     Union,
 )
-from typing_extensions import ParamSpec, TypeVar
 
 import sympy
 
@@ -91,7 +89,6 @@ from torch.fx.experimental.symbolic_shapes import (
     is_symbolic,
     ShapeEnv,
     Specialization,
-    uninteresting_files,
 )
 from torch.fx.node import Target
 from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
@@ -99,8 +96,15 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from . import config, exc, logging as torchdynamo_logging, variables
+from ._node_metadata import NodeMetadataRecorder
 from ._pt2_compliant_ops import check_pt2_compliant_op
-from ._source_range_format import get_instruction_source_311
+from ._subgraph_aliasing import (
+    AliasingInfo,
+    find_aliased_input_mutation,
+    find_aliasing,
+    find_input_mutation,
+    MutationInfo,
+)
 from .backends.registry import CompiledFn, CompilerFn
 from .bytecode_analysis import livevars_analysis
 from .bytecode_transformation import (
@@ -117,7 +121,6 @@ from .bytecode_transformation import (
     make_compiled_fn_name,
     unique_id_unbound_in,
 )
-from .code_context import code_context
 from .codegen import PyCodegen
 from .current_scope_id import enter_new_scope
 from .device_interface import get_interface_for_device
@@ -183,7 +186,6 @@ from .utils import (
     increment_op_count,
     istype,
     lazy_format_graph_code,
-    LazyString,
     nn_module_proxy,
     same,
     set_example_value,
@@ -218,13 +220,11 @@ if TYPE_CHECKING:
     )
     from torch._dynamo.variables.functions import LocalGeneratorObjectVariable
     from torch._inductor import _CudagraphAnnotation
-    from torch.multiprocessing.reductions import StorageWeakRef
 
 log = logging.getLogger(__name__)
 graph_tabular_log = torch._logging.getArtifactLogger(__name__, "graph")
 graph_code_log = torch._logging.getArtifactLogger(__name__, "graph_code")
 graph_sizes_log = torch._logging.getArtifactLogger(__name__, "graph_sizes")
-trace_call_log = torch._logging.getArtifactLogger(__name__, "trace_call")
 
 RootGuardManager = guards.RootGuardManager
 
@@ -290,19 +290,6 @@ def _wrap_with_inductor_config(
     wrapped.__name__ = getattr(compiler_fn, "__name__", "<wrapped>")
     wrapped.__wrapped__ = compiler_fn  # type: ignore[attr-defined]
     return wrapped
-
-
-@dataclass(frozen=True)
-class AliasingInfo:
-    has_aliasing: bool
-    msg: str
-
-
-@dataclass(frozen=True)
-class MutationInfo:
-    has_mutation: bool
-    msg: str
-    mutated_input_indices: tuple[int, ...] = ()
 
 
 def collect_reachable_grad_fns(
@@ -3539,7 +3526,7 @@ class OutputGraph(OutputGraphCommon):
             sub_gms = self.dedup_pass()
             root.add_nn_modules(sub_gms)  # type: ignore[arg-type]
 
-            self.current_tracer._maybe_preserve_original_meta(tx, output_node)
+            self.current_tracer.node_metadata.copy_original_meta(tx, output_node)
             if not config.do_not_emit_runtime_asserts:
                 # There is a rare scenario where codegen_suffix adds a new entry
                 # to self.nn_modules while `root` knows only about the
@@ -4461,26 +4448,14 @@ class DynamoTracerOutput:
 
 _compile_id_counter = itertools.count()
 
-P = ParamSpec("P")
-R = TypeVar("R")
-
 
 class LazyProxy:
-    def __init__(
-        self,
-        tracer: "SubgraphTracer",
-        fn: Callable[P, R],
-        *args: P.args,
-        **kwargs: P.kwargs,
-    ) -> None:
+    def __init__(self, tracer: "SubgraphTracer", fn: Callable[[], fx.Proxy]) -> None:
         self.tracer = tracer
-        # pyrefly: ignore [invalid-type-var]
         self.fn = fn
-        self.args = args
-        self.kwargs = kwargs
 
-    def __call__(self) -> Any:
-        return self.fn(*self.args, **self.kwargs)
+    def __call__(self) -> fx.Proxy:
+        return self.fn()
 
 
 class SubgraphTracer(fx.Tracer):
@@ -4548,8 +4523,6 @@ class SubgraphTracer(fx.Tracer):
         # Maps _DynamicScalar object ids to allocated SymInt nodes, for symbol reuse
         self.dynamic_scalar_nodes: dict[int, torch.SymInt] = {}
 
-        self.prev_inst = None
-        self.stack_trace_cache: dict[tuple[tuple[object, ...], ...], str] = {}
         # True if we want to allow externally visible side-effects (doesn't throw error on their existence)
         # during this tracer's tracing. This is currently only used by experimental AC out-of-tree
         # via torch._dynamo.utils._disable_side_effect_safety_checks_for_current_subtracer.
@@ -4571,22 +4544,11 @@ class SubgraphTracer(fx.Tracer):
 
         self.debug_level: int = parent.debug_level + 1 if parent is not None else 0
 
-        self._cur_code = None
-        self._orig_gm_meta: list[Any] | None = None
-        self._orig_gm_lineno_map: dict[int, int | None] | None = None
-        self._orig_gm_firstlineno: int | None = None
-        # Each SubgraphTracer is associated with a source target, which indicates
-        # which operator this subgraph is attached to. We compute a source_fn_stack
-        # based on the source target. For the root tracer, it's set to [].
-        # This is useful for debugging and transforming the exported graph.
-        if self.parent is None:
-            self.source_fn_stack: list[Any] = []
-        elif source_target is None:
-            self.source_fn_stack = self.parent.source_fn_stack[:]
-        else:
-            self.source_fn_stack = self.parent.source_fn_stack + [
-                (self.graph._target_to_str(source_target), source_target)
-            ]
+        self.node_metadata = NodeMetadataRecorder(
+            self.graph,
+            parent.node_metadata if parent is not None else None,
+            source_target,
+        )
 
         # This is used to create a unique name for the placeholder
         self._used_names: OrderedSet[str] = OrderedSet()
@@ -4602,29 +4564,6 @@ class SubgraphTracer(fx.Tracer):
 
     def record_proxyable_vt(self, vt: VariableTracker) -> None:
         self.tracked_proxyable_vt.add(vt)
-
-    # preserve original meta if it is available
-    def _maybe_preserve_original_meta(
-        self, tx: "InstructionTranslatorBase", node: fx.Node
-    ) -> None:
-        if (
-            self._orig_gm_meta
-            and self._orig_gm_lineno_map
-            and self._orig_gm_firstlineno
-        ):
-            lineno = tx.current_instruction.starts_line
-            node_idx = None
-            if lineno is not None:
-                node_idx = self._orig_gm_lineno_map.get(
-                    lineno - self._orig_gm_firstlineno, None
-                )
-            if node_idx is not None:
-                meta = self._orig_gm_meta[node_idx]
-                for field in fx.proxy._COPY_META_FIELDS:
-                    if field in meta:
-                        node.meta[field] = meta[field]
-                if "stack_trace" in meta:
-                    node.meta["stack_trace"] = meta["stack_trace"]
 
     @bytecode_tracing_timed("create_proxy")
     def create_proxy(
@@ -4689,173 +4628,7 @@ class SubgraphTracer(fx.Tracer):
             proxy_factory_fn,  # type: ignore[arg-type]
         )
 
-        # append stack trace to fx node
-        tx = self.output_graph.current_tx
-
-        # log detailed location of line of code
-        if kind in ("call_function", "call_method", "call_module"):
-            cur_inst = tx.current_instruction
-            if (
-                cur_inst is not self.prev_inst
-                and cur_inst.positions is not None
-                and cur_inst.positions.lineno is not None
-            ):
-                tx_code = tx.f_code
-                get_header = tx.get_line_of_code_header
-
-                def get_trace_call_log_str() -> str:
-                    header = get_header(lineno=cur_inst.positions.lineno)
-                    line = get_instruction_source_311(tx_code, cur_inst).rstrip()
-                    return f"TRACE FX call {rv.node.name} from {header}\n{line}"
-
-                trace_call_log.debug("%s", LazyString(get_trace_call_log_str))
-                self.prev_inst = cur_inst
-
-        # update reference to original meta if we're tracing a new code object
-        is_retracing = False
-        if tx.f_code is not self._cur_code:
-            orig_graphmodule_maybe = code_context.get_context(tx.f_code).get(
-                "orig_graphmodule", lambda: None
-            )()
-            if isinstance(orig_graphmodule_maybe, torch.fx.GraphModule):
-                is_retracing = True
-                self._orig_gm_meta = [
-                    nd.meta for nd in orig_graphmodule_maybe.graph.nodes
-                ]
-                self._orig_gm_lineno_map = orig_graphmodule_maybe._lineno_map
-                self._orig_gm_firstlineno = (
-                    orig_graphmodule_maybe.forward.__code__.co_firstlineno
-                )
-            else:
-                self._orig_gm_meta = None
-                self._orig_gm_lineno_map = None
-                self._orig_gm_firstlineno = None
-        nn_module_stack = tx.nn_module_stack
-        if nn_module_stack:
-            rv.node.meta["nn_module_stack"] = nn_module_stack.copy()
-
-        if kind in {"call_function", "call_method"}:
-            stack = (rv.node.name, target)
-            if nn_module_stack:
-                # Current codebase assumes that the nn_module_stack has the
-                # builtin modules in the stack.
-                current_nn_module = list(rv.node.meta["nn_module_stack"].values())[-1][
-                    1
-                ]
-                if current_nn_module.__module__.startswith(
-                    ("torch.nn.modules", "torch.ao.")
-                ) and not current_nn_module.__module__.startswith(
-                    "torch.nn.modules.container"
-                ):
-                    stack = (rv.node.name, current_nn_module)
-
-            rv.node.meta["source_fn_stack"] = self.source_fn_stack + [stack]
-        elif kind == "call_module":
-            if self.parent is not None:
-                unimplemented(
-                    gb_type="Invoking an nn.Module inside a higher order operator",
-                    context=f"Higher order op name: {self.source_target}",
-                    explanation="This is not supported.",
-                    hints=[],
-                )
-            # For modules we store the class
-            rv.node.meta["source_fn_stack"] = self.source_fn_stack + [
-                (
-                    rv.node.name,
-                    next(
-                        ty
-                        for k, (_, ty) in rv.node.meta["nn_module_stack"].items()
-                        if k.split("@")[0] == target
-                    ),
-                )
-            ]
-
-        self._maybe_preserve_original_meta(tx, rv.node)
-
-        if not is_retracing:
-            if "nn_module_stack" not in rv.node.meta:
-                nn_module_stack = tx.nn_module_stack
-                if nn_module_stack:
-                    rv.node.meta["nn_module_stack"] = nn_module_stack.copy()
-
-            if "source_fn_stack" not in rv.node.meta:
-                if kind in {"call_function", "call_method"}:
-                    rv.node.meta["source_fn_stack"] = self.source_fn_stack + [
-                        (rv.node.name, target)
-                    ]
-                elif kind == "call_module":
-                    if self.parent is not None:
-                        unimplemented(
-                            gb_type="Invoking an nn.Module inside a HigherOrderOperator",
-                            context="",
-                            explanation="This is not supported.",
-                            hints=[],
-                        )
-                    # For modules we store the class
-                    rv.node.meta["source_fn_stack"] = self.source_fn_stack + [
-                        (
-                            rv.node.name,
-                            rv.node.meta["nn_module_stack"][target][1],
-                        )
-                    ]
-
-        if "stack_trace" not in rv.node.meta:
-            frame_summaries: list[traceback.FrameSummary] = []
-            while tx:
-                # Avoid frame summaries from inside the torch/nn/modules. This ensures that we keep the stack trace of
-                # the user code.
-                if not tx.is_co_filename_from_nn_modules():
-                    frame_summaries.append(tx.frame_summary())
-                tx = getattr(tx, "parent", None)
-
-            skipped_files = uninteresting_files()
-            filtered_frame_summaries = [
-                frame
-                for frame in frame_summaries
-                if frame.filename not in skipped_files
-            ]
-
-            # Reverse the frame_summaries, such that the innermost frame is at the last
-            filtered_frame_summaries.reverse()
-
-            frame_keys = []
-            for frame in filtered_frame_summaries:
-                end_lineno = getattr(frame, "end_lineno", None)
-                start_lineno = frame.lineno
-                if start_lineno is None:
-                    source_lines = ()
-                else:
-                    # Traceback formats multiline source spans starting in Python 3.13.
-                    last_source_line = (
-                        end_lineno
-                        if sys.version_info >= (3, 13) and end_lineno is not None
-                        else start_lineno
-                    )
-                    source_lines = tuple(
-                        linecache.getline(frame.filename, lineno)
-                        for lineno in range(start_lineno, last_source_line + 1)
-                    )
-                frame_keys.append(
-                    (
-                        frame.filename,
-                        frame.lineno,
-                        frame.name,
-                        end_lineno,
-                        getattr(frame, "colno", None),
-                        getattr(frame, "end_colno", None),
-                        source_lines,
-                    )
-                )
-            cache_key = tuple(frame_keys)
-            stack_trace = self.stack_trace_cache.get(cache_key)
-            if stack_trace is None:
-                # official from_list stub doesn't have new-style type
-                msgs = traceback.StackSummary.from_list(
-                    filtered_frame_summaries
-                ).format()
-                stack_trace = "".join(msgs)
-                self.stack_trace_cache[cache_key] = stack_trace
-            rv.node.stack_trace = stack_trace
+        self.node_metadata.record(self.output_graph.current_tx, rv.node, kind, target)
 
         if self.output_graph.track_nodes_for_deduplication:
             self.output_graph.region_tracker.track_node(
@@ -5162,84 +4935,45 @@ class SubgraphTracer(fx.Tracer):
                 and s.node.expr not in self.bound_symbols
             )
 
-        def _proxy_with_example_value(
-            example_value: Any, *args: Any, **kwargs: Any
-        ) -> fx.Proxy:
-            # We need to insert proxy for creating sym_size/sym_stride/sym_storage right after e_proxy
-            nonlocal e_proxy
-            e_proxy = e_proxy() if isinstance(e_proxy, LazyProxy) else e_proxy
-            if not isinstance(e_proxy, torch.fx.Proxy):
-                raise AssertionError(
-                    f"e_proxy must be an fx.Proxy, got {type(e_proxy)}"
-                )
-            with tracer.graph.inserting_after(e_proxy.node):
-                proxy = tracer.create_proxy(*args, **kwargs)
-                set_example_value(proxy.node, example_value)
-                return proxy
+        def bind(s: Any, method: str, op: Any, *op_args: int) -> None:
+            log.debug(
+                "track_produced_symints %s for %s.%s%s at debug_level %s",
+                s,
+                e_proxy,
+                method,
+                list(op_args) or "",
+                tracer.debug_level,
+            )
+
+            def create_symint_proxy() -> fx.Proxy:
+                # We need to insert proxy for creating sym_size/sym_stride/sym_storage right after e_proxy
+                if not isinstance(e_proxy, torch.fx.Proxy):
+                    raise AssertionError(
+                        f"e_proxy must be an fx.Proxy, got {type(e_proxy)}"
+                    )
+                with tracer.graph.inserting_after(e_proxy.node):
+                    proxy = tracer.create_proxy(
+                        "call_function", op, (e_proxy, *op_args), {}, type_expr=type(s)
+                    )
+                    set_example_value(proxy.node, s)
+                    return proxy
+
+            self.track_produced_symints(s, LazyProxy(tracer, create_symint_proxy))
 
         if isinstance(example_value, torch.Tensor):
+            aten = torch.ops.aten
             for i, s in enumerate(example_value.size()):
                 if need_bind(s):
-                    log.debug(
-                        "track_produced_symints %s for %s.size()[%s] at debug_level %s",
-                        s,
-                        e_proxy,
-                        i,
-                        tracer.debug_level,
-                    )
-                    lazy_proxy = LazyProxy(
-                        tracer,
-                        _proxy_with_example_value,
-                        s,
-                        "call_function",
-                        torch.ops.aten.sym_size.int,
-                        (e_proxy, i),
-                        {},
-                        type_expr=type(s),
-                    )
-                    self.track_produced_symints(s, lazy_proxy)
+                    bind(s, "size()", aten.sym_size.int, i)
 
             storage_offset = example_value.storage_offset()
             if need_bind(storage_offset):
-                log.debug(
-                    "track_produced_symints %s for %s.storage_offset() at debug_level %s",
-                    storage_offset,
-                    e_proxy,
-                    tracer.debug_level,
-                )
-                lazy_proxy = LazyProxy(
-                    tracer,
-                    _proxy_with_example_value,
-                    storage_offset,
-                    "call_function",
-                    torch.ops.aten.sym_storage_offset,
-                    (e_proxy,),
-                    {},
-                    type_expr=type(storage_offset),
-                )
-                self.track_produced_symints(storage_offset, lazy_proxy)
+                bind(storage_offset, "storage_offset()", aten.sym_storage_offset)
 
             if example_value.layout is torch.strided:
                 for i, s in enumerate(example_value.stride()):
                     if need_bind(s):
-                        log.debug(
-                            "track_produced_symints %s for %s.stride()[%s] at debug_level %s",
-                            s,
-                            e_proxy,
-                            i,
-                            tracer.debug_level,
-                        )
-                        lazy_proxy = LazyProxy(
-                            tracer,
-                            _proxy_with_example_value,
-                            s,
-                            "call_function",
-                            torch.ops.aten.sym_stride.int,
-                            (e_proxy, i),
-                            {},
-                            type_expr=type(s),
-                        )
-                        self.track_produced_symints(s, lazy_proxy)
+                        bind(s, "stride()", aten.sym_stride.int, i)
 
             elif example_value.layout is torch.sparse_coo:
                 self.track_produced_symints(example_value._indices(), e_proxy)
@@ -5420,112 +5154,17 @@ class SubgraphTracer(fx.Tracer):
         return sorted(to_be_bound, key=lambda s: s.name)
 
     def has_input_mutation(self) -> MutationInfo:
-        input_versions_at_beginning = self._input_versions_at_beginning
-        input_nodes = []
-        tensor_placeholder_indices = []
-
-        input_versions_at_end = []
-        for placeholder_idx, node in enumerate(self.graph.nodes):
-            if node.op == "placeholder":
-                example_value = node.meta["example_value"]
-                if isinstance(example_value, torch.Tensor):
-                    input_versions_at_end.append(example_value._version)
-                    input_nodes.append(node)
-                    tensor_placeholder_indices.append(placeholder_idx)
-            else:
-                break
-
-        mutated_inputs = [
-            i
-            for i, (v1, v2) in enumerate(
-                zip(input_versions_at_beginning, input_versions_at_end)
-            )
-            if v1 != v2
-        ]
-
-        if mutated_inputs:
-            mutated_nodes = [input_nodes[i] for i in mutated_inputs]
-            mutated_input_indices = tuple(
-                tensor_placeholder_indices[i] for i in mutated_inputs
-            )
-            msg = f"Input mutation detected at {mutated_nodes}"
-            return MutationInfo(True, msg, mutated_input_indices)
-
-        return MutationInfo(False, "", ())
+        return find_input_mutation(self.graph, self._input_versions_at_beginning)
 
     def has_aliased_input_mutation(self) -> MutationInfo:
-        from torch._dynamo.variables.higher_order_ops import get_tensor_storages
-        from torch._higher_order_ops.utils import _collect_fake_inputs
-
-        # Functionalization treats each subgraph input as an independent tensor,
-        # so aliased inputs are only safe if none of them is written.
-        placeholders = self.graph.find_nodes(op="placeholder")
-        storages: dict[int, set[StorageWeakRef]] = {}
-        storage_counts: collections.Counter[StorageWeakRef] = collections.Counter()
-        for idx, node in enumerate(placeholders):
-            example_value = _collect_fake_inputs([node])[0]
-            if isinstance(example_value, torch.Tensor):
-                storages[idx] = get_tensor_storages(example_value)
-                storage_counts.update(storages[idx])
-
-        mutated_indices = tuple(
-            i
-            for i in self.has_input_mutation().mutated_input_indices
-            if any(storage_counts[s] > 1 for s in storages[i])
+        return find_aliased_input_mutation(
+            self.graph, self._input_versions_at_beginning
         )
-        if mutated_indices:
-            mutated_nodes = [placeholders[i] for i in mutated_indices]
-            msg = f"Mutation of aliased input detected at {mutated_nodes}"
-            return MutationInfo(True, msg, mutated_indices)
-        return MutationInfo(False, "", ())
 
     def has_aliasing(self, *, allow_input_input_aliasing: bool = False) -> AliasingInfo:
-        from torch._dynamo.variables.higher_order_ops import get_tensor_storages
-        from torch._higher_order_ops.utils import _collect_fake_inputs
-
-        input_storages: dict[StorageWeakRef, torch.fx.Node] = dict()
-
-        for node in self.graph.nodes:
-            if node.op == "placeholder":
-                example_value = _collect_fake_inputs([node])[0]
-                if isinstance(example_value, torch.Tensor):
-                    for storage in get_tensor_storages(example_value):
-                        if storage in input_storages:
-                            # input-input aliasing
-                            if not allow_input_input_aliasing:
-                                msg = f"Input-to-input aliasing detected at nodes {input_storages[storage]} and {node}"
-                                return AliasingInfo(True, msg)
-                        else:
-                            input_storages[storage] = node
-            else:
-                break
-
-        output_storages: dict[StorageWeakRef, torch.fx.Node] = dict()
-        out_nodes = self.graph.find_nodes(op="output")[0]
-        for out_node in pytree.tree_leaves(out_nodes.args[0]):
-            if out_node:
-                example_value = _collect_fake_inputs([out_node])[0]
-                if isinstance(example_value, list):
-                    raise AssertionError("example_value must not be a list")
-                if isinstance(example_value, torch.Tensor):
-                    for storage in get_tensor_storages(example_value):
-                        if storage in output_storages:
-                            # output-output aliasing
-                            msg = f"Output-to-output aliasing detected at nodes {output_storages[storage]} and {out_node}"
-                            return AliasingInfo(True, msg)
-                        output_storages[storage] = out_node
-
-        intersected_storages = input_storages.keys() & output_storages.keys()
-        if len(intersected_storages) > 0:
-            # input-output aliasing
-            aliased = [
-                (input_storages[s], output_storages[s]) for s in intersected_storages
-            ]
-            aliased = ", ".join([f"{i} and {o}" for i, o in aliased])
-            msg = f"Input-to-output aliasing detected at nodes {aliased}"
-            return AliasingInfo(True, msg)
-
-        return AliasingInfo(False, "")
+        return find_aliasing(
+            self.graph, allow_input_input_aliasing=allow_input_input_aliasing
+        )
 
 
 # NOTE: [HigherOrderOperator tracing design]
