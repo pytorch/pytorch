@@ -2024,7 +2024,6 @@ class TestTheSuiteActuallyRunsInCI(unittest.TestCase):
     REQUIRED_PATHS = (
         "scripts/pr_review/**",
         ".github/workflows/hardened-pr-review.yml",
-        ".github/workflows/hardened-pr-review-command.yml",
         ".github/workflows/hardened-pr-review-run.yml",
         # Every skill, not just the installed ones: an edit to an installed
         # skill changes what the review reports and moves the prompt hash,
@@ -2850,7 +2849,7 @@ class TestDoneLabelBlocksAllTriggers(unittest.TestCase):
                 )
 
 
-def stage1_admits(*, action, label=None, draft=False, labels=()) -> bool:
+def stage1_admits(*, action, label=None, draft=False, labels=(), sender="") -> bool:
     """Whether Stage 1's `capture` gate runs for this event."""
     tree = parse_bool_expr(
         job_if(strip_comments(job_block(STAGE1.read_text(), "capture")))
@@ -2866,6 +2865,10 @@ def stage1_admits(*, action, label=None, draft=False, labels=()) -> bool:
             atom,
         ):
             truth[atom] = m.group(1) in labels
+        elif atom == "github.event_name == 'repository_dispatch'":
+            truth[atom] = action == "pr-review-command"
+        elif atom == "github.event.sender.login == 'pytorch-bot[bot]'":
+            truth[atom] = sender == "pytorch-bot[bot]"
         elif atom == "github.event.pull_request.draft":
             truth[atom] = draft
         elif atom == "github.repository == 'pytorch/pytorch'":
@@ -3924,7 +3927,8 @@ class TestStage1CollapseGroupIsJobLevel(unittest.TestCase):
         self.assertEqual(
             value,
             "hardened-pr-review-${{ github.repository }}"
-            "-${{ github.event.pull_request.number }}-${{ github.event_name }}",
+            "-${{ github.event.pull_request.number || github.event.client_payload.pr_num }}"
+            "-${{ github.event_name }}",
             f"the capture group is {value!r}. It must vary over the pull "
             "request and the event and nothing else: drop the event and a "
             "PR-ref `pull_request` copy of this workflow shares the group and "
@@ -4034,15 +4038,16 @@ class TestStage1RunsNoPullRequestContent(unittest.TestCase):
         for bits in itertools.product([False, True], repeat=len(others)):
             env = dict(zip(others, bits))
             env[target[0]] = False
-            if env["github.event.workflow_run.event == 'repository_dispatch'"]:
-                continue  # The command path is checked separately.
-            self.assertFalse(
-                eval_expr(tree, env),
-                f"prepare's gate admits a run NOT triggered by "
-                f"pull_request_target, given {env}. A pull request can add a "
-                f"`pull_request` workflow with this one's name, so that path "
-                f"is reachable by anyone who can open a PR.",
+            expected = (
+                env["github.event.workflow_run.event == 'repository_dispatch'"]
+                and env["github.event.workflow_run.actor.login == 'pytorch-bot[bot]'"]
+                and env["github.repository == 'pytorch/pytorch'"]
+                and env["github.event.workflow_run.conclusion == 'success'"]
+                and env[
+                    "github.event.workflow.path == '.github/workflows/hardened-pr-review.yml'"
+                ]
             )
+            self.assertEqual(eval_expr(tree, env), expected, env)
 
     # --- the SET of things that run, not just the shape of each one --------
 
@@ -4066,7 +4071,7 @@ class TestStage1RunsNoPullRequestContent(unittest.TestCase):
     # Update these deliberately when you change the shell, which is the whole
     # point: in this file that has to be an act, not an edit.
     # Over the RAW body, comments included — see the test for why.
-    EXPECTED_RUN_DIGESTS = {"Capture PR coordinates": "579ddf242c61ad23"}
+    EXPECTED_RUN_DIGESTS = {"Capture PR coordinates": "ffb563722d48a859"}
     # The exact action each step may use. "Pinned to a SHA" is not enough on
     # its own: `actions/github-script` at a real pinned SHA, with a
     # `with.script: |` body, executes JavaScript that can read the PR payload
@@ -4613,6 +4618,9 @@ class TestStage1RunsNoPullRequestContent(unittest.TestCase):
         allowed = {
             "github.repository": "owner/repo of the base repository",
             "github.event.pull_request.number": "integer",
+            "github.event.pull_request.number || github.event.client_payload.pr_num": (
+                "PR number in the concurrency key only, never shell input"
+            ),
             "github.event.pull_request.head.sha": "40-hex, GitHub-computed",
             "github.event.pull_request.base.sha": "40-hex, GitHub-computed",
             "github.event.pull_request.base.ref": "the BASE branch, which "
@@ -4620,7 +4628,7 @@ class TestStage1RunsNoPullRequestContent(unittest.TestCase):
             "github.event.pull_request.head.repo.full_name != github.repository": (
                 "a comparison: the result is a boolean, never the repo name"
             ),
-            "github.event.action": "one of the four declared trigger types",
+            "github.event.action": "one of the declared PR actions or pr-review-command",
             "github.event.label.name == 'no automated review'": (
                 "a comparison: the result is a boolean, never the label name"
             ),
@@ -6320,8 +6328,6 @@ class TestStage2CannotBeTriggeredByALookalikeWorkflow(unittest.TestCase):
         cases = list(itertools.product([False, True], repeat=len(others)))
         for bits in cases:
             env = dict(zip(others, bits))
-            if env["github.event.workflow_run.event == 'repository_dispatch'"]:
-                continue  # The command path is checked separately.
             env[pin] = False
             self.assertFalse(
                 eval_expr(tree, env),
@@ -6524,44 +6530,14 @@ class TestStage2CannotBeTriggeredByALookalikeWorkflow(unittest.TestCase):
             "the `if:` pin and the shell check name different paths",
         )
 
-    def _execute(self, path: str, event="pull_request_target") -> int:
+    def _execute(self, path: str) -> int:
         body = textwrap.dedent(scalar_block(self._rederive_step(), "run"))
         return subprocess.run(
             ["bash", "-c", body],
             capture_output=True,
             text=True,
-            env={
-                "PATH": "/usr/bin:/bin",
-                "TRIGGERING_WORKFLOW_PATH": path,
-                "CAPTURE_EVENT": event,
-            },
+            env={"PATH": "/usr/bin:/bin", "TRIGGERING_WORKFLOW_PATH": path},
         ).returncode
-
-    def test_only_the_bot_command_capture_can_dispatch(self):
-        path = ".github/workflows/hardened-pr-review-command.yml"
-        event = "repository_dispatch"
-        self.assertEqual(
-            env_values(strip_comments(STAGE2.read_text()), "CAPTURE_EVENT"),
-            ["${{ github.event.workflow_run.event }}"] * 2,
-        )
-        self.assertEqual(self._execute(path, event), 0)
-        self.assertNotEqual(self._execute(self.EXPECTED_PATH, event), 0)
-        self.assertNotEqual(self._execute(path), 0)
-        tree = parse_bool_expr(job_if(job_block(STAGE2.read_text(), "prepare")))
-        atoms = sorted(expr_atoms(tree) - {"true", "false"})
-        self.assertLessEqual(len(atoms), 12)
-        for bits in itertools.product([False, True], repeat=len(atoms)):
-            env = dict(zip(atoms, bits))
-            if env["github.event.workflow_run.event == 'pull_request_target'"]:
-                continue
-            expected = (
-                env["github.repository == 'pytorch/pytorch'"]
-                and env["github.event.workflow_run.conclusion == 'success'"]
-                and env["github.event.workflow_run.event == 'repository_dispatch'"]
-                and env[f"github.event.workflow.path == '{path}'"]
-                and env["github.event.workflow_run.actor.login == 'pytorch-bot[bot]'"]
-            )
-            self.assertEqual(eval_expr(tree, env), expected, env)
 
     def test_only_the_exact_path_is_accepted(self):
         """RUN it. The structural test above is satisfied by a check whose
@@ -7242,9 +7218,12 @@ class TestTheProvenanceGuardsRejectWhenTheyDisagree(unittest.TestCase):
 
     def test_command_capture_to_coordinates(self):
         bot = "pytorch-bot[bot]"
-        capture = STAGE1.with_name("hardened-pr-review-command.yml").read_text()
+        capture = STAGE1.read_text()
         self.assertIn("types: [pr-review-command]", capture)
-        self.assertIn("Hardened PR Review Command", STAGE2.read_text())
+        self.assertEqual(
+            env_values(strip_comments(STAGE2.read_text()), "CAPTURE_EVENT"),
+            ["${{ github.event.workflow_run.event }}"],
+        )
         with tempfile.TemporaryDirectory() as td:
             event = Path(td) / "event.json"
             payload = {"pr_num": 7, "head_sha": STUB_API_HEAD, "requester": "Alice"}
@@ -7257,11 +7236,18 @@ class TestTheProvenanceGuardsRejectWhenTheyDisagree(unittest.TestCase):
                         }
                     )
                 )
+                self.assertEqual(
+                    stage1_admits(action="pr-review-command", sender=sender),
+                    sender == bot,
+                )
                 proc, _ = run_step(
                     capture,
-                    "Capture review command",
+                    "Capture PR coordinates",
                     td,
-                    {"GITHUB_EVENT_PATH": str(event)},
+                    {
+                        "GITHUB_EVENT_PATH": str(event),
+                        "TRIGGER_EVENT": "pr-review-command",
+                    },
                     {},
                 )
                 self.assertEqual(proc.returncode == 0, sender == bot, proc.stderr)

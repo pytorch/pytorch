@@ -39,8 +39,8 @@ on:
     # one with an artifact of its choosing. TWO conditions on `prepare` answer
     # that, and the first is the strong one:
     #
-    #   `workflow_run.event == 'pull_request_target'` - a PR-authored workflow
-    #   cannot produce that event. Since 2025-12-08 GitHub reads a
+    #   `pull_request_target` or a bot-only `repository_dispatch`: a PR-authored workflow
+    #   cannot produce either event. Since 2025-12-08 GitHub reads a
     #   `pull_request_target` workflow from the repository's DEFAULT BRANCH,
     #   whatever the pull request's base branch is, so claiming that event
     #   takes write access to the default branch - not merely opening a pull
@@ -50,9 +50,7 @@ on:
     #   it was. Kept as the second fence, and note it is NOT case-sensitive:
     #   GitHub's `==` ignores case, so it separates honest files, not a
     #   deliberate lookalike. That is why it is no longer the only control.
-    # The command capture also runs from the default branch. Require its
-    # own event/path pair and the bot actor, never a name match alone.
-    workflows: ["Hardened PR Review", "Hardened PR Review Command"]
+    workflows: ["Hardened PR Review"]
     types: [completed]
 
 permissions: {}
@@ -98,11 +96,10 @@ jobs:
     if: |
       github.repository == 'pytorch/pytorch' &&
       github.event.workflow_run.conclusion == 'success' &&
-      ((github.event.workflow_run.event == 'pull_request_target' &&
-        github.event.workflow.path == '.github/workflows/hardened-pr-review.yml') ||
+      (github.event.workflow_run.event == 'pull_request_target' ||
        (github.event.workflow_run.event == 'repository_dispatch' &&
-        github.event.workflow.path == '.github/workflows/hardened-pr-review-command.yml' &&
-        github.event.workflow_run.actor.login == 'pytorch-bot[bot]'))
+        github.event.workflow_run.actor.login == 'pytorch-bot[bot]')) &&
+      github.event.workflow.path == '.github/workflows/hardened-pr-review.yml'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: bedrock
@@ -164,13 +161,9 @@ jobs:
       - name: Re-derive the triggering workflow path
         env:
           TRIGGERING_WORKFLOW_PATH: ${{ github.event.workflow.path }}
-          CAPTURE_EVENT: ${{ github.event.workflow_run.event }}
         run: |
           set -euo pipefail
           EXPECTED='.github/workflows/hardened-pr-review.yml'
-          if [ "$CAPTURE_EVENT" = repository_dispatch ]; then
-            EXPECTED='.github/workflows/hardened-pr-review-command.yml'
-          fi
           [ "$TRIGGERING_WORKFLOW_PATH" = "$EXPECTED" ] || {
             # FENCED, like every other place in this pair that logs a name it
             # did not choose. The value is default-branch-controlled, so there
@@ -303,8 +296,8 @@ jobs:
           SIZE=$(stat -c%s "$FILE")
           [ "$SIZE" -le 65536 ] || { echo "::error::request artifact is ${SIZE}B, over the 64KiB cap"; exit 1; }
 
-          # Dispatch metadata describes main, not the PR. Only the bot's
-          # dedicated capture may supply a requester. Check the captured
+          # Dispatch metadata describes main, not the PR. Only a
+          # bot dispatch may supply a requester. Check the captured
           # head against the live PR in freshness, as for automatic reviews.
           if [ "$CAPTURE_EVENT" = repository_dispatch ]; then
             [ "$ACTOR" = 'pytorch-bot[bot]' ] && [ "$ACTOR_TYPE" = Bot ] || exit 1
