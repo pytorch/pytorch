@@ -255,7 +255,19 @@ Tensor _bincount_cuda_template(
   if (minlength < 0) {
     TORCH_CHECK(false, "minlength should be >= 0");
   }
+  bool has_weights = weights.defined();
+  if (has_weights && (weights.dim() != 1 || weights.size(0) != self.size(0))) {
+    TORCH_CHECK(false, "weights should be 1-d and have the same length as input");
+  }
   if (self.dim() == 1 && self.numel() == 0) {
+    if (has_weights) {
+      return at::zeros(
+          {minlength},
+          optTypeMetaToScalarType(weights.options().dtype_opt()),
+          weights.options().layout_opt(),
+          weights.options().device_opt(),
+          weights.options().pinned_memory_opt());
+    }
     return at::zeros(
         {minlength},
         kLong,
@@ -264,11 +276,6 @@ Tensor _bincount_cuda_template(
         std::nullopt /* pin_memory */);
   }
   TORCH_CHECK(self.dim() == 1, "bincount only supports 1-d non-negative integral inputs.");
-
-  bool has_weights = weights.defined();
-  if (has_weights && (weights.dim() != 1 || weights.size(0) != self.size(0))) {
-    TORCH_CHECK(false, "weights should be 1-d and have the same length as input");
-  }
 
   auto [self_min, self_max] = at::aminmax(self);
   if constexpr (!std::is_same_v<input_t, uint8_t>) {

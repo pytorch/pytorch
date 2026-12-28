@@ -2513,21 +2513,24 @@ def bincount(
         has_free_symbols,
     )
 
+    if weights is None:
+        out = inputs
+        dtype = torch.int64
+    else:
+        out = weights
+        if weights.device.type == "mps":
+            dtype = torch.float32
+        else:
+            dtype = weights.dtype if weights.dtype == torch.float32 else torch.float64
+
     if not has_free_symbols(inputs.numel()) and inputs.numel() == 0:
-        return inputs.new_empty(minlength, dtype=torch.int64)  # type: ignore[return]
+        return out.new_empty(minlength, dtype=dtype)  # type: ignore[return]
 
     new_size = fake_mode.shape_env.create_unbacked_symint()
 
     _constrain_range_for_size(new_size)
     torch._check(new_size >= minlength)
-    if weights is None:
-        return inputs.new_empty(new_size, dtype=torch.int64)  # type: ignore[return]
-
-    if weights.device.type == "mps":
-        dtype = torch.float32
-    else:
-        dtype = weights.dtype if weights.dtype == torch.float32 else torch.float64
-    return weights.new_empty(new_size, dtype=dtype)  # type: ignore[return]
+    return out.new_empty(new_size, dtype=dtype)  # type: ignore[return]
 
 
 @register_op_impl(torch.ops.aten._pack_padded_sequence.default)

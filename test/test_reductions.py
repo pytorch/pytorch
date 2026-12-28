@@ -4082,6 +4082,27 @@ class TestReductionsCpuOnly(TestCase):
             bins=4)
         self.assertEqual(3.0, actual.sum())
 
+    def test_bincount_empty_weights(self, device):
+        empty = torch.empty(0, dtype=torch.int64, device=device)
+        self.assertEqual(
+            torch.bincount(empty, torch.empty(0, dtype=torch.float32, device=device), minlength=3),
+            torch.zeros(3, dtype=torch.float32, device=device),
+        )
+        self.assertEqual(
+            torch.bincount(empty, torch.empty(0, dtype=torch.float64, device=device)),
+            torch.zeros(0, dtype=torch.float64, device=device),
+        )
+        self.assertEqual(
+            torch.bincount(empty, torch.empty(0, dtype=torch.int64, device=device), minlength=2),
+            torch.zeros(2, dtype=torch.float64, device=device),
+        )
+        with self.assertRaisesRegex(RuntimeError, "same length"):
+            torch.bincount(empty, torch.empty(2, dtype=torch.float32, device=device))
+        with self.assertRaisesRegex(RuntimeError, "1-d"):
+            torch.bincount(empty, torch.empty((0, 1), dtype=torch.float32, device=device))
+        with self.assertRaisesRegex(RuntimeError, "not implemented"):
+            torch.bincount(torch.empty(0, dtype=torch.float32, device=device))
+
 class TestReductionsOnCPU(TestCase):
     hw_classification = HardwareClassification.CPU
 
