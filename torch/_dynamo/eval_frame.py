@@ -147,6 +147,7 @@ if TYPE_CHECKING:
     from torch._dynamo.package import CompilePackage
     from torch._dynamo.repro.after_dynamo import WrapBackendDebug
     from torch.export._trace import _DynamicShapesInput
+    from torch.fx.experimental.proxy_tensor import _DecompositionTable
     from torch.fx.node import Target
 
     from .types import (
@@ -2243,7 +2244,7 @@ def export(
     *extra_args: Any,
     aten_graph: bool = False,
     pre_dispatch: bool = False,
-    decomposition_table: dict[torch._ops.OpOverload, Callable[..., Any]] | None = None,
+    decomposition_table: _DecompositionTable | None = None,
     tracing_mode: str = "symbolic",
     dynamic_shapes: _DynamicShapesInput = None,
     specialize_float: bool = True,
