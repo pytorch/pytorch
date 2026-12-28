@@ -1,6 +1,7 @@
 # Owner(s): ["oncall: distributed"]
 from collections import OrderedDict
 from copy import deepcopy
+from unittest import SkipTest
 
 import torch
 from torch.distributed.tensor import DeviceMesh, DTensor, Replicate, Shard
@@ -40,6 +41,12 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
 
     _gpu_num = torch.accelerator.device_count()
     world_size = _gpu_num if _gpu_num % 2 == 0 and _gpu_num > 4 else 4
+
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type != "cpu" and cls._gpu_num < cls.world_size:
+            raise SkipTest(f"Requires {cls.world_size} accelerators")
+        return cls.world_size
 
     def _compare_params(
         self,
@@ -187,9 +194,8 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
 
     @with_comms
     def test_prepare_module_input(self, device):
-        device_type = torch.device(device).type
         module = DummyModule()
-        device_mesh = DeviceMesh(device_type, list(range(self.world_size)))
+        device_mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
         parallelize_module(
             module,
             device_mesh,
@@ -197,15 +203,14 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
                 input_layouts=Shard(0), desired_input_layouts=Replicate()
             ),
         )
-        inp = torch.rand(5, 7, device=device_type)
+        inp = torch.rand(5, 7, device=torch.device(device).type)
         output = module(inp).redistribute(device_mesh, [Shard(0)]).to_local()
         self.assertEqual(inp, output)
 
     @with_comms
     def test_prepare_module_output(self, device):
-        device_type = torch.device(device).type
         module = DummyModule()
-        device_mesh = DeviceMesh(device_type, list(range(self.world_size)))
+        device_mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
         parallelize_module(
             module,
             device_mesh,
@@ -214,7 +219,7 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
             ),
         )
         torch.manual_seed(15)
-        inp = torch.rand(16, 7, device=device_type)
+        inp = torch.rand(16, 7, device=torch.device(device).type)
         dtensor = DTensor.from_local(inp, device_mesh, [Replicate()], run_check=False)
         output = module(dtensor)
         inp = dtensor.redistribute(device_mesh, [Shard(0)]).to_local()
@@ -222,9 +227,8 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
 
     @with_comms
     def test_prepare_module_input_output(self, device):
-        device_type = torch.device(device).type
         module = DummyModule()
-        device_mesh = DeviceMesh(device_type, list(range(self.world_size)))
+        device_mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
         parallelize_module(
             module,
             device_mesh,
@@ -235,7 +239,7 @@ class TensorParallelAPITests(DTensorContinuousTestBase):
                 desired_output_layouts=Shard(1),
             ),
         )
-        inp = torch.rand(5, 7, device=device_type)
+        inp = torch.rand(5, 7, device=torch.device(device).type)
         output = module(inp)
         inp = (
             DTensor.from_local(inp, device_mesh, [Shard(0)], run_check=False)
