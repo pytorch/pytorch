@@ -29,7 +29,8 @@ class OptimizerDict(Optimizer):
     :class:`~torch.optim.lr_scheduler.OneCycleLR` need ``cycle_momentum=False``.
 
     Args:
-        optimizers (Mapping[str, Optimizer]): the optimizers, by name. A parameter
+        optimizers (Mapping[str, Optimizer]): the optimizers, by name. The names
+            ``"state"`` and ``"param_groups"`` are not allowed. A parameter
             can belong to only one of them. This is checked here, but not when a param
             group is added to one of the optimizers later. Optimizers that need a
             closure, such as :class:`LBFGS`, are not supported because :meth:`step`
@@ -63,9 +64,11 @@ class OptimizerDict(Optimizer):
 
     .. note::
         Code that reads ``"state"`` and ``"param_groups"`` from the state dict of an
-        optimizer, or that assigns its ``state``, needs the individual optimizers. For
-        example, pass ``list(opt.values())`` to the functions in
-        :mod:`torch.distributed.checkpoint.state_dict`.
+        optimizer, that adds keys to it, or that assigns the ``state`` of the optimizer,
+        needs the individual optimizers. For example, pass ``list(opt.values())`` to the
+        functions in :mod:`torch.distributed.checkpoint.state_dict`. The same applies to
+        :meth:`torch.distributed.fsdp.FullyShardedDataParallel.optim_state_dict` and
+        :class:`torch.distributed.optim.PostLocalSGDOptimizer`.
     """
 
     def __init__(self, optimizers: Mapping[str, Optimizer]) -> None:
@@ -76,6 +79,13 @@ class OptimizerDict(Optimizer):
 
         seen: set[Tensor] = set()
         for name, optimizer in self.items():
+            if not isinstance(name, str):
+                raise TypeError(f"optimizer name {name!r} is not a string")
+            if name in ("state", "param_groups"):
+                # state_dict() would look like the one of a single optimizer
+                raise ValueError(
+                    f"an optimizer in OptimizerDict can't be named {name!r}"
+                )
             if not isinstance(optimizer, Optimizer):
                 raise TypeError(
                     f"{name!r} is a {type(optimizer).__name__}, not an Optimizer"

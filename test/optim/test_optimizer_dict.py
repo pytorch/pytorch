@@ -133,7 +133,8 @@ class TestOptimizerDict(TestCase):
                 ref_step_fn()
                 ref.zero_grad()
             self._assert_matches_separate(model, opt, ref_model, ref_opts)
-        self.assertEqual(counter.frame_count, len(opt))
+        # One graph for each of the two optimizers. A recompile would add more.
+        self.assertEqual(counter.frame_count, 2)
 
     # With PYTORCH_TEST_WITH_DYNAMO, steps past the limit run in eager and round differently
     @torch._dynamo.config.patch(recompile_limit=32)
@@ -473,6 +474,11 @@ class TestOptimizerDict(TestCase):
         p, q = nn.Parameter(torch.ones(2)), nn.Parameter(torch.ones(2))
         with self.assertRaisesRegex(ValueError, "empty"):
             OptimizerDict({})
+        with self.assertRaisesRegex(TypeError, "name 0 is not a string"):
+            OptimizerDict({0: SGD([p])})
+        for name in ("state", "param_groups"):
+            with self.assertRaisesRegex(ValueError, f"can't be named '{name}'"):
+                OptimizerDict({name: SGD([p])})
         with self.assertRaisesRegex(TypeError, "'a' is a list, not an Optimizer"):
             OptimizerDict({"a": [p]})
         with self.assertRaisesRegex(ValueError, "does not support LBFGS"):
