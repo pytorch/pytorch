@@ -121,19 +121,23 @@ Tensor& addmm_out(
   onednn::Attr attr;
   if (beta_ == 0.f) {
     attr.append_post_eltwise(1.f, alpha_, 0.f, attr.kind_with_linear);
-  } else if (alpha_ == 1.f && beta_ == 1.f && !result.is_same(self)) {
-    // if result and self are the same tensor, we use post op sum.
+  } else if (alpha_ == 1.f && beta_ == 1.f && !result.is_alias_of(self)) {
+    // Pass self through oneDNN's native bias argument when it does not alias
+    // result; aliasing inputs fall through to the copy/post_sum path to avoid
+    // racing bias reads against dst writes.
     bias = self;
   } else {
     Tensor binary = self.dim() < 1 ? self.unsqueeze(0) : self;
     binary = binary.dim() == 1 ? binary.unsqueeze(0) : binary;
     bool inplace = binary.is_same(result);
-    if (!inplace && is_reduced_float) {
+    if (!inplace && (is_reduced_float || result.is_alias_of(self))) {
       // For reduced-precision types, the 3-step post-op chain
       // (eltwise -> binary_add -> eltwise) rounds intermediates to
-      // bf16/f16, losing precision. Use post_sum which fuses the
-      // addition in oneDNN's f32 accumulator, matching CPU behavior.
-      result.copy_(self.expand(result.sizes()));
+      // bf16/f16, losing precision; aliasing views also cannot safely read
+      // self while oneDNN writes result. Clone before copying when aliasing
+      // so overlapping views (e.g. buf.t()) do not race during copy_.
+      Tensor src = result.is_alias_of(self) ? self.clone() : self;
+      result.copy_(src.expand(result.sizes()));
       inplace = true;
     }
     if (inplace) {
@@ -298,9 +302,10 @@ Tensor& baddbmm_out(
       // Reduced-precision dtypes lose accuracy in the non-inplace path below,
       // whose 3-step post-op chain (eltwise -> binary_add -> eltwise) rounds
       // intermediates to bf16/f16; aliasing views also cannot safely read
-      // input while writing result. Copy input into result and take the
-      // inplace post_sum path, which accumulates in oneDNN's f32 accumulator.
-      result.copy_(input.expand(result.sizes()));
+      // input while writing result. Clone before copying when aliasing so
+      // overlapping views (e.g. transposed views of result) do not race.
+      Tensor src = result.is_alias_of(input) ? input.clone() : input;
+      result.copy_(src.expand(result.sizes()));
       inplace = true;
     }
     if (inplace) {

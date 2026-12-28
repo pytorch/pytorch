@@ -1821,7 +1821,7 @@ def forward(self, x_1, w_1):
         torch.baddbmm(alias_bias, batch1, batch2_full, out=alias_buf)
         self.assertEqual(alias_buf, expected_alias)
 
-        # 2D addmm with scalar and stride-0 expanded bias (Matmul.cpp undo_broadcast path)
+        # 2D addmm with scalar, stride-0 expanded, and out-aliasing biases
         m1_2d = torch.randn(M, K, device=device, dtype=dtype)
         m2_2d = torch.randn(K, N, device=device, dtype=dtype)
         mm_ref = torch.mm(m1_2d.float(), m2_2d.float())
@@ -1833,6 +1833,45 @@ def forward(self, x_1, w_1):
             self.assertEqual(
                 torch.addmm(b2d, m1_2d, m2_2d), (mm_ref + b2d.float()).to(dtype)
             )
+
+        # Large enough to span multiple work-groups so aliasing dst/bias races
+        # would trigger deterministically if native bias or post-binary were
+        # taken on an alias.
+        AM, AK, AN = 256, 128, 256
+        tol = {"rtol": 1e-4, "atol": 1e-4} if dtype == torch.float32 else {}
+        am1 = torch.randn(AM, AK, device=device, dtype=dtype)
+        am2 = torch.randn(AK, AN, device=device, dtype=dtype)
+        amm_ref = torch.mm(am1.float(), am2.float())
+        for alpha, beta in ((1.0, 1.0), (0.5, 2.0)):
+            for make_alias in (
+                lambda buf: buf[0, 0],
+                lambda buf: buf[0, 0:1],
+                lambda buf: buf[0],
+                lambda buf: buf[0].expand(AM, AN),
+                lambda buf: buf.t(),
+            ):
+                buf = torch.randn(AM, AN, device=device, dtype=dtype)
+                alias = make_alias(buf)
+                expected_alias = (alpha * amm_ref + beta * alias.float()).to(dtype)
+                torch.addmm(alias, am1, am2, beta=beta, alpha=alpha, out=buf)
+                self.assertEqual(buf, expected_alias, **tol)
+
+        # Non-identical aliasing view on baddbmm (scalar, 1D, expanded, transposed)
+        ab1 = torch.randn(B, AM, AK, device=device, dtype=dtype)
+        ab2 = torch.randn(B, AK, AN, device=device, dtype=dtype)
+        abmm_ref = torch.bmm(ab1.float(), ab2.float())
+        for alpha, beta in ((1.0, 1.0), (0.5, 2.0)):
+            for make_alias in (
+                lambda buf: buf[0, 0, 0],
+                lambda buf: buf[0, 0],
+                lambda buf: buf[0, 0].expand(B, AM, AN),
+                lambda buf: buf.transpose(1, 2),
+            ):
+                buf = torch.randn(B, AM, AN, device=device, dtype=dtype)
+                alias = make_alias(buf)
+                expected_alias = (alpha * abmm_ref + beta * alias.float()).to(dtype)
+                torch.baddbmm(alias, ab1, ab2, beta=beta, alpha=alpha, out=buf)
+                self.assertEqual(buf, expected_alias, **tol)
 
     @dtypes(torch.float)
     def test_matmul_cow_input(self, device, dtype):
