@@ -4,8 +4,8 @@ from tempfile import TemporaryDirectory
 
 import torch
 from torch._dynamo.testing import CompileCounterWithBackend
-from torch._inductor import config, metrics
-from torch._inductor.utils import run_and_get_code
+from torch._inductor import config
+from torch._inductor.utils import run_and_get_code, run_and_get_cpp_code
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -66,9 +66,9 @@ class TestCudaNativeMv(TestCase):
         exported = torch.export.export(
             Model(), inputs(16, 257), dynamic_shapes=({0: m, 1: k}, {0: k})
         )
-        metrics.reset()
         with TemporaryDirectory() as directory:
-            package = torch._inductor.aoti_compile_and_package(
+            package, code = run_and_get_cpp_code(
+                torch._inductor.aoti_compile_and_package,
                 exported,
                 package_path=str(Path(directory) / "gemv.pt2"),
                 inductor_configs={"numerics": "strict"},
@@ -86,7 +86,7 @@ class TestCudaNativeMv(TestCase):
                 with NoNativeCopy():
                     actual = loaded(x, vector)
                 assert_strict_equal(actual, expected)
-        self.assertEqual(metrics.generated_fallback_kernel_count, 0)
+        self.assertIn("cuda_native_mv", code)
 
     @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
     @parametrize("axis", ("rows", "columns"))
