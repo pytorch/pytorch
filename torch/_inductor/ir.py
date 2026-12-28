@@ -880,7 +880,7 @@ class IRNode:
         return sympy_product(self.get_size())
 
     def is_zero_elements(self) -> bool:
-        return V.graph.sizevars.statically_known_true(sympy.Eq(self.get_numel(), 0))
+        return V.graph.sizevars.statically_known_equals(self.get_numel(), 0)
 
     def realize(self) -> str | None:
         """
@@ -6339,7 +6339,7 @@ class Buffer(IRNode, CodegenSymbol):
         )
 
     def is_zero_elements(self) -> bool:
-        return V.graph.sizevars.statically_known_true(sympy.Eq(self.get_numel(), 0))
+        return V.graph.sizevars.statically_known_equals(self.get_numel(), 0)
 
     def make_loader(self) -> Callable[[Sequence[Expr]], OpsValue]:
         # Loading from a zero-element buffer is a no-op
@@ -10936,6 +10936,10 @@ class FallbackKernel(ExternKernelAlloc):
 
     def has_side_effects(self) -> bool:
         from torch._library.utils import is_impure
+
+        # An empty copy_ drops its source, but cross-device fill still checks overflow.
+        if self.op_overload is aten.fill.Tensor and self.is_zero_elements():
+            return True
 
         # Note: We don't pass args/kwargs here because they're IRNodes, not actual values
         # The check is done on the op_overload itself
