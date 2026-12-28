@@ -20,7 +20,7 @@ class ItertoolsTests(torch._inductor.test_case.TestCase):
         def fn(x):
             return itertools.islice(x, 2, 5, 2)
 
-        x = torch.randn([0, 1, 2, 3, 4, 5])
+        x = torch.arange(6.0)
         eager = fn(x)
 
         compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
@@ -35,7 +35,7 @@ class ItertoolsTests(torch._inductor.test_case.TestCase):
         def fn(x):
             return itertools.islice(x, 2, 5)
 
-        x = torch.randn([0, 1, 2, 3, 4, 5])
+        x = torch.arange(6.0)
         eager = fn(x)
 
         compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
@@ -50,7 +50,7 @@ class ItertoolsTests(torch._inductor.test_case.TestCase):
         def fn(x):
             return itertools.islice(x, 2)
 
-        x = torch.randn([0, 1, 2, 3, 4, 5])
+        x = torch.arange(6.0)
         eager = fn(x)
 
         compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
