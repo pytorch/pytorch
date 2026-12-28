@@ -191,7 +191,7 @@ def handle_is_cow_tensor(
             ),
             hints=[
                 "Avoid checking COW state on FakeTensors inside "
-                # In two parts, like in graph_break_registry.json
+                # Keep the hint in two parts: graph_break_registry.json has the parts
                 "torch.compile regions.",
             ],
         )
@@ -475,12 +475,11 @@ def handle_infer_size(
 
     def normalize_size(size: SizeVariable) -> SizeVariable:
         items: list[VariableTracker] = []
+        one = torch.Size([1])
 
         def normalize_concrete_item(value: Any) -> VariableTracker:
             try:
-                normalized = torch._C._infer_size(torch.Size([value]), torch.Size([1]))[
-                    0
-                ]
+                normalized = torch._C._infer_size(torch.Size([value]), one)[0]
             except (TypeError, ValueError) as exc:
                 raise_observed_exception(
                     type(exc),
