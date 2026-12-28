@@ -811,7 +811,6 @@ def import_device_type_tests(
     collisions = scope.keys() & class_names
     if collisions:
         raise RuntimeError(f"Device test names already exist in target scope: {sorted(collisions)}")
-    a = {name: namespace[name] for name in class_names}
     scope.update({name: namespace[name] for name in class_names})
 
 
