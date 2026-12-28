@@ -85,6 +85,12 @@ class TestLocalMap(DTensorContinuousTestBase):
     world_size = 2
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type != "cpu" and torch.accelerator.device_count() < cls.world_size:
+            raise unittest.SkipTest(f"Requires {cls.world_size} accelerators")
+        return cls.world_size
+
     # simple correctness check
     @with_comms
     def test_local_map_correctness(self, device):

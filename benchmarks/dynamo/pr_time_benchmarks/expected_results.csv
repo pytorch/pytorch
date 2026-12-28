@@ -1,8 +1,8 @@
-add_loop_eager,compile_time_instruction_count,2246000000,0.1
+add_loop_eager,compile_time_instruction_count,2083000000,0.1
 
 
 
-add_loop_eager_dynamic,compile_time_instruction_count,3056000000,0.1
+add_loop_eager_dynamic,compile_time_instruction_count,2835000000,0.1
 
 
 
@@ -18,7 +18,7 @@ add_loop_inductor_gpu,compile_time_instruction_count,20180000000,0.1
 
 
 
-basic_modules_ListOfLinears_eager,compile_time_instruction_count,725700000,0.1
+basic_modules_ListOfLinears_eager,compile_time_instruction_count,662600000,0.1
 
 
 

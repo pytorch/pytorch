@@ -1,4 +1,5 @@
 # Owner(s): ["oncall: distributed"]
+import unittest
 from collections import defaultdict
 
 import torch
@@ -56,6 +57,12 @@ class DummyModel(torch.nn.Module):
 class TensorParallelTest(DTensorContinuousTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
     world_size = NUM_DEVICES
+
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type != "cpu" and torch.accelerator.device_count() < cls.world_size:
+            raise unittest.SkipTest(f"Requires {cls.world_size} accelerators")
+        return cls.world_size
 
     def assert_has_c10d_ops(
         self, gm: torch.fx.GraphModule, expected_ops_count: dict[str, int]
