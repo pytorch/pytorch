@@ -53,6 +53,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     LocalDTensorContinuousTestBase,
     make_full_tensor,
     patched_distribute_tensor,
+    register_cpu_fallback,
 )
 from torch.utils import _pytree as pytree
 
@@ -297,6 +298,35 @@ class DTensorStrictFlattenTest(DTensorContinuousTestBase):
 instantiate_device_type_tests(DTensorStrictFlattenTest, globals())
 
 
+class _ViewOpsTestBase(DTensorContinuousTestBase):
+    world_size = 6
+
+    @staticmethod
+    def _get_all_factorizations(n):
+        """Return all ways to factor n into a sorted tuple of integers > 1.
+
+        Each factorization has length >= 2 (non-trivial unflatten).
+        Only sorted (non-decreasing) factorizations are returned since permutations
+        exercise the same split_factor logic with different constants.
+
+        Examples:
+            12 -> [(2, 6), (3, 4), (2, 2, 3)]
+            36 -> [(2, 18), (3, 12), (4, 9), (6, 6), (2, 2, 9), (2, 3, 6), (3, 3, 4), (2, 2, 3, 3)]
+        """
+
+        def get_sorted_factorizations(remaining, min_factor=2):
+            if remaining == 1:
+                return [()]
+            result = []
+            for f in range(min_factor, remaining + 1):
+                if remaining % f == 0:
+                    for sub in get_sorted_factorizations(remaining // f, f):
+                        result.append((f,) + sub)
+            return result
+
+        return [f for f in get_sorted_factorizations(n) if len(f) >= 2]
+
+
 class TestViewRules(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -484,52 +514,7 @@ class TestViewRules(TestCase):
         self.assertEqual(squeeze(x, (0, 1)), tuple(map(InputDim, (1, 2, 3))))
 
 
-class _ViewOpsTestBase(DTensorContinuousTestBase):
-    world_size = 6
-
-    @classmethod
-    def _get_world_size(cls, device_type):
-        if device_type != "cpu" and torch.accelerator.device_count() < cls.world_size:
-            raise unittest.SkipTest(f"Requires {cls.world_size} accelerators")
-        return cls.world_size
-
-    def _get_mesh(self, device, shape=None, mesh_dim_names=None):
-        with maybe_disable_local_tensor_mode():
-            return init_device_mesh(
-                torch.device(device).type,
-                shape or (self.world_size,),
-                mesh_dim_names=mesh_dim_names,
-            )
-
-
-class TestViewOps(DTensorContinuousTestBase):
-    world_size = 6
-
-    @staticmethod
-    def _get_all_factorizations(n):
-        """Return all ways to factor n into a sorted tuple of integers > 1.
-
-        Each factorization has length >= 2 (non-trivial unflatten).
-        Only sorted (non-decreasing) factorizations are returned since permutations
-        exercise the same split_factor logic with different constants.
-
-        Examples:
-            12 -> [(2, 6), (3, 4), (2, 2, 3)]
-            36 -> [(2, 18), (3, 12), (4, 9), (6, 6), (2, 2, 9), (2, 3, 6), (3, 3, 4), (2, 2, 3, 3)]
-        """
-
-        def get_sorted_factorizations(remaining, min_factor=2):
-            if remaining == 1:
-                return [()]
-            result = []
-            for f in range(min_factor, remaining + 1):
-                if remaining % f == 0:
-                    for sub in get_sorted_factorizations(remaining // f, f):
-                        result.append((f,) + sub)
-            return result
-
-        return [f for f in get_sorted_factorizations(n) if len(f) >= 2]
-
+class TestViewOps(_ViewOpsTestBase):
     def call_dt_test(self, op, args, kwargs, device_mesh: DeviceMesh):
         dim_map = dim_maps[op]
         rules = dim_map(*args, **kwargs)
@@ -3512,6 +3497,20 @@ class TestSymbolicViewRules(TestCase):
 class TestStridedShardPropagation(_ViewOpsTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type != "cpu" and torch.accelerator.device_count() < cls.world_size:
+            raise unittest.SkipTest(f"Requires {cls.world_size} accelerators")
+        return cls.world_size
+
+    def _get_mesh(self, device, shape=None, mesh_dim_names=None):
+        with maybe_disable_local_tensor_mode():
+            return init_device_mesh(
+                torch.device(device).type,
+                shape or (self.world_size,),
+                mesh_dim_names=mesh_dim_names,
+            )
+
     def _assert_strided_shard_flag(self, dt, expected_flag):
         """Assert use_strided_shard_as_shard_order matches expected_flag."""
         self.assertEqual(dt._spec.use_strided_shard_as_shard_order, expected_flag)
@@ -3627,7 +3626,12 @@ TestViewOpsWithLocalTensor = create_local_tensor_test_class(
 TestStridedShardPropagationWithLocalTensor = create_local_tensor_test_class(
     TestStridedShardPropagation, base_class=LocalDTensorContinuousTestBase
 )
-instantiate_device_type_tests(TestStridedShardPropagation, globals(), allow_xpu=True)
+excluded = register_cpu_fallback(
+    globals(), TestStridedShardPropagation.world_size, TestStridedShardPropagation
+)
+instantiate_device_type_tests(
+    TestStridedShardPropagation, globals(), except_for=excluded, allow_xpu=True
+)
 instantiate_device_type_tests(
     TestStridedShardPropagationWithLocalTensor, globals(), allow_xpu=True
 )
