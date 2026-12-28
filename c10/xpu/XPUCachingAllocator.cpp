@@ -11,6 +11,10 @@
 #include <thread>
 #include <vector>
 
+namespace c10::xpu {
+C10_DEFINE_REGISTRY(FreeXPUMemoryCallbacksRegistry, FreeMemoryCallback)
+} // namespace c10::xpu
+
 namespace c10::xpu::XPUCachingAllocator {
 
 using namespace c10::CachingAllocator;
@@ -1135,6 +1139,12 @@ class DeviceCachingAllocator {
     return true;
   }
 
+  void trigger_free_memory_callbacks() {
+    for (const auto& name : FreeXPUMemoryCallbacksRegistry()->Keys()) {
+      FreeXPUMemoryCallbacksRegistry()->Create(name)->Execute();
+    }
+  }
+
   bool alloc_block(
       AllocParams& p,
       bool isRetry,
@@ -1777,7 +1787,7 @@ class DeviceCachingAllocator {
     // Outside mutex to avoid deadlocks.
     auto context = maybeGatherContext(RecordContext::STATE);
 
-    std::scoped_lock<std::recursive_mutex> lock(mutex);
+    std::unique_lock<std::recursive_mutex> lock(mutex);
     if (!is_capture_context()) [[likely]] {
       process_events(context);
     }
@@ -1789,6 +1799,17 @@ class DeviceCachingAllocator {
 
     // First, try to get a block from the existing pool.
     bool block_found = get_free_block(params);
+    if (!block_found) {
+      // Callbacks may free blocks, which acquires the GIL and other devices'
+      // mutexes, so they must run unlocked.
+      lock.unlock();
+      trigger_free_memory_callbacks();
+      lock.lock();
+      // The pool may have changed while unlocked.
+      params.pool = &get_pool(size, &queue);
+      params.stat_types = get_stat_types_for_pool(*params.pool);
+      block_found = get_free_block(params);
+    }
     // Can't reuse an existing block, try to get a new one.
     if (!block_found) {
       block_found = alloc_block(params, false, context) ||
