@@ -8310,6 +8310,20 @@ for dtype in (torch.int32, torch.int64):
         self.common(fn, (torch.randn(6, 4),))
         self.common(fn_dtype, (torch.randn(6, 4),), reference_in_float=False)
 
+    def test_as_strided_scatter_on_dtype_view_of_intermediate(self):
+        # the scatter writes through an int32 view of a float32 buffer, which must
+        # keep the bits, not convert the values
+        def fn(x):
+            y = x * 2
+            src = torch.ones(40, dtype=torch.int32, device=x.device)
+            return (
+                torch.as_strided_scatter(y.view(torch.int32), src, (40,), (1,), 1) + 1
+            )
+
+        self.common(
+            fn, (torch.randn(8, 6),), reference_in_float=False, check_lowp=False
+        )
+
     def test_as_strided_scatter_on_input_with_storage_offset(self):
         def fn(x):
             return (
