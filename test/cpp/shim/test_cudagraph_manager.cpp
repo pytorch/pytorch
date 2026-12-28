@@ -8,6 +8,7 @@
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAEvent.h>
 #include <ATen/cuda/CUDAGraph.h>
 #include <ATen/cuda/Sleep.h>
 #include <ATen/record_function.h>
@@ -96,6 +97,25 @@ struct Region {
 
 at::Tensor affine(const at::Tensor& x) {
   return x * 2 + 1;
+}
+
+// How many cycles at::cuda::sleep spins per millisecond, measured once with a
+// short spin. The rate differs between GPUs (a 25 MHz wall clock on MI200), so
+// fixed cycle counts can sleep for very different times.
+int64_t sleep_cycles_per_ms() {
+  static const int64_t cycles_per_ms = [] {
+    constexpr int64_t probe_cycles = 1 << 20;
+    at::cuda::sleep(probe_cycles); // warm up
+    at::cuda::CUDAEvent start(cudaEventDefault);
+    at::cuda::CUDAEvent end(cudaEventDefault);
+    start.record();
+    at::cuda::sleep(probe_cycles);
+    end.record();
+    end.synchronize();
+    float probe_ms = std::max(start.elapsed_time(end), 1e-3f);
+    return static_cast<int64_t>(probe_cycles / probe_ms);
+  }();
+  return cycles_per_ms;
 }
 
 at::Tensor slow_affine(const at::Tensor& x) {
@@ -560,7 +580,7 @@ TEST_F(CudaGraphManagerTest, FailedReplayLeavesNoOutputs) {
     // waits behind a long sleep.
     at::cuda::CUDAStreamGuard guard(failing_stream);
     auto restore = limit_memory(32 << 20);
-    at::cuda::sleep(1 << 30);
+    at::cuda::sleep(1000 * sleep_cycles_per_ms());
     expect_error([&] { run(manager, region, x); }, "API call failed at");
     // libtorch keeps the cause.
     std::string cause = torch_exception_get_what_without_backtrace();

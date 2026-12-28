@@ -36,6 +36,16 @@ TORCH_PYTHON_API void activateGPUTrace();
 TORCH_PYTHON_API extern PyObject* THPVariableClass;
 TORCH_PYTHON_API extern PyObject* ParameterClass;
 
+// Interned by THPVariable_initModule. Hot attribute lookups use these rather
+// than C strings because the type attribute cache keys on the name object's
+// identity.
+struct THPVariableInternedStrings {
+  PyObject* torch_function;
+  PyObject* torch_dispatch;
+  PyObject* data_ptr;
+};
+TORCH_PYTHON_API extern THPVariableInternedStrings THPVariable_interned_strings;
+
 bool THPVariable_initModule(PyObject* module);
 TORCH_PYTHON_API PyObject* THPVariable_Wrap(at::TensorBase&& var);
 TORCH_PYTHON_API PyObject* THPVariable_Wrap(const at::TensorBase& var);
@@ -57,6 +67,19 @@ inline bool THPVariable_CheckExact(PyObject* obj) {
   return THPVariable_CheckTypeExact(Py_TYPE(obj));
 }
 
+namespace torch::detail {
+// These exact builtins cannot inherit from a heap type or override __class__.
+// Other static types, notably weakref proxies, can forward __class__.
+inline bool is_common_builtin(PyObject* obj) {
+  auto* type = Py_TYPE(obj);
+  return !PyType_HasFeature(type, Py_TPFLAGS_HEAPTYPE) &&
+      (type == &PyLong_Type || type == &PyFloat_Type || type == &PyBool_Type ||
+       type == &PyComplex_Type || type == &PySlice_Type ||
+       type == &PyTuple_Type || type == &PyList_Type || Py_IsNone(obj) ||
+       obj == Py_Ellipsis);
+}
+} // namespace torch::detail
+
 inline bool THPVariable_Check(PyObject* obj) {
   if (!THPVariableClass)
     return false;
@@ -64,6 +87,12 @@ inline bool THPVariable_Check(PyObject* obj) {
   // Fast path
   if (THPVariable_CheckExact(obj)) {
     return true;
+  }
+
+  // Tensor's metaclass inherits type.__instancecheck__, so these builtins
+  // cannot be virtual instances of Tensor either.
+  if (torch::detail::is_common_builtin(obj)) {
+    return false;
   }
 
   const auto result = PyObject_IsInstance(obj, THPVariableClass);
@@ -87,7 +116,9 @@ std::pair<py::object, py::dict> parseIValuesToPyArgsKwargs(
 // (parseIValuesToPyArgsKwargs): arguments [0, num_positional) positionally,
 // i.e. up to the last positional argument that isn't equal to its default,
 // and, as kwargs, the kwarg-only arguments (from kwarg_only_start on) that
-// aren't equal to their defaults.
+// aren't equal to their defaults. PyObject dispatch's top-level fast path
+// (python_dispatch.cpp) passes them the same way without converting them to
+// IValues.
 struct PythonKernelArgSplit {
   size_t num_positional;
   size_t kwarg_only_start;
