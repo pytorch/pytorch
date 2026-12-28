@@ -44,8 +44,8 @@ Tiles: both kernels run the 256x256 tile, except a narrow all-gather at small M 
 128x256: a different state (the tile is in its key) with the same kernel body and the same per-element accumulation over
 K; the tile order is recomputed for the tile grid.
 
-Widths: the kernels take whole tiles of K and N. FP8 calls of other widths run on zero-padded operands (_padded) and
-return outputs of the caller's shape. The state is the padded shape's.
+Widths: the kernels take whole tiles of K and N. Calls of other widths run on zero-padded operands (_padded) and return
+outputs of the caller's shape. The state is the padded shape's.
 """
 
 from __future__ import annotations
@@ -181,12 +181,13 @@ def _aligned(t):
     return t if t.data_ptr() % 16 == 0 else t.clone(memory_format=torch.preserve_format)
 
 
-def _padded(k, n, world, *, ag):
-    """(K, N) of an FP8 call rounded up to what the kernels take: whole pairs of 128-wide K tiles (guarding half a
-    pair in the K loop makes the kernel several times slower) and whole 256-column tiles, 1024 columns for the TP 8
-    reduce-scatter (see _rs_fits). Unchanged if the padding would add too much work."""
+def _padded(k, n, world, *, ag, fp8):
+    """(K, N) of a call rounded up to what the kernels take: whole pairs of K tiles, 64 wide for BF16 and 128 for FP8
+    (guarding half a pair in the FP8 K loop makes the kernel several times slower), and whole 256-column tiles, 1024
+    columns for the TP 8 reduce-scatter (see _rs_fits). Unchanged if the padding would add too much work."""
+    kq = 256 if fp8 else 128
     nq = 1024 if world == 8 and not ag else 256
-    kp, np = -(-k // 256) * 256, -(-n // nq) * nq
+    kp, np = -(-k // kq) * kq, -(-n // nq) * nq
     return (kp, np) if kp * np <= PAD_MAX_WORK * k * n else (k, n)
 
 
@@ -243,7 +244,9 @@ def _ag_meta(A_shard, Bs, gather_dim, world):
     ok = [
         i
         for i, B in enumerate(Bs)
-        if lays[i] is not None and _ag_fits(lm, k, B.shape[1], world)
+        if lays[i] is not None
+        and B.shape[1] % 8 == 0  # the kernel stores 8 columns at a time
+        and _ag_fits(lm, *_padded(k, B.shape[1], world, ag=True, fp8=False), world)
     ]
     if not ok:
         return None
@@ -281,7 +284,9 @@ def _rs_meta(A, B, reduce_op, scatter_dim, world):
         return None
     b_t = _b_transposed(B)
     (m, k), n = a.shape, B.shape[1]
-    if b_t is None or A.shape[scatter_dim] % world or not _rs_fits(m, k, n, world):
+    if b_t is None or A.shape[scatter_dim] % world:
+        return None
+    if not _rs_fits(m, *_padded(k, n, world, ag=False, fp8=False), world):
         return None
     return k, n, b_t
 
@@ -331,7 +336,7 @@ def _scaled_meta(a, b, sa, sb, world, *, rowwise, ag):
         return False
     # Measured: a padded tensor-wise all-gather only breaks even with the unfused calls, so it is not padded.
     if rowwise or not ag:
-        k, n = _padded(k, n, world, ag=ag)
+        k, n = _padded(k, n, world, ag=ag, fp8=True)
     if ag:
         return (
             rows * world <= 262144
@@ -618,13 +623,14 @@ class _AGState:
         return gat, c
 
 
-def _ag_2d(a, b, k, n, b_t, group, scales=None):
-    """The gathered A [M, K] and A @ b [M, N] for a contiguous, aligned 2D shard a."""
+def _ag_2d(a, b, k, n, b_t, group, scales=None, return_a=True):
+    """The gathered A [M, K] (None without return_a) and A @ b [M, N] for a contiguous, aligned 2D shard a."""
     world, lm = group.size(), a.shape[0]
     out_k, cols = k, n
+    k, n = _padded(k, n, world, ag=True, fp8=scales is not None)
+    a, b = _pad(a, lm, k), _pad(b, k, n)
     if scales is not None:
-        k, n = _padded(k, n, world, ag=True)
-        a, b, scales = _pad(a, lm, k), _pad(b, k, n), (scales[0], _pad(scales[1], 1, n))
+        scales = scales[0], _pad(scales[1], 1, n)
     tile = _ag_tile(lm, n, world)
     skey = (
         "ag",
@@ -654,7 +660,7 @@ def _ag_2d(a, b, k, n, b_t, group, scales=None):
             )
         _order_streams(st)
         gat, c = st(a, b, scales)
-    return gat[:, :out_k].contiguous(), c
+    return (gat[:, :out_k].contiguous() if return_a else None), c
 
 
 def all_gather_matmul(
@@ -675,7 +681,8 @@ def all_gather_matmul(
         return t.view(*lead, -1).flatten(0, 1).movedim(0, gather_dim)
 
     a = _aligned(_flat(A_shard, gather_dim))
-    gat, c = _ag_2d(a, _aligned(Bs[i]), k, n, b_t, group)
+    need_a = return_A or len(Bs) > 1
+    gat, c = _ag_2d(a, _aligned(Bs[i]), k, n, b_t, group, return_a=need_a)
     outs = [c if j == i else torch.mm(gat, b) for j, b in enumerate(Bs)]
     return (unflatten(gat) if return_A else None), [unflatten(o) for o in outs]
 
@@ -787,9 +794,10 @@ def _rs_2d(a, b, k, n, b_t, group, scales=None):
     """This rank's chunk [M / TP, N] of the sum over ranks of a @ b, for a contiguous, aligned 2D a."""
     world, m = group.size(), a.shape[0]
     cols = n
+    k, n = _padded(k, n, world, ag=False, fp8=scales is not None)
+    a, b = _pad(a, m, k), _pad(b, k, n)
     if scales is not None:
-        k, n = _padded(k, n, world, ag=False)
-        a, b, scales = _pad(a, m, k), _pad(b, k, n), (scales[0], _pad(scales[1], 1, n))
+        scales = scales[0], _pad(scales[1], 1, n)
     g, c, r = _rs_config(k, n, world)
     skey = (
         "rs",

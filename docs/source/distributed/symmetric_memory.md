@@ -75,11 +75,11 @@ accumulation. For contraction dimension `K` and output width `N`
 and `min(24576, 8*K)` (row-wise scales) or `min(16384, 6*K)` (tensor-wise
 scales) for all-gather.
 
-The kernels take `K` and `N` in multiples of 256 (`N` in multiples of 1024 for
-reduce-scatter at TP8). Other widths are zero-padded to the next multiple and
+The kernels take `K` in multiples of 256 (128 for BF16) and `N` in multiples of
+256 (1024 for reduce-scatter at TP8). Other widths are zero-padded to the next multiple and
 the outputs trimmed, which costs copies of the operands and temporary memory
 for them. Calls where padding would add more than 25% of multiplication work,
-tensor-wise all-gathers of such widths, and all-gathers with `N` not a multiple
+tensor-wise FP8 all-gathers of such widths, and all-gathers with `N` not a multiple
 of 8 use the stock implementation.
 
 Reduce-scatter requires sum without reshaping and scales

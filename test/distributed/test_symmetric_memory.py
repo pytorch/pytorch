@@ -1850,6 +1850,9 @@ _FLY_ENV = "TORCH_SYMM_MEM_ENABLE_FLYDSL_ASYNC_TP"
 _FLY_AG_SHAPES = {
     "k384_n768_col": (8192, 384, 768, "col"),
     "k1152_n1280_row": (16384, 1152, 1280, "row"),
+    # Zero-padded to K 512, N 768
+    "k448_n712_col": (8192, 448, 712, "col"),
+    "k448_n712_row": (8192, 448, 712, "row"),
 }
 # layout -> TP -> (M, K, N, B layout) that _fused_flydsl admits for the reduce-scatter
 _FLY_RS_SHAPES = {
@@ -1862,6 +1865,12 @@ _FLY_RS_SHAPES = {
         8: (4096, 640, 3072, "col"),
         4: (8192, 640, 768, "col"),
         2: (8192, 640, 768, "col"),
+    },
+    # Zero-padded to K 640, N 1024 (TP 8) or 768
+    "col_padded": {
+        8: (4096, 600, 1000, "col"),
+        4: (8192, 600, 700, "col"),
+        2: (8192, 600, 700, "col"),
     },
 }
 
@@ -3048,11 +3057,14 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     @skip_if_no_flydsl
     @mock.patch.dict(os.environ, {_FLY_ENV: "1"})
-    def test_fused_flydsl_graph_capture(self) -> None:
+    @parametrize(
+        "ag_shape,rs_shape", [("k384_n768_col", "col"), ("k448_n712_col", "col_padded")]
+    )
+    def test_fused_flydsl_graph_capture(self, ag_shape: str, rs_shape: str) -> None:
         """One eager call per op builds the states; then both ops in one CUDA graph, replayed with new inputs."""
         self._init_flydsl()
-        A_shard, B = self._fly_ag_inputs("k384_n768_col", 1)
-        A, Br = self._fly_rs_inputs("col", 1)
+        A_shard, B = self._fly_ag_inputs(ag_shape, 1)
+        A, Br = self._fly_rs_inputs(rs_shape, 1)
         self._fly_ag(A_shard, [B], 1, True)
         self._fly_rs(A, Br, 1)
         torch.cuda.synchronize()
@@ -3095,10 +3107,10 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
     @skip_if_no_flydsl
     @mock.patch.dict(os.environ, {_FLY_ENV: "1"})
     def test_fused_flydsl_fall_through(self) -> None:
-        """Calls the predicates reject take the next branch: fp32, K % 128, N above AG_MAX_N, an ND operand not
+        """Calls the predicates reject take the next branch: fp32, K 64, N above AG_MAX_N, an ND operand not
         restrided for its gather / scatter dim, a last-dim gather (fp32: the stock path sums K per rank) or scatter;
         and test mode. The tensors the stock path moves between ranks stay under 1 MiB (a peer copy_ of that size
-        segfaults on ROCm 10.1): the AG K % 128 one has valid rows (64 columns), the others fail whatever their rows."""
+        segfaults on ROCm 10.1): the AG K 64 one has valid rows (64 columns), the others fail whatever their rows."""
         self._init_flydsl()
         m, k, n, lay = _FLY_AG_SHAPES["k384_n768_col"]
         lm, f32, max_n = m // self.world_size, torch.float32, _fused_flydsl.AG_MAX_N
@@ -3301,16 +3313,17 @@ class FlyDSLAsyncTPPredicateTest(TestCase):
                             expected,
                         )
 
-    def test_fp8_padding(self) -> None:
+    def test_padding(self) -> None:
         padded, fp8 = _fused_flydsl._padded, torch.float8_e4m3fn
-        for k, n, w, ag, want in (
-            (6272, 17248, 4, True, (6400, 17408)),
-            (3920, 6272, 8, False, (4096, 7168)),  # N % 1024
-            (7840, 6272, 4, False, (7936, 6400)),
-            (8192, 8192, 8, False, (8192, 8192)),
-            (512, 128, 8, True, (512, 128)),  # twice the work
+        for k, n, w, ag, want, want_bf16 in (
+            (6272, 17248, 4, True, (6400, 17408), (6272, 17408)),
+            (3920, 6272, 8, False, (4096, 7168), (3968, 7168)),  # N % 1024
+            (7840, 6272, 4, False, (7936, 6400), (7936, 6400)),
+            (8192, 8192, 8, False, (8192, 8192), (8192, 8192)),
+            (512, 128, 8, True, (512, 128), (512, 128)),  # twice the work
         ):
-            self.assertEqual(padded(k, n, w, ag=ag), want)
+            self.assertEqual(padded(k, n, w, ag=ag, fp8=True), want)
+            self.assertEqual(padded(k, n, w, ag=ag, fp8=False), want_bf16)
         with torch.device("meta"):
             for tp in (4, 8):
                 for ag, k, n, row, tensor in (
@@ -3472,10 +3485,14 @@ class FlyDSLAsyncTPPredicateTest(TestCase):
             A3 = meta(lm // 2, 2, k).movedim(0, 1)
             self.assertEqual(ok(A, [B], 0, w), (k, n, True, 0), f"TP {w}")
             self.assertEqual(ok(A3, [wt(k, n, "row")], 1, w), (k, n, False, 0))
+            # Zero-padded to 512 x 768; the call keeps its own K and N.
+            got = ok(meta(lm, 448), [wt(448, 712)], 0, w)
+            self.assertEqual(got, (448, 712, True, 0), f"TP {w}")
             for what, args in (
                 ("fp32", (meta(lm, k, dtype=torch.float32), [B], 0)),
                 ("no B", (A, [], 0)),
-                ("K % 128", (meta(lm, k + 64), [wt(k + 64, n)], 0)),
+                ("K padded to twice", (meta(lm, 64), [wt(64, n)], 0)),
+                ("N % 8", (A, [wt(k, n - 4)], 0)),
                 ("M 0", (meta(0, k), [B], 0)),
                 ("N 0", (A, [wt(k, 0)], 0)),
                 ("K 0", (meta(lm, 0), [wt(0, n, "row")], 0)),
@@ -3532,11 +3549,14 @@ class FlyDSLAsyncTPPredicateTest(TestCase):
             A3 = meta(m // 2, 2, k).movedim(0, 1)
             self.assertEqual(ok(A, B, "sum", 0, w), (k, n, True), f"TP {w}")
             self.assertEqual(ok(A3, B, "sum", 1, w), (k, n, True), f"TP {w}")
+            # Zero-padded to K 640 and N % 256 (1024 at TP 8); the call keeps its own K and N.
+            got = ok(meta(m, 600), wt(600, n - 60, lay), "sum", 0, w)
+            self.assertEqual(got, (600, n - 60, True), f"TP {w}")
             for what, args in (
                 ("fp32", (meta(m, k, dtype=torch.float32), B, "sum", 0)),
                 ("last-dim scatter", (A, B, "sum", 1)),
                 ("avg", (A, B, "avg", 0)),
-                ("K % 128", (meta(m, k + 64), wt(k + 64, n, lay), "sum", 0)),
+                ("K padded to twice", (meta(m, 64), wt(64, n, lay), "sum", 0)),
                 ("M 0", (meta(0, k), B, "sum", 0)),
                 ("N 0", (A, wt(k, 0), "sum", 0)),
                 ("K 0", (meta(m, 0), wt(0, n, "row"), "sum", 0)),
