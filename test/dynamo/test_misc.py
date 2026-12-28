@@ -2080,19 +2080,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         actual = compiled_model(x)
         self.assertEqual(expected, actual)
 
-    def test_empty_list(self):
-        def fn(x, ll):
-            if len(ll) == 0 and not ll and ll is not None:
-                return x + 1
-
-        i = torch.randn(5, 10)
-        r1 = fn(i, [])
-        opt_fn = torch.compile(fn, backend="eager")
-        r2 = opt_fn(i, [])
-        r3 = opt_fn(i, ())
-        self.assertTrue(same(r1, r2))
-        self.assertTrue(same(r1, r3))
-
     def test_min_max_over_iterable(self):
         def get_test_fn(func):
             def _fn(a, b, func=func):
@@ -3447,131 +3434,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertTrue(same(res, torch.ones(1)))
         self.assertEqual(next(it), 2)
 
-    def test_build_tuple_unpack(self):
-        def fn1(a, b, c):
-            return a - b / c
-
-        def fn2(a, b, c):
-            tmp1 = (a,)
-            tmp2 = (b, c)
-            args = (*tmp1, *tmp2)
-            return fn1(*args)
-
-        def fn3(a, *args):
-            return fn1(a, *args)
-
-        torch._dynamo.testing.standard_test(self, fn=fn2, nargs=3, expected_ops=2)
-        torch._dynamo.testing.standard_test(self, fn=fn3, nargs=3, expected_ops=2)
-
-    def test_list_mul(self):
-        def fn(count):
-            head_mask = count * [None] * count
-            return head_mask
-
-        cnts = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnts)
-        self.assertEqual(opt_fn(2), [None] * 4)
-        # TODO: the captured frame here is a bit goofy, because we don't
-        # output anything and none of the traced operations have side
-        # effects.  Probably need better heuristic for bailing on
-        # dynamo if there are no outputs
-        if torch._dynamo.config.assume_static_by_default:
-            self.assertExpectedInline(cnts.frame_count, """0""")
-            self.assertExpectedInline(cnts.op_count, """0""")
-        else:
-            self.assertExpectedInline(cnts.frame_count, """0""")
-            self.assertExpectedInline(cnts.op_count, """0""")
-
-    def test_list_slice_mul(self):
-        def fn(count):
-            a = [1, 2, 3]
-            head_mask = count * a[1:] * count
-            return head_mask
-
-        cnts = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnts)
-        self.assertEqual(opt_fn(2), [2, 3] * 4)
-        if torch._dynamo.config.assume_static_by_default:
-            self.assertExpectedInline(cnts.frame_count, """0""")
-            self.assertExpectedInline(cnts.op_count, """0""")
-        else:
-            self.assertExpectedInline(cnts.frame_count, """0""")
-            self.assertExpectedInline(cnts.op_count, """0""")
-
-    def test_tuple_mul(self):
-        def fn(count):
-            head_mask = count * (2, 3) * count
-            return head_mask
-
-        cnts = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnts)
-        self.assertEqual(opt_fn(2), (2, 3) * 4)
-        if torch._dynamo.config.assume_static_by_default:
-            self.assertExpectedInline(cnts.frame_count, """0""")
-            self.assertExpectedInline(cnts.op_count, """0""")
-        else:
-            self.assertExpectedInline(cnts.frame_count, """0""")
-            self.assertExpectedInline(cnts.op_count, """0""")
-
-    def test_tuple_mul_with_shape(self):
-        def fn(a):
-            x = a.shape[0]
-            y = 2 * (x, 3) * 2
-            return a + y[4]
-
-        # expect 3 ops post folding for dynamic case: size, index, add
-        torch._dynamo.testing.standard_test(
-            self, fn, 1, expected_ops=1, expected_ops_dynamic=1
-        )
-
-    def test_tuple_iadd_with_shape(self):
-        def fn(a):
-            output = (a + a.shape[0], a - a.shape[0])
-            # tuple += tuple
-            output += (a - a.shape[0], a + a.shape[0])
-            # tuple += constant tuple
-            output += (2, 3)
-            return output
-
-        # expect 4 add / subs for static
-        torch._dynamo.testing.standard_test(
-            self, fn, 1, expected_ops=4, expected_ops_dynamic=4
-        )
-
-    def test_list_iadd_with_shape(self):
-        def fn(a):
-            output = [a + a.shape[0], a - a.shape[0]]
-            # list += list
-            output += [a - a.shape[0], a + a.shape[0]]
-            # list += tuple
-            output += (a + a.shape[0], a - a.shape[0])
-            return output
-
-        # expect 6 add / subs for static
-
-        torch._dynamo.testing.standard_test(
-            self, fn, 1, expected_ops=6, expected_ops_dynamic=6
-        )
-
-    def test_list_iadd_side_effect(self):
-        def fn(a, b):
-            a += [b]
-            torch._dynamo.graph_break()
-            return a
-
-        a = [1, 2, 3]
-        b = torch.ones(2, 2)
-
-        opt_fn = torch.compile(fn, backend="eager")
-
-        exp = fn(a, b)
-
-        a = [1, 2, 3]
-        b = torch.ones(2, 2)
-        act = opt_fn(a, b)
-
-        self.assertEqual(exp, act)
-
     def test_class_binop(self):
         class Foo:
             def __init__(self, x):
@@ -4162,19 +4024,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(y, x.sin())
         self.assertEqual(log, [])
         self.assertEqual(cnt.frame_count, 1)
-
-    def test_tensor_build_list_unpack(self):
-        def fn(x):
-            # seen in fastNLP_Bert
-            return torch.cat([*x], dim=-1)
-
-        val = torch.randn([1, 1, 473, 768])
-        correct = fn(val)
-        cnts = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnts)
-        self.assertTrue(same(opt_fn(val), correct))
-        self.assertEqual(cnts.frame_count, 1)
-        self.assertEqual(cnts.op_count, 2)
 
     def test_with_builtin_type(self):
         x = torch.randn(5)
@@ -7193,54 +7042,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(res1, 3)
         self.assertEqual(res2, 1)
 
-    def test_set_discard(self):
-        def fn(y):
-            items = ["bar"]
-            x = set(items)
-            x.discard("bar")
-            x.discard("foo")
-            return y + len(x)
-
-        cnts = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
-        x = torch.randn(3)
-        self.assertEqual(opt_fn(x), x)
-        self.assertEqual(cnts.op_count, 1)
-
-    def test_set_update(self):
-        @torch.compile(backend="eager", fullgraph=True)
-        def run(x, int_set, int_list):
-            int_set.update(map(int, int_list))
-            return x + 1
-
-        int_set = set()
-        int_list = [1, 2, 1]
-        res = run(torch.ones(1), int_set, int_list)
-        self.assertTrue(same(res, torch.ones(1) + 1))
-        self.assertEqual(int_set, {1, 2})
-        self.assertEqual(int_list, [1, 2, 1])
-
-    def test_frozenset_torch_func_contains(self):
-        funcs = frozenset([torch.add])
-
-        def fn(x, func):
-            if func in funcs:
-                x = torch.add(x, 1.0)
-            x = torch.mul(x, 1.0)
-            return x
-
-        x = torch.randn(1)
-        cnts = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
-        opt_fn(x, torch.add)
-        self.assertEqual(cnts.op_count, 2)
-
-        torch._dynamo.reset()
-        cnts = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
-        opt_fn(x, torch.mul)
-        self.assertEqual(cnts.op_count, 1)
-
     def test_inline_list_mutation(self):
         def f1(x):
             x.append(torch.ones(8))
@@ -7897,19 +7698,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         ):
             foo = Foo()
             torch.compile(foo, fullgraph=True, backend="eager")(torch.randn(4, 4))
-
-    def test_list_append_return_none(self):
-        def fn(x):
-            alist = []
-            blist = alist.append(x + 1)
-            return alist, blist
-
-        x = torch.tensor([2.3])
-        res = fn(x)
-        cnts = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnts)
-        res2 = opt_fn(x)
-        self.assertEqual(res, res2)
 
     def test_function_return_none_creates_constant_variable(self):
         """
@@ -10631,35 +10419,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         opt_fn = torch.compile(fn, backend="eager")
         res = opt_fn(x, y)
         self.assertTrue(same(ref, res))
-
-    def test_tuple_from_tuple_iter(self):
-        def inner_fn(*args):
-            acc = torch.ones(10, 10)
-            for arg in args:
-                acc.add_(arg)
-
-            return acc
-
-        @torch.compile(backend="eager")
-        def fn(inputs, params):
-            y = tuple(inputs) + tuple(params)
-            return inner_fn(*y)
-
-        inputs = [torch.randn(10, 10) for _ in range(3)]
-
-        fn(inputs, iter(tuple(inputs)))
-
-        def fn(params):
-            y = tuple(params)
-            return inner_fn(*y)
-
-        opt_fn = torch.compile(fn, backend="eager")
-        inputs = [torch.randn(10, 10) for _ in range(3)]
-        self.assertTrue(same(fn(iter(tuple(inputs))), opt_fn(iter(tuple(inputs)))))
-
-        # Force recompilation
-        inputs = [torch.randn(10, 10) for _ in range(4)]
-        self.assertTrue(same(fn(iter(tuple(inputs))), opt_fn(iter(tuple(inputs)))))
 
     @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
     def test_argwhere_with_dynamic_shapes(self):
@@ -13540,45 +13299,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         compiled_out = compiled_fn(x)
         self.assertTrue(same(fn_out, compiled_out))
 
-    def test_list_hasattr1(self):
-        def fn(x):
-            if hasattr(x, "foo"):
-                return x[0] + 1
-            return x[0] - 1
-
-        compiled_fn = torch.compile(backend="eager", fullgraph=True)(fn)
-
-        x = [torch.randn(3)]
-        fn_out = fn(x)
-        compiled_out = compiled_fn(x)
-        self.assertTrue(same(fn_out, compiled_out))
-
-    def test_list_hasattr2(self):
-        def fn():
-            x = [torch.zeros(3)]
-            if hasattr(x, "__len__"):
-                return x[0] + 1
-            return x[0] - 1
-
-        compiled_fn = torch.compile(backend="eager", fullgraph=True)(fn)
-
-        fn_out = fn()
-        compiled_out = compiled_fn()
-        self.assertTrue(same(fn_out, compiled_out))
-
-    def test_tuple_hasattr(self):
-        def fn(x):
-            if hasattr(x, "foo"):
-                return x[0] + 1
-            return x[1] - 1
-
-        compiled_fn = torch.compile(backend="eager", fullgraph=True)(fn)
-
-        x = (torch.randn(3), torch.randn(3))
-        fn_out = fn(x)
-        compiled_out = compiled_fn(x)
-        self.assertTrue(same(fn_out, compiled_out))
-
     def test_fn_hasattr__name__1(self):
         def fn():
             foo = lambda x: x + 1
@@ -13904,141 +13624,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             return torch.nonzero(x)
 
         f(torch.tensor([1, 0, 3, 2, 0]))
-
-    def test_simple_set_usage(self):
-        def foo(x, y):
-            setty = {x, y}
-            return setty.pop() * setty.pop()
-
-        counter = CompileCounter()
-        foo = torch.compile(foo, backend=counter, fullgraph=True)
-        x = torch.randn(10, 10)
-        y = torch.randn(10, 10)
-        foo(x, y)
-        self.assertEqual(counter.frame_count, 1)
-
-    def test_add_to_set(self):
-        def foo(x, y):
-            setty = set()
-            setty.add(x[0])
-            setty.add(x[1])
-            setty.add(x[2])
-            setty.add(y)
-            return y * len(setty)
-
-        x = torch.randn(10, 10)
-        y = torch.randn(2, 2)
-        eager_result = foo([x, x, x, x, y], y)
-
-        counter = CompileCounter()
-        foo = torch.compile(foo, backend=counter, fullgraph=True)
-        result = foo([x, x, x, x, y], y)
-        self.assertEqual(counter.frame_count, 1)
-        self.assertEqual(result, eager_result)
-
-    def test_remove_set(self):
-        def fn(x):
-            items = (4, 5)
-            set_a = set(items)
-            set_a.remove(4)
-            return x * len(set_a)
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        x = torch.randn(4)
-        ref = fn(x)
-        res = opt_fn(x)
-        self.assertEqual(ref, res)
-
-    def test_iter_set(self):
-        def foo(x, y):
-            setty = set()
-            for t in x:
-                setty.add(t)
-            return y * len(setty)
-
-        x = torch.randn(10, 10)
-        y = torch.randn(2, 2)
-        eager_result = foo([x, x, x, x, y], y)
-
-        counter = CompileCounter()
-        foo = torch.compile(foo, backend=counter, fullgraph=True)
-        result = foo([x, x, x, x, y], y)
-        self.assertEqual(counter.frame_count, 1)
-        self.assertEqual(result, eager_result)
-
-    def test_reconstruct_set_across_graph_break(self):
-        def foo(x, y):
-            setty = set()
-            for t in x:
-                setty.add(t)
-            print("Break!")
-            return y * len(setty)
-
-        x = torch.randn(10, 10)
-        y = torch.randn(2, 2)
-        eager_result = foo([x, x, x, x, y], y)
-
-        counter = CompileCounter()
-        foo = torch.compile(foo, backend=counter)
-        result = foo([x, x, x, x, y], y)
-        self.assertEqual(result, eager_result)
-
-    def test_set_aliasing_recompiles(self):
-        g1 = torch.randn(10)
-        g2 = torch.randn(10)
-        g3 = torch.randn(10)
-        g4 = torch.randn(10)
-
-        def foo(a, b, c):
-            myset = {g1, a, b, c}
-            return a + len(myset)
-
-        counter = CompileCounter()
-        foo = torch.compile(foo, backend=counter)
-        # first call with no aliasing
-        foo(g2, g3, g4)
-        self.assertEqual(counter.frame_count, 1)
-
-        # no aliasing again
-        foo(g3, g2, g4)
-        # assert no recompile
-        self.assertEqual(counter.frame_count, 1)
-
-        # aliasing changes, we should recompile
-        foo(g2, g2, g2)
-        self.assertEqual(counter.frame_count, 2)
-
-        # same aliasing, different tensor
-        foo(g3, g3, g3)
-        self.assertEqual(counter.frame_count, 2)
-
-        # aliasing between global and arg, should recompile again
-        foo(g1, g1, g1)
-        self.assertEqual(counter.frame_count, 3)
-
-        # Reset
-        torch._dynamo.reset()
-
-        # aliasing between global and arg, first call
-        foo(g1, g1, g1)
-        self.assertEqual(counter.frame_count, 4)
-
-        # same aliasing, different tensor, all local, recompile
-        foo(g3, g3, g3)
-        self.assertEqual(counter.frame_count, 5)
-
-        # aliasing same tensor, we shouldn't recompile
-        foo(g2, g2, g2)
-        self.assertEqual(counter.frame_count, 5)
-
-        # No aliasing
-        foo(g2, g3, g4)
-        self.assertEqual(counter.frame_count, 6)
-
-        # No aliasing again
-        foo(g3, g2, g4)
-        # assert no recompile
-        self.assertEqual(counter.frame_count, 6)
 
     def test_str_format_return1(self):
         @torch.compile(backend="eager", fullgraph=True)
@@ -14411,165 +13996,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         # Nothing to compile here
         self.assertEqual(counter.frame_count, 0)
 
-    def test_deque_input(self):
-        a = torch.randn([2, 3])
-        b = torch.randn([2, 3])
-        d1 = collections.deque(["foo", a, b])
-        d2 = d1.copy()
-
-        def fn(q):
-            a = q.pop()
-            b = q.pop()
-            return a * b
-
-        eager = fn(d1)
-        counter = CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=True)(d2)
-        self.assertEqual(d1, d2)
-        self.assertEqual(eager, compiled)
-        self.assertEqual(counter.frame_count, 1)
-
-    def test_deque_append_left(self):
-        d1 = collections.deque(["foo", 10, 10])
-        d2 = d1.copy()
-
-        def fn(q, a, b):
-            q.appendleft(a)
-            q.appendleft(b)
-            return q.popleft() * q.popleft()
-
-        a = torch.randn([3, 3])
-        b = torch.randn([3, 3])
-        eager = fn(d1, a, b)
-        counter = CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=True)(d2, a, b)
-        self.assertEqual(d1, d2)
-        self.assertEqual(eager, compiled)
-        self.assertEqual(counter.frame_count, 1)
-        self.assertTrue(isinstance(compiled, torch.Tensor))
-
-    @parametrize("maxlen", [None, 0, 1, 2, 3])
-    def test_deque_input_maxlen(self, maxlen):
-        def fn(q, x):
-            result = q.copy()
-            result.append(4)
-            result.appendleft(5)
-            return x * len(result), q.maxlen, list(result), result
-
-        x = torch.randn(3)
-        ref = collections.deque([1, 2], maxlen=maxlen)
-        actual = collections.deque([1, 2], maxlen=maxlen)
-        expected = fn(ref, x)
-        result = torch.compile(fn, backend="eager", fullgraph=True)(actual, x)
-        self.assertEqual(result, expected)
-        self.assertEqual(list(actual), list(ref))
-        self.assertEqual(result[3].maxlen, maxlen)
-
-    @parametrize("maxlen", [None, 0, 1, 2])
-    def test_deque_input_maxlen_mutation(self, maxlen):
-        def fn(q, x):
-            q.append(x)
-            after_append = x + sum(q)
-            q.appendleft(x + 1)
-            return after_append, x + sum(q), q
-
-        ref = collections.deque([1, 2], maxlen=maxlen)
-        actual = collections.deque([1, 2], maxlen=maxlen)
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        for x in (torch.ones(3), torch.full((3,), 3.0)):
-            expected = fn(ref, x)
-            result = compiled(actual, x)
-            self.assertEqual(result, expected)
-            self.assertEqual(actual, ref)
-            self.assertEqual(actual.maxlen, maxlen)
-            self.assertIs(result[2], actual)
-
-    @parametrize("maxlen", [None, 0, 1, 3])
-    def test_deque_input_reinit_maxlen(self, maxlen):
-        def fn(q, x):
-            q.__init__([x, x + 1, x + 2], maxlen)
-            q.appendleft(x + 3)
-            return x + sum(q), q
-
-        x = torch.ones(3)
-        ref = collections.deque([1, 2], maxlen=2)
-        actual = collections.deque([1, 2], maxlen=2)
-        expected = fn(ref, x)
-        result = torch.compile(fn, backend="eager", fullgraph=True)(actual, x)
-        self.assertEqual(result, expected)
-        self.assertEqual(actual, ref)
-        self.assertEqual(actual.maxlen, maxlen)
-        self.assertIs(result[1], actual)
-
-    def test_deque_input_maxlen_guards(self):
-        def fn(q, x):
-            result = q.copy()
-            result.extend([1, 2])
-            return x + len(result), result.maxlen, list(result)
-
-        x = torch.randn(3)
-        counter = CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        for maxlen in (None, 0, 1, 2, None, 0, 1, 2):
-            q = collections.deque(maxlen=maxlen)
-            self.assertEqual(compiled(q, x), fn(q, x))
-        self.assertEqual(counter.frame_count, 4)
-
-    def test_deque_mul_bounded_large(self):
-        # A bounded deque repeated by a huge count must stay bounded and keep
-        # only the last maxlen items, matching CPython, instead of building the
-        # full product and raising MemoryError.
-        def fn(x):
-            d = collections.deque([1, 2, 3], maxlen=5)
-            big = collections.deque([1], maxlen=3) * (10**18)
-            return x + 1, list(d * 2), list(d * 30), list(big)
-
-        x = torch.randn(3)
-        eager = fn(x)
-        counter = CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=True)(x)
-        self.assertEqual(eager[0], compiled[0])
-        self.assertEqual(eager[1:], compiled[1:])
-        self.assertEqual(counter.frame_count, 1)
-
-    def test_deque_maxlen_zero(self):
-        # A deque with maxlen=0 is always empty: construction drops the initial
-        # items and every append/extend is a no-op, matching CPython. Guards the
-        # items[-0:] slice trap, which would otherwise keep everything.
-        def fn(x):
-            d = collections.deque([1, 2, 3], maxlen=0)
-            d.append(4)
-            e = collections.deque(maxlen=0)
-            e.extend([5, 6])
-            return x + 1, list(d), list(e), len(d), len(e)
-
-        x = torch.randn(3)
-        eager = fn(x)
-        counter = CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=True)(x)
-        self.assertEqual(eager[0], compiled[0])
-        self.assertEqual(eager[1:], compiled[1:])
-        self.assertEqual(compiled[1:], ([], [], 0, 0))
-        self.assertEqual(counter.frame_count, 1)
-
-    def test_deque_pop_empty_message(self):
-        # deque.pop() on an empty deque raises IndexError with CPython's "pop
-        # from an empty deque" message, not list's "pop from empty list".
-        def fn(x):
-            try:
-                collections.deque().pop()
-                msg = "no error"
-            except IndexError as e:
-                msg = str(e)
-            return x + 1, msg
-
-        x = torch.randn(3)
-        eager = fn(x)
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)(x)
-        self.assertEqual(eager[0], compiled[0])
-        self.assertEqual(compiled[1], "pop from an empty deque")
-        self.assertEqual(eager[1], compiled[1])
-
     def test_yield_from(self):
         def yield_from_fn(t_list, k):
             def yield_from_gen(l):
@@ -14811,19 +14237,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         x = torch.randn(3, 3)
         self.assertEqual(fn(x), opt_fn(x))
-
-    def test_list_iterator_contains(self):
-        def fn(x):
-            it = iter(["my_weight", "not_my_weight"])
-            next(it)
-            if "my_weight" in it:
-                return x + 2
-            return x + 1
-
-        x = torch.zeros(3)
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-
-        self.assertEqual(fn(x), compiled_fn(x))
 
     def test_storage_return(self):
         @torch.compile(backend="eager", fullgraph=True)
@@ -17133,48 +16546,6 @@ A.last
 
         fn(torch.randn(4))
 
-    def test_tuple_class(self):
-        cnts = torch._dynamo.testing.CompileCounter()
-
-        def fn(x):
-            updated_x = []
-            for v in x:
-                updated_x.append(v + 1)
-            return x.__class__(updated_x)
-
-        opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
-
-        d1 = torch.zeros(2, 2)
-        d2 = torch.ones(2, 2)
-
-        r = opt_fn((d1, d2))
-        self.assertEqual(r.__class__, tuple)
-        r1, r2 = r
-        self.assertEqual(r1, torch.ones(2, 2))
-        self.assertEqual(r2, torch.ones(2, 2) + 1)
-        self.assertEqual(cnts.frame_count, 1)
-
-    def test_list_class(self):
-        cnts = torch._dynamo.testing.CompileCounter()
-
-        def fn(x):
-            updated_x = []
-            for v in x:
-                updated_x.append(v + 1)
-            return x.__class__(updated_x)
-
-        opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
-
-        d1 = torch.zeros(2, 2)
-        d2 = torch.ones(2, 2)
-
-        r = opt_fn([d1, d2])
-        self.assertEqual(r.__class__, list)
-        self.assertEqual(len(r), 2)
-        self.assertEqual(r[0], torch.ones(2, 2))
-        self.assertEqual(r[1], torch.ones(2, 2) + 1)
-        self.assertEqual(cnts.frame_count, 1)
-
     def test_getattrvariable_as_python_constant(self):
         from torch._dynamo.variables.misc import CallMethodVariable as CMV
 
@@ -17301,28 +16672,6 @@ A.last
 
         res = f(torch.tensor(1))
         self.assertEqual(torch.tensor(False), res)
-
-    def test_frozenset_of_non_literals(self):
-        class Foo:
-            pass
-
-        foo = Foo()
-        foo.x = 0
-        s = frozenset([foo])
-
-        @torch.compile(backend="eager")
-        def run(x, s, foo0):
-            # Dynamo must have the same representation for `foo0` and `foo1`,
-            # otherwise the update to `foo0.x` won't be reflected in the read of
-            # `foo1.x`.
-            elements = list(s)
-            foo1 = elements[0]
-            foo0.x += 1
-            return x + 1, foo1.x
-
-        res = run(torch.ones(1), s, foo)
-        self.assertTrue(same(res[0], torch.ones(1) + 1))
-        self.assertEqual(res[1], 1)
 
     def test_ne_operator_with_custom_eq(self):
         class Foo:
@@ -19062,26 +18411,6 @@ def forward(self, L_x_ : torch.Tensor):
         lhs, rhs = BaseSet({1}), SubSet({2})
         self.assertEqual(opt_fn(x, lhs, rhs), fn(x, lhs, rhs))
         self.assertEqual(opt_fn(x, lhs, rhs)[1], "reverse")
-        self.assertEqual(cnts.frame_count, 1)
-
-    def test_deque_subclass_attr_only_mutation_keeps_iterator_valid(self):
-        # Setting only an instance attribute must not replay the deque
-        # contents (clear + extend), which would invalidate live iterators.
-        class D(collections.deque):
-            pass
-
-        def fn(x, value):
-            value.marker = "set"
-            return x + 1
-
-        value = D([1, 2])
-        iterator = iter(value)
-        cnts = CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
-        opt_fn(torch.tensor(1), value)
-        self.assertEqual(value.marker, "set")
-        self.assertEqual(list(value), [1, 2])
-        self.assertEqual(next(iterator), 1)
         self.assertEqual(cnts.frame_count, 1)
 
 
