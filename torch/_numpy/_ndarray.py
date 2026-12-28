@@ -519,12 +519,15 @@ class ndarray:
 
         new_numel, old_numel = math.prod(shape), self.tensor.numel()
 
+        if new_numel != old_numel and self.tensor._base is not None:
+            raise ValueError("cannot resize this array: it does not own its data")
+        if new_numel > old_numel and not self.tensor.is_contiguous():
+            raise AssertionError("tensor must be contiguous for resize with growth")
+
         self.tensor.resize_(shape)
 
-        if new_numel >= old_numel:
+        if new_numel > old_numel:
             # zero-fill new elements
-            if not self.tensor.is_contiguous():
-                raise AssertionError("tensor must be contiguous for resize with growth")
             b = self.tensor.flatten()  # does not copy
             b[old_numel:].zero_()
 
