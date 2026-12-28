@@ -8318,6 +8318,24 @@ def mutate_to(changed, val, unsafe_alias=False, share_value=True):
         changed_data = changed.data
     else:
         changed_data = changed
+    # writing through a dtype view writes the base's bits. A dtype view of a realized
+    # buffer is a ReinterpretView whose dtype differs from its storage's.
+    base = None
+    if isinstance(changed_data, ir.DtypeView):
+        base = changed_data.data
+    elif isinstance(changed_data, ir.ReinterpretView):
+        dtype = changed_data.data.get_dtype()
+        if (
+            dtype != changed_data.dtype
+            and dtype.itemsize == changed_data.dtype.itemsize
+        ):
+            base = ir.DtypeView.create(changed_data, dtype)
+    if base is not None:
+        val = _view_dtype(
+            val if isinstance(val, TensorBox) else TensorBox(val), base.get_dtype()
+        )
+        mutate_to(TensorBox(base), val, unsafe_alias, share_value)
+        return changed
     if isinstance(val, TensorBox):
         val = val.data
 
