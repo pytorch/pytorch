@@ -10,6 +10,8 @@ import torch
 import torch._inductor
 from torch._higher_order_ops import foreach_map
 from torch._inductor import config
+from torch._inductor.dependencies import ReadWrites
+from torch._inductor.scheduler import Scheduler
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import run_fw_bw_and_get_code
 from torch.testing._internal.common_utils import (
@@ -573,6 +575,34 @@ class ForeachTests(TestCase):
         if "foreach_map" in op.__name__:
             kernel_count = 2
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, kernel_count)
+
+    @requires_gpu
+    def test_non_foreach_consumers_state(self):
+        def fn(xs, ys):
+            zs = torch._foreach_add(xs, ys)
+            return [z.sin() * y for z, y in zip(zs, ys)]
+
+        fused = []
+        fuse_two_nodes = Scheduler.fuse_two_nodes
+
+        def check(scheduler, node1, node2, fused_nodes):
+            node = fuse_two_nodes(scheduler, node1, node2, fused_nodes)
+            names = [n.get_name() for n in node.get_nodes()]
+            self.assertEqual(list(node.get_operation_names()), names)
+            for name in names:
+                self.assertIs(scheduler.name_to_fused_node[name], node)
+            read_writes = ReadWrites.merge_list([n.read_writes for n in node.snodes])
+            self.assertEqual(node.read_writes, read_writes)
+            self.assertFalse(node.unmet_dependencies & node.read_writes.writes)
+            fused.append(node)
+            return node
+
+        xs = [torch.rand(10, 10 + i, device=GPU_TYPE) for i in range(4)]
+        ys = [torch.rand(10, 10 + i, device=GPU_TYPE) for i in range(4)]
+        with mock.patch.object(Scheduler, "fuse_two_nodes", check):
+            self.assertEqual(torch.compile(fn)(xs, ys), fn(xs, ys))
+        self.assertGreaterEqual(len(fused), 4)
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
 
     @requires_gpu
     @all_ops
