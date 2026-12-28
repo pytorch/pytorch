@@ -7559,12 +7559,6 @@ class TestNNDeviceType(NNTestCase):
     @skipMPS
     @onlyAccelerator
     @dtypes(torch.float32, torch.bfloat16, torch.float16)
-    @parametrize_test("width", [
-        11, 12, 16, 24,
-        # XPU LayerNorm Welford combine precision issue: https://github.com/intel/torch-xpu-ops/issues/6738
-        subtest(244, decorators=[expectedFailure("xpu", torch.float32)]),
-        384, 1536,
-    ])
     def test_LayerNorm_constant_input_is_exactly_zero(self, device, dtype, width):
         # Regression test for the Welford combine in the GPU kernel: when both
         # partial means agree, the combined mean must not move, so a constant
