@@ -1249,7 +1249,7 @@ _scaled_block128x128_block1x128(
         scale_a.stride(1) == 1
       )
     ),
-    "scale_a must have strides (1, ", round_up<int64_t>(ceil_div<int64_t>(K, 128), 4), "); got ", scale_b.strides()
+    "scale_a must have strides (1, ", round_up<int64_t>(ceil_div<int64_t>(K, 128), 4), "); got ", scale_a.strides()
   );
 
   // scale_b shape
