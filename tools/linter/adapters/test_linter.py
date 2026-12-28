@@ -84,7 +84,6 @@ if TYPE_CHECKING:
 
 
 LINTER_CODE = "TEST_LINTER"
-CHUNK_SIZE = 16
 HW_CLASSIFICATION_ATTR = "hw_classification"
 INSTANTIATE_FN_NAME = "instantiate_device_type_tests"
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -966,14 +965,6 @@ def _default_num_workers() -> int | None:
     return os.cpu_count()
 
 
-def _check_file_or_log(filename: str) -> list[LintMessage]:
-    try:
-        return check_file(filename)
-    except Exception:
-        logging.critical('Failed at "%s".', filename)
-        raise
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Ensure test classes declare hw_classification.",
@@ -1014,17 +1005,15 @@ def main() -> None:
     )
     filenames = [x for x in candidates if _is_test_file(x)]
 
-    # Starting processes only pays off when checking many files.
-    if len(filenames) > CHUNK_SIZE:
-        with concurrent.futures.ProcessPoolExecutor(_default_num_workers()) as executor:
-            results = list(
-                executor.map(_check_file_or_log, filenames, chunksize=CHUNK_SIZE)
-            )
-    else:
-        results = map(_check_file_or_log, filenames)
-    for messages in results:
-        for lint_message in messages:
-            print(json.dumps(lint_message._asdict()), flush=True)
+    with concurrent.futures.ProcessPoolExecutor(_default_num_workers()) as executor:
+        futures = {executor.submit(check_file, x): x for x in filenames}
+        for future in concurrent.futures.as_completed(futures):
+            try:
+                for lint_message in future.result():
+                    print(json.dumps(lint_message._asdict()), flush=True)
+            except Exception:
+                logging.critical('Failed at "%s".', futures[future])
+                raise
 
 
 if __name__ == "__main__":
