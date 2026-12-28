@@ -5643,7 +5643,7 @@ class TestPrepareReadsWithTheAppToken(unittest.TestCase):
 
     def test_every_read_uses_the_app_token_and_follows_the_mint(self):
         tokens = env_values(self.prepare, "GH_TOKEN")
-        self.assertEqual(tokens, [self.APP_TOKEN] * 4)
+        self.assertEqual(tokens, [self.APP_TOKEN] * 3)
         first_read = self.prepare.index("GH_TOKEN:")
         self.assertLess(self.prepare.index(self.mint.strip()), first_read)
 
@@ -7412,6 +7412,7 @@ class TestTheProvenanceGuardsRejectWhenTheyDisagree(unittest.TestCase):
         read from the API, not whoever triggered the run."""
         prepare = strip_comments(job_block(STAGE2.read_text(), "prepare"))
         step = named_step(prepare, "Choose the review's runner")
+        self.assertLess(prepare.index("id: conversation"), prepare.index("id: route"))
         self.assertRegex(step, r"(?m)^        id: route$")
         env = mapping_items(indented_block(step, "env"))
         self.assertEqual(
@@ -7422,7 +7423,6 @@ class TestTheProvenanceGuardsRejectWhenTheyDisagree(unittest.TestCase):
                     "github.event.workflow_run.actor.login == 'pytorch-bot[bot]' && "
                     "github.event.workflow_run.created_at || '' }}"
                 ),
-                "GH_TOKEN": "${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}",
                 "PERCENT": "${{ vars.PR_REVIEW_SANDBOX_PERCENT }}",
                 "AUTHORS": "${{ vars.PR_REVIEW_SANDBOX_AUTHORS }}",
                 "PR_AUTHOR": "${{ steps.freshness.outputs.author }}",
@@ -8403,7 +8403,8 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
         ):
             comment = {
                 "created_at": f"2026-12-28T{time}Z",
-                "user": {"login": user},
+                "kind": "issue_comment",
+                "author": user,
                 "body": body,
             }
             with self.subTest(comment=comment, label_time=label_time):
@@ -8411,7 +8412,7 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
                     "0", authors='["alice"]', label_time=label_time, comment=comment
                 )
                 self.assertEqual(route, expected)
-        # A failed API call leaves the normal routing decision alone.
+        # Without a retained command, keep the normal routing decision.
         self.assertEqual(
             self.route("0", authors='["alice"]', label_time=end)[0], "hosted"
         )
@@ -8433,14 +8434,16 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
                 "AUTHORS": authors,
                 "PR_AUTHOR": author,
                 "BOT_LABEL_TIME": label_time,
-                "COMMENTS": json.dumps([comment]) if comment else "",
             }
+            (Path(td) / "pr-comments.json").write_text(
+                json.dumps({"items": [comment] if comment else []})
+            )
             proc, out = run_step(
                 strip_comments(job_block(self.text, "prepare")),
                 "Choose the review's runner",
                 td,
                 env,
-                {"gh": '#!/bin/bash\n[ -n "$COMMENTS" ] || exit 1\necho "$COMMENTS"\n'},
+                {},
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             return sole_outputs(self, out.read_text())[

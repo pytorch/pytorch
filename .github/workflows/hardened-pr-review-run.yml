@@ -445,67 +445,6 @@ jobs:
           fi
           echo "fresh=true" >> "$GITHUB_OUTPUT"
 
-      # The sandbox canary. PR_REVIEW_SANDBOX_PERCENT (a repository variable,
-      # 0 when unset) is the share of unlisted authors' PRs `review_sandbox`
-      # reviews instead of `review`. The bucket is a hash of the PR number, so a PR keeps its
-      # route across pushes and two of its reviews stay comparable. A value
-      # that is not a whole number from 0 to 100 counts as 0, with a warning.
-      # PR_REVIEW_SANDBOX_AUTHORS, a JSON list of logins, sends those authors'
-      # PRs to the sandbox whatever the percentage; any other value is ignored
-      # with a warning. Rolling back means setting the percentage to 0 AND
-      # clearing the list.
-      - name: Choose the review's runner
-        id: route
-        if: steps.freshness.outputs.eligible == 'true' && steps.freshness.outputs.fresh == 'true' && steps.freshness.outputs.too_large != 'true'
-        env:
-          PERCENT: ${{ vars.PR_REVIEW_SANDBOX_PERCENT }}
-          AUTHORS: ${{ vars.PR_REVIEW_SANDBOX_AUTHORS }}
-          PR_AUTHOR: ${{ steps.freshness.outputs.author }}
-          PR_NUMBER: ${{ steps.coords.outputs.pr_number }}
-          BOT_LABEL_TIME: ${{ steps.coords.outputs.trigger_event == 'labeled' && github.event.workflow_run.actor.login == 'pytorch-bot[bot]' && github.event.workflow_run.created_at || '' }}
-          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          ROUTE=hosted
-          if [[ "$PERCENT" =~ ^[0-9]{1,3}$ ]] && [ "$((10#$PERCENT))" -le 100 ]; then
-            BUCKET=$(( 16#$(printf 'pr-review-sandbox:%s' "$PR_NUMBER" | sha256sum | cut -c1-8) % 100 ))
-            if [ "$BUCKET" -lt "$((10#$PERCENT))" ]; then
-              ROUTE=sandbox
-            fi
-          elif [ -n "$PERCENT" ]; then
-            echo "::warning::PR_REVIEW_SANDBOX_PERCENT is not a whole number from 0 to 100; ignoring it"
-          fi
-          if [ -n "$AUTHORS" ]; then
-            # --argjson takes one JSON document where stdin would take several,
-            # but jq 1.6 still splits on a raw \x1e, so control characters other
-            # than whitespace are refused first; no list of logins holds one.
-            NONSPACE=${AUTHORS//[$'\t\n\r']/}
-            if [[ ! "$NONSPACE" =~ [[:cntrl:]] ]] && OPTED=$(jq -nr --arg a "$PR_AUTHOR" --argjson l "$AUTHORS" '$l |
-                   if type == "array" and all(.[]; type == "string" and test("\\A[A-Za-z0-9-]+(\\[bot\\])?\\z"))
-                   then $a != "" and any(.[]; ascii_downcase == ($a | ascii_downcase))
-                   else error("not a list of logins") end' 2>/dev/null); then
-              if [ "$OPTED" = "true" ]; then ROUTE=sandbox; fi
-              # Rollout only: @pytorchbot review reapplies `in progress`.
-              # A nearby bot relabel can also match. Never start a review here.
-              if [ "$ROUTE" = hosted ] && [ -n "$BOT_LABEL_TIME" ]; then
-                since=$(date -u -d "$BOT_LABEL_TIME - 301 seconds" +%FT%TZ) || since=''
-                if timeout 10s gh api "repos/pytorch/pytorch/issues/$PR_NUMBER/comments?since=$since&per_page=100" |
-                  jq -e --argjson authors "$AUTHORS" --arg label_time "$BOT_LABEL_TIME" '
-                    ($label_time | fromdateiso8601) as $t |
-                    any(.[]; (.created_at | fromdateiso8601) as $at |
-                      (.user.login | ascii_downcase) as $login |
-                      $at >= $t - 300 and $at <= $t and
-                      (.body | test("^\\s*@pytorchbot\\s+review\\s*$"; "i")) and
-                      any($authors[]; ascii_downcase == $login))' >/dev/null; then
-                  ROUTE=sandbox
-                fi
-              fi
-            else
-              echo "::warning::PR_REVIEW_SANDBOX_AUTHORS is not a JSON list of logins; ignoring it"
-            fi
-          fi
-          echo "route=$ROUTE" >> "$GITHUB_OUTPUT"
-
       - name: Hash the trusted prompt surface
         id: prompt
         if: steps.freshness.outputs.eligible == 'true'
@@ -592,6 +531,65 @@ jobs:
             [[ "$PREVIOUS_MERGE_BASE" =~ ^[0-9a-f]{40}$ ]] || PREVIOUS_MERGE_BASE=""
           fi
           echo "previous_merge_base_sha=$PREVIOUS_MERGE_BASE" >> "$GITHUB_OUTPUT"
+
+      # The sandbox canary. PR_REVIEW_SANDBOX_PERCENT (a repository variable,
+      # 0 when unset) is the share of unlisted authors' PRs `review_sandbox`
+      # reviews instead of `review`. The bucket is a hash of the PR number, so a PR keeps its
+      # route across pushes and two of its reviews stay comparable. A value
+      # that is not a whole number from 0 to 100 counts as 0, with a warning.
+      # PR_REVIEW_SANDBOX_AUTHORS, a JSON list of logins, sends those authors'
+      # PRs to the sandbox whatever the percentage; any other value is ignored
+      # with a warning. Rolling back means setting the percentage to 0 AND
+      # clearing the list.
+      - name: Choose the review's runner
+        id: route
+        if: steps.freshness.outputs.eligible == 'true' && steps.freshness.outputs.fresh == 'true' && steps.freshness.outputs.too_large != 'true'
+        env:
+          PERCENT: ${{ vars.PR_REVIEW_SANDBOX_PERCENT }}
+          AUTHORS: ${{ vars.PR_REVIEW_SANDBOX_AUTHORS }}
+          PR_AUTHOR: ${{ steps.freshness.outputs.author }}
+          PR_NUMBER: ${{ steps.coords.outputs.pr_number }}
+          BOT_LABEL_TIME: ${{ steps.coords.outputs.trigger_event == 'labeled' && github.event.workflow_run.actor.login == 'pytorch-bot[bot]' && github.event.workflow_run.created_at || '' }}
+        run: |
+          set -euo pipefail
+          ROUTE=hosted
+          if [[ "$PERCENT" =~ ^[0-9]{1,3}$ ]] && [ "$((10#$PERCENT))" -le 100 ]; then
+            BUCKET=$(( 16#$(printf 'pr-review-sandbox:%s' "$PR_NUMBER" | sha256sum | cut -c1-8) % 100 ))
+            if [ "$BUCKET" -lt "$((10#$PERCENT))" ]; then
+              ROUTE=sandbox
+            fi
+          elif [ -n "$PERCENT" ]; then
+            echo "::warning::PR_REVIEW_SANDBOX_PERCENT is not a whole number from 0 to 100; ignoring it"
+          fi
+          if [ -n "$AUTHORS" ]; then
+            # --argjson takes one JSON document where stdin would take several,
+            # but jq 1.6 still splits on a raw \x1e, so control characters other
+            # than whitespace are refused first; no list of logins holds one.
+            NONSPACE=${AUTHORS//[$'\t\n\r']/}
+            if [[ ! "$NONSPACE" =~ [[:cntrl:]] ]] && OPTED=$(jq -nr --arg a "$PR_AUTHOR" --argjson l "$AUTHORS" '$l |
+                   if type == "array" and all(.[]; type == "string" and test("\\A[A-Za-z0-9-]+(\\[bot\\])?\\z"))
+                   then $a != "" and any(.[]; ascii_downcase == ($a | ascii_downcase))
+                   else error("not a list of logins") end' 2>/dev/null); then
+              if [ "$OPTED" = "true" ]; then ROUTE=sandbox; fi
+              # Rollout only: @pytorchbot review reapplies `in progress`.
+              # A nearby bot relabel can also match. Never start a review here.
+              if [ "$ROUTE" = hosted ] && [ -n "$BOT_LABEL_TIME" ]; then
+                if jq -e --argjson authors "$AUTHORS" --arg label_time "$BOT_LABEL_TIME" '
+                    ($label_time | fromdateiso8601) as $t |
+                    any(.items[] | select(.kind == "issue_comment");
+                      (.created_at | fromdateiso8601) as $at |
+                      (.author | ascii_downcase) as $login |
+                      $at >= $t - 300 and $at <= $t and
+                      (.body | test("^\\s*@pytorchbot\\s+review\\s*$"; "i")) and
+                      any($authors[]; ascii_downcase == $login))' pr-comments.json >/dev/null; then
+                  ROUTE=sandbox
+                fi
+              fi
+            else
+              echo "::warning::PR_REVIEW_SANDBOX_AUTHORS is not a JSON list of logins; ignoring it"
+            fi
+          fi
+          echo "route=$ROUTE" >> "$GITHUB_OUTPUT"
 
       - name: Configure AWS credentials via OIDC
         if: steps.freshness.outputs.eligible == 'true'
