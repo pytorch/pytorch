@@ -328,8 +328,6 @@ XPU_BLOCKLIST = [
     "inductor/test_custom_op_autotune",
     "inductor/test_cutedsl_grouped_mm",
     "inductor/test_cutedsl_template",
-    "inductor/test_cutlass_backend",
-    "inductor/test_cutlass_evt",
     "inductor/test_cutlass_fallback",
     "inductor/test_flex_gemm",
     "inductor/test_halide",

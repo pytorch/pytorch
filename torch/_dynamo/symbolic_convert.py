@@ -37,7 +37,6 @@ import itertools
 import linecache
 import logging
 import operator
-import re
 import sys
 import threading
 import traceback
@@ -228,6 +227,7 @@ from .variables.object_protocol import (
     generic_getiter,
     generic_is_true,
     generic_setitem,
+    generic_size,
     mro_attr_source,
     mro_lookup,
     Py_TPFLAGS_MAPPING,
@@ -1342,6 +1342,9 @@ class InstructionTranslatorBase(
     # Does this tx currently have a child tx tracing?
     # Used to correctly implement should_compile_partial_graph
     is_child_tracer_active: bool
+    generated_items: list[VariableTracker] | None
+    generator_reconstruction_return_value: VariableTracker | None
+    is_inlining_dynamo_polyfill: bool
     debug_locals: list[tuple[VariableTracker, list[VariableTracker]]]
     package: CompilePackage | None
     latest_bytecode_queue: deque[str]
@@ -2122,8 +2125,7 @@ class InstructionTranslatorBase(
         self.stack.append(val)
 
     def _source_location_of(self, inst: Instruction) -> SourceLocation | None:
-        # Keyed by id because Instruction.__hash__ is a Python-level call; the
-        # entry keeps the instruction alive so the id cannot be reused.
+        # The entry keeps the instruction alive so the id cannot be reused.
         cache = self._source_location_cache
         entry = cache.get(id(inst))
         if entry is not None and entry[0] is inst:
@@ -2214,7 +2216,14 @@ class InstructionTranslatorBase(
             raise AssertionError(
                 "expected inst.argval in self.cell_and_freevars() to be true"
             )
-        cell = self._cellvar(inst.argval)
+        name = inst.argval
+        cell = self._cellvar(name)
+        if self.output.side_effects.is_deleted_cell(cell):
+            # _PyEval_FormatExcUnbound
+            if name not in self.freevars():
+                self._raise_unbound_local_error(name)
+            msg = f"cannot access free variable '{name}' where it is not associated with a value in enclosing scope"
+            raise_observed_exception(NameError, self, args=[msg])
         contents_var = self.output.side_effects.load_cell(cell)
         self.push(contents_var)
 
@@ -3219,10 +3228,7 @@ class InstructionTranslatorBase(
                     "expected isinstance(null, NullVariable) to be true"
                 )
 
-        if not isinstance(
-            argsvars,
-            BaseListVariable,
-        ):
+        if not isinstance(argsvars, (BaseListVariable, TupleVariable)):
             argsvars = TupleVariable(unpack_iterable(self, argsvars))
 
         # Unpack for cases like fn(**obj) where obj is a map
@@ -3230,7 +3236,9 @@ class InstructionTranslatorBase(
             kwargsvars = DictBuiltinVariable.call_custom_dict(self, dict, kwargsvars)  # type: ignore[arg-type]
 
         # pyrefly: ignore [unbound-name]
-        if not isinstance(argsvars, BaseListVariable) or not isinstance(
+        if not isinstance(
+            argsvars, (BaseListVariable, TupleVariable)
+        ) or not isinstance(
             # pyrefly: ignore [unbound-name]
             kwargsvars,
             ConstDictVariable,
@@ -3357,7 +3365,8 @@ class InstructionTranslatorBase(
         # side effects. We intentionally avoid tp_getattro_impl here because it
         # can trigger __getattr__, add graph nodes, or cause graph breaks.
         if self.output.side_effects.has_pending_mutation_of_attr(obj, name):
-            attr_var = self.output.side_effects.load_attr(obj, name)
+            # A pending delete is left for delattr to report as AttributeError.
+            attr_var = self.output.side_effects.load_attr(obj, name, deleted_ok=True)
             if isinstance(attr_var, TensorVariable):
                 self._maybe_emit_sync_dealloc(attr_var)
 
@@ -3738,7 +3747,8 @@ class InstructionTranslatorBase(
             # Frame N is returning. Let frame k be the deepest non-returning frame.
             # Add frame N's TOS to frame k's stack.
             # pop frame N stack except TOS
-            cg.extend_output(create_swap(current_num_stack))
+            if current_num_stack > 1:
+                cg.extend_output(create_swap(current_num_stack))
             for _ in range(current_num_stack - 1):
                 cg.append_output(create_instruction("POP_TOP"))
             cg.append_output(create_instruction("BUILD_LIST", arg=1))
@@ -3988,13 +3998,13 @@ class InstructionTranslatorBase(
         self, obj: VariableTracker, key: VariableTracker
     ) -> None:
         from .variables.dicts import ConstDictVariable
-        from .variables.lists import BaseListVariable
+        from .variables.lists import BaseListVariable, DequeVariable, TupleVariable
 
         # TODO(dynamo-team): Refactor this to use sq_item / mp_ass_subscript
 
         item_var = None
         try:
-            if isinstance(obj, BaseListVariable):
+            if isinstance(obj, (BaseListVariable, TupleVariable, DequeVariable)):
                 item_var = obj.getitem_const(
                     self,  # pyrefly: ignore [bad-argument-type]
                     key,
@@ -4173,6 +4183,7 @@ class InstructionTranslatorBase(
                 kwdefaults,
                 closure,
                 ann,
+                is_dynamo_polyfill_function=self.is_inlining_dynamo_polyfill,
             )
         )
 
@@ -4407,7 +4418,7 @@ class InstructionTranslatorBase(
             if isinstance(v, ConstDictVariable):
                 # Match CALL_FUNCTION_EX's callable/NULL stack layout.
                 offset = 3 if sys.version_info >= (3, 13) else 2
-                fn = self.stack[-inst.arg - offset].realize()
+                callee = fn = self.stack[-inst.arg - offset].realize()
                 positional = self.stack[-inst.arg - 1].realize()
                 nargs = 0
                 while isinstance(fn, FunctoolsPartialVariable):
@@ -4491,6 +4502,9 @@ class InstructionTranslatorBase(
                 if type_is_immutable(v.python_type()) or (
                     mro_lookup(v.python_type(), "__iter__") is dict.__iter__
                 ):
+                    for key in v.items:
+                        if key in obj.items:
+                            self._raise_duplicate_keyword(callee, key.vt)
                     v = ConstDictVariable(v.items, mutation_type=ValueMutationNew())
                 else:
                     # PyDict_Merge uses the mapping protocol for a different iteration slot.
@@ -4502,15 +4516,7 @@ class InstructionTranslatorBase(
                         if pysequence_contains(
                             self, snapshot, key
                         ).as_python_constant():
-                            unimplemented(
-                                gb_type="Duplicate keyword mapping key",
-                                context="DICT_MERGE",
-                                explanation="Dynamo cannot trace duplicate keys while expanding a custom mapping.",
-                                hints=[
-                                    "Use unique keyword names or expand the mapping outside the compiled function."
-                                ],
-                                skip_frame=True,
-                            )
+                            self._raise_duplicate_keyword(callee, key)
                         value = generic_getitem(self, v, key)
                         generic_setitem(self, snapshot, key, value)
                     v = snapshot
@@ -4518,12 +4524,43 @@ class InstructionTranslatorBase(
 
     DICT_UPDATE = DICT_MERGE
 
+    def _raise_duplicate_keyword(
+        self, fn: VariableTracker, key: VariableTracker
+    ) -> NoReturn:
+        # format_kwargs_error names the callee with _PyObject_FunctionStr, which
+        # falls back to str(fn) (usually an address) when __qualname__ is missing.
+        names = []
+        for attr in ("__qualname__", "__module__"):
+            try:
+                has_attr = fn.call_obj_hasattr(self, attr)
+            except NotImplementedError:
+                break
+            if has_attr is None or not has_attr.as_python_constant():
+                break
+            value = generic_getattr(self, fn, attr)
+            if not value.is_python_constant():
+                break
+            names.append(value.as_python_constant())
+        if len(names) == 2 and key.is_python_constant():
+            qualname, module = names
+            prefix = "" if module in (None, "builtins") else f"{module}."
+            exc.raise_type_error(
+                self,
+                f"{prefix}{qualname}() got multiple values for keyword argument '{key.as_python_constant()}'",
+            )
+        unimplemented(
+            gb_type="Duplicate keyword mapping key",
+            context="DICT_MERGE",
+            explanation="Dynamo cannot trace duplicate keys while expanding a custom mapping.",
+            hints=[
+                "Use unique keyword names or expand the mapping outside the compiled function."
+            ],
+            skip_frame=True,
+        )
+
     def GET_LEN(self, inst: Instruction) -> None:
-        tos = self.stack[-1]
-        if tos.is_python_constant():
-            self.push(VariableTracker.build(self, len(tos.as_python_constant())))
-        else:
-            self.push(tos.call_method(self, "__len__", [], {}))
+        # https://github.com/python/cpython/blob/v3.13.0/Python/bytecodes.c (GET_LEN)
+        self.push(generic_size(self, self.stack[-1]))
 
     # CPython tests these tp_flags bits, not isinstance. A type inherits only
     # one of them, from the first base in its MRO that has one.
@@ -5171,8 +5208,7 @@ class InstructionTranslatorBase(
 
     def is_co_filename_from_nn_modules(self) -> bool:
         filename = getattr(self.f_code, "co_filename", "<unknown>")
-        nn_modules_pattern = re.compile(r".*torch/nn/modules.*")
-        return nn_modules_pattern.match(normalize_path_separator(filename)) is not None
+        return "torch/nn/modules" in normalize_path_separator(filename)
 
     def store_global_weakref_by_id(self, prefix: str, value: object) -> str:
         global_name = self.output.install_global_by_id(prefix, weakref.ref(value))
@@ -5505,6 +5541,9 @@ class InstructionTranslatorBase(
         self.has_no_inlined_calls = True
         self.parent = None
         self.is_child_tracer_active = False
+        self.generated_items = None
+        self.generator_reconstruction_return_value = None
+        self.is_inlining_dynamo_polyfill = False
         self.debug_locals = []
 
         self.package = package
@@ -5818,13 +5857,27 @@ class InstructionTranslator(InstructionTranslatorBase):
             and (tos := self.stack[-1])
             and isinstance(tos, LocalGeneratorObjectVariable)
         ):
+            from torch._dynamo.side_effects import (
+                disallow_side_effects_in_generator,
+                GeneratorReconstructionMode,
+            )
+
+            mode = (
+                GeneratorReconstructionMode.TENSOR_ONLY
+                if tos.is_dynamo_polyfill()
+                else GeneratorReconstructionMode.STRICT
+            )
+            with disallow_side_effects_in_generator(self, mode=mode):
+                remaining_items = unpack_iterable(self, tos)
             self.stack[-1] = ListIteratorVariable(
-                unpack_iterable(self, tos),
+                remaining_items,
                 mutation_type=ValueMutationNew(),
             )
 
     def _return(self, inst: Instruction) -> None:
         self.replace_tos_if_return_is_generator()
+        if inst.opname == "RETURN_VALUE":
+            self.generator_reconstruction_return_value = self.stack[-1]
         if self.instruction_pointer is None:
             raise AssertionError(
                 "expected self.instruction_pointer is not None to be true"
@@ -6266,6 +6319,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
             indexof=indexof,
         )
         self.funcvar = funcvar
+        self.is_inlining_dynamo_polyfill = funcvar.is_dynamo_polyfill()
         self.parent = parent
         self.num_calls = parent.num_calls
         self.symbolic_result = None
@@ -6299,17 +6353,21 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         return (
             config.nested_graph_breaks
             and self._allow_nested_graph_breaks
-            and self.funcvar.should_allow_nested_graph_breaks()
+            and self._function_allows_nested_graph_breaks
             and self._can_compile_inline_stack(self.parent)
             and self.output.current_tracer.parent is None
         )
+
+    @functools.cached_property
+    def _function_allows_nested_graph_breaks(self) -> bool:
+        return self.funcvar.should_allow_nested_graph_breaks()
 
     @staticmethod
     def _can_compile_inline_stack(tx: InstructionTranslatorBase) -> bool:
         while isinstance(tx, InliningInstructionTranslator):
             if (
                 not tx._allow_nested_graph_breaks
-                or not tx.funcvar.should_allow_nested_graph_breaks()
+                or not tx._function_allows_nested_graph_breaks
                 or not tx._can_compile_partial_graph()
             ):
                 return False
@@ -6475,6 +6533,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
 
 
 class InliningGeneratorInstructionTranslator(InliningInstructionTranslator):
+    # pyrefly: ignore [bad-override]
     generated_items: list[VariableTracker]
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:

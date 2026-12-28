@@ -1487,6 +1487,68 @@ class GraphModule(torch.nn.Module):
         x = torch.zeros([])
         self._assert_wrap_fallback(f, (x,))
 
+    def test_side_effect_set_new_attr_outer_obj_in_checkpoint(self):
+        # Snapshot-reading a missing attribute on an outer-scope object fails,
+        # so Dynamo can't defer validation and falls back to reporting an unsafe
+        # side effect.
+        obj = Obj()
+
+        def f(x):
+            def g(x):
+                obj.val = 1
+                return x.sin()
+
+            return torch.utils.checkpoint.checkpoint(g, x, use_reentrant=False).cos()
+
+        x = torch.randn(4, requires_grad=True)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "HOP: Unsafe side effect"
+        ):
+            torch.compile(f, backend="eager", fullgraph=True)(x)
+
+        # Without fullgraph, checkpoint breaks the graph and the trailing cos()
+        # still compiles.
+        torch._dynamo.reset()
+        cnt = CompileCounter()
+        out = torch.compile(f, backend=cnt)(x)
+        self.assertEqual(out, x.sin().cos())
+        self.assertEqual(obj.val, 1)
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(cnt.op_count, 1)
+
+    def test_side_effect_set_attr_outer_obj_getattr_raises_in_checkpoint(self):
+        # Dynamo reads the old value before the store, but Python's setattr
+        # doesn't, so the KeyError from that read must not reach `except KeyError`.
+        class RaisesKeyError:
+            def __getattr__(self, name):
+                raise KeyError(name)
+
+        obj = RaisesKeyError()
+
+        def f(x):
+            def g(x):
+                try:
+                    obj.val = 1
+                except KeyError:
+                    return x * 100.0
+                return x.sin()
+
+            return torch.utils.checkpoint.checkpoint(g, x, use_reentrant=False).cos()
+
+        x = torch.randn(4, requires_grad=True)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "HOP: Unsafe side effect"
+        ):
+            torch.compile(f, backend="eager", fullgraph=True)(x)
+
+        torch._dynamo.reset()
+        cnt = CompileCounter()
+        out = torch.compile(f, backend=cnt)(x)
+        self.assertEqual(out, x.sin().cos())
+        self.assertEqual(obj.val, 1)
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(cnt.op_count, 1)
+
     def test_side_effect_set_existing_attr_nonlocal_obj(self):
         def f(x):
             def h(x):
@@ -3636,6 +3698,56 @@ class GraphModule(torch.nn.Module):
             actual = torch.compile(backward, backend="eager", fullgraph=True)(
                 query, key, value, out, logsumexp, grad_out
             )
+        self.assertEqual(actual, expected)
+
+    # Cloned into the compiled-autograd suite, which can't trace create_fw_bw_graph
+    @torch._dynamo.compiled_autograd._disable()
+    def test_flex_attention_backward_joint_graph_warns(self):
+        from torch._higher_order_ops.flex_attention import create_fw_bw_graph
+        from torch.fx.experimental.proxy_tensor import make_fx
+        from torch.nn.attention.flex_attention import create_block_mask
+
+        def score_mod(score, b, h, q, k):
+            return score
+
+        block_mask = create_block_mask(
+            lambda b, h, q, k: q >= k, B=1, H=1, Q_LEN=2, KV_LEN=2, device="cpu"
+        )
+        x = torch.randn(1, 1, 2, 4)
+        logsumexp = torch.zeros(1, 1, 2)
+        idx = torch.zeros((), dtype=torch.int)
+        example_vals = (torch.zeros((), requires_grad=True), idx, idx, idx, idx)
+        _, joint_graph = create_fw_bw_graph(score_mod, example_vals, ())
+
+        def backward(x, logsumexp, joint_graph):
+            return torch.ops.higher_order.flex_attention_backward(
+                x,
+                x,
+                x,
+                x,
+                logsumexp,
+                x,
+                None,
+                score_mod,
+                joint_graph,
+                block_mask.as_tuple(),
+                0.5,
+                {},
+                (),
+                (),
+            )
+
+        msg = "graph-breaks on flex_attention_backward with a precomputed joint_graph"
+        compiled = torch.compile(backward, backend="eager")
+        with torch.no_grad():
+            traced = make_fx(lambda x, lse: backward(x, lse, joint_graph))(x, logsumexp)
+            with warnings.catch_warnings():
+                warnings.filterwarnings("error", message=f".*{msg}")
+                expected = compiled(x, logsumexp, None)
+                # make_fx graphs hold pretraced submodules but don't graph-break
+                torch.compile(traced, backend="eager", fullgraph=True)(x, logsumexp)
+            with self.assertWarnsRegex(UserWarning, msg):
+                actual = compiled(x, logsumexp, joint_graph)
         self.assertEqual(actual, expected)
 
     def test_flex_attention_backward_score_mod_input_mutation_rejected(self):

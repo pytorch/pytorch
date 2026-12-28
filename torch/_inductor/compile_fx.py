@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from inspect import currentframe
 from itertools import count
 from operator import attrgetter
-from typing import Any, Generic, Never, TYPE_CHECKING, TypeVar
+from typing import Any, Never, TYPE_CHECKING, TypeVar
 from typing_extensions import override, ParamSpec, Protocol, TypedDict, Unpack
 
 import torch._inductor.async_compile
@@ -164,8 +164,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
 
     from torch._inductor.output_code import _StrideExprStr, CompiledFnRunner
-    from torch._ops import OpOverload
     from torch.export.pt2_archive._package_weights import Weights
+    from torch.fx.experimental.proxy_tensor import _DecompositionTable
 
     from .codecache import CacheInfo
     from .ir import ExternKernelNode
@@ -971,6 +971,7 @@ def maybe_disable_const_graph_autotune() -> AbstractContextManager[None, None]:
             "max_autotune": False,
             "max_autotune_pointwise": False,
             "max_autotune_reduction": False,
+            "max_autotune_foreach": False,
             "max_autotune_gemm": False,
             "benchmark_combo_kernel": False,
             "combo_kernels_autotune": 0,
@@ -1056,7 +1057,7 @@ class _CompileFxKwargs(TypedDict, total=False):
     extern_node_serializer: Callable[[list[ExternKernelNode]], Any] | None
     boxed_forward_device_index: BoxedDeviceIndex | None
     fx_wrapper: bool
-    get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]]
+    get_decomp_fn: Callable[..., _DecompositionTable]
 
 
 class _CompileFxCallable(Protocol):
@@ -1622,7 +1623,7 @@ class _InProcessFxCompile(FxCompile):
         extern_node_serializer: Callable[[list[ExternKernelNode]], Any] | None = (
             graph_kwargs.get("extern_node_serializer", None)
         )
-        get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] = graph_kwargs.get(
+        get_decomp_fn: Callable[..., _DecompositionTable] = graph_kwargs.get(
             "get_decomp_fn", select_decomp_table
         )
         with (
@@ -1779,7 +1780,7 @@ class _InProcessFxCompile(FxCompile):
                     )
                     torch._inductor.debug._inductor_post_to_pre_grad_nodes = (
                         create_mapping_pre_post_grad_nodes(
-                            torch._inductor.debug._pre_grad_graph_id,
+                            torch._inductor.debug._pre_grad_graph_uid,
                             provenance_tracking_json,
                         )
                     )
@@ -3043,15 +3044,13 @@ def compile_fx_forward(
     model_outputs = None
     user_visible_output_idxs: list[int] = []
     context = torch._guards.TracingContext.try_get()
-    fw_metadata = (
-        context.fw_metadata if context is not None and not is_inference else None
-    )
+    fw_metadata = context.fw_metadata if context is not None else None
     if config.keep_output_stride or clone_live_user_outputs:
         model_outputs = pytree.arg_tree_leaves(*model_outputs_node.args)
         num_model_outputs = len(model_outputs)
 
         # See Note [User Outputs in the inductor graph]
-        if fw_metadata is not None:
+        if fw_metadata is not None and not is_inference:
             original_output_start_index = fw_metadata.num_mutated_inp_runtime_indices
         else:
             original_output_start_index = 0
@@ -3102,6 +3101,7 @@ def compile_fx_forward(
         )
         alias_of_output = OutputType.alias_of_intermediate_base_is_user_output
         alias_types = (
+            OutputType.alias_of_input,
             OutputType.alias_of_intermediate,
             OutputType.alias_of_intermediate_save_as_output,
             alias_of_output,
@@ -3238,7 +3238,8 @@ def run_pre_grad_passes(
         payload_fn=lambda: model_.print_readable(
             print_output=False, include_stride=True, include_device=True
         )
-        + f"\n\n # graph id: {id(model_.graph)}",
+        + f"\n\n # graph id: {id(model_.graph)}"
+        + f"\n # graph uid: {torch.fx.traceback._graph_uid(model_.graph)}",
     )
     pre_grad_graphs_log.debug(
         "%s",
@@ -3250,7 +3251,8 @@ def run_pre_grad_passes(
             colored=True,
         ),
     )
-    torch._inductor.debug._pre_grad_graph_id = id(model_.graph)
+    graph_uid = torch.fx.traceback._graph_uid(model_.graph)
+    torch._inductor.debug._pre_grad_graph_uid = graph_uid
 
     if config.effective_provenance_tracking_level() == 1:
         for node in model_.graph.nodes:
@@ -3269,13 +3271,14 @@ def run_pre_grad_passes(
         payload_fn=lambda: model_.print_readable(
             print_output=False, include_stride=True, include_device=True
         )
-        + f"\n\n # graph id: {id(model_.graph)}",
+        + f"\n\n # graph id: {id(model_.graph)}"
+        + f"\n # graph uid: {torch.fx.traceback._graph_uid(model_.graph)}",
     )
     return model_
 
 
 @dataclass(frozen=True)
-class _ConstantDecompTable(Generic[_P, _T]):
+class _ConstantDecompTable:
     """
     Picklable wrapper around a user-supplied decomposition dict.
 
@@ -3283,9 +3286,9 @@ class _ConstantDecompTable(Generic[_P, _T]):
     serialize an instance by reducing its single field.
     """
 
-    table: dict[OpOverload, Callable[_P, _T]]
+    table: _DecompositionTable
 
-    def __call__(self) -> dict[OpOverload, Callable[_P, _T]]:
+    def __call__(self) -> _DecompositionTable:
         return self.table
 
 
@@ -3294,7 +3297,7 @@ def compile_fx(
     example_inputs_: Sequence[InputType],
     inner_compile: Callable[..., OutputCode] = compile_fx_inner,
     config_patches: dict[str, Any] | None = None,
-    decompositions: dict[OpOverload, Callable[..., Any]] | None = None,
+    decompositions: _DecompositionTable | None = None,
     ignore_shape_env: bool = False,
     compile_region_name: str | None = None,
 ) -> CompileFxOutput:
@@ -3314,8 +3317,8 @@ def compile_fx(
     mutate it!  Make a copy if you need to preserve the original GraphModule.
     """
     if decompositions is not None:
-        get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] = (
-            _ConstantDecompTable(decompositions)
+        get_decomp_fn: Callable[..., _DecompositionTable] = _ConstantDecompTable(
+            decompositions
         )
     else:
         get_decomp_fn = select_decomp_table
@@ -3458,7 +3461,7 @@ def _maybe_wrap_and_compile_fx_main(
     inner_compile: Callable[..., OutputCode],
     ignore_shape_env: bool,
     *,
-    get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] = select_decomp_table,
+    get_decomp_fn: Callable[..., _DecompositionTable] = select_decomp_table,
     compile_region_name: str | None = None,
 ) -> CompileFxOutput:
     """
@@ -3508,7 +3511,7 @@ def _compile_fx_main(
     inner_compile: Callable[..., OutputCode],
     ignore_shape_env: bool,
     *,
-    get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] = select_decomp_table,
+    get_decomp_fn: Callable[..., _DecompositionTable] = select_decomp_table,
     compile_region_name: str | None = None,
 ) -> CompileFxOutput:
     """
