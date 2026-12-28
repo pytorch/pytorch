@@ -162,9 +162,13 @@ def try_use_slice(base, tensor):
     if count != 1:
         return None
 
-    if tensor.storage_offset() % tensor.stride()[dim] != 0:
+    stride = tensor.stride()[dim]
+    if statically_known_true(stride == 0):
+        # The storage offset cannot tell us where a zero-stride slice starts.
         return None
-    start = tensor.storage_offset() // tensor.stride()[dim]
+    if tensor.storage_offset() % stride != 0:
+        return None
+    start = tensor.storage_offset() // stride
     end = start + tensor.size()[dim]
     return (dim, start, end)
 
