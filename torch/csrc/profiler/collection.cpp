@@ -1758,14 +1758,9 @@ RecordQueue::getRecords(
   }
 
   // A worker thread can still start an event after a trace stopped early.
-  out.erase(
-      std::remove_if(
-          out.begin(),
-          out.end(),
-          [end_time_ns](const auto& r) {
-            return r->start_time_ns_ > static_cast<c10::time_t>(end_time_ns);
-          }),
-      out.end());
+  std::erase_if(out, [end_time_ns](const auto& r) {
+    return r->start_time_ns_ > static_cast<c10::time_t>(end_time_ns);
+  });
 
   if (config_.experimental_config.adjust_timestamps) {
     std::stable_sort(out.begin(), out.end(), [](const auto& a, const auto& b) {

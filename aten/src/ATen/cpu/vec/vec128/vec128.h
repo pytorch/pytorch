@@ -1,22 +1,12 @@
 #pragma once
+
+#include <ATen/native/Math.h>
+#include <c10/util/Exception.h>
 // ARM NEON uses 128-bit vector registers.
 
 #include <ATen/cpu/vec/intrinsics.h>
 
-#ifdef __aarch64__
-#if !defined(CPU_CAPABILITY_SVE256)
-#include <ATen/cpu/vec/vec128/vec128_bfloat16_neon.h>
-#include <ATen/cpu/vec/vec128/vec128_double_neon.h>
-#include <ATen/cpu/vec/vec128/vec128_float_neon.h>
-#include <ATen/cpu/vec/vec128/vec128_half_neon.h>
-#include <ATen/cpu/vec/vec128/vec128_int_aarch64.h>
-#include <ATen/cpu/vec/vec128/vec128_uint_aarch64.h>
-
-#include <ATen/cpu/vec/vec128/vec128_cast_neon.h>
-#endif
-
-#include <ATen/cpu/vec/vec128/vec128_convert.h>
-#endif
+#include <torch/headeronly/cpu/vec/vec128/vec128.h>
 
 #if defined(CPU_CAPABILITY_ZVECTOR)
 // clang-format off
