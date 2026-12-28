@@ -9374,6 +9374,7 @@ class TestNNDeviceType(NNTestCase):
 
 
     @skipMPS
+    @skipXPU  # https://github.com/intel/torch-xpu-ops/issues/6940
     @onlyAccelerator
     @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
     @toleranceOverride({
@@ -9412,7 +9413,7 @@ class TestNNDeviceType(NNTestCase):
         # the NHWC gather runs it uses vec_size 1 for those dtypes (double has
         # width 2 and stays vectorized).
         subtest(((12, 14), (24, 32), (None, None), 6), name="odd_channels"),  # ratio 18.3
-    )
+    ])
     def test_upsamplingBilinear2d_backward_many_channels(
         self, device, dtype, memory_format, align_corners, input_hw, output_hw, scales, channels
     ):
