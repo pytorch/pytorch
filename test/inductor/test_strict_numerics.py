@@ -214,7 +214,6 @@ class StrictNumericsTestCase(TestCase):
         dynamic: bool | None = None,
         grad_outputs: Callable[[torch.Tensor], torch.Tensor] | None = None,
         kernel: bool = False,
-        no_fallback: bool = False,
         fallbacks: tuple[str, ...] | None = None,
         code: tuple[str, ...] = (),
         not_code: tuple[str, ...] = (),
@@ -232,12 +231,11 @@ class StrictNumericsTestCase(TestCase):
         `grad_outputs(output)` for each differentiable output; None gradients must match.
         Generated code (forward and backward, all calls) is checked against
         `code`/`not_code`; every generated wrapper must contain each `graph_code`
-        pattern. After all calls: `kernel` requires a generated kernel,
-        `no_fallback` requires generated_fallback_kernel_count == 0, `fallbacks` is the
-        set of ATen ops called by the generated Python wrappers, and `frames` is the
-        Dynamo frame count. `compile_options` is passed to `torch.compile(options=...)`
-        (`numerics` and `options` are applied with `config.patch`). Returns
-        (actual, expected) for each call.
+        pattern. After all calls: `kernel` requires a generated kernel, `fallbacks` is
+        the set of operators (any `torch.ops` namespace) called by the generated Python
+        wrappers, and `frames` is the Dynamo frame count. `compile_options` is passed to
+        `torch.compile(options=...)` (`numerics` and `options` are applied with
+        `config.patch`). Returns (actual, expected) for each call.
         """
         cfg = {"numerics": numerics, "fx_graph_cache": False, **(options or {})}
         if upcast is not None:
@@ -298,11 +296,9 @@ class StrictNumericsTestCase(TestCase):
             self.assertIn(pattern, source)
         if kernel:
             self.assertGreater(metrics.generated_kernel_count, 0)
-        if no_fallback:
-            self.assertEqual(metrics.generated_fallback_kernel_count, 0)
         if fallbacks is not None:
             called = re.findall(
-                r"(?<![\w.])(?:torch\.ops\.)?aten\.(\w+(?:\.\w+)?)\(", joined
+                r"(?<![\w.])(?:torch\.ops\.\w+\.|aten\.)(\w+(?:\.\w+)?)\(", joined
             )
             self.assertEqual(set(called), set(fallbacks))
         if frames is not None:
@@ -496,7 +492,7 @@ STRICT_CASES += [
             "numerics": "strict_pointwise",
             "dynamic": True,
             "kernel": True,
-            "no_fallback": True,
+            "fallbacks": (),
         },
     ),
     Case(
@@ -516,7 +512,7 @@ STRICT_CASES += [
         ),
         dtypes=HALF_DTYPES,
         grid={"numerics": STRICT_MODES, "scalar_dtype": ("float32", "float64")},
-        check={"kernel": True, "no_fallback": True},
+        check={"kernel": True, "fallbacks": ()},
     ),
 ]
 
@@ -575,7 +571,16 @@ STRICT_CASES += [
             "numerics": STRICT_MODES,
             "upcast": (False, True),
         },
-        check={"kernel": True, "no_fallback": True},
+        check=lambda p: {
+            "kernel": True,
+            "fallbacks": (),
+            # sub/rsub with alpha and logaddexp2 lower to an fma.
+            "code": {
+                "sub": ("tl.fma",),
+                "rsub": ("tl.fma",),
+                "logaddexp2": ("tl.fma",),
+            }.get(p.op_name, ()),
+        },
     ),
 ]
 
@@ -908,7 +913,7 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             lambda x, y: op.op([x], [y])[0],
             (x.repeat_interleave(x.numel()), x.repeat(x.numel())),
             numerics="strict_pointwise",
-            no_fallback=True,
+            fallbacks=(),
         )
 
     @ops(
@@ -950,7 +955,7 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             *[(x, bound) for bound in (bounds[0], *bounds)],
             numerics="strict_pointwise",
             upcast=upcast,
-            no_fallback=True,
+            fallbacks=(),
             frames=1,
         )
 
@@ -971,7 +976,7 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             (specials(dtype, device)[:, None], b[-1] if scalar_input else b[None, :]),
             numerics="strict_pointwise",
             upcast=upcast,
-            no_fallback=True,
+            fallbacks=(),
         )
 
     @ops(
@@ -997,7 +1002,7 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
         else:
             a, b = x[:, None], x[None, :]
         self.check_strict(
-            fn, (a, b), numerics="strict_pointwise", upcast=upcast, no_fallback=True
+            fn, (a, b), numerics="strict_pointwise", upcast=upcast, fallbacks=()
         )
         if shared:
             self.assertEqual(metrics.generated_kernel_count, 1)
@@ -1439,7 +1444,7 @@ class StrictHarnessTest(StrictNumericsTestCase):
         self.check_strict(
             scatter_amax, scatter_call, fallbacks=("scatter_reduce_.two",)
         )
-        self.check_strict(_affine, (x,), kernel=True, no_fallback=True, code=("call",))
+        self.check_strict(_affine, (x,), kernel=True, fallbacks=(), code=("call",))
         self.check_strict(lambda t: t.mul_(2), lambda: (torch.randn(4, device=device),))
         self.check_strict(
             _affine,
@@ -1486,12 +1491,6 @@ class StrictHarnessTest(StrictNumericsTestCase):
                 "'tangents_1' not found",
             ),
             "kernel": (lambda t: t[1:], (x,), {"kernel": True}, "not greater than"),
-            "no_fallback": (
-                cdist,
-                (y, y),
-                {"no_fallback": True},
-                "Scalars are not equal",
-            ),
             "fallbacks": (cdist, (y, y), {"fallbacks": ()}, "Set comparison failed"),
             "fallbacks_scatter": (
                 scatter_amax,
