@@ -935,7 +935,9 @@ def make_pointwise(
     through the FP32 scalar bypass.
 
     round_lowp_inputs rounds bf16/fp16 tensor operands to their dtype before fn,
-    for ops such as comparisons where eager must be matched bit for bit.
+    for ops such as comparisons where eager must be matched bit for bit.  It
+    applies only with config.emulate_precision_casts_on_saved_tensors, and not
+    inside pointwise subgraphs.
     """
 
     def inner(*inputs: Any, alpha=None) -> TensorBox | _T:  # noqa: docstring_linter
@@ -1023,23 +1025,16 @@ def make_pointwise(
         emulate_output_cast = (
             emulate_precision_casts or truncate_saved_output or force_output_cast
         ) and dtype in low_pr_fp
-        # A fused bf16/fp16 operand is still fp32 here.  Python scalars are left
-        # alone, since eager does not round them to the tensor's dtype.  Inside a
-        # subgraph the declared dtype can be narrower than the value eager sees,
-        # e.g. flex attention's fp32 score is declared with the query dtype.
-        from .subgraph_lowering import PointwiseSubgraphLowering
+        # A fused bf16/fp16 operand is still fp32 here.  Python scalars are not
+        # handled here: promote_constants already rounds them.  Pointwise
+        # subgraphs are left unrounded.  This is a workaround for flex attention,
+        # which declares its fp32 score with the query dtype; foreach_map and
+        # scan bodies are left unrounded along with it.
+        round_inputs = False
+        if round_lowp_inputs and config.emulate_precision_casts_on_saved_tensors:
+            from .subgraph_lowering import PointwiseSubgraphLowering
 
-        round_inputs = (
-            round_lowp_inputs
-            and config.emulate_precision_casts_on_saved_tensors
-            and not isinstance(V.graph, PointwiseSubgraphLowering)
-        )
-        rounded_inputs = {
-            index
-            for index, inp in enumerate(original_inputs)
-            if round_inputs
-            and not isinstance(inp, (int, float, sympy.Basic))
-        }
+            round_inputs = not isinstance(V.graph, PointwiseSubgraphLowering)
 
         def inner_fn(index):
             if len(index) != len(ranges):
@@ -1069,7 +1064,7 @@ def make_pointwise(
                     else:
                         out = load(index)
                         if (
-                            emulate_precision_casts or inp_index in rounded_inputs
+                            emulate_precision_casts or round_inputs
                         ) and inp_dtype in low_pr_fp:
                             downcast = ops.to_dtype(
                                 out, inp_dtype, use_compute_types=False
@@ -9498,14 +9493,18 @@ def signbit(x):
 
 register_lowering(aten._neg_view)(neg)
 
-# A backward compares a recomputed value with a saved one, e.g. to route the
-# gradient of amax or clamp, so bf16/fp16 operands are rounded as eager has them.
-register_compare = functools.partial(
-    register_pointwise,
-    override_return_dtype=torch.bool,
-    round_lowp_inputs=True,
-    symint_args=True,
-)
+# Eager compares bf16/fp16 values, so fused operands are rounded to match, in
+# forward and backward.  A backward also compares a recomputed value with a saved
+# one, e.g. to route the gradient of amax or clamp.
+def register_compare(aten_fn):
+    return register_pointwise(
+        aten_fn,
+        override_return_dtype=torch.bool,
+        symint_args=True,
+        round_lowp_inputs=True,
+    )
+
+
 register_compare(aten.le)
 register_compare(aten.lt)
 register_compare(aten.ge)

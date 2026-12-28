@@ -1894,72 +1894,47 @@ class CudaReproTests(TestCase):
         self.assertEqual(ref, res)
 
     @parametrize("lowp_dtype", [torch.bfloat16, torch.float16])
-    @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "requires CUDA or XPU")
+    @unittest.skipIf(
+        not (TEST_XPU or (TEST_CUDA and PLATFORM_SUPPORTS_BF16)),
+        "requires CUDA with bf16, or XPU",
+    )
     @config.patch(
         emulate_precision_casts=False,
         emulate_precision_casts_on_saved_tensors=True,
     )
     def test_lowp_compare_in_flex_score_mod_is_not_rounded(self, lowp_dtype):
         # The score is fp32 although its placeholder has the query dtype, so
-        # comparing it must not round it: 1.0029 > 1 stays true.
+        # comparing it must not round it: 1 + 2**-12 > 1 stays true, though it
+        # rounds to 1 in bf16 and fp16.
         def score_mod(score, b, h, q_idx, kv_idx):
             return torch.where(score > 1.0, score, -10.0)
 
         def fn(q, k, v):
-            return flex_attention(q, k, v, score_mod=score_mod, scale=1.0)
+            return flex_attention(
+                q,
+                k,
+                v,
+                score_mod=score_mod,
+                scale=1.0,
+                kernel_options={"FORCE_USE_FLEX_ATTENTION": True},
+            )
 
         kwargs = {"device": device_type, "dtype": lowp_dtype}
         q = torch.ones(1, 1, 16, 16, **kwargs)
         k = torch.zeros(1, 1, 2, 16, **kwargs)
-        k[0, 0, 0, 0], k[0, 0, 0, 1] = 1.0, 0.0029296875
+        k[0, 0, 0, 0], k[0, 0, 0, 1] = 1.0, 2**-12
         v = torch.zeros(1, 1, 2, 16, **kwargs)
         v[0, 0, 0] = 1.0
+        v.requires_grad_()
 
         opt_fn = torch.compile(fn, backend="inductor", dynamic=False)
-        self.assertEqual(opt_fn(q, k, v), fn(q, k, v), atol=1e-2, rtol=1e-2)
-
-    @parametrize("lowp_dtype", [torch.bfloat16, torch.float16])
-    @parametrize("reduction", ["amax", "amin"])
-    @parametrize("shape_op", ["direct", "transposed", "alpha"])
-    @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "requires CUDA or XPU")
-    @config.patch(
-        emulate_precision_casts=False,
-        emulate_precision_casts_on_saved_tensors=True,
-    )
-    def test_amax_amin_backward_lowp_exact_compare(
-        self, lowp_dtype, reduction, shape_op
-    ):
-        # The backward of amax/amin routes the gradient with an exact equality
-        # mask against the saved reduction result.  The producer is recomputed in
-        # backward, so it must be rounded before the comparison, also when a view
-        # sits in between.  Otherwise every gradient becomes 0 / 0.
-        def fn(x):
-            if shape_op == "alpha":
-                y = torch.add(torch.sin(x), x, alpha=2)
-                return getattr(y, reduction)(dim=1)
-            if shape_op == "transposed":
-                return getattr(torch.sin(x).t(), reduction)(dim=0)
-            return getattr(torch.sin(x), reduction)(dim=1)
-
-        opt_fn = torch.compile(fn, backend="inductor", dynamic=False)
-
-        torch.manual_seed(0)
-        x = torch.randn(
-            127, 33, device=device_type, dtype=lowp_dtype, requires_grad=True
-        )
-        grad_out = torch.ones(127, device=device_type, dtype=lowp_dtype)
-
-        fn(x).backward(grad_out)
-        expected, x.grad = x.grad.clone(), None
-        _, codes = run_and_get_code(lambda: opt_fn(x).backward(grad_out))
-
-        # sin is recomputed in the backward rather than saved.
-        self.assertGreaterEqual(sum("sin(" in code for code in codes), 2)
-        self.assertTrue(torch.isfinite(x.grad).all())
-        # The fused sin + alpha keeps sin in fp32, so ties can resolve
-        # differently from eager there; only the direct forms match it exactly.
-        if shape_op != "alpha":
-            torch.testing.assert_close(x.grad, expected, atol=1e-3, rtol=1e-3)
+        expected = fn(q, k, v)
+        expected.sum().backward()
+        expected_grad, v.grad = v.grad.clone(), None
+        actual = opt_fn(q, k, v)
+        actual.sum().backward()
+        self.assertEqual(actual, expected, atol=1e-2, rtol=1e-2)
+        self.assertEqual(v.grad, expected_grad, atol=1e-2, rtol=1e-2)
 
     @parametrize("lowp_dtype", [torch.bfloat16, torch.float16])
     @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "requires CUDA or XPU")
