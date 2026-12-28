@@ -2643,6 +2643,22 @@ def can_use_tma(
 
         return _is_tma_compatible(sizes, strides, dtype)
 
+    def _base_offset(m: IRNode) -> _IntLike:
+        from .ir import NonOwningLayout, ReinterpretView, StorageBox, TensorBox
+
+        offset: _IntLike = 0
+        while True:
+            if isinstance(m, (TensorBox, StorageBox)):
+                m = m.data
+            elif isinstance(m, ReinterpretView):
+                offset += m.layout.offset
+                m = m.data
+            elif isinstance(m.maybe_get_layout(), NonOwningLayout):
+                # A buffer written into a cat aliases the cat at its view's offset.
+                m = m.get_layout().view
+            else:
+                return offset + m.get_layout().offset
+
     def _is_tma_compatible_matrix(m: IRNode) -> bool:
         sizes = m.get_size()
         strides = m.get_stride()
@@ -2658,7 +2674,7 @@ def can_use_tma(
         # A view's storage offset moves the base pointer too: templates build
         # the descriptor from the buffer pointer plus this offset. A multiple of
         # an outer stride needs no check, as outer strides must be aligned.
-        offset = m.get_layout().offset
+        offset = _base_offset(m)
         inner_idx = tma_inner_dim(strides)
         on_outer_stride = any(
             V.graph.sizevars.statically_known_multiple_of(offset, st)

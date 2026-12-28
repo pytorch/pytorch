@@ -1365,7 +1365,10 @@ class TestMaxAutotune(TestCase):
         not has_triton_cuda_tma_device(), "Need device-side TMA support in Triton"
     )
     @skipIfXpu(msg="Covered by XPU TMA")
-    @parametrize("case", ("mm_a_slice", "mm_b_slice", "mm_a_flat", "addmm_a_slice"))
+    @parametrize(
+        "case",
+        ("mm_a_slice", "mm_b_slice", "mm_a_flat", "addmm_a_slice", "addmm_a_cat"),
+    )
     @parametrize("offset", (1, 8))
     def test_max_autotune_persistent_tma_view_storage_offset(
         self, case: str, offset: int
@@ -1392,11 +1395,20 @@ class TestMaxAutotune(TestCase):
             def f(x, w):
                 return torch.mm(x[offset : offset + M * K].view(M, K), w)
 
-        else:
+        elif case == "addmm_a_slice":
             args = (mk(N), mk(M, K + 8), mk(K, N))
 
             def f(b, x, w):
                 return torch.addmm(b, x[:, offset : offset + K], w)
+
+        else:
+            args = (mk(N), mk(M, K), mk(M, offset), mk(M, 16 - offset))
+
+            def f(b, x, pad_l, pad_r):
+                a = x * 2
+                # mat2 reads the cat, so it lowers first and a is written into it.
+                packed = torch.cat([pad_l, a, pad_r], -1)
+                return torch.addmm(b, a, packed[:, 16:].t())
 
         choice_name_regex = (
             "blackwell_ws_persistent_tma"
