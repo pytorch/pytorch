@@ -25,7 +25,6 @@ import copy
 import functools
 import inspect
 import itertools
-import linecache
 import logging
 import operator
 import re
@@ -91,7 +90,6 @@ from torch.fx.experimental.symbolic_shapes import (
     is_symbolic,
     ShapeEnv,
     Specialization,
-    uninteresting_files,
 )
 from torch.fx.node import Target
 from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
@@ -99,8 +97,8 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from . import config, exc, logging as torchdynamo_logging, variables
+from ._node_metadata import NodeMetadataRecorder
 from ._pt2_compliant_ops import check_pt2_compliant_op
-from ._source_range_format import get_instruction_source_311
 from .backends.registry import CompiledFn, CompilerFn
 from .bytecode_analysis import livevars_analysis
 from .bytecode_transformation import (
@@ -117,7 +115,6 @@ from .bytecode_transformation import (
     make_compiled_fn_name,
     unique_id_unbound_in,
 )
-from .code_context import code_context
 from .codegen import PyCodegen
 from .current_scope_id import enter_new_scope
 from .device_interface import get_interface_for_device
@@ -183,7 +180,6 @@ from .utils import (
     increment_op_count,
     istype,
     lazy_format_graph_code,
-    LazyString,
     nn_module_proxy,
     same,
     set_example_value,
@@ -224,7 +220,6 @@ log = logging.getLogger(__name__)
 graph_tabular_log = torch._logging.getArtifactLogger(__name__, "graph")
 graph_code_log = torch._logging.getArtifactLogger(__name__, "graph_code")
 graph_sizes_log = torch._logging.getArtifactLogger(__name__, "graph_sizes")
-trace_call_log = torch._logging.getArtifactLogger(__name__, "trace_call")
 
 RootGuardManager = guards.RootGuardManager
 
@@ -3539,7 +3534,7 @@ class OutputGraph(OutputGraphCommon):
             sub_gms = self.dedup_pass()
             root.add_nn_modules(sub_gms)  # type: ignore[arg-type]
 
-            self.current_tracer._maybe_preserve_original_meta(tx, output_node)
+            self.current_tracer.node_metadata.copy_original_meta(tx, output_node)
             if not config.do_not_emit_runtime_asserts:
                 # There is a rare scenario where codegen_suffix adds a new entry
                 # to self.nn_modules while `root` knows only about the
@@ -4548,8 +4543,6 @@ class SubgraphTracer(fx.Tracer):
         # Maps _DynamicScalar object ids to allocated SymInt nodes, for symbol reuse
         self.dynamic_scalar_nodes: dict[int, torch.SymInt] = {}
 
-        self.prev_inst = None
-        self.stack_trace_cache: dict[tuple[tuple[object, ...], ...], str] = {}
         # True if we want to allow externally visible side-effects (doesn't throw error on their existence)
         # during this tracer's tracing. This is currently only used by experimental AC out-of-tree
         # via torch._dynamo.utils._disable_side_effect_safety_checks_for_current_subtracer.
@@ -4571,22 +4564,11 @@ class SubgraphTracer(fx.Tracer):
 
         self.debug_level: int = parent.debug_level + 1 if parent is not None else 0
 
-        self._cur_code = None
-        self._orig_gm_meta: list[Any] | None = None
-        self._orig_gm_lineno_map: dict[int, int | None] | None = None
-        self._orig_gm_firstlineno: int | None = None
-        # Each SubgraphTracer is associated with a source target, which indicates
-        # which operator this subgraph is attached to. We compute a source_fn_stack
-        # based on the source target. For the root tracer, it's set to [].
-        # This is useful for debugging and transforming the exported graph.
-        if self.parent is None:
-            self.source_fn_stack: list[Any] = []
-        elif source_target is None:
-            self.source_fn_stack = self.parent.source_fn_stack[:]
-        else:
-            self.source_fn_stack = self.parent.source_fn_stack + [
-                (self.graph._target_to_str(source_target), source_target)
-            ]
+        self.node_metadata = NodeMetadataRecorder(
+            self.graph,
+            parent.node_metadata if parent is not None else None,
+            source_target,
+        )
 
         # This is used to create a unique name for the placeholder
         self._used_names: OrderedSet[str] = OrderedSet()
@@ -4602,29 +4584,6 @@ class SubgraphTracer(fx.Tracer):
 
     def record_proxyable_vt(self, vt: VariableTracker) -> None:
         self.tracked_proxyable_vt.add(vt)
-
-    # preserve original meta if it is available
-    def _maybe_preserve_original_meta(
-        self, tx: "InstructionTranslatorBase", node: fx.Node
-    ) -> None:
-        if (
-            self._orig_gm_meta
-            and self._orig_gm_lineno_map
-            and self._orig_gm_firstlineno
-        ):
-            lineno = tx.current_instruction.starts_line
-            node_idx = None
-            if lineno is not None:
-                node_idx = self._orig_gm_lineno_map.get(
-                    lineno - self._orig_gm_firstlineno, None
-                )
-            if node_idx is not None:
-                meta = self._orig_gm_meta[node_idx]
-                for field in fx.proxy._COPY_META_FIELDS:
-                    if field in meta:
-                        node.meta[field] = meta[field]
-                if "stack_trace" in meta:
-                    node.meta["stack_trace"] = meta["stack_trace"]
 
     @bytecode_tracing_timed("create_proxy")
     def create_proxy(
@@ -4689,144 +4648,7 @@ class SubgraphTracer(fx.Tracer):
             proxy_factory_fn,  # type: ignore[arg-type]
         )
 
-        # append stack trace to fx node
-        tx = self.output_graph.current_tx
-
-        # log detailed location of line of code
-        if kind in ("call_function", "call_method", "call_module"):
-            cur_inst = tx.current_instruction
-            if (
-                cur_inst is not self.prev_inst
-                and cur_inst.positions is not None
-                and cur_inst.positions.lineno is not None
-            ):
-                tx_code = tx.f_code
-                get_header = tx.get_line_of_code_header
-
-                def get_trace_call_log_str() -> str:
-                    header = get_header(lineno=cur_inst.positions.lineno)
-                    line = get_instruction_source_311(tx_code, cur_inst).rstrip()
-                    return f"TRACE FX call {rv.node.name} from {header}\n{line}"
-
-                trace_call_log.debug("%s", LazyString(get_trace_call_log_str))
-                self.prev_inst = cur_inst
-
-        # update reference to original meta if we're tracing a new code object
-        if tx.f_code is not self._cur_code:
-            orig_graphmodule_maybe = code_context.get_context(tx.f_code).get(
-                "orig_graphmodule", lambda: None
-            )()
-            if isinstance(orig_graphmodule_maybe, torch.fx.GraphModule):
-                self._orig_gm_meta = [
-                    nd.meta for nd in orig_graphmodule_maybe.graph.nodes
-                ]
-                self._orig_gm_lineno_map = orig_graphmodule_maybe._lineno_map
-                self._orig_gm_firstlineno = (
-                    orig_graphmodule_maybe.forward.__code__.co_firstlineno
-                )
-            else:
-                self._orig_gm_meta = None
-                self._orig_gm_lineno_map = None
-                self._orig_gm_firstlineno = None
-        nn_module_stack = tx.nn_module_stack
-        if nn_module_stack:
-            rv.node.meta["nn_module_stack"] = nn_module_stack.copy()
-
-        if kind in {"call_function", "call_method"}:
-            stack = (rv.node.name, target)
-            if nn_module_stack:
-                # Current codebase assumes that the nn_module_stack has the
-                # builtin modules in the stack.
-                current_nn_module = list(rv.node.meta["nn_module_stack"].values())[-1][
-                    1
-                ]
-                if current_nn_module.__module__.startswith(
-                    ("torch.nn.modules", "torch.ao.")
-                ) and not current_nn_module.__module__.startswith(
-                    "torch.nn.modules.container"
-                ):
-                    stack = (rv.node.name, current_nn_module)
-
-            rv.node.meta["source_fn_stack"] = self.source_fn_stack + [stack]
-        elif kind == "call_module":
-            if self.parent is not None:
-                unimplemented(
-                    gb_type="Invoking an nn.Module inside a higher order operator",
-                    context=f"Higher order op name: {self.source_target}",
-                    explanation="This is not supported.",
-                    hints=[],
-                )
-            # For modules we store the class
-            rv.node.meta["source_fn_stack"] = self.source_fn_stack + [
-                (
-                    rv.node.name,
-                    next(
-                        ty
-                        for k, (_, ty) in rv.node.meta["nn_module_stack"].items()
-                        if k.split("@")[0] == target
-                    ),
-                )
-            ]
-
-        self._maybe_preserve_original_meta(tx, rv.node)
-
-        if "stack_trace" not in rv.node.meta:
-            frame_summaries: list[traceback.FrameSummary] = []
-            while tx:
-                # Avoid frame summaries from inside the torch/nn/modules. This ensures that we keep the stack trace of
-                # the user code.
-                if not tx.is_co_filename_from_nn_modules():
-                    frame_summaries.append(tx.frame_summary())
-                tx = getattr(tx, "parent", None)
-
-            skipped_files = uninteresting_files()
-            filtered_frame_summaries = [
-                frame
-                for frame in frame_summaries
-                if frame.filename not in skipped_files
-            ]
-
-            # Reverse the frame_summaries, such that the innermost frame is at the last
-            filtered_frame_summaries.reverse()
-
-            frame_keys = []
-            for frame in filtered_frame_summaries:
-                end_lineno = getattr(frame, "end_lineno", None)
-                start_lineno = frame.lineno
-                if start_lineno is None:
-                    source_lines = ()
-                else:
-                    # Traceback formats multiline source spans starting in Python 3.13.
-                    last_source_line = (
-                        end_lineno
-                        if sys.version_info >= (3, 13) and end_lineno is not None
-                        else start_lineno
-                    )
-                    source_lines = tuple(
-                        linecache.getline(frame.filename, lineno)
-                        for lineno in range(start_lineno, last_source_line + 1)
-                    )
-                frame_keys.append(
-                    (
-                        frame.filename,
-                        frame.lineno,
-                        frame.name,
-                        end_lineno,
-                        getattr(frame, "colno", None),
-                        getattr(frame, "end_colno", None),
-                        source_lines,
-                    )
-                )
-            cache_key = tuple(frame_keys)
-            stack_trace = self.stack_trace_cache.get(cache_key)
-            if stack_trace is None:
-                # official from_list stub doesn't have new-style type
-                msgs = traceback.StackSummary.from_list(
-                    filtered_frame_summaries
-                ).format()
-                stack_trace = "".join(msgs)
-                self.stack_trace_cache[cache_key] = stack_trace
-            rv.node.stack_trace = stack_trace
+        self.node_metadata.record(self.output_graph.current_tx, rv.node, kind, target)
 
         if self.output_graph.track_nodes_for_deduplication:
             self.output_graph.region_tracker.track_node(
