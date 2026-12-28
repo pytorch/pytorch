@@ -630,9 +630,7 @@ def gen_composite_out_kernel(g: NativeFunctionsGroup) -> str | None:
     num_returns = len(g.functional.func.returns)
     for i, out_arg in enumerate(g.out.func.arguments.out):
         functional_return_name = (
-            out_name
-            if num_returns == 1
-            else f"std::get<{i}>({out_name})"
+            out_name if num_returns == 1 else f"std::get<{i}>({out_name})"
         )
         copy_outs.append(
             f"""\
@@ -650,9 +648,7 @@ def gen_composite_out_kernel(g: NativeFunctionsGroup) -> str | None:
         if name not in out_arg_names
     ]
     return_index_by_name = {
-        r.name: i
-        for i, r in enumerate(g.functional.func.returns)
-        if r.name is not None
+        r.name: i for i, r in enumerate(g.functional.func.returns) if r.name is not None
     }
     for mutable_name in non_out_mutable_names:
         functional_return_name_str = f"{mutable_name}_out"
