@@ -8296,6 +8296,34 @@ for dtype in (torch.int32, torch.int64):
 
         self.common(fn, (torch.arange(6, dtype=torch.float32),))
 
+    def test_as_strided_on_view_of_intermediate(self):
+        # the offset is relative to y's allocation, which Inductor doesn't have to
+        # lay out like eager unless something addresses it
+        def fn(x):
+            y = x * 2
+            return torch.as_strided(y[1:], (2, 3), (4, 1), 2) + 1
+
+        def fn_dtype(x):
+            y = x * 2
+            return torch.as_strided(y[1:].view(torch.int32), (2, 3), (4, 1), 2) + 1
+
+        self.common(fn, (torch.randn(6, 4),))
+        self.common(fn_dtype, (torch.randn(6, 4),), reference_in_float=False)
+
+    def test_as_strided_scatter_on_input_with_storage_offset(self):
+        def fn(x):
+            return (
+                torch.as_strided_scatter(
+                    x, torch.ones(2, 3, device=x.device), (2, 3), (4, 1), 2
+                )
+                + 1
+            )
+
+        # Not self.common: its host-to-device input copy drops the storage offset
+        base = torch.randn(30, device=self.device)
+        x = base[3:27].view(6, 4)
+        self.assertEqual(torch.compile(fn)(x), fn(x))
+
     def test_as_strided_past_input_extent(self):
         # A graph input aliasing a larger storage may legitimately be
         # as_strided'd past its own extent: Inductor rebases the storage-relative
