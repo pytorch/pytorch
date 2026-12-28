@@ -594,22 +594,21 @@ endfunction()
 # Sorts the sources in <list_var> by file size, largest first. Ninja starts
 # equal-priority jobs in build.ninja order and all objects of a library tie, so
 # listing big (slow) sources first avoids a serial tail at the end of the build.
-# Sources that do not exist at configure time (generated) are placed last.
+# Generated sources may not exist at configure time, so they always go first:
+# the order must not change between configures, or the library relinks.
 function(torch_sort_sources_by_size list_var)
   set(keyed)
   foreach(src IN LISTS ${list_var})
     cmake_path(ABSOLUTE_PATH src BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE abs_src)
-    set(size 0)
-    if(EXISTS "${abs_src}")
+    cmake_path(IS_PREFIX CMAKE_BINARY_DIR "${abs_src}" NORMALIZE in_build_dir)
+    if(in_build_dir OR abs_src MATCHES "/generated/")
+      set(size 999999999999)
+    else()
       file(SIZE "${abs_src}" size)
-      math(EXPR size "${size} + 1")
     endif()
-    string(LENGTH "${size}" len)
-    math(EXPR pad "12 - ${len}")
-    string(REPEAT "0" ${pad} zeros)
-    list(APPEND keyed "${zeros}${size}|${src}")
+    list(APPEND keyed "${size}|${src}")
   endforeach()
-  list(SORT keyed COMPARE STRING ORDER DESCENDING)
+  list(SORT keyed COMPARE NATURAL ORDER DESCENDING)
   list(TRANSFORM keyed REPLACE "^[0-9]+\\|" "")
   set(${list_var} ${keyed} PARENT_SCOPE)
 endfunction()
