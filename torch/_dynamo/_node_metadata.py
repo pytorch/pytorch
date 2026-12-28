@@ -23,6 +23,8 @@ from .utils import LazyString
 
 
 if TYPE_CHECKING:
+    from types import CodeType
+
     from torch.fx.node import Target
 
     from .symbolic_convert import InstructionTranslatorBase
@@ -42,7 +44,7 @@ class NodeMetadataRecorder:
         self.prev_inst = None
         self.stack_trace_cache: dict[tuple[tuple[object, ...], ...], str] = {}
 
-        self._cur_code = None
+        self._cur_code: CodeType | None = None
         self._orig_gm_meta: list[Any] | None = None
         self._orig_gm_lineno_map: dict[int, int | None] | None = None
         self._orig_gm_firstlineno: int | None = None
@@ -107,6 +109,7 @@ class NodeMetadataRecorder:
                 self._orig_gm_meta = None
                 self._orig_gm_lineno_map = None
                 self._orig_gm_firstlineno = None
+            self._cur_code = tx.f_code
 
     def _record_module_and_function(
         self, tx: InstructionTranslatorBase, node: fx.Node, kind: str, target: Any
