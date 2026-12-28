@@ -268,7 +268,7 @@ class SavedTensorInfo(NamedTuple):
       ``(device, tensor)`` tuple for :class:`save_on_cpu`, and an opaque object
       without tensors for ``checkpoint(..., use_reentrant=False)``. If the node saved
       its own output, this is a detached alias that shares storage with the output.
-      Do not modify it.
+      In all cases, do not modify ``data``: backward uses it.
     """
 
     node: Node
@@ -335,10 +335,20 @@ def get_saved_tensors(
         MulBackward0 self (3,)
         ExpBackward0 result (3,)
     """
-    if isinstance(outputs, (torch.Tensor, GradientEdge)):
-        outputs = (outputs,)
-    outputs = cast(Sequence[torch.Tensor | GradientEdge], outputs)
-    roots = [o.node if isinstance(o, GradientEdge) else o.grad_fn for o in outputs]
+    if isinstance(outputs, (torch.Tensor, GradientEdge, Node)):
+        outputs = (cast(torch.Tensor | GradientEdge, outputs),)
+    roots: list[Node | None] = []
+    for output in outputs:
+        if isinstance(output, GradientEdge):
+            roots.append(output.node)
+        elif isinstance(output, torch.Tensor):
+            roots.append(output.grad_fn)
+        else:
+            raise TypeError(
+                "get_saved_tensors expects a Tensor, a GradientEdge or a sequence of "
+                f"them, but got a {type(output).__name__}. To start at a Node, pass "
+                "GradientEdge(node, 0)."
+            )
 
     prefix = "_raw_saved_"
     attrs: dict[type, list[str]] = {}

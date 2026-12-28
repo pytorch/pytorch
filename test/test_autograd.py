@@ -11222,6 +11222,13 @@ Done""",
         self.assertEqual(get_saved_tensors(w), [])
         self.assertEqual(get_saved_tensors([]), [])
 
+        # A Node is not an output
+        for outputs in (c.grad_fn, [c.grad_fn]):
+            with self.assertRaisesRegex(TypeError, "but got a MulBackward0"):
+                get_saved_tensors(outputs)
+        edge = torch.autograd.graph.GradientEdge(c.grad_fn, 0)
+        self.assertEqual(names(edge), expected)
+
         # Only the slots that backward did not free yet are listed. Compiled autograd
         # also frees the node that grad() stops at, so stop at one that saves nothing.
         e = b + 1
