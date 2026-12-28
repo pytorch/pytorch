@@ -39,8 +39,8 @@ on:
     # one with an artifact of its choosing. TWO conditions on `prepare` answer
     # that, and the first is the strong one:
     #
-    #   `pull_request_target` or a bot-only `repository_dispatch`: a PR-authored workflow
-    #   cannot produce either event. Since 2025-12-08 GitHub reads a
+    #   `workflow_run.event == 'pull_request_target'` - a PR-authored workflow
+    #   cannot produce that event. Since 2025-12-08 GitHub reads a
     #   `pull_request_target` workflow from the repository's DEFAULT BRANCH,
     #   whatever the pull request's base branch is, so claiming that event
     #   takes write access to the default branch - not merely opening a pull
@@ -96,9 +96,7 @@ jobs:
     if: |
       github.repository == 'pytorch/pytorch' &&
       github.event.workflow_run.conclusion == 'success' &&
-      (github.event.workflow_run.event == 'pull_request_target' ||
-       (github.event.workflow_run.event == 'repository_dispatch' &&
-        github.event.workflow_run.actor.login == 'pytorch-bot[bot]')) &&
+      github.event.workflow_run.event == 'pull_request_target' &&
       github.event.workflow.path == '.github/workflows/hardened-pr-review.yml'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -275,7 +273,6 @@ jobs:
           # f24ca826, head_repository aperson30/pytorch and head_branch
           # fix/mps-while-loop-kernel-naming, all three the PULL REQUEST's. The
           # same holds for the two `head_*` fields the next step compares.
-          CAPTURE_EVENT: ${{ github.event.workflow_run.event }}
           EVENT_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           # Whoever triggered Stage 1: on `labeled`, whoever applied
           # `in progress`; on a push, the pusher.
@@ -295,21 +292,6 @@ jobs:
           # above has already written the file.
           SIZE=$(stat -c%s "$FILE")
           [ "$SIZE" -le 65536 ] || { echo "::error::request artifact is ${SIZE}B, over the 64KiB cap"; exit 1; }
-
-          # Dispatch metadata describes main, not the PR. Only a
-          # bot dispatch may supply a requester. Check the captured
-          # head against the live PR in freshness, as for automatic reviews.
-          if [ "$CAPTURE_EVENT" = repository_dispatch ]; then
-            [ "$ACTOR" = 'pytorch-bot[bot]' ] && [ "$ACTOR_TYPE" = Bot ] || exit 1
-            jq -er --arg trigger_label "$REVIEW_LABEL" '
-              select((.pr_number | type == "number" and . > 0 and . == floor) and
-                     (.head_sha | test("\\A[0-9a-f]{40}\\z")) and
-                     (.requester | test("\\A[A-Za-z0-9-]+(\\[bot\\])?\\z"))) |
-              "pr_number=\(.pr_number)", "head_sha=\(.head_sha)", "requester=\(.requester)",
-              "trigger_event=repository_dispatch", "trigger_label=\($trigger_label)"
-            ' "$FILE" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
 
           PR_NUM=$(jq -r '.pr_number'    "$FILE")
           HEAD_SHA=$(jq -r '.head_sha'   "$FILE")
@@ -376,9 +358,7 @@ jobs:
           API_HEAD_REPO=$(jq -r '.head.repo.full_name // ""' <<<"$PR_JSON")
           API_HEAD_REF=$(jq -r '.head.ref'         <<<"$PR_JSON")
 
-          if [ "$TRIGGER_EVENT" = repository_dispatch ]; then
-            jq -e '.state == "open" and .head.repo != null' <<<"$PR_JSON" >/dev/null
-          elif [ "$API_HEAD_REPO" != "$EVENT_HEAD_REPO" ] || [ "$API_HEAD_REF" != "$EVENT_HEAD_BRANCH" ]; then
+          if [ "$API_HEAD_REPO" != "$EVENT_HEAD_REPO" ] || [ "$API_HEAD_REF" != "$EVENT_HEAD_BRANCH" ]; then
             echo "::error::PR #${PR_NUMBER} is ${API_HEAD_REPO}:${API_HEAD_REF} but the run came from ${EVENT_HEAD_REPO}:${EVENT_HEAD_BRANCH}"
             exit 1
           fi
@@ -471,10 +451,9 @@ jobs:
       # route across pushes and two of its reviews stay comparable. A value
       # that is not a whole number from 0 to 100 counts as 0, with a warning.
       # PR_REVIEW_SANDBOX_AUTHORS, a JSON list of logins, sends those authors'
-      # PRs and their individual @pytorchbot review requests to the sandbox
-      # whatever the percentage. No requester carries over to the next push.
-      # Invalid lists are ignored with a warning. Roll back by setting the
-      # percentage to 0 AND clearing the list.
+      # PRs to the sandbox whatever the percentage; any other value is ignored
+      # with a warning. Rolling back means setting the percentage to 0 AND
+      # clearing the list.
       - name: Choose the review's runner
         id: route
         if: steps.freshness.outputs.eligible == 'true' && steps.freshness.outputs.fresh == 'true' && steps.freshness.outputs.too_large != 'true'
@@ -482,8 +461,9 @@ jobs:
           PERCENT: ${{ vars.PR_REVIEW_SANDBOX_PERCENT }}
           AUTHORS: ${{ vars.PR_REVIEW_SANDBOX_AUTHORS }}
           PR_AUTHOR: ${{ steps.freshness.outputs.author }}
-          REQUESTER: ${{ steps.coords.outputs.requester }}
           PR_NUMBER: ${{ steps.coords.outputs.pr_number }}
+          BOT_LABEL_TIME: ${{ steps.coords.outputs.trigger_event == 'labeled' && github.event.workflow_run.actor.login == 'pytorch-bot[bot]' && github.event.workflow_run.created_at || '' }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           ROUTE=hosted
@@ -500,11 +480,26 @@ jobs:
             # but jq 1.6 still splits on a raw \x1e, so control characters other
             # than whitespace are refused first; no list of logins holds one.
             NONSPACE=${AUTHORS//[$'\t\n\r']/}
-            if [[ ! "$NONSPACE" =~ [[:cntrl:]] ]] && OPTED=$(jq -nr --arg a "$PR_AUTHOR" --arg r "$REQUESTER" --argjson l "$AUTHORS" '$l |
+            if [[ ! "$NONSPACE" =~ [[:cntrl:]] ]] && OPTED=$(jq -nr --arg a "$PR_AUTHOR" --argjson l "$AUTHORS" '$l |
                    if type == "array" and all(.[]; type == "string" and test("\\A[A-Za-z0-9-]+(\\[bot\\])?\\z"))
-                   then any(.[]; ascii_downcase == ($a | ascii_downcase) or ascii_downcase == ($r | ascii_downcase))
+                   then $a != "" and any(.[]; ascii_downcase == ($a | ascii_downcase))
                    else error("not a list of logins") end' 2>/dev/null); then
               if [ "$OPTED" = "true" ]; then ROUTE=sandbox; fi
+              # Rollout only: @pytorchbot review reapplies `in progress`.
+              # A nearby bot relabel can also match. Never start a review here.
+              if [ "$ROUTE" = hosted ] && [ -n "$BOT_LABEL_TIME" ]; then
+                since=$(date -u -d "$BOT_LABEL_TIME - 301 seconds" +%FT%TZ) || since=''
+                if timeout 10s gh api "repos/pytorch/pytorch/issues/$PR_NUMBER/comments?since=$since&per_page=100" |
+                  jq -e --argjson authors "$AUTHORS" --arg label_time "$BOT_LABEL_TIME" '
+                    ($label_time | fromdateiso8601) as $t |
+                    any(.[]; (.created_at | fromdateiso8601) as $at |
+                      (.user.login | ascii_downcase) as $login |
+                      $at >= $t - 300 and $at <= $t and
+                      (.body | test("^\\s*@pytorchbot\\s+review\\s*$"; "i")) and
+                      any($authors[]; ascii_downcase == $login))' >/dev/null; then
+                  ROUTE=sandbox
+                fi
+              fi
             else
               echo "::warning::PR_REVIEW_SANDBOX_AUTHORS is not a JSON list of logins; ignoring it"
             fi

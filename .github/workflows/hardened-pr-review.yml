@@ -1,16 +1,15 @@
 # Owner(s): ["module: ci"]
 name: Hardened PR Review
 
-# Automatic reviews record seven fields about the pull request. A bot command
-# records only its PR number, head SHA and requester in the same artifact.
+# Stage 1 of the hardened PR review. It records seven fields about the pull
+# request and hands them to Stage 2 as an artifact. That is all it does.
 # (Seven, pinned by `test_a_well_formed_event_captures_exactly_the_declared_
 # fields`: five read off the event, plus `trigger_event` and `trigger_label`.)
 # `trigger_label` is REVIEW_LABEL, or OPT_OUT_LABEL when adding that label
 # fired the run; Stage 2 then withdraws the automated change requests instead
 # of reviewing.
 #
-# AUTOMATIC REVIEWS USE `pull_request_target`. Commands use `repository_dispatch`
-# from pytorch-bot on the default branch. Neither runs code from the PR.
+# THE TRIGGER IS `pull_request_target`, AND THAT IS THE TRUST BOUNDARY.
 # pytorch/pytorch requires a maintainer to approve CI for contributors without
 # write access. This review is meant to start when a maintainer applies the
 # label, not after a second click on an approval button, so it must run without
@@ -85,13 +84,9 @@ name: Hardened PR Review
 # artifact against `github.event.workflow_run.head_sha` before using it. The
 # artifact is corroborated, never believed. See hardened-pr-review-run.yml.
 
-# For dispatches the workflow head is main. Stage 2 checks the bot actor
-# and compares the captured PR head to GitHub's live PR instead.
 on:
   pull_request_target:
     types: [labeled, synchronize, reopened, ready_for_review]
-  repository_dispatch:
-    types: [pr-review-command]
 
 
 # `pull_request_target` mints a token with write scopes by default. This
@@ -141,8 +136,7 @@ env:
 
 jobs:
   capture:
-    # A bot command carries no PR labels. Stage 2 checks them via the API.
-    # Two kinds of automatic run:
+    # Two kinds of run:
     #   1. A review: `in progress` added, or a push etc. while it is on.
     #      `no automated review` opts the PR out entirely: no review on any
     #      trigger, including a fresh `in progress` label. `ready for review`
@@ -159,7 +153,6 @@ jobs:
     if: |
       github.repository == 'pytorch/pytorch' &&
       (
-        (github.event_name == 'repository_dispatch' && github.event.sender.login == 'pytorch-bot[bot]') ||
         (
           !github.event.pull_request.draft &&
           (
@@ -172,8 +165,8 @@ jobs:
         ) ||
         (github.event.action == 'labeled' && github.event.label.name == 'no automated review')
       )
-    # Separate command and automatic captures. Also guard against an
-    # accidental second run from a PR ref: `pull_request` reads the
+    # `github.event_name` is a CONSTANT while this file has one trigger, and it
+    # is here for the run this file does not produce. `pull_request` reads the
     # workflow from the PULL REQUEST'S OWN REF, so a PR that adds its own copy
     # of this file fires a second run under the same workflow name, which no
     # contract test can forbid — they all read one tree. Unkeyed, both runs
@@ -200,7 +193,7 @@ jobs:
     # that actually happens. Bursts still collapse: the value is one string for
     # all four declared types.
     concurrency:
-      group: hardened-pr-review-${{ github.repository }}-${{ github.event.pull_request.number || github.event.client_payload.pr_num }}-${{ github.event_name }}
+      group: hardened-pr-review-${{ github.repository }}-${{ github.event.pull_request.number }}-${{ github.event_name }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -222,13 +215,6 @@ jobs:
           OPT_OUT_ADDED: ${{ github.event.label.name == 'no automated review' }}
         run: |
           set -euo pipefail
-
-          if [ "$TRIGGER_EVENT" = pr-review-command ]; then
-            jq -e 'select(.sender.login == "pytorch-bot[bot]" and .sender.type == "Bot")
-              | .client_payload | {pr_number: .pr_num, head_sha, requester}' \
-              "$GITHUB_EVENT_PATH" > pr-review-request.json
-            exit 0
-          fi
 
           [[ "$PR_NUM"   =~ ^[0-9]+$ ]]           || { echo "::error::bad pr_number: '$PR_NUM'"; exit 1; }
           [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]     || { echo "::error::bad head_sha: '$HEAD_SHA'"; exit 1; }

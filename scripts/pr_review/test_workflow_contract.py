@@ -820,7 +820,6 @@ def run_corroboration(
                 "ref": api_head_ref,
             },
             "base": {"sha": STUB_API_BASE},
-            "state": "open",
             "draft": False,
             "labels": [{"name": name} for name in labels],
             "changed_files": 3,
@@ -1574,7 +1573,7 @@ class TestTheReviewJobsTrustedSurfaceIsPinned(unittest.TestCase):
                 "the captured head_sha against workflow_run.head_sha",
             ),
             (
-                'elif [ "$API_HEAD_REPO" != "$EVENT_HEAD_REPO" ] '
+                'if [ "$API_HEAD_REPO" != "$EVENT_HEAD_REPO" ] '
                 '|| [ "$API_HEAD_REF" != "$EVENT_HEAD_BRANCH" ]; then',
                 "the API's head repo/branch against the event's",
             ),
@@ -2849,7 +2848,7 @@ class TestDoneLabelBlocksAllTriggers(unittest.TestCase):
                 )
 
 
-def stage1_admits(*, action, label=None, draft=False, labels=(), sender="") -> bool:
+def stage1_admits(*, action, label=None, draft=False, labels=()) -> bool:
     """Whether Stage 1's `capture` gate runs for this event."""
     tree = parse_bool_expr(
         job_if(strip_comments(job_block(STAGE1.read_text(), "capture")))
@@ -2865,10 +2864,6 @@ def stage1_admits(*, action, label=None, draft=False, labels=(), sender="") -> b
             atom,
         ):
             truth[atom] = m.group(1) in labels
-        elif atom == "github.event_name == 'repository_dispatch'":
-            truth[atom] = action == "pr-review-command"
-        elif atom == "github.event.sender.login == 'pytorch-bot[bot]'":
-            truth[atom] = sender == "pytorch-bot[bot]"
         elif atom == "github.event.pull_request.draft":
             truth[atom] = draft
         elif atom == "github.repository == 'pytorch/pytorch'":
@@ -3087,8 +3082,6 @@ class TestNoWorkflowSetsAnUnmodelledEnvironmentName(unittest.TestCase):
             "CLAUDE_OUTCOME",
             "CONVERSATION_FETCHED_AT",
             "DONE_LABEL",
-            "CAPTURE_EVENT",
-            "REQUESTER",
             "EVENT_HEAD_BRANCH",
             "EVENT_HEAD_REPO",
             "EVENT_HEAD_SHA",
@@ -3115,6 +3108,7 @@ class TestNoWorkflowSetsAnUnmodelledEnvironmentName(unittest.TestCase):
             "A_CLAUDE_ARGS",
             "B_CLAUDE_ARGS",
             # The canary share and opt-in list, read by prepare's routing step.
+            "BOT_LABEL_TIME",
             "PERCENT",
             "AUTHORS",
             "PR_AUTHOR",
@@ -3927,8 +3921,7 @@ class TestStage1CollapseGroupIsJobLevel(unittest.TestCase):
         self.assertEqual(
             value,
             "hardened-pr-review-${{ github.repository }}"
-            "-${{ github.event.pull_request.number || github.event.client_payload.pr_num }}"
-            "-${{ github.event_name }}",
+            "-${{ github.event.pull_request.number }}-${{ github.event_name }}",
             f"the capture group is {value!r}. It must vary over the pull "
             "request and the event and nothing else: drop the event and a "
             "PR-ref `pull_request` copy of this workflow shares the group and "
@@ -4038,16 +4031,13 @@ class TestStage1RunsNoPullRequestContent(unittest.TestCase):
         for bits in itertools.product([False, True], repeat=len(others)):
             env = dict(zip(others, bits))
             env[target[0]] = False
-            expected = (
-                env["github.event.workflow_run.event == 'repository_dispatch'"]
-                and env["github.event.workflow_run.actor.login == 'pytorch-bot[bot]'"]
-                and env["github.repository == 'pytorch/pytorch'"]
-                and env["github.event.workflow_run.conclusion == 'success'"]
-                and env[
-                    "github.event.workflow.path == '.github/workflows/hardened-pr-review.yml'"
-                ]
+            self.assertFalse(
+                eval_expr(tree, env),
+                f"prepare's gate admits a run NOT triggered by "
+                f"pull_request_target, given {env}. A pull request can add a "
+                f"`pull_request` workflow with this one's name, so that path "
+                f"is reachable by anyone who can open a PR.",
             )
-            self.assertEqual(eval_expr(tree, env), expected, env)
 
     # --- the SET of things that run, not just the shape of each one --------
 
@@ -4071,7 +4061,7 @@ class TestStage1RunsNoPullRequestContent(unittest.TestCase):
     # Update these deliberately when you change the shell, which is the whole
     # point: in this file that has to be an act, not an edit.
     # Over the RAW body, comments included — see the test for why.
-    EXPECTED_RUN_DIGESTS = {"Capture PR coordinates": "ffb563722d48a859"}
+    EXPECTED_RUN_DIGESTS = {"Capture PR coordinates": "579ddf242c61ad23"}
     # The exact action each step may use. "Pinned to a SHA" is not enough on
     # its own: `actions/github-script` at a real pinned SHA, with a
     # `with.script: |` body, executes JavaScript that can read the PR payload
@@ -4618,9 +4608,6 @@ class TestStage1RunsNoPullRequestContent(unittest.TestCase):
         allowed = {
             "github.repository": "owner/repo of the base repository",
             "github.event.pull_request.number": "integer",
-            "github.event.pull_request.number || github.event.client_payload.pr_num": (
-                "PR number in the concurrency key only, never shell input"
-            ),
             "github.event.pull_request.head.sha": "40-hex, GitHub-computed",
             "github.event.pull_request.base.sha": "40-hex, GitHub-computed",
             "github.event.pull_request.base.ref": "the BASE branch, which "
@@ -4628,7 +4615,7 @@ class TestStage1RunsNoPullRequestContent(unittest.TestCase):
             "github.event.pull_request.head.repo.full_name != github.repository": (
                 "a comparison: the result is a boolean, never the repo name"
             ),
-            "github.event.action": "one of the declared PR actions or pr-review-command",
+            "github.event.action": "one of the four declared trigger types",
             "github.event.label.name == 'no automated review'": (
                 "a comparison: the result is a boolean, never the label name"
             ),
@@ -5656,7 +5643,7 @@ class TestPrepareReadsWithTheAppToken(unittest.TestCase):
 
     def test_every_read_uses_the_app_token_and_follows_the_mint(self):
         tokens = env_values(self.prepare, "GH_TOKEN")
-        self.assertEqual(tokens, [self.APP_TOKEN] * 3)
+        self.assertEqual(tokens, [self.APP_TOKEN] * 4)
         first_read = self.prepare.index("GH_TOKEN:")
         self.assertLess(self.prepare.index(self.mint.strip()), first_read)
 
@@ -7191,7 +7178,6 @@ class TestTheProvenanceGuardsRejectWhenTheyDisagree(unittest.TestCase):
         *,
         artifact=None,
         event_head_sha=STUB_API_HEAD,
-        capture_event="pull_request_target",
         actor="a-maintainer",
         actor_type="User",
     ):
@@ -7206,7 +7192,6 @@ class TestTheProvenanceGuardsRejectWhenTheyDisagree(unittest.TestCase):
             "Validate and authenticate the request",
             td,
             {
-                "CAPTURE_EVENT": capture_event,
                 "EVENT_HEAD_SHA": event_head_sha,
                 "ACTOR": actor,
                 "ACTOR_TYPE": actor_type,
@@ -7215,75 +7200,6 @@ class TestTheProvenanceGuardsRejectWhenTheyDisagree(unittest.TestCase):
             },
             {},
         )
-
-    def test_command_capture_to_coordinates(self):
-        bot = "pytorch-bot[bot]"
-        capture = STAGE1.read_text()
-        self.assertIn("types: [pr-review-command]", capture)
-        self.assertEqual(
-            env_values(strip_comments(STAGE2.read_text()), "CAPTURE_EVENT"),
-            ["${{ github.event.workflow_run.event }}"],
-        )
-        with tempfile.TemporaryDirectory() as td:
-            event = Path(td) / "event.json"
-            payload = {"pr_num": 7, "head_sha": STUB_API_HEAD, "requester": "Alice"}
-            for sender in ("other[bot]", bot):
-                event.write_text(
-                    json.dumps(
-                        {
-                            "sender": {"login": sender, "type": "Bot"},
-                            "client_payload": payload,
-                        }
-                    )
-                )
-                self.assertEqual(
-                    stage1_admits(action="pr-review-command", sender=sender),
-                    sender == bot,
-                )
-                proc, _ = run_step(
-                    capture,
-                    "Capture PR coordinates",
-                    td,
-                    {
-                        "GITHUB_EVENT_PATH": str(event),
-                        "TRIGGER_EVENT": "pr-review-command",
-                    },
-                    {},
-                )
-                self.assertEqual(proc.returncode == 0, sender == bot, proc.stderr)
-            artifact = json.loads((Path(td) / "pr-review-request.json").read_text())
-            self.assertEqual(
-                artifact,
-                {"pr_number": 7, "head_sha": STUB_API_HEAD, "requester": "Alice"},
-            )
-            for actor, requester, ok in (
-                (bot, "Alice", True),
-                ("other[bot]", "Alice", False),
-                (bot, "Alice\n", False),
-            ):
-                proc, out = self._run_coords(
-                    td,
-                    artifact={**artifact, "requester": requester},
-                    actor=actor,
-                    actor_type="Bot",
-                    event_head_sha=STUB_API_BASE,
-                    capture_event="repository_dispatch",
-                )
-                self.assertEqual(proc.returncode == 0, ok, proc.stderr)
-                if ok:
-                    self.assertEqual(
-                        sole_outputs(self, out.read_text()),
-                        {
-                            "pr_number": "7",
-                            "head_sha": STUB_API_HEAD,
-                            "trigger_event": "repository_dispatch",
-                            "trigger_label": "in progress",
-                            "requester": "Alice",
-                        },
-                    )
-            proc, out = self._run_coords(td, artifact={"requester": "Alice"})
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertNotIn("requester", out.read_text())
 
     def test_only_named_bots_may_trigger_the_review(self):
         """pytorch-bot applies the label on a maintainer's behalf, and
@@ -7501,9 +7417,14 @@ class TestTheProvenanceGuardsRejectWhenTheyDisagree(unittest.TestCase):
         self.assertEqual(
             env,
             {
+                "BOT_LABEL_TIME": (
+                    "${{ steps.coords.outputs.trigger_event == 'labeled' && "
+                    "github.event.workflow_run.actor.login == 'pytorch-bot[bot]' && "
+                    "github.event.workflow_run.created_at || '' }}"
+                ),
+                "GH_TOKEN": "${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}",
                 "PERCENT": "${{ vars.PR_REVIEW_SANDBOX_PERCENT }}",
                 "AUTHORS": "${{ vars.PR_REVIEW_SANDBOX_AUTHORS }}",
-                "REQUESTER": "${{ steps.coords.outputs.requester }}",
                 "PR_AUTHOR": "${{ steps.freshness.outputs.author }}",
                 "PR_NUMBER": "${{ steps.coords.outputs.pr_number }}",
             },
@@ -7530,29 +7451,6 @@ class TestTheProvenanceGuardsRejectWhenTheyDisagree(unittest.TestCase):
                     re.findall(r'test\("([^"]*)"\)', named_step(prepare, name)),
                     [expected],
                 )
-
-    def test_a_command_must_still_match_the_live_head_and_labels(self):
-        for head, labels, key, value in (
-            (STUB_API_HEAD, ("in progress",), "fresh", "true"),
-            ("c" * 40, ("in progress",), "fresh", "false"),
-            (
-                STUB_API_HEAD,
-                ("in progress", "no automated review"),
-                "eligible",
-                "false",
-            ),
-        ):
-            with tempfile.TemporaryDirectory() as td:
-                proc, out, _ = run_corroboration(
-                    "d" * 40,
-                    td,
-                    trigger_event="repository_dispatch",
-                    event_head_branch="main",
-                    api_head=head,
-                    labels=labels,
-                )
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertEqual(sole_outputs(self, out.read_text())[key], value)
 
     def test_a_pull_request_that_moved_on_is_skipped_rather_than_reviewed(self):
         """The freshness branch, which the agreeing controls never reach.
@@ -8492,14 +8390,40 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
                 os.listdir(work / "pr"), [".git"], "the PR is objects only"
             )
 
-    def test_requester_opt_in_is_for_one_command(self):
-        opts = {"authors": '["Alice"]', "author": "bob"}
-        self.assertEqual(self.route("0", requester="alice", **opts)[0], "sandbox")
-        self.assertEqual(self.route("0", requester="eve", **opts)[0], "hosted")
-        self.assertEqual(self.route("0", **opts)[0], "hosted")
+    def test_recent_review_command_only_affects_bot_relabels(self):
+        end = "2026-12-28T12:05:00Z"
+        command = "@pytorchbot review"
+        for time, user, body, label_time, expected in (
+            ("12:00:00", "Alice", command, end, "sandbox"),
+            ("11:59:59", "Alice", command, end, "hosted"),
+            ("12:05:01", "Alice", command, end, "hosted"),
+            ("12:04:00", "Bob", command, end, "hosted"),
+            ("12:04:00", "Alice", "@pytorchbot merge", end, "hosted"),
+            ("12:04:00", "Alice", command, "", "hosted"),
+        ):
+            comment = {
+                "created_at": f"2026-12-28T{time}Z",
+                "user": {"login": user},
+                "body": body,
+            }
+            with self.subTest(comment=comment, label_time=label_time):
+                route, _ = self.route(
+                    "0", authors='["alice"]', label_time=label_time, comment=comment
+                )
+                self.assertEqual(route, expected)
+        # A failed API call leaves the normal routing decision alone.
+        self.assertEqual(
+            self.route("0", authors='["alice"]', label_time=end)[0], "hosted"
+        )
 
     def route(
-        self, percent, pr="12345", authors="", author="a-contributor", requester=""
+        self,
+        percent,
+        pr="12345",
+        authors="",
+        author="a-contributor",
+        label_time="",
+        comment=None,
     ):
         with tempfile.TemporaryDirectory() as td:
             # Unset, the variable's expression is ''.
@@ -8508,14 +8432,15 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
                 "PERCENT": "" if percent is None else percent,
                 "AUTHORS": authors,
                 "PR_AUTHOR": author,
-                "REQUESTER": requester,
+                "BOT_LABEL_TIME": label_time,
+                "COMMENTS": json.dumps([comment]) if comment else "",
             }
             proc, out = run_step(
                 strip_comments(job_block(self.text, "prepare")),
                 "Choose the review's runner",
                 td,
                 env,
-                {},
+                {"gh": '#!/bin/bash\n[ -n "$COMMENTS" ] || exit 1\necho "$COMMENTS"\n'},
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             return sole_outputs(self, out.read_text())[
