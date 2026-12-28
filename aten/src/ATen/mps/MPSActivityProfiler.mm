@@ -14,13 +14,17 @@
 #include <vector>
 
 namespace at::mps {
+namespace detail {
+std::atomic<MPSActivityProfilerSession*> activeSession{nullptr};
+} // namespace detail
+
 namespace {
 
 using namespace libkineto;
+using detail::activeSession;
 using ActivityTypes = std::set<ActivityType>;
 
-class MPSActivityProfilerSession;
-std::atomic<MPSActivityProfilerSession*> activeSession{nullptr};
+constexpr auto kMPSName = "MPS";
 std::mutex sessionMutex;
 thread_local std::vector<uint64_t> correlationIds;
 
@@ -28,7 +32,9 @@ int64_t toNs(CFTimeInterval seconds) {
   return std::chrono::round<std::chrono::nanoseconds>(std::chrono::duration<double>(seconds)).count();
 }
 
-class MPSActivityProfilerSession final : public IActivityProfilerSession {
+} // namespace
+
+class detail::MPSActivityProfilerSession final : public IActivityProfilerSession {
  public:
   ~MPSActivityProfilerSession() override {
     stop();
@@ -87,7 +93,7 @@ class MPSActivityProfilerSession final : public IActivityProfilerSession {
   }
 
   void processTrace(ActivityLogger& logger, getLinkedActivityCallback lookup, int64_t start, int64_t end) override {
-    trace_->span = TraceSpan(start, end, "MPS");
+    trace_->span = TraceSpan(start, end, kMPSName);
     trace_->span.opCount = trace_->gpuOpCount;
     for (size_t i = 0; i < opIds_.size(); ++i) {
       if (opIds_[i]) {
@@ -109,7 +115,7 @@ class MPSActivityProfilerSession final : public IActivityProfilerSession {
 
   std::unique_ptr<DeviceInfo> getDeviceInfo() override {
     // id, sortIndex, name, label
-    return std::make_unique<DeviceInfo>(DeviceInfo{0, 0, "MPS", "GPU"});
+    return std::make_unique<DeviceInfo>(DeviceInfo{0, 0, kMPSName, "GPU"});
   }
 
   std::vector<ResourceInfo> getResourceInfos() override {
@@ -135,10 +141,12 @@ class MPSActivityProfilerSession final : public IActivityProfilerSession {
   int64_t epochOffset_ = 0;
 };
 
+namespace {
+
 class MPSActivityProfiler final : public IActivityProfiler {
  public:
   const std::string& name() const override {
-    static const std::string name = "MPS";
+    static const std::string name = kMPSName;
     return name;
   }
 
@@ -153,7 +161,7 @@ class MPSActivityProfiler final : public IActivityProfiler {
         c10::is_privateuse1_backend_registered()) {
       return nullptr;
     }
-    return std::make_unique<MPSActivityProfilerSession>();
+    return std::make_unique<detail::MPSActivityProfilerSession>();
   }
 
   std::unique_ptr<IActivityProfilerSession> configure(int64_t,
@@ -170,10 +178,6 @@ void registerMPSActivityProfiler() {
   static c10::once_flag once;
   c10::call_once(
       once, [] { libkineto::api().registerProfilerFactory([] { return std::make_unique<MPSActivityProfiler>(); }); });
-}
-
-bool isMPSActivityProfilerEnabled() {
-  return activeSession.load(std::memory_order_relaxed) != nullptr;
 }
 
 bool recordMPSKernel(const void* handle, MPSStream* stream) {
