@@ -354,23 +354,12 @@ def print_time_report() -> None:
 #        with dynamo_timed("metric", dynamo_compile_column_us="metric_us")
 #            ...
 #
-_metrics_context_tls = threading.local()
-
-
 def get_metrics_context() -> MetricsContext:
-    if not hasattr(_metrics_context_tls, "metrics_context"):
-        _metrics_context_tls.metrics_context = MetricsContext(
-            on_exit=record_compilation_metrics
-        )
-    return _metrics_context_tls.metrics_context
+    return _compile_metrics_tls.metrics_context
 
 
 def get_runtime_metrics_context() -> RuntimeMetricsContext:
-    if not hasattr(_metrics_context_tls, "runtime_metrics_context"):
-        _metrics_context_tls.runtime_metrics_context = RuntimeMetricsContext(
-            on_exit=record_compilation_metrics
-        )
-    return _metrics_context_tls.runtime_metrics_context
+    return _compile_metrics_tls.runtime_metrics_context
 
 
 class CompileEventLogLevel(enum.Enum):
@@ -674,9 +663,6 @@ class CompileEventLogger:
         method_fn(*args, **kwargs)
 
 
-_dynamo_timed_tls = threading.local()
-
-
 @contextmanager
 def compile_time_record_function(name: str) -> Generator[Any, None, None]:
     """
@@ -702,7 +688,7 @@ def compile_time_record_function(name: str) -> Generator[Any, None, None]:
 
 
 # Global rather than the thread-local this file uses for other depth counters
-# (see _dynamo_timed_tls): gc.set_threshold is process-wide, so a per-thread
+# (see _CompileMetricsState): gc.set_threshold is process-wide, so a per-thread
 # depth would let a second thread save the already-raised value as its
 # "original" and restore that permanently when it exits.
 _gc_threshold_lock = threading.Lock()
@@ -866,12 +852,10 @@ def dynamo_timed(
 
         # Track nested dynamo_timed calls that update CompilationMetrics so we can
         # bump a total duration only for the outermost metric.
-        if not hasattr(_dynamo_timed_tls, "depth"):
-            _dynamo_timed_tls.depth = 0
-        _dynamo_timed_tls.depth += 1
+        _compile_metrics_tls.dynamo_timed_depth += 1
 
         # The corresponding WaitCounters that we bump for all overheads
-        if _dynamo_timed_tls.depth == 1:
+        if _compile_metrics_tls.dynamo_timed_depth == 1:
             cx_mgrs.append(_WaitCounter("pytorch.wait_counter.dynamo_compile").guard())
             if not is_compile_time:
                 runtime_wc = "pytorch.wait_counter.compile_runtime_overheads"
@@ -898,8 +882,8 @@ def dynamo_timed(
             cumulative_time_spent_ns[event_name] += time_spent_ns
 
             # Bump the total duration for every outer event.
-            _dynamo_timed_tls.depth -= 1
-            is_outer_event = _dynamo_timed_tls.depth == 0
+            _compile_metrics_tls.dynamo_timed_depth -= 1
+            is_outer_event = _compile_metrics_tls.dynamo_timed_depth == 0
 
             duration_us = time_spent_ns // 1000
             if is_compile_time:
@@ -1823,6 +1807,21 @@ def record_compilation_metrics(
         log_compilation_event(compilation_metrics)
 
 
+class _CompileMetricsState(threading.local):
+    """Runs __init__ in each thread that uses it."""
+
+    def __init__(self) -> None:
+        self.metrics_context = MetricsContext(on_exit=record_compilation_metrics)
+        self.runtime_metrics_context = RuntimeMetricsContext(
+            on_exit=record_compilation_metrics
+        )
+        # How many nested dynamo_timed calls that update CompilationMetrics are active
+        self.dynamo_timed_depth = 0
+
+
+_compile_metrics_tls = _CompileMetricsState()
+
+
 def set_compilation_metrics_limit(new_size: int) -> None:
     global _compilation_metrics
     while len(_compilation_metrics) > new_size:
@@ -1840,6 +1839,16 @@ def get_compilation_metrics() -> list[CompilationMetrics]:
     return list(_compilation_metrics)
 
 
+class _ActiveChromiumEvents(threading.local):
+    """The events of a ChromiumEventLogger that are in progress in the current thread."""
+
+    def __init__(self) -> None:
+        self.stack: list[str] = []
+        self.pt2_compile_substack: list[str] = []
+        self.event_data: dict[str, Any] = {}
+        self.record_functions: dict[str, AbstractContextManager[None]] = {}
+
+
 class ChromiumEventLogger:
     """Logs chromium events to structured logs. tlparse will concatenate these into a perfetto UI link.
 
@@ -1854,11 +1863,7 @@ class ChromiumEventLogger:
         The main event stack, with every chromium event.
         Logged to tlparse.
         """
-        if hasattr(self.tls, "stack"):
-            return self.tls.stack
-        else:
-            self.tls.stack = []
-            return self.tls.stack
+        return self.tls.stack
 
     def get_outermost_event(self) -> str | None:
         """
@@ -1873,24 +1878,16 @@ class ChromiumEventLogger:
         A smaller subset of the main stack that gets used to log
         PT2 Compile Events internally.
         """
-        if hasattr(self.tls, "pt2_compile_substack"):
-            return self.tls.pt2_compile_substack
-        else:
-            self.tls.pt2_compile_substack = []
-            return self.tls.pt2_compile_substack
+        return self.tls.pt2_compile_substack
 
     def get_event_data(self) -> dict[str, Any]:
-        if not hasattr(self.tls, "event_data"):
-            self.tls.event_data = {}
         return self.tls.event_data
 
     def get_record_functions(self) -> dict[str, AbstractContextManager[None]]:
-        if not hasattr(self.tls, "record_functions"):
-            self.tls.record_functions = {}
         return self.tls.record_functions
 
     def __init__(self) -> None:
-        self.tls = threading.local()
+        self.tls = _ActiveChromiumEvents()
 
         from . import config
 
