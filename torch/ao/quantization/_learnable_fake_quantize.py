@@ -172,8 +172,9 @@ class _LearnableFakeQuantize(torch.ao.quantization.FakeQuantizeBase):
             ):
                 self.zero_point.data.zero_()
 
-            if self.use_grad_scaling:
-                grad_factor = 1.0 / (X.numel() * self.quant_max) ** 0.5
+            n = X.numel() * self.quant_max
+            if self.use_grad_scaling and n != 0:
+                grad_factor = 1.0 / n**0.5
             else:
                 grad_factor = 1.0
             if self.qscheme in (torch.per_channel_symmetric, torch.per_channel_affine):
