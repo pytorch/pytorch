@@ -24,7 +24,9 @@ from torch.distributed.tensor.parallel import parallelize_module, RowwiseParalle
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.fx._graph_pickler import GraphPickler, Options
 from torch.fx.experimental.proxy_tensor import make_fx
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     requires_multigpu,
@@ -446,7 +448,59 @@ def _current_device_nodes(gm):
     return [n for n in gm.graph.nodes if n.op == "call_function" and n.target is target]
 
 
-class TestCompileOnOneRankDeviceAsParameter(TestCase):
+class _CompileOnOneRankCodegenBase(TestCase):
+    device_type = device_type
+
+    def _assert_no_baked_device(self, code):
+        device_type = self.device_type
+        # A baked index reaches generated code in more forms than "cuda:N": repr() of a
+        # torch.device gives device(type='cuda', index=0), and triton_meta renders
+        # DeviceProperties(..., index=0). Check all three.
+        self.assertNotRegex(code, rf"{device_type}:\d")
+        self.assertNotRegex(code, rf"device\(type=.{device_type}., index=\d")
+        self.assertNotRegex(code, r"DeviceProperties\([^)]*index=\d")
+
+    # ---- inductor codegen and launcher must be device-agnostic across ranks ----
+    # A device-derived factory + a reduction, so inductor emits a real kernel.
+    @staticmethod
+    def _coor_inductor_fn(x):
+        z = torch.zeros(4, x.shape[1], device=x.device, dtype=x.dtype)
+        return z + x.sum()
+
+    @staticmethod
+    def _make_coor_user_defined_triton_fn():
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def add_one_kernel(in_ptr, out_ptr, n, BLOCK: tl.constexpr):
+            offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offs < n
+            tl.store(out_ptr + offs, tl.load(in_ptr + offs, mask=mask) + 1, mask=mask)
+
+        def fn(x):
+            out = torch.empty_like(x)
+            add_one_kernel[(1,)](x, out, x.numel(), BLOCK=128)
+            return out
+
+        return fn
+
+    def _inductor_code_on_device(self, device, dev, fn, input_shapes):
+        from torch._inductor.utils import run_and_get_code
+
+        device_type = torch.device(device).type
+        torch._dynamo.reset()
+        with torch.accelerator.device_index(dev):
+            compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+            inputs = tuple(
+                torch.randn(shape, device=f"{device_type}:{dev}")
+                for shape in input_shapes
+            )
+            _, codes = run_and_get_code(compiled, *inputs)
+        return "\n".join(codes)
+
+
+class TestCompileOnOneRankDeviceAsParameter(_CompileOnOneRankCodegenBase):
     """Device-as-parameter for the make_fx tracing path used by graph_trainer/CooR.
 
     Under compile_on_one_rank, a factory/cast op whose device matches the current
@@ -1422,13 +1476,6 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
 
         self.assertEqual(synced, [0, 1])
 
-    # ---- inductor codegen and launcher must be device-agnostic across ranks ----
-    # A device-derived factory + a reduction, so inductor emits a real kernel.
-    @staticmethod
-    def _coor_inductor_fn(x):
-        z = torch.zeros(4, x.shape[1], device=x.device, dtype=x.dtype)
-        return z + x.sum()
-
     @unittest.skipIf(not torch.accelerator.is_available(), "requires an accelerator")
     @compiler_config.patch(compile_on_one_rank=True)
     def test_inductor_compiles_under_coor(self):
@@ -1455,24 +1502,6 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     @staticmethod
     def _coor_combo_fn(a, b):
         return a.sin(), b.cos()
-
-    @staticmethod
-    def _make_coor_user_defined_triton_fn():
-        import triton
-        import triton.language as tl
-
-        @triton.jit
-        def add_one_kernel(in_ptr, out_ptr, n, BLOCK: tl.constexpr):
-            offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-            mask = offs < n
-            tl.store(out_ptr + offs, tl.load(in_ptr + offs, mask=mask) + 1, mask=mask)
-
-        def fn(x):
-            out = torch.empty_like(x)
-            add_one_kernel[(1,)](x, out, x.numel(), BLOCK=128)
-            return out
-
-        return fn
 
     @unittest.skipIf(not torch.accelerator.is_available(), "requires accelerator")
     @compiler_config.patch(compile_on_one_rank=True)
@@ -1549,27 +1578,6 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
             out, codes = run_and_get_code(compiled, x)
         self.assertEqual(out, x + 1)
         self._assert_no_baked_device("\n".join(codes))
-
-    def _assert_no_baked_device(self, code):
-        # A baked index reaches generated code in more forms than "cuda:N": repr() of a
-        # torch.device gives device(type='cuda', index=0), and triton_meta renders
-        # DeviceProperties(..., index=0). Check all three.
-        self.assertNotRegex(code, rf"{device_type}:\d")
-        self.assertNotRegex(code, rf"device\(type=.{device_type}., index=\d")
-        self.assertNotRegex(code, r"DeviceProperties\([^)]*index=\d")
-
-    def _inductor_code_on_device(self, dev, fn, input_shapes):
-        from torch._inductor.utils import run_and_get_code
-
-        torch._dynamo.reset()
-        with torch.accelerator.device_index(dev):
-            compiled = torch.compile(fn, backend="inductor", fullgraph=True)
-            inputs = tuple(
-                torch.randn(shape, device=f"{device_type}:{dev}")
-                for shape in input_shapes
-            )
-            _, codes = run_and_get_code(compiled, *inputs)
-        return "\n".join(codes)
 
     @requires_multigpu
     @compiler_config.patch(compile_on_one_rank=True)
@@ -1675,7 +1683,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
                 big_gpu,
                 block_spy,
             ):
-                code = self._inductor_code_on_device(dev, fn, input_shapes)
+                code = self._inductor_code_on_device(device_type, dev, fn, input_shapes)
             return "\n".join([code, *tuning])
 
         code0 = code_on(0)
@@ -1999,15 +2007,24 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
             out = torch.compile(f, backend="eager", fullgraph=True)(x)
             self.assertEqual(out.device, torch.device(f"{device_type}", 0))
 
+
+class TestStreams(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @requires_multigpu
     @compiler_config.patch(compile_on_one_rank=True)
-    @parametrize("stream_kind", (device_type, "generic"))
+    @parametrize("stream_kind", ("native", "generic"))
     @parametrize("use_kwarg", (True, False))
-    def test_current_device_stream_constructor_under_coor(self, stream_kind, use_kwarg):
+    def test_current_device_stream_constructor_under_coor(
+        self, device, stream_kind, use_kwarg
+    ):
         from torch._dynamo.testing import CompileCounterWithBackend
 
+        device_type = torch.device(device).type
+        device_module = torch.get_device_module(device_type)
+
         def f(x):
-            if stream_kind == device_type:
+            if stream_kind == "native":
                 stream = (
                     device_module.Stream(device=x.device)
                     if use_kwarg
@@ -2045,14 +2062,17 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
             "generic_none_constructor",
             "generic_bare_constructor",
             "generic_cpu_constructor",
-            f"{device_type}_default_constructor",
+            "native_default_constructor",
             "accelerator_current",
-            f"{device_type}_current",
+            "native_current",
         ),
     )
     @parametrize("attr", ("device", "device_index", "device_index_via_device"))
-    def test_current_device_stream_observation_under_coor(self, origin, attr):
+    def test_current_device_stream_observation_under_coor(self, device, origin, attr):
         from torch._dynamo.testing import CompileCounter
+
+        device_type = torch.device(device).type
+        device_module = torch.get_device_module(device_type)
 
         def f(x):
             if origin == "constructor":
@@ -2065,7 +2085,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
                 stream = torch.Stream(device=device_type)
             elif origin == "generic_cpu_constructor":
                 stream = torch.Stream(device="cpu")
-            elif origin == f"{device_type}_default_constructor":
+            elif origin == "native_default_constructor":
                 stream = device_module.Stream()
             elif origin == "accelerator_current":
                 stream = torch.accelerator.current_stream(x.device)
@@ -2091,13 +2111,16 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
 
     @requires_multigpu
     @compiler_config.patch(compile_on_one_rank=True)
-    @parametrize("stream_kind", ("generic", device_type))
+    @parametrize("stream_kind", ("generic", "native"))
     @parametrize("comparison", ("eq", "ne"))
     @parametrize("matches_current", (True, False))
     def test_current_stream_equality_under_coor(
-        self, stream_kind, comparison, matches_current
+        self, device, stream_kind, comparison, matches_current
     ):
         from torch._dynamo.testing import CompileCounter
+
+        device_type = torch.device(device).type
+        device_module = torch.get_device_module(device_type)
 
         def f(x, stream):
             current = (
@@ -2132,10 +2155,12 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
 
     @requires_multigpu
     @compiler_config.patch(compile_on_one_rank=True)
-    @parametrize("stream_kind", ("generic", device_type))
-    def test_other_device_current_stream_under_coor(self, stream_kind):
+    @parametrize("stream_kind", ("generic", "native"))
+    def test_other_device_current_stream_under_coor(self, device, stream_kind):
         from torch._dynamo.testing import CompileCounter
 
+        device_type = torch.device(device).type
+        device_module = torch.get_device_module(device_type)
         mod = torch.accelerator if stream_kind == "generic" else device_module
 
         def f(x, stream):
@@ -2154,9 +2179,11 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
 
         self.assertEqual(cnt.frame_count, 2)
 
-    @unittest.skipIf(not torch.accelerator.is_available(), "requires accelerator")
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_current_stream_explicit_index_refused_under_coor(self):
+    def test_current_stream_explicit_index_refused_under_coor(self, device):
+        device_type = torch.device(device).type
+        device_module = torch.get_device_module(device_type)
+
         def f(x):
             return device_module.current_stream(1), x + 1
 
@@ -2167,9 +2194,10 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
         ):
             torch.compile(f, backend="eager", fullgraph=True)(x)
 
-    @unittest.skipIf(not torch.accelerator.is_available(), "requires accelerator")
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_cpu_stream_equality_under_coor(self):
+    def test_cpu_stream_equality_under_coor(self, device):
+        device_type = torch.device(device).type
+
         def f(x, stream):
             return x + (1 if stream == torch.accelerator.current_stream() else 2)
 
@@ -2179,18 +2207,20 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
         self.assertEqual(compiled(x, stream), f(x, stream))
         self.assertEqual(compiled(x, stream), f(x, stream))
 
-    @unittest.skipIf(not torch.accelerator.is_available(), "requires accelerator")
     @compiler_config.patch(compile_on_one_rank=True)
-    @parametrize("stream_kind", ("generic", device_type, "subclass"))
-    @parametrize("query", ("generic", device_type))
+    @parametrize("stream_kind", ("generic", "native", "subclass"))
+    @parametrize("query", ("generic", "native"))
     @parametrize("comparison", ("eq", "ne"))
     def test_mixed_type_current_stream_comparison_under_coor(
-        self, stream_kind, query, comparison
+        self, device, stream_kind, query, comparison
     ):
+        device_type = torch.device(device).type
+        device_module = torch.get_device_module(device_type)
+
         class SubStream(torch.Stream):
             pass
 
-        cls = {"generic": torch.Stream, device_type: device_module.Stream}.get(
+        cls = {"generic": torch.Stream, "native": device_module.Stream}.get(
             stream_kind, SubStream
         )
         mod = torch.accelerator if query == "generic" else device_module
@@ -2211,9 +2241,10 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
             )
             self.assertEqual(compiled(x, stream), f(x, stream))
 
-    @unittest.skipIf(not torch.accelerator.is_available(), "requires accelerator")
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_current_stream_ordering_raises_under_coor(self):
+    def test_current_stream_ordering_raises_under_coor(self, device):
+        device_type = torch.device(device).type
+
         def f(x, stream):
             try:
                 return x + (1 if stream < torch.accelerator.current_stream() else 2)
@@ -2227,9 +2258,14 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
 
     @requires_multigpu
     @compiler_config.patch(compile_on_one_rank=True)
-    @parametrize("stream_kind", ("generic", device_type))
-    def test_nested_current_device_stream_observation_under_coor(self, stream_kind):
+    @parametrize("stream_kind", ("generic", "native"))
+    def test_nested_current_device_stream_observation_under_coor(
+        self, device, stream_kind
+    ):
         from torch._dynamo.testing import CompileCounter
+
+        device_type = torch.device(device).type
+        device_module = torch.get_device_module(device_type)
 
         def f(x):
             stream = (
@@ -2261,11 +2297,12 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
 
         self.assertEqual(cnt.frame_count, 1)
 
-    @unittest.skipIf(not torch.accelerator.is_available(), "requires accelerator")
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_explicit_index_stream_is_an_error_under_coor(self):
+    def test_explicit_index_stream_is_an_error_under_coor(self, device):
         from torch._dynamo.exc import CompileOnOneRankUnsupported
 
+        device_type = torch.device(device).type
+        device_module = torch.get_device_module(device_type)
         device_type_enum = torch.accelerator.current_stream().device_type
         ctors = [
             lambda: device_module.Stream(0),
@@ -2290,9 +2327,9 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
         )(torch.zeros(1, device=f"{device_type}"))
         self.assertEqual(stream.device.type, f"{device_type}")
 
-    @unittest.skipIf(not torch.accelerator.is_available(), "requires accelerator")
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_device_as_dict_key_under_coor(self):
+    def test_device_as_dict_key_under_coor(self, device):
+        device_type = torch.device(device).type
         # Equality reports the current device equal to an explicit cuda:N, so under
         # CooR every device of one type hashes alike and equality decides the bucket.
         from torch.utils._foreach_utils import _group_tensors_by_device_and_dtype
@@ -2343,9 +2380,9 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
                 torch.compile(mixed, backend="eager", fullgraph=True)(x), mixed(x)
             )
 
-    @unittest.skipIf(not torch.accelerator.is_available(), "requires accelerator")
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_clip_grad_norm_under_coor(self):
+    def test_clip_grad_norm_under_coor(self, device):
+        device_type = torch.device(device).type
         m = torch.nn.Linear(4, 4, device=device_type)
         inp = torch.randn(2, 4, device=device_type)
 
@@ -2359,9 +2396,9 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
             torch._dynamo.reset()
             self.assertEqual(torch.compile(step, backend=backend)(inp), expected)
 
-    @unittest.skipIf(not torch.accelerator.is_available(), "requires accelerator")
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_device_index_observation_is_cached_per_graph(self):
+    def test_device_index_observation_is_cached_per_graph(self, device):
+        device_type = torch.device(device).type
         # One node per graph, the way _current_device_edge already caches the device
         # itself. A fresh node per read means a fresh unbacked symbol per read, so
         # two reads are not comparable to each other, and N reads cost N fallback
@@ -2386,7 +2423,10 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
         ]
         self.assertEqual(len(nodes), 1, f"expected one cached node, got {len(nodes)}")
 
-    @unittest.skipIf(not torch.accelerator.is_available(), "requires accelerator")
+
+class TestCompileOnOneRankGeneric(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @compiler_config.patch(compile_on_one_rank=True)
     def test_device_index_symbol_preserves_zero_one(self):
         # Accelerator indices zero and one must remain valid symbolic values.
@@ -2402,9 +2442,13 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
         self.assertIn(0, index_range)
         self.assertIn(1, index_range)
 
-    @unittest.skipIf(not torch.accelerator.is_available(), "requires accelerator")
+
+class TestIndex(_CompileOnOneRankCodegenBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_device_index_does_not_graph_break_by_default(self):
+    def test_device_index_does_not_graph_break_by_default(self, device):
+        device_type = torch.device(device).type
         # new_dynamic_size() also trips the allow_dynamic_output_shape_ops gate,
         # which Dynamo sets to "one_graph", so without fullgraph=True a device-index
         # read breaks the graph and claims the op's "output shape depends on input
@@ -2419,9 +2463,10 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
 
         self.assertEqual(len(backend.graphs), 1)
 
-    @unittest.skipIf(not torch.accelerator.is_available(), "requires accelerator")
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_device_index_predicate_is_data_dependent_under_coor(self):
+    def test_device_index_predicate_is_data_dependent_under_coor(self, device):
+        device_type = torch.device(device).type
+
         def f(x):
             return x + (1 if x.device.index == 0 else 2)
 
@@ -2437,9 +2482,10 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
         x = torch.zeros(1, device=device_type)
         self.assertEqual(torch.compile(f, backend="eager")(x), f(x))
 
-    @unittest.skipIf(not torch.accelerator.is_available(), "requires accelerator")
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_get_device_predicate_is_data_dependent_under_coor(self):
+    def test_get_device_predicate_is_data_dependent_under_coor(self, device):
+        device_type = torch.device(device).type
+
         # Branching on the index is the one thing that cannot be honoured. The value
         # is unknown until the artifact runs, so under fullgraph=True there is no
         # answer to fold and the data-dependent error is the correct outcome -- an
@@ -2474,9 +2520,8 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
             torch.compile(provable, backend="eager", fullgraph=True)(x), provable(x)
         )
 
-    @unittest.skipIf(not torch.accelerator.is_available(), "requires accelerator")
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_inductor_code_identical_across_cache_dirs(self):
+    def test_inductor_code_identical_across_cache_dirs(self, device):
         # The artifact may be built on one machine and run on another (compatible) one,
         # so generated text must not embed machine-specific paths -- the inductor cache
         # dir is absolute and carries the building user's name. Two fresh cache roots
@@ -2489,7 +2534,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
         def code_with_fresh_cache():
             with fresh_cache():
                 return self._inductor_code_on_device(
-                    0, self._coor_inductor_fn, ((2, 8),)
+                    device, 0, self._coor_inductor_fn, ((2, 8),)
                 )
 
         code_a, code_b = code_with_fresh_cache(), code_with_fresh_cache()
@@ -2511,9 +2556,9 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
                 f"another machine:\n{diff}"
             )
 
-    @unittest.skipIf(not torch.accelerator.is_available(), "requires an accelerator")
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_extern_kernel_device_arg_not_baked(self):
+    def test_extern_kernel_device_arg_not_baked(self, device):
+        device_type = torch.device(device).type
         # An aten fallback that keeps a device= argument (randperm has no inductor
         # lowering) renders that argument through val_to_arg_str's repr() path, which
         # bakes the index as device(type='cuda', index=0) -- a form the "cuda:N" checks
@@ -2534,13 +2579,15 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
         self._assert_no_baked_device(code)
         self.assertEqual(sorted(out.tolist()), list(range(8)))
 
+
+class TestCooRCudaGraphs(_CompileOnOneRankCodegenBase):
+    hw_classification = HardwareClassification.CUDA
+
     @requires_multigpu
-    @skipIfXpu(
-        msg="inductor cudagraphs is CUDA-only, https://github.com/intel/torch-xpu-ops/issues/5338"
-    )
     @compiler_config.patch(compile_on_one_rank=True)
     @torch._inductor.config.patch({"triton.cudagraphs": True})
-    def test_cudagraphs_under_coor_runs_on_nonzero_device(self):
+    def test_cudagraphs_under_coor_runs_on_nonzero_device(self, device):
+        device_type = torch.device(device).type
         # cudagraphs is not refused under CooR (see the guard in compile_fx.py). Pin
         # that it works on a rank's own device.
         inp = torch.randn(2, 8, device=f"{device_type}:1")
@@ -2555,9 +2602,14 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
         self.assertEqual(out.device, torch.device(f"{device_type}:1"))
         self.assertEqual(out, ref)
 
+
+class TestCooRRun(_CompileOnOneRankCodegenBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @requires_multigpu
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_inductor_runs_on_nonzero_device(self):
+    def test_inductor_runs_on_nonzero_device(self, device):
+        device_type = torch.device(device).type
         # Problem 2 (runtime): a graph compiled under CooR must run on a rank's own
         # (non-zero) device -- the device guard, stream, and kernel load must follow the
         # runtime current device, not a baked index.
@@ -2571,7 +2623,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
 
     @requires_multigpu
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_inductor_compiled_on_one_device_runs_on_another(self):
+    def test_inductor_compiled_on_one_device_runs_on_another(self, device):
         # Problem 3 (shareable artifact): a graph first compiled on cuda:0 must produce a
         # correct result when the same code is compiled and run on cuda:1 with the on-disk
         # cache warm from the cuda:0 run.
@@ -2587,6 +2639,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
         from torch._dynamo.utils import counters
         from torch._inductor.utils import clear_caches, fresh_cache
 
+        device_type = torch.device(device).type
         inp1 = torch.randn(2, 8, device=f"{device_type}:1")
         ref = self._coor_inductor_fn(inp1)
         with fresh_cache():
@@ -2613,19 +2666,21 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
         self.assertEqual(out.device, torch.device(f"{device_type}:1"))
         self.assertEqual(out, ref)
 
+
+class TestCooRCudaArtifacts(_CompileOnOneRankCodegenBase):
+    hw_classification = HardwareClassification.CUDA
+
     @requires_multigpu
-    @skipIfXpu(
-        msg="inductor cudagraphs is CUDA-only, https://github.com/intel/torch-xpu-ops/issues/5338"
-    )
     @compiler_config.patch(compile_on_one_rank=True)
     @parametrize("graph_partition", (False, True))
-    def test_cudagraphs_reuses_artifact_across_devices(self, graph_partition):
+    def test_cudagraphs_reuses_artifact_across_devices(self, device, graph_partition):
         # cudagraphify takes its device from the loaded artifact, so an artifact that
         # recorded the compiling rank's index would capture on cuda:0 for a cuda:1 rank.
         from torch._dynamo.utils import counters
         from torch._inductor.utils import clear_caches, fresh_cache
 
-        inp1 = torch.randn(2, 8, device="cuda:1")
+        device_type = torch.device(device).type
+        inp1 = torch.randn(2, 8, device=f"{device_type}:1")
         ref = self._coor_inductor_fn(inp1)
         cfg = {"triton.cudagraphs": True, "graph_partition": graph_partition}
         with fresh_cache(), torch._inductor.config.patch(cfg):
@@ -2633,7 +2688,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
                 compiled = torch.compile(
                     self._coor_inductor_fn, backend="inductor", fullgraph=True
                 )
-                compiled(torch.randn(2, 8, device="cuda:0"))
+                compiled(torch.randn(2, 8, device=f"{device_type}:0"))
             torch._dynamo.reset()
             clear_caches()
             counters.clear()
@@ -2645,12 +2700,17 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
                     out = compiled(inp1)
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
         self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
-        self.assertEqual(out.device, torch.device("cuda:1"))
+        self.assertEqual(out.device, torch.device(device_type, 1))
         self.assertEqual(out, ref)
+
+
+class TestTracking(_CompileOnOneRankCodegenBase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @requires_multigpu
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_inductor_shared_kernel_reused_in_process_across_devices(self):
+    def test_inductor_shared_kernel_reused_in_process_across_devices(self, device):
+        device_type = torch.device(device).type
         # A rank only ever drives one device, but CooR's kernel cache key is
         # device-agnostic, so within one process the in-memory autotuner hands the same
         # loaded launcher to whatever device is current. A loaded CUfunction is
@@ -2683,7 +2743,8 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
 
     @requires_multigpu
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_user_defined_triton_kernel_reused_in_process_across_devices(self):
+    def test_user_defined_triton_kernel_reused_in_process_across_devices(self, device):
+        device_type = torch.device(device).type
         # Same cross-device reuse as the test above, for a user-defined triton.jit
         # kernel. That one passes only because an inductor-generated kernel gets the
         # static launcher, which keeps its handles per device. USER_AUTOTUNE is refused
@@ -2717,8 +2778,12 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
 
     @requires_multigpu
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_device_passthrough_custom_backend_tracks_current_device_under_coor(self):
+    def test_device_passthrough_custom_backend_tracks_current_device_under_coor(
+        self, device
+    ):
         from torch._dynamo.testing import CompileCounter
+
+        device_type = torch.device(device).type
 
         def f(x):
             return torch.zeros(x.shape[0], device=x.device)
@@ -2739,8 +2804,10 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     @requires_multigpu
     @compiler_config.patch(compile_on_one_rank=True)
     @parametrize("origin", ("input", "factory"))
-    def test_device_observations_track_current_device_under_coor(self, origin):
+    def test_device_observations_track_current_device_under_coor(self, device, origin):
         from torch._dynamo.testing import CompileCounterWithBackend
+
+        device_type = torch.device(device).type
 
         def f(x):
             y = torch.zeros(x.shape, device=x.device) if origin == "factory" else x
@@ -2767,8 +2834,11 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     @requires_multigpu
     @compiler_config.patch(compile_on_one_rank=True)
     @parametrize("consumer", ("synchronize", "current_stream", "get_device_module"))
-    def test_current_device_consumers_under_coor(self, consumer):
+    def test_current_device_consumers_under_coor(self, device, consumer):
         from torch._dynamo.testing import CompileCounter
+
+        device_type = torch.device(device).type
+        device_module = torch.get_device_module(device_type)
 
         def f(x):
             if consumer == "synchronize":
@@ -2801,7 +2871,8 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     @requires_multigpu
     @compiler_config.patch(compile_on_one_rank=True)
     @parametrize("origin", ("input", "intermediate"))
-    def test_get_device_tracks_current_device_under_coor(self, origin):
+    def test_get_device_tracks_current_device_under_coor(self, device, origin):
+        device_type = torch.device(device).type
         # get_device() returns an int, and an int has no index-less form. Folding the
         # tracing rank's index would make every rank sharing the artifact report
         # cuda:0 -- no guard fails, nothing recompiles, and the answer is just wrong.
@@ -2845,6 +2916,13 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
 
 
 instantiate_parametrized_tests(TestCompileOnOneRankDeviceAsParameter)
+
+instantiate_device_type_tests(TestStreams, globals(), except_for="cpu", allow_xpu=True)
+instantiate_device_type_tests(TestIndex, globals(), except_for="cpu", allow_xpu=True)
+instantiate_device_type_tests(TestCooRCudaGraphs, globals(), only_for=["cuda"])
+instantiate_device_type_tests(TestCooRRun, globals(), except_for="cpu", allow_xpu=True)
+instantiate_device_type_tests(TestCooRCudaArtifacts, globals(), only_for=["cuda"])
+instantiate_device_type_tests(TestTracking, globals(), except_for="cpu", allow_xpu=True)
 
 
 def _baked_pg_constants(gm):
