@@ -5620,9 +5620,6 @@ class XPUGroupedMMTemplateConfigHeuristic(
 ):
     """Grouped MM template heuristic for XPU; configs are tuned on Xe2 (BMG)."""
 
-    # Same K-step threshold as XPUPersistentMM/BMMTemplateConfigHeuristic.
-    TILE_BARRIER_MIN_K_STEPS = 1024
-
     def _tiles(
         self, g: Any, m: Any, n: Any, k: Any, a_is_2d: bool, b_is_2d: bool
     ) -> tuple[list[BaseConfig], bool]:
@@ -5704,7 +5701,8 @@ class XPUGroupedMMTemplateConfigHeuristic(
             "USE_FAST_ACCUM": False,
             "USE_TMA_LOAD": True,
             "USE_EXPERIMENTAL_MAKE_TENSOR_DESCRIPTOR": False,
-            "TILE_BARRIER_MIN_K_STEPS": self.TILE_BARRIER_MIN_K_STEPS,
+            "BLOCK_INDEXED_M_STORE": True,
+            "TILE_BARRIER": True,
         }
         # Each tile also gets a config that stores a ragged-M output tile through a
         # per-group descriptor (tma_store=True / TMA_STORE=True), when the output allows it.
@@ -5729,10 +5727,16 @@ class XPUGroupedMMTemplateConfigHeuristic(
                 else:
                     max_tiles = int(g) * m_tiles * n_tiles
                 programs = min(programs, max(1, max_tiles))
-            # Minimize concurrent L2 working set: `programs` active tiles in a GROUP_M
-            # band span `g * BLOCK_M` A-rows and `(programs / g) * BLOCK_N` B-cols,
-            # minimized at g = sqrt(programs * BLOCK_N / BLOCK_M).
-            group_m = max(1, round(math.sqrt(programs * c.block_n / c.block_m)))
+            # Minimize concurrent L2 working set on tall tiles: `programs` active tiles
+            # in a GROUP_M band span `g * BLOCK_M` A-rows and `(programs / g) * BLOCK_N`
+            # B-cols, minimized at g = sqrt(programs * BLOCK_N / BLOCK_M). Short tiles
+            # (BLOCK_M <= 64) target small-M groups where a single band already covers M
+            # and keep GROUP_M=1 to avoid int64 band div/mod in the inner loop.
+            group_m = (
+                max(1, round(math.sqrt(programs * c.block_n / c.block_m)))
+                if c.block_m >= 128
+                else 1
+            )
             for desc_store in (False, True) if use_desc_store else (False,):
                 yield {
                     **template_kwargs,
