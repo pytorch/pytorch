@@ -2241,7 +2241,7 @@ class OutputGraph(OutputGraphCommon):
         """
         Gets the stack + locals values belonging to tx that need to be restored.
 
-        Also prunes dead tx locals and realizes all VTs in the tx's stack.
+        Also prunes dead tx locals and prepares stack values for reconstruction.
 
         NullVariables in stack/locals will NOT be restored, unless they are the top `stack_pops`
         elements of the stack - it is expected that the next instruction to run will pop the top
@@ -2266,6 +2266,19 @@ class OutputGraph(OutputGraphCommon):
         # realize any unrealized tensor VTs in case they
         # need to be added to self.nn_modules as attributes
         for i, value in enumerate(tx.stack):
+            # A pending argument in a caller can reload an untouched input with
+            # LOAD_FAST. Keep derived sources and cells on the realization path.
+            if (
+                not value.is_realized()
+                and isinstance(value.source, LocalSource)
+                and value.source.is_input
+                and not value.source.is_derefed_cell_contents
+                and tx is not self.current_tx
+                and not self.export
+            ):
+                stack_values.append(value)
+                continue
+
             # Allow lazy constants through for values being returned (top of stack)
             allow_lazy_constant = len(tx.stack) - i <= stack_pops
             variables.LazyVariableTracker.realize_all(
