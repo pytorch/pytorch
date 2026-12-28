@@ -33,7 +33,7 @@ from .common import (
     OpOverrides,
     PythonPrinter,
 )
-from .cpp_wrapper_gpu import cpp_string_literal
+from .cpp_utils import cpp_string_literal
 from .simd import IterationRangesEntry, SIMDKernel, SIMDScheduling
 
 

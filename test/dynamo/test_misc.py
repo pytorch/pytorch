@@ -4,6 +4,7 @@ import abc
 import builtins
 import collections
 import collections.abc
+import contextlib
 import copy
 import dataclasses
 import dis
@@ -2984,6 +2985,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             subtest(None, name="default_msg"),
             subtest("all must be positive", name="custom_msg"),
             subtest('x must be "positive"\\n', name="quoted_msg"),
+            subtest("mask ''' mismatch", name="triple_quoted_msg"),
             subtest("invalid\tvalue: \u03b1", name="tab_unicode_msg"),
             subtest("x" * 300, name="long_msg"),
         ],
@@ -3000,13 +3002,22 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         x = torch.tensor([1.0, 2.0, 3.0])
         self.assertEqual(f(x), x + 1)
         self.assertEqual(cnt.frame_count, 1)
-        expected = re.escape(message or "Expected cond to be True")
+        expected = re.escape(message or torch._DEFAULT_CHECK_MESSAGE)
         with self.assertRaisesRegex(RuntimeError, expected):
             f(torch.tensor([1.0, -2.0, 3.0]))
         self.assertEqual(f(torch.empty(0)), torch.empty(0))
 
     @torch._dynamo.config.patch(capture_scalar_outputs=False)
-    @parametrize("message", ["", "a\x00b"])
+    @parametrize(
+        "message",
+        [
+            subtest(None, name="default_msg"),
+            subtest("all must be positive", name="custom_msg"),
+            subtest("mask ''' mismatch", name="triple_quoted_msg"),
+            subtest("", name="empty_msg"),
+            subtest("a\x00b", name="nul_msg"),
+        ],
+    )
     @parametrize("backend", ["eager", "inductor"])
     def test_check_tensor_all_message_matches_eager(self, message, backend):
         def f(x):
@@ -3036,9 +3047,59 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
                 return x - 1
             return x + 1
 
+        cnt = torch._dynamo.testing.CompileCounterWithBackend("eager")
+        compiled = torch.compile(f, backend=cnt)
+        for x in (torch.tensor([1.0, 2.0]), torch.tensor([1.0, -2.0])):
+            self.assertEqual(compiled(x), f(x))
+        if not inlined:
+            targets = [node.target for gm in cnt.graphs for node in gm.graph.nodes]
+            self.assertNotIn(torch._assert_async, targets)
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=False)
+    @parametrize("inlined", [False, True])
+    @parametrize("use_suppress", [False, True])
+    def test_check_tensor_all_in_swallowing_ctx_manager(self, inlined, use_suppress):
+        @contextlib.contextmanager
+        def swallow():
+            try:
+                yield
+            except RuntimeError:
+                pass
+
+        def check(x):
+            torch._check_tensor_all(x > 0, "all must be positive")
+
+        def f(x):
+            with contextlib.suppress(RuntimeError) if use_suppress else swallow():
+                if inlined:
+                    check(x)
+                else:
+                    torch._check_tensor_all(x > 0, "all must be positive")
+            return x + 1
+
         compiled = torch.compile(f, backend="eager")
         for x in (torch.tensor([1.0, 2.0]), torch.tensor([1.0, -2.0])):
             self.assertEqual(compiled(x), f(x))
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=False)
+    @parametrize("inlined", [False, True])
+    def test_check_tensor_all_restores_grad_mode(self, inlined):
+        def check(x):
+            torch._check_tensor_all(x > 0, "all must be positive")
+
+        @torch.compile(backend="eager")
+        def f(x):
+            with torch.no_grad():
+                if inlined:
+                    check(x)
+                else:
+                    torch._check_tensor_all(x > 0, "all must be positive")
+            return x + 1
+
+        with torch.enable_grad():
+            with self.assertRaisesRegex(RuntimeError, "all must be positive"):
+                f(torch.tensor([1.0, -2.0]))
+            self.assertTrue(torch.is_grad_enabled())
 
     def test_check_tensor_predicate_raises_clear_error(self):
         @torch.compile(backend="eager")

@@ -3232,7 +3232,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 msg = (
                     str(message_eager() if callable(message_eager) else message_eager)
                     if message_eager is not None
-                    else ("Expected cond to be True, but got False.")
+                    else torch._DEFAULT_CHECK_MESSAGE
                 )
                 raise_observed_exception(error_type, tx, args=[msg])
 
@@ -3335,31 +3335,35 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
 
             all_true_vt = cond_vt.call_method(tx, "_is_all_true", [], {})
 
-            if message_vt is None:
-                message_vt = ConstantVariable.create(None)
-            message_vt = message_vt.realize()
-            is_const = isinstance(message_vt, ConstantVariable)
-            message = message_vt.value if is_const else ""
-            in_try_block = False
+            message = None
+            if message_vt is not None:
+                message_vt = message_vt.realize()
+            if message_vt is None or message_vt.is_constant_none():
+                message = torch._DEFAULT_CHECK_MESSAGE
+            elif isinstance(message_vt, ConstantVariable):
+                if isinstance(message_vt.value, str):
+                    message = message_vt.value
+
+            # _assert_async raises while the graph runs, so enclosing except blocks
+            # and __exit__ methods in the traced code would not see the error.
+            has_handler = False
             frame_tx: InstructionTranslatorBase | None = tx
             while frame_tx is not None:
-                entry = frame_tx.current_instruction.exn_tab_entry
-                if entry and (
-                    not frame_tx.block_stack
-                    or entry.target is not frame_tx.block_stack[-1].target
-                ):
-                    in_try_block = True
+                if frame_tx.current_instruction.exn_tab_entry is not None:
+                    has_handler = True
                     break
                 frame_tx = frame_tx.parent
+
+            # _assert_async only raises RuntimeError. It replaces an empty message
+            # with its own text, and generated C++ truncates messages at a NUL.
             if (
-                not in_try_block
+                not has_handler
                 and not tx.one_graph
                 and not config.capture_scalar_outputs
                 and error_type is RuntimeError
-                and (message is None or (isinstance(message, str) and message))
-                and "\x00" not in (message or "")
+                and message
+                and "\x00" not in message
             ):
-                message = message or "Expected cond to be True, but got False."
                 all_true_cpu_vt = all_true_vt.call_method(tx, "cpu", [], {})
                 tx.output.create_proxy(
                     "call_function",
