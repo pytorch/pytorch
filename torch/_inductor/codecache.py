@@ -129,8 +129,10 @@ from torch._inductor.utils import (
     tensor_is_aligned,
     XPU_KERNEL_FORMAT,
 )
+from torch._library._out_variant import resolve_out_variant
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_opaque_symbolic_type
+from torch._library.simple_registry import singleton as _simple_registry
 from torch._library.utils import BUILTIN_NAMESPACES
 from torch._logging import trace_structured
 from torch._subclasses.fake_tensor import (
@@ -1470,6 +1472,37 @@ def _collect_nested_region_inductor_config_patches_for_hash(
     )
 
 
+# Note [Custom op registrations in cache keys]
+# Any custom op registration that Inductor or AOTAutograd reads at compile time
+# and bakes into the artifact must be included in `_custom_op_key_material`, or
+# a warm FX graph / AOTAutograd cache can reuse a stale artifact after the
+# registration changes. Kernel implementations are intentionally excluded
+# because the artifact calls them through the dispatcher at runtime.
+def _custom_op_key_material(op: torch._ops.OpOverload) -> tuple[Any, ...]:
+    """Operator-owned schema, tags, and registrations affecting compiled output."""
+    from torch._higher_order_ops.effects import _get_effect
+
+    effect = _get_effect(op)
+    holder = _simple_registry.get(op._name)
+    symm_mem_args = (
+        tuple(sorted(holder.symm_mem_args.get() or ())) if holder is not None else ()
+    )
+    try:
+        out_variant = resolve_out_variant(op)
+    except RuntimeError:
+        # Key a sentinel so unlowered ops with invalid Tag.out don't fail hashing.
+        out_variant_key: str | None = "<invalid>"
+    else:
+        out_variant_key = None if out_variant is None else str(out_variant._schema)
+    return (
+        str(op._schema),
+        tuple(sorted(tag.name for tag in op.tags)),
+        None if effect is None else effect.name,
+        symm_mem_args,
+        out_variant_key,
+    )
+
+
 class FxGraphHashDetails:
     """
     Object to capture all the details for a compiled FX graph relevant to computing
@@ -1611,12 +1644,12 @@ class FxGraphHashDetails:
     def _custom_op_output_metadata(
         cls, node: torch.fx.Node
     ) -> tuple[str, tuple[Any, ...], tuple[Any, ...]] | None:
-        """(op name, op schema & tags, output metadata) for ops outside
+        """(op name, op key info, output metadata) for ops outside
         `BUILTIN_NAMESPACES`, called directly or through a HOP such as
         auto_functionalized_v2 or with_effects, which take the op as an argument.
 
-        Packets return `((overload, schema, tags), ...)`; overloads return
-        `(schema, tags)`.
+        Packets return `((overload, op key info), ...)`; overloads return the
+        op key info directly.
         """
         if node.op != "call_function":
             return None
@@ -1644,18 +1677,10 @@ class FxGraphHashDetails:
                         (name, getattr(op, name)) for name in sorted(op.overloads())
                     ]
                     op_meta: tuple[Any, ...] = tuple(
-                        (
-                            name,
-                            str(ov._schema),
-                            tuple(sorted(tag.name for tag in ov.tags)),
-                        )
-                        for name, ov in overloads
+                        (name, _custom_op_key_material(ov)) for name, ov in overloads
                     )
                 else:
-                    op_meta = (
-                        str(op._schema),
-                        tuple(sorted(tag.name for tag in op.tags)),
-                    )
+                    op_meta = _custom_op_key_material(op)
 
                 return str(op), op_meta, cls._hashable_output_metadata(node)
         return None
