@@ -24,8 +24,6 @@ install(CODE "
       \"\${CMAKE_INSTALL_PREFIX}/${TORCH_INSTALL_INCLUDE_DIR}\"
     COMMAND_ERROR_IS_FATAL ANY
   )
-  file(SHA256 \"${_project_src}/tools/wrap_headers.py\" _wrap_sig)
-  file(WRITE \"${_cmake_bindir}/wrap_headers.stamp\" \"\${_wrap_sig}\")
 ")
 
 # --- Compile commands merging ---

@@ -295,18 +295,12 @@ if(INTERN_BUILD_ATEN_OPS)
            "${CMAKE_BINARY_DIR}/aten/src/ATen/${prefix}generated_${gen_type}.cmake")
     endforeach()
 
-    # The custom command below keeps the lists current when inputs change, but
-    # generators that do not track command lines (Makefiles) would miss changed
-    # codegen flags. So run the dry run when a list is missing or the command
-    # differs from the one that produced them.
-    set(gen_command_stamp "${CMAKE_BINARY_DIR}/aten/src/ATen/generated_${gen_type}.command")
-    set(gen_command_previous "")
-    if(EXISTS "${gen_command_stamp}")
-      file(READ "${gen_command_stamp}" gen_command_previous)
-    endif()
-    set(gen_lists_stale FALSE)
-    if(NOT "${GEN_COMMAND_${gen_type}}" STREQUAL "${gen_command_previous}")
-      set(gen_lists_stale TRUE)
+    # Ninja builds lists that are out of date and then reconfigures itself, so
+    # there the dry run only bootstraps missing lists. Makefiles would finish the
+    # build with the old lists.
+    set(gen_lists_stale TRUE)
+    if(CMAKE_GENERATOR MATCHES "Ninja")
+      set(gen_lists_stale FALSE)
     endif()
     foreach(depfile IN LISTS gen_depfiles)
       if(NOT EXISTS "${depfile}")
@@ -322,7 +316,6 @@ if(INTERN_BUILD_ATEN_OPS)
       if(NOT RETURN_VALUE EQUAL 0)
         message(FATAL_ERROR "Failed to get generated_${gen_type} list")
       endif()
-      file(WRITE "${gen_command_stamp}" "${GEN_COMMAND_${gen_type}}")
     endif()
 
     foreach(depfile IN LISTS gen_depfiles)
