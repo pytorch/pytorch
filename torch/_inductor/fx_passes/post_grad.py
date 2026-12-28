@@ -91,6 +91,7 @@ from ..utils import (
     is_bf16x9_matmul,
     is_gpu,
     is_pointwise_use,
+    is_strict_cuda_triton,
     is_view,
     OPTIMUS_EXCLUDE_POST_GRAD,
 )
@@ -3010,6 +3011,10 @@ def _is_addcdiv_fma_eligible(match: Match) -> bool:
     if not (
         isinstance(out_val, torch.Tensor) and out_val.device.type in ("cuda", "xpu")
     ):
+        return False
+    # Strict numerics already match eager's separately rounded div, mul and add;
+    # fusing them would skip that rounding.
+    if is_strict_cuda_triton(out_val.device):
         return False
     # aten.addcdiv requires all tensor args to be floating-point; integer
     # constants and SymInts can appear as t1/t2 in decomposed graphs.
