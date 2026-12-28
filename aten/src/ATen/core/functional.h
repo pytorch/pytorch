@@ -136,12 +136,7 @@ inline std::vector<T> filter(const std::vector<T>& inputs, const F& fn) {
 template<typename F, typename T>
 inline std::vector<T> filter(std::vector<T>&& inputs, const F& fn) {
   if constexpr (std::is_move_assignable_v<T>) {
-    inputs.erase(
-        std::remove_if(
-            inputs.begin(),
-            inputs.end(),
-            [&](auto&& input) { return !fn(input); }),
-        inputs.end());
+    std::erase_if(inputs, [&](auto&& input) { return !fn(input); });
     return std::move(inputs);
   } else {
     return filter<F, T>(static_cast<const std::vector<T>&>(inputs), fn);
