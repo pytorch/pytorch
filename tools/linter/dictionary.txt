@@ -14,7 +14,6 @@ contiguities
 contiguity
 coo
 DEPENDEES
-deques
 deser
 din
 dout

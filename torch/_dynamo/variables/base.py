@@ -3695,7 +3695,6 @@ def print_cpython_to_vt_mapping() -> None:
         builtin,
         constant,
         ctx_manager,
-        deques,
         dicts,
         distributed,
         functions,
@@ -3705,13 +3704,10 @@ def print_cpython_to_vt_mapping() -> None:
         lists,
         misc,
         nn_module,
-        ranges,
-        sets,
         streams,
         tensor,
         torch,
         torch_function,
-        tuples,
         user_defined,
     )
 

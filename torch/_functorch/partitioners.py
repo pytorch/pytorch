@@ -553,29 +553,22 @@ def _extract_graph_with_inputs_outputs(
         env[node] = new_node
 
     for node in joint_graph.nodes:
-        if not ignore_must_be_in_fw_bw:
-            if (
-                _must_be_in_backward(node)
-                and subgraph != "backward"
-                and node not in inputs
-            ):
-                env[node] = InvalidNode  # type: ignore[assignment]
-                continue
-
-            if (
-                _must_be_in_forward(node)
-                and subgraph != "forward"
-                and node not in inputs
-            ):
-                env[node] = InvalidNode  # type: ignore[assignment]
-                continue
-
         if node in env:
             # Node must be one of our inputs. (Any member of env which wasn't an
             # input to start must have been created by this loop and won't be in
             # joint_graph.nodes).
             continue
-        elif node.op == "placeholder":
+
+        if not ignore_must_be_in_fw_bw:
+            if _must_be_in_backward(node) and subgraph != "backward":
+                env[node] = InvalidNode  # type: ignore[assignment]
+                continue
+
+            if _must_be_in_forward(node) and subgraph != "forward":
+                env[node] = InvalidNode  # type: ignore[assignment]
+                continue
+
+        if node.op == "placeholder":
             env[node] = InvalidNode  # type: ignore[assignment]
         elif node.op == "call_function":
             if (
