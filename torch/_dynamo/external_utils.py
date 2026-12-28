@@ -189,6 +189,62 @@ def call_module_hooks_from_backward_state(
     return result
 
 
+class _CompiledAutogradFunctionCtx:
+    def __init__(
+        self,
+        saved_tensors: tuple[Any, ...],
+        needs_input_grad: tuple[bool, ...],
+        materialize_grads: bool,
+        attrs: dict[str, Any],
+    ) -> None:
+        self.saved_tensors = saved_tensors
+        self.needs_input_grad = needs_input_grad
+        self.materialize_grads = materialize_grads
+        self.__dict__.update(attrs)
+
+
+def call_autograd_function_backward_from_backward_state(
+    *args: Any,
+    bw_state: Any,
+    bwd_fn_name: str,
+    ctx_attr_names: dict[str, str],
+    tensor_attr_names: tuple[str, ...],
+    num_grad_outputs: int,
+    num_saved_tensors: int,
+    grad_output_indices: tuple[int | None, ...],
+    grad_input_indices: tuple[int | None, ...],
+    needs_input_grad: tuple[bool, ...],
+    materialize_grads: bool,
+) -> tuple[torch.Tensor | None, ...]:
+    grad_args = args[:num_grad_outputs]
+    saved_end = num_grad_outputs + num_saved_tensors
+    saved_tensors = args[num_grad_outputs:saved_end]
+    tensor_attrs = args[saved_end:]
+    attrs = {
+        name: getattr(bw_state, state_name)
+        for name, state_name in ctx_attr_names.items()
+    }
+    attrs.update(zip(tensor_attr_names, tensor_attrs))
+    ctx = _CompiledAutogradFunctionCtx(
+        tuple(saved_tensors), needs_input_grad, materialize_grads, attrs
+    )
+    grad_outputs = tuple(
+        None if index is None else grad_args[index] for index in grad_output_indices
+    )
+    result = getattr(bw_state, bwd_fn_name)(ctx, *grad_outputs)
+    grads = tuple(result) if isinstance(result, (tuple, list)) else (result,)
+    if len(grads) != len(needs_input_grad):
+        raise RuntimeError(
+            f"function {getattr(bw_state, bwd_fn_name).__name__} returned an "
+            f"incorrect number of gradients (expected {len(needs_input_grad)}, "
+            f"got {len(grads)})"
+        )
+    return tuple(
+        grads[index] if index is not None and needs_input_grad[index] else None
+        for index in grad_input_indices
+    )
+
+
 # used for torch._dynamo.disable(recursive=False)
 def get_nonrecursive_disable_wrapper(fn: Callable[_P, _R]) -> Callable[_P, _R]:
     # wrap function to get the right error message
