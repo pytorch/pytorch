@@ -356,7 +356,7 @@ void CuptiActivityApi::bufferCompleted(
   }
 }
 
-void CuptiActivityApi::enableCuptiActivities(
+bool CuptiActivityApi::enableCuptiActivities(
     const std::set<ActivityType>& selected_activities,
     bool enablePerThreadBuffers) {
   // A forked child may have inherited lifecycleMutex_ locked.
@@ -367,7 +367,7 @@ void CuptiActivityApi::enableCuptiActivities(
     if (state_.load() != LifecycleState::InUse) {
       // toggleCollectionDynamic() lost a race with the end of the trace.
       LOG(INFO) << "No trace holds CUPTI; not enabling activities";
-      return;
+      return true;
     }
   }
 
@@ -417,6 +417,8 @@ void CuptiActivityApi::enableCuptiActivities(
             "to a version that supports this GPU.",
             cuptiVersion,
             fmt::join(deviceNames(), ", "));
+        disableCuptiActivities(selected_activities);
+        return false;
       }
     }
     if (activity == EXTERNAL_CORRELATION) {
@@ -498,6 +500,7 @@ void CuptiActivityApi::enableCuptiActivities(
       CUPTI_CALL(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_OVERHEAD));
     }
   }
+  return true;
 }
 
 void CuptiActivityApi::disableCuptiActivities(
