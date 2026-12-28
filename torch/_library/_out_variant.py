@@ -135,6 +135,14 @@ def to_out_variant(op: torch._ops.OpOverload) -> torch._ops.OpOverload | None:
     return None
 
 
+def resolve_out_variant(op: torch._ops.OpOverload) -> torch._ops.OpOverload | None:
+    """Return the auto-discovered or manually registered out variant for op."""
+    out_op = to_out_variant(op) if _is_functional(op._schema) else None
+    if out_op is None:
+        out_op = lookup_manual_out_variant(op)
+    return out_op
+
+
 def check_out_variant(
     functional_op: torch._ops.OpOverload, expected_out_op: torch._ops.OpOverload
 ) -> None:
