@@ -99,6 +99,7 @@ from ._aot_autograd._partitioner_rng import (
 from ._aot_autograd._partitioner_utils import (
     _has_tag_is_backward,
     _has_tag_is_forward,
+    _has_tag_must_be_in_backward,
     _has_tag_must_be_in_forward,
     _is_tuple_producer,
     _must_be_in_backward,
@@ -125,29 +126,23 @@ if TYPE_CHECKING:
     import sympy
 
 
-# Names that are not used here but imported from this module elsewhere.
-__all__ = [
-    "INT_INF",
-    "MinCutOptions",
-    "NodeInfo",
-    "OpTypes",
-    "_canonical_node_names",
-    "_find_infinite_capacity_path",
-    "_has_tag_is_backward",
-    "_has_tag_must_be_in_forward",
-    "_leaf_results",
-    "_stable_target_str",
-    "_tensor_results",
-    "default_partition",
-    "draw_graph",
-    "get_default_op_list",
-    "get_name_to_node",
-    "is_rng_op",
-    "min_cut_rematerialization_partition",
-    "quantize_activation_bw",
-    "quantize_activation_fw",
-    "should_quantize",
-]
+# Not used in this file, but imported from it elsewhere. An `__all__` would change what `import *` gives.
+_REEXPORTS = (
+    _canonical_node_names,
+    _find_infinite_capacity_path,
+    _has_tag_is_backward,
+    _has_tag_must_be_in_backward,
+    _has_tag_must_be_in_forward,
+    _leaf_results,
+    _stable_target_str,
+    _tensor_results,
+    INT_INF,
+    is_rng_op,
+    OpTypes,
+    quantize_activation_bw,
+    quantize_activation_fw,
+    should_quantize,
+)
 
 AOT_PARTITIONER_DEBUG: bool = config.debug_partitioner
 log: logging.Logger = logging.getLogger(__name__)
