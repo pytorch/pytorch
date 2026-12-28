@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import functools
 import json
 import logging
 import os
@@ -26,6 +27,7 @@ import usort
 
 IS_WINDOWS: bool = os.name == "nt"
 REPO_ROOT = Path(__file__).absolute().parents[3]
+MAX_BATCH_SIZE: int = 32
 
 
 class LintSeverity(str, Enum):
@@ -65,9 +67,13 @@ def format_error_message(filename: str, err: Exception) -> LintMessage:
     )
 
 
-def run_isort(content: str, path: Path) -> str:
-    isort_config = isort.Config(settings_path=str(REPO_ROOT))
+@functools.cache
+def get_isort_config() -> isort.Config:
+    # isort caches expensive per-config state, so share one config per process.
+    return isort.Config(settings_path=str(REPO_ROOT))
 
+
+def run_isort(content: str, path: Path) -> str:
     is_this_file = path.samefile(__file__)
     if not is_this_file:
         content = re.sub(r"(#.*\b)usort:\s*skip\b", r"\g<1>isort: split", content)
@@ -79,7 +85,7 @@ def run_isort(content: str, path: Path) -> str:
             path = Path("\\\\" + str(path).removeprefix("\\\\?\\UNC\\"))
         elif path.drive.startswith("\\\\?\\") and path.drive.endswith(":"):
             path = Path(str(path).removeprefix("\\\\?\\"))
-    content = isort.code(content, config=isort_config, file_path=path)
+    content = isort.code(content, config=get_isort_config(), file_path=path)
 
     if not is_this_file:
         content = re.sub(r"(#.*\b)isort: split\b", r"\g<1>usort: skip", content)
@@ -116,15 +122,52 @@ def run_ruff_format(content: str, path: Path) -> str:
         raise ValueError(exc.output) from exc
 
 
-def check_file(filename: str) -> list[LintMessage]:
-    path = Path(filename).absolute()
-    original = replacement = path.read_text(encoding="utf-8")
+def is_ruff_formatted(paths: list[Path]) -> bool:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ruff",
+            "format",
+            "--check",
+            "--no-cache",
+            "--config",
+            str(REPO_ROOT / "pyproject.toml"),
+            *map(str, paths),
+        ],
+        capture_output=True,
+    )
+    return proc.returncode == 0
 
+
+def check_files(filenames: list[str]) -> list[LintMessage]:
+    lint_messages = []
+    to_format = []
+    unchanged = []
+    for filename in filenames:
+        path = Path(filename).absolute()
+        original = path.read_text(encoding="utf-8")
+        try:
+            # NB: run isort first to enforce style for blank lines
+            replacement = run_isort(original, path=path)
+            replacement = run_usort(replacement, path=path)
+        except Exception as err:
+            lint_messages.append(format_error_message(filename, err))
+            continue
+        files = unchanged if replacement == original else to_format
+        files.append((filename, original, replacement))
+
+    # Most files are already formatted, which one ruff process can confirm.
+    if unchanged and not is_ruff_formatted([Path(x[0]).absolute() for x in unchanged]):
+        to_format.extend(unchanged)
+    for filename, original, replacement in to_format:
+        lint_messages.extend(format_file(filename, original, replacement))
+    return lint_messages
+
+
+def format_file(filename: str, original: str, replacement: str) -> list[LintMessage]:
     try:
-        # NB: run isort first to enforce style for blank lines
-        replacement = run_isort(replacement, path=path)
-        replacement = run_usort(replacement, path=path)
-        replacement = run_ruff_format(replacement, path=path)
+        replacement = run_ruff_format(replacement, path=Path(filename).absolute())
 
         if original == replacement:
             return []
@@ -192,7 +235,14 @@ def main() -> None:
     with concurrent.futures.ProcessPoolExecutor(
         max_workers=num_workers,
     ) as executor:
-        futures = {executor.submit(check_file, x): x for x in args.filenames}
+        # Small batches keep every worker busy when few files changed.
+        batch_size = -(-len(args.filenames) // (num_workers or 1))
+        batch_size = min(batch_size, MAX_BATCH_SIZE)
+        batches = [
+            args.filenames[i : i + batch_size]
+            for i in range(0, len(args.filenames), batch_size)
+        ]
+        futures = {executor.submit(check_files, x): ", ".join(x) for x in batches}
         for future in concurrent.futures.as_completed(futures):
             try:
                 for lint_message in future.result():
