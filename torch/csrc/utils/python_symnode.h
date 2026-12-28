@@ -14,19 +14,35 @@ TORCH_PYTHON_API py::handle get_symfloat_class();
 TORCH_PYTHON_API py::handle get_symbool_class();
 TORCH_PYTHON_API py::handle get_dynint_class();
 
+namespace detail {
+inline bool is_symnode_instance(py::handle obj, py::handle cls) {
+  if (PyType_CheckExact(cls.ptr())) {
+    auto* target = reinterpret_cast<PyTypeObject*>(cls.ptr());
+    if (Py_IS_TYPE(obj.ptr(), target)) {
+      return true;
+    }
+    if (is_common_builtin(obj.ptr()) &&
+        PyType_HasFeature(target, Py_TPFLAGS_HEAPTYPE)) {
+      return false;
+    }
+  }
+  return py::isinstance(obj, cls);
+}
+} // namespace detail
+
 // NB: These functions must not be called too early, otherwise torch not setup.
 // Alternate design is to have torch "register" the object to us
 inline bool is_symint(py::handle obj) {
-  return py::isinstance(obj, get_symint_class());
+  return detail::is_symnode_instance(obj, get_symint_class());
 }
 inline bool is_symfloat(py::handle obj) {
-  return py::isinstance(obj, get_symfloat_class());
+  return detail::is_symnode_instance(obj, get_symfloat_class());
 }
 inline bool is_symbool(py::handle obj) {
-  return py::isinstance(obj, get_symbool_class());
+  return detail::is_symnode_instance(obj, get_symbool_class());
 }
 inline bool is_dynint(py::handle obj) {
-  return py::isinstance(obj, get_dynint_class());
+  return detail::is_symnode_instance(obj, get_dynint_class());
 }
 
 namespace impl {

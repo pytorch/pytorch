@@ -35,6 +35,7 @@ from labels import (
     is_forbidden,
     load_templates,
     load_valid_labels,
+    NO_TRIAGE_REVIEW_MODULES,
     PARALLELISMS,
     strip_redundant,
     SUB_QUEUES,
@@ -307,7 +308,11 @@ def umbrella_comment(
         return "", False
 
     uncertain = annotation["match"] == "uncertain"
-    blocked = bool({TRIAGE_REVIEW, "high priority"} & labels)
+    requested_lower = {label.lower() for label in plan.get("labels", [])}
+    blocked = (
+        bool({TRIAGE_REVIEW, "high priority"} & (labels | requested_lower))
+        or plan["decision"] == "triage_review"
+    )
     pending_info = (
         "needs reproduction" in labels
         or plan["decision"] in ("request_info", "request_reproduction")
@@ -327,7 +332,7 @@ def umbrella_comment(
         effects.notes.append("umbrella coverage needs review; link only")
     elif blocked:
         effects.notes.append(
-            "umbrella closure disabled by existing priority; link only"
+            "umbrella closure disabled by priority or review signal; link only"
         )
     elif reopened:
         effects.notes.append("umbrella closure disabled for reopened issue; link only")
@@ -403,12 +408,12 @@ def plan_effects(
     sub_queues = SUB_QUEUES.intersection(requested)
     if sub_queues:
         requested.append(DISTRIBUTED)
-    if len(sub_queues) > 1:
+    too_many_sub_queues = len(sub_queues) > 1
+    if too_many_sub_queues:
         effects.notes.append(
             f"more than one sub-queue requested {sorted(sub_queues)}; flagging for review"
         )
         requested = [label for label in requested if label not in SUB_QUEUES]
-        requested.append(TRIAGE_REVIEW)
     if decision == "transfer":
         effects.notes.append(
             f"transfer to {plan.get('transfer_repo', '?')} is not supported; flagging for review"
@@ -434,10 +439,45 @@ def plan_effects(
         effects.notes.append(f"dropped unknown labels {unknown}")
     if redundant:
         effects.notes.append(f"dropped redundant labels {redundant}")
-    if forbidden or (not labels and (unknown or decision in LABELING_DECISIONS)):
+    suppressed_review = (
+        NO_TRIAGE_REVIEW_MODULES & (existing_labels | set(labels))
+        if decision
+        in {"label", "triage_review", "request_info", "request_reproduction"}
+        else set()
+    )
+    only_high_priority_forbidden = bool(forbidden) and {
+        label.lower() for label in forbidden
+    } <= {"high priority"}
+    dropped_discretionary = bool(
+        suppressed_review
+        and (
+            TRIAGE_REVIEW in labels
+            or decision == "triage_review"
+            or only_high_priority_forbidden
+        )
+    )
+    if suppressed_review and (TRIAGE_REVIEW in labels or decision == "triage_review"):
+        labels = [label for label in labels if label != TRIAGE_REVIEW]
+        effects.notes.append(
+            f"dropped '{TRIAGE_REVIEW}' for {sorted(suppressed_review)}"
+        )
+    elif decision == "triage_review":
         labels.append(TRIAGE_REVIEW)
-    if decision == "triage_review":
+    if (
+        too_many_sub_queues
+        or (forbidden and not (suppressed_review and only_high_priority_forbidden))
+        or (
+            not labels
+            and (
+                unknown
+                or (decision in LABELING_DECISIONS and not dropped_discretionary)
+            )
+        )
+    ):
         labels.append(TRIAGE_REVIEW)
+    completes_as_label = decision == "label" or (
+        decision == "triage_review" and bool(suppressed_review)
+    )
     sub_queue = next((label for label in labels if label in SUB_QUEUES), None)
     if DISTRIBUTED in labels and sub_queue is None:
         effects.notes.append("no distributed sub-queue; flagging for review")
@@ -514,7 +554,7 @@ def plan_effects(
     if sub_queue is not None:
         completing_queues |= {DISTRIBUTED, sub_queue}
     if (
-        decision == "label"
+        completes_as_label
         and not {TRIAGE_REVIEW, "needs reproduction"} & (existing_labels | set(labels))
         and all(
             label in completing_queues
