@@ -98,26 +98,40 @@ class ResumeFunctionTests(torch._dynamo.test_case.TestCase):
         (resume,) = resume_execution.ContinueExecutionCache.cache[code].values()
         self.assertLess(len(resume.co_code), len(code.co_code) // 4)
 
+    def test_resume_functions_of_two_modules_differ(self):
+        # Equal code objects would share an entry in a compile package.
+        src = "def fn(x):\n    torch._dynamo.graph_break()\n    return x + 1"
+        codes = []
+        for name in ("module_a", "module_b"):
+            scope = {"torch": torch, "__name__": name}
+            exec(src, scope)
+            torch.compile(scope["fn"], backend="eager")(torch.ones(2))
+            cache = resume_execution.ContinueExecutionCache.cache
+            codes += cache[scope["fn"].__code__].values()
+        a, b = codes
+        self.assertNotEqual(a, b)
+
     def test_graph_breaks_before_dead_code(self):
         # After the first break the else branch is dead. It comes after the second
         # break, so that break only finds its original offset if both sides drop it.
         def fn(x, flag):
             with torch.no_grad():
                 if flag:
-                    x = x + 1
+                    a = x + 1
                     torch._dynamo.graph_break()
-                    x = x * 2
+                    b = x * 2
                     torch._dynamo.graph_break()
-                    x = x - 3
+                    c = x - 3
                 else:
-                    x = x.sin().cos()
-            return x + 4
+                    a = b = c = x.sin().cos()
+            return a, b, c, x + 4
 
         x = torch.ones(2, requires_grad=True)
         counter = torch._dynamo.testing.CompileCounter()
         actual = torch.compile(fn, backend=counter)(x, True)
         self.assertEqual(actual, fn(x, True))
-        self.assertFalse(actual.requires_grad)
+        # Each part has to enter no_grad again, and the last one has to leave it.
+        self.assertEqual([y.requires_grad for y in actual], [False, False, False, True])
         self.assertTrue(torch.is_grad_enabled())
         self.assertEqual(counter.frame_count, 3)
 

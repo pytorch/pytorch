@@ -346,6 +346,8 @@ class ContinueExecutionCache:
         # its result to the stack? If so, and we are not the leaf resume, then we need to pop
         # the result of calling the next resume function.
         pop_nested_resume_result: bool,
+        # keeps the resume functions of different modules distinct
+        module_name: str | None,
     ) -> types.CodeType:
         if resume_offset is None:
             raise AssertionError("resume_offset must not be None")
@@ -374,6 +376,7 @@ class ContinueExecutionCache:
                 null_idxes,
                 nested_code_objs,
                 pop_nested_resume_result,
+                module_name,
             )
 
         meta = ResumeFunctionMetadata(code, resume_offset)
@@ -628,14 +631,16 @@ class ContinueExecutionCache:
             instructions[:] = live
 
         new_code, _ = transform_code_object(code, update)
+        # Equal code objects share a package entry, which belongs to one module, and
+        # package restores lose live resume metadata. Trailing constants survive both
+        # and leave operand indices unchanged when added after assembly.
+        tags = [module_name]
         if nested_code_objs:
             from .pgo import _nested_resume_name
 
-            # Package restores lose live resume metadata, and equal code objects
-            # share a package entry. A trailing constant survives both and leaves
-            # operand indices unchanged when added after assembly.
-            name = _nested_resume_name(new_code, resume_offset, nested_code_objs)
-            new_code = new_code.replace(co_consts=(*new_code.co_consts, name))
+            # CodeId.make reads this name from the last constant.
+            tags.append(_nested_resume_name(new_code, resume_offset, nested_code_objs))
+        new_code = new_code.replace(co_consts=(*new_code.co_consts, *tags))
         ContinueExecutionCache.generated_code_metadata[new_code] = meta
         return new_code
 
