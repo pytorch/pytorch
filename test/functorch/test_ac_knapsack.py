@@ -1,6 +1,8 @@
 # Owner(s): ["module: functorch"]
 import math
 import random
+import subprocess
+import sys
 
 import networkx as nx
 
@@ -424,6 +426,18 @@ class TestActivationCheckpointingKnapsack(TestCase):
                     expected_saved,
                     expected_recomputable,
                 )
+
+
+class TestImports(TestCase):
+    def test_compile_does_not_import_networkx(self):
+        script = """
+import sys
+import torch
+torch.compile(lambda x: x + 1, backend="aot_eager")(torch.ones(1))
+print("networkx" in sys.modules)
+"""
+        out = subprocess.check_output([sys.executable, "-c", script], text=True)
+        self.assertEqual(out.strip(), "False")
 
 
 @instantiate_parametrized_tests
