@@ -10,12 +10,11 @@ import math
 import operator
 import os
 import os.path
-import re
 import warnings
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
-from typing import Any, cast, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 import sympy
 
@@ -24,7 +23,6 @@ import torch._inductor.inductor_prims
 import torch.distributed
 import torch.fx as fx
 import torch.utils._pytree as pytree
-from torch._dynamo.utils import counters, is_node_meta_valid
 from torch._functorch._activation_checkpointing.ac_logging_utils import (
     create_structured_trace_for_min_cut_info,
 )
@@ -45,7 +43,7 @@ from torch._library.opaque_object import is_opaque_value
 from torch._library.utils import is_builtin
 from torch._logging import LazyString, trace_structured, warning_once
 from torch._logging._internal import trace_log
-from torch._subclasses.fake_tensor import extract_tensor_metadata, is_fake_tensor
+from torch._subclasses.fake_tensor import is_fake_tensor
 from torch._subclasses.meta_utils import is_sparse_any
 from torch.fx.experimental._backward_state import BackwardState
 from torch.fx.experimental.proxy_tensor import is_sym_node, py_sym_types
@@ -57,8 +55,6 @@ from torch.fx.experimental.symbolic_shapes import (
     is_symbol_binding_fx_node,
     is_symbolic,
     optimization_hint,
-    statically_known_false,
-    statically_known_true,
 )
 from torch.fx.passes import graph_drawer
 from torch.fx.traceback import _get_memory_budget_annotation
@@ -71,6 +67,27 @@ from ._activation_checkpointing.knapsack import (
     dp_knapsack_sliding_hirschberg,
     greedy_knapsack,
     ilp_knapsack,
+)
+from ._aot_autograd._partitioner_quantization import (
+    enable_activation_quantization,
+    quantize_activation_bw,
+    quantize_activation_fw,
+    should_quantize,
+)
+from ._aot_autograd._partitioner_rng import (
+    functionalize_rng_ops,
+    has_recomputable_rng_ops,
+    is_rng_op,
+    thread_graphsafe_rng_from_hops,
+)
+from ._aot_autograd._partitioner_utils import (
+    _has_tag_is_backward,
+    _has_tag_is_forward,
+    _has_tag_must_be_in_backward,
+    _has_tag_must_be_in_forward,
+    _is_tuple_producer,
+    _size_of,
+    must_recompute,
 )
 from ._aot_autograd.descriptors import (
     AOTInput,
@@ -89,9 +106,6 @@ from ._aot_autograd.utils import (
     _is_fwd_seed_offset,
     _is_primal,
     _is_tangent,
-    get_default_generator,
-    get_device_rng_state,
-    supports_graphsafe_rng,
 )
 from .compile_utils import fx_graph_cse, get_aten_target, raise_getitems
 
@@ -99,6 +113,17 @@ from .compile_utils import fx_graph_cse, get_aten_target, raise_getitems
 if TYPE_CHECKING:
     import networkx as nx
 
+
+# Names that are not used here but imported from this module elsewhere.
+__all__ = [
+    "default_partition",
+    "draw_graph",
+    "is_rng_op",
+    "min_cut_rematerialization_partition",
+    "quantize_activation_bw",
+    "quantize_activation_fw",
+    "should_quantize",
+]
 
 AOT_PARTITIONER_DEBUG: bool = config.debug_partitioner
 log: logging.Logger = logging.getLogger(__name__)
@@ -176,60 +201,6 @@ class MinCutOptions:
     ban_if_reduction: bool
 
 
-def must_recompute(node: fx.Node) -> bool:
-    return node.op != "placeholder" and node.meta.get("recompute", None) in [
-        CheckpointPolicy.MUST_RECOMPUTE,
-        CheckpointPolicy.PREFER_RECOMPUTE,
-    ]
-
-
-def get_schema_arg_idx(target: object, arg_name: str) -> int | None:
-    """Return the positional schema index for an operator argument name."""
-    if not isinstance(target, torch._ops.OpOverload):
-        return None
-    for idx, arg in enumerate(target._schema.arguments):
-        if arg.name == arg_name:
-            return idx
-    return None
-
-
-def is_nonzero_dropout_sdpa(node: fx.Node) -> bool:
-    """Return True unless SDPA-family dropout is statically known to be disabled."""
-    target = node.target
-    if not isinstance(target, torch._ops.OpOverload):
-        return True
-
-    dropout_arg_idx = get_schema_arg_idx(target, "dropout_p")
-    if dropout_arg_idx is None:
-        return True
-
-    dropout_arg = target._schema.arguments[dropout_arg_idx]
-    if len(node.args) > dropout_arg_idx:
-        dropout_p = node.args[dropout_arg_idx]
-    elif "dropout_p" in node.kwargs:
-        dropout_p = node.kwargs["dropout_p"]
-    elif dropout_arg.default_value is not None:
-        dropout_p = dropout_arg.default_value
-    else:
-        return True
-
-    return not statically_known_true(cast(bool | torch.SymBool, dropout_p == 0.0))
-
-
-def is_rng_op(node: fx.Node) -> bool:
-    """Return True when a node's seeded nondeterminism cannot be statically ruled out."""
-    if not (
-        hasattr(node.target, "tags")
-        and torch.Tag.nondeterministic_seeded in node.target.tags
-    ):
-        return False
-
-    if get_schema_arg_idx(node.target, "dropout_p") is not None:
-        return is_nonzero_dropout_sdpa(node)
-
-    return True
-
-
 def _is_assert_only_symbool(node: fx.Node) -> bool:
     return (
         isinstance(node.meta.get("val"), torch.SymBool)
@@ -243,13 +214,6 @@ def _is_assert_only_symbool(node: fx.Node) -> bool:
 def has_recomputable_ops(fx_g: fx.GraphModule) -> bool:
     for node in fx_g.graph.nodes:
         if must_recompute(node):
-            return True
-    return False
-
-
-def has_recomputable_rng_ops(fx_g: fx.GraphModule) -> bool:
-    for node in fx_g.graph.nodes:
-        if must_recompute(node) and is_rng_op(node):
             return True
     return False
 
@@ -706,22 +670,6 @@ def _is_backward_state(node: fx.Node) -> bool:
     return node.op == "placeholder" and isinstance(node.meta.get("val"), BackwardState)
 
 
-def _has_tag_is_backward(node: fx.Node) -> bool:
-    return node.meta.get("partitioner_tag", None) == "is_backward"
-
-
-def _has_tag_is_forward(node: fx.Node) -> bool:
-    return node.meta.get("partitioner_tag", None) == "is_forward"
-
-
-def _has_tag_must_be_in_forward(node: fx.Node) -> bool:
-    return node.meta.get("partitioner_tag", None) == "must_be_in_forward"
-
-
-def _has_tag_must_be_in_backward(node: fx.Node) -> bool:
-    return node.meta.get("partitioner_tag", None) == "must_be_in_backward"
-
-
 def _must_be_in_forward(node: fx.Node) -> bool:
     if _has_tag_must_be_in_forward(node):
         return True
@@ -810,524 +758,6 @@ def _remove_by_name(saved_values: list[fx.Node], name: str) -> None:
         if saved_value.name == name:
             saved_values.remove(saved_value)
             break
-
-
-def find_first_sym_node(
-    fwd_module_outputs: list[fx.Node] | tuple[fx.Node, ...],
-) -> int:
-    idx = len(fwd_module_outputs)
-    for i in range(len(fwd_module_outputs) - 1, -1, -1):
-        if not is_sym_node(fwd_module_outputs[i]):
-            idx = i + 1
-            break
-    return idx
-
-
-def calculate_quantization_scaling(
-    graph: torch.fx.Graph,
-    node: torch.fx.Node,
-    max: float = 57344.0,
-    min: float = 1e-12,
-    position: int = 0,
-) -> torch.fx.Node:
-    with graph.inserting_after(node):
-        abs_node = graph.call_function(
-            torch.ops.aten.abs.default,
-            args=(node,),
-        )
-        abs_node.meta["val"] = torch.ops.aten.abs.default(node.meta["val"])
-        abs_node.meta["tensor_meta"] = extract_tensor_metadata(abs_node.meta["val"])
-    with graph.inserting_after(abs_node):
-        amax_node = graph.call_function(
-            torch.ops.aten.amax.default,
-            args=(abs_node, [-1], True),
-        )
-        amax_node.meta["val"] = torch.ops.aten.amax.default(
-            abs_node.meta["val"], [-1], True
-        )
-        amax_node.meta["tensor_meta"] = extract_tensor_metadata(amax_node.meta["val"])
-    with graph.inserting_after(amax_node):
-        amax_64_node = graph.call_function(
-            torch.ops.prims.convert_element_type.default,
-            args=(amax_node, torch.float64),
-        )
-        amax_64_node.meta["val"] = torch.ops.prims.convert_element_type.default(
-            amax_node.meta["val"], torch.float64
-        )
-        amax_64_node.meta["tensor_meta"] = extract_tensor_metadata(
-            amax_64_node.meta["val"]
-        )
-    with graph.inserting_after(amax_64_node):
-        clamp_min_node = graph.call_function(
-            torch.ops.aten.clamp_min.default,
-            args=(amax_64_node, min),
-        )
-        clamp_min_node.meta["val"] = torch.ops.aten.clamp_min.default(
-            amax_64_node.meta["val"], min
-        )
-        clamp_min_node.meta["tensor_meta"] = extract_tensor_metadata(
-            clamp_min_node.meta["val"]
-        )
-    with graph.inserting_after(clamp_min_node):
-        reciprocal_node = graph.call_function(
-            torch.ops.aten.reciprocal.default,
-            args=(clamp_min_node,),
-        )
-        reciprocal_node.meta["val"] = torch.ops.aten.reciprocal.default(
-            clamp_min_node.meta["val"]
-        )
-        reciprocal_node.meta["tensor_meta"] = extract_tensor_metadata(
-            reciprocal_node.meta["val"]
-        )
-    with graph.inserting_after(reciprocal_node):
-        mul_node = graph.call_function(
-            torch.ops.aten.mul.Tensor,
-            args=(reciprocal_node, max),
-        )
-        mul_node.meta["val"] = torch.ops.aten.mul.Tensor(
-            reciprocal_node.meta["val"], max
-        )
-        mul_node.meta["tensor_meta"] = extract_tensor_metadata(mul_node.meta["val"])
-    with graph.inserting_after(mul_node):
-        scale_node = graph.call_function(
-            torch.ops.prims.convert_element_type.default,
-            args=(mul_node, torch.float32),
-            name=f"fp8_scale_pos_{position}_{node.name}",
-        )
-        scale_node.meta["val"] = torch.ops.prims.convert_element_type.default(
-            mul_node.meta["val"], torch.float32
-        )
-        scale_node.meta["tensor_meta"] = extract_tensor_metadata(scale_node.meta["val"])
-    return scale_node
-
-
-def perform_quantization(
-    graph: torch.fx.Graph,
-    node: torch.fx.Node,
-    scale_node: torch.fx.Node,
-    quant_type: torch.dtype,
-    clamp_min: float,
-    clamp_max: float,
-    position: int,
-) -> torch.fx.Node:
-    with graph.inserting_after(scale_node):
-        target_node_32 = graph.call_function(
-            torch.ops.prims.convert_element_type.default,
-            args=(node, torch.float32),
-        )
-        target_node_32.meta["val"] = torch.ops.prims.convert_element_type.default(
-            node.meta["val"], torch.float32
-        )
-        target_node_32.meta["tensor_meta"] = extract_tensor_metadata(
-            target_node_32.meta["val"]
-        )
-    with graph.inserting_after(target_node_32):
-        scaled_target_node = graph.call_function(
-            torch.ops.aten.mul.Tensor,
-            args=(target_node_32, scale_node),
-        )
-        scaled_target_node.meta["val"] = torch.ops.aten.mul.Tensor(
-            target_node_32.meta["val"], scale_node.meta["val"]
-        )
-        scaled_target_node.meta["tensor_meta"] = extract_tensor_metadata(
-            scaled_target_node.meta["val"]
-        )
-    with graph.inserting_after(scaled_target_node):
-        clamp_min_scaled_node = graph.call_function(
-            torch.ops.aten.clamp_min.default,
-            args=(scaled_target_node, clamp_min),
-        )
-        clamp_min_scaled_node.meta["val"] = torch.ops.aten.clamp_min.default(
-            scaled_target_node.meta["val"], clamp_min
-        )
-        clamp_min_scaled_node.meta["tensor_meta"] = extract_tensor_metadata(
-            clamp_min_scaled_node.meta["val"]
-        )
-    with graph.inserting_after(clamp_min_scaled_node):
-        clamp_max_scaled_node = graph.call_function(
-            torch.ops.aten.clamp_max.default,
-            args=(clamp_min_scaled_node, clamp_max),
-        )
-        clamp_max_scaled_node.meta["val"] = torch.ops.aten.clamp_max.default(
-            clamp_min_scaled_node.meta["val"], clamp_max
-        )
-        clamp_max_scaled_node.meta["tensor_meta"] = extract_tensor_metadata(
-            clamp_max_scaled_node.meta["val"]
-        )
-    with graph.inserting_after(clamp_max_scaled_node):
-        quant_activation_node = graph.call_function(
-            torch.ops.prims.convert_element_type.default,
-            args=(clamp_max_scaled_node, quant_type),
-            name=f"fp8_quant_pos_{position}_{node.name}",
-        )
-        quant_activation_node.meta["val"] = (
-            torch.ops.prims.convert_element_type.default(
-                clamp_max_scaled_node.meta["val"], quant_type
-            )
-        )
-        quant_activation_node.meta["tensor_meta"] = extract_tensor_metadata(
-            quant_activation_node.meta["val"]
-        )
-    return quant_activation_node
-
-
-def calculate_tensor_size(tensor: torch.Tensor) -> float:
-    """
-    Calculate the size of a PyTorch tensor in megabytes (MB).
-
-    Args:
-        tensor (torch.Tensor): Input tensor
-
-    Returns:
-        float: Memory size in MB
-    """
-    # Get number of elements and size per element
-    num_elements = tensor.numel()
-    element_size = tensor.element_size()
-
-    return (num_elements * element_size) / (1024 * 1024)
-
-
-def get_allowed_dtypes() -> list[torch.dtype]:
-    allowed_dtypes = torch._inductor.config.post_grad_fusion_options[
-        "activation_quantization_aten_pass"
-    ].get("allowed_dtypes", "torch.bfloat16")
-    allowed_dtypes = [
-        getattr(torch, dtype.split(".")[-1]) for dtype in allowed_dtypes.split(";")
-    ]
-    return allowed_dtypes
-
-
-def should_quantize(node: torch.fx.Node) -> bool:
-    allowed_dtypes = get_allowed_dtypes()
-    if not is_node_meta_valid(node) or node.meta["val"].dtype not in allowed_dtypes:
-        return False
-    size_threshold = torch._inductor.config.post_grad_fusion_options[
-        "activation_quantization_aten_pass"
-    ].get("size_in_mb", 100)
-    # calculate the size of the node
-    size_in_mb = calculate_tensor_size(node.meta["val"])
-    if not torch._inductor.config.post_grad_fusion_options[
-        "activation_quantization_aten_pass"
-    ].get("skip_dynamo_guards", False):
-        return size_in_mb >= size_threshold
-    else:
-        # case 1: we always quantize tensors with dynamic shapes
-        if torch._inductor.config.post_grad_fusion_options[
-            "activation_quantization_aten_pass"
-        ].get("quantize_dynamic_shape", False):
-            return statically_known_true(
-                size_in_mb >= size_threshold
-            ) or not statically_known_false(size_in_mb >= size_threshold)
-        else:
-            # case 2: we always not quantize tensors with dynamic shapes
-            return statically_known_true(size_in_mb >= size_threshold)
-
-
-def get_quant_type() -> torch.dtype:
-    quant_type = torch._inductor.config.post_grad_fusion_options[
-        "activation_quantization_aten_pass"
-    ].get("quant_type", "torch.float8_e5m2")
-
-    return getattr(torch, quant_type.split(".")[-1])
-
-
-def calculate_range(dtype: torch.dtype) -> tuple[float, float]:
-    """
-    Calculate the range of values for a given torch.dtype.
-    Args:
-        dtype (torch.dtype): The input dtype.
-    Returns:
-        tuple: A tuple containing the minimum and maximum values.
-    """
-    info = torch.finfo(dtype)
-    return info.min, info.max
-
-
-def quantize_activation_fw(graph: torch.fx.Graph, num_fwd_outputs: int = 0) -> None:
-    output = graph.find_nodes(op="output")[0]
-    fwd_outputs = output.args[0]
-    quant_type = get_quant_type()
-    clamp_min, clamp_max = calculate_range(quant_type)
-    position_to_quant = dict()
-    tensor_scale_nodes: list[fx.Node] = []
-    sym_scale_nodes: list[fx.Node] = []
-    for position, node in enumerate(fwd_outputs):
-        # Don't quantize user-visible forward outputs. A tensor may appear as
-        # both a user output and a saved-for-backward activation (same FX node
-        # at two positions). Quantizing the user output position would:
-        # 1. Return fp8 to the user instead of the original precision
-        # 2. Create duplicate fp8_quant/fp8_scale backward placeholders that
-        #    shift the stride mapping in _aot_stage2b_bw_compile (T264303372)
-        if position < num_fwd_outputs:
-            continue
-        # check if the activation node is the node saved for quantization
-        if node.meta.get("saved_for_quantization", False):
-            # case: use scaling
-            if torch._inductor.config.post_grad_fusion_options[
-                "activation_quantization_aten_pass"
-            ].get("use_scaling", True):
-                # calculating the scale
-                scale_node = calculate_quantization_scaling(
-                    graph, node, clamp_max, 1e-12, position
-                )
-
-                # converting to fp8
-                quant_node = perform_quantization(
-                    graph, node, scale_node, quant_type, clamp_min, clamp_max, position
-                )
-                if not is_sym_node(scale_node):
-                    tensor_scale_nodes.append(scale_node)
-                else:
-                    sym_scale_nodes.append(scale_node)
-            else:
-                # case: do not use scaling
-                with graph.inserting_after(node):
-                    quant_node = graph.call_function(
-                        torch.ops.prims.convert_element_type.default,
-                        args=(node, quant_type),
-                        name=f"fp8_quant_pos_{position}_{node.name}",
-                    )
-                    quant_node.meta["val"] = (
-                        torch.ops.prims.convert_element_type.default(
-                            node.meta["val"], quant_type
-                        )
-                    )
-                    quant_node.meta["tensor_meta"] = extract_tensor_metadata(
-                        quant_node.meta["val"]
-                    )
-
-            position_to_quant[position] = quant_node
-
-    # Use position-based lookup for building output
-    # only update the return node args, and remain all other users unchanged
-    output_updated_args = [
-        position_to_quant.get(i, node) for i, node in enumerate(fwd_outputs)
-    ]
-    # add the scale nodes to the output find the first sym_node in the output
-    # pyrefly: ignore [bad-argument-type]
-    idx = find_first_sym_node(output_updated_args)
-    scale_nodes = tensor_scale_nodes + sym_scale_nodes
-    if scale_nodes:
-        output_updated_args = (
-            output_updated_args[:idx] + scale_nodes + output_updated_args[idx:]
-        )
-
-    output.update_arg(0, tuple(output_updated_args))
-    counters["inductor"]["activation_quantization_fwd_aten_pass"] += 1
-
-
-def quantize_activation_bw(graph: torch.fx.Graph) -> None:
-    bw_inputs = [node for node in graph.nodes if node.op == "placeholder"]
-    activation_node = None
-    for node in bw_inputs:
-        if node.meta.get("saved_for_quantization", False):
-            node.meta.pop("saved_for_quantization")
-            dequant_type = node.meta.pop("dequant_type")
-            # dequantize the node
-            if torch._inductor.config.post_grad_fusion_options[
-                "activation_quantization_aten_pass"
-            ].get("use_scaling", False):
-                # case: use scaling
-                with graph.inserting_after(node):
-                    # find corresponding scale node
-                    scale_name = "fp8_scale_" + node.name.replace("fp8_quant_", "")
-                    scale_node = next(
-                        bwd_input
-                        for bwd_input in bw_inputs
-                        if bwd_input.name == scale_name
-                    )
-                with graph.inserting_after(scale_node):
-                    activation_node = graph.call_function(
-                        torch.ops.prims.convert_element_type.default,
-                        args=(node, dequant_type),
-                    )
-                    activation_node.meta["val"] = (
-                        torch.ops.prims.convert_element_type.default(
-                            node.meta["val"], dequant_type
-                        )
-                    )
-                    activation_node.meta["tensor_meta"] = extract_tensor_metadata(
-                        activation_node.meta["val"]
-                    )
-                with graph.inserting_after(activation_node):
-                    divided_target_node_32 = graph.call_function(
-                        torch.ops.aten.div.Tensor,
-                        args=(activation_node, scale_node),
-                    )
-                    divided_target_node_32.meta["val"] = torch.ops.aten.div.Tensor(
-                        activation_node.meta["val"], scale_node.meta["val"]
-                    )
-                    divided_target_node_32.meta["tensor_meta"] = (
-                        extract_tensor_metadata(divided_target_node_32.meta["val"])
-                    )
-                with graph.inserting_after(divided_target_node_32):
-                    dequant_node = graph.call_function(
-                        torch.ops.prims.convert_element_type.default,
-                        args=(divided_target_node_32, dequant_type),
-                    )
-                    dequant_node.meta["val"] = (
-                        torch.ops.prims.convert_element_type.default(
-                            divided_target_node_32.meta["val"], dequant_type
-                        )
-                    )
-                    dequant_node.meta["tensor_meta"] = extract_tensor_metadata(
-                        dequant_node.meta["val"]
-                    )
-            else:
-                with graph.inserting_after(node):
-                    dequant_node = graph.call_function(
-                        torch.ops.prims.convert_element_type.default,
-                        args=(node, dequant_type),
-                        name="dequant_" + str(node.name),
-                    )
-                    dequant_node.meta["val"] = (
-                        torch.ops.prims.convert_element_type.default(
-                            node.meta["val"], dequant_type
-                        )
-                    )
-                    dequant_node.meta["tensor_meta"] = extract_tensor_metadata(
-                        dequant_node.meta["val"]
-                    )
-            # find the users of the node and replace them with the new node except the dequant_node
-            for user in list(node.users.keys()):
-                if user != dequant_node and user != activation_node:
-                    user.replace_input_with(node, dequant_node)
-
-    counters["inductor"]["activation_quantization_bwd_aten_pass"] += 1
-
-
-def perform_fp8_activation_quantization(
-    fwd_module: fx.GraphModule,
-    bwd_module: fx.GraphModule,
-    bwd_module_inputs: dict[str, fx.Node],
-    num_fwd_outputs: int = 0,
-) -> None:
-    trace_structured(
-        "artifact",
-        metadata_fn=lambda: {
-            "name": "before_activation_quantization_fwd_aten_pass",
-            "encoding": "string",
-        },
-        payload_fn=lambda: fwd_module.print_readable(
-            print_output=False, include_stride=True, include_device=True
-        ),
-    )
-
-    quantize_activation_fw(fwd_module.graph, num_fwd_outputs)
-
-    trace_structured(
-        "artifact",
-        metadata_fn=lambda: {
-            "name": "after_activation_quantization_fwd_aten_pass",
-            "encoding": "string",
-        },
-        payload_fn=lambda: fwd_module.print_readable(
-            print_output=False, include_stride=True, include_device=True
-        ),
-    )
-
-    trace_structured(
-        "artifact",
-        metadata_fn=lambda: {
-            "name": "before_activation_quantization_bwd_aten_pass",
-            "encoding": "string",
-        },
-        payload_fn=lambda: bwd_module.print_readable(
-            print_output=False, include_stride=True, include_device=True
-        ),
-    )
-
-    quant_fwd_module_outputs = fwd_module.graph.find_nodes(op="output")[0].args[0]
-    # update the corresponding bwd_inputs due to the fwd_outputs quantization
-    for fwd_node in quant_fwd_module_outputs:
-        if "fp8_quant_" in fwd_node.name:
-            bwd_input = bwd_module_inputs[
-                re.sub(r"^fp8_quant_pos_\d+_", "", fwd_node.name)
-            ]
-            with bwd_module.graph.inserting_after(bwd_input):
-                quant_bwd_input = bwd_module.graph.placeholder(name=fwd_node.name)
-            dequant_type = bwd_input.meta["dequant_type"]
-            quant_bwd_input.meta.update(fwd_node.meta)
-            quant_bwd_input.meta["saved_for_quantization"] = True
-            quant_bwd_input.meta["dequant_type"] = dequant_type
-            bwd_input.replace_all_uses_with(quant_bwd_input)
-            bwd_module.graph.erase_node(bwd_input)
-    # update the bwd_inputs if quantization with scaling is used
-    if torch._inductor.config.post_grad_fusion_options[
-        "activation_quantization_aten_pass"
-    ].get("use_scaling", True):
-        quant_bwd_module_inputs = list(bwd_module.graph.find_nodes(op="placeholder"))
-        # update the corresponding bwd input nodes find the last non-tangent node
-        bwd_input_loc = quant_bwd_module_inputs[-1]
-        for bw_input in reversed(quant_bwd_module_inputs):
-            if not _is_tangent(bw_input):
-                bwd_input_loc = bw_input
-                break
-
-        scaled_fwd_module_outputs = fwd_module.graph.find_nodes(op="output")[0].args[0]
-        for fwd_node in scaled_fwd_module_outputs:
-            if "fp8_scale_" in fwd_node.name:
-                # fwd node is a scale node
-                with bwd_module.graph.inserting_after(bwd_input_loc):
-                    scale_bwd_input = bwd_module.graph.placeholder(name=fwd_node.name)
-                scale_bwd_input.meta.update(fwd_node.meta)
-                bwd_input_loc = scale_bwd_input
-
-    quantize_activation_bw(bwd_module.graph)
-
-    trace_structured(
-        "artifact",
-        metadata_fn=lambda: {
-            "name": "after_activation_quantization_bwd_aten_pass",
-            "encoding": "string",
-        },
-        payload_fn=lambda: bwd_module.print_readable(
-            print_output=False, include_stride=True, include_device=True
-        ),
-    )
-
-
-def enable_activation_quantization(
-    saved_values: list[fx.Node],
-    fwd_module: fx.GraphModule,
-    bwd_module: fx.GraphModule,
-    static_lifetime_input_nodes: OrderedSet[fx.Node] | None = None,
-    num_fwd_outputs: int = 0,
-) -> None:
-    static_input_names: list[str] = (
-        [node.name for node in static_lifetime_input_nodes]
-        if static_lifetime_input_nodes
-        else []
-    )
-    saved_values_names = {node.name: node for node in saved_values}
-    if torch._inductor.config.post_grad_fusion_options[
-        "activation_quantization_aten_pass"
-    ].get("exclude_primals", False):
-        saved_values_names = {
-            node.name: node for node in saved_values if "primals" not in node.name
-        }
-    fwd_module_outputs = fwd_module.graph.find_nodes(op="output")[0].args[0]
-    bwd_module_inputs = {
-        node.name: node for node in bwd_module.graph.find_nodes(op="placeholder")
-    }
-    should_perform_fp8_quant = False
-    for node in fwd_module_outputs:
-        if node.name in saved_values_names and should_quantize(node):
-            if node.name in static_input_names:
-                log.debug("Skipping quantization of static input %s: ", node.name)
-                continue
-            node.meta["saved_for_quantization"] = True
-            node.meta["dequant_type"] = node.meta["val"].dtype
-            # some of the fwd outputs and bwd inputs do not share the same object
-            bwd_module_inputs[node.name].meta["saved_for_quantization"] = True
-            bwd_module_inputs[node.name].meta["dequant_type"] = node.meta["val"].dtype
-            should_perform_fp8_quant = True
-
-    if should_perform_fp8_quant:
-        perform_fp8_activation_quantization(
-            fwd_module, bwd_module, bwd_module_inputs, num_fwd_outputs
-        )
 
 
 def _extract_fwd_bwd_modules(
@@ -1849,61 +1279,6 @@ def default_partition(
 INT_INF = int(1e6)
 
 
-def _tensor_nbytes(numel: int, dtype: torch.dtype) -> int:
-    return numel * dtype.itemsize
-
-
-def _size_of(node: fx.Node) -> int:
-    def object_nbytes(x: object) -> int:
-        if not isinstance(x, torch.Tensor):
-            return 0
-        return _tensor_nbytes(optimization_hint(x.numel(), fallback=4096), x.dtype)
-
-    if "val" in node.meta:
-        val = node.meta["val"]
-        if isinstance(val, py_sym_types):
-            return 1
-        # NB: The fallback values here are meaningless, maybe we should respect
-        # torch._inductor.config.unbacked_symint_fallback (but this is a
-        # layering violation)
-        elif isinstance(val, (list, tuple)):
-            return sum(object_nbytes(n) for n in val)
-        elif isinstance(val, dict):
-            return sum(object_nbytes(n) for n in val.values())
-        elif isinstance(val, torch.Tensor):
-            return object_nbytes(val)
-        elif isinstance(val, torch.device):
-            # A device is metadata, not data: it holds no activation memory. Nodes
-            # carrying one show up as operands to factory ops (e.g. the
-            # current_device() node compile-on-one-rank substitutes for a baked
-            # device), and the partitioner sizes a node's fx.Node args, so this is
-            # reached during a normal partition.
-            return 0
-        elif isinstance(val, (torch.ScriptObject, FakeScriptObject)):
-            # A (Fake)ScriptObject may hold tensors internally, so we cannot
-            # soundly compute its size here. Only treat it as zero size when the
-            # user has explicitly opted in via this escape hatch.
-            if config.unsafe_treat_script_objects_as_zero_size:
-                return 0
-            raise RuntimeError(
-                f"Cannot compute the size of {type(val)} on node {node}. A "
-                "ScriptObject may hold tensors internally and the partitioner "
-                "has no general way to measure its memory footprint. Set "
-                "torch._functorch.config.unsafe_treat_script_objects_as_zero_size"
-                " = True to assume such objects are zero size (unsound)."
-            )
-
-        raise RuntimeError(f"Unknown metadata type {type(val)} on node {node}")
-    if node.op == "get_attr" or (
-        isinstance(node.target, torch._ops.OpOverload)
-        and len(node.target._schema.returns) == 0
-    ):
-        return 0
-    raise RuntimeError(
-        f"Node {node} didn't have `val` metadata; we should always have `val` metadata on the nodes."
-    )
-
-
 # Used for some investigative purposes
 def _count_ops(graph: fx.Graph) -> None:
     from collections import defaultdict
@@ -2016,326 +1391,6 @@ def reordering_to_mimic_autograd_engine(gm: fx.GraphModule) -> fx.GraphModule:
 
     # The output node is already built by the traversal.
     return fx._lazy_graph_module._make_graph_module(gm, new_graph)
-
-
-def apply_graphsafe_rng_functionalization(
-    fw_module: torch.fx.GraphModule,
-    bw_module: torch.fx.GraphModule,
-    fw_node: torch.fx.Node,
-    bw_node: torch.fx.Node,
-    device: torch.device,
-    rng_count: int,
-    last_fwd_input: torch.fx.Node,
-    last_bwd_input: torch.fx.Node,
-) -> tuple[torch.fx.Node, torch.fx.Node]:
-    """
-    Note [CUDA Graph Safe RNG Functionalization]
-
-    CUDA Graph capture doesn't work with get_rng_state and set_rng_state because these functions operate on CPU values,
-    while CUDA Graph RNG capture uses on-device CUDA tensors. To solve this, we use graphsafe_set_state with a
-    CUDA Generator registered to the CUDA Graph before capture begins. graphsafe_set_state updates the generator's pointer
-    to reference a different GeneratorImpl, ensuring subsequent calls are correctly forwarded to the desired generator
-    (and its cuda-tensor RNG state during graph capture).
-
-    For each RNG operation's forward/backward pair:
-
-    - We create two generators initialized with identical values
-    - Each forward and backward call advances its respective generator equally
-    - This keeps generators synchronized so forward and backward operations use matching RNG values
-
-    When forward is called multiple times before backward (causing desynchronization):
-
-    - We save the forward RNG state
-    - We update the backward Generator's state before executing backward
-
-    This function modifies both forward and backward computation graphs by:
-
-    Creating RNG state placeholders for both passes
-    Updating the forward node to use graph-safe RNG state
-    Updating the backward node to use graph-safe RNG state
-
-    For more details: https://github.com/pytorch/pytorch/issues/113541
-    """
-    device_idx = device.index
-    if device_idx is None:
-        raise AssertionError("device_idx must not be None")
-    fw_graph = fw_module.graph
-    bw_graph = bw_module.graph
-    graphsafe_run_with_rng_state = torch._prims.rng_prims.graphsafe_run_with_rng_state
-
-    # Handle forward pass
-
-    # Note: [Generator arguments in AOTDispatcher]
-    # Generator arguments in AOTDispatcher are added to support graphsafe rng
-    # functionalization. See note above [CUDA Graph Safe RNG Functionalization]
-    with fw_module.graph.inserting_after(last_fwd_input):
-        fwd_rng_state = fw_module.graph.placeholder(f"fwd_rng_state_{rng_count}")
-        fwd_rng_state.meta["val"] = get_default_generator(device).clone_state()
-        last_fwd_input = fwd_rng_state
-
-    # Handle backward pass
-    with bw_module.graph.inserting_after(last_bwd_input):
-        bwd_rng_state = bw_module.graph.placeholder(f"bwd_rng_state_{rng_count}")
-        # as above, clone so that meta val generator will not contain tensors
-        bwd_rng_state.meta["val"] = get_default_generator(device).clone_state()
-        last_bwd_input = bwd_rng_state
-
-    # Update forward node
-    fw_kwargs = dict(fw_node.kwargs)
-    fw_kwargs["rng_state"] = fwd_rng_state
-    with fw_module.graph.inserting_after(fw_node):
-        functional_fw_node = fw_graph.create_node(
-            "call_function",
-            graphsafe_run_with_rng_state,
-            args=(fw_node.target, *fw_node.args),  # type: ignore[arg-type]
-            kwargs=fw_kwargs,
-        )
-    fw_node.replace_all_uses_with(functional_fw_node)
-    fw_graph.erase_node(fw_node)
-
-    # Update backward node
-    bwd_kwargs = dict(bw_node.kwargs)
-    bwd_kwargs["rng_state"] = bwd_rng_state
-    with bw_graph.inserting_before(bw_node):
-        rng_output = bw_graph.create_node(
-            "call_function",
-            graphsafe_run_with_rng_state,
-            args=(bw_node.target, *bw_node.args),  # type: ignore[arg-type]
-            kwargs=bwd_kwargs,
-        )
-        bw_node.replace_all_uses_with(rng_output)
-        bw_graph.erase_node(bw_node)
-
-    return last_fwd_input, last_bwd_input
-
-
-def functionalize_rng_ops(
-    joint_module: fx.GraphModule,
-    fw_module: fx.GraphModule,
-    bw_module: fx.GraphModule,
-    num_sym_nodes: int,
-) -> tuple[fx.GraphModule, fx.GraphModule]:
-    # During user-driven activation checkpointing, we have to ensure that a rng
-    # op in fwd yields the same output as the recomputed rng op in the bwd.  To
-    # do this, we use functionalize wrappers to wrap the random ops and share
-    # rng state between the fwd and bwd graphs.
-
-    # There are 3 main steps to do this
-    # Step 1 - Construct a mapping of rng node between the fwd and its counterpart in bwd.
-    # Step 2 - Modify the fwd pass such that
-    #   1) Replace rand with run_and_save_rng_state wrapper
-    #   2) Replace the users of the original op with the output[1] of this op.
-    #   3) Collect all the rng_state - output[0] of each op, and make them
-    #   output nodes. Special care needs to be taken here because fwd outputs
-    #   has symints at the very end.
-    # Step 3 - Modify the bwd pass such that
-    #   1) Add the input nodes just before the tangents for the stashed rng states
-    #   2) Replace rand with run_with_save_rng_state wrappers
-    #   3) Use the stashed states as inputs to these ops
-
-    # Unique id to generate name
-    uid = itertools.count()
-
-    def get_rng_ops(gmod: fx.GraphModule) -> dict[str, fx.Node]:
-        random_nodes: dict[str, fx.Node] = {}
-        for node in gmod.graph.nodes:
-            if node.op == "call_function" and is_rng_op(node):
-                random_nodes[node.name] = node
-        return random_nodes
-
-    def get_device(node: fx.Node) -> torch.device | None:
-        """
-        Check the example value of the node outputs to find the device type.
-        """
-        if "val" not in node.meta:
-            return None
-
-        candidates = node.meta["val"]
-        if not isinstance(candidates, tuple):
-            candidates = (candidates,)
-
-        tensor_devices = [c.device for c in candidates if isinstance(c, torch.Tensor)]
-        for device in tensor_devices:
-            if supports_graphsafe_rng(device):
-                return device
-
-        return tensor_devices[0] if tensor_devices else torch.device("cpu")
-
-    def get_sample_rng_state(device: torch.device | None) -> torch.Tensor:
-        from torch._guards import detect_fake_mode
-
-        fake_mode = detect_fake_mode()
-        if fake_mode is None:
-            raise AssertionError("fake_mode must not be None")
-        # Sample the RNG state of the op's own device, as run_and_save_rng_state
-        # returns it; its size differs per device. The size is fixed, so keep it
-        # static: a symbolic size could alias an input dim.
-        with fake_mode:
-            if device is None:
-                rng_state = torch.get_rng_state()
-            else:
-                rng_state = get_device_rng_state(device)
-            return fake_mode.from_tensor(rng_state, static_shapes=True)
-
-    # Step 1 - Construct a mapping of rng node between the fwd and its counterpart in bwd.
-    joint_graph_rng_ops = get_rng_ops(joint_module)
-    fw_graph_rng_ops = get_rng_ops(fw_module)
-    bw_graph_rng_ops = get_rng_ops(bw_module)
-    recomputable_rng_ops_map = {}
-    for node in joint_module.graph.nodes:
-        if must_recompute(node) and is_rng_op(node):
-            # Skip if the node doesn't exist in both forward and backward graphs.
-            # This can happen when the RNG op's output is not needed for gradient
-            # computation and gets eliminated by dead code elimination.
-            if node.name not in fw_graph_rng_ops or node.name not in bw_graph_rng_ops:
-                continue
-            base_node = joint_graph_rng_ops[node.name]
-            fw_node = fw_graph_rng_ops[node.name]
-            bw_node = bw_graph_rng_ops[node.name]
-            recomputable_rng_ops_map[base_node] = {"fwd": fw_node, "bwd": bw_node}
-
-    run_and_save_rng = torch._prims.rng_prims.run_and_save_rng_state
-    run_with_rng_state = torch._prims.rng_prims.run_with_rng_state
-
-    bw_tangent_start_node = None
-    for node in bw_module.graph.find_nodes(op="placeholder"):
-        if "tangent" in node.name:
-            bw_tangent_start_node = node
-            break
-    if bw_tangent_start_node is None:
-        raise RuntimeError(
-            "Couldn't find tangent node in graph inputs. This is unexpected, please file a bug if you see this"
-        )
-
-    fw_rng_state_outputs: list[fx.Node] = []
-
-    last_fwd_input = next(reversed(fw_module.graph.find_nodes(op="placeholder")))
-    last_bwd_input = next(reversed(bw_module.graph.find_nodes(op="placeholder")))
-
-    devices = OrderedSet(
-        get_device(node_pair["fwd"]) for node_pair in recomputable_rng_ops_map.values()
-    )
-    # Devices without graphsafe RNG, cpu included, don't count towards the check below.
-    devices = OrderedSet(d for d in devices if d is None or supports_graphsafe_rng(d))
-    # multiple graphsafe devices won't work with cudagraphs anyway,
-    # fallback to non graphsafe rng checkpointing
-    multi_graphsafe_devices = len(devices) > 1
-
-    # this changes numerics, so if fallback_random is set we will not use it
-    # pyrefly: ignore [unbound-name]
-    ind_config = torch._inductor.config
-    use_rng_graphsafe_rng_functionalization = (
-        config.graphsafe_rng_functionalization
-        and not multi_graphsafe_devices
-        and (
-            not ind_config.fallback_random
-            or ind_config.test_configs.graphsafe_rng_func_ignores_fallback_random
-        )
-    )
-
-    for rng_count, node_pair in enumerate(recomputable_rng_ops_map.values()):
-        # Step 2 - Modify the fwd pass such that
-        fw_node = node_pair["fwd"]
-        bw_node = node_pair["bwd"]
-        device = get_device(fw_node)
-
-        fw_graph = fw_module.graph
-        bw_graph = bw_module.graph
-
-        if (
-            use_rng_graphsafe_rng_functionalization
-            and device is not None
-            and supports_graphsafe_rng(device)
-        ):
-            last_fwd_input, last_bwd_input = apply_graphsafe_rng_functionalization(
-                fw_module,
-                bw_module,
-                fw_node,
-                bw_node,
-                device,
-                rng_count,
-                last_fwd_input,
-                last_bwd_input,
-            )
-        else:
-            with fw_graph.inserting_before(fw_node):
-                functional_fw_node = fw_graph.create_node(
-                    "call_function",
-                    run_and_save_rng,
-                    # pyrefly: ignore [bad-argument-type]
-                    args=(
-                        fw_node.target,
-                        *fw_node.args,
-                    ),  # pyrefly: ignore[bad-argument-type]
-                    kwargs=fw_node.kwargs,
-                )
-                state = fw_graph.create_node(
-                    "call_function",
-                    operator.getitem,
-                    args=(functional_fw_node, 0),
-                    kwargs={},
-                )
-                state.meta["val"] = get_sample_rng_state(device)
-
-                rng_output = fw_graph.create_node(
-                    "call_function",
-                    operator.getitem,
-                    args=(
-                        functional_fw_node,
-                        1,
-                    ),
-                    kwargs={},
-                )
-                # Copy the meta data from the original node
-                rng_output.meta = copy.copy(fw_node.meta)
-
-                fw_node.replace_all_uses_with(rng_output)
-                fw_graph.erase_node(fw_node)
-                fw_rng_state_outputs.append(state)
-
-            # Step 3 - Modify the bwd pass such that
-            with bw_graph.inserting_before(bw_tangent_start_node):
-                state_name = f"rng_state_output_{next(uid)}"
-                bw_rng_state_node = bw_graph.placeholder(state_name)
-                bw_rng_state_node.meta["val"] = get_sample_rng_state(device)
-
-            with bw_graph.inserting_before(bw_node):
-                rng_output = bw_graph.create_node(
-                    "call_function",
-                    run_with_rng_state,
-                    # pyrefly: ignore [bad-argument-type]
-                    args=(
-                        bw_rng_state_node,
-                        bw_node.target,
-                        *bw_node.args,
-                    ),  # pyrefly: ignore[bad-argument-type]
-                    kwargs=bw_node.kwargs,
-                )
-
-                bw_node.replace_all_uses_with(rng_output)
-                bw_graph.erase_node(bw_node)
-
-    # Add the rng states in the output of the fwd graph. AOT Autograd assumes
-    # that symints are at the end of forward graph outputs. So, insert the new
-    # rng states accordingly.
-    if fw_rng_state_outputs:
-        fw_output_node = next(iter(fw_module.graph.find_nodes(op="output")))
-        fw_outputs = fw_output_node.args[0]
-        sym_node_start_idx = len(fw_outputs) - num_sym_nodes
-        outputs = (
-            fw_outputs[:sym_node_start_idx]
-            + tuple(fw_rng_state_outputs)
-            + fw_outputs[sym_node_start_idx:]
-        )
-        fw_module.graph.output(outputs)
-        fw_module.graph.erase_node(fw_output_node)
-    fw_module.recompile()
-    bw_module.recompile()
-    return fw_module, bw_module
-
-
-def _is_tuple_producer(node: fx.Node) -> bool:
-    return bool(node.users) and next(iter(node.users)).target is operator.getitem
 
 
 def _tensor_results(node: fx.Node) -> list[fx.Node]:
@@ -4214,88 +3269,6 @@ def _sync_decision_cross_ranks(
             ]
 
     return saved_values
-
-
-def thread_graphsafe_rng_from_hops(
-    module: fx.GraphModule, is_backward: bool
-) -> fx.GraphModule:
-    """
-    Graph-safe RNG lets torch.compile use CUDA Graphs for graphs with RNG ops.
-    For graphs without HOPs, the partitioner adds placeholder nodes
-    fwd_rng_state_* and bw_rng_state_* to the forward and backward graphs. At
-    runtime, the AOTDispatcher retrieves these RNG states and passes them to the
-    compiled graphs.
-
-    This works well for no-HOP graphs. With HOPs, the partitioner runs
-    recursively: it first partitions the HOP (producing forward/backward HOP
-    subgraphs) and then stitches them back into the outer joint graph. For HOPs
-    that contain RNG ops, the outer joint graph now includes HOP subgraph
-    modules with extra RNG placeholders. We must thread these placeholders
-    through the outer module partitioned forward and backward graphs—this
-    function does exactly that. It collects the RNG placeholder nodes from the
-    HOPs and creates corresponding placeholders in the outer forward and
-    backward graphs.
-
-    There is a catch: for a short period, the joint graph is in a “bad” state.
-    The HOP subgraphs expect additional inputs (because of the new
-    placeholders), but the outer graph call sites don't yet provide them. We
-    can't fix this in the joint graph because the joint graph's input signature
-    is fixed (primals, tangents). As a compromise, we keep the joint graph in
-    somewhat of a bad state for some time and, once the outer forward and
-    backward graphs are partitioned, insert the corresponding RNG placeholders
-    and wire up the calls.
-    """
-
-    rng_count = 0
-    rng_string = "bwd_rng_state" if is_backward else "fwd_rng_state"
-    last_input = next(reversed(module.graph.find_nodes(op="placeholder")))
-    for hop_node in module.graph.find_nodes(
-        op="call_function", target=torch.ops.higher_order.invoke_subgraph
-    ):
-        subgraph = getattr(module, hop_node.args[0].target)
-        if isinstance(subgraph, fx.GraphModule):
-            new_rng_inputs: list[fx.Node] = []
-            for placeholder_node in subgraph.graph.find_nodes(op="placeholder"):
-                if rng_string in placeholder_node.name:
-                    # Found a rng state placeholder in the hop graph, lets add
-                    # the corresponding node in the outer graph
-                    with module.graph.inserting_after(last_input):
-                        rng_state = module.graph.placeholder(
-                            f"{rng_string}_{rng_count}"
-                        )
-                        rng_count += 1
-                        rng_state.meta["val"] = placeholder_node.meta["val"]
-                        last_input = rng_state
-                        new_rng_inputs.append(rng_state)
-
-            if new_rng_inputs:
-                # Pass on the new args that include the new_rng_inputs
-                with module.graph.inserting_after(hop_node):
-                    new_hop_node_with_fixed_args = module.graph.create_node(
-                        "call_function",
-                        torch.ops.higher_order.invoke_subgraph,
-                        (*hop_node.args, *new_rng_inputs),  # type: ignore[arg-type]
-                        {},
-                    )
-                    hop_node.replace_all_uses_with(
-                        new_hop_node_with_fixed_args, propagate_meta=True
-                    )
-
-                # Setup the eager_input_vals
-                eager_vals = hop_node.meta.get("eager_input_vals")
-                if eager_vals:
-                    eager_args, eager_kwargs = eager_vals
-                    new_eager_args = (
-                        *eager_args,
-                        *[inp.meta["val"] for inp in new_rng_inputs],
-                    )
-                    new_hop_node_with_fixed_args.meta["eager_input_vals"] = (
-                        new_eager_args,
-                        eager_kwargs,
-                    )
-                module.graph.erase_node(hop_node)
-
-    return module
 
 
 def classify_nodes(
