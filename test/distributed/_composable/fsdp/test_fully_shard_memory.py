@@ -565,7 +565,6 @@ class TestFullyShardCurrentStreamAllocation(FSDPTestContinuous):
         self.assertEqual(state_ctx.held_grads, [])
         handle.remove()
 
-
     # This test is CUDA-specific because it relies on torch.cuda._sleep.
     @skip_if_lt_x_gpu(2)
     @unittest.skipIf(not TEST_CUDA, "Uses torch.cuda._sleep")
