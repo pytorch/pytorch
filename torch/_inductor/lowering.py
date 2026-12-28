@@ -9386,8 +9386,56 @@ logical_xor = register_pointwise(
 )
 maximum = register_pointwise(aten.maximum)
 minimum = register_pointwise(aten.minimum)
-register_lowering(aten.clamp_min)(maximum)
-register_lowering(aten.clamp_max)(minimum)
+
+
+def _saturate_clamp_bound(x, bound):
+    """Saturate an integer scalar bound to an integral result dtype's range. Eager
+    drops a bound outside that range (or raises if no value is representable)
+    instead of wrapping it into the dtype."""
+    symbolic = isinstance(bound, sympy.Expr)
+    if isinstance(bound, bool) or not (
+        isinstance(bound, int) or (symbolic and bound.is_integer)
+    ):
+        return bound
+    dtype = get_promoted_dtype(
+        x, bound, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
+    if not is_integer_dtype(dtype):
+        return bound
+    limits = torch.iinfo(dtype)
+    if not symbolic:
+        return min(max(bound, limits.min), limits.max)
+    # SymInt bounds are int64, so only narrower limits apply (uint64's max does not fit).
+    int64 = torch.iinfo(torch.int64)
+    if limits.min > int64.min:
+        bound = Max(bound, limits.min)
+    if limits.max < int64.max:
+        bound = Min(bound, limits.max)
+    return bound
+
+
+@register_lowering(aten.clamp_min, type_promotion_kind=None)
+def clamp_min(x, min):
+    return maximum(x, _saturate_clamp_bound(x, min))
+
+
+@register_lowering(aten.clamp_max, type_promotion_kind=None)
+def clamp_max(x, max):
+    return minimum(x, _saturate_clamp_bound(x, max))
+
+
+@register_lowering(aten.threshold, type_promotion_kind=None)
+def threshold(x, threshold, value):
+    # CUDA compares against the threshold converted to x's dtype; CPU compares
+    # reduced floating types in float32.
+    threshold, value = promote_constants(
+        [x, threshold, value], round_scalar_constants=x.get_device().type == "cuda"
+    )[1:]
+    return make_pointwise(lambda a, t, v: ops.where(ops.le(a, t), v, a))(
+        x, threshold, value
+    )
+
+
 register_op_dtype_propagation_rules(
     "fmaximum",
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
