@@ -794,6 +794,12 @@ def _recursive_post_grad_passes(gm: GraphModule, is_inference: bool = False) -> 
     ):
         _propagate_invoke_subgraph_nested_region_config(gm)
         with _patch_nested_region_inductor_config(gm):
+            # Recurse before the use_post_grad_passes check so the lite-mode
+            # user-kernel decomposition below also reaches subgraphs.
+            for subgraph_name in _get_subgraph_names(gm):
+                subgraph = getattr(gm, subgraph_name)
+                _recursive_post_grad_passes(subgraph, is_inference)
+
             if not config.use_post_grad_passes:
                 # A user-kernel functional HOP (e.g. triton_kernel_wrapper_functional,
                 # a user-defined Triton kernel already in the model) has no inductor
@@ -823,9 +829,6 @@ def _recursive_post_grad_passes(gm: GraphModule, is_inference: bool = False) -> 
                     gm.recompile()
                 return
 
-            for subgraph_name in _get_subgraph_names(gm):
-                subgraph = getattr(gm, subgraph_name)
-                _recursive_post_grad_passes(subgraph, is_inference)
             post_grad_passes(gm, is_inference)
 
 
@@ -1818,7 +1821,7 @@ class _InProcessFxCompile(FxCompile):
                     )
                     torch._inductor.debug._inductor_post_to_pre_grad_nodes = (
                         create_mapping_pre_post_grad_nodes(
-                            torch._inductor.debug._pre_grad_graph_id,
+                            torch._inductor.debug._pre_grad_graph_uid,
                             provenance_tracking_json,
                         )
                     )
@@ -3276,7 +3279,8 @@ def run_pre_grad_passes(
         payload_fn=lambda: model_.print_readable(
             print_output=False, include_stride=True, include_device=True
         )
-        + f"\n\n # graph id: {id(model_.graph)}",
+        + f"\n\n # graph id: {id(model_.graph)}"
+        + f"\n # graph uid: {torch.fx.traceback._graph_uid(model_.graph)}",
     )
     pre_grad_graphs_log.debug(
         "%s",
@@ -3288,7 +3292,8 @@ def run_pre_grad_passes(
             colored=True,
         ),
     )
-    torch._inductor.debug._pre_grad_graph_id = id(model_.graph)
+    graph_uid = torch.fx.traceback._graph_uid(model_.graph)
+    torch._inductor.debug._pre_grad_graph_uid = graph_uid
 
     if config.effective_provenance_tracking_level() == 1:
         for node in model_.graph.nodes:
@@ -3307,7 +3312,8 @@ def run_pre_grad_passes(
         payload_fn=lambda: model_.print_readable(
             print_output=False, include_stride=True, include_device=True
         )
-        + f"\n\n # graph id: {id(model_.graph)}",
+        + f"\n\n # graph id: {id(model_.graph)}"
+        + f"\n # graph uid: {torch.fx.traceback._graph_uid(model_.graph)}",
     )
     return model_
 
