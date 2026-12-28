@@ -1,6 +1,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/nvrtc_stub/ATenNVRTC.h>
 #include <ATen/cuda/detail/DeviceThreadHandles.h>
+#include <ATen/detail/CUDAHooksInterface.h>
 
 #include <c10/cuda/CUDACachingAllocator.h>
 
@@ -406,7 +407,7 @@ void clearCublasWorkspacesForStream(cudaStream_t stream) {
   }
 }
 
-size_t parseChosenWorkspaceSize() {
+static size_t parseChosenWorkspaceSize() {
   auto val = c10::utils::get_env("CUBLAS_WORKSPACE_CONFIG");
 #ifdef USE_ROCM
   if (!val) {
@@ -463,7 +464,7 @@ bool isCUDABlasWorkspaceCachingEnabled() {
 }
 
 #ifndef USE_ROCM
-inline bool unified_cublas_and_lt_workspaces() {
+static bool unified_cublas_and_lt_workspaces() {
   if (!isCUDABlasWorkspaceCachingEnabled()) {
     return false;
   }
@@ -477,7 +478,7 @@ inline bool unified_cublas_and_lt_workspaces() {
 }
 #endif
 
-size_t parseCUDABlasLtWorkspaceSize() {
+static size_t parseCUDABlasLtWorkspaceSize() {
   auto val = c10::utils::get_env("CUBLASLT_WORKSPACE_SIZE");
 #ifdef USE_ROCM
   if (!val.has_value()) {
@@ -567,7 +568,7 @@ at::DataPtr allocateCUDABlasWorkspace(size_t size) {
   return c10::cuda::CUDACachingAllocator::get()->allocate(size);
 }
 
-void setWorkspaceForHandle(cublasHandle_t handle, c10::cuda::CUDAStream stream) {
+static void setWorkspaceForHandle(cublasHandle_t handle, c10::cuda::CUDAStream stream) {
   cudaStream_t _stream = stream;
   auto key = std::make_tuple(static_cast<void *>(handle), static_cast<void *>(_stream));
 
