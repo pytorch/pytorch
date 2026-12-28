@@ -91,6 +91,7 @@ from ..utils import (
     deque_methods,
     deque_rev_iterator,
     dict_methods,
+    fast_getattr_static,
     float_methods,
     frozenset_methods,
     get_custom_getattr,
@@ -4470,7 +4471,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 fn_vt, self, source=source
             )
         elif isinstance(type_attr, types.FunctionType):
-            if inspect.getattr_static(type_attr, "_torchdynamo_inline", False):
+            if fast_getattr_static(type_attr, "_torchdynamo_inline", False):
                 # Only the wrapper function gets the MRO source (the unbound
                 # Cls.__dict__[name]). The bound method keeps the attribute
                 # source, which is None for an object constructed during
