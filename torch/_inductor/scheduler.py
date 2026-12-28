@@ -8884,6 +8884,9 @@ class Scheduler:
                 if not is_triton and not is_nvgemm:
                     continue
 
+                if not choice.is_layout_compatible():
+                    continue
+
                 if not choice_fits_reduction_epilogue(choice):
                     continue
 
