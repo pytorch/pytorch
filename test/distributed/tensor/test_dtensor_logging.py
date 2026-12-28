@@ -37,8 +37,6 @@ class TestDTensorLogging(TestCase):
 
     def test_sharding_prop_cache_logging(self, device):
         device_type = torch.device(device).type
-        if device_type not in dist.Backend.backend_capability[dist.Backend.FAKE]:
-            self.skipTest(f"Fake backend does not support all_gather on {device_type}")
         mesh = DeviceMesh(device_type, list(range(self.world_size)))
 
         log_records = []
@@ -61,7 +59,13 @@ class TestDTensorLogging(TestCase):
         x_dt + x_dt  # hit
 
         # Test miss with different placements
-        x_dt1 = x_dt.redistribute(placements=[Replicate()])
+        if device_type in dist.Backend.backend_capability[dist.Backend.FAKE]:
+            x_dt1 = x_dt.redistribute(placements=[Replicate()])
+        else:
+            # The cache key only needs a different placement, not an all-gather.
+            x_dt1 = DTensor.from_local(
+                torch.randn(4, 4, device=device), mesh, [Replicate()], run_check=False
+            )
         x_dt1 + x_dt1
 
         # Test miss with different shapes
@@ -142,6 +146,7 @@ instantiate_device_type_tests(
     TestDTensorLogging,
     globals(),
     except_for=["cpu"],
+    allow_mps=True,
     allow_xpu=True,
 )
 
