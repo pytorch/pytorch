@@ -88,7 +88,12 @@ from .._subclasses import FakeTensorMode
 from ..fx import Transformer
 from . import config
 from .decomposition import select_decomp_table
-from .fx_utils import rank_agnostic, rank_agnostic_device
+from .fx_utils import (
+    compute_mutation_region_ids,
+    is_mutation_op,
+    rank_agnostic,
+    rank_agnostic_device,
+)
 from .lowering import fallback_node_due_to_unsupported_type
 
 
@@ -2565,50 +2570,6 @@ def is_start_of_fx_graph(graph: torch.fx.Graph, node: torch.fx.Node) -> bool:
     return node is next(iter(graph.nodes))
 
 
-# match: copy_, relu_, _set_grad_enabled, manual_seed, _enter_autocast, etc
-# doesn't match: __rshift__, etc
-_mutation_op_re = re.compile(r"(?<!_)(_$|_[.]|(\b|_)(set|enter|exit|seed)(\b|_))(?!_)")
-
-
-def fixme_incorrect_inductor_schema_op(op: torch._ops.OpOverload) -> bool:
-    if op.namespace != "inductor":
-        return False
-
-    # TODO - fix schema
-    # Don't add any more!
-    return op in (torch.ops.inductor.resize_storage_bytes_.default,)
-
-
-def is_mutation_op(node: torch.fx.Node) -> bool:
-    if isinstance(
-        node.target, torch._ops.OpOverload
-    ) and not fixme_incorrect_inductor_schema_op(node.target):
-        return node.target._schema.is_mutable
-    elif isinstance(
-        node.target, torch._higher_order_ops.auto_functionalize.AutoFunctionalized
-    ):
-        return False
-    if node.op == "call_function":
-        if not callable(node.target):
-            raise AssertionError(f"expected callable node.target, got {node.target}")
-        if _mutation_op_re.search(node.target.__name__):
-            return True
-    elif node.op == "call_method":
-        if not isinstance(node.target, str):
-            raise AssertionError(f"expected str node.target, got {type(node.target)}")
-        if _mutation_op_re.search(node.target):
-            return True
-    return node.kwargs.get("out") is not None
-
-
-def same_mutation_regions(a: torch.fx.Node, b: torch.fx.Node) -> bool:
-    if "mutation_region_id" not in a.meta:
-        raise AssertionError("mutation_region_id missing from a.meta")
-    if "mutation_region_id" not in b.meta:
-        raise AssertionError("mutation_region_id missing from b.meta")
-    return a.meta["mutation_region_id"] == b.meta["mutation_region_id"]
-
-
 def get_mutation_region_id(graph: torch.fx.Graph, node: torch.fx.Node) -> int:
     n = node
     while "mutation_region_id" not in n.meta and not is_start_of_fx_graph(graph, n):
@@ -2624,14 +2585,6 @@ def get_mutation_region_id(graph: torch.fx.Graph, node: torch.fx.Node) -> int:
 
 def should_compute_mutation_region_ids(graph: torch.fx.Graph) -> bool:
     return "mutation_region_id" not in next(iter(graph.nodes)).meta
-
-
-def compute_mutation_region_ids(graph: torch.fx.Graph) -> None:
-    mutation_region_id = 0
-    for nd in graph.nodes:
-        if is_mutation_op(nd):
-            mutation_region_id += 1
-        nd.meta["mutation_region_id"] = mutation_region_id
 
 
 @dataclasses.dataclass(frozen=True)
