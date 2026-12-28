@@ -6,6 +6,7 @@ import copy
 import gc
 import operator
 import pickle
+import random
 import unittest
 import warnings
 import weakref
@@ -2075,6 +2076,53 @@ def faces(G):
                                 if v1 in G[v5]:
                                     f.add(frozenset([v1, v2, v3, v4, v5]))
     return f
+
+
+class TestOrder(TestCase):
+    """The operators keep the insertion order that collections.abc would give."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_operators(self):
+        rng = random.Random(0)
+        for _ in range(200):
+            a, b = (rng.sample(range(30), rng.randrange(20)) for _ in range(2))
+            small, large = (a, b) if len(a) < len(b) else (b, a)
+            union = list(dict.fromkeys(a + b))
+            difference = [x for x in a if x not in b]
+            s, t = OrderedSet(a), OrderedSet(b)
+            self.assertEqual(list(s | t), union)
+            self.assertEqual(list(s & t), [x for x in small if x in large])
+            self.assertEqual(list(s - t), difference)
+            self.assertEqual((list(s), list(t)), (a, b))
+
+            others = (t, frozenset(b), dict.fromkeys(b).keys(), b, iter(b))
+            for other in others:
+                s = original = OrderedSet(a)
+                s -= other
+                self.assertIs(s, original)
+                self.assertEqual(list(s), difference)
+            for other in (*others[:-1], iter(b)):
+                s = original = OrderedSet(a)
+                s &= other
+                self.assertIs(s, original)
+                self.assertEqual(list(s), [x for x in a if x in b])
+
+    def test_operators_with_itself(self):
+        s = OrderedSet([3, 1, 2])
+        for result in (s | s, s & s):
+            self.assertEqual(list(result), [3, 1, 2])
+            result.add(4)
+        self.assertEqual(list(s), [3, 1, 2])
+        s &= s
+        self.assertEqual(list(s), [3, 1, 2])
+        s -= s
+        self.assertEqual(list(s), [])
+
+    def test_unsupported_operands(self):
+        for op in (operator.or_, operator.and_, operator.isub, operator.iand):
+            with self.subTest(op=op.__name__), self.assertRaises(TypeError):
+                op(OrderedSet([1]), 1)
 
 
 class TestGraphs(TestCase):

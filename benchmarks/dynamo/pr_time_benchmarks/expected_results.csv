@@ -74,11 +74,11 @@ aotdispatcher_training_subclass_cpu,compile_time_instruction_count,5761000000,0.
 
 
 
-mm_loop_inductor_gpu,compile_time_instruction_count,3889000000,0.1
+mm_loop_inductor_gpu,compile_time_instruction_count,3558000000,0.1
 
 
 
-mm_loop_inductor_dynamic_gpu,compile_time_instruction_count,6098000000,0.1
+mm_loop_inductor_dynamic_gpu,compile_time_instruction_count,5580000000,0.1
 
 
 

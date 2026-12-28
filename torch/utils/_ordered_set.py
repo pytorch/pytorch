@@ -8,7 +8,7 @@ from collections.abc import (
     Reversible,
     Set as AbstractSet,
 )
-from typing import Any, cast, TypeVar
+from typing import Any, cast, Self, TypeVar
 
 
 T = TypeVar("T", bound=Hashable)
@@ -142,6 +142,23 @@ class OrderedSet(MutableSet[T], Reversible[T]):
             return self
         return super().__ior__(other)  # type: ignore[arg-type]
 
+    # The versions in collections.abc call a Python method for every element
+    def __isub__(self, other: Iterable[T]) -> Self:
+        if other is self:
+            self._dict.clear()
+        else:
+            pop = self._dict.pop
+            for elem in other:
+                pop(elem, None)
+        return self
+
+    def __iand__(self, other: Iterable[T]) -> Self:
+        other = self._wrap_iter_in_set(other)
+        keep = other._dict if isinstance(other, OrderedSet) else other
+        for elem in [elem for elem in self._dict if elem not in keep]:
+            del self._dict[elem]
+        return self
+
     def __eq__(self, other: object) -> bool:
         if isinstance(other, OrderedSet):
             return self._dict == other._dict
@@ -153,13 +170,19 @@ class OrderedSet(MutableSet[T], Reversible[T]):
         return super().__ne__(other)
 
     def __or__(self, other: AbstractSet[T_co]) -> OrderedSet[T]:
+        if isinstance(other, OrderedSet):
+            others: dict[Any, None] = other._dict
+            return OrderedSet._from_dict(self._dict | others)
         return cast(OrderedSet[T], super().__or__(other))
 
     def __and__(self, other: AbstractSet[T_co]) -> OrderedSet[T]:
         # MutableSet impl will iterate over other, iter over smaller of two sets
-        if isinstance(other, OrderedSet) and len(self) < len(other):
-            # pyrefly: ignore [unsupported-operation, bad-return]
-            return other & self
+        if isinstance(other, OrderedSet):
+            small: dict[Any, None] = self._dict
+            large: dict[Any, None] = other._dict
+            if len(small) >= len(large):
+                small, large = large, small
+            return OrderedSet._from_dict({e: None for e in small if e in large})
         return cast(OrderedSet[T], super().__and__(other))
 
     def __xor__(self, other: AbstractSet[T_co]) -> OrderedSet[T]:
