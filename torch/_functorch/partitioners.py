@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import copy
 import functools
-import hashlib
 import heapq
 import itertools
 import logging
@@ -27,7 +26,6 @@ from torch._functorch._activation_checkpointing.ac_logging_utils import (
     create_structured_trace_for_min_cut_info,
 )
 from torch._functorch._aot_autograd.streams import _SYNC_OPS
-from torch._functorch._aot_autograd.utils import is_with_effects
 from torch._higher_order_ops.user_kernel_hop import is_user_kernel_functional_hop
 from torch._inductor import config as inductor_config
 from torch._inductor.custom_graph_pass import (
@@ -41,7 +39,7 @@ from torch._inductor.fx_passes.control_dependencies import (
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_opaque_value
 from torch._library.utils import is_builtin
-from torch._logging import LazyString, trace_structured, warning_once
+from torch._logging import LazyString, trace_structured
 from torch._logging._internal import trace_log
 from torch._subclasses.fake_tensor import is_fake_tensor
 from torch._subclasses.meta_utils import is_sparse_any
@@ -68,11 +66,26 @@ from ._activation_checkpointing.knapsack import (
     greedy_knapsack,
     ilp_knapsack,
 )
+from ._aot_autograd._partitioner_force_save import (
+    _leaf_results,
+    _tensor_results,
+    cleanup_recompute_tags,
+    force_save_bw_mutation_src,
+    force_save_collectives,
+    force_save_effectful_ops,
+    force_save_fw_mutated_input_readers,
+    has_recomputable_ops,
+)
 from ._aot_autograd._partitioner_quantization import (
     enable_activation_quantization,
     quantize_activation_bw,
     quantize_activation_fw,
     should_quantize,
+)
+from ._aot_autograd._partitioner_rank_sync import (
+    _canonical_node_names,
+    _stable_target_str,
+    _sync_decision_cross_ranks,
 )
 from ._aot_autograd._partitioner_rng import (
     functionalize_rng_ops,
@@ -90,13 +103,9 @@ from ._aot_autograd._partitioner_utils import (
     must_recompute,
 )
 from ._aot_autograd.descriptors import (
-    AOTInput,
     AOTOutput,
-    InputMutationAOTOutput,
     SavedForBackwardsAOTOutput,
     SavedForBackwardsNoVcCheckAOTOutput,
-    SubclassGetAttrAOTInput,
-    SubclassGetAttrAOTOutput,
 )
 from ._aot_autograd.functional_utils import _is_functional_graph
 from ._aot_autograd.graph_compile import is_opaque_node
@@ -116,6 +125,10 @@ if TYPE_CHECKING:
 
 # Names that are not used here but imported from this module elsewhere.
 __all__ = [
+    "_canonical_node_names",
+    "_leaf_results",
+    "_stable_target_str",
+    "_tensor_results",
     "default_partition",
     "draw_graph",
     "is_rng_op",
@@ -209,13 +222,6 @@ def _is_assert_only_symbool(node: fx.Node) -> bool:
             user.target is torch.ops.aten._assert_scalar.default for user in node.users
         )
     )
-
-
-def has_recomputable_ops(fx_g: fx.GraphModule) -> bool:
-    for node in fx_g.graph.nodes:
-        if must_recompute(node):
-            return True
-    return False
 
 
 def sym_node_size(node: fx.Node) -> int:
@@ -1391,349 +1397,6 @@ def reordering_to_mimic_autograd_engine(gm: fx.GraphModule) -> fx.GraphModule:
 
     # The output node is already built by the traversal.
     return fx._lazy_graph_module._make_graph_module(gm, new_graph)
-
-
-def _tensor_results(node: fx.Node) -> list[fx.Node]:
-    # A tuple-producing op cannot be saved itself, so return it with every getitem
-    # below it: min-cut never bans a getitem, and nested outputs such as Tensor[]
-    # add levels that checkpoint tags individually.
-    if not _is_tuple_producer(node):
-        return [node]
-    getitems = [user for user in node.users if user.target is operator.getitem]
-    return [node, *(r for getitem in getitems for r in _tensor_results(getitem))]
-
-
-def _leaf_results(node: fx.Node) -> list[fx.Node]:
-    # The results of node that can be saved: the getitem leaves that hold tensors.
-    leaves = [n for n in _tensor_results(node) if not _is_tuple_producer(n)]
-    return [n for n in leaves if not isinstance(n.meta.get("val"), (tuple, list))]
-
-
-def force_save_collectives(joint_module: fx.GraphModule) -> None:
-    """
-    By default, the partitioner is not allowed to recompute collectives
-    unless they come from a user-annotated AC region.
-    See Note [Recomputing collectives in the partitioner]
-    """
-
-    for node in joint_module.graph.nodes:
-        if (
-            isinstance(node.target, torch._ops.OpOverload)
-            and node.target.namespace == "_c10d_functional"
-            and not must_recompute(node)
-        ):
-            for leaf in _leaf_results(node):
-                leaf.meta["recompute"] = CheckpointPolicy.MUST_SAVE
-
-
-def force_save_effectful_ops(joint_module: fx.GraphModule) -> None:
-    """
-    Force save outputs from with_effects nodes wrapping effectful ops.
-
-    Effectful ops (registered via _register_effectful_op) should not be recomputed
-    because they may have arbitrary global side effects (I/O, RNG state, collectives,
-    etc.). We mark the tensor outputs of with_effects as MUST_SAVE to prevent
-    recomputation of the effectful op.
-
-    The with_effects node returns a tuple (token, result). We recursively find all
-    leaf outputs extracted via getitem and mark them as MUST_SAVE. Since these are
-    saved, the with_effects op doesn't need to be recomputed in backward.
-
-    AOTAutograd cannot rematerialize a forward effect because the backward token
-    chain is established before partitioning. Reject an explicit MUST_RECOMPUTE
-    policy instead of emitting an invalid saved-token calling convention.
-    """
-
-    for node in joint_module.graph.nodes:
-        if not is_with_effects(node) or _has_tag_is_backward(node):
-            continue
-        if node.meta.get("recompute") == CheckpointPolicy.MUST_RECOMPUTE:
-            raise RuntimeError(
-                "AOTAutograd does not support MUST_RECOMPUTE for effectful "
-                "operations because forward effects cannot join the backward "
-                "effect-token chain."
-            )
-        for leaf in _leaf_results(node):
-            leaf.meta["recompute"] = CheckpointPolicy.MUST_SAVE
-
-
-def force_save_bw_mutation_src(joint_module: fx.GraphModule) -> None:
-    # If we have mutations of the same primal in forward and backward,
-    # We must not recompute the source of mutation to not apply twice.
-    has_mutation_in_bw: OrderedSet[torch.fx.Node] = OrderedSet()
-    for node in reversed(joint_module.graph.nodes):
-        if node.op == "output":
-            continue
-
-        is_copy_ = node.target is torch.ops.aten.copy_.default
-        if is_copy_:
-            if _has_tag_must_be_in_backward(node):
-                has_mutation_in_bw.add(node.args[0])
-
-            if _has_tag_must_be_in_forward(node) and node.args[0] in has_mutation_in_bw:
-                node.args[1].meta["recompute"] = CheckpointPolicy.MUST_SAVE
-        else:
-            # We use invariant of aotdispatch joint graph,
-            # That we emit copy_ only in the end of it.
-            # We do not want to iterate through all the joint graph,
-            # so break at the first non-output, non-copy_ node.
-            break
-
-
-# Ops whose only tensor argument is read for its metadata, not its values.
-_METADATA_ONLY_OPS = OrderedSet(
-    [
-        aten.empty_like.default,
-        aten.zeros_like.default,
-        aten.ones_like.default,
-        aten.full_like.default,
-        aten.new_empty.default,
-        aten.new_empty_strided.default,
-        aten.new_zeros.default,
-        aten.new_ones.default,
-        aten.new_full.default,
-        aten.sym_size.int,
-        aten.sym_stride.int,
-        aten.sym_numel.default,
-        aten.sym_storage_offset.default,
-    ]
-)
-
-
-def _mutated_input_desc(desc: AOTOutput | None) -> AOTInput | None:
-    match desc:
-        case InputMutationAOTOutput(mutated_input=inp):
-            return inp
-        case SubclassGetAttrAOTOutput(base=base, attr=attr):
-            inp = _mutated_input_desc(base)
-            return None if inp is None else SubclassGetAttrAOTInput(inp, attr)
-    return None
-
-
-def force_save_fw_mutated_input_readers(joint_module: fx.GraphModule) -> None:
-    # Recomputing a read of an input the forward mutates is not equivalent to
-    # saving that read. Example, where x requires grad and buf does not:
-    #
-    #   def f(x, buf):
-    #       y = (x * (buf.view(-1) * 2)).sum()
-    #       buf.add_(1)
-    #       return y
-    #
-    # Simplified joint graph after functionalization:
-    #
-    #   x, buf, tangent = placeholders
-    #   view = aten.view(buf, [-1])
-    #   scale = aten.mul(view, 2)
-    #   loss = aten.sum(aten.mul(x, scale))
-    #   updated_buf = aten.add(buf, 1)
-    #   grad_x = aten.mul(aten.expand(tangent, x.shape), scale)
-    #   aten.copy_(buf, updated_buf)  # forward mutation kept in the graph
-    #   return loss, grad_x
-    #
-    # An incorrect partition saves buf and recomputes scale:
-    #
-    #   forward(x, buf):
-    #       scale = aten.mul(aten.view(buf, [-1]), 2)
-    #       loss = aten.sum(aten.mul(x, scale))
-    #       aten.copy_(buf, aten.add(buf, 1))
-    #       return loss, buf
-    #
-    #   backward(saved_buf, tangent):
-    #       scale = aten.mul(aten.view(saved_buf, [-1]), 2)
-    #       return aten.mul(aten.expand(tangent, scale.shape), scale)
-    #
-    # saved_buf aliases the updated buffer, so recomputation reads buf_old + 1.
-    # With tangent = 1, this computes 2 * (buf_old + 1) instead of 2 * buf_old
-    # (or raises a saved-tensor version-counter error).
-    #
-    # Starting from buf, this pass follows view because it shares buf's storage.
-    # Saving view would have the same aliasing problem. scale has independent
-    # storage, so we mark it MUST_SAVE and stop walking that path.
-    #
-    # A correct partition saves scale:
-    #
-    #   forward(x, buf):
-    #       scale = aten.mul(aten.view(buf, [-1]), 2)
-    #       loss = aten.sum(aten.mul(x, scale))
-    #       aten.copy_(buf, aten.add(buf, 1))
-    #       return loss, scale
-    #
-    #   backward(saved_scale, tangent):
-    #       return aten.mul(aten.expand(tangent, saved_scale.shape), saved_scale)
-    #
-    # saved_scale still contains 2 * buf_old after the mutation. Backward no
-    # longer needs buf or any view of it. At budget zero, scale is explicitly
-    # included in the saved-value candidates to preserve this behavior.
-    #
-    # updated_buf is also a materializing read and gets marked MUST_SAVE, but
-    # backward does not need it, so it does not become a saved activation.
-    #
-    # If the mutation is replayed outside the graph, forward returns updated_buf
-    # for the runtime wrapper to copy into buf. The same protection is needed:
-    # the copy still happens before backward.
-    #
-    # Mutations applied by the runtime epilogue (including metadata-only ones)
-    # are forward outputs described by InputMutationAOTOutput; mutations kept in
-    # the graph are trailing write-backs (copy_, set_, resize_storage_bytes_) tagged
-    # must_be_in_forward, with the mutated input as args[0].
-    placeholders = joint_module.graph.find_nodes(op="placeholder")
-    by_desc = {p.meta["desc"]: p for p in placeholders if "desc" in p.meta}
-    output = joint_module.graph.output_node()
-    runtime = [
-        p
-        for d in output.meta.get("desc", [])
-        if (p := by_desc.get(_mutated_input_desc(d))) is not None
-    ]
-    in_graph = [
-        inp
-        for n in joint_module.graph.nodes
-        if _has_tag_must_be_in_forward(n) and isinstance(inp := n.args[0], fx.Node)
-    ]
-    mutated_inputs = OrderedSet((*runtime, *in_graph))
-    if not mutated_inputs:
-        return
-
-    # Saving a view of a mutated input does not snapshot it. Walk through aliasing
-    # ops and pin the first forward reads of its data. Aliasing is decided by
-    # storage, not op schema, since the getitems of split/chunk/unbind have none.
-    from torch._inductor.fx_utils import get_node_storage
-
-    tainted_storages = OrderedSet(
-        st for st in map(get_node_storage, mutated_inputs) if st is not None
-    )
-
-    def _aliases_mutated_input(node: fx.Node) -> bool:
-        # Via the tensor results, so a tuple-producing view op like split is seen
-        # as aliasing even though its own meta holds a list rather than a tensor.
-        return any(
-            st in tainted_storages
-            for st in map(get_node_storage, _tensor_results(node))
-        )
-
-    tainted = OrderedSet(mutated_inputs)
-    stack = list(mutated_inputs)
-    honored: list[fx.Node] = []
-    while stack:
-        for user in stack.pop().users:
-            if (
-                user.op != "call_function"
-                or user.target in _METADATA_ONLY_OPS
-                or _has_tag_is_backward(user)
-                or _has_tag_must_be_in_backward(user)
-                or _has_tag_must_be_in_forward(user)
-            ):
-                continue
-            if _aliases_mutated_input(user):
-                if user not in tainted:
-                    tainted.add(user)
-                    stack.append(user)
-            else:
-                results = _tensor_results(user)
-                if any(
-                    n.meta.get("recompute") == CheckpointPolicy.MUST_RECOMPUTE
-                    for n in results
-                ):
-                    honored.append(user)
-                    continue
-                for pinned in results:
-                    pinned.meta["recompute"] = CheckpointPolicy.MUST_SAVE
-                    pinned.meta["reads_fw_mutated_input"] = True
-    if honored:
-        warning_once(
-            log,
-            "Honoring MUST_RECOMPUTE on reads of inputs the forward mutates; the "
-            "recompute sees the post-mutation value, so gradients may be wrong. "
-            "To use the pre-mutation value, do not mark these ops MUST_RECOMPUTE, "
-            "or clone the input before mutating it. Set "
-            "TORCH_LOGS=+torch._functorch.partitioners to see the nodes.",
-        )
-        log.debug(
-            "MUST_RECOMPUTE reads of forward-mutated inputs: %s",
-            [n.name for n in honored],
-        )
-
-
-def is_getitem_of_multi_output(node: fx.Node) -> bool:
-    if node.target != operator.getitem:
-        return False
-    parent = node.args[0]
-    if type(parent) is not fx.Node:
-        raise AssertionError(f"expected parent to be fx.Node, got {type(parent)}")
-    return "tensor_meta" not in parent.meta and node.op == "call_function"
-
-
-def cleanup_recompute_tags(
-    joint_module: fx.GraphModule, *, is_default_partition: bool
-) -> fx.GraphModule:
-    """
-    If there are two consecutive checkpointed blocks with no operator in
-    between, we would still want to stash the tensor at the boundary of
-    checkpointed blocks. The following pass makes the last output node
-    non-recomputable to allow for that. It also saves the results of DTensor
-    random ops, which can't be replayed.
-    """
-    for node in joint_module.graph.nodes:
-        if node.target is torch._prims.rng_prims.run_dtensor_rng_op:
-            # A DTensor random op draws from the generator's current state, so
-            # rerunning it in the backward would draw different values, and
-            # functionalize_rng_ops doesn't wrap it (it has no
-            # nondeterministic_seeded tag). Save its results instead.
-            if node.meta.get("recompute") == CheckpointPolicy.MUST_RECOMPUTE:
-                raise RuntimeError(
-                    "Activation checkpointing does not support MUST_RECOMPUTE for "
-                    "a random op on a DTensor: recomputing it would draw a "
-                    "different result. Use PREFER_RECOMPUTE or MUST_SAVE for it."
-                )
-            # Both the op and its getitems: the default partitioner saves through
-            # the getitems (it skips tuple-valued nodes), and min-cut bans
-            # recomputing through the op (it ignores tags on getitems).
-            for n in (node, *node.users):
-                if must_recompute(n) and (n is node or n.target is operator.getitem):
-                    n.meta["recompute"] = CheckpointPolicy.MUST_SAVE
-        if must_recompute(node):
-            for user in node.users:
-                if (
-                    must_recompute(user)
-                    and "ac_graph_id" in user.meta
-                    and "ac_graph_id" in node.meta
-                    and user.meta["ac_graph_id"] > node.meta["ac_graph_id"]
-                ):
-                    node.meta["recompute"] = CheckpointPolicy.MUST_SAVE
-            if node.meta.get("has_backward_hook", False) and not any(
-                must_recompute(user) for user in node.users
-            ):
-                # If node is AC region output and has a backward hook on it, we intentionally choose to save it.
-                # This is to work around circular dependencies with backward hooks + AC.
-                # Example:
-                # ```
-                # out = fully_shard(utils.checkpoint(module))(x)
-                # norm_out = layer_norm(out)
-                # ```
-                # Here there is a circular dependency:
-                # 1. In backward, grad_input of layer_norm aka. `out_grad` is actually dependent on `out`.
-                # 2. `out` depends on `out`'s backward hook created by FSDP2 (which does all-gather for `module` weights)
-                #    in order to be recomputed.
-                # 3. `out`'s backward hook, as is the case for all eager backward hooks, depends on `out_grad`
-                #    -> circular dependency with (1)!
-                #
-                # Solution: check whether `out` has a backward hook, and if so, intentionally save `out`
-                # in forward graph outputs. With this, we can break the above circular dependency.
-                node.meta["recompute"] = CheckpointPolicy.MUST_SAVE
-        elif (
-            "ac_graph_id" not in node.meta
-            and any(must_recompute(user) for user in node.users)
-            and not (
-                # Avoid saving getitem nodes which are not labeled with "ac_graph_id"
-                is_getitem_of_multi_output(node) and "ac_graph_id" in node.args[0].meta
-            )
-            and is_default_partition
-        ):
-            # This node is not part of the AC region and a user is marked as recompute.
-            # This means it's an input to the AC region and we should save it.
-            # For ease of landing, gate this to default partitioner only, but we should think
-            # about flipping the switch in general as well.
-            node.meta["recompute"] = CheckpointPolicy.MUST_SAVE
-    return joint_module
 
 
 def solve_min_cut(
@@ -3035,240 +2698,6 @@ def choose_saved_values_set(
     return get_saved_values_knapsack(
         memory_budget=memory_budget, node_info=node_info, joint_graph=joint_graph
     )[0]
-
-
-def _stable_target_str(target: Any) -> str:
-    """Stringify a node target stably across processes.
-
-    ``str()`` on a plain Python-function target (e.g. ``torch.sym_not``) renders
-    its ``repr`` including the object's memory address (``<function sym_not at
-    0x...>``), which differs per process. That poisons cross-rank graph hashing.
-    Use FX's qualified name for callables so equal graphs hash equally.
-    """
-    from torch.fx.node import _get_qualified_name
-
-    if callable(target):
-        try:
-            return _get_qualified_name(target)
-        except Exception:
-            return str(target)
-    return str(target)
-
-
-def _cone_hashes(graph: torch.fx.Graph) -> dict[torch.fx.Node, str]:
-    """Compute a forward-looking structural hash for each node.
-
-    Each node's hash captures its "role" in the graph toward the output:
-    hash(self_key, sorted(cone_hash(user) for user in users)).
-
-    For placeholders, self_key uses tensor metadata instead of the node name
-    (which varies across ranks). This makes the hash invariant to the original
-    node naming and ordering.
-    """
-    hashes: dict[torch.fx.Node, str] = {}
-    for node in reversed(list(graph.nodes)):
-        if node.op == "placeholder":
-            val = node.meta.get("val")
-            if isinstance(val, torch.Tensor):
-                # Exclude shape: different ranks may have different input
-                # shapes (e.g., shard sizes) for structurally identical graphs.
-                self_key: tuple[Any, ...] = (
-                    "placeholder",
-                    str(val.dtype),
-                    val.requires_grad,
-                )
-            elif isinstance(val, torch.SymInt):
-                self_key = ("placeholder", "symint")
-            else:
-                self_key = ("placeholder",)
-        elif node.op == "output":
-            self_key = ("output",)
-        else:
-            self_key = (node.op, _stable_target_str(node.target))
-
-        user_hashes = tuple(sorted(hashes[u] for u in node.users))
-        hashes[node] = hashlib.sha256(
-            str((self_key, user_hashes)).encode("utf-8")
-        ).hexdigest()
-
-    return hashes
-
-
-def _canonical_node_names(graph: torch.fx.Graph) -> dict[torch.fx.Node, str]:
-    """Build a canonical name mapping for graph nodes using Kahn's algorithm.
-
-    Returns a dict mapping each node to a deterministic name like "node_0",
-    "node_1", etc. The mapping is invariant to the original node ordering and
-    naming, so structurally equivalent graphs (e.g., traced with different dict
-    iteration orders across distributed ranks) produce identical mappings.
-
-    Does NOT modify the graph.
-    """
-    cone = _cone_hashes(graph)
-
-    indeg: dict[torch.fx.Node, int] = dict.fromkeys(graph.nodes, 0)
-    for node in graph.nodes:
-        for user in node.users:
-            indeg[user] += 1
-
-    canonical_idx: dict[torch.fx.Node, int] = {}
-
-    def _canonical_key(node: torch.fx.Node) -> tuple[Any, ...]:
-        if node.op == "placeholder":
-            val = node.meta.get("val")
-            if isinstance(val, torch.Tensor):
-                # Exclude shape: different ranks may have different input
-                # shapes (e.g., shard sizes) for structurally identical graphs.
-                meta_key: tuple[Any, ...] = (
-                    str(val.dtype),
-                    val.requires_grad,
-                )
-            elif isinstance(val, torch.SymInt):
-                meta_key = ("symint",)
-            else:
-                meta_key = ()
-            return (0, meta_key, cone[node])
-        elif node.op == "get_attr":
-            return (1, str(node.target))
-        elif node.op == "output":
-            return (3,)
-        else:
-            input_indices = tuple(canonical_idx[n] for n in node.all_input_nodes)
-            return (2, _stable_target_str(node.target), input_indices)
-
-    # Seed the heap with nodes that have no dependencies.
-    # The counter ensures deterministic ordering when keys are equal.
-    counter = 0
-    ready: list[tuple[tuple[Any, ...], int, fx.Node]] = []
-    for node in graph.nodes:
-        if indeg[node] == 0:
-            heapq.heappush(ready, (_canonical_key(node), counter, node))
-            counter += 1
-
-    canonical_order: list[fx.Node] = []
-
-    while ready:
-        _, _, cur = heapq.heappop(ready)
-        canonical_order.append(cur)
-        canonical_idx[cur] = len(canonical_idx)
-
-        for user in cur.users:
-            indeg[user] -= 1
-            if indeg[user] == 0:
-                heapq.heappush(ready, (_canonical_key(user), counter, user))
-                counter += 1
-
-    return {node: f"node_{i}" for i, node in enumerate(canonical_order)}
-
-
-def _sync_decision_cross_ranks(
-    joint_graph: torch.fx.Graph, saved_values: list[torch.fx.Node]
-) -> list[torch.fx.Node]:
-    # use the same policy across different GPUs
-    from torch._dynamo.distributed import get_compile_sync_pg
-    from torch._subclasses.fake_tensor import unset_fake_temporarily
-
-    def has_collectives(joint_graph: torch.fx.Graph) -> bool:
-        for node in joint_graph.nodes:
-            if isinstance(
-                node.target, torch._ops.OpOverload
-            ) and node.target.namespace in {"_c10d_functional", "c10d_functional"}:
-                return True
-        return False
-
-    if not (
-        torch.distributed.is_available()
-        and torch.distributed.is_initialized()
-        and torch.distributed.get_world_size() > 1
-        and has_collectives(joint_graph)
-    ):
-        return saved_values
-
-    pg = get_compile_sync_pg()
-    if pg is None:
-        raise AssertionError("Compile sync process group must be available here")
-    coll_device = torch.distributed.distributed_c10d._get_object_coll_device(pg)
-
-    canonical = _canonical_node_names(joint_graph)
-    reverse_canonical = {v: k for k, v in canonical.items()}
-
-    def has_same_nodes(joint_graph: torch.fx.Graph) -> bool:
-        # Use canonical names for a hash that is invariant to node ordering
-        # and naming. This correctly identifies structurally equivalent graphs
-        # even when different ranks trace with different dict iteration orders.
-        def _node_hash_str(n: torch.fx.Node) -> str:
-            # For placeholders, n.target is the rank-local name (e.g.,
-            # primals_1) which may refer to different inputs on different
-            # ranks. Use only the canonical name and op for these.
-            if n.op == "placeholder":
-                return f"{canonical[n]}:{n.op}"
-            return f"{canonical[n]}:{n.op}:{_stable_target_str(n.target)}"
-
-        node_str = "/".join(
-            _node_hash_str(n)
-            for n in sorted(joint_graph.nodes, key=lambda n: canonical[n])
-        )
-        inputs = hashlib.sha256(node_str.encode("utf-8")).hexdigest()
-        all_inputs = [None for _ in range(pg.size())]
-        with no_dispatch(), unset_fake_temporarily():
-            torch.distributed.all_gather_object(all_inputs, inputs, group=pg)
-            for rank, x in enumerate(all_inputs):
-                if all_inputs[0] != x:
-                    log.debug(
-                        "Skipping sync decision cross rank due to different inputs between rank 0 and rank %s",
-                        rank,
-                    )
-                    return False
-        return True
-
-    if has_same_nodes(joint_graph):
-        with no_dispatch(), unset_fake_temporarily():
-            # Communicate saved values using canonical names so that
-            # node names (which may differ across ranks) don't matter.
-            objects = [[canonical[x] for x in saved_values]]
-            saved_ops_names_all_ranks: list[list[str]] = [[] for _ in range(pg.size())]
-            torch.distributed.all_gather_object(
-                saved_ops_names_all_ranks, objects[0], group=pg
-            )
-            saved_sizes: list[int] = []
-            saved_ops_with_sizes: dict[str, int] = {}
-
-            for idx, saved_ops_names in enumerate(saved_ops_names_all_ranks):
-                saved_nodes = [
-                    reverse_canonical[op_name] for op_name in saved_ops_names
-                ]
-                saved_size = 0
-                for node in saved_nodes:
-                    size_of_node = _size_of(node)
-                    saved_size += size_of_node
-                    if idx == pg.rank():
-                        saved_ops_with_sizes[node.name] = size_of_node
-                saved_ops_with_sizes["total size"] = saved_size
-                saved_sizes.append(saved_size)
-
-            saved_sizes_tensor = torch.tensor(saved_sizes, device=coll_device)
-            torch.distributed.all_reduce(
-                saved_sizes_tensor,
-                op=torch.distributed.distributed_c10d.ReduceOp.MAX,
-                group=pg,
-            )
-
-            picked_rank_idx = int(torch.argmin(saved_sizes_tensor).item())
-            sync_decision_cross_ranks_str = f"picked_rank_idx={picked_rank_idx}, saved_nodes of current rank={saved_ops_with_sizes}"
-            trace_structured(
-                "artifact",
-                metadata_fn=lambda: {
-                    "name": "aot_joint_graph_sync_decision_cross_ranks",
-                    "encoding": "string",
-                },
-                payload_fn=lambda: sync_decision_cross_ranks_str,
-            )
-
-            saved_values = [
-                reverse_canonical[n] for n in saved_ops_names_all_ranks[picked_rank_idx]
-            ]
-
-    return saved_values
 
 
 def classify_nodes(
