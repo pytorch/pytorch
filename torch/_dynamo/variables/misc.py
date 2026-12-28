@@ -1068,7 +1068,7 @@ class AutogradFunctionVariable(VariableTracker):
                     ],
                 )
 
-            from .higher_order_ops import AutogradFunctionApplyVariable
+            from ._hop_autograd_function import AutogradFunctionApplyVariable
 
             if source is None and not is_setup_ctx_defined:
                 source = AttrSource(
