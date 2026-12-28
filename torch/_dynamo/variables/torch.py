@@ -33,7 +33,7 @@ import math
 import re
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import nullcontext
-from typing import Any, cast, NoReturn, TYPE_CHECKING, TypeVar, Union
+from typing import Any, cast, TYPE_CHECKING, TypeVar, Union
 from typing_extensions import TypeIs
 
 import torch._C
@@ -45,8 +45,7 @@ import torch.utils._pytree as _pytree
 from torch._C import DispatchKeySet
 from torch._dynamo.variables.constant import ConstantVariable
 from torch._dynamo.variables.streams import StreamVariable
-from torch._dynamo.variables.torch_function import TorchFunctionModeVariable
-from torch._guards import Guard, Source, TracingContext
+from torch._guards import Source, TracingContext
 from torch._logging import warning_once
 from torch._subclasses.fake_tensor import is_fake_tensor, maybe_get_item_memo
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass_type
@@ -81,7 +80,6 @@ from ..guards import (
 from ..source import (
     AttrSource,
     CallFunctionNoArgsSource,
-    GlobalStateSource,
     ImportSource,
     is_constant_source,
     SyntheticLocalSource,
@@ -95,7 +93,6 @@ from ..utils import (
     check_unspec_or_constant_args,
     fqn,
     guard_if_dyn,
-    has_torch_function,
     hashable,
     is_wrapper_or_member_descriptor,
     no_keywords,
@@ -112,6 +109,7 @@ from ._autograd_grad_args import (
     _collect_placeholder_nodes,
     _collect_tensors_with_sources,
 )
+from ._torch_handlers_registry import TorchHandlerRegistry
 from .base import AsPythonConstantNotImplementedError, Method, typestr, VariableTracker
 from .ctx_manager import (
     AutocastModeVariable,
@@ -120,12 +118,7 @@ from .ctx_manager import (
     TorchFunctionDisableVariable,
 )
 from .distributed import DistributedVariable
-from .functions import (
-    bind_args_cached,
-    ClosureConversionError,
-    NestedUserFunctionVariable,
-    UserFunctionVariable,
-)
+from .functions import bind_args_cached
 from .lists import ListVariable, SizeVariable, TupleVariable
 from .object_protocol import (
     mro_lookup,
@@ -379,12 +372,6 @@ def tracing_state_functions() -> dict[Callable[[], Any], bool | None]:
 
 
 bin_ops = dict.fromkeys(["add", "sub", "mul", "div", "sqrt"])
-
-dispatch_key_set_functions = {
-    torch._C._dispatch_keys,
-    torch._C._dispatch_tls_local_include_set,
-    torch._C._dispatch_tls_local_exclude_set,
-}
 
 
 @functools.cache
@@ -926,24 +913,21 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
     def _get_handlers() -> dict[Callable[..., Any], Callable[..., Any]]:
         """Build a dict from function -> method to handle it so that we are O(1)
         in terms of the number of function with special handling."""
-        # pyrefly: ignore [implicit-any]
-        handlers = {}
+        # These modules import builder.py and look up functions all over torch, so
+        # they can't be imported before both are loaded.
+        from . import (
+            _torch_handlers_checks,
+            _torch_handlers_global_state,
+            _torch_handlers_overrides,
+            _torch_handlers_symbolic_shapes,
+        )
 
-        def register(
-            *fns: Callable[..., Any],
-        ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-            def _register(handler: Callable[..., Any]) -> Callable[..., Any]:
-                for fn in fns:
-                    if fn in handlers:
-                        raise AssertionError(f"Handler already registered for {fn}")
-                    handlers[fn] = handler
-                return handler
-
-            if not callable(fns[0]):
-                raise AssertionError(
-                    f"Expected first argument to be callable, got {type(fns[0])}"
-                )
-            return _register
+        registry = TorchHandlerRegistry()
+        registry.update(_torch_handlers_checks.registry)
+        registry.update(_torch_handlers_global_state.registry)
+        registry.update(_torch_handlers_overrides.registry)
+        registry.update(_torch_handlers_symbolic_shapes.registry)
+        register = registry.register
 
         def as_python_device(device: VariableTracker, /) -> Any:
             """Preserve CooR's indexless device when unwrapping device arguments."""
@@ -957,8 +941,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
 
         from . import (
             ConstantVariable,
-            GradModeVariable,
-            InferenceModeVariable,
             StreamContextVariable,
             SymNodeVariable,
             TensorVariable,
@@ -998,67 +980,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             if self.value is torch.compiler.is_exporting:
                 return VariableTracker.build(tx, torch.compiler.is_exporting())
             return VariableTracker.build(tx, tracing_state_functions()[self.value])
-
-        @register(*dispatch_key_set_functions)
-        def handle_dispatch_key_set_functions(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            if kwargs:
-                raise AssertionError(
-                    f"Dispatch key set functions expect no kwargs, got {len(kwargs)}"
-                )
-            if self.value is torch._C._dispatch_keys:
-                if len(args) != 1:
-                    raise AssertionError(
-                        f"_dispatch_keys expects 1 arg, got {len(args)}"
-                    )
-                if not args[0].is_tensor():
-                    raise AssertionError(
-                        "Expected first argument to _dispatch_keys to be a tensor"
-                    )
-                # pyrefly: ignore[missing-attribute]
-                example_value = args[0].proxy.node.meta["example_value"]
-                dks = self.value(example_value)
-                # Remove the keys that come from the example value being fake:
-                # Python and PythonTLSSnapshot from a Python FakeTensor, Fake
-                # from a C++ fake. The real tensor would not have them.
-                # This should only be done if the example_value is a fake.
-                # However, if tensor subclasses are present,
-                # it is reasonable for Python to remain in the dispatch key set.
-                if torch._subclasses.fake_tensor.is_fake_tensor(example_value):
-                    dks = (
-                        dks
-                        - torch._C.DispatchKeySet(torch._C.DispatchKey.Fake)
-                        - torch._C.DispatchKeySet(torch._C.DispatchKey.Python)
-                        - torch._C.DispatchKeySet(
-                            torch._C.DispatchKey.PythonTLSSnapshot
-                        )
-                    )
-                return DispatchKeySetVariable.create(dks)
-            else:
-                if args:
-                    raise AssertionError(
-                        f"Dispatch key set function expects no args, got {len(args)}"
-                    )
-                return DispatchKeySetVariable.create(self.value())
-
-        @register(torch.overrides.get_default_nowrap_functions.__wrapped__)
-        def handle_get_default_nowrap_functions(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            # [Note: __torch_function__] we return empty here because we restrict
-            # the set of functions that we trace __torch_function__ on to
-            # functions outside of the actual set. Implementing this properly will require implementing
-            # some variable types to track and compare tensor getset descriptors
-            return VariableTracker.build(
-                tx, torch.overrides.get_default_nowrap_functions()
-            )
 
         @register(torch.ops.inductor.accumulate_grad_.default)
         def handle_accumulate_grad_(
@@ -1291,20 +1212,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
 
             return self.call_function(tx, [pynumber_index(tx, arg) for arg in args], {})
 
-        @register(torch.is_inference_mode_enabled)
-        def handle_is_inference_mode_enabled(
-            self, tx: "InstructionTranslatorBase"
-        ) -> NoReturn:
-            unimplemented(
-                gb_type="Encountered torch.is_inference_mode_enabled during tracing",
-                context="",
-                explanation="torch.is_inference_mode_enabled() is not supported",
-                hints=[
-                    *graph_break_hints.FUNDAMENTAL,
-                    *graph_break_hints.INFERENCE_MODE,
-                ],
-            )
-
         @register(torch.is_tensor, torch.overrides.is_tensor_like)
         def handle_is_tensor(
             self, tx: "InstructionTranslatorBase", arg: VariableTracker
@@ -1413,249 +1320,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             **kwargs: VariableTracker,
         ) -> VariableTracker:
             return self._call_ntuple(tx, args, kwargs)
-
-        @register(torch.is_grad_enabled)
-        def handle_is_grad_enabled(
-            self, tx: "InstructionTranslatorBase"
-        ) -> ConstantVariable:
-            install_guard(GradModeVariable._guards_singleton)
-            return VariableTracker.build(tx, torch.is_grad_enabled())
-
-        @register(torch.autograd.grad_mode._enter_inference_mode)
-        def handle_enter_inference_mode(
-            self, tx: "InstructionTranslatorBase", mode: VariableTracker
-        ) -> InferenceModeVariable:
-            ctx = InferenceModeVariable.create(tx, mode.as_python_constant())
-            ctx.enter(tx)
-            return ctx
-
-        @register(torch.autograd.grad_mode._exit_inference_mode)
-        def handle_exit_inference_mode(
-            self, tx: "InstructionTranslatorBase", mode: InferenceModeVariable
-        ) -> VariableTracker:
-            return mode.exit(tx)
-
-        @register(torch.use_deterministic_algorithms)
-        def handle_use_deterministic_algorithms(
-            self,
-            tx: "InstructionTranslatorBase",
-            mode: Any,
-            warn_only: VariableTracker | bool = False,
-        ) -> VariableTracker:
-            value = mode.as_python_constant()
-            warn_only_value = (
-                warn_only.as_python_constant()
-                if isinstance(warn_only, VariableTracker)
-                else warn_only
-            )
-            tx.output.create_node(
-                "call_function",
-                torch._C._set_deterministic_algorithms,
-                (value,),
-                {"warn_only": warn_only_value},
-            )
-            torch._C._set_deterministic_algorithms(value, warn_only=warn_only_value)
-            return ConstantVariable.create(None)
-
-        @register(torch.autocast_increment_nesting)
-        def handle_autocast_increment_nesting(
-            self, tx: "InstructionTranslatorBase"
-        ) -> VariableTracker:
-            tx.output.create_node(
-                "call_function", torch.autocast_increment_nesting, (), {}
-            )
-            prev = torch.autocast_increment_nesting()
-            tx.output.add_cleanup_hook(lambda: torch.autocast_decrement_nesting())
-            return VariableTracker.build(tx, prev)
-
-        @register(torch.autocast_decrement_nesting)
-        def handle_autocast_decrement_nesting(
-            self, tx: "InstructionTranslatorBase"
-        ) -> VariableTracker:
-            tx.output.create_node(
-                "call_function", torch.autocast_decrement_nesting, (), {}
-            )
-            prev = torch.autocast_decrement_nesting()
-            tx.output.add_cleanup_hook(lambda: torch.autocast_increment_nesting())
-            return VariableTracker.build(tx, prev)
-
-        @register(torch.set_autocast_enabled)
-        def handle_set_autocast_enabled(
-            self,
-            tx: "InstructionTranslatorBase",
-            device_type: VariableTracker,
-            enabled: VariableTracker,
-        ) -> VariableTracker:
-            tx.output.create_node(
-                "call_function",
-                torch.set_autocast_enabled,
-                (device_type.as_proxy(), enabled.as_proxy()),
-            )
-            dev_py_const = device_type.as_python_constant()
-            prev = torch.is_autocast_enabled(dev_py_const)
-            torch.set_autocast_enabled(dev_py_const, enabled.as_python_constant())
-            tx.output.add_cleanup_hook(
-                lambda: torch.set_autocast_enabled(dev_py_const, prev)
-            )
-            return ConstantVariable.create(None)
-
-        @register(torch.set_autocast_dtype)
-        def handle_set_autocast_dtype(
-            self,
-            tx: "InstructionTranslatorBase",
-            device_type: VariableTracker,
-            dtype: VariableTracker,
-        ) -> VariableTracker:
-            tx.output.create_node(
-                "call_function",
-                torch.set_autocast_dtype,
-                (device_type.as_proxy(), dtype.as_proxy()),
-            )
-            dev_py_const = device_type.as_python_constant()
-            prev = torch.get_autocast_dtype(dev_py_const)
-            torch.set_autocast_dtype(dev_py_const, dtype.as_python_constant())
-            tx.output.add_cleanup_hook(
-                lambda: torch.set_autocast_dtype(dev_py_const, prev)
-            )
-            return ConstantVariable.create(None)
-
-        @register(torch.set_autocast_cache_enabled)
-        def handle_set_autocast_cache_enabled(
-            self, tx: "InstructionTranslatorBase", enabled: VariableTracker
-        ) -> VariableTracker:
-            tx.output.create_node(
-                "call_function", torch.set_autocast_cache_enabled, (enabled.as_proxy(),)
-            )
-            prev = torch.is_autocast_cache_enabled()
-            torch.set_autocast_cache_enabled(enabled.as_python_constant())
-            tx.output.add_cleanup_hook(lambda: torch.set_autocast_cache_enabled(prev))
-            return ConstantVariable.create(None)
-
-        @register(torch._functorch.predispatch._jvp_increment_nesting)
-        def handle_jvp_increment_nesting(
-            self, tx: "InstructionTranslatorBase"
-        ) -> VariableTracker:
-            tx.output.create_node(
-                "call_function", torch._functorch.predispatch._jvp_increment_nesting
-            )
-            level = torch._functorch.predispatch._jvp_increment_nesting()
-            tx.output.add_cleanup_hook(
-                torch._functorch.predispatch._jvp_decrement_nesting
-            )
-            return VariableTracker.build(tx, level)
-
-        @register(torch._functorch.predispatch._jvp_decrement_nesting)
-        def handle_jvp_decrement_nesting(
-            self, tx: "InstructionTranslatorBase"
-        ) -> VariableTracker:
-            tx.output.create_node(
-                "call_function", torch._functorch.predispatch._jvp_decrement_nesting
-            )
-            level = torch._functorch.predispatch._jvp_decrement_nesting()
-            tx.output.add_cleanup_hook(
-                torch._functorch.predispatch._jvp_increment_nesting
-            )
-            return VariableTracker.build(tx, level)
-
-        @register(torch._functorch.predispatch._enter_dual_level)
-        def handle_enter_dual_level(
-            self, tx: "InstructionTranslatorBase"
-        ) -> VariableTracker:
-            tx.output.create_node(
-                "call_function", torch._functorch.predispatch._enter_dual_level
-            )
-            level = torch._functorch.predispatch._enter_dual_level()
-            tx.output.add_cleanup_hook(
-                lambda: torch._functorch.predispatch._exit_dual_level(level=level)
-            )
-            return VariableTracker.build(tx, level)
-
-        @register(torch._functorch.predispatch._exit_dual_level)
-        def handle_exit_dual_level(
-            self, tx: "InstructionTranslatorBase", level: VariableTracker
-        ) -> VariableTracker:
-            level_const = level.as_python_constant()
-            tx.output.create_node(
-                "call_function",
-                torch._functorch.predispatch._exit_dual_level,
-                (),
-                {
-                    "level": level_const,
-                },
-            )
-            torch._functorch.predispatch._exit_dual_level(level=level_const)
-
-            def cleanup():
-                new_level = torch._functorch.predispatch._enter_dual_level()
-                if new_level != level_const:
-                    raise AssertionError("Invalid _exit_dual_level")
-
-            tx.output.add_cleanup_hook(cleanup)
-            return ConstantVariable.create(None)
-
-        @register(torch._C._functorch._grad_increment_nesting)
-        def handle_grad_increment_nesting(
-            self, tx: "InstructionTranslatorBase"
-        ) -> VariableTracker:
-            tx.output.create_node(
-                "call_function", torch._C._functorch._grad_increment_nesting
-            )
-            level = torch._C._functorch._grad_increment_nesting()
-            tx.output.add_cleanup_hook(torch._C._functorch._grad_decrement_nesting)
-            return VariableTracker.build(tx, level)
-
-        @register(torch._C._functorch._grad_decrement_nesting)
-        def handle_grad_decrement_nesting(
-            self, tx: "InstructionTranslatorBase"
-        ) -> VariableTracker:
-            tx.output.create_node(
-                "call_function", torch._C._functorch._grad_decrement_nesting
-            )
-            level = torch._C._functorch._grad_decrement_nesting()
-            tx.output.add_cleanup_hook(torch._C._functorch._grad_increment_nesting)
-            return VariableTracker.build(tx, level)
-
-        @register(torch._C._functorch.set_inplace_requires_grad_allowed)
-        def handle_set_inplace_requires_grad_allowed(
-            self, tx: "InstructionTranslatorBase", allowed: VariableTracker
-        ) -> VariableTracker:
-            tx.output.create_node(
-                "call_function",
-                torch._C._functorch.set_inplace_requires_grad_allowed,
-                (allowed.as_proxy(),),
-            )
-            prev = torch._C._functorch.get_inplace_requires_grad_allowed()
-            torch._C._functorch.set_inplace_requires_grad_allowed(
-                allowed.as_python_constant()
-            )
-            tx.output.add_cleanup_hook(
-                lambda: torch._C._functorch.set_inplace_requires_grad_allowed(prev)
-            )
-            return ConstantVariable.create(None)
-
-        @register(torch.are_deterministic_algorithms_enabled)
-        def handle_are_deterministic_algorithms_enabled(
-            self, tx: "InstructionTranslatorBase"
-        ) -> ConstantVariable:
-            guard = Guard(
-                GlobalStateSource(),
-                GuardBuilder.DETERMINISTIC_ALGORITHMS,  # type: ignore[arg-type]
-            )
-            install_guard(guard)
-            return VariableTracker.build(
-                tx, torch.are_deterministic_algorithms_enabled()
-            )
-
-        @register(torch._C._is_torch_function_enabled)
-        def handle_is_torch_function_enabled(
-            self, tx: "InstructionTranslatorBase"
-        ) -> ConstantVariable:
-            install_guard(TorchFunctionDisableVariable._guards_singleton)
-            # see comment on SymbolicTorchFunctionState class as to why
-            # this is not a bug
-            return VariableTracker.build(
-                tx, tx.symbolic_torch_function_state.torch_function_subclass_enabled
-            )
 
         @register(torch._C._is_cow_tensor)  # pyrefly: ignore[missing-attribute]
         def handle_is_cow_tensor(
@@ -1783,110 +1447,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             install_guard(arg.source.make_guard(guard_fn))
             return VariableTracker.build(tx, is_fake)
 
-        @register(torch._C._is_torch_function_all_disabled)
-        def handle_is_torch_function_all_disabled(
-            self, tx: "InstructionTranslatorBase"
-        ) -> ConstantVariable:
-            install_guard(TorchFunctionDisableVariable._guards_singleton)
-            return VariableTracker.build(
-                tx, not tx.symbolic_torch_function_state.torch_function_mode_enabled
-            )
-
-        @register(torch._C._is_torch_function_mode_enabled)
-        def handle_is_torch_function_mode_enabled(
-            self, tx: "InstructionTranslatorBase"
-        ) -> ConstantVariable:
-            install_guard(TorchFunctionDisableVariable._guards_singleton)
-            # _is_torch_function_mode_enabled returns True only if:
-            # 1. Torch function modes are not disabled (DisableTorchFunction not entered)
-            # 2. There are actually modes on the stack
-            return VariableTracker.build(
-                tx,
-                tx.symbolic_torch_function_state.torch_function_mode_enabled
-                and tx.symbolic_torch_function_state.in_torch_function_mode(),
-            )
-
-        @register(
-            torch.overrides.has_torch_function,
-            torch.overrides.has_torch_function_variadic,
-            torch.overrides.has_torch_function_unary,
-        )
-        def handle_has_torch_function(
-            self, tx: "InstructionTranslatorBase", *args: VariableTracker
-        ) -> ConstantVariable:
-            tf_state = tx.symbolic_torch_function_state
-            if tf_state.skip_next:
-                tf_state.skip_next = False
-                return VariableTracker.build(tx, False)
-            # Mirrors check_has_torch_function in C++: an active torch
-            # function mode makes every argument "have" a torch function.
-            if (
-                tf_state.torch_function_mode_enabled
-                and tf_state.in_torch_function_mode()
-            ):
-                return VariableTracker.build(tx, True)
-            if not tf_state.torch_function_subclass_enabled:
-                return VariableTracker.build(tx, False)
-            elems = (
-                unpack_iterable(tx, args[0])
-                if len(args) == 1 and isinstance(args[0], TupleVariable)
-                else args
-            )
-            return VariableTracker.build(tx, any(has_torch_function(x) for x in elems))
-
-        @register(torch.overrides.handle_torch_function)
-        def handle_handle_torch_function(
-            self,
-            tx: "InstructionTranslatorBase",
-            public_api: VariableTracker,
-            relevant_args: VariableTracker,
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            from .torch_function import dispatch_torch_function
-
-            return dispatch_torch_function(
-                tx,
-                public_api,
-                list(args),
-                kwargs,
-                relevant_args=unpack_iterable(tx, relevant_args),
-            )
-
-        @register(torch._C._skip_one_hop_torch_function)
-        def handle_skip_one_hop_torch_function(
-            self,
-            tx: "InstructionTranslatorBase",
-            func: VariableTracker,
-            types: VariableTracker,
-            args: VariableTracker,
-            kwargs: VariableTracker,
-        ) -> VariableTracker:
-            tf_state = tx.symbolic_torch_function_state
-            if tf_state.skip_next:
-                from torch._dynamo.exc import raise_observed_exception
-
-                raise_observed_exception(
-                    RuntimeError,
-                    tx,
-                    args=[
-                        "you cannot skip two levels of __torch_function__, "
-                        "you need to run one level of __torch_function__ "
-                        "before being able to skip again."
-                    ],
-                )
-            tf_state.skip_next = True
-            tx.skip_one_hop_torch_function_depth += 1
-            try:
-                return func.call_function(
-                    tx,
-                    unpack_iterable(tx, args),
-                    kwargs.keys_as_python_constant(),  # type: ignore[attr-defined]
-                )
-            finally:
-                tx.skip_one_hop_torch_function_depth -= 1
-                tf_state.skip_next = False
-
         @register(
             *dict.fromkeys(  # remove duplicates
                 device_interface.stream
@@ -1978,23 +1538,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             **kwargs: VariableTracker,
         ) -> VariableTracker:
             return self.call_nn_parameter(tx, *args, **kwargs)
-
-        @register(torch.ops.aten.sym_size, torch.ops.aten.sym_size.int)
-        def handle_sym_size(
-            self_: Any, tx: "InstructionTranslatorBase", self, dim: Any | None = None
-        ) -> VariableTracker | None:
-            # we see this when retracing already traced code
-            if dim is not None:
-                return self.call_method(tx, "size", [dim], {})
-            return None
-
-        @register(torch.ops.aten.sym_stride, torch.ops.aten.sym_stride.int)
-        def handle_sym_stride(
-            self_: Any, tx: "InstructionTranslatorBase", self, dim: Any | None = None
-        ) -> VariableTracker | None:
-            if dim is not None:
-                return self.call_method(tx, "stride", [dim], {})
-            return None
 
         @register(torch.addcdiv)
         def handle_addcdiv(
@@ -2306,27 +1849,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                     args=list(exc.args),
                 )
 
-        @register(torch._assert)
-        def handle_assert(
-            self,
-            tx: "InstructionTranslatorBase",
-            condition: VariableTracker,
-            message: VariableTracker,
-        ) -> VariableTracker | None:
-            if (condition.is_python_constant() and condition.as_python_constant()) or (
-                isinstance(condition, variables.SymNodeVariable)
-                and condition.evaluate_expr()
-            ):
-                return ConstantVariable.create(None)
-            if condition.is_tensor():
-                tx.output.create_proxy(
-                    "call_function",
-                    torch._assert_async,
-                    *proxy_args_kwargs((condition, message), {}),
-                )
-                return ConstantVariable.create(None)
-            return None
-
         @register(SDPAParams)
         def handle_sdpa_params(
             self,
@@ -2479,206 +2001,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 )
             return None
 
-        @register(torch.fx.experimental.symbolic_shapes.guarding_hint_or_throw)
-        def handle_guarding_hint_or_throw(
-            self,
-            tx: "InstructionTranslatorBase",
-            expr: VariableTracker,
-        ) -> VariableTracker | None:
-            if isinstance(expr, SymNodeVariable):
-                return VariableTracker.build(
-                    tx,
-                    torch.fx.experimental.symbolic_shapes.guarding_hint_or_throw(
-                        expr.sym_num
-                    ),
-                )
-            elif expr.is_python_constant():
-                return expr
-            else:
-                return None
-
-        @register(torch.fx.experimental.symbolic_shapes.optimization_hint)
-        def handle_optimization_hint(
-            self,
-            tx: "InstructionTranslatorBase",
-            expr: VariableTracker,
-            fallback: VariableTracker | None = None,
-        ) -> VariableTracker | None:
-            fallback_int = fallback.as_python_constant() if fallback else None
-            if isinstance(expr, SymNodeVariable):
-                return VariableTracker.build(
-                    tx,
-                    torch.fx.experimental.symbolic_shapes.optimization_hint(
-                        expr.sym_num, fallback_int
-                    ),
-                )
-            elif expr.is_python_constant():
-                return expr
-            else:
-                return None
-
-        @register(torch.fx.experimental.symbolic_shapes.guard_size_oblivious)  # type: ignore[deprecated]
-        def handle_guard_size_oblivious(
-            self, tx: "InstructionTranslatorBase", expr: VariableTracker
-        ) -> VariableTracker | None:
-            if isinstance(expr, SymNodeVariable):
-                # TODO: this probably should be folded somewhere else but I'm not sure where
-                # TODO: some of the other symbolic_shapes special tools can also get this treatment too
-                return VariableTracker.build(
-                    tx,
-                    torch.fx.experimental.symbolic_shapes.guard_size_oblivious(  # type: ignore[deprecated]
-                        expr.sym_num
-                    ),
-                )
-            elif expr.is_python_constant():
-                return expr
-            else:
-                return None
-
-        @register(torch.fx.experimental.symbolic_shapes.guard_or_true)
-        def handle_guard_or_true(
-            self, tx: "InstructionTranslatorBase", expr: VariableTracker
-        ) -> VariableTracker | None:
-            if isinstance(expr, SymNodeVariable):
-                # TODO: this probably should be folded somewhere else but I'm not sure where
-                # TODO: some of the other symbolic_shapes special tools can also get this treatment too
-                return VariableTracker.build(
-                    tx,
-                    torch.fx.experimental.symbolic_shapes.guard_or_true(expr.sym_num),
-                )
-            elif expr.is_python_constant():
-                return expr
-            else:
-                return None
-
-        @register(torch.fx.experimental.symbolic_shapes.guard_or_false)
-        def handle_guard_or_false(
-            self, tx: "InstructionTranslatorBase", expr: VariableTracker
-        ) -> VariableTracker | None:
-            if isinstance(expr, SymNodeVariable):
-                # TODO: this probably should be folded somewhere else but I'm not sure where
-                # TODO: some of the other symbolic_shapes special tools can also get this treatment too
-                return VariableTracker.build(
-                    tx,
-                    torch.fx.experimental.symbolic_shapes.guard_or_false(expr.sym_num),
-                )
-            elif expr.is_python_constant():
-                return expr
-            else:
-                return None
-
-        @register(torch.fx.experimental.symbolic_shapes.statically_known_false)
-        def handle_statically_known_false(
-            self, tx: "InstructionTranslatorBase", expr: VariableTracker
-        ) -> VariableTracker | None:
-            if isinstance(expr, SymNodeVariable):
-                return VariableTracker.build(
-                    tx,
-                    torch.fx.experimental.symbolic_shapes.statically_known_false(
-                        expr.sym_num
-                    ),
-                )
-            elif expr.is_python_constant():
-                return expr
-            else:
-                return None
-
-        @register(torch.fx.experimental.symbolic_shapes.has_free_unbacked_symbols)
-        def handle_has_free_unbacked_symbols(
-            self, tx: "InstructionTranslatorBase", x: VariableTracker
-        ) -> VariableTracker | None:
-            from .tensor import TensorVariable
-
-            if isinstance(x, TensorVariable):
-                example_value = x.as_proxy().node.meta.get("example_value")
-                if example_value is not None:
-                    return variables.ConstantVariable.create(
-                        torch.fx.experimental.symbolic_shapes.has_free_unbacked_symbols(
-                            example_value
-                        )
-                    )
-            return None
-
-        @register(torch.fx.experimental.symbolic_shapes.guard_scalar)
-        def guard_scalar(
-            self, tx: "InstructionTranslatorBase", expr: VariableTracker
-        ) -> VariableTracker:
-            if isinstance(expr, SymNodeVariable):
-                val = expr.sym_num
-            elif expr.is_python_constant():
-                val = expr.as_python_constant()
-            else:
-                unimplemented(
-                    gb_type="torch.fx.experimental.symbolic_shapes.guard_scalar branch not supported",
-                    context=f"expr: {expr}",
-                    explanation="Expected `expr` to be a symbolic variable or constant.",
-                    hints=[],
-                )
-            return VariableTracker.build(
-                tx,
-                # pyrefly: ignore [bad-argument-type, unbound-name]
-                torch.fx.experimental.symbolic_shapes.guard_scalar(val),
-            )
-
-        @register(torch.fx.experimental.symbolic_shapes.statically_known_true)
-        def handle_statically_known_true(
-            self, tx: "InstructionTranslatorBase", expr: VariableTracker
-        ) -> VariableTracker | None:
-            if isinstance(expr, SymNodeVariable):
-                return VariableTracker.build(
-                    tx,
-                    torch.fx.experimental.symbolic_shapes.statically_known_true(
-                        expr.sym_num
-                    ),
-                )
-            elif expr.is_python_constant():
-                return expr
-            else:
-                return None
-
-        @register(torch.fx.experimental.symbolic_shapes.sym_and)
-        def handle_sym_and(
-            self, tx: "InstructionTranslatorBase", *terms: VariableTracker
-        ) -> VariableTracker | None:
-            if all(isinstance(x, SymNodeVariable) for x in terms):
-                return SymNodeVariable.create(
-                    tx,
-                    torch.fx.experimental.symbolic_shapes.sym_and(
-                        *(x.as_proxy() for x in terms)
-                    ),
-                    sym_num=None,
-                )
-            return None
-
-        @register(torch.fx.experimental.symbolic_shapes.sym_or)
-        def handle_sym_or(
-            self, tx: "InstructionTranslatorBase", *terms: VariableTracker
-        ) -> VariableTracker | None:
-            if all(isinstance(x, SymNodeVariable) for x in terms):
-                return SymNodeVariable.create(
-                    tx,
-                    torch.fx.experimental.symbolic_shapes.sym_or(
-                        *(x.as_proxy() for x in terms)
-                    ),
-                    sym_num=None,
-                )
-            return None
-
-        @register(torch.fx.experimental.symbolic_shapes.has_static_value)
-        def handle_has_static_value(
-            self, tx: "InstructionTranslatorBase", expr: VariableTracker
-        ) -> VariableTracker | None:
-            if isinstance(expr, SymNodeVariable):
-                val = expr.sym_num
-            elif expr.is_python_constant():
-                val = expr.as_python_constant()
-            else:
-                return None
-
-            return VariableTracker.build(
-                tx, torch.fx.experimental.symbolic_shapes.has_static_value(val)
-            )
-
         @register(torch._C._autograd._unsafe_set_version_counter)
         def handle_unsafe_set_version_counter(
             self,
@@ -2691,32 +2013,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             return _create_internal_torch_function(
                 _unsafe_set_version_counter
             ).call_function(tx, [*args], kwargs)
-
-        @register(torch._C._functorch.peek_interpreter_stack)
-        def handle_functorch_peek_interpreter_stack(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            # Wrap C++ interpreter (torch._C._functorch.CInterpreter) as UserDefinedObjectVariable,
-            # but Python interpreter (torch._functorch.pyfunctorch.FuncTorchInterpreter) as FuncTorchInterpreterVariable.
-            return VariableTracker.build(
-                tx, torch._C._functorch.peek_interpreter_stack()
-            )
-
-        @register(torch._functorch.pyfunctorch.coerce_cinterpreter)
-        def handle_functorch_pyfunctorch_coerce_cinterpreter(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> FuncTorchInterpreterVariable:
-            # pyrefly: ignore[missing-attribute]
-            cinterpreter = args[0].value
-            return VariableTracker.build(
-                tx, torch._functorch.pyfunctorch.coerce_cinterpreter(cinterpreter)
-            )
 
         @register(torch.tensor)
         def handle_torch_tensor(
@@ -2755,105 +2051,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 ).call_function(tx, [*args], kwargs)
             else:
                 return None
-
-        @register(torch._C._pop_torch_function_stack)
-        def handle_pop_torch_function(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> TorchFunctionModeVariable:
-            if args:
-                raise AssertionError(
-                    f"_pop_torch_function_stack expects no args, got {len(args)}"
-                )
-            if kwargs:
-                raise AssertionError(
-                    f"_pop_torch_function_stack expects no kwargs, got {len(kwargs)}"
-                )
-            if not tx.symbolic_torch_function_state.mode_stack:
-                unimplemented(
-                    gb_type="Attempted to pop from empty torch function mode stack",
-                    context="",
-                    explanation="Called `torch._C._pop_torch_function_stack` when torch function mode stack is empty.",
-                    hints=[
-                        "Do not pop from empty torch function mode stack.",
-                        *graph_break_hints.USER_ERROR,
-                    ],
-                )
-            TorchFunctionModeStackVariable.register_mutation(tx)
-            return tx.symbolic_torch_function_state.pop_torch_function_mode()
-
-        @register(torch._C._push_on_torch_function_stack)
-        def handle_push_torch_function(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            if len(args) != 1 or kwargs:
-                raise_type_error(
-                    tx,
-                    f"push_torch_function takes exactly one argument ({len(args)} given)",
-                )
-            TorchFunctionModeStackVariable.register_mutation(tx)
-            # type: ignore[arg-type]
-            tx.symbolic_torch_function_state.push_torch_function_mode(args[0])
-            return ConstantVariable.create(None)
-
-        @register(torch._C._len_torch_function_stack)
-        def handle_len_torch_function(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            if args or kwargs:
-                raise_type_error(tx, "len_torch_function_stack takes no arguments")
-            return VariableTracker.build(
-                tx, len(tx.symbolic_torch_function_state.mode_stack)
-            )
-
-        @register(torch._C._get_function_stack_at)
-        def handle_get_stack_at(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> TorchFunctionModeVariable:
-            if len(args) != 1 or kwargs:
-                raise_type_error(
-                    tx,
-                    f"get_function_stack_at takes exactly one argument ({len(args)} given)",
-                )
-            ind = args[0].as_python_constant()
-            if ind < 0:
-                raise AssertionError(
-                    f"Expected non-negative index for get_function_stack_at, got {ind}"
-                )
-            if ind >= len(tx.symbolic_torch_function_state.mode_stack):
-                raise AssertionError(
-                    f"Index {ind} out of range for torch function mode stack "
-                    f"of length {len(tx.symbolic_torch_function_state.mode_stack)}"
-                )
-            return tx.symbolic_torch_function_state.mode_stack[ind]
-
-        @register(torch.utils._python_dispatch._get_current_dispatch_mode_stack)
-        def handle_get_current_dispatch_mode_stack(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            if args or kwargs:
-                raise_type_error(
-                    tx,
-                    "_get_current_dispatch_mode_stack() takes no arguments",
-                )
-            # During tracing, Dynamo runs with dispatch modes removed, so
-            # the stack is always empty. Return [] as a constant instead
-            # of graph-breaking.
-            return VariableTracker.build(tx, [])
 
         @register(torch.get_device_module.__wrapped__)
         def handle_get_device_module(
@@ -3150,202 +2347,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             )
             return SourcelessBuilder.create(tx, result)
 
-        def check_impl(
-            self,
-            tx: "InstructionTranslatorBase",
-            predicate_vt: VariableTracker | None,
-            message_vt: VariableTracker | None,
-            error_type: type[Exception] = RuntimeError,
-        ) -> VariableTracker:
-            if predicate_vt is None:
-                raise_type_error(
-                    tx,
-                    f"{self.value.__name__}() missing 1 required positional argument: 'cond'",
-                )
-
-            if predicate_vt.is_tensor():
-                raise_type_error(
-                    tx,
-                    "cond must be a bool, but got a Tensor. "
-                    "For tensor conditions, use torch._check_tensor_all() "
-                    "to assert that all elements are true.",
-                )
-
-            predicate_is_constant = predicate_vt.is_python_constant()
-            if predicate_is_constant and predicate_vt.as_python_constant() is True:
-                return ConstantVariable.create(None)
-
-            message_eager = None
-            message_graph_arg = None
-            # Realize a possible LazyVariableTracker so the exact-type checks
-            # below see the underlying VariableTracker rather than the wrapper.
-            if message_vt is not None:
-                message_vt = message_vt.realize()
-            match message_vt:
-                case None:
-                    pass
-                case NestedUserFunctionVariable() | UserFunctionVariable() if type(
-                    message_vt
-                ) in (NestedUserFunctionVariable, UserFunctionVariable):
-                    # These report is_python_constant() True (as_python_constant
-                    # returns the underlying fn), so this arm must precede the
-                    # constant arm below. Restrict to exact types: other
-                    # function-VT subclasses (e.g. bound methods, whose
-                    # get_function drops the receiver) cannot be faithfully
-                    # reconstructed as a zero-arg message callable, so they fall
-                    # through to the graph-break arm.
-                    try:
-                        message_eager = message_vt.get_function()
-                    except ClosureConversionError:
-                        unimplemented(
-                            gb_type="Can't convert torch._check*() message closure",
-                            context=str(message_vt),
-                            explanation=(
-                                "The message argument of torch._check*() must be a function "
-                                "whose closure variables are Python constants."
-                            ),
-                            hints=[
-                                "Remove closure variables that reference non-constant values, e.g. "
-                                "remove references to tensor `x` in `lambda: f'{x} failed check'`",
-                                *graph_break_hints.SUPPORTABLE,
-                            ],
-                        )
-
-                    message_graph_arg = tx.output.register_static_attr_and_return_proxy(
-                        "_check_message", message_eager
-                    )
-                case _ if message_vt.is_python_constant():
-                    # Mirror eager torch._check, which accepts any constant and
-                    # stringifies it; None means "use the default message".
-                    message_eager = message_vt.as_python_constant()
-                    if message_eager is not None:
-                        message_graph_arg = str(message_eager)
-                case _:
-                    unimplemented(
-                        gb_type="Can't extract message from torch._check*()",
-                        context=str(message_vt),
-                        explanation=(
-                            "The message argument of torch._check*() must be a string, None, "
-                            "or a function."
-                        ),
-                        hints=[
-                            *graph_break_hints.SUPPORTABLE,
-                        ],
-                    )
-
-            if predicate_is_constant:
-                if predicate_vt.as_python_constant():
-                    return ConstantVariable.create(None)
-                msg = (
-                    str(message_eager() if callable(message_eager) else message_eager)
-                    if message_eager is not None
-                    else ("Expected cond to be True, but got False.")
-                )
-                raise_observed_exception(error_type, tx, args=[msg])
-
-            predicate_proxy = predicate_vt.as_proxy()
-
-            proxy_args: tuple[Any, ...]
-            if message_graph_arg is None:
-                proxy_args = (predicate_proxy,)
-            else:
-                proxy_args = (predicate_proxy, message_graph_arg)
-
-            return wrap_fx_proxy(
-                tx=tx,
-                proxy=tx.output.create_proxy(
-                    "call_function",
-                    torch._check,
-                    proxy_args,
-                    {},
-                ),
-            )
-
-        @register(torch._check)
-        def handle_check(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            predicate_vt = args[0] if args else kwargs.get("cond")
-            rest_args = args[1:] if args else ()
-            message_vt = rest_args[0] if rest_args else kwargs.get("message")
-            return check_impl(self, tx, predicate_vt, message_vt)
-
-        @register(
-            torch._check_with,
-            torch._check_index,
-            torch._check_value,
-            torch._check_type,
-            torch._check_not_implemented,
-        )
-        def handle_check_with(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            if self.value is torch._check_with:
-                error_type_vt = args[0] if args else kwargs.get("error_type")
-                rest_args = args[1:] if args else ()
-            else:
-                error_type_vt = None
-                rest_args = args
-
-            _CHECK_ERROR_TYPES: dict[object, type[Exception]] = {
-                torch._check_index: IndexError,
-                torch._check_value: ValueError,
-                torch._check_type: TypeError,
-                torch._check_not_implemented: NotImplementedError,
-            }
-
-            error_type = (
-                error_type_vt.as_python_constant()
-                if error_type_vt is not None
-                else _CHECK_ERROR_TYPES.get(self.value, RuntimeError)
-            )
-
-            predicate_vt = rest_args[0] if rest_args else kwargs.get("cond")
-            rest_args = rest_args[1:] if rest_args else ()
-            message_vt = rest_args[0] if rest_args else kwargs.get("message")
-            return check_impl(self, tx, predicate_vt, message_vt, error_type)
-
-        @register(
-            torch._check_tensor_all_with,
-            torch._check_tensor_all,
-        )
-        def handle_check_tensor_all(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            if self.value is torch._check_tensor_all_with:
-                error_type_vt = args[0] if args else kwargs.get("error_type")
-                rest_args = args[1:] if args else ()
-                error_type = (
-                    error_type_vt.as_python_constant()
-                    if error_type_vt is not None
-                    else RuntimeError
-                )
-            else:
-                rest_args = args
-                error_type = RuntimeError
-
-            cond_vt = rest_args[0] if rest_args else kwargs.get("cond")
-            rest_args = rest_args[1:] if rest_args else ()
-            message_vt = rest_args[0] if rest_args else kwargs.get("message")
-
-            if cond_vt is None:
-                return check_impl(self, tx, None, message_vt, error_type)
-
-            scalar_vt = cond_vt.call_method(tx, "_is_all_true", [], {}).call_method(
-                tx, "item", [], {}
-            )
-
-            return check_impl(self, tx, scalar_vt, message_vt, error_type)
-
         def exchange_device_helper(
             tx: "InstructionTranslatorBase",
             args: list[VariableTracker],
@@ -3421,36 +2422,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
         ) -> VariableTracker:
             return exchange_device_helper(
                 tx, list(args), kwargs, torch.xpu._maybe_exchange_device, "xpu"
-            )
-
-        @register(torch._dynamo.decorators.override_optimization_hint)
-        def handle_override_optimization_hint(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            from .constant import ConstantVariable
-            from .tensor import SymNodeVariable
-
-            x_vt = args[0]
-            val_vt = args[1]
-            val = val_vt.as_python_constant()
-
-            if x_vt.is_python_constant():
-                torch._dynamo.decorators.override_optimization_hint(
-                    x_vt.as_python_constant(), val
-                )
-                return ConstantVariable.create(None)
-
-            if isinstance(x_vt, SymNodeVariable):
-                torch._dynamo.decorators.override_optimization_hint(x_vt.sym_num, val)
-                return ConstantVariable.create(None)
-
-            raise UserError(
-                UserErrorType.INVALID_INPUT,
-                "override_optimization_hint expects a SymInt or int argument, "
-                f"got {type(x_vt).__name__}",
             )
 
         @register(torch.autograd.grad)
@@ -3872,11 +2843,11 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             if (
                 current_stream_fn is not None
                 and current_stream_fn is not DeviceInterface.current_stream
-                and current_stream_fn not in handlers
+                and current_stream_fn not in registry.handlers
             ):
-                handlers[current_stream_fn] = handle_current_stream
+                registry.handlers[current_stream_fn] = handle_current_stream
 
-        return handlers
+        return registry.handlers
 
     def tp_getattro_impl(
         self, tx: "InstructionTranslatorBase", name: str
