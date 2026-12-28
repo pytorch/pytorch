@@ -298,6 +298,7 @@ if(USE_NCCL AND NOT WIN32)
 endif()
 
 
+torch_sort_sources_by_size(TORCH_PYTHON_SRCS)
 add_library(torch_python SHARED ${TORCH_PYTHON_SRCS})
 torch_compile_options(torch_python)  # see cmake/public/utils.cmake
 torch_optimize_layout_if_enabled(
