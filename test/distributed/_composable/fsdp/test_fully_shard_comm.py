@@ -3831,7 +3831,7 @@ class TestFullyShardCommunication(_FullyShardPrefetchBase, FSDPTestContinuous):
 instantiate_device_type_tests(TestFullyShardCommunication, globals(), allow_xpu=True)
 
 
-class TestFullyShardPrefetchReshardToInt(_FullyShardPrefetchBase, FSDPTest):
+class TestFullyShardPrefetchReshardToInt(_FullyShardPrefetchBase, FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
 
     # reshard_after_forward=2 makes every fully_shard call build a new post-forward
