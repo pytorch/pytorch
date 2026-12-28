@@ -1906,7 +1906,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
     # Reused in post_compile so both cache misses and AOTAutogradCache hits
     # install Dynamo STORAGE_OFFSET guards.
     concrete_storage_offset_source_indices: list[int] = field(default_factory=list)
-    synthetic_base_source_indices: list[tuple[int, int]] = field(default_factory=list)
+    synthetic_base_source_indices: list[int] = field(default_factory=list)
 
     def _install_synthetic_base_storage_offset_guards(
         self,
@@ -1960,15 +1960,16 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
         ):
             return
 
-        from torch._dynamo.guards import GuardBuilder, install_guard
-        from torch._dynamo.source import (
-            AttrSource,
-            is_constant_source,
-            TensorProperty,
-            TensorPropertySource,
-        )
+        from torch._dynamo.guards import install_guard
+        from torch._dynamo.source import is_constant_source
 
-        for source_idx, ndim in self.synthetic_base_source_indices:
+        def _base_metadata_matches(tensor, size, stride):
+            base = tensor._base
+            return base is None or (
+                tuple(base.size()) == size and tuple(base.stride()) == stride
+            )
+
+        for source_idx in self.synthetic_base_source_indices:
             if source_idx >= len(sources):
                 continue
             source = sources[source_idx]
@@ -1978,18 +1979,23 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                 or is_constant_source(source)
             ):
                 continue
-            base = AttrSource(source, "_base")
-            for i in range(ndim):
-                install_guard(
-                    TensorPropertySource(base, TensorProperty.SIZE, i).make_guard(
-                        GuardBuilder.EQUALS_MATCH
-                    )
+
+            def create_fn(builder, guard):
+                base = builder.get(guard)._base
+                size = tuple(base.size())
+                stride = tuple(base.stride())
+                code = (
+                    f"{guard.name}._base is None or "
+                    f"(tuple({guard.name}._base.size()) == {size!r} and "
+                    f"tuple({guard.name}._base.stride()) == {stride!r})"
                 )
-                install_guard(
-                    TensorPropertySource(base, TensorProperty.STRIDE, i).make_guard(
-                        GuardBuilder.EQUALS_MATCH
-                    )
+                builder.get_guard_manager(guard).add_lambda_guard(
+                    functools.partial(_base_metadata_matches, size=size, stride=stride),
+                    [code],
+                    guard.user_stack,
                 )
+
+            install_guard(source.make_guard(create_fn))
 
     def pre_compile(
         self,
@@ -2108,7 +2114,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                     if isinstance(desc, PlainAOTInput)
                     else orig_idx
                 )
-                self.synthetic_base_source_indices.append((source_idx, base.dim()))
+                self.synthetic_base_source_indices.append(source_idx)
                 break
 
         self.aliased_arg_idx_with_metadata_mutations = (
