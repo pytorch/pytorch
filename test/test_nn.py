@@ -7561,6 +7561,7 @@ class TestNNDeviceType(NNTestCase):
     @dtypes(torch.float32, torch.bfloat16, torch.float16)
     @parametrize_test("width", [
         11, 12, 16, 24,
+        # XPU LayerNorm Welford combine precision issue: https://github.com/intel/torch-xpu-ops/issues/6738
         subtest(244, decorators=[expectedFailure("xpu", torch.float32)]),
         384, 1536,
     ])
