@@ -52,7 +52,6 @@ from torch._prims_common import (
 from torch.fx.experimental.sym_node import magic_methods, method_to_operator
 from torch.fx.experimental.symbolic_shapes import (
     free_unbacked_symbols,
-    guard_or_false,
     has_free_unbacked_symbols,
     resolve_unbacked_bindings,
     statically_known_true,
@@ -600,8 +599,9 @@ def _register_lowering(
         type_promotion_kind: kind of type promotion applied to tensor inputs, `None` means no type promotion
         convert_input_to_bool: some logical ops require inputs are converted to bool
         symint_args: decomp_fn receives the SymInts, SymFloats and SymBools from
-            the FX graph, and its symbolic results are returned as sympy. SymInts are only passed in
-            when lowering_dict is the global lowerings dict.
+            the FX graph, and its symbolic results are returned as sympy. Only
+            takes effect when lowering_dict is the global lowerings dict; direct
+            callers of the lowering may still pass sympy.
     """
 
     @functools.wraps(decomp_fn)
@@ -671,41 +671,26 @@ def register_lowering(
     )
 
 
-def _is_size_one_or_false(size: int | torch.SymInt | sympy.Expr) -> bool:
-    if isinstance(size, torch.SymInt):
-        return guard_or_false(size == 1)
-    return V.graph.sizevars.is_size_one_or_false(size)
-
-
-def _shape_exprs(shape: Sequence[Any]) -> tuple[Any, ...]:
-    return tuple(_sym_to_expr(s) for s in shape)
-
-
 def broadcast_symbolic_shapes(a, b):
     """
     Broadcasting logic based on symbolic shapes.
 
     We give the shapes 0 and 1 concrete values, while all other shapes
-    are symbolic sympy formulas or SymInts.
+    are symbolic sympy formulas.
     """
     b = tuple(b)
-    if not a or _shape_exprs(a) == _shape_exprs(b):
+    if not a or a == b:
         return b
 
     output = []
     for x, y in itertools.zip_longest(reversed(a), reversed(b), fillvalue=sympy.S.One):
-        if _is_size_one_or_false(y):
+        if V.graph.sizevars.is_size_one_or_false(y):
             output.append(x)
-        elif _is_size_one_or_false(x):
+        elif V.graph.sizevars.is_size_one_or_false(x):
             output.append(y)
         else:
-            x_expr, y_expr = _sym_to_expr(x), _sym_to_expr(y)
-            if isinstance(x, torch.SymInt) or isinstance(y, torch.SymInt):
-                torch._check(x == y)
-            else:
-                V.graph.sizevars.check_equals(x, y)
-            num_x_symbols = len(sympy.expand(x_expr).free_symbols)
-            if len(sympy.expand(y_expr).free_symbols) < num_x_symbols:
+            V.graph.sizevars.check_equals(x, y)
+            if len(sympy.expand(y).free_symbols) < len(sympy.expand(x).free_symbols):
                 output.append(y)  # prefer shorter formula
             else:
                 output.append(x)
@@ -1551,23 +1536,20 @@ def broadcast_tensors(*inputs):
         if isinstance(inputs[0], (list, tuple)):
             return broadcast_tensors(*inputs[0])
         return inputs
-    sizes = [tuple(x.get_size()) for x in inputs]
-    if all(size == sizes[0] for size in sizes):
-        return list(inputs)
-    # TODO: use get_size() alone once it returns SymInts.
-    shapes = [V.graph.sizevars.to_symints_or_ints(size) for size in sizes]
-    target = functools.reduce(broadcast_symbolic_shapes, shapes, ())
-    target_exprs = _shape_exprs(target)
+    target: list[sympy.Expr] = functools.reduce(
+        broadcast_symbolic_shapes, (x.get_size() for x in inputs), ()
+    )
     outputs = []
-    for x, shape in zip(inputs, shapes):
-        if _shape_exprs(shape) == target_exprs:
+    for x in inputs:
+        if (sizes := tuple(x.get_size())) == target:
             pass
 
-        elif len(shape) != len(target) or any(
-            _is_size_one_or_false(a) != _is_size_one_or_false(b)
-            for a, b in zip(shape, target)
+        elif len(sizes) != len(target) or any(
+            V.graph.sizevars.is_size_one_or_false(a)
+            != V.graph.sizevars.is_size_one_or_false(b)
+            for a, b in zip(sizes, target)
         ):
-            x = expand(x, target_exprs)
+            x = expand(x, target)
         outputs.append(x)
     return outputs
 

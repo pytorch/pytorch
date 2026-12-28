@@ -36,7 +36,6 @@ from torch.testing._internal.common_device_type import (
     largeTensorTest,
     onlyAccelerator,
     onlyCPU,
-    onlyCUDA,
     preserves_device_selection,
     skipPRIVATEUSE1,
 )
@@ -2497,19 +2496,6 @@ else:
             return [torch.randn(s, device=device) for s in _BROADCAST_SHAPES["rank"](n)]
 
         self._check_symint_lowering(_TENSOR_TENSOR_OPS[op], make_inputs)
-
-    @onlyCUDA
-    @config.patch(fx_graph_cache=False)
-    def test_broadcast_size_equality_enables_fusion(self, device):
-        def fn(a, w, b):
-            return torch.mm(a, w.contiguous().view(1024, 5)) - torch.softmax(b, -1)
-
-        a = torch.rand(65, 1024, device=device)
-        w = torch.rand(4, 1280, device=device)
-        b = torch.rand(65, 5, device=device)
-        metrics.reset()
-        self.assertEqual(torch.compile(fn, dynamic=True)(a, w, b), fn(a, w, b))
-        self.assertEqual(metrics.generated_kernel_count, 1)
 
     @onlyCPU
     def test_arithmetic_constant_folding(self, device):
