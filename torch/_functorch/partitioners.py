@@ -114,16 +114,13 @@ if TYPE_CHECKING:
     import networkx as nx
 
 
-# Names that are not used here but imported from this module elsewhere.
-__all__ = [
-    "default_partition",
-    "draw_graph",
-    "is_rng_op",
-    "min_cut_rematerialization_partition",
-    "quantize_activation_bw",
-    "quantize_activation_fw",
-    "should_quantize",
-]
+# Not used in this file, but imported from it elsewhere. An `__all__` would change what `import *` gives.
+_REEXPORTS = (
+    is_rng_op,
+    quantize_activation_bw,
+    quantize_activation_fw,
+    should_quantize,
+)
 
 AOT_PARTITIONER_DEBUG: bool = config.debug_partitioner
 log: logging.Logger = logging.getLogger(__name__)
