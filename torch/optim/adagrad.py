@@ -422,9 +422,12 @@ def _single_tensor_adagrad(
             state_sum.addcmul_(grad, grad, value=1)
             if differentiable:
                 std = state_sum.sqrt() + eps
-                param.addcdiv_(grad * -clr, std)
             else:
                 std = state_sum.sqrt().add_(eps)
+            if differentiable and isinstance(clr, Tensor) and clr.requires_grad:
+                # value must be a Number, which would cut the graph of lr.
+                param.addcdiv_(grad * -clr, std)
+            else:
                 param.addcdiv_(grad, std, value=-clr)  # type: ignore[arg-type]
             if is_complex:
                 param = torch.view_as_complex(param)

@@ -287,17 +287,18 @@ class TestDifferentiableOptimizer(TestCase):
         # The averaging of ax starts when mu != 1.
         for mu in (1.0, 0.5):
             state["mu"] = torch.tensor(mu, requires_grad=False, dtype=torch.float64)
-            gradcheck(
-                _diff_fn,
-                (
-                    p,
-                    grad,
-                    state,
-                    ASGD,
-                    {"lr": 0.9, "differentiable": True},
-                    *state.values(),
-                ),
-            )
+            with self.subTest(mu=mu):
+                gradcheck(
+                    _diff_fn,
+                    (
+                        p,
+                        grad,
+                        state,
+                        ASGD,
+                        {"lr": 0.9, "differentiable": True},
+                        *state.values(),
+                    ),
+                )
 
     def test_rprop(self):
         state = {}
@@ -447,6 +448,7 @@ class TestDifferentiableOptimizer(TestCase):
             ),
         )
 
+    # ASGD creates eta and mu in the default dtype, and gradcheck needs float64.
     @set_default_dtype(torch.float64)
     def test_asgd_differentiable_lr(self):
         params = torch.rand(10, requires_grad=True, dtype=torch.float64)

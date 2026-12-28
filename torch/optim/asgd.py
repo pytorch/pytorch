@@ -249,7 +249,8 @@ def _single_tensor_asgd(
         step_t += 1
 
         if differentiable:
-            # These are saved for backward, and the states are updated in place.
+            # eta and mu are saved for backward, and step_t too if lr requires grad.
+            # The states are updated in place.
             eta, mu, step_t = eta.clone(), mu.clone(), step_t.clone()
 
         if weight_decay != 0:
