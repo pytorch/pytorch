@@ -1099,16 +1099,10 @@ class DisabledSavedTensorsHooksVariable(ContextWrappingVariable):
     def create(
         tx: "InstructionTranslatorBase", target_value: str | None, **kwargs: Any
     ) -> "DisabledSavedTensorsHooksVariable":
-        var = DisabledSavedTensorsHooksVariable(
+        return DisabledSavedTensorsHooksVariable(
             target_values=[target_value],
-            initial_values=[
-                torch._C._autograd._saved_tensors_hooks_get_disabled_error_message()
-            ],
             **kwargs,
         )
-        var._call_func(tx, [target_value])
-        var.set_cleanup_hook(tx)
-        return var
 
     def __init__(
         self,
@@ -1116,11 +1110,29 @@ class DisabledSavedTensorsHooksVariable(ContextWrappingVariable):
         initial_values: Sequence[str | None] | None = None,
         **kwargs: Any,
     ) -> None:
-        super().__init__(
-            target_values=target_values, initial_values=initial_values, **kwargs
-        )
+        super().__init__(target_values=target_values, **kwargs)
+        # pyrefly: ignore[bad-override]
+        self.initial_values: list[str | None] = list(initial_values or ())
 
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        # A decorated function enters this on every call, and a recursive call
+        # enters it again before the outer call exits. Keep one message per entry.
+        self.initial_values.append(
+            torch._C._autograd._saved_tensors_hooks_get_disabled_error_message()
+        )
+        self._call_func(tx, self.target_values)
+
+        def cleanup() -> None:
+            if self.initial_values:
+                self.exit(tx)
+
+        tx.output.add_cleanup_hook(cleanup)
+        return variables.ConstantVariable.create(None)
+
+    def exit(
+        self, tx: "InstructionTranslatorBase", *args: VariableTracker
+    ) -> VariableTracker:
+        self._call_func(tx, [self.initial_values.pop()])
         return variables.ConstantVariable.create(None)
 
     def _call_func(

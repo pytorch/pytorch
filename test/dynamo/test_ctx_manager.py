@@ -1503,11 +1503,11 @@ class GraphModule(torch.nn.Module):
             """\
 class GraphModule(torch.nn.Module):
     def forward(self):
-        _saved_tensors_hooks_disable = torch._C._autograd._saved_tensors_hooks_disable('This is not supported');  _saved_tensors_hooks_disable = None
-
         ones: "f32[1]" = torch.ones(1)
 
         zeros: "f32[1]" = torch.zeros(1)
+
+        _saved_tensors_hooks_disable = torch._C._autograd._saved_tensors_hooks_disable('This is not supported');  _saved_tensors_hooks_disable = None
 
         add: "f32[1]" = ones + zeros;  ones = zeros = None
 
@@ -1546,11 +1546,11 @@ class GraphModule(torch.nn.Module):
             """\
 class GraphModule(torch.nn.Module):
     def forward(self):
-        _saved_tensors_hooks_disable = torch._C._autograd._saved_tensors_hooks_disable('This is not supported');  _saved_tensors_hooks_disable = None
-
         ones: "f32[1]" = torch.ones(1)
 
         zeros: "f32[1]" = torch.zeros(1)
+
+        _saved_tensors_hooks_disable = torch._C._autograd._saved_tensors_hooks_disable('This is not supported');  _saved_tensors_hooks_disable = None
 
         add: "f32[1]" = ones + zeros;  ones = zeros = None
 
@@ -1595,12 +1595,11 @@ class GraphModule(torch.nn.Module):
             """\
 class GraphModule(torch.nn.Module):
     def forward(self):
-        _saved_tensors_hooks_disable = torch._C._autograd._saved_tensors_hooks_disable('This is not supported');  _saved_tensors_hooks_disable = None
-
         ones: "f32[1]" = torch.ones(1)
 
         zeros: "f32[1]" = torch.zeros(1)
 
+        _saved_tensors_hooks_disable = torch._C._autograd._saved_tensors_hooks_disable('This is not supported');  _saved_tensors_hooks_disable = None
         _saved_tensors_hooks_disable_1 = torch._C._autograd._saved_tensors_hooks_disable('This is not supported inner');  _saved_tensors_hooks_disable_1 = None
 
         add: "f32[1]" = ones + zeros;  zeros = None
@@ -1663,6 +1662,57 @@ class GraphModule(torch.nn.Module):
         _saved_tensors_hooks_enable = torch._C._autograd._saved_tensors_hooks_enable();  _saved_tensors_hooks_enable = None
         return (mul,)
 """,
+        )
+
+    def test_disable_saved_tensors_hooks_decorator_graph_break(self):
+        def fn(x):
+            @torch.autograd.graph.disable_saved_tensors_hooks("This is not supported")
+            def f(x):
+                return x + 1
+
+            y = x * 2
+            torch._dynamo.graph_break()
+            return f(y)
+
+        eager = EagerAndRecordGraphs()
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend=eager)(x), fn(x))
+        self.assertEqual(len(eager.graphs), 2)
+        for gm in eager.graphs:
+            self.assertEqual(gm.graph.output_node(), list(gm.graph.nodes)[-1])
+        # Decorating f does not disable the hooks, so nothing has to restore them.
+        self.assertIsNone(
+            torch._C._autograd._saved_tensors_hooks_get_disabled_error_message()
+        )
+
+    def test_disable_saved_tensors_hooks_decorator_called_twice(self):
+        def fn(x):
+            @torch.autograd.graph.disable_saved_tensors_hooks("This is not supported")
+            def f(x):
+                return x + 1
+
+            return f(f(x))
+
+        x = torch.ones(1)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x), fn(x))
+        self.assertIsNone(
+            torch._C._autograd._saved_tensors_hooks_get_disabled_error_message()
+        )
+
+    def test_disable_saved_tensors_hooks_decorator_recursive(self):
+        def fn(x):
+            @torch.autograd.graph.disable_saved_tensors_hooks("This is not supported")
+            def f(x, n):
+                return x if n == 0 else f(x + 1, n - 1)
+
+            return f(x, 2)
+
+        x = torch.ones(1)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x), fn(x))
+        self.assertIsNone(
+            torch._C._autograd._saved_tensors_hooks_get_disabled_error_message()
         )
 
     def test__saved_tensors_hooks_disable(self):
