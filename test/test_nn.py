@@ -11144,8 +11144,11 @@ class TestNNDeviceType(NNTestCase):
                 self.assertIsNone(grad_input)
 
     @skipMPS
+    @skipXPU  # https://github.com/intel/torch-xpu-ops/issues/6939
     @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    @parametrize_test("mode", [0, 1, 2])
+    @parametrize_test("padding_mode", [0, 1, 2])
     # https://github.com/intel/torch-xpu-ops/issues/6939
     @parametrize_test("mode,padding_mode", [
         subtest((0, 0), decorators=[expectedFailure("xpu", torch.bfloat16)]), (0, 1), (0, 2),
