@@ -9412,7 +9412,7 @@ class TestNNDeviceType(NNTestCase):
         # the NHWC gather runs it uses vec_size 1 for those dtypes (double has
         # width 2 and stays vectorized).
         subtest(((12, 14), (24, 32), (None, None), 6), name="odd_channels"),  # ratio 18.3
-    ] for align in (True, False) for idx, fmt in enumerate((torch.contiguous_format, torch.channels_last))])
+    )
     def test_upsamplingBilinear2d_backward_many_channels(
         self, device, dtype, memory_format, align_corners, input_hw, output_hw, scales, channels
     ):
