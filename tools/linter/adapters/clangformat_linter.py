@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 from enum import Enum
+from importlib.resources import files
 from pathlib import Path
 from typing import NamedTuple
 
@@ -243,11 +244,9 @@ def main() -> None:
             cmd.extend(["--with", "clang-format==19.1.4", "python", __file__])
             sys.exit(subprocess.call([*cmd, *sys.argv[1:]]))
 
-        import clang_format
-
         # Avoid starting the wheel's Python wrapper for every file.
         name = "clang-format.exe" if IS_WINDOWS else "clang-format"
-        binary = str(Path(clang_format.__file__).parent / "data" / "bin" / name)
+        binary = str(files("clang_format") / "data" / "bin" / name)
     if not Path(binary).exists():
         lint_message = LintMessage(
             path=None,
