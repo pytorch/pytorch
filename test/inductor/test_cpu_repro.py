@@ -42,6 +42,7 @@ from torch._prims_common import is_float_dtype
 from torch.autograd.functional import vjp
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.nn import functional as F
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     get_gcc_major_version,
     HardwareClassification,
@@ -2975,6 +2976,18 @@ class CPUReproTests(TestCase):
                     torch._dynamo.reset()
                     metrics.reset()
                     self.common(fn, (x, two))
+
+    @parametrize("dtype", (torch.int8, torch.int16, torch.int32, torch.int64))
+    def test_neg_abs_int_min_wraps(self, dtype):
+        # https://github.com/pytorch/pytorch/issues/198555
+        n = 67
+        x = torch.tensor([torch.iinfo(dtype).min, 1, -3, 7], dtype=dtype).repeat(17)[:n]
+        for fn in (lambda x: (-x).flip(0) < 0, lambda x: x.abs().flip(0) >= 0):
+            for simdlen in simd_lengths_to_test():
+                with config.patch({"cpp.simdlen": simdlen}):
+                    torch._dynamo.reset()
+                    metrics.reset()
+                    self.common(fn, (x,))
 
     def test_int_div(self):
         def fn(x, y):
@@ -8183,14 +8196,6 @@ class CPUReproTests(TestCase):
             self.assertTrue(cpu_pointwise.has_large_inner_fn())
         self.assertFalse(cpu_pointwise.has_large_inner_fn())
 
-        cuda_pointwise = Pointwise(
-            device=torch.device("cuda"),
-            dtype=torch.float32,
-            inner_fn=inner_opcount_fn,
-            ranges=[1],
-        )
-        self.assertTrue(cuda_pointwise.has_large_inner_fn())
-
         def inner_tanh_fn(index):
             return ops.tanh(ops.load("in0", index[0]))
 
@@ -8251,16 +8256,6 @@ class CPUReproTests(TestCase):
             self.assertTrue(cpu_storage.has_exceeded_max_reads())
         self.assertFalse(cpu_storage.has_exceeded_max_reads())
 
-        cuda_storage = StorageBox(
-            Pointwise(
-                device=torch.device("cuda"),
-                dtype=torch.float32,
-                inner_fn=inner_reads_fn,
-                ranges=[10],
-            )
-        )
-        self.assertTrue(cuda_storage.has_exceeded_max_reads())
-
     def test_masked_bool_vec(self):
         # Regression test for gh-198613
         def fn_cmp_slice(a):
@@ -8297,6 +8292,46 @@ class CPUReproTests(TestCase):
                 self.common(fn, (a,))
             self.common(fn_bitwise_bool, (a, b))
 
+
+class CPUReproTestsDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_device_realization_thresholds(self, device):
+        from torch._inductor.ir import Pointwise, StorageBox
+        from torch._inductor.virtualized import ops
+
+        def inner_opcount_fn(index):
+            value = ops.constant(0.0, torch.float32)
+            for _ in range(45):
+                value = ops.add(value, ops.constant(1.0, torch.float32))
+            return value
+
+        accel_pointwise = Pointwise(
+            device=torch.device(device),
+            dtype=torch.float32,
+            inner_fn=inner_opcount_fn,
+            ranges=[1],
+        )
+        self.assertTrue(accel_pointwise.has_large_inner_fn())
+
+        def inner_reads_fn(index):
+            value = ops.constant(0.0, torch.float32)
+            for i in range(10):
+                value = ops.add(value, ops.load(f"in{i}", index[0]))
+            return value
+
+        accel_storage = StorageBox(
+            Pointwise(
+                device=torch.device(device),
+                dtype=torch.float32,
+                inner_fn=inner_reads_fn,
+                ranges=[10],
+            )
+        )
+        self.assertTrue(accel_storage.has_exceeded_max_reads())
+
+
+instantiate_device_type_tests(CPUReproTestsDevice, globals(), except_for="cpu")
 
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests

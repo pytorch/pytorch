@@ -4137,6 +4137,38 @@ partial_fn = functools.partial(fn, scale=2)
         x = torch.randn(3)
         self.assertEqual(torch.compile(fn, backend="eager")(gru, x), fn(gru, x))
 
+    def test_match_sequence_without_len(self):
+        class NoLen:
+            pass
+
+        collections.abc.Sequence.register(NoLen)
+
+        def fn(x):
+            try:
+                match NoLen():
+                    case []:
+                        return x + 1
+            except TypeError as e:
+                return x, str(e)
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_match_sequence_len_override(self):
+        class Len3(list):
+            def __len__(self):
+                return 3
+
+        def fn(x):
+            match Len3([1, 2]):
+                case [_, _, _]:
+                    return x + 3
+                case _:
+                    return x - 1
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     @parametrize("name, expected", (("ceil", 42), ("floor", 7), ("trunc", 3)))
     def test_math_ceil_floor_trunc_custom_object(self, name, expected):
         class C:
@@ -6319,6 +6351,16 @@ class GraphModule(torch.nn.Module):
             print("testing :", args)
             test(*args)
 
+    def test_call_star_range(self):
+        def g(*args):
+            return args
+
+        def fn(x):
+            return x + 1, g(*range(2, 9, 3))
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_indexed_range(self):
         def test(range, index, expected=None):
             range_variable = RangeVariable(
@@ -7556,6 +7598,36 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(got[:5], fn(x)[:5])
         self.assertEqual(got[:5], (True, False, False, False, False))
 
+    def test_method_type_richcompare(self):
+        # A types.MethodType(fn, obj) method compares like an attribute-bound one.
+        class Counter:
+            def m(self, x):
+                return x + 1
+
+            def n(self, x):
+                return x + 2
+
+        a, b = Counter(), Counter()
+
+        def fn(x):
+            made = types.MethodType(Counter.m, a)
+            c1, c2 = Counter(), Counter()
+            return (
+                x + 1,
+                made == a.m,
+                a.m == made,
+                made != a.m,
+                made == types.MethodType(Counter.m, a),
+                made == a.n,
+                made == types.MethodType(Counter.m, b),
+                made == 1,
+                # Decided by the functions; c1 and c2 have no known identity.
+                types.MethodType(Counter.m, c1) == types.MethodType(Counter.n, c2),
+            )
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_method_vt_richcompare_ordering_is_type_error(self):
         class Counter:
             def m(self, x):
@@ -8055,6 +8127,28 @@ class GraphModule(torch.nn.Module):
             torch.compile(fn, backend="eager", fullgraph=True)(x), expected
         )
 
+    def test_attribute_bound_container_method_comparison(self):
+        # l.append on a list or dict VT is read through the VT's own methods.
+        def fn(x, d):
+            l, m = [], []
+            return (
+                x + 1,
+                l.append == l.append,
+                l.append != l.append,
+                l.append == [].append,
+                l.append == m.append,
+                l.append == l.pop,
+                d.get == d.get,
+                d.get == d.pop,
+                d.get == {}.get,
+                l.append.__self__ is l,
+                d.get.__self__ is d,
+            )
+
+        args = (torch.ones(1), {"a": 1})
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(*args), fn(*args))
+
     def test_bound_builtin_method_comparison_literal_receivers(self):
         def fn(x):
             int_descriptor = int.__dict__["conjugate"]
@@ -8484,6 +8578,15 @@ class FunctionTestsXpuOnly(torch._dynamo.test_case.TestCase):
 
 class FunctionTestsDevice(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_full_with_tensor_fill_value_default_device(self, device):
+        fill_value = torch.tensor(3.5, device=device)
+
+        def func():
+            return torch.full((5,), fill_value)
+
+        result = torch.compile(func, backend="eager", fullgraph=True)()
+        self.assertEqual(result, func(), exact_device=True)
 
     def test_torch_get_device_module(self, device):
         def f():
@@ -10640,6 +10743,21 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
                 )
                 self.assertEqual(result, expected)
                 self.assertEqual(result.dtype, expected.dtype)
+
+    @parametrize("device", (None, "meta"))
+    def test_full_with_meta_tensor_fill_value_raises(self, device):
+        def func(fill_value, x):
+            try:
+                torch.full((2,), fill_value, device=device)
+            except RuntimeError as exc:
+                return x + 1, str(exc)
+            return x - 1, ""
+
+        fill_value = torch.empty((), device="meta")
+        x = torch.ones(2)
+        result = torch.compile(func, backend="eager", fullgraph=True)(fill_value, x)
+        self.assertEqual(result, func(fill_value, x))
+        self.assertIn("cannot be called on meta tensors", result[1])
 
     def test_full_with_parameter_fill_value_raises(self):
         class Mod(torch.nn.Module):

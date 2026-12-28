@@ -1,9 +1,6 @@
+#include <ATen/native/mps/kernels/MultiTensorApply.h>
 #include <c10/metal/utils.h>
 #include <metal_stdlib>
-
-#define kmaxThreadGroups 32
-#define kmaxTensors 32
-#define chunk_size 65536
 
 constexpr constant uint kParamIdx = 0;
 constexpr constant uint kGradIdx = kParamIdx + kmaxTensors;
@@ -48,12 +45,6 @@ struct SgdMomentumArguments {
   metal::array<device T*, kmaxTensors> grads [[id(kGradIdx)]];
   metal::array<device T*, kmaxTensors> momentum_buffer_list
       [[id(kMomentumBufferListIdx)]];
-};
-
-struct MetadataArguments {
-  ulong numels[kmaxTensors];
-  ulong threadgroup_to_tensor[kmaxThreadGroups];
-  ulong threadgroup_to_chunk[kmaxThreadGroups];
 };
 
 enum ADAM_MODE : uint8_t { ORIGINAL = 0, ADAMW = 1 };
@@ -191,7 +182,7 @@ kernel void fused_adam_amsgrad(
   }
   const uint32_t tensor_loc = metadata_args.threadgroup_to_tensor[tgid];
   const uint32_t chunk_idx = metadata_args.threadgroup_to_chunk[tgid];
-  const uint32_t chunk_offset = chunk_idx * chunk_size;
+  const uint32_t chunk_offset = chunk_idx * kMultiTensorChunkSize;
   const uint32_t numel = metadata_args.numels[tensor_loc] - chunk_offset;
 
   const auto step_count = args.state_steps[tensor_loc];
@@ -203,7 +194,8 @@ kernel void fused_adam_amsgrad(
   auto exp_avg_sq = args.exp_avg_sqs[tensor_loc] + chunk_offset;
   auto max_exp_avg_sq = args.max_exp_avg_sqs[tensor_loc] + chunk_offset;
 
-  for (uint32_t i_start = tid; i_start < numel && i_start < chunk_size;
+  for (uint32_t i_start = tid;
+       i_start < numel && i_start < kMultiTensorChunkSize;
        i_start += tptg) {
     adam_math_amsgrad<T, state_steps_t, adam_mode>(
         *(param + i_start),
@@ -242,7 +234,7 @@ kernel void fused_adam(
   }
   const uint32_t tensor_loc = metadata_args.threadgroup_to_tensor[tgid];
   const uint32_t chunk_idx = metadata_args.threadgroup_to_chunk[tgid];
-  const uint32_t chunk_offset = chunk_idx * chunk_size;
+  const uint32_t chunk_offset = chunk_idx * kMultiTensorChunkSize;
   const uint32_t numel = metadata_args.numels[tensor_loc] - chunk_offset;
 
   const auto step_count = args.state_steps[tensor_loc];
@@ -253,7 +245,8 @@ kernel void fused_adam(
   auto exp_avg = args.exp_avgs[tensor_loc] + chunk_offset;
   auto exp_avg_sq = args.exp_avg_sqs[tensor_loc] + chunk_offset;
 
-  for (uint32_t i_start = tid; i_start < numel && i_start < chunk_size;
+  for (uint32_t i_start = tid;
+       i_start < numel && i_start < kMultiTensorChunkSize;
        i_start += tptg) {
     adam_math<T, state_steps_t, adam_mode>(
         *(param + i_start),
@@ -413,14 +406,15 @@ kernel void fused_sgd(
   }
   const uint32_t tensor_loc = metadata_args.threadgroup_to_tensor[tgid];
   const uint32_t chunk_idx = metadata_args.threadgroup_to_chunk[tgid];
-  const uint32_t chunk_offset = chunk_idx * chunk_size;
+  const uint32_t chunk_offset = chunk_idx * kMultiTensorChunkSize;
   const uint32_t numel = metadata_args.numels[tensor_loc] - chunk_offset;
 
   // each chunk is a threadgroup
   auto param = args.params[tensor_loc] + chunk_offset;
   auto grad = args.grads[tensor_loc] + chunk_offset;
 
-  for (uint32_t i_start = tid; i_start < numel && i_start < chunk_size;
+  for (uint32_t i_start = tid;
+       i_start < numel && i_start < kMultiTensorChunkSize;
        i_start += tptg) {
     sgd_math<T>(
         *(param + i_start),
@@ -453,7 +447,7 @@ kernel void fused_sgd(
   }
   const uint32_t tensor_loc = metadata_args.threadgroup_to_tensor[tgid];
   const uint32_t chunk_idx = metadata_args.threadgroup_to_chunk[tgid];
-  const uint32_t chunk_offset = chunk_idx * chunk_size;
+  const uint32_t chunk_offset = chunk_idx * kMultiTensorChunkSize;
   const uint32_t numel = metadata_args.numels[tensor_loc] - chunk_offset;
 
   // each chunk is a threadgroup
@@ -462,7 +456,8 @@ kernel void fused_sgd(
   auto momentum_buffer_list =
       args.momentum_buffer_list[tensor_loc] + chunk_offset;
 
-  for (uint32_t i_start = tid; i_start < numel && i_start < chunk_size;
+  for (uint32_t i_start = tid;
+       i_start < numel && i_start < kMultiTensorChunkSize;
        i_start += tptg) {
     sgd_momentum_math<T>(
         *(param + i_start),
