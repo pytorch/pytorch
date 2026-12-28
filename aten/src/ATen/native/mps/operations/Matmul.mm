@@ -1221,6 +1221,19 @@ static Tensor& tiled_bmm_out_mps_impl(const Tensor& batch1, const Tensor& batch2
   return result;
 }
 
+static MPSGraphTensor* chunked_bmm(MPSGraph* graph, MPSGraphTensor* lhs, MPSGraphTensor* rhs, int64_t k) {
+  constexpr int64_t chunk = 16384;
+  MPSGraphTensor* sum = nil;
+  for (int64_t start = 0; start < k; start += chunk) {
+    const auto length = std::min(chunk, k - start);
+    auto a = [graph sliceTensor:lhs dimension:2 start:start length:length name:nil];
+    auto b = [graph sliceTensor:rhs dimension:1 start:start length:length name:nil];
+    auto product = [graph matrixMultiplicationWithPrimaryTensor:a secondaryTensor:b name:nil];
+    sum = sum ? [graph additionWithPrimaryTensor:sum secondaryTensor:product name:nil] : product;
+  }
+  return sum;
+}
+
 static Tensor& bmm_out_mps_impl(const Tensor& batch1, const Tensor& batch2, Tensor& result) {
   TORCH_CHECK(batch1.scalar_type() == batch2.scalar_type(),
               "Expected arguments of same type but got ",
@@ -1270,9 +1283,24 @@ static Tensor& bmm_out_mps_impl(const Tensor& batch1, const Tensor& batch2, Tens
   };
 
   @autoreleasepool {
-    std::string key = "bmm_out_mps_impl" + getTensorsStringKey({batch1, batch2}, true, /*exclude_shape*/ true);
+    // Apple7/8 can read past K in large float32 batched products (issue #195163).
+    static const bool affected = is_apple_family_or_newer(AppleGPUFamily::APPLE_7_PLUS) &&
+        !is_apple_family_or_newer(AppleGPUFamily::APPLE_9_PLUS);
+    const bool split_k = affected && batch1.scalar_type() == kFloat && batch1.size(1) >= 16 && batch2.size(2) >= 16 &&
+        batch1.size(2) >= 32767;
+
+    // Fixed slice bounds require ranked inputs and a cache entry per pair of shapes.
+    std::string key = split_k ? "bmm_out_mps_impl_chunked" : "bmm_out_mps_impl";
+    key += getTensorsStringKey({batch1, batch2}, true, /*exclude_shape*/ !split_k);
 
     auto cachedGraph = LookUpOrCreateCachedGraph<CachedGraph>(key, [&](auto mpsGraph, auto newCachedGraph) {
+      if (split_k) {
+        newCachedGraph->batch1Tensor_ = mpsGraphRankedPlaceHolder(mpsGraph, batch1);
+        newCachedGraph->batch2Tensor_ = mpsGraphRankedPlaceHolder(mpsGraph, batch2);
+        newCachedGraph->outputTensor_ =
+            chunked_bmm(mpsGraph, newCachedGraph->batch1Tensor_, newCachedGraph->batch2Tensor_, batch1.size(2));
+        return;
+      }
       auto batch1Tensor = mps::mpsGraphUnrankedPlaceHolder(mpsGraph, getMPSDataType(batch1.scalar_type()));
       auto batch2Tensor = mps::mpsGraphUnrankedPlaceHolder(mpsGraph, getMPSDataType(batch2.scalar_type()));
 
