@@ -36,14 +36,12 @@ from torch._decomp.decompositions import (
     hardswish as decomp_hardswish,
     hardswish_backward as decomp_hardswish_backward,
     huber_loss_backward as decomp_huber_loss_backward,
-    logit_backward as decomp_logit_backward,
     mish_backward as decomp_mish_backward,
     mse_loss as decomp_mse_loss,
     mse_loss_backward as decomp_mse_loss_backward,
     mv as decomp_mv,
     pw_cast_for_int_to_real,
     pw_cast_for_opmath,
-    pw_cast_for_opmath_non_tensor_args,
     sigmoid_backward as decomp_sigmoid_backward,
     silu_backward as decomp_silu_backward,
     smooth_l1_loss as decomp_smooth_l1_loss,
@@ -51,6 +49,7 @@ from torch._decomp.decompositions import (
     soft_margin_loss as decomp_soft_margin_loss,
     soft_margin_loss_backward as decomp_soft_margin_loss_backward,
     tanh_backward as decomp_tanh_backward,
+    type_casts,
 )
 from torch._decomp.decompositions_for_rng import extra_random_decomps
 from torch._dynamo.utils import counters
@@ -78,7 +77,6 @@ from torch._refs.nn.functional import (
     gelu as decomp_gelu,
     huber_loss as decomp_huber_loss,
     softplus as decomp_softplus,
-    threshold as decomp_threshold,
 )
 from torch._refs.special import (
     logit as decomp_logit,
@@ -180,7 +178,6 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten.gelu_backward.default,
     aten.glu_backward.default,
     aten.threshold.default,
-    aten.logit_backward.default,
     aten.hardswish_backward.default,
     aten.hardswish.default,
     aten.hardsigmoid.default,
@@ -633,58 +630,6 @@ def sym_constrain_range_for_size(
     return
 
 
-@register_decomposition(aten.threshold.default)
-def threshold(
-    a: torch.Tensor, threshold: torch.types.Number, value: torch.types.Number
-) -> torch.Tensor:
-    if (
-        not is_strict_cuda_triton(a.device)
-        or a.dtype == torch.bool
-        or a.dtype.is_complex
-        or (
-            not a.dtype.is_floating_point
-            and type(threshold) in (int, float)
-            and not torch.iinfo(a.dtype).min <= threshold <= torch.iinfo(a.dtype).max
-        )
-    ):
-        return cast(torch.Tensor, decomp_threshold(a, threshold, value))
-    # Eager compares against the threshold converted to the input dtype.
-    bound = torch.scalar_tensor(threshold, dtype=a.dtype, device=a.device)
-    return torch.where(a <= bound, torch.full_like(a, value), a)
-
-
-def _strict_integral_clamp(
-    x: torch.Tensor, lo: int | torch.SymInt | None, hi: int | torch.SymInt | None
-) -> torch.Tensor | NotImplementedType:
-    """Under strict CUDA numerics, clamp an integral tensor by integer scalars as native
-    kernels do: bounds saturate to the dtype's range. Returns NotImplemented otherwise,
-    including static bounds that leave no representable result (eager raises)."""
-    if not is_strict_cuda_triton(x.device) or not utils.is_integer_dtype(x.dtype):
-        return NotImplemented
-    if not all(v is None or type(v) in (int, torch.SymInt) for v in (lo, hi)):
-        return NotImplemented
-    limits, scalar_limits = torch.iinfo(x.dtype), torch.iinfo(torch.int64)
-    static = [v for v in (lo, hi) if type(v) is int]
-    if any(not scalar_limits.min <= v <= scalar_limits.max for v in static):
-        return NotImplemented
-    if (type(lo) is int and lo > limits.max) or (type(hi) is int and hi < limits.min):
-        return NotImplemented
-    # Bounds are int64 scalars, so int64 and uint64 limits beyond that range never apply.
-    if lo is not None and limits.min > scalar_limits.min:
-        lo = torch.sym_max(lo, limits.min)
-    if hi is not None and limits.max < scalar_limits.max:
-        hi = torch.sym_min(hi, limits.max)
-    return torch.clamp(
-        x,
-        *(
-            None
-            if v is None
-            else torch.scalar_tensor(v, dtype=x.dtype, device=x.device)
-            for v in (lo, hi)
-        ),
-    )
-
-
 def _strict_pw_cast(
     fallback: Callable[..., Any],
     *,
@@ -735,8 +680,15 @@ def _strict_pw_cast(
     return decorator
 
 
-@pw_cast_for_opmath_non_tensor_args
-def _clamp_opmath(
+# TensorIterator converts tensor bounds to the result dtype; the kernel then reads
+# them in opmath.
+@register_decomposition([aten.clamp])
+@functools.partial(
+    type_casts,
+    type_promotion=ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH,
+    include_non_tensor_args=True,
+)
+def clamp(
     x: torch.Tensor,
     min: torch.types.Number | torch.Tensor | None = None,
     max: torch.types.Number | torch.Tensor | None = None,
@@ -746,35 +698,6 @@ def _clamp_opmath(
     if max is not None:
         x = x.clamp_max(max)
     return x
-
-
-def _clamp_fallback(
-    x: torch.Tensor,
-    min: torch.types.Number | torch.Tensor | None = None,
-    max: torch.types.Number | torch.Tensor | None = None,
-) -> torch.Tensor:
-    result = _strict_integral_clamp(x, min, max)  # type: ignore[arg-type]
-    return _clamp_opmath(x, min, max) if result is NotImplemented else result
-
-
-@register_decomposition(aten.clamp_min.default)
-def clamp_min(x: torch.Tensor, min: torch.types.Number) -> torch.Tensor:
-    return _strict_integral_clamp(x, min, None)  # type: ignore[arg-type,return-value]
-
-
-@register_decomposition(aten.clamp_max.default)
-def clamp_max(x: torch.Tensor, max: torch.types.Number) -> torch.Tensor:
-    return _strict_integral_clamp(x, None, max)  # type: ignore[arg-type,return-value]
-
-
-@register_decomposition([aten.clamp])
-@_strict_pw_cast(_clamp_fallback)
-def clamp(
-    x: torch.Tensor,
-    min: torch.types.Number | torch.Tensor | None = None,
-    max: torch.types.Number | torch.Tensor | None = None,
-) -> torch.Tensor:
-    return _clamp_opmath(x, min, max)
 
 
 # Inductor-specific SiLU decomposition for exact eager matching.
@@ -1203,24 +1126,6 @@ def sigmoid_backward(grad_output: torch.Tensor, output: torch.Tensor) -> torch.T
     return grad_output * (1 - output) * output
 
 
-@register_decomposition(aten.logit_backward.default)
-@_strict_pw_cast(decomp_logit_backward)
-def logit_backward(
-    grad_output: torch.Tensor, self: torch.Tensor, eps: float | None = None
-) -> torch.Tensor:
-    # logit_backward_kernel_cuda converts eps (None means -1) to opmath, which is
-    # self's dtype after _strict_pw_cast (float32 for fp16/bf16 too). eps < 0 gives
-    # NaN outside [0, 1]; otherwise x < eps or x > 1 - eps gives 0 (the comparison
-    # rounds 1 - eps to opmath like the kernel's subtraction).
-    gradient = grad_output / (self * (1.0 - self))
-    if eps is not None and self.dtype == torch.float32:
-        eps = struct.unpack("f", struct.pack("f", eps))[0]
-    if eps is None or eps < 0:
-        nan = self.new_full((), float("nan"))
-        return torch.where((self >= 0.0) & (self <= 1.0), gradient, nan)
-    return torch.where((self < eps) | (self > 1.0 - eps), 0.0, gradient)
-
-
 @register_decomposition([aten.full])
 def full(
     size: list[int | torch.SymInt],
@@ -1382,7 +1287,8 @@ def hardsigmoid_backward(grad_output: torch.Tensor, self: torch.Tensor) -> torch
 
 @register_decomposition([aten.round.decimals])
 def round_dec(x: torch.Tensor, decimals: int = 0) -> torch.Tensor:
-    if is_strict_cuda_triton(x.device):
+    # The round.decimals lowering follows the CPU and CUDA kernels.
+    if x.device.type in ("cpu", "cuda"):
         return NotImplemented
     ten_pow_decimals = 10.0**decimals
     return aten.round(x * ten_pow_decimals) * (1.0 / ten_pow_decimals)
