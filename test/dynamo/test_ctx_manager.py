@@ -2,6 +2,7 @@
 import contextlib
 import inspect
 import operator
+import re
 import sys
 import unittest
 from collections import defaultdict
@@ -4880,7 +4881,12 @@ class GraphModule(torch.nn.Module):
         y = ctx.__enter__()
         self.assertEqual(y, x.cos() + 1)
 
-        with self.assertRaisesRegex(AttributeError, "args"):
+        # CPython gh-163064 changed the error for re-entering from AttributeError
+        # to RuntimeError, so take the expected error from eager.
+        with self.assertRaises((AttributeError, RuntimeError)) as eager:
+            fn(x, ctx)
+        err = eager.exception
+        with self.assertRaisesRegex(type(err), re.escape(str(err))):
             torch.compile(backend="eager", fullgraph=False)(fn)(x, ctx)
 
     def test_disable_ctx_manager(self):
