@@ -1,4 +1,4 @@
-# Owner(s): ["oncall: fx"]
+# Owner(s): ["module: fx"]
 
 import torch
 from torch.fx.experimental._dynamism import track_dynamism_across_examples
