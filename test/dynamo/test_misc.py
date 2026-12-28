@@ -16768,7 +16768,7 @@ def ___make_guard_fn():
         def fn(x):
             return itertools.islice(x, 2, 5, 2)
 
-        x = torch.randn([0, 1, 2, 3, 4, 5])
+        x = torch.arange(6.0)
         eager = fn(x)
 
         compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
@@ -16783,7 +16783,7 @@ def ___make_guard_fn():
         def fn(x):
             return itertools.islice(x, 2, 5)
 
-        x = torch.randn([0, 1, 2, 3, 4, 5])
+        x = torch.arange(6.0)
         eager = fn(x)
 
         compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
@@ -16798,7 +16798,7 @@ def ___make_guard_fn():
         def fn(x):
             return itertools.islice(x, 2)
 
-        x = torch.randn([0, 1, 2, 3, 4, 5])
+        x = torch.arange(6.0)
         eager = fn(x)
 
         compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
@@ -20382,7 +20382,7 @@ A.last
             return x + 2, foo0
 
         res, foo = run(torch.zeros(1), Foo(0))
-        self.assertTrue(res, torch.ones(1))
+        self.assertEqual(res, torch.ones(1))
         self.assertEqual(foo.x, 1)
 
     def test_dataclass_replace_sourceless_instance(self):
