@@ -3346,6 +3346,59 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
     @inductor_config.patch({"freezing": True})
     @patches
     @torch.no_grad
+    def test_qlinear_sum_with_computed_transposed_accum(self):
+        # y.t() * 2 starts out row-major but its fill order is column-major. The
+        # GEMM template's result is a view of this operand, so the operand must be
+        # frozen before the view captures its strides.
+        class QLinearSumModule(torch.nn.Module):
+            def __init__(self, N, K):
+                super().__init__()
+                # small enough to not overflow without VNNI support
+                self.qw = torch.randint(-64, 63, (N, K), dtype=torch.int8)
+                self.qw_packed = torch.ops.onednn.qlinear_prepack(self.qw, None)
+                self.w_scales = torch.full((N,), 0.05)
+                self.w_zps = torch.zeros(N, dtype=torch.int32)
+
+            def forward(self, qx, y):
+                return torch.ops.onednn.qlinear_pointwise.binary(
+                    qx,
+                    0.02,  # x_scale
+                    3,  # x_zp
+                    self.qw_packed,
+                    self.w_scales,
+                    self.w_zps,
+                    y.t() * 2,
+                    None,  # bias
+                    1.0,  # output_scale
+                    0,  # output_zp
+                    torch.float32,  # output_dtype
+                    1.0,  # other_scale
+                    0,  # other_zp
+                    "sum",  # binary_post_op
+                    1.0,  # binary_alpha
+                    "none",  # unary_post_op
+                    [],  # unary_post_op_args
+                    "",  # unary_post_op_algo
+                )
+
+        batch_size, in_features, out_features = 40, 128, 48
+        qx = torch.randint(0, 127, (batch_size, in_features), dtype=torch.uint8)
+        y = torch.randn(out_features, batch_size)
+        mod = QLinearSumModule(out_features, in_features).eval()
+        # eager does not support a non-contiguous accum here, so compute it directly
+        expected = (qx.float() - 3) * 0.02 @ (mod.qw.float() * 0.05).t() + y.t() * 2
+        counters.clear()
+        with verify(torch.float32) as (atol, rtol):
+            self.assertEqual(torch.compile(mod)(qx, y), expected, atol=atol, rtol=rtol)
+        self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
+
+    @skipIfNoONEDNN
+    @unittest.skipIf(not TEST_MKL, "Test requires MKL")
+    @unittest.skipIf(not torch._C._has_mkldnn, "MKLDNN is not enabled")
+    @unittest.skipIf(IS_WINDOWS, "Not supported on Windows")
+    @inductor_config.patch({"freezing": True})
+    @patches
+    @torch.no_grad
     def test_qlinear_binary_with_computed_buffer_x_zp(self):
         """
         Test that qlinear_pointwise.binary lowering correctly handles x_zp and

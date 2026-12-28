@@ -1180,6 +1180,16 @@ def register_onednn_fusion_ops():
                 *_, layout, x, packed_weight, x2 = mm_args(
                     x, packed_weight, x2, layout=layout, out_dtype=output_dtype
                 )
+                if binary_attr == "sum":
+                    # The chosen kernel updates x2 in place and result may be
+                    # re-labeled as a view of x2 below, so x2's layout must not
+                    # change after this point. A flexible x2 is frozen contiguous,
+                    # the order the ATen choice requires, so it needs no copy.
+                    if isinstance(x2.maybe_get_layout(), ir.FlexibleLayout):
+                        order = list(reversed(range(len(x2.get_size()))))
+                        ir.as_storage_and_layout(x2, stride_order=order)
+                    else:
+                        ir.as_storage_and_layout(x2)
                 if (
                     isinstance(
                         ir.InputsKernel.unwrap_storage_for_input(x_zp),
