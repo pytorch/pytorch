@@ -70,6 +70,23 @@ class DirectoryReaderTest(PackageTestCase):
             input = torch.rand(1, 3, 224, 224)
             self.assertEqual(dir_mod(input), resnet(input))
 
+    def test_loading_pickle_with_tensor(self):
+        """Loading a pickle containing tensors from a directory."""
+        obj = {"weight": torch.randn(3, 4), "bias": torch.zeros(2)}
+        filename = self.temp()
+        with PackageExporter(filename) as e:
+            e.save_pickle("model", "model.pkl", obj)
+
+        zip_file = zipfile.ZipFile(filename, "r")
+
+        with TemporaryDirectory() as temp_dir:
+            zip_file.extractall(path=temp_dir)
+            importer = PackageImporter(Path(temp_dir) / Path(filename).name)
+            loaded = importer.load_pickle("model", "model.pkl")
+
+        self.assertEqual(loaded["weight"], obj["weight"])
+        self.assertEqual(loaded["bias"], obj["bias"])
+
     def test_loading_module(self):
         """
         Test basic saving and loading of a packages from a DirectoryReader.
