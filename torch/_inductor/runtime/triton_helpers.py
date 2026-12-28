@@ -846,6 +846,7 @@ def exclusive_scan_decoupled_lookback(
     combine_fn,
     DTYPE_VALUE_AS_UINT: tl.constexpr,
     DTYPE_PACK: tl.constexpr,
+    USE_ATOMIC_LOAD: tl.constexpr = False,
 ):
     """Compute exclusive scan of a scalar value between blocks
 
@@ -877,10 +878,12 @@ def exclusive_scan_decoupled_lookback(
     prefix_valid = False
     test_target = index - 1
     while test_target >= 0:
-        # tl.atomic_load
         flag = tl.full([], 0, DTYPE_VALUE_AS_UINT)
         while flag == 0:
-            pack = tl.atomic_add(scratch_base + test_target, 0, sem="relaxed")
+            if USE_ATOMIC_LOAD:
+                pack = tl.atomic_load(scratch_base + test_target, sem="relaxed")
+            else:
+                pack = tl.atomic_add(scratch_base + test_target, 0, sem="relaxed")
             flag = unpack_flag(pack, DTYPE_VALUE_AS_UINT)
 
         value = unpack_value(pack, DTYPE_VALUE, DTYPE_VALUE_AS_UINT)

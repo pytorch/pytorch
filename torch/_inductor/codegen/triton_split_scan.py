@@ -11,6 +11,7 @@ from torch._inductor.codegen.triton import (
     TritonKernel,
 )
 from torch._inductor.runtime.triton_heuristics import SplitScanGrid
+from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import CeilDiv
 
@@ -189,6 +190,10 @@ class TritonSplitScanKernel(TritonKernel):
                     f"expected element_nbits <= 32, got {element_nbits}"
                 )
             value_as_uint_dtype = f"tl.uint{element_nbits}"
+            use_atomic_load = (
+                V.graph.get_current_device_or_throw().type == "xpu"
+                and hasattr(tl, "atomic_load")
+            )
 
             self.compute.splice(
                 f"""
@@ -199,6 +204,7 @@ class TritonSplitScanKernel(TritonKernel):
                     {combine_helper_fn},
                     DTYPE_VALUE_AS_UINT={value_as_uint_dtype},
                     DTYPE_PACK={scratch_type},
+                    USE_ATOMIC_LOAD={use_atomic_load},
                 )
                 """,
                 strip=True,

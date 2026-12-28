@@ -2885,6 +2885,23 @@ class CommonTemplate:
             self.common(fn, (inp.view(-1),), rtol=1e-4, atol=1e-5, check_lowp=False)
             self.common(fn, (inp.view(10, -1),), rtol=1e-4, atol=1e-5, check_lowp=False)
 
+    def test_split_cumsum_xpu_polling(self):
+        if torch.device(self.device).type != "xpu":
+            self.skipTest("XPU split scan polling")
+
+        import triton.language as tl
+
+        from torch._inductor.utils import run_and_get_code
+
+        values = torch.ones(4_000_003, device=self.device)
+        result, sources = run_and_get_code(
+            torch.compile(lambda inputs: inputs.cumsum(-1), fullgraph=True), values
+        )
+        self.assertEqual(result, values.cumsum(-1), atol=0, rtol=0)
+        code = "\n".join(sources)
+        self.assertIn("exclusive_scan_decoupled_lookback(", code)
+        self.assertIn(f"USE_ATOMIC_LOAD={hasattr(tl, 'atomic_load')}", code)
+
     def test_split_cumsum_broadcast(self):
         # https://github.com/pytorch/pytorch/issues/180221
         def fn(x, b):
