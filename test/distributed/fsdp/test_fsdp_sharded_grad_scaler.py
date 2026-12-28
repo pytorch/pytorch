@@ -4,7 +4,6 @@ import copy
 import functools
 import itertools
 import sys
-import unittest
 from types import SimpleNamespace
 from unittest import mock
 
@@ -38,10 +37,10 @@ from torch.testing._internal.common_fsdp import (
     TransformerWithSharedParams,
 )
 from torch.testing._internal.common_utils import (
+    device_sleep,
     HardwareClassification,
     parametrize,
     run_tests,
-    TEST_CUDA,
     TEST_WITH_DEV_DBG_ASAN,
     TestCase,
 )
@@ -242,29 +241,30 @@ class TestShardGradScaler(TestCase):
             scaler.update(new_scale=mismatched)
 
 
-class TestShardGradScalerCUDA(TestCase):
-    hw_classification = HardwareClassification.CUDA
+class TestShardGradScalerDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
-    @unittest.skipIf(not TEST_CUDA, "requires CUDA")
-    def test_unscale_cpu_grads_while_device_busy(self):
+    @onlyAccelerator
+    def test_unscale_cpu_grads_while_device_busy(self, device):
+        device = torch.device(device)
+        if not hasattr(torch.get_device_module(device), "_sleep"):
+            self.skipTest(f"{device.type} does not support device_sleep")
+
         pg = DummyProcessGroup(0, 1)
-        scaler = ShardedGradScaler(device="cuda", init_scale=2.0, process_group=pg)
-        inv_scale = torch.full((1,), 0.5, device="cuda")
-        found_inf = torch.zeros(1, device="cuda")
-        param = torch.zeros(4)
-        param.grad = torch.tensor([2.0, 4.0, 8.0, float("inf")])
+        scaler = ShardedGradScaler(device=device.type, init_scale=2.0, process_group=pg)
+        inv_scale = torch.full((1,), 0.5, device=device)
+        found_inf = torch.zeros(1, device=device)
+        param = torch.zeros(4, device="cpu")
+        param.grad = param.new_tensor([2.0, 4.0, 8.0, float("inf")])
         opt = torch.optim.SGD([param], lr=1.0)
         # Keep the stream busy so that a non-blocking copy of inv_scale and
         # found_inf to the CPU would land after the CPU unscale kernel.
-        torch.cuda._sleep(1 << 24)
-        found_inf_per_device = scaler._unscale_grads_(opt, inv_scale, found_inf)
-        torch.cuda.synchronize()
+        with torch.accelerator.device_index(device.index):
+            device_sleep(device.type, 1 << 24)
+            found_inf_per_device = scaler._unscale_grads_(opt, inv_scale, found_inf)
+            torch.accelerator.synchronize()
         self.assertEqual(found_inf_per_device[torch.device("cpu")], 1.0)
         self.assertEqual(param.grad[:3], torch.tensor([1.0, 2.0, 4.0]))
-
-
-class TestShardGradScalerDevice(TestCase):
-    hw_classification = HardwareClassification.ACCELERATOR
 
     def test_inf_gradients_skip_optim_step(self, device):
         pg = DummyProcessGroup(0, 1)
@@ -282,11 +282,10 @@ class TestShardGradScalerDevice(TestCase):
         ret_val = scaler.step(opt)
         self.assertTrue(ret_val is None)
 
-    @onlyAccelerator
     def test_update_growth_and_backoff(self, device):
         pg = DummyProcessGroup(0, 1)
-        # Omit device to exercise the fused update on the inferred accelerator.
         scaler = ShardedGradScaler(
+            device=torch.device(device).type,
             init_scale=2.0,
             growth_factor=2.0,
             backoff_factor=0.5,
@@ -346,7 +345,6 @@ class TestShardedGradScalerParityWithDDP(FSDPTestContinuous):
 
         return modes
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @parametrize(params, configs, subtest_name)
     def test_fsdp_ddp_parity_with_grad_scaler(
@@ -419,7 +417,6 @@ class TestShardedGradScalerParityWithDDP(FSDPTestContinuous):
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
         return model, optim, ref_model, ref_optim
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     def test_sharded_grad_scaler_found_inf(self, device):
         self.run_subtests(
