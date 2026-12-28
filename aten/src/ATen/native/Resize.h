@@ -1,6 +1,8 @@
 #pragma once
 
 #include <ATen/core/Tensor.h>
+// torch-xpu-ops relies on the headers this includes, e.g. ops/scalar_tensor.h
+#include <ATen/native/ResizeCommon.h>
 #include <ATen/EmptyTensor.h>
 #include <ATen/TensorUtils.h>
 
