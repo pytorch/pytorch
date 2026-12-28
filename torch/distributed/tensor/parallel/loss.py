@@ -461,7 +461,6 @@ def _nll_loss_and_log_softmax_backward(
     mesh: DeviceMesh,
     mesh_dim: int,
 ) -> Tensor:
-    channel_dim = 0 if x.dim() < 2 else 1
     if reduction == Reduction.MEAN.value:
         grad_output = grad_output / total_weight
 

@@ -869,6 +869,47 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
             with self.assertRaisesRegex(ValueError, "requires a DTensor"):
                 F.cross_entropy(dist_x, target, reduction="sum")
 
+    @with_comms
+    def test_nll_loss_and_log_softmax_backward_respects_channel_dim(self):
+        from torch.distributed.tensor.parallel.loss import (
+            _nll_loss_and_log_softmax_backward,
+            Reduction,
+        )
+
+        device_mesh = self.build_device_mesh()
+        torch.manual_seed(0)
+        channel_dim = 2
+        channel_size = self.world_size * 2
+        x = torch.randn(2, 3, channel_size, device=self.device_type)
+        log_probs = F.log_softmax(x, dim=channel_dim)
+        target = torch.randint(0, channel_size, (2, 3), device=self.device_type)
+        grad_output = torch.rand(2, 3, device=self.device_type)
+
+        ref_nll = torch.zeros_like(log_probs)
+        ref_nll.scatter_(channel_dim, target.unsqueeze(channel_dim), -1.0)
+        expected_full = (ref_nll + torch.exp(log_probs)) * grad_output.unsqueeze(
+            channel_dim
+        )
+
+        local_log_probs = log_probs.chunk(self.world_size, dim=channel_dim)[self.rank]
+        expected_local = expected_full.chunk(self.world_size, dim=channel_dim)[
+            self.rank
+        ]
+        actual = _nll_loss_and_log_softmax_backward(
+            grad_output,
+            local_log_probs,
+            target,
+            None,
+            Reduction.NONE.value,
+            -100,
+            torch.tensor(1.0, device=self.device_type),
+            log_probs.shape,
+            channel_dim,
+            device_mesh,
+            0,
+        )
+        self.assertEqual(actual, expected_local)
+
 
 instantiate_parametrized_tests(DistTensorParallelExampleTest)
 
