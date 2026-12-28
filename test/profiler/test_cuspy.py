@@ -3738,6 +3738,8 @@ class TestWindowFinalizer(TestCase):
 
 
 class TestCuspyTraceExport(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_cuspy_zstd_perfetto_rejected(self):
         prof = profile(activities=[ProfilerActivity.CPU])
         prof.profiler = MagicMock()
