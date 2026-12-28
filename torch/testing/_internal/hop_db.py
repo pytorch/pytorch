@@ -75,12 +75,8 @@ def cuda_only_dtypes(*dtypes):
 
 
 def cuda_xpu_dtypes(*dtypes):
-    # Same as cuda_only_dtypes but also enabled on XPU (the HOP runs on XPU).
-    return {
-        "dtypes": empty_types(),
-        "dtypesIfCUDA": custom_types(*dtypes),
-        "dtypesIfXPU": custom_types(*dtypes),
-    }
+    # XPU inherits dtypesIfCUDA when dtypesIfXPU is None
+    return {**cuda_only_dtypes(*dtypes), "dtypesIfXPU": None}
 
 
 # PLEASE DON'T ADD ANYTHING NEW TO THIS LIST,
