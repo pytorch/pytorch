@@ -32,20 +32,10 @@ class Stream(torch._C._MPSStreamBase):
         if not torch.backends.mps.is_built():
             raise RuntimeError("torch.mps.Stream requires MPS support")
 
-        # Currently all Apple M-series machines have only one GPU. So if
-        # `device` is given, just check it for errors but don't actually use it.
-        if device is not None:
-            if isinstance(device, int):
-                if device > 0:
-                    raise ValueError(f"mps device index is invalid: {device}")
-            else:
-                device = torch.device(device)
-                if device.type != "mps":
-                    raise ValueError(f"Expected an mps device, but got: {device.type}")
-                if device.index is not None and device.index != 0:
-                    raise ValueError(f"mps device index is invalid: {device.index}")
-
-        return super().__new__(cls, **kwargs)
+        if device is None:
+            return super().__new__(cls, **kwargs)
+        with torch.mps.device(device):
+            return super().__new__(cls, **kwargs)
 
     def wait_event(self, event: Event | torch.Event) -> None:
         r"""Make all future work submitted to the stream wait for an event.
