@@ -3,6 +3,7 @@
 import contextlib
 import functools
 import unittest
+import unittest.mock
 
 import torch
 import torch._dynamo
@@ -1222,6 +1223,60 @@ def forward(self, L_x_ : torch.Tensor):
             self.assertEqual(ref, res)
         finally:
             hook_handle.remove()
+
+    def test_forward_pre_hook_does_not_realize_unused_dict_entry(self):
+        # A forward pre-hook makes Dynamo trace Module._call_impl's nested
+        # inner() function. Closure conversion must not realize an unused
+        # tensor captured by the hook's inputs: doing so takes symbolic size
+        # slots for that tensor and shifts the symbolic IDs of the used input,
+        # causing FX graph cache misses when the dict entries are reordered.
+        layer = torch.nn.Sigmoid()
+
+        def pick_input(module, args):
+            return (args[0]["input"],)
+
+        layer.register_forward_pre_hook(pick_input)
+
+        def model(model_inputs):
+            return layer(model_inputs)
+
+        x = torch.randn(4, 5, requires_grad=True)
+        expected = torch.sigmoid(x)
+        unused_cases = (
+            torch.ones(2, 3),
+            torch.ones(4, dtype=torch.float64),
+            torch.ones(2, 3, 4, dtype=torch.int64),
+        )
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        compiled_model = torch.compile(model, backend=cnt, fullgraph=True, dynamic=True)
+        for unused in unused_cases:
+            actual = compiled_model({"input": x, "unused": unused})
+            self.assertEqual(actual, expected)
+
+        self.assertEqual(cnt.frame_count, 1)
+
+        # The unused entry must not take a symbolic size slot: otherwise its
+        # insertion order changes the symbol ID of the used input and misses
+        # the FX graph cache even though the compiled graph is identical.
+        def graph_input_shapes(model_inputs):
+            torch._dynamo.reset()
+            backend = torch._dynamo.testing.EagerAndRecordGraphs()
+            torch.compile(model, backend=backend, fullgraph=True, dynamic=True)(
+                model_inputs
+            )
+            return [
+                str(node.meta["example_value"].shape)
+                for node in backend.graphs[0].graph.nodes
+                if node.op == "placeholder"
+                and isinstance(node.meta.get("example_value"), torch.Tensor)
+            ]
+
+        unused = unused_cases[0]
+        self.assertEqual(
+            graph_input_shapes({"unused": unused, "input": x}),
+            graph_input_shapes({"input": x, "unused": unused}),
+        )
 
     def test_register_hook_on_intermediate_stride_dependent(self):
         def hook(grad):
