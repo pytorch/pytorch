@@ -1817,6 +1817,30 @@ class DecompOneOffTests(TestCase):
 
     @onlyNativeDeviceTypes
     @skipIfCrossRef
+    def test_logit_backward_eps_and_nan(self, device):
+        # Bitwise against the kernel: eps and 1 - eps rounded to the kernel's dtype,
+        # no clamping for a negative eps, and NaN inputs. The CPU kernel's scalar tail
+        # gives NaN for a NaN input where its vectorized body gives 0, so the size is
+        # a multiple of the vector width and every element takes the vectorized body.
+        from torch._decomp.decompositions import logit_backward
+
+        values = [-1.0, 0.0, 0.1, 0.2, 0.25, 0.5, 2 / 3, 0.75, 0.8, 1.0, 1.5]
+        # -2**-150 rounds to -0 in float32 and narrower, which means eps = 0, and
+        # 1 - eps for eps = 1/3 rounds differently in float32 than in double.
+        epsilons = [None, -1.0, -1e-8, -(2.0**-150), 0.0, 1e-6, 0.1, 0.2, 1 / 3]
+        for dtype, eps in itertools.product(
+            (torch.float16, torch.bfloat16, torch.float32, torch.float64), epsilons
+        ):
+            x = torch.tensor([*values, float("nan")], device=device, dtype=dtype)
+            x = x.repeat(64)
+            grad = torch.linspace(-2, 2, x.numel(), device=device, dtype=dtype)
+            # Also 0-d inputs, whose result dtype must stay the input dtype.
+            for g, t in ((grad, x), (grad[0], x[3])):
+                expected = torch.ops.aten.logit_backward(g, t, eps)
+                self.assertEqual(logit_backward(g, t, eps), expected, atol=0, rtol=0)
+
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
     def test_elu_backward(self, device):
         size = (2, 4, 3, 3)
         dtype = torch.float32
