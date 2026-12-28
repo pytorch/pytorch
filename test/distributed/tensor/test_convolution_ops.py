@@ -3,6 +3,7 @@
 
 import copy
 import itertools
+import unittest
 
 import torch
 import torch.nn as nn
@@ -187,6 +188,12 @@ class DistConvolutionOpsTest(_ConvolutionRedistributeMixin, DTensorContinuousTes
     hw_classification = HardwareClassification.ACCELERATOR
 
     world_size = 2
+
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type != "cpu" and torch.accelerator.device_count() < cls.world_size:
+            raise unittest.SkipTest(f"Requires {cls.world_size} accelerators")
+        return cls.world_size
 
     @with_comms
     def test_downsampling_convolution(self, device):
