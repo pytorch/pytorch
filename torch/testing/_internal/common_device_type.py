@@ -1415,6 +1415,7 @@ def instantiate_device_type_tests(
             and getattr(setup, "_preserves_device_selection", None) is setup
         )
     default_setup_classes = []
+    generated_class_names = []
 
     # Creates device-specific test cases
     for base in get_desired_device_type_test_bases(
@@ -1488,6 +1489,7 @@ def instantiate_device_type_tests(
         # This lets the instantiated class be discovered by unittest.
         device_type_test_class.__module__ = generic_test_class.__module__
         scope[class_name] = device_type_test_class
+        generated_class_names.append(class_name)
 
     # The existing setup closures share the loop's final base binding.
     if (
@@ -1509,6 +1511,12 @@ def instantiate_device_type_tests(
     # have already been created and the generic forms are no longer needed.
     for name in generic_tests:
         delattr(generic_test_class, name)
+
+    # Register even empty selections for import_device_type_tests. Scratch scopes
+    # without a module name must contain only the generated classes.
+    if "__name__" in scope:
+        registry = scope.setdefault("_device_test_registry", {})
+        registry[generic_test_class.__name__] = generated_class_names
 
 
 # Category of dtypes to run an OpInfo-based test for
