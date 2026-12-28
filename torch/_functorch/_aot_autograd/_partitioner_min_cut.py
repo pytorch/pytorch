@@ -1,4 +1,4 @@
-"""The min-cut problem that decides which values the forward saves and which the backward recomputes."""
+"""The op lists, data classes and helpers of the min-cut partitioner, and the report for a graph without a valid cut."""
 
 from __future__ import annotations
 
