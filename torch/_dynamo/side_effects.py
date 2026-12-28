@@ -1611,6 +1611,14 @@ class SideEffects:
             or self.tensor_hooks
         )
 
+    def has_externally_visible_mutations(self) -> bool:
+        """Like not is_empty(), but ignores objects created during tracing."""
+        new_types = (AttributeMutationNew, ValueMutationNew)
+        return bool(self.tensor_hooks) or any(
+            self.is_modified(var) and not isinstance(var.mutation_type, new_types)
+            for var in self.id_to_variable.values()
+        )
+
     def clear(self) -> None:
         self.keepalive.clear()
         self.id_to_variable.clear()

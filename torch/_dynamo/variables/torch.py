@@ -52,6 +52,7 @@ from torch._subclasses.fake_tensor import is_fake_tensor, maybe_get_item_memo
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass_type
 
 from .. import config, graph_break_hints, polyfills, variables
+from ..bytecode_transformation import is_generator
 from ..codegen import PyCodegen
 from ..create_parameter_op import (
     can_convert_to_tracable_parameter,
@@ -3349,15 +3350,21 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             has_handler = False
             frame_tx: InstructionTranslatorBase | None = tx
             while frame_tx is not None:
-                if frame_tx.current_instruction.exn_tab_entry is not None:
+                # A generator's parent is its creator, not its consumer.
+                if (
+                    frame_tx.current_instruction.exn_tab_entry is not None
+                    or is_generator(frame_tx.f_code)
+                ):
                     has_handler = True
                     break
                 frame_tx = frame_tx.parent
 
             # _assert_async only raises RuntimeError. It replaces an empty message
             # with its own text, and generated C++ truncates messages at a NUL.
+            # Mutations are replayed after the graph, so a failure would lose them.
             if (
                 not has_handler
+                and not tx.output.side_effects.has_externally_visible_mutations()
                 and not tx.one_graph
                 and not config.capture_scalar_outputs
                 and error_type is RuntimeError

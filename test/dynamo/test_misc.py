@@ -3029,7 +3029,8 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             f(x)
         with self.assertRaises(RuntimeError) as compiled_cm:
             torch.compile(f, backend=backend)(x)
-        self.assertEqual(str(compiled_cm.exception), str(eager_cm.exception))
+        actual = str(compiled_cm.exception).partition("\n")[0]
+        self.assertEqual(actual, str(eager_cm.exception))
 
     @torch._dynamo.config.patch(capture_scalar_outputs=False)
     @parametrize("inlined", [False, True])
@@ -3051,9 +3052,59 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         compiled = torch.compile(f, backend=cnt)
         for x in (torch.tensor([1.0, 2.0]), torch.tensor([1.0, -2.0])):
             self.assertEqual(compiled(x), f(x))
-        if not inlined:
-            targets = [node.target for gm in cnt.graphs for node in gm.graph.nodes]
-            self.assertNotIn(torch._assert_async, targets)
+        self.assertEqual(cnt.frame_count, int(inlined))
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=False)
+    def test_check_tensor_all_in_generator_consumed_in_try_block(self):
+        def gen(x):
+            torch._check_tensor_all(x > 0, "all must be positive")
+            yield x + 1
+
+        def consume(g, x):
+            try:
+                return next(g)
+            except RuntimeError:
+                return x - 1
+
+        def f(x):
+            g = gen(x)
+            return consume(g, x)
+
+        compiled = torch.compile(f, backend="eager")
+        for x in (torch.tensor([1.0, 2.0]), torch.tensor([1.0, -2.0])):
+            self.assertEqual(compiled(x), f(x))
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=False)
+    def test_check_tensor_all_preserves_side_effects(self):
+        def f(x, calls, obj):
+            calls.append(1)
+            obj.count = 1
+            torch._check_tensor_all(x > 0, "all must be positive")
+            return x + 1
+
+        calls, obj = [], types.SimpleNamespace(count=0)
+        with self.assertRaisesRegex(RuntimeError, "all must be positive"):
+            torch.compile(f, backend="eager")(torch.tensor([1.0, -2.0]), calls, obj)
+        self.assertEqual(calls, [1])
+        self.assertEqual(obj.count, 1)
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=False)
+    def test_check_tensor_all_local_mutation_no_graph_break(self):
+        def check(x):
+            torch._check_tensor_all(x > 0, "all must be positive")
+
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnt)
+        def f(x):
+            outputs = []
+            outputs.append(x * 2)
+            check(x)
+            return outputs[0] + 1
+
+        x = torch.tensor([1.0, 2.0])
+        self.assertEqual(f(x), x * 2 + 1)
+        self.assertEqual(cnt.frame_count, 1)
 
     @torch._dynamo.config.patch(capture_scalar_outputs=False)
     @parametrize("inlined", [False, True])
@@ -3070,12 +3121,14 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             torch._check_tensor_all(x > 0, "all must be positive")
 
         def f(x):
+            passed = False
             with contextlib.suppress(RuntimeError) if use_suppress else swallow():
                 if inlined:
                     check(x)
                 else:
                     torch._check_tensor_all(x > 0, "all must be positive")
-            return x + 1
+                passed = True
+            return x + 1 if passed else x - 1
 
         compiled = torch.compile(f, backend="eager")
         for x in (torch.tensor([1.0, 2.0]), torch.tensor([1.0, -2.0])):
