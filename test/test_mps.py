@@ -9416,6 +9416,56 @@ for dtype, tol in {tols}.items():
         x = net1(x)
         torch.mps.profiler.stop()
 
+    @unittest.skipUnless(torch.profiler.kineto_available(), "Kineto is required")
+    def test_mps_kineto_kernels(self):
+        from torch.profiler import DeviceType, profile, ProfilerActivity
+
+        # A long row uses separate partial and finalize kernels.
+        x = torch.randn(8, 8192, device="mps")
+        with profile() as default:
+            torch.softmax(x, -1)
+        self.assertFalse(any(e.device_type == DeviceType.MPS for e in default.events()))
+
+        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.MPS]) as prof:
+            torch.softmax(x, -1)
+        op = next(e for e in prof.events() if e.name == "aten::_softmax")
+        kernels = [e for e in prof.events() if e.device_type == DeviceType.MPS]
+        self.assertEqual(len(kernels), 2)
+        self.assertCountEqual([k.name for k in op.kernels], [e.name for e in kernels])
+        for event in kernels:
+            self.assertEqual(event.activity_type, "kernel")
+            self.assertEqual(event.linked_correlation_id, op.id)
+            self.assertGreater(event.device_time_total, 0)
+        avg = next(e for e in prof.key_averages() if e.key == op.name)
+        self.assertEqual(avg.device_time_total, sum(e.device_time_total for e in kernels))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "trace.json")
+            prof.export_chrome_trace(path)
+            with open(path) as f:
+                events = json.load(f)["traceEvents"]
+        traced = [e for e in events if e.get("cat") == "kernel"]
+        self.assertCountEqual([e["name"] for e in traced], [e.name for e in kernels])
+        self.assertEqual({e["args"]["External id"] for e in traced}, {op.id})
+
+        with profile(activities=[ProfilerActivity.CPU]) as cpu:
+            torch.softmax(x, -1)
+        self.assertFalse(any(e.kernels or e.device_type == DeviceType.MPS for e in cpu.events()))
+
+    @unittest.skipUnless(torch.profiler.kineto_available(), "Kineto is required")
+    def test_mps_kineto_device_only(self):
+        from torch.profiler import DeviceType, profile, ProfilerActivity
+
+        x = torch.randn(8, 256, device="mps")
+        activities = [ProfilerActivity.MPS]
+        with profile(activities=activities) as prof:
+            torch.softmax(x, -1)
+            prof.toggle_collection_dynamic(False, activities)
+            torch.softmax(x, -1)
+            prof.toggle_collection_dynamic(True, activities)
+            torch.softmax(x, -1)
+        self.assertEqual([e.device_type for e in prof.events()], [DeviceType.MPS] * 2)
+
     def test_mps_event_module(self):
         startEvent = torch.mps.Event(enable_timing=True)
         startEvent.record()
@@ -11702,6 +11752,8 @@ class TestLinalgMPS(TestCaseMPS):
         (3, 1024, 8, 128, 4),
     ])
     def test_gemv_t2d_rows(self, device, dtype, m, cols_per_core, nsimd, tile_cols, kernel_rows):
+        from torch.profiler import profile, ProfilerActivity, supported_activities
+
         # Exercise all three tile widths with a partial final tile and a 16-byte aligned row stride.
         cores = torch.backends.mps.get_core_count() or 10  # kGemvDefaultCores
         vec = 16 // dtype.itemsize
@@ -11709,7 +11761,8 @@ class TestLinalgMPS(TestCaseMPS):
         bias_shape = (n,) if m == 2 else (m, n)
         a, b, bias = (torch.randint(-2, 3, size, dtype=dtype) for size in ((m, k), (k, n), bias_shape))
         x, y, bias_mps = a.to(device), b.to(device), bias.to(device)
-        with torch.profiler.profile() as prof:
+        activities = {ProfilerActivity.CPU, ProfilerActivity.MPS} & supported_activities()
+        with profile(activities=activities) as prof:
             mm = torch.mm(x, y)
             addmm = torch.addmm(bias_mps, x, y, alpha=0.75, beta=0.5)
         self.assertEqual(mm.cpu(), a @ b)
@@ -11717,9 +11770,10 @@ class TestLinalgMPS(TestCaseMPS):
         metal_type = {torch.float32: "float", torch.float16: "half", torch.bfloat16: "bfloat"}[dtype]
         kq = 32 * vec // tile_cols
         kernel = f"gemv_t2d_{metal_type}_{nsimd}_{kq}"
-        names = {event.name for event in prof.events()}
-        self.assertIn(f"{kernel}_none_r{kernel_rows}", names)
-        self.assertIn(f"{kernel}_ab_r{kernel_rows}", names)
+        if ProfilerActivity.MPS in activities:
+            kernels = {e.name: [k.name for k in e.kernels] for e in prof.events() if e.kernels}
+            self.assertIn(f"{kernel}_none_r{kernel_rows}", kernels["aten::mm"])
+            self.assertIn(f"{kernel}_ab_r{kernel_rows}", kernels["aten::addmm"])
 
     def test__int_mm(self):
         torch.manual_seed(0)
