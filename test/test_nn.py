@@ -7557,8 +7557,10 @@ class TestNNDeviceType(NNTestCase):
             self.assertEqual(Y_cpu, Y, rtol=0, atol=1e-5)
 
     @skipMPS
+    @skipXPU  # https://github.com/intel/torch-xpu-ops/issues/6738
     @onlyAccelerator
     @dtypes(torch.float32, torch.bfloat16, torch.float16)
+    @parametrize_test("width", [11, 12, 16, 24, 244, 384, 1536])
     def test_LayerNorm_constant_input_is_exactly_zero(self, device, dtype, width):
         # Regression test for the Welford combine in the GPU kernel: when both
         # partial means agree, the combined mean must not move, so a constant
