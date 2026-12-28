@@ -351,6 +351,8 @@ class MixOrderReduction:
     ROW_GROUPS_MIN_COLS = 64
     ROW_GROUPS_MIN_COLS_32BIT = 32
     ROW_GROUPS_MIN_OUTPUTS = 1024
+    # See MixOrderReduction._within_size_thresholds.
+    MIN_MIXED_ORDER_NUMEL = 5 * 2**20
 
     @staticmethod
     def _split_origins(
@@ -732,10 +734,22 @@ class MixOrderReduction:
         # Small workloads fit in L2 and run slower fused, as do too few rows to split
         # the other reduction across. The checks ignore hints, which may not fit other
         # inputs.
-        size_thres = 5 * 2**20
         return V.graph.sizevars.guard_or_false(
-            sympy.Ge(nrow * ncol, size_thres)
+            sympy.Ge(nrow * ncol, cls.MIN_MIXED_ORDER_NUMEL)
         ) and V.graph.sizevars.guard_or_false(sympy.Ge(nrow, 4096))
+
+    @classmethod
+    def _is_statically_too_small(cls, node: BaseSchedulerNode) -> bool:
+        """
+        Return whether the size is known to be too small for _within_size_thresholds.
+        False can also mean that it isn't known. The number of rows isn't checked.
+        """
+        if config.triton.mix_order_reduction_non_strict_mode:
+            return False
+        nrow, ncol = cls.get_numel_rnumel(node)
+        if not (isinstance(nrow, sympy.Integer) and isinstance(ncol, sympy.Integer)):
+            return False
+        return int(nrow) * int(ncol) < cls.MIN_MIXED_ORDER_NUMEL
 
     @classmethod
     def can_fuse(cls, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
@@ -748,6 +762,9 @@ class MixOrderReduction:
         cls, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> MixOrderPlan | None:
         """Return how node1 and node2 fuse (mixed order or row groups), or None."""
+        # Most nodes aren't reductions, so check that first.
+        if not node1.is_reduction() or not node2.is_reduction():
+            return None
         if not config.triton.mix_order_reduction:
             return None
         if _has_grid_split(node1) or _has_grid_split(node2):
@@ -764,8 +781,6 @@ class MixOrderReduction:
             return None
         if not V.graph.has_feature(device, BackendFeature.MIX_ORDER_REDUCTION):
             return None
-        if not node1.is_reduction() or not node2.is_reduction():
-            return None
         if node1.has_strict_reduction() or node2.has_strict_reduction():
             return None
 
@@ -778,6 +793,10 @@ class MixOrderReduction:
         # Reductions not in mixed order can fuse only over row groups.
         mixed = cls.has_mix_reduction_orders(node1, node2)
         if not (mixed or cls.row_groups_enabled(device)):
+            return None
+        # Two nodes in mixed order have the same number of elements, so either can stand
+        # in for the row side, which is only known after the checks below.
+        if mixed and cls._is_statically_too_small(node1):
             return None
 
         # check common buffer accesses
