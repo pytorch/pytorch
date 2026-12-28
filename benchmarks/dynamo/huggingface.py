@@ -536,6 +536,12 @@ class HuggingfaceRunner(BenchmarkRunner):
             self.validate_tensor_parallel_args(args)
 
     def validate_tensor_parallel_args(self, args):
+        if (
+            args.output
+            and not args.disable_output
+            and os.path.splitext(args.output)[1] != ".csv"
+        ):
+            raise ValueError(f"expected a .csv output file, got {args.output}")
         unsupported = [
             "--" + flag.replace("_", "-")
             for flag in (

@@ -2956,9 +2956,7 @@ class BenchmarkRunner:
                 elif current_device == "hpu":
                     peak_mem = torch.hpu.max_memory_allocated() / 10**9
                 elif current_device == "cpu":
-                    total = psutil.virtual_memory().total
-                    percentage = psutil.Process(os.getpid()).memory_percent()
-                    peak_mem = percentage * total / 10**9
+                    peak_mem = psutil.Process().memory_info().rss / 10**9
             except Exception:
                 exit_on_tensor_parallel_error(self.args)
                 log.exception("Backend %s failed in warmup()", mode)
@@ -3171,9 +3169,7 @@ class BenchmarkRunner:
                 elif current_device == "hpu":
                     peak_mem = torch.hpu.max_memory_allocated() / 10**9
                 elif current_device == "cpu":
-                    total = psutil.virtual_memory().total
-                    percentage = psutil.Process(os.getpid()).memory_percent()
-                    peak_mem = percentage * total / 10**9
+                    peak_mem = psutil.Process().memory_info().rss / 10**9
             except Exception:
                 exit_on_tensor_parallel_error(self.args)
                 log.exception("Backend %s failed in warmup()", mode)
@@ -5008,7 +5004,7 @@ def run(runner, args, original_dir=None):
         )
         experiment = speedup_experiment
         output_filename = "inductor.csv"
-        if args.tp_size > 1 and args.accuracy:
+        if args.hf_inference_mode != "generate" and args.accuracy:
             output_filename = "accuracy_inductor.csv"
     elif args.export:
         optimize_ctx = export
