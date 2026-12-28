@@ -3635,9 +3635,10 @@ class VariableTracker(metaclass=VariableTrackerMeta):
         # A constant holds no other VTs, so it cannot be self-referential and
         # skips the guard, which costs a contextvar lookup and a set update per
         # call. ConstantVariable is not defined yet when its own class body is
-        # processed, hence the name check.
+        # processed, hence the name check, which also covers IntConstantVariable,
+        # etc. The module check excludes UserDefinedConstantVariable.
         is_constant = (
-            cls.__name__ == "ConstantVariable"
+            cls.__name__.endswith("ConstantVariable")
             and cls.__module__ == "torch._dynamo.variables.constant"
         )
         if (
@@ -3695,7 +3696,6 @@ def print_cpython_to_vt_mapping() -> None:
         builtin,
         constant,
         ctx_manager,
-        deques,
         dicts,
         distributed,
         functions,
@@ -3705,13 +3705,10 @@ def print_cpython_to_vt_mapping() -> None:
         lists,
         misc,
         nn_module,
-        ranges,
-        sets,
         streams,
         tensor,
         torch,
         torch_function,
-        tuples,
         user_defined,
     )
 
