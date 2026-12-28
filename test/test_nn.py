@@ -9382,6 +9382,11 @@ class TestNNDeviceType(NNTestCase):
         torch.half: tol(atol=1e-2, rtol=1e-2),
         torch.bfloat16: tol(atol=5e-2, rtol=5e-2),
     })
+    @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
+    @parametrize_test("align_corners", [True, False])
+    # (ih, iw), (oh, ow), (scales_h, scales_w), channels.
+    # scales None => size-based scale. Ratio is 4 * o_numel / i_numel.
+    @parametrize_test("input_hw, output_hw, scales, channels", [
     # NCHW half/bf16 expectedFailure per case: https://github.com/intel/torch-xpu-ops/issues/6940
     @parametrize_test("memory_format,align_corners,input_hw,output_hw,scales,channels", [subtest(
         (fmt, align, *case.arg_values),
