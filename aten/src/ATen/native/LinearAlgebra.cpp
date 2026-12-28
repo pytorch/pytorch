@@ -308,7 +308,11 @@ static void common_checks_baddbmm_bmm(Meta& meta, const Tensor& batch1, const Te
   if (!is_bmm) {
     if (self_baddbmm.has_value()) {
       const auto& self = self_baddbmm.value();
-      if (beta.toComplexDouble() != 0.0) result.copy_(self);
+      // Dense XPU baddbmm_out handles self directly (via oneDNN native bias,
+      // post_binary, or its own copy when needed), so avoid an extra [B, M, N]
+      // copy before dispatching to the XPU kernel.
+      bool skip_copy = result.is_xpu() && batch1.layout() == Layout::Strided;
+      if (!skip_copy && beta.toComplexDouble() != 0.0) result.copy_(self);
       TORCH_CHECK(self.dim() == 3, "self must be a 3D tensor");
       const auto self_sizes = self.sizes();
       TORCH_CHECK(self_sizes == output_size,

@@ -70,48 +70,32 @@ sycl::event matmul(
   at::Tensor b = b_raw;
   if (b.defined()) {
     with_bias = true;
-    if (b.dim() == 1) {
+    TORCH_CHECK(
+        b.dim() <= dims,
+        "unsupported bias dim in matmul, expected <= ",
+        dims,
+        ", got ",
+        b.dim());
+    if (b.numel() == 0) {
+      with_bias = false;
+    } else {
       TORCH_CHECK(
-          b.size(0) == n || b.size(0) == 1,
-          "matmul supports [n] or [1] when bias dim is 1 ...");
-      if (b.size(0) == 0) {
-        with_bias = false;
-      } else if (m1.dim() == 3) {
-        b = b.expand({mb, m, n}).contiguous();
-      } else if (m1.dim() == 2) {
-        b = b.expand({1, n}).contiguous();
-      }
-    } else if (b.dim() == 2) {
-      TORCH_CHECK(
-          (b.size(0) == m && b.size(1) == n) ||
-              (b.size(0) == 1 && b.size(1) == n) ||
-              (b.size(0) == m && b.size(1) == 1) ||
-              (b.size(0) == 1 && b.size(1) == 1),
-          "matmul supports [m, n] or [1, n] or [m, 1] or [1, 1] when bias dim is 2 ...");
-      if (b.size(0) == 1 && b.size(1) == 1)
-        b = b.expand({1, n}).contiguous();
-    } else if (b.dim() == 3) {
-      TORCH_CHECK(
-          at::are_expandable({mb, m, n}, b.sizes()),
+          at::is_expandable_to(b.sizes(), dst.sizes()),
           "matmul bias must be expandable to:",
           dst.sizes(),
           " but got:",
           b.sizes());
-      b = b.expand({mb, m, n}).contiguous();
-    } else if (b.dim() == 0) {
-      TORCH_CHECK(
-          b.numel() == 1, "matmul supports 1 numel when bias dim is [] ...");
-      if (m1.dim() == 3) {
-        b = b.expand({mb, m, n}).contiguous();
-      } else {
-        b = b.expand({1, n}).contiguous();
+      // oneDNN matmul natively broadcasts size-1 bias dims on both 2D and 3D
+      // outputs without materializing an expanded copy.
+      while (b.dim() < dims) {
+        b = b.unsqueeze(0);
       }
-    } else {
-      TORCH_CHECK(0, "unsupported bias dim in matmul ...");
+      if (is_broadcast(b)) {
+        undo_broadcast(b);
+      }
+      b = b.contiguous(); // avoid reorder 2 times
     }
   }
-
-  b = b.contiguous(); // avoid reorder 2 times
 
   // xpu matmul support both ab/ba shape for m2 tensor, we don't check any more
   auto m1_usr_dt = get_onednn_dtype_include_double(m1);

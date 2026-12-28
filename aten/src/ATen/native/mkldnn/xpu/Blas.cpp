@@ -273,6 +273,7 @@ Tensor& baddbmm_out(
   }
 
   // general case
+  Tensor bias = Tensor();
   onednn::Attr attr;
   float beta_ = beta.to<float>();
   float alpha_ = alpha.to<float>();
@@ -282,18 +283,23 @@ Tensor& baddbmm_out(
 
   if (beta_ == 0.f) {
     attr.append_post_eltwise(1.f, alpha_, 0.f, attr.kind_with_linear);
+  } else if (alpha_ == 1.f && beta_ == 1.f && !result.is_alias_of(input)) {
+    // Match addmm_out: pass input through oneDNN's native bias argument so
+    // broadcast biases (e.g. [N], [1, N], [1, 1, N], [1]) fuse in the f32
+    // accumulator without materializing a [B, M, N] copy.
+    bias = input;
   } else {
     Tensor binary = input.dim() < 1 ? input.unsqueeze(0) : input;
     binary = binary.dim() < 3 ? binary.unsqueeze(0) : binary;
     // If input is a 1d tensor need be broadcasted, we need unsqueeze twice.
     binary = binary.dim() < 3 ? binary.unsqueeze_(0) : binary;
     bool inplace = binary.is_same(result);
-    if (!inplace && is_reduced_float) {
+    if (!inplace && (is_reduced_float || result.is_alias_of(input))) {
       // Reduced-precision dtypes lose accuracy in the non-inplace path below,
       // whose 3-step post-op chain (eltwise -> binary_add -> eltwise) rounds
-      // intermediates to bf16/f16. Copy self into result and take the inplace
-      // path instead, which uses post_sum and accumulates in oneDNN's f32
-      // accumulator, matching CPU/CUDA behavior.
+      // intermediates to bf16/f16; aliasing views also cannot safely read
+      // input while writing result. Copy input into result and take the
+      // inplace post_sum path, which accumulates in oneDNN's f32 accumulator.
       result.copy_(input.expand(result.sizes()));
       inplace = true;
     }
@@ -313,7 +319,7 @@ Tensor& baddbmm_out(
       attr.append_post_eltwise(1.f, beta_, 0.f, attr.kind_with_linear);
     }
   }
-  onednn::matmul(result, batch1, batch2, Tensor(), true, attr);
+  onednn::matmul(result, batch1, batch2, bias, true, attr);
   return result;
 }
 

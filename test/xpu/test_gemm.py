@@ -1763,6 +1763,77 @@ def forward(self, x_1, w_1):
             torch.baddbmm(input_t, batch1, batch2, alpha=alpha, beta=beta, out=out)
             self.assertEqual(out, expected)
 
+    @dtypes(torch.float32, torch.bfloat16, torch.half)
+    def test_baddbmm_broadcast_bias(self, device, dtype):
+        B, M, K, N = 8, 32, 64, 48
+        batch1 = torch.randn(B, M, K, device=device, dtype=dtype)
+        batch2_full = torch.randn(B, K, N, device=device, dtype=dtype)
+        batch2_bcast = torch.randn(K, N, device=device, dtype=dtype).expand(B, K, N)
+
+        bias_cases = [
+            torch.randn((), device=device, dtype=dtype),
+            torch.randn((1,), device=device, dtype=dtype),
+            torch.randn((N,), device=device, dtype=dtype),
+            torch.randn((1, 1), device=device, dtype=dtype),
+            torch.randn((1, N), device=device, dtype=dtype),
+            torch.randn((M, 1), device=device, dtype=dtype),
+            torch.randn((M, N), device=device, dtype=dtype),
+            torch.randn((1, 1, 1), device=device, dtype=dtype),
+            torch.randn((1, 1, N), device=device, dtype=dtype),
+            torch.randn((1, M, 1), device=device, dtype=dtype),
+            torch.randn((1, M, N), device=device, dtype=dtype),
+            torch.randn((B, 1, 1), device=device, dtype=dtype),
+            torch.randn((B, 1, N), device=device, dtype=dtype),
+            torch.randn((B, M, 1), device=device, dtype=dtype),
+            torch.randn((B, M, N), device=device, dtype=dtype),
+            # Expanded stride-0 bias (the layout Inductor's mm_args passes to aten.baddbmm)
+            torch.randn((N,), device=device, dtype=dtype).expand(B, M, N),
+            torch.randn((), device=device, dtype=dtype).expand(B, M, N),
+            # Non-contiguous sliced biases
+            torch.randn((2 * N,), device=device, dtype=dtype)[::2],
+            torch.randn((B, M, 2 * N), device=device, dtype=dtype)[:, :, ::2],
+        ]
+
+        for batch2 in (batch2_full, batch2_bcast):
+            bmm_ref = torch.bmm(batch1.float(), batch2.float())
+            for bias in bias_cases:
+                expected = (bmm_ref + bias.float()).to(dtype)
+                actual = torch.baddbmm(bias, batch1, batch2)
+                self.assertEqual(actual, expected)
+
+                out = torch.empty(B, M, N, device=device, dtype=dtype)
+                torch.baddbmm(bias, batch1, batch2, out=out)
+                self.assertEqual(out, expected)
+
+        # In-place / aliasing output (identical and view alias) must remain safe
+        inplace_buf = torch.randn(B, M, N, device=device, dtype=dtype)
+        expected = (
+            torch.bmm(batch1.float(), batch2_full.float()) + inplace_buf.float()
+        ).to(dtype)
+        inplace_buf.baddbmm_(batch1, batch2_full)
+        self.assertEqual(inplace_buf, expected)
+
+        alias_buf = torch.randn(B, M, N, device=device, dtype=dtype)
+        alias_bias = alias_buf[0, 0]  # 1D [N] view aliasing output storage
+        expected_alias = (
+            torch.bmm(batch1.float(), batch2_full.float()) + alias_bias.float()
+        ).to(dtype)
+        torch.baddbmm(alias_bias, batch1, batch2_full, out=alias_buf)
+        self.assertEqual(alias_buf, expected_alias)
+
+        # 2D addmm with scalar and stride-0 expanded bias (Matmul.cpp undo_broadcast path)
+        m1_2d = torch.randn(M, K, device=device, dtype=dtype)
+        m2_2d = torch.randn(K, N, device=device, dtype=dtype)
+        mm_ref = torch.mm(m1_2d.float(), m2_2d.float())
+        for b2d in (
+            torch.randn((), device=device, dtype=dtype),
+            torch.randn((1,), device=device, dtype=dtype),
+            torch.randn((N,), device=device, dtype=dtype).expand(M, N),
+        ):
+            self.assertEqual(
+                torch.addmm(b2d, m1_2d, m2_2d), (mm_ref + b2d.float()).to(dtype)
+            )
+
     @dtypes(torch.float)
     def test_matmul_cow_input(self, device, dtype):
         # mm
