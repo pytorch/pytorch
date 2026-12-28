@@ -76,15 +76,15 @@ sycl::event matmul(
         dims,
         ", got ",
         b.dim());
+    TORCH_CHECK(
+        at::is_expandable_to(b.sizes(), dst.sizes()),
+        "matmul bias must be expandable to:",
+        dst.sizes(),
+        " but got:",
+        b.sizes());
     if (b.numel() == 0) {
       with_bias = false;
     } else {
-      TORCH_CHECK(
-          at::is_expandable_to(b.sizes(), dst.sizes()),
-          "matmul bias must be expandable to:",
-          dst.sizes(),
-          " but got:",
-          b.sizes());
       // oneDNN matmul natively broadcasts size-1 bias dims on both 2D and 3D
       // outputs without materializing an expanded copy.
       while (b.dim() < dims) {
