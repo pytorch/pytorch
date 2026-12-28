@@ -9,7 +9,8 @@ methods and dynamic callees are outside this rule's scope. An exact VT may also
 construct itself in its own static or class method named ``create``.
 
 With no filenames, check all Python files under torch so inventory changes also
-check unchanged callers.
+check unchanged callers. With --recheck-callers, do the same when a given file
+can change the inventory or this rule.
 
 An exact class-definition ``# noqa: RVT001`` permits that class,
 without permitting subclasses. Individual calls may use the same directive on
@@ -29,6 +30,7 @@ import io
 import json
 import re
 import tokenize
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -88,6 +90,22 @@ def _dotted_name(node: ast.expr) -> str | None:
         parent = _dotted_name(node.value)
         return f"{parent}.{node.attr}" if parent else None
     return None
+
+
+def _nodes_and_parents(
+    tree: ast.AST,
+) -> tuple[list[ast.AST], dict[ast.AST, ast.AST]]:
+    """Return the nodes in ast.walk order and each node's parent, in one pass."""
+    nodes = []
+    parents = {}
+    pending = deque([tree])
+    while pending:
+        node = pending.popleft()
+        nodes.append(node)
+        children = list(ast.iter_child_nodes(node))
+        pending.extend(children)
+        parents.update(dict.fromkeys(children, node))
+    return nodes, parents
 
 
 def _imports(tree: ast.AST, module: str, is_package: bool) -> dict[str, str | None]:
@@ -176,6 +194,8 @@ def _canonical(name: str | None, aliases: dict[str, str]) -> str | None:
 
 def _noqa_comments(source: str) -> dict[int, tokenize.TokenInfo]:
     comments = {}
+    if NOQA_CODE not in source:
+        return comments
     for token in tokenize.generate_tokens(io.StringIO(source).readline):
         if token.type != tokenize.COMMENT:
             continue
@@ -215,14 +235,10 @@ def _discover_variable_tracker_classes(
         source = filename.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(filename))
         module = _module_name(filename, variables_dir)
-        parents = {
-            child: node
-            for node in ast.walk(tree)
-            for child in ast.iter_child_nodes(node)
-        }
+        nodes, parents = _nodes_and_parents(tree)
         scopes: dict[ast.AST, dict[str, str | None]] = {
             node: _imports(node, module, filename.stem == "__init__")
-            for node in ast.walk(tree)
+            for node in nodes
             if isinstance(node, _SCOPES)
         }
         for name, target in scopes[tree].items():
@@ -231,7 +247,7 @@ def _discover_variable_tracker_classes(
                 aliases[qualified] = target
         comments = _noqa_comments(source)
         lines = source.splitlines()
-        for node in ast.walk(tree):
+        for node in nodes:
             if isinstance(node, ast.ClassDef):
                 bases = [
                     base.value if isinstance(base, ast.Subscript) else base
@@ -332,25 +348,23 @@ def check_file(
     except SyntaxError as error:
         return [_syntax_error(error)]
     module = _module_name(path, inventory.variables_dir)
-    parents = {
-        child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
-    }
+    nodes, parents = _nodes_and_parents(tree)
     scopes: dict[ast.AST, dict[str, str | None]] = {
         node: _imports(node, module, path.stem == "__init__")
-        for node in ast.walk(tree)
+        for node in nodes
         if isinstance(node, _SCOPES)
     }
     comments = _noqa_comments(source)
     lines = source.splitlines()
     call_comments = comments.copy()
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             while (
                 line := _definition_noqa_line(node, call_comments, lines)
             ) is not None:
                 del call_comments[line]
     messages = []
-    for node in ast.walk(tree):
+    for node in nodes:
         if not isinstance(node, ast.Call):
             continue
         target = _canonical(_resolve(node.func, parents, scopes), inventory.aliases)
@@ -382,15 +396,29 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "filenames", nargs="*", help="Python files to check (default: all under torch)"
     )
+    parser.add_argument(
+        "--recheck-callers",
+        action="store_true",
+        help="check all of torch if a given file can change the inventory or rule",
+    )
     args = parser.parse_args(argv)
     try:
         inventory = _discover_variable_tracker_classes()
     except SyntaxError as error:
         print(json.dumps(_syntax_error(error)._asdict()), flush=True)
         return
-    filenames = args.filenames or sorted(
-        inventory.variables_dir.parents[1].rglob("*.py")
-    )
+    filenames = args.filenames
+    paths = [Path(filename).resolve() for filename in filenames]
+    if not filenames or (
+        args.recheck_callers
+        and any(
+            path == Path(__file__).resolve()
+            or path.is_relative_to(inventory.variables_dir)
+            for path in paths
+        )
+    ):
+        torch_files = inventory.variables_dir.parents[1].rglob("*.py")
+        filenames = sorted({*map(str, torch_files), *filenames})
     for filename in filenames:
         for message in check_file(str(filename), inventory):
             print(json.dumps(message._asdict()), flush=True)
