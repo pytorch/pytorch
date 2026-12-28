@@ -2064,9 +2064,15 @@ void scan_innermost_dim(const TensorBase& self, const TensorBase& result,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template<typename scalar_t, typename BinaryFunction>
+// binary_op and cub_op must compute the same associative function; they differ
+// only in how they compile. cub_op is passed to cub's device-wide scan, which
+// runs when the scanned dimension holds every element of the tensor; binary_op
+// is used by every other path. cub unrolls its tile and inlines the operator at
+// each combine step, so a caller with a large operator can pass an out-of-line
+// version as cub_op (see LogcumsumexpKernel.cu) and keep binary_op inlined.
+template<typename scalar_t, typename BinaryFunction, typename CubFunction>
 void scan_dim(const TensorBase& self, const TensorBase& result,
-     int64_t dim, scalar_t init, BinaryFunction binary_op) {
+     int64_t dim, scalar_t init, BinaryFunction binary_op, CubFunction cub_op) {
   int ndim = self.dim();
   auto self_ = self.expect_contiguous();
   TORCH_INTERNAL_ASSERT(result.is_contiguous());
@@ -2086,18 +2092,24 @@ void scan_dim(const TensorBase& self, const TensorBase& result,
 #endif
     if constexpr (std::is_same_v<BinaryFunction, std::plus<scalar_t>>) {
       if (C10_UNLIKELY(at::globalContext().deterministicAlgorithms()) && (self.is_floating_point() || self.is_complex())) {
-        cuda::cub::inclusive_deterministic_scan(self_->const_data_ptr<scalar_t>(), result.mutable_data_ptr<scalar_t>(), binary_op, self.numel());
+        cuda::cub::inclusive_deterministic_scan(self_->const_data_ptr<scalar_t>(), result.mutable_data_ptr<scalar_t>(), cub_op, self.numel());
       } else {
-        cuda::cub::inclusive_scan(self_->const_data_ptr<scalar_t>(), result.mutable_data_ptr<scalar_t>(), binary_op, self.numel());
+        cuda::cub::inclusive_scan(self_->const_data_ptr<scalar_t>(), result.mutable_data_ptr<scalar_t>(), cub_op, self.numel());
       }
     } else {
-      cuda::cub::inclusive_scan(self_->const_data_ptr<scalar_t>(), result.mutable_data_ptr<scalar_t>(), binary_op, self.numel());
+      cuda::cub::inclusive_scan(self_->const_data_ptr<scalar_t>(), result.mutable_data_ptr<scalar_t>(), cub_op, self.numel());
     }
   } else if (dim == ndim - 1) {
     scan_innermost_dim<scalar_t>(*self_, result, init, binary_op);
   } else {
     scan_outer_dim<scalar_t>(*self_, result, dim, init, binary_op);
   }
+}
+
+template<typename scalar_t, typename BinaryFunction>
+void scan_dim(const TensorBase& self, const TensorBase& result,
+     int64_t dim, scalar_t init, BinaryFunction binary_op) {
+  scan_dim<scalar_t>(self, result, dim, init, binary_op, binary_op);
 }
 
 }  // namespace at::native

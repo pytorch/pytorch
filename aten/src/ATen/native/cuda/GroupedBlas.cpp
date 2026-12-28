@@ -20,6 +20,7 @@
 #include <ATen/native/ScaledBlasUtils.h>
 #include <ATen/native/cuda/ScaledBlasDeviceUtils.h>
 #include <ATen/cuda/tunable/Tunable.h>
+#include <ATen/detail/CUDAHooksInterface.h>
 #include <ATen/native/GroupedMMUtils.h>
 #include <ATen/native/Resize.h>
 #if !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 13030
@@ -1158,7 +1159,12 @@ std::optional<c10::ScalarType> out_dtype) {
     out_dtype.value_or(at::kBFloat16) == at::kBFloat16
   );
   if (scaled_mm_arch_allowed(/*sm90_only=*/true, /*sm100_only=*/true) && a_b_and_out_are_bf16) {
-    return GroupedMMKernel::Cutlass;
+    if (at::cuda::detail::bf16bf16_grouped_mm_built_for_device()) {
+      return GroupedMMKernel::Cutlass;
+    }
+    TORCH_WARN_ONCE(
+        "bf16 _grouped_mm: CUTLASS grouped GEMM kernels are unavailable (not built for this device, or on Windows). "
+        "Using a slower fallback that may synchronize with the host and may not be capturable in a CUDA graph.");
   }
 #elif defined(USE_ROCM_CK_GEMM)
   // ifdef USE_ROCM_CK_GEMM is required since ROCm systems w/o CK should not call ck path.
