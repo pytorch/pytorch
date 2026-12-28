@@ -1,9 +1,4 @@
 #include <ATen/Context.h>
-#include <ATen/detail/CUDAHooksInterface.h>
-#include <ATen/detail/HIPHooksInterface.h>
-#include <ATen/detail/HPUHooksInterface.h>
-#include <ATen/detail/MPSHooksInterface.h>
-#include <ATen/detail/XPUHooksInterface.h>
 #include <ATen/core/CachingHostAllocator.h>
 #include <ATen/DeviceAccelerator.h>
 #include <c10/core/impl/VirtualGuardImpl.h>
