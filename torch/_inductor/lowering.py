@@ -2073,6 +2073,22 @@ def as_strided_rel(x, size, stride, rel):
     return TensorBox(ir.ReinterpretView(data=storage, layout=layout))
 
 
+@register_lowering(inductor_prims.as_flat_storage, type_promotion_kind=None)
+def as_flat_storage(x, size, stride, storage_offset, length):
+    # x was given its eager strides where it is defined (GraphLowering pins storage
+    # owners); its allocation starts storage_offset elements before its first element
+    x.realize()
+    storage, layout = ir.as_storage_and_layout(x, freeze=True)
+    new_layout = ir.FixedLayout(
+        layout.device,
+        layout.dtype,
+        [convert_symint_to_expr(length)],
+        [sympy.S.One],
+        layout.offset - convert_symint_to_expr(storage_offset),
+    )
+    return TensorBox(ir.ReinterpretView(data=storage, layout=new_layout))
+
+
 @register_lowering(aten.as_strided_, type_promotion_kind=None)
 def as_strided_(x, size, stride, storage_offset=None):
     if not (isinstance(x, TensorBox)):
