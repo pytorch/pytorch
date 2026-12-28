@@ -62,7 +62,6 @@ from .common import (
     DataTypePropagation,
     DeferredLine,
     DTYPE_TO_COMPUTATION_DTYPE,
-    FxKernelBackend,
     IndentedBuffer,
     Kernel,
     KernelArgs,
@@ -93,7 +92,7 @@ _IS_WINDOWS = sys.platform == "win32"
 
 
 if TYPE_CHECKING:
-    from .wrapper import KernelCallLine, PythonWrapperCodegen
+    from .wrapper import PythonWrapperCodegen
 
 
 @functools.cache
@@ -5161,18 +5160,10 @@ class ReasonFusedNodes(Enum):
     COMPATIBLE_RANGES_NO_REDUCTION = "compatible_ranges_no_reduction"
 
 
-class CppFxKernelBackend(FxKernelBackend):
-    def __init__(self, writes: tuple[int, ...] = ()) -> None:
-        super().__init__()
-        self.writes = writes
-
-    def mutated_arg_indices(self, line: "KernelCallLine") -> tuple[int, ...]:
-        return self.writes
-
-
 def generate_cpp_kernel_call(
     wrapper: "PythonWrapperCodegen", kernel_name: str, args: KernelArgs
 ) -> None:
+    from .wrapper import CompiledKernelCall
     from .wrapper_fxir import WrapperFxCodegen
 
     # A backend can register an FX wrapper directly, without setting fx_wrapper.
@@ -5195,7 +5186,10 @@ def generate_cpp_kernel_call(
         )
     )
     wrapper.generate_kernel_call(
-        kernel_name, call_args, triton=False, fx_kernel=CppFxKernelBackend(writes)
+        kernel_name,
+        call_args,
+        triton=False,
+        fx_call=CompiledKernelCall(mutated_arg_indices=writes),
     )
 
 
@@ -6166,7 +6160,6 @@ class CppScheduling(BaseScheduling):
                 compile_wrapper.getvalue(),
                 gpu=False,
                 cpp_definition=kernel_definition,
-                fx_kernel=CppFxKernelBackend(),
             )
         return kernel_name
 

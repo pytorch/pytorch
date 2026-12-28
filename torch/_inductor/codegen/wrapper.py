@@ -15,6 +15,7 @@ import re
 import secrets
 import sys
 import tempfile
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
 from itertools import chain, count
 from typing import Any, cast, Literal, Protocol, TYPE_CHECKING
@@ -91,7 +92,6 @@ from .common import (
     ArgName,
     CodeGen,
     DeferredLine,
-    FxKernelBackend,
     PythonPrinter,
     WorkspaceArg,
     WorkspaceZeroMode,
@@ -1648,6 +1648,30 @@ class FreeLine(WrapperLine):
         return converter._generate_free
 
 
+@dataclasses.dataclass(frozen=True)
+class FxKernelCall(ABC):
+    """Describe a positional kernel launch and the arguments it writes."""
+
+    mutated_arg_indices: tuple[int, ...]
+
+    @abstractmethod
+    def make_launcher(self, kernel: object, line: KernelCallLine) -> Callable[..., Any]:
+        """Return the same callable for calls that should share a side-table entry."""
+
+
+@dataclasses.dataclass(frozen=True)
+class CompiledKernelCall(FxKernelCall):
+    """The loaded kernel already accepts the HOP's positional arguments."""
+
+    def make_launcher(self, kernel: object, line: KernelCallLine) -> Callable[..., Any]:
+        if not callable(kernel):
+            raise NotImplementedError(
+                f"FX conversion requires a callable for {line.kernel_name}, "
+                f"got {type(kernel)}"
+            )
+        return kernel
+
+
 @dataclasses.dataclass
 class KernelCallLine(WrapperLine):
     wrapper: PythonWrapperCodegen
@@ -1663,7 +1687,7 @@ class KernelCallLine(WrapperLine):
     graph_name: str
     original_fxnode_name: str
     current_stream_idx: int | None = None
-    fx_kernel: FxKernelBackend | None = None
+    fx_call: FxKernelCall | None = None
 
     def codegen(self, code: IndentedBuffer) -> None:
         self.wrapper._generate_kernel_call_helper(
@@ -1682,7 +1706,9 @@ class KernelCallLine(WrapperLine):
         )
 
     def codegen_fx(self, converter: FxConverter) -> FxConversionFunc:
-        return converter._generate_kernel_call
+        if self.fx_call is not None:
+            return converter._generate_compiled_kernel_call
+        return converter._generate_triton_call
 
 
 @dataclasses.dataclass
@@ -1788,8 +1814,6 @@ class KernelDefinitionLine(WrapperLine):
     cpp_definition: str | None = None
     standalone: bool = False
     autotune_body: str | None = None
-    # How FXIR launches the kernel; None when its backend does not support FXIR.
-    fx_kernel: FxKernelBackend | None = None
 
     def codegen(self, code: IndentedBuffer) -> None:
         self.wrapper._define_kernel_helper(
@@ -5022,7 +5046,6 @@ class PythonWrapperCodegen(CodeGen):
         cpp_definition: str | None = None,
         standalone: bool = False,
         autotune_body: str | None = None,
-        fx_kernel: FxKernelBackend | None = None,
     ):
         self.writeline(
             KernelDefinitionLine(
@@ -5034,7 +5057,6 @@ class PythonWrapperCodegen(CodeGen):
                 cpp_definition=cpp_definition,
                 standalone=standalone,
                 autotune_body=autotune_body,
-                fx_kernel=fx_kernel,
             )
         )
 
@@ -6117,7 +6139,7 @@ class PythonWrapperCodegen(CodeGen):
         triton_meta: TritonMeta | None = None,
         inductor_meta=None,
         original_fxnode_name=None,
-        fx_kernel: FxKernelBackend | None = None,
+        fx_call: FxKernelCall | None = None,
     ):
         """
         Generates kernel call code.
@@ -6157,7 +6179,7 @@ class PythonWrapperCodegen(CodeGen):
             # pyrefly: ignore [bad-argument-type]
             original_fxnode_name=original_fxnode_name,
             current_stream_idx=current_stream_idx,
-            fx_kernel=fx_kernel,
+            fx_call=fx_call,
         )
         module_fqn = V.graph._current_kernel_module_fqn
         if (
