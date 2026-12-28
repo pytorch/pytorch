@@ -309,10 +309,10 @@ struct CUDACachingHostAllocatorImpl
     // Here we do regular allocation, pre-fault/map the pages, and then do
     // cudaHostRegister with GPU mapping flags to lock the pages, so we
     // can minimize the cost for the cuda global lock.
-    // NOLINTNEXTLINE(cppcoreguidelines-no-malloc)
     std::unique_ptr<void, decltype(&std::free)> guard(
         std::malloc(roundSize), &std::free);
-    TORCH_CHECK(
+    TORCH_CHECK_WITH(
+        OutOfMemoryError,
         guard != nullptr,
         "Failed to allocate ",
         roundSize,
