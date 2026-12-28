@@ -10,6 +10,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from contextlib import chdir
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -92,6 +93,43 @@ class TestSpin(TestCase):
                 ast.dump(typed_ast),
                 ast.dump(retyped_ast),
             )
+
+
+@instantiate_parametrized_tests
+class TestSpinLintCommand(TestCase):
+    @parametrize("name", ["lint", "quicklint", "fixlint", "quickfix"])
+    def test_python_only_lint_skips_native_setup(self, name):
+        runner = CliRunner()
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            chdir(tmp),
+            mock.patch.object(cmds, "TYPE_STUBS", []),
+            mock.patch.object(
+                cmds,
+                "LINTRUNNER_CACHE_INFO",
+                (Path(tmp) / "cache", [".lintrunner.toml"]),
+            ),
+            mock.patch.object(cmds, "_check_linters"),
+            mock.patch.object(cmds.spin.util, "run") as run,
+            mock.patch.object(cmds.subprocess, "run") as init,
+        ):
+            Path(".lintrunner.toml").write_text(
+                '[[linter]]\ncode = "RUFF"\n'
+                '[[linter]]\ncode = "CLANGFORMAT"\ninit_command = ["setup"]\n',
+                encoding="utf-8",
+            )
+            run.return_value.returncode = 0
+            result = runner.invoke(getattr(cmds, name), ["--", "--take", "RUFF"])
+            self.assertEqual(result.exit_code, 0, result.output)
+            init.assert_not_called()
+            args = run.call_args.args[0]
+            self.assertIn("RUFF", args)
+            self.assertEqual("--apply-patches" in args, "fix" in name)
+
+            # A filtered run must not mark native tools as initialized.
+            result = runner.invoke(cmds.quicklint, ["--", "--take=RUFF,CLANGFORMAT"])
+            self.assertEqual(result.exit_code, 0, result.output)
+            init.assert_called_once()
 
 
 @instantiate_parametrized_tests
@@ -182,6 +220,14 @@ class TestSpinCli(TestCase):
     def run_spin(self, *args):
         cmd = [sys.executable, "-m", "spin", *args]
         return subprocess.run(cmd, cwd=PYTORCH_ROOT, capture_output=True, text=True)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows extended-length paths")
+    def test_pyfmt_windows_path(self):
+        p = self.run_spin("quicklint", "--", "--take", "PYFMT", ".spin/cmds.py")
+        output = p.stdout + p.stderr
+        self.assertEqual(p.returncode, 0, output)
+        # PYFMT reports skipped files as advice, which does not fail lintrunner.
+        self.assertNotIn("FileSkipSetting", output)
 
     def test_registered_commands_are_listed(self):
         p = self.run_spin("--help")
