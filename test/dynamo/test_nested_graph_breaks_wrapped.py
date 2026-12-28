@@ -18,6 +18,7 @@ try:
         test_exceptions,
         test_functions,
         test_global,
+        test_guards,
         test_hooks,
         test_itertools,
         test_list,
@@ -39,6 +40,7 @@ except ImportError:
     import test_exceptions
     import test_functions
     import test_global
+    import test_guards
     import test_hooks
     import test_itertools
     import test_list
@@ -88,6 +90,7 @@ tests = [
     test_functions.FunctionTests,
     test_functions.DefaultsTests,
     test_global.TestGlobals,
+    test_guards.GuardTests,
     test_hooks.HooksTests,
     test_itertools.ItertoolsTests,
     test_list.TupleTests,
@@ -119,6 +122,7 @@ NestedGraphBreaksClosureTests = test_classes["NestedGraphBreaksClosureTests"]
 NestedGraphBreaksDecoratorTests = test_classes["NestedGraphBreaksDecoratorTests"]
 NestedGraphBreaksDefaultsTests = test_classes["NestedGraphBreaksDefaultsTests"]
 NestedGraphBreaksFunctionTests = test_classes["NestedGraphBreaksFunctionTests"]
+NestedGraphBreaksGuardTests = test_classes["NestedGraphBreaksGuardTests"]
 NestedGraphBreaksMiscTests = test_classes["NestedGraphBreaksMiscTests"]
 NestedGraphBreaksReproTests = test_classes["NestedGraphBreaksReproTests"]
 NestedGraphBreaksSubGraphTests = test_classes["NestedGraphBreaksSubGraphTests"]
@@ -129,10 +133,10 @@ xfails = [
     # variable naming issues (debug_force_nested_calls changes L['x'] to L['args'][0])
     NestedGraphBreaksMiscTests.test_flat_name_to_original_fqn_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_compare_shapes_with_constant_nested_graph_breaks,
-    NestedGraphBreaksMiscTests.test_guard_failure_fn2_nested_graph_breaks,
-    NestedGraphBreaksMiscTests.test_guard_failure_fn_shape_control_nested_graph_breaks,
-    NestedGraphBreaksMiscTests.test_guard_filter_fn_by_name_and_value_nested_graph_breaks,
-    NestedGraphBreaksMiscTests.test_guard_sym_node_fstring_when_used_nested_graph_breaks,
+    NestedGraphBreaksGuardTests.test_guard_failure_fn2_nested_graph_breaks,
+    NestedGraphBreaksGuardTests.test_guard_failure_fn_shape_control_nested_graph_breaks,
+    NestedGraphBreaksGuardTests.test_guard_filter_fn_by_name_and_value_nested_graph_breaks,
+    NestedGraphBreaksGuardTests.test_guard_sym_node_fstring_when_used_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_replay_side_effects_config_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_replay_side_effects_model_attr_nested_graph_breaks,
     # caching_precompile initializes the package before debug_force_nested_calls
