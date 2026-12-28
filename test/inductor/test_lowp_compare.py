@@ -17,7 +17,10 @@ LOWP_COMPARE_OPS = [torch.eq, torch.ne, torch.lt, torch.le, torch.gt, torch.ge]
 
 
 # A cast to bf16/fp16 in Triton and in C++ generated code.
-LOWP_ROUND = r"\.to\(tl\.(bfloat16|float16)\)|convert<at::(BFloat16|Half),1,float"
+LOWP_ROUND = (
+    r"\.to\(tl\.(bfloat16|float16)\)"
+    r"|(c10|at::vec)::convert<at::(BFloat16|Half)(>|,1,float)"
+)
 
 
 def _compare_inputs(device, dtype):

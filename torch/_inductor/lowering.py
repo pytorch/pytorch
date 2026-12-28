@@ -1029,12 +1029,16 @@ def make_pointwise(
         # already rounded by promote_constants, so rounding them again is a no-op.
         # TODO: pointwise subgraphs are left unrounded.  This is a workaround for
         # flex attention, which declares its fp32 score with the query dtype;
-        # foreach_map and scan bodies stay unrounded along with it.
+        # foreach_map and scan bodies stay unrounded along with it.  Comparisons
+        # with a random sample are left alone too, see mark_random_comparisons.
         round_inputs = False
         if round_lowp_inputs and config.emulate_precision_casts_on_saved_tensors:
             from .subgraph_lowering import PointwiseSubgraphLowering
 
-            round_inputs = not isinstance(V.graph, PointwiseSubgraphLowering)
+            round_inputs = not isinstance(V.graph, PointwiseSubgraphLowering) and not (
+                current_node is not None
+                and current_node.meta.get("compares_random_sample")
+            )
 
         def inner_fn(index):
             if len(index) != len(ranges):

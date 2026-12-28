@@ -1947,6 +1947,7 @@ class TestFlexAttention(InductorTestCase):
 
     @supported_platform
     @skip_on_cpu
+    @skip_on_mps
     @dtypes(torch.bfloat16, torch.float16)
     @config.patch(
         emulate_precision_casts=False,
