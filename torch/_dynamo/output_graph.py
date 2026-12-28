@@ -848,6 +848,10 @@ class OutputGraph(OutputGraphCommon):
             self.cudagraph_annotation = _CGA(fwd=_override[0], bwd=_override[1])
 
         self.region_tracker = GraphRegionTracker()
+        # Read once: config attribute access is slow, and this is checked for every node.
+        self.track_nodes_for_deduplication: bool = (
+            config.use_graph_deduplication or config.track_nodes_for_deduplication
+        )
         self._emit_debugger_breakpoint: bool = False
         self._failed_reconstruction: weakref.ReferenceType[exc.Unsupported] | None = (
             None
@@ -3544,8 +3548,7 @@ class OutputGraph(OutputGraphCommon):
                 # are out of sync. This only happens for `get_attr` nodes, so
                 # here we clean up the get_attr nodes that are unused.
                 with dynamo_timed("insert_deferred_runtime_asserts"):
-                    for attr in dir(root):
-                        subgraph = getattr(root, attr)
+                    for _, subgraph in sorted(root._modules.items()):
                         if isinstance(subgraph, fx.GraphModule):
                             insert_deferred_runtime_asserts(
                                 subgraph,
@@ -4698,9 +4701,10 @@ class SubgraphTracer(fx.Tracer):
                 and cur_inst.positions.lineno is not None
             ):
                 tx_code = tx.f_code
-                header = tx.get_line_of_code_header(lineno=cur_inst.positions.lineno)
+                get_header = tx.get_line_of_code_header
 
                 def get_trace_call_log_str() -> str:
+                    header = get_header(lineno=cur_inst.positions.lineno)
                     line = get_instruction_source_311(tx_code, cur_inst).rstrip()
                     return f"TRACE FX call {rv.node.name} from {header}\n{line}"
 
@@ -4804,10 +4808,11 @@ class SubgraphTracer(fx.Tracer):
                     frame_summaries.append(tx.frame_summary())
                 tx = getattr(tx, "parent", None)
 
+            skipped_files = uninteresting_files()
             filtered_frame_summaries = [
                 frame
                 for frame in frame_summaries
-                if frame.filename not in uninteresting_files()
+                if frame.filename not in skipped_files
             ]
 
             # Reverse the frame_summaries, such that the innermost frame is at the last
@@ -4852,10 +4857,7 @@ class SubgraphTracer(fx.Tracer):
                 self.stack_trace_cache[cache_key] = stack_trace
             rv.node.stack_trace = stack_trace
 
-        if (
-            torch._dynamo.config.use_graph_deduplication
-            or torch._dynamo.config.track_nodes_for_deduplication
-        ):
+        if self.output_graph.track_nodes_for_deduplication:
             self.output_graph.region_tracker.track_node(
                 self.output_graph.current_tx, rv.node
             )
