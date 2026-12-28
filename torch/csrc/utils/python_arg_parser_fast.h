@@ -7,12 +7,15 @@
 #include <c10/core/Scalar.h>
 #include <c10/core/ScalarType.h>
 #include <c10/core/SymInt.h>
+#include <c10/macros/Macros.h>
 #include <c10/util/SmallVector.h>
 #include <torch/csrc/Dtype.h>
+#include <torch/csrc/Exceptions.h>
 #include <torch/csrc/Layout.h>
 #include <torch/csrc/MemoryFormat.h>
 #include <torch/csrc/Size.h>
 #include <torch/csrc/autograd/python_variable.h>
+#include <torch/csrc/python_headers.h>
 #include <torch/csrc/utils/python_arg_parser.h>
 
 #include <cstdint>
@@ -23,9 +26,11 @@ namespace torch::fast_parse {
 
 // Pass the bound Tensor for Tensor methods and nullptr for module functions
 // (never a module object, or THPVariable_CheckExact will always reject it).
-// Checks only __torch_function__ mode/skip state and exact self type; each
-// argument tag rejects non-exact types so Tensor subclasses and custom objects
-// fall back to PythonArgParser.
+// THPVariable_CheckExact accepts exact Tensor and nn.Parameter (matching
+// PythonArgs::tensor); Tensor/Parameter subclasses and custom objects fall
+// back to PythonArgParser. Checking peek_skip_next() is safe only because
+// callers must fall through to PythonArgParser on false so it consumes the
+// one-hop skip flag.
 inline bool can_use_fast_path(PyObject* self) {
   if (self != nullptr && !THPVariable_CheckExact(self)) {
     return false;
@@ -47,11 +52,8 @@ inline bool try_unpack_exact_int64(PyObject* obj, int64_t& out) {
   return false;
 }
 
-// Interned keyword name helpers for common ATen kwargs.
-// Keep in sync with _FAST_KW_NAMES in tools/autograd/gen_python_functions.py.
-// Evaluated lazily inside try_parse_kwargs (only when kwnames != nullptr).
-// C++11 function-local statics guarantee thread-safe one-time initialization
-// on both GIL and free-threaded builds.
+// Interned keyword name helpers for common ATen kwargs, evaluated lazily on
+// first keyword call (only when kwnames != nullptr).
 #define TORCH_FAST_PARSE_KW(NAME)                      \
   inline PyObject* kw_##NAME() {                       \
     static PyObject* const cache = []() -> PyObject* { \
@@ -79,8 +81,8 @@ TORCH_FAST_PARSE_KW(diagonal)
 #undef TORCH_FAST_PARSE_KW
 
 // Compile-time argument tags performing single-pass exact validation and
-// unpacking. Any non-exact Python value (Tensor subclass, SymInt, 0-d Tensor
-// coercion, int64 overflow, etc.) returns false to fall back to
+// unpacking. Any non-exact Python value (Tensor/Parameter subclass, SymInt,
+// 0-d Tensor coercion, int64 overflow, etc.) returns false to fall back to
 // PythonArgParser. None of these tags execute Python callbacks.
 
 // Owns an at::Tensor copy taken while the GIL is held (matching
@@ -366,11 +368,17 @@ inline bool unpack_pos_range_impl(
 }
 
 // Caller contract for try_parse_pos* and try_parse_kwargs:
-// 1. Every optional output must be pre-initialized to its default value before
+// 1. Positional tags must stop at max_pos_args; keyword-only parameters (after
+//    `*`, including `out`) must be parsed only via try_parse_kwargs.
+// 2. Every optional output must be pre-initialized to its default value before
 //    calling (unmatched trailing positionals and kwargs are left untouched).
-// 2. On a false return, earlier outputs may have been partially written;
-//    callers must discard or scope-destroy those locals before trying another
-//    overload or falling back to PythonArgParser.
+// 3. Callers must skip deprecated signatures, only use
+//    OptionalBoolWithDefaultArg when None is allowed, enforce fixed-size
+//    TensorList lengths if required, and pre-set `seen` bits for parameters
+//    already bound positionally.
+// 4. On any false return (including from can_use_fast_path), earlier outputs
+//    may be partially written; callers must discard those locals and fall back
+//    to PythonArgParser.
 template <Py_ssize_t MinPos, typename... Tags>
 inline bool try_parse_pos_range(
     PyObject* const* args,
