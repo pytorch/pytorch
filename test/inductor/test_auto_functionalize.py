@@ -2465,6 +2465,29 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
             compiled = torch.compile(f, fullgraph=True, dynamic=True)
             self.assertEqual(compiled(x, b), f(x, b))
 
+    def test_mutate_dtype_view_reinplace_overlap(self):
+        # the uint8 view's offset (180) is in bytes; compared in elements against y's
+        # 72 floats it looks disjoint from y, so y was mutated in place before
+        # `before` read it
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("bump(Tensor x, Tensor(a!) buf) -> Tensor")
+
+            def bump_impl(x, buf):
+                buf.add_(1)
+                return x.clone()
+
+            lib.impl("bump", bump_impl, "CompositeExplicitAutograd")
+            lib.impl("bump", lambda x, buf: torch.empty_like(x), "Meta")
+
+            def f(x, b):
+                y = b * 2
+                before = y * 1
+                out = torch.ops.mylib.bump(x, y[5::2].view(torch.uint8))
+                return before, y * 1, out
+
+            x, b = torch.randn(4), torch.randn(8, 9)
+            self.assertEqual(torch.compile(f, fullgraph=True)(x, b), f(x, b))
+
 
 instantiate_parametrized_tests(AutoFunctionalizeTests)
 
