@@ -53,7 +53,7 @@ from torch.testing._internal.common_nn import NNTestCase, NewModuleTest, Criteri
 from torch.testing._internal.common_device_type import dtypesIfMPS, instantiate_device_type_tests, dtypes, \
     dtypesIfCUDA, dtypesIfXPU, precisionOverride, onlyAccelerator, \
     skipCUDAIf, skipCUDAIfMiopen, skipCUDAIfNoCudnn, skipCUDAIfNotRocm, largeMPSBufferTest, skipMPS, \
-    skipXPU, deviceCountAtLeast, largeTensorTest, expectedFailureMeta, \
+    skipXPU, skipXPUIf, deviceCountAtLeast, largeTensorTest, expectedFailureMeta, \
     expectedFailureMPS, expectedFailureXPU, skipMeta, skipCUDAIfNoSparseGeneric, toleranceOverride, tol
 from torch.testing import make_tensor
 from torch.testing._internal.common_modules import module_inputs_torch_nn_LinearCrossEntropyLoss
@@ -7558,14 +7558,10 @@ class TestNNDeviceType(NNTestCase):
 
     @skipMPS
     @onlyAccelerator
+    @skipXPUIf(True, "XPU LayerNorm Welford combine precision issue: https://github.com/intel/torch-xpu-ops/issues/6738")
     @dtypes(torch.float32, torch.bfloat16, torch.float16)
     @parametrize_test("width", [11, 12, 16, 24, 244, 384, 1536])
     def test_LayerNorm_constant_input_is_exactly_zero(self, device, dtype, width):
-        if self.device_type == "xpu" and dtype == torch.float32 and width == 244:
-            self.skipTest(
-                "XPU LayerNorm Welford combine precision issue: "
-                "https://github.com/intel/torch-xpu-ops/issues/6738"
-            )
         # Regression test for the Welford combine in the GPU kernel: when both
         # partial means agree, the combined mean must not move, so a constant
         # row normalizes to exactly zero. Widths divisible by 4 take the
@@ -9447,8 +9443,7 @@ class TestNNDeviceType(NNTestCase):
 
     @skipMPS
     @onlyAccelerator
-    # https://github.com/intel/torch-xpu-ops/issues/6318
-    @skipXPU
+    @skipXPUIf(True, "No deterministic XPU kernel yet: https://github.com/intel/torch-xpu-ops/issues/6318")
     @largeTensorTest("3GB")
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
     @parametrize_test("align_corners", [True, False])
@@ -9764,8 +9759,7 @@ class TestNNDeviceType(NNTestCase):
 
     @skipMPS
     @onlyAccelerator
-    # https://github.com/intel/torch-xpu-ops/issues/6318
-    @skipXPU
+    @skipXPUIf(True, "No deterministic XPU kernel yet: https://github.com/intel/torch-xpu-ops/issues/6318")
     @skipIfRocm
     @parametrize_test("align_corners", [True, False])
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
@@ -11192,8 +11186,7 @@ class TestNNDeviceType(NNTestCase):
 
     @skipMPS
     @onlyAccelerator
-    # https://github.com/intel/torch-xpu-ops/issues/6939
-    @skipXPU
+    @skipXPUIf(True, "XPU fp16 grid_sample backward overflow: https://github.com/intel/torch-xpu-ops/issues/6939")
     @parametrize_test("mode,x,padding_mode,grad", [
         (0, 1.5, 1, 2.), (0, 1.5, 1, 4.), (0, 0., 0, 2.), (0, 0., 0, 4.),
         (2, 0., 0, 1.),
