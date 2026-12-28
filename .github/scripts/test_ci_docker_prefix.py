@@ -31,8 +31,8 @@ FAKE_CURL = """#!/usr/bin/env python3
 import json, os, re, sys
 
 url = sys.argv[-1]
-token = re.fullmatch(r"https://ghcr\\.io/token\\?scope=repository:(.+):pull", url)
-manifest = re.fullmatch(r"https://ghcr\\.io/v2/(.+)/manifests/(.+)", url)
+token = re.fullmatch(r"https://ghcr\\.io/token\\?scope=repository:(.+):pull", url)  # @lint-ignore
+manifest = re.fullmatch(r"https://ghcr\\.io/v2/(.+)/manifests/(.+)", url)  # @lint-ignore
 if token:
     request = f"{token[1]} token"
 else:
