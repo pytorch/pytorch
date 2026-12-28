@@ -443,8 +443,9 @@ def transform_args(
     preserve_scalar_precision is for ops whose eager CUDA kernels read a CPU scalar
     operand in opmath (add, sub, mul): under strict numerics with an fp16/bf16
     result, a CPU 0-dim operand is converted to opmath instead of the result dtype.
-    preserve_cpu_scalar_dtype lists argument positions whose CPU 0-dim operand of a
-    CUDA op keeps its own dtype.
+    preserve_cpu_scalar_dtype lists argument positions whose CPU 0-dim operand keeps
+    its own dtype under strict numerics with a floating result (eager's division
+    kernels read such a divisor in their own precision).
     """
 
     args_indices = [i for i, x in enumerate(args) if isinstance(x, TensorBox)]
@@ -482,6 +483,8 @@ def transform_args(
             and args[i].get_device().type == "cpu"
             and not args[i].get_size()
         ]
+        if not (dtype.is_floating_point and is_strict_cuda_triton(device)):
+            preserve_cpu_scalar_dtype = ()
 
         for i in args_indices:
             args[i] = maybe_copy_cpu_scalar(args[i], device)
@@ -498,7 +501,6 @@ def transform_args(
                     return to_dtype(arg, get_computation_dtype(dtype))
                 if (
                     preserve_cpu_scalar
-                    and device.type == "cuda"
                     and arg.get_device() == torch.device("cpu")
                     and not arg.get_size()
                 ):
@@ -1736,22 +1738,28 @@ def round(x):
 
 @register_lowering(aten.round.decimals)
 def round_decimals(x, decimals=0):
-    if not is_strict_cuda_triton(x.get_device()) or not is_float_dtype(x.get_dtype()):
+    device = x.get_device()
+    if device.type not in ("cpu", "cuda") or not is_float_dtype(x.get_dtype()):
         return fallback_handler(aten.round.decimals, add_to_fallback_set=False)(
             x, decimals=decimals
         )
     dtype = x.get_dtype()
+    # Eager's host std::pow returns inf where Python's power raises.
     try:
         scale = 10.0 ** (-decimals if decimals < 0 else decimals)
     except OverflowError:
         scale = float("inf")
-    scale = cast(float, round_scalar_to_dtype(scale, dtype))
+    # CUDA casts the power of ten to scalar_t and rounds the scaled value to it; CPU
+    # computes both in opmath.
+    cuda = device.type == "cuda"
+    if cuda:
+        scale = cast(float, round_scalar_to_dtype(scale, dtype))
 
     def fn(value):
         factor = ops.constant(scale, get_computation_dtype(dtype))
         scaled = ops.div_rn(value, factor) if decimals < 0 else ops.mul(value, factor)
-        # CUDA rounds the scalar_t product/quotient before nearbyint promotes it.
-        scaled = round_to_lowp(scaled, dtype, torch.float32)
+        if cuda:
+            scaled = round_to_lowp(scaled, dtype, torch.float32)
         rounded = ops.round(scaled)
         return ops.mul(rounded, factor) if decimals < 0 else ops.div_rn(rounded, factor)
 
@@ -8777,20 +8785,13 @@ def _div_rn(a, b):
     return ops.div_rn(a, b)
 
 
-def _strict_div_dtype(a, b, promotion=None) -> torch.dtype | None:
+def _strict_div_dtype(a, b) -> torch.dtype | None:
+    """The floating dtype of promoted division operands under strict numerics."""
     tensors = [x for x in (a, b) if isinstance(x, (TensorBox, ExpandView))]
     if not tensors or not any(is_strict_cuda_triton(x.get_device()) for x in tensors):
         return None
-    dtype = (
-        tensors[0].get_dtype()
-        if promotion is None
-        else get_promoted_dtype(a, b, type_promotion_kind=promotion)
-    )
-    return (
-        dtype
-        if dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-        else None
-    )
+    dtype = tensors[0].get_dtype()
+    return dtype if dtype.is_floating_point else None
 
 
 def _strict_scalar_divisor(b):
@@ -8913,7 +8914,7 @@ def div_mode(a, b, rounding_mode=None):
         True,
         ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
         False,
-        preserve_cpu_scalar_dtype=(1,) if _strict_div_dtype(a, b) is not None else (),
+        preserve_cpu_scalar_dtype=(1,),
     )
     both_integer = is_integer_type(a) and is_integer_type(b)
     both_boolean = is_boolean_type(a) and is_boolean_type(b)
@@ -9372,9 +9373,7 @@ def div(a, b):
         ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         False,
         # Eager reads a CPU scalar divisor in its own dtype, even for integer dividends.
-        preserve_cpu_scalar_dtype=(1,)
-        if _strict_div_dtype(a, b, ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT)
-        else (),
+        preserve_cpu_scalar_dtype=(1,),
     )
     dtype = _strict_div_dtype(a, b)
     if dtype is not None and isinstance(b, (int, float)):
@@ -10067,6 +10066,7 @@ def _addc_pointwise(self, tensor1, tensor2, value, multiply):
         ),
     )
     loaders = tuple(inp.make_loader() for inp in (self, tensor1, tensor2))
+    value_loader = value.make_loader() if isinstance(value, IRNode) else None
     device = self.get_device()
     if multiply:
         use_fma = inductor_prims.addcmul_uses_fma(device, dtype)
@@ -10091,11 +10091,13 @@ def _addc_pointwise(self, tensor1, tensor2, value, multiply):
         combined = operation(a, b)
         if not multiply and value == 1:
             return ops.add(accumulator, combined)
-        scale = (
-            ops.index_expr(value, dtype)
-            if isinstance(value, sympy.Basic)
-            else ops.constant(value, dtype)
-        )
+        if isinstance(value, sympy.Basic):
+            scale = ops.index_expr(value, dtype)
+        elif value_loader is not None:
+            # Eager reads a 0-d tensor value as a double Scalar, then opmath.
+            scale = ops.to_dtype(value_loader(()), get_computation_dtype(dtype))
+        else:
+            scale = ops.constant(value, dtype)
         result = (
             ops.fma(scale, combined, accumulator)
             if use_fma
@@ -10123,6 +10125,16 @@ def addcmul(self, tensor1, tensor2, *, value=1):
 
 @register_lowering(aten.addcdiv, broadcast=True)
 def addcdiv(self, tensor1, tensor2, *, value=1):
+    return _addc_pointwise(self, tensor1, tensor2, value, False)
+
+
+@register_lowering(inductor_prims.addcdiv, type_promotion_kind=None)
+def addcdiv_tensor_value(self, tensor1, tensor2, value):
+    # Only the tensors take part in type promotion; the 0-d value is a Scalar.
+    kind = ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    promoted, _ = transform_args([self, tensor1, tensor2], {}, True, kind, False)
+    self, tensor1, tensor2 = promoted
+    value = maybe_copy_cpu_scalar(value, self.get_device())
     return _addc_pointwise(self, tensor1, tensor2, value, False)
 
 
@@ -10181,8 +10193,56 @@ logical_xor = register_pointwise(
 )
 maximum = register_pointwise(aten.maximum)
 minimum = register_pointwise(aten.minimum)
-register_lowering(aten.clamp_min)(maximum)
-register_lowering(aten.clamp_max)(minimum)
+
+
+def _saturate_clamp_bound(x, bound):
+    """Saturate an integer scalar bound to an integral result dtype's range. Eager
+    drops a bound outside that range (or raises if no value is representable)
+    instead of wrapping it into the dtype."""
+    symbolic = isinstance(bound, sympy.Expr)
+    if isinstance(bound, bool) or not (
+        isinstance(bound, int) or (symbolic and bound.is_integer)
+    ):
+        return bound
+    dtype = get_promoted_dtype(
+        x, bound, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
+    if not is_integer_dtype(dtype):
+        return bound
+    limits = torch.iinfo(dtype)
+    if not symbolic:
+        return min(max(bound, limits.min), limits.max)
+    # SymInt bounds are int64, so only narrower limits apply (uint64's max does not fit).
+    int64 = torch.iinfo(torch.int64)
+    if limits.min > int64.min:
+        bound = Max(bound, limits.min)
+    if limits.max < int64.max:
+        bound = Min(bound, limits.max)
+    return bound
+
+
+@register_lowering(aten.clamp_min, type_promotion_kind=None)
+def clamp_min(x, min):
+    return maximum(x, _saturate_clamp_bound(x, min))
+
+
+@register_lowering(aten.clamp_max, type_promotion_kind=None)
+def clamp_max(x, max):
+    return minimum(x, _saturate_clamp_bound(x, max))
+
+
+@register_lowering(aten.threshold, type_promotion_kind=None)
+def threshold(x, threshold, value):
+    # CUDA compares against the threshold converted to x's dtype; CPU compares
+    # reduced floating types in float32.
+    threshold, value = promote_constants(
+        [x, threshold, value], round_scalar_constants=x.get_device().type == "cuda"
+    )[1:]
+    return make_pointwise(lambda a, t, v: ops.where(ops.le(a, t), v, a))(
+        x, threshold, value
+    )
+
+
 register_op_dtype_propagation_rules(
     "fmaximum",
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
