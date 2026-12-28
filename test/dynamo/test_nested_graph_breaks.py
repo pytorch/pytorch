@@ -568,6 +568,27 @@ class NestedGraphBreakTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(ref, res)
         self.assertEqual(cnts.frame_count, 3)
 
+    @parametrize("alias_first", [False, True])
+    @torch._dynamo.config.patch(nested_graph_breaks=True)
+    def test_forwarded_local_does_not_recompile_prefix(self, alias_first):
+        def inner(x, other):
+            y = x + 1
+            torch._dynamo.graph_break()
+            return y, other
+
+        def fn(x, other):
+            return inner(x, other)
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnts, dynamic=False)
+        x = torch.ones(2)
+        first, second = (x, x.clone()) if alias_first else (x.clone(), x)
+        for other in (first, second, torch.ones(3), None):
+            result = opt_fn(x, other)
+            self.assertEqual(result, fn(x, other))
+            self.assertIs(result[1], other)
+        self.assertEqual(cnts.frame_count, 1)
+
     def test_cells(self):
         def f1(x1):
             cell1 = x1 + 1
