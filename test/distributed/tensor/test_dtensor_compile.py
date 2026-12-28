@@ -1701,6 +1701,7 @@ def forward(self, arg0_1, arg1_1, arg2_1):
 
 class TestDTensorCompileGrad(_DTensorCompileBase):
     hw_classification = HardwareClassification.ACCELERATOR
+    device_type: str
 
     @skipHPU
     def test_dtensor_partial_placement_redistribute_unbalanced_correct_strides(
@@ -1937,13 +1938,13 @@ class TestDTensorCompileGrad(_DTensorCompileBase):
             out = layer_norm.permute(0, 2, 1)
             return out
 
-        x = torch.randn(4, 2, 4, requires_grad=True, device=device)
+        x = torch.randn(4, 2, 4, requires_grad=True, device=self.device_type)
         x_dt = DTensor.from_local(x, mesh, [Shard(1)], run_check=False)
 
-        y = torch.randn(4, requires_grad=True, device=device)
+        y = torch.randn(4, requires_grad=True, device=self.device_type)
         y_dt = DTensor.from_local(y, mesh, [Replicate()], run_check=False)
 
-        z = torch.randn(4, requires_grad=True, device=device)
+        z = torch.randn(4, requires_grad=True, device=self.device_type)
         z_dt = DTensor.from_local(z, mesh, [Replicate()], run_check=False)
 
         opt_fn = torch.compile(fn, backend="inductor", fullgraph=True)
@@ -3118,11 +3119,15 @@ class TestDTensorCompileHash(_DTensorCompileBase):
         self.assertNotEqual(h0, h1)
 
 
-instantiate_device_type_tests(TestDTensorCompileGrad, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestDTensorCompileGrad, globals(), allow_mps=True, allow_xpu=True
+)
 instantiate_device_type_tests(
     TestDTensorCompileCollectives, globals(), except_for=["cpu"], allow_xpu=True
 )
-instantiate_device_type_tests(TestDTensorCompileMesh, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestDTensorCompileMesh, globals(), allow_mps=True, allow_xpu=True
+)
 instantiate_device_type_tests(TestDTensorCompileHash, globals(), allow_xpu=True)
 
 
