@@ -236,10 +236,30 @@ class NCCLPeerAllocInfo : public c10::intrusive_ptr_target {
 
     // Starting from NCCL 2.28, we can get peer pointers.
     const size_t arr_size = sizeof(void*) * world_size_;
-    buffers_dev_ = reinterpret_cast<void**>(
-        c10::cuda::CUDACachingAllocator::raw_alloc(arr_size));
-    signal_pads_dev_ = reinterpret_cast<void**>(
-        c10::cuda::CUDACachingAllocator::raw_alloc(arr_size));
+#if defined(USE_ROCM) && NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0)
+    // The tables are uploaded on the setup stream below, which does not wait
+    // on the current stream. Allocate them from the setup stream's pool so they
+    // cannot reuse a block that pending current-stream work (e.g. a collective
+    // on a just-freed input) still writes to.
+    const bool upload_on_setup_stream = mgr.capture_allocation_supported();
+    if (upload_on_setup_stream) {
+      const cudaStream_t setup_stream = mgr.capture_setup_stream();
+      c10::cuda::CUDAStreamCaptureModeGuard capture_mode_guard{
+          cudaStreamCaptureModeRelaxed};
+      buffers_dev_ = reinterpret_cast<void**>(
+          c10::cuda::CUDACachingAllocator::raw_alloc_with_stream(
+              arr_size, setup_stream));
+      signal_pads_dev_ = reinterpret_cast<void**>(
+          c10::cuda::CUDACachingAllocator::raw_alloc_with_stream(
+              arr_size, setup_stream));
+    } else
+#endif
+    {
+      buffers_dev_ = reinterpret_cast<void**>(
+          c10::cuda::CUDACachingAllocator::raw_alloc(arr_size));
+      signal_pads_dev_ = reinterpret_cast<void**>(
+          c10::cuda::CUDACachingAllocator::raw_alloc(arr_size));
+    }
     buffers_.resize(world_size_);
     signal_pads_.resize(world_size_);
 
@@ -291,7 +311,7 @@ class NCCLPeerAllocInfo : public c10::intrusive_ptr_target {
   // A host-side wait is illegal under a Global-mode capture even on a
   // non-captured stream, so the synchronize runs in Relaxed thread mode, as
   // alloc() does for its setup-stream memset. CUDA keeps its synchronous path.
-  if (mgr.capture_allocation_supported()) {
+  if (upload_on_setup_stream) {
     std::lock_guard<std::mutex> setup_lock(mgr.capture_setup_mutex());
     const cudaStream_t setup_stream = mgr.capture_setup_stream();
     c10::cuda::CUDAStreamCaptureModeGuard capture_mode_guard{
