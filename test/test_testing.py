@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import types
 import unittest
 import unittest.mock
 import xml.etree.ElementTree as ET
@@ -29,7 +30,7 @@ import torch
 from torch.testing import make_tensor
 from torch.testing._internal.common_utils import (
     IS_CI, IS_FBCODE, IS_JETSON, IS_MACOS, IS_SANDCASTLE, IS_WINDOWS, TestCase, run_tests, slowTest,
-    parametrize, reparametrize, subtest, instantiate_parametrized_tests, dtype_name,
+    parametrize, reparametrize, subtest, instantiate_parametrized_tests, import_device_type_tests, dtype_name,
     TEST_CUDA, TEST_WITH_CROSSREF, TEST_WITH_PERIODIC, TEST_WITH_ROCM, decorateIf, periodic, skipIfTorchDynamo, skipIfXpu,
     getRocmVersion, TemporaryFileName, sanitize_pytest_xml, set_cwd, add_skip_condition, check_if_enable, lazy_skip_if, skip_reason_at_collection,
     HardwareClassification,
@@ -611,6 +612,70 @@ instantiate_device_type_tests(TestTesting, globals())
 
 
 class TestFrameworkUtils(TestCase):
+
+    def test_import_device_type_tests(self):
+        class TestGeneric(TestCase):
+            def test_example(self, device):
+                pass
+
+        module = types.ModuleType(__name__)
+        module.TestGeneric = TestGeneric
+        with unittest.mock.patch(
+            "torch.testing._internal.common_device_type.get_desired_device_type_test_bases",
+            return_value=[CPUTestBase],
+        ):
+            instantiate_device_type_tests(TestGeneric, vars(module))
+
+        class TestGenericUnrelated(TestGeneric):
+            pass
+
+        module.TestGenericUnrelated = TestGenericUnrelated
+
+        scope = {}
+        import_device_type_tests(module, "TestGeneric", scope)
+        self.assertEqual(list(scope), ["TestGenericCPU"])
+        self.assertIs(scope["TestGenericCPU"], module.TestGenericCPU)
+
+        del module.TestGenericCPU
+        with self.assertRaisesRegex(KeyError, "TestGenericCPU"):
+            import_device_type_tests(module, "TestGeneric", {})
+
+        with self.assertRaisesRegex(ImportError, "OtherTemplate"):
+            import_device_type_tests(module, "OtherTemplate", {})
+
+    def test_import_device_type_tests_no_devices(self):
+        class TestGeneric(TestCase):
+            def test_example(self, device):
+                pass
+
+        module = types.ModuleType(__name__)
+        module.TestGeneric = TestGeneric
+        with unittest.mock.patch(
+            "torch.testing._internal.common_device_type.get_desired_device_type_test_bases",
+            return_value=[],
+        ):
+            instantiate_device_type_tests(TestGeneric, vars(module))
+        scope = {}
+        import_device_type_tests(module, "TestGeneric", scope)
+        self.assertEqual(scope, {})
+
+    def test_import_device_type_tests_collision(self):
+        class TestGeneric(TestCase):
+            def test_example(self, device):
+                pass
+
+        module = types.ModuleType(__name__)
+        module.TestGeneric = TestGeneric
+        with unittest.mock.patch(
+            "torch.testing._internal.common_device_type.get_desired_device_type_test_bases",
+            return_value=[CPUTestBase, MPSTestBase],
+        ):
+            instantiate_device_type_tests(TestGeneric, vars(module))
+        existing = object()
+        scope = {"TestGenericMPS": existing}
+        with self.assertRaisesRegex(RuntimeError, "TestGenericMPS"):
+            import_device_type_tests(module, "TestGeneric", scope)
+        self.assertEqual(scope, {"TestGenericMPS": existing})
 
     def test_rocm_version_uses_sdk_version(self):
         with (
