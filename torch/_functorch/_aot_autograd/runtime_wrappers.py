@@ -65,7 +65,6 @@ from .collect_metadata_analysis import run_functionalized_fw_and_collect_metadat
 from .descriptors import (
     AOTInput,
     AOTOutput,
-    DummyAOTInput,
     MetadataMutationAOTOutput,
     PlainAOTInput,
     SyntheticBaseAOTInput,
@@ -2285,17 +2284,13 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
 def merge_view_inputs(
     aot_config: AOTConfig,
     fwd_inputs: list[Any],
-    # This is None when called at runtime from post_compile closure
-    fwd_inputs_descs: list[AOTInput] | None,
+    fwd_inputs_descs: list[AOTInput],
     mutated_input_info: list[InputAliasInfo],
     *,
     # The autograd case currently has more restrictions than the inference case.
     is_inference: bool,
     inputs_mutated_in_bw: list[int],
 ) -> tuple[list[Any], list[AOTInput], list[int | tuple[int, torch.Tensor]] | None]:
-    if fwd_inputs_descs is None:
-        fwd_inputs_descs = [DummyAOTInput(i) for i in range(len(fwd_inputs))]
-
     def _are_differentiable_views(view1: torch.Tensor, view2: torch.Tensor) -> bool:
         if view1 is view2:
             return True
@@ -2393,6 +2388,11 @@ def merge_view_inputs(
     other_args = []
     base_args_descs = []
     other_args_descs = []
+
+    def keep_separate(input_indices: list[int]) -> None:
+        other_args.extend(fwd_inputs[i] for i in input_indices)
+        other_args_descs.extend(fwd_inputs_descs[i] for i in input_indices)
+
     for i, (inpt, source) in enumerate(zip(fwd_inputs, fwd_inputs_descs)):
         if isinstance(inpt, Tensor):
             storage_ref = StorageWeakRef(inpt.untyped_storage())
@@ -2414,12 +2414,7 @@ def merge_view_inputs(
             mutates_data[inpt_idx]
             for inpt_idx in aliased_input_indices
         ):
-            other_args.extend(
-                fwd_inputs[curr_idx] for curr_idx in aliased_input_indices
-            )
-            other_args_descs.extend(
-                fwd_inputs_descs[curr_idx] for curr_idx in aliased_input_indices
-            )
+            keep_separate(aliased_input_indices)
             continue
 
         # Here, we attempt to do a more complicated check to detect false aliasing
@@ -2435,12 +2430,7 @@ def merge_view_inputs(
             use_partition_guard=use_partition_guard,
         )
         if len(aliased_input_indices_no_false_sharing) <= 1:
-            other_args.extend(
-                fwd_inputs[curr_idx] for curr_idx in aliased_input_indices
-            )
-            other_args_descs.extend(
-                fwd_inputs_descs[curr_idx] for curr_idx in aliased_input_indices
-            )
+            keep_separate(aliased_input_indices)
             continue
 
         # We detected an input that was mutated, AND aliases with another input.
@@ -2465,12 +2455,7 @@ def merge_view_inputs(
                 fwd_inputs[i].requires_grad for i in aliased_input_indices
             ) and (base is None or not base.requires_grad)
             if error is not None or len(is_leaf) > 1 or drops_grad:
-                other_args.extend(
-                    fwd_inputs[curr_idx] for curr_idx in aliased_input_indices
-                )
-                other_args_descs.extend(
-                    fwd_inputs_descs[curr_idx] for curr_idx in aliased_input_indices
-                )
+                keep_separate(aliased_input_indices)
                 continue
         elif error is not None:
             raise AssertionError(error)
@@ -2501,8 +2486,7 @@ def merge_view_inputs(
             # to have incorrect sizes.
             example_idx = aliased_input_indices[0]
             example_alias = fwd_inputs[example_idx]
-            # Note that this function is reused at both trace time and runtime.
-            # At trace time, we're under a FakeMode so synthetic_base becomes a FakeTensor.
+            # We're under a FakeMode, so synthetic_base becomes a FakeTensor.
             synthetic_base = torch.empty(
                 (0,), dtype=example_alias.dtype, device=example_alias.device
             )
