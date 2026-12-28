@@ -1,4 +1,4 @@
-"""Extracts the forward or the backward graph from the joint graph."""
+"""Extracts the forward or the backward graph from the joint graph, and collects the symbols that the backward must bind."""
 
 from __future__ import annotations
 
