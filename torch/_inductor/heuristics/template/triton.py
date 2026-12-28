@@ -25,6 +25,7 @@ from torch.utils._triton import has_triton_stable_tma_api
 
 from ... import config
 from ...autows_utils import has_two_ctas, meta_ws_enabled
+from ...ir import fixed_layout_snapshot
 from ...kernel.bmm import (
     bmm_template,
     xpu_non_persistent_bmm_template,
@@ -3744,7 +3745,7 @@ class TMATemplateConfigMixin(TMAWorkspaceMixin, MMTemplateConfigMixin):
             # outer stride whose hint is 1 as unaligned.
             stride = [
                 V.graph.sizevars.replace_backed_symbols_with_hints(st)
-                for st in node.layout.stride
+                for st in fixed_layout_snapshot(node).stride
             ]
             inner = tma_inner_dim(stride)
             if inner is None:
@@ -4239,8 +4240,8 @@ class GroupedMMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
             "SCALED": op_name == "scaled_grouped_mm",
             "A_IS_2D": a_is_2d,
             "B_IS_2D": b_is_2d,
-            "A_IS_K_MAJOR": mat_a.get_stride()[-1] == 1,
-            "B_IS_K_MAJOR": mat_b.get_stride()[-2] == 1,
+            "A_IS_K_MAJOR": fixed_layout_snapshot(mat_a).stride[-1] == 1,
+            "B_IS_K_MAJOR": fixed_layout_snapshot(mat_b).stride[-2] == 1,
             "USE_FAST_ACCUM": kernel_inputs.get_scalar("use_fast_accum"),
             "NUM_SMS": get_num_sms(),
             "USE_TMA_LOAD": use_tma_load,
