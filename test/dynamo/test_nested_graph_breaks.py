@@ -251,6 +251,26 @@ class NestedGraphBreakTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(cnts.frame_count, 2)
         self.assertEqual(cnts.op_count, 6)
 
+    @torch._dynamo.config.patch(nested_graph_breaks=True)
+    def test_forwarded_stack_input_does_not_recompile_prefix(self):
+        def inner(x):
+            y = x + 1
+            torch._dynamo.graph_break()
+            return y
+
+        def fn(x, other):
+            # Python loads other before the nested call.
+            return other, inner(x)
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnts, dynamic=False)
+        x = torch.ones(2)
+        for other in (x, x.clone(), torch.ones(3), None):
+            result = opt_fn(x, other)
+            self.assertEqual(result, fn(x, other))
+            self.assertIs(result[0], other)
+        self.assertEqual(cnts.frame_count, 1)
+
     def test_single_graph_break_repeat(self):
         global f1, f2, f3
 
