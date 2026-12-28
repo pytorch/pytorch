@@ -8,6 +8,8 @@
 
 #include "CuptiActivityApi.h"
 
+#include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <chrono>
 #include <mutex>
 #include <thread>
@@ -16,6 +18,7 @@
 #include <unistd.h>
 #endif
 
+#include "DeviceProperties.h"
 #include "DeviceUtil.h"
 #include "Logger.h"
 
@@ -404,7 +407,17 @@ void CuptiActivityApi::enableCuptiActivities(
       CUPTI_CALL(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_MEMSET));
     }
     if (activity == CONCURRENT_KERNEL) {
-      CUPTI_CALL(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL));
+      const auto status = CUPTI_CALL(
+          cuptiActivityEnable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL));
+      // CUPTI does not say which device it rejected, so name all of them.
+      if (status == CUPTI_ERROR_INVALID_DEVICE) {
+        LOG(ERROR) << fmt::format(
+            "The installed CUPTI (version {}) does not support a GPU on this "
+            "machine ({}). This trace will have no GPU kernels. Upgrade CUPTI "
+            "to a version that supports this GPU.",
+            cuptiVersion,
+            fmt::join(deviceNames(), ", "));
+      }
     }
     if (activity == EXTERNAL_CORRELATION) {
       CUPTI_CALL(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION));
