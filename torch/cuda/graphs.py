@@ -244,16 +244,17 @@ def _replace_node_with_kernels(
     ``node`` is kept in parallel with the chain and annotations are copied rather
     than moved. Returns the added kernel nodes.
     """
-    from torch.cuda._graph_annotations import transfer_node_annotations
+    from torch.cuda._graph_annotations import (
+        _get_dependent_nodes,
+        transfer_node_annotations,
+    )
 
     drv: Any = _cuda_driver
     rt: Any = _cuda_runtime
     _, _, nd = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, 0))
     deps, dep_edges, _ = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, nd))
-    _, _, no = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(node, 0))
-    outs, out_edges, _ = _check_cuda_bindings(
-        drv.cuGraphNodeGetDependentNodes(node, no)
-    )
+    outs, out_edges = _get_dependent_nodes(node)
+    no = len(outs)
     old_tools_id = (
         _check_cuda_bindings(rt.cudaGraphNodeGetToolsId(node))
         if carry_annotations
@@ -1821,6 +1822,7 @@ class CUDAGraph(_CUDAGraph):
         if self._instantiate_graph_data is not None:
             return self._instantiate_graph_data
         from torch.cuda._graph_annotations import (
+            _get_dependent_nodes,
             _get_graph_nodes,
             _get_node_type,
             _is_tools_id_unavailable,
@@ -1956,21 +1958,16 @@ class CUDAGraph(_CUDAGraph):
                 }
             )
 
-        _, _, _, num_edges = _check_cuda_bindings(
-            _cuda_runtime.cudaGraphGetEdges(raw, numEdges=0)
-        )
+        # Query outgoing edges per node rather than calling cudaGraphGetEdges:
+        # cuGraphGetEdges_v2 scales O(N^2) inside libcuda.so on large graphs.
         edge_infos: list[dict] = []
-        if num_edges > 0:
-            from_nodes, to_nodes, edge_data, num_edges = _check_cuda_bindings(
-                _cuda_runtime.cudaGraphGetEdges(raw, numEdges=num_edges)
-            )
-            for i in range(num_edges):
-                src = handle_to_idx.get(int(from_nodes[i]))
-                dst = handle_to_idx.get(int(to_nodes[i]))
-                if src is not None and dst is not None:
+        for src, node in enumerate(nodes):
+            dependents, edge_data = _get_dependent_nodes(node)
+            for dep, annotation in zip(dependents, edge_data):
+                dst = handle_to_idx.get(int(dep))
+                if dst is not None:
                     node_infos[src]["dependents"].append(dst)
                     node_infos[dst]["dependencies"].append(src)
-                    annotation = edge_data[i]
                     edge_infos.append(
                         {
                             "from": src,
@@ -2202,7 +2199,9 @@ class graph:
         https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__STREAM.html#group__CUDART__STREAM_1g9d0535d93a214cbf126835257b16ba85
     """
 
+    # Used for captures on its own device; other devices get a stream of their own.
     default_capture_stream: torch.cuda.Stream | None = None
+    _device_capture_streams: dict[int, torch.cuda.Stream] = {}
 
     def __init__(
         self,
@@ -2215,21 +2214,32 @@ class graph:
         check_input_liveness: bool = False,
     ):
         self._annotation_config = _parse_annotation_config(annotation_config)
-        # Lazy-init of default_capture_stream helps avoid circular-import errors.
-        # Not thread safe, but graphs already have the general (explicitly documented)
-        # restriction that only one capture may be underway at a time in the process.
-        if stream is None and self.__class__.default_capture_stream is None:
-            self.__class__.default_capture_stream = torch.cuda.Stream()
 
         # Keep a MemPool object so that capture_begin can check its device.
         if not _is_mem_pool(pool):
             pool = _get_pool_id(pool)
         self.pool: tuple[()] | tuple[_GraphPool] = () if pool is None else (pool,)
-        self.capture_stream = (
-            stream if stream is not None else self.__class__.default_capture_stream
-        )
-        if self.capture_stream is None:
-            raise AssertionError("capture_stream must not be None")
+        if stream is not None:
+            self.capture_stream = stream
+        else:
+            # Lazy-init of default_capture_stream helps avoid circular-import errors.
+            # Not thread safe, but graphs already have the general (explicitly documented)
+            # restriction that only one capture may be underway at a time in the process.
+            default_stream = self.__class__.default_capture_stream
+            if default_stream is None:
+                default_stream = torch.cuda.Stream()
+                self.__class__.default_capture_stream = default_stream
+                self.capture_stream = default_stream
+            else:
+                device = torch.cuda.current_device()
+                if default_stream.device_index == device:
+                    self.capture_stream = default_stream
+                else:
+                    # Entering a stream of another device would switch to that device.
+                    device_streams = self.__class__._device_capture_streams
+                    if device not in device_streams:
+                        device_streams[device] = torch.cuda.Stream()
+                    self.capture_stream = device_streams[device]
         self.stream_ctx = torch.cuda.stream(self.capture_stream)
         self.cuda_graph = cuda_graph
         self.capture_error_mode = capture_error_mode
