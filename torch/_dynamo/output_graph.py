@@ -219,6 +219,7 @@ if TYPE_CHECKING:
     from torch._dynamo.variables.functions import LocalGeneratorObjectVariable
     from torch._inductor import _CudagraphAnnotation
     from torch.multiprocessing.reductions import StorageWeakRef
+    from torch.fx.experimental.recording import FakeTensorMeta
 
 log = logging.getLogger(__name__)
 graph_tabular_log = torch._logging.getArtifactLogger(__name__, "graph")
@@ -810,6 +811,7 @@ class OutputGraph(OutputGraphCommon):
         # Map from graph input's `Source` to its `VariableTracker` to
         # de-duplicate graph inputs by source and reuse the tracker
         self.input_source_to_var: dict[Source, VariableTracker] = {}
+        self.mutated_view_outputs: dict[int, variables.TensorVariable] = {}
         # List of TensorVariables that are leaf tensors created in-graph
         # (e.g., nn.Parameter via tracable_create_parameter). These need to be
         # tracked separately from input_source_to_var for backward() auto-detection.
@@ -864,6 +866,14 @@ class OutputGraph(OutputGraphCommon):
         # GraphArgs that got pruned, and things like Tensor attributes which
         # aren't explicit graph inputs.  Used by shape guard
         self.tracked_fakes: list[TrackedFake] = []
+        # Key by fake identity because distinct views can share storage.
+        self.input_view_metadata: dict[int, FakeTensorMeta] = {}
+        # Ids of graph inputs whose metadata was snapshotted for guard
+        # construction after a traced inplace view.
+        self.input_view_snapshot_ids: set[int] = set()
+        self.pending_input_rank_checks: dict[
+            int, tuple[torch.Tensor, torch._ops.OpOverload]
+        ] = {}
 
         shape_env = ShapeEnv(
             # Reference Cycle!
@@ -3502,6 +3512,16 @@ class OutputGraph(OutputGraphCommon):
         representation of the generated Python code if generate_pycode_prologue
         is enabled, otherwise None.
         """
+        # Rank can be restored during generator cleanup as well as in the
+        # frame body. Reject persistent growth before submitting any prefix.
+        for key, (fake, op) in self.pending_input_rank_checks.items():
+            if fake.ndim > self.input_view_metadata[key].dim():
+                from .variables.torch import _unsupported_input_view
+
+                with torch._guards.TracingContext.clear_frame():
+                    self.run_compiler_collective()
+                _unsupported_input_view(op, skip_frame=True)
+
         with torch._guards.TracingContext.clear_frame():
             from .eval_frame import _disable_compiled_graph
 
@@ -4330,9 +4350,11 @@ class OutputGraph(OutputGraphCommon):
         self.dynamo_flat_name_to_original_fqn.clear()
         self.tracing_context.clear()
         self.input_source_to_var.clear()
+        self.mutated_view_outputs.clear()
         self.leaf_var_creation_order.clear()
         self.unspec_variable_map.clear()
         self.backward_state.clear()
+        self.pending_input_rank_checks.clear()
         self._pending_event_record_violations.clear()
 
     def add_graph_finalizer(

@@ -48,6 +48,7 @@ from .variables.functions import (
     LocalGeneratorObjectVariable,
 )
 from .variables.lazy import ComputedLazyConstantVariable, LazyConstantVariable
+from .variables.misc import DelayGraphBreakVariable, GetAttrVariable
 from .variables.nn_module import NNModuleVariable
 from .variables.script_object import CustomClassObjectVariable
 from .variables.tensor import (
@@ -208,6 +209,7 @@ class PyCodegen:
             if (
                 allow_cache
                 and value.source is not None
+                and not self._needs_reconstruction_after_mutation(value)
                 and (
                     self.value_from_source
                     or isinstance(value.mutation_type, ValueMutationExisting)
@@ -232,6 +234,45 @@ class PyCodegen:
 
     def graph_output_vars(self) -> list[VariableTracker]:
         return [x.variable for x in self.graph_outputs.values()]
+
+    def _mutated_view_output(self, value: VariableTracker) -> TensorVariable | None:
+        if (
+            self.tx.output.mutated_view_outputs
+            and value.is_realized()
+            and isinstance(value, TensorVariable)
+        ):
+            return value.mutated_view_output(self.tx)
+        return None
+
+    def _needs_reconstruction_after_mutation(self, value: VariableTracker) -> bool:
+        output = self.tx.output
+        # A saved shape or complex view belongs to the time of the read.
+        source = value.source
+        while output.input_view_snapshot_ids and isinstance(source, ChainedSource):
+            attr = source
+            source = source.base
+            if not isinstance(attr, AttrSource) or attr.member not in (
+                "shape",
+                "real",
+                "imag",
+            ):
+                continue
+            tensor = output.input_source_to_var.get(source)
+            if not isinstance(tensor, TensorVariable):
+                continue
+            fake = tensor.proxy.node.meta.get("example_value")
+            if id(fake) in output.input_view_snapshot_ids:
+                # AOT replays complex views with view_as_real, which rejects conjugates.
+                if attr.member == "shape" or (fake.is_complex() and not fake.is_conj()):
+                    return True
+        if not output.mutated_view_outputs:
+            return False
+        if (
+            type(value) is DelayGraphBreakVariable
+            and type(value.callable_var) is GetAttrVariable
+        ):
+            value = value.callable_var.obj
+        return self._mutated_view_output(value) is not None
 
     def call_reconstruct(
         self, value: Union[VariableTracker, Source, "GraphArg"]
@@ -380,6 +421,7 @@ class PyCodegen:
         if (
             value.source is not None
             and allow_cache
+            and not self._needs_reconstruction_after_mutation(value)
             and not (
                 value.is_realized() and isinstance(value, LocalGeneratorObjectVariable)
             )
@@ -553,6 +595,9 @@ class PyCodegen:
         self.top_of_stack = value
 
     def add_graph_output(self, value: VariableTracker) -> int:
+        view = self._mutated_view_output(value)
+        if view is not None:
+            value = view
         graph_outputs_key = id(value.as_proxy())
         if graph_outputs_key not in self.graph_outputs:
             self.graph_outputs[graph_outputs_key] = GraphOutputEntry(
