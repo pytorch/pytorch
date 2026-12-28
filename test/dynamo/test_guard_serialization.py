@@ -5375,7 +5375,19 @@ class TestGuardSerialization(TestGuardSerializationBase):
             ref, loaded = self._test_serialization(
                 "AUTOGRAD_SAVED_TENSORS_HOOKS", fn, x
             )
+        with torch.autograd.graph.saved_tensors_hooks(*hooks(["v1", "v2", ""])):
+            self._test_check_fn(loaded, loaded, {"x": x}, True)
         with torch.autograd.graph.saved_tensors_hooks(*hooks(["", "v1", "v2"])):
+            self._test_check_fn(loaded, loaded, {"x": x}, False)
+        # The same hash on a different node must not match either: the None
+        # entry is skipped, so only the node index tells these apart.
+        with torch.autograd.graph.saved_tensors_hooks(*hooks(["v1"])):
+            ref, loaded = self._test_serialization(
+                "AUTOGRAD_SAVED_TENSORS_HOOKS", fn, x
+            )
+        with torch.autograd.graph.saved_tensors_hooks(*hooks(["v1"])):
+            self._test_check_fn(loaded, loaded, {"x": x}, True)
+        with torch.autograd.graph.saved_tensors_hooks(*hooks([None, "v1"])):
             self._test_check_fn(loaded, loaded, {"x": x}, False)
 
     def test_autograd_saved_tensors_hooks_reuses_result_per_hook_set(self):
