@@ -312,6 +312,7 @@ class TestNcclEstimateDeviceResolution(TestCase):
             estimate_nccl_collective_runtime_from_fx_node,
             NCCL_COLL,
         )
+        from torch.distributed.distributed_c10d import Backend
 
         graph = torch.fx.Graph()
         inp = graph.placeholder("inp")
@@ -319,6 +320,7 @@ class TestNcclEstimateDeviceResolution(TestCase):
             torch.ops._c10d_functional.all_gather_into_tensor.default,
             args=(inp, 2, "pg"),
         )
+        pg = mock.Mock()
 
         with (
             mock.patch(
@@ -338,8 +340,13 @@ class TestNcclEstimateDeviceResolution(TestCase):
                 return_value=NCCL_COLL.ALL_GATHER,
             ),
             mock.patch(
-                "torch.distributed.distributed_c10d._resolve_process_group"
-            ) as resolve_pg,
+                "torch.distributed.distributed_c10d._resolve_process_group",
+                return_value=pg,
+            ),
+            mock.patch(
+                "torch.distributed.distributed_c10d.get_backend",
+                return_value=Backend.NCCL,
+            ),
             mock.patch("torch.distributed._time_estimator") as time_estimator,
         ):
             est_ms = estimate_nccl_collective_runtime_from_fx_node(
@@ -349,7 +356,7 @@ class TestNcclEstimateDeviceResolution(TestCase):
                 node, use_nccl_estimator=False
             )
 
-        resolve_pg.assert_not_called()
+        pg._get_backend.assert_not_called()
         time_estimator.assert_not_called()
         self.assertEqual(est_ms, est_ms_analytical)
         self.assertGreater(est_ms, 0)
