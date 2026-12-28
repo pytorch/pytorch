@@ -2057,20 +2057,21 @@ class TestCompileOnOneRankDeviceContext(TestCase):
             self.assertEqual(out.device, torch.device(f"{device_type}", 0))
 
 
+_accelerator_options = {"except_for": ["cpu"], "allow_mps": True, "allow_xpu": True}
 instantiate_device_type_tests(
-    TestCompileOnOneRankGuards, globals(), except_for=["cpu"], allow_xpu=True
+    TestCompileOnOneRankGuards, globals(), **_accelerator_options
 )
 instantiate_device_type_tests(
-    TestCompileOnOneRankInductor, globals(), except_for=["cpu"], allow_xpu=True
+    TestCompileOnOneRankInductor, globals(), **_accelerator_options
 )
 instantiate_device_type_tests(
-    TestCompileOnOneRankDeviceConstructor, globals(), except_for=["cpu"], allow_xpu=True
+    TestCompileOnOneRankDeviceConstructor, globals(), **_accelerator_options
 )
 instantiate_device_type_tests(
     TestCompileOnOneRankCudaProperties, globals(), only_for=["cuda"]
 )
 instantiate_device_type_tests(
-    TestCompileOnOneRankDeviceContext, globals(), except_for=["cpu"], allow_xpu=True
+    TestCompileOnOneRankDeviceContext, globals(), **_accelerator_options
 )
 
 
