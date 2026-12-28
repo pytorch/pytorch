@@ -709,6 +709,52 @@ TYPED_TEST(ErrorFunctions, Erf) {
       [](const vec& v) { return v.erf(); },
       createDefaultUnaryTestCase<vec>(TestSeed(), false, true));
 }
+TYPED_TEST(ErrorFunctions, ErfSmall) {
+  // The default test case uses an absolute tolerance, which accepts a
+  // flush to zero for small |x|; check ulps instead.
+  using vec = TypeParam;
+  using VT = ValueType<TypeParam>;
+  std::vector<VT> inputs;
+  for (int k = 5; k <= 126; ++k) {
+    for (const double m : {1.0, 1.25, 1.5, 1.75}) {
+      inputs.push_back(static_cast<VT>(std::ldexp(m, -k)));
+      inputs.push_back(static_cast<VT>(-std::ldexp(m, -k)));
+    }
+  }
+  // Up to the 0.1 switch to the Abramowitz-Stegun branch.
+  for (const double x :
+       {0.0625,
+        0.078125,
+        0.09375,
+        static_cast<double>(std::nextafter(0.1f, 0.0f))}) {
+    inputs.push_back(static_cast<VT>(x));
+    inputs.push_back(static_cast<VT>(-x));
+  }
+  CACHE_ALIGN VT in[vec::size()];
+  CACHE_ALIGN VT out[vec::size()];
+  for (size_t base = 0; base < inputs.size(); base += vec::size()) {
+    for (const auto i : torch::headeronly::irange(vec::size())) {
+      in[i] = inputs[(base + i) % inputs.size()];
+    }
+    vec::loadu(in).erf().store(out);
+    for (const auto i : torch::headeronly::irange(vec::size())) {
+      const double expected = std::erf(static_cast<double>(in[i]));
+      const VT rounded = static_cast<VT>(std::abs(expected));
+      const double ulp =
+          std::nextafter(rounded, std::numeric_limits<VT>::infinity()) -
+          rounded;
+      EXPECT_LE(std::abs(out[i] - expected), 2 * ulp) << "x=" << in[i];
+    }
+  }
+  for (const auto i : torch::headeronly::irange(vec::size())) {
+    in[i] = static_cast<VT>(-0.0);
+  }
+  vec::loadu(in).erf().store(out);
+  for (const auto i : torch::headeronly::irange(vec::size())) {
+    EXPECT_EQ(out[i], 0);
+    EXPECT_TRUE(std::signbit(out[i]));
+  }
+}
 TYPED_TEST(ErrorFunctions, Erfc) {
   using vec = TypeParam;
   test_unary<vec>(
