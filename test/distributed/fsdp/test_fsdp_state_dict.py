@@ -68,6 +68,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     TEST_WITH_DEV_DBG_ASAN,
+    TestCase,
 )
 
 
@@ -1372,6 +1373,29 @@ class TestFSDPStateDict4GPUs(FSDPTest):
 
 
 instantiate_parametrized_tests(TestFSDPStateDict)
+
+
+class TestReplaceWithFullStateDictType(TestCase):
+    def test_restores_state_on_exception(self):
+        from torch.distributed.fsdp._common_utils import _FSDPState
+        from torch.distributed.fsdp._state_dict_utils import (
+            _replace_with_full_state_dict_type,
+        )
+
+        state = _FSDPState()
+        orig_cfg = ShardedStateDictConfig()
+        orig_type = StateDictType.SHARDED_STATE_DICT
+        state._state_dict_config = orig_cfg
+        state._state_dict_type = orig_type
+
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            with _replace_with_full_state_dict_type(state):
+                self.assertEqual(state._state_dict_type, StateDictType.FULL_STATE_DICT)
+                raise RuntimeError("boom")
+
+        self.assertEqual(state._state_dict_type, orig_type)
+        self.assertIs(state._state_dict_config, orig_cfg)
+
 
 if __name__ == "__main__":
     run_tests()
