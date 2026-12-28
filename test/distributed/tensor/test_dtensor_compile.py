@@ -54,10 +54,16 @@ from torch.distributed.tensor.parallel import (
 )
 from torch.distributed.tensor.placement_types import _StridedShard, Placement
 from torch.fx.experimental.proxy_tensor import make_fx
-from torch.testing._internal.common_device_type import skipXPUIf
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+    skipHPU,
+    skipXPUIf,
+)
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import get_devtype
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_LINUX,
     parametrize,
@@ -76,6 +82,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 from torch.testing._internal.distributed.fake_pg import FakeStore
 from torch.testing._internal.inductor_utils import HAS_GPU
 from torch.testing._internal.two_tensor import TwoTensor
+from torch.utils._triton import has_triton_for_device
 from torch.utils.checkpoint import checkpoint
 
 
@@ -225,8 +232,7 @@ def _apply_sharding(mod: nn.Module, shard_dim: int, device_mesh: DeviceMesh):
     return sharded_mod
 
 
-@instantiate_parametrized_tests
-class TestDTensorCompile(torch._dynamo.test_case.TestCase):
+class _DTensorCompileBase(torch._dynamo.test_case.TestCase):
     def setUp(self):
         super().setUp()
         torch._dynamo.config.canonicalize_output_graph_node_order = False
@@ -241,12 +247,18 @@ class TestDTensorCompile(torch._dynamo.test_case.TestCase):
         dist.destroy_process_group()
 
     @property
-    def device_type(self) -> str:
-        return device_type
-
-    @property
     def world_size(self) -> int:
         return 2
+
+    def _build_device_mesh(self, device):
+        return DeviceMesh(torch.device(device).type, torch.arange(self.world_size))
+
+
+@instantiate_parametrized_tests
+class TestDTensorCompile(_DTensorCompileBase):
+    @property
+    def device_type(self) -> str:
+        return device_type
 
     def test_dtensor_basic(self):
         mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
@@ -1686,8 +1698,14 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         self.assertEqual(fn(x3), opt_fn(x3))
         self.assertEqual(cnt.frame_count, 2)
 
-    @skipIfHpu
-    def test_dtensor_partial_placement_redistribute_unbalanced_correct_strides(self):
+
+class TestDTensorCompileGrad(_DTensorCompileBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @skipHPU
+    def test_dtensor_partial_placement_redistribute_unbalanced_correct_strides(
+        self, device
+    ):
         # Partial -> Shard on an unbalanced tensor results in:
         # - A contiguous DTensor
         # - where the inner _local_tensor is noncontiguous
@@ -1701,7 +1719,7 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         dist.destroy_process_group()
         fake_store = FakeStore()
         dist.init_process_group("fake", store=fake_store, rank=3, world_size=4)
-        mesh = DeviceMesh(self.device_type, [1, 3])
+        mesh = DeviceMesh(torch.device(device).type, [1, 3])
 
         x = torch.randn(10, 257, 160, requires_grad=True)
         x_dt = DTensor.from_local(
@@ -1724,8 +1742,9 @@ def forward(self, arg0_1, arg1_1, arg2_1):
             tmp_dt._local_tensor.stride(), tmp_dt_fake._local_tensor.stride()
         )
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    def test_dtensor_contiguous_dtensor_noncontiguous_local_as_tangent(self):
+    def test_dtensor_contiguous_dtensor_noncontiguous_local_as_tangent(self, device):
+        if not has_triton_for_device(device):
+            self.skipTest(f"requires Triton on {device}")
         # Partial -> Shard on an unbalanced tensor results in:
         # - A contiguous DTensor
         # - where the inner _local_tensor is noncontiguous
@@ -1742,7 +1761,7 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         dist.destroy_process_group()
         fake_store = FakeStore()
         dist.init_process_group("fake", store=fake_store, rank=3, world_size=4)
-        mesh = DeviceMesh(self.device_type, [1, 3])
+        mesh = DeviceMesh(torch.device(device).type, [1, 3])
 
         x = torch.randn(10, 257, 160, requires_grad=True)
         x_dt = DTensor.from_local(
@@ -1759,10 +1778,10 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         # this fails with an inductor stride assert
         out_dt.to_local().sum().backward()
 
-    def test_dynamo_to_local_grad_placements_sequence(self):
+    def test_dynamo_to_local_grad_placements_sequence(self, device):
         placements = PytreeTuple([Shard(0)])
 
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        mesh = self._build_device_mesh(device)
 
         def fn(x):
             return dt.to_local(grad_placements=placements) + 2
@@ -1775,8 +1794,8 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         out_test = fn_opt(dt)
         self.assertEqual(out_ref, out_test)
 
-    def test_dynamo_to_local_grad_placements_sequence_intermediate(self):
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+    def test_dynamo_to_local_grad_placements_sequence_intermediate(self, device):
+        mesh = self._build_device_mesh(device)
 
         def fn(x):
             placements = PytreeTuple([Shard(0)])
@@ -1790,8 +1809,8 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         out_test = fn_opt(dt)
         self.assertEqual(out_ref, out_test)
 
-    def test_dynamo_from_local_grad_placements_sequence_intermediate(self):
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+    def test_dynamo_from_local_grad_placements_sequence_intermediate(self, device):
+        mesh = self._build_device_mesh(device)
 
         placements = PytreeTuple(Shard(0))
 
@@ -1811,8 +1830,10 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         out_test = fn_opt(x)
         self.assertEqual(out_ref, out_test)
 
-    def test_dynamo_from_local_grad_placements_sequence_intermediate_as_args(self):
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+    def test_dynamo_from_local_grad_placements_sequence_intermediate_as_args(
+        self, device
+    ):
+        mesh = self._build_device_mesh(device)
 
         placements = PytreeTuple(Shard(0))
 
@@ -1832,8 +1853,8 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         out_test = fn_opt(x)
         self.assertEqual(out_ref, out_test)
 
-    def test_dynamo_to_local_kwargs(self):
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+    def test_dynamo_to_local_kwargs(self, device):
+        mesh = self._build_device_mesh(device)
 
         def fn(x):
             return dt.to_local(grad_placements=[Shard(0)]) + 2
@@ -1846,7 +1867,7 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         out_test = fn_opt(dt)
         self.assertEqual(out_ref, out_test)
 
-    def test_dynamo_to_local_custom_partial_placement(self):
+    def test_dynamo_to_local_custom_partial_placement(self, device):
         """Test that to_local works with custom Partial subclasses in grad_placements.
 
         This tests the fix for custom placement objects like _ScaledPartial that
@@ -1865,7 +1886,7 @@ def forward(self, arg0_1, arg1_1, arg2_1):
                 tensor.div_(self.reduction_divide_factor)
                 return super()._reduce_value(tensor, mesh, mesh_dim)
 
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        mesh = self._build_device_mesh(device)
         scaled_partial = ScaledPartial(reduction_divide_factor=2.0)
 
         def fn(x):
@@ -1879,8 +1900,8 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         out_test = fn_opt(dt)
         self.assertEqual(out_ref, out_test)
 
-    def test_dynamo_to_local_kwargs_forward_hook(self):
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+    def test_dynamo_to_local_kwargs_forward_hook(self, device):
+        mesh = self._build_device_mesh(device)
 
         def fw_hook(module, inp, out):
             tmp = out.to_local(grad_placements=out.placements) + 2
@@ -1903,9 +1924,10 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         out_test = opt_mod(dt)
         self.assertEqual(out_ref, out_test)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    def test_dtensor_different_gradient_placement(self):
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+    def test_dtensor_different_gradient_placement(self, device):
+        if not has_triton_for_device(device):
+            self.skipTest(f"requires Triton on {device}")
+        mesh = self._build_device_mesh(device)
 
         def fn(x, y, z):
             permute = x.permute(0, 2, 1)
@@ -1915,13 +1937,13 @@ def forward(self, arg0_1, arg1_1, arg2_1):
             out = layer_norm.permute(0, 2, 1)
             return out
 
-        x = torch.randn(4, 2, 4, requires_grad=True, device=self.device_type)
+        x = torch.randn(4, 2, 4, requires_grad=True, device=device)
         x_dt = DTensor.from_local(x, mesh, [Shard(1)], run_check=False)
 
-        y = torch.randn(4, requires_grad=True, device=self.device_type)
+        y = torch.randn(4, requires_grad=True, device=device)
         y_dt = DTensor.from_local(y, mesh, [Replicate()], run_check=False)
 
-        z = torch.randn(4, requires_grad=True, device=self.device_type)
+        z = torch.randn(4, requires_grad=True, device=device)
         z_dt = DTensor.from_local(z, mesh, [Replicate()], run_check=False)
 
         opt_fn = torch.compile(fn, backend="inductor", fullgraph=True)
@@ -1932,8 +1954,8 @@ def forward(self, arg0_1, arg1_1, arg2_1):
     @unittest.skipIf(
         IS_LINUX or TEST_WITH_SLOW, "https://github.com/pytorch/pytorch/issues/180656"
     )
-    def test_dynamo_dtensor_from_local_redistribute(self):
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+    def test_dynamo_dtensor_from_local_redistribute(self, device):
+        mesh = self._build_device_mesh(device)
 
         # pass in tensor as inputs/outputs, create DTensor and run redistribute
         # (allgather collective) inside the fn
@@ -1994,9 +2016,9 @@ def forward(self, L_x_ : torch.Tensor, L_mesh_ : torch.distributed.device_mesh.D
         # This should not throw a BypassAOTAutogradCache error
         check_cacheable(backend.graphs[0])
 
-    @skipIfHpu
-    def test_dynamo_dtensor_from_local_redistribute_async(self):
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+    @skipHPU
+    def test_dynamo_dtensor_from_local_redistribute_async(self, device):
+        mesh = self._build_device_mesh(device)
         from torch.distributed._functional_collectives import AsyncCollectiveTensor
 
         # pass in tensor as inputs/outputs, create DTensor and run redistribute
@@ -2016,7 +2038,8 @@ def forward(self, L_x_ : torch.Tensor, L_mesh_ : torch.distributed.device_mesh.D
         res = opt_fn(x)
         self.assertEqual(res, ref)
 
-    def test_dtensor_dont_recompile_on_same_placement_devicemesh(self):
+    def test_dtensor_dont_recompile_on_same_placement_devicemesh(self, device):
+        device_type = torch.device(device).type
         cnt = torch._dynamo.testing.CompileCounterWithBackend("inductor")
 
         @torch.compile(backend=cnt)
@@ -2025,21 +2048,21 @@ def forward(self, L_x_ : torch.Tensor, L_mesh_ : torch.distributed.device_mesh.D
 
         x = torch.ones(4, 4, requires_grad=True)
 
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        mesh = DeviceMesh(device_type, torch.arange(self.world_size))
         placement = Shard(1)
         fn(x)
 
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        mesh = DeviceMesh(device_type, torch.arange(self.world_size))
         placement = Shard(1)
         # no recompile, placement is unchanged
         fn(x)
 
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        mesh = DeviceMesh(device_type, torch.arange(self.world_size))
         placement = Partial()
         # recompile since placement is different
         fn(x)
 
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        mesh = DeviceMesh(device_type, torch.arange(self.world_size))
         placement = Partial()
         # no recompile, placement is unchanged
         fn(x)
@@ -2047,13 +2070,14 @@ def forward(self, L_x_ : torch.Tensor, L_mesh_ : torch.distributed.device_mesh.D
         # 2 total frames (one for Partial(), one for Shard())
         self.assertEqual(cnt.frame_count, 2)
 
-    def test_dtensor_dynamo_device_mesh_attrs(self):
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+    def test_dtensor_dynamo_device_mesh_attrs(self, device):
+        device_type = torch.device(device).type
+        mesh = DeviceMesh(device_type, torch.arange(self.world_size))
 
         # pass in tensor as inputs/outputs, create DTensor and run redistribute
         # (allgather collective) inside the fn
         def fn(x_dt):
-            if x_dt.device_mesh.device_type == f"{self.device_type}":
+            if x_dt.device_mesh.device_type == f"{device_type}":
                 return x_dt + 1
             else:
                 return x_dt + 2
@@ -2066,11 +2090,11 @@ def forward(self, L_x_ : torch.Tensor, L_mesh_ : torch.distributed.device_mesh.D
         res = opt_fn(x_dt)
         self.assertEqual(ref, res)
 
-    @skipIfHpu
-    def test_graph_input_is_async(self):
+    @skipHPU
+    def test_graph_input_is_async(self, device):
         from torch.distributed._functional_collectives import AsyncCollectiveTensor
 
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        mesh = self._build_device_mesh(device)
 
         def fn(x):
             return x.sin().sin()
@@ -2094,6 +2118,10 @@ def forward(self, arg0_1):
     sin_1 = torch.ops.aten.sin.default(sin);  sin = None
     return (sin_1,)""",
         )
+
+
+class TestDTensorCompileTangent(_DTensorCompileBase):
+    hw_classification = HardwareClassification.GENERIC
 
     @skipIfTorchDynamo()
     def test_unwrap_async_collective_tensor_tangent(self):
@@ -2128,9 +2156,14 @@ def forward(self, arg0_1):
             )
         )
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    def test_dtensor_partial_placement_graph_output(self):
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+
+class TestDTensorCompileCollectives(_DTensorCompileBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_dtensor_partial_placement_graph_output(self, device):
+        if not has_triton_for_device(device):
+            self.skipTest(f"requires Triton on {device}")
+        mesh = self._build_device_mesh(device)
 
         def fn(x):
             return x + x
@@ -2149,7 +2182,14 @@ def forward(self, arg0_1):
     @unittest.skipIf(
         torch._inductor.config.triton.native_matmul, "Matmul is now generated"
     )
-    def _test_tp_compile_comm_reordering(self):
+    def _test_tp_compile_comm_reordering(self, device):
+        if not has_triton_for_device(device):
+            self.skipTest(f"requires Triton on {device}")
+
+        device_type = torch.device(device).type
+        if device_type not in dist.distributed_c10d._device_capability():
+            self.skipTest(f"Fake process group cannot scatter {device_type} tensors")
+
         class FakeAttention(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -2182,9 +2222,9 @@ def forward(self, arg0_1):
             def forward(self, input):
                 return self.block(input)
 
-        model = FakeTransformer().to(self.device_type)
+        model = FakeTransformer().to(device)
 
-        tp_mesh = init_device_mesh(self.device_type, (2,), mesh_dim_names=("tp",))
+        tp_mesh = init_device_mesh(device_type, (2,), mesh_dim_names=("tp",))
 
         # apply sequence parallel
         parallel_plan = {
@@ -2205,7 +2245,7 @@ def forward(self, arg0_1):
 
         cnt = torch._dynamo.testing.CompileCounterWithBackend("inductor")
         compiled_model = torch.compile(model, backend=cnt, fullgraph=True)
-        inp = torch.rand(20, 16).to(self.device_type)
+        inp = torch.rand(20, 16).to(device)
         out = compiled_model(inp)
         out.sum().backward()
         self.assertEqual(cnt.frame_count, 1)
@@ -2217,22 +2257,22 @@ def forward(self, arg0_1):
             "extern_kernels.mm(buf0,"
         ).run(code)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    @skip_if_lt_x_gpu(1)
     # TODO: somehow inductor bg compile threads are causing hangs at exit with distributed work dtor
     @patch.object(torch._inductor.config, "compile_threads", 1)
     @patch.object(torch._inductor.config, "reorder_for_compute_comm_overlap", True)
-    def test_tp_compile_comm_reordering(self):
-        self._test_tp_compile_comm_reordering()
+    def test_tp_compile_comm_reordering(self, device):
+        self._test_tp_compile_comm_reordering(device)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    @skip_if_lt_x_gpu(1)
     # TODO: somehow inductor bg compile threads are causing hangs at exit with distributed work dtor
     @patch.object(torch._inductor.config, "compile_threads", 1)
     @patch.object(torch._inductor.config, "reorder_for_compute_comm_overlap", True)
     @torch._inductor.config.patch("graph_partition", True)
-    def test_tp_compile_comm_reordering_graph_partition(self):
-        self._test_tp_compile_comm_reordering()
+    def test_tp_compile_comm_reordering_graph_partition(self, device):
+        self._test_tp_compile_comm_reordering(device)
+
+
+class TestDTensorCompileSubgraph(_DTensorCompileBase):
+    hw_classification = HardwareClassification.GENERIC
 
     @torch._dynamo.config.patch(force_compile_during_fx_trace=True)
     def test_make_fx_with_invoke_subgraph_dtensor(self):
@@ -2301,8 +2341,12 @@ class outer_fn(torch.nn.Module):
             return (wait_tensor, arg2_1)""",
         )
 
+
+class TestDTensorCompileMesh(_DTensorCompileBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @torch._dynamo.config.patch(force_compile_during_fx_trace=True)
-    def test_aot_autograd_over_dynamo_dtensor_requires_grad(self):
+    def test_aot_autograd_over_dynamo_dtensor_requires_grad(self, device):
         """Test AOTAutograd over Dynamo with DTensor inputs/outputs and requires_grad.
 
         This tests the scenario where:
@@ -2315,7 +2359,7 @@ class outer_fn(torch.nn.Module):
         from torch._functorch.aot_autograd import aot_function
         from torch._functorch.compilers import nop
 
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        mesh = self._build_device_mesh(device)
 
         torch._dynamo.reset()
 
@@ -2367,10 +2411,12 @@ class outer_fn(torch.nn.Module):
             lambda msg: f"{msg}\nExpected 1 compilation, got {compile_counter.frame_count}",
         )
 
-    def test_device_mesh_slice(self):
+    def test_device_mesh_slice(self, device):
         dist.destroy_process_group()
         dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=8)
-        mesh = init_device_mesh(self.device_type, (2, 4), mesh_dim_names=("dp", "tp"))
+        mesh = init_device_mesh(
+            torch.device(device).type, (2, 4), mesh_dim_names=("dp", "tp")
+        )
 
         def fn(x):
             tp_mesh = mesh["tp"]
@@ -2387,7 +2433,7 @@ class outer_fn(torch.nn.Module):
         compiled = torch.compile(fn, backend="aot_eager")(x)
         self.assertEqual(compiled, res)
 
-    def test_compile_redistribute_flattened_mesh(self):
+    def test_compile_redistribute_flattened_mesh(self, device):
         """
         Test that redistribute works with pre-flattened meshes during compile.
 
@@ -2400,7 +2446,7 @@ class outer_fn(torch.nn.Module):
         dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=8)
 
         mesh = init_device_mesh(
-            self.device_type, (2, 2, 2), mesh_dim_names=("fsdp", "cp", "tp")
+            torch.device(device).type, (2, 2, 2), mesh_dim_names=("fsdp", "cp", "tp")
         )
         # Pre-create flattened mesh for fsdp+cp before compile
         mesh["fsdp", "cp"]._flatten()
@@ -2409,7 +2455,7 @@ class outer_fn(torch.nn.Module):
             return x.redistribute(placements=[Replicate(), Replicate(), Replicate()])
 
         input_dt = DTensor.from_local(
-            torch.randn(4, 8, device=self.device_type, requires_grad=True),
+            torch.randn(4, 8, device=device, requires_grad=True),
             device_mesh=mesh,
             placements=[Shard(0), Shard(0), Replicate()],
             run_check=False,
@@ -2425,7 +2471,7 @@ class outer_fn(torch.nn.Module):
         result.sum().backward()
 
     @torch._dynamo.config.patch(force_compile_during_fx_trace=True)
-    def test_flattened_submesh_no_getattr_compile_on_one_rank(self):
+    def test_flattened_submesh_no_getattr_compile_on_one_rank(self, device):
         """When compile_on_one_rank=True, the flattened submesh should appear as a
         custom op call_function node (derived from the mesh graph input) rather than
         as a get_attr constant holding an unpicklable ProcessGroup."""
@@ -2434,7 +2480,9 @@ class outer_fn(torch.nn.Module):
         dist.destroy_process_group()
         dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=4)
 
-        mesh = init_device_mesh(self.device_type, (2, 2), mesh_dim_names=("dp", "tp"))
+        mesh = init_device_mesh(
+            torch.device(device).type, (2, 2), mesh_dim_names=("dp", "tp")
+        )
         mesh["dp", "tp"]._flatten("dp_tp")
 
         import torch._functorch._aot_autograd.graph_compile as gc
@@ -2495,7 +2543,7 @@ class outer_fn(torch.nn.Module):
                 "fake", store=FakeStore(), rank=0, world_size=self.world_size
             )
 
-    def test_sibling_submesh_reconstruct_from_ancestor(self):
+    def test_sibling_submesh_reconstruct_from_ancestor(self, device):
         """When a closure captures an FSDP submesh while a sibling mesh (the
         concatenated fsdp+tp mesh) is a graph input, the closure-captured mesh
         must be reconstructed via _get_submesh — not baked as a get_attr
@@ -2516,7 +2564,7 @@ class outer_fn(torch.nn.Module):
         try:
             # Build 1D world mesh → unflatten → (fsdp=4, tp=2)
             world_mesh = init_device_mesh(
-                self.device_type, (8,), mesh_dim_names=("world",)
+                torch.device(device).type, (8,), mesh_dim_names=("world",)
             )
             dense_mesh = world_mesh._unflatten(0, (4, 2), ("fsdp", "tp"))
             fsdp_mesh = dense_mesh["fsdp"]
@@ -2584,12 +2632,12 @@ class outer_fn(torch.nn.Module):
                 "fake", store=FakeStore(), rank=0, world_size=self.world_size
             )
 
-    def test_to_local_symbolic_sizes_non_sharded_dims(self):
+    def test_to_local_symbolic_sizes_non_sharded_dims(self, device):
         # Checks that symbolic sizes are not polluted by the sharding
         # in to_local - for instance we could incorrectly have (16 * (s27//2))
         # as opposed to just (8 * s27) which enables correct generation
         # https://github.com/pytorch/pytorch/issues/175690
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        mesh = self._build_device_mesh(device)
 
         def fn(x):
             local = x.narrow(1, 0, x.shape[1] // self.world_size)
@@ -2621,14 +2669,14 @@ class outer_fn(torch.nn.Module):
                     "//", line, lambda msg: f"{msg}\nPolluted symbolic shape: {line}"
                 )
 
-    def test_max_min_dynamic_shard_dim(self):
+    def test_max_min_dynamic_shard_dim(self, device):
         # The empty-shard check of max and min must not guard on a dynamic size:
         # on 4 ranks, sizes 5, 6 and 9 in the marked range [4, 40] leave a rank
         # empty, so a guarding check would narrow the range and fail to compile.
         # Non-constant sizes count as non-empty, so the result stays Partial.
         dist.destroy_process_group()
         dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=4)
-        mesh = DeviceMesh(self.device_type, torch.arange(4))
+        mesh = DeviceMesh(torch.device(device).type, torch.arange(4))
         fns = {
             "max": (torch.max, Partial("max")),
             "amax": (lambda t: torch.amax(t, 0), Partial("max")),
@@ -2641,10 +2689,10 @@ class outer_fn(torch.nn.Module):
             self.assertEqual(out.placements, (placement,), msg=name)
             self.assertEqual(out.to_local(), fn(x.to_local()), msg=name)
 
-    def test_to_local_symbolic_sizes_uneven_shard(self):
+    def test_to_local_symbolic_sizes_uneven_shard(self, device):
         # Regression test to ensure our narrow changes does not cause any
         # unintentional incorrectness
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        mesh = self._build_device_mesh(device)
 
         def fn(x):
             local = x.narrow(1, 0, x.shape[1] // self.world_size)
@@ -2675,30 +2723,30 @@ class outer_fn(torch.nn.Module):
         result = opt_fn(inp_odd)
         self.assertEqual(result, fn(inp_odd))
 
-    def test_mesh_get_process_group_1d(self):
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+    def test_mesh_get_process_group_1d(self, device):
+        mesh = self._build_device_mesh(device)
         pg = torch.ops._dtensor.mesh_get_process_group(mesh, 0)
         self.assertIsInstance(pg, dist.ProcessGroup)
         self.assertEqual(pg, mesh.get_group(0))
 
-    def test_mesh_get_process_group_2d(self):
+    def test_mesh_get_process_group_2d(self, device):
         dist.destroy_process_group()
         dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=4)
 
-        mesh = DeviceMesh(self.device_type, torch.arange(4).reshape(2, 2))
+        mesh = DeviceMesh(torch.device(device).type, torch.arange(4).reshape(2, 2))
         for dim in range(2):
             pg = torch.ops._dtensor.mesh_get_process_group(mesh, dim)
             self.assertIsInstance(pg, dist.ProcessGroup)
             self.assertEqual(pg, mesh.get_group(dim))
 
-    def test_mesh_get_process_group_fake(self):
+    def test_mesh_get_process_group_fake(self, device):
         from torch._library.fake_class_registry import (
             FakeScriptObject,
             maybe_to_fake_obj,
         )
         from torch._subclasses.fake_tensor import FakeTensorMode
 
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        mesh = self._build_device_mesh(device)
 
         with FakeTensorMode() as fake_mode:
             fake_mesh = maybe_to_fake_obj(fake_mode, mesh)
@@ -2708,7 +2756,7 @@ class outer_fn(torch.nn.Module):
             self.assertIsInstance(pg, dist.ProcessGroup)
             self.assertEqual(pg, mesh.get_group(0))
 
-    def test_resolve_group_uses_op_with_compile_on_one_rank(self):
+    def test_resolve_group_uses_op_with_compile_on_one_rank(self, device):
         """Test that _resolve_group returns a ProcessGroup (not a string name)
         when compile_on_one_rank is enabled, for both 1D mesh and (mesh, dim)
         tuple inputs. Also tests that _group_or_group_name passes through the
@@ -2718,11 +2766,11 @@ class outer_fn(torch.nn.Module):
             _resolve_group,
         )
 
-        mesh_1d = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        mesh_1d = self._build_device_mesh(device)
 
         dist.destroy_process_group()
         dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=4)
-        mesh_2d = DeviceMesh(self.device_type, torch.arange(4).reshape(2, 2))
+        mesh_2d = DeviceMesh(torch.device(device).type, torch.arange(4).reshape(2, 2))
 
         with torch.compiler.config.patch(compile_on_one_rank=True):
             # 1D mesh
@@ -2745,8 +2793,8 @@ class outer_fn(torch.nn.Module):
         result = _resolve_group(mesh_1d)
         self.assertIsInstance(result, str)
 
-    @unittest.skipIf(not torch.accelerator.is_available(), "accelerator not available")
-    def test_no_device_mesh_getattr_in_tp_dp_joint_graph(self):
+    @onlyAccelerator
+    def test_no_device_mesh_getattr_in_tp_dp_joint_graph(self, device):
         """Backward closures of DTensor ops should not capture DeviceMesh as
         get_attr constants in the joint graph (they break AOTAutograd cache
         serialization because ProcessGroups are unpicklable)."""
@@ -2834,11 +2882,12 @@ class outer_fn(torch.nn.Module):
             def forward(self, x):
                 return self.linear2(torch.relu(self.linear1(x))).sum()
 
-        with torch.compiler.config.patch("compile_on_one_rank", True):
-            device = torch.device(f"{self.device_type}:0")
-            torch.accelerator.set_device_index(0)
+        with (
+            torch.compiler.config.patch("compile_on_one_rank", True),
+            torch.accelerator.device_index(torch.device(device).index or 0),
+        ):
             mesh_2d = init_device_mesh(
-                self.device_type, (2, 2), mesh_dim_names=("fsdp", "tp")
+                torch.device(device).type, (2, 2), mesh_dim_names=("fsdp", "tp")
             )
             dp_mesh = mesh_2d["fsdp"]
 
@@ -2909,13 +2958,13 @@ class outer_fn(torch.nn.Module):
                     "DeviceMesh should not appear as get_attr in the joint graph",
                 )
 
-    def test_compile_optimizer_grad_view_base_dim_mismatch(self):
+    def test_compile_optimizer_grad_view_base_dim_mismatch(self, device):
         # Regression test for https://github.com/pytorch/pytorch/issues/176667
         # When param._local_tensor is a view of an N-D base but
         # grad._local_tensor is a view of a 1-D base (as in FSDP2's flat
         # gradient buffer), dynamo's meta tensor creation must not reuse the
         # param's symbolic context for the grad.
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        mesh = self._build_device_mesh(device)
 
         # param: view of 2D base (simulates FSDP2 reshard padding)
         param_local = torch.randn(32, 256)[:16]
@@ -2932,6 +2981,10 @@ class outer_fn(torch.nn.Module):
         opt = torch.optim.Adam([param], lr=1e-3)
         compiled_step = torch.compile(opt.step, backend="aot_eager")
         compiled_step()
+
+
+class TestDTensorCompileMetadata(_DTensorCompileBase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_pad_tensor_no_guard_on_symbolic_pad_size(self):
         """pad_tensor must not create a guard that concretizes symbolic pad sizes.
@@ -2998,7 +3051,7 @@ class outer_fn(torch.nn.Module):
         by empty_strided placeholders. For aten.embedding, the shadow node reads
         uninitialized indices and crashes with out-of-bounds access at runtime.
         """
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        mesh = DeviceMesh("cpu", torch.arange(self.world_size))
 
         vocab_size, embed_dim = 32, 16
         weight = distribute_tensor(torch.randn(vocab_size, embed_dim), mesh, [Shard(0)])
@@ -3045,10 +3098,14 @@ class outer_fn(torch.nn.Module):
         h1 = dt._stable_hash_for_caching()
         self.assertNotEqual(h0, h1)
 
-    @unittest.skipIf(
-        torch.accelerator.device_count() < 2, "requires 2 accelerator devices"
-    )
-    def test_stable_hash_for_caching_cuda_ranks(self):
+
+class TestDTensorCompileHash(_DTensorCompileBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @onlyAccelerator
+    @skip_if_lt_x_gpu(2)
+    def test_stable_hash_for_caching_cuda_ranks(self, device):
+        device_type = torch.device(device).type
         # Exercise the exact scenario from #188390: two DTensors with identical
         # global specs but local tensors on device 0 vs device 1 must produce
         # different AOTAutograd cache keys.
@@ -3059,6 +3116,14 @@ class outer_fn(torch.nn.Module):
         dt1 = DTensor.from_local(local1, mesh, [Shard(0)], run_check=False)
         h0, h1 = dt0._stable_hash_for_caching(), dt1._stable_hash_for_caching()
         self.assertNotEqual(h0, h1)
+
+
+instantiate_device_type_tests(TestDTensorCompileGrad, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestDTensorCompileCollectives, globals(), except_for=["cpu"], allow_xpu=True
+)
+instantiate_device_type_tests(TestDTensorCompileMesh, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestDTensorCompileHash, globals(), allow_xpu=True)
 
 
 @instantiate_parametrized_tests
