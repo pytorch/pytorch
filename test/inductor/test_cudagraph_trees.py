@@ -1677,6 +1677,26 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 )
                 self.assertGreater(counters["inductor"]["cudagraph_skips"], 0)
 
+        @parametrize("graph_partition", [False, True])
+        def test_masked_scatter_backward(self, device, graph_partition):
+            def fn(x, mask, source):
+                return ((x * 2).masked_scatter(mask, source * 3) ** 2).sum()
+
+            mask = torch.zeros(2, 16, 32, dtype=torch.bool, device=device)
+            mask[:, 4:8] = True
+
+            with config.patch(graph_partition=graph_partition):
+                fn_c = torch.compile(fn, mode="reduce-overhead")
+                for _ in range(3):
+                    torch.compiler.cudagraph_mark_step_begin()
+                    x = torch.randn(2, 16, 32, device=device, requires_grad=True)
+                    source = torch.randn(8, 32, device=device, requires_grad=True)
+                    expected = torch.autograd.grad(fn(x, mask, source), (x, source))
+                    actual = torch.autograd.grad(fn_c(x, mask, source), (x, source))
+                    self.assertEqual(actual, expected)
+
+            self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+
         @torch._inductor.config.patch("graph_partition", True)
         def test_index_put_boolean_mutation_across_partitions(self, device):
             """
