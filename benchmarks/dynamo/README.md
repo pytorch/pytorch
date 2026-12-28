@@ -202,8 +202,10 @@ logical tokens only (`iterations * batch_size * prompt_length` or
 `decode_length`), never multiplied by `N`. Rank 0 writes the results.
 The CSV includes `phase`, `tp_size`, `prompt_length`, and `decode_length`
 columns. JSON records those fields in `benchmark.extra_info`. Both formats
-report the maximum peak memory across ranks in `eager_peak_mem` and
-`dynamo_peak_mem`. Each `*_peak_mem_per_rank` value is a semicolon-separated
+report the maximum across ranks in `eager_peak_mem` and `dynamo_peak_mem`.
+CUDA reports peak allocated memory. CPU reports each process's resident
+memory at the end of warmup. Both use decimal GB.
+Each `*_peak_mem_per_rank` value is a semicolon-separated
 string in rank order, stored in `metric.extra_info.benchmark_values` in JSON.
 Default output names get a `_<phase>_tp<N>` suffix. Profiler traces and
 memory snapshots get per-rank names.
