@@ -11,25 +11,37 @@ from torch.testing._internal.common_utils import IS_S390X, periodic, slowTest, T
 try:
     from . import (
         test_aot_autograd,
+        test_closures,
         test_ctx_manager,
+        test_dataclasses,
         test_export,
         test_functions,
+        test_guards,
         test_higher_order_ops,
+        test_itertools,
         test_misc,
         test_modules,
+        test_namedtuples,
+        test_numpy,
         test_repros,
         test_sdpa,
         test_subgraphs,
     )
 except ImportError:
     import test_aot_autograd
+    import test_closures
     import test_ctx_manager
+    import test_dataclasses
     import test_export
     import test_functions
+    import test_guards
     import test_higher_order_ops
+    import test_itertools
     import test_misc
 
     import test_modules
+    import test_namedtuples
+    import test_numpy
     import test_repros
     import test_sdpa
     import test_subgraphs
@@ -69,9 +81,15 @@ def make_dynamic_cls(cls):
 
 
 tests = [
+    test_closures.ClosureTests,
     test_ctx_manager.CtxManagerTests,
+    test_dataclasses.DataclassTests,
     test_functions.FunctionTests,
+    test_guards.GuardTests,
+    test_itertools.ItertoolsTests,
     test_misc.MiscTests,
+    test_namedtuples.NamedTupleTests,
+    test_numpy.NumpyTests,
     test_repros.ReproTests,
     test_modules.NNModuleTests,
     test_export.ExportTests,
