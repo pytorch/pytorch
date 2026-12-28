@@ -73,6 +73,7 @@ from torch._library.opaque_object import (
 )
 from torch._ops import HigherOrderOperator, OpOverload, OpOverloadPacket
 from torch._subclasses.fake_tensor import (
+    _non_traceable_tensor_types,
     CppFakeTensorMode,
     FakeTensor,
     FakeTensorMode,
@@ -103,7 +104,6 @@ from torch.fx.experimental.symbolic_shapes import (
     TrackedFake,
 )
 from torch.fx.immutable_collections import immutable_dict, immutable_list
-from torch.nn.utils._expanded_weights import ExpandedWeight
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._python_dispatch import (
     is_traceable_wrapper_subclass,
@@ -244,7 +244,6 @@ from .ctx_manager import (
     PreserveVersionContextVariable,
     RecordFunctionVariable,
 )
-from .deques import DequeVariable
 from .descriptors import (
     BoundBuiltinMethodVariable,
     ClassMethodDescriptorVariable,
@@ -289,12 +288,17 @@ from .higher_order_ops import (
 from .iter import CountIteratorVariable, ItertoolsVariable
 from .lazy import LazyConstantVariable, LazyVariableTracker
 from .lists import (
+    BaseListVariable,
     ByteArrayVariable,
+    DequeVariable,
     ListIteratorVariable,
     ListReverseIteratorVariable,
     ListVariable,
-    sequence_cls_for,
+    RangeVariable,
+    SizeVariable,
     SliceVariable,
+    TupleIteratorVariable,
+    TupleVariable,
 )
 from .memory import CUDAMemPoolVariable
 from .misc import (
@@ -319,8 +323,6 @@ from .misc import (
     TypingVariable,
     WeakRefVariable,
 )
-from .ranges import RangeVariable
-from .tuples import SizeVariable, TupleIteratorVariable, TupleVariable
 
 
 if sys.version_info >= (3, 15):
@@ -1322,16 +1324,7 @@ class VariableBuilder:
         # Everything else (NB: order matters!)
         if (
             isinstance(value, torch.Tensor)
-            and type(value)
-            not in (
-                # These torch-native subclasses have overly restrictive
-                # `__torch_function__` which prevents Dynamo from reading their
-                # tensor attributes like `is_nested` or calling methods like
-                # `_is_view`.
-                torch.nn.parameter.UninitializedBuffer,
-                torch.nn.parameter.UninitializedParameter,
-                ExpandedWeight,
-            )
+            and type(value) not in _non_traceable_tensor_types()
             and type(value) not in config.nontraceable_tensor_subclasses
         ):
             if (
@@ -2868,7 +2861,10 @@ class VariableBuilder:
                 source=self.source,
             )
         else:
-            result = sequence_cls_for(type(value))(output, source=self.source)
+            # type: ignore[arg-type]
+            result = BaseListVariable.cls_for_instance(value)(
+                output, source=self.source
+            )
         if istype(value, (list, collections.deque)):
             return self.tx.output.side_effects.track_mutable(value, result)
         return result
