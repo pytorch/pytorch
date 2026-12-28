@@ -4,7 +4,6 @@ import copy
 import itertools
 import unittest
 from types import SimpleNamespace
-from unittest import mock
 
 import torch
 from torch._dynamo import config as dynamo_config
@@ -29,7 +28,6 @@ from torch.testing._internal.common_utils import (
     IS_FBCODE,
     IS_LINUX,
     IS_WINDOWS,
-    parametrize,
     requires_mkl,
     skipIfXpu,
     TEST_ACL,
@@ -1975,30 +1973,17 @@ class TestWoqInt8packCapabilityGate(TestCase):
                 self.assertTrue(_supports_woq_int8pack_mm(device_type))
         self.assertFalse(_supports_woq_int8pack_mm("not_a_device_type"))
 
-    @parametrize("has_kernel", [True, False])
-    def test_extra_check_follows_dispatcher_capability(self, has_kernel):
+    def test_extra_check_follows_real_kernel_registration(self):
         from torch._inductor.fx_passes import quantization
 
-        match = SimpleNamespace(
+        woq_match = SimpleNamespace(
             kwargs={
                 "x": self._meta(torch.bfloat16, "privateuseone"),
                 "weight": self._meta(torch.int8, "privateuseone"),
                 "scales": self._meta(torch.bfloat16, "privateuseone"),
             }
         )
-        with mock.patch(
-            "torch._C._dispatch_has_kernel_for_dispatch_key",
-            return_value=has_kernel,
-        ):
-            self.assertEqual(
-                quantization._is_valid_woq_optimization_pattern()(match), has_kernel
-            )
-
-    @parametrize("has_kernel", [True, False])
-    def test_concat_linear_extra_check_follows_dispatcher_capability(self, has_kernel):
-        from torch._inductor.fx_passes import quantization
-
-        match = SimpleNamespace(
+        concat_match = SimpleNamespace(
             kwargs={
                 "x": self._meta(torch.bfloat16, "privateuseone"),
                 "w1": self._meta(torch.int8, "privateuseone", (12, 256)),
@@ -2007,19 +1992,26 @@ class TestWoqInt8packCapabilityGate(TestCase):
                 "scales": self._meta(torch.bfloat16, "privateuseone", (36,)),
             }
         )
-        with (
-            config.patch("cpp.enable_concat_linear", True),
-            mock.patch(
-                "torch._C._dispatch_has_kernel_for_dispatch_key",
-                return_value=has_kernel,
-            ),
-        ):
-            self.assertEqual(
-                quantization._is_valid_concat_linear_int8_woq_optimization_pattern()(
-                    match
-                ),
-                has_kernel,
-            )
+        woq_check = quantization._is_valid_woq_optimization_pattern()
+        concat_check = (
+            quantization._is_valid_concat_linear_int8_woq_optimization_pattern()
+        )
+
+        with config.patch("cpp.enable_concat_linear", True):
+            self.assertFalse(woq_check(woq_match))
+            self.assertFalse(concat_check(concat_match))
+
+            with torch.library._scoped_library("aten", "IMPL") as lib:
+                lib.impl(
+                    "_weight_int8pack_mm",
+                    lambda *args, **kwargs: None,
+                    "PrivateUse1",
+                )
+                self.assertTrue(woq_check(woq_match))
+                self.assertTrue(concat_check(concat_match))
+
+            self.assertFalse(woq_check(woq_match))
+            self.assertFalse(concat_check(concat_match))
 
 
 instantiate_parametrized_tests(TestWoqInt8packCapabilityGate)
