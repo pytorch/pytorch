@@ -126,7 +126,7 @@ from .functions import (
     NestedUserFunctionVariable,
     UserFunctionVariable,
 )
-from .lists import ListVariable
+from .lists import ListVariable, SizeVariable, TupleVariable
 from .object_protocol import (
     mro_lookup,
     pynumber_index,
@@ -141,7 +141,6 @@ from .torch_function import (
     TorchFunctionModeStackVariable,
 )
 from .torch_schema import detect_generator_reconstruction_tensor_mutations
-from .tuples import SizeVariable, TupleVariable
 
 
 try:

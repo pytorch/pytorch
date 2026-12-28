@@ -72,9 +72,8 @@ from ..utils import (
 from .base import VariableTracker
 from .dicts import ConstDictVariable
 from .lazy import LazyVariableTracker
-from .lists import ListVariable
+from .lists import ListVariable, TupleVariable
 from .sets import DictKeySetVariable, FrozensetVariable, OrderedSetVariable, SetVariable
-from .tuples import TupleVariable
 
 
 if TYPE_CHECKING:
