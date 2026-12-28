@@ -14,6 +14,12 @@ using at::blas::SwizzleType;
 
 namespace at::native::scaled {
 
+// Must match torch.nn.functional.ScalingAlgorithm
+enum class ScalingAlgorithm : std::uint8_t {
+  MXFP_E8M0_RU = 0,
+  NVFP4_E4M3_RN = 1,
+};
+
 /**
  * Track concrete implementations available
  */

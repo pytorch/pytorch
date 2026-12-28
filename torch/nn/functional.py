@@ -7392,14 +7392,16 @@ def quantize_tensor(
     Automatic autograd is not supported for this op, users are encouraged to define
     their own derivative.
 
-    This implementation currently requires an NVIDIA SM100 or newer GPU and the optional
-    ``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` packages. The hardware support may
-    expand in the future.
+    On CUDA, this implementation requires an NVIDIA SM100 or newer GPU and the
+    optional ``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` packages. On MPS,
+    unswizzled ``nvfp4`` (``SwizzleType.NO_SWIZZLE``) is supported natively
+    for quantized axes divisible by 16. Hardware support may expand in the
+    future.
 
     Args:
         input (Tensor): Tensor with at least two dimensions and dtype
           ``float16``, ``bfloat16``, or ``float32``. NVFP4 currently requires
-          the quantized axis to be divisible by 32.
+          the quantized axis to be divisible by 32 on CUDA and 16 on MPS.
         dim (tuple[int, int]): Ordered outer and inner quantization axes.
         scaling_type (ScalingType): The size of the local region corresponding to
           a single inner scale, as well as the layout of the output inner scale.

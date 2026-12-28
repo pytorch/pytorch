@@ -452,6 +452,7 @@ def _build_blockscaled_tma_spec(
     is_scale_swizzled: bool,
     quant_block_size: tuple[int, int],
     qdata_dtype: torch.dtype = torch.float8_e4m3fn,
+    enforce_tma_alignment: bool = True,
 ) -> _BlockscaledTmaSpec:
     r"""Build a launch spec from the planned canonical 2D/4D layout."""
 
@@ -472,7 +473,7 @@ def _build_blockscaled_tma_spec(
     M, K = (layout.shape[1], layout.shape[3]) if is_batched else layout.shape
     B_product = layout.shape[0] * layout.shape[2] if is_batched else 1
 
-    if is_nvfp4:
+    if is_nvfp4 and enforce_tma_alignment:
         slow_axis, fast_axis = layout.matrix_axes
         # The compact output packs two FP4 values per byte. TMA needs aligned row strides.
         packed_store_alignment = _TMA_ALIGNMENT_BYTES * _PACK_FACTOR[qdata_dtype]
@@ -536,6 +537,7 @@ def infer_blockscaled_tma_outputs(
     *,
     quant_block_size: tuple[int, int],
     qdata_dtype: torch.dtype = torch.float8_e4m3fn,
+    enforce_tma_alignment: bool = True,
 ) -> list[torch.Tensor]:
     """Mirror kernel output allocation and layout without importing CuTeDSL."""
     ordered = (min(dim), max(dim))
@@ -555,6 +557,7 @@ def infer_blockscaled_tma_outputs(
         is_scale_swizzled=is_scale_swizzled,
         quant_block_size=quant_block_size,
         qdata_dtype=qdata_dtype,
+        enforce_tma_alignment=enforce_tma_alignment,
     )
     pack_factor = spec.pack_factor
     batch = (spec.B_product,) if spec.is_batched else ()
