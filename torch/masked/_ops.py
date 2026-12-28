@@ -453,8 +453,10 @@ def _reduction_identity(op_name: str, input: Tensor, *args):
     elif op_name == "norm":
         ord = args[0] if args else 2
         if ord == float("-inf"):
-            if not torch.is_floating_point(input):
-                raise AssertionError(f"input must be floating point, got {input.dtype}")
+            if not (torch.is_floating_point(input) or torch.is_complex(input)):
+                raise AssertionError(
+                    f"input must be floating point or complex, got {input.dtype}"
+                )
             return torch.tensor(torch.inf, dtype=dtype, device=device)
         return torch.tensor(0, dtype=dtype, device=device)
     elif op_name == "median":
