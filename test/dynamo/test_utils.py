@@ -578,7 +578,7 @@ class TestUtils(TestCase):
             )
 
         before = logged()
-        with patch.object(utils.json, "dumps", side_effect=AssertionError):
+        with patch.object(json, "dumps", side_effect=AssertionError):
             self.assertEqual(logged(), before)
 
         with (
@@ -1905,7 +1905,7 @@ class TestFunctorchConfigParsingForLogging(TestCase):
         result = utils._functorch_config_for_logging()
         self.assertIsNone(result)
 
-    @mock.patch("torch._dynamo.utils.justknobs_check", return_value=False)
+    @mock.patch("torch._dynamo._compilation_record.justknobs_check", return_value=False)
     def test_functorch_config_jk_disabled(self, mocked_jk):
         result = utils._functorch_config_for_logging()
         self.assertIsNone(result)
