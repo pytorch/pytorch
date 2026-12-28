@@ -13,6 +13,7 @@ try:
         test_closures,
         test_comprehensions,
         test_ctx_manager,
+        test_dataclasses,
         test_decorators,
         test_dicts,
         test_exceptions,
@@ -24,6 +25,7 @@ try:
         test_list,
         test_misc,
         test_modules,
+        test_namedtuples,
         test_numpy,
         test_recompiles,
         test_repros,
@@ -35,6 +37,7 @@ except ImportError:
     import test_closures
     import test_comprehensions
     import test_ctx_manager
+    import test_dataclasses
     import test_decorators
     import test_dicts
     import test_exceptions
@@ -47,6 +50,7 @@ except ImportError:
     import test_misc
 
     import test_modules
+    import test_namedtuples
     import test_numpy
     import test_recompiles
     import test_repros
@@ -84,6 +88,7 @@ tests = [
     test_closures.ClosureTests,
     test_comprehensions.ComprehensionTests,
     test_ctx_manager.CtxManagerTests,
+    test_dataclasses.DataclassTests,
     test_decorators.DecoratorTests,
     test_dicts.DictTests,
     test_exceptions.ExceptionTests,
@@ -96,6 +101,7 @@ tests = [
     test_list.TupleTests,
     test_misc.MiscTests,
     test_modules.NNModuleTests,
+    test_namedtuples.NamedTupleTests,
     test_numpy.NumpyTests,
     test_recompiles.RecompileTests,
     test_repros.ReproTests,
