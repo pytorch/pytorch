@@ -9,6 +9,7 @@ from unittest.mock import patch
 import numpy as np
 
 import torch
+from torch.distributed._local_tensor import maybe_disable_local_tensor_mode
 from torch.distributed.tensor import (
     DeviceMesh,
     distribute_tensor,
@@ -432,7 +433,7 @@ class TestCostModel(DTensorOpTestBase):
         self.assertGreater(cost_mesh_dim0, cost_mesh_dim1)
 
 
-class TestCostModelLatency(DTensorOpTestBase):
+class TestAddmmRedistribution(DTensorOpTestBase):
     hw_classification = HardwareClassification.CPU
 
     @property
@@ -784,7 +785,8 @@ class TestStrategyHashing(DTensorTestBase):
     @with_comms
     def test_call_with_different_nontensor_args(self, device):
         device_type = torch.device(device).type
-        mesh = init_device_mesh(device_type, (self.world_size,))
+        with maybe_disable_local_tensor_mode():
+            mesh = init_device_mesh(device_type, (self.world_size,))
         global_tensor = torch.tensor(
             [
                 [29.0, 45.0, 3.0, 61.0],
@@ -829,7 +831,7 @@ class TestStrategyOperation(DTensorTestBase):
             self._test_op_on_dtensor(test_op, x_dt, y_dt)
 
 
-instantiate_device_type_tests(TestCostModelLatency, globals(), only_for=["cpu"])
+instantiate_device_type_tests(TestAddmmRedistribution, globals(), only_for=["cpu"])
 instantiate_device_type_tests(TestStrategyOperation, globals(), allow_xpu=True)
 
 
