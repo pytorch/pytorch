@@ -2,9 +2,12 @@
 
 import collections
 import contextlib
+import csv
 import functools
 import importlib.metadata
+import os
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -84,6 +87,13 @@ class BenchmarkRunnerTests(TestCase):
         self.assertEqual(loaded, set())
         self.assertIs(policy.func, size_based_auto_wrap_policy)
         self.assertEqual(policy.keywords["min_num_params"], int(1e5))
+
+    @skipIfTorchDynamo("parse_args is slow to trace")
+    @parametrize("flag", ("--hf-inference-mode=prefill", "--prompt-length=8"))
+    def test_prefill_options_require_huggingface(self, flag):
+        args = common.parse_args(["--performance", "--inference", flag])
+        with self.assertRaisesRegex(ValueError, "requires the huggingface suite"):
+            common.BenchmarkRunner().validate_args(args)
 
     @requires_distributed
     def test_diffusion_fsdp_policy_imports_current_model_class(self):
@@ -200,7 +210,7 @@ class TestHuggingFaceLLMPerformance(TestCase):
         self.assertEqual(result["dynamo_stats"], {"calls_captured": 5})
 
 
-@skipIfTorchDynamo("exercises compiled prefill and native generation")
+@skipIfTorchDynamo("drives the benchmark harness, which calls set_stance")
 class HuggingFacePrefillTestCase(TestCase):
     def setUp(self):
         super().setUp()
@@ -230,6 +240,33 @@ class HuggingFacePrefillTestCase(TestCase):
                 f"requires transformers == {PREFILL_TRANSFORMERS_VERSION}, "
                 f"found {version}"
             )
+        from transformers import AutoConfig
+
+        with (
+            mock.patch.object(AutoConfig, "from_pretrained", return_value=None),
+            mock.patch(
+                "subprocess.check_call",
+                side_effect=AssertionError("unexpected install"),
+            ),
+        ):
+            from benchmarks.dynamo import huggingface
+
+        self.huggingface = huggingface
+        # common.run() adds the CPU skips to the cached skip list.
+        common.load_yaml_file.cache_clear()
+        self.addCleanup(common.load_yaml_file.cache_clear)
+
+    def _runner_args(self, *extra):
+        return common.parse_args(
+            [
+                "-dcpu",
+                "--backend=eager",
+                "--performance",
+                "--inference",
+                "--hf-inference-mode=prefill",
+                *extra,
+            ]
+        )
 
     def _make_model(self, model_type, device, dtype=torch.float32):
         import transformers
@@ -263,6 +300,320 @@ class HuggingFacePrefillTestCase(TestCase):
         config = config_cls(**config_kwargs)
         model = model_cls(config).eval().to(device=device, dtype=dtype)
         return TextGenerationPrefillModel(model, 2, 4, 11).eval()
+
+    @contextlib.contextmanager
+    def _mock_pretrained(self):
+        from benchmarks.dynamo import huggingface_llm_models as llm
+        from transformers import AutoConfig
+
+        model = self._make_model("Llama", "cpu").model
+        tokenizer = types.SimpleNamespace(vocab_size=32, eos_token_id=2)
+        with (
+            mock.patch.object(
+                llm.AutoTokenizer, "from_pretrained", return_value=tokenizer
+            ),
+            mock.patch.object(
+                llm.AutoModelForCausalLM, "from_pretrained", return_value=model
+            ),
+            mock.patch.object(AutoConfig, "from_pretrained", return_value=model.config),
+        ):
+            yield
+
+
+class TestHuggingFacePrefill(HuggingFacePrefillTestCase):
+    @parametrize(
+        "extra, message",
+        [
+            ("--amp", "does not support --amp"),
+            ("--dynamic-shapes", "does not support --dynamic-shapes"),
+            ("--randomize-input", "does not support --randomize-input"),
+            ("-dcuda", "does not support multiple --devices"),
+            ("--trace-on-xla", "does not support --trace-on-xla"),
+            ("--multiprocess", "does not support --multiprocess"),
+            ("--batch-size=0", "--batch-size must be positive"),
+            ("--prompt-length=0", "--prompt-length must be positive"),
+            ("--repeat=0", "--repeat must be positive"),
+            ("--iterations-per-run=0", "--iterations-per-run must be positive"),
+        ],
+    )
+    def test_invalid_prefill_options(self, extra, message):
+        runner = self.huggingface.HuggingfaceRunner()
+        with self.assertRaisesRegex(ValueError, message):
+            runner.validate_args(self._runner_args(extra))
+
+    def test_reject_indexed_device_for_timing(self):
+        args = self._runner_args()
+        args.devices = ["cuda:1"]
+        with self.assertRaisesRegex(ValueError, "does not support --device=cuda:1"):
+            self.huggingface.HuggingfaceRunner().validate_args(args)
+
+    @parametrize("version", ("5.0.0", "5.14.2"))
+    def test_prefill_requires_transformers_version(self, version):
+        runner = self.huggingface.HuggingfaceRunner()
+        with (
+            mock.patch("importlib.metadata.version", return_value=version),
+            self.assertRaisesRegex(ValueError, f"transformers==.*, found {version}"),
+        ):
+            runner.validate_args(self._runner_args())
+
+    def test_generate_import_does_not_require_prefill_cache_classes(self):
+        from benchmarks.dynamo import huggingface_llm_models as llm
+
+        transformers = types.ModuleType("transformers")
+        for name in (
+            "AutoModelForCausalLM",
+            "AutoTokenizer",
+            "WhisperForConditionalGeneration",
+            "WhisperProcessor",
+        ):
+            setattr(transformers, name, getattr(llm, name))
+        spec = importlib.util.spec_from_file_location("llm_without_cache", llm.__file__)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {"transformers": transformers}):
+            spec.loader.exec_module(module)
+        self.assertIn("Qwen/Qwen3-0.6B", module.HF_LLM_MODELS)
+
+    def test_invalid_inference_mode_does_not_download(self):
+        from benchmarks.dynamo import huggingface_llm_models as llm
+
+        with (
+            mock.patch.object(llm.AutoTokenizer, "from_pretrained") as tokenizer,
+            mock.patch.object(llm.AutoModelForCausalLM, "from_pretrained") as model,
+            self.assertRaisesRegex(ValueError, "unsupported inference mode: prefil"),
+        ):
+            llm.TextGenerationBenchmark.get_model_and_inputs(
+                "Qwen/Qwen3-0.6B", "cpu", inference_mode="prefil"
+            )
+        tokenizer.assert_not_called()
+        model.assert_not_called()
+
+    @parametrize(
+        "extra, message",
+        [
+            (
+                ["--hf-inference-mode=prefill", "--multiprocess", "--backend=eager"],
+                "does not support --multiprocess",
+            ),
+            (
+                ["--prompt-length=7", "--multiprocess"],
+                "--prompt-length requires --hf-inference-mode=prefill",
+            ),
+            (
+                ["--hf-inference-mode=prefill", "--quantization=int8dynamic"],
+                "does not support --quantization",
+            ),
+            (
+                ["--hf-inference-mode=prefill", "--optimus=all"],
+                "does not support --optimus",
+            ),
+        ],
+    )
+    def test_invalid_options_rejected_before_launch(self, extra, message):
+        runner = self.huggingface.HuggingfaceRunner()
+        launched = AssertionError("launched before validation")
+        with (
+            mock.patch.object(common.mp, "spawn", side_effect=launched),
+            mock.patch.object(common, "process_entry", side_effect=launched),
+            self.assertRaisesRegex(ValueError, message),
+        ):
+            common.main(
+                runner,
+                args=[
+                    "--performance",
+                    "--inference",
+                    "--only=Qwen/Qwen3-0.6B",
+                    *extra,
+                ],
+            )
+
+    def test_prefill_requires_inference_backend(self):
+        runner = self.huggingface.HuggingfaceRunner()
+        args = self._runner_args()
+        args.inference = False
+        with self.assertRaisesRegex(ValueError, "requires --inference"):
+            runner.validate_args(args)
+        args.inference = True
+        args.backend = None
+        with self.assertRaisesRegex(ValueError, "requires --backend or --inductor"):
+            runner.validate_args(args)
+        flags = ["--inference", "--inductor", "--hf-inference-mode=prefill"]
+        args = common.parse_args(["--performance", *flags])
+        self.assertEqual(args.backend, "inductor")
+        runner.validate_args(args)
+
+    @parametrize("name", ("Qwen/Qwen3-0.6B", "Qwen/Qwen3.5-0.8B"))
+    def test_prefill_honors_model_filter(self, name):
+        runner = self.huggingface.HuggingfaceRunner()
+        args = self._runner_args()
+        args.filter, args.exclude, args.exclude_exact = ["."], ["^$"], []
+        runner.args = args
+        with mock.patch.dict(
+            self.huggingface.BATCH_SIZE_KNOWN_MODELS,
+            {name: 8, "openai/whisper-tiny": 8},
+            clear=True,
+        ):
+            self.assertEqual(list(runner.iter_model_names(args)), [name])
+        args.only = name
+        runner.validate_args(args)
+        args.only = "openai/whisper-tiny"
+        with self.assertRaisesRegex(ValueError, "does not support openai/whisper-tiny"):
+            runner.validate_args(args)
+
+    def test_prompt_length_requires_prefill(self):
+        runner = self.huggingface.HuggingfaceRunner()
+        args = common.parse_args(["--performance", "--inference", "--prompt-length=8"])
+        with self.assertRaisesRegex(ValueError, "requires --hf-inference-mode=prefill"):
+            runner.validate_args(args)
+
+    @parametrize("prompt_length", (None, 7))
+    def test_requested_input_dimensions(self, prompt_length):
+        runner = self.huggingface.HuggingfaceRunner()
+        extra = () if prompt_length is None else (f"--prompt-length={prompt_length}",)
+        runner.args = self._runner_args(*extra)
+        with self._mock_pretrained(), mock.patch.object(runner, "validate_model"):
+            _, _, _, inputs, _ = runner.load_model(
+                "cpu", "Qwen/Qwen3-0.6B", batch_size=3
+            )
+        expected_length = prompt_length or 1000
+        self.assertEqual(inputs["input_ids"].shape, (3, expected_length))
+
+    def test_generate_workload_after_load(self):
+        runner = self.huggingface.HuggingfaceRunner()
+        runner.args = common.parse_args(["-dcpu", "--performance", "--inference"])
+        runner.model_iter_fn = runner.forward_pass
+        with self._mock_pretrained(), mock.patch.object(runner, "validate_model"):
+            _, _, model, inputs, _ = runner.load_model("cpu", "Qwen/Qwen3-0.6B")
+        workload = runner.get_workload(inputs, is_performance=True)
+        self.assertTrue(workload.compile_forward)
+        with mock.patch.object(model, "generate") as generate:
+            workload.iter_fn(model, inputs)
+        generate.assert_called_once_with(**inputs)
+        self.assertEqual(runner.get_workload(inputs).iter_fn, runner.forward_pass)
+
+    def test_prompt_must_fit_generation_context(self):
+        runner = self.huggingface.HuggingfaceRunner()
+        name = "Qwen/Qwen3-0.6B"
+        runner.args = self._runner_args(f"--only={name}", "--prompt-length=2096")
+        benchmark = self.huggingface.HF_LLM_MODELS["Qwen/Qwen3-0.6B"]
+        with (
+            self._mock_pretrained(),
+            mock.patch.object(runner, "validate_model"),
+            mock.patch.object(
+                benchmark, "get_model_and_inputs", wraps=benchmark.get_model_and_inputs
+            ) as load,
+        ):
+            runner.load_model("cpu", name, batch_size=1)
+            runner.args.prompt_length = 2097
+            with self.assertRaisesRegex(ValueError, "exceeds .* context length 4096"):
+                runner.load_model("cpu", name, batch_size=1)
+            load.assert_called_once()
+
+    def test_prompt_config_download_retries(self):
+        runner = self.huggingface.HuggingfaceRunner()
+        runner.args = self._runner_args("--only=Qwen/Qwen3-0.6B", "--prompt-length=7")
+        config = mock.Mock()
+        config.get_text_config.return_value.max_position_embeddings = 4096
+        with (
+            self._mock_pretrained(),
+            mock.patch.object(runner, "validate_model"),
+            mock.patch.object(
+                self.huggingface.AutoConfig,
+                "from_pretrained",
+                side_effect=[OSError("temporary download failure"), config],
+            ) as download,
+            mock.patch.object(common.time, "sleep") as sleep,
+        ):
+            runner.load_model("cpu", runner.args.only, batch_size=1)
+        download.assert_has_calls([mock.call(runner.args.only)] * 2)
+        self.assertEqual(download.call_count, 2)
+        sleep.assert_called_once_with(30)
+
+    @torch._dynamo.config.patch(repro_tolerance=1e-4)
+    def test_prefill_performance_run(self):
+        runner = self.huggingface.HuggingfaceRunner()
+        original_forward = runner.prefill_forward
+        cache_lengths = []
+
+        def prefill_forward(model, example_inputs, collect_outputs=True):
+            before = int(model.cache.get_seq_length())
+            result = original_forward(model, example_inputs, collect_outputs)
+            cache_lengths.append((before, int(model.cache.get_seq_length())))
+            return result
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            torch._dynamo.config.patch(base_dir=tmp),
+            # run() rebinds module globals such as output_filename and current_name.
+            mock.patch.dict(vars(common)),
+            mock.patch.object(runner, "prefill_forward", prefill_forward),
+            self._mock_pretrained(),
+        ):
+            args = self._runner_args(
+                "--only=Qwen/Qwen3-0.6B",
+                "--batch-size=2",
+                "--prompt-length=7",
+                "--repeat=1",
+                "--iterations-per-run=2",
+                "--export-profiler-trace",
+            )
+            common.run(runner, args)
+            self.assertTrue(
+                os.path.exists(os.path.join(tmp, "eager_prefill_Qwen_Qwen3-0.6B.json"))
+            )
+            with open(os.path.join(tmp, "speedup_eager_prefill.csv")) as f:
+                (row,) = csv.DictReader(f)
+        # validate_model, eager and compiled warmup, timed runs, and profiled runs.
+        self.assertEqual(cache_lengths, [(0, 7)] * 15)
+        self.assertEqual(row["name"], "Qwen/Qwen3-0.6B")
+        self.assertEqual(int(row["batch_size"]), 2)
+        self.assertGreater(float(row["eager_latency"]), 0)
+        tokens_per_second = 2 * 2 * 7 / (float(row["abs_latency"]) / 1000)
+        self.assertEqual(
+            float(row["input_tokens_per_second"]), tokens_per_second, rtol=1e-3, atol=0
+        )
+
+    def test_prefill_operator_logging_prepares_cache(self):
+        from benchmarks.dynamo.microbenchmarks.operator_inp_utils import (
+            OperatorInputsMode,
+        )
+
+        runner = self.huggingface.HuggingfaceRunner()
+        original_setup = runner.setup_prefill
+        original_forward = runner.prefill_forward
+
+        def setup_prefill(model, example_inputs):
+            modes = torch.utils._python_dispatch._get_current_dispatch_mode_stack()
+            self.assertFalse(any(isinstance(m, OperatorInputsMode) for m in modes))
+            original_setup(model, example_inputs)
+
+        def forward(model, example_inputs, collect_outputs=True):
+            self.assertIsNotNone(model.cache)
+            return original_forward(model, example_inputs, collect_outputs)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(vars(common)),
+            mock.patch.dict(os.environ),
+            mock.patch.object(
+                runner, "setup_prefill", side_effect=setup_prefill
+            ) as setup,
+            mock.patch.object(
+                runner, "prefill_forward", side_effect=forward
+            ) as run_forward,
+            self._mock_pretrained(),
+        ):
+            args = self._runner_args(
+                "--only=Qwen/Qwen3-0.6B",
+                "--batch-size=2",
+                "--prompt-length=7",
+                "--log-operator-inputs",
+                f"--output-directory={tmp}",
+            )
+            common.run(runner, args)
+            self.assertEqual(run_forward.call_count, 2)
+            self.assertEqual(setup.call_count, run_forward.call_count)
+            log = Path(tmp) / "Qwen_Qwen3-0.6B_eval.txt"
+            self.assertIn("aten.", log.read_text())
 
 
 class TestHuggingFacePrefillDevice(HuggingFacePrefillTestCase):
@@ -367,6 +718,80 @@ class TestHuggingFacePrefillDevice(HuggingFacePrefillTestCase):
                                 rtol=0,
                             )
 
+    @parametrize("model_type", ("Llama", "Gemma2", "Qwen3", "Qwen3_5"))
+    def test_prefill_resets_cache(self, device, model_type):
+        runner = self.huggingface.HuggingfaceRunner()
+        runner.args = self._runner_args("--iterations=2")
+        model = self._make_model(model_type, device)
+        inputs = {"input_ids": torch.randint(0, 32, (2, 4), device=device)}
+        original_forward = model.model.forward
+        starting_lengths = []
+
+        def forward(*args, **kwargs):
+            cache = kwargs["past_key_values"]
+            starting_lengths.append(int(cache.get_seq_length()))
+            if model_type == "Qwen3_5":
+                linear_layers = [
+                    layer
+                    for layer, linear in zip(cache.layers, cache.is_linear)
+                    if linear
+                ]
+                self.assertTrue(linear_layers)
+                for layer in linear_layers:
+                    self.assertFalse(layer.has_previous_state[0])
+                    for states in (layer.conv_states[0], layer.recurrent_states[0]):
+                        self.assertEqual(states, torch.zeros_like(states))
+            return original_forward(*args, **kwargs)
+
+        with (
+            torch.no_grad(),
+            mock.patch.object(model.model, "forward", side_effect=forward),
+        ):
+            workload = runner.get_workload(inputs)
+            output = runner.run_n_iterations(
+                model, inputs, workload.iter_fn, setup_fn=workload.setup_fn
+            )
+        self.assertEqual(starting_lengths, [0, 0])
+        if model_type == "Qwen3_5":
+            linear_states = [
+                states.data_ptr()
+                for layer, is_linear in zip(model.cache.layers, model.cache.is_linear)
+                if is_linear
+                for states in (layer.conv_states[0], layer.recurrent_states[0])
+            ]
+            self.assertTrue(linear_states)
+            self.assertEqual(len(set(linear_states)), len(linear_states))
+        self.assertEqual(output.shape, (2, 32))
+        with torch.no_grad():
+            expected = model.model(**inputs, use_cache=False, logits_to_keep=1)
+        self.assertEqual(output, expected.logits[:, -1, :])
+
+    def test_accuracy_compilation_boundary(self, device):
+        runner = self.huggingface.HuggingfaceRunner()
+        runner.args = self._runner_args()
+        runner.args.performance, runner.args.accuracy = False, True
+        runner.hf_llm = True
+        runner.model_iter_fn = runner.forward_pass
+        model = self._make_model("Llama", device)
+        inputs = {"input_ids": torch.randint(0, 32, (2, 4), device=device)}
+        compiled_functions = []
+
+        def optimize(fn):
+            compiled_functions.append(fn.__name__)
+            return torch.compile(fn, backend="eager", fullgraph=True)
+
+        with (
+            mock.patch.object(common, "current_name", "tiny"),
+            mock.patch.object(common, "current_device", device),
+            mock.patch.object(common, "write_outputs"),
+            mock.patch.object(common, "output_signpost", return_value=0),
+        ):
+            status = runner.check_accuracy("tiny", model, inputs, optimize, None, None)
+        self.assertEqual(status, "pass")
+        # The fp64 reference ran, rather than falling back to cosine similarity.
+        self.assertFalse(runner.args.cosine)
+        self.assertEqual(compiled_functions, ["forward"])
+
     @onlyCUDA
     @requires_cuda_and_triton
     @parametrize(
@@ -423,6 +848,7 @@ class TestHuggingFacePrefillDevice(HuggingFacePrefillTestCase):
 
 instantiate_parametrized_tests(BenchmarkRunnerTests)
 instantiate_parametrized_tests(TestHuggingFaceLLMPerformance)
+instantiate_parametrized_tests(TestHuggingFacePrefill)
 instantiate_device_type_tests(
     TestHuggingFacePrefillDevice, globals(), only_for=("cpu", "cuda")
 )
