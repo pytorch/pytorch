@@ -91,6 +91,7 @@ from ..utils import (
     deque_methods,
     deque_rev_iterator,
     dict_methods,
+    fast_getattr_static,
     float_methods,
     frozenset_methods,
     get_custom_getattr,
@@ -145,6 +146,7 @@ from .exception import ExceptionVariable
 from .hashable import HashableTracker
 from .lists import DequeVariable, ListVariable, TupleVariable
 from .object_protocol import (
+    _pynumber_index,
     _resolve_descriptor_get,
     generic_is_true,
     guard_mro_absent,
@@ -154,7 +156,6 @@ from .object_protocol import (
     mro_lookup,
     pydict_check,
     pynumber_as_ssize_t,
-    pynumber_index,
     raise_if_immutable_type,
     repr_guard,
     type_disallows_instantiation,
@@ -1418,6 +1419,10 @@ class UserDefinedClassVariable(UserDefinedVariable):
         frozenset,
         list,
         object,
+        int,
+        float,
+        str,
+        complex,
     }
 
     @staticmethod
@@ -3772,7 +3777,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if isinstance(res, variables.SymNodeVariable):
             return res
 
-        res = pynumber_index(tx, res)
+        res = _pynumber_index(tx, res)
         if res.as_python_constant() < 0:
             raise_observed_exception(
                 ValueError,
@@ -4168,8 +4173,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if name == "__class__" and self._class_is_object_getset():
             return self._class_vt(tx)
 
-        from ..mutation_guard import unpatched_nn_module_init
-
         # ---- CPython attribute lookup algorithm ----
         # Mirror object.__getattribute__ (PyObject_GenericGetAttr):
         #   1. type_attr = lookup name in type(obj).__mro__
@@ -4189,6 +4192,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # Dynamo patches nn.Module.__init__ at import time to inject tracing
         # hooks.  Undo that here so the unpatched original is traced instead.
         if type_attr is torch.nn.Module.__init__:
+            from ..mutation_guard import unpatched_nn_module_init
+
             type_attr = unpatched_nn_module_init
 
         try:
@@ -4273,9 +4278,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     def tp_getattro_impl(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
-        from .builder import VariableBuilder
-
         if self._object_has_getattribute:
+            from .builder import VariableBuilder
+
             getattribute_fn = inspect.getattr_static(
                 type(self.value), "__getattribute__"
             )
@@ -4463,7 +4468,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 fn_vt, self, source=source
             )
         elif isinstance(type_attr, types.FunctionType):
-            if inspect.getattr_static(type_attr, "_torchdynamo_inline", False):
+            if fast_getattr_static(type_attr, "_torchdynamo_inline", False):
                 # Only the wrapper function gets the MRO source (the unbound
                 # Cls.__dict__[name]). The bound method keeps the attribute
                 # source, which is None for an object constructed during
@@ -6092,14 +6097,14 @@ class UserDefinedTupleVariable(UserDefinedObjectVariable, TupleVariable):
         self.tuple_cls = type(value)
         self._base_methods = tuple_methods
 
-    def _new_list(
+    def _new_tuple(
         self,
         items: list[VariableTracker],
         mutation_type: MutationType | None = None,
     ) -> "TupleVariable":
         # A slice of a tuple subclass (including namedtuple, structseq) is a
         # plain tuple in CPython, not the subclass. Also avoids
-        # BaseListVariable._new_list's type(self)(items), which would misfire
+        # TupleVariable._new_tuple's type(self)(items), which would misfire
         # on this class's (value, items) constructor.
         return TupleVariable(list(items), mutation_type=ValueMutationNew())
 
