@@ -1040,9 +1040,9 @@ def sample_inputs_linalg_eigh(op_info, device, dtype, requires_grad=False, **kwa
             device=device,
             requires_grad=requires_grad,
         )
-        # Sizes past the threadgroup memory cutoff: Q moves to device memory
-        # (complex64 eigh at 45, float32 eigh at 64), then the blocked kernels
-        # take over (complex64 eigh at 64, everything at 97)
+        # Sizes around the threadgroup memory cutoff past which the blocked
+        # kernels take over: complex64 eigh at 45, float32 eigh and complex64
+        # eigvalsh at 64, everything at 97
         cases = product([(), (3,)], [45, 64, 97])
         for (batch, n), uplo in product(cases, ["L", "U"]):
             sample = SampleInput(make_arg(*batch, n, n), kwargs={"UPLO": uplo})

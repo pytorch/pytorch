@@ -5,33 +5,6 @@
 
 using namespace metal;
 
-// Picks the threadgroup (staged) or device memory version of Q, and the
-// barrier that orders accesses to it.
-template <bool kStage>
-struct EighWorkspace;
-
-template <>
-struct EighWorkspace<true> {
-  template <typename U>
-  static threadgroup U* select(threadgroup U* tg, device U*) {
-    return tg;
-  }
-  static void barrier() {
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-};
-
-template <>
-struct EighWorkspace<false> {
-  template <typename U>
-  static device U* select(threadgroup U*, device U* dev) {
-    return dev;
-  }
-  static void barrier() {
-    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-  }
-};
-
 // Slot that pair k occupies in the given round of the round-robin schedule
 // over ne slots. k - 1 + round < 2 (ne - 1), so a subtraction replaces %.
 inline uint32_t round_robin_slot(uint32_t k, uint32_t round, uint32_t ne) {
@@ -42,24 +15,48 @@ inline uint32_t round_robin_slot(uint32_t k, uint32_t round, uint32_t ne) {
   return (i >= ne - 1 ? i - (ne - 1) : i) + 1;
 }
 
-// The working copy of A is in threadgroup memory, and so is Q if kStageQ;
-// otherwise Q_work holds it, n x n per matrix.
-template <typename T, bool kStageQ>
+// Rotation that zeroes a_pq of a Hermitian matrix, skipped if a_pq is
+// negligible relative to app, aqq and the largest entry gscale
+template <typename T>
+inline bool jacobi_rotation(
+    float app,
+    float aqq,
+    T apq,
+    float tol,
+    float gscale,
+    thread float& c,
+    thread T& s) {
+  c = 1.0f;
+  s = T(0);
+  const float apq_abs = precise::sqrt(svd_abs2(apq));
+  const float off = precise::sqrt(::metal::fabs(app * aqq));
+  if (apq_abs <= max(tol * off, tol * gscale) + 1e-30f) {
+    return false;
+  }
+  const T phi = apq * (1.0f / apq_abs);
+  const float tau = (aqq - app) / (2.0f * apq_abs);
+  const float t =
+      (tau >= 0 ? 1.0f : -1.0f) / (fabs(tau) + precise::sqrt(1.0f + tau * tau));
+  c = 1.0f / precise::sqrt(1.0f + t * t);
+  s = svd_mul(phi, svd_from_real(T(0), c * t));
+  return true;
+}
+
+// Two-sided cyclic Jacobi with A and Q in threadgroup memory
+template <typename T>
 kernel void eigh_jacobi(
     device T* A [[buffer(0)]],
     device svd_real_t<T>* W [[buffer(1)]],
     device T* Q [[buffer(2)]],
     device int* info [[buffer(3)]],
-    device T* Q_work [[buffer(4)]],
-    constant EighParams& params [[buffer(5)]],
-    threadgroup T* Atg [[threadgroup(0)]],
-    threadgroup T* Qtg [[threadgroup(1)]],
+    constant EighParams& params [[buffer(4)]],
+    threadgroup T* Aw [[threadgroup(0)]],
+    threadgroup T* Qw [[threadgroup(1)]],
     uint3 thread_pos [[thread_position_in_threadgroup]],
     uint3 tpg [[threads_per_threadgroup]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  using WSQ = EighWorkspace<kStageQ>;
   const uint32_t tid = thread_pos.x;
   const uint32_t group_size = tpg.x;
   const uint32_t n = params.n;
@@ -71,8 +68,6 @@ kernel void eigh_jacobi(
   const ulong mat = static_cast<ulong>(batch_idx) * n * n;
   device T* A_b = A + mat;
   device T* Q_b = Q + mat;
-  threadgroup T* Aw = Atg;
-  auto Qw = WSQ::select(Qtg, Q_work + mat);
 
   // Copy A into Aw, symmetrizing from the selected UPLO triangle (input may be
   // non-Hermitian otherwise); two-sided Jacobi needs an exactly Hermitian
@@ -165,26 +160,18 @@ kernel void eigh_jacobi(
           }
           continue;
         }
-        float app = svd_real_part(Aw[p * n + p]);
-        float aqq = svd_real_part(Aw[q * n + q]);
-        T apq = Aw[q * n + p];
-        float apq_abs = precise::sqrt(svd_abs2(apq));
-        float off = precise::sqrt(::metal::fabs(app * aqq));
-        float c = 1.0f;
-        T s = T(0);
-        float thresh = max(params.tol * off, params.tol * gscale);
-        bool rotate = apq_abs > thresh + 1e-30f;
-        if (rotate) {
-          if (simd_lane == 0) {
-            atomic_store_explicit(&any_rotation, 1u, memory_order_relaxed);
-          }
-          T phi = apq * (1.0f / apq_abs);
-          float tau = (aqq - app) / (2.0f * apq_abs);
-          float t = (tau >= 0 ? 1.0f : -1.0f) /
-              (fabs(tau) + precise::sqrt(1.0f + tau * tau));
-          c = 1.0f / precise::sqrt(1.0f + t * t);
-          float sreal = c * t;
-          s = svd_mul(phi, svd_from_real(T(0), sreal));
+        float c;
+        T s;
+        const bool rotate = jacobi_rotation(
+            svd_real_part(Aw[p * n + p]),
+            svd_real_part(Aw[q * n + q]),
+            Aw[q * n + p],
+            params.tol,
+            gscale,
+            c,
+            s);
+        if (rotate && simd_lane == 0) {
+          atomic_store_explicit(&any_rotation, 1u, memory_order_relaxed);
         }
         if (simd_lane == 0) {
           cbuf[k] = c;
@@ -213,7 +200,7 @@ kernel void eigh_jacobi(
           }
         }
       }
-      WSQ::barrier();
+      threadgroup_barrier(mem_flags::mem_threadgroup);
 
       for (uint32_t k = simd_group; k < n_pairs; k += num_sg) {
         uint32_t p = pbuf[k], q = qbuf[k];
@@ -229,7 +216,7 @@ kernel void eigh_jacobi(
           Aw[col * n + q] = svd_mul(cs, ap) + c * aq;
         }
       }
-      WSQ::barrier();
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (atomic_load_explicit(&any_rotation, memory_order_relaxed) == 0u) {
       break;
@@ -290,27 +277,24 @@ kernel void eigh_jacobi(
   }
 }
 
-#define REGISTER_EIGH_JACOBI(T, MODE, STAGE_Q)             \
-  template [[host_name("eigh_jacobi_" #MODE "_" #T)]]      \
-  kernel void eigh_jacobi<T, STAGE_Q>(                     \
+#define REGISTER_EIGH_JACOBI(T)                            \
+  template [[host_name("eigh_jacobi_" #T)]]                \
+  kernel void eigh_jacobi<T>(                              \
       device T * A [[buffer(0)]],                          \
       device svd_real_t<T> * W [[buffer(1)]],              \
       device T * Q [[buffer(2)]],                          \
       device int* info [[buffer(3)]],                      \
-      device T* Q_work [[buffer(4)]],                      \
-      constant EighParams& params [[buffer(5)]],           \
-      threadgroup T* Atg [[threadgroup(0)]],               \
-      threadgroup T* Qtg [[threadgroup(1)]],               \
+      constant EighParams& params [[buffer(4)]],           \
+      threadgroup T* Aw [[threadgroup(0)]],                \
+      threadgroup T* Qw [[threadgroup(1)]],                \
       uint3 thread_pos [[thread_position_in_threadgroup]], \
       uint3 tpg [[threads_per_threadgroup]],               \
       uint3 tg_pos [[threadgroup_position_in_grid]],       \
       uint simd_lane [[thread_index_in_simdgroup]],        \
       uint simd_group [[simdgroup_index_in_threadgroup]]);
 
-REGISTER_EIGH_JACOBI(float, staged, true);
-REGISTER_EIGH_JACOBI(float, hybrid, false);
-REGISTER_EIGH_JACOBI(float2, staged, true);
-REGISTER_EIGH_JACOBI(float2, hybrid, false);
+REGISTER_EIGH_JACOBI(float);
+REGISTER_EIGH_JACOBI(float2);
 
 // Blocked two-sided Jacobi for matrices too large for eigh_jacobi's
 // threadgroup memory. The (zero padded) ld x ld matrix is split into nb blocks
@@ -318,8 +302,8 @@ REGISTER_EIGH_JACOBI(float2, hybrid, false);
 // diagonalizes the 2 * kEighBlock square of every block pair in threadgroup
 // memory, then eigh_block_update_a applies the rotations to the off-diagonal
 // tiles as small matrix products and eigh_block_update_q accumulates them into
-// Q. state holds per matrix the bits of max |a_ij|^2 and a "rotated this
-// sweep" flag.
+// Q. state is laid out as described at kEighBlockStateSize; the host sorts the
+// eigenvalues afterwards.
 
 constant constexpr uint32_t kEighPair = 2 * kEighBlock;
 
@@ -478,21 +462,17 @@ kernel void eigh_block_solve(
       pp = qq;
       qq = t;
     }
-    const float app = svd_real_part(As[pp * m + pp]);
-    const float aqq = svd_real_part(As[qq * m + qq]);
-    const T apq = As[qq * m + pp];
-    const float apq_abs = precise::sqrt(svd_abs2(apq));
-    const float off = precise::sqrt(::metal::fabs(app * aqq));
-    const bool rotate = apq_abs > max(tol * off, tol * gscale) + 1e-30f;
-    float c = 1.0f;
-    T s = T(0);
+    float c;
+    T s;
+    const bool rotate = jacobi_rotation(
+        svd_real_part(As[pp * m + pp]),
+        svd_real_part(As[qq * m + qq]),
+        As[qq * m + pp],
+        tol,
+        gscale,
+        c,
+        s);
     if (rotate) {
-      const T phi = apq * (1.0f / apq_abs);
-      const float tau = (aqq - app) / (2.0f * apq_abs);
-      const float t = (tau >= 0 ? 1.0f : -1.0f) /
-          (fabs(tau) + precise::sqrt(1.0f + tau * tau));
-      c = 1.0f / precise::sqrt(1.0f + t * t);
-      s = svd_mul(phi, svd_from_real(T(0), c * t));
       const T cs = svd_conj(s);
       const uint32_t i = simd_lane;
       T ap = As[pp * m + i], aq = As[qq * m + i];
@@ -751,70 +731,6 @@ kernel void eigh_block_update_q(
   }
 }
 
-// One threadgroup per matrix: sorts the eigenvalues and writes W, the matching
-// columns of Q into V, and info
-template <typename T>
-kernel void eigh_block_finalize(
-    device T* V [[buffer(0)]],
-    device svd_real_t<T>* W [[buffer(1)]],
-    device int* info [[buffer(2)]],
-    device T* Aw [[buffer(3)]],
-    device T* Qw [[buffer(4)]],
-    device float* wv [[buffer(5)]],
-    device uint* ord [[buffer(6)]],
-    device uint* state [[buffer(7)]],
-    constant EighBlockParams& params [[buffer(8)]],
-    uint tg_pos [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint tpg [[threads_per_threadgroup]],
-    uint simd_lane [[thread_index_in_simdgroup]],
-    uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  const uint32_t n = params.n, ld = params.ld, b = tg_pos;
-  const uint32_t kSimd = c10::metal::simdgroup_size;
-  const uint32_t num_sg = tpg / kSimd;
-  device T* A = Aw + static_cast<ulong>(b) * ld * ld;
-  device float* wv_b = wv + static_cast<ulong>(b) * n;
-  device uint* ord_b = ord + static_cast<ulong>(b) * n;
-
-  for (uint32_t j = tid; j < n; j += tpg) {
-    wv_b[j] = svd_real_part(A[static_cast<ulong>(j) * ld + j]);
-  }
-  threadgroup_barrier(mem_flags::mem_device);
-  for (uint32_t j = simd_group; j < n; j += num_sg) {
-    const float vj = wv_b[j];
-    uint32_t cnt = 0;
-    for (uint32_t k = simd_lane; k < n; k += kSimd) {
-      const float vk = wv_b[k];
-      cnt += (vk < vj || (vk == vj && k < j)) ? 1u : 0u;
-    }
-    cnt = c10::metal::simd_sum(cnt);
-    if (simd_lane == 0) {
-      ord_b[cnt] = j;
-      W[static_cast<ulong>(b) * n + cnt] = vj;
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_device);
-  if (params.compute_v) {
-    device T* Q = Qw + static_cast<ulong>(b) * ld * ld;
-    device T* V_b = V + static_cast<ulong>(b) * n * n;
-    for (uint32_t j = simd_group; j < n; j += num_sg) {
-      device T* src = Q + static_cast<ulong>(ord_b[j]) * ld;
-      for (uint32_t i = simd_lane; i < n; i += kSimd) {
-        V_b[static_cast<ulong>(j) * n + i] = src[i];
-      }
-    }
-  }
-  if (tid == 0) {
-    bool nonfinite = false;
-    for (uint32_t j = 0; j < n; ++j) {
-      nonfinite |= !isfinite(wv_b[j]);
-    }
-    device uint* s = state + kEighBlockStateSize * b;
-    const bool converged = s[2] != 0 || s[1] == 0;
-    info[b] = (nonfinite || !converged) ? 1 : 0;
-  }
-}
-
 #define REGISTER_EIGH_BLOCK(T)                                  \
   template [[host_name("eigh_block_init_" #T)]] kernel void     \
   eigh_block_init<T>(                                           \
@@ -860,23 +776,7 @@ kernel void eigh_block_finalize(
       constant EighBlockParams & params [[buffer(3)]],          \
       uint3 tg_pos [[threadgroup_position_in_grid]],            \
       uint tid [[thread_index_in_threadgroup]],                 \
-      uint simd_group [[simdgroup_index_in_threadgroup]]);      \
-  template [[host_name("eigh_block_finalize_" #T)]] kernel void \
-  eigh_block_finalize<T>(                                       \
-      device T * V [[buffer(0)]],                               \
-      device svd_real_t<T> * W [[buffer(1)]],                   \
-      device int* info [[buffer(2)]],                           \
-      device T* Aw [[buffer(3)]],                               \
-      device T* Qw [[buffer(4)]],                               \
-      device float* wv [[buffer(5)]],                           \
-      device uint* ord [[buffer(6)]],                           \
-      device uint* state [[buffer(7)]],                         \
-      constant EighBlockParams& params [[buffer(8)]],           \
-      uint tg_pos [[threadgroup_position_in_grid]],             \
-      uint tid [[thread_index_in_threadgroup]],                 \
-      uint tpg [[threads_per_threadgroup]],                     \
-      uint simd_lane [[thread_index_in_simdgroup]],             \
-      uint simd_group [[simdgroup_index_in_threadgroup]])
+      uint simd_group [[simdgroup_index_in_threadgroup]]);
 
 REGISTER_EIGH_BLOCK(float);
 REGISTER_EIGH_BLOCK(float2);

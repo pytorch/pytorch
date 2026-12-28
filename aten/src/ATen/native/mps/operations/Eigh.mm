@@ -10,6 +10,7 @@
 #include <ATen/Functions.h>
 #else
 #include <ATen/ops/empty.h>
+#include <ATen/ops/real.h>
 #include <ATen/ops/zeros.h>
 #endif
 
@@ -40,8 +41,6 @@ static void eigh_blocked_mps(const Tensor& V, const Tensor& W, const Tensor& inf
   Tensor state = at::zeros({batch, kEighBlockStateSize}, options.dtype(kInt));
   Tensor args = at::empty({6}, options.dtype(kInt));
   const uint32_t batch_u = static_cast<uint32_t>(batch);
-  Tensor wv = at::empty({batch, n}, options.dtype(kFloat));
-  Tensor ord = at::empty({batch, n}, options.dtype(kInt));
   const EighBlockParams params{static_cast<uint32_t>(n),
                                static_cast<uint32_t>(ld),
                                static_cast<uint32_t>(nb),
@@ -55,7 +54,6 @@ static void eigh_blocked_mps(const Tensor& V, const Tensor& W, const Tensor& inf
   auto solve_pso = lib.getPipelineStateForFunc("eigh_block_solve_" + type_str);
   auto update_a_pso = lib.getPipelineStateForFunc("eigh_block_update_a_" + type_str);
   auto update_q_pso = lib.getPipelineStateForFunc("eigh_block_update_q_" + type_str);
-  auto finalize_pso = lib.getPipelineStateForFunc("eigh_block_finalize_" + type_str);
   constexpr NSUInteger kSolveThreads = kEighBlock * 32;
   TORCH_INTERNAL_ASSERT(solve_pso.maxTotalThreadsPerThreadgroup >= kSolveThreads);
   const MTLSize update_threads = MTLSizeMake(kEighUpdateThreads, 1, 1);
@@ -97,13 +95,18 @@ static void eigh_blocked_mps(const Tensor& V, const Tensor& W, const Tensor& inf
           }
         }
       }
-      [enc setComputePipelineState:finalize_pso];
-      mtl_setArgs(enc, V, W, info, Aw, Qw, wv, ord, state, params);
-      const NSUInteger threads = std::min<NSUInteger>(1024, finalize_pso.maxTotalThreadsPerThreadgroup);
-      [enc dispatchThreadgroups:MTLSizeMake(batch, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
       getMPSProfiler().endProfileKernel(solve_pso, stream);
     }
   });
+  // Sort the eigenvalues; Qw[b, j, :n] is eigenvector j and V is column-major
+  Tensor diag = at::real(Aw.diagonal(0, -2, -1).narrow(-1, 0, n));
+  auto [w_sorted, idx] = diag.sort(/*stable=*/std::optional<bool>(true), /*dim=*/-1);
+  W.copy_(w_sorted);
+  if (compute_v) {
+    V.copy_(Qw.narrow(-1, 0, n).gather(1, idx.unsqueeze(-1).expand({batch, n, n})).mT());
+  }
+  const Tensor converged = state.select(1, 2).ne(0).logical_or(state.select(1, 1).eq(0));
+  info.copy_(converged.logical_and(diag.isfinite().all(-1)).logical_not());
 }
 
 static void eigh_kernel_mps(const Tensor& eigenvalues,
@@ -132,22 +135,18 @@ static void eigh_kernel_mps(const Tensor& eigenvalues,
   Tensor info_b = info_direct ? infos.reshape({batch}) : at::empty({batch}, options.dtype(kInt));
   Tensor V = eigenvectors.reshape({batch, n, n});
 
-  // eigh_jacobi keeps A, and Q if it fits too, in threadgroup memory next to
-  // its static threadgroup arrays. Larger matrices use the blocked kernels
+  // eigh_jacobi keeps A and Q in threadgroup memory next to its static
+  // threadgroup arrays. Larger matrices use the blocked kernels
   const int64_t staging_bytes = ceil_div<int64_t>(n * n * eigenvectors.element_size(), 16) * 16;
   const int64_t q_tg_bytes = compute_eigenvectors ? staging_bytes : 16;
   const int64_t tg_limit = static_cast<int64_t>([MPSDevice::getInstance()->device() maxThreadgroupMemoryLength]);
-  auto staged_pso = lib.getPipelineStateForFunc(fmt::format("eigh_jacobi_staged_{}", type_str));
-  const int64_t static_tg_bytes = static_cast<int64_t>(staged_pso.staticThreadgroupMemoryLength);
-  const bool stage = n <= kEighMaxStagedN && staging_bytes + 16 + static_tg_bytes <= tg_limit;
-  const bool stage_q = stage && staging_bytes + q_tg_bytes + static_tg_bytes <= tg_limit;
+  auto pso = lib.getPipelineStateForFunc(fmt::format("eigh_jacobi_{}", type_str));
+  const int64_t static_tg_bytes = static_cast<int64_t>(pso.staticThreadgroupMemoryLength);
+  const bool stage = n <= kEighMaxStagedN && staging_bytes + q_tg_bytes + static_tg_bytes <= tg_limit;
 
   if (!stage) {
     eigh_blocked_mps(V, W, info_b, upper, compute_eigenvectors);
   } else {
-    auto pso = stage_q ? staged_pso : lib.getPipelineStateForFunc(fmt::format("eigh_jacobi_hybrid_{}", type_str));
-    // An unused Q_work binds V rather than allocating a placeholder
-    Tensor Q_work = !stage_q && compute_eigenvectors ? at::empty({batch, n, n}, options) : V;
     const EighParams params{static_cast<uint32_t>(n),
                             /*max_sweeps=*/80u,
                             /*tol=*/1e-6f,
@@ -162,9 +161,9 @@ static void eigh_kernel_mps(const Tensor& eigenvalues,
         [enc setComputePipelineState:pso];
         // V binds to both A (in) and Q (out): safe since all reads copy into the
         // workspace before any writeback.
-        mtl_setArgs(enc, V, W, V, info_b, Q_work, params);
+        mtl_setArgs(enc, V, W, V, info_b, params);
         [enc setThreadgroupMemoryLength:staging_bytes atIndex:0];
-        [enc setThreadgroupMemoryLength:(stage_q ? q_tg_bytes : 16) atIndex:1];
+        [enc setThreadgroupMemoryLength:q_tg_bytes atIndex:1];
         const NSUInteger simd = 32;
         const NSUInteger maxThreads = pso.maxTotalThreadsPerThreadgroup;
         const NSUInteger nPairs = (n + 1) / 2;
