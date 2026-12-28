@@ -7959,8 +7959,8 @@ def eval_atoms(node, ctx: dict) -> bool:
 
 class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
     """`review_sandbox` runs `review`'s two stages in the OSDC agent sandbox for
-    the PRs the canary routes to it. Its stage texts are `review`'s with the task
-    pod's paths, so a review differs only in where it ran. `review` also takes a
+    the PRs the canary routes to it. The sandbox maps paths, drops harness-managed
+    flags and grants Stage A directory Read for guide discovery. `review` also takes a
     PR whose sandbox review never started. Exactly one of the two writes a PR's
     verdict, and `publish` reads that job's verdict and result and names it."""
 
@@ -7973,6 +7973,13 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
         "--setting-sources user",
         "--strict-mcp-config",
     )
+    # Glob checks its starting directory outside the sandbox working directory.
+    # This substitution allows reads throughout the public trusted worktree.
+    GUIDE_READS = (
+        "Read(//home/sandbox/trusted/REVIEW.md),"
+        "Read(//home/sandbox/trusted/**/REVIEW.md)"
+    )
+    TRUSTED_READ = "Read(//home/sandbox/trusted)"
     # DENIED_FLAGS["claude-code"] in pytorch/ci-infra
     # osdc/modules/agent-sandbox/dispatcher/harness.py at 97e9ea77: the
     # dispatcher refuses a stage carrying any of them with HTTP 403.
@@ -8089,7 +8096,13 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
         }
         for what, text in hosted.items():
             with self.subTest(what=what):
-                self.assertEqual(sandbox[what], sandbox_paths(text))
+                expected = sandbox_paths(text)
+                if what == "A args":
+                    self.assertEqual(
+                        expected.count(self.GUIDE_READS), 1, "revisit GUIDE_READS"
+                    )
+                    expected = expected.replace(self.GUIDE_READS, self.TRUSTED_READ)
+                self.assertEqual(sandbox[what], expected)
 
     def test_no_runner_path_or_runner_expression_reaches_the_pod(self):
         allowed = {"${{ needs.prepare.outputs.pr_number }}", "${{ github.repository }}"}
