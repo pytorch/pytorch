@@ -255,7 +255,7 @@ static py::object maybe_get_registered_torch_dispatch_rule(
   return result;
 }
 
-static bool is_dtensor(PyObject* obj) {
+bool is_dtensor(PyObject* obj) {
 #ifdef USE_DISTRIBUTED
   const py::handle dtensor = get_dtensor_class();
   if ((PyObject*)Py_TYPE(obj) == dtensor.ptr()) {
@@ -881,6 +881,7 @@ bool is_tensor_list_and_append_overloaded(
   }
   // NOLINTNEXTLINE(bugprone-branch-clone)
   const auto size = tuple ? PyTuple_GET_SIZE(obj) : PyList_GET_SIZE(obj);
+  bool all_tensors = true;
   for (long idx = 0; idx < size; idx++) {
     PyObject* iobj =
         tuple ? PyTuple_GET_ITEM(obj, idx) : PyList_GET_ITEM(obj, idx);
@@ -895,10 +896,12 @@ bool is_tensor_list_and_append_overloaded(
             ", but got ",
             Py_TYPE(iobj)->tp_name);
       }
-      return false;
+      // Keep scanning: a later element (e.g. a Proxy in an int list) may
+      // still need __torch_function__ dispatch.
+      all_tensors = false;
     }
   }
-  return true;
+  return all_tensors;
 }
 
 static bool is_float_or_symfloat(PyObject* obj) {

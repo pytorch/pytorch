@@ -1,19 +1,10 @@
+#include <ATen/native/mps/kernels/MultiTensorApply.h>
 #include <metal_stdlib>
 using namespace metal;
-
-constant constexpr unsigned kmaxThreadGroups = 32;
-constant constexpr unsigned kmaxTensors = 32;
-constant constexpr unsigned kChunkSize = 65536;
 
 template <typename T>
 struct AmpNonFiniteCheckAndUnscaleArgs {
   metal::array<device T*, kmaxTensors> data [[id(0)]];
-};
-
-struct MetadataArguments {
-  ulong numels[kmaxTensors];
-  ulong threadgroup_to_tensor[kmaxThreadGroups];
-  ulong threadgroup_to_chunk[kmaxThreadGroups];
 };
 
 template <typename T>
@@ -30,9 +21,10 @@ kernel void ampNonFiniteCheckAndUnscale(
   uint chunk = metadata.threadgroup_to_chunk[group_id];
   uint numel = metadata.numels[tensor_index];
 
-  uint offset = chunk * kChunkSize;
-  uint chunk_size =
-      ((offset + kChunkSize) > numel) ? (numel - offset) : kChunkSize;
+  uint offset = chunk * kMultiTensorChunkSize;
+  uint chunk_size = ((offset + kMultiTensorChunkSize) > numel)
+      ? (numel - offset)
+      : kMultiTensorChunkSize;
 
   device T* data = pointerArgs.data[tensor_index];
 
