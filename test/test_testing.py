@@ -4440,21 +4440,68 @@ class TestXfailOn(TestCase):
         with self.assertRaisesRegex(AssertionError, "Unexpected success: issue"):
             test_fn(self._FakeTest("xpu"))
 
-    def test_failure_is_xfailed(self):
+    @staticmethod
+    @contextlib.contextmanager
+    def _env(under_pytest):
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("PYTEST_CURRENT_TEST", None)
+            if under_pytest:
+                os.environ["PYTEST_CURRENT_TEST"] = "fake"
+            yield
+
+    def test_failure_is_skipped_under_unittest(self):
         @xfailOn("xpu", msg="issue")
         def test_fn(slf):
             raise RuntimeError("boom")
 
-        # unittest reports a skip, pytest an xfail; neither surfaces the error
-        with self.assertRaises(BaseException) as cm:
+        with self._env(under_pytest=False), self.assertRaisesRegex(unittest.SkipTest, "^expected failure: issue$"):
             test_fn(self._FakeTest("xpu"))
-        self.assertIn(type(cm.exception).__name__, ("SkipTest", "XFailed"))
+
+    def test_failure_is_xfailed_under_pytest(self):
+        pytest = importlib.import_module("pytest")
+
+        @xfailOn("xpu", msg="issue")
+        def test_fn(slf):
+            raise RuntimeError("boom")
+
+        with self._env(under_pytest=True), self.assertRaisesRegex(pytest.xfail.Exception, "^issue$"):
+            test_fn(self._FakeTest("xpu"))
 
     def test_requires_device_type_and_msg(self):
-        with self.assertRaises(ValueError):
-            xfailOn(msg="issue")
-        with self.assertRaises(TypeError):
+        with self.assertRaisesRegex(ValueError, "device type strings"):
+            xfailOn((), msg="issue")
+        with self.assertRaisesRegex(ValueError, "device type strings"):
+            xfailOn(("xpu", ""), msg="issue")
+        with self.assertRaisesRegex(TypeError, "keyword-only argument: 'msg'"):
             xfailOn("xpu")
+        with self.assertRaisesRegex(TypeError, "positional argument"):
+            xfailOn("xpu", "issue")
+
+    def test_accepts_sequence_of_device_types(self):
+        @xfailOn(("cuda", "xpu"), msg="issue")
+        def test_fn(slf):
+            raise RuntimeError("boom")
+
+        with self._env(under_pytest=False), self.assertRaisesRegex(unittest.SkipTest, "issue"):
+            test_fn(self._FakeTest("xpu"))
+
+    def test_condition_narrows_to_matching_instances(self):
+        class TestGeneric(TestCase):
+            @xfailOn("cpu", msg="issue", condition=lambda p: p["dtype"] == torch.bool)
+            @dtypes(torch.float, torch.bool)
+            def test_op(self, device, dtype):
+                if dtype == torch.bool:
+                    raise RuntimeError("boom")
+
+        scope = {"TestGeneric": TestGeneric}
+        env = {PYTORCH_TESTING_DEVICE_ONLY_FOR_KEY: "", PYTORCH_TESTING_DEVICE_EXCEPT_FOR_KEY: ""}
+        with unittest.mock.patch.dict(os.environ, env):
+            instantiate_device_type_tests(TestGeneric, scope, only_for="cpu")
+        cpu = scope["TestGenericCPU"]
+        with self._env(under_pytest=False):
+            cpu("test_op_cpu_float32").test_op_cpu_float32()
+            with self.assertRaisesRegex(unittest.SkipTest, "issue"):
+                cpu("test_op_cpu_bool").test_op_cpu_bool()
 
 
 class TestImports(TestCase):

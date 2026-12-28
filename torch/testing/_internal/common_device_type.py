@@ -13,7 +13,7 @@ from collections import namedtuple
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from enum import Enum
 from functools import partial, wraps
-from typing import Any, ClassVar, TypeVar
+from typing import Any, ClassVar, Concatenate, TypeVar
 from typing_extensions import override, ParamSpec
 
 import torch
@@ -2665,17 +2665,20 @@ def _test_case_device_type(slf) -> str | None:
 
 
 def xfailOn(
-    *device_types: str,
+    device_type: str | Sequence[str],
+    *,
     msg: str,
     condition: Callable[[dict[str, Any]], bool] | None = None,
 ):
     """Mark a device-generic test as an expected failure on the given device types.
 
-    Unlike ``expectedFailureXPU`` and the other ``expectedFailure(device_type)``
-    decorators, which swallow the failure and report a pass, a failing test is
-    reported as xfail with ``msg`` as the reason, and a passing test fails with
-    "Unexpected success". Under plain unittest, where an xfail cannot carry a
-    reason, the failure is reported as a skip instead.
+    Like ``expectedFailure(device_type)``, a passing test fails with
+    "Unexpected success". The differences: a failing test is reported as xfail
+    with ``msg`` as the reason (as a skip under plain unittest, where an xfail
+    cannot carry a reason) instead of as a pass; ``SkipTest`` raised by the test
+    propagates; and the device is read from ``self.device_type`` only, with no
+    fallback to ``self.device``. Prefer ``xfailOn`` when the failure should stay
+    visible with its tracking issue.
 
     ``condition``, if given, receives the test's parameters (e.g. ``dtype``,
     ``op``, parametrized args) and narrows the xfail to the instances where it
@@ -2685,7 +2688,7 @@ def xfailOn(
 
     Example::
 
-        @xfailOn("xpu", "mps", msg="<issue_url>")
+        @xfailOn(("xpu", "mps"), msg="<issue_url>")
         def test_foo(self, device): ...
 
 
@@ -2693,16 +2696,21 @@ def xfailOn(
         @dtypes(torch.float, torch.bool)
         def test_bar(self, device, dtype): ...
     """
-    if not device_types:
-        raise ValueError("xfailOn requires at least one device type")
+    device_types = (device_type,) if isinstance(device_type, str) else (*device_type,)
+    if not device_types or not all(isinstance(d, str) and d for d in device_types):
+        raise ValueError("xfailOn requires one or more device type strings")
 
-    def expected_failure(fn):
+    def expected_failure(
+        fn: Callable[Concatenate[Any, _P], _T],
+    ) -> Callable[Concatenate[Any, _P], _T]:
         @wraps(fn)
-        def efail_fn(slf, *args, **kwargs):
-            if _test_case_device_type(slf) not in device_types:
-                return fn(slf, *args, **kwargs)
+        def efail_fn(self: Any, *args: _P.args, **kwargs: _P.kwargs) -> _T:
+            # The device comes from the instantiated test class rather than the
+            # test's params, which hold no device for tests that take none.
+            if self.device_type not in device_types:
+                return fn(self, *args, **kwargs)
             try:
-                fn(slf, *args, **kwargs)
+                fn(self, *args, **kwargs)
             except unittest.SkipTest:
                 raise
             except Exception as e:
