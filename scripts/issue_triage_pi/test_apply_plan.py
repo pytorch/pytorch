@@ -20,6 +20,7 @@ from labels import (
     DISTRIBUTED_MODULES,
     load_templates,
     load_valid_labels,
+    NO_TRIAGE_REVIEW_MODULES,
     SUB_QUEUES,
     TRIAGE_SKILL,
 )
@@ -472,10 +473,202 @@ class PlanEffectsTest(unittest.TestCase):
         self.assertEqual(result.add_labels, ["bot-triaged"])
         self.assertIn("dropped unknown templates ['anything goes']", result.notes)
 
+    def test_no_triage_review_modules_never_get_triage_review(self):
+        for module in sorted(NO_TRIAGE_REVIEW_MODULES):
+            for decision, labels, existing in [
+                ("label", [module, "triage review"], []),
+                ("triage_review", [module], []),
+                ("triage_review", ["triage review"], [module]),
+                ("label", [module, "high priority"], []),
+            ]:
+                with self.subTest(
+                    module=module, decision=decision, labels=labels, existing=existing
+                ):
+                    result = effects(decision, labels, existing=existing)
+                    self.assertNotIn("triage review", result.add_labels)
+                    self.assertIn("triaged", result.add_labels)
+
+    def test_no_triage_review_module_keeps_human_review_and_trusted_fallbacks(
+        self,
+    ):
+        existing_review = effects(
+            "triage_review", ["module: onnx"], existing=["triage review"]
+        )
+        self.assertNotIn("triaged", existing_review.add_labels)
+        self.assertIn("module: onnx", existing_review.add_labels)
+
+        transfer = effects(
+            "transfer",
+            ["module: onnx"],
+            existing=["module: onnx"],
+            transfer_repo="pytorch/vision",
+        )
+        self.assertIn("triage review", transfer.add_labels)
+        self.assertNotIn("triaged", transfer.add_labels)
+
+        incomplete_dist = effects(
+            "label", ["module: sparse", "oncall: distributed parallelisms"]
+        )
+        self.assertIn("triage review", incomplete_dist.add_labels)
+        self.assertNotIn("triaged", incomplete_dist.add_labels)
+
+        vetoed_close = effects(
+            "close_expected_behavior",
+            [],
+            existing=["module: sparse", "high priority"],
+        )
+        self.assertFalse(vetoed_close.close)
+        self.assertIn("triage review", vetoed_close.add_labels)
+        self.assertNotIn("triaged", vetoed_close.add_labels)
+
+        bad_redirect = effects(
+            "redirect_oncall", ["oncall: nonexistent"], existing=["module: sparse"]
+        )
+        self.assertIn("triage review", bad_redirect.add_labels)
+        self.assertNotIn("triaged", bad_redirect.add_labels)
+
+        incomplete_dist_review = effects(
+            "triage_review", ["module: sparse", "oncall: distributed parallelisms"]
+        )
+        self.assertIn("triage review", incomplete_dist_review.add_labels)
+        self.assertNotIn("triaged", incomplete_dist_review.add_labels)
+
+        two_sub_queues = effects(
+            "triage_review",
+            [
+                "module: sparse",
+                "oncall: distributed infra",
+                "oncall: distributed checkpointing",
+            ],
+        )
+        self.assertIn("triage review", two_sub_queues.add_labels)
+        self.assertNotIn("triaged", two_sub_queues.add_labels)
+
+        unknown_only = effects(
+            "label", ["module: made up"], existing=["module: sparse"]
+        )
+        self.assertIn("triage review", unknown_only.add_labels)
+        self.assertNotIn("triaged", unknown_only.add_labels)
+
+        empty_labels = effects("label", [], existing=["module: sparse"])
+        self.assertIn("triage review", empty_labels.add_labels)
+        self.assertNotIn("triaged", empty_labels.add_labels)
+
+        other_forbidden = effects("label", ["module: sparse", "sev1"])
+        self.assertIn("triage review", other_forbidden.add_labels)
+        self.assertNotIn("triaged", other_forbidden.add_labels)
+
+        case_hp = effects("label", ["module: sparse", "High Priority"])
+        self.assertNotIn("triage review", case_hp.add_labels)
+        self.assertIn("triaged", case_hp.add_labels)
+
+        repro_req = effects("request_reproduction", ["module: sparse", "triage review"])
+        self.assertTrue(repro_req.redact_body)
+        self.assertNotIn("triage review", repro_req.add_labels)
+        self.assertNotIn("triaged", repro_req.add_labels)
+        self.assertIn("module: sparse", repro_req.add_labels)
+
+        info_req = effects("request_info", ["module: onnx", "triage review"])
+        self.assertEqual(info_req.comment, TEMPLATES["request_more_info"]["comment"])
+        self.assertNotIn("triage review", info_req.add_labels)
+        self.assertNotIn("triaged", info_req.add_labels)
+
+        bad_dup = plan_effects(
+            {
+                "decision": "label",
+                "labels": ["module: sparse"],
+                "templates": [],
+                "reasoning": "",
+                "possible_duplicate": {"issue": 999999, "reason": "same crash"},
+            },
+            set(),
+            VALID,
+            TEMPLATES,
+            [],
+            repo="pytorch/pytorch",
+            issue=123,
+            source={
+                "number": 123,
+                "state": "open",
+                "html_url": "https://github.com/pytorch/pytorch/issues/123",
+            },
+        )
+        self.assertIn("triage review", bad_dup.add_labels)
+        self.assertNotIn("triaged", bad_dup.add_labels)
+
+        uncertain_umbrella = plan_effects(
+            {
+                "decision": "label",
+                "labels": ["module: sparse"],
+                "templates": [],
+                "reasoning": "",
+                "umbrella": {
+                    "issue": 195547,
+                    "match": "uncertain",
+                },
+            },
+            set(),
+            VALID,
+            TEMPLATES,
+            [],
+            repo="pytorch/pytorch",
+            issue=123,
+            source={
+                "number": 123,
+                "state": "open",
+                "html_url": "https://github.com/pytorch/pytorch/issues/123",
+            },
+            umbrella_target={
+                "id": 1,
+                "number": 195547,
+                "state": "open",
+                "title": "t",
+                "html_url": "https://github.com/pytorch/pytorch/issues/195547",
+            },
+        )
+        self.assertIn("triage review", uncertain_umbrella.add_labels)
+        self.assertNotIn("triaged", uncertain_umbrella.add_labels)
+
+        review_umbrella = plan_effects(
+            {
+                "decision": "triage_review",
+                "labels": ["module: sparse"],
+                "templates": [],
+                "reasoning": "",
+                "umbrella": {
+                    "issue": 195547,
+                    "match": "covered",
+                },
+            },
+            set(),
+            VALID,
+            TEMPLATES,
+            [],
+            repo="pytorch/pytorch",
+            issue=123,
+            source={
+                "number": 123,
+                "state": "open",
+                "html_url": "https://github.com/pytorch/pytorch/issues/123",
+            },
+            umbrella_target={
+                "id": 1,
+                "number": 195547,
+                "state": "open",
+                "title": "t",
+                "html_url": "https://github.com/pytorch/pytorch/issues/195547",
+            },
+        )
+        self.assertFalse(review_umbrella.close)
+        self.assertEqual(review_umbrella.umbrella_action, "link")
+
 
 class PlanSchemaTest(unittest.TestCase):
     def test_distributed_routing_labels_exist_in_the_catalog(self):
         self.assertLessEqual(SUB_QUEUES | DISTRIBUTED_MODULES, VALID)
+
+    def test_no_triage_review_modules_exist_in_the_catalog(self):
+        self.assertLessEqual(NO_TRIAGE_REVIEW_MODULES, VALID)
 
     # The model can only submit what the schema allows, so a template or
     # decision renamed on one side silently disables that path.
