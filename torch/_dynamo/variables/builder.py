@@ -244,6 +244,7 @@ from .ctx_manager import (
     PreserveVersionContextVariable,
     RecordFunctionVariable,
 )
+from .deques import DequeVariable
 from .descriptors import (
     BoundBuiltinMethodVariable,
     ClassMethodDescriptorVariable,
@@ -290,15 +291,10 @@ from .lazy import LazyConstantVariable, LazyVariableTracker
 from .lists import (
     BaseListVariable,
     ByteArrayVariable,
-    DequeVariable,
     ListIteratorVariable,
     ListReverseIteratorVariable,
     ListVariable,
-    RangeVariable,
-    SizeVariable,
     SliceVariable,
-    TupleIteratorVariable,
-    TupleVariable,
 )
 from .memory import CUDAMemPoolVariable
 from .misc import (
@@ -323,6 +319,8 @@ from .misc import (
     TypingVariable,
     WeakRefVariable,
 )
+from .ranges import RangeVariable
+from .tuples import SizeVariable, TupleIteratorVariable, TupleVariable
 
 
 if sys.version_info >= (3, 15):
