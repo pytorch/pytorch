@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import os
 from typing import Any, Required, TYPE_CHECKING
 from typing_extensions import ParamSpec, TypedDict, TypeVar, Unpack
 from unittest.mock import patch
@@ -136,7 +137,6 @@ class AotAutograd:
         )
 
         from functorch.compile import nop
-        from torch._inductor.debug import enable_aot_logging
 
         # debug asserts slow down compile time noticeably,
         # So only default them on when the aot_eager backend is used.
@@ -147,9 +147,16 @@ class AotAutograd:
         else:
             patch_config = contextlib.nullcontext()
 
+        aot_logging: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
+        if os.environ.get("TORCH_COMPILE_DEBUG", "0") == "1":
+            # This imports most of Inductor, which other backends don't need
+            from torch._inductor.debug import enable_aot_logging
+
+            aot_logging = enable_aot_logging()
+
         try:
             # NB: NOT cloned!
-            with enable_aot_logging(), patch_config:
+            with aot_logging, patch_config:
                 # The decompositions thunk is resolved to a concrete table by the
                 # callable check above, but pyrefly cannot narrow that through the
                 # TypedDict subscript assignment, so the spread looks ill-typed.

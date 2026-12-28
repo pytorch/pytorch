@@ -2236,6 +2236,43 @@ class TestCutlassBackend(TestCase):
 
     @unittest.skipIf(not SM90OrLater, "need sm_90")
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
+    def test_input_freeze_keeps_triton_choices(self):
+        # Triton choices are built first and snapshot the current input order, so
+        # CUTLASS must not reorder a computed transpose when it freezes its inputs.
+        from torch._inductor.codegen.cutlass.kernel import CUTLASSTemplateCaller
+        from torch._inductor.select_algorithm import (
+            AlgorithmSelectorCache,
+            TritonTemplateCaller,
+        )
+
+        def fn(x, w):
+            return (x.t() * 2) @ w
+
+        choices = []
+        do_autotuning = AlgorithmSelectorCache.do_autotuning
+
+        def record_choices(self, *args, **kwargs):
+            choices.extend(args[5])
+            return do_autotuning(self, *args, **kwargs)
+
+        x, w = torch.randn(2, 128, 128, device=GPU_TYPE, dtype=torch.bfloat16)
+        with (
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_gemm_backends": "ATEN,TRITON,CUTLASS",
+                    "cutlass.cutlass_max_profiling_configs": 1,
+                }
+            ),
+            mock.patch.object(AlgorithmSelectorCache, "do_autotuning", record_choices),
+        ):
+            actual = torch.compile(fn)(x, w)
+        self.assertEqual(actual, fn(x, w), atol=1.0, rtol=2e-2)
+        self.assertTrue(any(isinstance(c, CUTLASSTemplateCaller) for c in choices))
+        self.assertTrue(any(isinstance(c, TritonTemplateCaller) for c in choices))
+
+    @unittest.skipIf(not SM90OrLater, "need sm_90")
+    @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
     def test_bmm_padded_operands(self):
         # Padding widens the batch stride past M * K. The second bmm has the same
         # shapes but is a graph output, which is not padded, so it must not reuse

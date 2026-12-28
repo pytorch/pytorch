@@ -7965,18 +7965,31 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
     @parametrize(
-        "layout", ("contiguous", "lane_view", "computed", "offset", "input_offset")
+        "layout",
+        (
+            "contiguous",
+            "lane_view",
+            "computed",
+            "computed_transpose",
+            "offset",
+            "input_offset",
+        ),
     )
     def test_mm_unaligned_n_bf16_tile_capture_matches_reference(self, layout):
         # N=12 is legal for a K-major B and fp32 output, but a bf16 [M, 12] tile
         # has a 24-byte row stride, so QuACK's TMA load needs a padded copy.
         m, k, n = 128, 64, 12
+        if layout == "computed_transpose":
+            # loadable as row-major; M=100 is unaligned if the freeze reorders it
+            m, n = 100, 16
         a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
         b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16).t()
         h = torch.randn(m, 2 * n, device="cuda", dtype=torch.bfloat16)
         cap = h.view(m, n, 2)[..., 0]
         if layout == "contiguous":
             cap = h[:, :n].contiguous()
+        elif layout == "computed_transpose":
+            cap = torch.randn(n, m, device="cuda", dtype=torch.bfloat16)
         elif layout in ("offset", "input_offset"):
             cap = torch.randn(m, 16, device="cuda", dtype=torch.bfloat16)
             if layout == "input_offset":
@@ -7985,6 +7998,8 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
         def capture(cap):
             if layout == "computed":
                 return cap * 2
+            if layout == "computed_transpose":
+                return cap.t() + cap.flip(0).t()
             if layout == "offset":
                 return cap[:, 1 : n + 1]
             return cap
@@ -7998,9 +8013,12 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 kernel_options={"backend": "QUACK"},
             )
 
-        actual, (code,) = run_and_get_code(
-            torch.compile(fn, backend="inductor", fullgraph=True), a, b, cap
-        )
+        # the transposed capture must be a realized, still flexible buffer
+        threshold = 0 if layout == "computed_transpose" else None
+        with torch._inductor.config.patch(realize_opcount_threshold=threshold):
+            actual, (code,) = run_and_get_code(
+                torch.compile(fn, backend="inductor", fullgraph=True), a, b, cap
+            )
         tile = capture(cap)
 
         self.assertIn("flex_gemm_epilogue(", code)
