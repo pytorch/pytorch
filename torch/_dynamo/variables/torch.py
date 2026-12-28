@@ -29,6 +29,7 @@ import enum
 import functools
 import inspect
 import logging
+import math
 import re
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
@@ -197,6 +198,13 @@ constant_fold_functions_need_guards = [
 ]
 
 constant_fold_functions = [
+    # Defined in math.integer since Python 3.15, so their __module__ isn't "math"
+    math.comb,
+    math.factorial,
+    math.gcd,
+    math.isqrt,
+    math.lcm,
+    math.perm,
     torch._assert,
     torch._utils._get_device_index,
     torch._C._get_cublas_allow_tf32,

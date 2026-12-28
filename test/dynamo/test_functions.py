@@ -4384,6 +4384,15 @@ partial_fn = functools.partial(fn, scale=2)
         opt = torch.compile(func, backend="eager", fullgraph=True)
         self.assertEqual(opt(x), func(x))
 
+    def test_math_integer_functions_constant_fold(self):
+        def func(x):
+            ints = math.gcd(12, 18), math.lcm(4, 6), math.isqrt(17)
+            return x + 1, ints, math.comb(5, 2), math.perm(5, 2), math.factorial(5)
+
+        x = torch.rand(10)
+        opt = torch.compile(func, backend="eager", fullgraph=True)
+        self.assertEqual(opt(x), func(x))
+
     @parametrize("name", ("gcd", "lcm"))
     def test_math_gcd_lcm_index_objects(self, name):
         class IndexLike:
