@@ -2435,6 +2435,8 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             layout: Any | None = None,
             **kwargs: VariableTracker,
         ) -> None:
+            from .lists import BaseListVariable
+
             if layout and layout.is_constant_match(torch.strided):
                 unimplemented(
                     gb_type="Attempted to use strided NestedTensor",
@@ -2445,7 +2447,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                         *graph_break_hints.SUPPORTABLE,
                     ],
                 )
-            if not isinstance(tensor_list, (ListVariable, TupleVariable)):
+            if not isinstance(tensor_list, (BaseListVariable, TupleVariable)):
                 unimplemented(
                     gb_type="Attempted to use `nested_tensor` with non-list input",
                     context=f"tensor_list={tensor_list}",
@@ -3514,6 +3516,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             from .builder import wrap_fx_proxy
             from .constant import ConstantVariable
             from .dicts import ConstDictVariable, OrderedDictVariable
+            from .lists import BaseListVariable
             from .tensor import _contains_graph_intermediate, TensorVariable
 
             if not config.trace_autograd_ops:
@@ -3765,7 +3768,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             result = wrap_fx_proxy(tx=tx, proxy=proxy)
 
             if inputs_mapping_keys is not None:
-                if not isinstance(result, (ListVariable, TupleVariable)):
+                if not isinstance(result, (BaseListVariable, TupleVariable)):
                     raise AssertionError(
                         f"Expected a list or tuple variable from autograd.grad with dict inputs, "
                         f"got {type(result)}"

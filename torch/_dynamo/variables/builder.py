@@ -289,11 +289,11 @@ from .higher_order_ops import (
 from .iter import CountIteratorVariable, ItertoolsVariable
 from .lazy import LazyConstantVariable, LazyVariableTracker
 from .lists import (
+    BaseListVariable,
     ByteArrayVariable,
     ListIteratorVariable,
     ListReverseIteratorVariable,
     ListVariable,
-    sequence_cls_for,
     SliceVariable,
 )
 from .memory import CUDAMemPoolVariable
@@ -2868,7 +2868,10 @@ class VariableBuilder:
                 source=self.source,
             )
         else:
-            result = sequence_cls_for(type(value))(output, source=self.source)
+            # type: ignore[arg-type]
+            result = BaseListVariable.cls_for_instance(value)(
+                output, source=self.source
+            )
         if istype(value, (list, collections.deque)):
             return self.tx.output.side_effects.track_mutable(value, result)
         return result

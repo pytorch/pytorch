@@ -1864,7 +1864,9 @@ class TensorVariable(VariableTracker):
                     tx, [values], {}
                 )
                 provided_vars = unpack_iterable(tx, iterator)
-            elif isinstance(inputs, (variables.ListVariable, variables.TupleVariable)):
+            elif isinstance(
+                inputs, (variables.BaseListVariable, variables.TupleVariable)
+            ):
                 provided_vars = inputs.items
             else:
                 provided_vars = [inputs]
