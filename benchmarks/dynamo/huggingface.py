@@ -7,13 +7,13 @@ import os
 import re
 import subprocess
 import sys
-import types
 import warnings
 
 
 try:
     from .common import (
         BenchmarkRunner,
+        BenchmarkWorkload,
         download_retry_decorator,
         load_yaml_file,
         main,
@@ -22,6 +22,7 @@ try:
 except ImportError:
     from common import (
         BenchmarkRunner,
+        BenchmarkWorkload,
         download_retry_decorator,
         load_yaml_file,
         main,
@@ -340,6 +341,8 @@ class HuggingfaceRunner(BenchmarkRunner):
         super().__init__()
         self.suite_name = "huggingface"
 
+        self.hf_llm = False
+
     @property
     def _config(self):
         return load_yaml_file("huggingface.yaml")
@@ -410,6 +413,19 @@ class HuggingfaceRunner(BenchmarkRunner):
             model = model_cls(config)
         return model
 
+    def get_workload(self, example_inputs, *, is_performance=False):
+        if self.hf_llm and is_performance:
+            return BenchmarkWorkload(
+                self.generate,
+                compile_forward=True,
+                measure_iters=1,
+                stabilization_iters=4,
+            )
+        return super().get_workload(example_inputs, is_performance=is_performance)
+
+    def generate(self, model, example_inputs, collect_outputs=True):
+        return model.generate(**example_inputs)
+
     def load_model(
         self,
         device,
@@ -451,11 +467,6 @@ class HuggingfaceRunner(BenchmarkRunner):
             # Set this flag so that when we test for speedup, we use
             # model.generate instead of using model.forward
             self.hf_llm = True
-
-            def generate(self, model, example_inputs, collect_outputs=True):
-                return model.generate(**example_inputs)
-
-            self.generate = types.MethodType(generate, self)
 
         else:
             self.hf_llm = False
