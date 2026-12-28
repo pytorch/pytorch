@@ -270,7 +270,7 @@ TORCH_IMPL_FUNC(index_copy_out_mps)(const Tensor& self,
       [computeEncoder setComputePipelineState:indexCopyPSO];
       mtl_setArgs(computeEncoder, result, source, index);
       if (is_dense) {
-        const auto inner = result.stride(dim);
+        const auto inner = c10::multiply_integers(result.sizes().slice(dim + 1));
         const auto outer = slice_numel / inner;
         mtl_setArgs<3>(computeEncoder, dim_size, inner, indices_numel);
         auto maxTG = [indexCopyPSO maxTotalThreadsPerThreadgroup];
