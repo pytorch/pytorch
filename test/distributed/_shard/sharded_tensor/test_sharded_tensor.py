@@ -3394,7 +3394,7 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
                 wrong_pin_memory_shards, sharded_tensor_metadata
             )
 
-    @with_comms(init_rpc=False, backend="gloo")
+    @with_comms(init_rpc=False, backend="gloo", backend_override=True)
     @skip_if_lt_x_gpu(4)
     def test_init_from_local_shards_invalid_pin_memory(self, device):
         # The shards are CPU tensors, but pin_memory=True allocates through the
