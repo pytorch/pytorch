@@ -7,11 +7,14 @@ that calls into the optimized Flash Attention kernels.
 
 import logging
 from functools import lru_cache
-from typing import Any, NamedTuple
+from typing import Any, LiteralString, NamedTuple
 
 import torch
 from torch._C import _SDPBackend as SDPBackend
-from torch.fx.experimental.symbolic_shapes import has_static_value, statically_known_true
+from torch.fx.experimental.symbolic_shapes import (
+    has_static_value,
+    statically_known_true,
+)
 
 from . import _is_sdp_priority_order_active
 from ._registry import current_flash_attention_impl
@@ -254,13 +257,14 @@ def _select_backend(
                 # Only a symbolic predicate gives Dynamo a SymInt result.
                 return torch.sym_ite(eligible, backend, _FLASH_ATTENTION_BACKEND)
 
+            message: LiteralString
             if limit == _CUDNN_REMAP_MAX_BATCH:
                 message = (
-                    f"cuDNN >= 9.25 supports at most {limit} sequences for backward "
+                    "cuDNN >= 9.25 supports at most 4096 sequences for backward "
                     "or max_q > 128"
                 )
             else:
-                message = f"cuDNN supports at most {limit} sequences for max_q <= 128"
+                message = "cuDNN supports at most 65535 sequences for max_q <= 128"
             if known:
                 cudnn_reasons.append(f"{message}, got {num_offsets - 1}")
             else:
