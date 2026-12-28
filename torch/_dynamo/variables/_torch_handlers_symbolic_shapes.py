@@ -66,7 +66,6 @@ def handle_optimization_hint(
     torch.fx.experimental.symbolic_shapes.guard_or_false,
     torch.fx.experimental.symbolic_shapes.guard_or_true,
     torch.fx.experimental.symbolic_shapes.guarding_hint_or_throw,
-    torch.fx.experimental.symbolic_shapes.statically_known_false,
     torch.fx.experimental.symbolic_shapes.statically_known_true,
 )
 def handle_symbolic_shape_query(
@@ -79,6 +78,21 @@ def handle_symbolic_shape_query(
         return expr
     else:
         return None
+
+
+@register(torch.fx.experimental.symbolic_shapes.statically_known_false)
+def handle_statically_known_false(
+    self, tx: "InstructionTranslatorBase", expr: VariableTracker
+) -> VariableTracker | None:
+    if isinstance(expr, SymNodeVariable):
+        value = expr.sym_num
+    elif expr.is_python_constant():
+        value = expr.as_python_constant()
+    else:
+        return None
+    return VariableTracker.build(
+        tx, torch.fx.experimental.symbolic_shapes.statically_known_false(value)
+    )
 
 
 @register(torch.fx.experimental.symbolic_shapes.has_free_unbacked_symbols)

@@ -1614,7 +1614,8 @@ else:
         torch._dynamo.decorators.mark_unbacked(y, 0)
         out, *results = fn(x, y)
         self.assertEqual(out, x + 1)
-        self.assertEqual(results, [(dynamic, always, never), unbacked, True, False])
+        constants = [query(True), query(False)]
+        self.assertEqual(results, [(dynamic, always, never), unbacked, *constants])
 
     def test_float_guard_source_on_recompile(self):
         # Regression test: when a float attribute triggers recompilation and

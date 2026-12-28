@@ -1,5 +1,6 @@
 """
-Handlers for the current device, streams and synchronization.
+Handlers for the current device, streams, synchronization and what the device
+libraries support.
 """
 
 from collections.abc import Callable
