@@ -7,7 +7,9 @@ import unittest
 from contextlib import nullcontext
 from copy import deepcopy
 from functools import partial
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
@@ -41,7 +43,8 @@ from torch.distributed.fsdp import (
     ShardedStateDictConfig,
     StateDictType,
 )
-from torch.distributed.fsdp._common_utils import FSDP_PREFIX
+from torch.distributed.fsdp._common_utils import _FSDPState, FSDP_PREFIX
+from torch.distributed.fsdp._state_dict_utils import _replace_with_full_state_dict_type
 from torch.distributed.fsdp._unshard_param_utils import FLAT_PARAM
 from torch.distributed.fsdp.wrap import enable_wrap, ModuleWrapPolicy, wrap
 from torch.distributed.remote_device import _remote_device
@@ -1376,25 +1379,67 @@ instantiate_parametrized_tests(TestFSDPStateDict)
 
 
 class TestReplaceWithFullStateDictType(TestCase):
-    def test_restores_state_on_exception(self):
-        from torch.distributed.fsdp._common_utils import _FSDPState
-        from torch.distributed.fsdp._state_dict_utils import (
-            _replace_with_full_state_dict_type,
-        )
-
+    def test_restores_state_on_exception_and_normal_exit(self):
         state = _FSDPState()
         orig_cfg = ShardedStateDictConfig()
         orig_type = StateDictType.SHARDED_STATE_DICT
         state._state_dict_config = orig_cfg
         state._state_dict_type = orig_type
 
+        with _replace_with_full_state_dict_type(state):
+            self.assertEqual(state._state_dict_type, StateDictType.FULL_STATE_DICT)
+            self.assertIsInstance(state._state_dict_config, FullStateDictConfig)
+
+        self.assertEqual(state._state_dict_type, orig_type)
+        self.assertIs(state._state_dict_config, orig_cfg)
+
         with self.assertRaisesRegex(RuntimeError, "boom"):
             with _replace_with_full_state_dict_type(state):
                 self.assertEqual(state._state_dict_type, StateDictType.FULL_STATE_DICT)
+                self.assertIsInstance(state._state_dict_config, FullStateDictConfig)
                 raise RuntimeError("boom")
 
         self.assertEqual(state._state_dict_type, orig_type)
         self.assertIs(state._state_dict_config, orig_cfg)
+
+    def test_state_dict_type_restores_on_exception_and_normal_exit(self):
+        orig_type = StateDictType.SHARDED_STATE_DICT
+        orig_cfg = ShardedStateDictConfig()
+        orig_optim_cfg = object()
+        prev = SimpleNamespace(
+            state_dict_type=orig_type,
+            state_dict_config=orig_cfg,
+            optim_state_dict_config=orig_optim_cfg,
+        )
+        calls = []
+
+        def fake_set(module, sd_type, sd_cfg=None, optim_cfg=None):
+            calls.append((sd_type, sd_cfg, optim_cfg))
+            return prev
+
+        module = Linear(2, 2)
+        new_cfg = FullStateDictConfig()
+        new_optim_cfg = object()
+        with patch.object(FSDP, "set_state_dict_type", side_effect=fake_set):
+            with FSDP.state_dict_type(
+                module, StateDictType.FULL_STATE_DICT, new_cfg, new_optim_cfg
+            ):
+                pass
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                with FSDP.state_dict_type(
+                    module, StateDictType.FULL_STATE_DICT, new_cfg, new_optim_cfg
+                ):
+                    raise RuntimeError("boom")
+
+        self.assertEqual(
+            calls,
+            [
+                (StateDictType.FULL_STATE_DICT, new_cfg, new_optim_cfg),
+                (orig_type, orig_cfg, orig_optim_cfg),
+                (StateDictType.FULL_STATE_DICT, new_cfg, new_optim_cfg),
+                (orig_type, orig_cfg, orig_optim_cfg),
+            ],
+        )
 
 
 if __name__ == "__main__":

@@ -832,13 +832,15 @@ class FullyShardedDataParallel(nn.Module, _FSDPState):
             state_dict_config,
             optim_state_dict_config,
         )
-        yield
-        FullyShardedDataParallel.set_state_dict_type(
-            module,
-            prev_state_dict_settings.state_dict_type,
-            prev_state_dict_settings.state_dict_config,
-            prev_state_dict_settings.optim_state_dict_config,
-        )
+        try:
+            yield
+        finally:
+            FullyShardedDataParallel.set_state_dict_type(
+                module,
+                prev_state_dict_settings.state_dict_type,
+                prev_state_dict_settings.state_dict_config,
+                prev_state_dict_settings.optim_state_dict_config,
+            )
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         """Run the forward pass for the wrapped module, inserting FSDP-specific pre- and post-forward sharding logic."""
