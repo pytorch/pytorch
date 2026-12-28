@@ -416,6 +416,10 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
         and cur_device != device
         and (len(size) == 0 or (len(size) == 1 and size[0] == 1))
     ):
+        # A nested lowering can see a CPU scalar already broadcast to [1].
+        # Keep the scalar backing buffer so Triton receives it by value.
+        if len(size) == 1 and V.graph.is_zero_dim_cpu_buffer(x.data.get_name()):
+            return x
         return TensorBox(ir.StorageBox(ir.DeviceCopy.create(x, cur_device, False)))
     return x
 

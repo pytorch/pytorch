@@ -21274,6 +21274,19 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         inp = torch.randn(100, 100, device=self.device)
         self.assertTrue(CommonTemplate._is_triggering_buffer_reuse(fn, m, inp))
 
+    @skip_if_cpu
+    @requires_gpu_and_triton
+    def test_div_singleton_by_cpu_scalar(self):
+        # The nested div lowering sees the scalar after broadcasting to [1].
+        def fn(x, scale):
+            return x / scale
+
+        x = torch.tensor([6.0], device=self.device)
+        compiled = torch.compile(fn, fullgraph=True)
+        for value in (2.0, 3.0):
+            scale = torch.tensor(value, device="cpu")
+            self.assertEqual(compiled(x, scale), fn(x, scale))
+
     @requires_gpu_and_triton
     @parametrize("gpu_first", [False, True])
     def test_cpu_scalar_with_gpu_tensor(self, gpu_first):
