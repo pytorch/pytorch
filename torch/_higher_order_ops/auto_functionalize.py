@@ -20,7 +20,7 @@ from torch._higher_order_ops.utils import (
     unique_graph_id,
 )
 from torch._ops import HigherOrderOperator, OperatorBase, OpOverload
-from torch._prims_common import clone_preserve_strides
+from torch._prims_common import clone_preserve_strides, compute_required_storage_length
 from torch.fx.experimental.proxy_tensor import (
     disable_proxy_modes_tracing,
     ProxyTorchDispatchMode,
@@ -1043,6 +1043,7 @@ def auto_functionalized_func(ctx, _mutable_op, **kwargs):
 def auto_functionalized_v2_dense(
     _mutable_op: _MutableOpType,
     _only_clone_these_bases: tuple[int, ...] | None = None,
+    _as_strided_rel: Callable[..., Tensor] | None = None,
     **kwargs: Any,
 ) -> tuple[Any, tuple[Tensor, ...]]:
     _all_bases: list[Tensor] = kwargs.pop("_all_bases", [])
@@ -1071,6 +1072,7 @@ def auto_functionalized_v2_dense(
         _all_bases,
         _only_clone_these_bases,
         _is_out,
+        _as_strided_rel,
     )
 
     out = call_op(
@@ -1089,8 +1091,14 @@ def auto_functionalized_v2_dense(
 
 
 def _generate_new_op_kwargs_from_bases(
-    schema, kwargs, all_bases, _only_clone_these_bases, _is_out
+    schema, kwargs, all_bases, _only_clone_these_bases, _is_out, as_strided_rel=None
 ):
+    """
+    as_strided_rel(base, size, stride, rel): if given, as_strided views are regenerated
+    relative to their base, and a cloned base copies only what it and those views can
+    reach, so nothing depends on where a base sits in its allocation (Inductor does not
+    track that for intermediates).
+    """
     mutable_args_names, mutable_args_types = get_mutable_args_from_schema(schema)
 
     if _is_out:
@@ -1112,15 +1120,44 @@ def _generate_new_op_kwargs_from_bases(
         mutable_args_names, mutable_args_types, kwargs, all_bases
     )
 
+    as_strided_views = [
+        v
+        for info in args_view_info.values()
+        for v in (info if isinstance(info, list) else [info])
+        if isinstance(v, AsStridedViewInfo)
+    ]
+
+    def clone_relative(i, t):
+        # [lo, hi) relative to t's first element; lo < 0 if a view starts before t
+        lo, hi = 0, compute_required_storage_length(t.size(), t.stride(), 0)
+        for v in as_strided_views:
+            if v.base_index == i:
+                rel = v.storage_offset - t.storage_offset()
+                n = compute_required_storage_length(v.size, v.stride, 0)
+                lo, hi = torch.sym_min(lo, rel), torch.sym_max(hi, rel + n)
+        buf = as_strided_rel(t, [hi - lo], [1], lo).clone()
+        return as_strided_rel(buf, t.size(), t.stride(), -lo)
+
     def maybe_copy(i, t):
         if t is None:
             return None
         if i in _only_clone_these_bases:
+            if as_strided_rel is not None:
+                return clone_relative(i, t)
             return clone_preserve_strides(t)
         else:
             return t
 
     all_bases_new = [maybe_copy(i, t) for i, t in enumerate(all_bases)]
+
+    def regenerate(view_info):
+        if as_strided_rel is not None and isinstance(view_info, AsStridedViewInfo):
+            i = view_info.base_index
+            rel = view_info.storage_offset - all_bases[i].storage_offset()
+            return as_strided_rel(
+                all_bases_new[i], view_info.size, view_info.stride, rel
+            )
+        return view_info.regenerate_view(all_bases_new)
 
     # create new args
     new_kwargs = dict(**kwargs)
@@ -1135,14 +1172,9 @@ def _generate_new_op_kwargs_from_bases(
                 if elem is None:
                     new_kwargs[arg_name].append(None)
                 else:
-                    view_info = args_view_info[arg_name][i]
-                    new_kwargs[arg_name].append(
-                        view_info.regenerate_view(all_bases_new)
-                    )
+                    new_kwargs[arg_name].append(regenerate(elem))
         else:
-            new_kwargs[arg_name] = args_view_info[arg_name].regenerate_view(
-                all_bases_new
-            )
+            new_kwargs[arg_name] = regenerate(args_view_info[arg_name])
 
     return new_kwargs, all_bases_new
 

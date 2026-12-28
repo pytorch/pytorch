@@ -435,8 +435,8 @@ class TestControlDeps(InductorTestCase):
             orig_decompose = post_grad.decompose_auto_functionalized
             checked_deps = []
 
-            def checked_decompose(graph):
-                result = orig_decompose(graph)
+            def checked_decompose(graph, **kwargs):
+                result = orig_decompose(graph, **kwargs)
                 control_deps_nodes = graph.find_nodes(
                     op="call_function",
                     target=torch.ops.higher_order.control_deps,
