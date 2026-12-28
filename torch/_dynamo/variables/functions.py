@@ -80,6 +80,7 @@ from ..source import (
 )
 from ..utils import (
     check_constant_args,
+    fast_getattr_static,
     FrameState,
     identity,
     is_function,
@@ -137,7 +138,7 @@ if TYPE_CHECKING:
     )
 
     from .descriptors import MethodDescriptorVariable
-    from .lists import BaseListVariable, ListVariable
+    from .lists import BaseListVariable, ListVariable, TupleVariable
     from .tensor import TensorVariable
 
 
@@ -684,7 +685,7 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         # TODO(anijain2305) - Replace directly calling UserFunctionVariable with
         # VariableBuilder, which handles the wrapping of _torchdynamo_inline.
         # unpack @torch._dynamo.optimize()(fn) wrapped function
-        fn = inspect.getattr_static(fn, "_torchdynamo_inline", fn)
+        fn = fast_getattr_static(fn, "_torchdynamo_inline", fn)
         self.fn = fn
 
     def as_python_constant(self) -> Any:
@@ -715,7 +716,7 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         return self.fn
 
     def is_compiler_disabled(self) -> bool:
-        return inspect.getattr_static(self.fn, "_torchdynamo_disable", False)
+        return fast_getattr_static(self.fn, "_torchdynamo_disable", False)
 
     def is_forbidden(self) -> bool:
         return torch._dynamo.trace_rules.is_forbidden(self.fn)
@@ -3050,7 +3051,7 @@ class SkipFunctionVariable(VariableTracker):
     def create_with_source(cls, value: Any, source: Source) -> "SkipFunctionVariable":
         # Use closure match guard (i.e. guard on __code__ object instead of
         # function id) to avoid guarding on nested functions.
-        if inspect.getattr_static(value, "_torchdynamo_disable", False):
+        if fast_getattr_static(value, "_torchdynamo_disable", False):
             # For torch._dynamo.disable function, ensure that the original
             # function is guarded. Otherwise, the else branch will guard on the
             # _dynamo.disable.__code__
@@ -3168,7 +3169,7 @@ class SkipFunctionVariable(VariableTracker):
             unimplemented_direct_disable_call("torch._dynamo.disable")
         elif self.value is torch.compiler.disable:
             unimplemented_direct_disable_call("torch.compiler.disable")
-        elif inspect.getattr_static(self.value, "_torchdynamo_disable", False):
+        elif fast_getattr_static(self.value, "_torchdynamo_disable", False):
             msg = inspect.getattr_static(self.value, "_torchdynamo_disable_msg", None)
             unimplemented(
                 gb_type="Skip calling `torch.compiler.disable()`d function",
@@ -4525,10 +4526,12 @@ class DynamoTritonHOPifier(TritonHOPifier):
     def get_value(self, val: VariableTracker) -> Any:
         return val.value  # type: ignore[attr-defined]
 
-    def check_grid(self, grid: "BaseListVariable") -> tuple[torch.fx.proxy.Proxy, ...]:
-        from .lists import BaseListVariable
+    def check_grid(
+        self, grid: "BaseListVariable | TupleVariable"
+    ) -> tuple[torch.fx.proxy.Proxy, ...]:
+        from .lists import BaseListVariable, TupleVariable
 
-        if isinstance(grid, BaseListVariable):
+        if isinstance(grid, (BaseListVariable, TupleVariable)):
             return grid.as_proxy()
         else:
             unimplemented(
