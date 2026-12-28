@@ -1542,6 +1542,14 @@ def is_function(
     )
 
 
+def fast_getattr_static(obj: Any, name: str, default: Any = None) -> Any:
+    """inspect.getattr_static, for the attributes that Dynamo sets on functions."""
+    # Function types can't be subclassed, so getattr runs no user code for them
+    if is_function(obj):
+        return getattr(obj, name, default)
+    return inspect.getattr_static(obj, name, default)
+
+
 cmp_name_to_op_mapping = {
     "__eq__": operator.eq,
     "__ne__": operator.ne,
@@ -1607,12 +1615,9 @@ def unwrap_if_wrapper(fn: Any) -> Any:
 def unwrap_with_attr_name_if_wrapper(fn: Any) -> tuple[Any, str | None]:
     # TODO(anijain2305) - Investigate if we can get rid of this function
     # unpack @torch._dynamo.optimize()(fn) wrapped function
-    if is_function(fn) and inspect.getattr_static(fn, "_torchdynamo_inline", False):
-        fn = inspect.getattr_static(fn, "_torchdynamo_inline", fn)
-        attr_name = "_torchdynamo_inline"
-    else:
-        attr_name = None
-    return fn, attr_name
+    if is_function(fn) and (inner := fast_getattr_static(fn, "_torchdynamo_inline")):
+        return inner, "_torchdynamo_inline"
+    return fn, None
 
 
 def is_numpy_ndarray(value: object) -> TypeGuard[np.ndarray]:  # type: ignore[type-arg]
