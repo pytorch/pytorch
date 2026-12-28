@@ -20,6 +20,7 @@
 #include <ATen/native/ScaledBlasUtils.h>
 #include <ATen/native/cuda/ScaledBlasDeviceUtils.h>
 #include <ATen/cuda/tunable/Tunable.h>
+#include <ATen/detail/CUDAHooksInterface.h>
 #include <ATen/native/GroupedMMUtils.h>
 #include <ATen/native/Resize.h>
 #if !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 13030
