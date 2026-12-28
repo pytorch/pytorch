@@ -9704,6 +9704,13 @@ def sym_stride(a, dim):
         return int(val)
 
 
+@register_lowering(aten.sym_storage_offset)
+def sym_storage_offset(a):
+    # eager's offset into the allocation, which Inductor's layouts don't track
+    val = V.graph.current_node.meta["val"]
+    return val.node.expr if isinstance(val, torch.SymInt) else int(val)
+
+
 @register_lowering(aten.sym_numel)
 def sym_numel(a):
     return a.get_numel()
