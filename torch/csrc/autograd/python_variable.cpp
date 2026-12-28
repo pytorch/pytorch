@@ -343,6 +343,8 @@ PyObject* THPVariableClass = nullptr;
 
 PyObject* ParameterClass = nullptr;
 
+THPVariableInternedStrings THPVariable_interned_strings;
+
 // clang-tidy gets confused by static const
 static constexpr const char* VOLATILE_WARNING =
     "volatile was removed and now has no effect. Use "
@@ -354,7 +356,8 @@ static bool check_has_torch_dispatch(PyObject* obj) {
   if (THPVariable_CheckExact(obj)) {
     return false;
   }
-  py::object attr = PyObject_FastGetAttrString(obj, "__torch_dispatch__");
+  py::object attr =
+      PyObject_FastGetAttr(obj, THPVariable_interned_strings.torch_dispatch);
   return (
       attr.ptr() != nullptr &&
       attr.ptr() != torch::disabled_torch_dispatch_impl());
@@ -997,6 +1000,22 @@ static bool intern_dtensor_strings() {
   return true;
 }
 #endif
+
+static bool intern_variable_strings() {
+#define INTERN_VARIABLE_STRING(field, s)                              \
+  TORCH_INTERNAL_ASSERT_DEBUG_ONLY(                                   \
+      THPVariable_interned_strings.field == nullptr);                 \
+  THPVariable_interned_strings.field = PyUnicode_InternFromString(s); \
+  if (THPVariable_interned_strings.field == nullptr) {                \
+    return false;                                                     \
+  }
+
+  INTERN_VARIABLE_STRING(torch_function, "__torch_function__");
+  INTERN_VARIABLE_STRING(torch_dispatch, "__torch_dispatch__");
+  INTERN_VARIABLE_STRING(data_ptr, "data_ptr");
+#undef INTERN_VARIABLE_STRING
+  return true;
+}
 
 static bool checked_not(PyObject* obj) {
   int result = PyObject_Not(obj);
@@ -3995,6 +4014,9 @@ static void initTensorImplConversion(PyObject* module) {
 } // namespace torch::autograd
 
 bool THPVariable_initModule(PyObject* module) {
+  if (!intern_variable_strings()) {
+    return false;
+  }
   THPVariableMetaType.tp_base = &PyType_Type;
   if (PyModule_AddType(module, &THPVariableMetaType) < 0)
     return false;
