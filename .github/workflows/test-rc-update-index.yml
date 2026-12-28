@@ -1,0 +1,18 @@
+# [DO NOT MERGE] Test for #210639: the update-index job alone, without building
+# anything. Expected to be rejected by the pytorchbot-env branch rule unless this
+# branch is temporarily added to that environment's deployment branches.
+name: "[TEST] update-index"
+
+on:
+  push:
+    branches:
+      - atalman/test-rc-index-validate
+  workflow_dispatch:
+
+jobs:
+  update-index:
+    if: ${{ github.repository_owner == 'pytorch' }}
+    permissions:
+      id-token: write
+      contents: read
+    uses: pytorch/test-infra/.github/workflows/update-s3-html.yml@main
