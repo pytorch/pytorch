@@ -2089,7 +2089,6 @@ include_patterns = [
 command = [
   "python3",
   "tools/linter/adapters/raw_vt_construction_linter.py",
-  "--recheck-callers",
   "--",
   "@{{PATHSFILE}}",
 ]

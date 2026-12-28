@@ -507,8 +507,8 @@ class TestRawVTConstructionLinter(unittest.TestCase):
             ),
             "torch/_dynamo/variables/base.py",
         )
-        self.assertEqual(self.run_cli([str(base)]), [])
-        locations = [(message["path"], message["line"]) for message in self.run_cli([])]
+        messages = self.run_cli([str(base)])
+        locations = [(message["path"], message["line"]) for message in messages]
         self.assertEqual(locations, [(str(caller), 2)])
         self.assertEqual(caller.read_text(encoding="utf-8"), source)
 
@@ -531,27 +531,19 @@ class TestRawVTConstructionLinter(unittest.TestCase):
             ),
             "torch/_dynamo/variables/builder.py",
         )
-        self.assertEqual(self.run_cli([str(builder)]), [])
-        locations = [(message["path"], message["line"]) for message in self.run_cli([])]
+        messages = self.run_cli([str(builder)])
+        locations = [(message["path"], message["line"]) for message in messages]
         self.assertEqual(locations, [(str(caller), 2)])
         self.assertEqual(caller.read_text(encoding="utf-8"), source)
 
-    def test_cli_recheck_callers(self) -> None:
+    def test_cli_rechecks_callers_after_linter_change(self) -> None:
         source = "from torch._dynamo.variables import ValueVariable\nValueVariable(1)\n"
         caller = self.write(source, "torch/caller.py")
-        other = self.write("x = 1\n", "torch/other.py")
         linter = Path(self.temp_dir.name) / (
             "tools/linter/adapters/raw_vt_construction_linter.py"
         )
-        for changed, expected in [
-            (other, []),
-            (caller, [str(caller)]),
-            (self.variables_dir / "base.py", [str(caller)]),
-            (linter, [str(caller)]),
-        ]:
-            with self.subTest(changed=changed.name):
-                messages = self.run_cli(["--recheck-callers", str(changed)])
-                self.assertEqual([m["path"] for m in messages], expected)
+        messages = self.run_cli([str(linter)])
+        self.assertEqual([message["path"] for message in messages], [str(caller)])
 
     def test_cli_reads_only_supplied_paths(self) -> None:
         checked = self.write(
