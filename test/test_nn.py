@@ -53,7 +53,7 @@ from torch.testing._internal.common_nn import NNTestCase, NewModuleTest, Criteri
 from torch.testing._internal.common_device_type import dtypesIfMPS, instantiate_device_type_tests, dtypes, \
     dtypesIfCUDA, precisionOverride, onlyAccelerator, \
     skipCUDAIf, skipCUDAIfMiopen, skipCUDAIfNoCudnn, skipCUDAIfNotRocm, largeMPSBufferTest, skipMPS, \
-    skipXPU, skipXPUIf, deviceCountAtLeast, largeTensorTest, expectedFailure, expectedFailureMeta, \
+    skipXPU, deviceCountAtLeast, largeTensorTest, expectedFailure, expectedFailureMeta, \
     expectedFailureMPS, expectedFailureXPU, skipMeta, skipCUDAIfNoSparseGeneric, toleranceOverride, tol
 from torch.testing import make_tensor
 from torch.testing._internal.common_modules import module_inputs_torch_nn_LinearCrossEntropyLoss
@@ -9447,7 +9447,7 @@ class TestNNDeviceType(NNTestCase):
 
     @skipMPS
     @onlyAccelerator
-    @skipXPUIf(True, "No deterministic XPU kernel yet: https://github.com/intel/torch-xpu-ops/issues/6318")
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6318
     @largeTensorTest("3GB")
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
     @parametrize_test("align_corners", [True, False])
