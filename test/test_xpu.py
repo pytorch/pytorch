@@ -3589,11 +3589,17 @@ class TestXpuGraphRng(TestCase):
     TEST_WITH_TSAN,
     "TSAN is not fork-safe since we're forking in a multi-threaded environment",
 )
-@unittest.skipIf(
-    torch.version.xpu is None or int(torch.version.xpu) < 20260200,
-    "XPU IPC events require SYCL compiler 2026.2 or later",
-)
 class TestXPUMultiprocessing(TestCase):
+    def _require_xpu_ipc_events(self):
+        if torch.version.xpu is None or int(torch.version.xpu) < 20260200:
+            self.skipTest("XPU IPC events require SYCL compiler 2026.2 or later")
+        try:
+            torch.xpu.Event(interprocess=True).ipc_handle()
+        except RuntimeError as error:
+            if "reusable" in str(error) or "ext_oneapi_ipc_event" in str(error):
+                self.skipTest(f"XPU IPC events are unavailable: {error}")
+            raise
+
     @staticmethod
     def _event_handle_importer_consumer(event_cls, handle, p2c, c2p):
         e1 = event_cls.from_ipc_handle(torch.xpu.current_device(), handle)
@@ -3670,6 +3676,15 @@ class TestXPUMultiprocessing(TestCase):
         queue.put((specs, tensors[2].data_ptr() - tensors[0].data_ptr()))
         event.wait(timeout=60)
 
+    @staticmethod
+    def _send_untyped_storage(queue, done):
+        tensor = torch.arange(8, device="xpu")
+        storage = tensor.untyped_storage()
+        queue.put(storage)
+        queue.put(storage)
+        queue.put(torch.empty(0, device="xpu").untyped_storage())
+        done.wait(timeout=60)
+
     @parametrize(
         "event_cls",
         [
@@ -3678,6 +3693,7 @@ class TestXPUMultiprocessing(TestCase):
         ],
     )
     def test_event_handle_importer(self, event_cls):
+        self._require_xpu_ipc_events()
         e0 = event_cls(enable_timing=False, interprocess=True)
         self.assertTrue(e0.query())
 
@@ -3709,6 +3725,7 @@ class TestXPUMultiprocessing(TestCase):
         ],
     )
     def test_event_handle_exporter(self, event_cls):
+        self._require_xpu_ipc_events()
         e0 = event_cls(enable_timing=False, interprocess=True)
 
         ctx = mp.get_context("spawn")
@@ -3736,6 +3753,7 @@ class TestXPUMultiprocessing(TestCase):
         ],
     )
     def test_event_multiprocess(self, event_cls):
+        self._require_xpu_ipc_events()
         event = event_cls(enable_timing=False, interprocess=True)
         self.assertTrue(event.query())
 
@@ -3759,6 +3777,7 @@ class TestXPUMultiprocessing(TestCase):
         p.join()
 
     def test_tensor_multiprocess(self):
+        self._require_xpu_ipc_events()
         ctx = mp.get_context("spawn")
         queue = ctx.Queue()
         ready = ctx.Event()
@@ -3787,6 +3806,39 @@ class TestXPUMultiprocessing(TestCase):
                 p.kill()
                 p.join()
         self.assertEqual(p.exitcode, 0)
+
+    def test_untyped_storage_multiprocess(self):
+        ctx = mp.get_context("spawn")
+        queue = ctx.Queue()
+        done = ctx.Event()
+        proc = ctx.Process(
+            target=TestXPUMultiprocessing._send_untyped_storage,
+            args=(queue, done),
+        )
+        proc.start()
+        storages = []
+        try:
+            storages.extend(queue.get(timeout=30) for _ in range(3))
+            first, repeated, empty = storages
+            self.assertEqual(first.device.type, "xpu")
+            self.assertEqual(first._cdata, repeated._cdata)
+            self.assertEqual(empty.device.type, "xpu")
+            self.assertEqual(empty.nbytes(), 0)
+            tensor = torch.empty(0, dtype=torch.int64, device=first.device)
+            tensor.set_(first, 0, (8,), (1,))
+            self.assertEqual(tensor, torch.arange(8, device=first.device))
+            tensor[3] = 99
+            self.assertEqual(tensor[3].item(), 99)
+            with self.assertRaisesRegex(RuntimeError, "received from another process"):
+                mp.reductions.reduce_storage(first)
+        finally:
+            storages.clear()
+            done.set()
+            proc.join(30)
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
+        self.assertEqual(proc.exitcode, 0)
 
     @parametrize("expandable", [False, True])
     @parametrize("peer", [False, True])

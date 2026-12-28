@@ -225,7 +225,10 @@ IPCSentData::IPCSentData(
   const bool is_rocm = device_.is_cuda() && at::globalContext().hasROCM();
   // Backends may limit the number of live interprocess events, so fall back to
   // stream sync once IPC_MAXIMUM_EVENTS_TO_USE is reached.
-  if (!is_rocm &&
+    const bool supports_ipc_events =
+      c10::impl::VirtualGuardImpl(device_.type())
+        .supportsEventIPC(device_.index());
+    if (!is_rocm && supports_ipc_events &&
       ipc_global_entities.sync_events_used_.load() <
           IPC_MAXIMUM_EVENTS_TO_USE) {
     // TODO: More efficient would be to create event inside of main thread (at
