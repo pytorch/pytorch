@@ -1876,15 +1876,16 @@ def _compile(
                     )
                     raise
 
-        log.debug(
-            "torchdynamo start compiling %s %s:%s, stack (elided %s frames):\n%s",
-            code.co_name,
-            code.co_filename,
-            code.co_firstlineno,
-            skip + 2,
-            # -2: omit current frame, omit contextlib decorator
-            "".join(CapturedTraceback.extract(skip=2 + skip).format()),
-        )
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug(
+                "torchdynamo start compiling %s %s:%s, stack (elided %s frames):\n%s",
+                code.co_name,
+                code.co_filename,
+                code.co_firstlineno,
+                skip + 2,
+                # -2: omit current frame, omit contextlib decorator
+                "".join(CapturedTraceback.extract(skip=2 + skip).format()),
+            )
         # -4: -2 as above, plus trace_structured frames
         #
         # NB: the frame looks like this:
@@ -2360,10 +2361,11 @@ def replay(filename: str) -> None:
 
 
 def first_real_inst_idx(code: CodeType) -> int:
-    for inst in dis.get_instructions(code):
-        if inst.opname == "RESUME":
-            return inst.offset // 2
-    raise RuntimeError("RESUME instruction not found in code")
+    # co_code is a sequence of (opcode, arg) byte pairs
+    idx = code.co_code[::2].find(dis.opmap["RESUME"])
+    if idx == -1:
+        raise RuntimeError("RESUME instruction not found in code")
+    return idx
 
 
 class ConvertFrameProtocol(typing.Protocol):
