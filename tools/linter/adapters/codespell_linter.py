@@ -31,9 +31,6 @@ MAX_FILE_SIZE: int = 1024 * 1024 * 1024  # 1GB in bytes
 # Loading codespell and its dictionaries takes far longer than checking a file.
 BATCH_SIZE: int = 100
 
-# codespell exits with os.EX_DATAERR, which Windows does not define.
-EXIT_MISSPELLED: int = 65
-
 
 class LintSeverity(str, Enum):
     ERROR = "error"
@@ -107,14 +104,6 @@ def run_codespell(paths: list[Path]) -> str:
 
 
 def check_file(filename: str) -> list[LintMessage]:
-    try:
-        run_codespell([Path(filename).absolute()])
-    except Exception as err:
-        return [format_error_message(filename, err)]
-    return []
-
-
-def check_file_size(filename: str) -> list[LintMessage]:
     path = Path(filename).absolute()
 
     # Check if file is too large
@@ -149,42 +138,26 @@ def check_file_size(filename: str) -> list[LintMessage]:
             )
         ]
 
+    try:
+        run_codespell([path])
+    except Exception as err:
+        return [format_error_message(filename, err)]
     return []
 
 
 def check_files(filenames: list[str]) -> list[LintMessage]:
-    lint_messages = []
-    paths = {}
-    for filename in filenames:
-        if size_messages := check_file_size(filename):
-            lint_messages.extend(size_messages)
-        else:
-            paths[filename] = Path(filename).absolute()
-    if not paths:
-        return lint_messages
-
+    if len(filenames) == 1:
+        return check_file(filenames[0])
+    paths = [Path(filename).absolute() for filename in filenames]
     try:
-        run_codespell(list(paths.values()))
-        return lint_messages
+        if all(os.path.getsize(path) <= MAX_FILE_SIZE for path in paths):
+            run_codespell(paths)
+            return []
     except Exception as err:
-        cause = err.__cause__
-        output = ""
-        if (
-            isinstance(cause, subprocess.CalledProcessError)
-            and cause.returncode == EXIT_MISSPELLED
-        ):
-            output = cause.output
-
-    # Recheck individually to get one message per file. Unless codespell reported
-    # misspellings, it may have stopped early, so recheck every file.
-    misspelled = [
-        filename
-        for filename, path in paths.items()
-        if any(line.startswith(f"{path}:") for line in output.splitlines())
-    ]
-    for filename in misspelled or paths:
-        lint_messages.extend(check_file(filename))
-    return lint_messages
+        logging.debug("Bisecting a batch: %s", err)
+    # Bisect to get one message per file.
+    middle = len(filenames) // 2
+    return check_files(filenames[:middle]) + check_files(filenames[middle:])
 
 
 def check_dictionary(filename: str) -> list[LintMessage]:
