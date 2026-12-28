@@ -2471,13 +2471,13 @@ else:
 
         calls = self._check_symint_lowering(_TENSOR_SCALAR_CASES[case], make_inputs)
         contains_symtype = torch._inductor.lowering._contains_symtype
-        add_sub = (torch.ops.aten.add, torch.ops.aten.sub)
+        aten = torch.ops.aten
+        if case.endswith("_scalar_overload"):
+            add_sub = (aten.add.Scalar, aten.sub.Scalar)
+        else:
+            add_sub = (aten.add.Tensor, aten.sub.Tensor)
         self.assertTrue(
-            any(
-                getattr(target, "overloadpacket", None) in add_sub
-                and contains_symtype(args[:2])
-                for target, args in calls
-            )
+            any(t in add_sub and contains_symtype(args[:2]) for t, args in calls)
         )
 
     @config.patch(fx_graph_cache=False)
@@ -2488,8 +2488,10 @@ else:
 
         calls = self._check_symint_lowering(_TENSOR_TENSOR_OPS[op], make_inputs)
         contains_symtype = torch._inductor.lowering._contains_symtype
-        received_symint = any(contains_symtype(args[1]) for _, args in calls)
-        self.assertEqual(received_symint, "alpha" in op)
+        add_sub = (torch.ops.aten.add.Tensor, torch.ops.aten.sub.Tensor)
+        add_sub_kwargs = [args[1] for target, args in calls if target in add_sub]
+        self.assertGreater(len(add_sub_kwargs), 0)
+        self.assertEqual(any(map(contains_symtype, add_sub_kwargs)), "alpha" in op)
 
     @onlyCPU
     def test_arithmetic_constant_folding(self, device):
