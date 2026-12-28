@@ -16,7 +16,7 @@ except ImportError:
     from test_aot_inductor_utils import AOTIRunnerUtil
 
 import torch
-from torch._inductor import config
+from torch._inductor import config, metrics
 from torch._inductor.ir import Buffer, FixedLayout
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code, try_import_ck_lib
@@ -762,6 +762,72 @@ class TestCKBackend(TestCase):
 
             Y_eager = bmm(a=a, b=b)
             torch.testing.assert_close(Y_compiled, Y_eager)
+
+    @unittest.skipIf(not torch.version.hip, "ROCM only")
+    @unittest.mock.patch.dict(os.environ, _test_env)
+    @parametrize("case", ("sliced_a", "sliced_b", "padded"))
+    def test_bmm_non_dense_batch_stride(self, case):
+        """CK bmm whose operands' batch stride is not M*K / N*K"""
+        opts = {"device": "cuda", "dtype": torch.bfloat16}
+        B, M, N, K = 4, 256, 256, 1100
+        a = torch.randn(B, M + 64, K, **opts)
+        # batched CK instances are Row/Col/Row: b must be column-major
+        b = torch.randn(B, N + 64, K, **opts)
+
+        def fn(a, b):
+            if case == "sliced_a":
+                return torch.bmm(a[:, :M], b[:, :N].contiguous().transpose(1, 2))
+            if case == "sliced_b":
+                return torch.bmm(a[:, :M].contiguous(), b[:, :N].transpose(1, 2))
+            # comprehensive padding widens the K=1100 row stride of both operands
+            x = (a[:, :M] * 2).relu()
+            w = (b[:, :N] - 1).sigmoid().transpose(1, 2)
+            return torch.bmm(x, w)
+
+        with (
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_gemm_backends": "CK",
+                    "compile_threads": 2,
+                    "rocm.ck_max_profiling_configs": 2,
+                    "rocm.ck_dir": self.ck_dir,
+                    "comprehensive_padding": case == "padded",
+                    "padding_alignment_bytes": 128,
+                }
+            ),
+        ):
+            metrics.reset()
+            actual, codes = run_and_get_code(torch.compile(fn, dynamic=False), a, b)
+        self.assertTrue(any("async_compile.rocm" in c for c in codes))
+        self.assertEqual(metrics.num_comprehensive_padding > 0, case == "padded")
+        torch.testing.assert_close(actual, fn(a, b), atol=0.5, rtol=2e-2)
+
+    @unittest.skipIf(not torch.version.hip, "ROCM only")
+    @unittest.mock.patch.dict(os.environ, _test_env)
+    @parametrize("cpp_wrapper", (False, True))
+    def test_bmm_dynamic_batch_stride(self, cpp_wrapper):
+        """M == N makes the output batch stride s**2, which must be printed as C++"""
+        opts = {"device": "cuda", "dtype": torch.bfloat16}
+        a = torch.randn(4, 256, 512, **opts)
+        b = torch.randn(4, 256, 512, **opts)
+
+        def fn(a, b):
+            return torch.bmm(a, b.transpose(1, 2))
+
+        with config.patch(
+            {
+                "max_autotune": True,
+                "max_autotune_gemm_backends": "CK",
+                "compile_threads": 2,
+                "rocm.ck_max_profiling_configs": 2,
+                "rocm.ck_dir": self.ck_dir,
+                "cpp_wrapper": cpp_wrapper,
+            }
+        ):
+            actual, codes = run_and_get_code(torch.compile(fn, dynamic=True), a, b)
+        FileCheck().check("rocm_").run(codes[0])
+        torch.testing.assert_close(actual, fn(a, b), atol=0.5, rtol=2e-2)
 
 
 _LEGACY_PIPELINE_HEADER = """
