@@ -267,6 +267,12 @@ class TestForwardOverlapWorldSizeTwo(TestForwardOverlapWorldSizeOne):
     def world_size(self):
         return 2
 
+    @unittest.skipIf(TEST_HPU, "HPU doesn't has HW sleep API support, skipping")
+    @onlyAccelerator
+    @skip_if_lt_x_gpu(2)
+    def test_forward_overlap(self, device):
+        self._dist_train(device)
+
 
 instantiate_device_type_tests(TestForwardOverlapWorldSizeOne, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestForwardOverlapWorldSizeTwo, globals(), allow_xpu=True)
