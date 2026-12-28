@@ -3614,7 +3614,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
 
         def fn(x):
             result = torch.max(x, dim=0)
-            s = repr(result)
+            repr(result)
             return result.values
 
         x = torch.randn(3, 2)
@@ -3623,7 +3623,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             torch.compile(fn, fullgraph=True, backend="eager")(x)
 
         opt_fn = torch._dynamo.optimize(cnts)(fn)
-        result = opt_fn(x)
+        self.assertEqual(opt_fn(x), fn(x))
         self.assertEqual(cnts.frame_count, 1)
 
     def test_range_input(self):
@@ -4923,6 +4923,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
     def test_numpy_as_global(self):
         global x
         x = np.arange(10)
+        self.addCleanup(globals().pop, "x")
 
         @torch.compile(fullgraph=True, backend="eager")
         def fn(y):
@@ -4931,7 +4932,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         r = fn(np.arange(10))
         self.assertEqual(type(r), np.ndarray)
         self.assertEqual(r, x * 3)
-        del x
 
     def test_numpy_gt(self):
         x = np.arange(10)
@@ -5051,8 +5051,8 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         cnts2 = torch._dynamo.testing.CompileCounter()
         opt_fn2 = torch.compile(fn2, backend=cnts2)
 
-        r2 = fn2()
-        self.assertEqual(cnts.frame_count, 0)
+        r2 = opt_fn2()
+        self.assertEqual(cnts2.frame_count, 0)
         if r2 not in ("L", "U"):
             raise AssertionError(f"Expected r2 to be 'L' or 'U', got {r2}")
 
@@ -5147,6 +5147,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             opt_val = opt_fn(dtyp)
 
             self.assertEqual(cnts.frame_count, 1)  # no graph break
+            self.assertEqual(opt_val, val)
 
     # setting the config value makes the PRNG identical to numpy's
     # NB this may involve a graph break
@@ -8568,7 +8569,8 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
 
     def test_set_discard(self):
         def fn(y):
-            x = set(["bar"])
+            items = ["bar"]
+            x = set(items)
             x.discard("bar")
             x.discard("foo")
             return y + len(x)
@@ -8589,7 +8591,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         int_list = [1, 2, 1]
         res = run(torch.ones(1), int_set, int_list)
         self.assertTrue(same(res, torch.ones(1) + 1))
-        self.assertEqual(int_set, set([1, 2]))
+        self.assertEqual(int_set, {1, 2})
         self.assertEqual(int_list, [1, 2, 1])
 
     def test_frozenset_torch_func_contains(self):
@@ -12026,8 +12028,9 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
 
     def test_no_guard_for_unused_sym_node_fstring(self):
         def fn(x):
+            y = x.sin()
             f"{x.shape[0]}"
-            return x.sin()
+            return y
 
         guard_failure = None
 
@@ -15806,7 +15809,8 @@ def ___make_guard_fn():
 
     def test_remove_set(self):
         def fn(x):
-            set_a = set((4, 5))
+            items = (4, 5)
+            set_a = set(items)
             set_a.remove(4)
             return x * len(set_a)
 
@@ -15843,10 +15847,12 @@ def ___make_guard_fn():
 
         x = torch.randn(10, 10)
         y = torch.randn(2, 2)
+        eager_result = foo([x, x, x, x, y], y)
 
         counter = CompileCounter()
         foo = torch.compile(foo, backend=counter)
         result = foo([x, x, x, x, y], y)
+        self.assertEqual(result, eager_result)
 
     def test_set_aliasing_recompiles(self):
         g1 = torch.randn(10)
@@ -15990,8 +15996,8 @@ def ___make_guard_fn():
                 )
 
             @classmethod
-            def __torch_dispatch__(cls, func, types, args=(), kwargs={}):
-                return func(*args, **kwargs)
+            def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+                return func(*args, **(kwargs or {}))
 
         @torch.compile(backend="eager", fullgraph=True)
         def fn(x):
@@ -16811,10 +16817,10 @@ def ___make_guard_fn():
             return x
 
         x = torch.randn([2, 5])
-        eager = fn(x)
+        eager = fn(x.clone())
 
         compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled = compiled_fn(x)
+        compiled = compiled_fn(x.clone())
 
         self.assertEqual(list(eager), list(compiled))
         self.assertEqual(len(counters["graph_break"]), 0)
@@ -16827,16 +16833,16 @@ def ___make_guard_fn():
             idx = 0
             for i in r:
                 x += i
-                idx += 1
+                idx = idx + 1
                 if idx > 10:
                     break
             return x
 
         x = torch.randn([2, 5])
-        eager = fn(x)
+        eager = fn(x.clone())
 
         compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled = compiled_fn(x)
+        compiled = compiled_fn(x.clone())
 
         self.assertEqual(list(eager), list(compiled))
         self.assertEqual(len(counters["graph_break"]), 0)
@@ -16850,16 +16856,16 @@ def ___make_guard_fn():
             for i in r:
                 x += i
                 i += 1
-                idx += 1
+                idx = idx + 1
                 if idx > 10:
                     break
             return x
 
         x = torch.randn([2, 5])
-        eager = fn(x)
+        eager = fn(x.clone())
 
         compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled = compiled_fn(x)
+        compiled = compiled_fn(x.clone())
 
         self.assertEqual(list(eager), list(compiled))
         self.assertEqual(len(counters["graph_break"]), 0)
@@ -16915,16 +16921,16 @@ def ___make_guard_fn():
                 idx = 0
                 for i in r:
                     x += i
-                    idx += 1
+                    idx = idx + 1
                     if idx > 10:
                         break
                 return x
 
             x = torch.randn([2, 5])
-            eager = fn(x)
+            eager = fn(x.clone())
 
             compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-            compiled = compiled_fn(x)
+            compiled = compiled_fn(x.clone())
 
             self.assertEqual(list(eager), list(compiled))
             self.assertEqual(len(counters["graph_break"]), 0)
@@ -17021,16 +17027,16 @@ def ___make_guard_fn():
                 x += 1
                 for i in r:
                     x += i
-                    idx += 1
+                    idx = idx + 1
                     if idx > 10:
                         break
             return x
 
         x = torch.randn([2, 5])
-        eager = fn(x)
+        eager = fn(x.clone())
 
         compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled = compiled_fn(x)
+        compiled = compiled_fn(x.clone())
 
         self.assertEqual(list(eager), list(compiled))
         self.assertEqual(len(counters["graph_break"]), 0)
@@ -17068,10 +17074,10 @@ def ___make_guard_fn():
             return x
 
         x = torch.randn(2, 3)
-        eager = fn(x)
+        eager = fn(x.clone())
 
         compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled = compiled_fn(x)
+        compiled = compiled_fn(x.clone())
 
         self.assertEqual(list(eager), list(compiled))
         self.assertEqual(len(counters["graph_break"]), 0)
@@ -17116,8 +17122,6 @@ def ___make_guard_fn():
             self.assertEqual(len(counters["graph_break"]), 0)
 
     def test_itertools_accumulate_tensors_kwargs(self):
-        from torch._dynamo.utils import counters
-
         for kwargs in [
             {"func": operator.mul},
             {"initial": 100},
@@ -17508,6 +17512,8 @@ def ___make_guard_fn():
         actual = fn_opt(*inps)
         expected = fn(*inps)
 
+        self.assertEqual(actual, expected)
+
     def test_nested_dataclass_reconstruct(self):
         @dataclasses.dataclass(frozen=True)
         class NestedDataClass:
@@ -17525,8 +17531,12 @@ def ___make_guard_fn():
 
         fn_opt = torch.compile(backend="eager")(fn)
         inps = (torch.ones(2, 2),)
-        actual = fn_opt(*inps)
-        expected = fn(*inps)
+        actual, actual_dc = fn_opt(*inps)
+        expected, expected_dc = fn(*inps)
+
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual_dc.y, expected_dc.y)
+        self.assertEqual(actual_dc.ndc, expected_dc.ndc)
 
     def test_frozen_dataclass_default_value(self):
         @dataclasses.dataclass(frozen=True)
@@ -20091,8 +20101,6 @@ A.last
         self.assertEqual(cnts.frame_count, 1)
 
     def test_namedtuple_class(self):
-        import collections
-
         cnts = torch._dynamo.testing.CompileCounter()
 
         def fn(x):
@@ -20368,7 +20376,8 @@ A.last
         @torch.compile(backend="eager", fullgraph=True)
         def run(x, foo0):
             if dataclasses.is_dataclass(foo0):
-                foo1 = dataclasses.replace(foo0, **{"x": 1})
+                changes = {"x": 1}
+                foo1 = dataclasses.replace(foo0, **changes)
                 return x + 1, foo1
             return x + 2, foo0
 
@@ -20410,7 +20419,8 @@ A.last
             # Dynamo must have the same representation for `foo0` and `foo1`,
             # otherwise the update to `foo0.x` won't be reflected in the read of
             # `foo1.x`.
-            foo1 = list(s)[0]
+            elements = list(s)
+            foo1 = elements[0]
             foo0.x += 1
             return x + 1, foo1.x
 
@@ -20877,7 +20887,6 @@ A.last
         # attribute (to None, then to a fresh list), so an entry that read it
         # through orig_guard would see the later build, not the one inspected.
         from torch._dynamo.guards import make_guard_filter_entry
-        from torch._dynamo.source import LocalSource
         from torch._guards import Guard
 
         guard = Guard(LocalSource("x"), lambda *a: None)
