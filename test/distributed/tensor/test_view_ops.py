@@ -53,6 +53,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     LocalDTensorContinuousTestBase,
     make_full_tensor,
     patched_distribute_tensor,
+    register_cpu_fallback,
 )
 from torch.utils import _pytree as pytree
 
@@ -3610,7 +3611,10 @@ TestViewOpsWithLocalTensor = create_local_tensor_test_class(
     ],
     base_class=LocalDTensorContinuousTestBase,
 )
-instantiate_device_type_tests(TestViewOps, globals(), allow_xpu=True)
+excluded = register_cpu_fallback(globals(), TestViewOps.world_size, TestViewOps)
+instantiate_device_type_tests(
+    TestViewOps, globals(), except_for=excluded, allow_xpu=True
+)
 instantiate_device_type_tests(TestViewOpsWithLocalTensor, globals(), allow_xpu=True)
 
 
