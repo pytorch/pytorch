@@ -1048,6 +1048,21 @@ endif()
 # The only solution is to include(cmake/Dependencies.cmake), and defer the
 # aotriton build decision later.
 
+# wrap_headers.py (cmake/PostBuildSteps.cmake) keeps the timestamps of the
+# headers it wraps, so later installs skip them. Drop the installed headers
+# first, before any install rule copies them, when the script has changed since
+# they were wrapped.
+install(CODE "
+  set(_wrap_stamp_file \"${CMAKE_BINARY_DIR}/wrap_headers.stamp\")
+  if(EXISTS \"\${_wrap_stamp_file}\")
+    file(SHA256 \"${PROJECT_SOURCE_DIR}/tools/wrap_headers.py\" _wrap_sig)
+    file(READ \"\${_wrap_stamp_file}\" _wrap_stamp)
+    if(NOT _wrap_sig STREQUAL _wrap_stamp)
+      file(REMOVE_RECURSE \"\${CMAKE_INSTALL_PREFIX}/include\")
+    endif()
+  endif()
+")
+
 include(cmake/Dependencies.cmake)
 
 cmake_dependent_option(

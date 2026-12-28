@@ -8,6 +8,7 @@ Called at install time by cmake/PostBuildSteps.cmake.
 """
 
 import argparse
+import os
 import pathlib
 
 
@@ -60,7 +61,11 @@ def main() -> None:
             'TORCH_STABLE_ONLY or TORCH_TARGET_VERSION is defined."\n'
             "#endif  // !defined(TORCH_STABLE_ONLY) && !defined(TORCH_TARGET_VERSION)\n"
         )
+        times = header.stat()
         header.write_text(wrapped, encoding="utf-8")
+        # Keep the copied source timestamp so the next install sees the header
+        # as up to date instead of re-copying and re-wrapping it.
+        os.utime(header, ns=(times.st_atime_ns, times.st_mtime_ns))
 
 
 if __name__ == "__main__":
