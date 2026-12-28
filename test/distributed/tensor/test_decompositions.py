@@ -1,6 +1,8 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
 # Owner(s): ["oncall: distributed"]
 
+import unittest
+
 import torch
 import torch.distributed as dist
 from torch._decomp import register_decomposition
@@ -408,6 +410,12 @@ class TestDecompSharding(TestCase):
 class TestDecompShardingWithComms(DTensorContinuousTestBase):
     world_size = NUM_DEVICES
     hw_classification = HardwareClassification.ACCELERATOR
+
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type != "cpu" and torch.accelerator.device_count() < cls.world_size:
+            raise unittest.SkipTest(f"Requires {cls.world_size} accelerators")
+        return cls.world_size
 
     @with_comms
     def test_decomp_schema_caches_static_args(self, device):

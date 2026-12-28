@@ -4436,10 +4436,7 @@ def get_fake_value(
         tx, (node.args, node.kwargs), allow_non_graph_fake
     )
 
-    if (
-        torch._dynamo.config.use_graph_deduplication
-        or torch._dynamo.config.track_nodes_for_deduplication
-    ):
+    if tx.output.track_nodes_for_deduplication:
         flat_args_kwargs = get_fake_values_from_nodes(
             tx, _get_flat_args(node, {}), allow_non_graph_fake
         )
@@ -4703,10 +4700,7 @@ def get_fake_value(
             ret_val,  # type: ignore[unbound-name]
         )
 
-    if (
-        torch._dynamo.config.use_graph_deduplication
-        or torch._dynamo.config.track_nodes_for_deduplication
-    ):
+    if tx.output.track_nodes_for_deduplication:
         tx.output.region_tracker.track_node_mutations(
             node,
             flat_args_kwargs,
