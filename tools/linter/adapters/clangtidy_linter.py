@@ -229,24 +229,6 @@ def check_file(
     return lint_messages
 
 
-def merge_shards(messages: list[LintMessage]) -> list[LintMessage]:
-    # clang-tidy reports a diagnostic shared by aliased checks once, listing all
-    # of their names. Do the same when the aliases ran in different shards.
-    merged: dict[LintMessage, set[str]] = {}
-    for message in messages:
-        names = merged.setdefault(message._replace(name=""), set())
-        names.update(message.name.strip("[]").split(","))
-    # Suffixes such as -warnings-as-errors come last, as in clang-tidy.
-    return [
-        message._replace(
-            name="["
-            + ",".join(sorted(names, key=lambda x: (x.startswith("-"), x)))
-            + "]"
-        )
-        for message, names in merged.items()
-    ]
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="clang-tidy wrapper linter.",
@@ -329,8 +311,6 @@ def main() -> None:
 
     abs_build_dir = Path(args.build_dir).resolve()
 
-    binary_path = os.path.abspath(args.binary)
-
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=num_workers,
         thread_name_prefix="Thread",
@@ -342,7 +322,7 @@ def main() -> None:
             executor.submit(
                 check_file,
                 filename,
-                binary_path,
+                args.binary,
                 abs_build_dir,
                 args.std,
                 [c for other in shards if other is not shard for c in other],
@@ -350,18 +330,13 @@ def main() -> None:
             for filename in args.filenames
             for shard in shards
         }
-        results: dict[str, list[list[LintMessage]]] = {}
+        seen = set()
         for future in concurrent.futures.as_completed(futures):
             try:
-                file_results = results.setdefault(futures[future], [])
-                file_results.append(future.result())
-                if len(file_results) < len(shards):
-                    continue
-                lint_messages = [m for messages in file_results for m in messages]
-                if split:
-                    lint_messages = merge_shards(lint_messages)
-                for lint_message in lint_messages:
-                    print(json.dumps(lint_message._asdict()), flush=True)
+                for lint_message in future.result():
+                    if lint_message not in seen:
+                        seen.add(lint_message)
+                        print(json.dumps(lint_message._asdict()), flush=True)
             except Exception:
                 logging.critical('Failed at "%s".', futures[future])
                 raise
