@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     import os
     from collections.abc import Callable, Coroutine, Sequence
 
-    from ._cuda_stream import _CudaStreamOrdering
+    from ._stream_ordering import _StreamOrdering
 
 
 # TCPStore polls with an int millisecond timeout.
@@ -317,12 +317,14 @@ class Transport(ABC):
     unregistering memory or closing; local completion does not establish that a peer has stopped accessing
     this endpoint. Descriptors are invalid after unregistration or their owner closes.
 
-    ``read_stream`` and ``write_stream`` order transfers on the current CUDA
-    stream: the transfer starts after prior work on the stream, and later work
-    waits for it to complete. They return after enqueueing, without holding SMs
-    while the transfer is in flight, and can be captured in CUDA graphs.
-    Transfer failures terminate the process, since consumers may already be
-    enqueued. Ordinary ``read`` and ``write`` do not interact with CUDA streams.
+    ``read_stream`` and ``write_stream`` order transfers on the current CUDA or
+    XPU stream: the transfer starts after prior work on the stream, and later
+    work waits for it to complete. They return after enqueueing. On CUDA no
+    kernel runs while the transfer is in flight, and transfers can be captured
+    in CUDA graphs. XPU transfers cannot be captured, and pending transfers on
+    different XPU streams of a process run one at a time. Transfer failures
+    terminate the process, since consumers may already be enqueued. Ordinary
+    ``read`` and ``write`` do not interact with streams.
 
     Backends with a nonzero ``max_notification_size`` exchange small byte
     messages with peers. ``send_notification`` sends one to a connected peer;
@@ -341,7 +343,7 @@ class Transport(ABC):
     def __init__(self, device: torch.device | str | None = None) -> None:
         self.device = torch.device(device) if device is not None else None
         self._default_timeout: float | None = None
-        self._cuda_streams: dict[tuple[int, int], _CudaStreamOrdering] = {}
+        self._cuda_streams: dict[tuple[int, int, int], _StreamOrdering] = {}
 
     def _check_device(self, device: torch.device) -> None:
         if self.device is not None and (
@@ -819,7 +821,7 @@ class Transport(ABC):
         local_buffer: MemoryView,
         remote_buffer: RemoteBuffer | StorageView,
         *,
-        stream: torch.cuda.Stream | None = None,
+        stream: torch.Stream | None = None,
         timeout: float | None = None,
     ) -> None:
         """Write a local view in order on ``stream`` (default: current).
@@ -833,14 +835,16 @@ class Transport(ABC):
         transfer = _StreamTransfer(
             self.write_async, local_buffer, remote_buffer, timeout
         )
-        self._cuda_stream(stream or torch.cuda.current_stream()).enqueue(transfer)
+        self._cuda_stream(stream or torch.accelerator.current_stream()).enqueue(
+            transfer
+        )
 
     def read_stream(
         self,
         local_buffer: MutableMemoryView,
         remote_buffer: RemoteBuffer | StorageView,
         *,
-        stream: torch.cuda.Stream | None = None,
+        stream: torch.Stream | None = None,
         timeout: float | None = None,
     ) -> None:
         """Read into a local view in order on ``stream`` (default: current)."""
@@ -851,7 +855,9 @@ class Transport(ABC):
         transfer = _StreamTransfer(
             self.read_async, local_buffer, remote_buffer, timeout
         )
-        self._cuda_stream(stream or torch.cuda.current_stream()).enqueue(transfer)
+        self._cuda_stream(stream or torch.accelerator.current_stream()).enqueue(
+            transfer
+        )
 
     def _check_transfer(  # noqa: B027
         self,
@@ -867,12 +873,24 @@ class Transport(ABC):
         the non-atomic batch contract in ``_transfer_batch``.
         """
 
-    def _cuda_stream(self, stream: torch.cuda.Stream) -> _CudaStreamOrdering:
-        from ._cuda_stream import _CudaStreamOrdering
-
-        key = (stream.device.index, stream.cuda_stream)
+    def _cuda_stream(self, stream: torch.Stream) -> _StreamOrdering:
+        key = (stream.device_type, stream.device_index, stream.stream_id)
         if key not in self._cuda_streams:
-            self._cuda_streams[key] = _CudaStreamOrdering(stream)
+            device_type = stream.device.type
+            ordering: _StreamOrdering
+            if device_type == "cuda":
+                from ._cuda_stream import _CudaStreamOrdering
+
+                ordering = _CudaStreamOrdering(stream)
+            elif device_type == "xpu":
+                from ._xpu_stream import _XPUStreamOrdering
+
+                ordering = _XPUStreamOrdering(stream)
+            else:
+                raise RuntimeError(
+                    f"stream transfers support CUDA and XPU streams, got {device_type}"
+                )
+            self._cuda_streams[key] = ordering
         return self._cuda_streams[key]
 
     def _cuda_stream_transfers(self) -> list[_StreamTransfer]:
