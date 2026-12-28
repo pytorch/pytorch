@@ -13366,6 +13366,16 @@ class TestAutogradForwardMode(TestCase):
 class TestAutogradDeviceType(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @parametrize("mutate_view", [False, True])
+    def test_allow_mutation_on_saved_offset_view(self, device, mutate_view):
+        data = torch.arange(4.0, device=device)
+        weight = torch.ones(2, device=device, requires_grad=True)
+        with torch.autograd.graph.allow_mutation_on_saved_tensors():
+            loss = (weight * data[1:3]).sum()
+            (data[2:] if mutate_view else data).zero_()
+            loss.backward()
+        self.assertEqual(weight.grad, torch.tensor([1.0, 2.0], device=device))
+
     @dtypes(torch.float16)
     def test_logsumexp_jvp_fp16_overflow(self, device, dtype):
         primal = torch.zeros(3, dtype=dtype, device=device)
