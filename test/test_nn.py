@@ -9385,18 +9385,19 @@ class TestNNDeviceType(NNTestCase):
         torch.half: tol(atol=1e-2, rtol=1e-2),
         torch.bfloat16: tol(atol=5e-2, rtol=5e-2),
     })
-    @parametrize_test("memory_format", [
-        # XPU NCHW (contiguous) fails on half/bf16: https://github.com/intel/torch-xpu-ops/issues/6940
-        subtest(torch.contiguous_format, decorators=[
-            expectedFailure("xpu", torch.half),
-            expectedFailure("xpu", torch.bfloat16),
-        ]),
-        torch.channels_last,
-    ])
-    @parametrize_test("align_corners", [True, False])
     # (ih, iw), (oh, ow), (scales_h, scales_w), channels.
     # scales None => size-based scale. Ratio is 4 * o_numel / i_numel.
-    @parametrize_test("input_hw, output_hw, scales, channels", [
+    # NCHW only: https://github.com/intel/torch-xpu-ops/issues/6940
+    @parametrize_test("memory_format,align_corners,input_hw,output_hw,scales,channels", [subtest(
+        (fmt, align, *case.arg_values),
+        name=f"memory_format{idx}_align_corners_{align}_{case.name}",
+        decorators=[expectedFailure("xpu", dtype) for dtype in {
+            ("downsample", True): (torch.half, torch.bfloat16),
+            ("explicit_scales", False): (torch.half, torch.bfloat16),
+            ("anisotropic", True): (torch.bfloat16,),
+            ("anisotropic", False): (torch.bfloat16,),
+        }.get((case.name, align), ())] if fmt == torch.contiguous_format else [],
+    ) for case in [
         # 18.3: above every gather cut on the tuned archs (gfx942 bf16/fp32
         # is 16), and low enough that the bf16 atomic scatter elsewhere stays
         # within tolerance; at ratio 64 it missed it in a few percent of runs.
@@ -9415,7 +9416,7 @@ class TestNNDeviceType(NNTestCase):
         # the NHWC gather runs it uses vec_size 1 for those dtypes (double has
         # width 2 and stays vectorized).
         subtest(((12, 14), (24, 32), (None, None), 6), name="odd_channels"),  # ratio 18.3
-    ])
+    ] for align in (True, False) for idx, fmt in enumerate((torch.contiguous_format, torch.channels_last))])
     def test_upsamplingBilinear2d_backward_many_channels(
         self, device, dtype, memory_format, align_corners, input_hw, output_hw, scales, channels
     ):
@@ -11149,10 +11150,14 @@ class TestNNDeviceType(NNTestCase):
     @skipMPS
     @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
-    @expectedFailure("xpu", torch.half)  # https://github.com/intel/torch-xpu-ops/issues/6939
-    @expectedFailure("xpu", torch.bfloat16)  # https://github.com/intel/torch-xpu-ops/issues/6939
-    @parametrize_test("mode", [0, 1, 2])
-    @parametrize_test("padding_mode", [0, 1, 2])
+    # https://github.com/intel/torch-xpu-ops/issues/6939
+    @parametrize_test("mode,padding_mode", [
+        subtest((0, 0), decorators=[expectedFailure("xpu", torch.bfloat16)]), (0, 1), (0, 2),
+        (1, 0), (1, 1), (1, 2),
+        subtest((2, 0), decorators=[expectedFailure("xpu", torch.half), expectedFailure("xpu", torch.bfloat16)]),
+        subtest((2, 1), decorators=[expectedFailure("xpu", torch.bfloat16)]),
+        subtest((2, 2), decorators=[expectedFailure("xpu", torch.bfloat16)]),
+    ])
     @parametrize_test("input_requires_grad", [False, True])
     def test_grid_sample_2d_backward_channel_oob(
             self, device, dtype, mode, padding_mode, input_requires_grad):
