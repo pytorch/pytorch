@@ -10,11 +10,14 @@
 #include <ATen/Functions.h>
 #else
 #include <ATen/ops/empty.h>
+#include <ATen/ops/gather.h>
 #include <ATen/ops/real.h>
+#include <ATen/ops/sort.h>
 #include <ATen/ops/zeros.h>
 #endif
 
 #include <algorithm>
+#include <limits>
 
 namespace at::native {
 namespace mps {
@@ -33,6 +36,9 @@ static void eigh_blocked_mps(const Tensor& V, const Tensor& W, const Tensor& inf
   int64_t nb = ceil_div<int64_t>(n, kEighBlock);
   nb += nb & 1;
   const int64_t ld = nb * kEighBlock, n_pairs = nb / 2;
+  // The kernels index a matrix with 32-bit integers
+  TORCH_CHECK(
+      ld * ld <= std::numeric_limits<uint32_t>::max(), "linalg.eigh: matrix of size ", n, " is too large for MPS");
   const auto options = V.options();
   Tensor Aw = at::empty({batch, ld, ld}, options);
   Tensor Qw = compute_v ? at::empty({batch, ld, ld}, options) : Aw;
@@ -50,11 +56,11 @@ static void eigh_blocked_mps(const Tensor& V, const Tensor& W, const Tensor& inf
                                upper};
   const auto type_str = scalarToMetalTypeString(V);
   auto init_pso = lib.getPipelineStateForFunc("eigh_block_init_" + type_str);
-  auto sweep_pso = lib.getPipelineStateForFunc("eigh_block_sweep_" + type_str);
+  auto sweep_pso = lib.getPipelineStateForFunc("eigh_block_sweep");
   auto solve_pso = lib.getPipelineStateForFunc("eigh_block_solve_" + type_str);
   auto update_a_pso = lib.getPipelineStateForFunc("eigh_block_update_a_" + type_str);
   auto update_q_pso = lib.getPipelineStateForFunc("eigh_block_update_q_" + type_str);
-  constexpr NSUInteger kSolveThreads = kEighBlock * 32;
+  constexpr NSUInteger kSolveThreads = kEighBlock * c10::metal::simdgroup_size;
   TORCH_INTERNAL_ASSERT(solve_pso.maxTotalThreadsPerThreadgroup >= kSolveThreads);
   const MTLSize update_threads = MTLSizeMake(kEighUpdateThreads, 1, 1);
   const NSUInteger sweep_threads = std::min<NSUInteger>(1024, sweep_pso.maxTotalThreadsPerThreadgroup);
@@ -98,15 +104,20 @@ static void eigh_blocked_mps(const Tensor& V, const Tensor& W, const Tensor& inf
       getMPSProfiler().endProfileKernel(solve_pso, stream);
     }
   });
-  // Sort the eigenvalues; Qw[b, j, :n] is eigenvector j and V is column-major
+  // Sort the eigenvalues; Qw[b, j, :n] is eigenvector j and V is column-major,
+  // so V^T is contiguous
   Tensor diag = at::real(Aw.diagonal(0, -2, -1).narrow(-1, 0, n));
-  auto [w_sorted, idx] = diag.sort(/*stable=*/std::optional<bool>(true), /*dim=*/-1);
-  W.copy_(w_sorted);
+  Tensor idx = at::empty({batch, n}, options.dtype(kLong));
+  Tensor W_out = W;
+  at::sort_out(W_out, idx, diag, /*stable=*/std::optional<bool>(true), /*dim=*/-1);
   if (compute_v) {
-    V.copy_(Qw.narrow(-1, 0, n).gather(1, idx.unsqueeze(-1).expand({batch, n, n})).mT());
+    Tensor V_cols = V.mT();
+    at::gather_out(V_cols, Qw.narrow(-1, 0, n), 1, idx.unsqueeze(-1).expand({batch, n, n}));
   }
+  // Nothing rotates once an Inf makes max |a|^2 non-finite, so check it too
+  const Tensor finite = diag.isfinite().all(-1).logical_and(state.select(1, 0).view(kFloat).isfinite());
   const Tensor converged = state.select(1, 2).ne(0).logical_or(state.select(1, 1).eq(0));
-  info.copy_(converged.logical_and(diag.isfinite().all(-1)).logical_not());
+  info.copy_(converged.logical_and(finite).logical_not());
 }
 
 static void eigh_kernel_mps(const Tensor& eigenvalues,
@@ -164,11 +175,10 @@ static void eigh_kernel_mps(const Tensor& eigenvalues,
         mtl_setArgs(enc, V, W, V, info_b, params);
         [enc setThreadgroupMemoryLength:staging_bytes atIndex:0];
         [enc setThreadgroupMemoryLength:q_tg_bytes atIndex:1];
-        const NSUInteger simd = 32;
         const NSUInteger maxThreads = pso.maxTotalThreadsPerThreadgroup;
-        const NSUInteger nPairs = (n + 1) / 2;
+        const NSUInteger nPairs = ceil_div<int64_t>(n, 2);
         const NSUInteger wantSG = std::min<NSUInteger>(std::max<NSUInteger>(nPairs, 1), kEighMaxSimdGroups);
-        NSUInteger tgs = std::min<NSUInteger>(maxThreads, wantSG * simd);
+        NSUInteger tgs = std::min<NSUInteger>(maxThreads, wantSG * c10::metal::simdgroup_size);
         [enc dispatchThreads:MTLSizeMake(tgs * batch, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgs, 1, 1)];
         getMPSProfiler().endProfileKernel(pso, stream);
       }
