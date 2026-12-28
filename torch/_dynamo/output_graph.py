@@ -4844,7 +4844,7 @@ class SubgraphTracer(fx.Tracer):
             self.parent.lift_tracked_freevar_to_input(proxy)
 
         # Wrapper subclasses (e.g. DTensor) from dynamo-disabled regions may not
-        # have had track_produced_symints called, causing _lift_basic_symbols to
+        # have had track_produced_symints called, causing lift_basic_symbols to
         # hit "Source of 'sN' is None" when lifting inner tensor symbols.
         if (
             isinstance(example_value, torch.Tensor)
