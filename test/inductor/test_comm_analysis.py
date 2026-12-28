@@ -306,6 +306,54 @@ class TestNcclEstimateDeviceResolution(TestCase):
 
         pg._get_backend.assert_called_once_with(torch.device("cpu"))
 
+    def test_missing_tensor_metadata_falls_back_to_analytical(self):
+        """Without tensor metadata the estimator falls back to the analytical model."""
+        from torch._inductor.comm_analysis import (
+            estimate_nccl_collective_runtime_from_fx_node,
+            NCCL_COLL,
+        )
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        node = graph.call_function(
+            torch.ops._c10d_functional.all_gather_into_tensor.default,
+            args=(inp, 2, "pg"),
+        )
+
+        with (
+            mock.patch(
+                "torch._inductor.fx_passes.bucketing._resolve_group_name",
+                return_value="pg",
+            ),
+            mock.patch(
+                "torch.distributed.distributed_c10d._get_group_size_by_name",
+                return_value=2,
+            ),
+            mock.patch(
+                "torch._inductor.comm_analysis.estimate_fx_collective_size",
+                return_value=16,
+            ),
+            mock.patch(
+                "torch._inductor.comm_analysis.get_collective_type_from_kernel_name",
+                return_value=NCCL_COLL.ALL_GATHER,
+            ),
+            mock.patch(
+                "torch.distributed.distributed_c10d._resolve_process_group"
+            ) as resolve_pg,
+            mock.patch("torch.distributed._time_estimator") as time_estimator,
+        ):
+            est_ms = estimate_nccl_collective_runtime_from_fx_node(
+                node, use_nccl_estimator=True
+            )
+            est_ms_analytical = estimate_nccl_collective_runtime_from_fx_node(
+                node, use_nccl_estimator=False
+            )
+
+        resolve_pg.assert_not_called()
+        time_estimator.assert_not_called()
+        self.assertEqual(est_ms, est_ms_analytical)
+        self.assertGreater(est_ms, 0)
+
 
 if __name__ == "__main__":
     run_tests()
