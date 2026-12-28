@@ -9,10 +9,10 @@ from torch.distributed.checkpoint.default_planner import (
 )
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp.fully_sharded_data_parallel import StateDictType
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_utils import HardwareClassification, run_tests
 from torch.testing._internal.distributed._tensor.common_dtensor import (
-    _get_device_type,
     DTensorContinuousTestBase,
     NUM_DEVICES,
     with_comms,
@@ -21,21 +21,22 @@ from torch.testing._internal.distributed.checkpoint_utils import with_temp_dir
 
 
 class FsdpModelStateCheckpoint(DTensorContinuousTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     world_size = NUM_DEVICES
 
     @classmethod
     def backend_str(cls, device):
-        device_type = _get_device_type(cls.world_size)
-        if device_type == "cpu":
-            return "gloo"
+        device_type = torch.device(device).type
         curr_backend = dist.get_default_backend_for_device(device_type)
         return f"cpu:gloo,{device_type}:{curr_backend}"
 
-    def _test_fsdp_model_state(self, process_group) -> None:
+    def _test_fsdp_model_state(self, device, process_group) -> None:
+        rank_device = torch.device(torch.device(device).type, self.rank)
         CHECKPOINT_DIR = self.temp_dir
 
-        model = FSDP(torch.nn.Linear(8, 8, device="meta"))
-        model(torch.rand(8, 8, device=dist.get_rank())).sum().backward()
+        model = FSDP(torch.nn.Linear(8, 8, device=rank_device))
+        model(torch.rand(8, 8, device=rank_device)).sum().backward()
 
         with FSDP.state_dict_type(model, StateDictType.SHARDED_STATE_DICT):
             state_dict = {
@@ -49,7 +50,7 @@ class FsdpModelStateCheckpoint(DTensorContinuousTestBase):
             )
 
         model_2 = FSDP(
-            torch.nn.Linear(8, 8, device="meta"), process_group=process_group
+            torch.nn.Linear(8, 8, device=rank_device), process_group=process_group
         )
 
         with FSDP.summon_full_params(model):
@@ -78,8 +79,8 @@ class FsdpModelStateCheckpoint(DTensorContinuousTestBase):
     @skip_if_lt_x_gpu(2)
     @with_comms
     @with_temp_dir
-    def test_fsdp_model_state_no_resharding(self):
-        self._test_fsdp_model_state(process_group=None)
+    def test_fsdp_model_state_no_resharding(self, device):
+        self._test_fsdp_model_state(device, process_group=None)
 
     def _create_new_dist_group(self):
         world_size = dist.get_world_size()
@@ -99,10 +100,18 @@ class FsdpModelStateCheckpoint(DTensorContinuousTestBase):
     @skip_if_lt_x_gpu(4)
     @with_comms
     @with_temp_dir
-    def test_fsdp_model_state_with_resharding(self):
+    def test_fsdp_model_state_with_resharding(self, device):
         process_group = self._create_new_dist_group()
-        self._test_fsdp_model_state(process_group=process_group)
+        self._test_fsdp_model_state(device, process_group=process_group)
         dist.destroy_process_group(process_group)
+
+
+instantiate_device_type_tests(
+    FsdpModelStateCheckpoint,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
 
 
 if __name__ == "__main__":
