@@ -2610,6 +2610,44 @@ class TestNVUniversalGemmHeuristics(TestCase):
         nvgemm.has_nvgemm_bool_output.side_effect = (False, True)
         self.assertFalse(scheduling.can_fuse_horizontal(node1, node2))
 
+    def test_conflicting_epilogue_reductions_need_a_common_producer(self):
+        from torch._inductor.codegen.nv_universal_gemm.nv_universal_gemm_scheduling import (
+            NVUniversalGemmScheduling,
+        )
+
+        def snode(*names):
+            reads = [SimpleNamespace(name=name) for name in names]
+            return SimpleNamespace(read_writes=SimpleNamespace(reads=reads))
+
+        buffers = {name: MagicMock(spec=ir.Buffer) for name in ("gemm", "other")}
+        graph = MagicMock(try_get_buffer=buffers.get)
+        scheduling = NVUniversalGemmScheduling.__new__(NVUniversalGemmScheduling)
+        scheduling._has_nvgemm_choice = lambda buffer: buffer is buffers["gemm"]
+        program = SimpleNamespace(has_unclaimed_reduction=True)
+        scheduling._lower_epilogue = MagicMock(return_value=program)
+
+        large = snode("input", "other", "gemm")
+        with V.set_graph_handler(graph):
+            for small, expected in (
+                (snode("gemm"), True),
+                (snode("other"), False),
+                (snode("input"), False),
+                (snode(), False),
+            ):
+                for nodes in ((small, large), (large, small)):
+                    conflict = scheduling.has_conflicting_epilogue_reductions(*nodes)
+                    self.assertEqual(conflict, expected)
+            without_gemm = snode("input", "other")
+            conflict = scheduling.has_conflicting_epilogue_reductions(
+                snode("gemm"), without_gemm
+            )
+            self.assertFalse(conflict)
+            program.has_unclaimed_reduction = False
+            conflict = scheduling.has_conflicting_epilogue_reductions(
+                snode("gemm"), large
+            )
+            self.assertFalse(conflict)
+
     def test_supports_reduction_epilogue_checks_each_choice(self):
         from torch._inductor.codegen.nv_universal_gemm.nv_universal_gemm import (
             GemmVariant,
