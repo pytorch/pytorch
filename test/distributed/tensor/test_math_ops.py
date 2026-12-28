@@ -897,7 +897,6 @@ class DistReductionOpsTest(_DistMathOpsTestBase):
             self.assertTrue(dt_full.placements[0].is_partial())
 
     @with_comms
-    @onlyAccelerator
     def test_mean(self, device):
         self.linear_op_reductions(device, "mean")
 
@@ -1185,7 +1184,6 @@ class DistReductionOpsTest(_DistMathOpsTestBase):
             self.assertEqual(grad_input.full_tensor(), ref_grad)
 
     @with_comms
-    @onlyAccelerator
     def test_nll_loss_and_cross_entropy(self, device):
         device_mesh = self._get_mesh(device)
         comm_mode = CommDebugMode()
@@ -1255,7 +1253,6 @@ class DistReductionOpsTest(_DistMathOpsTestBase):
                     x.grad.zero_()
 
     @with_comms
-    @onlyAccelerator
     def test_nll_loss_weighted_mean_with_even_target_counts(self, device):
         if self.world_size < 2:
             self.skipTest("requires at least 2 ranks")
@@ -2227,8 +2224,7 @@ class DistReductionOpsTest(_DistMathOpsTestBase):
             self.assertEqual(dt_idx.full_tensor(), expected_idx)
 
     @with_comms
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(4)
+    @skip_if_lt_x_gpu(4, allow_cpu=True)
     def test_foreach_add_different_mesh(self, device):
         mesh_shape = (2, self.world_size // 2)
         mesh_2d = init_device_mesh(
