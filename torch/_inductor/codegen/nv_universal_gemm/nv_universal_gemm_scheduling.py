@@ -1010,13 +1010,17 @@ class NVUniversalGemmScheduling(NVGemmEpilogueLowering, BaseScheduling):
     def has_conflicting_epilogue_reductions(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
-        read_names = OrderedSet(read.name for read in node1.read_writes.reads)
-        read_names.intersection_update(read.name for read in node2.read_writes.reads)
-        for name in read_names:
+        # A foreach node can have thousands of reads, so start from the other node.
+        fewer, more = sorted(
+            (node1.read_writes.reads, node2.read_writes.reads), key=len
+        )
+        for name in OrderedSet(read.name for read in fewer):
             producer = V.graph.try_get_buffer(name)
             if not isinstance(producer, Buffer) or not self._has_nvgemm_choice(
                 producer
             ):
+                continue
+            if all(read.name != name for read in more):
                 continue
             program = self._lower_epilogue(producer, (node1, node2))
             if program.has_unclaimed_reduction:

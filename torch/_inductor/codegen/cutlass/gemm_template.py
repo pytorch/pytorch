@@ -27,7 +27,6 @@ from ...ir import (
     CUTLASSTemplateBuffer,
     FixedLayout,
     FlexibleLayout,
-    freeze_storage_layout,
     IRNode,
     Layout,
     ReinterpretView,
@@ -465,10 +464,10 @@ class CUTLASSGemmTemplate(CUTLASSTemplate, ABC):
         ):
             raise AssertionError("input nodes have incompatible layouts")
 
-        # The generated code bakes in strides and is cached by this key, so freeze
-        # first: rendering would freeze the inputs, but a cache hit skips it.
+        # The generated code bakes in strides and is cached by this key, so freeze first.
+        # freeze_layout keeps the current order, which the Triton choices snapshotted.
         for node in self.input_nodes:
-            freeze_storage_layout(node)
+            node.freeze_layout()
         self.cache_key: str = create_inputs_key(self.input_nodes)
 
     @staticmethod
@@ -1187,10 +1186,6 @@ class CUTLASSGemmTemplate(CUTLASSTemplate, ABC):
                 "expected at least 2 input nodes and a non-None output node"
             )
         X, W = self.input_nodes[0], self.input_nodes[1]
-        for input_node in self.input_nodes:
-            if not isinstance(input_node.layout, FixedLayout):
-                input_node.freeze_layout()
-
         Y = self.output_node
         if template_buffer_node is not None:
             Y = template_buffer_node
