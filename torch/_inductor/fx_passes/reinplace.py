@@ -234,8 +234,15 @@ def should_reinplace_index_put(node: torch.fx.Node) -> bool:
     so it can't be used if either of them shares inp's storage. For example,
     torch.put(x, x, x) decomposes to index_put(x.flatten(), [x], x), and
     reinplaced into index_put_ the op would read the x it is writing.
+
+    Sharing storage is the test on purpose: compute_overlapping_tensors reports
+    some overlapping 2-D views as disjoint, e.g. x[:4, :3] and x[1:5, 2:5].
     """
-    inp = node.args[0]
+    args = node.args
+    if node.target is torch.ops.higher_order.with_effects:
+        # with_effects(token, op, *op_args)
+        args = args[2:]
+    inp = args[0]
     if not isinstance(inp, torch.fx.Node):
         return True
     inp_storage = get_node_storage(inp)
@@ -243,7 +250,7 @@ def should_reinplace_index_put(node: torch.fx.Node) -> bool:
         return True
     return not any(
         isinstance(arg, torch.fx.Node) and get_node_storage(arg) == inp_storage
-        for arg in pytree.tree_leaves((node.args[1:], node.kwargs))
+        for arg in pytree.tree_leaves((args[1:], node.kwargs))
     )
 
 
