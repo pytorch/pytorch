@@ -2382,7 +2382,7 @@ class SideEffectsProxyDict(collections.abc.MutableMapping[kV, VariableTracker]):
             else:
                 yield Hasher(self.side_effects.id_to_variable[id(k)])
 
-        for k, v in self.item_dict.items():
+        for k in self.item_dict:
             if k not in d:
                 yield Hasher(ConstantVariable.create(k))
 

@@ -864,7 +864,7 @@ class TestMPS(TestCaseMPS):
         b = torch.ones(1_000_000, device="mps")
         torch.mps.synchronize()
         mismatches = 0
-        for i in range(10):
+        for _ in range(10):
             with torch.mps.stream(s):
                 # `alpha=float` forces an MPSScalar buffer
                 out = torch.add(a, b, alpha=2.0)
@@ -912,7 +912,7 @@ class TestMPS(TestCaseMPS):
 
         tensors = []
 
-        for i in range(10):
+        for _ in range(10):
             tensors.append(gen_tensor(s))
 
         del tensors
@@ -11813,7 +11813,7 @@ class TestLinalgMPS(TestCaseMPS):
         self._test_addmm_addmv(torch.addmm, M, m1, m2, beta=0)
 
         # Test transpose
-        for t1, t2, t3, t4 in itertools.product([True, False], repeat=4):
+        for t1, t2, t3, t4 in itertools.product([True, False], repeat=4):  # noqa: B007
             def maybe_transpose(cond, m):
                 if not cond:
                     return m

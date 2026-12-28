@@ -2317,7 +2317,7 @@ class GuardedCache(Generic[T]):
         sample_guards_expr = None
         in_local = False
 
-        for candidate, content, in_local in cls.iterate_over_candidates(
+        for candidate, content, _ in cls.iterate_over_candidates(
             local, remote_cache, key
         ):
             if not hasattr(candidate, "guards_expr"):

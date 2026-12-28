@@ -923,7 +923,7 @@ class BatchLinearLHSFusion(BatchFusion):
             # contiguous copy of every split section that reaches a
             # user-visible output; count both against the cap.
             total_bytes = 0
-            for node, weight, visible in zip(batch_nodes, batch_weights, visible_flags):
+            for _, weight, visible in zip(batch_nodes, batch_weights, visible_flags):
                 weight_val = weight.meta["val"]  # type: ignore[union-attr]
                 total_bytes += weight_val.numel() * weight_val.element_size()
                 if visible:

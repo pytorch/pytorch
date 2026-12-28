@@ -2498,7 +2498,7 @@ def build_flex_attn_fwd_module(
                     exact_maximum, rescale, new_maximum, leading = update_maximum(
                         score_lo, score_hi, tile_maximum, exact_maximum
                     )
-                    for step in fx.range_constexpr(output_chunks):
+                    for _ in fx.range_constexpr(output_chunks):
                         fx.rocdl.sched_group_barrier(0x08, 1, 3)
                         fx.rocdl.sched_group_barrier(0x02, 6, 3)
                     fx.rocdl.sched_barrier(0)
@@ -2539,7 +2539,7 @@ def build_flex_attn_fwd_module(
                     exact_maximum, rescale, new_maximum, leading = update_maximum(
                         score_lo, score_hi, tile_maximum, exact_maximum
                     )
-                    for step in fx.range_constexpr(8):
+                    for _ in fx.range_constexpr(8):
                         fx.rocdl.sched_group_barrier(0x08, 1, 3)
                         fx.rocdl.sched_group_barrier(0x02, 4, 3)
                     phase_fence()
@@ -2561,7 +2561,7 @@ def build_flex_attn_fwd_module(
 
                     tile_output = phase_pv(value_packs, probabilities, tile_output, 1)
                     shifted = finish_shift(score_lo, score_hi, new_maximum, leading)
-                    for step in fx.range_constexpr(8):
+                    for _ in fx.range_constexpr(8):
                         fx.rocdl.sched_group_barrier(0x08, 1, 4)
                         fx.rocdl.sched_group_barrier(0x02, 3, 4)
                         fx.rocdl.sched_group_barrier(0x400, 2, 4)

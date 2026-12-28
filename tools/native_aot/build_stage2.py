@@ -797,7 +797,7 @@ def patch_wheel(wheel_path: str, lib_path: str) -> None:
         record_lines = zf.read(record_rel).decode().splitlines()
 
     # Located before a byte is written, so a wheel this cannot patch costs nothing.
-    for lib_line, line in enumerate(record_lines):
+    for lib_line, line in enumerate(record_lines):  # noqa: B007
         if line.startswith(lib_rel + ","):
             break
     else:
