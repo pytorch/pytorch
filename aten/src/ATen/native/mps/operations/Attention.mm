@@ -490,6 +490,98 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> _scaled_dot_product_efficient_attenti
   return {std::move(out), std::move(lse), at::empty({}, options), at::empty({}, options)};
 }
 
+// sdpa_backward_dq writes the delta that sdpa_backward_dkdv reads.
+static std::tuple<Tensor, Tensor, Tensor> sdpa_backward_fused_mps(const Tensor& grad_out,
+                                                                  const Tensor& query,
+                                                                  const Tensor& key,
+                                                                  const Tensor& value,
+                                                                  const Tensor& attn_mask,
+                                                                  const Tensor& logsumexp,
+                                                                  bool is_causal,
+                                                                  float scale) {
+  using namespace mps;
+  auto batch_dims = [](const Tensor& t) { return t.sizes().slice(0, t.dim() - 3); };
+  auto batch_shape = at::infer_size_dimvector(batch_dims(query), batch_dims(key));
+  batch_shape = at::infer_size_dimvector(batch_shape, batch_dims(value));
+  const auto batch_numel = c10::multiply_integers(batch_shape);
+  auto expand_batch = [&](const Tensor& t) {
+    auto shape = batch_shape;
+    shape.append(t.sizes().end() - 3, t.sizes().end());
+    const auto t4d = t.expand(shape).reshape({batch_numel, t.size(-3), t.size(-2), t.size(-1)});
+    return t4d.stride(-1) == 1 ? t4d : t4d.contiguous();
+  };
+  const auto q = expand_batch(query), k = expand_batch(key), v = expand_batch(value), grad = expand_batch(grad_out);
+  const int64_t heads = q.size(1), q_len = q.size(2), kv_heads = k.size(1), kv_len = k.size(2), d = q.size(3);
+  const auto lse = logsumexp.reshape({batch_numel, heads, q_len}).contiguous();
+
+  std::optional<Tensor> mask;
+  PrefillAttnMaskParams mask_params{};
+  if (attn_mask.defined()) {
+    const auto m = attn_mask.scalar_type() == kBool || attn_mask.scalar_type() == q.scalar_type()
+        ? attn_mask
+        : attn_mask.to(kFloat);
+    auto mask_shape = batch_shape;
+    mask_shape.append({heads, q_len, kv_len});
+    mask = m.expand(mask_shape).reshape({batch_numel, heads, q_len, kv_len});
+    if (mask->stride(-1) != 1) {
+      mask = mask->contiguous();
+    }
+    mask_params = {.M_strides = {mask->stride(0), mask->stride(1), mask->stride(2), mask->stride(3)}};
+  }
+
+  auto grad_q = at::empty({batch_numel, heads, q_len, d}, q.options());
+  auto grad_k = at::empty({batch_numel, kv_heads, kv_len, d}, k.options());
+  auto grad_v = at::empty({batch_numel, kv_heads, kv_len, d}, v.options());
+  auto delta = at::empty({batch_numel, heads, q_len}, q.options().dtype(kFloat));
+  const AttnBackwardParams params{
+      .B = c10::safe_conv<int32_t>(batch_numel),
+      .H = c10::safe_conv<int32_t>(heads),
+      .qL = c10::safe_conv<int32_t>(q_len),
+      .kL = c10::safe_conv<int32_t>(kv_len),
+      .gqa_factor = c10::safe_conv<int32_t>(heads / kv_heads),
+      .scale = scale,
+      .Q_strides = {q.stride(0), q.stride(1), q.stride(2)},
+      .K_strides = {k.stride(0), k.stride(1), k.stride(2)},
+      .V_strides = {v.stride(0), v.stride(1), v.stride(2)},
+      .dO_strides = {grad.stride(0), grad.stride(1), grad.stride(2)},
+  };
+  const auto dtype = scalarToMetalTypeString(q);
+  const auto mask_dtype = mask ? scalarToMetalTypeString(*mask) : dtype;
+  const auto suffix = fmt::format("{}_bd{}_hm{:d}_dc{:d}_mask{}", dtype, d, mask.has_value(), is_causal, mask_dtype);
+  const auto dq_pso = lib.getPipelineStateForFunc("sdpa_backward_dq_" + suffix);
+  const auto dkdv_pso = lib.getPipelineStateForFunc("sdpa_backward_dkdv_" + suffix);
+  constexpr int64_t block = kBackwardSimdgroups * 8;
+  const MTLSize threadgroup = MTLSizeMake(c10::metal::simdgroup_size, kBackwardSimdgroups, 1);
+  MPSStream* mpsStream = getCurrentMPSStream();
+  dispatch_sync_with_rethrow(mpsStream->queue(), ^{
+    @autoreleasepool {
+      auto computeEncoder = mpsStream->commandEncoder();
+      [computeEncoder setComputePipelineState:dq_pso];
+      mtl_setArgs(computeEncoder, q, k, v, grad, lse, delta, grad_q, params, mask_params);
+      mtl_setArgs<9>(computeEncoder, uint32_t(0));
+      if (mask) {
+        mtl_setArgs<9>(computeEncoder, *mask);
+      }
+      [computeEncoder dispatchThreadgroups:MTLSizeMake(at::ceil_div(q_len, block), heads, batch_numel)
+                     threadsPerThreadgroup:threadgroup];
+      [computeEncoder setComputePipelineState:dkdv_pso];
+      mtl_setArgs(computeEncoder, q, k, v, grad, lse, delta, grad_k, grad_v, params, mask_params);
+      mtl_setArgs<10>(computeEncoder, uint32_t(0));
+      if (mask) {
+        mtl_setArgs<10>(computeEncoder, *mask);
+      }
+      [computeEncoder dispatchThreadgroups:MTLSizeMake(at::ceil_div(kv_len, block), kv_heads, batch_numel)
+                     threadsPerThreadgroup:threadgroup];
+    }
+  });
+  auto unbatch = [&](const Tensor& g, const Tensor& t) {
+    auto shape = batch_shape;
+    shape.append(g.sizes().end() - 3, g.sizes().end());
+    return at::sum_to(g.view(shape), t.sizes());
+  };
+  return {unbatch(grad_q, query), unbatch(grad_k, key), unbatch(grad_v, value)};
+}
+
 // Rebuilds the attention weights with ATen ops from the scores and the forward's logsumexp.
 std::tuple<Tensor, Tensor, Tensor, Tensor> _scaled_dot_product_efficient_attention_backward_mps(
     const Tensor& grad_out,
@@ -512,6 +604,18 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> _scaled_dot_product_efficient_attenti
   TORCH_CHECK_VALUE(logsumexp.dim() == grad_out.dim() - 1 && logsumexp.sym_size(-1) == grad_out.sym_size(-2),
                     "scaled_dot_product_attention backward for MPS needs the logsumexp of a forward run with "
                     "compute_log_sumexp=True");
+  const auto d = query.size(-1);
+  const auto dtype = query.scalar_type();
+  if (!grad_input_mask[3] && (dtype == kFloat || dtype == kHalf || dtype == kBFloat16) && d == value.size(-1) &&
+      std::binary_search(kBackwardTiles.begin(), kBackwardTiles.end(), d) && query.numel() > 0 && key.numel() > 0) {
+    const auto scale_factor = sdp::calculate_scale(query, scale).expect_float();
+    auto [grad_q, grad_k, grad_v] =
+        sdpa_backward_fused_mps(grad_out, query, key, value, attn_mask, logsumexp, is_causal, scale_factor);
+    return {grad_input_mask[0] ? grad_q : Tensor(),
+            grad_input_mask[1] ? grad_k : Tensor(),
+            grad_input_mask[2] ? grad_v : Tensor(),
+            Tensor()};
+  }
   const auto opmath = at::toOpMathType(query.scalar_type());
   auto batch_dims = [](const Tensor& t) { return t.sym_sizes().slice(0, t.dim() - 3); };
   auto batch_shape = at::infer_size_symdimvector(batch_dims(query), batch_dims(key));

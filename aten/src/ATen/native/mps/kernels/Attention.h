@@ -88,6 +88,25 @@ struct PrefillAttnMaskParams {
   ::c10::metal::array<int64_t, 4> M_strides; // (B, H, qL, kL)
 };
 
+C10_METAL_CONSTEXPR ::c10::metal::array<int, 6> kBackwardTiles =
+    {32, 64, 72, 80, 96, 128};
+C10_METAL_CONSTEXPR int kBackwardSimdgroups = 4;
+// Two staged blocks must fit in 32 KB of threadgroup memory.
+constexpr int backward_staged_rows(int bd, int elem_size) {
+  return elem_size == 4 && bd >= 128 ? 16 : 32;
+}
+struct AttnBackwardParams {
+  int B;
+  int H;
+  int qL;
+  int kL;
+  int gqa_factor;
+  float scale;
+  ::c10::metal::array<int64_t, 3> Q_strides;
+  ::c10::metal::array<int64_t, 3> K_strides;
+  ::c10::metal::array<int64_t, 3> V_strides;
+  ::c10::metal::array<int64_t, 3> dO_strides;
+};
 #ifdef __METAL__
 // An additive mask enters the exp2 softmax as mask * log2(e). The product
 // overflows finite sentinels such as finfo(float32).min to -inf, which would
