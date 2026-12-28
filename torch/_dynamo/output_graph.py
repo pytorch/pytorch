@@ -98,6 +98,13 @@ from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 from . import config, exc, logging as torchdynamo_logging, variables
 from ._node_metadata import NodeMetadataRecorder
 from ._pt2_compliant_ops import check_pt2_compliant_op
+from ._subgraph_aliasing import (
+    AliasingInfo,
+    find_aliased_input_mutation,
+    find_aliasing,
+    find_input_mutation,
+    MutationInfo,
+)
 from .backends.registry import CompiledFn, CompilerFn
 from .bytecode_analysis import livevars_analysis
 from .bytecode_transformation import (
@@ -213,7 +220,6 @@ if TYPE_CHECKING:
     )
     from torch._dynamo.variables.functions import LocalGeneratorObjectVariable
     from torch._inductor import _CudagraphAnnotation
-    from torch.multiprocessing.reductions import StorageWeakRef
 
 log = logging.getLogger(__name__)
 graph_tabular_log = torch._logging.getArtifactLogger(__name__, "graph")
@@ -284,19 +290,6 @@ def _wrap_with_inductor_config(
     wrapped.__name__ = getattr(compiler_fn, "__name__", "<wrapped>")
     wrapped.__wrapped__ = compiler_fn  # type: ignore[attr-defined]
     return wrapped
-
-
-@dataclass(frozen=True)
-class AliasingInfo:
-    has_aliasing: bool
-    msg: str
-
-
-@dataclass(frozen=True)
-class MutationInfo:
-    has_mutation: bool
-    msg: str
-    mutated_input_indices: tuple[int, ...] = ()
 
 
 def collect_reachable_grad_fns(
@@ -5161,112 +5154,17 @@ class SubgraphTracer(fx.Tracer):
         return sorted(to_be_bound, key=lambda s: s.name)
 
     def has_input_mutation(self) -> MutationInfo:
-        input_versions_at_beginning = self._input_versions_at_beginning
-        input_nodes = []
-        tensor_placeholder_indices = []
-
-        input_versions_at_end = []
-        for placeholder_idx, node in enumerate(self.graph.nodes):
-            if node.op == "placeholder":
-                example_value = node.meta["example_value"]
-                if isinstance(example_value, torch.Tensor):
-                    input_versions_at_end.append(example_value._version)
-                    input_nodes.append(node)
-                    tensor_placeholder_indices.append(placeholder_idx)
-            else:
-                break
-
-        mutated_inputs = [
-            i
-            for i, (v1, v2) in enumerate(
-                zip(input_versions_at_beginning, input_versions_at_end)
-            )
-            if v1 != v2
-        ]
-
-        if mutated_inputs:
-            mutated_nodes = [input_nodes[i] for i in mutated_inputs]
-            mutated_input_indices = tuple(
-                tensor_placeholder_indices[i] for i in mutated_inputs
-            )
-            msg = f"Input mutation detected at {mutated_nodes}"
-            return MutationInfo(True, msg, mutated_input_indices)
-
-        return MutationInfo(False, "", ())
+        return find_input_mutation(self.graph, self._input_versions_at_beginning)
 
     def has_aliased_input_mutation(self) -> MutationInfo:
-        from torch._dynamo.variables.higher_order_ops import get_tensor_storages
-        from torch._higher_order_ops.utils import _collect_fake_inputs
-
-        # Functionalization treats each subgraph input as an independent tensor,
-        # so aliased inputs are only safe if none of them is written.
-        placeholders = self.graph.find_nodes(op="placeholder")
-        storages: dict[int, set[StorageWeakRef]] = {}
-        storage_counts: collections.Counter[StorageWeakRef] = collections.Counter()
-        for idx, node in enumerate(placeholders):
-            example_value = _collect_fake_inputs([node])[0]
-            if isinstance(example_value, torch.Tensor):
-                storages[idx] = get_tensor_storages(example_value)
-                storage_counts.update(storages[idx])
-
-        mutated_indices = tuple(
-            i
-            for i in self.has_input_mutation().mutated_input_indices
-            if any(storage_counts[s] > 1 for s in storages[i])
+        return find_aliased_input_mutation(
+            self.graph, self._input_versions_at_beginning
         )
-        if mutated_indices:
-            mutated_nodes = [placeholders[i] for i in mutated_indices]
-            msg = f"Mutation of aliased input detected at {mutated_nodes}"
-            return MutationInfo(True, msg, mutated_indices)
-        return MutationInfo(False, "", ())
 
     def has_aliasing(self, *, allow_input_input_aliasing: bool = False) -> AliasingInfo:
-        from torch._dynamo.variables.higher_order_ops import get_tensor_storages
-        from torch._higher_order_ops.utils import _collect_fake_inputs
-
-        input_storages: dict[StorageWeakRef, torch.fx.Node] = dict()
-
-        for node in self.graph.nodes:
-            if node.op == "placeholder":
-                example_value = _collect_fake_inputs([node])[0]
-                if isinstance(example_value, torch.Tensor):
-                    for storage in get_tensor_storages(example_value):
-                        if storage in input_storages:
-                            # input-input aliasing
-                            if not allow_input_input_aliasing:
-                                msg = f"Input-to-input aliasing detected at nodes {input_storages[storage]} and {node}"
-                                return AliasingInfo(True, msg)
-                        else:
-                            input_storages[storage] = node
-            else:
-                break
-
-        output_storages: dict[StorageWeakRef, torch.fx.Node] = dict()
-        out_nodes = self.graph.find_nodes(op="output")[0]
-        for out_node in pytree.tree_leaves(out_nodes.args[0]):
-            if out_node:
-                example_value = _collect_fake_inputs([out_node])[0]
-                if isinstance(example_value, list):
-                    raise AssertionError("example_value must not be a list")
-                if isinstance(example_value, torch.Tensor):
-                    for storage in get_tensor_storages(example_value):
-                        if storage in output_storages:
-                            # output-output aliasing
-                            msg = f"Output-to-output aliasing detected at nodes {output_storages[storage]} and {out_node}"
-                            return AliasingInfo(True, msg)
-                        output_storages[storage] = out_node
-
-        intersected_storages = input_storages.keys() & output_storages.keys()
-        if len(intersected_storages) > 0:
-            # input-output aliasing
-            aliased = [
-                (input_storages[s], output_storages[s]) for s in intersected_storages
-            ]
-            aliased = ", ".join([f"{i} and {o}" for i, o in aliased])
-            msg = f"Input-to-output aliasing detected at nodes {aliased}"
-            return AliasingInfo(True, msg)
-
-        return AliasingInfo(False, "")
+        return find_aliasing(
+            self.graph, allow_input_input_aliasing=allow_input_input_aliasing
+        )
 
 
 # NOTE: [HigherOrderOperator tracing design]
