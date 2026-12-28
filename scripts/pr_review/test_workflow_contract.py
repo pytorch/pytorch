@@ -820,6 +820,7 @@ def run_corroboration(
                 "ref": api_head_ref,
             },
             "base": {"sha": STUB_API_BASE},
+            "state": "open",
             "draft": False,
             "labels": [{"name": name} for name in labels],
             "changed_files": 3,
@@ -1573,7 +1574,7 @@ class TestTheReviewJobsTrustedSurfaceIsPinned(unittest.TestCase):
                 "the captured head_sha against workflow_run.head_sha",
             ),
             (
-                'if [ "$API_HEAD_REPO" != "$EVENT_HEAD_REPO" ] '
+                'elif [ "$API_HEAD_REPO" != "$EVENT_HEAD_REPO" ] '
                 '|| [ "$API_HEAD_REF" != "$EVENT_HEAD_BRANCH" ]; then',
                 "the API's head repo/branch against the event's",
             ),
@@ -2023,6 +2024,7 @@ class TestTheSuiteActuallyRunsInCI(unittest.TestCase):
     REQUIRED_PATHS = (
         "scripts/pr_review/**",
         ".github/workflows/hardened-pr-review.yml",
+        ".github/workflows/hardened-pr-review-command.yml",
         ".github/workflows/hardened-pr-review-run.yml",
         # Every skill, not just the installed ones: an edit to an installed
         # skill changes what the review reports and moves the prompt hash,
@@ -3082,6 +3084,8 @@ class TestNoWorkflowSetsAnUnmodelledEnvironmentName(unittest.TestCase):
             "CLAUDE_OUTCOME",
             "CONVERSATION_FETCHED_AT",
             "DONE_LABEL",
+            "CAPTURE_EVENT",
+            "REQUESTER",
             "EVENT_HEAD_BRANCH",
             "EVENT_HEAD_REPO",
             "EVENT_HEAD_SHA",
@@ -4030,6 +4034,8 @@ class TestStage1RunsNoPullRequestContent(unittest.TestCase):
         for bits in itertools.product([False, True], repeat=len(others)):
             env = dict(zip(others, bits))
             env[target[0]] = False
+            if env["github.event.workflow_run.event == 'repository_dispatch'"]:
+                continue  # The command path is checked separately.
             self.assertFalse(
                 eval_expr(tree, env),
                 f"prepare's gate admits a run NOT triggered by "
@@ -6314,6 +6320,8 @@ class TestStage2CannotBeTriggeredByALookalikeWorkflow(unittest.TestCase):
         cases = list(itertools.product([False, True], repeat=len(others)))
         for bits in cases:
             env = dict(zip(others, bits))
+            if env["github.event.workflow_run.event == 'repository_dispatch'"]:
+                continue  # The command path is checked separately.
             env[pin] = False
             self.assertFalse(
                 eval_expr(tree, env),
@@ -6516,14 +6524,44 @@ class TestStage2CannotBeTriggeredByALookalikeWorkflow(unittest.TestCase):
             "the `if:` pin and the shell check name different paths",
         )
 
-    def _execute(self, path: str) -> int:
+    def _execute(self, path: str, event="pull_request_target") -> int:
         body = textwrap.dedent(scalar_block(self._rederive_step(), "run"))
         return subprocess.run(
             ["bash", "-c", body],
             capture_output=True,
             text=True,
-            env={"PATH": "/usr/bin:/bin", "TRIGGERING_WORKFLOW_PATH": path},
+            env={
+                "PATH": "/usr/bin:/bin",
+                "TRIGGERING_WORKFLOW_PATH": path,
+                "CAPTURE_EVENT": event,
+            },
         ).returncode
+
+    def test_only_the_bot_command_capture_can_dispatch(self):
+        path = ".github/workflows/hardened-pr-review-command.yml"
+        event = "repository_dispatch"
+        self.assertEqual(
+            env_values(strip_comments(STAGE2.read_text()), "CAPTURE_EVENT"),
+            ["${{ github.event.workflow_run.event }}"] * 2,
+        )
+        self.assertEqual(self._execute(path, event), 0)
+        self.assertNotEqual(self._execute(self.EXPECTED_PATH, event), 0)
+        self.assertNotEqual(self._execute(path), 0)
+        tree = parse_bool_expr(job_if(job_block(STAGE2.read_text(), "prepare")))
+        atoms = sorted(expr_atoms(tree) - {"true", "false"})
+        self.assertLessEqual(len(atoms), 12)
+        for bits in itertools.product([False, True], repeat=len(atoms)):
+            env = dict(zip(atoms, bits))
+            if env["github.event.workflow_run.event == 'pull_request_target'"]:
+                continue
+            expected = (
+                env["github.repository == 'pytorch/pytorch'"]
+                and env["github.event.workflow_run.conclusion == 'success'"]
+                and env["github.event.workflow_run.event == 'repository_dispatch'"]
+                and env[f"github.event.workflow.path == '{path}'"]
+                and env["github.event.workflow_run.actor.login == 'pytorch-bot[bot]'"]
+            )
+            self.assertEqual(eval_expr(tree, env), expected, env)
 
     def test_only_the_exact_path_is_accepted(self):
         """RUN it. The structural test above is satisfied by a check whose
@@ -7177,6 +7215,7 @@ class TestTheProvenanceGuardsRejectWhenTheyDisagree(unittest.TestCase):
         *,
         artifact=None,
         event_head_sha=STUB_API_HEAD,
+        capture_event="pull_request_target",
         actor="a-maintainer",
         actor_type="User",
     ):
@@ -7191,6 +7230,7 @@ class TestTheProvenanceGuardsRejectWhenTheyDisagree(unittest.TestCase):
             "Validate and authenticate the request",
             td,
             {
+                "CAPTURE_EVENT": capture_event,
                 "EVENT_HEAD_SHA": event_head_sha,
                 "ACTOR": actor,
                 "ACTOR_TYPE": actor_type,
@@ -7199,6 +7239,65 @@ class TestTheProvenanceGuardsRejectWhenTheyDisagree(unittest.TestCase):
             },
             {},
         )
+
+    def test_command_capture_to_coordinates(self):
+        bot = "pytorch-bot[bot]"
+        capture = STAGE1.with_name("hardened-pr-review-command.yml").read_text()
+        self.assertIn("types: [pr-review-command]", capture)
+        self.assertIn("Hardened PR Review Command", STAGE2.read_text())
+        with tempfile.TemporaryDirectory() as td:
+            event = Path(td) / "event.json"
+            payload = {"pr_num": 7, "head_sha": STUB_API_HEAD, "requester": "Alice"}
+            for sender in ("other[bot]", bot):
+                event.write_text(
+                    json.dumps(
+                        {
+                            "sender": {"login": sender, "type": "Bot"},
+                            "client_payload": payload,
+                        }
+                    )
+                )
+                proc, _ = run_step(
+                    capture,
+                    "Capture review command",
+                    td,
+                    {"GITHUB_EVENT_PATH": str(event)},
+                    {},
+                )
+                self.assertEqual(proc.returncode == 0, sender == bot, proc.stderr)
+            artifact = json.loads((Path(td) / "pr-review-request.json").read_text())
+            self.assertEqual(
+                artifact,
+                {"pr_number": 7, "head_sha": STUB_API_HEAD, "requester": "Alice"},
+            )
+            for actor, requester, ok in (
+                (bot, "Alice", True),
+                ("other[bot]", "Alice", False),
+                (bot, "Alice\n", False),
+            ):
+                proc, out = self._run_coords(
+                    td,
+                    artifact={**artifact, "requester": requester},
+                    actor=actor,
+                    actor_type="Bot",
+                    event_head_sha=STUB_API_BASE,
+                    capture_event="repository_dispatch",
+                )
+                self.assertEqual(proc.returncode == 0, ok, proc.stderr)
+                if ok:
+                    self.assertEqual(
+                        sole_outputs(self, out.read_text()),
+                        {
+                            "pr_number": "7",
+                            "head_sha": STUB_API_HEAD,
+                            "trigger_event": "repository_dispatch",
+                            "trigger_label": "in progress",
+                            "requester": "Alice",
+                        },
+                    )
+            proc, out = self._run_coords(td, artifact={"requester": "Alice"})
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("requester", out.read_text())
 
     def test_only_named_bots_may_trigger_the_review(self):
         """pytorch-bot applies the label on a maintainer's behalf, and
@@ -7418,6 +7517,7 @@ class TestTheProvenanceGuardsRejectWhenTheyDisagree(unittest.TestCase):
             {
                 "PERCENT": "${{ vars.PR_REVIEW_SANDBOX_PERCENT }}",
                 "AUTHORS": "${{ vars.PR_REVIEW_SANDBOX_AUTHORS }}",
+                "REQUESTER": "${{ steps.coords.outputs.requester }}",
                 "PR_AUTHOR": "${{ steps.freshness.outputs.author }}",
                 "PR_NUMBER": "${{ steps.coords.outputs.pr_number }}",
             },
@@ -7444,6 +7544,29 @@ class TestTheProvenanceGuardsRejectWhenTheyDisagree(unittest.TestCase):
                     re.findall(r'test\("([^"]*)"\)', named_step(prepare, name)),
                     [expected],
                 )
+
+    def test_a_command_must_still_match_the_live_head_and_labels(self):
+        for head, labels, key, value in (
+            (STUB_API_HEAD, ("in progress",), "fresh", "true"),
+            ("c" * 40, ("in progress",), "fresh", "false"),
+            (
+                STUB_API_HEAD,
+                ("in progress", "no automated review"),
+                "eligible",
+                "false",
+            ),
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                proc, out, _ = run_corroboration(
+                    "d" * 40,
+                    td,
+                    trigger_event="repository_dispatch",
+                    event_head_branch="main",
+                    api_head=head,
+                    labels=labels,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(sole_outputs(self, out.read_text())[key], value)
 
     def test_a_pull_request_that_moved_on_is_skipped_rather_than_reviewed(self):
         """The freshness branch, which the agreeing controls never reach.
@@ -8383,7 +8506,15 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
                 os.listdir(work / "pr"), [".git"], "the PR is objects only"
             )
 
-    def route(self, percent, pr="12345", authors="", author="a-contributor"):
+    def test_requester_opt_in_is_for_one_command(self):
+        opts = {"authors": '["Alice"]', "author": "bob"}
+        self.assertEqual(self.route("0", requester="alice", **opts)[0], "sandbox")
+        self.assertEqual(self.route("0", requester="eve", **opts)[0], "hosted")
+        self.assertEqual(self.route("0", **opts)[0], "hosted")
+
+    def route(
+        self, percent, pr="12345", authors="", author="a-contributor", requester=""
+    ):
         with tempfile.TemporaryDirectory() as td:
             # Unset, the variable's expression is ''.
             env = {
@@ -8391,6 +8522,7 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
                 "PERCENT": "" if percent is None else percent,
                 "AUTHORS": authors,
                 "PR_AUTHOR": author,
+                "REQUESTER": requester,
             }
             proc, out = run_step(
                 strip_comments(job_block(self.text, "prepare")),
