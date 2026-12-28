@@ -255,6 +255,7 @@ class _DTensorCompileBase(torch._dynamo.test_case.TestCase):
 
 class TestDTensorCompileBasic(_DTensorCompileBase):
     hw_classification = HardwareClassification.ACCELERATOR
+    device_type: str
 
     def test_dtensor_basic(self, device):
         mesh = self._build_device_mesh(device)
@@ -302,7 +303,7 @@ class TestDTensorCompileBasic(_DTensorCompileBase):
 
     def test_to_local_backward_unbacked_symbolic_stride(self, device):
         mesh = self._build_device_mesh(device)
-        local = torch.randn(8, 8, device=device, requires_grad=True)
+        local = torch.randn(8, 8, device=self.device_type, requires_grad=True)
         x = DTensor.from_local(local, mesh, [Shard(0)], run_check=False)
         torch._dynamo.decorators.mark_unbacked(x, 0, hint_override=x.shape[0])
         torch._dynamo.decorators.mark_unbacked(x, 1, hint_override=x.shape[1])
@@ -324,11 +325,11 @@ class TestDTensorCompileBasic(_DTensorCompileBase):
             parallel_style, in_dim = ColwiseParallel(), 8
         else:
             parallel_style, in_dim = RowwiseParallel(), 8 // self.world_size
-        linear = nn.Linear(8, 8, bias=False, device=device)
+        linear = nn.Linear(8, 8, bias=False, device=self.device_type)
         parallelize_module(linear, mesh, parallel_style)
         compiled = torch.compile(linear, backend="aot_eager", dynamic=True)
         for seq_len in (4, 6):
-            x = torch.randn(2, seq_len, in_dim, device=device)
+            x = torch.randn(2, seq_len, in_dim, device=self.device_type)
             x_ref = x.clone().requires_grad_()
             x.requires_grad_()
             linear(x_ref).sum().backward()
@@ -347,8 +348,8 @@ class TestDTensorCompileBasic(_DTensorCompileBase):
             z = dt.view(-1, 1)
             return z.to_local() * w.sum(), torch.zeros(z.shape)
 
-        x = torch.randn(16, device=device, requires_grad=True)
-        w = torch.randn(3, device=device, requires_grad=True)
+        x = torch.randn(16, device=self.device_type, requires_grad=True)
+        w = torch.randn(3, device=self.device_type, requires_grad=True)
         x_ref = x.detach().clone().requires_grad_()
         w_ref = w.detach().clone().requires_grad_()
         out, zeros = torch.compile(fn, backend="aot_eager", fullgraph=True)(x, w)
@@ -367,7 +368,7 @@ class TestDTensorCompileBasic(_DTensorCompileBase):
         # proxy tracing disabled, so make_fx rebuilds them from their sympy
         # expression; the rebuilt node must be one Inductor can lower.
         mesh = self._build_device_mesh(device)
-        local = torch.randn(8, 4, device=device, requires_grad=True)
+        local = torch.randn(8, 4, device=self.device_type, requires_grad=True)
         local_ref = local.detach().clone().requires_grad_()
 
         def fn(x):
@@ -403,7 +404,7 @@ class TestDTensorCompileBasic(_DTensorCompileBase):
 
         def make_dtensor_with_act_local():
             dt = DTensor.from_local(
-                torch.randn(4, 4, device=device),
+                torch.randn(4, 4, device=self.device_type),
                 mesh,
                 [Replicate()],
                 run_check=False,
@@ -457,7 +458,7 @@ class TestDTensorCompileBasic(_DTensorCompileBase):
 
         def make_dt(act_local):
             dt = DTensor.from_local(
-                torch.ones(4, 4, device=device),
+                torch.ones(4, 4, device=self.device_type),
                 mesh,
                 [Replicate()],
                 run_check=False,
@@ -466,7 +467,7 @@ class TestDTensorCompileBasic(_DTensorCompileBase):
                 dt._local_tensor = AsyncCollectiveTensor(dt._local_tensor.clone())
             return dt
 
-        expected = torch.full((4, 4), 2.0, device=device)
+        expected = torch.full((4, 4), 2.0, device=self.device_type)
         for i in range(4):
             # Step 0 traces with the ACT local; odd steps resolve to a plain
             # Tensor local before the compiled region.
@@ -496,7 +497,7 @@ class TestDTensorCompileBasic(_DTensorCompileBase):
 
         # Trace with an ACT-wrapped local so the codegen specializes on it.
         dt_act = DTensor.from_local(
-            torch.randn(4, 4, device=device),
+            torch.randn(4, 4, device=self.device_type),
             mesh,
             [Replicate()],
             run_check=False,
@@ -506,7 +507,7 @@ class TestDTensorCompileBasic(_DTensorCompileBase):
 
         # Invoke the same compiled graph with a plain-local DTensor.
         dt_plain = DTensor.from_local(
-            torch.randn(4, 4, device=device),
+            torch.randn(4, 4, device=self.device_type),
             mesh,
             [Replicate()],
             run_check=False,
@@ -528,7 +529,7 @@ class TestDTensorCompileBasic(_DTensorCompileBase):
         def fn(x):
             return x
 
-        local = torch.randn(4, 4, device=device, requires_grad=True)
+        local = torch.randn(4, 4, device=self.device_type, requires_grad=True)
         dt = DTensor.from_local(local, mesh, [Replicate()], run_check=False)
         dt._local_tensor = AsyncCollectiveTensor(dt._local_tensor.clone())
         out = fn(dt)
@@ -579,7 +580,7 @@ class TestDTensorCompileBasic(_DTensorCompileBase):
 
     def _replicated_arange(self, device, n):
         mesh = self._build_device_mesh(device)
-        local = torch.arange(float(n), device=device)
+        local = torch.arange(float(n), device=self.device_type)
         return DTensor.from_local(local, mesh, [Replicate()], run_check=False)
 
     def test_aot_compile_dtensor_dynamic_dim(self, device):
@@ -658,8 +659,7 @@ class TestDTensorCompileBasic(_DTensorCompileBase):
         "https://github.com/pytorch/pytorch/issues/178745",
     )
     def test_dtensor_basic_compile(self, device):
-        device_type = torch.device(device).type
-        mesh = DeviceMesh(device_type, torch.arange(self.world_size))
+        mesh = self._build_device_mesh(device)
 
         param = torch.randn(4, 4)
         param_x = DTensor.from_local(param, mesh, [Shard(0)], run_check=False)
@@ -696,7 +696,7 @@ def forward(self, L_self_buffers_buffer_ : torch.distributed.tensor.DTensor, L_s
             str(backend.fw_graphs[0].code).strip(),
             f"""\
 def forward(self, arg0_1, arg1_1, arg2_1, arg3_1):
-    _to_copy = torch.ops.aten._to_copy.default(arg3_1, dtype = torch.float64, layout = torch.strided, device = device(type='{device_type}', index=0));  arg3_1 = None
+    _to_copy = torch.ops.aten._to_copy.default(arg3_1, dtype = torch.float64, layout = torch.strided, device = device(type='{self.device_type}', index=0));  arg3_1 = None
     view = torch.ops.aten.view.default(_to_copy, [4, 4]);  _to_copy = None
     add = torch.ops.aten.add.Tensor(arg0_1, view);  arg0_1 = view = None
     view_1 = torch.ops.aten.view.default(add, [4, 4]);  add = None
@@ -707,8 +707,7 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1):
     @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/179690")
     @skipXPUIf(True, "AssertionError: torch-xpu-ops: 2958")
     def test_dtensor_basic_export(self, device):
-        device_type = torch.device(device).type
-        mesh = DeviceMesh(device_type, torch.arange(self.world_size))
+        mesh = self._build_device_mesh(device)
 
         param = torch.randn(4, 4)
         param_x = DTensor.from_local(param, mesh, [Shard(0)], run_check=False)
@@ -760,7 +759,7 @@ def forward(self, args_0):
             str(joint_gm.code).strip(),
             f"""\
 def forward(self, arg0_1, arg1_1, arg2_1):
-    _to_copy = torch.ops.aten._to_copy.default(arg2_1, dtype = torch.float64, layout = torch.strided, device = device(type='{device_type}', index=0));  arg2_1 = None
+    _to_copy = torch.ops.aten._to_copy.default(arg2_1, dtype = torch.float64, layout = torch.strided, device = device(type='{self.device_type}', index=0));  arg2_1 = None
     view = torch.ops.aten.view.default(_to_copy, [4, 4]);  _to_copy = None
     add = torch.ops.aten.add.Tensor(arg0_1, view);  arg0_1 = view = None
     view_1 = torch.ops.aten.view.default(add, [4, 4]);  add = None
@@ -802,6 +801,7 @@ class TestDTensorCompilePlacement(_DTensorCompileBase):
 
 class TestDTensorCompile(_DTensorCompileBase):
     hw_classification = HardwareClassification.ACCELERATOR
+    device_type: str
 
     def test_strided_shard_view_unbacked_local(self, device):
         # Regression for torchtitan #3409: during compile-time sharding
@@ -857,7 +857,7 @@ class TestDTensorCompile(_DTensorCompileBase):
         # AOTAutograd rebuilt the spec with the flag defaulted to True next to
         # an explicit shard_order, which DTensorSpec rejects.
         mesh = self._build_device_mesh(device)
-        x = torch.randn(4, 8, device=device)
+        x = torch.randn(4, 8, device=self.device_type)
         dt = DTensor.from_local(
             x.chunk(self.world_size, dim=1)[0].contiguous(),
             mesh,
@@ -895,7 +895,7 @@ class TestDTensorCompile(_DTensorCompileBase):
         # The flattened dim supports the symbolic split factor; candidates on
         # other dims can have undecidable shardability.
         mesh = self._build_device_mesh(device)
-        local = torch.randn(4, 8, 8, device=device)
+        local = torch.randn(4, 8, 8, device=self.device_type)
         x = DTensor.from_local(local, mesh, (Shard(1),), run_check=False)
         torch._dynamo.decorators.mark_unbacked(x, 0, hint_override=4)
 
@@ -3093,8 +3093,12 @@ class outer_fn(torch.nn.Module):
         self.assertNotEqual(h0, h1)
 
 
-instantiate_device_type_tests(TestDTensorCompileBasic, globals(), allow_xpu=True)
-instantiate_device_type_tests(TestDTensorCompile, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestDTensorCompileBasic, globals(), allow_mps=True, allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestDTensorCompile, globals(), allow_mps=True, allow_xpu=True
+)
 
 
 @instantiate_parametrized_tests
