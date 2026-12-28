@@ -4912,7 +4912,7 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
     def test_refs_tensor_in_graph_is_cacheable(self):
         # torch.tensor(data) with a data-dependent scalar in `data` traces a raw
         # torch._refs.tensor node instead of decomposing (see
-        # torch/_dynamo/variables/torch.py). Its behavior is fully determined by
+        # torch/_dynamo/variables/_torch_handlers_tensors.py). Its behavior is fully determined by
         # its args (the data list, whose scalars are graph nodes/constants), so
         # it must be cacheable. See #191106.
         def fn(x):
