@@ -6814,6 +6814,10 @@ class TestAOTAutogradDevice(_TestAOTAutogradBase):
             "no_grad",
             "hook",
             "retain_grad",
+            "grad_fn_post_hook",
+            "grad_fn_pre_hook",
+            "intermediate_hook",
+            "intermediate_retain_grad",
         ],
     )
     def test_synthetic_base_leaf_and_view_with_other_gradient(self, device, kind):
@@ -6852,6 +6856,17 @@ class TestAOTAutogradDevice(_TestAOTAutogradBase):
                 v.register_hook(lambda g: g * 7)
             elif kind == "retain_grad":
                 v.retain_grad()
+            elif kind == "grad_fn_post_hook":
+                v.grad_fn.register_hook(lambda grad_in, _: (grad_in[0] * 7,))
+            elif kind == "grad_fn_pre_hook":
+                v.grad_fn.register_prehook(lambda grad_out: (grad_out[0] * 7,))
+            elif kind.startswith("intermediate"):
+                intermediate = x.view(2, 2)
+                if kind == "intermediate_hook":
+                    intermediate.register_hook(lambda g: g * 7)
+                else:
+                    intermediate.retain_grad()
+                v = intermediate.view(-1)
             return x, v
 
         # The graph is compiled for an ordinary view, then reused.
@@ -6881,13 +6896,18 @@ class TestAOTAutogradDevice(_TestAOTAutogradBase):
         def split_view(leaf):
             return leaf, leaf.split(4)[0]
 
+        def hooked_leaf(leaf):
+            leaf.register_hook(lambda g: g * 7)
+            return leaf, leaf.view(-1)
+
         def no_grad_inputs(leaf):
             x = leaf.detach().clone()
             return x, x.view(-1)
 
         # The first case compiles the graph, and the others reuse it.
         f_compiled = aot_function(f, nop)
-        for make_inputs in (chained_view, nonleaf_base, split_view, no_grad_inputs):
+        cases = (chained_view, nonleaf_base, split_view, hooked_leaf, no_grad_inputs)
+        for make_inputs in cases:
             results = []
             for fn in (f, f_compiled):
                 leaf = torch.arange(4.0, device=device, requires_grad=True)

@@ -1810,7 +1810,6 @@ def _check_synthetic_base_gradients(base: Tensor, aliases: list[Tensor]) -> None
     # The graph replays each alias as a plain view of base, so its gradient must
     # already flow straight to base. Only the real tensors can tell: fake tensors
     # lose earlier autograd history, and Dynamo doesn't guard on any of this.
-    # Hooks on grad_fn or on a view between alias and base can't be seen from here.
     if not torch.is_grad_enabled():
         return
     if not base.requires_grad and not any(a.requires_grad for a in aliases):
@@ -1821,8 +1820,8 @@ def _check_synthetic_base_gradients(base: Tensor, aliases: list[Tensor]) -> None
     for alias in aliases:
         if alias is base:
             continue
-        # Walk back through the view ops between alias and base. Stop at custom
-        # Functions, both Python (_FunctionBase) and C++ (CppFunction).
+        # Walk back through the view ops between alias and base. Stop at hooks and
+        # at custom Functions, both Python (_FunctionBase) and C++ (CppFunction).
         node, output_nr = alias.grad_fn, alias.output_nr
         while (
             node is not None
@@ -1830,6 +1829,7 @@ def _check_synthetic_base_gradients(base: Tensor, aliases: list[Tensor]) -> None
             and not isinstance(node, torch._C._FunctionBase)
             and type(node).__name__ != "CppFunction"
             and len(node.next_functions) == 1
+            and not torch._C._node_has_hooks(node)
         ):
             node, output_nr = node.next_functions[0]
         if base.grad_fn is None:
@@ -1837,8 +1837,7 @@ def _check_synthetic_base_gradients(base: Tensor, aliases: list[Tensor]) -> None
             flows_to_base = isinstance(node, AccumulateGrad) and node.variable is base
         else:
             flows_to_base = (node, output_nr) == base_edge
-        is_plain_view = alias._base is base and flows_to_base
-        if not is_plain_view or alias._backward_hooks or alias.retains_grad:
+        if alias._base is not base or not flows_to_base:
             raise RuntimeError(
                 "aot_autograd() does not yet handle input mutations on views whose gradient does not flow straight to "
                 "their base. The base was detached after the view was created, or the view was created under no_grad, "
