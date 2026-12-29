@@ -128,26 +128,6 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
                 )
         return param_name_to_numel, param_name_to_sharding_info
 
-    def _get_sub_pgs(self, tensor_parallel_size: int):
-        """
-        Generates TP and FSDP subprocess groups. ``tensor_parallel_size`` gives
-        the TP process group size.
-
-        For example, if the global world size is 8 and the tensor parallel size
-        is 2, then this creates:
-        - 4 TP subprocess groups: [0, 1], [2, 3], [4, 5], [6, 7]
-        - 2 FSDP subprocess groups: [0, 2, 4, 6], [1, 3, 5, 7]
-        """
-        # 2-D mesh is [dp, tp]
-        twod_mesh = DeviceMesh(
-            device_type=self.device_type,
-            mesh=torch.arange(0, self.world_size).view(-1, tensor_parallel_size),
-        )
-
-        fsdp_pg = twod_mesh.get_group(mesh_dim=0)
-        tp_pg = twod_mesh.get_group(mesh_dim=1)
-        return twod_mesh, fsdp_pg, tp_pg
-
     def _sync_tp_grads(
         self,
         tp_fsdp_model: FSDP,
