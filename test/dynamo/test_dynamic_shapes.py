@@ -15,6 +15,7 @@ try:
         test_ctx_manager,
         test_export,
         test_functions,
+        test_guards,
         test_higher_order_ops,
         test_itertools,
         test_misc,
@@ -30,6 +31,7 @@ except ImportError:
     import test_ctx_manager
     import test_export
     import test_functions
+    import test_guards
     import test_higher_order_ops
     import test_itertools
     import test_misc
@@ -78,6 +80,7 @@ tests = [
     test_closures.ClosureTests,
     test_ctx_manager.CtxManagerTests,
     test_functions.FunctionTests,
+    test_guards.GuardTests,
     test_itertools.ItertoolsTests,
     test_misc.MiscTests,
     test_numpy.NumpyTests,
