@@ -451,9 +451,6 @@ jobs:
       DESIRED_PYTHONS: "!{{ group | map(attribute='python_version') | join(' ') }}"
       BUILD_NAME_PREFIX: "manywheel-py"
       BUILD_NAME_SUFFIX: "!{{ build_name_suffix }}"
-      {%- if first.pytorch_extra_install_requirements is defined and first.pytorch_extra_install_requirements|d('')|length > 0 %}
-      PYTORCH_EXTRA_INSTALL_REQUIREMENTS: "!{{ first['pytorch_extra_install_requirements'] }}"
-      {%- endif %}
     steps:
       - name: Configure git safe directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -550,11 +547,6 @@ jobs:
             {%- else %}
             timeout_minutes: !{{ timeout_minutes }}
             {%- endif %}
-            {%- if config.pytorch_extra_install_requirements is defined and config.pytorch_extra_install_requirements|d('')|length > 0 %}
-            pytorch_extra_install_requirements: "!{{ config['pytorch_extra_install_requirements'] }}"
-            {%- else %}
-            pytorch_extra_install_requirements: ""
-            {%- endif %}
         {%- endfor %}
     with:
       PYTORCH_ROOT: /pytorch
@@ -570,7 +562,6 @@ jobs:
       runs_on: !{{ build_runs_on }}
       use_container_directive: !{{ use_container_directive | string | lower }}
       ALPINE_IMAGE: "!{{ alpine_image }}"
-      PYTORCH_EXTRA_INSTALL_REQUIREMENTS: ${{ matrix.pytorch_extra_install_requirements }}
       timeout-minutes: ${{ matrix.timeout_minutes }}
       build_name: ${{ matrix.build_name }}
       build_environment: !{{ build_environment }}
