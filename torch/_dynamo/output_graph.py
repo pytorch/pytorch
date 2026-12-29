@@ -1410,7 +1410,10 @@ class OutputGraph(OutputGraphCommon):
         self.cleanup_hooks.clear()
 
     def cudagraphs_requested(self) -> bool:
-        """Whether Inductor would try to use CUDA graphs for this graph's forward."""
+        """Whether the backend would try to use CUDA graphs for this graph's forward."""
+        if getattr(self.compiler_fn, "_compiler_name", None) == "cudagraphs":
+            return True
+
         annotation = self.cudagraph_annotation
         if annotation is not None and annotation.fwd is not None:
             return annotation.fwd
