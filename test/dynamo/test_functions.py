@@ -6399,7 +6399,7 @@ class GraphModule(torch.nn.Module):
 
             self.assertEqual(
                 range[index],
-                range_variable.apply_index(None, index).as_python_constant(),
+                range_variable.compute_range_item(None, index).as_python_constant(),
             )
 
             if expected is not None:
@@ -6432,7 +6432,7 @@ class GraphModule(torch.nn.Module):
 
             self.assertEqual(
                 range[slice],
-                range_variable.apply_slice(slice).as_python_constant(),
+                range_variable.compute_slice(slice).as_python_constant(),
             )
 
             if expected is not None:
