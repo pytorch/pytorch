@@ -336,7 +336,7 @@ class TestSqConcat(torch._dynamo.test_case.TestCase):
         self.assertEqual(d.maxlen, 2)
 
     def test_user_defined_deque_graph_input(self):
-        # A deque subclass passed in as a graph input is built by builder.py
+        # A deque subclass passed in as a graph input is built by VariableBuilder
         # (sourced path), and in-place mutations are replayed onto the original.
         def fn(d):
             d.append(99)
