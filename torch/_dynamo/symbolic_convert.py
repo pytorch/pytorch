@@ -566,62 +566,67 @@ explain = False
 #   3. Any compile_subgraph call should be preceded immediately by a log in the form of "... triggered compile".
 
 
+def _data_dependent_branch_hints(value: VariableTracker) -> list[str]:
+    hints: list[str] = []
+    if isinstance(value, TensorVariable):
+        try:
+            node = value.proxy.node
+            example = node.meta.get("example_value")
+            if (
+                example is not None
+                and example.dim() == 0
+                and example.dtype
+                in (
+                    torch.int32,
+                    torch.int64,
+                )
+            ):
+                hints.append(
+                    "The branch condition uses a scalar integer tensor. "
+                    "Consider rewriting the computation to use plain Python "
+                    "ints (e.g. use int attributes instead of tensor buffers) "
+                    "so the condition becomes a shape guard instead of "
+                    "data-dependent branching."
+                )
+            if (
+                example is not None
+                and example.dim() == 0
+                and example.dtype == torch.bool
+            ):
+                hints.append(
+                    "For the common pattern `if tensor_cond: x = transform(x)` "
+                    "(e.g. clamping inf/nan values), consider making the code "
+                    "branchless by always applying the transform. Operations like "
+                    "torch.clamp, torch.nan_to_num, and torch.where are typically "
+                    "no-ops on well-behaved inputs and compile without graph breaks."
+                )
+            # Detect boolean reductions (any/all) which are a telltale sign
+            # of `tensor.any() or other_tensor.any()` patterns.
+            # node.target is a str for call_method nodes (e.g. tensor.any())
+            # and a callable for call_function nodes (e.g. torch.any()).
+            target_name = getattr(node.target, "__name__", None) or (
+                node.target if isinstance(node.target, str) else None
+            )
+            if target_name in ("any", "all", "bitwise_and", "bitwise_or"):
+                hints.append(
+                    "Note: Python `or`/`and` between tensor expressions (e.g. "
+                    "`tensor.any() or other_tensor.any()`) triggers implicit bool "
+                    "conversion. Use `torch.logical_or`/`torch.logical_and` or the "
+                    "`|`/`&` operators instead."
+                )
+        except Exception:
+            pass
+    hints.extend(graph_break_hints.FUNDAMENTAL)
+    hints.append("Use `torch.cond` to express dynamic control flow.")
+    return hints
+
+
 def generic_jump(
     truth_fn: Callable[[object], bool], push: bool
 ) -> Callable[[InstructionTranslatorBase, Instruction], None]:
     def raise_jump_graph_break(value: VariableTracker) -> NoReturn:
         trace_info = format_tensor_computation_trace(value)
-        hints: list[str] = []
-        if isinstance(value, TensorVariable):
-            try:
-                node = value.proxy.node
-                example = node.meta.get("example_value")
-                if (
-                    example is not None
-                    and example.dim() == 0
-                    and example.dtype
-                    in (
-                        torch.int32,
-                        torch.int64,
-                    )
-                ):
-                    hints.append(
-                        "The branch condition uses a scalar integer tensor. "
-                        "Consider rewriting the computation to use plain Python "
-                        "ints (e.g. use int attributes instead of tensor buffers) "
-                        "so the condition becomes a shape guard instead of "
-                        "data-dependent branching."
-                    )
-                if (
-                    example is not None
-                    and example.dim() == 0
-                    and example.dtype == torch.bool
-                ):
-                    hints.append(
-                        "For the common pattern `if tensor_cond: x = transform(x)` "
-                        "(e.g. clamping inf/nan values), consider making the code "
-                        "branchless by always applying the transform. Operations like "
-                        "torch.clamp, torch.nan_to_num, and torch.where are typically "
-                        "no-ops on well-behaved inputs and compile without graph breaks."
-                    )
-                # Detect boolean reductions (any/all) which are a telltale sign
-                # of `tensor.any() or other_tensor.any()` patterns.
-                # node.target is a str for call_method nodes (e.g. tensor.any())
-                # and a callable for call_function nodes (e.g. torch.any()).
-                target_name = getattr(node.target, "__name__", None) or (
-                    node.target if isinstance(node.target, str) else None
-                )
-                if target_name in ("any", "all", "bitwise_and", "bitwise_or"):
-                    hints.append(
-                        "Note: Python `or`/`and` between tensor expressions (e.g. "
-                        "`tensor.any() or other_tensor.any()`) triggers implicit bool "
-                        "conversion. Use `torch.logical_or`/`torch.logical_and` or the "
-                        "`|`/`&` operators instead."
-                    )
-            except Exception:
-                pass
-        hints.extend(graph_break_hints.FUNDAMENTAL)
-        hints.append("Use `torch.cond` to express dynamic control flow.")
+        hints = _data_dependent_branch_hints(value)
         unimplemented(
             gb_type="Data-dependent branching",
             context=f"attempted to jump with {value}",
@@ -697,6 +702,84 @@ def generic_jump(
         jump_inst.copy_positions(positions_inst)
         self.output.add_output_instructions([jump_inst] + if_next + if_jump)
 
+    def rewrite_assert(
+        self: InstructionTranslatorBase, inst: Instruction, value: VariableTracker
+    ) -> None:
+        """Trace `assert value, msg` as torch._assert_async and jump over the raise."""
+        error_msg: VariableTracker = self.pop()
+        # Skip over things like `assert True`
+        if value.is_python_constant():
+            if bool(value.as_python_constant()):
+                return self.jump(inst)
+            elif self.should_compile_partial_graph():
+                jump_graph_break(self, inst, value)
+                return
+            else:
+                unimplemented(
+                    gb_type="Data-dependent assertion failed (cannot compile partial graph)",
+                    context=f"value: {value}",
+                    explanation="Dynamo has determined when encountering a data-dependent assert failure "
+                    "that it should not compile the partial graph.",
+                    hints=[
+                        *graph_break_hints.FUNDAMENTAL,
+                        "Use `torch._assert()` to raise a hard AssertionError when the check fails. "
+                        "This error will propagate back the user code "
+                        "that called the compiled function (i.e. Dynamo will not trace any exception handling).",
+                        "Remove the assert statement.",
+                        "Move the assert statement outside of any context managers in order to graph break with "
+                        "partial graph compilation (if fullgraph=False).",
+                    ],
+                )
+
+        # TODO maybe should respect DtoH sync intention of users later??
+        # Manually insert torch._assert_async instead of python assert and jump over
+        # assert related instructions as we don't need them anymore.
+
+        # if we see Tensor as assert statement, no need to call scalar_tensor
+        if value.is_tensor():
+            self.output.create_proxy(
+                "call_function",
+                torch._assert_async,
+                *proxy_args_kwargs((value, error_msg), {}),
+            )
+            self.jump(inst)
+            return
+
+        if isinstance(value, SymNodeVariable):
+            # if the assertion is normal shape expression.
+            # just install guard and bail out.
+            sym_expr = value.sym_num
+            if not isinstance(sym_expr, torch.SymBool):
+                sym_expr = sym_expr != 0
+
+            result = torch.fx.experimental.symbolic_shapes.expect_true(sym_expr)
+            if not result:
+                unimplemented(
+                    gb_type="Assertion failed on symbolic shapes",
+                    context=str(sym_expr),
+                    explanation="",
+                    hints=[*graph_break_hints.USER_ERROR],
+                )
+            self.jump(inst)
+            return
+
+        scalar_to_tensor_proxy = self.output.create_proxy(
+            "call_function", torch.scalar_tensor, *proxy_args_kwargs((value,), {})
+        )
+
+        scalar_to_tensor = wrap_fx_proxy(
+            self,
+            scalar_to_tensor_proxy,
+            example_value=get_fake_value(scalar_to_tensor_proxy.node, self),
+        )
+
+        self.output.create_proxy(
+            "call_function",
+            torch._assert_async,
+            *proxy_args_kwargs((scalar_to_tensor, error_msg), {}),
+        )
+        self.jump(inst)
+
     def inner(self: InstructionTranslatorBase, inst: Instruction) -> None:
         value: VariableTracker = self.pop()
         if (
@@ -704,107 +787,25 @@ def generic_jump(
             and sys.flags.optimize == 0
             and _detect_and_normalize_assert_statement(self, truth_fn, push)
         ):
-            error_msg: VariableTracker = self.pop()
-            # Skip over things like `assert True`
-            if value.is_python_constant():
-                if bool(value.as_python_constant()):
-                    return self.jump(inst)
-                elif self.should_compile_partial_graph():
-                    jump_graph_break(self, inst, value)
-                    return
-                else:
-                    unimplemented(
-                        gb_type="Data-dependent assertion failed (cannot compile partial graph)",
-                        context=f"value: {value}",
-                        explanation="Dynamo has determined when encountering a data-dependent assert failure "
-                        "that it should not compile the partial graph.",
-                        hints=[
-                            *graph_break_hints.FUNDAMENTAL,
-                            "Use `torch._assert()` to raise a hard AssertionError when the check fails. "
-                            "This error will propagate back the user code "
-                            "that called the compiled function (i.e. Dynamo will not trace any exception handling).",
-                            "Remove the assert statement.",
-                            "Move the assert statement outside of any context managers in order to graph break with "
-                            "partial graph compilation (if fullgraph=False).",
-                        ],
-                    )
-
-            # TODO maybe should respect DtoH sync intention of users later??
-            # Manually insert torch._assert_async instead of python assert and jump over
-            # assert related instructions as we don't need them anymore.
-
-            # if we see Tensor as assert statement, no need to call scalar_tensor
-            if value.is_tensor():
-                self.output.create_proxy(
-                    "call_function",
-                    torch._assert_async,
-                    *proxy_args_kwargs((value, error_msg), {}),
-                )
-                self.jump(inst)
-                return
-
-            if isinstance(value, SymNodeVariable):
-                # if the assertion is normal shape expression.
-                # just install guard and bail out.
-                sym_expr = value.sym_num
-                if not isinstance(sym_expr, torch.SymBool):
-                    sym_expr = sym_expr != 0
-
-                result = torch.fx.experimental.symbolic_shapes.expect_true(sym_expr)
-                if not result:
-                    unimplemented(
-                        gb_type="Assertion failed on symbolic shapes",
-                        context=str(sym_expr),
-                        explanation="",
-                        hints=[*graph_break_hints.USER_ERROR],
-                    )
-                self.jump(inst)
-                return
-
-            scalar_to_tensor_proxy = self.output.create_proxy(
-                "call_function", torch.scalar_tensor, *proxy_args_kwargs((value,), {})
-            )
-
-            scalar_to_tensor = wrap_fx_proxy(
-                self,
-                scalar_to_tensor_proxy,
-                example_value=get_fake_value(scalar_to_tensor_proxy.node, self),
-            )
-
-            self.output.create_proxy(
-                "call_function",
-                torch._assert_async,
-                *proxy_args_kwargs((scalar_to_tensor, error_msg), {}),
-            )
-            self.jump(inst)
+            rewrite_assert(self, inst, value)
             return
 
+        # Each branch finds the Python value whose truth decides the jump, or graph breaks.
+        cond: object
         if value.is_python_constant():
-            if truth_fn(value.as_python_constant()):
-                if push:
-                    self.push(value)
-                self.jump(inst)
+            cond = value.as_python_constant()
         elif value.is_tensor() and self.should_compile_partial_graph():
             jump_graph_break(self, inst, value)
+            return
         elif isinstance(value, NNModuleVariable):
             # Equivalent of "self.nn_module is not None"
-            mod = self.output.get_submodule(value.module_key)
-            if truth_fn(mod):
-                if push:
-                    self.push(value)
-                self.jump(inst)
+            cond = self.output.get_submodule(value.module_key)
         elif isinstance(value, UserDefinedObjectVariable):
             result = generic_is_true(self, value)  # type: ignore[arg-type]
             if result.is_python_constant():
-                if truth_fn(result.as_python_constant()):
-                    if push:
-                        self.push(value)
-                    self.jump(inst)
+                cond = result.as_python_constant()
             elif isinstance(result, SymNodeVariable):
-                if truth_fn(result.evaluate_expr()):
-                    if push:
-                        self.push(value)
-                    self.jump(inst)
+                cond = result.evaluate_expr()
             else:
                 unimplemented(
                     gb_type="Data-dependent branching with non-constant __bool__",
@@ -821,42 +822,32 @@ def generic_jump(
                 #        ...
                 # then they are just testing truthiness: guard that the expr != 0
                 if isinstance(value.sym_num, torch.SymBool):
-                    eval_result = value.evaluate_expr(self.output)
+                    cond = value.evaluate_expr(self.output)
                 else:
-                    eval_result = guard_bool(value.sym_num != 0)
+                    cond = guard_bool(value.sym_num != 0)
             except exc.UserError as e:
                 if self.should_compile_partial_graph():
-                    return jump_graph_break(self, inst, value, extra_msg=f"\n{e}")
+                    jump_graph_break(self, inst, value, extra_msg=f"\n{e}")
+                    return
                 raise
-            if truth_fn(eval_result):
-                if push:
-                    self.push(value)
-                self.jump(inst)
         elif not value.is_tensor():
             result = generic_is_true(self, value)  # type: ignore[arg-type]
             if isinstance(result, SymNodeVariable):
-                result_val = result.evaluate_expr()
+                cond = result.evaluate_expr()
             else:
-                result_val = result.as_python_constant()
-            if truth_fn(result_val):
-                if push:
-                    self.push(value)
-                self.jump(inst)
-        elif isinstance(value, variables.BackwardHookVariable):
-            if truth_fn(True):
-                if push:
-                    self.push(value)
-                self.jump(inst)
+                cond = result.as_python_constant()
         else:
             from .source import is_constant_source
 
             if value.source is not None and is_constant_source(value.source):
-                if truth_fn(value.get_real_value()):  # type: ignore[attr-defined]
-                    if push:
-                        self.push(value)
-                    self.jump(inst)
+                cond = value.get_real_value()  # type: ignore[attr-defined]
             else:
                 raise_jump_graph_break(value)
+
+        if truth_fn(cond):
+            if push:
+                self.push(value)
+            self.jump(inst)
 
     return inner
 
