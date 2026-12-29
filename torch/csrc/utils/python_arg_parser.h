@@ -222,6 +222,22 @@ struct FunctionSignature {
   int index;
   bool hidden{false};
   bool deprecated{false};
+
+ private:
+  template <bool kRaiseException, typename KwargLookup, typename BindVarargs>
+  bool parse_impl(
+      PyObject* self,
+      PyObject* const* pos_args,
+      Py_ssize_t nargs,
+      Py_ssize_t nkwargs,
+      PyObject* kwargs_for_error,
+      const KwargLookup& lookup_kwarg,
+      const BindVarargs& bind_varargs,
+      // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
+      PyObject* dst[],
+      std::vector<PyObject*>& overloaded_args,
+      bool raise_exception,
+      std::vector<py::object>* pinned_overloaded_args);
 };
 
 // A PythonArgParser contains a list of valid signatures. Instances are
@@ -728,8 +744,9 @@ inline std::vector<c10::SymInt> PythonArgs::symintlist(int i) {
   res.reserve(size2);
   for (const auto idx : c10::irange(size2)) {
     py::object owned_item;
-    PyObject* obj =
-        items ? items[idx] : detail::try_get_list_item(arg, idx, owned_item);
+    PyObject* obj = (use_varargs || tuple)
+        ? items[idx]
+        : detail::try_get_list_item(arg, idx, owned_item);
     TORCH_CHECK(obj != nullptr, "list changed size during argument parsing");
 
     if (C10_LIKELY(THPUtils_checkLongExact(obj))) {
@@ -823,8 +840,9 @@ inline std::vector<int64_t> PythonArgs::intlistWithDefault(
   res.reserve(size2);
   for (const auto idx : c10::irange(size2)) {
     py::object owned_item;
-    PyObject* obj =
-        items ? items[idx] : detail::try_get_list_item(arg, idx, owned_item);
+    PyObject* obj = (use_varargs || tuple)
+        ? items[idx]
+        : detail::try_get_list_item(arg, idx, owned_item);
     TORCH_CHECK(obj != nullptr, "list changed size during argument parsing");
     if (C10_LIKELY(THPUtils_checkLongExact(obj))) {
       // Fast path for plain Python ints (cannot be tracer tensors)

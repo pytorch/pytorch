@@ -29,6 +29,7 @@ from torch._dynamo.variables import (
     TorchInGraphFunctionVariable,
     UserFunctionVariable,
 )
+from torch._dynamo.variables._torch_handlers_registry import TorchHandlerRegistry
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -557,6 +558,17 @@ class TraceRuleTests(torch._dynamo.test_case.TestCase):
                     "Otherwise, add it to `manual_torch_name_rule_map` instead."
                 ),
             )
+
+    def test_torch_handler_registry_rejects_second_handler(self):
+        first, second = TorchHandlerRegistry(), TorchHandlerRegistry()
+        handler = first.register(math.sin, math.cos)(lambda *args: None)
+        self.assertEqual(first.handlers, {math.sin: handler, math.cos: handler})
+        second.register(math.cos)(lambda *args: None)
+
+        with self.assertRaisesRegex(AssertionError, "Handler already registered"):
+            first.register(math.sin)(handler)
+        with self.assertRaisesRegex(AssertionError, "Handler already registered"):
+            first.update(second)
 
     def test_almost_impossible_missing_name(self):
         class weird:
