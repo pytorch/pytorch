@@ -31,7 +31,7 @@ import inspect
 import logging
 import math
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from typing import Any, cast, NoReturn, TYPE_CHECKING, TypeVar, Union
 from typing_extensions import TypeIs
@@ -171,6 +171,29 @@ def _create_internal_torch_function(
     from .builder import SourcelessBuilder
 
     return SourcelessBuilder.create_internal_torch_function(value, kind)
+
+
+def _is_strict_cuda_addcdiv(
+    tx: "InstructionTranslatorBase", tensors: Sequence[VariableTracker]
+) -> bool:
+    """Whether Inductor's strict CUDA numerics apply to addcdiv on `tensors`, under
+    the current config patched with the backend's torch.compile options. Export
+    keeps the default trace."""
+    devices = [
+        t.device if isinstance(t, variables.TensorVariable) else None for t in tensors
+    ]
+    compiler_fn = tx.output.compiler_fn
+    if tx.export or compiler_fn is None or None in devices:
+        return False
+    from torch._inductor import config as inductor_config
+    from torch._inductor.utils import is_strict_cuda_triton
+
+    from ..eval_frame import innermost_backend
+
+    backend = innermost_backend(compiler_fn)
+    inductor = isinstance(backend, torch._TorchCompileInductorWrapper)
+    with inductor_config.patch(backend.config if inductor else {}):
+        return all(is_strict_cuda_triton(device) for device in devices)
 
 
 def _is_supported_out_tensor_layout(
@@ -2004,6 +2027,35 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             **kwargs: VariableTracker,
         ) -> VariableTracker | None:
             if len(args) == 3 and "value" in kwargs and len(kwargs) == 1:
+                value = kwargs["value"]
+                if _is_strict_cuda_addcdiv(tx, args):
+                    # Eager computes addcdiv as one opmath expression, which div +
+                    # mul + add cannot reproduce. A constant value keeps aten.addcdiv;
+                    # a floating tensor or symbolic value uses the addcdiv prim, which
+                    # reads it as a 0-d tensor operand.
+                    if value.is_python_constant():
+                        return None
+                    tensor_value = (
+                        isinstance(value, TensorVariable)
+                        and value.dtype is not None
+                        and value.dtype.is_floating_point
+                        and value.ndim == 0
+                        and not value.requires_grad
+                    )
+                    symbolic_value = isinstance(
+                        value, SymNodeVariable
+                    ) and value.python_type() in (int, float)
+                    if (tensor_value or symbolic_value) and all(
+                        isinstance(t, TensorVariable)
+                        and t.dtype is not None
+                        and t.dtype.is_floating_point
+                        for t in args
+                    ):
+                        return tx.inline_user_function_return(
+                            VariableTracker.build(tx, polyfills.addcdiv_tensor_value),
+                            [*args, value],
+                            {},
+                        )
                 # decompose addcdiv into constituent ops, prevents a graph break due to converting
                 # value to a scalar
                 result = _create_internal_torch_function(torch.div).call_function(

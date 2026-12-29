@@ -4270,7 +4270,7 @@ class CommonTemplate:
     @xfail_if_triton_cpu
     def test_round(self):
         def fn(a, b):
-            return torch.round(a), torch.round(b + 1), torch.round(a, decimals=2)
+            return torch.round(a), torch.round(b + 1)
 
         # without manual_seed, there is some chance this test fails due to:
         # https://github.com/triton-lang/triton/issues/530
@@ -4278,6 +4278,24 @@ class CommonTemplate:
 
         # with *100 we are always getting a number exactly at .5 which we don't do right in half
         self.common(fn, (torch.randn(8, 8) * 100, torch.randn(8, 8) * 10))
+
+    @skip_if_device(
+        lambda device: device not in ("cpu", "cuda"),
+        "round.decimals follows the CPU and CUDA kernels",
+    )
+    @xfail_if_triton_cpu
+    def test_round_decimals_bitwise(self):
+        x = torch.arange(-1000, 1000, device=self.device, dtype=torch.float64) / 777
+        for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            # 400 overflows the power of ten, which eager's std::pow returns as inf.
+            for decimals in (-3, -1, 1, 3, 5, 400):
+
+                def fn(x, decimals=decimals):
+                    return torch.round(x, decimals=decimals)
+
+                torch._dynamo.reset()
+                actual = torch.compile(fn, fullgraph=True)(x.to(dtype))
+                self.assertEqual(actual, fn(x.to(dtype)), atol=0, rtol=0)
 
     @skip_if_device(
         lambda device: device == "cuda", "need to debug tl.libdevice on A100/V100"
@@ -22095,6 +22113,17 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             self.assertEqual(counters["inductor"].get("addcdiv_fma_fused", 0), 1)
         self.assertIn("tl.fma", code)
         self.assertIn("triton.language.div_rn", code)
+
+    def test_addcdiv_symbolic_value_no_recompile(self):
+        # A changing Python float value becomes a SymFloat after one recompile.
+        cnt = CompileCounterWithBackend("inductor")
+        fn = torch.compile(
+            lambda s, t1, t2, v: torch.addcdiv(s, t1, t2, value=v), backend=cnt
+        )
+        s, t1, t2 = (torch.randn(8, device=self.device) for _ in range(3))
+        for v in (0.5, 1.5, 2.5, 3.5):
+            self.assertEqual(fn(s, t1, t2, v), torch.addcdiv(s, t1, t2, value=v))
+        self.assertLessEqual(cnt.frame_count, 2)
 
     @requires_cuda_and_triton
     @config.patch({"emulate_precision_casts": True})
