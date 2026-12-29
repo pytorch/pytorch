@@ -98,10 +98,11 @@ from .base import (
     VariableTracker,
 )
 from .constant import ConstantVariable
-from .lists import ListIteratorVariable, SizeVariable
+from .lists import ListIteratorVariable
 from .object_protocol import python_constant_repr_impl
 from .script_object import CustomClassObjectVariable
 from .torch_schema import torch_op_mutates_first_arg
+from .tuples import SizeVariable
 from .user_defined import UserDefinedClassVariable, UserDefinedObjectVariable
 
 
@@ -1863,9 +1864,7 @@ class TensorVariable(VariableTracker):
                     tx, [values], {}
                 )
                 provided_vars = unpack_iterable(tx, iterator)
-            elif isinstance(
-                inputs, (variables.BaseListVariable, variables.TupleVariable)
-            ):
+            elif isinstance(inputs, (variables.ListVariable, variables.TupleVariable)):
                 provided_vars = inputs.items
             else:
                 provided_vars = [inputs]
