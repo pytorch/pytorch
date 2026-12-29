@@ -23,8 +23,13 @@ void THXPMemPool_init(PyObject* module) {
              bool use_on_oom,
              bool no_split) {
             torch::utils::device_lazy_init(at::kXPU);
-            return std::make_shared<::at::xpu::MemPool>(
-                std::move(allocator), is_user_created, use_on_oom, no_split);
+            return std::shared_ptr<::at::xpu::MemPool>(
+                new ::at::xpu::MemPool(
+                    std::move(allocator),
+                    is_user_created,
+                    use_on_oom,
+                    no_split),
+                torch::impl::destroy_without_gil<::at::xpu::MemPool>);
           }))
       .def_property_readonly("id", &::at::xpu::MemPool::id)
       .def("use_count", &::at::xpu::MemPool::use_count);

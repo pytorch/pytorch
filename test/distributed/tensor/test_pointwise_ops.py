@@ -530,6 +530,158 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             partial_dt.clamp_(max=10)
 
     @with_comms
+    def test_threshold_partial(self):
+        # threshold(x, threshold, value) is non-decreasing only when value <= threshold.
+        # When value > threshold, Partial(max)/Partial(min) must not be preserved,
+        # and sharding propagation should redistribute to Replicate.
+        mesh = self.build_device_mesh()
+
+        # Test Partial(max) with rank-dependent data where rank 0 has -2.0 (<= threshold)
+        # and other ranks have 1.0 (> threshold, < value=5.0).
+        # If Partial(max) were incorrectly preserved when value > threshold, rank 0 would evaluate
+        # threshold(-2.0, 0, 5) = 5.0 locally, causing an incorrect reduced max of 5.0 instead of 1.0.
+        local_max = map_local_for_rank(
+            self.rank,
+            lambda rank: torch.tensor(
+                [-2.0 if rank == 0 else 1.0], device=self.device_type
+            ),
+        )
+        dt_max = DTensor.from_local(local_max, mesh, [Partial("max")])
+
+        # value <= threshold: preserves Partial(max)
+        y_max_ok = torch.nn.functional.threshold(dt_max, 0.0, 0.0)
+        self.assertEqual(y_max_ok.placements, (Partial("max"),))
+        self.assertEqual(
+            y_max_ok.full_tensor(),
+            torch.tensor([1.0], device=self.device_type),
+        )
+
+        # value > threshold: redistributes to Replicate
+        y_max_redist = torch.nn.functional.threshold(dt_max, 0.0, 5.0)
+        self.assertEqual(y_max_redist.placements, (Replicate(),))
+        self.assertEqual(
+            y_max_redist.full_tensor(),
+            torch.tensor([1.0], device=self.device_type),
+        )
+
+        # Test Partial(min) with rank-dependent data
+        local_min = map_local_for_rank(
+            self.rank,
+            lambda rank: torch.tensor(
+                [-2.0 if rank == 0 else 1.0], device=self.device_type
+            ),
+        )
+        dt_min = DTensor.from_local(local_min, mesh, [Partial("min")])
+
+        # value <= threshold: preserves Partial(min)
+        y_min_ok = torch.nn.functional.threshold(dt_min, 0.0, 0.0)
+        self.assertEqual(y_min_ok.placements, (Partial("min"),))
+        self.assertEqual(
+            y_min_ok.full_tensor(),
+            torch.tensor([0.0], device=self.device_type),
+        )
+
+        # value > threshold: redistributes to Replicate
+        y_min_redist = torch.nn.functional.threshold(dt_min, 0.0, 5.0)
+        self.assertEqual(y_min_redist.placements, (Replicate(),))
+        self.assertEqual(
+            y_min_redist.full_tensor(),
+            torch.tensor([5.0], device=self.device_type),
+        )
+
+        # Test unsigned integer dtype with negative scalar value.
+        # In uint8, -1 wraps to 255 in C++ kernel, so value (255) > threshold (3).
+        # Sharding propagation must evaluate value > threshold in uint8 and redistribute to Replicate.
+        local_uint8 = map_local_for_rank(
+            self.rank,
+            lambda rank: torch.tensor(
+                [1 if rank == 0 else 4], dtype=torch.uint8, device=self.device_type
+            ),
+        )
+        dt_uint8 = DTensor.from_local(local_uint8, mesh, [Partial("max")])
+        y_uint8_neg = torch.nn.functional.threshold(dt_uint8, 3, -1)
+        self.assertEqual(y_uint8_neg.placements, (Replicate(),))
+        self.assertEqual(
+            y_uint8_neg.full_tensor(),
+            torch.tensor([4], dtype=torch.uint8, device=self.device_type),
+        )
+
+        # When value <= threshold in uint8, Partial(max) is preserved
+        y_uint8_ok = torch.nn.functional.threshold(dt_uint8, 3, 1)
+        self.assertEqual(y_uint8_ok.placements, (Partial("max"),))
+        self.assertEqual(
+            y_uint8_ok.full_tensor(),
+            torch.tensor([4], dtype=torch.uint8, device=self.device_type),
+        )
+
+    @with_comms
+    @parametrize("placement", [Replicate(), Shard(0)])
+    def test_mul_scalar_complex(self, placement):
+        # aten.mul.Scalar puts its Scalar argument in the sharding cache key,
+        # whose hash used to reject complex values. torch.polar's backward calls
+        # aten.mul.Scalar(result, 1j).
+        mesh = self.build_device_mesh()
+        # Take references from the DTensors: ranks may draw different data.
+        dt = distribute_tensor(
+            torch.randn(8, device=self.device_type), mesh, [placement]
+        )
+        x = dt.full_tensor()
+        for scalar in (1j, 2 - 1j):
+            result = torch.ops.aten.mul.Scalar(dt, scalar)
+            self.assertEqual(result.full_tensor(), x * scalar)
+
+        abs_ = torch.rand(8, device=self.device_type) + 0.5
+        d_abs = distribute_tensor(abs_, mesh, [placement]).requires_grad_()
+        angle = torch.randn(8, device=self.device_type)
+        d_angle = distribute_tensor(angle, mesh, [placement]).requires_grad_()
+        torch.polar(d_abs, d_angle).real.sum().backward()
+        abs_ = d_abs.full_tensor().detach().requires_grad_()
+        angle = d_angle.full_tensor().detach().requires_grad_()
+        torch.polar(abs_, angle).real.sum().backward()
+        self.assertEqual(d_abs.grad.full_tensor(), abs_.grad)
+        self.assertEqual(d_angle.grad.full_tensor(), angle.grad)
+
+    @with_comms
+    def test_inplace_binary_empty_shard_replicate_rhs(self):
+        # A Shard(0) self with fewer rows than ranks has empty shards. The
+        # Replicate RHS must be sharded to match it, since self cannot be
+        # redistributed (FSDP2 + Muon on [1, N] params, issue #207121).
+        device_mesh = self.build_device_mesh()
+        for rows in (1, self.world_size + 1):
+            x = torch.arange(rows * 8, device=self.device_type).view(rows, 8).float()
+            y = torch.linspace(-1, 1, rows * 8, device=self.device_type).view(rows, 8)
+            dx = distribute_tensor(x, device_mesh, [Shard(0)])
+            dy = distribute_tensor(y, device_mesh, [Replicate()])
+            dx.add_(dy)
+            self.assertEqual(dx.placements, (Shard(0),))
+            self.assertEqual(dx.full_tensor(), x + y)
+            dx.mul_(dy)
+            self.assertEqual(dx.full_tensor(), (x + y) * y)
+
+            # Out-of-place reuses the existing layout instead of gathering.
+            dx = distribute_tensor(x, device_mesh, [Shard(0)])
+            with CommDebugMode() as comm_mode:
+                out = dx + dy
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            self.assertEqual(out.placements, (Shard(0),))
+            self.assertEqual(out.full_tensor(), x + y)
+
+    @with_comms
+    def test_uneven_peer_layout_only_for_pointwise(self):
+        # Copying a same-shaped input's uneven layout onto a Replicate input is
+        # only accepted for pointwise ops. linalg_cross allows uneven sharding
+        # but is not pointwise, so with a Shard(0) input that has empty shards
+        # it keeps gathering instead of sharding the Replicate input.
+        device_mesh = self.build_device_mesh()
+        a = torch.tensor([[1.0, 2.0, 3.0]], device=self.device_type)
+        b = torch.tensor([[-2.0, 0.5, 4.0]], device=self.device_type)
+        da = distribute_tensor(a, device_mesh, [Shard(0)])
+        db = distribute_tensor(b, device_mesh, [Replicate()])
+        out = torch.linalg.cross(da, db, dim=1)
+        self.assertEqual(out.placements, (Replicate(),))
+        self.assertEqual(out.full_tensor(), torch.linalg.cross(a, b, dim=1))
+
+    @with_comms
     def test_mul_div_scalar_partial(self):
         aten = torch.ops.aten
         mesh = self.build_device_mesh()
@@ -1278,6 +1430,34 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(comm_mode.get_total_counts(), 0)
         self.assertEqual(result[0].placements, (Partial("sum"),))
         self.assertEqual(result[1].placements, (Shard(0),))
+
+    @with_comms
+    @parametrize("placement", [Shard(0), Partial("max"), Partial("min")])
+    def test_foreach_clamp_placements(self, placement):
+        device_mesh = self.build_device_mesh()
+        comm_mode = CommDebugMode()
+        inputs = [
+            torch.linspace(-2.0, 2.0, 32, device=self.device_type).reshape(8, 4),
+            torch.linspace(-1.0, 3.0, 32, device=self.device_type).reshape(4, 8),
+        ]
+        if placement.is_shard():
+            dts = [distribute_tensor(t, device_mesh, [placement]) for t in inputs]
+        else:
+            dts = [
+                DTensor.from_local(t.clone(), device_mesh, [placement]) for t in inputs
+            ]
+
+        expected = [t.clamp(-0.5, 1.0) for t in inputs]
+        with comm_mode:
+            out = torch._foreach_clamp(dts, -0.5, 1.0)
+            torch._foreach_clamp_(dts, -0.5, 1.0)
+
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        for res, inp_mut, exp in zip(out, dts, expected):
+            self.assertEqual(res.placements, (placement,))
+            self.assertEqual(inp_mut.placements, (placement,))
+            self.assertEqual(res.full_tensor(), exp)
+            self.assertEqual(inp_mut.full_tensor(), exp)
 
     @with_comms
     def test_auto_registered_foreach_unary(self):

@@ -38,7 +38,7 @@ template <class T>
 struct RocprofActivity : public ITraceActivity {
   explicit RocprofActivity(const T* activity, const ITraceActivity* linked)
       : activity_(*activity), linked_(linked) {}
-  // Our stored timestamps (from rocprof and generated) are in CLOCK_MONOTONIC
+  // Our stored timestamps (from rocprof and generated) are in the SDK clock
   // domain (in ns). Convert the timestamps.
   int64_t timestamp() const override {
     return activity_.begin;
