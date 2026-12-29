@@ -4827,9 +4827,18 @@ class TestVmapOperatorsOpInfoDevice(TestCase):
                 # The vectorized CPU kernels return NaN when the divisor is
                 # FLT_MIN, since Sleef_fmodf8 is only valid for |a / b| <= 2**24.
                 # The scalar CPU path and other backends return the correct value.
-                # Windows ARM64 builds don't use Sleef, so they take the scalar path.
-                decorate("fmod", device_type="cpu", decorator=expectedFailureIf(not (IS_WINDOWS and IS_ARM64))),
-                decorate("remainder", device_type="cpu", decorator=expectedFailureIf(not (IS_WINDOWS and IS_ARM64))),
+                # Windows ARM64 builds its vectorized kernels without Sleef, so they call
+                # std::fmod and also return the correct value.
+                decorate(
+                    "fmod",
+                    device_type="cpu",
+                    decorator=expectedFailureIf(not (IS_WINDOWS and IS_ARM64)),
+                ),
+                decorate(
+                    "remainder",
+                    device_type="cpu",
+                    decorator=expectedFailureIf(not (IS_WINDOWS and IS_ARM64)),
+                ),
             }
         ),
     )
