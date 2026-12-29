@@ -2505,7 +2505,16 @@ class BuiltinVariable(TypeVariable):
     ) -> VariableTracker:
         no_keywords(tx, "range", kwargs)
         check_positional(tx, "range", len(args), 1, 3)
-        args = tuple(pynumber_index(tx, arg) for arg in args)
+        # A symbolic start or stop stays symbolic until something needs its value.
+        # The step is specialized: its sign sets the direction and 0 must raise.
+        args = tuple(
+            arg.realize()
+            if i < 2
+            and isinstance(arg.realize(), SymNodeVariable)
+            and arg.python_type() is int
+            else pynumber_index(tx, arg)
+            for i, arg in enumerate(args)
+        )
         if (
             len(args) == 3
             and args[2].is_python_constant()
