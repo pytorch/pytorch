@@ -15,6 +15,7 @@ import torch.nn as nn
 import torch.utils._pytree as pytree
 import torch.utils.checkpoint
 from torch._dynamo.backends.common import aot_autograd
+from torch._dynamo.exc import Unsupported
 from torch._dynamo.testing import (
     check_dynamic_shape_capture,
     CompileCounter,
@@ -3934,6 +3935,61 @@ class GraphModule(torch.nn.Module):
         out = torch.compile(fn, backend="eager", fullgraph=True)(x)
         self.assertEqual(x, torch.ones(()))
         self.assertEqual(out, x)
+
+    def _check_wrap_in_context_hop(self, hop, constants, non_constant_error):
+        n = len(constants)
+        # Scalars, because with dynamic shapes the sizes would be freevars
+        x = torch.tensor(2.0)
+        captured = torch.ones(())
+
+        def body(x, y):
+            return x * y, x + 1
+
+        def fn(x, y):
+            return hop(*constants, body, x, y)
+
+        backend = EagerAndRecordGraphs()
+        out = torch.compile(fn, backend=backend, fullgraph=True)(x, x + 1)
+        self.assertEqual(out, fn(x, x + 1))
+        (node,) = backend.graphs[0].graph.find_nodes(op="call_function", target=hop)
+        self.assertEqual(node.args[:n], constants)
+        self.assertEqual(
+            [arg.op for arg in node.args[n:]],
+            ["get_attr", "placeholder", "placeholder"],
+        )
+
+        def unexpected_kwargs(x):
+            return hop(*constants, body, x, y=x)
+
+        def non_constant_arg(x):
+            return hop(x, *constants[1:], body, x, x)
+
+        def unexpected_freevars(x):
+            return hop(*constants, lambda x: x + captured, x)
+
+        for bad_fn, error in (
+            (unexpected_kwargs, "unexpected kwargs"),
+            (non_constant_arg, non_constant_error),
+            (unexpected_freevars, "unexpected freevars"),
+        ):
+            with self.assertRaisesRegex(Unsupported, f"{hop.__name__}: {error}"):
+                torch.compile(bad_fn, backend="eager", fullgraph=True)(x)
+
+    def test_wrap_with_set_grad_enabled_args(self):
+        from torch._higher_order_ops.wrap import wrap_with_set_grad_enabled
+
+        self._check_wrap_in_context_hop(
+            wrap_with_set_grad_enabled, (False,), "non-constant grad_enabled"
+        )
+
+    def test_wrap_with_autocast_args(self):
+        from torch._higher_order_ops.wrap import wrap_with_autocast
+
+        self._check_wrap_in_context_hop(
+            wrap_with_autocast,
+            ("cpu", torch.bfloat16, True, None),
+            "expected constant arg",
+        )
 
     @requires_gpu_and_triton
     def test_wrap_inductor_compiled_regions_option(self):
