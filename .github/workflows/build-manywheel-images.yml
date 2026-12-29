@@ -20,7 +20,8 @@ on:
 
 env:
   DOCKER_BUILDKIT: 1
-  # Publish to Docker Hub on main/release/v*, to ECR on ciflow/docker (chosen per-ref in binary-docker-build)
+  # Publish to Docker Hub on main/release/v*, to ECR on ciflow/docker (chosen per-ref in binary-docker-build);
+  # ciflow/docker ROCm builders are also mirrored to GHCR below
   WITH_PUSH: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release') || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/ciflow/docker/')) }}
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name == 'workflow_dispatch' }}
@@ -34,10 +35,12 @@ jobs:
   build:
     if: github.repository_owner == 'pytorch'
     needs: select-runner
-    # id-token: write lets the ciflow/docker path assume the ECR push role via OIDC
+    # id-token: write lets the ciflow/docker path assume the ECR push role via OIDC;
+    # packages: write lets it mirror ROCm builders to GHCR
     permissions:
       id-token: write
       contents: read
+      packages: write
     environment: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release') || startsWith(github.ref, 'refs/tags/v')) && 'docker-build') || '' }}
     runs-on: ${{ matrix.runner }}
     container:
@@ -63,6 +66,7 @@ jobs:
     name: ${{ matrix.name }}:${{ matrix.tag }}
     steps:
       - name: Build docker image
+        id: build
         uses: pytorch/pytorch/.github/actions/binary-docker-build@main
         with:
           docker-image-name: ${{ matrix.name }}
@@ -70,6 +74,60 @@ jobs:
           docker-build-dir: manywheel
           DOCKER_TOKEN: ${{ secrets.DOCKER_TOKEN }}
           DOCKER_ID: ${{ secrets.DOCKER_ID }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+
+      # ciflow/docker publishes the ROCm builder to ECR only. Copy that tag to
+      # public ghcr.io/pytorch/ci-image so it can be pulled with no registry login.
+      - name: Login to GHCR (ciflow/docker tag push, ROCm-only)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/ciflow/docker/') && startsWith(matrix.tag, 'rocm')
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # the GHCR tag layout differs from ECR
+      # ECR: pytorch/manylinux2_28-builder:rocm10.1-<sha>
+      # vs
+      # GHCR: pytorch/ci-image:manylinux2_28-builder-rocm10.1-<sha>
+      - name: Mirror ROCm builder to GHCR (ciflow/docker tag push, ROCm-only)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/ciflow/docker/') && startsWith(matrix.tag, 'rocm')
+        timeout-minutes: 60
+        env:
+          NAME: ${{ matrix.name }}
+          TAG: ${{ matrix.tag }}
+          ECR_IMAGE: ${{ steps.build.outputs.image }}
+          CI_FOLDER_SHA: ${{ steps.build.outputs.ci-folder-sha }}
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # Mirror into public ci-image under a builder-prefixed tag: pytorch/pytorch
+          # can already push there (docker-builds), unlike a new package.
+          # imagetools create runs on the runner. A blob mount only works inside
+          # one registry, so ECR to GHCR copies through this job. The GHCR tag
+          # keeps the source digest.
+          # The tag is the .ci/docker tree hash. An existing tag already holds
+          # that build. Copying again can point it at a newer digest.
+          ghcr_image="ghcr.io/pytorch/ci-image:${NAME}-${TAG}-${CI_FOLDER_SHA}"
+          source_image="${ECR_IMAGE}-${CI_FOLDER_SHA}"
+          for attempt in 1 2 3; do
+            if err=$(docker buildx imagetools inspect "${ghcr_image}" 2>&1 > /dev/null); then
+              echo "::notice::${ghcr_image} already exists, not mirroring it again"
+              exit 0
+            fi
+            if grep -qiE 'not found|manifest unknown' <<< "${err}"; then
+              break
+            fi
+            echo "${err}" >&2
+            if (( attempt < 3 )); then
+              sleep $((attempt * 15))
+            fi
+            if (( attempt == 3 )); then
+              echo "::error::Could not tell whether ${ghcr_image} exists, so not mirroring over it"
+              exit 1
+            fi
+          done
+          docker buildx imagetools create -t "${ghcr_image}" "${source_image}"
 
   # Pin-bump PRs get ciflow/docker but skip preview tests, so catch an unmirrored
   # rocm-preview pin before merge; the fix is a test-infra admin running
