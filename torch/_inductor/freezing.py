@@ -128,10 +128,13 @@ def _freeze(
     # TODO - further restrict cse ? right now needed to dedup aliasing ops
     cse_graph = fx_graph_cse(aot_autograd_gm.graph)
     aot_autograd_gm.graph = cse_graph
-    aot_autograd_gm.recompile()
 
     aot_example_inputs = [example_inputs[ind] for ind in preserved_arg_indices]
     freezing_passes(aot_autograd_gm, aot_example_inputs)
+
+    # Freezing patterns (e.g. concat-linear) can create identical op chains on the
+    # same constants; dedup them before constant_fold turns each into its own frozen param.
+    aot_autograd_gm.graph = fx_graph_cse(aot_autograd_gm.graph)
 
     keep_cheap_widenings = not config.aot_inductor.use_runtime_constant_folding
     constant_fold(aot_autograd_gm, keep_cheap_widenings=keep_cheap_widenings)
