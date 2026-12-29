@@ -10,6 +10,7 @@ from torch._dynamo.testing import make_test_cls_with_patches
 try:
     from . import (
         test_activation_checkpointing,
+        test_closures,
         test_comprehensions,
         test_ctx_manager,
         test_decorators,
@@ -30,6 +31,7 @@ try:
     )
 except ImportError:
     import test_activation_checkpointing
+    import test_closures
     import test_comprehensions
     import test_ctx_manager
     import test_decorators
@@ -77,6 +79,7 @@ tests = [
     getattr(
         test_activation_checkpointing, "ActivationCheckpointingViaTagsTestsCUDA", None
     ),
+    test_closures.ClosureTests,
     test_comprehensions.ComprehensionTests,
     test_ctx_manager.CtxManagerTests,
     test_decorators.DecoratorTests,
@@ -112,6 +115,7 @@ make_nested_cls(
 )
 
 # Bind generated classes so static checkers see the names.
+NestedGraphBreaksClosureTests = test_classes["NestedGraphBreaksClosureTests"]
 NestedGraphBreaksDecoratorTests = test_classes["NestedGraphBreaksDecoratorTests"]
 NestedGraphBreaksDefaultsTests = test_classes["NestedGraphBreaksDefaultsTests"]
 NestedGraphBreaksFunctionTests = test_classes["NestedGraphBreaksFunctionTests"]
@@ -151,7 +155,7 @@ xfails = [
     NestedGraphBreaksMiscTests.test_torch_guards_stack_frame_register_inlining_deep_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_torch_guards_stack_frame_register_inlining_nested_graph_breaks,
     # differing op_count
-    NestedGraphBreaksMiscTests.test_nested_closure_nested_graph_breaks,
+    NestedGraphBreaksClosureTests.test_nested_closure_nested_graph_breaks,
     # debug_force_nested_calls tries to inline skipped functions
     NestedGraphBreaksTupleTests.test_binop_add_nested_graph_breaks,
     NestedGraphBreaksTupleTests.test_binop_imul_nested_graph_breaks,
