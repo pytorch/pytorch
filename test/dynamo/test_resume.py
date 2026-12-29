@@ -135,6 +135,29 @@ class ResumeFunctionTests(torch._dynamo.test_case.TestCase):
         self.assertTrue(torch.is_grad_enabled())
         self.assertEqual(counter.frame_count, 3)
 
+    def test_graph_breaks_in_loop_that_cannot_repeat(self):
+        # Dynamo skips a function if a loop goes on after the graph break. It does not
+        # look past a return, so the first break is fine. After that break the loop can
+        # only end, so its dead code must not make the second break skip the function.
+        def fn(x, flag):
+            while True:
+                if flag:
+                    x = x + 1
+                    torch._dynamo.graph_break()
+                    if x.dim() == 0:
+                        return x
+                    x = x * 2
+                    torch._dynamo.graph_break()
+                    break
+                x = x - 1
+            x = x + 4
+            return x * 5
+
+        x = torch.ones(2)
+        counter = torch._dynamo.testing.CompileCounter()
+        self.assertEqual(torch.compile(fn, backend=counter)(x, True), fn(x, True))
+        self.assertEqual(counter.frame_count, 3)
+
     def test_resume_offset_lookup_does_not_assemble(self):
         def fn(x):
             with torch.no_grad():
