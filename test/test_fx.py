@@ -2554,6 +2554,123 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
         self.assertEqual(targets, ["child", "child"])
         self.assertIs(torch.nn.Module.__call__, _orig_module_call)
 
+    def test_nested_trace_does_not_repatch_nn_module(self):
+        from torch.fx._symbolic_trace import (
+            _module_call_stack,
+            _module_getattr_stack,
+            _orig_module_call,
+            _orig_module_getattr,
+        )
+
+        test_self = self
+        observed = []
+
+        class Inner(torch.nn.Module):
+            def forward(self, x):
+                observed.append(
+                    (
+                        "inner",
+                        torch.nn.Module.__getattr__,
+                        torch.nn.Module.__call__,
+                        len(_module_getattr_stack),
+                        len(_module_call_stack),
+                    )
+                )
+                return x * 2
+
+        class FailingInner(torch.nn.Module):
+            def forward(self, x):
+                raise RuntimeError("boom")
+
+        class Outer(torch.nn.Module):
+            def forward(self, x):
+                observed.append(
+                    (
+                        "outer_before",
+                        torch.nn.Module.__getattr__,
+                        torch.nn.Module.__call__,
+                        len(_module_getattr_stack),
+                        len(_module_call_stack),
+                    )
+                )
+                torch.fx.symbolic_trace(Inner())
+                with test_self.assertRaisesRegex(RuntimeError, "boom"):
+                    torch.fx.symbolic_trace(FailingInner())
+                observed.append(
+                    (
+                        "outer_after",
+                        torch.nn.Module.__getattr__,
+                        torch.nn.Module.__call__,
+                        len(_module_getattr_stack),
+                        len(_module_call_stack),
+                    )
+                )
+                return x + 1
+
+        torch.fx.symbolic_trace(Outer())
+        self.assertEqual(len(observed), 3)
+        outer_getattr = observed[0][1]
+        outer_call = observed[0][2]
+        self.assertIs(observed[1][1], outer_getattr)
+        self.assertIs(observed[1][2], outer_call)
+        self.assertIs(observed[2][1], outer_getattr)
+        self.assertIs(observed[2][2], outer_call)
+        self.assertEqual([row[3:] for row in observed], [(1, 1), (2, 2), (1, 1)])
+        self.assertEqual(_module_getattr_stack, [])
+        self.assertEqual(_module_call_stack, [])
+        self.assertIs(torch.nn.Module.__getattr__, _orig_module_getattr)
+        self.assertIs(torch.nn.Module.__call__, _orig_module_call)
+
+    def test_module_dispatchers_fall_back_to_originals_on_empty_stack(self):
+        from torch.fx._symbolic_trace import (
+            _module_call_dispatcher,
+            _module_call_stack,
+            _module_getattr_dispatcher,
+            _module_getattr_stack,
+        )
+
+        self.assertEqual(_module_getattr_stack, [])
+        self.assertEqual(_module_call_stack, [])
+        mod = torch.nn.Linear(2, 2)
+        x = torch.randn(2)
+        self.assertIs(_module_getattr_dispatcher(mod, "weight"), mod.weight)
+        self.assertEqual(_module_call_dispatcher(mod, x), mod(x))
+        with self.assertRaisesRegex(AttributeError, "missing") as cm:
+            _module_getattr_dispatcher(mod, "missing")
+        self.assertIsNone(cm.exception.__context__)
+
+    def test_patched_module_method_out_of_order_revert_raises(self):
+        from torch.fx._symbolic_trace import (
+            _module_call_dispatcher,
+            _module_call_stack,
+            _orig_module_call,
+            _PatchedModuleMethod,
+        )
+
+        def make_patch():
+            def wrapper(mod, *args, **kwargs):
+                return _orig_module_call(mod, *args, **kwargs)
+
+            return _PatchedModuleMethod(
+                "__call__", _module_call_dispatcher, _module_call_stack, wrapper
+            )
+
+        outer, inner = make_patch(), make_patch()
+        outer.patch()
+        try:
+            inner.patch()
+            try:
+                with self.assertRaisesRegex(AssertionError, "out-of-order"):
+                    outer.revert()
+                self.assertEqual(_module_call_stack, [outer.new_fn, inner.new_fn])
+                self.assertIs(torch.nn.Module.__call__, _module_call_dispatcher)
+            finally:
+                inner.revert()
+        finally:
+            outer.revert()
+        self.assertEqual(_module_call_stack, [])
+        self.assertIs(torch.nn.Module.__call__, _orig_module_call)
+
     def _builtin_patch(self, patcher):
         # What torch.fx.wrap("len") makes: a patch deleted, not restored, on revert.
         frame_dict = {"__builtins__": builtins}
@@ -2734,6 +2851,22 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
         pickled = pickle.dumps(gm)
         loaded = pickle.loads(pickled)
         self.assertEqual(loaded(input), gm(input))
+
+    def test_pickle_torch_custom_ops_proxy_after_int_in_list(self):
+        # Re-tracing on unpickle runs the input-free arange for real, so expand
+        # sees a real tensor and a Proxy only as the second element of its size list.
+        aten = torch.ops.aten
+        g = torch.fx.Graph()
+        x = g.placeholder("x")
+        n = g.call_function(aten.sym_size.int, (x, 0))
+        ar = g.call_function(aten.arange.default, (3,))
+        r = g.call_function(aten.reshape.default, (ar, [3, 1]))
+        g.output(g.call_function(aten.expand.default, (r, [3, n])))
+        gm = GraphModule(torch.nn.Module(), g)
+        loaded = pickle.loads(pickle.dumps(gm))
+        for size in (4, 5):
+            input = torch.zeros(size)
+            self.assertEqual(loaded(input), gm(input))
 
     def test_pretty_print(self):
         st = SimpleTest()
@@ -4092,6 +4225,31 @@ def forward(self, x : _torch_Tensor_) -> _torch_Tensor_:
         b.prepend(b)
         x.append(b)
         self.assertEqual(len(graph.nodes), 3)
+
+    def test_find_nodes_after_setattr(self):
+        g = Graph()
+        x = g.placeholder("x")
+        a, b, c = (g.call_function(torch.relu, (x,)) for _ in range(3))
+        find = functools.partial(g.find_nodes, op="call_function")
+
+        a.meta = {"k": 1}
+        b.tag = "new"
+        self.assertEqual(find(target=torch.relu), [a, b, c])
+        self.assertEqual(find(target=torch.relu, sort=False), [b, c, a])
+        b.tag = "changed"
+        self.assertEqual(find(target=torch.relu, sort=False), [c, a, b])
+
+        b.target = torch.neg
+        self.assertEqual(find(target=torch.relu), [a, c])
+        self.assertEqual(find(target=torch.neg), [b])
+        c.op, c.target = "call_method", "relu"
+        self.assertEqual(find(target=torch.relu), [a])
+        self.assertEqual(g.find_nodes(op="call_method", target="relu"), [c])
+
+        g.erase_node(a)
+        a.meta = {}
+        self.assertEqual(find(target=torch.relu), [])
+        g.lint()
 
     def test_erase_node_error(self):
         st = SimpleTest()

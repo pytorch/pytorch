@@ -15,15 +15,14 @@ Python semantics and execution state.
 
 from __future__ import annotations
 
-import copy
 import dataclasses
 import sys
 from typing import Any, cast, TYPE_CHECKING
 
 from .bytecode_transformation import (
+    _cached_cleaned_instructions,
     add_push_null,
     bytecode_from_template,
-    cleaned_instructions,
     create_binary_subscr,
     create_call_function,
     create_call_function_ex,
@@ -41,7 +40,7 @@ from .utils import ExactWeakKeyDictionary
 
 if TYPE_CHECKING:
     import types
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Sequence
     from contextlib import AbstractContextManager
 
     from .output_graph import CodeOptions
@@ -62,21 +61,6 @@ CO_ASYNC_GENERATOR = 0x0200
 # trace_rules.py import this constant for consistency
 TORCH_DYNAMO_RESUME_IN_PREFIX = "torch_dynamo_resume_in"
 IS_TRACING_RESUME_PROLOGUE_VARNAME = "__is_tracing_resume_prologue"
-
-
-def _deepcopy_instructions(instructions: list[Instruction]) -> list[Instruction]:
-    # copy.deepcopy(instructions) recurses along target and exn_tab_entry links.
-    # Seeding the memo with shallow copies resolves those links without recursing.
-    memo: dict[int, Any] = {}
-    copies = []
-    for inst in instructions:
-        new = copy.copy(inst)
-        memo[id(inst)] = new
-        copies.append(new)
-    for inst, new in zip(instructions, copies):
-        for field in dataclasses.fields(inst):
-            setattr(new, field.name, copy.deepcopy(getattr(inst, field.name), memo))
-    return copies
 
 
 # If is_resume - this codegen is for a resume function
@@ -275,7 +259,8 @@ class ReenterWith:
 class ResumeFunctionMetadata:
     code: types.CodeType
     resume_offset: int
-    instructions: list[Instruction] = dataclasses.field(default_factory=list)
+    # The instructions of `code`, shared with other users: don't modify them.
+    instructions: Sequence[Instruction] = ()
     nested_resume_call_offset: int | None = None
     # Python 3.11+ fields
     # NOTE: Python 3.11 removed blocks, but for our purposes, a "block" consists
@@ -395,7 +380,7 @@ class ContinueExecutionCache:
         def update(
             instructions: list[Instruction], code_options: dict[str, Any]
         ) -> None:
-            meta.instructions = _deepcopy_instructions(instructions)
+            meta.instructions = _cached_cleaned_instructions(code, False)
 
             args = ["__nested_resume_fns", "__nested_frame_values"]
             args += [f"___stack{i}" for i in range(nstack)]
@@ -676,7 +661,7 @@ class ContinueExecutionCache:
 
         # Both offset lookups and the block remap only inspect the normalized
         # instructions. Reuse one list without assembling a discarded code object.
-        instructions = cleaned_instructions(code)
+        instructions = _cached_cleaned_instructions(code, False)
 
         def find_orig_offset(cur_offset: int) -> int:
             (target,) = (inst for inst in instructions if inst.offset == cur_offset)

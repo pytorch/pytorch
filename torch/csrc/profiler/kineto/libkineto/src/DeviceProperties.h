@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdint>
+#include <set>
 #include <string>
 
 #ifdef HAS_CUPTI
@@ -25,6 +26,9 @@ int smCount(uint32_t deviceId);
 
 // TODO: Implement the below for HAS_ROCTRACER
 #ifdef HAS_CUPTI
+
+// Distinct model names of the visible GPUs. Empty if CUDA cannot report them.
+std::set<std::string> deviceNames();
 
 // Use newer CUPTI activity structs for extended fields
 #if defined(CUDA_VERSION) && CUDA_VERSION >= 13010
