@@ -1411,47 +1411,33 @@ def distribute_module(
 # and placements to create a proper DTensor.
 
 
-_INTEGRAL_DTYPES = frozenset(
-    {torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64}
-)
-
-
-def _integer_grid_points(start, end, total_steps, local_steps, offset, dtype, device):
-    step_dtype = torch.float32 if torch.device(device).type == "mps" else torch.float64
-    start_t = torch.full((), start, dtype=dtype, device=device).to(step_dtype)
-    end_t = torch.full((), end, dtype=dtype, device=device).to(step_dtype)
-    step = (end_t - start_t) / (total_steps - 1)
-    idx = torch.arange(offset, offset + local_steps, device=device, dtype=torch.int64)
-    halfway = total_steps // 2
-    from_start = torch.addcmul(start_t, step, idx.to(step_dtype))
-    from_end = torch.addcmul(end_t, -step, (total_steps - 1 - idx).to(step_dtype))
-    return torch.where(idx < halfway, from_start, from_end)
-
-
-@maybe_run_for_local_tensor
-def _linspace_local_tensor(
+def _range_space_local_tensor(
     init_op, start, end, total_steps, local_steps, offset, **kwargs
 ):
-    dtype = kwargs.get("dtype")
+    dtype = kwargs["dtype"]
+    is_full_range = offset == 0 and local_steps == total_steps
+    # For non-floating/non-complex dtypes, delegate sharded calls to init_op
+    # directly so shards match ATen's per-backend integer arithmetic, FMA
+    # contraction, and dtype/autograd error checks (e.g. MPS uses an integer
+    # kernel for linspace and rejects integer logspace for steps > 1; checks
+    # also run consistently on empty shards). Clone after narrow() so the
+    # temporary O(total_steps) buffer is freed instead of retained by the shard.
     if (
-        local_steps > 0
+        dtype is not None
+        and not dtype.is_floating_point
+        and not dtype.is_complex
         and total_steps > 1
-        and not (offset == 0 and local_steps == total_steps)
-        and dtype in _INTEGRAL_DTYPES
-        and not kwargs.get("requires_grad", False)
+        and not is_full_range
     ):
-        device = kwargs.get("device", "cpu")
-        return _integer_grid_points(
-            start, end, total_steps, local_steps, offset, dtype, device
-        ).to(dtype)
+        return (
+            init_op(start, end, steps=total_steps, **kwargs)
+            .narrow(0, offset, local_steps)
+            .clone()
+        )
 
     local_start = start
     local_end = end
-    if (
-        local_steps > 0
-        and total_steps > 1
-        and not (offset == 0 and local_steps == total_steps)
-    ):
+    if local_steps > 0 and total_steps > 1 and not is_full_range:
         step = (end - start) / (total_steps - 1)
         local_start = start + offset * step
         local_end = local_start + step * (local_steps - 1)
@@ -1461,37 +1447,21 @@ def _linspace_local_tensor(
 
 
 @maybe_run_for_local_tensor
+def _linspace_local_tensor(
+    init_op, start, end, total_steps, local_steps, offset, **kwargs
+):
+    return _range_space_local_tensor(
+        init_op, start, end, total_steps, local_steps, offset, **kwargs
+    )
+
+
+@maybe_run_for_local_tensor
 def _logspace_local_tensor(
     init_op, start, end, base, total_steps, local_steps, offset, **kwargs
 ):
-    dtype = kwargs.get("dtype")
-    if (
-        local_steps > 0
-        and total_steps > 1
-        and not (offset == 0 and local_steps == total_steps)
-        and dtype in _INTEGRAL_DTYPES
-        and not kwargs.get("requires_grad", False)
-    ):
-        device = kwargs.get("device", "cpu")
-        exponents = _integer_grid_points(
-            start, end, total_steps, local_steps, offset, dtype, device
-        )
-        base_t = torch.full((), base, dtype=exponents.dtype, device=device)
-        return torch.pow(base_t, exponents).to(dtype)
-
-    local_start = start
-    local_end = end
-    if (
-        local_steps > 0
-        and total_steps > 1
-        and not (offset == 0 and local_steps == total_steps)
-    ):
-        step = (end - start) / (total_steps - 1)
-        local_start = start + offset * step
-        local_end = local_start + step * (local_steps - 1)
-    elif local_steps > 0 and total_steps <= 1:
-        local_end = start
-    return init_op(local_start, local_end, steps=local_steps, base=base, **kwargs)
+    return _range_space_local_tensor(
+        init_op, start, end, total_steps, local_steps, offset, base=base, **kwargs
+    )
 
 
 def _dtensor_init_helper(  # type: ignore[no-untyped-def]
