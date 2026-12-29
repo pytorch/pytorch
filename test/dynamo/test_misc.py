@@ -3119,6 +3119,19 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(cnt.frame_count, 1)
 
     @torch._dynamo.config.patch(capture_scalar_outputs=False)
+    @parametrize("cudagraphs", [False, True])
+    def test_check_tensor_all_graph_breaks_with_cudagraphs(self, cudagraphs):
+        @torch.compile(backend="inductor", options={"triton.cudagraphs": cudagraphs})
+        def f(x):
+            torch._check_tensor_all(x > 0, "all must be positive")
+            return x + 1
+
+        counters.clear()
+        x = torch.tensor([1.0, 2.0])
+        self.assertEqual(f(x), x + 1)
+        self.assertEqual(len(counters["graph_break"]), int(cudagraphs))
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=False)
     @parametrize("grad_enabled", [False, True])
     def test_check_tensor_all_after_no_grad_no_graph_break(self, grad_enabled):
         cnt = torch._dynamo.testing.CompileCounter()

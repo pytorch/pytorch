@@ -3362,7 +3362,8 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             # _assert_async only raises RuntimeError. It replaces an empty message
             # with its own text, and generated C++ truncates messages at a NUL.
             # Mutations and grad mode changes are applied after the graph, so a
-            # failure would lose them.
+            # failure would lose them. The CPU assert would also stop CUDA graphs from
+            # capturing the graph whole.
             global_state = tx.output.tracing_context.global_context.global_state
             _, entry_grad_enabled = global_state["grad_enabled"]
             if (
@@ -3372,6 +3373,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 and torch.is_grad_enabled() == entry_grad_enabled
                 and not tx.one_graph
                 and not config.capture_scalar_outputs
+                and not tx.output.cudagraphs_requested()
                 and error_type is RuntimeError
                 and message
                 and "\x00" not in message
