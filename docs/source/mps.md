@@ -53,6 +53,7 @@
 .. autosummary::
     :toctree: generated
     :nosignatures:
+    :template: autosummary/classnoinheritance.rst
 
     event.Event
 
