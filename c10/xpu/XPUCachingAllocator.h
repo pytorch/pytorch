@@ -3,8 +3,25 @@
 #include <c10/core/AllocatorConfig.h>
 #include <c10/core/CachingDeviceAllocator.h>
 #include <c10/util/Deprecated.h>
+#include <c10/util/Registry.h>
 #include <c10/util/llvmMathExtras.h>
 #include <c10/xpu/XPUStream.h>
+
+namespace c10::xpu {
+
+// Caching allocator will execute every registered callback if it unable to find
+// block inside of already allocated area.
+class C10_XPU_API FreeMemoryCallback {
+ public:
+  virtual ~FreeMemoryCallback() = default;
+  virtual bool Execute() = 0;
+};
+
+C10_DECLARE_REGISTRY(FreeXPUMemoryCallbacksRegistry, FreeMemoryCallback);
+#define REGISTER_XPU_FREE_MEMORY_CALLBACK(name, ...) \
+  C10_REGISTER_CLASS(FreeXPUMemoryCallbacksRegistry, name, __VA_ARGS__)
+
+} // namespace c10::xpu
 
 namespace c10::xpu::XPUCachingAllocator {
 
