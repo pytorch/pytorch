@@ -3685,6 +3685,16 @@ class TestXPUMultiprocessing(TestCase):
         queue.put(torch.empty(0, device="xpu").untyped_storage())
         done.wait(timeout=60)
 
+    @staticmethod
+    def _hold_shared_storage(queue, ready, release, done):
+        storage = queue.get(timeout=30)
+        ready.put(os.getpid())
+        if not release.wait(timeout=30):
+            done.put((os.getpid(), "timeout"))
+            return
+        del storage
+        done.put((os.getpid(), "released"))
+
     @parametrize(
         "event_cls",
         [
@@ -3807,6 +3817,25 @@ class TestXPUMultiprocessing(TestCase):
                 p.join()
         self.assertEqual(p.exitcode, 0)
 
+    def test_storage_ipc_event_capability_matches_metadata(self):
+        tensor = torch.arange(8, device="xpu")
+        storage = tensor.untyped_storage()
+        handle = storage._share_device_()
+        try:
+            event_sync_required = handle[7]
+            try:
+                torch.xpu.Event(interprocess=True).ipc_handle()
+            except RuntimeError:
+                self.assertFalse(event_sync_required)
+                self.assertEqual(handle[6], b"")
+            else:
+                self.assertTrue(event_sync_required)
+                self.assertNotEqual(handle[6], b"")
+        finally:
+            torch.UntypedStorage._release_ipc_counter_device(handle[4], handle[5])
+            del storage, tensor
+            torch.accelerator.ipc_collect()
+
     def test_untyped_storage_multiprocess(self):
         ctx = mp.get_context("spawn")
         queue = ctx.Queue()
@@ -3839,6 +3868,53 @@ class TestXPUMultiprocessing(TestCase):
                 proc.kill()
                 proc.join()
         self.assertEqual(proc.exitcode, 0)
+
+    def test_concurrent_consumers_release_shared_storage(self):
+        ctx = mp.get_context("spawn")
+        queue = ctx.Queue()
+        ready = ctx.Queue()
+        release = ctx.Event()
+        done = ctx.Queue()
+
+        tensor = torch.arange(16, device="xpu")
+        storage = tensor.untyped_storage()
+        consumer_count = 4
+        processes = [
+            ctx.Process(
+                target=TestXPUMultiprocessing._hold_shared_storage,
+                args=(queue, ready, release, done),
+            )
+            for _ in range(consumer_count)
+        ]
+
+        try:
+            for process in processes:
+                process.start()
+                queue.put(storage)
+
+            ready_pids = [ready.get(timeout=30) for _ in range(consumer_count)]
+            self.assertEqual(len(set(ready_pids)), consumer_count)
+
+            release.set()
+            results = [done.get(timeout=30) for _ in range(consumer_count)]
+            self.assertEqual(
+                sorted(result[1] for result in results),
+                ["released"] * consumer_count,
+            )
+            for process in processes:
+                process.join(30)
+                self.assertFalse(process.is_alive())
+                self.assertEqual(process.exitcode, 0)
+        finally:
+            release.set()
+            for process in processes:
+                if process.is_alive():
+                    process.join(30)
+                    if process.is_alive():
+                        process.kill()
+                        process.join()
+            del storage, tensor
+            torch.accelerator.ipc_collect()
 
     @parametrize("expandable", [False, True])
     @parametrize("peer", [False, True])
