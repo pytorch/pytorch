@@ -66,6 +66,7 @@ std::shared_ptr<ForwardADLevel> ForwardADLevel::try_get_by_idx(uint64_t idx) {
   }
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape)
 ForwardADLevel::~ForwardADLevel() {
   std::lock_guard<std::mutex> lock(mutex_);
   auto it = grads_.begin();

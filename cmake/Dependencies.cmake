@@ -1772,8 +1772,6 @@ find_package(ZVECTOR) # s390x simd support
 # Since PyTorch C API depends on it, make it available for projects that
 # depend on PyTorch.
 set(FMT_INSTALL ON)
-# Keep clang-tidy from reporting findings inside fmt headers.
-set(FMT_SYSTEM_HEADERS ON)
 set(TEMP_BUILD_SHARED_LIBS ${BUILD_SHARED_LIBS})
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build shared libs" FORCE)
 add_subdirectory(${PROJECT_SOURCE_DIR}/third_party/fmt)
