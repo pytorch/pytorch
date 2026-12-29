@@ -198,7 +198,18 @@ class ContinuousBernoulli(ExponentialFamily):
             + cut_probs
             - 1.0
         ) / (2.0 * cut_probs - 1.0)
-        unbounded_cdfs = torch.where(self._outside_unstable_region(), cdfs, value)
+        x = self.probs - 0.5
+        vx = value * (value - 1.0)
+        taylor = (
+            value
+            + (
+                2.0
+                + (4.0 / 3.0 * (2.0 * value - 1.0) + 8.0 / 3.0 * (vx + 1.0) * x) * x
+            )
+            * vx
+            * x
+        )
+        unbounded_cdfs = torch.where(self._outside_unstable_region(), cdfs, taylor)
         return torch.where(
             torch.le(value, 0.0),
             0,
@@ -207,6 +218,21 @@ class ContinuousBernoulli(ExponentialFamily):
 
     def icdf(self, value):
         cut_probs = self._cut_probs()
+        x = self.probs - 0.5
+        ux = value * (value - 1.0)
+        taylor = (
+            value
+            + (
+                -2.0
+                + (
+                    8.0 / 3.0 * (2.0 * value - 1.0)
+                    - 16.0 / 3.0 * (3.0 * ux + 1.0) * x
+                )
+                * x
+            )
+            * ux
+            * x
+        )
         return torch.where(
             self._outside_unstable_region(),
             (
@@ -214,7 +240,7 @@ class ContinuousBernoulli(ExponentialFamily):
                 - torch.log1p(-cut_probs)
             )
             / (torch.log(cut_probs) - torch.log1p(-cut_probs)),
-            value,
+            taylor,
         )
 
     def entropy(self):

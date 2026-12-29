@@ -4306,6 +4306,87 @@ class TestDistributionsDevice(DistributionsTestCase):
         )
         self.assertEqual(ContinuousBernoulli(p).sample((2,)).size(), (2, 2, 3, 5))
 
+    def test_continuous_bernoulli_cdf_icdf_grad_at_half(self):
+        for dtype in (torch.float64, torch.float32):
+            u = torch.tensor([0.0, 0.25, 0.5, 0.75, 1.0], dtype=dtype)
+            theta = torch.zeros_like(u, requires_grad=True)
+            dist_logits = ContinuousBernoulli(logits=theta)
+            cdf = dist_logits.cdf(u)
+            icdf = dist_logits.icdf(u)
+            self.assertEqual(cdf, u)
+            self.assertEqual(icdf, u)
+            (g_cdf,) = torch.autograd.grad(cdf.sum(), theta, retain_graph=True)
+            (g_icdf,) = torch.autograd.grad(icdf.sum(), theta)
+            self.assertEqual(g_cdf, u * (u - 1.0) / 2.0)
+            self.assertEqual(g_icdf, u * (1.0 - u) / 2.0)
+
+            p = torch.full_like(u, 0.5, requires_grad=True)
+            dist_probs = ContinuousBernoulli(probs=p)
+            (g_cdf_p,) = torch.autograd.grad(
+                dist_probs.cdf(u).sum(), p, retain_graph=True
+            )
+            (g_icdf_p,) = torch.autograd.grad(dist_probs.icdf(u).sum(), p)
+            self.assertEqual(g_cdf_p, 2.0 * u * (u - 1.0))
+            self.assertEqual(g_icdf_p, 2.0 * u * (1.0 - u))
+
+        u_val = torch.tensor([0.25, 0.5, 0.75], dtype=torch.float64, requires_grad=True)
+        d0 = ContinuousBernoulli(logits=torch.tensor(0.0, dtype=torch.float64))
+        (g_u_cdf,) = torch.autograd.grad(d0.cdf(u_val).sum(), u_val)
+        (g_u_icdf,) = torch.autograd.grad(d0.icdf(u_val).sum(), u_val)
+        self.assertEqual(g_u_cdf, torch.ones_like(u_val))
+        self.assertEqual(g_u_icdf, torch.ones_like(u_val))
+
+        for val in (0.25, 0.5, 0.75):
+            u_scalar = torch.tensor(val, dtype=torch.float64)
+            for l0 in (-0.002, 0.0, 0.002):
+                theta = torch.tensor(l0, dtype=torch.float64, requires_grad=True)
+                self.assertTrue(
+                    gradcheck(lambda t: ContinuousBernoulli(logits=t).cdf(u_scalar), (theta,))
+                )
+                self.assertTrue(
+                    gradcheck(lambda t: ContinuousBernoulli(logits=t).icdf(u_scalar), (theta,))
+                )
+                self.assertTrue(
+                    torch.autograd.gradgradcheck(
+                        lambda t: ContinuousBernoulli(logits=t).cdf(u_scalar), (theta,)
+                    )
+                )
+                self.assertTrue(
+                    torch.autograd.gradgradcheck(
+                        lambda t: ContinuousBernoulli(logits=t).icdf(u_scalar), (theta,)
+                    )
+                )
+
+        # Boundary continuity at default lims=(0.499, 0.501)
+        u_grid = torch.tensor([0.1, 0.25, 0.5, 0.75, 0.9], dtype=torch.float64)
+        for p_b in (0.499, 0.501):
+            eps = 1e-12 if p_b > 0.5 else -1e-12
+            p_out = torch.tensor(p_b + eps, dtype=torch.float64)
+            p_in = torch.tensor(p_b - eps, dtype=torch.float64)
+            self.assertEqual(
+                ContinuousBernoulli(probs=p_out).cdf(u_grid),
+                ContinuousBernoulli(probs=p_in).cdf(u_grid),
+                atol=1e-10,
+                rtol=0,
+            )
+            self.assertEqual(
+                ContinuousBernoulli(probs=p_out).icdf(u_grid),
+                ContinuousBernoulli(probs=p_in).icdf(u_grid),
+                atol=1e-10,
+                rtol=0,
+            )
+
+        # Broadcasting across batch and sample shapes
+        b_logits = torch.zeros(2, dtype=torch.float64, requires_grad=True)
+        b_u = torch.full((3, 2), 0.5, dtype=torch.float64)
+        b_dist = ContinuousBernoulli(logits=b_logits)
+        self.assertEqual(b_dist.cdf(b_u).shape, (3, 2))
+        self.assertEqual(b_dist.icdf(b_u).shape, (3, 2))
+        (g_b_cdf,) = torch.autograd.grad(b_dist.cdf(b_u).sum(), b_logits, retain_graph=True)
+        (g_b_icdf,) = torch.autograd.grad(b_dist.icdf(b_u).sum(), b_logits)
+        self.assertEqual(g_b_cdf, torch.full((2,), -0.375, dtype=torch.float64))
+        self.assertEqual(g_b_icdf, torch.full((2,), 0.375, dtype=torch.float64))
+
     def test_lkj_cholesky_log_prob(self):
         def tril_cholesky_to_tril_corr(x):
             x = vec_to_tril_matrix(x, -1)
