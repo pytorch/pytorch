@@ -23,6 +23,7 @@ try:
         _ACCEPTED_IN_THE_REPORT,
         aot_compile_forward,
         AOTCompileTestCase,
+        compile_with_guard_filter,
         DictBranchModule,
         make_scaling_forward,
         NeverReChecked,
@@ -38,6 +39,7 @@ except ImportError:
         _ACCEPTED_IN_THE_REPORT,
         aot_compile_forward,
         AOTCompileTestCase,
+        compile_with_guard_filter,
         DictBranchModule,
         make_scaling_forward,
         NeverReChecked,
@@ -534,12 +536,7 @@ class TestAOTCompileNoMatch(AOTCompileTestCase):
         # verbose code part to quote, so an empty list cannot stand for "this tree
         # passed" -- reason.result is what says that. Read as a pass, this call
         # gets served a graph compiled for a set of another size.
-        model = torch.compile(
-            SetIterModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": drop_sequence_length_guards},
-        )
+        model = compile_with_guard_filter(SetIterModule(), drop_sequence_length_guards)
         x = torch.randn(3, 3)
         one, two = object(), object()
         model._aot_compile([ModelInput(args=(x, {one, two}), kwargs={}, contexts=[])])
