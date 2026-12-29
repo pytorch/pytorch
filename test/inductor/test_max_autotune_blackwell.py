@@ -3,13 +3,18 @@ import contextlib
 import dataclasses
 import re
 import unittest
+from functools import partial
 from unittest import mock
 
 import torch
 from torch._dynamo.exc import BackendCompilerFailed
 from torch._inductor import config
 from torch._inductor.async_compile import AsyncCompile
-from torch._inductor.autows_utils import has_two_ctas, meta_ws_enabled
+from torch._inductor.autows_utils import (
+    has_tile_prefetch_depth,
+    has_two_ctas,
+    meta_ws_enabled,
+)
 from torch._inductor.codegen import simd
 from torch._inductor.heuristics.registry import (
     _HEURISTIC_CACHE,
@@ -215,6 +220,169 @@ class TestMaxAutotuneBlackwell(TestCase):
         if host_side_tma and tma_store and not dynamic:
             # The store descriptor is host-side too, so nothing is built in-kernel.
             FileCheck().check_not("tl.make_tensor_descriptor").run(code[0])
+
+    @contextlib.contextmanager
+    def _pinned_clc_config(
+        self, two_ctas, data_partition_factor, *, tma_store=True, host_side_tma=False
+    ):
+        """Restrict autotuning to CLC autoWS configs of one block size."""
+        block_m, block_n = {
+            (False, 1): (128, 64),
+            (False, 2): (256, 128),
+            (True, 1): (128, 256),
+            (True, 2): (128, 256),
+        }[two_ctas, data_partition_factor]
+        if two_ctas and not has_two_ctas():
+            self.skipTest("Triton lacks tl.dot(two_ctas=)")
+        if not has_tile_prefetch_depth():
+            self.skipTest("Triton autoWS loops lack tile_prefetch_depth")
+        with config.patch(
+            {
+                "max_autotune": True,
+                "benchmark_template_fusion": False,  # always fuse epilogues
+                "triton.enable_persistent_tma_matmul": True,
+                "triton.enable_template_autows": True,
+                "triton.enable_template_tma_store": tma_store,
+                "triton.enable_host_side_tma": host_side_tma,
+                "triton.blackwell_persistent_clc": True,
+                "triton.blackwell_persistent_clc_two_ctas": True,
+                "triton.blackwell_persistent_clc_tile_prefetch_depth": 4,
+                "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
+                "test_configs.autotune_choice_desc_regex": (
+                    rf"(?=.*BLOCK_M={block_m}\b)(?=.*BLOCK_N={block_n}\b)"
+                    rf"(?=.*BLOCK_K=64\b)(?=.*TILE_PREFETCH_DEPTH=4\b)"
+                    rf"(?=.*DATA_PARTITION_FACTOR={data_partition_factor}\b)"
+                    rf"(?=.*TWO_CTAS={two_ctas}\b)(?=.*USE_CLC=True\b)"
+                ),
+            }
+        ):
+            yield
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @unittest.skipIf(not meta_ws_enabled(), "Needs Meta Triton autoWS")
+    @parametrize(
+        "two_ctas,data_partition_factor,tma_store",
+        (
+            (False, 1, False),
+            (False, 2, True),
+            (True, 1, True),  # 2-CTA configs need TMA stores
+            (True, 2, True),
+        ),
+    )
+    @parametrize("op_name", ("mm", "addmm"))
+    @parametrize(
+        "epilogue,host_side_tma", ((False, False), (True, False), (True, True))
+    )
+    def test_blackwell_persistent_tma_clc_tile_schedule(
+        self,
+        two_ctas,
+        data_partition_factor,
+        tma_store,
+        op_name,
+        epilogue,
+        host_side_tma,
+    ):
+        # More tiles than SMs for every config, so CLC applies.
+        M, N, K = 4096, 4096, 512
+        a = torch.randint(-1, 2, (M, K), device=GPU_TYPE).to(torch.bfloat16)
+        b = torch.randint(-1, 2, (K, N), device=GPU_TYPE).to(torch.bfloat16)
+        bias = torch.randint(-1, 2, (N,), device=GPU_TYPE).to(torch.bfloat16)
+        other = torch.randint(-1, 2, (M, N), device=GPU_TYPE).to(torch.bfloat16)
+
+        def fn(a, b):
+            c = torch.mm(a, b) if op_name == "mm" else torch.addmm(bias, a, b)
+            return torch.relu(c) + other if epilogue else c
+
+        ref = a.float() @ b.float()
+        if op_name == "addmm":
+            ref = ref + bias.float()
+        ref = ref.to(torch.bfloat16)
+        if epilogue:
+            ref = torch.relu(ref) + other
+        with self._pinned_clc_config(
+            two_ctas,
+            data_partition_factor,
+            tma_store=tma_store,
+            host_side_tma=host_side_tma,
+        ):
+            c_actual, code = run_and_get_code(torch.compile(fn), a, b)
+        self.assertEqual(c_actual, ref)
+        self.assertEqual("host_tma_descriptor_args" in code[0], host_side_tma)
+        self.assertEqual("def triton_tem_fused_add_" in code[0], epilogue)
+        fc = FileCheck()
+        fc.check(f"TWO_CTAS : tl.constexpr = {two_ctas}")
+        fc.check("tl.clc_tile_scheduler()").check(
+            "tile_prefetch_depth=TILE_PREFETCH_DEPTH"
+        )
+        fc.check(".store([" if tma_store else "tl.store(")
+        fc.check("sched.advance()").run(code[0])
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @unittest.skipIf(not meta_ws_enabled(), "Needs Meta Triton autoWS")
+    @parametrize(
+        "two_ctas,data_partition_factor,host_side_tma",
+        ((False, 1, True), (True, 1, False), (True, 2, True)),
+    )
+    @parametrize("op_name", ("mm", "addmm"))
+    @parametrize("dynamic", ("backed", "unbacked_m", "unbacked_k"))
+    def test_blackwell_persistent_tma_clc_dynamic(
+        self, two_ctas, data_partition_factor, host_side_tma, op_name, dynamic
+    ):
+        # CLC is chosen for the first size; the kernel must also be right for more
+        # tiles, one wave of tiles, and one K tile.
+        M, K, N = 4096, 512, 4096
+        sizes = [(M, K)]
+        if dynamic != "unbacked_k":
+            sizes += [(8192, K), (256, K), (100, K)]
+        if dynamic != "unbacked_m":
+            sizes += [(M, 64), (M, 40)]
+        if dynamic == "backed":
+            sizes.append((100, 40))
+        bias = torch.randint(-1, 2, (N,), device=GPU_TYPE).to(torch.bfloat16)
+
+        def fn(a, b):
+            if dynamic == "unbacked_k":
+                a = a.t()  # TMA can't check strides of an unbacked size
+            return torch.mm(a, b) if op_name == "mm" else torch.addmm(bias, a, b)
+
+        counter = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter)
+        mark_unbacked = partial(
+            torch._dynamo.decorators.mark_unbacked, min=1, max=65536
+        )
+        with self._pinned_clc_config(
+            two_ctas, data_partition_factor, host_side_tma=host_side_tma
+        ):
+            for i, (m, k) in enumerate(sizes):
+                a_shape = (k, m) if dynamic == "unbacked_k" else (m, k)
+                a = torch.randint(-1, 2, a_shape, device=GPU_TYPE).to(torch.bfloat16)
+                b = torch.randint(-1, 2, (k, N), device=GPU_TYPE).to(torch.bfloat16)
+                if dynamic == "backed":
+                    torch._dynamo.mark_dynamic(a, (0, 1))
+                    torch._dynamo.mark_dynamic(b, 0)
+                elif dynamic == "unbacked_m":
+                    mark_unbacked(a, 0, hint_override=M)
+                else:
+                    mark_unbacked(a, 0, hint_override=K, shape_id="k")
+                    mark_unbacked(b, 0, hint_override=K, shape_id="k")
+                if i == 0:
+                    actual, code = run_and_get_code(compiled, a, b)
+                    FileCheck().check(f"TWO_CTAS : tl.constexpr = {two_ctas}").check(
+                        "if M * N == 0:"
+                    ).check("tl.clc_tile_scheduler()").run(code[0])
+                else:
+                    actual = compiled(a, b)
+                ref = (a.t() if dynamic == "unbacked_k" else a).float() @ b.float()
+                if op_name == "addmm":
+                    ref = ref + bias.float()
+                self.assertEqual(actual, ref.to(torch.bfloat16))
+        self.assertEqual(counter.frame_count, 1)
 
     @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),
@@ -2251,6 +2419,120 @@ class TestBlackwellAutoWSConfigs(TestCase):
         self.assertEqual(len(configs), 1)
         self.assertTrue(configs[0]["WARP_SPECIALIZE"])
         self.assertEqual(configs[0]["FLATTEN"], not global_meta_ws)
+
+    @staticmethod
+    def _clc_config(
+        mnk,
+        *,
+        two_ctas=False,
+        op_name="mm",
+        has_tile_prefetch_depth=True,
+        num_sms=148,
+        carveout=None,
+        **clc_config,
+    ):
+        """The heuristic's output for one 128x128x64 autoWS config, independent of
+        the machine's SM count, SM carveout and Triton version."""
+        mat1, mat2 = mock.Mock(), mock.Mock()
+        mat1.get_dtype.return_value = torch.bfloat16
+        mat2.get_dtype.return_value = torch.bfloat16
+        kernel_inputs = MMKernelInputs([mat1, mat2], mat1_idx=0, mat2_idx=1)
+        base = {
+            "A_ROW_MAJOR": True,
+            "BLOCK_M": 128,
+            "BLOCK_N": 128,
+            "BLOCK_K": 64,
+            "num_stages": 3,
+            "num_warps": 4,
+            "WARP_SPECIALIZE": True,
+            "FLATTEN": False,
+            "USE_META_WS": True,
+            "TWO_CTAS": two_ctas,
+        }
+        heuristic_cls = CUDABlackwellPersistentTMATemplateConfigHeuristic
+        with (
+            config.patch(
+                {
+                    "triton.blackwell_persistent_clc": True,
+                    "triton.blackwell_persistent_clc_two_ctas": True,
+                    "triton.blackwell_persistent_clc_tile_prefetch_depth": 4,
+                    **{f"triton.{k}": v for k, v in clc_config.items()},
+                }
+            ),
+            mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
+            mock.patch(
+                "torch._inductor.heuristics.template.triton.has_tile_prefetch_depth",
+                return_value=has_tile_prefetch_depth,
+            ),
+            mock.patch(
+                "torch._inductor.heuristics.template.triton.get_num_sms",
+                return_value=num_sms,
+            ),
+            mock.patch.object(
+                torch._C, "_get_sm_carveout_experimental", return_value=carveout
+            ),
+            mock.patch.object(MMKernelInputs, "mnk_hinted", return_value=mnk),
+            mock.patch.object(
+                heuristic_cls, "_autows_constraints_ok", return_value=True
+            ),
+            mock.patch.object(
+                TMATemplateConfigMixin,
+                "_get_template_configs_impl",
+                return_value=iter([base]),
+            ),
+            mock.patch.object(heuristic_cls, "_allow_tf32", return_value=False),
+        ):
+            (out,) = heuristic_cls()._get_template_configs_impl(kernel_inputs, op_name)
+        return out
+
+    @parametrize("enabled", (False, True))
+    @parametrize("two_ctas", (False, True))
+    @parametrize("two_ctas_flag", (False, True))
+    @parametrize("k", (64, 4096))
+    @parametrize("op_name", ("mm", "scaled_mm"))
+    @parametrize("has_depth", (False, True))
+    def test_clc_tile_schedule(
+        self, enabled, two_ctas, two_ctas_flag, k, op_name, has_depth
+    ):
+        out = self._clc_config(
+            (4096, 4096, k),
+            two_ctas=two_ctas,
+            op_name=op_name,
+            has_tile_prefetch_depth=has_depth,
+            blackwell_persistent_clc=enabled,
+            blackwell_persistent_clc_two_ctas=two_ctas_flag,
+        )
+        expected = (
+            enabled
+            and has_depth
+            and op_name == "mm"
+            and k > 64
+            and (two_ctas_flag or not two_ctas)
+        )
+        self.assertEqual(out["USE_CLC"], expected)
+        self.assertEqual(out["TILE_PREFETCH_DEPTH"], 4 if expected else 1)
+
+    @parametrize(
+        "m,n,two_ctas,expected",
+        (
+            (512, 4096, False, False),  # 128 tiles on 148 SMs
+            (512, 4096, True, False),
+            (4096, 4096, False, True),  # 1024 tiles
+            (4096, 4096, True, True),
+            (512, 4736, False, False),  # 4 x 37 = 148 tiles
+            (512, 4736, True, False),
+            (640, 3712, False, False),  # 5 x 29 = 145 tiles
+            (640, 3712, True, True),  # 2-CTA rounds to 6 x 29 = 174
+        ),
+    )
+    def test_clc_tile_schedule_one_wave(self, m, n, two_ctas, expected):
+        out = self._clc_config((m, n, 4096), two_ctas=two_ctas)
+        self.assertEqual(out["USE_CLC"], expected)
+
+    @parametrize("carveout", (None, 0, 8))
+    def test_clc_tile_schedule_sm_carveout(self, carveout):
+        out = self._clc_config((4096, 4096, 4096), carveout=carveout)
+        self.assertEqual(out["USE_CLC"], not carveout)
 
     @parametrize("tma_store", (False, True))
     def test_narrow_epilogue_tma_box_pruned(self, tma_store):
