@@ -26,8 +26,8 @@ from .higher_order_ops import (
     TorchHigherOrderOperatorVariable,
 )
 from .lazy import LazyVariableTracker
-from .lists import TupleVariable
 from .tensor import SymNodeVariable, TensorVariable
+from .tuples import TupleVariable
 
 
 if TYPE_CHECKING:
