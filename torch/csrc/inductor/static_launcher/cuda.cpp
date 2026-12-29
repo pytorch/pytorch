@@ -852,7 +852,7 @@ bool getCurrentContext(CUcontext* ctx) {
 #endif
 }
 
-static PyObject* fast_launcher_vectorcall(
+PyObject* fast_launcher_vectorcall(
     PyObject* callable,
     PyObject* const* args,
     size_t nargsf,
