@@ -65,8 +65,7 @@ def _warn_deprecated(api: str) -> None:
         _warned_deprecated = True
         warnings.warn(
             f"{api} is deprecated since 2.17 and will be removed in 2.19. Use torch.precompile "
-            "instead. For a migration table see "
-            "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_precompile.html",
+            "instead; the torch.precompile user guide has a migration table.",
             FutureWarning,
             stacklevel=3,
         )
