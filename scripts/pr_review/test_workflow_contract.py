@@ -3108,6 +3108,7 @@ class TestNoWorkflowSetsAnUnmodelledEnvironmentName(unittest.TestCase):
             "A_CLAUDE_ARGS",
             "B_CLAUDE_ARGS",
             # The canary share and opt-in list, read by prepare's routing step.
+            "BOT_LABEL_TIME",
             "PERCENT",
             "AUTHORS",
             "PR_AUTHOR",
@@ -7411,11 +7412,17 @@ class TestTheProvenanceGuardsRejectWhenTheyDisagree(unittest.TestCase):
         read from the API, not whoever triggered the run."""
         prepare = strip_comments(job_block(STAGE2.read_text(), "prepare"))
         step = named_step(prepare, "Choose the review's runner")
+        self.assertLess(prepare.index("id: conversation"), prepare.index("id: route"))
         self.assertRegex(step, r"(?m)^        id: route$")
         env = mapping_items(indented_block(step, "env"))
         self.assertEqual(
             env,
             {
+                "BOT_LABEL_TIME": (
+                    "${{ steps.coords.outputs.trigger_event == 'labeled' && "
+                    "github.event.workflow_run.actor.login == 'pytorch-bot[bot]' && "
+                    "github.event.workflow_run.created_at || '' }}"
+                ),
                 "PERCENT": "${{ vars.PR_REVIEW_SANDBOX_PERCENT }}",
                 "AUTHORS": "${{ vars.PR_REVIEW_SANDBOX_AUTHORS }}",
                 "PR_AUTHOR": "${{ steps.freshness.outputs.author }}",
@@ -8383,7 +8390,42 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
                 os.listdir(work / "pr"), [".git"], "the PR is objects only"
             )
 
-    def route(self, percent, pr="12345", authors="", author="a-contributor"):
+    def test_recent_review_command_only_affects_bot_relabels(self):
+        end = "2026-12-28T12:05:00Z"
+        command = "@pytorchbot review"
+        for time, user, body, label_time, expected in (
+            ("12:00:00", "Alice", command, end, "sandbox"),
+            ("11:59:59", "Alice", command, end, "hosted"),
+            ("12:05:01", "Alice", command, end, "hosted"),
+            ("12:04:00", "Bob", command, end, "hosted"),
+            ("12:04:00", "Alice", "@pytorchbot merge", end, "hosted"),
+            ("12:04:00", "Alice", command, "", "hosted"),
+        ):
+            comment = {
+                "created_at": f"2026-12-28T{time}Z",
+                "kind": "issue_comment",
+                "author": user,
+                "body": body,
+            }
+            with self.subTest(comment=comment, label_time=label_time):
+                route, _ = self.route(
+                    "0", authors='["alice"]', label_time=label_time, comment=comment
+                )
+                self.assertEqual(route, expected)
+        # Without a retained command, keep the normal routing decision.
+        self.assertEqual(
+            self.route("0", authors='["alice"]', label_time=end)[0], "hosted"
+        )
+
+    def route(
+        self,
+        percent,
+        pr="12345",
+        authors="",
+        author="a-contributor",
+        label_time="",
+        comment=None,
+    ):
         with tempfile.TemporaryDirectory() as td:
             # Unset, the variable's expression is ''.
             env = {
@@ -8391,7 +8433,11 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
                 "PERCENT": "" if percent is None else percent,
                 "AUTHORS": authors,
                 "PR_AUTHOR": author,
+                "BOT_LABEL_TIME": label_time,
             }
+            (Path(td) / "pr-comments.json").write_text(
+                json.dumps({"items": [comment] if comment else []})
+            )
             proc, out = run_step(
                 strip_comments(job_block(self.text, "prepare")),
                 "Choose the review's runner",
