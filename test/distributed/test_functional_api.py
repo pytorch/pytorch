@@ -1,10 +1,10 @@
 # Owner(s): ["oncall: distributed"]
 
+import inspect
 import pickle
 import subprocess
 import sys
 import unittest
-from functools import partial, wraps
 
 import torch
 import torch.distributed as dist
@@ -28,6 +28,7 @@ from torch.testing._internal.common_distributed import (
     DistributedTestBase,
     MultiThreadedTestCase,
     TEST_SKIPS,
+    with_comms,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -365,6 +366,71 @@ class TestPublicAPI(TestCase):
             self.assertEqual(obj.__module__, funcol.__name__)
             self.assertIs(pickle.loads(pickle.dumps(obj)), obj)
 
+    def test_no_unexported_public_collectives(self):
+        import torch.distributed.functional_collectives as funcol
+
+        # Deprecated *_tensor aliases, unexported legacy user-facing helpers
+        # (*_autograd, allow_inflight_collective_as_graph_input_ctx), and
+        # internal Dynamo *_inplace remap targets that stay on
+        # torch.distributed._functional_collectives.
+        known_unexported = {
+            "all_gather_inplace",
+            "all_gather_into_tensor_coalesced",
+            "all_gather_single_autograd",
+            "all_gather_tensor",
+            "all_gather_tensor_autograd",
+            "all_gather_tensor_inplace",
+            "all_reduce_inplace",
+            "all_to_all_inplace",
+            "all_to_all_single_autograd",
+            "allow_inflight_collective_as_graph_input_ctx",
+            "batch_p2p_ops_inplace",
+            "irecv_inplace",
+            "isend_inplace",
+            "reduce_scatter_inplace",
+            "reduce_scatter_single_autograd",
+            "reduce_scatter_tensor",
+            "reduce_scatter_tensor_autograd",
+            "reduce_scatter_tensor_coalesced",
+            "reduce_scatter_tensor_inplace",
+        }
+        # torch.library.register_autograd backward/setup_context callbacks.
+        internal_suffixes = ("_backward", "_setup_context")
+
+        def _defining_module(obj):
+            return getattr(getattr(obj, "_init_fn", obj), "__module__", None)
+
+        defined = {
+            name
+            for name, obj in inspect.getmembers(ft_c)
+            if not name.startswith("_")
+            and callable(obj)
+            and _defining_module(obj) in (ft_c.__name__, funcol.__name__)
+            and not name.endswith(internal_suffixes)
+        }
+        stale = sorted(known_unexported - defined)
+        self.assertEqual(
+            stale,
+            [],
+            "Remove stale entries from known_unexported; they no longer exist on "
+            "torch.distributed._functional_collectives.",
+        )
+        overlap = sorted(known_unexported & set(funcol.__all__))
+        self.assertEqual(
+            overlap,
+            [],
+            "Entries exported in torch.distributed.functional_collectives.__all__ "
+            "must not also appear in known_unexported.",
+        )
+        unexported = sorted(defined - set(funcol.__all__) - known_unexported)
+        self.assertEqual(
+            unexported,
+            [],
+            "New non-underscored APIs in torch.distributed._functional_collectives "
+            "must be exported in torch.distributed.functional_collectives.__all__ "
+            "(or prefixed with '_' if internal).",
+        )
+
     def test_private_import_loads_public_module(self):
         # FX codegen resolves functions by their __module__ path.
         code = (
@@ -497,54 +563,32 @@ def exit_if_lt_x_accelerators(x):
             sys.exit(TEST_SKIPS[f"multi-device-{x}"].exit_code)
 
 
-def with_comms(func=None):
-    if func is None:
-        return partial(with_comms)
-
-    @wraps(func)
-    def wrapper(self, *args, **kwargs):
-        # The injected device can carry an index, such as "cuda:0". Use the type.
-        device = torch.device(kwargs["device"]).type
-        if (
-            self.backend(device) != dist.Backend.GLOO
-            and torch.accelerator.device_count() < self.world_size
-        ):
-            sys.exit(TEST_SKIPS[f"multi-device-{self.world_size}"].exit_code)
-
-        kwargs["device"] = device
-        self.pg = self.create_pg(device=device)
-        try:
-            return func(self, *args, **kwargs)
-        finally:
-            torch.distributed.destroy_process_group()
-
-    return wrapper
-
-
 class TestCollectivesWithDistributedBackend(DistributedTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @with_comms()
+    @with_comms
     def test_all_gather_into_tensor_coalesced(self, device):
         exit_if_lt_x_accelerators(self.world_size)
+        device_type = torch.device(device).type
         tensors = [
-            torch.ones([4], device=device),
-            torch.ones([4], device=device) + 1,
+            torch.ones([4], device=device_type),
+            torch.ones([4], device=device_type) + 1,
         ]
-        mesh = dt.DeviceMesh(device, torch.arange(self.world_size))
+        mesh = dt.DeviceMesh(device_type, torch.arange(self.world_size))
 
         res = ft_c.all_gather_single_coalesced(tensors, mesh)
         self.assertEqual(2, len(res))
         self.assertEqual(torch.ones([4 * dist.get_world_size()]), res[0])
         self.assertEqual(torch.ones([4 * dist.get_world_size()]) + 1, res[1])
 
-    @with_comms()
+    @with_comms
     def test_all_to_all_single(self, device):
-        mesh = dt.DeviceMesh(device, torch.arange(self.world_size))
+        device_type = torch.device(device).type
+        mesh = dt.DeviceMesh(device_type, torch.arange(self.world_size))
         rank = dist.get_rank()
 
         row = self.world_size * (rank + 1) * (self.world_size + 1) / 2
-        x = torch.ones(int(row), 5, device=device) * (rank + 1)
+        x = torch.ones(int(row), 5, device=device_type) * (rank + 1)
         split_sizes = [(i + 1) * (rank + 1) for i in range(self.world_size)]
         y = ft_c.all_to_all_single(
             x, output_split_sizes=split_sizes, input_split_sizes=split_sizes, group=mesh
@@ -555,13 +599,14 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
         expected = torch.cat(expected)
         self.assertEqual(y, expected)
 
-    @with_comms()
+    @with_comms
     def test_all_to_all_single_1d_input(self, device):
-        mesh = dt.DeviceMesh(device, torch.arange(self.world_size))
+        device_type = torch.device(device).type
+        mesh = dt.DeviceMesh(device_type, torch.arange(self.world_size))
         rank = dist.get_rank()
 
         row = self.world_size * (rank + 1) * (self.world_size + 1) / 2
-        x = torch.ones(int(row), device=device) * (rank + 1)
+        x = torch.ones(int(row), device=device_type) * (rank + 1)
         split_sizes = [(i + 1) * (rank + 1) for i in range(self.world_size)]
         y = ft_c.all_to_all_single(
             x, output_split_sizes=split_sizes, input_split_sizes=split_sizes, group=mesh
@@ -572,12 +617,15 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
         expected = torch.cat(expected)
         self.assertEqual(y, expected)
 
-    @with_comms()
+    @with_comms
     def test_all_to_all_single_split_sizes_none(self, device):
-        mesh = dt.DeviceMesh(device, torch.arange(self.world_size))
+        device_type = torch.device(device).type
+        mesh = dt.DeviceMesh(device_type, torch.arange(self.world_size))
         rank = dist.get_rank()
 
-        x = torch.ones(self.world_size, self.world_size, device=device) * (rank + 1)
+        x = torch.ones(self.world_size, self.world_size, device=device_type) * (
+            rank + 1
+        )
         y = ft_c.all_to_all_single(
             x, output_split_sizes=None, input_split_sizes=None, group=mesh
         )
@@ -592,13 +640,14 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
         "Inductor+gpu needs triton and recent GPU arch",
         device_type=("cuda", "xpu"),
     )
-    @with_comms()
+    @with_comms
     def test_tracing(self, device):
         def allreduce(t, pg):
             return ft_c.all_reduce(t, "sum", pg)
 
         compiled_allreduce = torch.compile(allreduce, fullgraph=True)
-        compiled_allreduce(torch.randn(8, device=device), self.pg)
+        device_type = torch.device(device).type
+        compiled_allreduce(torch.randn(8, device=device_type), self.pg)
 
     @skipIf(
         not has_triton(),
@@ -625,7 +674,7 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
         "Inductor+gpu needs triton and recent GPU arch",
         device_type=("cuda", "xpu"),
     )
-    @with_comms()
+    @with_comms
     def test_tracing_with_dce_code(self, device):
         if self.world_size > 2:
             return
@@ -640,7 +689,8 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
                 return batch * 5
 
         compiled_func = torch.compile(func)
-        compiled_func(torch.ones((100,), device=device), self.pg, self.rank)
+        device_type = torch.device(device).type
+        compiled_func(torch.ones((100,), device=device_type), self.pg, self.rank)
         dist.barrier()
 
 
@@ -653,13 +703,14 @@ class TestDistributedBackendCollectivesWithWorldSize4(
     def world_size(self):
         return 4
 
-    @with_comms()
+    @with_comms
     def test_permute_tensor_with_sub_group(self, device):
         exit_if_lt_x_accelerators(self.world_size)
+        device_type = torch.device(device).type
         mesh_dim_names = ["dp", "tp"]
 
         mesh_2d = dt.init_device_mesh(
-            device, (2, self.world_size // 2), mesh_dim_names=mesh_dim_names
+            device_type, (2, self.world_size // 2), mesh_dim_names=mesh_dim_names
         )
 
         for mesh_name in mesh_dim_names:
@@ -667,11 +718,13 @@ class TestDistributedBackendCollectivesWithWorldSize4(
             rank = mesh.get_local_rank()
 
             # rank0: [0., 1.], rank1: [2., 3.]
-            send_tensor = torch.arange(2, dtype=torch.float32, device=device) + 2 * rank
+            send_tensor = (
+                torch.arange(2, dtype=torch.float32, device=device_type) + 2 * rank
+            )
             recvd_tensor = ft_c.permute_tensor(send_tensor, [1, 0], group=mesh)
 
             # rank0: [2., 3.], rank1: [0., 1.]
-            expected = torch.arange(2, dtype=torch.float32, device=device) + 2 * (
+            expected = torch.arange(2, dtype=torch.float32, device=device_type) + 2 * (
                 (rank - 1 + 2) % 2
             )
             self.assertEqual(
@@ -782,10 +835,11 @@ class TestFunctionalAutograd(TestCase):
 class TestFunctionalAutogradWithDistributedBackend(DistributedTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @with_comms()
+    @with_comms
     def test_all_to_all_single(self, device) -> None:
+        device_type = torch.device(device).type
         group = self.pg
-        t = torch.ones((self.world_size, 2), requires_grad=True, device=device)
+        t = torch.ones((self.world_size, 2), requires_grad=True, device=device_type)
 
         sizes = [1] * self.world_size
         if not t.requires_grad:

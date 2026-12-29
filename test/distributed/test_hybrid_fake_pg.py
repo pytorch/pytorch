@@ -3,15 +3,18 @@
 import os
 import socket
 import sys
+import threading
 from datetime import timedelta
 from unittest import mock
 
 import torch
 import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
+from torch._C._distributed_c10d import FakeWork
 from torch.distributed._backends import hybrid_fake as hybrid_fake_module
 from torch.distributed._backends.fake import FakeProcessGroup
 from torch.distributed._backends.hybrid_fake import (
+    _DeferredWork,
     HybridFakeProcessGroup,
     init_hybrid_fake_process_group,
 )
@@ -67,6 +70,12 @@ def a2a_send_rows(v, j):
     return (v + 2 * j) % 4
 
 
+def copy_and_gather_always(out_counts, src_counts, donor, unit_bytes):
+    # Stands in for _copy_and_gather_plan to force _copy_and_gather.
+    seg_counts = [src_counts[k] for k in donor]
+    return hybrid_fake_module._slot_kinds(out_counts, seg_counts)
+
+
 def tiled(seg, n):
     # A slot of n rows filled from `seg` the way a simulated rank's slot is.
     if seg.size(0) == 0:
@@ -102,9 +111,8 @@ def make_backend(rank, members, real_ranks, policy="round_robin", device_types=N
     opts = HybridFakeProcessGroup.Options()
     opts.real_ranks = real_ranks
     opts.donor_policy = policy
-    opts.device_types = device_types
     return HybridFakeProcessGroup._create_internal(
-        rank, members, opts, dist.HashStore(), _TIMEOUT, "test"
+        rank, members, opts, device_types, dist.HashStore(), _TIMEOUT, "test"
     )
 
 
@@ -158,8 +166,10 @@ def launch_worker(process_rank, real_ranks, port):
     )
     try:
         me = real_ranks[process_rank]
-        assert dist.get_rank() == me, dist.get_rank()
-        assert dist.get_world_size() == W, dist.get_world_size()
+        if dist.get_rank() != me:
+            raise AssertionError(dist.get_rank())
+        if dist.get_world_size() != W:
+            raise AssertionError(dist.get_world_size())
         donor = donors(list(range(W)), real_ranks)
         t = value(me)
         dist.all_reduce(t)
@@ -198,11 +208,11 @@ class TestHybridFakeTopology(TestCase):
         self.assertEqual(pg._real_process_ranks, [2])
 
     def test_rank_must_be_real(self):
-        with self.assertRaisesRegex(RuntimeError, "not in real_ranks"):
+        with self.assertRaisesRegex(ValueError, "not in real_ranks"):
             make_backend(1, list(range(W)), [0, 2])
 
     def test_real_ranks_sorted_unique(self):
-        with self.assertRaisesRegex(RuntimeError, "sorted and unique"):
+        with self.assertRaisesRegex(ValueError, "sorted and unique"):
             make_backend(0, list(range(W)), [2, 0])
 
     def test_split_leaves_caller_options_untouched(self):
@@ -224,7 +234,9 @@ class TestHybridFakeTopology(TestCase):
         self.assertEqual(child._donor, [0, 0, 2, 0])
 
     def test_unbound_device_creates_no_inner(self):
-        pg = make_backend(0, list(range(4)), [0, 2], device_types=("cuda",))
+        pg = make_backend(0, list(range(4)), [0, 2])
+        # Bound after creation, which would otherwise create NCCL over [0, 2].
+        pg._device_types = ("cuda",)
         t = value(0)
         with self.assertRaisesRegex(RuntimeError, r"bound to \['cuda'\], not cpu"):
             pg.allreduce([t])
@@ -258,9 +270,53 @@ class TestHybridFakeTopology(TestCase):
         self.assertTrue(work.is_completed())
         self.assertEqual(out, value(0).repeat(4))
 
+    def test_deferred_post_step_runs_once(self):
+        # Two threads wait on one work: the post-step runs once, and neither
+        # returns before it has written the output.
+        out = torch.zeros(4)
+        calls = []
+        entered, second_waiting = threading.Event(), threading.Event()
+
+        def post():
+            calls.append(None)
+            entered.set()
+            second_waiting.wait(timeout=60)
+            out.fill_(1.0)
+
+        work = _DeferredWork([FakeWork()], post, [], [out])
+        seen = []
+
+        def waiter(signal=None):
+            if signal is not None:
+                signal.set()
+            work.wait()
+            seen.append(out.clone())
+
+        threads = [threading.Thread(target=waiter)]
+        threads[0].start()
+        self.assertTrue(entered.wait(timeout=60))
+        threads.append(threading.Thread(target=waiter, args=(second_waiting,)))
+        threads[1].start()
+        for t in threads:
+            t.join(timeout=60)
+            self.assertFalse(t.is_alive())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(seen, [torch.ones(4)] * 2)
+
     def test_direct_construction_rejected(self):
         with self.assertRaises(TypeError):
             HybridFakeProcessGroup(0, 1)
+
+    def test_default_timeout_follows_replaced_backend(self):
+        c10d = dist.distributed_c10d
+        for backend in ("cpu:hybrid_fake", "cpu:hybrid_fake,cuda:hybrid_fake"):
+            self.assertEqual(
+                c10d._get_default_timeout(backend), dist.constants.default_pg_timeout
+            )
+        nccl_timeout = dist.constants.default_pg_nccl_timeout
+        if not isinstance(nccl_timeout, timedelta):
+            self.skipTest("NCCL support is not compiled")
+        self.assertEqual(c10d._get_default_timeout("cuda:hybrid_fake"), nccl_timeout)
 
 
 class TestHybridFakeSingleRealParity(TestCase):
@@ -447,7 +503,7 @@ class TestHybridFakeSingleRealInit(TestCase):
         backend = dist.get_backend_impl(group, torch.device("cpu"))
         self.assertIsInstance(backend, HybridFakeProcessGroup)
         self.assertEqual(backend.options.real_ranks, [0])
-        self.assertEqual(backend.options.device_types, ("cpu",))
+        self.assertEqual(backend._device_types, ("cpu",))
         t = value(0)
         dist.all_reduce(t, group=group)
         self.assertEqual(t, value(0) * 3)
@@ -471,6 +527,31 @@ class TestHybridFakeSingleRealInit(TestCase):
             RuntimeError, "No backend type associated with device type cpu"
         ):
             dist.all_reduce(value(0))
+
+    def test_cpu_subgroup_of_cuda_bound_world(self):
+        init_hybrid_fake_process_group(
+            W, [0], device_types=("cuda",), rank=0, store=dist.HashStore()
+        )
+        group = dist.new_group(backend="cpu:hybrid_fake")
+        backend = dist.get_backend_impl(group, torch.device("cpu"))
+        self.assertEqual(backend._device_types, ("cpu",))
+        t = value(0)
+        dist.all_reduce(t, group=group)
+        self.assertEqual(t, value(0) * W)
+
+    def test_mixed_backend_binds_only_its_devices(self):
+        options = HybridFakeProcessGroup.Options()
+        options.real_ranks = [0]
+        dist.init_process_group(
+            backend="cpu:gloo,cuda:hybrid_fake",
+            rank=0,
+            world_size=1,
+            store=dist.HashStore(),
+            pg_options=options,
+        )
+        backend = dist.get_backend_impl(dist.group.WORLD, torch.device("cuda"))
+        self.assertIsInstance(backend, HybridFakeProcessGroup)
+        self.assertEqual(backend._device_types, ("cuda",))
 
     def test_device_types_validated(self):
         for device_types in ((), ("cpu", "mtia")):
@@ -502,7 +583,7 @@ class TestHybridFakeSingleRealInit(TestCase):
             backend = dist.get_backend_impl(group, torch.device("cpu"))
             self.assertEqual(backend.options.real_ranks, [0])
             self.assertEqual(backend.options.donor_policy, "first")
-            self.assertEqual(backend.options.device_types, ("cpu",))
+            self.assertEqual(backend._device_types, ("cpu",))
             self.assertIsNone(opts.donor_policy)
         with self.assertRaisesRegex(TypeError, "got Options"):
             dist.new_group([0, 1, 2], pg_options=FakeProcessGroup.Options())
@@ -528,11 +609,92 @@ class TestHybridFakeSingleRealInit(TestCase):
 
     def test_options_required(self):
         with self.assertRaisesRegex(
-            RuntimeError, "requires HybridFakeProcessGroup.Options"
+            ValueError, "requires HybridFakeProcessGroup.Options"
         ):
             dist.init_process_group(
                 backend="hybrid_fake", rank=0, world_size=W, store=dist.HashStore()
             )
+
+    def test_bad_donor_policy_rejected_by_backend(self):
+        options = HybridFakeProcessGroup.Options()
+        options.real_ranks = [0]
+        options.donor_policy = "last"
+        with self.assertRaisesRegex(ValueError, "donor_policy"):
+            dist.init_process_group(
+                backend="cpu:hybrid_fake",
+                rank=0,
+                world_size=W,
+                store=dist.HashStore(),
+                pg_options=options,
+            )
+        self.assertFalse(dist.is_initialized())
+
+    def test_init_barrier_and_detail_rejected_by_backend(self):
+        options = HybridFakeProcessGroup.Options()
+        options.real_ranks = [0]
+        barrier = mock.patch.dict(os.environ, {"TORCH_DIST_INIT_BARRIER": "1"})
+        detail = mock.patch.object(
+            dist, "get_debug_level", return_value=dist.DebugLevel.DETAIL
+        )
+        for patch in (barrier, detail):
+            with patch, self.assertRaisesRegex(ValueError, "TORCH_DIST_INIT_BARRIER"):
+                dist.init_process_group(
+                    backend="cpu:hybrid_fake",
+                    rank=0,
+                    world_size=W,
+                    store=dist.HashStore(),
+                    pg_options=options,
+                )
+            self.assertFalse(dist.is_initialized())
+
+
+class TestCopyAndGatherPlan(TestCase):
+    """The uneven all-to-all fill the selection rule picks where one was
+    clearly faster on A100 (median ms in the comments)."""
+
+    hw_classification = HardwareClassification.CPU
+
+    def plan(self, out_counts, seg_counts, unit_bytes=4):
+        donor = [v % len(seg_counts) for v in range(len(out_counts))]
+        return hybrid_fake_module._copy_and_gather_plan(
+            out_counts, seg_counts, donor, unit_bytes
+        )
+
+    def test_small_fills(self):
+        # 64K units in 8 slots: half odd, gather 0.26 vs 0.35; all copies,
+        # gather 0.25 vs 0.05.
+        self.assertIsNone(self.plan([8192 - v % 2 for v in range(8)], [8192] * 8))
+        self.assertEqual(self.plan([8192] * 8, [8192] * 8), (list(range(8)), [], []))
+
+    def test_large_fills(self):
+        # 64M units in 1024 slots: all copies, gather 6.4 vs 0.86; all odd,
+        # gather 6.0 vs 7.2.
+        seg = [60000 + 1000 * k for k in range(8)]
+        copies = [seg[v % 8] for v in range(1024)]
+        self.assertEqual(self.plan(copies, seg), (list(range(1024)), [], []))
+        self.assertIsNone(self.plan([n + 1 for n in copies], seg))
+
+    def test_many_small_slots(self):
+        # 4M units in 1024 slots, 99% copies: gather 0.57 vs 1.2, as each
+        # copied slot costs host time.
+        out = [4095 if v % 100 == 8 else 4096 for v in range(1024)]
+        self.assertIsNone(self.plan(out, [4096] * 8))
+
+    def test_rows(self):
+        # 256-byte units: 4M in 8 slots, half odd, gather 2.1 vs 3.2; 1M in 64
+        # slots, all copies, gather 0.60 vs 0.48.
+        half_odd = [(1 << 19) - v % 2 for v in range(8)]
+        self.assertIsNone(self.plan(half_odd, [1 << 19] * 8, 256))
+        kinds = self.plan([1 << 14] * 64, [1 << 14] * 8, 256)
+        self.assertEqual(kinds, (list(range(64)), [], []))
+
+    def test_empty_segment(self):
+        # 64M units in 64 slots, those of donor 7 empty and the others odd:
+        # gather 7.5 vs 5.8, as a gather over all slots masks every unit.
+        seg = [1 << 20] * 7 + [0]
+        out = [(1 << 20) + (v % 8 != 7) for v in range(64)]
+        odd = [v for v in range(64) if v % 8 != 7]
+        self.assertEqual(self.plan(out, seg), ([], list(range(7, 64, 8)), odd))
 
 
 class _HybridSetup:
@@ -650,13 +812,20 @@ class _HybridCollectiveTests(_HybridSetup):
         ]
         self.assertEqual(out, torch.cat(expected))
 
-        outs = [torch.zeros(3 if d[v] == v else v % 4 + 1) for v in range(W)]
-        dist.all_to_all(outs, [10.0 * me + j + torch.arange(3.0) for j in range(W)])
-        expected = [
-            tiled(10.0 * d[v] + me + torch.arange(3.0), len(o))
-            for v, o in enumerate(outs)
-        ]
-        self.assertEqual(outs, expected)
+        # Gloo needs equal sizes, so each rank sends c elements to each rank; a
+        # simulated slot of 1 or 7 elements truncates or tiles its donor's, and
+        # is zeroed when c is 0.
+        for c in (2, 0):
+            sizes = [c if d[v] == v else 1 + 6 * ((v + me) % 2) for v in range(W)]
+            outs = [torch.full((n,), -1.0) for n in sizes]
+            dist.all_to_all(
+                outs, [10.0 * me + j + torch.arange(float(c)) for j in range(W)]
+            )
+            expected = [
+                tiled(10.0 * d[v] + me + torch.arange(float(c)), n)
+                for v, n in enumerate(sizes)
+            ]
+            self.assertEqual(outs, expected)
 
     def test_rooted(self):
         for root in range(W):
@@ -776,6 +945,23 @@ class TestHybridFakeThreeReal(_HybridCollectiveTests, MultiProcContinuousTest):
         self.assertEqual(out, torch.cat(self.modeled(value)))
         work.wait()
 
+    def test_all_to_all_fill_coprime_splits(self):
+        # Donors are [0, 0, 2, 2, 5, 5]. In one call slot 1 tiles a 1-element
+        # segment to 37, slot 3 truncates 5 elements to 3, and slot 4 tiles 4
+        # elements to 11.
+        me, d = self.me, self.donor
+        seg = {0: 1, 2: 5, 5: 4}
+        out_splits = [1, 37, 5, 3, 11, 4]
+
+        def sent(k, j):
+            return 1000.0 * k + 100.0 * j + torch.arange(float(seg[k]))
+
+        out = torch.zeros(sum(out_splits))
+        inp = torch.cat([sent(me, j) for j in range(W)])
+        dist.all_to_all_single(out, inp, out_splits, [seg[me]] * W)
+        expected = [tiled(sent(d[v], me), n) for v, n in enumerate(out_splits)]
+        self.assertEqual(out, torch.cat(expected))
+
     def test_coalesced_gathers_and_reduce_scatters(self):
         outs = [torch.zeros(4 * W, dtype=torch.float64) for _ in range(2)]
         with dist._coalescing_manager():
@@ -807,6 +993,34 @@ class TestHybridFakeThreeReal(_HybridCollectiveTests, MultiProcContinuousTest):
             self.test_coalesced_gathers_and_reduce_scatters()
             self.test_reduce_scatter()
             self.test_all_gather()
+
+    def test_large_row_all_to_alls(self):
+        me, d = self.me, self.donor
+        with mock.patch.object(hybrid_fake_module, "_COPY_ROW_BYTES", 0):
+            self.test_all_to_all_fill()
+            outs = [torch.zeros(3) for _ in range(W)]
+            dist.all_to_all(outs, [10.0 * me + j + torch.arange(3.0) for j in range(W)])
+        self.assertEqual(outs, [10.0 * d[v] + me + torch.arange(3.0) for v in range(W)])
+
+    def test_chunked_all_to_all_fills(self):
+        # Several gather passes per uneven fill.
+        gather_all = mock.patch.object(
+            hybrid_fake_module, "_copy_and_gather_plan", return_value=None
+        )
+        with gather_all, mock.patch.object(hybrid_fake_module, "_GATHER_CHUNK", 3):
+            self.test_all_to_all_fill()
+            self.test_all_to_all_fill_coprime_splits()
+
+    def test_hybrid_all_to_all_fills(self):
+        # Slots as long as their donor segment copied, the others gathered.
+        plan = copy_and_gather_always
+        with (
+            mock.patch.object(hybrid_fake_module, "_copy_and_gather_plan", plan),
+            mock.patch.object(hybrid_fake_module, "_GATHER_CHUNK", 3),
+        ):
+            self.test_all_to_all_fill()
+            self.test_all_to_all_fill_coprime_splits()
+            self.test_functional_all_to_all_single()
 
     def test_recv_any_source(self):
         first, last = self.real_ranks[0], self.real_ranks[-1]

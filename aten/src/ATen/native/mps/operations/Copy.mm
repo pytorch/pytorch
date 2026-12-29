@@ -233,6 +233,9 @@ static at::Tensor& copy_from_mps_(at::Tensor& dst_, const at::Tensor& src_, bool
   const bool direct_copy = dst_.strides() == src_.strides() && is_dense_in_storage(src_) && sameBits;
   if (!direct_copy) {
     dst = at::empty_like(dst_, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
+    // The host-side copy out of the temporary at the end reads it on the CPU right away, so the GPU
+    // must have finished writing it first. Like copy_to_mps_, only a direct copy may stay in flight.
+    non_blocking = false;
   }
 
   auto storage_byte_offset = src_.storage_offset() * src_.itemsize();
