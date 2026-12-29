@@ -4,6 +4,7 @@
 #include <c10/util/irange.h>
 #include <c10/xpu/XPUCachingAllocator.h>
 
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -2495,7 +2496,7 @@ static void uncached_delete(void* ptr) {
 
 class NativeCachingAllocator : public XPUAllocator {
  private:
-  bool enable_ = true;
+  std::atomic<bool> enable_{true};
 
   alignas(hardware_destructive_interference_size) std::mutex mutex;
   ska::flat_hash_map<void*, Block*> allocated_blocks;
@@ -2585,6 +2586,16 @@ class NativeCachingAllocator : public XPUAllocator {
     return block;
   }
 
+  void free_allocated_block(Block* block) {
+    void* ptr = block->ptr;
+    device_allocators[block->device]->free(block);
+    const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
+    if (interp) [[unlikely]] {
+      (*interp)->trace_gpu_memory_deallocation(
+          c10::kXPU, reinterpret_cast<uintptr_t>(ptr));
+    }
+  }
+
   void assertValidDevice(DeviceIndex device) {
     const auto device_num = device_allocators.size();
     TORCH_CHECK(
@@ -2612,11 +2623,11 @@ class NativeCachingAllocator : public XPUAllocator {
   }
 
   void enable(bool value) override {
-    enable_ = value;
+    enable_.store(value, std::memory_order_relaxed);
   }
 
   bool isEnabled() const override {
-    return enable_ && !forceUncachedAllocator();
+    return enable_.load(std::memory_order_relaxed) && !forceUncachedAllocator();
   }
 
   void malloc(
@@ -2645,12 +2656,7 @@ class NativeCachingAllocator : public XPUAllocator {
     }
     Block* block = get_allocated_block(ptr, /* remove */ true);
     TORCH_CHECK(block, "invalid device pointer: ", ptr);
-    device_allocators[block->device]->free(block);
-    const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
-    if (interp) [[unlikely]] {
-      (*interp)->trace_gpu_memory_deallocation(
-          c10::kXPU, reinterpret_cast<uintptr_t>(block->ptr));
-    }
+    free_allocated_block(block);
   }
 
   void emptyCache(MempoolId_t mempool_id) override {
@@ -2727,7 +2733,14 @@ class NativeCachingAllocator : public XPUAllocator {
   }
 
   void raw_delete(void* ptr) override {
+    if (!ptr) {
+      return;
+    }
     if (!isEnabled()) {
+      if (Block* block = get_allocated_block(ptr, /* remove */ true)) {
+        free_allocated_block(block);
+        return;
+      }
       uncached_delete(ptr);
       return;
     }

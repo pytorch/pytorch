@@ -91,13 +91,16 @@ def caching_allocator_delete(mem_ptr: int) -> None:
 
 def caching_allocator_enable(value: bool = True) -> None:
     r"""Enable or disable the XPU caching allocator. On by default."""
-    if is_initialized():
+    if _is_compiled():
         torch._C._xpu_xpuCachingAllocator_enable(value)
 
 
 @contextlib.contextmanager
 def caching_allocator_disabled():
     r"""Context manager that temporarily disables the XPU caching allocator."""
+    if not _is_compiled():
+        yield
+        return
     prev = torch._C._xpu_xpuCachingAllocator_is_enabled()
     caching_allocator_enable(False)
     try:

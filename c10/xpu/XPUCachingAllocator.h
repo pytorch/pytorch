@@ -31,8 +31,10 @@ class XPUAllocator : public DeviceAllocator {
   virtual void* raw_alloc(size_t size) = 0;
   virtual void* raw_alloc_with_stream(size_t size, sycl::queue* queue) = 0;
   virtual void raw_delete(void* ptr) = 0;
-  virtual void enable(bool value) = 0;
-  virtual bool isEnabled() const = 0;
+  virtual void enable(bool /*value*/) {}
+  virtual bool isEnabled() const {
+    return true;
+  }
   std::pair<size_t, size_t> getMemoryInfo(
       c10::DeviceIndex device_index) override {
     const auto& device = c10::xpu::get_raw_device(device_index);
