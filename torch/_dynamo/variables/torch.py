@@ -104,7 +104,7 @@ from .ctx_manager import (
 )
 from .distributed import DistributedVariable
 from .functions import bind_args_cached
-from .lists import ListVariable, SizeVariable, TupleVariable
+from .lists import ListVariable
 from .object_protocol import (
     mro_lookup,
     pynumber_index,
@@ -118,6 +118,7 @@ from .torch_function import (
     TensorWithTFOverrideVariable,
 )
 from .torch_schema import detect_generator_reconstruction_tensor_mutations
+from .tuples import SizeVariable, TupleVariable
 
 
 try:
@@ -1846,8 +1847,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             layout: Any | None = None,
             **kwargs: VariableTracker,
         ) -> None:
-            from .lists import BaseListVariable
-
             if layout and layout.is_constant_match(torch.strided):
                 unimplemented(
                     gb_type="Attempted to use strided NestedTensor",
@@ -1858,7 +1857,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                         *graph_break_hints.SUPPORTABLE,
                     ],
                 )
-            if not isinstance(tensor_list, (BaseListVariable, TupleVariable)):
+            if not isinstance(tensor_list, (ListVariable, TupleVariable)):
                 unimplemented(
                     gb_type="Attempted to use `nested_tensor` with non-list input",
                     context=f"tensor_list={tensor_list}",
