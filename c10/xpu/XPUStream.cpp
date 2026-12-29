@@ -371,9 +371,14 @@ std::ostream& operator<<(std::ostream& stream, const XPUStream& s) {
  *  2. Legacy path (otherwise): call `wait_and_throw()` on every queue already
  *     created in each priority pool. Queues not yet created have no pending
  *     work and are skipped. SYCL queues outside our pools are unaffected.
+ *
+ * When `trace` is false, the GPU trace hook is not invoked. The caching
+ * allocator syncs while holding its mutex, and the Python trace hook acquires
+ * the GIL, so tracing there can deadlock against a thread that holds the GIL
+ * and is waiting for the allocator mutex.
  */
 
-void syncStreamsOnDevice(DeviceIndex device) {
+void syncStreamsOnDevice(DeviceIndex device, bool trace) {
   if (device == -1) {
     device = c10::xpu::current_device();
   }
@@ -393,7 +398,11 @@ void syncStreamsOnDevice(DeviceIndex device) {
 #endif
 
   if (use_device_wide_wait) {
-    c10::xpu::device_synchronize(device);
+    if (trace) {
+      c10::xpu::device_synchronize(device);
+    } else {
+      c10::xpu::get_raw_device(device).ext_oneapi_wait_and_throw();
+    }
   } else {
     initXPUStreamsOnce();
     for (const auto p : c10::irange(max_compile_time_stream_priorities)) {
@@ -403,9 +412,11 @@ void syncStreamsOnDevice(DeviceIndex device) {
         }
       }
     }
-    const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
-    if (interp) [[unlikely]] {
-      (*interp)->trace_gpu_device_synchronization(c10::kXPU);
+    if (trace) {
+      const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
+      if (interp) [[unlikely]] {
+        (*interp)->trace_gpu_device_synchronization(c10::kXPU);
+      }
     }
   }
 }

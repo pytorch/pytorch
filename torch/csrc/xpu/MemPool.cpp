@@ -23,6 +23,10 @@ void THXPMemPool_init(PyObject* module) {
              bool use_on_oom,
              bool no_split) {
             torch::utils::device_lazy_init(at::kXPU);
+            // Creating a pool takes the allocator mutex. Do not hold the GIL
+            // while waiting for it: a thread destroying a pool may hold the
+            // mutex and need the GIL for the GPU trace hook.
+            py::gil_scoped_release no_gil;
             return std::shared_ptr<::at::xpu::MemPool>(
                 new ::at::xpu::MemPool(
                     std::move(allocator),
@@ -32,5 +36,8 @@ void THXPMemPool_init(PyObject* module) {
                 torch::impl::destroy_without_gil<::at::xpu::MemPool>);
           }))
       .def_property_readonly("id", &::at::xpu::MemPool::id)
-      .def("use_count", &::at::xpu::MemPool::use_count);
+      .def(
+          "use_count",
+          &::at::xpu::MemPool::use_count,
+          py::call_guard<py::gil_scoped_release>());
 }

@@ -1392,8 +1392,9 @@ class DeviceCachingAllocator {
     if (mempool_id.first == 0 && mempool_id.second == 0 &&
         !is_capture_context()) {
       synchronize_and_free_events(context);
-      // See Note [Safe to Free Blocks on BlockPool]
-      c10::xpu::syncStreamsOnDevice(device_index);
+      // See Note [Safe to Free Blocks on BlockPool]. Do not trace: we hold
+      // `mutex`, and the trace hook acquires the GIL.
+      c10::xpu::syncStreamsOnDevice(device_index, /*trace=*/false);
       streams_synced = true;
 
       release_blocks(large_blocks, context);
@@ -1416,7 +1417,7 @@ class DeviceCachingAllocator {
 
       if (!streams_synced) {
         // See Note [Safe to Free Blocks on BlockPool]
-        c10::xpu::syncStreamsOnDevice(device_index);
+        c10::xpu::syncStreamsOnDevice(device_index, /*trace=*/false);
         streams_synced = true;
       }
       TORCH_INTERNAL_ASSERT(it->second->use_count == 0);
