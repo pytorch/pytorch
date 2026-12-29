@@ -1104,56 +1104,6 @@ class TestDistributed(QuantizationTestCase):
             buffer_ids_after,
             msg="FakeQuant: Buffers must be modified in place")
 
-
-class TestDistributedCudaOnly(QuantizationTestCase):
-    hw_classification = HardwareClassification.CUDA
-
-    @deviceCountAtLeast(2)
-    def test_qat_data_parallel(self, devices):
-        """
-        Tests that doing QAT in nn.DataParallel does not crash.
-        """
-        if 'fbgemm' not in torch.backends.quantized.supported_engines:
-            return
-        with override_quantized_engine('fbgemm'):
-            device_ids = [torch.device(d) for d in devices[:2]]
-
-            model = nn.Sequential(
-                torch.ao.quantization.QuantStub(),
-                nn.Conv2d(3, 1, 1, bias=False),
-                nn.BatchNorm2d(1),
-                nn.ReLU(),
-                nn.Conv2d(1, 2, 3, stride=2, padding=1, bias=False),
-                nn.BatchNorm2d(2),
-                nn.AvgPool2d(14),
-                nn.Sigmoid(),
-                torch.ao.quantization.DeQuantStub(),
-            )
-
-            torch.ao.quantization.fuse_modules_qat(model, [['1', '2', '3'], ['4', '5']], inplace=True)
-
-            model.qconfig = torch.ao.quantization.get_default_qat_qconfig('fbgemm')
-            torch.ao.quantization.prepare_qat(model, inplace=True)
-            model = nn.DataParallel(model, device_ids=device_ids)
-            model.to(device_ids[0])
-            model.train()
-
-            for epoch in range(3):
-                inputs = torch.rand(2, 3, 28, 28).to(device_ids[0])
-                model(inputs)
-                if epoch >= 1:
-                    model.apply(torch.ao.quantization.disable_observer)
-                if epoch >= 2:
-                    model.apply(torch.ao.nn.intrinsic.qat.freeze_bn_stats)
-                quant_model = copy.deepcopy(model.module)
-                quant_model = torch.ao.quantization.convert(quant_model.eval().cpu(), inplace=False)
-                with torch.no_grad():
-                    out = quant_model(torch.rand(1, 3, 28, 28))
-
-
-class TestDistributedSyncBatchNorm(QuantizationTestCase):
-    hw_classification = HardwareClassification.GENERIC
-
     def test_qat_convbn_fused_syncbn_replacement(self):
         """
         Tests that SyncBatchNorm replacement works for fused ConvBN.
@@ -1204,6 +1154,52 @@ class TestDistributedSyncBatchNorm(QuantizationTestCase):
             "missing qconfig after SyncBatchNorm conversion")
 
 
+class TestDistributedCudaOnly(QuantizationTestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @deviceCountAtLeast(2)
+    def test_qat_data_parallel(self, devices):
+        """
+        Tests that doing QAT in nn.DataParallel does not crash.
+        """
+        if 'fbgemm' not in torch.backends.quantized.supported_engines:
+            return
+        with override_quantized_engine('fbgemm'):
+            device = torch.device('cuda')
+
+            model = nn.Sequential(
+                torch.ao.quantization.QuantStub(),
+                nn.Conv2d(3, 1, 1, bias=False),
+                nn.BatchNorm2d(1),
+                nn.ReLU(),
+                nn.Conv2d(1, 2, 3, stride=2, padding=1, bias=False),
+                nn.BatchNorm2d(2),
+                nn.AvgPool2d(14),
+                nn.Sigmoid(),
+                torch.ao.quantization.DeQuantStub(),
+            )
+
+            torch.ao.quantization.fuse_modules_qat(model, [['1', '2', '3'], ['4', '5']], inplace=True)
+
+            model.qconfig = torch.ao.quantization.get_default_qat_qconfig('fbgemm')
+            torch.ao.quantization.prepare_qat(model, inplace=True)
+            model = nn.DataParallel(model, device_ids=[0, 1])
+            model.to(device)
+            model.train()
+
+            for epoch in range(3):
+                inputs = torch.rand(2, 3, 28, 28).to(device)
+                model(inputs)
+                if epoch >= 1:
+                    model.apply(torch.ao.quantization.disable_observer)
+                if epoch >= 2:
+                    model.apply(torch.ao.nn.intrinsic.qat.freeze_bn_stats)
+                quant_model = copy.deepcopy(model.module)
+                quant_model = torch.ao.quantization.convert(quant_model.eval().cpu(), inplace=False)
+                with torch.no_grad():
+                    out = quant_model(torch.rand(1, 3, 28, 28))
+
+
 class TestDistributedAccelerator(QuantizationTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -1230,7 +1226,7 @@ class TestDistributedAccelerator(QuantizationTestCase):
 
         model = Model()
         model.qconfig = torch.ao.quantization.get_default_qat_qconfig(torch.backends.quantized.engine)
-        device = torch.device(devices[0])
+        device = torch.device(devices[1])
         model.to(device)
         torch.ao.quantization.prepare_qat(model, inplace=True)
         model_devices = {p.device for p in model.parameters()} | \
