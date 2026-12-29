@@ -627,7 +627,8 @@ class NumpyTests(torch._inductor.test_case.TestCase):
             opt_val = opt_fn(dtyp)
 
             self.assertEqual(cnts.frame_count, 1)  # no graph break
-            self.assertEqual(opt_val, val)
+            # On Windows, int is int32 in NumPy 1.x, but int64 in the compiled function
+            self.assertEqual(opt_val, val, exact_dtype=dtyp not in (int, "int"))
 
     # setting the config value makes the PRNG identical to numpy's
     # NB this may involve a graph break
