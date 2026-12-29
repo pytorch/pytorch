@@ -28,7 +28,19 @@ Tensor _bincount_cpu_template(
   if (minlength < 0) {
     TORCH_CHECK(false, "minlength should be >= 0");
   }
+  bool has_weights = weights.defined();
+  if (has_weights && (weights.dim() != 1 || weights.size(0) != self.size(0))) {
+    TORCH_CHECK(false, "weights should be 1-d and have the same length as input");
+  }
   if (self.dim() == 1 && self.numel() == 0) {
+    if (has_weights) {
+      return at::zeros(
+          {minlength},
+          optTypeMetaToScalarType(weights.options().dtype_opt()),
+          weights.options().layout_opt(),
+          weights.options().device_opt(),
+          weights.options().pinned_memory_opt());
+    }
     return at::zeros({minlength}, kLong);
   }
   if (self.dim() != 1 || *self.min().const_data_ptr<input_t>() < 0) {
@@ -44,11 +56,6 @@ Tensor _bincount_cpu_template(
         " but got ",
         max_val
     );
-  }
-
-  bool has_weights = weights.defined();
-  if (has_weights && (weights.dim() != 1 || weights.size(0) != self.size(0))) {
-    TORCH_CHECK(false, "weights should be 1-d and have the same length as input");
   }
 
   Tensor output;
