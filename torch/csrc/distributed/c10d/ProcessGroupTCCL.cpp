@@ -689,18 +689,18 @@ c10::intrusive_ptr<Work> ProcessGroupTCCL::enqueueCollective(
     std::rethrow_exception(ep);
   }
   TORCH_CHECK_WITH(DistBackendError, !broken_.load(), refusedMessage());
-  const uint32_t mpsEventId = mpsEventRecord();
+  auto mpsEvent = mpsEventRecord();
   const uint64_t mySeq = ++seq_;
   auto work = c10::make_intrusive<TCCLWork>(opType, mySeq, std::move(outputs));
   {
     std::lock_guard<std::mutex> lock(workMutex_);
     workQueue_.push_back(Task{
-        [this, mpsEventId, fn = std::move(fn), work]() mutable {
+        [this, mpsEvent, fn = std::move(fn), work]() mutable {
           std::exception_ptr ep;
           try {
             // Block only this worker until the GPU flushes writes to the
             // inputs
-            mpsEventWait(mpsEventId);
+            mpsEventWait(mpsEvent);
             // The group may have broken while this work was queued.
             TORCH_CHECK_WITH(
                 DistBackendError, !broken_.load(), refusedMessage());
@@ -713,7 +713,7 @@ c10::intrusive_ptr<Work> ProcessGroupTCCL::enqueueCollective(
           work->finishWork(ep);
         },
         std::nullopt,
-        std::nullopt});
+        nullptr});
   }
   workCV_.notify_one();
   return work;
