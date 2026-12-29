@@ -138,6 +138,7 @@ class TensorCheck {
   // since that rides in dispatch_key_.
   std::optional<c10::DeviceIndex> device_index_;
   bool requires_grad_;
+  std::optional<at::ScalarType> output_grad_dtype_;
   // NB: These are unset if dynamic shapes is enabled.
   std::vector<std::optional<c10::SymInt>> sizes_;
   std::vector<std::optional<c10::SymInt>> strides_;

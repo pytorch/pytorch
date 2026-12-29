@@ -1582,13 +1582,13 @@ class FakeTensorConverter:
                 if isinstance(t, torch._subclasses.functional_tensor.FunctionalTensor)
                 else t
             )
-            if (
-                inner_t.requires_grad
-                and inner_t.is_leaf
-                and inner_t.grad_dtype != inner_t.dtype
-                and out.is_leaf
-            ):
-                out.grad_dtype = inner_t.grad_dtype
+            if inner_t.requires_grad and inner_t.grad_dtype != inner_t.dtype:
+                if not inner_t.is_leaf:
+                    # MetaConverter's synthetic history uses the storage dtype.
+                    # Restore the gradient dtype of this particular output.
+                    torch._mirror_autograd_meta_to(inner_t, out)  # type: ignore[attr-defined]
+                elif out.is_leaf:
+                    out.grad_dtype = inner_t.grad_dtype
 
             # Propagate backend-specific metadata (e.g. PrivateUse1 BackendMeta) from
             # the (unwrapped) real tensor onto the fake tensor. for_fake lets the

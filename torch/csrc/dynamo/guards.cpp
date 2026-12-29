@@ -12,6 +12,7 @@
 #include <fmt/format.h>
 #include <torch/csrc/autograd/grad_mode.h>
 #include <torch/csrc/autograd/utils/wrap_outputs.h>
+#include <torch/csrc/autograd/variable.h>
 #include <torch/csrc/dynamo/global_state_guard.h>
 #include <torch/csrc/dynamo/guards.h>
 #include <torch/csrc/dynamo/inductor_runtime_helpers.h>
@@ -181,6 +182,9 @@ TensorCheck::TensorCheck(
               ? std::nullopt
               : std::optional<c10::DeviceIndex>(v.device().index())),
       requires_grad_(v.requires_grad()),
+      output_grad_dtype_(
+          requires_grad_ ? torch::autograd::impl::output_grad_dtype(v)
+                         : std::nullopt),
       sizes_(std::move(dynamic_dims_sizes)),
       strides_(std::move(dynamic_dims_strides)),
       dim_(static_cast<int64_t>(sizes_.size())) {
@@ -202,6 +206,7 @@ TensorCheck::TensorCheck(
       dtype_(dtype),
       device_index_(device_index),
       requires_grad_(requires_grad),
+      output_grad_dtype_(dtype),
       sizes_(std::move(dynamic_dims_sizes)),
       strides_(std::move(dynamic_dims_strides)),
       dim_(static_cast<int64_t>(sizes_.size())) {}
@@ -234,13 +239,15 @@ bool TensorCheck::check(const LocalState& state, const at::Tensor& v) {
   }
 
   return check(
-      state,
-      v.key_set(),
-      v.dtype().toScalarType(),
-      v.device(),
-      v.sym_sizes(),
-      sym_strides,
-      v.requires_grad());
+             state,
+             v.key_set(),
+             v.dtype().toScalarType(),
+             v.device(),
+             v.sym_sizes(),
+             sym_strides,
+             v.requires_grad()) &&
+      (!requires_grad_ ||
+       output_grad_dtype_ == torch::autograd::impl::output_grad_dtype(v));
 }
 
 bool TensorCheck::check(
@@ -311,6 +318,11 @@ std::string TensorCheck::check_verbose(
     // requires_grad_);
     fail_reason << "requires_grad mismatch. expected requires_grad="
                 << requires_grad_;
+    return std::move(fail_reason).str();
+  } else if (
+      requires_grad_ &&
+      output_grad_dtype_ != torch::autograd::impl::output_grad_dtype(v)) {
+    fail_reason << "output gradient dtype mismatch";
     return std::move(fail_reason).str();
   }
   auto ndim = v.ndimension();

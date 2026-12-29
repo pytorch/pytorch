@@ -2001,6 +2001,21 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
         self.assertIs(type(built[0]), _AllocatingLinear)
         self.assertEqual(built[0].weight.shape, (2, 2))
 
+    @parametrize("dtype", [torch.float32, None])
+    def test_non_leaf_grad_dtype_survives_pickle(self, dtype):
+        class Cast(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.set_output_grad_dtype(dtype)
+                return x.bfloat16()
+
+        x = Cast.apply(torch.ones(4, requires_grad=True))
+        buf = io.BytesIO()
+        GuardsStatePickler({id(x): x}, {}, {}, {}, buf).dump(x)
+        out = load_guards_state(buf.getvalue())
+        self.assertFalse(out.is_leaf)
+        self.assertEqual(out.grad_dtype, dtype)
+
     def test_retained_grad_non_leaf_survives_pickle(self):
         # A plain non-leaf's .grad is None (and reading it warns), but a
         # RETAINED-grad non-leaf -- which torch.optim explicitly permits as a

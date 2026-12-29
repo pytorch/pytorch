@@ -2207,6 +2207,30 @@ class GraphModule(torch.nn.Module):
     aten::detach(t: f32[4])  ->  t: f32[4]""",
         )
 
+    def test_set_output_grad_dtype_on_graph_input(self):
+        class Cast(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.set_output_grad_dtype(torch.bfloat16, torch.float32, None)
+                return x.bfloat16(), x.bfloat16(), x.bfloat16()
+
+            @staticmethod
+            def backward(ctx, g0, g1, g2):
+                return g0 + g1 + g2
+
+        def mul(t, scale):
+            return t * scale
+
+        # Only the consumer is compiled. The inputs have identical tensor
+        # metadata except for the gradient dtype declared on each output.
+        compiled = torch.compile(mul, backend="aot_eager", fullgraph=True)
+        x = torch.ones(4, requires_grad=True)
+        scale = torch.full((4,), 1 + 2**-9)  # Rounds to 1 in bf16.
+        for t in Cast.apply(x):
+            (expected,) = torch.autograd.grad(mul(t, scale).sum(), t)
+            (actual,) = torch.autograd.grad(compiled(t, scale).sum(), t)
+            self.assertEqual(actual, expected, atol=0, rtol=0)
+
     @unittest.skipIf(not torch.distributed.is_available(), "requires distributed")
     @torch._functorch.config.patch(guess_tangent_strides_as_outputs=True)
     def test_set_output_grad_dtype_non_tensor_output(self):

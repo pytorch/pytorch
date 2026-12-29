@@ -847,9 +847,9 @@ void initTorchFunctions(PyObject* module) {
   py_module.def(
       "_mirror_autograd_meta_to",
       [](const at::Tensor& src_, const at::Tensor& dst_) {
-        // Here, we unsafely set the grad function on the wrapper to be the same
-        // as the inner. We expect this grad_fn to NEVER be used. It's needed so
-        // that .is_leaf metadata is accurate on the wrapper
+        // Give the wrapper synthetic history so that autograd sees a non-leaf
+        // with the correct gradient dtype, without retaining the original
+        // graph.
         auto inner_autograd_meta = impl::get_autograd_meta(src_);
         if (inner_autograd_meta) {
           dst_.set_requires_grad(src_.requires_grad());
@@ -857,6 +857,8 @@ void initTorchFunctions(PyObject* module) {
             auto new_grad_fn = c10::make_intrusive<torch::autograd::Error>(
                 "Cannot backprop through mirrored meta, file a bug in PyTorch");
             torch::autograd::set_history(dst_, new_grad_fn);
+            new_grad_fn->mutable_input_metadata(0).set_grad_dtype(
+                impl::output_grad_dtype(src_));
             torch::autograd::fire_node_creation_hooks(new_grad_fn);
           }
         }

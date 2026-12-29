@@ -3885,6 +3885,7 @@ class GuardsStatePickler(FunctionPicklerBase):
         pytype: type,
         dispatch_keys_raw: int,
         grad: torch.Tensor,
+        output_grad_dtype: torch.dtype | None,
     ) -> torch.Tensor:
         fake_mode = torch._subclasses.FakeTensorMode()
         ret = fake_mode.fake_tensor_converter.from_meta_and_device(
@@ -3894,6 +3895,11 @@ class GuardsStatePickler(FunctionPicklerBase):
             pytype,
             torch._C.DispatchKeySet.from_raw_repr(dispatch_keys_raw),
         )
+        if output_grad_dtype != ret.dtype:
+            # The fake starts as a leaf. Set the dtype while it is writable,
+            # then give it a synthetic edge for TensorCheck to read on replay.
+            ret.grad_dtype = output_grad_dtype
+            torch._mirror_autograd_meta_to(ret, ret)  # type: ignore[attr-defined]
         # Guard replay reads this metadata after dropping the user's attribute.
         object.__setattr__(ret, "constant", maybe_get_fake_constant(ret))
         # A .grad the guards never read is pruned to the _Missing sentinel on
@@ -4424,6 +4430,9 @@ class GuardsStatePickler(FunctionPicklerBase):
                     # permits one as a param) or a fake mirroring one has a real
                     # tensor.
                     safe_grad(obj),
+                    obj.grad_dtype
+                    if obj.requires_grad and not obj.is_leaf
+                    else obj.dtype,
                 ),
                 # The state slot, not a constructor argument: pickle memoizes the
                 # tensor before saving state, so an attribute referring back to

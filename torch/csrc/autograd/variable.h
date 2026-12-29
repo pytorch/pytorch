@@ -175,6 +175,15 @@ TORCH_API c10::intrusive_ptr<Node> rebase_history(
 /// Gets the raw gradient function pointer, whatever it currently is.
 TORCH_API Node* grad_fn_unsafe(const Variable& /*self*/);
 
+// A custom Function can declare a gradient dtype for each output. Leaves
+// have no such edge and their accumulation dtype is handled separately.
+inline std::optional<at::ScalarType> output_grad_dtype(const Variable& t) {
+  if (const auto& fn = t.grad_fn()) {
+    return fn->input_metadata(t.output_nr()).grad_dtype();
+  }
+  return t.scalar_type();
+}
+
 /// Increments the version count of this `Variable`.
 TORCH_API void bump_version(const Variable& /*self*/);
 TORCH_API void set_version_counter(
