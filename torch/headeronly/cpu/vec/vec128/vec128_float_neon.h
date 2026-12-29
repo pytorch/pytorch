@@ -865,7 +865,17 @@ inline Vectorized<float> Vectorized<float>::erf() const {
   // erf(x) = sign(x) * (1 - r * t * exp(- x * x))
   auto tmp6 = t * tmp5;
   auto tmp7 = fmadd(tmp6, r, one_vec);
-  return tmp7 ^ sign_mask;
+  // 1 - r * t * exp(-x * x) cancels to 0 for small |x|; use the Taylor
+  // series x * (c0 + c1 * x^2 + c2 * x^4) there instead, with
+  // c0 = 2 / sqrt(pi) split into c0_hi + c0_lo to stay within 1 ulp.
+  const Vectorized<float> small_threshold(0.1f);
+  const Vectorized<float> c0_hi(1.12837923f);
+  const Vectorized<float> c0_lo(-5.86353828e-08f);
+  const Vectorized<float> c1(-0.376126379f);
+  const Vectorized<float> c2(0.112837918f);
+  auto poly = fmadd(fmadd(pow_2, c2, c1), pow_2, c0_lo);
+  auto small_vec = fmadd(abs_vec, c0_hi, abs_vec * poly) ^ sign_mask;
+  return blendv(tmp7 ^ sign_mask, small_vec, abs_vec < small_threshold);
 }
 #endif
 #undef DEFINE_SLEEF_COMPATIBLE_BINARY_ELEMENTWISE_FUNC
