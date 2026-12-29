@@ -362,7 +362,13 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
         class MyList(list):
             pass
 
+        class OtherList(list):
+            pass
+
         class MyDeque(collections.deque):
+            pass
+
+        class OtherDeque(collections.deque):
             pass
 
         class MySet(set):
@@ -372,6 +378,9 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
             pass
 
         class MyFrozenset(frozenset):
+            pass
+
+        class OtherFrozenset(frozenset):
             pass
 
         indexed = (
@@ -403,9 +412,27 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
                 "different sequence type would change how items are indexed.",
             ),
             (
+                MyList([1, 2]),
+                OtherList([1, 2]),
+                "Dynamo compiled this call for `a` as a `MyList`. Passing a "
+                "different sequence type would change how items are indexed.",
+            ),
+            (
+                MyDeque([1, 2]),
+                OtherDeque([1, 2]),
+                "Dynamo compiled this call for `a` as a `MyDeque`. Passing a "
+                "different sequence type would change how items are indexed.",
+            ),
+            (
                 MySet({1, 2}),
                 OtherSet({1, 2}),
                 "Dynamo compiled this call for `a` as a `MySet`. Passing a "
+                "different set type would change how items are ordered and looked up.",
+            ),
+            (
+                MyFrozenset({1, 2}),
+                OtherFrozenset({1, 2}),
+                "Dynamo compiled this call for `a` as a `MyFrozenset`. Passing a "
                 "different set type would change how items are ordered and looked up.",
             ),
         ]

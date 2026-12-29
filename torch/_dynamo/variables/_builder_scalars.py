@@ -376,7 +376,7 @@ def wrap_symfloat(builder: VariableBuilder, value: float) -> VariableTracker:
     if fake_mode is not builder.tx.fake_mode:
         raise AssertionError(
             f"fake mode ({fake_mode}) from fake tensor metadata doesn't match mode"
-            "({self.tx.fake_mode}) from InstructionTranslator"
+            f" ({builder.tx.fake_mode}) from InstructionTranslator"
         )
 
     # There's something a bit incoherent about pass_arg_as_tensor,
@@ -484,7 +484,7 @@ def wrap_unspecialized_primitive(
         if fake_mode is not builder.tx.fake_mode:
             raise AssertionError(
                 f"fake mode ({fake_mode}) from fake tensor metadata doesn't match mode"
-                "({self.tx.fake_mode}) from InstructionTranslator"
+                f" ({builder.tx.fake_mode}) from InstructionTranslator"
             )
 
         proxy.node.meta["grapharg"] = GraphArg(
@@ -551,7 +551,7 @@ def wrap_sym_input(
     # For SymBool input, we reuse the infra for SymInt by simulating SymBool with a SymInt in dynamo.
 
     # Concretely,
-    # 1. We create a SymInt in dynamo's shape_env, whose source is constructed as ConvertIntSource(self.source).
+    # 1. We create a SymInt in dynamo's shape_env, whose source is constructed as ConvertIntSource(builder.source).
     # so that guards on the SymInts can be effectively applied on the original SymBool in user program.
     # 2. We create a SymBool based on the SymInt in dynamo's ShapeEnv. Because the original user program
     # depends on the value being a SymBool. This allows dynamo to interpret the user's program correctly.
