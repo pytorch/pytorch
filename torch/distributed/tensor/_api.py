@@ -1411,17 +1411,51 @@ def distribute_module(
 # and placements to create a proper DTensor.
 
 
+_INTEGRAL_DTYPES = frozenset(
+    {torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64}
+)
+
+
+def _integer_grid_points(start, end, total_steps, local_steps, offset, dtype, device):
+    step_dtype = torch.float32 if torch.device(device).type == "mps" else torch.float64
+    start_t = torch.full((), start, dtype=dtype, device=device).to(step_dtype)
+    end_t = torch.full((), end, dtype=dtype, device=device).to(step_dtype)
+    step = (end_t - start_t) / (total_steps - 1)
+    idx = torch.arange(offset, offset + local_steps, device=device, dtype=torch.int64)
+    halfway = total_steps // 2
+    from_start = torch.addcmul(start_t, step, idx.to(step_dtype))
+    from_end = torch.addcmul(end_t, -step, (total_steps - 1 - idx).to(step_dtype))
+    return torch.where(idx < halfway, from_start, from_end)
+
+
 @maybe_run_for_local_tensor
 def _linspace_local_tensor(
     init_op, start, end, total_steps, local_steps, offset, **kwargs
 ):
+    dtype = kwargs.get("dtype")
+    if (
+        local_steps > 0
+        and total_steps > 1
+        and not (offset == 0 and local_steps == total_steps)
+        and dtype in _INTEGRAL_DTYPES
+        and not kwargs.get("requires_grad", False)
+    ):
+        device = kwargs.get("device", "cpu")
+        return _integer_grid_points(
+            start, end, total_steps, local_steps, offset, dtype, device
+        ).to(dtype)
+
     local_start = start
     local_end = end
-    if local_steps > 0 and total_steps > 1:
+    if (
+        local_steps > 0
+        and total_steps > 1
+        and not (offset == 0 and local_steps == total_steps)
+    ):
         step = (end - start) / (total_steps - 1)
         local_start = start + offset * step
         local_end = local_start + step * (local_steps - 1)
-    elif local_steps > 0:
+    elif local_steps > 0 and total_steps <= 1:
         local_end = start
     return init_op(local_start, local_end, steps=local_steps, **kwargs)
 
@@ -1430,13 +1464,32 @@ def _linspace_local_tensor(
 def _logspace_local_tensor(
     init_op, start, end, base, total_steps, local_steps, offset, **kwargs
 ):
+    dtype = kwargs.get("dtype")
+    if (
+        local_steps > 0
+        and total_steps > 1
+        and not (offset == 0 and local_steps == total_steps)
+        and dtype in _INTEGRAL_DTYPES
+        and not kwargs.get("requires_grad", False)
+    ):
+        device = kwargs.get("device", "cpu")
+        exponents = _integer_grid_points(
+            start, end, total_steps, local_steps, offset, dtype, device
+        )
+        base_t = torch.full((), base, dtype=exponents.dtype, device=device)
+        return torch.pow(base_t, exponents).to(dtype)
+
     local_start = start
     local_end = end
-    if local_steps > 0 and total_steps > 1:
+    if (
+        local_steps > 0
+        and total_steps > 1
+        and not (offset == 0 and local_steps == total_steps)
+    ):
         step = (end - start) / (total_steps - 1)
         local_start = start + offset * step
         local_end = local_start + step * (local_steps - 1)
-    elif local_steps > 0:
+    elif local_steps > 0 and total_steps <= 1:
         local_end = start
     return init_op(local_start, local_end, steps=local_steps, base=base, **kwargs)
 

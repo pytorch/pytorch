@@ -212,6 +212,26 @@ class DTensorConstructorTest(DTensorContinuousTestBase):
                     placements=placements,
                 )
 
+            int_cases = [
+                (-5, 6, 9, torch.int64),
+                (10, -1, 9, torch.int32),
+                (1.9, 6.9, 9, torch.int64),
+                (0, 15, 9, torch.uint8),
+                (-20, 20, 9, torch.int8),
+                (-5, 7, 1, torch.int64),
+                (-5, 7, 0, torch.int64),
+            ]
+            if self.device_type == "cpu":
+                int_cases.append((-5, 7, 11, torch.int64))
+            for s, e, n, dt in int_cases:
+                dist_tensor = linspace(
+                    s, e, n, dtype=dt, device_mesh=mesh, placements=placements
+                )
+                self.assertEqual(
+                    dist_tensor.full_tensor(),
+                    torch.linspace(s, e, n, dtype=dt, device=self.device_type),
+                )
+
     @with_comms
     def test_logspace(self):
         mesh = self.build_device_mesh()
@@ -272,6 +292,30 @@ class DTensorConstructorTest(DTensorContinuousTestBase):
                     steps,
                     device_mesh=mesh,
                     placements=placements,
+                )
+
+            for s, e, n, base, dt in [
+                (0, 5, 9, 2.0, torch.int64),
+                (5, 0, 9, 2.0, torch.int32),
+                (0.9, 5.9, 9, 2.0, torch.int64),
+                (0, 6, 9, 2.0, torch.uint8),
+                (0, 5, 1, 2.0, torch.int64),
+                (0, 5, 0, 2.0, torch.int64),
+            ]:
+                dist_tensor = logspace(
+                    s,
+                    e,
+                    n,
+                    base=base,
+                    dtype=dt,
+                    device_mesh=mesh,
+                    placements=placements,
+                )
+                self.assertEqual(
+                    dist_tensor.full_tensor(),
+                    torch.logspace(
+                        s, e, n, base=base, dtype=dt, device=self.device_type
+                    ),
                 )
 
     @with_comms
