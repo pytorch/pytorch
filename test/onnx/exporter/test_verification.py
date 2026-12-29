@@ -56,12 +56,26 @@ class VerificationInfoTest(common_utils.TestCase):
     @common_utils.parametrize(
         "dtype, expected_value, actual_value, expected_diff",
         [
-            common_utils.subtest((torch.int8, 127, -128, 255.0), name="int8_extremes"),
-            common_utils.subtest((torch.uint8, 0, 255, 255.0), name="uint8_extremes"),
-            common_utils.subtest((torch.int16, 32767, -32768, 65535.0), name="int16_extremes"),
-            common_utils.subtest((torch.uint16, 0, 65535, 65535.0), name="uint16_extremes"),
-            common_utils.subtest((torch.int32, 2147483647, -2147483648, 4294967295.0), name="int32_extremes"),
-            common_utils.subtest((torch.uint32, 0, 4294967295, 4294967295.0), name="uint32_extremes"),
+            common_utils.subtest(
+                (torch.int8, 127, -128, 255.0), name="int8_extremes"
+            ),
+            common_utils.subtest(
+                (torch.uint8, 0, 255, 255.0), name="uint8_extremes"
+            ),
+            common_utils.subtest(
+                (torch.int16, 32767, -32768, 65535.0), name="int16_extremes"
+            ),
+            common_utils.subtest(
+                (torch.uint16, 0, 65535, 65535.0), name="uint16_extremes"
+            ),
+            common_utils.subtest(
+                (torch.int32, 2147483647, -2147483648, 4294967295.0),
+                name="int32_extremes",
+            ),
+            common_utils.subtest(
+                (torch.uint32, 0, 4294967295, 4294967295.0),
+                name="uint32_extremes",
+            ),
             common_utils.subtest(
                 (
                     torch.int64,
@@ -72,8 +86,12 @@ class VerificationInfoTest(common_utils.TestCase):
                 ),
                 name="int64_extremes",
             ),
-            common_utils.subtest((torch.int64, 2**53 + 1, 2**53, 1.0), name="int64_adjacent_large"),
-            common_utils.subtest((torch.uint64, 2**53 + 1, 2**53, 1.0), name="uint64_adjacent_large"),
+            common_utils.subtest(
+                (torch.int64, 2**53 + 1, 2**53, 1.0), name="int64_adjacent_large"
+            ),
+            common_utils.subtest(
+                (torch.uint64, 2**53 + 1, 2**53, 1.0), name="uint64_adjacent_large"
+            ),
             common_utils.subtest(
                 (torch.uint64, torch.iinfo(torch.uint64).max, 0, float(2**64 - 1)),
                 name="uint64_max",
@@ -90,7 +108,9 @@ class VerificationInfoTest(common_utils.TestCase):
         verification_info = _verification.VerificationInfo.from_tensors(
             "integer_overflow", expected, actual
         )
-        self.assertEqual(verification_info.max_abs_diff, expected_diff, atol=0, rtol=0)
+        self.assertEqual(
+            verification_info.max_abs_diff, expected_diff, atol=0, rtol=0
+        )
 
     def test_asdict(self):
         # Test the asdict method
