@@ -156,7 +156,7 @@ class TestLoweringOverrides(TestCase):
             )
             self.assertIsInstance(user_lowerings[fwd], LoweringDispatcher)
             call = SimpleNamespace(backend="FWD", options={})
-            with patch.object(flex_view, "view", return_value=call):
+            with patch.object(flex_view, "build_flex_call", return_value=call):
                 with self.assertRaisesRegex(RuntimeError, "no registered lowering"):
                     user_lowerings[bwd]()
                 call.backend = "AUTO"

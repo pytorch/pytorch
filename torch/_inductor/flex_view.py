@@ -67,7 +67,8 @@ class Gradients:
     captured: tuple
 
 
-def view(op, q, k, v, *args, out_dtype=None, grad_dtype=None):
+def build_flex_call(op, q, k, v, *args, out_dtype=None, grad_dtype=None) -> FlexCall:
+    """Convert forward or backward lowering arguments into a typed provider call."""
     backward = op is torch.ops.higher_order.flex_attention_backward
     extra = ()
     if backward:
@@ -97,7 +98,8 @@ def view(op, q, k, v, *args, out_dtype=None, grad_dtype=None):
     )
 
 
-def pack(call, result):
+def validate_and_pack_outputs(call: FlexCall, result: Outputs | Gradients):
+    """Check the provider result and return the IR tuple Inductor expects."""
     from torch._inductor.lowering import empty_strided
 
     device = call.q.get_device()

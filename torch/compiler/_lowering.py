@@ -64,7 +64,7 @@ class LoweringDispatcher:
         if flex:
             from torch._inductor import flex_view
 
-            call = flex_view.view(self.op, *args, **kwargs)
+            call = flex_view.build_flex_call(self.op, *args, **kwargs)
             selected, options = call.backend, call.options
             if selected in _BUILTINS:
                 return self._fallback(*args, **kwargs)
@@ -88,7 +88,9 @@ class LoweringDispatcher:
                 raise TypeError(
                     f"{entry.name} must return IR or NotImplemented, not None"
                 )
-            packed = flex_view.pack(call, result) if flex else result
+            packed = (
+                flex_view.validate_and_pack_outputs(call, result) if flex else result
+            )
             events.append((str(self.op), entry.name, "accept", str(device)))
             return packed
         if selected != "AUTO":
