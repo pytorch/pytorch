@@ -808,17 +808,12 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
         pg = c10d.distributed_c10d._get_default_group()
         ws, r, dev = self.world_size, self.rank, self.device
         t, s, q = (torch.zeros(8, device=dev) for _ in range(3))
-        try:
-            with self.assertRaisesRegex(c10d.DistBackendError, "cannot also run"):
-                with c10d.distributed_c10d._coalescing_manager(pg, dev, async_ops=True):
-                    c10d.isend(s, dst=(r + 1) % ws)
-                    c10d.irecv(q, src=(r - 1) % ws)
-                    c10d.broadcast(t, src=0)
-        finally:
-            # The coalescing manager has no finally either: drop its window so
-            # later collectives are not deferred into it.
-            c10d.distributed_c10d._world.pg_coalesce_state.pop(pg, None)
-        # TCCL closed its batch: plain collectives run again.
+        with self.assertRaisesRegex(c10d.DistBackendError, "cannot also run"):
+            with c10d.distributed_c10d._coalescing_manager(pg, dev, async_ops=True):
+                c10d.isend(s, dst=(r + 1) % ws)
+                c10d.irecv(q, src=(r - 1) % ws)
+                c10d.broadcast(t, src=0)
+        # The manager ended the batch: plain collectives run again.
         t.fill_(float(self.rank + 1))
         c10d.all_reduce(t)
         ws = self.world_size
