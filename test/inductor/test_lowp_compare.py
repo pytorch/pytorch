@@ -115,8 +115,8 @@ class TestLowpCompare(TestCase):
     ):
         # The sample reaches the threshold compare through a permute, and is
         # fp32 there.  Rounding it would change which elements are dropped.
-        if functionalize_rng and torch.device(device).type == "cpu":
-            self.skipTest("the CPU RNG cannot be functionalized")
+        if functionalize_rng and torch.device(device).type != "cuda":
+            self.skipTest("only the CUDA RNG can be functionalized")
         x = torch.ones(8, 16, 64, 64, device=device, dtype=dtype)
         if layout == "channels_last":
             x = x.to(memory_format=torch.channels_last)
