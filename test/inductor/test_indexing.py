@@ -307,35 +307,6 @@ class TestIndexingSimplification(InductorTestCase):
                 self.assertEqual(narrowed.index_expr, x_index)
                 self.assertIsNone(out_of_range.index_expr)
 
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
-    @config.patch({"force_disable_caches": True})
-    def test_mask_aware_index_simplification_removes_split_reduction_mod(self):
-        def fn(x):
-            return x.sum()
-
-        x = torch.randn(5803, 68, device=GPU_TYPE)
-        torch._dynamo.mark_dynamic(x, 0)
-
-        def compile_kernels(enabled):
-            with config.patch({"triton.mask_aware_index_simplification": enabled}):
-                compiled = torch.compile(fn, fullgraph=True)
-                result, kernels = run_and_get_kernels(compiled, x)
-            return result, kernels
-
-        native, native_kernels = compile_kernels(False)
-        actual, kernels = compile_kernels(True)
-        # Different reduction configs per compile can change the summation order.
-        self.assertEqual(native, actual)
-        self.assertEqual(fn(x), actual, atol=1e-2, rtol=1e-4)
-        native_split = next(kernel for kernel in native_kernels if "ks0*x0" in kernel)
-        narrowed_split = next(kernel for kernel in kernels if "ks0*x0" in kernel)
-        FileCheck().check_regex(
-            r"tl\.load\(in_ptr0 \+ \(\(\(r0_\d+ \+ ks0\*x0\) % \(68\*ks1\)\)\),"
-        ).run(native_split)
-        FileCheck().check_regex(r"tl\.load\(in_ptr0 \+ \(r0_\d+ \+ ks0\*x0\),").run(
-            narrowed_split
-        )
-
     def test_mask_aware_index_simplification_rejects_unproven_and_cast(self):
         sizevars = SizeVarAllocator()
         loop = sympy.Symbol("loop", integer=True)
@@ -928,7 +899,7 @@ class TestIndexingSimplificationAccelerator(InductorTestCase):
         # Make sure the 2 load uses simplified indexing rather than something like
         # tl.load(in_ptr0 + ((5504*x1) + (x0 // 2)),
         numel = 2 * x.numel()
-        if V.choices.use_modular_indexing(GPU_TYPE, numel=numel, kind="view_pass"):
+        if V.choices.use_modular_indexing(device, numel=numel, kind="view_pass"):
             self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x2 // 2),"))
         else:
             # Where indices must be affine the stacked halves are realized and
@@ -957,7 +928,7 @@ class TestIndexingSimplificationAccelerator(InductorTestCase):
         # Dynamic shape coefficients should still be coalesced through the
         # pointwise-cat view instead of loading from s*x1 + x0//2.
         numel = 2 * x.numel()
-        if V.choices.use_modular_indexing(GPU_TYPE, numel=numel, kind="view_pass"):
+        if V.choices.use_modular_indexing(device, numel=numel, kind="view_pass"):
             self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x2 // 2),"))
 
     @requires_triton()
@@ -1020,6 +991,39 @@ class TestIndexingSimplificationCpu(InductorTestCase):
         self.assertEqual(out_max.dtype, torch.bool)
         self.assertEqual(out_min.shape, x.shape)
         self.assertEqual(out_max.shape, x.shape)
+
+
+class TestIndexingSimplificationCuda(InductorTestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @config.patch({"force_disable_caches": True})
+    def test_mask_aware_index_simplification_removes_split_reduction_mod(self):
+        def fn(x):
+            return x.sum()
+
+        x = torch.randn(5803, 68, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(x, 0)
+
+        def compile_kernels(enabled):
+            with config.patch({"triton.mask_aware_index_simplification": enabled}):
+                compiled = torch.compile(fn, fullgraph=True)
+                result, kernels = run_and_get_kernels(compiled, x)
+            return result, kernels
+
+        native, native_kernels = compile_kernels(False)
+        actual, kernels = compile_kernels(True)
+        # Different reduction configs per compile can change the summation order.
+        self.assertEqual(native, actual)
+        self.assertEqual(fn(x), actual, atol=1e-2, rtol=1e-4)
+        native_split = next(kernel for kernel in native_kernels if "ks0*x0" in kernel)
+        narrowed_split = next(kernel for kernel in kernels if "ks0*x0" in kernel)
+        FileCheck().check_regex(
+            r"tl\.load\(in_ptr0 \+ \(\(\(r0_\d+ \+ ks0\*x0\) % \(68\*ks1\)\)\),"
+        ).run(native_split)
+        FileCheck().check_regex(r"tl\.load\(in_ptr0 \+ \(r0_\d+ \+ ks0\*x0\),").run(
+            narrowed_split
+        )
 
 
 class ExprPrinterTests(InductorTestCase):
