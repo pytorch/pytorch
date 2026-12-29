@@ -293,8 +293,7 @@ def _single_tensor_adamax(
         if capturable:
             # why jump through extra hoops and negate bias_correction? check out #121238
             # once fixed, we should use bias_correction with addcdiv value=-1 for readability
-            neg_bias_correction = beta1**step_t - 1
-            neg_bias_correction.div_(lr)
+            neg_bias_correction = (beta1**step_t - 1) / lr
             denom = exp_inf * neg_bias_correction
             param.addcdiv_(exp_avg, denom)
         else:
