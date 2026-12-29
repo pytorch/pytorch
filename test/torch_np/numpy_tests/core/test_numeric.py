@@ -290,6 +290,10 @@ class TestNonarrayArgs(TestCase):
         assert_equal(np.squeeze([np.zeros((3, 1))], axis=0).shape, (3, 1))
         assert_equal(np.squeeze([np.zeros((3, 1))], axis=2).shape, (1, 3))
         assert_equal(np.squeeze([np.zeros((3, 1))], axis=-1).shape, (1, 3))
+        assert_equal(np.squeeze(np.zeros((1, 3, 1)), axis=(0, 2)).shape, (3,))
+        assert_equal(np.squeeze(np.zeros((1, 3, 1)), axis=(2, 0)).shape, (3,))
+        assert_equal(np.squeeze(np.zeros((1, 3, 1)), axis=(0, -1)).shape, (3,))
+        assert_equal(np.squeeze(np.zeros((1, 1, 3, 1)), axis=(0, 1)).shape, (3, 1))
 
     def test_std(self):
         A = [[1, 2, 3], [4, 5, 6]]
