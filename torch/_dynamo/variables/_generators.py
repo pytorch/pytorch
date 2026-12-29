@@ -358,7 +358,7 @@ class LocalGeneratorObjectVariable(VariableTracker):
 
         yf = self.pygen_yf()
         err = self.gen_close_iter(tx, yf) if yf else False
-        if err is False:
+        if not err:
             self._setup_exception(tx, VariableTracker.build(tx, GeneratorExit))
 
         try:
