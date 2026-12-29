@@ -1,6 +1,7 @@
 # Owner(s): ["oncall: distributed checkpointing"]
 
 import faulthandler
+import functools
 import os
 import signal
 import sys
@@ -16,6 +17,7 @@ from torch.distributed.checkpoint._async_process_executor import (
     _ProcessGroupInitInfo,
 )
 from torch.distributed.checkpoint.api import CheckpointException
+from torch.distributed.checkpoint.state_dict_saver import set_checkpoint_process_init_fn
 from torch.distributed.checkpoint.storage import StorageWriter
 from torch.distributed.elastic.utils.distributed import get_free_port
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
@@ -41,6 +43,22 @@ if TEST_WITH_DEV_DBG_ASAN:
         file=sys.stderr,
     )
     sys.exit(0)
+
+
+_INIT_FN_ENV = "DCP_TEST_CHECKPOINT_PROCESS_INIT_FN"
+
+
+def _set_init_fn_env() -> None:
+    os.environ[_INIT_FN_ENV] = str(os.getpid())
+
+
+def _init_fn(fail: bool) -> None:
+    if fail:
+        raise ValueError("init_fn failed")
+
+
+def _exiting_init_fn() -> None:
+    sys.exit(3)
 
 
 class TestStorageWriter(StorageWriter):
@@ -93,6 +111,9 @@ class TestStorageWriter(StorageWriter):
             os.kill(os.getpid(), signal.SIGSEGV)
         if self.behavior == "report_faulthandler":
             raise RuntimeError(f"faulthandler enabled: {faulthandler.is_enabled()}")
+        if self.behavior == "report_init_fn_env":
+            ran_here = os.environ.get(_INIT_FN_ENV) == str(os.getpid())
+            raise RuntimeError(f"init_fn ran in this process: {ran_here}")
 
         # Check if we should fail based on policy
         if self._should_fail():
@@ -181,6 +202,27 @@ class TestAsyncProcessExecutor(DTensorTestBase):
                 mock_get_free_port.assert_not_called()
                 # Verify successful save
                 self.assertIsNotNone(result)
+
+    @with_comms
+    def test_init_fn_failure_on_one_rank_fails_every_rank(self, device) -> None:
+        test_state_dict = {"model": {"weight": torch.randn(4, 4)}}
+        failing_rank = dist.get_rank() == 0
+
+        set_checkpoint_process_init_fn(functools.partial(_init_fn, failing_rank))
+        try:
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("DCP_USE_PREFIX_STORE", None)
+                fut = _ProcessBasedAsyncCheckpointExecutor().execute_save(
+                    staging_future_or_state_dict=test_state_dict,
+                    storage_writer=TestStorageWriter(behavior="success"),
+                )
+                exc = fut.exception()
+        finally:
+            set_checkpoint_process_init_fn(None)
+
+        expected = "init_fn failed" if failing_rank else "failed in another rank"
+        self.assertIn(expected, str(exc))
+        self.assertIsNone(async_process_executor._CHECKPOINT_PROCESS)
 
 
 class TestAsyncProcessExecutorPrefixStore(TestCase):
@@ -280,7 +322,74 @@ class TestAsyncProcessDiagnostics(TestCase):
             str(caught.exception), "Checkpoint background process is dead. Exit code: 0"
         )
 
-    def _save_exception(self, behavior: str) -> BaseException | None:
+    def test_already_exited_process_reports_its_queued_error(self) -> None:
+        process = _AsyncCheckpointProcess.__new__(_AsyncCheckpointProcess)
+        child = Mock(exitcode=0)
+        child.is_alive.return_value = False
+        process._save_process = child
+        process._has_init_fn = True
+        pipe = Mock()
+        pipe.poll.return_value = True
+        pipe.recv.return_value = ValueError("init_fn failed")
+        process._process_pipe = pipe
+
+        with self.assertRaisesRegex(ValueError, "init_fn failed"):
+            process._wait_for_response()
+
+    def _start_up(self, init_fn) -> tuple[Mock, Mock, Mock, Mock]:
+        """Run the checkpoint process's startup in this process with a prefix store
+        and a mocked process group, then stop it."""
+        pg_init_info = _ProcessGroupInitInfo.__new__(_ProcessGroupInitInfo)
+        pg_init_info.local_rank = 0
+        pg_init_info.global_rank = 0
+        pg_init_info.world_size = 1
+        pg_init_info.tcp_store_master_addr = "localhost"
+        pg_init_info.tcp_store_master_port = 12345
+        pg_init_info.use_prefix_store = True
+        pg_init_info.startup_id = "startup"
+        pg_init_info.disable_automatic_gc = False
+        pg_init_info.disable_manual_gc = False
+        parent_conn = Mock()
+        parent_conn.recv.return_value = (
+            async_process_executor._CheckpointSaveProcessControlOpts.TERMINATE
+        )
+        with (
+            patch.dict(os.environ),
+            patch.object(async_process_executor, "_init_logger"),
+            patch.object(async_process_executor, "TCPStore"),
+            patch.object(async_process_executor, "PrefixStore") as prefix_store,
+            patch.object(async_process_executor.dist, "init_process_group"),
+            patch.object(async_process_executor.dist, "barrier") as barrier,
+            patch.object(async_process_executor.dist, "all_reduce") as all_reduce,
+            patch.object(async_process_executor.dist, "destroy_process_group"),
+        ):
+            _AsyncCheckpointProcess._checkpointing_subprocess(
+                pg_init_info, parent_conn, init_fn
+            )
+        parent_conn.send.assert_called_once_with(
+            async_process_executor._CheckpointSaveProcessControlOpts.INIT_COMPLETE
+        )
+        return prefix_store, barrier, all_reduce, parent_conn
+
+    def test_startup_without_init_fn_is_unchanged(self) -> None:
+        prefix_store, barrier, all_reduce, _ = self._start_up(init_fn=None)
+
+        self.assertEqual(prefix_store.call_args.args[0], "AsyncCheckpointProcess/")
+        barrier.assert_called_once_with()
+        all_reduce.assert_not_called()
+
+    def test_startup_with_init_fn_agrees_on_its_outcome(self) -> None:
+        prefix_store, barrier, all_reduce, _ = self._start_up(init_fn=lambda: None)
+
+        self.assertEqual(
+            prefix_store.call_args.args[0], "AsyncCheckpointProcess/startup/"
+        )
+        barrier.assert_not_called()
+        all_reduce.assert_called_once()
+
+    def _save_exception(
+        self, behavior: str, checkpoint_process_init_fn=None
+    ) -> BaseException | None:
         test_state_dict = {"model": {"weight": torch.randn(4, 4)}}
         master_port = str(common.find_free_port())
         env = {
@@ -288,6 +397,7 @@ class TestAsyncProcessDiagnostics(TestCase):
             "MASTER_ADDR": "localhost",
             "MASTER_PORT": master_port,
         }
+        set_checkpoint_process_init_fn(checkpoint_process_init_fn)
         try:
             with patch.dict(os.environ, env):
                 dist.init_process_group(backend=dist.Backend.GLOO, rank=0, world_size=1)
@@ -297,6 +407,7 @@ class TestAsyncProcessDiagnostics(TestCase):
                 )
                 return fut.exception()
         finally:
+            set_checkpoint_process_init_fn(None)
             # The returned exception's traceback keeps the process object
             # alive, so stop the child here instead of relying on __del__.
             proc = async_process_executor._CHECKPOINT_PROCESS
@@ -321,6 +432,33 @@ class TestAsyncProcessDiagnostics(TestCase):
     def test_faulthandler_enabled_in_background_process(self) -> None:
         exc = self._save_exception("report_faulthandler")
         self.assertIn("faulthandler enabled: True", str(exc))
+
+    @skip_if_win32()
+    @retry_on_connect_failures
+    def test_init_fn_runs_in_the_background_process(self) -> None:
+        exc = self._save_exception(
+            "report_init_fn_env", checkpoint_process_init_fn=_set_init_fn_env
+        )
+        self.assertIn("init_fn ran in this process: True", str(exc))
+
+    @skip_if_win32()
+    @retry_on_connect_failures
+    def test_init_fn_failure_fails_the_save(self) -> None:
+        exc = self._save_exception(
+            "report_init_fn_env",
+            checkpoint_process_init_fn=functools.partial(_init_fn, True),
+        )
+        self.assertIsInstance(exc, ValueError)
+        self.assertIn("init_fn failed", str(exc))
+
+    @skip_if_win32()
+    @retry_on_connect_failures
+    def test_init_fn_exit_fails_the_save(self) -> None:
+        exc = self._save_exception(
+            "report_init_fn_env", checkpoint_process_init_fn=_exiting_init_fn
+        )
+        self.assertIsInstance(exc, RuntimeError)
+        self.assertIn("SystemExit(3)", str(exc))
 
 
 class TestProcessGroupInitInfo(DTensorContinuousTestBase):
@@ -358,6 +496,10 @@ class TestProcessGroupInitInfo(DTensorContinuousTestBase):
             },
         ):
             pg_init_info = _ProcessGroupInitInfo()
+            # Each startup gets its own namespace in the prefix store.
+            self.assertNotEqual(
+                pg_init_info.startup_id, _ProcessGroupInitInfo().startup_id
+            )
         self.assertTrue(pg_init_info.use_prefix_store)
 
         # Missing port

@@ -4,6 +4,7 @@ import contextlib
 import inspect
 import os
 import warnings
+from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from enum import Enum
@@ -15,6 +16,7 @@ import torch.distributed as dist
 from torch.distributed._state_dict_utils import STATE_DICT_TYPE
 from torch.distributed.checkpoint._async_process_executor import (
     _ProcessBasedAsyncCheckpointExecutor,
+    _set_checkpoint_process_init_fn,
 )
 from torch.distributed.checkpoint._async_thread_executor import (
     _ThreadBasedAsyncCheckpointExecutor,
@@ -44,6 +46,7 @@ __all__ = [
     "save_state_dict",
     "save",
     "async_save",
+    "set_checkpoint_process_init_fn",
     "AsyncCheckpointerType",
     "AsyncSaveResponse",
 ]
@@ -393,6 +396,30 @@ def async_save(
 
         maybe_synchronize_staging()
         return upload_future
+
+
+def set_checkpoint_process_init_fn(init_fn: Callable[[], None] | None) -> None:
+    """Set a function for the checkpoint process of process-based async saves to
+    call when it starts.
+
+    With ``AsyncCheckpointerType.PROCESS``, :func:`async_save` runs in a long-lived
+    checkpoint process, which the first such save starts. ``init_fn`` is a picklable
+    function that this process calls first, before it sets up its process group,
+    for example to apply process-wide settings to that process only. It applies to
+    the next checkpoint process that starts; a running one is not affected.
+    ``None`` (the default) removes it.
+
+    Set the same function on every rank or on none: with one, the checkpoint
+    processes start up differently. If it raises on any rank, every rank's
+    checkpoint process exits once all have set up their process group, and the
+    save that started them fails on every rank: with that exception, or on the
+    other ranks with an error saying so. The next process-based save starts the
+    checkpoint processes again.
+
+    Args:
+        init_fn (Optional[Callable[[], None]]): The function, or ``None``.
+    """
+    _set_checkpoint_process_init_fn(init_fn)
 
 
 @_dcp_method_logger(log_exceptions=True)
