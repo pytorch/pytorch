@@ -4705,7 +4705,7 @@ class CppPythonBindingsCodeCache(CppCodeCache):
         #include <cstdlib>
         #include <cerrno>
 
-        // This is defined in guards.cpp so we don't need to import PyTorch headers that are slooow.
+        // This is defined in inductor_runtime_helpers.cpp so we don't need to import PyTorch headers that are slooow.
         // We manually link it below to workaround issues with fbcode build.
         static void* (*_torchinductor_pyobject_tensor_data_ptr)(PyObject* obj);
 

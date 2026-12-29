@@ -1993,6 +1993,7 @@ command = [
 include_patterns = [
     "torch/_inductor/**/*.py",
     "torch/_functorch/partitioners.py",
+    "torch/_functorch/_aot_autograd/_partitioner_*.py",
 ]
 is_formatter = true
 

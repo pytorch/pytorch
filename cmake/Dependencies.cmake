@@ -1772,6 +1772,8 @@ find_package(ZVECTOR) # s390x simd support
 # Since PyTorch C API depends on it, make it available for projects that
 # depend on PyTorch.
 set(FMT_INSTALL ON)
+# Keep clang-tidy from reporting findings inside fmt headers.
+set(FMT_SYSTEM_HEADERS ON)
 set(TEMP_BUILD_SHARED_LIBS ${BUILD_SHARED_LIBS})
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build shared libs" FORCE)
 add_subdirectory(${PROJECT_SOURCE_DIR}/third_party/fmt)
@@ -1875,6 +1877,9 @@ if(USE_KINETO)
   endif()
   list(APPEND Caffe2_DEPENDENCY_LIBS kineto)
   string(APPEND CMAKE_CXX_FLAGS " -DUSE_KINETO")
+  if(USE_MPS)
+    string(APPEND CMAKE_OBJCXX_FLAGS " -DUSE_KINETO")
+  endif()
   # Propagate the backend macro globally so PyTorch TUs outside torch_cpu's
   # link closure (e.g. torch_python) see it. torch_cpu links kineto PRIVATE,
   # so kineto's own PUBLIC HAS_* compile-def doesn't reach those TUs.
