@@ -15,6 +15,7 @@ Tests cover:
   non-bool return values, str TypeError, mid-iteration raise
 """
 
+import collections
 import operator
 import types
 
@@ -759,6 +760,39 @@ class ContainsOrderTest(torch._dynamo.test_case.TestCase):
     def test_tuple_contains_propagates_raising_eq(self):
         with self.assertRaises(DoNotTestEq):
             _ = 1 in (StopCompares(), 1)
+
+
+class EqClears:
+    def __init__(self, container):
+        self.container = container
+
+    def __eq__(self, other):
+        self.container.clear()
+        return False
+
+
+@torch._dynamo.config.patch(enable_trace_unittest=True)
+class ContainsLiveScanTest(torch._dynamo.test_case.TestCase):
+    """The scan reads the live container, one element at a time."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    @make_dynamo_test
+    def test_range_scan_is_lazy(self):
+        self.assertTrue(3.0 in range(10**12))
+
+    @make_dynamo_test
+    def test_list_mutated_by_eq(self):
+        x = []
+        x.extend([EqClears(x), 3])
+        self.assertFalse(3 in x)
+
+    @make_dynamo_test
+    def test_deque_mutated_by_eq(self):
+        d = collections.deque()
+        d.extend([EqClears(d), 3])
+        with self.assertRaisesRegex(RuntimeError, "deque mutated during iteration"):
+            _ = 3 in d
 
 
 @torch._dynamo.config.patch(enable_trace_unittest=True)
