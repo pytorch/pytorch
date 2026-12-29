@@ -1098,8 +1098,6 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 )
             )
         check_positional(tx, "update", len(args), 0, 1)
-        if torch._has_frozendict and args and isinstance(args[0], FrozenDictVariable):
-            FrozenDictVariable.unsupported("dict.update")
         if args or kwargs:
             tx.output.side_effects.mutation(self)
         if args:

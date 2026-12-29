@@ -2631,6 +2631,56 @@ class TestSaveLoad(TestCase):
                             node_source_orig.to_dict(), node_source_loaded.to_dict()
                         )
 
+    def _check_derived_dim_serdes(self, mod, inputs, dynamic_shapes, test_inputs):
+        ep = export(mod, inputs, dynamic_shapes=dynamic_shapes)
+        # Save and load twice to also cover a program that was itself loaded.
+        loaded_ep = ep
+        for _ in range(2):
+            buffer = io.BytesIO()
+            save(loaded_ep, buffer)
+            buffer.seek(0)
+            loaded_ep = load(buffer)
+            shape_env = torch._guards.detect_fake_mode(
+                [node.meta.get("val") for node in loaded_ep.graph.nodes]
+            ).shape_env
+            for s in shape_env.var_to_range:
+                self.assertIsInstance(s, sympy.Symbol)
+            self.assertEqual(loaded_ep.range_constraints, ep.range_constraints)
+            decomposed = loaded_ep.run_decompositions()
+            for args in test_inputs:
+                self.assertEqual(decomposed.module()(*args), mod(*args))
+
+    def test_derived_dim_serdes(self):
+        n = Dim("n", min=2, max=8)
+        self._check_derived_dim_serdes(
+            torch.nn.ReLU(),
+            (torch.randn(8),),
+            ({0: 2 * n},),
+            [(torch.randn(4),), (torch.randn(16),)],
+        )
+
+    def test_derived_dim_with_offset_serdes(self):
+        n = Dim("n", min=2, max=8)
+        self._check_derived_dim_serdes(
+            torch.nn.ReLU(),
+            (torch.randn(9),),
+            ({0: 2 * n + 1},),
+            [(torch.randn(5),), (torch.randn(17),)],
+        )
+
+    def test_root_and_derived_dim_serdes(self):
+        class Foo(torch.nn.Module):
+            def forward(self, x, y):
+                return x.sum() + y.sum()
+
+        n = Dim("n", min=2, max=8)
+        self._check_derived_dim_serdes(
+            Foo(),
+            (torch.randn(4), torch.randn(8)),
+            ({0: n}, {0: 2 * n}),
+            [(torch.randn(2), torch.randn(4)), (torch.randn(8), torch.randn(16))],
+        )
+
 
 instantiate_parametrized_tests(TestSaveLoad)
 
