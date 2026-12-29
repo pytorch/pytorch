@@ -1110,7 +1110,9 @@ class ScheduleTest(TestCase):
                 )
                 self.assertTrue(
                     issubclass(schedule_class, _PipelineSchedule),
-                    lambda msg: f"{msg}\n{name} should be a subclass of _PipelineSchedule",
+                    lambda msg: (
+                        f"{msg}\n{name} should be a subclass of _PipelineSchedule"
+                    ),
                 )
 
         error_case = ["ScheduleThatDoesNotExist"]
@@ -2840,8 +2842,10 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
                 expected,
                 actual,
                 (
-                    lambda msg: f"{msg}\nMismatch: expected action {expected} but found {actual}."
-                    f"\nWhole Schedule: {comms_sch}"
+                    lambda msg: (
+                        f"{msg}\nMismatch: expected action {expected} but found {actual}."
+                        f"\nWhole Schedule: {comms_sch}"
+                    )
                 ),
             )
 
@@ -2936,8 +2940,10 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
                 expected,
                 actual,
                 (
-                    lambda msg: f"{msg}\nMismatch: expected action {expected} but found {actual}."
-                    f"\nWhole Schedule: {comms_sch}"
+                    lambda msg: (
+                        f"{msg}\nMismatch: expected action {expected} but found {actual}."
+                        f"\nWhole Schedule: {comms_sch}"
+                    )
                 ),
             )
 
@@ -2971,8 +2977,10 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
                 expected,
                 actual,
                 (
-                    lambda msg: f"{msg}\nMismatch: expected action {expected} but found {actual}."
-                    f"\nWhole Schedule: {merged_sch}"
+                    lambda msg: (
+                        f"{msg}\nMismatch: expected action {expected} but found {actual}."
+                        f"\nWhole Schedule: {merged_sch}"
+                    )
                 ),
             )
 
@@ -3122,9 +3130,11 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
                     expected,
                     actual,
                     (
-                        lambda msg: f"{msg}\nMismatch on rank {rank} at position {i}."
-                        f"\nExpected: {expected_comms_sch[rank]}"
-                        f"\nActual:   {comms_sch[rank]}"
+                        lambda msg: (
+                            f"{msg}\nMismatch on rank {rank} at position {i}."
+                            f"\nExpected: {expected_comms_sch[rank]}"
+                            f"\nActual:   {comms_sch[rank]}"
+                        )
                     ),
                 )
             self.assertEqual(len(comms_sch[rank]), len(expected_comms_sch[rank]))
@@ -3476,9 +3486,11 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
                     expected,
                     actual,
                     (
-                        lambda msg: f"{msg}\nMismatch on rank {rank} at position {i}."
-                        f"\nExpected: {expected_sch[rank]}"
-                        f"\nActual:   {result_sch[rank]}"
+                        lambda msg: (
+                            f"{msg}\nMismatch on rank {rank} at position {i}."
+                            f"\nExpected: {expected_sch[rank]}"
+                            f"\nActual:   {result_sch[rank]}"
+                        )
                     ),
                 )
             self.assertEqual(len(result_sch[rank]), len(expected_sch[rank]))
@@ -3584,8 +3596,10 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
                 )
             self.assertTrue(
                 matched,
-                lambda msg: f"{msg}\nRECV {a} on rank 1 is not immediately followed by its "
-                f"consumer (next action: {consumer})",
+                lambda msg: (
+                    f"{msg}\nRECV {a} on rank 1 is not immediately followed by its "
+                    f"consumer (next action: {consumer})"
+                ),
             )
 
         # Sanity: total RECV count should be unchanged by deferral.
@@ -4156,6 +4170,145 @@ class TestBatchP2P(TestCase):
 
 
 instantiate_parametrized_tests(TestBatchP2P)
+
+
+class _ResidualWeightBlock(torch.nn.Module):
+    """Block with LayerNorm, Linear, and a weight-dependent residual op so dW
+    reads live unsharded parameter storage during ``stage_backward_weight``."""
+
+    def __init__(self, dim: int = 4):
+        super().__init__()
+        self.ln = torch.nn.LayerNorm(dim)
+        self.fc1 = torch.nn.Linear(dim, dim)
+        self.w_sin = torch.nn.Parameter(torch.linspace(0.5, 1.5, dim))
+        self.fc2 = torch.nn.Linear(dim, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = torch.tanh(self.fc1(self.ln(x)))
+        h = (h * torch.sin(self.w_sin)) + h
+        return self.fc2(h)
+
+
+class TestSplitBackwardFSDP2(TestCase):
+    """Regression tests for split-backward schedules with FSDP2
+    ``reshard_after_forward=True`` (issue #209969)."""
+
+    def _run_with_threaded_pg(self, fn):
+        from torch.testing._internal.distributed import multi_threaded_pg as mtpg
+
+        mtpg._install_threaded_pg()
+        torch.distributed.init_process_group(
+            "threaded", rank=0, world_size=1, store=torch.distributed.HashStore()
+        )
+        try:
+            fn()
+        finally:
+            torch.distributed.destroy_process_group()
+
+    @parametrize(
+        "schedule_cls,num_stages",
+        [
+            (ScheduleZBVZeroBubble, 2),
+            (ScheduleInterleavedZeroBubble, 4),
+            (ScheduleDualPipeV, 2),
+        ],
+    )
+    @parametrize("reshard_after_forward", [True, False])
+    def test_split_backward_fsdp2_matches_single_device_across_steps(
+        self, schedule_cls, num_stages, reshard_after_forward
+    ):
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.fsdp import FSDPModule, fully_shard
+        from torch.distributed.pipelining import PipelineStage
+
+        def _body():
+            torch.manual_seed(7)
+            dim = 4
+            n_microbatches = 4
+            ref_layers = torch.nn.ModuleList(
+                [
+                    torch.nn.Sequential(_ResidualWeightBlock(dim).to(torch.float64))
+                    for _ in range(num_stages)
+                ]
+            )
+            pp_layers = copy.deepcopy(ref_layers)
+            mesh = init_device_mesh("cpu", (1,))
+            stages = []
+            for s in range(num_stages):
+                mod = pp_layers[s]
+                fully_shard(
+                    mod[0], mesh=mesh, reshard_after_forward=reshard_after_forward
+                )
+                fully_shard(mod, mesh=mesh, reshard_after_forward=reshard_after_forward)
+                stages.append(
+                    PipelineStage(
+                        mod,
+                        s,
+                        num_stages,
+                        torch.device("cpu"),
+                        group=mesh.get_group(),
+                        input_args=(
+                            torch.empty(
+                                2, dim, dtype=torch.float64, requires_grad=s > 0
+                            ),
+                        ),
+                        output_args=(
+                            torch.empty(
+                                2, dim, dtype=torch.float64, requires_grad=True
+                            ),
+                        ),
+                    )
+                )
+
+            schedule = schedule_cls(
+                stages, n_microbatches, loss_fn=torch.nn.functional.mse_loss
+            )
+            ref_opt = torch.optim.SGD(ref_layers.parameters(), lr=0.1)
+            pp_opt = torch.optim.SGD(pp_layers.parameters(), lr=0.1)
+
+            for step_idx in range(2):
+                torch.manual_seed(100 + step_idx)
+                x = torch.randn(n_microbatches * 2, dim, dtype=torch.float64)
+                target = torch.randn(n_microbatches * 2, dim, dtype=torch.float64)
+
+                ref_opt.zero_grad()
+                h = x
+                for layer in ref_layers:
+                    h = layer(h)
+                torch.nn.functional.mse_loss(h, target).backward()
+
+                pp_opt.zero_grad()
+                schedule.step(x, target=target)
+
+                for (ref_name, ref_p), (_, pp_p) in zip(
+                    ref_layers.named_parameters(),
+                    pp_layers.named_parameters(),
+                    strict=True,
+                ):
+                    self.assertIsNotNone(
+                        pp_p.grad, f"Missing grad for {ref_name} at step {step_idx}"
+                    )
+                    torch.testing.assert_close(
+                        pp_p.grad.full_tensor(),
+                        ref_p.grad,
+                        atol=1e-12,
+                        rtol=1e-12,
+                    )
+
+                # Every FSDPModule must be cleanly resharded after the step.
+                for mod in pp_layers:
+                    for sub in mod.modules():
+                        if isinstance(sub, FSDPModule):
+                            for group in sub._get_fsdp_state()._fsdp_param_groups:
+                                self.assertFalse(group.is_unsharded)
+
+                ref_opt.step()
+                pp_opt.step()
+
+        self._run_with_threaded_pg(_body)
+
+
+instantiate_parametrized_tests(TestSplitBackwardFSDP2)
 
 
 if __name__ == "__main__":
