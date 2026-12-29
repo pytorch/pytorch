@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-r"""Ban named VariableTracker construction outside variables/builder.py and its parts.
+r"""Ban named VariableTracker construction outside variables/ files in _BUILDER_FILES.
 
 Discover VTs from their inheritance in torch/_dynamo/variables, without importing
 torch. Resolve ordinary imports and qualified names in their scopes, but do not
@@ -46,7 +46,6 @@ _SCOPES = (ast.Module, ast.ClassDef, *_FUNCTION_SCOPES, *_COMPREHENSION_SCOPES)
 _BUILDER_FILES = frozenset(
     {
         "_builder_containers.py",
-        "_builder_sourceless.py",
         "_builder_torch_objects.py",
         "_builder_triton.py",
         "builder.py",
