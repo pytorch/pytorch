@@ -163,7 +163,8 @@ class TestVariantToken(unittest.TestCase):
 
 
 class TestVariantVocabulary(unittest.TestCase):
-    """The vocabulary is spelled three times in pyproject.toml; keep them in step."""
+    """The vocabulary is spelled three times in pyproject.toml and once in
+    CMakePresets.json; keep them in step."""
 
     def test_rejection_regex_matches_exactly_the_undeclared(self) -> None:
         variants = declared_variants()
@@ -205,6 +206,27 @@ class TestVariantVocabulary(unittest.TestCase):
             for key in ("generator", "binaryDir", "installDir"):
                 self.assertNotIn(key, p, p["name"])
             self.assertNotIn("CMAKE_BUILD_TYPE", p.get("cacheVariables", {}), p["name"])
+
+    def test_every_variant_preset_sets_its_backend(self) -> None:
+        with open(PRESETS, "rb") as f:
+            presets = {p["name"]: p for p in json.load(f)["configurePresets"]}
+
+        def cache(name: str) -> dict[str, str]:
+            preset = presets[name]
+            parents = preset.get("inherits", [])
+            merged: dict[str, str] = {}
+            for parent in reversed([parents] if isinstance(parents, str) else parents):
+                if parent in presets:
+                    merged.update(cache(parent))
+            return merged | preset.get("cacheVariables", {})
+
+        backends = {"cu": "USE_CUDA", "rocm": "USE_ROCM", "xpu": "USE_XPU"}
+        for v in declared_variants():
+            settings = cache(v)
+            self.assertLessEqual(set(backends.values()), set(settings), v)
+            switched_on = {b for b in backends.values() if settings[b] == "ON"}
+            expected = {b for prefix, b in backends.items() if v.startswith(prefix)}
+            self.assertEqual(switched_on, expected, v)
 
 
 if __name__ == "__main__":
