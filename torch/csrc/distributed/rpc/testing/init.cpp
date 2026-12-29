@@ -104,18 +104,18 @@ PyObject* faulty_agent_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
           py::call_guard<py::gil_scoped_release>())
       .def(
           "get_worker_info",
-          static_cast<const WorkerInfo& (TensorPipeAgent::*)(void) const>(
+          static_cast<const WorkerInfo& (TensorPipeAgent::*)() const>(
               &RpcAgent::getWorkerInfo),
           py::call_guard<py::gil_scoped_release>())
       .def(
           "get_worker_info",
-          static_cast<const WorkerInfo& (TensorPipeAgent::*)(const std::string&)
-                          const>(&TensorPipeAgent::getWorkerInfo),
+          py::overload_cast<const std::string&>(
+              &TensorPipeAgent::getWorkerInfo, py::const_),
           py::call_guard<py::gil_scoped_release>())
       .def(
           "get_worker_info",
-          static_cast<const WorkerInfo& (TensorPipeAgent::*)(worker_id_t id)
-                          const>(&TensorPipeAgent::getWorkerInfo),
+          py::overload_cast<worker_id_t>(
+              &TensorPipeAgent::getWorkerInfo, py::const_),
           py::call_guard<py::gil_scoped_release>())
       .def(
           "get_worker_infos",

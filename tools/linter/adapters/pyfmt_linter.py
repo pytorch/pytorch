@@ -26,8 +26,6 @@ import usort
 
 IS_WINDOWS: bool = os.name == "nt"
 REPO_ROOT = Path(__file__).absolute().parents[3]
-# isort caches expensive per-config state, so share one config per process.
-ISORT_CONFIG = isort.Config(settings_path=str(REPO_ROOT))
 
 
 class LintSeverity(str, Enum):
@@ -68,6 +66,8 @@ def format_error_message(filename: str, err: Exception) -> LintMessage:
 
 
 def run_isort(content: str, path: Path) -> str:
+    isort_config = isort.Config(settings_path=str(REPO_ROOT))
+
     is_this_file = path.samefile(__file__)
     if not is_this_file:
         content = re.sub(r"(#.*\b)usort:\s*skip\b", r"\g<1>isort: split", content)
@@ -79,7 +79,7 @@ def run_isort(content: str, path: Path) -> str:
             path = Path("\\\\" + str(path).removeprefix("\\\\?\\UNC\\"))
         elif path.drive.startswith("\\\\?\\") and path.drive.endswith(":"):
             path = Path(str(path).removeprefix("\\\\?\\"))
-    content = isort.code(content, config=ISORT_CONFIG, file_path=path)
+    content = isort.code(content, config=isort_config, file_path=path)
 
     if not is_this_file:
         content = re.sub(r"(#.*\b)isort: split\b", r"\g<1>usort: skip", content)
@@ -97,6 +97,8 @@ def run_ruff_format(content: str, path: Path) -> str:
     try:
         return subprocess.check_output(
             [
+                sys.executable,
+                "-m",
                 "ruff",
                 "format",
                 "--config",

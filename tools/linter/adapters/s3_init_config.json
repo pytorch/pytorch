@@ -27,19 +27,19 @@
     "clang-tidy": {
         "Darwin-x86_64": {
             "download_url": "https://oss-clang-format.s3.us-east-2.amazonaws.com/macos-i386/23.1.8/clang-tidy",
-            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+            "hash": "e012f940abc65ddf88f8c42765705fac79017cc0e156ab293261f4fd9c5f43ed"
         },
         "Darwin-arm64": {
             "download_url": "https://oss-clang-format.s3.us-east-2.amazonaws.com/macos-arm64/23.1.8/clang-tidy",
-            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+            "hash": "cac57ba2c5c8d255b56a76498286f28cfd61d691d98ddaa16db2b418edf7323e"
         },
         "Linux": {
             "download_url": "https://oss-clang-format.s3.us-east-2.amazonaws.com/linux-x86_64/23.1.8/clang-tidy",
-            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+            "hash": "8d06d87f660d86e930fc0bdeaf9ae3a495c193a85790044b49c251a9787fd3ee"
         },
         "Linux-aarch64": {
             "download_url": "https://oss-clang-format.s3.us-east-2.amazonaws.com/linux-aarch64/23.1.8/clang-tidy",
-            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+            "hash": "9713cd7d9ddd497e851851e8f3ac848993ff6874aa1858e927cd5e5183eeee48"
         }
     },
     "actionlint": {
