@@ -120,6 +120,18 @@ def register_benchmarker(
     _BENCHMARK_DISPATCH[device_type] = fn
 
 
+def _with_setup(
+    setup: Callable[[], Any], _callable: Callable[[], Any]
+) -> Callable[[], Any]:
+    """`_callable` preceded by `setup`, for benchmarkers that time them together."""
+
+    def setup_and_call() -> Any:
+        setup()
+        return _callable()
+
+    return setup_and_call
+
+
 def may_distort_benchmarking_result(fn: Callable[..., Any]) -> Callable[..., Any]:
     from torch._inductor import config
 
@@ -269,6 +281,7 @@ class Benchmarker:
         fn_args: tuple[Any, ...] | None = None,
         fn_kwargs: dict[str, Any] | None = None,
         device: str | torch.device | None = None,
+        setup: Callable[[], Any] | None = None,
         **kwargs: Any,
     ) -> float:
         """Benchmark `fn(*fn_args, *fn_kwargs)` and return the runtime, in milliseconds (the
@@ -294,6 +307,8 @@ class Benchmarker:
         Keyword Arguments:
         - device: Which device to use for benchmarking. If not provided the device will be attempted
         to be inferred from `fn_args` and `fn_kwargs`.
+        - setup: Optionally, a callable to run before each call of `fn`, outside the timed
+        region, e.g. to restore the inputs that `fn` mutates.
         - **kwargs: The benchmarking implementation's kwargs.
 
         Returns:
@@ -341,6 +356,12 @@ class Benchmarker:
             benchmark_fn: Callable[..., Any] | None = _BENCHMARK_DISPATCH.get(
                 inferred_device.type
             )
+            if setup is not None:
+                if benchmark_fn in (None, *_SETUP_AWARE_BENCHMARKERS):
+                    kwargs["setup"] = setup
+                else:
+                    # Other registered benchmarkers may not support setup.
+                    _callable = _with_setup(setup, _callable)
             if benchmark_fn is not None:
                 return benchmark_fn(self, _callable, warmup=warmup, rep=rep, **kwargs)
 
@@ -353,7 +374,11 @@ class Benchmarker:
 
     @time_and_count
     def benchmark_cpu(
-        self: Self, _callable: Callable[[], Any], warmup: int = 20, rep: int = 100
+        self: Self,
+        _callable: Callable[[], Any],
+        warmup: int = 20,
+        rep: int = 100,
+        setup: Callable[[], Any] | None = None,
     ) -> float:
         """Benchmark the CPU callable, `_callable`, and return the median runtime,
         in milliseconds.
@@ -366,6 +391,8 @@ class Benchmarker:
         before benchmarking starts.
         - rep: Optionally, the duration, in milliseconds, to run `_callable`
         during benchmarking.
+        - setup: Optionally, a callable to run before each run of `_callable`,
+        outside the timed region.
 
         Returns:
         - The median runtime of `_callable`, in milliseconds.
@@ -375,6 +402,8 @@ class Benchmarker:
             timings = []
             run_start_t = time.perf_counter()
             while True:
+                if setup is not None:
+                    setup()
                 start_t = time.perf_counter()
                 _callable()
                 end_t = time.perf_counter()
@@ -475,6 +504,12 @@ def _default_xpu_bench(self, f, *, warmup, rep, **kw):
 register_benchmarker("cpu", _default_cpu_bench, override=True)
 register_benchmarker("cuda", _default_cuda_bench, override=True)
 register_benchmarker("xpu", _default_xpu_bench, override=True)
+# The registered benchmarkers that pass `setup` on to benchmark_cpu/benchmark_gpu.
+_SETUP_AWARE_BENCHMARKERS = (
+    _default_cpu_bench,
+    _default_cuda_bench,
+    _default_xpu_bench,
+)
 
 
 # Copies and memsets count like kernels, the same as in InductorBenchmarker's timings.
@@ -581,6 +616,7 @@ class TritonBenchmarker(Benchmarker):
         self: Self,
         _callable: Callable[[], Any],
         is_vetted_benchmarking: bool = False,
+        setup: Callable[[], Any] | None = None,
         **kwargs: Any,
     ) -> float:
         """Benchmark the GPU callable, `_callable`, and return the runtime, in milliseconds.
@@ -589,6 +625,8 @@ class TritonBenchmarker(Benchmarker):
         - _callable: The GPU callable to benchmark.
 
         Keyword Arguments:
+        - setup: Optionally, a callable to run before each run of `_callable`. Triton's
+        `do_bench` has no hook for it, so it is timed with `_callable`.
         - quantiles: Optionally, a tuple of floats denoting the requested quantiles.
         - return_mode: Optionally, the requested return mode. Currently, Triton's
         `do_bench` supports min, max, mean, and median return modes.
@@ -603,6 +641,8 @@ class TritonBenchmarker(Benchmarker):
         if not is_vetted_benchmarking:
             may_ban_benchmarking()
 
+        if setup is not None:
+            _callable = _with_setup(setup, _callable)
         do_bench_params = inspect.signature(self.triton_do_bench).parameters
         for kwarg in list(kwargs.keys()):
             if kwarg not in do_bench_params:
@@ -931,6 +971,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         grad_to_none: list[torch.Tensor] | None = None,
         is_vetted_benchmarking: bool = False,
         device_type: str | torch.device | None = None,
+        setup: Callable[[], Any] | None = None,
         **kwargs: Any,
     ) -> float | list[float]:
         """Benchmark a GPU callable using a custom benchmarking implementation.
@@ -957,6 +998,9 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         before each benchmark iteration.
         - is_vetted_benchmarking: in deterministic mode, we only allow
         benchmarking in vetted cases.
+        - setup: Optionally, a callable to run before each run of `_callable`,
+        before the cache flush and outside the timed region. With CUDA graph
+        benchmarking it is captured and timed with `_callable`.
         - **kwargs: Additional kwargs that may be passed to the fallback.
 
         Returns:
@@ -978,7 +1022,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         ):
             try:
                 return self.benchmark_gpu_with_cuda_graph(
-                    _callable,
+                    _with_setup(setup, _callable) if setup else _callable,
                     estimation_iters=estimation_iters,
                     memory_warmup_iters=memory_warmup_iters,
                     benchmark_iters=benchmark_iters,
@@ -998,6 +1042,8 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         device_interface.synchronize()
 
         # warmup `_callable` (and catches any failures in the process)
+        if setup is not None:
+            setup()
         _callable()
         device_interface.synchronize()
 
@@ -1013,6 +1059,8 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
             if grad_to_none is not None:
                 for x in grad_to_none:
                     x.grad = None
+            if setup is not None:
+                setup()
             flush()
             self._pre_start_sleep(estimation_sleep_ms)
             start_event.record()
@@ -1049,6 +1097,8 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
             if grad_to_none is not None:
                 for x in grad_to_none:
                     x.grad = None
+            if setup is not None:
+                setup()
             flush()
             self._pre_start_sleep(benchmark_sleep_ms)
             start_event.record()
@@ -1100,6 +1150,7 @@ class TorchProfilerBenchmarker(InductorBenchmarker):  # noqa: docstring_linter
         grad_to_none: list[torch.Tensor] | None = None,
         is_vetted_benchmarking: bool = False,
         device_type: str | torch.device | None = None,
+        setup: Callable[[], Any] | None = None,
         **kwargs: Any,
     ) -> float | list[float]:
         """Benchmark a GPU callable using torch.profiler.
@@ -1129,6 +1180,8 @@ class TorchProfilerBenchmarker(InductorBenchmarker):  # noqa: docstring_linter
         before each benchmark iteration.
         - is_vetted_benchmarking: in deterministic mode, we only allow
         benchmarking in vetted cases.
+        - setup: Optionally, a callable to run before each run of `_callable`,
+        before the cache flush and outside the profiled range.
         - **kwargs: Ignored, including the `warmup` and `rep` that
         `Benchmarker.benchmark` passes.
 
@@ -1166,6 +1219,8 @@ class TorchProfilerBenchmarker(InductorBenchmarker):  # noqa: docstring_linter
         device_interface.synchronize()
 
         # warmup `_callable` (and catches any failures in the process)
+        if setup is not None:
+            setup()
         _callable()
         device_interface.synchronize()
 
@@ -1197,6 +1252,8 @@ class TorchProfilerBenchmarker(InductorBenchmarker):  # noqa: docstring_linter
                     if grad_to_none is not None:
                         for x in grad_to_none:
                             x.grad = None
+                    if setup is not None:
+                        setup()
                     flush()
                     if isolate:
                         # Start on an idle device: otherwise the callable's kernels

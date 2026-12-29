@@ -4,6 +4,7 @@ import contextlib
 import os
 import sys
 import threading
+import time
 import types
 import unittest
 from unittest.mock import patch
@@ -378,6 +379,36 @@ class TestBenchmarker(TestCase):
             (fn, fn_args, fn_kwargs), _ = self.make_params(device)
             out = benchmarker.benchmark(fn, fn_args, fn_kwargs, warmup=1, rep=1)
             self.assertGreater(out, 0)
+        finally:
+            _bench._BENCHMARK_DISPATCH.clear()
+            _bench._BENCHMARK_DISPATCH.update(orig)
+
+    @unittest.skipIf(not HAS_CPU, "requires CPU")
+    def test_benchmark_runs_setup_outside_the_timed_region(self):
+        from torch._inductor.runtime import benchmarking as _bench
+
+        calls = []
+
+        def setup():
+            calls.append("setup")
+            time.sleep(0.002)
+
+        def fn():
+            calls.append("fn")
+
+        timing = Benchmarker().benchmark(fn, device="cpu", setup=setup, warmup=1, rep=1)
+        self.assertLess(timing, 1.0)
+        self.assertEqual(calls, ["setup", "fn"] * (len(calls) // 2))
+
+        # A registered benchmarker that does not take setup times it with fn.
+        orig = dict(_bench._BENCHMARK_DISPATCH)
+        try:
+            _bench.register_benchmarker(
+                "cpu", lambda self, f, **kw: f() or 1.0, override=True
+            )
+            calls.clear()
+            Benchmarker().benchmark(fn, device="cpu", setup=setup)
+            self.assertEqual(calls, ["setup", "fn"])
         finally:
             _bench._BENCHMARK_DISPATCH.clear()
             _bench._BENCHMARK_DISPATCH.update(orig)
