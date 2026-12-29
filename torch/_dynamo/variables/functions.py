@@ -3551,12 +3551,22 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
     The VT stands for the wrapper, not the inline target: attributes resolve
     through the wrapper's real type and instance __dict__, as in CPython.
     get_function()/get_code() return the inline target, for Dynamo's own use.
+
+    attr_name is the class attribute the wrapper was found under, if any. It can
+    differ from the wrapper's __name__ (`g = f` in a class body).
     """
 
-    def __init__(self, wrapper_obj: Any, attr_to_trace: str, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        wrapper_obj: Any,
+        attr_to_trace: str,
+        attr_name: str | None = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
         self.wrapper_obj = wrapper_obj
         self.attr_to_trace = attr_to_trace
+        self.attr_name = attr_name
 
     def python_type(self) -> type:
         return type(self.wrapper_obj)
@@ -3714,6 +3724,20 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
         # denotes. The inline target is reached via attr_to_trace and is a
         # different object.
         return self.wrapper_obj
+
+    def tp_descr_get_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        obj: VariableTracker | None,
+        owner: VariableTracker,
+    ) -> VariableTracker:
+        # func_descr_get and lru_cache_descr_get both call PyMethod_New.
+        if obj is None:
+            return self
+        source = None
+        if obj.source and self.attr_name is not None:
+            source = AttrSource(obj.source, self.attr_name)
+        return WrapperUserMethodVariable.create(self, obj, source=source)
 
 
 class FunctionWrapperVariable(WrapperUserFunctionVariable):

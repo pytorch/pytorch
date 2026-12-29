@@ -1515,7 +1515,7 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                 fn_vt = VariableTracker.build(tx, fn, source=source, realize=True)
                 return fn_vt.call_function(tx, [self] + list(args), kwargs)
             else:
-                # This call skips resolve_type_attr, so guard the class
+                # This call skips _resolve_descriptor_get, so guard the class
                 # function's __code__ here the same way (forward, or a
                 # user-defined __call__).
                 if source is not None and can_guard_class_function_code(tx, fn):

@@ -1202,7 +1202,12 @@ class MemberDescriptorVariable(DescriptorVariable):
         if se.has_pending_mutation_of_attr(obj, attr_name):
             pending = se.load_attr(obj, attr_name, deleted_ok=True)
             if isinstance(pending, variables.DeletedVariable):
-                raise_observed_exception(AttributeError, tx, args=[missing_msg])
+                raise_observed_exception(
+                    AttributeError,
+                    tx,
+                    args=[missing_msg],
+                    kwargs={"name": ConstantVariable.create(attr_name), "obj": obj},
+                )
             return pending
         obj_value = obj.get_real_python_backed_value()
         if obj_value is NO_SUCH_SUBOBJ:
@@ -1655,9 +1660,16 @@ class TupleGetterVariable(VariableTracker):
         if obj is None:
             return self
         _, (idx, _) = self.descriptor.__reduce__()
-        return obj.call_method(
-            tx, "__getitem__", [variables.ConstantVariable.create(idx)], {}
-        )
+        # PyTuple_Check
+        if not isinstance(obj, variables.TupleVariable):
+            raise_type_error(
+                tx,
+                f"descriptor for index '{idx}' for tuple subclasses "
+                f"doesn't apply to '{obj.python_type_name()}' object",
+            )
+        # The tuple slot itself: a subclass's __getitem__ does not run.
+        index = ConstantVariable.create(idx)
+        return variables.TupleVariable.sq_item_impl(obj, tx, index)
 
     def tp_descr_set_impl(
         self,

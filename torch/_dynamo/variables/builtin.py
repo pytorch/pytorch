@@ -686,11 +686,11 @@ class TypeVariable(VariableTracker):
             # staticmethod.__get__ returns the wrapped C function
             return VariableTracker.build(tx, attr, source)
         if cls_attr is not NO_SUCH_SUBOBJ:
-            result = _resolve_descriptor_get(tx, cls_attr, None, self, source, name)
+            result = _resolve_descriptor_get(tx, cls_attr, None, self, name)
         else:
             metacls_source = self.source and TypeSource(self.source)
             metacls = VariableTracker.build(tx, type(fn), metacls_source)
-            result = _resolve_descriptor_get(tx, meta_attr, self, metacls, source, name)
+            result = _resolve_descriptor_get(tx, meta_attr, self, metacls, name)
         return result or VariableTracker.build(tx, attr, source)
 
     def call_obj_hasattr(
