@@ -4883,9 +4883,13 @@ def run(runner, args, original_dir=None):
                 continue
 
             if args.per_process_memory_fraction != 1:
-                torch.cuda.set_per_process_memory_fraction(
-                    args.per_process_memory_fraction
+                accelerator = torch.accelerator.current_accelerator(
+                    check_available=True
                 )
+                if accelerator is not None:
+                    getattr(torch, accelerator.type).set_per_process_memory_fraction(
+                        args.per_process_memory_fraction
+                    )
             model, example_inputs = runner.cast_based_on_args(model, example_inputs)
             runner.setup_amp(current_device)
             guard_ctx = contextlib.nullcontext()
