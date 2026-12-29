@@ -8086,7 +8086,7 @@ namespace {
 
 // Bound integer tap coordinate per padding mode (for bicubic taps).
 // Returns a kLong tensor in [0, size-1].
-static Tensor gs_bound_coord(
+Tensor gs_bound_coord(
     const Tensor& idx,
     int64_t size,
     GridSamplerPadding padding_mode,
@@ -8121,7 +8121,7 @@ static Tensor gs_bound_coord(
 
 // Compute unnormalized source coordinate and per-position chain-rule multiplier
 // d(source_coord)/d(grid_coord), accounting for unnormalization and padding.
-static std::pair<Tensor, Tensor> gs_compute_coords(
+std::pair<Tensor, Tensor> gs_compute_coords(
     const Tensor& coord,
     int64_t size,
     GridSamplerPadding padding_mode,
@@ -8167,18 +8167,18 @@ static std::pair<Tensor, Tensor> gs_compute_coords(
   return {std::move(ix), padding_grad * unnorm_scale};
 }
 
-static Tensor gs_accum_sumprod_k(const Tensor& values, const Tensor& basis) {
+Tensor gs_accum_sumprod_k(const Tensor& values, const Tensor& basis) {
   return (values * basis.unsqueeze(1)).sum(-1);
 }
 
-static Tensor gs_outer_last(const Tensor& a, const Tensor& b) {
+Tensor gs_outer_last(const Tensor& a, const Tensor& b) {
   auto shape = a.sizes().vec();
   shape.back() *= b.size(-1);
   return (b.unsqueeze(-1) * a.unsqueeze(-2)).reshape(shape);
 }
 
 // Multi-tap gather for 2D: h_idx/w_idx [N, Ho, Wo, K] → [N, C, Ho, Wo, K]
-static Tensor gs_gather2d_multi(
+Tensor gs_gather2d_multi(
     const Tensor& input,
     const Tensor& h_idx,
     const Tensor& w_idx,
@@ -8200,7 +8200,7 @@ static Tensor gs_gather2d_multi(
 }
 
 // Multi-tap scatter for 2D: values [N,C,Ho,Wo], weights [N,Ho,Wo,K] → [N,C,H,W]
-static Tensor gs_scatter2d_multi(
+Tensor gs_scatter2d_multi(
     const Tensor& values,
     const Tensor& weights,
     const Tensor& h_idx,
@@ -8226,7 +8226,7 @@ static Tensor gs_scatter2d_multi(
 
 // Multi-tap bounded gather for bicubic 2D: h_idx/w_idx [N, Ho, Wo, K] → [N, C,
 // Ho, Wo, K]
-static Tensor gs_gather2d_bc_multi(
+Tensor gs_gather2d_bc_multi(
     const Tensor& input,
     const Tensor& h_idx,
     const Tensor& w_idx,
@@ -8251,7 +8251,7 @@ static Tensor gs_gather2d_bc_multi(
 
 // Multi-tap bounded scatter for bicubic 2D: values [N,C,Ho,Wo], weights
 // [N,Ho,Wo,K] → [N,C,H,W]
-static Tensor gs_scatter2d_bc_multi(
+Tensor gs_scatter2d_bc_multi(
     const Tensor& values,
     const Tensor& weights,
     const Tensor& h_idx,
@@ -8279,7 +8279,7 @@ static Tensor gs_scatter2d_bc_multi(
 
 // Multi-tap bounded gather for bicubic 3D: d/h/w_idx [N, Do, Ho, Wo, K] ->
 // [N, C, Do, Ho, Wo, K]. The padding maps every tap, as in the kernel.
-static Tensor gs_gather3d_bc_multi(
+Tensor gs_gather3d_bc_multi(
     const Tensor& input,
     const Tensor& d_idx,
     const Tensor& h_idx,
@@ -8309,7 +8309,7 @@ static Tensor gs_gather3d_bc_multi(
 
 // Multi-tap bounded scatter for bicubic 3D: values [N,C,Do,Ho,Wo], weights
 // [N,Do,Ho,Wo,K] -> [N,C,D,H,W]
-static Tensor gs_scatter3d_bc_multi(
+Tensor gs_scatter3d_bc_multi(
     const Tensor& values,
     const Tensor& weights,
     const Tensor& d_idx,
@@ -8342,7 +8342,7 @@ static Tensor gs_scatter3d_bc_multi(
 
 // Multi-tap gather for 3D: d_idx/h_idx/w_idx [N, Do, Ho, Wo, K] → [N, C, Do,
 // Ho, Wo, K]
-static Tensor gs_gather3d_multi(
+Tensor gs_gather3d_multi(
     const Tensor& input,
     const Tensor& d_idx,
     const Tensor& h_idx,
@@ -8369,7 +8369,7 @@ static Tensor gs_gather3d_multi(
 
 // Multi-tap scatter for 3D: values [N,C,Do,Ho,Wo], weights [N,Do,Ho,Wo,K] →
 // [N,C,D,H,W]
-static Tensor gs_scatter3d_multi(
+Tensor gs_scatter3d_multi(
     const Tensor& values,
     const Tensor& weights,
     const Tensor& d_idx,

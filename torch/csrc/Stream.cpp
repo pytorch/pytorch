@@ -243,9 +243,8 @@ static PyObject* THPStream_record_event(
     TORCH_CHECK(false, "parse record_event arg fails");
   }
   if (!Py_IsNone(_event)) {
-    // We expect it to be an explicit torch.Event instance.
     TORCH_CHECK(
-        Py_TYPE(_event) == THPEventClass,
+        THPEvent_CheckBase(_event),
         "expected event to be a torch.Event object");
     // Increase the refcount of the event to avoid it being destroyed.
     Py_INCREF(_event);
