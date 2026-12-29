@@ -3,6 +3,7 @@
 # Owner(s): ["module: numpy"]
 
 import sys
+import warnings
 from itertools import product
 from unittest import skipIf
 
@@ -489,6 +490,30 @@ class TestNumPyInterop(TestCase):
             self.assertIsInstance(geq2_x, torch.ByteTensor)
             for i in range(len(x)):
                 self.assertEqual(geq2_x[i], geq2_array[i])
+
+    @onlyCPU
+    def test_numpy_array_protocol_copy(self, device):
+        x = torch.tensor([1, 2, 3])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            self.assertFalse(np.shares_memory(np.array(x), x.numpy()))
+            self.assertFalse(np.shares_memory(np.array(x, copy=True), x.numpy()))
+            self.assertTrue(np.shares_memory(np.asarray(x), x.numpy()))
+            self.assertTrue(np.shares_memory(np.array(x, copy=False), x.numpy()))
+            self.assertFalse(np.shares_memory(np.array(x, dtype=np.int64), x.numpy()))
+            self.assertTrue(
+                np.shares_memory(np.array(x, dtype=np.int64, copy=False), x.numpy())
+            )
+            if np.lib.NumpyVersion(np.__version__) >= "2.0.0":
+                with self.assertRaises(ValueError):
+                    np.array(x, dtype=np.float64, copy=False)
+            self.assertTrue(np.array(torch.ones(2, 3).T).flags.f_contiguous)
+            out = np.add(x, np.array([1, 2, 3]))
+            self.assertIsInstance(out, torch.Tensor)
+            self.assertEqual(out, torch.tensor([2, 4, 6]))
+            out = np.add(torch.tensor(1), 2)
+            self.assertIsInstance(out, torch.Tensor)
+            self.assertEqual(out, torch.tensor(3))
 
     @onlyCPU
     def test_multiplication_numpy_scalar(self, device) -> None:
