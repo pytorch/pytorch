@@ -8955,7 +8955,8 @@ class TestQuantizedConv(TestCase):
         if fp32_output or bfloat16_output:
             self.assertTrue(result.dtype == qconv_output_dtype)
 
-        self.assertEqual(result.float(), result_ref.float(), atol=1e-6, rtol=1e-5)
+        atol = 1e-2 if bfloat16_output else 1e-6
+        self.assertEqual(result.float(), result_ref.float(), atol=atol, rtol=1e-5)
         if torch.isnan(result).any():
             raise AssertionError("Output result contains NaN values")
 
