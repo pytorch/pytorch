@@ -2093,6 +2093,15 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
             for base_idx in sorted(base_groups):
                 group = base_groups[base_idx]
                 first_orig = group[0]
+                storage = f"args[{first_orig}].untyped_storage()"
+                if base_idx in self.dynamic_extent_groups:
+                    # Match the storage-backed base used at trace time even
+                    # if a later call supplies views with a larger _base.
+                    aliases = ", ".join(f"args[{j}]" for j in group)
+                    buf.writeline(f"_b = args[{first_orig}].new_empty((0,))")
+                    buf.writeline(f"_b.set_({storage}, 0, (_extent([{aliases}]),))")
+                    buf.writeline(f"_bases[{base_idx}] = _b")
+                    continue
                 if len(group) == 1:
                     indices_check = f"args[{first_orig}]._base is not None"
                     base_expr = f"args[{first_orig}]._base"
@@ -2110,12 +2119,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                     buf.writeline(
                         f"_b = torch.empty((0,), dtype=args[{first_orig}].dtype, device=args[{first_orig}].device)"
                     )
-                    storage = f"args[{first_orig}].untyped_storage()"
-                    if base_idx in self.dynamic_extent_groups:
-                        aliases = ", ".join(f"args[{j}]" for j in group)
-                        buf.writeline(f"_b.set_({storage}, 0, (_extent([{aliases}]),))")
-                    else:
-                        buf.writeline(f"_b.set_({storage})")
+                    buf.writeline(f"_b.set_({storage})")
                     buf.writeline(f"_bases[{base_idx}] = _b")
 
             other_items = ", ".join(f"args[{orig}]" for orig in other_indices)

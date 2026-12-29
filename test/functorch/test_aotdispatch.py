@@ -57,7 +57,7 @@ from functorch.compile import (
 )
 from functorch.experimental import control_flow
 from torch._decomp import decomposition_table
-from torch._dynamo.testing import normalize_gm
+from torch._dynamo.testing import CompileCounterWithBackend, normalize_gm
 from torch._dynamo.utils import counters
 from torch._functorch import config as functorch_config
 from torch._functorch._aot_autograd.utils import (
@@ -12135,8 +12135,8 @@ def forward(self, primals_1, tangents_1):
         compiled_f(a, b, c)
         self.assertEqual(a, a_ref * 2)
 
-    @xfailIfTorchDynamo
-    def test_static_synthetic_base_switch_views(self):
+    @parametrize("dynamic", [False, True])
+    def test_synthetic_base_switch_views(self, dynamic):
         def f(x, y):
             x.add_(1)
             y.mul_(2)
@@ -12145,7 +12145,7 @@ def forward(self, primals_1, tangents_1):
         for detached_first in (True, False):
             torch._dynamo.reset()
             compiled = torch.compile(
-                f, backend="inductor", dynamic=False, fullgraph=True
+                f, backend="inductor", dynamic=dynamic, fullgraph=True
             )
             for detached in (detached_first, not detached_first):
                 base = torch.ones(12)
@@ -12156,7 +12156,6 @@ def forward(self, primals_1, tangents_1):
                 self.assertEqual(base[:10], torch.full((10,), 4.0))
                 self.assertEqual(base[10:], torch.ones(2))
 
-    @xfailIfTorchDynamo
     def test_static_synthetic_base_storage_tail(self):
         def f(x, y):
             x.add_(1)
@@ -12171,29 +12170,30 @@ def forward(self, primals_1, tangents_1):
         self.assertEqual(compiled(x, y), expected)
         self.assertEqual(base, expected)
 
-    @xfailIfTorchDynamo
     def test_synthetic_base_unused_storage(self):
         def f(x, y):
             x.add_(1)
             y.mul_(2)
             return x + y
 
-        compiled = torch.compile(f, backend="inductor", dynamic=True, fullgraph=True)
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(f, backend=counter, dynamic=True, fullgraph=True)
         for size, extra in ((10, 2), (17, 2), (10, 0), (10, 31)):
             base = torch.ones(size + extra)
             x, y = [base[:size].detach() for _ in range(2)]
             self.assertEqual(compiled(x, y), torch.full_like(x, 8))
             self.assertEqual(base[:size], torch.full_like(x, 4))
             self.assertEqual(base[size:], torch.ones(extra))
+        self.assertEqual(counter.frame_count, 1)
 
-    @xfailIfTorchDynamo
     def test_dynamic_synthetic_base_without_autograd_views(self):
         def f(x, y):
             x.add_(1)
             y.mul_(2)
             return x
 
-        compiled = torch.compile(f, backend="aot_eager", dynamic=True, fullgraph=True)
+        counter = CompileCounterWithBackend("aot_eager")
+        compiled = torch.compile(f, backend=counter, dynamic=True, fullgraph=True)
         for size in (10, 17):
             # Detached slices have no autograd base and cover different parts
             # of the same storage. Mutating either one affects the overlap.
@@ -12203,6 +12203,62 @@ def forward(self, primals_1, tangents_1):
             expected_x = f(expected[:-2], expected[2:])
             self.assertEqual(compiled(x, y), expected_x)
             self.assertEqual(base, expected)
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_dynamic_synthetic_base_offset_and_stride(self):
+        def f(x, y):
+            x.add_(1)
+            y.mul_(2)
+            return x + y
+
+        # The first alias has a nonzero offset. Fake storage capacity from
+        # the first call must not limit the shapes accepted by the graph.
+        counter = CompileCounterWithBackend("aot_eager")
+        compiled = torch.compile(f, backend=counter, dynamic=True, fullgraph=True)
+        for size in (10, 17, 33):
+            base = torch.arange(2 * size + 3, dtype=torch.float32)
+            expected = base.clone()
+            x, y = base[2:-1:2].detach(), base[:-3:2].detach()
+            self.assertEqual(compiled(x, y), f(expected[2:-1:2], expected[:-3:2]))
+            self.assertEqual(base, expected)
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_synthetic_base_standalone_helper(self):
+        from torch._functorch._aot_autograd._synthetic_base import _runtime_alias_extent
+        from torch._functorch._aot_autograd.to_standalone_python import (
+            _known_helper_table,
+            _resolve_global,
+        )
+
+        imports = set()
+        name = _resolve_global(
+            _runtime_alias_extent, _known_helper_table(), None, {}, imports
+        )
+        self.assertEqual(name, "_runtime_alias_extent")
+        self.assertEqual(
+            imports,
+            {
+                "from torch._functorch._aot_autograd.standalone_runtime import _runtime_alias_extent"
+            },
+        )
+
+    def test_synthetic_base_empty_alias_extent(self):
+        from torch._functorch._aot_autograd._synthetic_base import (
+            _runtime_alias_extent,
+            _storage_alias_extent,
+        )
+
+        from torch.fx.experimental import _config
+
+        with _config.patch(backed_size_oblivious=True):
+            base = torch.arange(20)
+            for size in (0, 1, 3):
+                aliases = [base[1:8:2], base[17 : 17 + size]]
+                mode = FakeTensorMode(shape_env=ShapeEnv())
+                fake = [mode.from_tensor(t, static_shapes=False) for t in aliases]
+                expected = 17 + size if size else 8
+                self.assertEqual(int(_storage_alias_extent(fake)), expected)
+                self.assertEqual(_runtime_alias_extent(aliases), expected)
 
     @xfailIfTorchDynamo
     def test_synthetic_base_codegen_base_is_none(self):

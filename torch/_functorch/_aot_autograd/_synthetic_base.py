@@ -9,6 +9,8 @@ from typing import Any
 
 import torch
 from torch import Tensor
+from torch._prims_common import compute_required_storage_length
+from torch.fx.experimental import _config as symbolic_shapes_config
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.types import IntLikeType
 
@@ -26,6 +28,7 @@ zip = strict_zip
 
 
 def _runtime_alias_extent(aliases: list[Tensor]) -> int:
+    """Match _storage_alias_extent in elements, ignoring empty aliases."""
     # Contiguous runtime tensors need no stride arithmetic.
     extent = 0
     for alias in aliases:
@@ -45,15 +48,18 @@ def _runtime_alias_extent(aliases: list[Tensor]) -> int:
 
 
 def _storage_alias_extent(aliases: list[Tensor]) -> IntLikeType:
-    # Fake storage can omit unused trailing bytes. Use the same reachable
-    # extent when tracing and when reconstructing the base at runtime.
-    from torch._prims_common import compute_required_storage_length
+    """Maximum reachable extent in elements for symbolic storage-backed bases."""
 
     extent: IntLikeType = 0
     for alias in aliases:
         length = compute_required_storage_length(
             alias.shape, alias.stride(), alias.storage_offset()
         )
+        if symbolic_shapes_config.backed_size_oblivious:
+            # A backed size can be zero even though symbolic comparisons
+            # assume it is positive. For nonnegative n, 1 // (n + 1) is
+            # exactly the empty indicator, without a zero/one guard.
+            length = length * (1 - 1 // (alias.numel() + 1))
         extent = torch.sym_max(extent, length)
     return extent
 
@@ -99,7 +105,8 @@ def _storage_alias_extent(aliases: list[Tensor]) -> IntLikeType:
 #     //     base = a._base
 #     // (2) a and b both don't require gradients. Create a base from the storage
 #     //     assert a._base is None and b._base is None
-#     //     base = torch.Tensor(a.storage())
+#     //     use the whole storage for static inputs, or the maximum reachable
+#     //     extent for symbolic inputs whose fake storage may omit the tail.
 #     a_updated, out = traced_forward(base)
 #     a.copy_(a_updated)
 #     return out
@@ -340,7 +347,18 @@ def merge_view_inputs(
             aliases = [fwd_inputs[j] for j in aliased_input_indices]
             storage = example_alias.untyped_storage()
             if any(alias._has_symbolic_sizes_strides for alias in aliases):
-                synthetic_base.set_(storage, 0, (_storage_alias_extent(aliases),))
+                extent = _storage_alias_extent(aliases)
+                # The aliases already fit in this storage. A fake storage may
+                # have a concrete capacity from the first example; guarding
+                # set_ against that capacity would specialize on its size.
+                shape_env = (
+                    extent.node.shape_env if isinstance(extent, torch.SymInt) else None
+                )
+                if shape_env is not None:
+                    with shape_env.suppress_guards():
+                        synthetic_base.set_(storage, 0, (extent,))
+                else:
+                    synthetic_base.set_(storage, 0, (extent,))
                 # Record the choice for runtime codegen before appending this base.
                 if dynamic_extent_groups is not None:
                     dynamic_extent_groups.add(len(base_args))
