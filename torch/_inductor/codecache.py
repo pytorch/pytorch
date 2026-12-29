@@ -1510,6 +1510,13 @@ class FxGraphHashDetails:
         torch.ops.aten.zeros_like,
     )
 
+    _DEVICE_KWARG_METHODS: frozenset[str] = frozenset(
+        ("to", "new_empty", "new_full", "new_ones", "new_tensor", "new_zeros")
+    )
+    _DEVICE_TRANSFER_METHODS: frozenset[str] = frozenset(
+        ("cpu", "cuda", "xpu", "mtia", "mps", "hpu")
+    )
+
     OUTPUT_METADATA_LEAF_TYPES: frozenset[type] = frozenset(
         (
             torch.SymInt,
@@ -1741,8 +1748,47 @@ class FxGraphHashDetails:
                 cls._collect_tensor_device_types(item, device_types)
 
     @classmethod
+    def _collect_node_device_types(
+        cls,
+        module: torch.fx.GraphModule,
+        node: torch.fx.Node,
+        device_types: OrderedSet[str],
+        extra_device_methods: frozenset[str] = frozenset(),
+    ) -> None:
+        cls._collect_tensor_device_types(cls._tensor_metadata(node), device_types)
+        factory_device = cls._factory_device_type(node)
+        if factory_device is not None:
+            device_types.add(factory_device)
+        if node.op in ("call_function", "call_method"):
+            for value in itertools.chain(node.args, node.kwargs.values()):
+                if isinstance(value, torch.device):
+                    device_types.add(value.type)
+        if node.op == "call_method":
+            if node.target in cls._DEVICE_KWARG_METHODS:
+                if (dev := cls._device_type(node.kwargs.get("device"))) is not None:
+                    device_types.add(dev)
+                if node.target == "to":
+                    for arg in node.args[1:]:
+                        if (dev := cls._device_type(arg)) is not None:
+                            device_types.add(dev)
+            elif isinstance(node.target, str) and (
+                node.target in cls._DEVICE_TRANSFER_METHODS
+                or node.target in extra_device_methods
+            ):
+                device_types.add(node.target)
+        elif node.op == "get_attr" and isinstance(node.target, str):
+            try:
+                attr = CacheabilityValidator._get_attr(module, node.target)
+            except AttributeError:
+                attr = None
+            cls._collect_tensor_device_types(attr, device_types)
+
+    @classmethod
     def _graph_device_types(
-        cls, gm: torch.fx.GraphModule | None, example_inputs: Sequence[InputType]
+        cls,
+        gm: torch.fx.GraphModule | None,
+        example_inputs: Sequence[InputType],
+        extra_device_methods: frozenset[str] = frozenset(),
     ) -> OrderedSet[str]:
         device_types: OrderedSet[str] = OrderedSet()
         cls._collect_tensor_device_types(example_inputs, device_types)
@@ -1752,12 +1798,9 @@ class FxGraphHashDetails:
             if not isinstance(module, torch.fx.GraphModule):
                 continue
             for node in module.graph.nodes:
-                cls._collect_tensor_device_types(
-                    cls._tensor_metadata(node), device_types
+                cls._collect_node_device_types(
+                    module, node, device_types, extra_device_methods
                 )
-                factory_device = cls._factory_device_type(node)
-                if factory_device is not None:
-                    device_types.add(factory_device)
         return device_types
 
     @staticmethod
@@ -1918,13 +1961,6 @@ class FxGraphHashDetails:
             # Unset when empty, so graphs without custom ops add nothing to the key.
             self.custom_op_output_metadata = custom_op_output_metadata
 
-        no_tensor_inputs = not any(isinstance(x, torch.Tensor) for x in example_inputs)
-        # This device index is usually already encoded by the device of the inputs
-        # but fx graphs don't necessarily have tensor inputs. If there aren't any,
-        # we need to guard on the device index in case we allocate cuda tensors
-        if no_tensor_inputs and torch.accelerator.is_available():
-            self.default_cuda_device_index = torch.accelerator.current_device_index()
-
         # 'Deterministic algorithms' can affect codegen via lowering to cuda kernels.
         self.deterministic_algorithms_settings = (
             torch.are_deterministic_algorithms_enabled(),
@@ -1967,7 +2003,13 @@ class FxGraphHashDetails:
         # precision string is already in cuda_matmul_settings; this records the
         # resolved flag for every device in the graph so other backends
         # invalidate the FX graph cache when their flag changes.
-        device_types = self._graph_device_types(gm, example_inputs)
+        acc = torch.accelerator.current_accelerator()
+        extra_device_methods: frozenset[str] = (
+            frozenset((acc.type,)) if acc is not None else frozenset()
+        )
+        device_types = self._graph_device_types(
+            gm, example_inputs, extra_device_methods=extra_device_methods
+        )
         self.mm_template_allow_tf32 = self._template_allow_tf32(
             device_types, lambda iface: iface.allow_tf32()
         )
@@ -2001,6 +2043,26 @@ class FxGraphHashDetails:
         from torch.fx.experimental.proxy_tensor import _coor_enabled
 
         self.compile_on_one_rank = _coor_enabled()
+
+        # Graphs that touch the current accelerator (including graphs with only
+        # CPU inputs or mixed CPU/GPU inputs that allocate or move tensors onto
+        # an unqualified accelerator device) bake the ambient device index into
+        # compiled code unless compile_on_one_rank is enabled. Skip pure CPU
+        # graphs so they keep sharing cache entries across devices and do not
+        # lazily initialize the accelerator.
+        if (
+            not self.compile_on_one_rank
+            and acc is not None
+            and (
+                acc.type in device_types
+                or (
+                    gm is None
+                    and not any(isinstance(x, torch.Tensor) for x in example_inputs)
+                )
+            )
+            and torch.accelerator.is_available()
+        ):
+            self.default_cuda_device_index = torch.accelerator.current_device_index()
 
         # Also hash on various system info (including the triton compiler version).
         self.torch_version = torch_key()
