@@ -1,8 +1,9 @@
 """
 How VariableBuilder wraps sourced classes, modules, descriptors and other
 objects whose type decides how they behave: enum members, loggers, classes and
-exception classes, Python modules, method and member descriptors, properties,
-random number generators, context variables and plain objects.
+exception classes, Python modules, bound builtin methods, method, classmethod
+and method-wrapper descriptors, properties, random number generators, context
+variables and plain objects.
 `VariableBuilder._wrap` decides which function to call.
 """
 
@@ -18,7 +19,7 @@ from torch._dynamo.utils import get_display_name_no_user_code
 from torch._library.opaque_object import is_custom_class
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass_type
 
-from .. import graph_break_hints, trace_rules
+from .. import graph_break_hints, replay_record, trace_rules
 from ..exc import unimplemented
 from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import (
@@ -218,8 +219,6 @@ def wrap_bound_builtin_method(
 def wrap_method_descriptor(
     builder: VariableBuilder, value: types.MethodDescriptorType
 ) -> VariableTracker:
-    # Torch method descriptors (e.g. torch.Tensor.add) keep their
-    # trace-rule path below.
     source = normalize_descriptor_source(builder.tx, builder.get_source(), value)
     install_guard(
         source.make_guard(GuardBuilder.BUILTIN_MATCH),
@@ -265,7 +264,9 @@ def wrap_random_object(
     return result
 
 
-def wrap_replay_dummy_module(builder: VariableBuilder, value: Any) -> VariableTracker:
+def wrap_replay_dummy_module(
+    builder: VariableBuilder, value: replay_record.DummyModule
+) -> VariableTracker:
     # Replay substitutes recorded modules with DummyModule instances.
     # Preserve their historical unguarded, immutable treatment: a
     # MODULE_MATCH guard requires an actual module.
@@ -424,7 +425,8 @@ def wrap_class(builder: VariableBuilder, value: Any) -> VariableTracker:
         torch.nn.Buffer,
         torch.backends.cuda.SDPAParams,
     ):
-        # TODO(jansel): combine this case with the one above
+        # TODO(jansel): combine this case with the is_function_or_wrapper branch
+        # of VariableBuilder._wrap
         # type: ignore[attr-defined]
         return trace_rules.lookup(value).create_with_source(
             value, source=builder.source

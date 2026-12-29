@@ -1,8 +1,9 @@
 """
-How VariableBuilder wraps sourced torch objects that are not tensors: autograd
-functions and their contexts, higher-order operators, streams, events, memory
-pools, optimizers, context managers such as autocast, and objects of custom or
-opaque classes. `VariableBuilder._wrap` decides which function to call.
+How VariableBuilder wraps sourced torch objects that are not tensors, for
+example autograd functions and their contexts, higher-order operators, streams,
+events, memory pools, optimizers, context managers such as autocast, objects of
+custom or opaque classes, and torchrec's KeyedJaggedTensor.
+`VariableBuilder._wrap` decides which function to call.
 """
 
 import inspect

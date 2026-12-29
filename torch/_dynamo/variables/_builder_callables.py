@@ -1,8 +1,10 @@
 """
-How VariableBuilder wraps sourced functions and other callables: wrappers of
-functions such as `functools.partial` and `lru_cache`, logging functions, typing
-forms, methods of `random`, and generators that have not started yet.
-`VariableBuilder._wrap` decides which function to call.
+How VariableBuilder wraps sourced functions and other callables: plain
+functions, callables that have a trace rule, wrappers of functions such as
+`functools.partial` and `lru_cache`, logging functions, typing forms, methods
+of `random`, `collections.namedtuple`, `float.fromhex` and `float.hex`, and
+generators that have not started yet. `VariableBuilder._wrap` decides which
+function to call.
 """
 
 import functools
