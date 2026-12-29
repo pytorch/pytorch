@@ -4035,6 +4035,25 @@ class TestReductionsCpuOnly(TestCase):
         finally:
             torch.set_num_threads(num_threads)
 
+    # A running sum of -0.0 stays -0.0 until a +0.0 is added. 35 columns cover both
+    # the vectorized half/bfloat16 loop (8, 16 or 32 lanes) and its scalar tail.
+    @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    def test_cumsum_preserves_signed_zero(self, device, dtype):
+        cases = [(torch.full(shape, -0.0, device=device, dtype=dtype), dim) for shape, dim in (
+            ((1,), 0), ((5,), 0), ((3, 4), 0), ((3, 4), 1), ((3, 35), 0), ((1, 35), 0),
+        )]
+        non_contiguous = torch.full((4, 6), -0.0, device=device, dtype=dtype)[::2, ::2]
+        cases += [(non_contiguous, 0), (non_contiguous, 1)]
+        for x, dim in cases:
+            result = x.cumsum(dim)
+            self.assertTrue(result.signbit().all(), msg=f"shape={tuple(x.shape)}, dim={dim}, result={result}")
+
+        x = torch.tensor([-0.0, -0.0, 0.0, -0.0], device=device, dtype=dtype)
+        expected = torch.tensor([True, True, False, False], device=device)
+        self.assertEqual(x.cumsum(0).signbit(), expected)
+        x_2d = x.unsqueeze(1).repeat(1, 35)
+        self.assertEqual(x_2d.cumsum(0).signbit(), expected.unsqueeze(1).expand(4, 35))
+
     def test_cumsum_outer_dim_partial_overlap(self, device):
         x = torch.rand(10, device=device)
         with self.assertRaisesRegex(RuntimeError, "unsupported operation"):
