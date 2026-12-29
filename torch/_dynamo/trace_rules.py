@@ -459,7 +459,8 @@ manual_torch_name_rule_map: dict[
     "torch.utils._pytree._get_node_type": PyTreeGetNodeTypeFunctionVariable,
     "torch.utils._pytree.tree_is_leaf": PyTreeTreeIsLeafFunctionVariable,
     # torch.utils._python_dispatch is in MOD_INLINELIST; override so the handler
-    # in variables/torch.py fires instead of graph-breaking on _len_torch_dispatch_stack.
+    # in variables/_torch_handlers_overrides.py fires instead of graph-breaking on
+    # _len_torch_dispatch_stack.
     "torch.utils._python_dispatch._get_current_dispatch_mode_stack": TorchInGraphFunctionVariable,
     "torch._utils_internal.justknobs_check": UserFunctionVariable,
     "inspect.signature": InspectSignatureVariable,
