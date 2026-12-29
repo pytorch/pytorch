@@ -1140,7 +1140,7 @@ class MetalKernel(SIMDKernel):
         """Prefixes of non-reduction ranges that may exceed the grid. These launch
         min(numel, grid_stride) threads that each loop over the range in grid_stride steps."""
         # 32-bit indexing already guards the whole iteration space to fit in int32
-        if self.get_index_dtype_as_torch_dtype() != torch.int64:
+        if self.get_index_dtype_and_disable_body_reuse() != torch.int64:
             return OrderedSet()
         return OrderedSet(
             t.prefix
@@ -1211,7 +1211,10 @@ class MetalKernel(SIMDKernel):
                     else:
                         dtype_str = self.dtype_to_str(dtype)
                     on_cpu = V.graph.is_zero_dim_cpu_buffer(outer)
-                    tensors.append((f"constant {dtype_str}*", inner, on_cpu))
+                    # Tensor view offsets can violate the 4-byte alignment
+                    # required for Metal constant buffers.
+                    qualifier = "constant" if on_cpu else "device const"
+                    tensors.append((f"{qualifier} {dtype_str}*", inner, on_cpu))
                 ints = list(self.args.sizevars.values())
 
                 # Write dynamic values as inputs
