@@ -5223,126 +5223,7 @@ class InstructionTranslator(InstructionTranslatorBase):
                         "Export without one graph - something has gone wrong."
                     )
 
-            self.symbolic_locals = {}
-            # Populate `symbolic_locals` with non-cell variables.
-            cell_and_freevars: set[str] = set(self.cell_and_freevars())
-
-            # Identify the names of `*args` / `**kwargs` parameters (if any)
-            # via the function's `co_flags`. The varargs param (if present)
-            # comes immediately after `co_argcount + co_kwonlyargcount`
-            # entries in `co_varnames`; the varkw param comes right after.
-            varargs_name: str | None = None
-            varkw_name: str | None = None
-            _vararg_idx = f_code.co_argcount + f_code.co_kwonlyargcount
-            if f_code.co_flags & CO_VARARGS:
-                varargs_name = f_code.co_varnames[_vararg_idx]
-                _vararg_idx += 1
-            if f_code.co_flags & CO_VARKEYWORDS:
-                varkw_name = f_code.co_varnames[_vararg_idx]
-
-            # Skip inputs never read anywhere in the function: they cannot
-            # affect the graph or any resume suffix, so guards on them are
-            # wasteful. Export mode must keep all locals because realize_all()
-            # below needs them. locals()/vars() are handled in _call_frame_locals_snapshot
-            # which adds pruned entries back from tx.f_locals on demand.
-            if export:
-                function_live_names: set[str] | None = None
-            else:
-                function_live_names = livevars_analysis(
-                    self.instructions, self.instructions[0]
-                )
-
-            dynamism = code_context.get_context(f_code).get("dynamism", None)
-            for name, value in f_locals.items():
-                if name not in cell_and_freevars:
-                    if (
-                        function_live_names is not None
-                        and name not in function_live_names
-                        and name != varargs_name
-                        and name != varkw_name
-                    ):
-                        continue
-                    local_dynamism = None
-                    if dynamism:
-                        local_dynamism = frozenset(dynamism.get(name, {}).items())
-                    var = LazyVariableTracker.create(
-                        value,
-                        LocalSource(
-                            name,
-                            is_input=True,
-                            dynamism=local_dynamism,
-                            is_varargs=(name == varargs_name),
-                            is_varkw=(name == varkw_name),
-                        ),
-                        tx=self,
-                    )
-                    self.symbolic_locals[name] = var
-
-            # Populate `symbolic_locals` with cells created by this frame,
-            # effectively implementing the `MAKE_CELL` instructions.
-            side_effects = self.output.side_effects
-            for name in self.cellvars():
-                if name in f_locals:
-                    # This models cells that are also function inputs.
-                    value = f_locals[name]
-                    # NOTE: root frame inputs that are captured by a nested
-                    # function become special cell objects -- they exist in
-                    # `f_locals` as contents of the cells, rather than the cells
-                    # objects themselves.
-                    #
-                    # In Dynamo, we choose to represent such input cell objects
-                    # as newly created (rather than pre-existing) cell objects,
-                    # because
-                    #
-                    # 1. The reason for representing a pre-existing cell object
-                    # is to emit guard or codegen mutations. However, local
-                    # cells should never be used for guards. Moreover, at this
-                    # point these input cell objects should've never been
-                    # accessed by anyone else, since Dynamo intercepts the frame
-                    # right after its evaluation starts, i.e., right after these
-                    # cell objects are created. So they should have no external
-                    # reference, meaning no mutation needs to be propagated.
-                    #
-                    # 2. This conveniently allows codegen to prune away
-                    # mutations to these cells, unless they escape the frame.
-                    contents_source = LocalSource(
-                        name,
-                        is_input=True,
-                        is_derefed_cell_contents=True,
-                    )
-                    contents_var: VariableTracker = LazyVariableTracker.create(
-                        value, contents_source, tx=self
-                    )
-                    cell_var = side_effects.track_cell_new()
-                    side_effects.store_cell(cell_var, contents_var)
-                else:
-                    cell_var = side_effects.track_cell_new()
-                cell_var.local_name = name  # type: ignore[attr-defined]
-                self.symbolic_locals[name] = cell_var
-
-            # Populate `symbolic_locals` with cells captured by this frame,
-            # effectively implementing the `COPY_FREE_VARS` instruction.
-            if closure is None:
-                raise AssertionError("expected closure is not None to be true")
-            for name, cell in zip(self.freevars(), closure):
-                cell_source = LocalCellSource(name)
-                contents_source = LocalSource(name, is_derefed_cell_contents=True)
-                try:
-                    contents_var = LazyVariableTracker.create(
-                        cell.cell_contents, contents_source, tx=self
-                    )
-                except ValueError:
-                    # Cell has not yet been assigned
-                    contents_var = variables.DeletedVariable()
-                cell_var = side_effects.track_cell_existing(
-                    cell_source, cell, contents_var
-                )
-                cell_var.local_name = name  # type: ignore[attr-defined]
-                self.symbolic_locals[name] = cell_var
-
-            # symbolic_locals is now fully populated; register the frame's
-            # cells (base __init__ ran before this population).
-            self._register_cells()
+            self._setup_symbolic_locals(f_code, f_locals, closure, export)
 
             self.symbolic_torch_function_state = SymbolicTorchFunctionState(
                 torch_function_mode_stack,
@@ -5360,6 +5241,133 @@ class InstructionTranslator(InstructionTranslatorBase):
                 self.symbolic_cellvars = variables.LazyVariableTracker.realize_all(
                     self.symbolic_cellvars
                 )
+
+    def _setup_symbolic_locals(
+        self,
+        f_code: types.CodeType,
+        f_locals: dict[str, Any],
+        closure: tuple[Any, ...] | None,
+        export: bool,
+    ) -> None:
+        """Fill `symbolic_locals` with the inputs, cells and free variable cells of the frame."""
+        self.symbolic_locals = {}
+        # Populate `symbolic_locals` with non-cell variables.
+        cell_and_freevars: set[str] = set(self.cell_and_freevars())
+
+        # Identify the names of `*args` / `**kwargs` parameters (if any)
+        # via the function's `co_flags`. The varargs param (if present)
+        # comes immediately after `co_argcount + co_kwonlyargcount`
+        # entries in `co_varnames`; the varkw param comes right after.
+        varargs_name: str | None = None
+        varkw_name: str | None = None
+        _vararg_idx = f_code.co_argcount + f_code.co_kwonlyargcount
+        if f_code.co_flags & CO_VARARGS:
+            varargs_name = f_code.co_varnames[_vararg_idx]
+            _vararg_idx += 1
+        if f_code.co_flags & CO_VARKEYWORDS:
+            varkw_name = f_code.co_varnames[_vararg_idx]
+
+        # Skip inputs never read anywhere in the function: they cannot
+        # affect the graph or any resume suffix, so guards on them are
+        # wasteful. Export mode must keep all locals because realize_all()
+        # below needs them. locals()/vars() are handled in _call_frame_locals_snapshot
+        # which adds pruned entries back from tx.f_locals on demand.
+        if export:
+            function_live_names: set[str] | None = None
+        else:
+            function_live_names = livevars_analysis(
+                self.instructions, self.instructions[0]
+            )
+
+        dynamism = code_context.get_context(f_code).get("dynamism", None)
+        for name, value in f_locals.items():
+            if name not in cell_and_freevars:
+                if (
+                    function_live_names is not None
+                    and name not in function_live_names
+                    and name != varargs_name
+                    and name != varkw_name
+                ):
+                    continue
+                local_dynamism = None
+                if dynamism:
+                    local_dynamism = frozenset(dynamism.get(name, {}).items())
+                var = LazyVariableTracker.create(
+                    value,
+                    LocalSource(
+                        name,
+                        is_input=True,
+                        dynamism=local_dynamism,
+                        is_varargs=(name == varargs_name),
+                        is_varkw=(name == varkw_name),
+                    ),
+                    tx=self,
+                )
+                self.symbolic_locals[name] = var
+
+        # Populate `symbolic_locals` with cells created by this frame,
+        # effectively implementing the `MAKE_CELL` instructions.
+        side_effects = self.output.side_effects
+        for name in self.cellvars():
+            if name in f_locals:
+                # This models cells that are also function inputs.
+                value = f_locals[name]
+                # NOTE: root frame inputs that are captured by a nested
+                # function become special cell objects -- they exist in
+                # `f_locals` as contents of the cells, rather than the cells
+                # objects themselves.
+                #
+                # In Dynamo, we choose to represent such input cell objects
+                # as newly created (rather than pre-existing) cell objects,
+                # because
+                #
+                # 1. The reason for representing a pre-existing cell object
+                # is to emit guard or codegen mutations. However, local
+                # cells should never be used for guards. Moreover, at this
+                # point these input cell objects should've never been
+                # accessed by anyone else, since Dynamo intercepts the frame
+                # right after its evaluation starts, i.e., right after these
+                # cell objects are created. So they should have no external
+                # reference, meaning no mutation needs to be propagated.
+                #
+                # 2. This conveniently allows codegen to prune away
+                # mutations to these cells, unless they escape the frame.
+                contents_source = LocalSource(
+                    name,
+                    is_input=True,
+                    is_derefed_cell_contents=True,
+                )
+                contents_var: VariableTracker = LazyVariableTracker.create(
+                    value, contents_source, tx=self
+                )
+                cell_var = side_effects.track_cell_new()
+                side_effects.store_cell(cell_var, contents_var)
+            else:
+                cell_var = side_effects.track_cell_new()
+            cell_var.local_name = name  # type: ignore[attr-defined]
+            self.symbolic_locals[name] = cell_var
+
+        # Populate `symbolic_locals` with cells captured by this frame,
+        # effectively implementing the `COPY_FREE_VARS` instruction.
+        if closure is None:
+            raise AssertionError("expected closure is not None to be true")
+        for name, cell in zip(self.freevars(), closure):
+            cell_source = LocalCellSource(name)
+            contents_source = LocalSource(name, is_derefed_cell_contents=True)
+            try:
+                contents_var = LazyVariableTracker.create(
+                    cell.cell_contents, contents_source, tx=self
+                )
+            except ValueError:
+                # Cell has not yet been assigned
+                contents_var = variables.DeletedVariable()
+            cell_var = side_effects.track_cell_existing(cell_source, cell, contents_var)
+            cell_var.local_name = name  # type: ignore[attr-defined]
+            self.symbolic_locals[name] = cell_var
+
+        # symbolic_locals is now fully populated; register the frame's
+        # cells (base __init__ ran before this population).
+        self._register_cells()
 
     def _throw_if_in_functorch(self) -> None:
         # Fallback to eager in case of a graph break inside vmap
