@@ -434,8 +434,6 @@ def with_comms(func=None):
         if device_type != "cpu" and torch.accelerator.device_count() < self.world_size:
             sys.exit(TEST_SKIPS[f"multi-device-{self.world_size}"].exit_code)
 
-        # Drop the injected index so the test uses the device selected by rank.
-        kwargs["device"] = device_type
         self.pg = self.create_pg(device=device_type)
         try:
             return func(self, *args, **kwargs)
