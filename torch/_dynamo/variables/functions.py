@@ -3148,6 +3148,48 @@ class SkipFunctionVariable(VariableTracker):
 
             return constant_fold(cast(Callable[..., Any], self.value), tx, args, kwargs)
 
+        self._unimplemented_known_function(tx, args, kwargs)
+        if self.value is types.FunctionType.__get__:
+            # function.__get__(func, obj[, cls]) produces a bound method.
+            # This is called by inspect._descriptor_get when resolving
+            # descriptors during inspect.signature().
+            # Note that function.__get__ does not use the 3rd argument. The
+            # reason it still has the 3rd argument is because descriptors follow
+            # a function signature that takes 3 arguments, and other descriptors
+            # (not function.__get__) can use the 3rd argument.
+            if len(args) in (2, 3) and not kwargs:
+                func_var = args[0]
+                obj_var = args[1]
+                if isinstance(func_var, UserFunctionVariable):
+                    return UserMethodVariable(func_var, obj_var)
+            unimplemented(
+                gb_type="unsupported function.__get__ call",
+                context=f"call_function {self}, args: {args}, kwargs: {kwargs}",
+                explanation="Dynamo only supports function.__get__(func, obj[, cls]) "
+                "where func is a user-defined function.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+        if config.dont_skip_tracing:
+            from .. import trace_rules
+
+            # Re-run the trace rules under the patched config. Not
+            # SourcelessBuilder.create: it would return the VT side effects
+            # already track for this function, i.e. this skipped VT.
+            fn = cast(Callable[..., Any], self.value)
+            rule = trace_rules.lookup_callable(fn) or trace_rules.lookup(fn)
+            # if we still get SkipFunctionVariable, then we *really* should skip this function
+            if rule is not None and not issubclass(rule, SkipFunctionVariable):
+                # pyrefly: ignore[bad-argument-count]
+                return rule(self.value).call_function(tx, args, kwargs)
+        self._unimplemented_skipped_function()
+
+    def _unimplemented_known_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> None:
+        # Graph break with a dedicated message for the functions below.
         def unimplemented_direct_disable_call(api_name: str) -> Never:
             # The registry linter keys off this helper name and records concrete
             # entries from the call sites below. Use an alias here so the
@@ -3242,121 +3284,90 @@ class SkipFunctionVariable(VariableTracker):
                 )
             except Unsupported as e:
                 raise StepUnsupported(e.msg) from None
-        elif self.value is types.FunctionType.__get__:
-            # function.__get__(func, obj[, cls]) produces a bound method.
-            # This is called by inspect._descriptor_get when resolving
-            # descriptors during inspect.signature().
-            # Note that function.__get__ does not use the 3rd argument. The
-            # reason it still has the 3rd argument is because descriptors follow
-            # a function signature that takes 3 arguments, and other descriptors
-            # (not function.__get__) can use the 3rd argument.
-            if len(args) in (2, 3) and not kwargs:
-                func_var = args[0]
-                obj_var = args[1]
-                if isinstance(func_var, UserFunctionVariable):
-                    return UserMethodVariable(func_var, obj_var)
-            unimplemented(
-                gb_type="unsupported function.__get__ call",
-                context=f"call_function {self}, args: {args}, kwargs: {kwargs}",
-                explanation="Dynamo only supports function.__get__(func, obj[, cls]) "
-                "where func is a user-defined function.",
-                hints=[*graph_break_hints.SUPPORTABLE],
-            )
-        else:
-            if config.dont_skip_tracing:
-                from .. import trace_rules
 
-                # Re-run the trace rules under the patched config. Not
-                # SourcelessBuilder.create: it would return the VT side effects
-                # already track for this function, i.e. this skipped VT.
-                fn = cast(Callable[..., Any], self.value)
-                rule = trace_rules.lookup_callable(fn) or trace_rules.lookup(fn)
-                # if we still get SkipFunctionVariable, then we *really* should skip this function
-                if rule is not None and not issubclass(rule, SkipFunctionVariable):
-                    # pyrefly: ignore[bad-argument-count]
-                    return rule(self.value).call_function(tx, args, kwargs)
-            qualname = getattr(self.value, "__qualname__", "<unknown qualname>")
-            module_or = getattr(self.value, "__module__", None)
-            module_name = "<unknown module>" if module_or is None else str(module_or)
-            try:
-                path = inspect.getfile(cast(Callable[..., Any], self.value))
+    def _unimplemented_skipped_function(self) -> Never:
+        qualname = getattr(self.value, "__qualname__", "<unknown qualname>")
+        module_or = getattr(self.value, "__module__", None)
+        module_name = "<unknown module>" if module_or is None else str(module_or)
+        try:
+            path = inspect.getfile(cast(Callable[..., Any], self.value))
+            explanation = (
+                f"Dynamo developers have intentionally marked that the function `{qualname}` "
+                f"in file `{path}` should not be traced."
+            )
+            hints = [
+                f"Avoid calling the function `{qualname}`.",
+            ]
+            # TODO improve trace_rules reasoning to provide better hints.
+            # How do we tell that a function/file should NOT be removed from skip files?
+            # Do a very basic check for now.
+            if "_dynamo" not in path:
+                hints += [
+                    f"Apply `@torch._dynamo.dont_skip_tracing` to the function `{qualname}` "
+                    "to force tracing into the function. "
+                    "More graph breaks may occur as a result of attempting to trace into the function.",
+                    "Please file an issue to PyTorch.",
+                ]
+        except TypeError:
+            known_python_builtin_modules = {"_abc", "_warnings"}
+            if module_or in known_python_builtin_modules:
                 explanation = (
-                    f"Dynamo developers have intentionally marked that the function `{qualname}` "
-                    f"in file `{path}` should not be traced."
+                    f"Dynamo does not know how to trace the Python builtin "
+                    f"`{module_name}.{qualname}`."
                 )
                 hints = [
-                    f"Avoid calling the function `{qualname}`.",
+                    "If you are attempting to call a logging function (e.g. `_warnings.warn`), "
+                    "you can try adding it to `torch._dynamo.config.reorderable_logging_functions`.",
+                    "Please file an issue on GitHub "
+                    "so the PyTorch team can add support for it. ",
                 ]
-                # TODO improve trace_rules reasoning to provide better hints.
-                # How do we tell that a function/file should NOT be removed from skip files?
-                # Do a very basic check for now.
-                if "_dynamo" not in path:
-                    hints += [
-                        f"Apply `@torch._dynamo.dont_skip_tracing` to the function `{qualname}` "
-                        "to force tracing into the function. "
-                        "More graph breaks may occur as a result of attempting to trace into the function.",
-                        "Please file an issue to PyTorch.",
-                    ]
-            except TypeError:
-                known_python_builtin_modules = {"_abc", "_warnings"}
-                if module_or in known_python_builtin_modules:
-                    explanation = (
-                        f"Dynamo does not know how to trace the Python builtin "
-                        f"`{module_name}.{qualname}`."
-                    )
-                    hints = [
-                        "If you are attempting to call a logging function (e.g. `_warnings.warn`), "
-                        "you can try adding it to `torch._dynamo.config.reorderable_logging_functions`.",
-                        "Please file an issue on GitHub "
-                        "so the PyTorch team can add support for it. ",
-                    ]
-                elif module_or is not None and module_or.startswith("optree"):
-                    explanation = f"Dynamo cannot trace optree C/C++ function {module_name}.{qualname}."
-                    hints = [
-                        " Consider using torch.utils._pytree - "
-                        "https://github.com/pytorch/pytorch/blob/main/torch/utils/_pytree.py"
-                    ]
-                    # also warn on it because most users won't see the graph break message
-                    torch._dynamo.utils.warn_once(explanation + "\n" + "\n".join(hints))
-                else:
-                    explanation = (
-                        f"Dynamo does not know how to trace the builtin `{module_name}.{qualname}.` "
-                        f"This function is either a Python builtin (e.g. _warnings.warn) "
-                        f"or a third-party C/C++ Python extension (perhaps created with pybind)."
-                    )
-                    hints = [
-                        "If it is a Python builtin, please file an issue on GitHub "
-                        "so the PyTorch team can add support for it and see the next case for a workaround.",
-                        "If it is a third-party C/C++ Python extension, please "
-                        "either wrap it into a PyTorch-understood custom operator "
-                        "(see https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html "
-                        "for more details) or, if it is traceable, use "
-                        "`torch.compiler.allow_in_graph`.",
-                    ]
-                    # also warn on it because most users won't see the graph break message
-                    torch._dynamo.utils.warn_once(explanation + "\n" + "\n".join(hints))
-            if qualname == "allow_in_graph":
-                explanation = (
-                    "torch.compiler.allow_in_graph (or torch._dynamo.allow_in_graph) "
-                    "was called inside a compiled region. Dynamically annotating functions "
-                    "inside a compiled region is not supported."
-                )
+            elif module_or is not None and module_or.startswith("optree"):
+                explanation = f"Dynamo cannot trace optree C/C++ function {module_name}.{qualname}."
                 hints = [
-                    "Apply @torch.compiler.allow_in_graph as a decorator before compilation, "
-                    "not inside the compiled function.",
+                    " Consider using torch.utils._pytree - "
+                    "https://github.com/pytorch/pytorch/blob/main/torch/utils/_pytree.py"
                 ]
-            if self.reason:
-                reason = self.reason
+                # also warn on it because most users won't see the graph break message
+                torch._dynamo.utils.warn_once(explanation + "\n" + "\n".join(hints))
             else:
-                from ..trace_rules import get_skip_reason
-
-                reason = get_skip_reason(self.value)
-            unimplemented(
-                gb_type="Attempted to call function marked as skipped",
-                context=f"module: {module_name}, qualname: {qualname}, skip reason: {reason}",
-                explanation=explanation,
-                hints=hints,
+                explanation = (
+                    f"Dynamo does not know how to trace the builtin `{module_name}.{qualname}.` "
+                    f"This function is either a Python builtin (e.g. _warnings.warn) "
+                    f"or a third-party C/C++ Python extension (perhaps created with pybind)."
+                )
+                hints = [
+                    "If it is a Python builtin, please file an issue on GitHub "
+                    "so the PyTorch team can add support for it and see the next case for a workaround.",
+                    "If it is a third-party C/C++ Python extension, please "
+                    "either wrap it into a PyTorch-understood custom operator "
+                    "(see https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html "
+                    "for more details) or, if it is traceable, use "
+                    "`torch.compiler.allow_in_graph`.",
+                ]
+                # also warn on it because most users won't see the graph break message
+                torch._dynamo.utils.warn_once(explanation + "\n" + "\n".join(hints))
+        if qualname == "allow_in_graph":
+            explanation = (
+                "torch.compiler.allow_in_graph (or torch._dynamo.allow_in_graph) "
+                "was called inside a compiled region. Dynamically annotating functions "
+                "inside a compiled region is not supported."
             )
+            hints = [
+                "Apply @torch.compiler.allow_in_graph as a decorator before compilation, "
+                "not inside the compiled function.",
+            ]
+        if self.reason:
+            reason = self.reason
+        else:
+            from ..trace_rules import get_skip_reason
+
+            reason = get_skip_reason(self.value)
+        unimplemented(
+            gb_type="Attempted to call function marked as skipped",
+            context=f"module: {module_name}, qualname: {qualname}, skip reason: {reason}",
+            explanation=explanation,
+            hints=hints,
+        )
 
     def reconstruct_pycode(self, codegen):
         if self.source:
@@ -4936,11 +4947,14 @@ class CreateTMADescriptorExperimentalVariable(VariableTracker):
         )
 
 
-def _get_tma_descriptor_import_path(
+def _guard_tma_descriptor_factory(
     tx: "InstructionTranslatorBase",
     descriptor_type: type[Any],
     factory: Callable[..., Any],
-) -> tuple[str, str]:
+) -> tuple[str, str, AttrSource]:
+    """Guard that ``factory`` is the ``from_tensor`` of an importable
+    ``descriptor_type``. Returns the module and name of the class, and the
+    source of the factory's function."""
     descriptor_module = descriptor_type.__module__
     descriptor_class = descriptor_type.__name__
     descriptor_path = f"{descriptor_module}.{descriptor_class}"
@@ -4994,7 +5008,7 @@ def _get_tma_descriptor_import_path(
         factory_source = AttrSource(factory_source, "__func__")
     install_guard(factory_source.make_guard(GuardBuilder.FUNCTION_MATCH))
     install_guard(factory_source.make_guard(GuardBuilder.CLOSURE_MATCH))
-    return descriptor_module, descriptor_class
+    return descriptor_module, descriptor_class, factory_source
 
 
 class CreateTMADescriptorStableVariable(VariableTracker):
@@ -5033,15 +5047,9 @@ class CreateTMADescriptorStableVariable(VariableTracker):
             )
 
         tensor, block_shape, supplied_options = bound_call
-        descriptor_module, descriptor_class = _get_tma_descriptor_import_path(
-            tx, self.descriptor_type, self.factory
+        descriptor_module, descriptor_class, factory_source = (
+            _guard_tma_descriptor_factory(tx, self.descriptor_type, self.factory)
         )
-        factory_source = AttrSource(
-            AttrSource(tx.import_source(descriptor_module), descriptor_class),
-            "from_tensor",
-        )
-        if isinstance(self.factory, types.MethodType):
-            factory_source = AttrSource(factory_source, "__func__")
         if any(default_index is not None for _, default_index in supplied_options):
             install_guard(
                 AttrSource(factory_source, "__defaults__").make_guard(
