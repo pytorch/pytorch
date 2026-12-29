@@ -936,6 +936,19 @@ class TestIterators(torch._dynamo.test_case.TestCase):
         self.assertEqual(list(reversed(range(2, 10, 3))), [8, 5, 2])
         self.assertEqual(list(reversed(range(0))), [])
 
+    def test_return_reversed_range(self):
+        def fn(x, bounds):
+            it = reversed(range(*bounds))
+            next(it, None)
+            return x + 1, it
+
+        for bounds in ((5, 10), (10, 5), (10, 0, -3), (-5, 5, 2)):
+            torch._dynamo.reset()
+            opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+            _, expected = fn(torch.ones(1), bounds)
+            _, actual = opt_fn(torch.ones(1), bounds)
+            self.assertEqual(list(actual), list(expected))
+
     @make_dynamo_test
     def test_reversed_mappingproxy(self):
         """reversed() on types.MappingProxyType dispatches to dict.__reversed__"""
