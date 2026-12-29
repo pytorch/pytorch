@@ -16,6 +16,7 @@ from torch._dynamo.utils import counters, same
 from torch._inductor import config as inductor_config, ir, metrics
 from torch._inductor.codegen.simd import MemoryCoalescing, SIMDScheduling
 from torch._inductor.codegen.triton import TritonScheduling
+from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.invert_expr_analysis import generate_inverse_formula
 from torch._inductor.scheduler import (
@@ -32,7 +33,7 @@ from torch._inductor.test_operators import realize
 from torch._inductor.utils import is_big_gpu, run_and_get_code, sympy_index_symbol
 from torch._inductor.virtualized import ops, V
 from torch.testing import FileCheck
-from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FP8, SM90OrLater
+from torch.testing._internal.common_cuda import IS_SM89, PLATFORM_SUPPORTS_FP8
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -590,6 +591,23 @@ class LoopOrderingTest(TestCase):
         ):
             yield decisions
 
+    @inductor_config.patch(force_disable_caches=True)
+    def test_deps_are_normalized_once(self):
+        def fn(x):
+            return x.sum((0, 2)), x.amax((1, 2)), x.amin(0), x.sum(1), x.amax(2)
+
+        calls = []
+        normalize = MemoryDep.normalize_with_stride_order
+
+        def record(dep, *args, **kwargs):
+            calls.append(dep)
+            return normalize(dep, *args, **kwargs)
+
+        with mock.patch.object(MemoryDep, "normalize_with_stride_order", record):
+            self.do_acc_test(fn, torch.randn(32, 8, 8))
+        self.assertGreater(len(calls), 0)
+        self.assertEqual(calls, list(OrderedSet(calls)))
+
     def test_for_reordering_reindex(self):
         """
         ComputedBuffer.iter_reoredering_reindex can cause some fusion
@@ -751,7 +769,7 @@ class LoopOrderingTest(TestCase):
 
         To make loop reordering work, we don't merge loops when creating
         SchedulerNode. Thus we need explicitly normalize MemoryDep when
-        we check if two MemeoryDep matches.
+        we check if two MemoryDep matches.
         """
 
         def f(x):
@@ -1241,7 +1259,9 @@ class LoopOrderingTest(TestCase):
         torch._dynamo.reset()
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, "FP8 requires H100+ and MI300+")
-    @unittest.skipIf(not SM90OrLater, "sm89 errors out on this test")
+    @unittest.skipIf(
+        not torch.cuda.is_available() or IS_SM89, "sm89 errors out on this test"
+    )
     def test_fp8_cast_and_t(self):
         """
         This test repros the not able to fuses issue in

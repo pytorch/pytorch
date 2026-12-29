@@ -46,7 +46,11 @@ function install_cudnn {
   # cuDNN license: https://developer.nvidia.com/cudnn/license_agreement
   filepath="cudnn-linux-${arch_path}-${cudnn_version}_cuda${cuda_major_version}-archive"
   wget -q https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/linux-${arch_path}/${filepath}.tar.xz
-  tar xf ${filepath}.tar.xz
+  # As root, `tar` keeps the archive's file owners and `cp -a` copies them into
+  # the image. Rootless docker hosts cannot pull an image with files owned by a
+  # UID outside their subuid range, so ignore archive owners for every redist
+  # archive in this file.
+  tar --no-same-owner -xf ${filepath}.tar.xz
   cp -a ${filepath}/include/* /usr/local/cuda/include/
   cp -a ${filepath}/lib/* /usr/local/cuda/lib64/
   cd ..
@@ -60,7 +64,7 @@ function install_cublas {
   tmp_dir=$(mktemp -d)
   pushd "${tmp_dir}"
   wget -q "https://developer.download.nvidia.com/compute/cublas/redist/libcublas/linux-${arch_path}/${archive}.tar.xz"
-  tar xf "${archive}.tar.xz"
+  tar --no-same-owner -xf "${archive}.tar.xz"
   # Remove old libraries so ldconfig cannot restore links to the toolkit version.
   rm -f /usr/local/cuda/lib64/libcublas* /usr/local/cuda/lib64/libnvblas*
   cp -a "${archive}/include/"* /usr/local/cuda/include/
@@ -96,7 +100,7 @@ function install_nvshmem {
 
   # download, unpack, install
   wget -q "${url}"
-  tar xf "${filename}${suffix}"
+  tar --no-same-owner -xf "${filename}${suffix}"
   cp -a "${filename}/include/"* /usr/local/cuda/include/
   cp -a "${filename}/lib/"*     /usr/local/cuda/lib64/
 
@@ -124,7 +128,7 @@ function install_cupti_headers {
   tmp_dir=$(mktemp -d)
   pushd "${tmp_dir}"
   wget -q "${redist_url}/${archive}.tar.xz"
-  tar xf "${archive}.tar.xz"
+  tar --no-same-owner -xf "${archive}.tar.xz"
   mkdir -p "${target_dir}"
   cp -a "${archive}/include/"* "${target_dir}/"
   popd
@@ -133,25 +137,8 @@ function install_cupti_headers {
   echo "CUPTI ${cupti_version} headers installed to ${target_dir}."
 }
 
-function install_126 {
-  CUDNN_VERSION=9.10.2.21
-  CUSPARSELT_VERSION=0.7.1.0
-  echo "Installing CUDA 12.6.3 and cuDNN ${CUDNN_VERSION} and NVSHMEM and NCCL and cuSparseLt-${CUSPARSELT_VERSION}"
-  install_cuda 12.6.3 cuda_12.6.3_560.35.05_linux
-
-  install_cudnn 12 $CUDNN_VERSION
-
-  install_nvshmem 12 $NVSHMEM_VERSION
-
-  CUDA_VERSION=12.6 bash install_nccl.sh
-
-  CUDA_VERSION=12.6 bash install_cusparselt.sh $CUSPARSELT_VERSION
-
-  ldconfig
-}
-
 function install_129 {
-  CUDNN_VERSION=9.28.1.4
+  CUDNN_VERSION=9.29.0.40
   CUSPARSELT_VERSION=0.8.1.1
   echo "Installing CUDA 12.9.1 and cuDNN ${CUDNN_VERSION} and NVSHMEM and NCCL and cuSparseLt-${CUSPARSELT_VERSION}"
   # install CUDA 12.9.1 in the same container
@@ -169,28 +156,9 @@ function install_129 {
   ldconfig
 }
 
-function install_128 {
-  CUDNN_VERSION=9.28.1.4
-  CUSPARSELT_VERSION=0.7.1.0
-  echo "Installing CUDA 12.8.1 and cuDNN ${CUDNN_VERSION} and NVSHMEM and NCCL and cuSparseLt-${CUSPARSELT_VERSION}"
-  # install CUDA 12.8.1 in the same container
-  install_cuda 12.8.1 cuda_12.8.1_570.124.06_linux
-
-  # cuDNN license: https://developer.nvidia.com/cudnn/license_agreement
-  install_cudnn 12 $CUDNN_VERSION
-
-  install_nvshmem 12 $NVSHMEM_VERSION
-
-  CUDA_VERSION=12.8 bash install_nccl.sh
-
-  CUDA_VERSION=12.8 bash install_cusparselt.sh $CUSPARSELT_VERSION
-
-  ldconfig
-}
-
 function install_132 {
   CUBLAS_VERSION=13.4.3.11
-  CUDNN_VERSION=9.28.1.4
+  CUDNN_VERSION=9.29.0.40
   CUSPARSELT_VERSION=0.8.1.1
   echo "Installing CUDA 13.2 and cuDNN ${CUDNN_VERSION} and NVSHMEM and NCCL and cuSparseLt-${CUSPARSELT_VERSION}"
   # install CUDA 13.2 in the same container
@@ -212,7 +180,7 @@ function install_132 {
 
 function install_134 {
   CUBLAS_VERSION=13.8.1.7
-  CUDNN_VERSION=9.28.1.4
+  CUDNN_VERSION=9.29.0.40
   CUSPARSELT_VERSION=0.8.1.1
   echo "Installing CUDA 13.4 and cuDNN ${CUDNN_VERSION} and NVSHMEM and NCCL and cuSparseLt-${CUSPARSELT_VERSION}"
   # install CUDA 13.4 in the same container
@@ -233,11 +201,11 @@ function install_134 {
 }
 
 function install_135 {
-  CUDNN_VERSION=9.28.1.4
+  CUDNN_VERSION=9.29.0.40
   CUSPARSELT_VERSION=0.8.1.1
   echo "Installing CUDA 13.5 and cuDNN ${CUDNN_VERSION} and NVSHMEM and NCCL and cuSparseLt-${CUSPARSELT_VERSION}"
   # install CUDA 13.5 in the same container
-  install_cuda 13.5.0 cuda_13.5.0_linux
+  install_cuda 13.5.1 cuda_13.5.1_linux
 
   # cuDNN license: https://developer.nvidia.com/cudnn/license_agreement
   install_cudnn 13 $CUDNN_VERSION
@@ -255,10 +223,6 @@ function install_135 {
 while test $# -gt 0
 do
     case "$1" in
-    12.6|12.6.*) install_126;
-        ;;
-    12.8|12.8.*) install_128;
-        ;;
     12.9|12.9.*) install_129;
         ;;
     13.2|13.2.*) install_132;

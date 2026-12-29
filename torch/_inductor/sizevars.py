@@ -5,7 +5,7 @@ import functools
 import itertools
 import logging
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from typing import Any, cast
+from typing import Any, cast, Protocol
 
 import sympy
 from sympy import Expr
@@ -23,9 +23,11 @@ from torch.fx.experimental.symbolic_shapes import (
     IterateExprs,
     ShapeEnv,
     SymNode,
+    SympyBoolean,
 )
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import (
+    _is_wide_add,
     FloorDiv,
     Max,
     Min,
@@ -36,7 +38,7 @@ from torch.utils._sympy.functions import (
 )
 from torch.utils._sympy.numbers import int_oo
 from torch.utils._sympy.symbol import symbol_is_type, SymT
-from torch.utils._sympy.value_ranges import IntInfinity, ValueRanges
+from torch.utils._sympy.value_ranges import bound_sympy, IntInfinity, ValueRanges
 
 from . import config
 from .runtime.runtime_utils import is_power_of_2
@@ -54,6 +56,20 @@ log = logging.getLogger(__name__)
 
 
 Width = int | IntInfinity
+
+
+class SimplifyWithRanges(Protocol):
+    """Simplify an expression where every ``extra_axiom`` is known to hold.
+
+    A returned expression is equivalent only on lanes satisfying those axioms.
+    """
+
+    def __call__(
+        self,
+        expr: Expr,
+        var_ranges: VarRanges,
+        extra_axioms: tuple[SympyBoolean, ...] = (),
+    ) -> Expr: ...
 
 
 _RANGE_BOUND_OPS = (
@@ -160,7 +176,11 @@ def stride_at(index: sympy.Expr, var: sympy.Symbol):
         return sympy.S.Zero
     replacement = {var: var + 1}
     new_index = sympy_subs(index, replacement)  # type: ignore[arg-type]
-    return sympy.simplify(new_index - index)
+    delta = new_index - index
+    # sympy.simplify can call .diff() on a nested relational, which raises
+    if delta.has(sympy.Rel):
+        return delta
+    return sympy.simplify(delta)
 
 
 @functools.lru_cache
@@ -326,28 +346,35 @@ class SizeVarAllocator:
         self._simplify_loops = self.make_simplify_loops_cache()
 
     def simplify(self, expr: Expr):
+        if isinstance(expr, (sympy.Integer, sympy.Symbol)):
+            # expand is slow even for these. An int must still become an Integer.
+            return self.replacements.get(expr, expr)
         return sympy.expand(expr).xreplace(self.replacements)
 
-    def make_simplify_with_ranges_cache(self) -> Callable[[Expr, VarRanges], Expr]:
+    def make_simplify_with_ranges_cache(self) -> SimplifyWithRanges:
         """
         self._simplify_with_ranges() can be expensive, cache its results
         """
         cache: dict[tuple[Any, ...], Expr] = {}
         replacement_count = len(self.replacements)
 
-        def simplify_with_ranges(expr: Expr, var_ranges: VarRanges) -> Expr:
+        def simplify_with_ranges(
+            expr: Expr,
+            var_ranges: VarRanges,
+            extra_axioms: tuple[SympyBoolean, ...] = (),
+        ) -> Expr:
             nonlocal replacement_count
             if replacement_count != len(self.replacements):
                 # new replacements invalidates cached results
                 cache.clear()
                 replacement_count = len(self.replacements)
-            key = (expr, *var_ranges.items())
+            key = (expr, *var_ranges.items(), extra_axioms)
             result = cache.get(key)
             if result is None:
-                result = self._simplify_with_ranges(expr, var_ranges)
+                result = self._simplify_with_ranges(expr, var_ranges, extra_axioms)
                 cache[key] = result
                 if result != expr:
-                    cache[(result, *var_ranges.items())] = result
+                    cache[(result, *var_ranges.items(), extra_axioms)] = result
             return result
 
         return simplify_with_ranges
@@ -374,11 +401,21 @@ class SizeVarAllocator:
 
         return simplify_loops
 
-    def _simplify_with_ranges(self, expr: Expr, var_ranges: VarRanges) -> Expr:
+    def _simplify_with_ranges(
+        self,
+        expr: Expr,
+        var_ranges: VarRanges,
+        extra_axioms: tuple[SympyBoolean, ...] = (),
+    ) -> Expr:
+        """Simplify an index under ranges and lane-local facts.
+
+        The result is equivalent to ``expr`` only where every ``extra_axiom``
+        holds. A false axiom describes no active lane and leaves ``expr``
+        unchanged.
         """
-        Simplify indexing expression with knowledge of the ranges of
-        iteration variables.
-        """
+
+        if sympy.false in extra_axioms:
+            return expr
 
         expr = join_dimensions(self.simplify(expr))
         original_expr = expr
@@ -405,7 +442,7 @@ class SizeVarAllocator:
         for var, upper_bound in var_ranges.items():
             axioms.append(0 <= var)
             axioms.append(var < upper_bound)
-        axioms = tuple(axioms) + self.shape_env.get_axioms()
+        axioms = tuple(axioms) + self.shape_env.get_axioms() + extra_axioms
 
         def statically_known(expr):
             evaluated = self.shape_env._maybe_evaluate_static(
@@ -416,24 +453,43 @@ class SizeVarAllocator:
             )
             return bool(evaluated)
 
+        @functools.cache
+        def statically_known_nonnegative(expr):
+            if statically_known(expr >= 0):
+                return True
+            # Keep the default path bit-identical. Mask-aware simplification
+            # may use value ranges when ShapeEnv cannot prove nonnegativity.
+            if not extra_axioms:
+                return False
+            try:
+                lower = bound_sympy(expr, var_to_range).lower
+            except (
+                NotImplementedError,
+                TypeError,
+                ValueError,
+            ):
+                return False
+            return sympy.Ge(lower, 0) is sympy.true
+
         def remove_zero_terms(base, divisor):
             """Symbols smaller than the divisor are zero"""
-            if not statically_known(base >= 0):
+            if not statically_known_nonnegative(base) or not statically_known(
+                divisor > 0
+            ):
                 return base
 
             for v in base.free_symbols:
                 if v in var_ranges:
-                    rest = sympy.Wild("_rest", exclude=[v])
-                    m = base.match(v + rest)
-                    if m and v not in m[rest].free_symbols:
-                        gcd = safe_gcd(m[rest], divisor)
+                    rest = base - v
+                    if v not in rest.free_symbols:
+                        gcd = sympy.Abs(safe_gcd(rest, divisor))
                         if statically_known(v < gcd):
-                            base = m[rest]
+                            base = rest
             return base
 
         def visit_indexing_div(base, divisor):
             base = remove_zero_terms(base, divisor)
-            if statically_known(base >= 0) and statically_known(base < divisor):
+            if statically_known_nonnegative(base) and statically_known(base < divisor):
                 return sympy.S.Zero
             # FloorDiv(ModularIndexing(b, d1, m), d2) = ModularIndexing(b, d1*d2, m//d2)
             if isinstance(base, ModularIndexing) and isinstance(divisor, sympy.Integer):
@@ -443,6 +499,9 @@ class SizeVarAllocator:
             return FloorDiv(base, divisor)
 
         def visit_modular_indexing(base, divisor, modulus):
+            can_remove_mod = statically_known_nonnegative(base) and statically_known(
+                base < modulus * divisor
+            )
             base = remove_zero_terms(base, divisor)
 
             if isinstance(base, ModularIndexing):
@@ -455,35 +514,23 @@ class SizeVarAllocator:
                 ) and self.statically_known_multiple_of(inner_modulus, period):
                     return ModularIndexing(inner_base, inner_divisor * divisor, modulus)
 
-            can_remove_mod = statically_known(base >= 0) and statically_known(
-                base < modulus * divisor
-            )
-
+            if not can_remove_mod:
+                can_remove_mod = statically_known_nonnegative(
+                    base
+                ) and statically_known(base < modulus * divisor)
             if can_remove_mod:
                 return FloorDiv(base, divisor)
+
             return ModularIndexing(base, divisor, modulus)
 
         if expr.has(ModularIndexing):
-            expr = expr.replace(
-                ModularIndexing(
-                    sympy.Wild("base", integer=True),
-                    sympy.Wild("divisor", integer=True),
-                    sympy.Wild("modulus", integer=True),
-                ),
-                visit_modular_indexing,
-            )
+            expr = expr.replace(ModularIndexing, visit_modular_indexing)
 
         if expr.has(FloorDiv):
-            expr = expr.replace(
-                FloorDiv(
-                    sympy.Wild("base", integer=True),
-                    sympy.Wild("divisor", integer=True),
-                ),
-                visit_indexing_div,
-            )
+            expr = expr.replace(FloorDiv, visit_indexing_div)
 
         if expr != original_expr:
-            return self._simplify_with_ranges(expr, var_ranges)
+            return self._simplify_with_ranges(expr, var_ranges, extra_axioms)
         return expr
 
     def _simplify_loops_impl(
@@ -586,7 +633,33 @@ class SizeVarAllocator:
         """
         Returns a bool indicating if it is sound to optimize as if left and right are equal.
         """
+        # Most sizes are integers, and a sympy.Eq is slow to build.
+        integer = (int, sympy.Integer)
+        if isinstance(left, integer) and isinstance(right, integer):
+            return int(left) == int(right)
+        if self._hints_differ(left, right):
+            return False
         return self.statically_known_true(sympy.Eq(left, right))  # type: ignore[arg-type]
+
+    def _hints_differ(self, left: Expr | int, right: Expr | int) -> bool:
+        """
+        Whether the sizes differ for the example inputs, so they can't always be equal.
+        False if they are the same or not known. Most comparisons of symbolic sizes end
+        here, which is much faster than building and simplifying an Eq.
+        """
+        hints = self.backed_var_to_val
+        try:
+            left, right = (
+                size if isinstance(size, int) else size.xreplace(hints)
+                for size in (left, right)
+            )
+        except Exception:
+            # e.g. a division by zero
+            return False
+        integer = (int, sympy.Integer)
+        if not (isinstance(left, integer) and isinstance(right, integer)):
+            return False
+        return int(left) != int(right)
 
     def statically_known_list_equals(
         self, left: Sequence[Expr], right: Sequence[Expr]
@@ -684,7 +757,8 @@ class SizeVarAllocator:
         self, numerator: Expr, denominator: Expr | int
     ) -> bool:
         """
-        Return a bool indicating if it is sound to optimize for the numerator being a multiple of the denominator.
+        Return whether the numerator is provably an integer multiple of the denominator.
+        This does not establish ordering, positivity, or a nonzero denominator.
         """
         # Use cheap structural equality, not statically_known_equals —
         # the latter constructs sympy.Eq(wide, wide) which has measurable
@@ -707,15 +781,51 @@ class SizeVarAllocator:
         ):
             return False
 
-        def gcd_covers_denominator(gcd: sympy.Basic) -> bool:
-            return gcd != 1 and (
-                gcd == denominator or self.simplify(gcd - denominator) == 0
+        def is_integer_quotient(quotient: sympy.Basic) -> bool:
+            # SymPy can report integer=True for expressions with fractional
+            # coefficients. Do not let that certify a half-multiple as divisible.
+            return quotient.is_integer is True and all(
+                coefficient.q == 1 for coefficient in quotient.atoms(sympy.Rational)
             )
 
-        try:
-            if gcd_covers_denominator(simple_floordiv_gcd(numerator, denominator)):
+        quotient = numerator / denominator
+        if is_integer_quotient(quotient):
+            return True
+
+        def gcd_matches_denominator(gcd: sympy.Basic) -> bool:
+            # Check only whether the nontrivial GCD equals denominator or its
+            # negation. Polynomial GCD may normalize H=2048-u to -H.
+            return gcd != 1 and (
+                gcd == denominator
+                or gcd == -denominator
+                or self.simplify(gcd - denominator) == 0
+                or self.simplify(gcd + denominator) == 0
+            )
+
+        def proves_integer_multiple(gcd: sympy.Basic) -> bool:
+            # 1. Check whether the GCD equals denominator or -denominator.
+            # 2. Prove that numerator / denominator is integer.
+            # Together, these prove numerator = k * denominator for an integer k,
+            # not numerator == denominator. Matching the GCD alone is insufficient
+            # because polynomial GCD can also match for a half-multiple like H/2.
+            if not gcd_matches_denominator(gcd):
+                return False
+            # A sum of integer multiples is an integer multiple. Check each term
+            # cheaply before considering polynomial cancellation of the whole sum.
+            if all(
+                is_integer_quotient(term / denominator)
+                for term in sympy.Add.make_args(numerator)
+            ):
                 return True
-            if gcd_covers_denominator(safe_gcd(numerator, denominator)):
+            # Avoid expensive cancellation for unresolved sums with many terms.
+            if _is_wide_add(numerator) or _is_wide_add(denominator):
+                return False
+            return is_integer_quotient(sympy.cancel(quotient))
+
+        try:
+            if proves_integer_multiple(simple_floordiv_gcd(numerator, denominator)):
+                return True
+            if proves_integer_multiple(safe_gcd(numerator, denominator)):
                 return True
         except sympy.PolynomialError:
             pass
@@ -982,6 +1092,8 @@ class SizeVarAllocator:
 
         Unbacked symbolic sizes return False without introducing a guard.
         """
+        if isinstance(size, (int, sympy.Integer)):
+            return int(size) == 1
         return self.guard_or_false(sympy.Eq(size, 1))
 
     def evaluate_min(self, left: Expr, right: Expr) -> Expr:
@@ -1610,6 +1722,28 @@ def join_dimensions(expr: Expr) -> Expr:
     return _join_dimensions_cached(expr)
 
 
+def _match_product(
+    term: Expr, scale: Expr, function: Expr
+) -> dict[sympy.Wild, Expr] | None:
+    """
+    term.match(scale * function). Solving for the factors of a product is slow,
+    but most terms are an integer times a ModularIndexing or FloorDiv. A Wild scale
+    must accept any nonzero integer, and must not be part of the function.
+    """
+    term_scale, term_function = term.as_coeff_Mul()
+    if (
+        isinstance(term_scale, sympy.Integer)
+        and isinstance(term_function, (ModularIndexing, FloorDiv))
+        and isinstance(function, (ModularIndexing, FloorDiv))
+        and isinstance(scale, (sympy.Integer, sympy.Wild))
+    ):
+        if isinstance(scale, sympy.Integer):
+            return term_function.match(function) if term_scale == scale else None
+        m = term_function.match(function)
+        return None if m is None else {scale: term_scale, **m}
+    return term.match(scale * function)
+
+
 @functools.lru_cache(256)
 def _join_dimensions_cached(expr: Expr) -> Expr:
     """
@@ -1637,15 +1771,12 @@ def _join_dimensions_cached(expr: Expr) -> Expr:
     modular_terms = [term for term in expr.args if term.has(ModularIndexing)]
     floordiv_terms = [term for term in expr.args if term.has(FloorDiv)]
     for term1 in modular_terms:
-        m1 = term1.match(scale * ModularIndexing(base, divisor, mod1))
+        m1 = _match_product(term1, scale, ModularIndexing(base, divisor, mod1))
         if m1:
-            pattern = (
-                m1[scale]
-                * m1[mod1]
-                * ModularIndexing(m1[base], m1[divisor] * m1[mod1], mod2)
-            )
-            for term2 in modular_terms if pattern.has(ModularIndexing) else expr.args:
-                m2 = term2.match(pattern)
+            next_scale = m1[scale] * m1[mod1]
+            next_dim = ModularIndexing(m1[base], m1[divisor] * m1[mod1], mod2)
+            for term2 in modular_terms if next_dim.has(ModularIndexing) else expr.args:
+                m2 = _match_product(term2, next_scale, next_dim)
                 if m2 and term1 != term2:
                     expr = join_dimensions(
                         expr
@@ -1656,11 +1787,12 @@ def _join_dimensions_cached(expr: Expr) -> Expr:
                     )
                     return expr
     for term1 in modular_terms:
-        m1 = term1.match(scale * ModularIndexing(base, divisor, mod1))
+        m1 = _match_product(term1, scale, ModularIndexing(base, divisor, mod1))
         if m1:
-            pattern = m1[scale] * m1[mod1] * FloorDiv(m1[base], m1[divisor] * m1[mod1])
-            for term2 in floordiv_terms if pattern.has(FloorDiv) else expr.args:
-                m2 = term2.match(pattern)
+            next_scale = m1[scale] * m1[mod1]
+            next_dim = FloorDiv(m1[base], m1[divisor] * m1[mod1])
+            for term2 in floordiv_terms if next_dim.has(FloorDiv) else expr.args:
+                m2 = _match_product(term2, next_scale, next_dim)
                 if m2 is not None:  # in case of success we get an empty dict here
                     expr = join_dimensions(
                         expr

@@ -771,6 +771,9 @@ class LibUVStoreDaemon : public BackgroundThread {
   // Queues
   std::unordered_map<std::string, std::deque<std::vector<uint8_t>>> queues_;
 
+  // Barrier arrival counts, kept apart from user keys in tcpStore_.
+  std::unordered_map<std::string, int64_t> barrierCounts_;
+
   int port_;
   std::shared_ptr<TLSContext> tlsContext_;
 
@@ -1818,24 +1821,16 @@ bool LibUVStoreDaemon::barrier(
     const std::string& key,
     int64_t worldSize,
     const c10::intrusive_ptr<UvHandle>& client) {
-  // Atomically increment the barrier counter
-  auto it = tcpStore_.find(key);
-  int64_t count = 1;
-  if (it != tcpStore_.end()) {
-    auto buf = reinterpret_cast<const char*>(it->second.data());
-    auto len = it->second.size();
-    count = std::stoll(std::string(buf, len)) + 1;
-  }
-  auto countStr = std::to_string(count);
-  tcpStore_[key] = std::vector<uint8_t>(countStr.begin(), countStr.end());
-
+  const int64_t count = ++barrierCounts_[key];
+  // Waiters need a key that user set()/wait() on the same name cannot hit.
+  const std::string waitKey = std::string("\0barrier\0", 9) + key;
   if (count >= worldSize) {
     // Wake up all previously waiting clients
-    wakeupWaitingClients(key);
+    wakeupWaitingClients(waitKey);
     return true; // Caller should send STOP_WAITING to this client
   } else {
     // Register this client to wait for remaining workers
-    waitingSockets_[key].push_back(client);
+    waitingSockets_[waitKey].push_back(client);
     keysAwaited_[client] = 1;
     return false;
   }

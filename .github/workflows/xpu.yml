@@ -45,6 +45,7 @@ jobs:
       docker-image-name: ci-image:pytorch-linux-jammy-xpu-n-1-py3
       runner: l-x86iavx512-48-384
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       test-matrix: |
         { include: [
           { config: "default", shard: 1, num_shards: 6, runner: "linux.idc.xpu" },
@@ -67,6 +68,7 @@ jobs:
       docker-image-name: ci-image:pytorch-linux-noble-xpu-n-py3
       runner: l-x86iavx512-48-384
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       test-matrix: |
         { include: [
           { config: "default", shard: 1, num_shards: 12, runner: "linux.idc.xpu" },
@@ -108,6 +110,7 @@ jobs:
       docker-image-name: ci-image:pytorch-linux-noble-xpu-n-py3-client
       runner: l-x86iavx512-48-384
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       test-matrix: |
         { include: [
           { config: "smoke_xpu", shard: 1, num_shards: 1, runner: "linux.client.xpu" },

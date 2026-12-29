@@ -12,6 +12,7 @@
 #include <ATen/PythonTorchFunctionTLS.h>
 #include <ATen/SavedTensorHooks.h>
 #include <ATen/ThreadLocalPythonObjects.h>
+#include <ATen/TunableOpExecution.h>
 #include <ATen/record_function.h>
 #include <c10/core/impl/PythonDispatcherTLS.h>
 #include <c10/core/impl/TorchDispatchModeTLS.h>
@@ -56,6 +57,7 @@ class TORCH_API ThreadLocalState {
   // ThreadLocalDebugInfo does not change after being created
   // with DebugInfoGuard
   std::shared_ptr<c10::ThreadLocalDebugInfo> debug_info_;
+  TunableOpBinding tunableop_binding_;
 
   // RecordFunction TLS
   RecordFunctionTLS rf_tls_;
@@ -83,8 +85,9 @@ class TORCH_API ThreadLocalState {
   // TLS for __torch_function__ (mode and disable_torch_function)
   at::impl::PythonTorchFunctionTLS python_torch_function_state_;
 
-  // TLS for saved tensors default hooks
-  at::impl::SavedTensorDefaultHooksTLS saved_tensors_default_hooks_state_;
+  // nullopt represents the default state, not a request to skip restoration.
+  std::optional<at::impl::SavedTensorDefaultHooksTLS>
+      saved_tensors_default_hooks_state_;
 
   // TLS for node creation hooks
   at::impl::NodeCreationHooksTLS node_creation_hooks_state_;

@@ -656,15 +656,14 @@ void ne_kernel(TensorIteratorBase& iter) {
 
 // std::min and std::max return their first argument when the two compare equal,
 // so they keep the sign of a zero; a hardware min/max does not. Restore `a`
-// where both operands are zeros -- their bitwise or is +-0, which still
-// compares equal to zero.
+// wherever the operands compare equal: apart from +0 == -0, equal values have
+// identical bits, so this only changes the result for signed zeros.
 template <typename scalar_t>
 Vectorized<scalar_t> keep_zero_sign(
     const Vectorized<scalar_t>& res,
     const Vectorized<scalar_t>& a,
     const Vectorized<scalar_t>& b) {
-  const auto both_zero = (a | b) == Vectorized<scalar_t>(scalar_t(0));
-  return Vectorized<scalar_t>::blendv(res, a, both_zero);
+  return Vectorized<scalar_t>::blendv(res, a, a == b);
 }
 
 void maximum_kernel(TensorIteratorBase& iter) {
