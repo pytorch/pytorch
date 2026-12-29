@@ -302,20 +302,22 @@ def decode_dtype(dtype: int | torch.dtype) -> torch.dtype:
 
 def is_integer_type(
     x: object,
-) -> TypeGuard[TensorBox | IRNode | sympy.Expr | int | torch.SymInt]:
+) -> TypeGuard[TensorBox | IRNode | sympy.Expr | int | torch.SymInt | torch.SymBool]:
     if isinstance(x, (TensorBox, IRNode)):
         return is_integer_dtype(x.get_dtype()) or is_boolean_dtype(x.get_dtype())
     elif isinstance(x, sympy.Expr):
         return x.is_integer is True  # type: ignore[attr-defined]
     else:
-        return isinstance(x, (int, torch.SymInt))
+        return isinstance(x, (int, torch.SymInt, torch.SymBool))
 
 
-def is_boolean_type(x: object) -> TypeGuard[TensorBox | IRNode | bool]:
+def is_boolean_type(
+    x: object,
+) -> TypeGuard[TensorBox | IRNode | bool | torch.SymBool]:
     if isinstance(x, (TensorBox, IRNode)):
         return is_boolean_dtype(x.get_dtype())
     else:
-        return isinstance(x, bool)
+        return isinstance(x, (bool, torch.SymBool))
 
 
 def get_promoted_dtype(

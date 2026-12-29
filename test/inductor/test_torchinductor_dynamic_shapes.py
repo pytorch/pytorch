@@ -29,7 +29,7 @@ from torch._inductor.test_case import TestCase
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
 from torch.fx.experimental.sym_node import magic_methods, method_to_operator
-from torch.testing import FileCheck
+from torch.testing import FileCheck, make_tensor
 from torch.testing._internal.common_cuda import IS_SM89
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
@@ -696,13 +696,16 @@ _SYM_SCALARS = {
 }
 
 
-_TENSOR_TENSOR_CASES = {
-    "same_shape": lambda op, a, b: op(a, b),
-    "sliced": lambda op, a, b: op(a[2:], b[:-2]),
-    "broadcast": lambda op, a, b: (op(a, b[:, :1]), op(a[0], b)),
-    "int": lambda op, a, b: op((a * 10).int(), (b * 10).int().abs() + 1),
-    "float_int": lambda op, a, b: op(a, (b * 10).int().abs() + 1),
-    "int32_int64": lambda op, a, b: op((a * 10).int(), (b * 10).long().abs() + 1),
+_ARITHMETIC_OPS = {
+    "add": (torch.add, torch.ops.aten.add.Tensor),
+    "sub": (torch.sub, torch.ops.aten.sub.Tensor),
+    "mul": (torch.mul, torch.ops.aten.mul.Tensor),
+    "div": (torch.div, torch.ops.aten.div.Tensor),
+    "div_trunc": (
+        functools.partial(torch.div, rounding_mode="trunc"),
+        torch.ops.aten.div.Tensor_mode,
+    ),
+    "floor_divide": (torch.floor_divide, torch.ops.aten.div.Tensor_mode),
 }
 
 
@@ -3400,12 +3403,29 @@ else:
 
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     @config.patch(fx_graph_cache=False)
-    @parametrize("dtype", [torch.float32, torch.bfloat16, torch.int32])
     @parametrize("scalar", list(_SYM_SCALARS))
     @parametrize("op", ["add", "sub", "mul", "div"])
-    def test_sym_scalar(self, device, op, scalar, dtype):
-        torch_op = getattr(torch, op)
-        target = getattr(torch.ops.aten, op).Tensor
+    def test_sym_scalar(self, device, op, scalar):
+        torch_op, target = _ARITHMETIC_OPS[op]
+        sym = _SYM_SCALARS[scalar]
+
+        def fn(x, t):
+            return torch_op(x, sym(x, t))
+
+        self._check_sym_scalar(device, target, fn)
+
+    @config.patch(fx_graph_cache=False)
+    @parametrize(
+        "dtype,scalar",
+        [
+            (torch.bfloat16, "offset"),
+            (torch.int32, "offset"),
+            (torch.int32, "symfloat"),
+        ],
+    )
+    @parametrize("op", ["add", "sub", "mul", "div"])
+    def test_sym_scalar_dtypes(self, device, op, dtype, scalar):
+        torch_op, target = _ARITHMETIC_OPS[op]
         sym = _SYM_SCALARS[scalar]
 
         def fn(x, t):
@@ -3429,13 +3449,9 @@ else:
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     @config.patch(fx_graph_cache=False)
     @parametrize("scalar", list(_SYM_SCALARS))
-    @parametrize("op", ["add", "sub", "mul", "div", "floor_divide"])
+    @parametrize("op", list(_ARITHMETIC_OPS))
     def test_sym_scalar_first(self, device, op, scalar):
-        aten = torch.ops.aten
-        torch_op = getattr(torch, op)
-        target = (
-            aten.div.Tensor_mode if op == "floor_divide" else getattr(aten, op).Tensor
-        )
+        torch_op, target = _ARITHMETIC_OPS[op]
         sym = _SYM_SCALARS[scalar]
 
         def fn(x, t):
@@ -3493,15 +3509,27 @@ else:
 
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     @config.patch(fx_graph_cache=False)
-    @parametrize("op", ["add", "mul"])
+    @parametrize("op", ["add", "mul", "div", "div_trunc", "floor_divide"])
     def test_symbool_scalar(self, device, op):
-        torch_op = getattr(torch, op)
-        target = getattr(torch.ops.aten, op).Tensor
+        torch_op, target = _ARITHMETIC_OPS[op]
 
         def fn(x, t):
             return torch_op(x, t.item() == 10)
 
         self._check_sym_scalar(device, target, fn)
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    @config.patch(fx_graph_cache=False)
+    @parametrize("value", [9, 10])
+    def test_symbool_mul_bool_tensor(self, device, value):
+        def make_inputs(n):
+            x = torch.arange(n, device=device) % 2 == 0
+            return x, torch.tensor(value, device=device)
+
+        def fn(x, t):
+            return x * (t.item() == 10)
+
+        self._check_symint_lowering(fn, make_inputs)
 
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     @config.patch(fx_graph_cache=False)
@@ -3526,29 +3554,39 @@ else:
         self.assertEqual(len(scalars), 1)
         self.assertIsInstance(scalars[0], sympy.Expr)
 
-    @config.patch(fx_graph_cache=False)
-    @parametrize("case", list(_TENSOR_TENSOR_CASES))
-    @parametrize("op", ["add", "sub", "mul", "div", "div_trunc", "floor_divide"])
-    def test_arithmetic_tensor_tensor(self, device, op, case):
-        aten = torch.ops.aten
-        if op == "div_trunc":
-            torch_op = functools.partial(torch.div, rounding_mode="trunc")
-        else:
-            torch_op = getattr(torch, op)
-        if op in ("div_trunc", "floor_divide"):
-            target = aten.div.Tensor_mode
-        else:
-            target = getattr(aten, op).Tensor
-        case_fn = _TENSOR_TENSOR_CASES[case]
+    def _check_tensor_tensor(self, device, op, dtypes, fn=None):
+        torch_op, target = _ARITHMETIC_OPS[op]
 
         def make_inputs(n):
-            return [torch.randn(n, 3, device=device) for _ in range(2)]
+            return [
+                make_tensor((n, 3), dtype=dtype, device=device, exclude_zero=True)
+                for dtype in dtypes
+            ]
+
+        calls = self._check_symint_lowering(fn or torch_op, make_inputs)
+        self.assertIn(target, [t for t, _ in calls])
+
+    @config.patch(fx_graph_cache=False)
+    @parametrize("dtype", [torch.float32, torch.int32])
+    @parametrize("op", list(_ARITHMETIC_OPS))
+    def test_arithmetic_tensor_tensor(self, device, op, dtype):
+        self._check_tensor_tensor(device, op, (dtype, dtype))
+
+    @config.patch(fx_graph_cache=False)
+    @parametrize("dtypes", [(torch.float32, torch.int32), (torch.int32, torch.int64)])
+    @parametrize("op", list(_ARITHMETIC_OPS))
+    def test_arithmetic_mixed_dtypes(self, device, op, dtypes):
+        self._check_tensor_tensor(device, op, dtypes)
+
+    @config.patch(fx_graph_cache=False)
+    @parametrize("op", list(_ARITHMETIC_OPS))
+    def test_arithmetic_broadcast(self, device, op):
+        torch_op, _ = _ARITHMETIC_OPS[op]
 
         def fn(a, b):
-            return case_fn(torch_op, a, b)
+            return torch_op(a[2:], b[:-2]), torch_op(a, b[:, :1]), torch_op(a[0], b)
 
-        calls = self._check_symint_lowering(fn, make_inputs)
-        self.assertIn(target, [t for t, _ in calls])
+        self._check_tensor_tensor(device, op, (torch.float32, torch.float32), fn)
 
     @onlyCPU
     def test_arithmetic_constant_folding(self, device):
