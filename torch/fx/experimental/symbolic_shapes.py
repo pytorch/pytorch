@@ -6758,9 +6758,10 @@ class ShapeEnv:
                 # However, for non tensor sources, we still need to guard here.
                 if ignore_static and isinstance(source, TensorPropertySource):
                     if expr.is_number:
-                        self.log.debug(
-                            "Skipping guard %s", f"{source_ref(source)} == {expr}"
-                        )
+                        if self.log.isEnabledFor(logging.DEBUG):
+                            self.log.debug(
+                                "Skipping guard %s == %s", source_ref(source), expr
+                            )
                         continue
 
                 if is_dim(source):
