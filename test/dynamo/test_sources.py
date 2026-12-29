@@ -15,6 +15,7 @@ from torch._dynamo.source import (
     ListGetItemSource,
     LocalSource,
 )
+from torch._guards import _compile_expression
 from torch.testing._internal.common_utils import HardwareClassification
 
 
@@ -50,6 +51,15 @@ class SourceTests(torch._dynamo.test_case.TestCase):
 
         self.assertTrue(is_from_local_source(attr_x_a))
         self.assertEqual(is_from_local_source(attr_y_b), False)
+
+    def test_get_value_compiles_each_expression_once(self):
+        _compile_expression.cache_clear()
+        source = AttrSource(AttrSource(LocalSource("mod"), "linear"), "weight")
+        for _ in range(3):
+            mod = nn.ModuleDict({"linear": nn.Linear(1, 1)})
+            value = source.get_value({"L": {"mod": mod}}, {}, {})
+            self.assertIs(value, mod.linear.weight)
+        self.assertEqual(_compile_expression.cache_info().misses, 2)
 
     def test_property_closure(self):
         def external_property():

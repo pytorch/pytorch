@@ -9676,6 +9676,7 @@ class TestPrecompileRuntimeCache(TestCase):
         self.assertEqual(owner.triton_kernels, {})
         self.assertIsNone(reference())
 
+    @unittest.skipUnless(HAS_TRITON, "requires Triton")
     def test_capture_ships_late_native_dependency(self):
         from pathlib import Path
 
