@@ -159,31 +159,15 @@ OperatorArgsKwargsView::OperatorArgsKwargsView(
     const c10::OperatorHandle& op,
     const std::vector<c10::IValue>& arguments)
     : op_(op), arguments_(arguments) {
-  // Find the split point between kwarg-only and regular.  Since most functions
-  // don't have kwarg-only arguments, it is more efficient to scan from the
-  // right (but ideally, this would just be precomputed in FunctionSchema
-  // itself).  (NB: minus one in the loop is because we're testing if the
-  // *next* argument is kwarg-only before we advance the starting index)
-  const int64_t signed_arguments_size = static_cast<int64_t>(arguments.size());
-  int64_t kwarg_only_start = signed_arguments_size;
-  for (; kwarg_only_start > 0; kwarg_only_start--) {
-    const auto& arg = op.schema().arguments()[kwarg_only_start - 1];
-    if (!arg.kwarg_only()) {
-      break;
-    }
-  }
-
-  // Find the first positional argument that isn't defaulted
-  positional_default_start_ = kwarg_only_start;
-  for (; positional_default_start_ > 0; positional_default_start_--) {
-    if (!is_default(positional_default_start_ - 1)) {
-      break;
-    }
-  }
+  TORCH_INTERNAL_ASSERT(arguments.size() == op.schema().arguments().size());
+  const auto split = splitPythonKernelArgs(
+      op.schema(), [this](size_t i) { return is_default(i); });
+  positional_default_start_ = static_cast<int64_t>(split.num_positional);
 
   // kwargs_iterator will skip default kwargs when incremented, but we
   // need to skip any initial run of default kwargs ourselves.
-  first_non_default_kwarg_ = kwarg_only_start;
+  const int64_t signed_arguments_size = static_cast<int64_t>(arguments.size());
+  first_non_default_kwarg_ = static_cast<int64_t>(split.kwarg_only_start);
   for (; first_non_default_kwarg_ < signed_arguments_size;
        ++first_non_default_kwarg_) {
     if (!is_default(first_non_default_kwarg_)) {
@@ -359,6 +343,8 @@ PyObject* THPVariableClass = nullptr;
 
 PyObject* ParameterClass = nullptr;
 
+THPVariableInternedStrings THPVariable_interned_strings;
+
 // clang-tidy gets confused by static const
 static constexpr const char* VOLATILE_WARNING =
     "volatile was removed and now has no effect. Use "
@@ -370,7 +356,8 @@ static bool check_has_torch_dispatch(PyObject* obj) {
   if (THPVariable_CheckExact(obj)) {
     return false;
   }
-  py::object attr = PyObject_FastGetAttrString(obj, "__torch_dispatch__");
+  py::object attr =
+      PyObject_FastGetAttr(obj, THPVariable_interned_strings.torch_dispatch);
   return (
       attr.ptr() != nullptr &&
       attr.ptr() != torch::disabled_torch_dispatch_impl());
@@ -1014,6 +1001,22 @@ static bool intern_dtensor_strings() {
 }
 #endif
 
+static bool intern_variable_strings() {
+#define INTERN_VARIABLE_STRING(field, s)                              \
+  TORCH_INTERNAL_ASSERT_DEBUG_ONLY(                                   \
+      THPVariable_interned_strings.field == nullptr);                 \
+  THPVariable_interned_strings.field = PyUnicode_InternFromString(s); \
+  if (THPVariable_interned_strings.field == nullptr) {                \
+    return false;                                                     \
+  }
+
+  INTERN_VARIABLE_STRING(torch_function, "__torch_function__");
+  INTERN_VARIABLE_STRING(torch_dispatch, "__torch_dispatch__");
+  INTERN_VARIABLE_STRING(data_ptr, "data_ptr");
+#undef INTERN_VARIABLE_STRING
+  return true;
+}
+
 static bool checked_not(PyObject* obj) {
   int result = PyObject_Not(obj);
   if (result == -1) {
@@ -1638,12 +1641,14 @@ py::object dispatchDTensorOp(
   }
 
   const auto& operator_name = op.operator_name();
-  // Simple analysis of function schema to determine if this is an
-  // inplace variant. It might not be entirely correct, but it's good
-  // enough for now.
-  const bool is_inplace_op =
-      !operator_name.name.empty() && operator_name.name.back() == '_';
-  const auto& schema_arguments = op.schema().arguments();
+  const auto& schema = op.schema();
+  const auto& schema_arguments = schema.arguments();
+  // Inplace ops end in '_' and have a writable first positional argument.
+  // Inplace takes precedence over writable keyword-only arguments.
+  const bool is_inplace_op = !operator_name.name.empty() &&
+      operator_name.name.back() == '_' && !schema_arguments.empty() &&
+      !schema_arguments.front().kwarg_only() &&
+      schema.is_mutable({c10::SchemaArgType::input, 0});
   const bool is_out_variant_op = !is_inplace_op &&
       std::any_of(
           schema_arguments.begin(),
@@ -4009,6 +4014,9 @@ static void initTensorImplConversion(PyObject* module) {
 } // namespace torch::autograd
 
 bool THPVariable_initModule(PyObject* module) {
+  if (!intern_variable_strings()) {
+    return false;
+  }
   THPVariableMetaType.tp_base = &PyType_Type;
   if (PyModule_AddType(module, &THPVariableMetaType) < 0)
     return false;

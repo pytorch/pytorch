@@ -1066,6 +1066,18 @@ class TestPatternMatcher(TestCase):
         joint_graph.joint_graph_passes(gm)
         self.assertEqual(count_calls(gm.graph), 2)
 
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_pointless_convert_keeps_float64_through_float32(self, dtype):
+        # Like eager, it rounds twice, unlike a direct conversion.
+        def fn(x):
+            return convert(convert(x, torch.float32), dtype)
+
+        x = torch.randn(8, device=GPU_TYPE, dtype=torch.float64)
+        gm = make_fx(fn)(x)
+        with inductor_config.patch(emulate_precision_casts=False):
+            joint_graph.joint_graph_passes(gm)
+        self.assertEqual(count_calls(gm.graph), 2)
+
     def _run_reuse_dtype_conversions(
         self,
         gm: torch.fx.GraphModule,
@@ -2721,23 +2733,25 @@ class TestPatternMatcher(TestCase):
         def test(x, y):
             return x + (y * 0)
 
-        # For integer dtypes, x * 0 is uniformly 0, so the multiply is folded
-        # away entirely and no kernel needs to run.
+        # For integer dtypes, y * 0 is uniformly 0, so the multiply is folded
+        # away and y (in_ptr1) is never read. The outer x + 0 still runs to
+        # avoid aliasing the graph output with input x.
         xi = torch.randint(0, 10, [256], device=GPU_TYPE)
         yi = torch.randint(0, 10, [256], device=GPU_TYPE)
         out, code = run_and_get_code(torch.compile(test), xi, yi)
-        FileCheck().check_not(".run").run(code[0])
+        FileCheck().check_not("in_ptr1").run(code[0])
         self.assertEqual(out, test(xi, yi))
 
-        # For floating point dtypes, x * 0 must NOT be folded to 0: nan * 0 == nan
-        # and (+/-inf) * 0 == nan, so the multiply has to run to match eager.
+        # For floating point dtypes, y * 0 must NOT be folded to 0: nan * 0 == nan
+        # and (+/-inf) * 0 == nan, so the multiply has to run and read y (in_ptr1)
+        # to match eager.
         xf = torch.rand([8], device=GPU_TYPE)
         yf = torch.tensor(
             [float("nan"), float("inf"), float("-inf"), 0.0, 1.0, -1.0, 2.0, -3.0],
             device=GPU_TYPE,
         )
         out, code = run_and_get_code(torch.compile(test), xf, yf)
-        FileCheck().check(".run").run(code[0])
+        FileCheck().check("in_ptr1").run(code[0])
         self.assertEqual(out, test(xf, yf))
 
     @inductor_config.patch(fx_graph_remote_cache=False)
