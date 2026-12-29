@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-r"""Ban named VariableTracker construction outside variables/builder.py and its parts.
+r"""Ban named VariableTracker construction outside variables/builder.py.
 
 Discover VTs from their inheritance in torch/_dynamo/variables, without importing
 torch. Resolve ordinary imports and qualified names in their scopes, but do not
@@ -42,8 +42,6 @@ _VARIABLES_DIR = Path(__file__).resolve().parents[3] / "torch/_dynamo/variables"
 _FUNCTION_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 _COMPREHENSION_SCOPES = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 _SCOPES = (ast.Module, ast.ClassDef, *_FUNCTION_SCOPES, *_COMPREHENSION_SCOPES)
-# builder.py and those of its parts that construct VariableTrackers directly
-_BUILDER_FILES = frozenset({"builder.py", "_builder_sourceless.py"})
 
 
 class LintMessage(NamedTuple):
@@ -322,7 +320,7 @@ def check_file(
 ) -> list[LintMessage]:
     inventory = inventory or _discover_variable_tracker_classes()
     path = Path(filename).resolve()
-    if path.parent == inventory.variables_dir and path.name in _BUILDER_FILES:
+    if path == inventory.variables_dir / "builder.py":
         return []
     source = path.read_text(encoding="utf-8")
     if not path.is_relative_to(inventory.variables_dir.parent) and (

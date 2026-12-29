@@ -51,8 +51,8 @@ Key subclass families in `variables/`: `TensorVariable` / `SymNodeVariable`
 `UserFunctionVariable` (functions.py), `BuiltinVariable` (builtin.py),
 `NNModuleVariable` (nn_module.py), `UserDefinedObjectVariable`
 (user_defined.py), `TorchHigherOrderOperatorVariable` (higher_order_ops.py),
-`LazyVariableTracker` (lazy.py). `VariableBuilder` is in builder.py and
-`SourcelessBuilder` in `_builder_sourceless.py`.
+`LazyVariableTracker` (lazy.py). `VariableBuilder` and `SourcelessBuilder` are
+in builder.py.
 
 ### Source (`source.py`)
 
