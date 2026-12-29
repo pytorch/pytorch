@@ -16,6 +16,7 @@ from torch._dynamo.utils import counters, same
 from torch._inductor import config as inductor_config, ir, metrics
 from torch._inductor.codegen.simd import MemoryCoalescing, SIMDScheduling
 from torch._inductor.codegen.triton import TritonScheduling
+from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.invert_expr_analysis import generate_inverse_formula
 from torch._inductor.scheduler import (
@@ -589,6 +590,23 @@ class LoopOrderingTest(TestCase):
             ),
         ):
             yield decisions
+
+    @inductor_config.patch(force_disable_caches=True)
+    def test_deps_are_normalized_once(self):
+        def fn(x):
+            return x.sum((0, 2)), x.amax((1, 2)), x.amin(0), x.sum(1), x.amax(2)
+
+        calls = []
+        normalize = MemoryDep.normalize_with_stride_order
+
+        def record(dep, *args, **kwargs):
+            calls.append(dep)
+            return normalize(dep, *args, **kwargs)
+
+        with mock.patch.object(MemoryDep, "normalize_with_stride_order", record):
+            self.do_acc_test(fn, torch.randn(32, 8, 8))
+        self.assertGreater(len(calls), 0)
+        self.assertEqual(calls, list(OrderedSet(calls)))
 
     def test_for_reordering_reindex(self):
         """

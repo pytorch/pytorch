@@ -985,6 +985,20 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             sys.set_int_max_str_digits(limit)
             self.assert_fallback(fn, x, d, reason=reason)
 
+    @parametrize("as_key", [False, True])
+    def test_hash_digit_limit(self, as_key):
+        self.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
+        threshold = sys.int_info.str_digits_check_threshold
+        sys.set_int_max_str_digits(threshold)
+        n = 10**threshold
+        d = frozendict({n: 1}) if as_key else frozendict(a=n)
+        self.assert_fallback(
+            lambda x, d: (x + 1, hash(d)),
+            torch.ones(1),
+            d,
+            reason="frozendict hash with large integers",
+        )
+
     def test_member_reflected_comparison(self):
         class Probe:
             def __eq__(self, other):
@@ -1107,6 +1121,19 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         for x in (_frozen_tensor, torch.zeros(1)):
             d = mapping_type(a=x)
             self.assertEqual(compiled(x, d), fn(x, d))
+
+    def test_update_two_character_key(self):
+        def fn(dst, x):
+            value = x + 1
+            # Iterating the keys as pairs would silently write {"a": "b"}.
+            dst.update(frozendict(ab=value))
+            return value
+
+        dst = {}
+        x = torch.ones(1)
+        value = torch.compile(fn, backend="eager")(dst, x)
+        self.assertEqual(dst, {"ab": x + 1})
+        self.assertIs(dst["ab"], value)
 
     @parametrize_mapping_type
     @parametrize(
