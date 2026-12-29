@@ -3858,6 +3858,7 @@ class CommonTemplate:
         args = [arg.to(self.device) for arg in args]
         self.assertEqual(torch.compile(fn)(*args), fn(*args), atol=0, rtol=0)
 
+    @skip_if_halide  # rounds fp16/bf16 constants to their dtype
     def test_threshold_converts_threshold_to_input_dtype(self):
         # Eager compares against the threshold converted to the input dtype: int8
         # truncates -2.5 to -2 and -0.5 to 0, and CUDA rounds 0.7 up to float16
