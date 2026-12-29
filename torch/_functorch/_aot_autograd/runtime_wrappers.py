@@ -3509,12 +3509,18 @@ def _codegen_compiled_backward(
         buf.writeline("grad_args = _flat_args_[0]")
         buf.writeline("del _flat_args_")
 
-        if num_tensors_no_vc_check is not None and num_tensors_no_vc_check > 0:
-            buf.writeline(
-                "_saved = (*_ctx_.saved_tensors, *_ctx_._tensors_no_vc_check)"
-            )
-        else:
+        # Double backward always raises, so saved_tensors is read without grad
+        # mode: it then skips the per-tensor double backward check.
+        buf.writeline("if torch.is_grad_enabled():")
+        with buf.indent():
+            buf.writeline("with torch.no_grad():")
+            with buf.indent():
+                buf.writeline("_saved = _ctx_.saved_tensors")
+        buf.writeline("else:")
+        with buf.indent():
             buf.writeline("_saved = _ctx_.saved_tensors")
+        if num_tensors_no_vc_check is not None and num_tensors_no_vc_check > 0:
+            buf.writeline("_saved = (*_saved, *_ctx_._tensors_no_vc_check)")
 
         buf.writeline(
             "all_args = _prologue_(_saved, _ctx_.symints,"

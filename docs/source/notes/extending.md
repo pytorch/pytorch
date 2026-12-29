@@ -119,8 +119,18 @@ the autograd engine.
   features like activation checkpointing and offloading that rely on
   {class}`torch.autograd.graph.saved_tensors_hooks`.
 
-  If tensors that are neither inputs nor outputs are saved for backward your
-  {class}`~Function` may not support double backward (see step 3).
+  If tensors that are neither inputs nor outputs are saved for backward, autograd does
+  not know how they depend on the inputs, and double backward through them raises an
+  error. This includes copies, casts and views of an input. The exceptions are
+  {mod}`torch.func` transforms and compiled autograd, where their contribution is
+  silently ignored. If such a tensor does not depend on the inputs, call ``.detach()``
+  on it in {meth}`~Function.backward`. If your {class}`~Function` does not support
+  double backward at all, declare it as described in step 3.
+
+  With ``create_graph=True``, {meth}`~Function.backward` gets these tensors as new
+  non-leaf tensors that require grad. They keep the type of the saved tensor, but not
+  the attributes that were set on it. Operations that do not accept such tensors, for
+  example ``.numpy()``, need a ``.detach()`` first.
 - {meth}`~torch.autograd.function.FunctionCtx.mark_dirty` must be used to
   mark any input that is modified inplace by the forward function.
 - {meth}`~torch.autograd.function.FunctionCtx.mark_non_differentiable` must
@@ -356,7 +366,9 @@ the remaining gradients:
             ctx.save_for_backward(x, weight1, inter, weight2)
             return inter.mm(weight2)
 
+        # inter is neither an input nor an output, see save_for_backward above
         @staticmethod
+        @torch.autograd.function.once_differentiable
         def backward(ctx, grad_output):
             x, weight1, inter, weight2 = ctx.saved_tensors
 

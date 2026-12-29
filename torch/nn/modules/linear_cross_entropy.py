@@ -2,6 +2,7 @@ import dataclasses
 from functools import cached_property
 
 import torch
+from torch.autograd.function import once_differentiable
 
 
 __all__ = []
@@ -1557,6 +1558,7 @@ def _vmap_no_reduction(info, in_dims, *args):
     return torch.stack(outputs), 0
 
 
+@once_differentiable
 def _linear_cross_entropy_batch_chunked_no_reduction_backward(ctx, grad_output):
     # grad_output is the per-sample upstream grad (N,). Forward arg order:
     # (input, linear_weight, target, linear_bias, weight, ignore_index,

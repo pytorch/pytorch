@@ -137,19 +137,27 @@ class FunctionCtx:
         See :ref:`extending-autograd` for more details.
 
         Note that if intermediary tensors, tensors that are neither inputs
-        nor outputs of :func:`forward`, are saved for backward, your custom Function
-        may not support double backward.
+        nor outputs of :func:`forward`, are saved for backward, autograd does not
+        know how they depend on the inputs. Copies, casts and views of an input
+        are intermediary tensors too. Double backward through such a tensor
+        raises an error, except under :mod:`torch.func` transforms and compiled
+        autograd, where its contribution is silently ignored.
         Custom Functions that do not support double backward should decorate their
         :func:`backward` method with ``@once_differentiable`` so that performing
         double backward raises an error. If you'd like to support double backward,
         you can either recompute intermediaries based on the inputs during backward
-        or return the intermediaries as the outputs of the custom Function. See the
+        or return the intermediaries as the outputs of the custom Function. If an
+        intermediary does not depend on the inputs, call ``.detach()`` on it in
+        :func:`backward`. See the
         `double backward tutorial <https://pytorch.org/tutorials/intermediate/custom_function_double_backward_tutorial.html>`_
         for more details.
 
         In :func:`backward`, saved tensors can be accessed through the :attr:`saved_tensors`
         attribute. Before returning them to the user, a check is made to ensure
         they weren't used in any in-place operation that modified their content.
+        If :func:`backward` runs with ``create_graph=True``, intermediary tensors
+        are returned as new non-leaf tensors that require grad. They keep the type
+        of the saved tensor, but not the attributes that were set on it.
 
         Arguments can also be ``None``. This is a no-op.
 
