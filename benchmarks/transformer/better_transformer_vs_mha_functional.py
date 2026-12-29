@@ -13,7 +13,7 @@ import itertools
 import json
 import random
 import warnings
-from collections import defaultdict, OrderedDict
+from collections import Counter, defaultdict, OrderedDict
 from pathlib import Path
 from pprint import pprint
 
@@ -26,7 +26,7 @@ import torch
 
 warnings.filterwarnings("ignore")
 
-error_dict = defaultdict(int)
+error_dict = Counter()
 
 
 def benchmark_torch_function(iters, f, *args, **kwargs):

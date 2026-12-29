@@ -4,7 +4,7 @@ import json
 import os
 import tempfile
 import unittest
-from collections import defaultdict
+from collections import Counter
 from pathlib import Path
 
 import torch
@@ -43,7 +43,7 @@ class XpuScopeProfilerTest(TestCase):
             counter[arg] += 1
 
     def check_metrics(self, counter):
-        rev_counter = defaultdict(int)
+        rev_counter = Counter()
 
         for metric_name_in_json in counter:
             # Kineto emits the metric either bare (counter "C" events) or with a
@@ -80,10 +80,10 @@ class XpuScopeProfilerTest(TestCase):
             self.assertTrue(isinstance(trace_events, list))
             self.assertTrue(len(trace_events) > 0)
 
-            count_names = defaultdict(int)
-            count_cats = defaultdict(int)
-            count_x_metrics = defaultdict(int)
-            count_c_metrics = defaultdict(int)
+            count_names = Counter()
+            count_cats = Counter()
+            count_x_metrics = Counter()
+            count_c_metrics = Counter()
             for event in trace_events:
                 self.assertTrue("ph" in event)
                 self.assertTrue("name" in event)

@@ -7,7 +7,7 @@ import functools
 import operator
 import types
 import warnings
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any, final, NamedTuple, TYPE_CHECKING
@@ -664,7 +664,7 @@ def _decompose_and_get_gm_with_new_signature_constants(
 
     # handle name collisions with newly decomposed graph nodes
     name_map = {}
-    find_available: dict[str, int] = defaultdict(int)
+    find_available: dict[str, int] = Counter()
     used_names: set[str] = set()
     for ph in new_placeholders:
         name_map[ph.name] = ph.name
