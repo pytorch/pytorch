@@ -737,6 +737,53 @@ class TestInputObserver(common_utils.TestCase):
         df = pandas.DataFrame(data)
         self.assertLess(df["abs"].max(), 1e-5)
 
+    def test_io_check_discrepancies_integer_overflow(self):
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x
+
+        class FakeOnnxProgram:
+            def __init__(self, output):
+                self.output = output
+                self.model = type(
+                    "Model",
+                    (),
+                    {
+                        "graph": type(
+                            "Graph",
+                            (),
+                            {"inputs": [type("Input", (), {"name": "x"})()]},
+                        )()
+                    },
+                )()
+
+            def initialize_inference_session(self, initializer):
+                pass
+
+            def __call__(self, **feeds):
+                return (self.output,)
+
+            def release(self):
+                pass
+
+        cases = (
+            (torch.int8, 127, -128, 255.0),
+            (torch.uint8, 0, 255, 255.0),
+            (torch.int64, 2**53 + 1, 2**53, 1.0),
+        )
+        for dtype, expected_value, actual_value, expected_abs in cases:
+            with self.subTest(dtype=dtype):
+                model = Model()
+                observer = InputObserver()
+                with observer(model):
+                    model(torch.tensor([expected_value], dtype=dtype))
+                observer.infer_dynamic_shapes()
+
+                program = FakeOnnxProgram(torch.tensor([actual_value], dtype=dtype))
+                data = observer.check_discrepancies(program, progress_bar=False)
+                self.assertEqual(data[0]["abs"], expected_abs)
+                self.assertGreater(data[0]["rel"], 0.0)
+
     def test_io_infer_arguments(self):
         class Model(torch.nn.Module):
             def forward(self, x, y, z=None, w=None):
