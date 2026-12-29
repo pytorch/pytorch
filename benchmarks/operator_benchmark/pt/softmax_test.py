@@ -100,6 +100,21 @@ softmax_two_dims_configs_long_rows_fp32 = op_bench.config_list(
     tags=["long_rows"],
 )
 
+# 16-bit rows of up to 2048 elements, from attention-sized to embedding-sized,
+# and one width that is not a multiple of 16 bytes.
+softmax_two_dims_configs_short_rows = op_bench.config_list(
+    attr_names=["M", "N", "dim"],
+    attrs=[
+        [131072, 128, 1],
+        [32768, 512, 1],
+        [8192, 1024, 1],
+        [8192, 2048, 1],
+        [8192, 2049, 1],
+    ],
+    cross_product_configs={"device": ["cuda"], "dtype": [torch.bfloat16, torch.half]},
+    tags=["short_rows"],
+)
+
 
 class SoftmaxBenchmark(op_bench.TorchBenchmarkBase):
     def init(self, N, C, H, W, device, op_func):
@@ -128,7 +143,8 @@ op_bench.generate_pt_tests_from_op_list(
     softmax_two_dims_ops_list,
     softmax_two_dims_configs
     + softmax_two_dims_configs_long_rows
-    + softmax_two_dims_configs_long_rows_fp32,
+    + softmax_two_dims_configs_long_rows_fp32
+    + softmax_two_dims_configs_short_rows,
     Softmax2DimsBenchmark,
 )
 

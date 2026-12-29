@@ -16,6 +16,7 @@
 #include <ATen/native/cuda/Loops.cuh>
 #include <ATen/native/cuda/MemoryAccess.cuh>
 #include <ATen/native/cuda/PersistentSoftmax.cuh>
+#include <ATen/native/cuda/SoftMaxROCm.h>
 #include <ATen/native/IndexingUtils.h>
 #include <ATen/native/cuda/block_reduce.cuh>
 
@@ -1302,6 +1303,28 @@ cunn_SoftMaxBackwardSmem(scalar_t *gradInput, const outscalar_t *output, const o
 }
 
 
+#ifdef USE_ROCM
+// Offers a softmax over contiguous rows to the cached-row kernels (SoftMaxROCm.cu). False if they launched nothing:
+// another architecture, float64, or a row length they do not take.
+static bool launch_softmax_cached_row(const Tensor& input, const Tensor& output, int64_t outer_size, int64_t dim_size, bool half_to_float) {
+  auto launch = [&](auto in, auto out) {
+    using in_t = decltype(in);
+    using out_t = decltype(out);
+    return softmax_fwd_rocm(input.const_data_ptr<in_t>(), output.mutable_data_ptr<out_t>(), outer_size, dim_size);
+  };
+  switch (input.scalar_type()) {
+    case ScalarType::Float:
+      return launch(float{}, float{});
+    case ScalarType::Half:
+      return half_to_float ? launch(at::Half{}, float{}) : launch(at::Half{}, at::Half{});
+    case ScalarType::BFloat16:
+      return half_to_float ? launch(at::BFloat16{}, float{}) : launch(at::BFloat16{}, at::BFloat16{});
+    default:
+      return false;
+  }
+}
+#endif
+
  template<template<typename, typename, typename> class Epilogue,
           template<typename, typename, typename> class EpilogueWithMul, bool is_log_softmax, bool use_fast_softmax>
 Tensor host_softmax(const Tensor & input_, const int64_t dim_, const bool half_to_float, const Tensor& output){
@@ -1333,6 +1356,11 @@ Tensor host_softmax(const Tensor & input_, const int64_t dim_, const bool half_t
           can_use_softmax_forward_reg_vec(input, output, outer_size, dim_size, use_fast_softmax)) {
         launch_softmax_forward_reg_vec_kernel<Epilogue, EpilogueWithMul, use_fast_softmax>(input, output, outer_size, dim_size, stream);
         return output;
+      }
+      if constexpr (!is_log_softmax) {
+        if (launch_softmax_cached_row(input, output, outer_size, dim_size, half_to_float)) {
+          return output;
+        }
       }
 #endif
       dim3 grid(outer_size);

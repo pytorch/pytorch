@@ -19601,6 +19601,109 @@ class TestNNCUDA(NNTestCase):
                     err = (out.sum(-1) - expected.sum(-1))[finite].mean().item() * cols
                     self.assertLessEqual(abs(err), 0.5, msg=msg)
 
+    # rtol of softmax against a float64 reference, and an atol for results that are subnormal in float16
+    _SOFTMAX_TOL = {torch.float: (2e-5, 1e-9), torch.half: (2.5e-3, 1.3e-7), torch.bfloat16: (1.2e-2, 1e-9)}
+
+    def _assert_softmax_rows(self, x, device, out_dtype, msg, in_offset=0, out_offset=0):
+        # softmax over the last dimension of the CPU tensor x, from and to buffers that start in_offset and out_offset
+        # elements into their allocation. The elements around the output must keep their value. Returns the output.
+        rtol, atol = self._SOFTMAX_TOL[out_dtype]
+        src = torch.zeros(x.numel() + in_offset, dtype=x.dtype, device=device)[in_offset:].view_as(x).copy_(x)
+        buf = torch.full((x.numel() + out_offset + 8,), 7.0, dtype=out_dtype, device=device)
+        out = buf[out_offset:out_offset + x.numel()].view_as(x)
+        torch.softmax(src, -1, dtype=out_dtype, out=out)
+        expected = torch.softmax(x.double(), -1).to(out_dtype)
+        self.assertEqual(out.cpu(), expected, rtol=rtol, atol=atol, msg=msg)
+        guard = torch.cat([buf[:out_offset], buf[out_offset + x.numel():]])
+        self.assertTrue((guard == 7.0).all().item(), msg=f"{msg}: wrote outside the output")
+        return out.cpu(), expected
+
+    @parametrize_test("to_float", [False, True])
+    @dtypes(torch.float, torch.half, torch.bfloat16)
+    def test_softmax_cached_row(self, device, dtype, to_float):
+        # Row widths around the configurations of the cached-row kernels (SoftMaxROCm.cu, gfx950): rows shorter than a
+        # 16-byte vector, 8 or 16 lanes per row, 1, 4 or 8 waves per row, the widest row they take and one element
+        # more, each with widths that are not a whole number of vectors, and row counts that do not fill a block.
+        # The other devices run their usual kernels.
+        if to_float and dtype == torch.float:
+            self.skipTest("same as float to float")
+        out_dtype = torch.float if to_float else dtype
+        widths = (1, 3, 7, 8, 9, 31, 32, 33, 64, 65, 100, 128, 129, 256, 257, 511, 512, 513, 1000, 1024, 1536, 1537,
+                  2000, 2048, 2049, 3000, 3072, 3073, 4096, 4097, 8192, 8193, 12288, 16385, 24577, 32767, 32768, 32769)
+        for cols in widths:
+            for rows in (1, 35) if cols > 4096 else (1, 35, 257):
+                x = (torch.randn(rows, cols) * 3).to(dtype)
+                self._assert_softmax_rows(x, device, out_dtype, f"{rows}x{cols}")
+        # buffers that are only aligned to an element
+        for cols in (100, 128, 1024, 2049, 4096, 32768):
+            x = (torch.randn(35, cols) * 3).to(dtype)
+            for in_offset, out_offset in ((1, 0), (0, 1), (3, 5)):
+                self._assert_softmax_rows(x, device, out_dtype, f"35x{cols} offsets {in_offset} {out_offset}", in_offset, out_offset)
+
+    @parametrize_test("to_float", [False, True])
+    @dtypes(torch.float, torch.half, torch.bfloat16)
+    def test_softmax_cached_row_special_values(self, device, dtype, to_float):
+        # NaN and infinities have to reach the whole row and only that row. The rows of values in [0, 1) also check the
+        # row sums: a vector left out of the sum or counted twice moves every element of the row by about
+        # vector / cols, which the elementwise tolerances do not resolve in wide rows.
+        if to_float and dtype == torch.float:
+            self.skipTest("same as float to float")
+        out_dtype = torch.float if to_float else dtype
+        for cols in (8, 31, 64, 100, 128, 257, 512, 513, 1024, 2048, 2049, 4097, 8192, 16385, 32767, 32768):
+            x = torch.rand(300, cols).to(dtype)
+            x[0] = -math.inf
+            x[1, -1] = math.nan
+            x[2, 0] = math.inf
+            x[3, : cols // 2] = -math.inf
+            x[4, :-1] = -math.inf
+            x[5, 1:] = -math.inf
+            x[6] = torch.finfo(dtype).min
+            x[7, -1] = math.inf
+            out, expected = self._assert_softmax_rows(x, device, out_dtype, f"cols={cols}")
+            err = (out[8:].double().sum(-1) - expected[8:].double().sum(-1)).mean().item() * cols
+            self.assertLessEqual(abs(err), 0.5, msg=f"cols={cols}: row sums")
+
+    @dtypes(torch.float, torch.half, torch.bfloat16)
+    def test_softmax_cached_row_in_place(self, device, dtype):
+        rtol, atol = self._SOFTMAX_TOL[dtype]
+        for cols in (128, 513, 2048, 2049, 8192, 32767):
+            x = (torch.randn(65, cols) * 3).to(dtype)
+            out = x.to(device)
+            torch.softmax(out, -1, out=out)
+            self.assertEqual(out.cpu(), torch.softmax(x.double(), -1).to(dtype), rtol=rtol, atol=atol, msg=f"cols={cols}")
+
+    @unittest.skipIf(not isRocmArchAnyOf(("gfx950",)), "the cached-row softmax kernels run on gfx950 only")
+    def test_softmax_cached_row_launch(self, device):
+        # Pins which calls launch the cached-row kernels.
+        from torch.profiler import profile, ProfilerActivity
+
+        if "gfx950" not in torch.cuda.get_arch_list():
+            self.skipTest("built without a gfx950 code object")
+
+        def launched(shape, dtype, fn=torch.softmax, **kwargs):
+            x = torch.randn(shape, dtype=dtype, device=device)
+            fn(x, -1, **kwargs)
+            with profile(activities=[ProfilerActivity.CUDA]) as prof:
+                fn(x, -1, **kwargs)
+                torch.cuda.synchronize()
+            names = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
+            if not names:
+                self.skipTest("the profiler was built without device tracing")
+            return any("softmax_fwd_kernel" in name for name in names)
+
+        for dtype in (torch.float, torch.half, torch.bfloat16):
+            for cols in (128, 512, 2048, 2049, 8192, 32768):
+                self.assertTrue(launched((64, cols), dtype), msg=f"{dtype} {cols}")
+        self.assertTrue(launched((64, 2048), torch.half, partial(torch.softmax, dtype=torch.float)))
+        # 16-bit input with float output adds up a row in the same order as float input
+        for dtype, cols in product((torch.half, torch.bfloat16), (100, 512, 1024, 2049, 4096, 8192, 32767)):
+            x = torch.randn(64, cols, dtype=dtype, device=device)
+            self.assertEqual(torch.softmax(x, -1, dtype=torch.float), torch.softmax(x.float(), -1), atol=0, rtol=0,
+                             msg=f"{dtype} {cols}")
+        self.assertFalse(launched((64, 32769), torch.float))
+        self.assertFalse(launched((64, 2048), torch.double))
+        self.assertFalse(launched((64, 2048), torch.float, fn=torch.log_softmax))
+
     def test_batch_norm_gather_stats_invalid_shapes(self, device):
         # Regression test for https://github.com/pytorch/pytorch/issues/189828.
         # batch_norm_reduce_statistics_kernel takes both of its loop bounds from mean, then
