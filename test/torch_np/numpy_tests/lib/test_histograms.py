@@ -828,6 +828,20 @@ class TestHistogramdd(TestCase):
         w_hist, edges = histogramdd(v, weights=np.ones(100, int) * 2)
         assert_array_equal(w_hist, 2 * hist)
 
+    def test_1d_sample_list(self):
+        hist, edges = histogramdd([0.1, 0.2, 0.8, 0.9], bins=2)
+        assert_allclose(hist, np.array([2.0, 2.0]))
+        assert_allclose(edges[0], np.array([0.1, 0.5, 0.9]))
+
+    def test_weights_respects_explicit_range(self):
+        sample = np.array([[0.5], [1.5]])
+        weights = np.array([1.0, 2.0])
+        hist, edges = histogramdd(
+            sample, bins=2, range=[[0.0, 10.0]], weights=weights
+        )
+        assert_allclose(hist, np.array([3.0, 0.0]))
+        assert_allclose(edges[0], np.array([0.0, 5.0, 10.0]))
+
     def test_identical_samples(self):
         x = np.zeros((10, 2), int)
         hist, edges = histogramdd(x, bins=2)
