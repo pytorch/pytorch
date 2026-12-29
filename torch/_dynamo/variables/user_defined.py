@@ -4352,57 +4352,44 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         self,
         tree_map_module: str,
         tree_map_kwargs: "dict[str, VariableTracker]",
-        warn_if_optree_is_missing: bool,
     ) -> bool | None:
         """Whether the tree_map of tree_map_module (torch.utils._pytree or
         optree) treats objects of this type as nodes rather than leaves.
 
         In pytree, a type is a leaf if it is NOT in SUPPORTED_NODES.
         User-defined objects (that are not registered with register_pytree_node)
-        are always treated as leaves. Returns None if that can't be decided at
-        compile time.
+        are always treated as leaves. Returns None if optree's namespace argument
+        is not known at compile time, and raises ImportError if optree's registry
+        can't be imported.
         """
         if tree_map_module.startswith("optree"):
             # Check optree's registry - need to handle namespaces
             # In optree, types can be registered globally (type in registry)
             # or with a namespace ((namespace, type) in registry)
-            try:
-                import optree
-                from optree.registry import _NODETYPE_REGISTRY
+            import optree
+            from optree.registry import _NODETYPE_REGISTRY
 
-                # Check if registered globally
-                # Namedtuples and structseqs are implicitly pytree nodes
-                is_registered = (
-                    self.value_type in _NODETYPE_REGISTRY
-                    or optree.is_namedtuple_class(self.value_type)
-                    or optree.is_structseq_class(self.value_type)
-                )
+            # Check if registered globally
+            # Namedtuples and structseqs are implicitly pytree nodes
+            is_registered = (
+                self.value_type in _NODETYPE_REGISTRY
+                or optree.is_namedtuple_class(self.value_type)
+                or optree.is_structseq_class(self.value_type)
+            )
 
-                # Also check if registered with a namespace that's being used
-                if not is_registered:
-                    namespace_var = tree_map_kwargs.get("namespace")
-                    if namespace_var is not None:
-                        try:
-                            namespace = namespace_var.as_python_constant()
-                            # Check for namespaced registration
-                            is_registered = (
-                                namespace,
-                                self.value_type,
-                            ) in _NODETYPE_REGISTRY
-                        except NotImplementedError:
-                            # Can't determine namespace at compile time, fall back
-                            return None
-            except ImportError:
-                # Can't import optree registry, fall back to tracing
-                if warn_if_optree_is_missing:
-                    import logging
-
-                    log = logging.getLogger(__name__)
-                    log.warning(
-                        "Failed to import optree.registry._NODETYPE_REGISTRY, "
-                        "falling back to tracing for tree_map"
-                    )
-                return None
+            # Also check if registered with a namespace that's being used
+            if not is_registered:
+                namespace_var = tree_map_kwargs.get("namespace")
+                if namespace_var is not None:
+                    try:
+                        namespace = namespace_var.as_python_constant()
+                        # Check for namespaced registration
+                        is_registered = (
+                            namespace,
+                            self.value_type,
+                        ) in _NODETYPE_REGISTRY
+                    except NotImplementedError:
+                        return None
         else:
             # Check pytorch's pytree registry
             import torch.utils._pytree as pytree
@@ -4427,12 +4414,37 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
         This works for both torch.utils._pytree and optree implementations.
         """
-        is_registered = self._is_pytree_node_type(
-            tree_map_fn.fn.__module__, tree_map_kwargs, warn_if_optree_is_missing=True
-        )
+        tree_map_module = tree_map_fn.fn.__module__
+        try:
+            is_registered = self._is_pytree_node_type(tree_map_module, tree_map_kwargs)
+            if is_registered is None:
+                # Can't determine namespace at compile time, fall back
+                return self._tree_map_fallback(
+                    tx,
+                    tree_map_fn,
+                    map_fn,
+                    rest,
+                    tree_map_kwargs,
+                )
+        except ImportError:
+            # Can't import optree registry, fall back to tracing
+            import logging
+
+            log = logging.getLogger(__name__)
+            log.warning(
+                "Failed to import optree.registry._NODETYPE_REGISTRY, "
+                "falling back to tracing for tree_map"
+            )
+            return self._tree_map_fallback(
+                tx,
+                tree_map_fn,
+                map_fn,
+                rest,
+                tree_map_kwargs,
+            )
 
         # If not registered, it's a leaf and we should apply the map_fn directly
-        if is_registered is False:
+        if not is_registered:
             return map_fn.call_function(tx, [self, *rest], {})
 
         # The type is registered in pytree - we need to fall back to tracing
@@ -4459,11 +4471,29 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
         Same logic as call_tree_map_branch but passes keypath to the map function.
         """
-        is_registered = self._is_pytree_node_type(
-            tree_map_fn.get_module(), tree_map_kwargs, warn_if_optree_is_missing=False
-        )
+        tree_map_module = tree_map_fn.get_module()
+        try:
+            is_registered = self._is_pytree_node_type(tree_map_module, tree_map_kwargs)
+            if is_registered is None:
+                return self._tree_map_with_path_fallback(
+                    tx,
+                    tree_map_fn,
+                    map_fn,
+                    rest,
+                    tree_map_kwargs,
+                    keypath,
+                )
+        except ImportError:
+            return self._tree_map_with_path_fallback(
+                tx,
+                tree_map_fn,
+                map_fn,
+                rest,
+                tree_map_kwargs,
+                keypath,
+            )
 
-        if is_registered is False:
+        if not is_registered:
             keypath_var = variables.TupleVariable(
                 [VariableTracker.build(tx, k) for k in keypath]
             )
