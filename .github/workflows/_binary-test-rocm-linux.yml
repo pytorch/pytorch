@@ -1,8 +1,8 @@
 # Owner(s): ["module: rocm"]
 name: linux-binary-test-rocm
 
-# Reusable ROCm manywheel binary test. setup-rocm prepares the runner
-# and logs into ECR. The test image is started with docker run.
+# Reusable ROCm manywheel binary test. setup-rocm prepares the runner.
+# The test image is started with docker run.
 
 on:
   workflow_call:
@@ -41,8 +41,8 @@ on:
         type: string
         description: |
           Registry host prefix (with trailing slash) prepended to the
-          pytorch/<image> path. Empty means Docker Hub. setup-rocm logs
-          into ECR before the pull.
+          pytorch/<image> path. Empty means Docker Hub. The job holds no
+          ECR credentials, so the image must be public.
       DESIRED_PYTHON:
         required: false
         type: string
@@ -56,7 +56,6 @@ on:
         default: 240
 
 permissions:
-  id-token: write
   contents: read
 
 jobs:
@@ -80,7 +79,6 @@ jobs:
       SHA1: ${{ github.event.pull_request.head.sha || github.sha }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
     permissions:
-      id-token: write
       contents: read
     steps:
       - name: Configure git safe directory
@@ -95,6 +93,8 @@ jobs:
 
       - name: Setup ROCm
         uses: ./.github/actions/setup-rocm
+        with:
+          ecr-login: "false"
 
       - uses: actions/download-artifact@65a9edc5881444af0b9093a5e628f2fe47ea3b2e # v4.1.7
         name: Download Build Artifacts

@@ -1279,7 +1279,7 @@ jobs:
 
   manywheel-test-rocm:
     name: ${{ matrix.build_name }}-test
-    if: ${{ !failure() && !cancelled() && github.repository_owner == 'pytorch' }}
+    if: ${{ !failure() && !cancelled() && github.repository_owner == 'pytorch' && needs.get-docker-tag.outputs.docker_registry_host == '' }}
     needs: [get-label-type, get-docker-tag, manywheel-build]
     uses: ./.github/workflows/_binary-test-rocm-linux.yml
     strategy:
