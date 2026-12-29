@@ -577,8 +577,8 @@ Tensor masked_softmax_cpu(const Tensor& input_, const Tensor& mask_, const std::
       }
   }
 
-  Tensor output = at::empty_like(input_, input_.options());
   auto input = input_.contiguous();
+  Tensor output = at::empty_like(input);
   int64_t dim = dim_.has_value() ? dim_.value() : input.dim() - 1;
   dim = maybe_wrap_dim(dim, input_.dim());
 
