@@ -93,12 +93,12 @@ def make_cpp_wrapper_test(orig_test, **extra_args):
     return fn
 
 
-def _benchmark_lock_call(events):
+def _benchmark_lock_call(events, *, clone_args=None, device_type="cuda"):
     def kernel(index):
         return SimpleNamespace(
-            clone_args=lambda *args, **kwargs: (args, kwargs),
+            clone_args=clone_args or (lambda *args, **kwargs: (args, kwargs)),
             run=lambda *args, **kwargs: events.append(f"run_{index}"),
-            device_props=SimpleNamespace(type="cuda"),
+            device_props=SimpleNamespace(type=device_type),
         )
 
     multi_kernel_call = object.__new__(MultiKernelCall)
@@ -311,19 +311,14 @@ class MultiKernelTestGeneric(TestCase):
                 self.ops.append(str(func))
                 return func(*args, **(kwargs or {}))
 
-        kernel = SimpleNamespace(device_props=SimpleNamespace(type="cpu"))
-
         def clone_args(*args, **kwargs):
             self.assertFalse(torch.is_grad_enabled())
             torch.empty((2,)).zero_()
             return args, kwargs
 
-        kernel.clone_args = clone_args
-        kernel.run = lambda *args, **kwargs: None
-
-        multi_kernel_call = object.__new__(MultiKernelCall)
-        multi_kernel_call._kernels = [kernel]
-        multi_kernel_call.arg_index = {0: [0]}
+        multi_kernel_call = _benchmark_lock_call(
+            [], clone_args=clone_args, device_type="cpu"
+        )
 
         ignored_mode = RecordingMode(ignore=True, push_fn_stack=True)
         kept_mode = RecordingMode(ignore=False)
@@ -331,13 +326,13 @@ class MultiKernelTestGeneric(TestCase):
         with ignored_mode, kept_mode:
             before_stack = _get_current_dispatch_mode_stack()
             before_fn_len = torch._C._len_torch_function_stack()
-            timings = multi_kernel_call.benchmark_sub_kernels([x])
+            timings = multi_kernel_call.benchmark_sub_kernels(x)
             self.assertEqual(_get_current_dispatch_mode_stack(), before_stack)
             self.assertEqual(torch._C._len_torch_function_stack(), before_fn_len)
             self.assertTrue(torch.is_grad_enabled())
 
-        self.assertEqual(len(timings), 1)
-        self.assertGreaterEqual(timings[0], 0.0)
+        self.assertEqual(len(timings), 2)
+        self.assertTrue(all(t >= 0.0 for t in timings))
         self.assertEqual(ignored_mode.ops, [])
         self.assertIn("aten.empty.memory_format", kept_mode.ops)
         self.assertIn("aten.zero_.default", kept_mode.ops)

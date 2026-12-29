@@ -2201,21 +2201,24 @@ $0: f32[] = torch._ops.aten.empty.memory_format([], device=device(type='cpu'), p
             ],
         )
 
-        # Python FakeTensorMode on the dispatch stack is popped and restored,
-        # while a CppFakeTensorMode held in FakeTensorModeTLS stays untouched.
-        with torch._dynamo.config.patch(use_cpp_fake_tensor=False):
-            with FakeTensorMode() as py_fake:
-                with _disable_compile_internal_modes():
-                    self.assertNotIn(py_fake, _get_current_dispatch_mode_stack())
+        # Infra modes stay active for both Python FakeTensorMode and
+        # CppFakeTensorMode even when an ignored user mode forces popping.
+        with (
+            torch._dynamo.config.patch(use_cpp_fake_tensor=False),
+            FakeTensorMode() as py_fake,
+            RecordingMode("ignored_with_py_fake", ignore=True) as ignored_py,
+        ):
+            with _disable_compile_internal_modes():
+                self.assertNotIn(ignored_py, _get_current_dispatch_mode_stack())
                 self.assertIn(py_fake, _get_current_dispatch_mode_stack())
+            self.assertIn(ignored_py, _get_current_dispatch_mode_stack())
+            self.assertIn(py_fake, _get_current_dispatch_mode_stack())
 
         fake_key = torch._C._TorchDispatchModeKey.FAKE
         with torch._dynamo.config.patch(use_cpp_fake_tensor=True):
             cpp_fake = FakeTensorMode()
         torch._C._set_dispatch_mode(cpp_fake)
         try:
-            # Enter an ignored dispatch mode so _disable_compile_internal_modes
-            # takes the pop/re-push path (not the fast path) while cpp_fake is set.
             with RecordingMode("ignored_with_cpp_fake", ignore=True) as ignored_cpp:
                 with _disable_compile_internal_modes():
                     self.assertNotIn(ignored_cpp, _get_current_dispatch_mode_stack())

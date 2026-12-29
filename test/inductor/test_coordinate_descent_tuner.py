@@ -1287,6 +1287,7 @@ class TestCoordinateDescentTunerDevice(TestCase):
             for tuner in fwd_tuners:
                 tuner._cached_launcher = None
                 tuner.launchers[0].config.found_by_coordesc = False
+                tuner.coordesc_tuner.cached_benchmark_results.clear()
             counters.clear()
             out.sum().backward()
         self.assertTrue(tuned_under_cached_mode)

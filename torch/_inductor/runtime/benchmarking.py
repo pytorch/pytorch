@@ -191,24 +191,29 @@ def _triton_benchmarking_context() -> Callable[
     return contextlib.nullcontext
 
 
+@contextlib.contextmanager
+def _benchmarking_context() -> Iterator[None]:
+    """Run benchmarking inside both the compile_iq collector context and
+    `_disable_compile_internal_modes()`."""
+    with _triton_benchmarking_context()(), _disable_compile_internal_modes():
+        yield
+
+
 def time_and_count(
     fn: Callable[Concatenate[Any, P], T],
 ) -> Callable[Concatenate[Any, P], T]:
     """
-    Wraps `fn` to increment the appropriate dynamo counters, to run it inside the
-    compile_iq benchmarking context (see `_triton_benchmarking_context`), so fbtriton's
-    collector skips the candidate launches it makes, and to hide
-    `TorchDispatchMode` instances whose `ignore_compile_internals()` returns `True`
-    on both the dispatch and torch-function stacks (including `DebugMode`, SAC, and
-    Python infra modes; `CppFakeTensorMode` in `FakeTensorModeTLS` is left
-    untouched). It is expected that `fn` is a method of `Benchmarker` or one of
-    its subclasses; typing limitations prevent us from declaring this directly.
+    Wraps `fn` to increment the appropriate dynamo counters and run it inside
+    `_benchmarking_context()` (see `_triton_benchmarking_context` and
+    `_disable_compile_internal_modes`). It is expected that `fn` is a method of
+    `Benchmarker` or one of its subclasses; typing limitations prevent us from
+    declaring this directly.
 
-    NOTE: A new benchmarking entry point that is not wrapped with this decorator (or
-    does not enter `_triton_benchmarking_context()()` and
-    `_disable_compile_internal_modes()` itself, as
-    `torch._inductor.utils.do_bench_using_profiling` does) leaks its candidate launches
-    into compile_iq collection and active `ignore_compile_internals()` modes.
+    NOTE: A new benchmarking entry point that is not wrapped with this decorator
+    (or does not enter `_benchmarking_context()` itself, as
+    `torch._inductor.utils.do_bench_using_profiling` does) leaks candidate
+    launches into compile_iq collection and scratch ATen ops into active
+    non-infra `ignore_compile_internals()` modes.
 
     NOTE: If you're tempted to add a dynamo_timed call here, this function can be
     called enough that the dynamo_timed overhead is not negligible.
@@ -218,10 +223,7 @@ def time_and_count(
     def wrapper(self: Any, *args: P.args, **kwargs: P.kwargs) -> T:
         fn_qual_name = f"{self.__class__.__name__}.{fn.__name__}"
         counters["inductor"][f"benchmarking.{fn_qual_name}"] += 1
-        # Hide TorchDispatchMode instances with ignore_compile_internals() == True
-        # on both the dispatch and torch-function stacks (including DebugMode and
-        # SAC) so benchmarking ops are not logged or intercepted.
-        with _triton_benchmarking_context()(), _disable_compile_internal_modes():
+        with _benchmarking_context():
             return fn(self, *args, **kwargs)
 
     return wrapper
@@ -307,11 +309,8 @@ class Benchmarker:
         - The runtime of `fn(*fn_args, **fn_kwargs)`, in milliseconds.
 
         Note: like all `@time_and_count`-decorated `Benchmarker` methods, the
-        entire call executes with `TorchDispatchMode` instances whose
-        `ignore_compile_internals()` returns `True` hidden on both the dispatch
-        and torch-function stacks (including `DebugMode`, SAC, and Python
-        `FakeTensorMode`, `ProxyTorchDispatchMode`, and `FunctionalTensorMode`;
-        a `CppFakeTensorMode` held in `FakeTensorModeTLS` is left untouched).
+        entire call runs inside `_benchmarking_context()` (see
+        `_disable_compile_internal_modes()` for which modes are hidden).
         """
         inferred_device: torch.device | None = None
         if device is not None:

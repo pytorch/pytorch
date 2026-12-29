@@ -274,12 +274,11 @@ class TorchDispatchMode:
         torch.compile will fuse sin() and cos() into a single operation
         and this TorchDispatchMode will not be passed sin and cos.
 
-        Inductor runtime autotuning and benchmarking also count as compile
-        internals and hide matching ``TorchDispatchMode`` instances on both the
-        dispatch stack and the torch-function stack (including Python infra
-        modes such as ``FakeTensorMode``, ``ProxyTorchDispatchMode``, and
-        ``FunctionalTensorMode``, which return ``True`` by default). A
-        ``CppFakeTensorMode`` held in ``FakeTensorModeTLS`` is left untouched.
+        Non-infra ``TorchDispatchMode`` instances whose
+        ``ignore_compile_internals()`` returns ``True`` are also hidden on both
+        the dispatch stack and the torch-function stack during Inductor runtime
+        autotuning and benchmarking (including direct calls to ``Benchmarker``
+        methods and ``do_bench_using_profiling``).
 
         If ``False`` (default), :func:`torch.compile` will respect
         the eager semantics of passing this TorchDispatchMode all
@@ -478,26 +477,28 @@ def _disable_current_modes():
 
 @contextlib.contextmanager
 def _disable_compile_internal_modes():
-    """Temporarily disable modes that ignore compile internals.
+    """Temporarily disable non-infra modes that ignore compile internals.
 
-    Pops both user modes and Python infra modes (such as ``FakeTensorMode``,
-    ``ProxyTorchDispatchMode``, and ``FunctionalTensorMode``) whose
-    ``ignore_compile_internals()`` returns ``True`` from the thread-local Python
-    dispatch stack, and pops matching entries from the thread-local
-    torch-function stack (such as ``DebugMode(record_torchfunction=True)``).
-    Non-matching entries remain active in their original bottom-to-top order, and
-    all popped entries are restored in ``finally`` (including on exception).
-    Intentionally leaves a ``CppFakeTensorMode`` held in ``FakeTensorModeTLS``
-    (which is not visible to the dispatch mode stack APIs; unlike the C++
-    ``FAKE`` infra mode slot, which holds Python ``FakeTensorMode`` and is
-    popped above) and the module-global ``PreDispatch`` stack untouched
+    Pops non-infra ``TorchDispatchMode`` instances whose
+    ``ignore_compile_internals()`` returns ``True`` (such as SAC modes and
+    ``DebugMode``) from both the thread-local Python dispatch stack and the
+    thread-local torch-function stack. Non-matching entries and infra modes
+    (``FakeTensorMode``, including ``CppFakeTensorMode`` in
+    ``FakeTensorModeTLS``, ``ProxyTorchDispatchMode``, and
+    ``FunctionalTensorMode``) remain active in their original bottom-to-top
+    order, and all popped entries are restored in ``finally`` (including on
+    exception). Also leaves the module-global ``PreDispatch`` stack untouched
     (``_mode_stack_state_for_pre_dispatch`` is module-global while
     ``PreDispatch`` dispatch-key inclusion is thread-local). Does not modify
     grad mode.
     """
 
-    def _should_ignore_fn_mode(mode):
-        return isinstance(mode, TorchDispatchMode) and mode.ignore_compile_internals()
+    def _should_ignore_mode(mode):
+        return (
+            isinstance(mode, TorchDispatchMode)
+            and not mode.is_infra_mode()
+            and mode.ignore_compile_internals()
+        )
 
     mode_len = _len_torch_dispatch_stack()
     fn_len = torch._C._len_torch_function_stack()
@@ -506,10 +507,10 @@ def _disable_compile_internal_modes():
         return
 
     has_ignored_dispatch = any(
-        _get_dispatch_stack_at(i).ignore_compile_internals() for i in range(mode_len)
+        _should_ignore_mode(_get_dispatch_stack_at(i)) for i in range(mode_len)
     )
     has_ignored_fn = any(
-        _should_ignore_fn_mode(torch._C._get_function_stack_at(i))
+        _should_ignore_mode(torch._C._get_function_stack_at(i))
         for i in range(fn_len)
     )
     if not has_ignored_dispatch and not has_ignored_fn:
@@ -522,14 +523,14 @@ def _disable_compile_internal_modes():
         if has_ignored_dispatch:
             old_modes = [_pop_mode() for _ in range(mode_len)]
             for mode in reversed(old_modes):
-                if not mode.ignore_compile_internals():
+                if not _should_ignore_mode(mode):
                     _push_mode(mode)
         if has_ignored_fn:
             old_fn_modes = [
                 torch._C._pop_torch_function_stack() for _ in range(fn_len)
             ]
             for mode in reversed(old_fn_modes):
-                if not _should_ignore_fn_mode(mode):
+                if not _should_ignore_mode(mode):
                     torch._C._push_on_torch_function_stack(mode)
         yield
     finally:
