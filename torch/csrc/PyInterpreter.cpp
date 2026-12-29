@@ -590,7 +590,7 @@ c10::Device ConcretePyInterpreterVTable::device(
   return toDevice(out.ptr());
 }
 
-static void set_tensor_attr_with_capsule(
+void set_tensor_attr_with_capsule(
     const c10::TensorImpl* tensor,
     py::capsule& capsule,
     const char* attr_name) {
@@ -614,7 +614,7 @@ static void set_tensor_attr_with_capsule(
 // Notable, we do *not* reallocate the buffer if the values changed,
 // but the number of dimensions stayed the same (e.g. `.transpose_()`).
 template <typename T>
-static c10::ArrayRef<T> get_set_cached_attr(
+c10::ArrayRef<T> get_set_cached_attr(
     const c10::TensorImpl* tensor,
     const char* base_attr_name,
     const py::object& obj) {

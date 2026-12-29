@@ -15,7 +15,6 @@ namespace torch {
 namespace {
 
 using at::Tensor;
-using at::TensorBase;
 using at::TensorIterator;
 using at::TensorIteratorBase;
 using at::TensorIteratorConfig;

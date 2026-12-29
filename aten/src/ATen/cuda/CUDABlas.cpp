@@ -2463,7 +2463,6 @@ void scaled_gemm(
       computeType,
       " scaleType ",
       scaleType);
-  return;
 }
 
 void int8_gemm(
@@ -2794,7 +2793,6 @@ void grouped_gemm(
       at::cuda::blas::_cublasGetErrorEnum(cublasStatus),
       " when calling ",
       scaled ? "scaled grouped cublasLtMatmul" : "grouped cublasLtMatmul");
-  return;
 #else
   TORCH_CHECK(
       false,
