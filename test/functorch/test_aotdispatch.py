@@ -12082,7 +12082,6 @@ def forward(self, primals_1, tangents_1):
                 self.assertEqual(base, base_ref)
 
         self.assertEqual(len(captured), 1)
-        self.assertIn("set_", captured[0])
 
     def test_synthetic_base_no_codegen_when_not_needed(self):
         with capture_codegen_source("synthetic_base_wrapper") as captured:

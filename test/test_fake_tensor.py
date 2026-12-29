@@ -1526,6 +1526,7 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
                 fy = torch.empty(0, dtype=torch.float32)
                 r = fy.set_(fx.untyped_storage())
                 self.assertIs(r, fy)
+                self.assertTrue(torch._C._is_alias_of(fy, fx))
                 self.assertEqual(tuple(fy.shape), (u0,))
                 self.assertEqual(fy.stride(), (1,))
 
@@ -1533,6 +1534,7 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
                     torch.empty(0, dtype=torch.float32), fx.untyped_storage()
                 )
                 self.assertTrue(is_fake_tensor(fz))
+                self.assertTrue(torch._C._is_alias_of(fz, fx))
                 self.assertEqual(tuple(fz.shape), (u0,))
                 self.assertEqual(fz.stride(), (1,))
 
@@ -1540,6 +1542,7 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
                 raw = torch.empty(2 * u1 + 1, dtype=torch.uint8)
                 i16 = torch.empty(0, dtype=torch.int16)
                 i16.set_(raw.untyped_storage())
+                self.assertTrue(torch._C._is_alias_of(i16, raw))
                 self.assertEqual(tuple(i16.shape), (u1,))
                 self.assertEqual(i16.stride(), (1,))
 
