@@ -3339,6 +3339,8 @@ class TestDebugAutotuner(TestCase):
             self._run(kernel, x, out)
 
         self.assertEqual(out, x)
+        self.assertTrue(kernel.bandwidth_checked)
+        self.assertIsNotNone(kernel.cached)
         self.assertEqual(
             [op for op in ignored_mode.ops if op.startswith("aten.")],
             [],

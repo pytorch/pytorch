@@ -2172,6 +2172,7 @@ $0: f32[] = torch._ops.aten.empty.memory_format([], device=device(type='cpu'), p
                 events.append(("dual", "dispatch", str(func)))
                 return func(*args, **(kwargs or {}))
 
+        base_fn_len = torch._C._len_torch_function_stack()
         outer = RecordingMode("outer", ignore=False)
         ignored = RecordingMode("ignored", ignore=True)
         inner = RecordingMode("inner", ignore=False)
@@ -2213,9 +2214,14 @@ $0: f32[] = torch._ops.aten.empty.memory_format([], device=device(type='cpu'), p
             cpp_fake = FakeTensorMode()
         torch._C._set_dispatch_mode(cpp_fake)
         try:
-            with _disable_compile_internal_modes():
+            # Enter an ignored dispatch mode so _disable_compile_internal_modes
+            # takes the pop/re-push path (not the fast path) while cpp_fake is set.
+            with RecordingMode("ignored_with_cpp_fake", ignore=True) as ignored_cpp:
+                with _disable_compile_internal_modes():
+                    self.assertNotIn(ignored_cpp, _get_current_dispatch_mode_stack())
+                    self.assertIs(torch._C._get_dispatch_mode(fake_key), cpp_fake)
+                self.assertIn(ignored_cpp, _get_current_dispatch_mode_stack())
                 self.assertIs(torch._C._get_dispatch_mode(fake_key), cpp_fake)
-            self.assertIs(torch._C._get_dispatch_mode(fake_key), cpp_fake)
         finally:
             torch._C._unset_dispatch_mode(fake_key)
 
@@ -2229,8 +2235,10 @@ $0: f32[] = torch._ops.aten.empty.memory_format([], device=device(type='cpu'), p
             before_fn_len = torch._C._len_torch_function_stack()
             with _disable_compile_internal_modes():
                 self.assertNotIn(dual, _get_current_dispatch_mode_stack())
-                self.assertEqual(torch._C._len_torch_function_stack(), 1)
-                self.assertIs(torch._C._get_function_stack_at(0), plain_fn)
+                self.assertEqual(
+                    torch._C._len_torch_function_stack(), base_fn_len + 1
+                )
+                self.assertIs(torch._C._get_function_stack_at(base_fn_len), plain_fn)
                 torch.empty((2,)).zero_()
             self.assertEqual(_get_current_dispatch_mode_stack(), before_dispatch)
             self.assertEqual(torch._C._len_torch_function_stack(), before_fn_len)
@@ -2244,18 +2252,31 @@ $0: f32[] = torch._ops.aten.empty.memory_format([], device=device(type='cpu'), p
         self.assertEqual([e for e in events if e[0] == "dual"], [])
         self.assertTrue(any(e[0] == "plain_fn" for e in events))
 
-        # A plain TorchFunctionMode with ignore_compile_internals is ignored
-        # (including when it is a non-callable attribute).
+        # A plain TorchFunctionMode (not a TorchDispatchMode) is not hidden even
+        # if it defines ignore_compile_internals as a non-callable attribute or
+        # as a callable returning True.
         class NonCallableAttrFnMode(torch.overrides.TorchFunctionMode):
             ignore_compile_internals = True
 
             def __torch_function__(self, func, types, args=(), kwargs=None):
                 return func(*args, **(kwargs or {}))
 
-        with NonCallableAttrFnMode() as attr_fn:
-            with _disable_compile_internal_modes():
-                self.assertEqual(torch._C._len_torch_function_stack(), 1)
-                self.assertIs(torch._C._get_function_stack_at(0), attr_fn)
+        class CallableAttrFnMode(torch.overrides.TorchFunctionMode):
+            def ignore_compile_internals(self):
+                return True
+
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                return func(*args, **(kwargs or {}))
+
+        for mode_cls in (NonCallableAttrFnMode, CallableAttrFnMode):
+            with mode_cls() as fn_mode:
+                with _disable_compile_internal_modes():
+                    self.assertEqual(
+                        torch._C._len_torch_function_stack(), base_fn_len + 1
+                    )
+                    self.assertIs(
+                        torch._C._get_function_stack_at(base_fn_len), fn_mode
+                    )
 
         # Fast path: no ignored dispatch or torch-function modes -> zero pops.
         with outer, inner, plain_fn:
@@ -2271,7 +2292,9 @@ $0: f32[] = torch._ops.aten.empty.memory_format([], device=device(type='cpu'), p
             ):
                 with _disable_compile_internal_modes():
                     self.assertEqual(_get_current_dispatch_mode_stack(), [outer, inner])
-                    self.assertEqual(torch._C._len_torch_function_stack(), 1)
+                    self.assertEqual(
+                        torch._C._len_torch_function_stack(), base_fn_len + 1
+                    )
                 spy_pop.assert_not_called()
                 spy_fn_pop.assert_not_called()
 

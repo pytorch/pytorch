@@ -1345,6 +1345,7 @@ class TestCoordinateDescentTunerDevice(TestCase):
         self.assertGreater(tune_benches, 0)
         self.assertEqual(cached_benches, 0)
         self.assertEqual(x1.grad, x1.cos() * x1 + x1.sin())
+        self.assertTrue(dm_tune.debug_string())
         self.assertEqual(dm_tune.debug_string(), dm_cached.debug_string())
         self.assertNotIn("empty", dm_tune.debug_string())
         self.assertNotIn("zero_", dm_tune.debug_string())

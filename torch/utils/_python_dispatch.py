@@ -260,16 +260,6 @@ class TorchDispatchMode:
         are optimized by :func:`torch.compile`. Mechanically, this involves
         turning off the TorchDispatchMode throughout the whole compilation process,
         and turning it back on for the runtime of the compiled artifact(s).
-        Inductor runtime autotuning and its main ``benchmark()`` entry point
-        also count as compile internals and hide matching
-        ``TorchDispatchMode`` instances on both the dispatch stack and the
-        torch-function stack (including for the entire callable passed to
-        ``benchmark()``). Note that infra modes (``FakeTensorMode``,
-        ``ProxyTorchDispatchMode``, and ``FunctionalTensorMode``) return
-        ``True`` by default, so they are also hidden there. Direct calls to
-        lower-level helpers (``benchmark_cpu``, ``benchmark_gpu``,
-        ``benchmark_gpu_with_cuda_graph``, and ``do_bench_using_profiling``)
-        are not wrapped.
         For example,
 
         @torch.compile
@@ -283,6 +273,13 @@ class TorchDispatchMode:
         ``LoggingMode.ignore_compile_internals()`` is True.
         torch.compile will fuse sin() and cos() into a single operation
         and this TorchDispatchMode will not be passed sin and cos.
+
+        Inductor runtime autotuning and benchmarking also count as compile
+        internals and hide matching ``TorchDispatchMode`` instances on both the
+        dispatch stack and the torch-function stack (including Python infra
+        modes such as ``FakeTensorMode``, ``ProxyTorchDispatchMode``, and
+        ``FunctionalTensorMode``, which return ``True`` by default). A
+        ``CppFakeTensorMode`` held in ``FakeTensorModeTLS`` is left untouched.
 
         If ``False`` (default), :func:`torch.compile` will respect
         the eager semantics of passing this TorchDispatchMode all
@@ -503,10 +500,14 @@ def _disable_compile_internal_modes():
         return isinstance(mode, TorchDispatchMode) and mode.ignore_compile_internals()
 
     mode_len = _len_torch_dispatch_stack()
+    fn_len = torch._C._len_torch_function_stack()
+    if mode_len == 0 and fn_len == 0:
+        yield
+        return
+
     has_ignored_dispatch = any(
         _get_dispatch_stack_at(i).ignore_compile_internals() for i in range(mode_len)
     )
-    fn_len = torch._C._len_torch_function_stack()
     has_ignored_fn = any(
         _should_ignore_fn_mode(torch._C._get_function_stack_at(i))
         for i in range(fn_len)

@@ -817,13 +817,14 @@ def do_bench_using_profiling(
     # But that's not trivial due to so many call sites in and out of pytorch.
 
     from torch._inductor.runtime.benchmarking import (
+        _disable_compile_internal_modes,
         _triton_benchmarking_context,
         gpu_benchmark_lock,
         may_distort_benchmarking_result,
     )
 
     locked_bench = gpu_benchmark_lock(_do_bench_using_profiling)
-    with _triton_benchmarking_context()():
+    with _triton_benchmarking_context()(), _disable_compile_internal_modes():
         return may_distort_benchmarking_result(locked_bench)(
             fn, warmup, rep, is_vetted_benchmarking
         )
