@@ -3,9 +3,13 @@
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
+import uuid
 from collections import defaultdict
+from unittest.mock import patch
 
 import torch
 from torch.profiler import DeviceType
@@ -295,6 +299,79 @@ class XpuProfilerTest(TestCase):
         self.assertIn("kernel", categories)
         self.assertIn("xpu_runtime", categories)
         self.assertNotIn("xpu_driver", categories)
+
+    @unittest.skipIf(not TEST_XPU, "test requires XPU")
+    def test_kernels_carry_their_torch_xpu_device_index(self):
+        """A kernel's device is its torch.xpu device index."""
+        for device in range(min(torch.xpu.device_count(), 2)):
+            with torch.profiler.profile(
+                activities=[
+                    torch.profiler.ProfilerActivity.CPU,
+                    torch.profiler.ProfilerActivity.XPU,
+                ]
+            ) as p:
+                torch.ones(8, 16, device=f"xpu:{device}").sum()
+                torch.xpu.synchronize(device)
+            kernels = [e for e in p.events() if e.activity_type == "kernel"]
+            self.assertTrue(kernels, "no kernel events captured")
+            self.assertEqual({e.device_index for e in kernels}, {device})
+
+    def _profiler_extensions_of(self, prof):
+        with patch("torch.autograd.profiler._prepare_profiler") as prepare:
+            prof._prepare_trace()
+        return prepare.call_args.kwargs["profiler_extensions"]
+
+    @unittest.skipIf(not TEST_XPU, "test requires XPU")
+    def test_profiler_passes_the_torch_xpu_device_order(self):
+        """Kineto gets the torch.xpu devices' UUIDs in index order, so that it
+        numbers the trace's devices as torch.xpu does."""
+        extensions = self._profiler_extensions_of(
+            torch.autograd.profiler.profile(use_device="xpu", use_kineto=True)
+        )
+        expected = [
+            uuid.UUID(str(torch.xpu.get_device_properties(i).uuid)).hex
+            for i in range(torch.xpu.device_count())
+        ]
+        self.assertEqual(extensions["XPUPTI_TORCH_DEVICE_UUIDS"].split(","), expected)
+
+    @unittest.skipIf(not TEST_XPU, "test requires XPU")
+    def test_profiler_start_leaves_torch_xpu_uninitialized(self):
+        """Lazy init sets up the caching allocator, after which it can no
+        longer be swapped, so starting the profiler must not trigger it."""
+        script = """\
+import torch
+from torch.profiler import profile, ProfilerActivity
+
+with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.XPU]):
+    print("initialized:", torch.xpu.is_initialized())
+"""
+        # A fresh process: the other tests have initialized torch.xpu here.
+        output = subprocess.check_output([sys.executable, "-c", script], text=True)
+        self.assertIn("initialized: False", output.splitlines())
+
+    @unittest.skipIf(not TEST_XPU, "test requires XPU")
+    def test_trace_device_properties_follow_torch_xpu_indices(self):
+        with torch.profiler.profile(
+            activities=[
+                torch.profiler.ProfilerActivity.CPU,
+                torch.profiler.ProfilerActivity.XPU,
+            ]
+        ) as p:
+            torch.ones(8, 16, device="xpu").sum()
+            torch.xpu.synchronize()
+        with tempfile.NamedTemporaryFile(mode="w+", delete=True) as tmp:
+            p.export_chrome_trace(tmp.name)
+            with open(tmp.name) as f:
+                devices = json.load(f)["deviceProperties"]
+        for i in range(torch.xpu.device_count()):
+            self.assertEqual(devices[i]["id"], i)
+            self.assertEqual(devices[i]["name"], torch.xpu.get_device_name(i))
+
+    def test_profiler_passes_no_xpu_device_order_without_xpu(self):
+        extensions = self._profiler_extensions_of(
+            torch.autograd.profiler.profile(use_kineto=True)
+        )
+        self.assertNotIn("XPUPTI_TORCH_DEVICE_UUIDS", extensions)
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_ac2g_flows_end_on_device(self):

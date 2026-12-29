@@ -14,6 +14,7 @@
 #include "IActivityProfiler.h"
 #include "ITraceActivity.h"
 #include "XpuptiActivityTypeMask.h"
+#include "XpuptiDevices.h"
 #include "XpuptiProfilerMacros.h"
 #include "libkineto.h"
 
@@ -33,8 +34,6 @@
 namespace KINETO_NAMESPACE {
 
 class XpuptiActivityApi;
-
-using DeviceUUIDsT = std::array<unsigned char, 16>;
 
 // Device activity record versions this plugin consumes: the v2 records carry
 // the hardware engine an operation ran on. Declared here rather than inside
@@ -77,6 +76,7 @@ class XpuptiActivityProfilerSession
   std::vector<libkineto::ResourceInfo> getResourceInfos() override;
   std::unique_ptr<libkineto::CpuTraceBuffer> getTraceBuffer() override;
   std::unordered_map<std::string, std::string> getMetadata() override;
+  std::string getDeviceProperties() override;
 
   void pushCorrelationId(uint64_t id) override;
   void popCorrelationId() override;
@@ -131,7 +131,6 @@ class XpuptiActivityProfilerSession
       const pti_view_record_base* record,
       ActivityLogger& logger);
 
-  // enumerate XPU Device UUIDs from runtime for once
   void enumDeviceUUIDs();
 
   // get logical device index(int8) from the given UUID from runtime
@@ -142,7 +141,6 @@ class XpuptiActivityProfilerSession
 
  protected:
   static uint32_t iterationCount_;
-  static std::vector<DeviceUUIDsT> deviceUUIDs_;
 
   int64_t captureWindowStartTime_{0};
   int64_t captureWindowEndTime_{0};
@@ -163,6 +161,10 @@ class XpuptiActivityProfilerSession
   libkineto::CpuTraceBuffer traceBuffer_;
   std::vector<std::pair<int32_t, int32_t>> resourceInfo_;
   std::unique_ptr<const libkineto::Config> config_;
+  // The torch.xpu devices, which the trace numbers first.
+  std::vector<XpuDeviceUuid> torchDeviceUuids_;
+  // The UUID of each trace device, in trace order.
+  std::vector<XpuDeviceUuid> deviceUUIDs_;
   // The session's activity selection, kept only in this form so there is no
   // second representation to drift from. Fixed for the session's lifetime:
   // kineto builds a fresh session per configure().

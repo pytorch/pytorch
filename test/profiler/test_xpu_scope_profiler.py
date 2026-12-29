@@ -188,6 +188,38 @@ class XpuScopeProfilerTest(TestCase):
         self.assertTrue(count_metrics > 0)
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
+    @lazy_skip_if(
+        lambda: TEST_XPU
+        and os.environ.get("ZET_ENABLE_METRICS") != "1"
+        and not _pti_version_at_least(1, 2, 0),
+        "ZET_ENABLE_METRICS=1 required for PTI version < 1.2.0",
+    )
+    def test_scope_profiler_with_multi_line_custom_config(self):
+        """Kineto stops parsing its config at the first malformed line, which a
+        multi-line custom config contains, so the metrics must come before it."""
+        if not self.required_paranoid_settings():
+            self.skipTest("paranoid settings missing")
+
+        a = torch.rand([100, 200]).to("xpu")
+        with torch.profiler.profile(
+            activities=[
+                torch.profiler.ProfilerActivity.CPU,
+                {torch.profiler.ProfilerActivity.XPU: self.metrics_names},
+            ],
+            experimental_config=torch._C._profiler._ExperimentalConfig(
+                custom_profiler_config=json.dumps({"unused": 1}, indent=2)
+            ),
+        ) as p:
+            torch.abs(a)
+            torch.xpu.synchronize()
+
+        with tempfile.NamedTemporaryFile(mode="w+", delete=True) as tmp:
+            p.export_chrome_trace(tmp.name)
+            with open(tmp.name) as f:
+                names = {e["name"] for e in json.load(f)["traceEvents"]}
+        self.assertTrue(any(name.startswith("metrics: ") for name in names))
+
+    @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_activity_type_filter_does_not_enable_scope_profiler(self):
         """A fine-grained XPU dict that lists only activity type names (no
         hardware metric names) filters activities as in #176351 and must not

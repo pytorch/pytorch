@@ -8,16 +8,19 @@
 
 #include "XpuptiScopeProfilerApi.h"
 #include "Config.h"
+#include "Logger.h"
 #include "ScopeExit.h"
 #include "ThrowUtil.h"
 #include "XpuptiProfilerMacros.h"
 #include "XpuptiScopeProfilerConfig.h"
+#include "XpuptiSyclDevices.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -27,6 +30,7 @@
 #include <fmt/format.h>
 #include <pti/pti.h>
 #include <pti/pti_metrics.h>
+#include <sycl/sycl.hpp>
 
 namespace KINETO_NAMESPACE {
 
@@ -45,6 +49,19 @@ std::vector<pti_device_handle_t> selectDeviceHandles(
             *bad,
             handles.size()));
   }
+  if (const auto none = std::ranges::find_if(
+          indices,
+          [handles](int idx) {
+            return handles[static_cast<std::size_t>(idx)] == nullptr;
+          });
+      none != indices.end()) {
+    KINETO_THROW(
+        std::runtime_error,
+        fmt::format(
+            "XPUPTI_PROFILER_DEVICES index {} names an XPU device without "
+            "metric collection",
+            *none));
+  }
   // Gather: map each requested index to its device handle, preserving order.
   std::vector<pti_device_handle_t> selected(indices.size());
   std::ranges::transform(indices, selected.begin(), [handles](int idx) {
@@ -52,6 +69,51 @@ std::vector<pti_device_handle_t> selectDeviceHandles(
   });
   return selected;
 }
+
+std::vector<pti_device_handle_t> orderMetricDevices(
+    std::span<const std::optional<XpuDeviceUuid>> deviceUuids,
+    std::span<const pti_device_properties_t> metricDevices) {
+  std::vector<pti_device_handle_t> handles;
+  handles.reserve(deviceUuids.size() + metricDevices.size());
+  for (const auto& uuid : deviceUuids) {
+    const auto it = uuid ? std::ranges::find_if(
+                               metricDevices,
+                               [&uuid](const pti_device_properties_t& device) {
+                                 return std::ranges::equal(*uuid, device._uuid);
+                               })
+                         : metricDevices.end();
+    handles.push_back(it != metricDevices.end() ? it->_handle : nullptr);
+  }
+  for (const auto& device : metricDevices) {
+    if (std::ranges::find(handles, device._handle) == handles.end()) {
+      handles.push_back(device._handle);
+    }
+  }
+  return handles;
+}
+
+namespace {
+
+// The UUIDs of the XPU devices in trace order; none if SYCL cannot list
+// them, which leaves the metric devices in PTI's order.
+std::vector<std::optional<XpuDeviceUuid>> listXpuDeviceUuids(
+    std::span<const XpuDeviceUuid> torchDevices) {
+  std::vector<std::optional<XpuDeviceUuid>> uuids;
+  try {
+    std::ranges::transform(
+        enumerateXpuDevices(torchDevices),
+        std::back_inserter(uuids),
+        xpuDeviceUuid);
+  } catch (const sycl::exception& e) {
+    LOG(WARNING) << "XPU devices could not be listed, so "
+                    "XPUPTI_PROFILER_DEVICES counts PTI's metric devices: "
+                 << e.what();
+    uuids.clear();
+  }
+  return uuids;
+}
+
+} // namespace
 
 XpuptiScopeProfilerApi::safe_pti_scope_collection_handle_t::
     safe_pti_scope_collection_handle_t(std::exception_ptr& exceptFromDestructor)
@@ -103,11 +165,6 @@ void XpuptiScopeProfilerApi::enableScopeProfiler(const Config& cfg) {
   auto devices = std::make_unique<pti_device_properties_t[]>(deviceCount);
   XPUPTI_CALL(ptiMetricsGetDevices(devices.get(), &deviceCount));
 
-  auto devicesHandles = std::make_unique<pti_device_handle_t[]>(deviceCount);
-  for (uint32_t i = 0; i < deviceCount; ++i) {
-    devicesHandles[i] = devices[i]._handle;
-  }
-
   const auto& activitiesXpuptiMetrics = spcfg.activitiesXpuptiMetrics();
 
   std::vector<const char*> metricNames;
@@ -132,9 +189,14 @@ void XpuptiScopeProfilerApi::enableScopeProfiler(const Config& cfg) {
         metricNames.data(),
         metricNames.size()));
   } else {
-    // Explicit subset: map requested indices to device handles.
+    // Explicit subset: map requested indices to device handles, in torch.xpu
+    // order, so that XPUPTI_PROFILER_DEVICES lists torch.xpu device indices.
     auto selectedHandles = selectDeviceHandles(
-        {devicesHandles.get(), deviceCount}, requestedDevices);
+        orderMetricDevices(
+            listXpuDeviceUuids(
+                XpuptiScopeProfilerConfig::torchDeviceUuids(cfg)),
+            {devices.get(), deviceCount}),
+        requestedDevices);
     XPUPTI_CALL(ptiMetricsScopeConfigure(
         *scopeHandleOpt_,
         collectionMode,

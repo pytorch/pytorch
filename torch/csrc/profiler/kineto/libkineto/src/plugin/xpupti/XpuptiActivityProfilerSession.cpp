@@ -9,7 +9,10 @@
 #include "XpuptiActivityProfilerSession.h"
 #include "TraceSpan.h"
 #include "XpuptiActivityApi.h"
+#include "XpuptiActivityProfiler.h"
 #include "XpuptiProfilerMacros.h"
+#include "XpuptiScopeProfilerConfig.h"
+#include "XpuptiSyclDevices.h"
 
 #include "Logger.h"
 #include "time_since_epoch.h"
@@ -29,7 +32,6 @@
 namespace KINETO_NAMESPACE {
 
 uint32_t XpuptiActivityProfilerSession::iterationCount_ = 0;
-std::vector<DeviceUUIDsT> XpuptiActivityProfilerSession::deviceUUIDs_ = {};
 
 // =========== Session Constructor ============= //
 XpuptiActivityProfilerSession::XpuptiActivityProfilerSession(
@@ -39,6 +41,7 @@ XpuptiActivityProfilerSession::XpuptiActivityProfilerSession(
     const std::set<ActivityType>& activity_types)
     : xpti_(xpti),
       config_(config.clone()),
+      torchDeviceUuids_(XpuptiScopeProfilerConfig::torchDeviceUuids(*config_)),
       tracedTypes_(activity_types),
       name_(name) {
   enumDeviceUUIDs();
@@ -144,36 +147,39 @@ void XpuptiActivityProfilerSession::popUserCorrelationId() {
 }
 
 void XpuptiActivityProfilerSession::enumDeviceUUIDs() {
-  if (!deviceUUIDs_.empty()) {
-    return;
-  }
-  auto platform_list = sycl::platform::get_platforms();
-  // Enumerated GPU devices from the specific platform.
-  for (const auto& platform : platform_list) {
-    if (platform.get_backend() != sycl::backend::ext_oneapi_level_zero) {
-      continue;
-    }
-    auto device_list = platform.get_devices();
-    for (const auto& device : device_list) {
-      if (device.is_gpu()) {
-        if (device.has(sycl::aspect::ext_intel_device_info_uuid)) {
-          deviceUUIDs_.push_back(
-              device.get_info<sycl::ext::intel::info::device::uuid>());
-        } else {
-          std::cerr
-              << "Warnings: UUID is not supported for this XPU device. The device index of records will be 0."
-              << std::endl;
-          deviceUUIDs_.push_back(DeviceUUIDsT{});
-        }
-      }
+  // So that the device of a record is its torch.xpu device index.
+  for (const auto& device : enumerateXpuDevices(torchDeviceUuids_)) {
+    if (const auto uuid = xpuDeviceUuid(device)) {
+      deviceUUIDs_.push_back(*uuid);
+    } else {
+      LOG(WARNING) << "An XPU device has no UUID, so its records are shown on "
+                      "device 0";
+      deviceUUIDs_.push_back(XpuDeviceUuid{});
     }
   }
+}
+
+std::string XpuptiActivityProfilerSession::getDeviceProperties() {
+  // Only device records name a device, so a session that traces none, as with
+  // an empty XPU activity filter, describes no devices.
+  constexpr ActivityType kDeviceRecordTypes[]{
+      ActivityType::CONCURRENT_KERNEL,
+      ActivityType::GPU_MEMCPY,
+      ActivityType::GPU_MEMSET,
+      ActivityType::XPU_SCOPE_PROFILER,
+  };
+  if (std::ranges::none_of(kDeviceRecordTypes, [this](ActivityType type) {
+        return tracedTypes_.contains(type);
+      })) {
+    return {};
+  }
+  return getXpuDeviceProperties(torchDeviceUuids_);
 }
 
 DeviceIndex_t XpuptiActivityProfilerSession::getDeviceIdxFromUUID(
     const uint8_t deviceUUID[16]) {
   auto it = std::ranges::find_if(
-      deviceUUIDs_, [deviceUUID](const DeviceUUIDsT& deviceUUIDinVec) {
+      deviceUUIDs_, [deviceUUID](const XpuDeviceUuid& deviceUUIDinVec) {
         return std::equal(
             deviceUUIDinVec.begin(),
             deviceUUIDinVec.end(),
