@@ -84,29 +84,6 @@ importlib.import_module("filelock")
 max_block: int = TRITON_MAX_BLOCK["X"]
 
 
-def skip_if_triton_cpu(fn):
-    reason = "Triton CPU not supported"
-
-    def decorator(fn):
-        @functools.wraps(fn)
-        def wrapper(self, device, *args, **kwargs):
-            if torch.device(device).type == "cpu" and config.cpu_backend == "triton":
-                raise unittest.SkipTest(reason)
-            return fn(self, device, *args, **kwargs)
-
-        return wrapper
-
-    if callable(fn):
-        return decorator(fn)
-    reason = fn
-    return decorator
-
-
-def xfail_if_triton_cpu(fn):
-    fn._expected_failure_triton_cpu = True
-    return fn
-
-
 def _get_no_split_threshold(device) -> int:
     device = torch.device(device)
     if device.type == "cuda":
@@ -586,7 +563,7 @@ class CommonTemplate:
             subtest(
                 arg_values=((2, 4 * max_block), (2, 3 * max_block), None, None, True),
                 decorators=[
-                    skip_if_triton_cpu("Triton CPU: slow test"),
+                    test_torchinductor.skip_if_triton_cpu("Triton CPU: slow test"),
                 ],
             ),  # Inner dim multiple of max_block
         ],
@@ -868,7 +845,9 @@ class CommonTemplate:
                 (3 * max_block, 2),
                 3,
                 2,
-                extra_decorators=[skip_if_triton_cpu("Triton CPU: slow test")],
+                extra_decorators=[
+                    test_torchinductor.skip_if_triton_cpu("Triton CPU: slow test")
+                ],
             ),
             ((2, 3 * max_block), 2, 2),  # Multiple of max block. Uses loops.
             # 2-kernel split xfails TMA; on SM100+ uses single persistent kernel and passes.
@@ -1110,7 +1089,9 @@ class CommonTemplate:
                     3,
                     2,
                 ),
-                decorators=[skip_if_triton_cpu("Triton CPU: slow test")],
+                decorators=[
+                    test_torchinductor.skip_if_triton_cpu("Triton CPU: slow test")
+                ],
             ),  # 4D tensor with 1 discontiguous dim (1).
             (
                 (3, 11, 13, 7),
@@ -1303,7 +1284,7 @@ class CommonTemplate:
         # Check for 2 reduction dimensions.
         self._assert_reduction_ndims(code, 2)
 
-    @skip_if_triton_cpu("Triton CPU: slow test")
+    @test_torchinductor.skip_if_triton_cpu("Triton CPU: slow test")
     def test_welford_non_block_pointer(
         self,
         device,
@@ -1410,7 +1391,7 @@ class CommonTemplate:
             for i in range(ndims):
                 self.assertIn(f"for r{i}_offset in tl.range(0, r{i}_numel", code)
 
-    @skip_if_triton_cpu  # Illegal instruction  File; cannot xfail because it crashes process
+    @test_torchinductor.skip_if_triton_cpu  # Illegal instruction  File; cannot xfail because it crashes process
     def test_2d_reduction_multi_kernel(self, device):
         """
         Test a 2D reduction in multi kernel mode.
@@ -1542,7 +1523,7 @@ class CommonTemplate:
         self._assert_reduction_ndims(code, 2 if tile_reductions else 1)
 
     # FIXME: fails for Triton CPU. Tiling does not contain YBLOCK.
-    @xfail_if_triton_cpu
+    @test_torchinductor.xfail_if_triton_cpu
     @xfail_if_tensor_descriptor
     def test_reduction_padded_output_tiling(self, device):
         """
@@ -1779,7 +1760,7 @@ class CommonTemplate:
     # so an output buffer is not needed to store the immediate result of the
     # bernoulli operation
     # TODO: fails for triton CPU "Failed to convert to LLVM IR"
-    @xfail_if_triton_cpu
+    @test_torchinductor.xfail_if_triton_cpu
     @xfail_if_cpu_tensor_descriptor
     # Disable split_reductions on this test for now due to the interaction with LOAF
     @config.patch(split_reductions=False)
@@ -2006,7 +1987,9 @@ class CommonTemplate:
             [True, True, False],
             # Boundary check in all dimensions
             # skip triton_cpu very slow test > 1000s
-            subtest([False, False, True], decorators=[skip_if_triton_cpu]),
+            subtest(
+                [False, False, True], decorators=[test_torchinductor.skip_if_triton_cpu]
+            ),
         ],
     )
     @xfail_if_tensor_descriptor
@@ -3566,6 +3549,7 @@ class TestTilingExtra(InductorTestCase):
 instantiate_device_type_tests(
     TestTilingExtra,
     globals(),
+    allow_mps=True,
     allow_xpu=True,
 )
 
@@ -3609,6 +3593,31 @@ class TritonHostSideTMATest(BlockDescriptorTestBase):
             f"{reduction_extent} not in {shape}",
         )
         self.assertIn("in_ptr0.load([", stage1)
+
+    def _host_tma_launcher_lines(self, fn, *args):
+        from torch._inductor.runtime import triton_heuristics
+
+        captured = []
+        orig = triton_heuristics.CompileResult._gen_launcher_code
+
+        def capture(result_self, scope, def_args, runner_args, pre_runner_lines=None):
+            if pre_runner_lines:
+                names = getattr(result_self.kernel, "tensordesc_arg_names", [])
+                captured.append((pre_runner_lines, names))
+            return orig(
+                result_self,
+                scope,
+                def_args,
+                runner_args,
+                pre_runner_lines=pre_runner_lines,
+            )
+
+        with mock.patch.object(
+            triton_heuristics.CompileResult, "_gen_launcher_code", capture
+        ):
+            result, _ = run_and_get_code(torch.compile(fn), *args)
+        self.assertTrue(captured, "no host-side TMA descriptors were emitted")
+        return captured, result
 
 
 class _HostSideTMATemplate:
@@ -3676,31 +3685,6 @@ class _HostSideTMATemplate:
             "static Triton launcher path was not taken for host-side TMA kernel",
         )
         self.assertTrue(torch.allclose(compiled_out, eager_out))
-
-    def _host_tma_launcher_lines(self, fn, *args):
-        from torch._inductor.runtime import triton_heuristics
-
-        captured = []
-        orig = triton_heuristics.CompileResult._gen_launcher_code
-
-        def capture(result_self, scope, def_args, runner_args, pre_runner_lines=None):
-            if pre_runner_lines:
-                names = getattr(result_self.kernel, "tensordesc_arg_names", [])
-                captured.append((pre_runner_lines, names))
-            return orig(
-                result_self,
-                scope,
-                def_args,
-                runner_args,
-                pre_runner_lines=pre_runner_lines,
-            )
-
-        with mock.patch.object(
-            triton_heuristics.CompileResult, "_gen_launcher_code", capture
-        ):
-            result, _ = run_and_get_code(torch.compile(fn), *args)
-        self.assertTrue(captured, "no host-side TMA descriptors were emitted")
-        return captured, result
 
     @config.patch("use_static_triton_launcher", True)
     def test_host_tma_launcher_keeps_aligned_tensor_alive(self, device):
@@ -4047,7 +4031,7 @@ class TestNDPointwiseTilingGeneric(InductorTestCase):
 
 
 @instantiate_parametrized_tests
-class TestNDPointwiseTilingCUDA(InductorTestCase):
+class TestNDPointwiseTilingTensorDescriptors(InductorTestCase):
     hw_classification = HardwareClassification.CUDA
 
     @unittest.skipUnless(
