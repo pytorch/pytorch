@@ -2441,31 +2441,9 @@ class GuardAccessor {
   GuardAccessor(GuardAccessor&&) = delete;
   GuardAccessor& operator=(GuardAccessor&&) = delete;
 
-  // Cloning related functions
-  GuardAccessor(GuardManager* guard_manager, GuardAccessor* from);
-
   virtual GuardAccessor* clone(
       RootGuardManager* cloned_root,
       const py::function& clone_filter_fn) = 0;
-
-  void clone_visitor(GuardAccessor* to) {
-    to->_source = this->_source;
-    to->_accessor_key = this->_accessor_key;
-  }
-
-  template <typename DerivedGuardAccessor>
-  GuardAccessor* clone_common(
-      RootGuardManager* cloned_root,
-      const py::function& clone_filter_fn) {
-    GuardManager* cloned_mgr = clone_guard_manager(
-        get_guard_manager().get(), cloned_root, clone_filter_fn);
-    if (cloned_mgr == nullptr) {
-      return nullptr;
-    }
-    DerivedGuardAccessor* cloned_accessor =
-        new DerivedGuardAccessor(cloned_mgr, (DerivedGuardAccessor*)this);
-    return cloned_accessor;
-  }
 
  protected:
   // For cloning. Copies all fields except for the child guard manager, because
@@ -3470,11 +3448,6 @@ GuardAccessor::GuardAccessor(
 GuardAccessor::GuardAccessor(const GuardAccessor& from)
     : _accessor_key(from._accessor_key), _source(from._source) {}
 
-GuardAccessor::GuardAccessor(GuardManager* guard_manager, GuardAccessor* from)
-    : _guard_manager(std::unique_ptr<GuardManager>(guard_manager)) {
-  from->clone_visitor(this);
-}
-
 /**
  Note on [Ownership with cloning] - GuardManagers have the facility to clone
  itself. This is useful for cloning a subset of the guard manager in diff guard
@@ -3482,7 +3455,7 @@ GuardAccessor::GuardAccessor(GuardManager* guard_manager, GuardAccessor* from)
 
  As the ownership goes, the model is exactly same as before. We have unique_ptr
  for GuardAccessor and GuardManagers. So, any state required for the accessors
- and managers is copied over using constructors and clone_visitor functions.
+ and managers is copied over using constructors.
  The main thing to notice is leaf guards. The leaf guards are represented using
  shared_ptr, and they are shared (not cloned) with the cloned managers.
 
@@ -4602,127 +4575,51 @@ class IndexGuardAccessor : public ValueGuardAccessor<Derived, py::object> {
 /**
  * Represents __getattr__ accessor.
  */
-class GetAttrGuardAccessor : public GuardAccessor {
+class GetAttrGuardAccessor
+    : public ValueGuardAccessor<GetAttrGuardAccessor, py::str> {
  public:
-  GetAttrGuardAccessor(
-      RootGuardManager* root,
-      py::str name,
-      std::string source,
-      py::handle example_value,
-      py::handle guard_manager_enum)
-      : GuardAccessor(
-            root,
-            name,
-            std::move(source),
-            example_value,
-            guard_manager_enum),
-        _attr_name(name.ptr()) {}
+  using ValueGuardAccessor::ValueGuardAccessor;
 
-  // NB: Intentional duplication between check_nopybind and
-  // check_verbose_nopybind.
-  bool check_nopybind(PyObject* obj, bool matches_dict_tag = false)
-      override { // borrowed ref
-    PyObject* x = PyObject_GetAttr(obj, _attr_name); // new ref
+  template <typename Check, typename Fail>
+  auto with_value(PyObject* obj, Check check, Fail fail) const {
+    PyObject* x = PyObject_GetAttr(obj, _accessor_key.ptr()); // new ref
     if (x == nullptr) {
-      // Attribute absent, clear the exception and return false.
+      // Attribute absent, clear the exception.
       PyErr_Clear();
-      return false;
+      return fail([&] { return "getattr failed on source " + _source; });
     }
-    bool result = _guard_manager->check_nopybind(x);
-    Py_DECREF(x);
-    return result;
-  }
-
-  GuardDebugInfo check_verbose_nopybind(
-      PyObject* obj) override { // borrowed ref
-    PyObject* x = PyObject_GetAttr(obj, _attr_name); // new ref
-    if (x == nullptr) {
-      // Attribute absent, clear the exception and return false.
-      PyErr_Clear();
-      return GuardDebugInfo(
-          false, "getattr failed on source " + get_source(), 0);
-    }
-    GuardDebugInfo result = _guard_manager->check_verbose_nopybind(x);
+    auto result = check(x);
     Py_DECREF(x);
     return result;
   }
 
   std::string repr() const override {
     // Helpful when printing GuardManager tree structure.
-    return "GetAttrGuardAccessor(" + py::str(_attr_name).cast<std::string>() +
-        ")";
+    return "GetAttrGuardAccessor(" + get_attr_name() + ")";
   }
 
-  std::string get_attr_name() {
-    return py::str(_attr_name).cast<std::string>();
+  std::string get_attr_name() const {
+    return py::str(_accessor_key.ptr()).cast<std::string>();
   }
-
- public: // cloning functions
-  GetAttrGuardAccessor(GuardManager* guard_manager, GetAttrGuardAccessor* from)
-      : GuardAccessor(guard_manager, from) {
-    from->clone_visitor(this);
-  }
-
-  GuardAccessor* clone(
-      RootGuardManager* cloned_root,
-      const py::function& clone_filter_fn) override {
-    return clone_common<GetAttrGuardAccessor>(cloned_root, clone_filter_fn);
-  }
-
-  void clone_visitor(GetAttrGuardAccessor* to) {
-    to->_attr_name = _attr_name;
-  }
-
- private:
-  // no need of py::object here because the attr_name is already passed on to
-  // the base class as accessor_key which is a py::object.
-  PyObject* _attr_name{nullptr};
 };
 
 /**
  * Represents object.__getattribute__(obj, attr_name) accessor.
  */
-class GenericGetAttrGuardAccessor : public GuardAccessor {
+class GenericGetAttrGuardAccessor
+    : public ValueGuardAccessor<GenericGetAttrGuardAccessor, py::str> {
  public:
-  GenericGetAttrGuardAccessor(
-      RootGuardManager* root,
-      py::str name,
-      std::string source,
-      py::handle example_value,
-      py::handle guard_manager_enum)
-      : GuardAccessor(
-            root,
-            name,
-            std::move(source),
-            example_value,
-            guard_manager_enum),
-        _attr_name(name.ptr()) {}
+  using ValueGuardAccessor::ValueGuardAccessor;
 
-  // NB: Intentional duplication between check_nopybind and
-  // check_verbose_nopybind.
-  bool check_nopybind(PyObject* obj, bool matches_dict_tag = false)
-      override { // borrowed ref
-    PyObject* x = PyObject_GenericGetAttr(obj, _attr_name); // new ref
+  template <typename Check, typename Fail>
+  auto with_value(PyObject* obj, Check check, Fail fail) const {
+    PyObject* x = PyObject_GenericGetAttr(obj, _accessor_key.ptr()); // new ref
     if (x == nullptr) {
-      // Attribute absent, clear the exception and return false.
+      // Attribute absent, clear the exception.
       PyErr_Clear();
-      return false;
+      return fail([&] { return "getattr failed on source " + _source; });
     }
-    bool result = _guard_manager->check_nopybind(x);
-    Py_DECREF(x);
-    return result;
-  }
-
-  GuardDebugInfo check_verbose_nopybind(
-      PyObject* obj) override { // borrowed ref
-    PyObject* x = PyObject_GenericGetAttr(obj, _attr_name); // new ref
-    if (x == nullptr) {
-      // Attribute absent, clear the exception and return false.
-      PyErr_Clear();
-      return GuardDebugInfo(
-          false, "getattr failed on source " + get_source(), 0);
-    }
-    GuardDebugInfo result = _guard_manager->check_verbose_nopybind(x);
+    auto result = check(x);
     Py_DECREF(x);
     return result;
   }
@@ -4730,56 +4627,20 @@ class GenericGetAttrGuardAccessor : public GuardAccessor {
   std::string repr() const override {
     // Helpful when printing GuardManager tree structure.
     return "GenericGetAttrGuardAccessor(" +
-        py::str(_attr_name).cast<std::string>() + ")";
+        py::str(_accessor_key.ptr()).cast<std::string>() + ")";
   }
-
- public: // cloning functions
-  GenericGetAttrGuardAccessor(
-      GuardManager* guard_manager,
-      GenericGetAttrGuardAccessor* from)
-      : GuardAccessor(guard_manager, from) {
-    from->clone_visitor(this);
-  }
-
-  GuardAccessor* clone(
-      RootGuardManager* cloned_root,
-      const py::function& clone_filter_fn) override {
-    return clone_common<GenericGetAttrGuardAccessor>(
-        cloned_root, clone_filter_fn);
-  }
-
-  void clone_visitor(GenericGetAttrGuardAccessor* to) {
-    to->_attr_name = _attr_name;
-  }
-
- private:
-  // no need of py::object here because the attr_name is already passed on to
-  // the base class as accessor_key which is a py::object.
-  PyObject* _attr_name{nullptr};
 };
 
 /**
  * Represents x.__dict__ accessor.
  */
-class GetGenericDictGuardAccessor : public GuardAccessor {
+class GetGenericDictGuardAccessor
+    : public ValueGuardAccessor<GetGenericDictGuardAccessor, py::str> {
  public:
-  GetGenericDictGuardAccessor(
-      RootGuardManager* root,
-      py::str name,
-      std::string source,
-      py::handle example_value,
-      py::handle guard_manager_enum)
-      : GuardAccessor(
-            root,
-            std::move(name),
-            std::move(source),
-            example_value,
-            guard_manager_enum) {}
+  using ValueGuardAccessor::ValueGuardAccessor;
 
-  // NB: Intentional duplication between check_nopybind and
-  // check_verbose_nopybind.
-  bool check_nopybind(PyObject* obj, bool matches_dict_tag = false)
-      override { // borrowed ref
+  template <typename Check, typename Fail>
+  auto with_value(PyObject* obj, Check check, Fail fail) const {
     // NOTE for future guard optimization developers - We tried saving the dict
     // pointer and weakref of the original object to avoid calling
     // PyObject_GenericGetDict on a fast path, but this did not lead any
@@ -4789,25 +4650,11 @@ class GetGenericDictGuardAccessor : public GuardAccessor {
     // Py_DECREF, which further eats into the benefit.
     PyObject* x = PyObject_GenericGetDict(obj, nullptr); // new ref
     if (x == nullptr) {
-      // Attribute absent, clear the exception and return false.
+      // Attribute absent, clear the exception.
       PyErr_Clear();
-      return false;
+      return fail([&] { return "getattr failed on source " + _source; });
     }
-    bool result = _guard_manager->check_nopybind(x);
-    Py_DECREF(x);
-    return result;
-  }
-
-  GuardDebugInfo check_verbose_nopybind(
-      PyObject* obj) override { // borrowed ref
-    PyObject* x = PyObject_GenericGetDict(obj, nullptr); // new ref
-    if (x == nullptr) {
-      // Attribute absent, clear the exception and return false.
-      PyErr_Clear();
-      return GuardDebugInfo(
-          false, "getattr failed on source " + get_source(), 0);
-    }
-    GuardDebugInfo result = _guard_manager->check_verbose_nopybind(x);
+    auto result = check(x);
     Py_DECREF(x);
     return result;
   }
@@ -4816,94 +4663,32 @@ class GetGenericDictGuardAccessor : public GuardAccessor {
     // Helpful when printing GuardManager tree structure.
     return "GetGenericDictGuardAccessor";
   }
-
- public: // cloning functions
-  GetGenericDictGuardAccessor(
-      GuardManager* guard_manager,
-      GetGenericDictGuardAccessor* from)
-      : GuardAccessor(guard_manager, from) {
-    from->clone_visitor(this);
-  }
-
-  GuardAccessor* clone(
-      RootGuardManager* cloned_root,
-      const py::function& clone_filter_fn) override {
-    return clone_common<GetGenericDictGuardAccessor>(
-        cloned_root, clone_filter_fn);
-  }
 };
 
 /**
  * Represents __getitem__ accessor.
  */
-class GetItemGuardAccessor : public GuardAccessor {
+class GetItemGuardAccessor
+    : public ValueGuardAccessor<GetItemGuardAccessor, py::object> {
  public:
-  GetItemGuardAccessor(
-      RootGuardManager* root,
-      py::object name,
-      std::string source,
-      py::handle example_value,
-      py::handle guard_manager_enum)
-      : GuardAccessor(
-            root,
-            name,
-            std::move(source),
-            example_value,
-            guard_manager_enum),
-        _attr_name(name.ptr()) {}
+  using ValueGuardAccessor::ValueGuardAccessor;
 
-  // NB: Intentional duplication between check_nopybind and
-  // check_verbose_nopybind.
-  bool check_nopybind(PyObject* obj, bool matches_dict_tag = false)
-      override { // borrowed ref
-    PyObject* x = PyObject_GetItem(obj, _attr_name); // new ref
+  template <typename Check, typename Fail>
+  auto with_value(PyObject* obj, Check check, Fail fail) const {
+    PyObject* x = PyObject_GetItem(obj, _accessor_key.ptr()); // new ref
     if (x == nullptr) {
       PyErr_Clear();
-      return false;
+      return fail([&] { return "KeyError on " + _source; });
     }
-    bool result = _guard_manager->check_nopybind(x);
-    Py_DECREF(x);
-    return result;
-  }
-
-  GuardDebugInfo check_verbose_nopybind(
-      PyObject* obj) override { // borrowed ref
-    PyObject* x = PyObject_GetItem(obj, _attr_name); // new ref
-    if (x == nullptr) {
-      PyErr_Clear();
-      return GuardDebugInfo(
-          false, std::string("KeyError on ") + get_source(), 0);
-    }
-    GuardDebugInfo result = _guard_manager->check_verbose_nopybind(x);
+    auto result = check(x);
     Py_DECREF(x);
     return result;
   }
 
   std::string repr() const override {
-    return "GetItemGuardAccessor(" + py::str(_attr_name).cast<std::string>() +
-        ")";
+    return "GetItemGuardAccessor(" +
+        py::str(_accessor_key.ptr()).cast<std::string>() + ")";
   }
-
- public: // cloning functions
-  GetItemGuardAccessor(GuardManager* guard_manager, GetItemGuardAccessor* from)
-      : GuardAccessor(guard_manager, from) {
-    from->clone_visitor(this);
-  }
-
-  GuardAccessor* clone(
-      RootGuardManager* cloned_root,
-      const py::function& clone_filter_fn) override {
-    return clone_common<GetItemGuardAccessor>(cloned_root, clone_filter_fn);
-  }
-
-  void clone_visitor(GetItemGuardAccessor* to) {
-    to->_attr_name = _attr_name;
-  }
-
- private:
-  // no need of py::object here because the attr_name is already passed on to
-  // the base class as accessor_key which is a py::object.
-  PyObject* _attr_name{nullptr};
 };
 
 /**
@@ -4912,7 +4697,8 @@ class GetItemGuardAccessor : public GuardAccessor {
  * NB: We don't check for name order in frame locals since it is constant
  * across frames corresponding to the same code object.
  */
-class FrameLocalsGuardAccessor : public GuardAccessor {
+class FrameLocalsGuardAccessor
+    : public ValueGuardAccessor<FrameLocalsGuardAccessor, py::object> {
  public:
   FrameLocalsGuardAccessor(
       RootGuardManager* root,
@@ -4920,20 +4706,17 @@ class FrameLocalsGuardAccessor : public GuardAccessor {
       std::string source,
       py::handle example_value,
       py::handle guard_manager_enum)
-      : GuardAccessor(
+      : ValueGuardAccessor(
             root,
             key[0],
             std::move(source),
             example_value,
             guard_manager_enum),
-        _key(key[0].ptr()),
         _framelocals_idx(key[1].cast<int>()),
         _is_immutable_object(is_immutable_object(example_value)),
         _is_tensor(THPVariable_Check(example_value.ptr())) {}
 
   // Run as a result of calling run_root_guard_manager/check_nopybind
-  // NB: Intentional duplication between check_nopybind and
-  // check_verbose_nopybind.
   bool check_nopybind(
       FrameLocalsMapping* obj,
       bool matches_dict_tag = false) override { // borrowed ref
@@ -4952,8 +4735,6 @@ class FrameLocalsGuardAccessor : public GuardAccessor {
   }
 
   // Run as a result of calling check(), e.g. from Python
-  // NB: Intentional duplication between check_nopybind and
-  // check_verbose_nopybind.
   bool check_nopybind(PyObject* obj, bool matches_dict_tag = false) override {
     // This should not cause guard failure.
     // If this error is encountered, it probably means
@@ -4967,14 +4748,7 @@ class FrameLocalsGuardAccessor : public GuardAccessor {
         !_guard_manager->has_unoptimized_relational_guard()) {
       return true;
     }
-
-    PyObject* x = PyDict_GetItem(obj, _key); // borrowed ref
-    if (x == nullptr) {
-      PyErr_Clear();
-      return false;
-    }
-    bool result = _guard_manager->check_nopybind(x);
-    return result;
+    return ValueGuardAccessor::check_nopybind(obj);
   }
 
   // If we've reached here, it means the guard failed - `obj` should be the
@@ -4987,46 +4761,27 @@ class FrameLocalsGuardAccessor : public GuardAccessor {
       return GuardDebugInfo(
           false, "FrameLocalsGuardAccessor check expected dict() input", 0);
     }
-    PyObject* x = PyDict_GetItem(obj, _key); // borrowed ref
+    return ValueGuardAccessor::check_verbose_nopybind(obj);
+  }
+
+  template <typename Check, typename Fail>
+  auto with_value(PyObject* obj, Check check, Fail fail) const {
+    PyObject* x = PyDict_GetItem(obj, _accessor_key.ptr()); // borrowed ref
     if (x == nullptr) {
       PyErr_Clear();
-      return GuardDebugInfo(
-          false, std::string("KeyError on ") + get_source(), 0);
+      return fail([&] { return "KeyError on " + _source; });
     }
-    GuardDebugInfo result = _guard_manager->check_verbose_nopybind(x);
-    return result;
+    return check(x);
   }
 
   std::string repr() const override {
     return fmt::format(
         "FrameLocalsGuardAccessor(key={}, framelocals_idx={})",
-        py::repr(_key).cast<std::string>(),
+        py::repr(_accessor_key).cast<std::string>(),
         _framelocals_idx);
   }
 
- public: // cloning functions
-  FrameLocalsGuardAccessor(
-      GuardManager* guard_manager,
-      FrameLocalsGuardAccessor* from)
-      : GuardAccessor(guard_manager, from) {
-    from->clone_visitor(this);
-  }
-
-  GuardAccessor* clone(
-      RootGuardManager* cloned_root,
-      const py::function& clone_filter_fn) override {
-    return clone_common<FrameLocalsGuardAccessor>(cloned_root, clone_filter_fn);
-  }
-
-  void clone_visitor(FrameLocalsGuardAccessor* to) {
-    to->_key = _key;
-    to->_framelocals_idx = _framelocals_idx;
-    to->_is_immutable_object = _is_immutable_object;
-    to->_is_tensor = _is_tensor;
-  }
-
  private:
-  PyObject* _key{nullptr};
   int _framelocals_idx{-1};
 
   // If immutable object and dict tag matches, we can skip the guard subtree and
@@ -5040,7 +4795,8 @@ class FrameLocalsGuardAccessor : public GuardAccessor {
  * support sorting. We differentiate it from GetItemGuardAccessor because
  * PyDict_GetItem should be faster than PyObject_GetItem.
  */
-class DictGetItemGuardAccessor : public GuardAccessor {
+class DictGetItemGuardAccessor
+    : public ValueGuardAccessor<DictGetItemGuardAccessor, py::object> {
  public:
   DictGetItemGuardAccessor(
       RootGuardManager* root,
@@ -5048,18 +4804,15 @@ class DictGetItemGuardAccessor : public GuardAccessor {
       std::string source,
       py::handle example_value,
       py::handle guard_manager_enum)
-      : GuardAccessor(
+      : ValueGuardAccessor(
             root,
-            key,
+            std::move(key),
             std::move(source),
             example_value,
             guard_manager_enum),
-        _key(key.ptr()),
         _is_immutable_object(is_immutable_object(example_value)),
         _is_tensor(THPVariable_Check(example_value.ptr())) {}
 
-  // NB: Intentional duplication between check_nopybind and
-  // check_verbose_nopybind.
   bool check_nopybind(PyObject* obj, bool matches_dict_tag = false) override {
     if (matches_dict_tag && _is_immutable_object && !_is_tensor &&
         !is_recording_dict_pointers(get_guard_manager()->get_root()) &&
@@ -5067,56 +4820,25 @@ class DictGetItemGuardAccessor : public GuardAccessor {
         !_guard_manager->has_unoptimized_relational_guard()) {
       return true;
     }
-
-    PyObject* x = PyDict_GetItem(obj, _key); // borrowed ref
-    if (x == nullptr) {
-      PyErr_Clear();
-      return false;
-    }
-    bool result = _guard_manager->check_nopybind(x);
-    return result;
+    return ValueGuardAccessor::check_nopybind(obj);
   }
 
-  GuardDebugInfo check_verbose_nopybind(
-      PyObject* obj) override { // borrowed ref
-    PyObject* x = PyDict_GetItem(obj, _key); // borrowed ref
+  template <typename Check, typename Fail>
+  auto with_value(PyObject* obj, Check check, Fail fail) const {
+    PyObject* x = PyDict_GetItem(obj, _accessor_key.ptr()); // borrowed ref
     if (x == nullptr) {
       PyErr_Clear();
-      return GuardDebugInfo(
-          false, std::string("KeyError on ") + get_source(), 0);
+      return fail([&] { return "KeyError on " + _source; });
     }
-    GuardDebugInfo result = _guard_manager->check_verbose_nopybind(x);
-    return result;
+    return check(x);
   }
 
   std::string repr() const override {
-    return "DictGetItemGuardAccessor(" + py::repr(_key).cast<std::string>() +
-        ")";
-  }
-
- public: // cloning functions
-  DictGetItemGuardAccessor(
-      GuardManager* guard_manager,
-      DictGetItemGuardAccessor* from)
-      : GuardAccessor(guard_manager, from) {
-    from->clone_visitor(this);
-  }
-
-  GuardAccessor* clone(
-      RootGuardManager* cloned_root,
-      const py::function& clone_filter_fn) override {
-    return clone_common<DictGetItemGuardAccessor>(cloned_root, clone_filter_fn);
-  }
-
-  void clone_visitor(DictGetItemGuardAccessor* to) {
-    to->_key = _key;
-    to->_is_immutable_object = _is_immutable_object;
-    to->_is_tensor = _is_tensor;
+    return "DictGetItemGuardAccessor(" +
+        py::repr(_accessor_key).cast<std::string>() + ")";
   }
 
  private:
-  PyObject* _key{nullptr};
-
   // If immutable object and dict tag matches, we can skip the guard subtree and
   // return true.
   bool _is_immutable_object{false};
@@ -5127,71 +4849,24 @@ class DictGetItemGuardAccessor : public GuardAccessor {
  * Represents list[index] accessor. It is faster than generic
  * GetItemGuardAccessor.
  */
-class ListGetItemGuardAccessor : public GuardAccessor {
+class ListGetItemGuardAccessor
+    : public IndexGuardAccessor<ListGetItemGuardAccessor> {
  public:
-  ListGetItemGuardAccessor(
-      RootGuardManager* root,
-      const py::object& index,
-      std::string source,
-      py::handle example_value,
-      py::handle guard_manager_enum)
-      : GuardAccessor(
-            root,
-            index,
-            std::move(source),
-            example_value,
-            guard_manager_enum),
-        _index(py::cast<Py_ssize_t>(index)) {}
+  using IndexGuardAccessor::IndexGuardAccessor;
 
-  // NB: Intentional duplication between check_nopybind and
-  // check_verbose_nopybind.
-  bool check_nopybind(PyObject* obj, bool matches_dict_tag = false)
-      override { // borrowed ref
+  template <typename Check, typename Fail>
+  auto with_value(PyObject* obj, Check check, Fail fail) const {
     PyObject* x = PyList_GetItem(obj, _index); // borrowed ref
     if (x == nullptr) {
       PyErr_Clear();
-      return false;
+      return fail([&] { return "IndexError on " + _source; });
     }
-    bool result = _guard_manager->check_nopybind(x);
-    return result;
-  }
-
-  GuardDebugInfo check_verbose_nopybind(
-      PyObject* obj) override { // borrowed ref
-    PyObject* x = PyList_GetItem(obj, _index); // borrowed ref
-    if (x == nullptr) {
-      PyErr_Clear();
-      return GuardDebugInfo(
-          false, std::string("IndexError on ") + get_source(), 0);
-    }
-    GuardDebugInfo result = _guard_manager->check_verbose_nopybind(x);
-    return result;
+    return check(x);
   }
 
   std::string repr() const override {
     return fmt::format("ListGetItemGuardAccessor({})", _index);
   }
-
- public: // cloning functions
-  ListGetItemGuardAccessor(
-      GuardManager* guard_manager,
-      ListGetItemGuardAccessor* from)
-      : GuardAccessor(guard_manager, from) {
-    from->clone_visitor(this);
-  }
-
-  GuardAccessor* clone(
-      RootGuardManager* cloned_root,
-      const py::function& clone_filter_fn) override {
-    return clone_common<ListGetItemGuardAccessor>(cloned_root, clone_filter_fn);
-  }
-
-  void clone_visitor(ListGetItemGuardAccessor* to) {
-    to->_index = _index;
-  }
-
- private:
-  Py_ssize_t _index{-1};
 };
 
 static PyObject* set_getitem_new_ref(PyObject* obj, Py_ssize_t index) {
@@ -5253,72 +4928,24 @@ class SetGetItemGuardAccessor
  * Represents tuple[index] accessor. It is faster than generic
  * GetItemGuardAccessor.
  */
-class TupleGetItemGuardAccessor : public GuardAccessor {
+class TupleGetItemGuardAccessor
+    : public IndexGuardAccessor<TupleGetItemGuardAccessor> {
  public:
-  TupleGetItemGuardAccessor(
-      RootGuardManager* root,
-      const py::object& index,
-      std::string source,
-      py::handle example_value,
-      py::handle guard_manager_enum)
-      : GuardAccessor(
-            root,
-            index,
-            std::move(source),
-            example_value,
-            guard_manager_enum),
-        _index(py::cast<Py_ssize_t>(index)) {}
+  using IndexGuardAccessor::IndexGuardAccessor;
 
-  // NB: Intentional duplication between check_nopybind and
-  // check_verbose_nopybind.
-  bool check_nopybind(PyObject* obj, bool matches_dict_tag = false)
-      override { // borrowed ref
+  template <typename Check, typename Fail>
+  auto with_value(PyObject* obj, Check check, Fail fail) const {
     PyObject* x = PyTuple_GetItem(obj, _index); // borrowed ref
     if (x == nullptr) {
       PyErr_Clear();
-      return false;
+      return fail([&] { return "IndexError on " + _source; });
     }
-    bool result = _guard_manager->check_nopybind(x);
-    return result;
-  }
-
-  GuardDebugInfo check_verbose_nopybind(
-      PyObject* obj) override { // borrowed ref
-    PyObject* x = PyTuple_GetItem(obj, _index); // borrowed ref
-    if (x == nullptr) {
-      PyErr_Clear();
-      return GuardDebugInfo(
-          false, std::string("IndexError on ") + get_source(), 0);
-    }
-    GuardDebugInfo result = _guard_manager->check_verbose_nopybind(x);
-    return result;
+    return check(x);
   }
 
   std::string repr() const override {
     return fmt::format("TupleGetItemGuardAccessor({})", _index);
   }
-
- public: // cloning functions
-  TupleGetItemGuardAccessor(
-      GuardManager* guard_manager,
-      TupleGetItemGuardAccessor* from)
-      : GuardAccessor(guard_manager, from) {
-    from->clone_visitor(this);
-  }
-
-  GuardAccessor* clone(
-      RootGuardManager* cloned_root,
-      const py::function& clone_filter_fn) override {
-    return clone_common<TupleGetItemGuardAccessor>(
-        cloned_root, clone_filter_fn);
-  }
-
-  void clone_visitor(TupleGetItemGuardAccessor* to) {
-    to->_index = _index;
-  }
-
- private:
-  Py_ssize_t _index{-1};
 };
 
 enum class TensorProperty {
@@ -5527,119 +5154,46 @@ class FuncKwDefaultsGuardAccessor
  * Represents f_globals accessor. This sits as a child accessor of the
  * RootGuardManager.
  */
-class GlobalsGuardAccessor : public GuardAccessor {
+class GlobalsGuardAccessor
+    : public ValueGuardAccessor<GlobalsGuardAccessor, py::dict> {
  public:
-  GlobalsGuardAccessor(
-      RootGuardManager* root,
-      py::dict globals_dict,
-      std::string source,
-      py::handle example_value,
-      py::handle guard_manager_enum)
-      : GuardAccessor(
-            root,
-            globals_dict,
-            std::move(source),
-            example_value,
-            guard_manager_enum),
-        _globals_dict(globals_dict.ptr()) {}
+  using ValueGuardAccessor::check_nopybind;
+  using ValueGuardAccessor::ValueGuardAccessor;
 
-  // NB: Intentional duplication between check_nopybind and
-  // check_verbose_nopybind.
-  bool check_nopybind(PyObject* obj, bool matches_dict_tag = false)
-      override { // borrowed ref
-    // Ignore the obj arg. This is required to satisfy the function signature.
-    // Just pass on the globals dict to the child manager.
-    return _guard_manager->check_nopybind(_globals_dict);
+  bool check_nopybind(FrameLocalsMapping* map, bool matches_dict_tag) override {
+    // Ensure that we don't construct the framelocals to dict here.
+    return _guard_manager->check_nopybind(_accessor_key.ptr());
   }
 
-  GuardDebugInfo check_verbose_nopybind(
-      PyObject* obj) override { // borrowed ref
+  template <typename Check, typename Fail>
+  auto with_value(PyObject* obj, Check check, Fail fail) const {
     // Ignore the obj arg. This is required to satisfy the function signature.
     // Just pass on the globals dict to the child manager.
-    return _guard_manager->check_verbose_nopybind(_globals_dict);
+    return check(_accessor_key.ptr());
   }
 
   std::string repr() const override {
     return "GlobalsGuardAccessor";
   }
-
-  bool check_nopybind(FrameLocalsMapping* map, bool matches_dict_tag) override {
-    // Ensure that we don't construct the framelocals to dict here.
-    return _guard_manager->check_nopybind(_globals_dict);
-  }
-
- public: // cloning functions
-  GlobalsGuardAccessor(GuardManager* guard_manager, GlobalsGuardAccessor* from)
-      : GuardAccessor(guard_manager, from) {
-    from->clone_visitor(this);
-  }
-
-  GuardAccessor* clone(
-      RootGuardManager* cloned_root,
-      const py::function& clone_filter_fn) override {
-    return clone_common<GlobalsGuardAccessor>(cloned_root, clone_filter_fn);
-  }
-
-  void clone_visitor(GlobalsGuardAccessor* to) {
-    to->_globals_dict = _globals_dict;
-  }
-
- private:
-  // no need of py::object here because the globals_dict is already passed on to
-  // the base class as accessor_key which is a py::object.
-  PyObject* _globals_dict{nullptr};
 };
 
 /**
  * Represent type(...) accessor.
  */
-class TypeGuardAccessor : public GuardAccessor {
+class TypeGuardAccessor
+    : public ValueGuardAccessor<TypeGuardAccessor, py::str> {
  public:
   // name = __type_accessor__, a unique string used as attribute name.
-  TypeGuardAccessor(
-      RootGuardManager* root,
-      py::str name,
-      std::string source,
-      py::handle example_value,
-      py::handle guard_manager_enum)
-      : GuardAccessor(
-            root,
-            std::move(name),
-            std::move(source),
-            example_value,
-            guard_manager_enum) {}
+  using ValueGuardAccessor::ValueGuardAccessor;
 
-  // NB: Intentional duplication between check_nopybind and
-  // check_verbose_nopybind.
-  bool check_nopybind(PyObject* obj, bool matches_dict_tag = false)
-      override { // borrowed ref
-    PyObject* x = (PyObject*)Py_TYPE(obj); // borrowed ref
-    return _guard_manager->check_nopybind(x);
-  }
-
-  GuardDebugInfo check_verbose_nopybind(
-      PyObject* obj) override { // borrowed ref
-    PyObject* x = (PyObject*)Py_TYPE(obj); // borrowed ref
-    return _guard_manager->check_verbose_nopybind(x);
+  template <typename Check, typename Fail>
+  auto with_value(PyObject* obj, Check check, Fail fail) const {
+    return check((PyObject*)Py_TYPE(obj)); // borrowed ref
   }
 
   std::string repr() const override {
     return "TypeGuardAccessor";
   }
-
- public: // cloning functions
-  TypeGuardAccessor(GuardManager* guard_manager, TypeGuardAccessor* from)
-      : GuardAccessor(guard_manager, from) {
-    from->clone_visitor(this);
-  }
-
-  GuardAccessor* clone(
-      RootGuardManager* cloned_root,
-      const py::function& clone_filter_fn) override {
-    return clone_common<TypeGuardAccessor>(cloned_root, clone_filter_fn);
-  }
-
-  void clone_visitor(TypeGuardAccessor* to) {}
 };
 
 /**
