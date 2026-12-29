@@ -6,7 +6,7 @@ set -uo pipefail
 deadline=$((SECONDS + 600))
 workers=3
 logs=$(mktemp -d)
-(cd test && python -c 'import torch, os; print("PROBE RTLD_GLOBAL:", os.getenv("TORCH_USE_RTLD_GLOBAL"))')
+(cd test && python -c 'import torch, os, numpy, scipy; print("PROBE RTLD_GLOBAL:", os.getenv("TORCH_USE_RTLD_GLOBAL"), "numpy", numpy.__version__, "scipy", scipy.__version__)')
 
 # Start no new run after the deadline, but let the last one finish.
 repeat() {
