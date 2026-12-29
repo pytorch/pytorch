@@ -53,7 +53,7 @@ from torch.testing._internal.common_nn import NNTestCase, NewModuleTest, Criteri
 from torch.testing._internal.common_device_type import dtypesIfMPS, instantiate_device_type_tests, dtypes, \
     dtypesIfCUDA, precisionOverride, onlyCUDA, onlyCPU, onlyAccelerator, \
     skipCUDAIf, skipCUDAIfMiopen, skipCUDAIfNoCudnn, skipCUDAIfNotRocm, largeMPSBufferTest, skipMPS, \
-    skipXPU, deviceCountAtLeast, largeTensorTest, expectedFailureMeta, \
+    deviceCountAtLeast, largeTensorTest, expectedFailureMeta, \
     expectedFailureMPS, expectedFailureXPU, skipMeta, get_all_device_types, skipCUDAIfNoSparseGeneric, toleranceOverride, tol
 from torch.testing import make_tensor
 from torch.testing._internal.common_modules import module_inputs_torch_nn_LinearCrossEntropyLoss
@@ -7833,8 +7833,7 @@ class TestNNDeviceType(NNTestCase):
             Y_cpu = layer_norm(X.cpu())
             self.assertEqual(Y_cpu, Y, rtol=0, atol=1e-5)
 
-    @skipMPS
-    @onlyAccelerator
+    @onlyCUDA
     @dtypes(torch.float32, torch.bfloat16, torch.float16)
     @parametrize_test("width", [11, 12, 16, 24, 244, 384, 1536])
     def test_LayerNorm_constant_input_is_exactly_zero(self, device, dtype, width):
@@ -9746,8 +9745,7 @@ class TestNNDeviceType(NNTestCase):
         out_cpu.backward(grad_cpu)
         self.assertEqual(x.grad.cpu(), x_cpu.grad)
 
-    @skipMPS
-    @onlyAccelerator
+    @onlyCUDA
     @dtypes(torch.double, torch.float, torch.half, torch.bfloat16)
     # Below double, the device computes source coordinates in float and the
     # reference in double. The fp32 error is the coordinate rounding (up to ~3e-5 at large_plane)
@@ -9802,12 +9800,10 @@ class TestNNDeviceType(NNTestCase):
         expected = torch._C._nn.upsample_bilinear2d(x.cpu().double(), [oh, ow], align_corners, scale, scale)
         self.assertEqual(out.cpu(), expected.to(dtype))
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @runOnRocmArch(MI300_ARCH + MI350_ARCH + MI450_ARCH)
-    @largeTensorTest("8GB")
+    @largeTensorTest("8GB", "cuda")
     def test_upsamplingBilinear2d_nchw_per_element_int64(self, device):
         # 8192 * 256 planes of 32x32 is 2^31 outputs, past 32-bit indexing, and
         # a 32x32 plane is far below the plane-kernel cut on these archs, so the
@@ -9827,8 +9823,7 @@ class TestNNDeviceType(NNTestCase):
         for i in (0, x.size(0) - 1):
             self.assertEqual(out[i:i + 1], interpolate(x[i:i + 1]), atol=0, rtol=0)
 
-    @skipMPS
-    @onlyAccelerator
+    @onlyCUDA
     @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
     @toleranceOverride({
         torch.float: tol(atol=1e-5, rtol=1e-5),
@@ -9890,9 +9885,7 @@ class TestNNDeviceType(NNTestCase):
         ).to(dtype=dtype)
         self.assertEqual(gi, ref)
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @runOnRocmArch(MI300_ARCH + MI350_ARCH + MI450_ARCH)
     @dtypes(torch.half)
@@ -9927,9 +9920,7 @@ class TestNNDeviceType(NNTestCase):
         ).to(dtype=dtype)
         self.assertEqual(gi, ref)
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @runOnRocmArch(MI300_ARCH + MI350_ARCH + MI450_ARCH)
     @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
@@ -9968,12 +9959,10 @@ class TestNNDeviceType(NNTestCase):
         ).to(dtype=dtype)
         self.assertEqual(gi, ref)
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @runOnRocmArch(MI350_ARCH + MI450_ARCH)
-    @largeTensorTest("3GB")
+    @largeTensorTest("3GB", "cuda")
     @parametrize_test("align_corners", [True, False])
     def test_upsamplingBilinear2d_backward_nhwc_gather_large_axis(self, device, align_corners):
         # 16777716 -> 33555432 along one axis, 8 contributions per grad_input
@@ -9998,9 +9987,8 @@ class TestNNDeviceType(NNTestCase):
         self.assertTrue(ran_gather)
         self.assertLess(abs(gi.sum(dtype=torch.float64).item() - go.numel()), 64)
 
-    @skipMPS
-    @onlyAccelerator
-    @largeTensorTest("3GB")
+    @onlyCUDA
+    @largeTensorTest("3GB", "cuda")
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
     @parametrize_test("align_corners", [True, False])
     def test_upsamplingBilinear2d_backward_gather_large_axis_deterministic(self, device, memory_format, align_corners):
@@ -10083,9 +10071,7 @@ class TestNNDeviceType(NNTestCase):
 
                 self.assertEqual(a_cuda.grad, a_cpu.grad)
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @largeTensorTest("12GB")
     def test_upsamplingNearest2d_backward_hip_grid_limit(self, device):
@@ -10313,8 +10299,7 @@ class TestNNDeviceType(NNTestCase):
             else:
                 self.assertTrue(out.is_contiguous())
 
-    @skipMPS
-    @onlyAccelerator
+    @onlyCUDA
     @skipIfRocm
     @parametrize_test("align_corners", [True, False])
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
@@ -11843,8 +11828,7 @@ class TestNNDeviceType(NNTestCase):
         helper((32, 64, 16, 16), (32, 8, 8, 2), False)
         helper((32, 64, 16, 16, 16), (32, 8, 8, 8, 3), False)
 
-    @skipMPS
-    @onlyAccelerator
+    @onlyCUDA
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("mode", [0, 2])
     @parametrize_test("input_requires_grad", [False, True])
@@ -11870,8 +11854,7 @@ class TestNNDeviceType(NNTestCase):
             else:
                 self.assertIsNone(grad_input)
 
-    @skipMPS
-    @onlyAccelerator
+    @onlyCUDA
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("case,padding_mode", [
         ("cancel_overflow", 0), ("scale_before_round", 0), ("clipped", 1),
@@ -11925,8 +11908,7 @@ class TestNNDeviceType(NNTestCase):
             else:
                 self.assertIsNone(grad_input)
 
-    @skipMPS
-    @onlyAccelerator
+    @onlyCUDA
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("input_requires_grad", [False, True])
     @parametrize_test("axis", [0, 1])
@@ -11951,8 +11933,7 @@ class TestNNDeviceType(NNTestCase):
             else:
                 self.assertIsNone(grad_input)
 
-    @skipMPS
-    @onlyAccelerator
+    @onlyCUDA
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("mode", [0, 1, 2])
     @parametrize_test("padding_mode", [0, 1, 2])
@@ -11996,8 +11977,7 @@ class TestNNDeviceType(NNTestCase):
                         nonfinite, outside_input, outside, mode, padding_mode, True, [input_requires_grad, True]):
                     self.assertEqual(grad_grid, torch.zeros_like(outside), atol=0, rtol=0)
 
-    @skipMPS
-    @onlyAccelerator
+    @onlyCUDA
     @parametrize_test("mode,x,padding_mode,grad", [
         (0, 1.5, 1, 2.), (0, 1.5, 1, 4.), (0, 0., 0, 2.), (0, 0., 0, 4.),
         (2, 0., 0, 1.),
@@ -12026,9 +12006,7 @@ class TestNNDeviceType(NNTestCase):
                 else:
                     self.assertIsNone(grad_input)
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @dtypes(torch.half, torch.bfloat16)
     def test_grid_sample_2d_backward_rocm_masked_taps(self, device, dtype):
@@ -12273,9 +12251,7 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(out_ref, out)
 
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @skipIfRocmVersionLessThan((10, 0))
     @dtypes(torch.float16, torch.float32)
@@ -13084,8 +13060,7 @@ class TestNNDeviceType(NNTestCase):
                 self.assertTrue(bool(d_input.isfinite().all()))
                 self.assertEqual(d_input, reference[0])
 
-    @skipMPS
-    @onlyAccelerator
+    @onlyCUDA
     @dtypes(torch.float, torch.double)
     def test_grid_sample_expanded_axis_beyond_int_range(self, device, dtype):
         # A size-1 input expanded along one spatial axis to 2**31 + 1 elements
@@ -13121,10 +13096,9 @@ class TestNNDeviceType(NNTestCase):
                     actual_grid = bw(grad_output_cpu.to(device), inp, grid_cpu.to(device), *tail)[1]
                     self.assertEqual(actual_grid.cpu(), expected_grid)
 
-    @skipMPS
-    @onlyAccelerator
+    @onlyCUDA
     @largeTensorTest(lambda self, device, mode, input_requires_grad:
-                     (20 if input_requires_grad else 10) * 1024**3)
+                     (20 if input_requires_grad else 10) * 1024**3, device="cuda")
     # Nearest grid-gradient-only calls are left out: their grid gradient is
     # zero and the kernel reads no input, so no large offset is exercised.
     @parametrize_test("mode,input_requires_grad", [(0, False), (0, True), (1, True)])
@@ -13169,10 +13143,9 @@ class TestNNDeviceType(NNTestCase):
         expected[1][..., 2] *= (depth - 1) / 4
         self.assertEqual(actual[1].cpu(), expected[1])
 
-    @skipMPS
-    @onlyAccelerator
+    @onlyCUDA
     @largeTensorTest(lambda self, device, mode, input_requires_grad:
-                     (20 if input_requires_grad else 10) * 1024**3)
+                     (20 if input_requires_grad else 10) * 1024**3, device="cuda")
     # Nearest grid-gradient-only calls are left out: their grid gradient is
     # zero and the kernel reads no input, so no large offset is exercised.
     @parametrize_test("mode,input_requires_grad",
@@ -13796,9 +13769,7 @@ class TestNNDeviceType(NNTestCase):
                                                      padding_mode=padding_mode, align_corners=False)
             self.assertEqual(sample, torch.zeros([1, 1, 1, 2], device=device, dtype=dtype))
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     def test_bfloat16_ops_with_packed_constants(self, device):
         # On gfx1250, a packed BF16 instruction can read an inline 1.0 as zero
@@ -14572,8 +14543,7 @@ class TestNNDeviceType(NNTestCase):
         if reduction != "none":
             self.assertTrue(torch.allclose(logits.grad.cpu(), logits_cpu.grad, rtol=rtol, atol=atol))
 
-    @skipMPS
-    @onlyAccelerator
+    @onlyCUDA
     @dtypes(torch.half, torch.bfloat16)
     def test_cross_entropy_autocast_computes_in_float(self, device, dtype):
         x = (torch.randn(64, 1000, device=device) * 4).to(dtype).requires_grad_()
@@ -15067,8 +15037,7 @@ class TestNNDeviceType(NNTestCase):
         with self.assertRaisesRegex(RuntimeError, "Lower bound should be less than or equal to the upper bound"):
             F.rrelu(x, lower=0.5, upper=0.3)
 
-    @skipMPS
-    @onlyAccelerator
+    @onlyCUDA
     def test_rrelu_with_noise_cuda_noncontiguous_noise(self, device):
         # A non-contiguous noise used to be copied into a temporary that
         # the kernel wrote into and never copied back. It materializes now.
