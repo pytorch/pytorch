@@ -6775,6 +6775,35 @@ class TestAOTAutogradDevice(_TestAOTAutogradBase):
         self.assertIsNone(input_view_ref())
         self.assertIsNone(non_leaf_base_ref())
 
+    def test_synthetic_base_leaf_and_view(self, device):
+        def f(x, v):
+            with torch.no_grad():
+                v.mul_(2)
+            return x + 3 * v
+
+        def make_inputs():
+            x = torch.ones(4, device=device, requires_grad=True)
+            return [x], [x, x.view(-1)]
+
+        self.verify_aot_autograd(f, make_inputs)
+
+    def test_synthetic_base_nonleaf_and_leaf_view(self, device):
+        def f(base, v):
+            y = v.clone()
+            base.mul_(2)
+            return y + base
+
+        def make_inputs():
+            x = torch.ones(4, device=device, requires_grad=True)
+            base = x * 3
+            with torch.no_grad():
+                v = base.view(-1)
+            return [x], [base, v]
+
+        msg = r"mix leaf and non-leaf tensors.*for outer_indices=\[0, 1\]"
+        with self.assertRaisesRegex(AssertionError, msg):
+            self.verify_aot_autograd(f, make_inputs)
+
     @onlyAccelerator
     def test_synthetic_base_base_attribute_is_none(self, device):
         def f(a, b):

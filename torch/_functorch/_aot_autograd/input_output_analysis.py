@@ -237,15 +237,29 @@ def create_synthetic_base_metadata(
     # generate the requires_grad info on those same mutated inputs, but after constructing synthetic bases.
     # pyrefly: ignore [implicit-any]
     input_infos = []
-    for outer_indices in synthetic_base_to_indices.values():
-        # leaf-ness should be all-or-nothing for aliased tensor.
-        # (aka if "a" and "b" are views, then a.is_leaf == b.is_leaf)
+    for inner_idx, outer_indices in synthetic_base_to_indices.items():
         any_leaf = any(m.input_info[x].is_leaf for x in outer_indices)
         all_leaf = all(m.input_info[x].is_leaf for x in outer_indices)
         if any_leaf != all_leaf:
-            raise AssertionError(
-                f"any_leaf={any_leaf} != all_leaf={all_leaf} for outer_indices={outer_indices}"
+            # Replaying ordinary views of an input leaf preserves their gradient
+            # path. Replaying a leaf view created under no_grad would add one.
+            base = inner_args[inner_idx]
+            leaf_and_views = base.requires_grad and all(
+                outer_args[i] is base
+                if m.input_info[i].is_leaf
+                else outer_args[i]._base is base
+                and torch._C._autograd._get_creation_meta(outer_args[i])
+                == torch._C._autograd.CreationMeta.DEFAULT
+                for i in outer_indices
             )
+            if not leaf_and_views:
+                is_leaf = [m.input_info[i].is_leaf for i in outer_indices]
+                raise AssertionError(
+                    "aot_autograd() does not yet handle mutations on aliased inputs that mix leaf and non-leaf tensors, "
+                    "except for a leaf base that requires grad and views of it created with grad enabled by "
+                    "single-output view ops (so not split() or a custom autograd.Function). "
+                    f"Got is_leaf={is_leaf} for outer_indices={outer_indices}"
+                )
 
         # Inputs mutated only in the backward are not mutated in the forward, so
         # a base made only of those must take the backward-mutation path.
