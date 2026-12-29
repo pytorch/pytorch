@@ -2091,7 +2091,6 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             return 4
         return min(4, torch.get_device_module(self.device_type).device_count())
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_train_parity_with_shared_params(self, device):
         device_type = torch.device(device).type
@@ -2138,7 +2137,6 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                 _optim.step()
             self.assertEqual(losses[0], losses[1])
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_train_shared_params_uneven_shard(self, device):
         """
@@ -2207,13 +2205,13 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             )
         model.tok_embeddings.reshard()
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_shared_params_separate_fsdp_groups_error(self, device):
         """
         Test that applying fully_shard to modules with shared parameters
         in separate calls raises an error at lazy init (first forward).
         """
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
         hidden_size = 16
         vocab_size = 17
@@ -2229,20 +2227,20 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                 return self.output(self.tok_embeddings(ids))
 
         model = TiedModel()
-        fully_shard(model.tok_embeddings)
-        fully_shard(model.output)
-        fully_shard(model)
+        fully_shard(model.tok_embeddings, mesh=mesh)
+        fully_shard(model.output, mesh=mesh)
+        fully_shard(model, mesh=mesh)
         ids = torch.randint(0, vocab_size, (2, 8), device=device_type)
         with self.assertRaisesRegex(ValueError, "already managed by another"):
             model(ids)
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_layer_by_layer_shard_no_false_positive(self, device):
         """
         Test that layer-by-layer materialize+shard+GC does not trigger a
         false-positive duplicate parameter error from id() reuse.
         """
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
         dim = 16
         n_blocks = 8
@@ -2270,16 +2268,15 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         for _ in range(n_blocks):
             block = SimpleBlock().to(device_type)
             model.blocks.append(block)
-            fully_shard(block)
+            fully_shard(block, mesh=mesh)
             gc.collect()
 
-        fully_shard(model)
+        fully_shard(model, mesh=mesh)
 
         x = torch.randn(2, 4, dim, device=device_type)
         out = model(x)
         out.sum().backward()
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_train_parity_hsdp(self, device):
         device_type = torch.device(device).type
@@ -2396,9 +2393,9 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                 _optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
             check_sharded_parity(self, ref_model, model)
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization(self, device):
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
         torch.manual_seed(42)
         model = nn.Sequential(
@@ -2406,9 +2403,9 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             nn.Linear(8, 8, bias=False),
         ).to(device_type)
         ref_model = copy.deepcopy(model)
-        fully_shard(model[0], reshard_after_forward=False)
-        fully_shard(model[1], reshard_after_forward=False)
-        fully_shard(model, reshard_after_forward=False)
+        fully_shard(model[0], reshard_after_forward=False, mesh=mesh)
+        fully_shard(model[1], reshard_after_forward=False, mesh=mesh)
+        fully_shard(model, reshard_after_forward=False, mesh=mesh)
 
         torch.manual_seed(42 + self.rank)
         inputs = [torch.randn(4, 8, device=device_type) for _ in range(3)]
@@ -2464,14 +2461,14 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             for group in fsdp_state._fsdp_param_groups:
                 self.assertFalse(group.is_unsharded)
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_respects_gradient_sync(self, device):
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
         torch.manual_seed(42)
         model = nn.Linear(8, 8, bias=False).to(device_type)
         ref_model = copy.deepcopy(model)
-        fully_shard(model, reshard_after_forward=False)
+        fully_shard(model, reshard_after_forward=False, mesh=mesh)
         model.set_manual_backward_finalization(True)
 
         torch.manual_seed(42 + self.rank)
@@ -2492,27 +2489,27 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             self.assertIsNotNone(param.grad)
             self.assertEqual(ref_param.grad, param.grad.full_tensor())
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_requires_root(self, device):
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
         model = nn.Sequential(
             nn.Linear(8, 8, bias=False),
             nn.Linear(8, 8, bias=False),
         ).to(device_type)
-        fully_shard(model[0])
-        fully_shard(model[1])
-        fully_shard(model)
+        fully_shard(model[0], mesh=mesh)
+        fully_shard(model[1], mesh=mesh)
+        fully_shard(model, mesh=mesh)
         model[0].set_manual_backward_finalization(True)
         with self.assertRaisesRegex(RuntimeError, "must be called on the root"):
             model(torch.randn(4, 8, device=device_type))
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_call_order(self, device):
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
         model = nn.Linear(8, 8, bias=False).to(device_type)
-        fully_shard(model, reshard_after_forward=False)
+        fully_shard(model, reshard_after_forward=False, mesh=mesh)
         model.set_manual_backward_finalization(True)
         errors = []
         model.finalize_backward()
@@ -2532,13 +2529,14 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         model.finalize_backward()
         model.finalize_backward()
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_async_validation_recovery(self, device):
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
         model = fully_shard(
             nn.Linear(8, 8, bias=False).to(device_type),
             reshard_after_forward=False,
+            mesh=mesh,
         )
         input_tensor = torch.randn(4, 8, device=device_type)
         model(input_tensor).sum().backward()
@@ -2567,13 +2565,13 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         self.assertIsNone(state._comm_ctx.active_gradient_reduction)
         model.finalize_backward(async_op=True).wait()
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     @parametrize("initial_mode", [False, True])
     def test_manual_backward_finalization_mode_is_fixed(self, device, initial_mode):
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
         model = nn.Linear(8, 8, bias=False).to(device_type)
-        fully_shard(model, reshard_after_forward=False)
+        fully_shard(model, reshard_after_forward=False, mesh=mesh)
         model.set_manual_backward_finalization(initial_mode)
         errors = []
 
@@ -2598,18 +2596,18 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         self.assertIsNone(state._state_ctx.manual_backward_finalization_active)
         model.set_manual_backward_finalization(not initial_mode)
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_partial_group(self, device):
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
         dim, vocab_size, num_chunks = 32, 128, 2
         torch.manual_seed(42)
         model = ChunkedHeadModel(dim, vocab_size, tie=False).to(device_type)
         ref_model = copy.deepcopy(model)
-        fully_shard(model.embed, reshard_after_forward=False)
-        fully_shard(model.body, reshard_after_forward=False)
-        fully_shard([model.norm, model.head], reshard_after_forward=False)
-        fully_shard(model, reshard_after_forward=False)
+        fully_shard(model.embed, reshard_after_forward=False, mesh=mesh)
+        fully_shard(model.body, reshard_after_forward=False, mesh=mesh)
+        fully_shard([model.norm, model.head], reshard_after_forward=False, mesh=mesh)
+        fully_shard(model, reshard_after_forward=False, mesh=mesh)
 
         torch.manual_seed(42 + self.rank)
         tokens = torch.randint(0, vocab_size, (2, 16), device=device_type)
@@ -2636,9 +2634,9 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             self.assertIsNotNone(param.grad)
             self.assertEqual(ref_param.grad, param.grad.full_tensor())
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_with_reshard_after_backward(self, device):
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
         torch.manual_seed(42)
         model = nn.Sequential(
@@ -2646,9 +2644,9 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             nn.Linear(8, 8, bias=False),
         ).to(device_type)
         ref_model = copy.deepcopy(model)
-        fully_shard(model[0])
-        fully_shard(model[1])
-        fully_shard(model)
+        fully_shard(model[0], mesh=mesh)
+        fully_shard(model[1], mesh=mesh)
+        fully_shard(model, mesh=mesh)
 
         torch.manual_seed(42 + self.rank)
         inputs = [torch.randn(4, 8, device=device_type) for _ in range(2)]
@@ -2670,8 +2668,8 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             self.assertIsNotNone(param.grad)
             self.assertEqual(ref_param.grad, param.grad.full_tensor())
 
-    @skip_if_lt_x_gpu(2)
     @onlyAccelerator
+    @skip_if_lt_x_gpu(2)
     def test_manual_backward_finalization_mixed_precision_accumulation(self, device):
         device_type = torch.device(device).type
         mp_policy = MixedPrecisionPolicy(
@@ -2728,20 +2726,20 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             self.assertIsNotNone(param.grad)
             self.assertEqual(ref_param.grad, param.grad)
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_async_before_first_forward(self, device):
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
-        model = fully_shard(nn.Linear(8, 8, bias=False).to(device_type))
+        model = fully_shard(nn.Linear(8, 8, bias=False).to(device_type), mesh=mesh)
 
         handle = model.finalize_backward(async_op=True)
         self.assertIsInstance(handle, GradientReductionHandle)
         handle.wait()
         handle.wait()
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_async(self, device):
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
         torch.manual_seed(42)
         model = nn.Sequential(
@@ -2749,9 +2747,9 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             nn.Linear(8, 8, bias=False),
         ).to(device_type)
         ref_model = copy.deepcopy(model)
-        fully_shard(model[0], reshard_after_forward=False)
-        fully_shard(model[1], reshard_after_forward=False)
-        fully_shard(model, reshard_after_forward=False)
+        fully_shard(model[0], reshard_after_forward=False, mesh=mesh)
+        fully_shard(model[1], reshard_after_forward=False, mesh=mesh)
+        fully_shard(model, reshard_after_forward=False, mesh=mesh)
 
         torch.manual_seed(42 + self.rank)
         inputs = [torch.randn(4, 8, device=device_type) for _ in range(3)]
@@ -2788,8 +2786,8 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             self.assertIsNotNone(param.grad)
             self.assertEqual(ref_param.grad, param.grad.full_tensor())
 
-    @skip_if_lt_x_gpu(2)
     @onlyAccelerator
+    @skip_if_lt_x_gpu(2)
     def test_manual_backward_finalization_async_cross_stream(self, device):
         device_type = torch.device(device).type
         if device_type != "cuda":
@@ -2834,13 +2832,14 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         wait_stream.synchronize()
         self.assertTrue(torch.isfinite(grad_norm))
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_invalidates_handle_on_reset(self, device):
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
         model = fully_shard(
             nn.Linear(8, 8, bias=False).to(device_type),
             reshard_after_forward=False,
+            mesh=mesh,
         )
         model.set_manual_backward_finalization(True)
 
@@ -2864,14 +2863,15 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         active_handle.wait()
         self.assertFalse(state._state_ctx.gradient_reduction_pending)
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_rejects_shared_context_overlap(self, device):
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
         models = [
             fully_shard(
                 nn.Linear(8, 8, bias=False).to(device_type),
                 reshard_after_forward=False,
+                mesh=mesh,
             )
             for _ in range(2)
         ]
@@ -2893,8 +2893,8 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         self.assertTrue(owner_state._state_ctx.gradient_reduction_pending)
         handle.wait()
 
-    @skip_if_lt_x_gpu(2)
     @onlyAccelerator
+    @skip_if_lt_x_gpu(2)
     def test_manual_backward_finalization_persistent_reduce_scatter_input(self, device):
         device_type = torch.device(device).type
         self.run_subtests(
@@ -2940,8 +2940,8 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             self.assertIsInstance(param, DTensor)
             self.assertEqual(ref_param.grad, param.grad.full_tensor())
 
-    @skip_if_lt_x_gpu(2)
     @onlyAccelerator
+    @skip_if_lt_x_gpu(2)
     def test_manual_backward_finalization_recycles_across_streams(self, device):
         device_type = torch.device(device).type
         if device_type != "cuda":
@@ -2992,7 +2992,6 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             self.assertIsInstance(param, DTensor)
             self.assertEqual(ref_param.grad, param.grad.full_tensor())
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(4, allow_cpu=True)
     def test_manual_backward_finalization_rejects_partial_all_reduce(self, device):
         device_type = torch.device(device).type
@@ -3026,7 +3025,6 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             model.finalize_backward()
         model.reset_iter_state()
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_gradient_accumulation(self, device):
         """
@@ -3231,7 +3229,6 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                 # gradient accumulation with and without communication
                 _optim.zero_grad(set_to_none=(iter_idx % 2))
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_1f1b_microbatching(self, device):
         device_type = torch.device(device).type
