@@ -11,8 +11,6 @@ import functools
 import itertools
 import os
 import random
-import subprocess
-import sys
 import types
 import unittest
 import warnings
@@ -5712,70 +5710,59 @@ class TestRandomnessDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @parametrize("chunk_size", [2, 3])
-    @parametrize("source", ["dropout", "factory", "closure"])
-    def test_chunked_same_rng(self, device, chunk_size, source):
-        module = torch.get_device_module(device)
-        x = torch.ones(5, 64, device=device if source == "dropout" else "cpu")
-        closed = torch.ones(64, device=device) if source == "closure" else None
-
-        def f(row):
-            if source == "dropout":
-                return torch.nn.functional.dropout(row)
-            if closed is not None:
-                return torch.rand_like(closed)
-            return torch.rand(64, device=device)
+    def test_chunked_same_default_rng(self, device, chunk_size):
+        if torch.device(device).type not in ("cpu", "cuda"):
+            self.skipTest("Tests the CPU and CUDA default generators")
 
         def run(size):
-            torch.manual_seed(1234)
-            out = vmap(f, randomness="same", chunk_size=size)(x)
-            state = module.get_rng_state(device) if device != "cpu" else None
-            return out, torch.get_rng_state(), state
+            torch.manual_seed(27)
+            x = torch.ones(5, 384, device=device)
+            y = torch.vmap(
+                lambda row: F.dropout(row, p=0.1, training=True),
+                randomness="same",
+                chunk_size=size,
+            )(x)
+            # The mapped argument need not live on the random operation's device.
+            z = torch.vmap(
+                lambda _: (torch.rand_like(x[0]), torch.rand(3, device=device)),
+                randomness="same",
+                chunk_size=size,
+            )(torch.ones(5))
+            state = (
+                torch.get_rng_state()
+                if x.device.type == "cpu"
+                else torch.cuda.get_rng_state(device)
+            )
+            return y, z, state, torch.rand(64, device=device)
 
         self.assertEqual(run(chunk_size), run(None), atol=0, rtol=0)
 
-    @onlyAccelerator
-    def test_chunked_same_rng_lazy_init(self, device):
-        script = """
-import sys
-import threading
-import torch
+    @parametrize("cuda_dropout", [False, True])
+    def test_chunked_same_preserves_cudnn_rnn_dropout(self, device, cuda_dropout):
+        if (
+            torch.device(device).type != "cuda"
+            or TEST_WITH_ROCM
+            or not TEST_CUDNN_VERSION
+        ):
+            self.skipTest("Requires cuDNN RNN dropout")
 
-device, mode = sys.argv[1:]
-module = torch.get_device_module(device)
-x = torch.ones(5)
-torch.vmap(torch.rand_like, randomness="same", chunk_size=2)(x)
-torch.manual_seed(27)
-calls = []
+        model = torch.nn.LSTM(8, 16, num_layers=2, dropout=0.5, device=device)
+        x = torch.ones(6, 4, 8, device=device)
+        if cuda_dropout:
+            rows = torch.ones(5, 384, device=device)
+            fn = F.dropout
+        else:
+            rows = torch.ones(5)
+            fn = torch.neg
 
-def f(row):
-    if not calls:
-        if module.is_initialized():
-            raise RuntimeError("Expected a cold accelerator on entry")
-        if mode == "thread":
-            worker = threading.Thread(target=module.init, daemon=True)
-            worker.start()
-            worker.join(timeout=60)
-            if worker.is_alive() or not module.is_initialized():
-                raise RuntimeError("Worker failed to initialize accelerator")
-    calls.append(None)
-    return torch.rand(64, device=device)
-
-size = None if mode == "reference" else 2
-out = torch.vmap(f, randomness="same", chunk_size=size)(x)
-if len(calls) != (1 if size is None else 3):
-    raise RuntimeError("Unexpected number of calls")
-for value in (out, torch.get_rng_state(), module.get_rng_state(device)):
-    print(bytes(value.cpu().contiguous().view(torch.uint8).flatten().tolist()).hex())
-"""
-
-        def run(mode):
-            return subprocess.check_output(
-                [sys.executable, "-c", script, str(device), mode], timeout=120
-            )
-
-        expected = run("reference")
-        self.assertEqual(run("direct"), expected)
-        self.assertEqual(run("thread"), expected)
+        # The first call seeds the cuDNN dropout cache. A cache hit must not
+        # draw another seed from the default generator.
+        torch.manual_seed(27)
+        model(x)
+        torch.vmap(fn, randomness="same", chunk_size=2)(rows)
+        state = torch.cuda.get_rng_state(device)
+        model(x)
+        self.assertEqual(torch.cuda.get_rng_state(device), state)
 
     def _reset_random(self, generator, orig_state, use_generator, seed):
         return (

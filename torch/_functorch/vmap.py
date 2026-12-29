@@ -410,34 +410,12 @@ def _concat_chunked_outputs(
     return flat_output
 
 
-@contextlib.contextmanager
-def _chunk_rng_states() -> Generator[list[tuple[torch.Generator, Tensor]], None, None]:
-    # Random draws can target devices absent from the inputs (e.g. closures).
-    states: list[tuple[torch.Generator, Tensor]] = []
-    accelerator = torch.accelerator.current_accelerator()
-    if accelerator is None or accelerator.type not in ("cuda", "xpu"):
-        yield states
-        return
-
-    module = torch.get_device_module(accelerator)
-
-    # A different thread may perform lazy initialization. Register under
-    # the same lock, but never hold it while executing the mapped function.
-    if module.is_initialized() or hasattr(module._tls, "is_initializing"):
-        states.extend((gen, gen.get_state()) for gen in module.default_generators)
-        yield states
-        return
-
-    with module._initialization_lock:
-        if module.is_initialized():
-            states.extend((gen, gen.get_state()) for gen in module.default_generators)
-        else:
-            module._pending_rng_states[id(states)] = states
-    try:
-        yield states
-    finally:
-        with module._initialization_lock:
-            module._pending_rng_states.pop(id(states), None)
+def _save_cuda_states(states: list[tuple[int, int, int]]) -> None:
+    # Even reading RNG state uses a generator slot during graph capture.
+    if not torch.cuda.is_current_stream_capturing():
+        for device, gen in enumerate(torch.cuda.default_generators):
+            state = gen.clone_state()
+            states.append((device, state.initial_seed(), state.get_offset()))
 
 
 # Applies vmap on chunked_input and returns concatenated output over the chunks.
@@ -452,9 +430,13 @@ def _chunked_vmap(
 ) -> Any:
     chunks_output: list[Any] = []
     rs = torch.get_rng_state() if randomness == "same" else None
+    cuda_states: list[tuple[int, int, int]] = []
+    # The first CUDA operation may be inside func, even for CPU inputs.
     with (
-        _chunk_rng_states() if rs is not None else contextlib.nullcontext(())
-    ) as states:
+        torch.cuda._on_init(partial(_save_cuda_states, cuda_states))
+        if rs is not None
+        else contextlib.nullcontext()
+    ):
         for flat_args_tuple in chunks_flat_args:
             flat_args = list(flat_args_tuple)
             batch_size = _validate_and_get_batch_size(flat_in_dims, flat_args)
@@ -475,8 +457,8 @@ def _chunked_vmap(
             if rs is not None:
                 torch.set_rng_state(rs)
                 if chunks_output:
-                    for generator, state in states:
-                        generator.set_state(state)
+                    for device, seed, offset in cuda_states:
+                        torch._C._cuda_restoreVmapRNGState(device, seed, offset)
             chunks_output.append(
                 _flat_vmap(
                     func,
