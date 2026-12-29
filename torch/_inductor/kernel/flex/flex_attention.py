@@ -591,6 +591,10 @@ def flex_attention(
     # Resolved once: options, then descriptor use, then the QK chunk widths. On ROCm
     # descriptor use depends on the config, so it is decided in the loop below.
     fwd_kernel_options = resolve_fwd_kernel_options(kernel_options)
+    # ROCm reports device type "cuda", so route it exclusively. The generic
+    # probe excludes HIP only in its CUDA arm, so it can read true on a ROCm
+    # host and would then enable descriptors under NVIDIA's rules, skipping
+    # the ROCm floor, the gfx1250 probe and the operand policy.
     is_rocm = torch.version.hip is not None and query.get_device().type == "cuda"
     use_tma: bool | None = None
     if not is_rocm:
@@ -649,6 +653,8 @@ def flex_attention(
         )
 
     original_kernel_options = kernel_options.copy()
+    # The extension hook may render the templates, which need the chunk widths.
+    set_qk_head_dim_chunks(original_kernel_options, head_dim, allow_split=False)
     device = query.get_device()
     default_num_xccs = _default_num_xccs(device)
     hinted_work_items: list[sympy.Expr] = []
@@ -701,13 +707,8 @@ def flex_attention(
                 )
             continue
 
-        # Descriptor selection runs after the tile rejection above so a config
+        # ROCm descriptor selection runs after the tile rejection above so a config
         # that is about to be discarded cannot install descriptor range bounds.
-        #
-        # ROCm reports device type "cuda", so route it exclusively. The generic
-        # probe excludes HIP only in its CUDA arm, so it can read true on a ROCm
-        # host and would then enable descriptors under NVIDIA's rules, skipping
-        # the ROCm floor, the gfx1250 probe and the operand policy.
         if is_rocm:
             # A default of True means "absent": omission keeps automatic selection,
             # while any explicit falsy value (False, 0, None) forces pointer loads.

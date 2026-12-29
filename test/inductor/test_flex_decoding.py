@@ -1058,14 +1058,14 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         "head_dim,use_tma,chunk1", [(96, True, 32), (576, True, 64), (96, False, 0)]
     )
     def test_qk_head_dim_split(self, device, head_dim, use_tma, chunk1):
-        q = torch.randn(1, 8, 1, head_dim, device=device, dtype=torch.float16)
+        q = torch.randn(1, 8, 3, head_dim, device=device, dtype=torch.float16)
         k = torch.randn(1, 2, 1024, head_dim, device=device, dtype=torch.float16)
         v = torch.randn(1, 2, 1024, head_dim, device=device, dtype=torch.float16)
 
         def fn(q, k, v):
-            return flex_attention(
-                q, k, v, enable_gqa=True, kernel_options={"USE_TMA": use_tma}
-            )
+            # The passed chunk width must have no effect.
+            options = {"USE_TMA": use_tma, "QK_HEAD_DIM_CHUNK1": 16}
+            return flex_attention(q, k, v, enable_gqa=True, kernel_options=options)
 
         # Force the split decision, so the test does not depend on the heuristic.
         with patch.object(

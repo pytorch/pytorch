@@ -4947,7 +4947,9 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         v = torch.randn(1, 4, 512, v_head_dim, device=device, dtype=dtype)
 
         def fn(q, k, v):
-            return flex_attention(q, k, v, kernel_options={"USE_TMA": use_tma})
+            # The passed chunk width must have no effect.
+            options = {"USE_TMA": use_tma, "QK_HEAD_DIM_CHUNK1": 16}
+            return flex_attention(q, k, v, kernel_options=options)
 
         # Force the split decision, so the test does not depend on the heuristic.
         with patch.object(

@@ -529,7 +529,7 @@ def set_qk_head_dim_chunks(
     if chunks is None:
         chunks = (kernel_options["QK_HEAD_DIM_ROUNDED"], 0)
     else:
-        # Exact chunks never read past the head dim.
+        # Exact QK chunks need no mask; a split implies descriptors, which bound V.
         kernel_options["SAFE_HEAD_DIM"] = True
     kernel_options["QK_HEAD_DIM_CHUNK0"], kernel_options["QK_HEAD_DIM_CHUNK1"] = chunks
 
