@@ -1,8 +1,8 @@
 """
-How VariableBuilder wraps sourced containers: namedtuples, dicts, sets and
-frozensets, instances of user-defined subclasses of dict, tuple, list, deque,
-set and frozenset, and dict key views. `VariableBuilder._wrap` decides which
-function to call.
+How VariableBuilder wraps sourced containers: namedtuples, dicts, sets,
+frozensets of torch functions and ops, instances of user-defined subclasses of
+dict, tuple, list, deque, set and frozenset, other frozensets, and dict key
+views. `VariableBuilder._wrap` decides which function to call.
 """
 
 import collections
@@ -559,7 +559,9 @@ def wrap_deque_subclass(
     )
 
 
-def wrap_set_subclass(
+# Instances of subclasses of set and frozenset, and exact frozensets that the
+# earlier branches of VariableBuilder._wrap don't take.
+def wrap_set_subclass_or_frozenset(
     builder: VariableBuilder, value: set[Any] | frozenset[Any]
 ) -> VariableTracker:
     builder.install_guards(
