@@ -253,16 +253,20 @@ def _load_state_dict(
         if planner is None:
             raise AssertionError("planner is None")
         if metadata is None:
-            error_parts = ["metadata is None"]
+            # The broad fallback above is how the loader discovers rank-local
+            # checkpoints, since readers don't share a missing-file exception.
+            # Once both reads fail, preserve the reader's global exception so
+            # callers keep its type and structured traits.
             if global_metadata_exc is not None:
-                error_parts.append(
-                    f"global metadata read failed: {global_metadata_exc}"
-                )
+                if rank_metadata_exc is not None:
+                    global_metadata_exc.add_note(
+                        "rank local metadata read also failed: "
+                        f"{rank_metadata_exc!r}"
+                    )
+                raise global_metadata_exc
             if rank_metadata_exc is not None:
-                error_parts.append(
-                    f"rank local metadata read failed: {rank_metadata_exc}"
-                )
-            raise AssertionError("; ".join(error_parts))
+                raise rank_metadata_exc
+            raise AssertionError("metadata is None")
         planner.set_up_planner(state_dict, metadata, distW.is_coordinator)
 
         if (
