@@ -184,7 +184,6 @@ torch/_rocm_init.py
 .ninja_deps
 .ninja_log
 compile_commands.json
-CMakeUserPresets.json
 *.egg-info/
 docs/source/scripts/activation_images/
 docs/source/scripts/quantization_backend_configs/
@@ -308,6 +307,9 @@ agent_space/
 
 # Downloaded bazel
 tools/bazel
+
+# Personal CMake presets
+CMakeUserPresets.json
 
 # Visual Studio Code files
 .vs
