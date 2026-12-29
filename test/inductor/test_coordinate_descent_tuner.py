@@ -1188,6 +1188,311 @@ class TestCoordinateDescentTunerDevice(TestCase):
         for meta_min_rblock in observed_min_rblocks:
             self.assertEqual(meta_min_rblock, min_rblock)
 
+    def test_disable_autotune_dispatch_modes(self, device):
+        from torch._ops import _len_torch_dispatch_stack_pre_dispatch
+        from torch.utils._python_dispatch import (
+            _get_current_dispatch_mode_stack,
+            TorchDispatchMode,
+        )
+
+        events = []
+
+        class RecordingMode(TorchDispatchMode):
+            def __init__(self, name, ignore):
+                self.name = name
+                self._ignore = ignore
+
+            def ignore_compile_internals(self):
+                return self._ignore
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                events.append((self.name, str(func)))
+                return func(*args, **(kwargs or {}))
+
+        outer = RecordingMode("outer", ignore=False)
+        ignored = RecordingMode("ignored", ignore=True)
+        inner = RecordingMode("inner", ignore=False)
+
+        with outer, ignored, inner:
+            before_stack = _get_current_dispatch_mode_stack()
+            with triton_heuristics._disable_autotune_dispatch_modes():
+                self.assertFalse(torch.is_grad_enabled())
+                self.assertEqual(_get_current_dispatch_mode_stack(), [outer, inner])
+                torch.empty((2,), device=device).zero_()
+            self.assertEqual(_get_current_dispatch_mode_stack(), before_stack)
+            self.assertTrue(torch.is_grad_enabled())
+
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                with triton_heuristics._disable_autotune_dispatch_modes():
+                    raise RuntimeError("boom")
+            self.assertEqual(_get_current_dispatch_mode_stack(), before_stack)
+
+        self.assertEqual(
+            events,
+            [
+                ("inner", "aten.empty.memory_format"),
+                ("outer", "aten.empty.memory_format"),
+                ("inner", "aten.zero_.default"),
+                ("outer", "aten.zero_.default"),
+            ],
+        )
+
+        from torch._subclasses.functional_tensor import FunctionalTensorMode
+        from torch._subclasses.schema_check_mode import SchemaCheckMode
+
+        with FunctionalTensorMode(pre_dispatch=True):
+            self.assertEqual(_len_torch_dispatch_stack_pre_dispatch(), 1)
+            with triton_heuristics._disable_autotune_dispatch_modes():
+                self.assertEqual(_len_torch_dispatch_stack_pre_dispatch(), 0)
+                torch.empty((2,), device=device)
+            self.assertEqual(_len_torch_dispatch_stack_pre_dispatch(), 1)
+
+        schema_mode = SchemaCheckMode()
+        schema_mode._dispatch_key = torch._C.DispatchKey.PreDispatch
+        with schema_mode:
+            self.assertEqual(_len_torch_dispatch_stack_pre_dispatch(), 1)
+            with triton_heuristics._disable_autotune_dispatch_modes():
+                self.assertEqual(_len_torch_dispatch_stack_pre_dispatch(), 1)
+                torch.empty((2,), device=device)
+            self.assertEqual(_len_torch_dispatch_stack_pre_dispatch(), 1)
+
+    def test_autotune_entrypoints_disable_ignored_dispatch_modes(self, device):
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class RecordingMode(TorchDispatchMode):
+            def __init__(self, ignore):
+                self._ignore = ignore
+                self.ops = []
+
+            def ignore_compile_internals(self):
+                return self._ignore
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                self.ops.append(str(func))
+                return func(*args, **(kwargs or {}))
+
+        def make_modes_and_input():
+            return (
+                RecordingMode(True),
+                RecordingMode(False),
+                torch.zeros((4,), device=device, requires_grad=True),
+            )
+
+        def probe_scratch_op():
+            if torch.is_grad_enabled():
+                raise AssertionError("expected grad disabled during autotuning")
+            torch.empty((2,), device=device).zero_()
+            return 1.0
+
+        class _DummyLauncher:
+            def __init__(self):
+                self.config = SimpleNamespace(
+                    kwargs={"XBLOCK": 64},
+                    num_warps=4,
+                    num_stages=2,
+                )
+                self.n_regs = 0
+                self.n_spills = 0
+                self.shared = 0
+                self.cache_hash = "hash"
+
+        launcher = _DummyLauncher()
+
+        # 1. autotune_to_one_config -> benchmark_all_configs -> bench
+        tuner = object.__new__(CachingAutotuner)
+        tuner.fn = SimpleNamespace(__name__="dummy")
+        tuner.inductor_meta = {}
+        tuner.compile_id = None
+        tuner.is_backward = False
+        tuner.precompile_time_taken_ns = 0
+        tuner.benchmark_failure_reasons = {}
+        tuner.launchers = [launcher]
+        tuner._keep_launcher = lambda _: None
+        tuner._close_static_launcher = lambda _: None
+        tuner.save_cache_hook = None
+        tuner.coordesc_tuner = SimpleNamespace(
+            cache_benchmark_result=lambda *a, **kw: None
+        )
+        tuner.bench = lambda *a, **kw: probe_scratch_op()
+        tuner.reset_to_zero_args = lambda *a, **kw: a[0].zero_()
+        ignored_mode, kept_mode, x = make_modes_and_input()
+        with (
+            ignored_mode,
+            kept_mode,
+            mock.patch.object(triton_heuristics.TritonBundler, "put_winner"),
+        ):
+            tuner.autotune_to_one_config(x)
+        self.assertEqual(ignored_mode.ops, [])
+        self.assertIn("aten.empty.memory_format", kept_mode.ops)
+        self.assertIn("aten.zero_.default", kept_mode.ops)
+
+        # 2. _combo_sequential_autotune
+        combo_tuner = object.__new__(CachingAutotuner)
+        combo_tuner.fn = SimpleNamespace(__name__="dummy")
+        combo_tuner.inductor_meta = {
+            "combo_tuning_groups": [
+                {
+                    "member_indices": [0],
+                    "configs": [launcher.config],
+                    "skip_rblock": False,
+                }
+            ],
+            "combo_warp_stage_candidates": [(4, 2)],
+        }
+        combo_tuner._ensure_kernel_loaded = lambda: None
+        combo_tuner.bench = lambda *a, **kw: probe_scratch_op()
+        combo_tuner.coordesc_tuner = SimpleNamespace(
+            cache_benchmark_result=lambda *a, **kw: None
+        )
+        combo_tuner.autotune_time_taken_ns = 0
+        combo_tuner.save_cache_hook = None
+        ignored_mode, kept_mode, x = make_modes_and_input()
+        with ignored_mode, kept_mode:
+            combo_tuner._combo_sequential_autotune(launcher, x)
+        self.assertEqual(ignored_mode.ops, [])
+        self.assertIn("aten.empty.memory_format", kept_mode.ops)
+
+        # 3. coordinate_descent_tuning
+        coord_tuner = object.__new__(CachingAutotuner)
+        coord_tuner._should_coordesc_tune = True
+        coord_tuner.inductor_meta = {"kernel_name": "dummy"}
+        coord_tuner.compile_id = None
+        coord_tuner.is_backward = False
+        coord_tuner._coordinate_descent_tuning = lambda l, *a, **kw: (
+            probe_scratch_op() and l
+        )
+        ignored_mode, kept_mode, x = make_modes_and_input()
+        with ignored_mode, kept_mode:
+            coord_tuner.coordinate_descent_tuning(launcher, x)
+        self.assertEqual(ignored_mode.ops, [])
+        self.assertIn("aten.empty.memory_format", kept_mode.ops)
+
+        # 4. DebugAutotuner._measure_bandwidth
+        dbg_tuner = object.__new__(triton_heuristics.DebugAutotuner)
+        dbg_tuner.with_profiler = False
+        dbg_tuner.inductor_meta = {"kernel_num_gb": 1.0}
+        dbg_tuner.fn = SimpleNamespace(arg_names=[])
+        dbg_tuner.bench = lambda *a, **kw: probe_scratch_op()
+        dbg_tuner.reset_to_zero_args = lambda *a, **kw: a[0].zero_()
+        ignored_mode, kept_mode, x = make_modes_and_input()
+        with ignored_mode, kept_mode:
+            dbg_tuner._measure_bandwidth(launcher, "dummy", x)
+        self.assertEqual(ignored_mode.ops, [])
+        self.assertIn("aten.empty.memory_format", kept_mode.ops)
+        self.assertIn("aten.zero_.default", kept_mode.ops)
+
+    @config.patch({"coordinate_descent_tuning": True, "force_disable_caches": True})
+    def test_autotune_hides_scratch_ops_from_ignored_dispatch_mode(self, device):
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class OpLog(TorchDispatchMode):
+            @classmethod
+            def ignore_compile_internals(cls):
+                return True
+
+            def __init__(self):
+                super().__init__()
+                self.ops = []
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                self.ops.append(str(func))
+                return func(*args, **(kwargs or {}))
+
+        def fn(x):
+            return (x.sin() * x).sum(-1)
+
+        x = torch.randn(4096, 4096, device=device)
+        ref = fn(x)
+        torch._dynamo.reset()
+        counters.clear()
+
+        with fresh_cache():
+            compiled = torch.compile(fn, backend="inductor")
+            log0 = OpLog()
+            with log0:
+                out0 = compiled(x)
+            self.assertGreater(counters["inductor"]["coordesc_tuning_bench"], 0)
+
+            log1 = OpLog()
+            with log1:
+                out1 = compiled(x)
+
+        self.assertEqual(out0, ref)
+        self.assertEqual(out1, ref)
+        self.assertEqual(
+            [op for op in log0.ops if op.startswith("aten.")],
+            [],
+            f"unexpected scratch ops seen on tuning call: {log0.ops}",
+        )
+        self.assertEqual(
+            [op for op in log1.ops if op.startswith("aten.")],
+            [],
+            f"unexpected scratch ops seen on cached call: {log1.ops}",
+        )
+
+    @config.patch({"coordinate_descent_tuning": True, "force_disable_caches": True})
+    def test_sac_recompute_autotune_does_not_fail(self, device):
+        from torch.utils.checkpoint import (
+            checkpoint,
+            CheckpointPolicy,
+            create_selective_checkpoint_contexts,
+        )
+
+        def block_fn(x):
+            return (x.sin() * x).sum(-1)
+
+        with fresh_cache():
+            # Part A: kernel first tuned during SAC recompute.
+            torch._dynamo.reset()
+            counters.clear()
+            compiled = torch.compile(block_fn, backend="inductor")
+
+            def policy_recompute(ctx, func, *args, **kwargs):
+                return CheckpointPolicy.PREFER_RECOMPUTE
+
+            def block(x):
+                return compiled(x)
+
+            x = torch.randn(4096, 4096, device=device, requires_grad=True)
+            compiled(x)
+            out = checkpoint(
+                block,
+                x,
+                use_reentrant=False,
+                context_fn=lambda: create_selective_checkpoint_contexts(
+                    policy_recompute
+                ),
+            )
+            torch._dynamo.reset()
+            counters.clear()
+            out.sum().backward()
+            self.assertGreater(counters["inductor"]["coordesc_tuning_bench"], 0)
+            self.assertIsNotNone(x.grad)
+
+            # Part B: kernel first tuned during SAC forward does not pass scratch ops to policy.
+            torch._dynamo.reset()
+            counters.clear()
+            compiled2 = torch.compile(block_fn, backend="inductor")
+            policy_ops = []
+
+            def block2(x):
+                return compiled2(x)
+
+            def policy_record(ctx, func, *args, **kwargs):
+                policy_ops.append(str(func))
+                return CheckpointPolicy.PREFER_RECOMPUTE
+
+            x2 = torch.randn(4096, 4096, device=device, requires_grad=True)
+            checkpoint(
+                block2,
+                x2,
+                use_reentrant=False,
+                context_fn=lambda: create_selective_checkpoint_contexts(policy_record),
+            )
+            self.assertGreater(counters["inductor"]["coordesc_tuning_bench"], 0)
+            self.assertNotIn("aten.empty.memory_format", policy_ops)
+            self.assertNotIn("aten.zero_.default", policy_ops)
+
 
 instantiate_device_type_tests(
     TestCoordinateDescentTunerDevice, globals(), allow_xpu=True, except_for="cpu"

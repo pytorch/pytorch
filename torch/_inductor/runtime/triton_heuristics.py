@@ -808,6 +808,49 @@ def _resolve_load_device(device: int | None, device_type: str) -> int | None:
     return get_interface_for_device(device_type.replace("hip", "cuda")).current_device()
 
 
+@contextlib.contextmanager
+def _disable_autotune_dispatch_modes():
+    """
+    Temporarily disable TorchDispatchModes that ignore compile internals so
+    runtime autotuning scratch ops are not intercepted (e.g., by SAC).
+    """
+    from torch._ops import (
+        _len_torch_dispatch_stack_pre_dispatch,
+        _pop_mode_from_pre_dispatch,
+    )
+    from torch.utils._python_dispatch import _pop_mode, _push_mode
+
+    pre_dispatch_len = _len_torch_dispatch_stack_pre_dispatch()
+    mode_len = torch._C._len_torch_dispatch_stack()
+    if pre_dispatch_len == 0 and mode_len == 0:
+        with torch.no_grad():
+            yield
+        return
+
+    old_pre_dispatch_modes = [
+        _pop_mode_from_pre_dispatch() for _ in range(pre_dispatch_len)
+    ]
+    old_modes = [_pop_mode() for _ in range(mode_len)]
+    try:
+        for mode in reversed(old_pre_dispatch_modes):
+            if not mode.ignore_compile_internals():
+                _push_mode(mode)
+        for mode in reversed(old_modes):
+            if not mode.ignore_compile_internals():
+                _push_mode(mode)
+        with torch.no_grad():
+            yield
+    finally:
+        for _ in range(torch._C._len_torch_dispatch_stack()):
+            _pop_mode()
+        for _ in range(_len_torch_dispatch_stack_pre_dispatch()):
+            _pop_mode_from_pre_dispatch()
+        for mode in reversed(old_modes):
+            _push_mode(mode)
+        for mode in reversed(old_pre_dispatch_modes):
+            _push_mode(mode)
+
+
 class CachingAutotuner(KernelInterface):
     """
     Simplified version of Triton autotuner that has no invalidation
@@ -2364,6 +2407,7 @@ class CachingAutotuner(KernelInterface):
             # configs are benchmarked through its launchers.
             self.precompile()
         with (
+            _disable_autotune_dispatch_modes(),
             dynamo_timed(
                 "CachingAutotuner.benchmark_all_configs",
                 log_pt2_compile_event=True,
@@ -2519,61 +2563,117 @@ class CachingAutotuner(KernelInterface):
         if not combo_tuning_groups:
             return launcher
 
-        self._ensure_kernel_loaded()
+        with _disable_autotune_dispatch_modes():
+            self._ensure_kernel_loaded()
 
-        combo_meta = self.inductor_meta.get("combo_grid_meta") or {}
-        block_arg_names = OrderedSet(combo_meta.get("block_arg_names", ()))
-        best_config = launcher.config
-        current_kwargs = dict(best_config.kwargs)
-        base_num_warps = best_config.num_warps
-        base_num_stages = best_config.num_stages
+            combo_meta = self.inductor_meta.get("combo_grid_meta") or {}
+            block_arg_names = OrderedSet(combo_meta.get("block_arg_names", ()))
+            best_config = launcher.config
+            current_kwargs = dict(best_config.kwargs)
+            base_num_warps = best_config.num_warps
+            base_num_stages = best_config.num_stages
 
-        start_time = time.time_ns()
-        best_time = self.bench(launcher, *args, **kwargs)
-        counters["inductor"]["combo_autotune_bench"] += 1
-        self.coordesc_tuner.cache_benchmark_result(launcher.config, best_time)
-        log.debug(
-            "  Phase 1 baseline: %s warps=%d time=%f",
-            dict(current_kwargs),
-            base_num_warps,
-            best_time,
-        )
-
-        # Phase 1: Tune block sizes per sub-kernel (largest first).
-        # warps/stages stay fixed at base config values.
-        for gi, group in enumerate(combo_tuning_groups):
-            member_indices = group["member_indices"]
-            cfgs = group["configs"]
-            skip_rblock = group["skip_rblock"]
-
-            if len(cfgs) <= 1:
-                log.debug("  Phase 1 group %d SK%s: 1 config, skip", gi, member_indices)
-                continue
-
+            start_time = time.time_ns()
+            best_time = self.bench(launcher, *args, **kwargs)
+            counters["inductor"]["combo_autotune_bench"] += 1
+            self.coordesc_tuner.cache_benchmark_result(launcher.config, best_time)
             log.debug(
-                "  Phase 1 group %d SK%s: trying %d configs, current_kwargs=%s",
-                gi,
-                member_indices,
-                len(cfgs),
+                "  Phase 1 baseline: %s warps=%d time=%f",
                 dict(current_kwargs),
+                base_num_warps,
+                best_time,
             )
-            for ci, cfg in enumerate(cfgs):
-                trial_kwargs = dict(current_kwargs)
-                for idx in member_indices:
-                    _update_combo_kernel_kwargs(
-                        trial_kwargs, cfg.kwargs, idx, skip_rblock, block_arg_names
+
+            # Phase 1: Tune block sizes per sub-kernel (largest first).
+            # warps/stages stay fixed at base config values.
+            for gi, group in enumerate(combo_tuning_groups):
+                member_indices = group["member_indices"]
+                cfgs = group["configs"]
+                skip_rblock = group["skip_rblock"]
+
+                if len(cfgs) <= 1:
+                    log.debug(
+                        "  Phase 1 group %d SK%s: 1 config, skip", gi, member_indices
+                    )
+                    continue
+
+                log.debug(
+                    "  Phase 1 group %d SK%s: trying %d configs, current_kwargs=%s",
+                    gi,
+                    member_indices,
+                    len(cfgs),
+                    dict(current_kwargs),
+                )
+                for ci, cfg in enumerate(cfgs):
+                    trial_kwargs = dict(current_kwargs)
+                    for idx in member_indices:
+                        _update_combo_kernel_kwargs(
+                            trial_kwargs, cfg.kwargs, idx, skip_rblock, block_arg_names
+                        )
+
+                    if trial_kwargs == current_kwargs:
+                        log.debug("    cfg[%d] skip (same as current)", ci)
+                        continue
+
+                    trial_config = triton.Config(
+                        trial_kwargs,
+                        num_warps=base_num_warps,
+                        num_stages=base_num_stages,
                     )
 
-                if trial_kwargs == current_kwargs:
-                    log.debug("    cfg[%d] skip (same as current)", ci)
+                    with self.lock:
+                        trial_launcher = self._precompile_config(
+                            trial_config
+                        ).make_launcher()
+                    trial_time = self.bench(trial_launcher, *args, **kwargs)
+                    counters["inductor"]["combo_autotune_bench"] += 1
+                    self.coordesc_tuner.cache_benchmark_result(trial_config, trial_time)
+
+                    improved = trial_time < best_time
+                    log.debug(
+                        "    cfg[%d] trial=%s time=%f%s",
+                        ci,
+                        dict(trial_kwargs),
+                        trial_time,
+                        " (BETTER)" if improved else "",
+                    )
+                    if improved:
+                        best_time = trial_time
+                        launcher = trial_launcher
+                        current_kwargs = trial_kwargs
+
+                log.debug(
+                    "  Phase 1 group %d winner: current_kwargs=%s",
+                    gi,
+                    dict(current_kwargs),
+                )
+
+            # Phase 2: Re-tune num_warps/num_stages with finalized block sizes.
+            # Block sizes are now optimal — find the best warp/stage pair for them.
+            warp_stage_candidates = self.inductor_meta.get(
+                "combo_warp_stage_candidates"
+            )
+            log.debug(
+                "  Phase 2: blocks=%s, trying %d warp/stage pairs",
+                dict(current_kwargs),
+                len(warp_stage_candidates),
+            )
+            best_warps = launcher.config.num_warps
+            best_stages = launcher.config.num_stages
+            for num_warps, num_stages in warp_stage_candidates:
+                if num_warps == best_warps and num_stages == best_stages:
+                    log.debug(
+                        "    warps=%d stages=%d skip (same as current)",
+                        num_warps,
+                        num_stages,
+                    )
                     continue
 
                 trial_config = triton.Config(
-                    trial_kwargs,
-                    num_warps=base_num_warps,
-                    num_stages=base_num_stages,
+                    dict(current_kwargs),
+                    num_warps=num_warps,
+                    num_stages=num_stages,
                 )
-
                 with self.lock:
                     trial_launcher = self._precompile_config(
                         trial_config
@@ -2584,66 +2684,17 @@ class CachingAutotuner(KernelInterface):
 
                 improved = trial_time < best_time
                 log.debug(
-                    "    cfg[%d] trial=%s time=%f%s",
-                    ci,
-                    dict(trial_kwargs),
+                    "    warps=%d stages=%d time=%f%s",
+                    num_warps,
+                    num_stages,
                     trial_time,
                     " (BETTER)" if improved else "",
                 )
                 if improved:
                     best_time = trial_time
                     launcher = trial_launcher
-                    current_kwargs = trial_kwargs
-
-            log.debug(
-                "  Phase 1 group %d winner: current_kwargs=%s",
-                gi,
-                dict(current_kwargs),
-            )
-
-        # Phase 2: Re-tune num_warps/num_stages with finalized block sizes.
-        # Block sizes are now optimal — find the best warp/stage pair for them.
-        warp_stage_candidates = self.inductor_meta.get("combo_warp_stage_candidates")
-        log.debug(
-            "  Phase 2: blocks=%s, trying %d warp/stage pairs",
-            dict(current_kwargs),
-            len(warp_stage_candidates),
-        )
-        best_warps = launcher.config.num_warps
-        best_stages = launcher.config.num_stages
-        for num_warps, num_stages in warp_stage_candidates:
-            if num_warps == best_warps and num_stages == best_stages:
-                log.debug(
-                    "    warps=%d stages=%d skip (same as current)",
-                    num_warps,
-                    num_stages,
-                )
-                continue
-
-            trial_config = triton.Config(
-                dict(current_kwargs),
-                num_warps=num_warps,
-                num_stages=num_stages,
-            )
-            with self.lock:
-                trial_launcher = self._precompile_config(trial_config).make_launcher()
-            trial_time = self.bench(trial_launcher, *args, **kwargs)
-            counters["inductor"]["combo_autotune_bench"] += 1
-            self.coordesc_tuner.cache_benchmark_result(trial_config, trial_time)
-
-            improved = trial_time < best_time
-            log.debug(
-                "    warps=%d stages=%d time=%f%s",
-                num_warps,
-                num_stages,
-                trial_time,
-                " (BETTER)" if improved else "",
-            )
-            if improved:
-                best_time = trial_time
-                launcher = trial_launcher
-                best_warps = num_warps
-                best_stages = num_stages
+                    best_warps = num_warps
+                    best_stages = num_stages
 
         log.debug(
             "Combo sequential autotune for %s: best config %s, time %f",
@@ -2935,16 +2986,19 @@ class CachingAutotuner(KernelInterface):
         if not self._should_coordesc_tune:
             return launcher
 
-        with dynamo_timed(
-            "CachingAutotuner.coordinate_descent_tuning",
-            # These generate too many pt2_compile_event logs:
-            log_pt2_compile_event=False,
-            metadata={"kernel_name": self.inductor_meta.get("kernel_name")},
-            dynamo_compile_column_us="runtime_triton_autotune_time_us",
-            compile_id=self.compile_id,
-            is_backward=self.is_backward,
-            log_waitcounter=True,
-            waitcounter_name_override="triton_autotuner",
+        with (
+            _disable_autotune_dispatch_modes(),
+            dynamo_timed(
+                "CachingAutotuner.coordinate_descent_tuning",
+                # These generate too many pt2_compile_event logs:
+                log_pt2_compile_event=False,
+                metadata={"kernel_name": self.inductor_meta.get("kernel_name")},
+                dynamo_compile_column_us="runtime_triton_autotune_time_us",
+                compile_id=self.compile_id,
+                is_backward=self.is_backward,
+                log_waitcounter=True,
+                waitcounter_name_override="triton_autotuner",
+            ),
         ):
             return self._coordinate_descent_tuning(launcher, *args, **kwargs)
 
@@ -4382,14 +4436,17 @@ class DebugAutotuner(CachingAutotuner):
         return self.inductor_meta.get("kernel_name") or self.fn.__name__
 
     def _measure_bandwidth(self, launcher, kernel_name, /, *args, **kwargs):
-        ms = self.bench(launcher, *args, with_profiler=self.with_profiler, **kwargs)
-        # bench zeroes the reset_to_zero args and launches into them. Zero them again
-        # for the real launch, as benchmark_all_configs does after autotuning. Unlike
-        # cloning and restoring around bench, this also zeroes a non-zero buffer when
-        # tuning did not run (1 config or cache hit), but passing a non-zero buffer to
-        # reset_to_zero already violates Triton's contract and diverges across autotune
-        # cache hits and misses.
-        self.reset_to_zero_args(*args, **kwargs)
+        with _disable_autotune_dispatch_modes():
+            ms = self.bench(
+                launcher, *args, with_profiler=self.with_profiler, **kwargs
+            )
+            # bench zeroes the reset_to_zero args and launches into them. Zero them again
+            # for the real launch, as benchmark_all_configs does after autotuning. Unlike
+            # cloning and restoring around bench, this also zeroes a non-zero buffer when
+            # tuning did not run (1 config or cache hit), but passing a non-zero buffer to
+            # reset_to_zero already violates Triton's contract and diverges across autotune
+            # cache hits and misses.
+            self.reset_to_zero_args(*args, **kwargs)
         num_in_out_ptrs = len(
             [
                 arg_name
