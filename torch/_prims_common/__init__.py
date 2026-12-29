@@ -1353,6 +1353,18 @@ def get_higher_dtype(
     if b is None:
         return a
 
+    # Like torch.promote_types, uint16, uint32 and uint64 only promote with
+    # float16, bfloat16, float32 and float64, which win.
+    barebones_unsigned = (torch.uint16, torch.uint32, torch.uint64)
+    if a in barebones_unsigned or b in barebones_unsigned:
+        other = b if a in barebones_unsigned else a
+        if other in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            return other
+        raise RuntimeError(
+            "Promotion for uint16, uint32, uint64 types is not supported, "
+            f"attempted to promote {a} and {b}"
+        )
+
     ordered_datatypes = (
         (torch.bool,),
         (torch.uint8, torch.int8),
