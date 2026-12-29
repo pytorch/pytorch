@@ -1,6 +1,7 @@
 # Owner(s): ["module: inductor"]
 
 import re
+from unittest.mock import patch
 
 import torch
 from torch._inductor import config
@@ -104,6 +105,45 @@ class TestLowpCompare(TestCase):
         # differently from eager there; only the direct forms match it exactly.
         if shape_op != "alpha":
             self.assertEqual(x.grad, expected)
+
+    @dtypes(torch.bfloat16, torch.float16)
+    @parametrize("layout", ["channels_last", "transposed"])
+    @parametrize("functionalize_rng", [False, True])
+    @parametrize("fallback_random", [False, True])
+    def test_dropout_mask_is_not_rounded(
+        self, device, dtype, layout, functionalize_rng, fallback_random
+    ):
+        # The sample reaches the threshold compare through a permute, and is
+        # fp32 there.  Rounding it would change which elements are dropped.
+        if functionalize_rng and torch.device(device).type == "cpu":
+            self.skipTest("the CPU RNG cannot be functionalized")
+        x = torch.ones(8, 16, 64, 64, device=device, dtype=dtype)
+        if layout == "channels_last":
+            x = x.to(memory_format=torch.channels_last)
+        else:
+            x = x.transpose(1, 3)
+        x.requires_grad_(functionalize_rng)
+
+        def mask(round_compares):
+            torch._dynamo.reset()
+            with config.patch(
+                emulate_precision_casts=False,
+                emulate_precision_casts_on_saved_tensors=round_compares,
+                align_random_eager=True,
+                fallback_random=fallback_random,
+            ):
+                opt_fn = torch.compile(
+                    lambda x: torch.nn.functional.dropout(x, 0.5, True),
+                    backend="inductor",
+                    dynamic=False,
+                )
+                torch.manual_seed(1)
+                return opt_fn(x) != 0
+
+        with patch.object(
+            torch._functorch.config, "functionalize_rng_ops", functionalize_rng
+        ):
+            self.assertEqual(mask(True), mask(False))
 
 
 instantiate_device_type_tests(

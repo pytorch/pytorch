@@ -56,24 +56,6 @@ def _shape_to_offset(shape, device: torch.device, dtype: torch.dtype | None):
     return ((nelem - 1) // (block_size * grid_size * elems) + 1) * elems
 
 
-def mark_random_comparisons(graph: torch.fx.Graph) -> None:
-    """
-    Mark comparisons that read a random sample.  A bf16/fp16 sample is still
-    fp32 where it is compared, and eager's dropout compares it unrounded, so the
-    comparison lowerings must not round it.
-    """
-    casts = (aten._to_copy, torch.ops.prims.convert_element_type)
-    comparisons = (aten.eq, aten.ne, aten.lt, aten.le, aten.gt, aten.ge)
-    for node in graph.nodes:
-        if getattr(node.target, "overloadpacket", None) not in comparisons:
-            continue
-        source = node.args[0]
-        while getattr(source.target, "overloadpacket", None) in casts:
-            source = source.args[0]
-        if source.target is torch.ops.prims.inductor_random.default:
-            node.meta["compares_random_sample"] = True
-
-
 def replace_random_passes(gm: torch.fx.GraphModule):
     """Modify the given FX graph to use backend-native random ops"""
     if config.fallback_random:
@@ -85,7 +67,6 @@ def replace_random_passes(gm: torch.fx.GraphModule):
     if config.align_random_eager:
         with GraphTransformObserver(gm, "fuse_offset_creation_pass"):
             count += fuse_offset_creation_pass(gm.graph)
-    mark_random_comparisons(gm.graph)
 
     return count
 

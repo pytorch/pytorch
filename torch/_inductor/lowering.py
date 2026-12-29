@@ -908,6 +908,41 @@ def emulate_lowp_output_cast(x: TensorBox) -> TensorBox:
     return make_pointwise(lambda out: out, force_output_cast=True)(x)
 
 
+def _is_random_sample(node: Any) -> bool:
+    """
+    Whether node is a random sample, possibly cast or rearranged.  Layouts such
+    as channels_last put a permute between the sample and dropout's threshold.
+    """
+    moves = (
+        aten._to_copy,
+        torch.ops.prims.convert_element_type,
+        aten._reshape_alias,
+        aten.clone,
+        aten.expand,
+        aten.permute,
+        aten.reshape,
+        aten.select,
+        aten.slice,
+        aten.squeeze,
+        aten.transpose,
+        aten.unsqueeze,
+        aten.view,
+    )
+    while isinstance(node, torch.fx.Node):
+        if getattr(node.target, "overloadpacket", None) in moves:
+            node = node.args[0]
+            continue
+        if node.target is torch.ops.prims.inductor_random.default:
+            return True
+        # With functionalized RNG the sample is the first output of philox_rand.
+        return (
+            node.target is operator.getitem
+            and node.args[1] == 0
+            and node.args[0].target is torch.ops.rngprims.philox_rand.default
+        )
+    return False
+
+
 def make_pointwise(
     fn: Callable[..., Any],
     override_return_dtype: torch.dtype | None = None,
@@ -936,8 +971,8 @@ def make_pointwise(
 
     round_lowp_inputs rounds bf16/fp16 tensor operands to their dtype before fn,
     for ops such as comparisons where eager must be matched bit for bit.  It
-    applies only with config.emulate_precision_casts_on_saved_tensors, and not
-    inside pointwise subgraphs.
+    applies only with config.emulate_precision_casts_on_saved_tensors, not
+    inside pointwise subgraphs, and not to operands that are random samples.
     """
 
     def inner(*inputs: Any, alpha=None) -> TensorBox | _T:  # noqa: docstring_linter
@@ -1029,16 +1064,24 @@ def make_pointwise(
         # already rounded by promote_constants, so rounding them again is a no-op.
         # TODO: pointwise subgraphs are left unrounded.  This is a workaround for
         # flex attention, which declares its fp32 score with the query dtype;
-        # foreach_map and scan bodies stay unrounded along with it.  Comparisons
-        # with a random sample are left alone too, see mark_random_comparisons.
+        # foreach_map and scan bodies stay unrounded along with it.  Operands that
+        # are random samples are left alone too: the sample is still fp32 here,
+        # and eager's dropout compares it unrounded.
         round_inputs = False
+        random_operands: set[int] = set()
         if round_lowp_inputs and config.emulate_precision_casts_on_saved_tensors:
             from .subgraph_lowering import PointwiseSubgraphLowering
 
-            round_inputs = not isinstance(V.graph, PointwiseSubgraphLowering) and not (
-                current_node is not None
-                and current_node.meta.get("compares_random_sample")
-            )
+            round_inputs = not isinstance(V.graph, PointwiseSubgraphLowering)
+            # Only for a comparison node are its args the operands loaded here.
+            if current_node is not None and getattr(
+                current_node.target, "overloadpacket", None
+            ) in (aten.eq, aten.ne, aten.lt, aten.le, aten.gt, aten.ge):
+                random_operands = {
+                    i
+                    for i, arg in enumerate(current_node.args)
+                    if _is_random_sample(arg)
+                }
 
         def inner_fn(index):
             if len(index) != len(ranges):
@@ -1067,8 +1110,9 @@ def make_pointwise(
                             out = ops.constant(scalar, torch.float32)
                     else:
                         out = load(index)
+                        round_input = round_inputs and inp_index not in random_operands
                         if (
-                            emulate_precision_casts or round_inputs
+                            emulate_precision_casts or round_input
                         ) and inp_dtype in low_pr_fp:
                             downcast = ops.to_dtype(
                                 out, inp_dtype, use_compute_types=False
@@ -9497,9 +9541,11 @@ def signbit(x):
 
 register_lowering(aten._neg_view)(neg)
 
+
 # Eager compares bf16/fp16 values, so fused operands are rounded to match, in
 # forward and backward.  A backward also compares a recomputed value with a saved
-# one, e.g. to route the gradient of amax or clamp.
+# one, e.g. to route the gradient of amax or clamp.  Random samples are left
+# unrounded, as eager's dropout compares them.
 def register_compare(aten_fn):
     return register_pointwise(
         aten_fn,
