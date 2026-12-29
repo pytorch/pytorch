@@ -60,7 +60,6 @@
 #include <array>
 #include <cstdint>
 #include <iostream>
-#include <mutex>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
@@ -2821,21 +2820,6 @@ PyObject* THCPModule_benchmarkLimitCuDNN(PyObject* _unused, PyObject* noargs) {
 
 static void initCudaMethodBindings(PyObject* module) {
   auto m = py::handle(module).cast<py::module>();
-  m.def(
-      "_cuda_restoreVmapRNGState",
-      [](c10::DeviceIndex device, uint64_t seed, uint64_t offset) {
-        auto gen = at::cuda::detail::getDefaultCUDAGenerator(device);
-        std::lock_guard<std::mutex> lock(gen.mutex());
-        auto* impl = gen.get<at::CUDAGeneratorImpl>();
-        if (impl->current_seed() != seed) {
-          impl->set_current_seed(seed);
-        }
-        // Replaying Philox draws between chunks must preserve cuDNN RNN's
-        // pending reset flag. Both set_state and set_offset request a reset.
-        if (impl->get_offset() != offset) {
-          impl->set_philox_offset_per_thread(offset);
-        }
-      });
   m.def(
       "_cuda_getStreamFromExternal",
       [](uintptr_t data_ptr, c10::DeviceIndex device_index) {

@@ -5762,6 +5762,8 @@ def run(size):
     return y, torch.cuda.get_rng_state(device), torch.rand(64, device=device)
 
 actual = run(2)
+if len(initialized) != 3:
+    raise AssertionError(f"Expected 3 chunks, got {len(initialized)}")
 if initialized[0]:
     raise AssertionError("CUDA was initialized before the first draw")
 torch.testing.assert_close(actual, run(None), atol=0, rtol=0)
@@ -5797,6 +5799,23 @@ torch.testing.assert_close(actual, run(None), atol=0, rtol=0)
         state = torch.cuda.get_rng_state(device)
         model(x)
         self.assertEqual(torch.cuda.get_rng_state(device), state)
+
+    @onlyCUDA
+    def test_chunked_same_cudnn_rnn_seed(self, device):
+        if TEST_WITH_ROCM or not TEST_CUDNN_VERSION:
+            self.skipTest("Requires cuDNN RNN dropout")
+
+        model = torch.nn.LSTM(8, 16, num_layers=2, dropout=0.5, device=device)
+        x = torch.ones(6, 8, device=device)
+
+        def run(size):
+            torch.manual_seed(27)
+            torch.vmap(lambda _: model(x)[0], randomness="same", chunk_size=size)(
+                torch.ones(5)
+            )
+            return torch.cuda.get_rng_state(device), torch.rand(64, device=device)
+
+        self.assertEqual(run(2), run(None), atol=0, rtol=0)
 
     def _reset_random(self, generator, orig_state, use_generator, seed):
         return (

@@ -410,12 +410,16 @@ def _concat_chunked_outputs(
     return flat_output
 
 
-def _save_cuda_states(states: list[tuple[int, int, int]]) -> None:
+def _save_cuda_states(
+    states: list[tuple[torch.Generator, torch.Generator]], stack: contextlib.ExitStack
+) -> None:
     # Even reading RNG state uses a generator slot during graph capture.
     if not torch.cuda.is_current_stream_capturing():
-        for device, gen in enumerate(torch.cuda.default_generators):
-            state = gen.clone_state()
-            states.append((device, state.initial_seed(), state.get_offset()))
+        for gen in torch.cuda.default_generators:
+            # Keep the original state live for the first chunk, including any
+            # one-time cuDNN dropout seed draw. Only replay on private copies.
+            stack.callback(gen.graphsafe_set_state, gen.graphsafe_get_state())
+            states.append((gen, gen.clone_state()))
 
 
 # Applies vmap on chunked_input and returns concatenated output over the chunks.
@@ -430,13 +434,13 @@ def _chunked_vmap(
 ) -> Any:
     chunks_output: list[Any] = []
     rs = torch.get_rng_state() if randomness == "same" else None
-    cuda_states: list[tuple[int, int, int]] = []
+    cuda_states: list[tuple[torch.Generator, torch.Generator]] = []
     # The first CUDA operation may be inside func, even for CPU inputs.
-    with (
-        torch.cuda._on_init(partial(_save_cuda_states, cuda_states))
-        if rs is not None
-        else contextlib.nullcontext()
-    ):
+    with contextlib.ExitStack() as stack:
+        if rs is not None:
+            stack.enter_context(
+                torch.cuda._on_init(partial(_save_cuda_states, cuda_states, stack))
+            )
         for flat_args_tuple in chunks_flat_args:
             flat_args = list(flat_args_tuple)
             batch_size = _validate_and_get_batch_size(flat_in_dims, flat_args)
@@ -457,8 +461,8 @@ def _chunked_vmap(
             if rs is not None:
                 torch.set_rng_state(rs)
                 if chunks_output:
-                    for device, seed, offset in cuda_states:
-                        torch._C._cuda_restoreVmapRNGState(device, seed, offset)
+                    for gen, start in cuda_states:
+                        gen.graphsafe_set_state(start.clone_state())
             chunks_output.append(
                 _flat_vmap(
                     func,
