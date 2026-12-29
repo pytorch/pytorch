@@ -9837,6 +9837,20 @@ class TestTorch(TestCase):
             a.clone().uniform_(0, 1 << 1050)
 
     def test_fastcall_arg_parsing_and_dunders(self):
+        # Verify generated and dunder C bindings actually use METH_FASTCALL (0x80).
+        meth_fastcall = 0x0080
+        get_flags = torch._C._dynamo.eval_frame.get_method_ml_flags
+        for fn in (
+            torch.add,
+            torch.Tensor.add,
+            torch.Tensor.__add__,
+            torch._C._nn.linear,
+            torch._C._linalg.linalg_norm,
+        ):
+            flags = get_flags(fn)
+            self.assertIsNotNone(flags)
+            self.assertTrue(flags & meth_fastcall, f"{fn} missing METH_FASTCALL: {flags:#x}")
+
         a = torch.arange(6, dtype=torch.float32)
         b = torch.ones(6, dtype=torch.float32)
         out = torch.empty(6, dtype=torch.float32)
