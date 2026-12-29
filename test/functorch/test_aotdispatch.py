@@ -6800,7 +6800,7 @@ class TestAOTAutogradDevice(_TestAOTAutogradBase):
                 v = base.view(-1)
             return [x], [base, v]
 
-        msg = r"mix leaf and non-leaf tensors.*for outer_indices=\[0, 1\]"
+        msg = r"mix leaf and non-leaf tensors.*got leaves=\[[01]\], non_leaves=\[[01]\]"
         with self.assertRaisesRegex(AssertionError, msg):
             self.verify_aot_autograd(f, make_inputs)
 

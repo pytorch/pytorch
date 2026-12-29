@@ -244,21 +244,20 @@ def create_synthetic_base_metadata(
             # Replaying ordinary views of an input leaf preserves their gradient
             # path. Replaying a leaf view created under no_grad would add one.
             base = inner_args[inner_idx]
-            leaf_and_views = base.requires_grad and all(
-                outer_args[i] is base
-                if m.input_info[i].is_leaf
-                else outer_args[i]._base is base
-                and torch._C._autograd._get_creation_meta(outer_args[i])
-                == torch._C._autograd.CreationMeta.DEFAULT
-                for i in outer_indices
-            )
-            if not leaf_and_views:
-                is_leaf = [m.input_info[i].is_leaf for i in outer_indices]
+            leaves = [i for i in outer_indices if m.input_info[i].is_leaf]
+            non_leaves = [i for i in outer_indices if not m.input_info[i].is_leaf]
+            views = [outer_args[i] for i in non_leaves]
+            get_meta = torch._C._autograd._get_creation_meta
+            ordinary = torch._C._autograd.CreationMeta.DEFAULT
+
+            leaves_ok = all(outer_args[i] is base for i in leaves)
+            views_ok = all(v._base is base and get_meta(v) == ordinary for v in views)
+            if not (base.requires_grad and leaves_ok and views_ok):
                 raise AssertionError(
                     "aot_autograd() does not yet handle mutations on aliased inputs that mix leaf and non-leaf tensors, "
                     "except for a leaf base that requires grad and views of it created with grad enabled by "
-                    "single-output view ops (so not split() or a custom autograd.Function). "
-                    f"Got is_leaf={is_leaf} for outer_indices={outer_indices}"
+                    "single-output view ops (so not split() or a custom autograd.Function), "
+                    f"got leaves={leaves}, non_leaves={non_leaves}"
                 )
 
         # Inputs mutated only in the backward are not mutated in the forward, so

@@ -2062,11 +2062,10 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                 self.base_groups[base_idx].append(orig_idx)
         other_arg_entries.sort()
         self.other_arg_indices = [orig_idx for _, orig_idx in other_arg_entries]
-        self.leaf_and_view_bases = [
-            base_idx
-            for base_idx, group in self.base_groups.items()
-            if len({fw_metadata.input_info[i].is_leaf for i in group}) > 1
-        ]
+        for base_idx, group in self.base_groups.items():
+            num_leaves = sum(fw_metadata.input_info[i].is_leaf for i in group)
+            if 0 < num_leaves < len(group):
+                self.leaf_and_view_bases.append(base_idx)
 
         self.concrete_storage_offset_source_indices = []
         for group in self.base_groups.values():
