@@ -1411,6 +1411,9 @@ def config_to_command(
         cmd_parts.append("--disable-cudagraphs")
 
     cmd_parts.extend(["--performance", "--cold-start-latency"])
+    # Same rule as test_perf_for_dashboard in .ci/pytorch/test.sh.
+    if "--disable-cudagraphs" in cmd_parts and device_flag in ("cuda", "rocm"):
+        cmd_parts.append("--use-warm-peak-memory")
 
     if model:
         cmd_parts.extend(["--only", model])

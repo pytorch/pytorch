@@ -16,7 +16,9 @@ selected to view tables and graphs with different options. In addition to the pa
 performance metrics reported there: ``Geometric mean speedup``, ``Mean compilation time``, and
 ``Peak memory footprint compression ratio``.
 Both ``Geometric mean speedup`` and ``Peak memory footprint compression ratio`` are compared against
-the PyTorch eager performance, and the larger the better. Each individual performance number on those tables can be clicked,
+the PyTorch eager performance, and the larger the better. For the settings without cudagraphs on CUDA and ROCm,
+peak memory is measured over one call after warmup, so it leaves out compilation; for the other settings it is
+measured over compilation and warmup. Each individual performance number on those tables can be clicked,
 which will bring you to a view with detailed numbers for all the tests in that specific benchmark suite.
 
 ## What is measured on the dashboard?
@@ -42,6 +44,6 @@ The exact command lines used during a complete dashboard run can be found in any
 The [workflow page](https://github.com/pytorch/pytorch/actions/workflows/inductor-perf-test-nightly.yml)
 is a good place to look for logs from some of the recent runs.
 In those logs, you can search for lines like
-`python benchmarks/dynamo/huggingface.py --performance --cold-start-latency --inference --amp --backend inductor --disable-cudagraphs --device cuda`
+`python benchmarks/dynamo/huggingface.py --performance --cold-start-latency --inference --amp --backend inductor --disable-cudagraphs --use-warm-peak-memory --device cuda`
 and run them locally if you have a GPU working with PyTorch 2.0.
 ``python benchmarks/dynamo/huggingface.py -h`` will give you a detailed explanation on options of the benchmarking script.
