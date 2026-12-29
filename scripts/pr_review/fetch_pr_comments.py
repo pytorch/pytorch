@@ -79,8 +79,9 @@ MAX_LABELS = 50
 MAX_LABEL_BYTES = 120
 MAX_HUNK = 1500
 MAX_ITEMS = 200
-# Of the whole serialized file. One environment variable is limited to 128 KiB
-# (MAX_ARG_STRLEN) and a job output to 1 MB.
+# Of the whole serialized file. The workflow gzips and base64-encodes it, which
+# adds up to 20% when nothing compresses, and one environment variable is limited
+# to 128 KiB (MAX_ARG_STRLEN).
 MAX_TOTAL_BYTES = 100_000
 MAINTAINER_PERMISSIONS = ("triage", "push", "maintain", "admin")
 # Machine accounts registered as plain users, some with write access.
