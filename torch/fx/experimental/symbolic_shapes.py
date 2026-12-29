@@ -1049,7 +1049,9 @@ def _iterate_exprs(val: IterateExprs) -> Iterator[sympy.Basic]:
         pass
     elif isinstance(val, (tuple, list)):
         for s in val:
-            yield from _iterate_exprs(s)
+            # Most sizes and strides are ints, which have no expressions.
+            if type(s) is not int:
+                yield from _iterate_exprs(s)
     elif isinstance(val, dict):
         for s in itertools.chain(val.keys(), val.values()):
             yield from _iterate_exprs(s)
@@ -6772,9 +6774,10 @@ class ShapeEnv:
                 # However, for non tensor sources, we still need to guard here.
                 if ignore_static and isinstance(source, TensorPropertySource):
                     if expr.is_number:
-                        self.log.debug(
-                            "Skipping guard %s", f"{source_ref(source)} == {expr}"
-                        )
+                        if self.log.isEnabledFor(logging.DEBUG):
+                            self.log.debug(
+                                "Skipping guard %s == %s", source_ref(source), expr
+                            )
                         continue
 
                 if is_dim(source):

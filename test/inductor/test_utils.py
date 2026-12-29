@@ -26,6 +26,8 @@ from torch._dynamo.utils import detect_fake_mode
 from torch._inductor import (
     comms,
     config as inductor_config,
+    fx_utils,
+    graph as inductor_graph,
     ir,
     utils as inductor_utils,
 )
@@ -88,6 +90,7 @@ from torch.testing._internal.common_utils import (
 from torch.testing._internal.inductor_utils import GPU_TYPE
 from torch.utils import _triton as triton_utils
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._pytree import tree_leaves
 from torch.utils._sympy.functions import Identity
 
 
@@ -821,6 +824,36 @@ class TestUtils(TestCase):
     def test_get_device_tflops(self, dtype):
         ret = get_device_tflops(dtype)
         self.assertTrue(type(ret) is float)
+
+
+class TestGetitemOrigins(TestCase):
+    def _lower(self, n):
+        def f(*xs):
+            return tuple(x.sin() for x in torch._foreach_add(xs, 1.0))
+
+        gm = make_fx(f, tracing_mode="fake")(*[torch.randn(4) for _ in range(n)])
+        inputs = [
+            node.meta["val"] for node in gm.graph.nodes if node.op == "placeholder"
+        ]
+        gather_origins = mock.patch.object(
+            inductor_graph, "gather_origins", wraps=inductor_utils.gather_origins
+        )
+        with V.set_fake_mode(detect_fake_mode(inputs)), gather_origins as gathered:
+            graph = inductor_graph.GraphLowering(gm)
+            with V.set_graph_handler(graph):
+                graph.run(*inputs)
+        return graph, sum(len(tree_leaves(c.args)) for c in gathered.call_args_list)
+
+    def test_origins_of_items(self):
+        graph, _ = self._lower(3)
+        origins = [
+            {node.name for node in output.origins} for output in graph.graph_outputs
+        ]
+        expected = [{f"sin{suffix}", "_foreach_add"} for suffix in ("", "_1", "_2")]
+        self.assertEqual(origins, expected)
+
+    def test_gathering_is_linear(self):
+        self.assertLess(self._lower(32)[1], 5 * self._lower(8)[1])
 
 
 class TestDeviceTflopsTritonFallback(TestCase):
@@ -1617,6 +1650,35 @@ class TestFakeTensorUpdater(TestCase):
                 (old_argument,),
             )
         )
+
+    def test_targeted_metadata_refresh_foreach_is_linear(self):
+        def storage_lookups(n):
+            def f(xs, ys):
+                return [x.view(-1) for x in torch._foreach_add(xs, ys)]
+
+            xs = [torch.randn(2, 2) for _ in range(n)]
+            gm = make_fx(f, tracing_mode="fake")(xs, xs)
+            updater = FakeTensorUpdater(gm)
+            root = next(
+                node for node in gm.graph.nodes if node.target is aten._foreach_add.List
+            )
+            items = list(root.users)
+            views = [next(iter(item.users)) for item in items]
+            self.assertEqual(len(items), n)
+            root.target = aten._foreach_mul.List
+            fake_mode = detect_fake_mode([root.meta["val"][0]])
+            count_lookups = mock.patch.object(
+                fx_utils, "get_storage", wraps=fx_utils.get_storage
+            )
+            with V.set_fake_mode(fake_mode), count_lookups as get_storage:
+                updated = updater.incremental_update_from_nodes([root])
+            self.assertEqual(set(updated), {root, *items, *views})
+            for value, item, view in zip(root.meta["val"], items, views, strict=True):
+                self.assertIs(item.meta["val"], value)
+                self.assertEqual(get_node_storage(view), get_node_storage(item))
+            return get_storage.call_count
+
+        self.assertLess(storage_lookups(32), 5 * storage_lookups(8))
 
     def test_targeted_metadata_refresh_tracks_revert_after_full_update(self):
         def f(x):
