@@ -1060,8 +1060,8 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             return grad.full_tensor()  # full_tensor() already returns a new tensor
         return grad.clone()
 
-    @skip_if_lt_x_gpu(2)
     @onlyAccelerator
+    @skip_if_lt_x_gpu(2)
     @compiled_fsdp_test(compile_compute_on_module=Transformer)
     @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/1661
     def test_train_parity_with_activation_checkpointing(self, device):
@@ -1185,7 +1185,6 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
                     self, ref_model, model, prefixes_to_ignore=prefixes_to_ignore
                 )
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_partial_group_forward_then_standalone(self, device):
         """Chunked-loss pattern: model forward skips one module in a grouped
@@ -1223,15 +1222,15 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             device_type=device_type,
         )
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_partial_group_releases_deferred_all_gather_after_backward(self, device):
         """Root backward releases state retained by a partial forward."""
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
         dim, vocab_size = 32, 128
         model = ChunkedHeadModel(dim, vocab_size, tie=False).to(device_type)
-        fully_shard([model.norm, model.head])
-        fully_shard(model)
+        fully_shard([model.norm, model.head], mesh=mesh)
+        fully_shard(model, mesh=mesh)
         tokens = torch.randint(0, vocab_size, (2, 16), device=device_type)
 
         hidden = model(tokens, skip_head=True)
@@ -1405,13 +1404,13 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
                         msg=lambda msg: f"{msg}\nParam mismatch grouped-vs-ungrouped for {name} at iter {iter_idx}",
                     )
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_grouped_module_cast_forward_inputs(self, device):
         """``cast_forward_inputs`` applies to every module in a grouped
         ``fully_shard([a, b])``. Trigger: fp32 intermediate between ``a``
         and ``b`` would raise a dtype mismatch without the cast on ``b``.
         """
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
         dim = 32
 
@@ -1434,8 +1433,8 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         with torch.no_grad():
             for p in model.parameters():
                 dist.broadcast(p, src=0)
-        fully_shard([model.a, model.b], mp_policy=mp_policy)
-        fully_shard(model, mp_policy=mp_policy)
+        fully_shard([model.a, model.b], mp_policy=mp_policy, mesh=mesh)
+        fully_shard(model, mp_policy=mp_policy, mesh=mesh)
 
         x = torch.randn(2, dim, device=device_type, dtype=torch.float32)
         out = model(x)
@@ -1444,7 +1443,6 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         for name, p in model.named_parameters():
             self.assertIsNotNone(p.grad, lambda msg: f"{msg}\ngrad None for {name}")
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_partial_group_forward_grad_accum_chunked(self, device):
         """Chunked-loss + grad accumulation via set_requires_gradient_sync /
@@ -1508,7 +1506,6 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
                 msg=lambda msg: f"{msg}\ngrad mismatch for {name} after grad-accum + chunks",
             )
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_partial_group_reshard_toggle(self, device):
         """Reshard-flag toggle pattern used by torchtitan's ``ChunkedCELoss``:
@@ -1585,12 +1582,12 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             optim.step()
             optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_reset_iter_state_after_exception(self, device):
         """``reset_iter_state`` recovers after a mid-partial-forward exception
         (the case this PR's state-machine cleanup was designed for): the next
         forward-backward completes cleanly."""
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
         dim, vocab_size = 32, 128
 
@@ -1611,8 +1608,8 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         with torch.no_grad():
             for p in model.parameters():
                 dist.broadcast(p, src=0)
-        fully_shard([model.norm, model.head])
-        fully_shard(model)
+        fully_shard([model.norm, model.head], mesh=mesh)
+        fully_shard(model, mesh=mesh)
         tokens = torch.randint(0, vocab_size, (2, 16), device=device_type)
 
         model.body.armed = True
@@ -1632,7 +1629,6 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
                 param.grad, lambda msg: f"{msg}\ngrad None for {name} after reset"
             )
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_double_forward_with_nested_fsdp_and_checkpoint(self, device):
         """
@@ -1696,7 +1692,6 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             if param.requires_grad:
                 self.assertIsNotNone(param.grad)
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_double_partial_forward_then_backward(self, device):
         """Two back-to-back ``model(x, skip_head=True)`` calls before
@@ -1706,6 +1701,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         sees ``entering_forward_pass=True`` and registers normally; without
         that reset, backward would hang on a missing reduce-scatter.
         """
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
         dim, vocab_size = 32, 128
 
@@ -1714,8 +1710,8 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         with torch.no_grad():
             for p in model.parameters():
                 dist.broadcast(p, src=0)
-        fully_shard([model.norm, model.head])
-        fully_shard(model)
+        fully_shard([model.norm, model.head], mesh=mesh)
+        fully_shard(model, mesh=mesh)
 
         tokens1 = torch.randint(0, vocab_size, (2, 16), device=device_type)
         tokens2 = torch.randint(0, vocab_size, (2, 16), device=device_type)
@@ -1772,8 +1768,8 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         self.assertGreater(len(streams), 0)
         return streams
 
-    @skip_if_lt_x_gpu(2)
     @onlyAccelerator
+    @skip_if_lt_x_gpu(2)
     def test_get_all_gather_copy_in_stream(self, device):
         device_type = torch.device(device).type
         model = self._build_copy_in_stream_model(device_type)
@@ -1788,8 +1784,8 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         self.assertEqual(model[1].get_all_gather_copy_in_stream(), stream)
         self.assertTrue(all(s == stream for s in copy_in_streams))
 
-    @skip_if_lt_x_gpu(2)
     @onlyAccelerator
+    @skip_if_lt_x_gpu(2)
     def test_get_all_gather_copy_in_stream_unshard_in_current_stream(self, device):
         device_type = torch.device(device).type
         model = self._build_copy_in_stream_model(device_type)
@@ -1798,10 +1794,10 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         stream = model.get_all_gather_copy_in_stream()
         self.assertTrue(all(s != stream for s in copy_in_streams))
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_register_fsdp_forward_method(self, device):
         """Based on https://github.com/pytorch/pytorch/issues/109385"""
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
 
         class VisionTransformer(nn.Module):
@@ -1828,9 +1824,9 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         torch.manual_seed(42)
         model = Model()
         ref_model = copy.deepcopy(model).to(device_type)
-        fully_shard(model.vit)
-        fully_shard(model.projector)
-        fully_shard(model)
+        fully_shard(model.vit, mesh=mesh)
+        fully_shard(model.projector, mesh=mesh)
+        fully_shard(model, mesh=mesh)
         register_fsdp_forward_method(model.vit, "forward_features")
 
         torch.manual_seed(42 + self.rank + 1)
@@ -1844,9 +1840,9 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             dist.all_reduce(param.grad, op=dist.ReduceOp.AVG)
         check_sharded_parity(self, ref_model, model)
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_share_comm_context(self, device):
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
         torch.manual_seed(42)
         n_layers = 3
@@ -1856,7 +1852,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         )
         ref_model = copy.deepcopy(model).to(device_type)
         for layer in model:
-            fully_shard(layer)
+            fully_shard(layer, mesh=mesh)
             layer._get_fsdp_state()._lazy_init()
         share_comm_ctx(list(model))
         shared_comm_ctx = model[0]._get_fsdp_state()._comm_ctx
@@ -1963,13 +1959,13 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         self.assertEqual(len(shared_comm_ctx._last_post_reduce_events), 0)
         check_sharded_parity(self, ref_model, model)
 
-    @onlyAccelerator
     def test_inference(self, device):
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
         torch.manual_seed(42)
         model = nn.Linear(8, 4, bias=False, device=device_type)
         ref_model = copy.deepcopy(model)
-        fully_shard(model, shard_placement_fn=lambda _: Shard(1))
+        fully_shard(model, shard_placement_fn=lambda _: Shard(1), mesh=mesh)
         with torch.inference_mode():
             inp = torch.ones((2, 8), device=device_type)
             self.assertEqual(model(inp), ref_model(inp))
