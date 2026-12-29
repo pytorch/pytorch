@@ -3963,7 +3963,7 @@ class CollectiveFunctionRewriteVariable(UserFunctionVariable):
                     install_guard(
                         item_group_var.source.make_guard(GuardBuilder.ID_MATCH)
                     )
-                        if item_group_var.is_python_constant():
+                if item_group_var.is_python_constant():
                     item_group_key: Any = ("const", item_group_var.as_python_constant())
                 elif hasattr(getattr(item_group_var, "value", None), "real_obj"):
                     item_group_key = ("pg", id(item_group_var.value.real_obj))
