@@ -455,11 +455,18 @@ class Backend(str):  # noqa: SLOT000
                 break
 
         if backend_entrypoint is None:
-            # Fake is built in; register it where entry points are unavailable (e.g. Buck).
+            # Fake and hybrid_fake are built in; register them where entry
+            # points are unavailable (e.g. Buck).
             if normalized_name == Backend.FAKE:
                 from torch.distributed._backends.fake import _register_fake_backend
 
                 _register_fake_backend()
+            elif normalized_name == "hybrid_fake":
+                from torch.distributed._backends.hybrid_fake import (
+                    _register_hybrid_fake_backend,
+                )
+
+                _register_hybrid_fake_backend()
             return
 
         try:
@@ -1384,7 +1391,14 @@ class GroupMember(metaclass=_WorldMeta):
 
 def _get_default_timeout(backend: str) -> timedelta:
     # see note on nccl vs other backend timeout (constants.py)
-    if backend in (Backend.NCCL, "nccl-legacy", "nccl2", "nccl-lazy"):
+    # A cuda-bound hybrid_fake group wraps NCCL.
+    if backend in (
+        Backend.NCCL,
+        "nccl-legacy",
+        "nccl2",
+        "nccl-lazy",
+        "cuda:hybrid_fake",
+    ):
         if not isinstance(default_pg_nccl_timeout, timedelta):
             # TODO moco benchmark on CPU initializes pgnccl backend today, triggered this assert in CI before it was
             # changed to be a warning.  We should fix the moco model.
