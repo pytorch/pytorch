@@ -508,7 +508,7 @@ class FakeTransport(Transport):
         local_buffer: MemoryView,
         remote_buffer: RemoteBuffer | StorageView,
         *,
-        stream: torch.cuda.Stream | None = None,
+        stream: torch.Stream | None = None,
         timeout: float | None = None,
     ) -> None:
         """Unsupported on ``FakeTransport``; always raises ``NotImplementedError``."""
@@ -519,7 +519,7 @@ class FakeTransport(Transport):
         local_buffer: MutableMemoryView,
         remote_buffer: RemoteBuffer | StorageView,
         *,
-        stream: torch.cuda.Stream | None = None,
+        stream: torch.Stream | None = None,
         timeout: float | None = None,
     ) -> None:
         """Unsupported on ``FakeTransport``; always raises ``NotImplementedError``."""
