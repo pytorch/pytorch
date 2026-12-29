@@ -208,35 +208,17 @@ class TestDeviceDramBandwidth(_TestDeviceInfoTestCase):
         self.assertIn("reported key: unknown_test_arch", logs.output[0])
         self.assertIn("returning None", logs.output[0])
 
-    def test_get_gpu_dram_gbps_is_cached(self):
-        with mock.patch(
-            "torch._inductor.utils.datasheet_dram_bw_gbs",
-            return_value=123.0,
-        ) as datasheet_dram_bw_gbs:
-            self.assertEqual(get_gpu_dram_gbps(), 123.0)
-            self.assertEqual(get_gpu_dram_gbps(), 123.0)
+    def _stub_triton_testing_if_missing(self):
+        if triton_utils.has_triton_package():
+            return
+        testing = types.SimpleNamespace(get_dram_gbps=None)
+        triton = types.SimpleNamespace(testing=testing)
+        self.enterContext(
+            mock.patch.dict(sys.modules, {"triton": triton, "triton.testing": testing})
+        )
 
-        datasheet_dram_bw_gbs.assert_called_once_with()
-
-
-class TestDeviceDramBandwidthTritonFallback(TestCase):
-    """Run on CUDA/ROCm CI because these mocks require Triton's testing module."""
-
-    hw_classification = HardwareClassification.CUDA
-
-    def setUp(self):
-        super().setUp()
-
-        _get_device_dram_gbps.cache_clear()
-        get_gpu_dram_gbps.cache_clear()
-        self.addCleanup(_get_device_dram_gbps.cache_clear)
-        self.addCleanup(get_gpu_dram_gbps.cache_clear)
-
-    @unittest.skipIf(
-        not triton_utils.has_triton_package(),
-        "requires Triton",
-    )
     def test_get_device_dram_gbps_triton_fallback_uses_device_index(self):
+        self._stub_triton_testing_if_missing()
         with mock.patch(
             "torch._inductor.utils._get_device_info_key",
             return_value=None,
@@ -261,12 +243,19 @@ class TestDeviceDramBandwidthTritonFallback(TestCase):
                     )
                     fallback.assert_called_once_with(expected_index)
 
-    @unittest.skipIf(
-        not triton_utils.has_triton_package(),
-        "requires Triton",
-    )
+    def test_get_gpu_dram_gbps_is_cached(self):
+        with mock.patch(
+            "torch._inductor.utils.datasheet_dram_bw_gbs",
+            return_value=123.0,
+        ) as datasheet_dram_bw_gbs:
+            self.assertEqual(get_gpu_dram_gbps(), 123.0)
+            self.assertEqual(get_gpu_dram_gbps(), 123.0)
+
+        datasheet_dram_bw_gbs.assert_called_once_with()
+
     def test_get_gpu_dram_gbps_preserves_triton_fallback(self):
         """Use Triton's active-device bandwidth query when no datasheet value exists."""
+        self._stub_triton_testing_if_missing()
         with (
             mock.patch(
                 "torch._inductor.utils.datasheet_dram_bw_gbs",
