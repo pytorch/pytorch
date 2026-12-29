@@ -1633,9 +1633,14 @@ class GraphLowering(torch.fx.Interpreter):
             else:
                 out = None
 
-                if (
+                overrides = torch.compiler._lowering
+                if target not in V.active_user_lowering_ops and (
                     target in user_lowerings
-                    and target not in V.active_user_lowering_ops
+                    or target in overrides.providers
+                    or (
+                        overrides.flex_names
+                        and target is torch.ops.higher_order.flex_attention_backward
+                    )
                 ):
                     # User-registered lowering takes priority, with recursion guard
                     V.active_user_lowering_ops.add(target)
@@ -1646,8 +1651,12 @@ class GraphLowering(torch.fx.Interpreter):
                             )
                         else:
                             user_args, user_kwargs = args, kwargs
-                        # pyrefly: ignore[bad-index]
-                        out = user_lowerings[target](*user_args, **user_kwargs)
+                        out = overrides.dispatch(target, user_args, user_kwargs)
+                        if out is NotImplemented:
+                            # Preserve the legacy user_lowerings None convention.
+                            # pyrefly: ignore[bad-argument-type]
+                            previous = user_lowerings.get(target)
+                            out = previous(*user_args, **user_kwargs) if previous else None
                     finally:
                         V.active_user_lowering_ops.discard(target)
 

@@ -2194,7 +2194,7 @@ def _apply_kernel_options(
         )
 
     if "BACKEND" in kernel_options:
-        valid_backends = typing.get_args(_Backend)
+        valid_backends = typing.get_args(_Backend) + torch.compiler._lowering.flex_names
         if kernel_options["BACKEND"] not in valid_backends:
             raise ValueError(
                 f"Invalid BACKEND value '{kernel_options['BACKEND']}'. "
