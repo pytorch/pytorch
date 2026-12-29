@@ -22,7 +22,6 @@ from torch.testing._internal.common_utils import (
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorContinuousTestBase,
     skip_if_lt_x_gpu,
-    with_comms,
 )
 
 
@@ -74,7 +73,6 @@ class TestFSDPWithDeviceMeshAndDTensor(DTensorContinuousTestBase):
         optim.step()
         return model, optim
 
-    @with_comms
     @skip_if_lt_x_gpu(2)
     @parametrize("is_even_sharded_model", [True, False])
     def test_fsdp_init_with_device_mesh(self, device, is_even_sharded_model):
@@ -104,7 +102,6 @@ class TestFSDPWithDeviceMeshAndDTensor(DTensorContinuousTestBase):
         self.assertEqual(state_dict_type.state_dict_config._use_dtensor, True)
         self.assertEqual(state_dict_type.optim_state_dict_config._use_dtensor, True)
 
-    @with_comms
     @skip_if_lt_x_gpu(2)
     @parametrize("offload_to_cpu", [True, False])
     @parametrize("is_even_sharded_model", [True, False])
@@ -180,7 +177,6 @@ class TestFSDPWithDeviceMeshAndDTensor(DTensorContinuousTestBase):
                 else:
                     self.assertEqual(v1, v2)
 
-    @with_comms
     @skip_if_lt_x_gpu(2)
     @parametrize("offload_to_cpu", [True, False])
     @parametrize("is_even_sharded_model", [True, False])
@@ -231,7 +227,6 @@ class TestFSDPWithDeviceMeshAndDTensor(DTensorContinuousTestBase):
                     self.assertEqual(type(v1), DTensor)
                     self.assertEqual(type(v2), DTensor)
 
-    @with_comms()
     @skip_if_lt_x_gpu(2)
     @parametrize("offload_to_cpu", [True, False])
     @parametrize("is_even_sharded_model", [True, False])
@@ -266,7 +261,6 @@ class TestFSDPWithDeviceMeshAndDTensor(DTensorContinuousTestBase):
             # check whether DTensor are the same
             self.assertEqual(v1, v2)
 
-    @with_comms
     @skip_if_lt_x_gpu(4)
     def test_raises_warning_or_errors(self, device):
         device_mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
