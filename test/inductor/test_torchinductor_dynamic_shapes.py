@@ -714,6 +714,14 @@ _TENSOR_SCALAR_CASES = {
 }
 
 
+_SYM_SCALARS = {
+    # shape - 3 can be 1; a plain size is always >= 2 and hides guards
+    "offset": lambda x, t: x.shape[0] - 3,
+    "symfloat": lambda x, t: x.shape[0] / 4,
+    "unbacked": lambda x, t: t.item(),
+}
+
+
 _TENSOR_TENSOR_OPS = {
     "add": torch.add,
     "add_sliced": lambda a, b: a[2:] + b[:-2],
@@ -3408,6 +3416,20 @@ else:
 
         return calls
 
+    def _check_sym_scalar(self, device, target, fn, dtype=torch.float32):
+        """target's lowering must receive the symbolic scalar that fn passes to it."""
+
+        def make_inputs(n):
+            # contains every _SYM_SCALARS value when n == 4, so equality is exercised
+            x = torch.arange(n * 3, device=device, dtype=dtype).view(n, 3)
+            return x, torch.tensor(10, device=device)
+
+        calls = self._check_symint_lowering(fn, make_inputs)
+        contains_symtype = torch._inductor.lowering._contains_symtype
+        self.assertTrue(
+            any(t is target and contains_symtype(args[:2]) for t, args in calls)
+        )
+
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     @config.patch(fx_graph_cache=False)
     @parametrize("case", list(_TENSOR_SCALAR_CASES))
@@ -3471,6 +3493,53 @@ else:
         expect = sub(3)
         actual = cfn(3)
         self.assertEqual(expect, actual)
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    @config.patch(fx_graph_cache=False)
+    @parametrize("dtype", [torch.float32, torch.bfloat16, torch.int32])
+    @parametrize("scalar", list(_SYM_SCALARS))
+    @parametrize("op", ["eq", "ne", "lt", "le", "gt", "ge"])
+    def test_comparison_sym_scalar(self, device, op, scalar, dtype):
+        torch_op = getattr(torch, op)
+        target = getattr(torch.ops.aten, op).Scalar
+        sym = _SYM_SCALARS[scalar]
+
+        def fn(x, t):
+            return torch_op(x, sym(x, t))
+
+        self._check_sym_scalar(device, target, fn, dtype)
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    @config.patch(fx_graph_cache=False)
+    @parametrize("dtype", [torch.float32, torch.bfloat16])
+    @parametrize("op", ["eq", "ne", "lt", "le", "gt", "ge"])
+    def test_comparison_symbool_scalar(self, device, op, dtype):
+        torch_op = getattr(torch, op)
+        target = getattr(torch.ops.aten, op).Scalar
+
+        def fn(x, t):
+            return torch_op(x, t.item() == 10)
+
+        self._check_sym_scalar(device, target, fn, dtype)
+
+    @config.patch(fx_graph_cache=False)
+    @parametrize("op", ["eq", "ne", "lt", "le", "gt", "ge"])
+    def test_comparison_tensor_tensor_symbolic_shapes(self, device, op):
+        torch_op = getattr(torch, op)
+
+        def make_inputs(n):
+            a = torch.arange(n * 3, device=device, dtype=torch.float32).view(n, 3)
+            return a, a.flip(1)
+
+        def fn(a, b):
+            return (
+                torch_op(a, b),
+                torch_op(a[2:], b[:-2]),
+                torch_op(a, b[:, :1]),
+                torch_op(a, b.to(torch.int32)),
+            )
+
+        self._check_symint_lowering(fn, make_inputs)
 
     def test_full_symbolic_value(self, device):
         def fn(a):
