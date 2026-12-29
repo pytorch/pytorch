@@ -103,7 +103,6 @@ class CustomSharder(Sharder):
 
 
 class TestCustomSharder(ShardedTensorTestBase):
-    world_size = TEST_GPU_NUM
     hw_classification = HardwareClassification.ACCELERATOR
 
     @with_comms(init_rpc=False)
