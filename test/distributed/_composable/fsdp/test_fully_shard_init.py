@@ -38,7 +38,6 @@ from torch.distributed.tensor.parallel import (
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
-    FSDPTest,
     FSDPTestMultiThread,
     get_devtype,
     MLP,
@@ -1453,12 +1452,12 @@ class TestFullyShardMixedDtypeParam(FSDPTestMultiThread):
         model(0)
 
 
-class TestFullyShardNonFloatParam(FSDPTest):
+class TestFullyShardNonFloatParam(FSDPTestMultiThread):
     @property
     def world_size(self) -> int:
         return 2
 
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu(1)
     def test_non_float_param(self):
         """Non-float params (e.g. uint8, int64) are supported in all-gather,
         excluded from reduce-scatter, and not cast by mp_policy.param_dtype."""

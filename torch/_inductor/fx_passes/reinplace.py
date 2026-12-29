@@ -34,7 +34,7 @@ from torch._inductor.lowering import (
     inplaceable_foreach_ops as inplaceable_foreach_ops_lowerings,
 )
 from torch._inductor.virtualized import V
-from torch._subclasses.fake_tensor import FakeTensorMode
+from torch._subclasses.fake_tensor import is_python_fake_tensor_mode
 from torch.fx.experimental.symbolic_shapes import (
     compute_unbacked_bindings,
     GuardOnDataDependentSymNode,
@@ -234,8 +234,15 @@ def should_reinplace_index_put(node: torch.fx.Node) -> bool:
     so it can't be used if either of them shares inp's storage. For example,
     torch.put(x, x, x) decomposes to index_put(x.flatten(), [x], x), and
     reinplaced into index_put_ the op would read the x it is writing.
+
+    Sharing storage is the test on purpose: compute_overlapping_tensors reports
+    some overlapping 2-D views as disjoint, e.g. x[:4, :3] and x[1:5, 2:5].
     """
-    inp = node.args[0]
+    args = node.args
+    if node.target is torch.ops.higher_order.with_effects:
+        # with_effects(token, op, *op_args)
+        args = args[2:]
+    inp = args[0]
     if not isinstance(inp, torch.fx.Node):
         return True
     inp_storage = get_node_storage(inp)
@@ -243,7 +250,7 @@ def should_reinplace_index_put(node: torch.fx.Node) -> bool:
         return True
     return not any(
         isinstance(arg, torch.fx.Node) and get_node_storage(arg) == inp_storage
-        for arg in pytree.tree_leaves((node.args[1:], node.kwargs))
+        for arg in pytree.tree_leaves((args[1:], node.kwargs))
     )
 
 
@@ -618,6 +625,7 @@ inplaceable_ops: dict[Callable[..., Any], InplaceableOp] = {
     aten._philox_normal.default: InplaceableOp(aten._philox_normal_.default, 0),
     aten._philox_randint.default: InplaceableOp(aten._philox_randint_.default, 0),
     aten._philox_uniform.Tensor: InplaceableOp(aten._philox_uniform_.Tensor, 0),
+    aten._philox_normal.Tensor: InplaceableOp(aten._philox_normal_.Tensor, 0),
 }
 
 inplaceable_collective_ops: dict[Callable[..., Any], InplaceableOp] = {}
@@ -806,7 +814,7 @@ def reinplace_inplaceable_ops_core(
 
     fake_mode = (
         V.fake_mode
-        if isinstance(V.fake_mode, FakeTensorMode)
+        if is_python_fake_tensor_mode(V.fake_mode)
         else detect_fake_mode([n.meta.get("val") for n in graph.nodes])
     )
     if fake_mode is None:
@@ -1192,7 +1200,7 @@ def reinplace_inplaceable_ops_core(
                 return any(
                     get_node_storage(a) in storage_of_reinplaced_args for a in arg
                 )
-            return get_node_storage(mutated_arg) in storage_of_reinplaced_args
+            return get_node_storage(arg) in storage_of_reinplaced_args
 
         for arg in old_tensors_to_clone:
             if arg not in kwargs:

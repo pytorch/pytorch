@@ -431,7 +431,7 @@ std::function<py::object(py::object)> make_fake_device_stamp(
     if (!THPVariable_Check(obj.ptr())) {
       return obj;
     }
-    at::Tensor t = THPVariable_Unpack(obj.ptr());
+    const at::Tensor& t = THPVariable_Unpack(obj.ptr());
     if (!t.defined() || t.is_fake()) {
       return obj;
     }
@@ -1134,11 +1134,6 @@ void fakeFallback(
           }
         });
   }
-  auto* modeless_fallback = at::impl::getModelessFakeFallback();
-  if (mode == nullptr && modeless_fallback != nullptr) {
-    modeless_fallback(op, dispatchKeySet, stack);
-    return;
-  }
   if (mode == nullptr) {
     unsupported(op, "fake tensors without a mode");
   }
@@ -1170,6 +1165,19 @@ void fakeFallback(
             .add(c10::DispatchKey::Meta),
         stack);
     return;
+  }
+
+  // Keep in sync with the Storage check in validate() in fake_tensor.py
+  for (const auto i : c10::irange(num_arguments)) {
+    const auto& arg = (*stack)[arguments_begin + i];
+    TORCH_CHECK(
+        !arg.isStorage() || arg.toStorage().device().is_meta(),
+        "Found a real storage on device ",
+        arg.toStorage().device(),
+        " in ",
+        op.operator_name(),
+        ", but a fake mode can only use fake (meta) storages. Copy it outside "
+        "the mode.");
   }
 
   bool has_mode_fakes = false;
@@ -1435,8 +1443,24 @@ void fakeFallback(
       schema.name() == "aten::_foreach_copy" && schema.overload_name().empty();
   const bool allows_meta =
       schema.name() == "aten::add_" && schema.overload_name() == "Tensor";
+  const bool scalar_fill = schema.overload_name() == "Tensor" &&
+      (schema.name() == "aten::fill" || schema.name() == "aten::fill_") &&
+      (*stack)[arguments_begin + 1].toTensor().dim() == 0;
   const auto _find_common_device =
       [&](bool resolve) -> std::optional<c10::Device> {
+    // A scalar fill value never determines the device, even for a 0-d CPU self.
+    if (scalar_fill) {
+      const auto& dst = input_devices.front().first;
+      const auto& value = input_devices.back().first;
+      // A meta value has no data to materialize on a real destination.
+      if (value.is_meta() && !dst.is_meta()) {
+        if (!resolve) {
+          return std::nullopt;
+        }
+        fake_raise_device_mismatch(op, dst, value);
+      }
+      return dst;
+    }
     std::optional<c10::Device> common_device;
     bool common_is_cpu_zero_dim = false;
     for (const auto& [input_device, is_cpu_zero_dim] : input_devices) {

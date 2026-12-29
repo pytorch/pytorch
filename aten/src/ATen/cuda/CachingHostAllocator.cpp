@@ -65,6 +65,63 @@ struct CUDACachingHostAllocatorImpl
 #endif
   }
 
+  void allocate_host_memory_with_allocator(
+      HostMemPoolAllocator& allocator,
+      size_t size,
+      void** ptr) override {
+    // See allocate_host_memory_slowpath. CUDA calls in the allocator then do
+    // not create a context on the current device.
+    at::OptionalDeviceGuard device_guard;
+    auto primary_ctx_device_index =
+        c10::cuda::getDeviceIndexWithPrimaryContext();
+    if (primary_ctx_device_index.has_value()) {
+      device_guard.reset_device(
+          at::Device(at::DeviceType::CUDA, *primary_ctx_device_index));
+    }
+
+    auto start = std::chrono::steady_clock::now();
+    {
+      // Relaxed while a capture is registered, as in
+      // allocate_host_memory_slowpath, so that the allocator may call
+      // cudaHostAlloc or cudaHostRegister.
+      std::optional<at::cuda::CUDAStreamCaptureModeGuard> capture_mode;
+      if (C10_UNLIKELY(any_capture_underway())) {
+        capture_mode.emplace(cudaStreamCaptureModeRelaxed);
+      }
+      void* p = allocator.allocate(size);
+      TORCH_CHECK(
+          p != nullptr,
+          "The allocator of a host mem pool failed to allocate ",
+          size,
+          " bytes");
+      // Device memory, or memory that is not pinned, cannot back a pinned
+      // tensor.
+      cudaPointerAttributes attr{};
+      cudaError_t err = cudaPointerGetAttributes(&attr, p);
+      if (err != cudaSuccess) {
+        (void)cudaGetLastError(); // clear CUDA error
+      }
+      if (err != cudaSuccess || attr.type != cudaMemoryTypeHost) {
+        allocator.free(p, size);
+        TORCH_CHECK(
+            false,
+            "The allocator of a host mem pool returned ",
+            p,
+            ", which is not pinned host memory. It must return memory from "
+            "cudaHostAlloc, memory registered with cudaHostRegister, or memory "
+            "from a CUDA memory pool on the host.");
+      }
+      *ptr = p;
+    }
+    auto end = std::chrono::steady_clock::now();
+    auto duration =
+        std::chrono::duration_cast<std::chrono::microseconds>(end - start);
+    {
+      std::lock_guard<std::mutex> g(stats_.timing_mutex_);
+      stats_.host_alloc_time.increase(duration.count());
+    }
+  }
+
   void allocate_host_memory_slowpath(
       size_t size,
       void** ptr,
@@ -115,6 +172,10 @@ struct CUDACachingHostAllocatorImpl
   }
 
   void free_block(Block* block) override {
+    if (block->allocator_) {
+      free_block_with_allocator(block);
+      return;
+    }
     // We never free blocks from the reserve segment
     if (get_reserve_segment().initialized()) {
       // Check if the block is from the reserve segment
@@ -124,6 +185,21 @@ struct CUDACachingHostAllocatorImpl
     }
 
     free_block_slowpath(block);
+  }
+
+  void free_block_with_allocator(Block* block) {
+    auto start = std::chrono::steady_clock::now();
+    {
+      at::cuda::CUDAStreamCaptureModeGuard g{cudaStreamCaptureModeRelaxed};
+      block->allocator_->free(block->ptr_, block->size_);
+    }
+    auto end = std::chrono::steady_clock::now();
+    auto duration =
+        std::chrono::duration_cast<std::chrono::microseconds>(end - start);
+    {
+      std::lock_guard<std::mutex> g(stats_.timing_mutex_);
+      stats_.host_free_time.increase(duration.count());
+    }
   }
 
   void free_block_slowpath(Block* block) {
