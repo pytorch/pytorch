@@ -18,7 +18,7 @@ from .. import graph_break_hints, trace_rules, variables
 from ..exc import raise_type_error, unimplemented
 from ..guards import _has_tangent, GuardBuilder, install_guard
 from ..source import AttrSource, GlobalStateSource
-from ..utils import no_keywords, proxy_args_kwargs
+from ..utils import extract_fake_example_value, no_keywords, proxy_args_kwargs
 from .base import GetSet, load_pending_mutation, Method, NO_SUCH_SUBOBJ, VariableTracker
 from .constant import ConstantVariable
 from .misc import (
@@ -225,7 +225,9 @@ class AutogradFunctionVariable(VariableTracker):
             return self._call_autograd_function_apply(
                 tx, args, kwargs, setup_context, is_setup_ctx_defined
             )
-        return self._inline_forward(tx, args, kwargs, is_setup_ctx_defined)
+        return self._inline_forward(
+            tx, args, kwargs, setup_context, is_setup_ctx_defined
+        )
 
     def _guard_setup_context(self) -> tuple[Any, bool]:
         from torch.autograd.function import _SingleLevelFunction
@@ -400,6 +402,7 @@ class AutogradFunctionVariable(VariableTracker):
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
+        setup_context: Any,
         is_setup_ctx_defined: bool,
     ) -> VariableTracker:
         from .builder import VariableBuilder
@@ -410,9 +413,8 @@ class AutogradFunctionVariable(VariableTracker):
             source = None
 
         fn = self.fn_cls.forward
-        ctx = None
+        ctx = AutogradFunctionContextVariable.create(tx, args, kwargs)
         if not is_setup_ctx_defined:
-            ctx = AutogradFunctionContextVariable.create(tx, args, kwargs)
             args = [ctx, *args]
         if isinstance(fn, types.FunctionType):
             fn_vt = VariableTracker.build(tx, fn, source=source, realize=True)
@@ -438,30 +440,44 @@ class AutogradFunctionVariable(VariableTracker):
                 ],
             )
 
-        # Even without a backward graph, Function.apply wraps inputs returned
-        # by forward. Inlining forward alone would make `output is input` true.
-        # See _process_backward_mode_ad in torch/csrc/autograd/custom_function.cpp.
-        inputs = {arg.as_proxy() for arg in args if arg.is_tensor()}
+        if is_setup_ctx_defined:
+            # setup_context can mark returned inputs dirty even without a backward.
+            setup_ctx_src = self.fn_cls_source and AttrSource(
+                self.fn_cls_source, "setup_context"
+            )
+            setup_vt = VariableTracker.build(
+                tx, setup_context, source=setup_ctx_src, realize=True
+            )
+            setup_vt.call_function(tx, [ctx, TupleVariable(args), result], {})
+
+        def tensor_id(arg: VariableTracker) -> int | None:
+            # Match Dynamo's "is" comparison. In-place operations can produce a
+            # different proxy for the same tensor. NumPy trackers aren't tensors.
+            if arg.is_tensor() and issubclass(arg.python_type(), torch.Tensor):
+                return id(extract_fake_example_value(arg.as_proxy().node))
+            return None
+
+        inputs = {tensor_id(arg) for arg in args}
         dirty = set()
         if isinstance(ctx, AutogradFunctionContextVariable) and ctx.dirty_tensors:
-            dirty = {arg.as_proxy() for arg in ctx.dirty_tensors if arg.is_tensor()}
+            dirty = {tensor_id(arg) for arg in ctx.dirty_tensors}
 
         def wrap_input(output: VariableTracker) -> VariableTracker:
-            if not isinstance(output, variables.TensorVariable):
+            # See _process_backward_mode_ad in torch/csrc/autograd/custom_function.cpp.
+            key = tensor_id(output)
+            if key is None or key not in inputs:
                 return output
-            if output.as_proxy() not in inputs:
-                return output
-            if output.requires_grad:
+            if isinstance(output, variables.TensorVariable) and output.requires_grad:
                 return output.call_method(tx, "detach", [], {})
-            if output.as_proxy() in dirty:
+            if key in dirty:
                 return output
-            return output.call_method(tx, "view_as", [output], {})
+            from .higher_order_ops import dynamo_enable_grad
+
+            with dynamo_enable_grad(tx, False):
+                return output.call_method(tx, "view_as", [output], {})
 
         if isinstance(result, TupleVariable):
-            items = [wrap_input(item) for item in result.items]
-            if any(a is not b for a, b in zip(items, result.items)):
-                return TupleVariable(items)
-            return result
+            return TupleVariable([wrap_input(item) for item in result.items])
         return wrap_input(result)
 
     def call_backward(
