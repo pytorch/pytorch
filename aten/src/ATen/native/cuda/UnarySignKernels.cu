@@ -52,9 +52,9 @@ void neg_kernel_cuda(TensorIteratorBase& iter) {
 #endif
   } else {
   AT_DISPATCH_ALL_TYPES_AND2(ScalarType::Half, ScalarType::BFloat16, dtype, "neg_cuda", [&]() {
-    gpu_kernel(iter, []GPU_LAMBDA(scalar_t a) -> scalar_t {
+    gpu_kernel(iter, vectorize_inner_dim([]GPU_LAMBDA(scalar_t a) -> scalar_t {
       return -a;
-    });
+    }));
   });
   }
 }

@@ -174,6 +174,18 @@ struct BinaryFunctor {
     func_t f;
 };
 
+template <typename arg1_t, typename arg2_t, typename return_t, typename func_t>
+struct is_inner_dim_vectorizing<AUnaryFunctor<arg1_t, arg2_t, return_t, func_t>>
+    : is_inner_dim_vectorizing<func_t> {};
+
+template <typename arg1_t, typename arg2_t, typename return_t, typename func_t>
+struct is_inner_dim_vectorizing<BUnaryFunctor<arg1_t, arg2_t, return_t, func_t>>
+    : is_inner_dim_vectorizing<func_t> {};
+
+template <typename arg1_t, typename arg2_t, typename return_t, typename func_t>
+struct is_inner_dim_vectorizing<BinaryFunctor<arg1_t, arg2_t, return_t, func_t>>
+    : is_inner_dim_vectorizing<func_t> {};
+
 // Unlike gpu_kernel_with_scalars, this allows you to pass a func_t which
 // accepts inputs at higher precision (typically opmath_t), but then
 // ensure that we load from memory at the correct precision (scalar_t)
