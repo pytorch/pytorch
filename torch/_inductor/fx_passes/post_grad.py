@@ -91,6 +91,7 @@ from ..utils import (
     is_bf16x9_matmul,
     is_gpu,
     is_pointwise_use,
+    is_strict_cuda_triton,
     is_view,
     OPTIMUS_EXCLUDE_POST_GRAD,
 )
@@ -1771,7 +1772,7 @@ def device_put_noop(x, device, non_blocking=True):
     return x.device == decode_device(device)
 
 
-@register_noop_decomp([aten.ceil, aten.floor, aten.round, aten.trunc])
+@register_noop_decomp([aten.ceil, aten.floor, aten.round.default, aten.trunc])
 def int_noop(x):
     return is_integer_dtype(x.dtype)
 
@@ -3011,6 +3012,10 @@ def _is_addcdiv_fma_eligible(match: Match) -> bool:
         isinstance(out_val, torch.Tensor) and out_val.device.type in ("cuda", "xpu")
     ):
         return False
+    # Strict numerics already match eager's separately rounded div, mul and add;
+    # fusing them would skip that rounding.
+    if is_strict_cuda_triton(out_val.device):
+        return False
     # aten.addcdiv requires all tensor args to be floating-point; integer
     # constants and SymInts can appear as t1/t2 in decomposed graphs.
     for key in ("t1", "t2"):
@@ -3039,10 +3044,10 @@ def _is_addcdiv_fma_eligible(match: Match) -> bool:
 def _fuse_addcdiv_to_fma(match: Match, inp, t1, t2, value) -> None:
     """Re-fuse ``inp + (t1/t2)*value`` back into ``aten.addcdiv``.
 
-    torch.addcdiv is CompositeImplicitAutograd: it decomposes into
-    aten.div + aten.mul + aten.add before Inductor sees the graph, making the
-    FMA-aware lowering in lowering.py unreachable.  Re-inserting a single
-    aten.addcdiv node lets that lowering fire (tl.fma + triton.language.div_rn).
+    The spelled-out expression with a scalar ``value`` reaches Inductor as
+    aten.div + aten.mul + aten.add, bypassing the FMA-aware lowering in
+    lowering.py.  Re-inserting a single aten.addcdiv node lets that lowering fire
+    (tl.fma + triton.language.div_rn).
     """
 
     def repl(
