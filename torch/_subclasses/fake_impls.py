@@ -56,6 +56,7 @@ from torch._subclasses.fake_tensor import (
     maybe_set_real_tensor,
     maybe_set_sym_memo,
     run_fallback_kernel,
+    UnsupportedFakeTensorException,
     UnsupportedOperatorException,
 )
 from torch._subclasses.meta_utils import is_sparse_compressed
@@ -809,7 +810,12 @@ def _to_dense(
 @register_op_impl(
     lambda func: torch.Tag.dynamic_output_shape in func.tags
     and func
-    not in [aten.index.Tensor, aten.nonzero.default, aten.repeat_interleave.Tensor]
+    not in [
+        aten.index.Tensor,
+        aten.nonzero.default,
+        aten.repeat_interleave.Tensor,
+        aten._ctc_loss.Tensor,
+    ]
 )
 def dyn_shape(
     fake_mode: FakeTensorMode, func: OpOverload, *args: Any, **kwargs: Any
@@ -1468,6 +1474,207 @@ def repeat_interleave_tensor(
         _constrain_range_for_size(output_size)
         # TODO: consider a memo
     return repeats.new_empty(output_size)  # type: ignore[return-value]
+
+
+def _cudnn_ctc_eligible(log_probs: FakeTensor, targets: FakeTensor, blank: int) -> bool:
+    return (
+        torch._C._has_cudnn
+        and torch.version.hip is None
+        and torch._C._get_cudnn_enabled()
+        and blank == 0
+        and log_probs.dim() == 3
+        and log_probs.dtype == torch.float
+        and log_probs.device.type == "cuda"
+        and targets.dim() == 1
+        and targets.dtype == torch.int
+        and targets.is_contiguous()
+    )
+
+
+def _cudnn_ctc_lengths_ok(input_lengths: list[int], target_lengths: list[int]) -> bool:
+    return len(input_lengths) == len(target_lengths) and all(
+        tl < 256 and tl <= il for il, tl in zip(input_lengths, target_lengths)
+    )
+
+
+@register_op_impl(aten._use_cudnn_ctc_loss.default)
+def _use_cudnn_ctc_loss(
+    fake_mode: FakeTensorMode,
+    func: OpOverload,
+    log_probs: FakeTensor,
+    targets: FakeTensor,
+    input_lengths: list[int],
+    target_lengths: list[int],
+    blank: int,
+) -> bool:
+    return (
+        _cudnn_ctc_eligible(log_probs, targets, blank)
+        and targets.device.type == "cpu"
+        and _cudnn_ctc_lengths_ok(input_lengths, target_lengths)
+        and all(il == log_probs.size(0) for il in input_lengths)
+    )
+
+
+@register_op_impl(aten._use_cudnn_ctc_loss.Tensor)
+def _use_cudnn_ctc_loss_tensor(
+    fake_mode: FakeTensorMode,
+    func: OpOverload,
+    log_probs: FakeTensor,
+    targets: FakeTensor,
+    input_lengths: FakeTensor,
+    target_lengths: FakeTensor,
+    blank: int,
+) -> bool:
+    # eager reads the lengths' values, only available under propagate_real_tensors;
+    # otherwise fall back to the native _ctc_loss.Tensor
+    il = maybe_get_real_tensor(input_lengths)
+    tl = maybe_get_real_tensor(target_lengths)
+    if il is None or tl is None:
+        return False
+    return (
+        _cudnn_ctc_eligible(log_probs, targets, blank)
+        and il.dtype == tl.dtype == torch.int
+        and _cudnn_ctc_lengths_ok(il.reshape(-1).tolist(), tl.reshape(-1).tolist())
+    )
+
+
+@register_op_impl(aten._use_miopen_ctc_loss.default)
+@register_op_impl(aten._use_miopen_ctc_loss.Tensor)
+def _use_miopen_ctc_loss(
+    fake_mode: FakeTensorMode, func: OpOverload, *args: Any, **kwargs: Any
+) -> bool:
+    # eager returns False on non-ROCm builds or when cuDNN is disabled
+    return (
+        False
+        if torch.version.hip is None or not torch._C._get_cudnn_enabled()
+        else NotImplemented
+    )
+
+
+@register_op_impl(aten._cudnn_ctc_loss.default)
+@register_op_impl(aten._cudnn_ctc_loss.Tensor)
+def _cudnn_ctc_loss(
+    fake_mode: FakeTensorMode,
+    func: OpOverload,
+    log_probs: FakeTensor,
+    targets: FakeTensor,
+    input_lengths: FakeTensor | list[int],
+    target_lengths: FakeTensor | list[int],
+    blank: int,
+    deterministic: bool,
+    zero_infinity: bool,
+) -> tuple[FakeTensor, FakeTensor]:
+    torch._check(log_probs.dim() == 3, lambda: "cudnn_ctc_loss: log_probs must be 3-D")
+    torch._check(
+        log_probs.dtype == torch.float,
+        lambda: "cudnn_ctc_loss: log_probs must be float",
+    )
+    torch._check(
+        log_probs.device.type == "cuda",
+        lambda: "cudnn_ctc_loss: log_probs must be on cuda",
+    )
+    torch._check(targets.dim() == 1, lambda: "cudnn_ctc_loss: targets must be 1-D")
+    torch._check(
+        targets.dtype == torch.int, lambda: "cudnn_ctc_loss: targets must be int32"
+    )
+    torch._check(blank == 0, lambda: "cudnn_ctc_loss: blank must be label 0")
+    if func is aten._cudnn_ctc_loss.default:
+        torch._check(
+            targets.device.type == "cpu",
+            lambda: "cudnn_ctc_loss: targets must be on cpu",
+        )
+        torch._check(
+            targets.is_contiguous(),
+            lambda: "cudnn_ctc_loss: targets must be contiguous",
+        )
+    else:
+        # eager copies CPU targets to cuda, which also makes them contiguous
+        torch._check(
+            targets.device.type == "cpu" or targets.is_contiguous(),
+            lambda: "cudnn_ctc_loss: targets must be contiguous",
+        )
+    batch_size = log_probs.size(1)
+
+    for name, lengths in zip(("input", "target"), (input_lengths, target_lengths)):
+        if isinstance(lengths, list):
+            size = len(lengths)
+        else:
+            torch._check(
+                lengths.dtype == torch.int,
+                lambda: f"cudnn_ctc_loss: {name}_lengths must be int32",
+            )
+            size = lengths.size(0) if lengths.dim() > 0 else 1
+        torch._check(
+            size == batch_size,
+            lambda: f"cudnn_ctc_loss: {name}_lengths needs to have size to match batch_size",
+        )
+
+    costs = log_probs.new_empty(batch_size)
+    grad = torch.empty_like(log_probs, memory_format=torch.contiguous_format)
+    return costs, grad  # type: ignore[return-value]
+
+
+@register_op_impl(aten._ctc_loss.Tensor)
+def ctc_loss_tensor(
+    fake_mode: FakeTensorMode,
+    func: OpOverload,
+    log_probs: FakeTensor,
+    targets: FakeTensor,
+    input_lengths: FakeTensor,
+    target_lengths: FakeTensor,
+    blank: int = 0,
+    zero_infinity: bool = False,
+) -> tuple[FakeTensor, FakeTensor]:
+    if (
+        fake_mode.shape_env is None
+        or not fake_mode.shape_env.allow_dynamic_output_shape_ops
+    ):
+        raise DynamicOutputShapeException(func)
+
+    device = log_probs.device
+    if input_lengths.device != device or target_lengths.device != device:
+        raise UnsupportedFakeTensorException(
+            "ctc_loss: input_lengths and target_lengths must be on log_probs.device"
+        )
+
+    from torch.fx.experimental.symbolic_shapes import _constrain_range_for_size
+
+    lp_dim, t_dim = log_probs.dim(), targets.dim()
+    torch._check(lp_dim == 3, lambda: f"log_probs must be 3-D, got {lp_dim}-D")
+    torch._check(t_dim in (1, 2), lambda: f"targets must be 1-D or 2-D, got {t_dim}-D")
+    T, batch_size, num_labels = log_probs.shape
+    torch._check(0 <= blank < num_labels, lambda: "blank must be in label range")
+    for name, lengths in (("input", input_lengths), ("target", target_lengths)):
+        torch._check(
+            is_integer_dtype(lengths.dtype), lambda: f"{name}_lengths must be integral"
+        )
+        torch._check(
+            lengths.numel() == batch_size,
+            lambda: f"{name}_lengths must be of size batch_size",
+        )
+    if t_dim == 2:
+        torch._check(
+            targets.size(0) == batch_size,
+            lambda: "targets.size(0) must equal batch_size",
+        )
+
+    max_target_len = targets.size(-1)
+    if isinstance(max_target_len, int) and max_target_len == 0:
+        alpha_len = 1
+    else:
+        # log_alpha is (batch, T, 2 * max(target_lengths) + 1). Use a bare
+        # unbacked symbol for the last dim so it can be bound from the output.
+        # Callers that drop log_alpha (e.g. the composite ctc_loss) won't bind
+        # it, so mark it ignorable; it is bound again wherever _ctc_loss.Tensor
+        # itself is traced.
+        shape_env = fake_mode.shape_env
+        alpha_len = shape_env.create_unbacked_symint()
+        shape_env.ignorable_fresh_unbacked_symbols.append(alpha_len.node._expr)
+        _constrain_range_for_size(alpha_len, min=1)
+        torch._check(alpha_len <= 2 * max_target_len + 1)
+    neg_log_likelihood = log_probs.new_empty(batch_size)
+    log_alpha = log_probs.new_empty((batch_size, T, alpha_len))
+    return neg_log_likelihood, log_alpha  # type: ignore[return-value]
 
 
 @register_op_impl(torch.ops.aten.item.default)
@@ -2583,8 +2790,8 @@ def make_fast_binary_impl(
             with mode:
                 return slow_ref(*args, **kwargs)
 
-        # Native dispatch already tries the binary fast path. Its Python
-        # fallback should not repeat the same shape and layout checks.
+        # In native mode the C++ dispatcher decides which binary ops to
+        # fast-path. Its Python fallback goes straight to the reference.
         if isinstance(mode, CppFakeTensorMode):
             return slow("native fast path fallback")
 
@@ -2772,12 +2979,19 @@ def get_fast_op_impls() -> dict[OpOverload, Callable[..., Any]]:
             type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         )
     )
-    register_fast_op_impl(torch.ops.aten.ne.Tensor)(
-        make_fast_binary_impl(
-            torch._refs.ne,
-            type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.ALWAYS_BOOL,
+    # Keep le.Tensor and eq.Tensor on the C++ meta path so device conflicts
+    # still go through _resolve_device_conflict instead of the Python refs.
+    for op, ref in (
+        (torch.ops.aten.ne.Tensor, torch._refs.ne),
+        (torch.ops.aten.lt.Tensor, torch._refs.lt),
+        (torch.ops.aten.gt.Tensor, torch._refs.gt),
+        (torch.ops.aten.ge.Tensor, torch._refs.ge),
+    ):
+        register_fast_op_impl(op)(
+            make_fast_binary_impl(
+                ref, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.ALWAYS_BOOL
+            )
         )
-    )
     register_fast_op_impl(torch.ops.aten.detach.default)(fast_detach)
     register_fast_op_impl(torch.ops.aten.alias.default)(fast_alias)
     return FAST_OP_IMPLEMENTATIONS

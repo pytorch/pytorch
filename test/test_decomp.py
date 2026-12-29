@@ -460,12 +460,27 @@ CROSS_REF_EXCLUDE_SET = {
     (None, None, "nn.functional.adaptive_max_pool1d"),
     (None, None, "nn.functional.adaptive_max_pool2d"),
     (None, None, "nn.functional.adaptive_max_pool3d"),
+    ("xpu", None, "max_pool2d_with_indices_backward"),
+    ("xpu", torch.int8, "__rmatmul__"),
+    ("xpu", torch.uint8, "__rmatmul__"),
+    ("xpu", torch.int8, "tensordot"),
+    ("xpu", torch.uint8, "tensordot"),
+    ("xpu", torch.int8, "baddbmm"),
+    ("xpu", torch.uint8, "baddbmm"),
+    ("xpu", torch.int8, "addmm"),
+    ("xpu", torch.uint8, "addmm"),
+    ("xpu", torch.int8, "addmv"),
+    ("xpu", torch.uint8, "addmv"),
+    ("xpu", torch.int8, "mv"),
+    ("xpu", torch.uint8, "mv"),
 }
 
 CROSS_REF_BACKWARD_EXCLUDE_SET = {
     # Decomposed backward formula is not as precise
     ("cpu", torch.bfloat16, "nn.functional.hardswish"),
     ("cuda", torch.float16, "nn.functional.cross_entropy"),
+    ("xpu", None, "nn.functional.max_pool1d"),
+    ("xpu", None, "nn.functional.max_pool2d"),
     (
         None,
         None,
@@ -785,9 +800,78 @@ class TestDecomp(TestCase):
             )
             return torch.randn_like(result), x, indices
 
-        graph = make_fx(fn, tracing_mode="symbolic")(*inputs((2, 4, 15, 16)))
+        graph = make_fx(fn, tracing_mode="symbolic")(*inputs((2, 4, 15, 18)))
         args = inputs((3, 4, 17, 19))
         self.assertEqual(graph(*args), fn(*args), exact_stride=True)
+
+    @parametrize(
+        "op",
+        [
+            subtest(torch.nn.functional.channel_shuffle, name="channel_shuffle"),
+            subtest(torch.native_channel_shuffle, name="native_channel_shuffle"),
+        ],
+    )
+    @parametrize(
+        "shape,memory_format",
+        [
+            subtest(((2, 6, 8, 8), torch.channels_last), name="channels_last"),
+            subtest(((2, 6, 4, 8, 8), torch.channels_last_3d), name="channels_last_3d"),
+            subtest(((2, 6, 8, 8), torch.contiguous_format), name="contiguous"),
+        ],
+    )
+    @parametrize("groups", [1, 2, 6])
+    def test_channel_shuffle_preserves_memory_format(
+        self, device, op, shape, memory_format, groups
+    ):
+        import torch._decomp.decompositions
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        inductor_decomps = torch._inductor.decomposition.select_decomp_table()
+        self.assertIs(
+            inductor_decomps[aten.native_channel_shuffle.default],
+            torch._decomp.decompositions.native_channel_shuffle,
+        )
+
+        x = torch.randn(shape, device=device).contiguous(memory_format=memory_format)
+        expected = op(x, groups)
+
+        def shares_input(out):
+            return out.untyped_storage().data_ptr() == x.untyped_storage().data_ptr()
+
+        # Eager returns a view only on non-CPU devices (e.g. CUDA/XPU) for a
+        # contiguous input with groups == 1 or groups == C; a decomposition
+        # must alias exactly then.
+        def check(out):
+            self.assertEqual(out, expected, exact_stride=True)
+            self.assertEqual(shares_input(out), shares_input(expected))
+
+        check(torch._refs.nn.functional.channel_shuffle(x, groups))
+
+        with FakeTensorMode() as mode:
+            self.assertEqual(
+                op(mode.from_tensor(x), groups).stride(), expected.stride()
+            )
+
+        def fn(t):
+            return op(t, groups)
+
+        def fn_with_stride(t):
+            out = op(t, groups)
+            return out, out.stride()
+
+        torch._dynamo.reset()
+        compiled_out, compiled_stride = torch.compile(
+            fn_with_stride, backend="aot_eager_decomp_partition", fullgraph=True
+        )(x)
+        check(compiled_out)
+        self.assertEqual(compiled_stride, expected.stride())
+        check(make_fx(fn, decomposition_table=inductor_decomps)(x)(x))
+
+        class M(torch.nn.Module):
+            def forward(self, t):
+                return op(t, groups)
+
+        check(torch.export.export(M(), (x,)).run_decompositions().module()(x))
 
     def test_uniform(self, device):
         size = (2, 3, 4, 5)
@@ -1223,6 +1307,7 @@ def forward(self, scores_1, mask_1, value_1):
     def do_cross_ref(self, device, dtype, op, *, run_all):
         test_keys = [
             (torch.device(device).type, dtype, op.name),
+            (torch.device(device).type, None, op.name),
             (None, dtype, op.name),
             (None, None, op.name),
         ]

@@ -71,6 +71,7 @@ from fx.test_gradual_type import (  # noqa: F401  # noqa: F401
     AnnotationsTest,
     TypeCheckerTest,
 )
+from fx.test_hop_schema_pickle import TestHopSchemaPickle  # noqa: F401
 from fx.test_matcher_utils import TestMatcher  # noqa: F401
 from fx.test_opaque_infrastructure import TestOpaqueInfrastructure  # noqa: F401
 from fx.test_pass_infra import TestPassManager  # noqa: F401
@@ -79,6 +80,7 @@ from fx.test_subgraph_rewriter import TestSubgraphRewriter  # noqa: F401
 from torch.fx._compatibility import _BACK_COMPAT_OBJECTS, _MARKED_WITH_COMPATIBILITY
 from torch.fx._symbolic_trace import PHBase, PHWithMeta
 
+from torch.fx.experimental.proxy_tensor import PythonKeyTracer
 from torch.fx.proxy import TraceError
 from torch.testing._internal.common_cuda import blas_library_context
 from torch.testing._internal.common_utils import (
@@ -1336,6 +1338,29 @@ class TestFX(JitTestCase):
         with self.assertRaisesRegex(AssertionError, "doesn't exist in"):
             tracer.trace(f)
 
+    def test_create_node_warns_on_raw_symint(self):
+        import sympy
+
+        from torch.fx.experimental.sym_node import SymNode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        s = torch.SymInt(SymNode(sympy.Symbol("s"), ShapeEnv(), int, 3))
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        for args, kwargs in (
+            ((x, s), {}),
+            ((x, [1, (x, s)]), {}),
+            ((x,), {"size": s}),
+            ((x,), {"size": {"a": [s]}}),
+        ):
+            with self.assertWarnsRegex(UserWarning, "Raw SymInt value"):
+                graph.create_node("call_function", torch.add, args, kwargs)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            graph.create_node("call_function", torch.add, (x, x), {"alpha": 2})
+            graph.create_node("call_function", torch.cat, ([x, x], 0))
+
     def test_graph_unique_names(self):
         class M(torch.nn.Module):
             def forward(self, a, b):
@@ -1765,6 +1790,47 @@ class TestFX(JitTestCase):
         traced = symbolic_trace(ct)
         traced.graph.lint()
         traced(torch.rand(4, 4))
+
+    def test_create_arg_lowering(self):
+        Pair = namedtuple("Pair", ["x", "y"])
+
+        def check(tracer_cls):
+            seen = []
+
+            class RecordingTracer(tracer_cls):
+                def create_arg(self, a):
+                    seen.append(type(a))
+                    return super().create_arg(a)
+
+            tracer = RecordingTracer()
+            tracer.root = torch.nn.Linear(2, 2)
+            tracer.graph = Graph(tracer_cls=RecordingTracer)
+            tracer.tensor_attrs = {}
+            proxy = tracer.create_proxy("placeholder", "x", (), {})
+            node = proxy.node
+
+            constants = (1, 2.0, True, "s", None, ..., torch.float32, torch.strided, torch.ops.aten.add.Tensor)
+            for constant in constants:
+                self.assertIs(tracer.create_arg(constant), constant)
+            self.assertIs(tracer.create_arg(proxy), node)
+
+            # An override still sees every element of a container.
+            seen.clear()
+            self.assertEqual(tracer.create_arg((proxy, [1, {"k": proxy}])), (node, [1, {"k": node}]))
+            self.assertEqual(seen, [tuple, Proxy, list, int, dict, Proxy])
+
+            # Types with their own lowering still get it, also inside a container.
+            param, const, pair = tracer.create_arg([tracer.root.weight, torch.ones(2), Pair(proxy, 1)])
+            self.assertEqual((param.op, param.target), ("get_attr", "weight"))
+            self.assertEqual((const.op, const.target), ("get_attr", "_tensor_constant0"))
+            self.assertEqual((pair.op, pair.target, pair.args), ("call_function", Pair, (node, 1)))
+
+            with self.assertRaisesRegex(RuntimeError, "cannot contain a Node"):
+                tracer.create_arg({(proxy,): 1})
+
+        for tracer_cls in (Tracer, PythonKeyTracer):
+            with self.subTest(tracer_cls=tracer_cls):
+                check(tracer_cls)
 
     def test_pickle_graphmodule(self):
         class Nested(torch.nn.Module):
@@ -2488,6 +2554,123 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
         self.assertEqual(targets, ["child", "child"])
         self.assertIs(torch.nn.Module.__call__, _orig_module_call)
 
+    def test_nested_trace_does_not_repatch_nn_module(self):
+        from torch.fx._symbolic_trace import (
+            _module_call_stack,
+            _module_getattr_stack,
+            _orig_module_call,
+            _orig_module_getattr,
+        )
+
+        test_self = self
+        observed = []
+
+        class Inner(torch.nn.Module):
+            def forward(self, x):
+                observed.append(
+                    (
+                        "inner",
+                        torch.nn.Module.__getattr__,
+                        torch.nn.Module.__call__,
+                        len(_module_getattr_stack),
+                        len(_module_call_stack),
+                    )
+                )
+                return x * 2
+
+        class FailingInner(torch.nn.Module):
+            def forward(self, x):
+                raise RuntimeError("boom")
+
+        class Outer(torch.nn.Module):
+            def forward(self, x):
+                observed.append(
+                    (
+                        "outer_before",
+                        torch.nn.Module.__getattr__,
+                        torch.nn.Module.__call__,
+                        len(_module_getattr_stack),
+                        len(_module_call_stack),
+                    )
+                )
+                torch.fx.symbolic_trace(Inner())
+                with test_self.assertRaisesRegex(RuntimeError, "boom"):
+                    torch.fx.symbolic_trace(FailingInner())
+                observed.append(
+                    (
+                        "outer_after",
+                        torch.nn.Module.__getattr__,
+                        torch.nn.Module.__call__,
+                        len(_module_getattr_stack),
+                        len(_module_call_stack),
+                    )
+                )
+                return x + 1
+
+        torch.fx.symbolic_trace(Outer())
+        self.assertEqual(len(observed), 3)
+        outer_getattr = observed[0][1]
+        outer_call = observed[0][2]
+        self.assertIs(observed[1][1], outer_getattr)
+        self.assertIs(observed[1][2], outer_call)
+        self.assertIs(observed[2][1], outer_getattr)
+        self.assertIs(observed[2][2], outer_call)
+        self.assertEqual([row[3:] for row in observed], [(1, 1), (2, 2), (1, 1)])
+        self.assertEqual(_module_getattr_stack, [])
+        self.assertEqual(_module_call_stack, [])
+        self.assertIs(torch.nn.Module.__getattr__, _orig_module_getattr)
+        self.assertIs(torch.nn.Module.__call__, _orig_module_call)
+
+    def test_module_dispatchers_fall_back_to_originals_on_empty_stack(self):
+        from torch.fx._symbolic_trace import (
+            _module_call_dispatcher,
+            _module_call_stack,
+            _module_getattr_dispatcher,
+            _module_getattr_stack,
+        )
+
+        self.assertEqual(_module_getattr_stack, [])
+        self.assertEqual(_module_call_stack, [])
+        mod = torch.nn.Linear(2, 2)
+        x = torch.randn(2)
+        self.assertIs(_module_getattr_dispatcher(mod, "weight"), mod.weight)
+        self.assertEqual(_module_call_dispatcher(mod, x), mod(x))
+        with self.assertRaisesRegex(AttributeError, "missing") as cm:
+            _module_getattr_dispatcher(mod, "missing")
+        self.assertIsNone(cm.exception.__context__)
+
+    def test_patched_module_method_out_of_order_revert_raises(self):
+        from torch.fx._symbolic_trace import (
+            _module_call_dispatcher,
+            _module_call_stack,
+            _orig_module_call,
+            _PatchedModuleMethod,
+        )
+
+        def make_patch():
+            def wrapper(mod, *args, **kwargs):
+                return _orig_module_call(mod, *args, **kwargs)
+
+            return _PatchedModuleMethod(
+                "__call__", _module_call_dispatcher, _module_call_stack, wrapper
+            )
+
+        outer, inner = make_patch(), make_patch()
+        outer.patch()
+        try:
+            inner.patch()
+            try:
+                with self.assertRaisesRegex(AssertionError, "out-of-order"):
+                    outer.revert()
+                self.assertEqual(_module_call_stack, [outer.new_fn, inner.new_fn])
+                self.assertIs(torch.nn.Module.__call__, _module_call_dispatcher)
+            finally:
+                inner.revert()
+        finally:
+            outer.revert()
+        self.assertEqual(_module_call_stack, [])
+        self.assertIs(torch.nn.Module.__call__, _orig_module_call)
+
     def _builtin_patch(self, patcher):
         # What torch.fx.wrap("len") makes: a patch deleted, not restored, on revert.
         frame_dict = {"__builtins__": builtins}
@@ -2668,6 +2851,22 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
         pickled = pickle.dumps(gm)
         loaded = pickle.loads(pickled)
         self.assertEqual(loaded(input), gm(input))
+
+    def test_pickle_torch_custom_ops_proxy_after_int_in_list(self):
+        # Re-tracing on unpickle runs the input-free arange for real, so expand
+        # sees a real tensor and a Proxy only as the second element of its size list.
+        aten = torch.ops.aten
+        g = torch.fx.Graph()
+        x = g.placeholder("x")
+        n = g.call_function(aten.sym_size.int, (x, 0))
+        ar = g.call_function(aten.arange.default, (3,))
+        r = g.call_function(aten.reshape.default, (ar, [3, 1]))
+        g.output(g.call_function(aten.expand.default, (r, [3, n])))
+        gm = GraphModule(torch.nn.Module(), g)
+        loaded = pickle.loads(pickle.dumps(gm))
+        for size in (4, 5):
+            input = torch.zeros(size)
+            self.assertEqual(loaded(input), gm(input))
 
     def test_pretty_print(self):
         st = SimpleTest()
@@ -3723,6 +3922,14 @@ def forward(self, x : _torch_Tensor_) -> _torch_Tensor_:
         gm = torch.fx.GraphModule(torch.nn.Module(), graph)
         self.assertEqual(gm(), None)
 
+    def test_placeholder_only_graph_codegen(self):
+        # Placeholders emit no body lines, so a graph of only placeholders and
+        # no output still needs the `pass` body.
+        graph = torch.fx.Graph()
+        graph.placeholder("x")
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+        self.assertEqual(gm(1), None)
+
     def test_complex_constant_codegen_preserves_signed_zero(self):
         values = [
             complex(-0.0, -1e-28),
@@ -4018,6 +4225,31 @@ def forward(self, x : _torch_Tensor_) -> _torch_Tensor_:
         b.prepend(b)
         x.append(b)
         self.assertEqual(len(graph.nodes), 3)
+
+    def test_find_nodes_after_setattr(self):
+        g = Graph()
+        x = g.placeholder("x")
+        a, b, c = (g.call_function(torch.relu, (x,)) for _ in range(3))
+        find = functools.partial(g.find_nodes, op="call_function")
+
+        a.meta = {"k": 1}
+        b.tag = "new"
+        self.assertEqual(find(target=torch.relu), [a, b, c])
+        self.assertEqual(find(target=torch.relu, sort=False), [b, c, a])
+        b.tag = "changed"
+        self.assertEqual(find(target=torch.relu, sort=False), [c, a, b])
+
+        b.target = torch.neg
+        self.assertEqual(find(target=torch.relu), [a, c])
+        self.assertEqual(find(target=torch.neg), [b])
+        c.op, c.target = "call_method", "relu"
+        self.assertEqual(find(target=torch.relu), [a])
+        self.assertEqual(g.find_nodes(op="call_method", target="relu"), [c])
+
+        g.erase_node(a)
+        a.meta = {}
+        self.assertEqual(find(target=torch.relu), [])
+        g.lint()
 
     def test_erase_node_error(self):
         st = SimpleTest()
@@ -6927,6 +7159,16 @@ class TestFunctionalTracing(JitTestCase):
         "embedding_bag": CONTROL_FLOW,
         "feature_alpha_dropout": CONTROL_FLOW,
         "gaussian_nll_loss": CONTROL_FLOW,
+        "flex_bmm": (RuntimeError, r"kernel_options must be a dict, got Proxy"),
+        "flex_grouped_mm": (
+            RuntimeError,
+            r"kernel_options must be a dict, got Proxy",
+        ),
+        "flex_mm": (RuntimeError, r"kernel_options must be a dict, got Proxy"),
+        "flex_scaled_mm": (
+            RuntimeError,
+            r"kernel_options must be a dict, got Proxy",
+        ),
         "glu": CONTROL_FLOW,
         "grid_sample": CONTROL_FLOW,
         "group_norm": CONTROL_FLOW,
