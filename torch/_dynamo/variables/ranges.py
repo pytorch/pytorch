@@ -28,6 +28,12 @@ if TYPE_CHECKING:
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
 
+def compute_range_length(start: int, stop: int, step: int) -> int:
+    # compute_range_length: https://github.com/python/cpython/blob/v3.13.5/Objects/rangeobject.c#L224
+    lo, hi = (start, stop) if step > 0 else (stop, start)
+    return 0 if lo >= hi else (hi - lo - 1) // abs(step) + 1
+
+
 class RangeVariable(VariableTracker):  # noqa: RVT001
     # PyRange_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/rangeobject.c#L767
     _cpython_type = range
@@ -62,9 +68,14 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
 
         if stop is None:
             raise AssertionError("stop must not be None after parsing range arguments")
+        # clone() passes every attribute; the length always follows the bounds.
+        kwargs.pop("length", None)
         super().__init__(**kwargs)
         # The bounds, not the elements: range stores start, stop and step.
         self.items: list[VariableTracker] = [start, stop, step]
+        # rangeobject.length. None until range_length() specializes the bounds,
+        # because symbolic bounds must not be guarded on before they are needed.
+        self.length: int | None = None
 
     def debug_repr(self) -> str:
         repr = f"range({self.start()}, {self.stop()}"
@@ -97,104 +108,36 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
         return ConstantVariable.create(self.range_length() != 0)
 
     def range_length(self) -> int:
-        lo = self.start()
-        hi = self.stop()
-        step = self.step()
+        if self.length is None:
+            step = self.step()
+            if step == 0:
+                raise AssertionError("step must not be zero")
+            self.length = compute_range_length(self.start(), self.stop(), step)
+        return self.length
 
-        if step == 0:
-            raise AssertionError("step must not be zero")
-        if step > 0 and lo < hi:
-            return 1 + (hi - 1 - lo) // step
-        elif step < 0 and lo > hi:
-            return 1 + (lo - 1 - hi) // (0 - step)
-        else:
-            return 0
+    def compute_item(self, i: int) -> int:
+        return self.start() + i * self.step()
 
-    def _get_slice_indices(self, length: int, slice: slice) -> list[int]:
-        step_is_negative = 0
-
-        if slice.step is None:
-            step = 1
-            step_is_negative = False
-        else:
-            step = slice.step
-            step_is_negative = slice.step < 0
-
-        # Find lower and upper bounds for start and stop.
-        if step_is_negative:
-            lower = -1
-            upper = length + lower
-        else:
-            lower = 0
-            upper = length
-
-        # Compute start
-        if slice.start is None:
-            start = upper if step_is_negative else lower
-        else:
-            start = slice.start
-
-        if start < 0:
-            start += length
-            if start < lower:
-                start = lower
-        else:
-            if start > upper:
-                start = upper
-
-        # Compute stop.
-        if slice.stop is None:
-            stop = lower if step_is_negative else upper
-
-        else:
-            stop = slice.stop
-
-            if stop < 0:
-                stop += length
-                if stop < lower:
-                    stop = lower
-            else:
-                if stop > upper:
-                    stop = upper
-
-        return [start, stop, step]
-
-    def apply_index(
-        self, tx: "InstructionTranslatorBase", index: int
+    def compute_range_item(
+        self, tx: "InstructionTranslatorBase", arg: int
     ) -> VariableTracker:
+        # compute_range_item: https://github.com/python/cpython/blob/v3.13.5/Objects/rangeobject.c#L334
         length = self.range_length()
-        if index < 0:
-            index = length + index
+        i = length + arg if arg < 0 else arg
+        if i < 0 or i >= length:
+            msg = "range object index out of range"
+            raise_observed_exception(IndexError, tx, args=[msg])
+        return VariableTracker.build(tx, self.compute_item(i))
 
-        if index < 0 or index >= length:
-            raise_observed_exception(
-                IndexError,
-                tx,
-                args=["range object index out of range"],
-            )
-
-        return VariableTracker.build(tx, self.start() + (index * self.step()))
-
-    def apply_slice(self, slice: slice) -> "RangeVariable":
-        (slice_start, slice_stop, slice_step) = self._get_slice_indices(
-            self.range_length(), slice
-        )
-
-        def compute_item(index: int) -> int:
-            return self.start() + (index * self.step())
-
-        sub_step = self.step() * slice_step
-        sub_start = compute_item(slice_start)
-        sub_stop = compute_item(slice_stop)
-
-        result = RangeVariable(
-            [
-                variables.ConstantVariable.create(x)
-                for x in [sub_start, sub_stop, sub_step]
-            ],
+    def compute_slice(self, slice: slice) -> "RangeVariable":
+        # compute_slice: https://github.com/python/cpython/blob/v3.13.5/Objects/rangeobject.c#L398
+        # slice.indices is _PySlice_GetLongIndices.
+        start, stop, step = slice.indices(self.range_length())
+        bounds = self.compute_item(start), self.compute_item(stop), self.step() * step
+        return RangeVariable(
+            [ConstantVariable.create(x) for x in bounds],
             mutation_type=ValueMutationNew() if self.mutation_type else None,
         )
-        return result
 
     def as_python_constant(self) -> range:
         return range(*[x.as_python_constant() for x in self.items])
@@ -209,14 +152,14 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
         arg_type = maybe_get_python_type(arg)
         if pyindex_check(arg_type):
             i = pynumber_index(tx, arg)
-            return self.apply_index(tx, i.as_python_constant())
+            return self.compute_range_item(tx, i.as_python_constant())
         elif pyslice_check(arg):
             index = arg.as_index_slice(tx)
             if index.step == 0:
                 raise_observed_exception(
                     ValueError, tx, args=["slice step cannot be zero"]
                 )
-            return self.apply_slice(index)
+            return self.compute_slice(index)
         raise_type_error(
             tx,
             f"range indices must be integers or slices, not {arg.python_type_name()}",
@@ -254,37 +197,25 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
         codegen.extend_output(create_call_function(3, False))
 
     def range_equals(self, other: "RangeVariable") -> bool:
-        # ref: https://github.com/python/cpython/blob/62a6e898e017c9878490544f6a227b8a187a949c/Objects/rangeobject.c#L514-L553  (range_equals)
-        r0, r1 = self, other
-        if r0 is r1:
+        # range_equals: https://github.com/python/cpython/blob/v3.13.5/Objects/rangeobject.c#L508
+        if self is other:
             return True
-        if r0.range_length() != r1.range_length():
+        length = self.range_length()
+        if length != other.range_length():
             return False
-        if r0.range_length() == 0:
+        if length == 0:
             return True
-        if r0.start() != r1.start():
+        if self.start() != other.start():
             return False
-        if r0.range_length() == 1:
+        if length == 1:
             return True
-        return r0.step() == r1.step()
+        return self.step() == other.step()
 
-    def range_count(self, x: VariableTracker) -> int:
-        # `count` and `sq_contains_impl` only send exact ints and bools here;
-        # other needles use equality-based iteration.
-        # range_contains_long: https://github.com/python/cpython/blob/v3.13.5/Objects/rangeobject.c#L436-L480
-        x = specialize_symnode(x).as_python_constant()
-
+    def range_contains_long(self, ob: int) -> bool:
+        # range_contains_long: https://github.com/python/cpython/blob/v3.13.5/Objects/rangeobject.c#L438
         start, stop, step = self.start(), self.stop(), self.step()
-
-        if step == 0:
-            return 0
-
-        in_range = (start <= x < stop) if step > 0 else (stop < x <= start)
-
-        if in_range:
-            re = ((x - start) % step) == 0
-            return int(re)
-        return 0
+        in_bounds = start <= ob < stop if step > 0 else stop < ob <= start
+        return in_bounds and (ob - start) % step == 0
 
     def mp_subscript_impl(
         self,
@@ -299,7 +230,8 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
     ) -> VariableTracker:
         # range_contains: https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Objects/rangeobject.c#L482-L490
         if maybe_get_python_type(item) in (int, bool):
-            return VariableTracker.build(tx, bool(self.range_count(item)))
+            ob = specialize_symnode(item).as_python_constant()
+            return VariableTracker.build(tx, self.range_contains_long(ob))
         return iter_contains(self.unpack_var_sequence(tx), item, tx)
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
@@ -309,9 +241,7 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
             return variables.misc.DelayGraphBreakVariable(
                 msg="Cannot create range_iterator: bounds (start, stop, step) must be fully defined as concrete constants.",
             )
-        return RangeIteratorVariable(
-            self.start(), self.stop(), self.step(), self.range_length()
-        )
+        return RangeIteratorVariable(self.start(), self.step(), self.range_length())
 
     def sq_item_impl(
         self,
@@ -321,8 +251,7 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
         # range_item: https://github.com/python/cpython/blob/62a6e898e01/Objects/rangeobject.c#L405-L416
         # CPython's sq_item takes Py_ssize_t (already int from generic_getitem's
         # nb_index_impl).  Unlike mp_subscript (range_subscript), no slices.
-        index = key.as_python_constant()
-        return self.apply_index(tx, index)
+        return self.compute_range_item(tx, key.as_python_constant())
 
     def tp_richcompare_impl(
         self,
@@ -372,7 +301,8 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
                 tx, [self._specialize_bounds(), args[0]], kwargs
             )
 
-        return SourcelessBuilder.create(tx, self.range_count(*args))
+        ob = specialize_symnode(args[0]).as_python_constant()
+        return SourcelessBuilder.create(tx, int(self.range_contains_long(ob)))
 
     def index(
         self,
@@ -391,10 +321,8 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
                 {"not_found_msg": ConstantVariable.create(self._index_not_found_msg)},
             )
         x = specialize_symnode(args[0]).as_python_constant()
-        start, stop, step = self.start(), self.stop(), self.step()
-        in_range = (start <= x < stop) if step > 0 else (stop < x <= start)
-        if in_range and ((x - start) % step) == 0:
-            return VariableTracker.build(tx, (x - start) // step)
+        if self.range_contains_long(x):
+            return VariableTracker.build(tx, (x - self.start()) // self.step())
         raise_observed_exception(
             ValueError,
             tx,
@@ -407,14 +335,11 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        # range.__reversed__: range_iterator with reversed bounds.
-        # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/rangeobject.c (range_reverse)
+        # range_reverse: https://github.com/python/cpython/blob/v3.13.5/Objects/rangeobject.c#L1182
         length = self.range_length()
-        start = self.start()
-        step = self.step()
-        new_start = start + (length - 1) * step
-        new_step = -step
-        return RangeIteratorVariable(new_start, 0, new_step, length)
+        return RangeIteratorVariable(
+            self.compute_item(length - 1), -self.step(), length
+        )
 
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/rangeobject.c#L781-L787
     tp_methods = {
@@ -441,12 +366,9 @@ class RangeIteratorVariable(IteratorVariable):  # noqa: RVT001
     # PyRangeIter_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/rangeobject.c#L896
     _cpython_type = type(iter(range(0)))
 
-    def __init__(
-        self, start: int, stop: int, step: int, len_: int, **kwargs: Any
-    ) -> None:
+    def __init__(self, start: int, step: int, len_: int, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.start = start
-        self.stop = stop
         self.step = step
         self.len = len_
 
@@ -503,7 +425,9 @@ class RangeIteratorVariable(IteratorVariable):  # noqa: RVT001
         codegen.add_push_null(lambda: codegen.load_import_from("builtins", "iter"))
         codegen.add_push_null(lambda: codegen.load_import_from("builtins", "range"))
         codegen.append_output(codegen.create_load_const(self.start))
-        codegen.append_output(codegen.create_load_const(self.stop))
+        # rangeiter_reduce: the stop follows from the remaining length.
+        stop = self.start + self.len * self.step
+        codegen.append_output(codegen.create_load_const(stop))
         codegen.append_output(codegen.create_load_const(self.step))
         codegen.extend_output(create_call_function(3, False))
         codegen.extend_output(create_call_function(1, False))
