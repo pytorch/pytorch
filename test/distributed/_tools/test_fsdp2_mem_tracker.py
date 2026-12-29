@@ -17,9 +17,14 @@ from torch.distributed.fsdp import (
     MixedPrecisionPolicy,
     OffloadPolicy,
 )
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTest, MLP
-from torch.testing._internal.common_utils import run_tests, skipIfRocm
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    skipIfRocm,
+)
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     ModelArgs,
     Transformer,
@@ -64,13 +69,15 @@ def _reset_mem_stats(dev: torch.device):
 
 
 class TestTrackerFullyShard1DTrainingCore(FSDPTest):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return min(4, torch.accelerator.device_count())
 
     @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/129390")
     @skip_if_lt_x_gpu(2)
-    def test_tracker_multi_group_eager(self):
+    def test_tracker_multi_group_eager(self, device):
         """
         Tests tracker accuracy when using multiple parameter groups for
         communication (for communication and computation overlap plus memory
@@ -90,16 +97,18 @@ class TestTrackerFullyShard1DTrainingCore(FSDPTest):
                 ],
             },
             self._test_tracker_multi_group,
+            device,
         )
 
     def _test_tracker_multi_group(
         self,
+        device: str,
         reshard_after_forward: bool | int,
         offload_policy: OffloadPolicy,
         mp_policy: MixedPrecisionPolicy,
     ):
         debug = False
-        dev = torch.device(torch.accelerator.current_device_index())
+        dev = torch.device(torch.device(device).type, self.rank)
         _disable_blas_workspaces(dev, self.addCleanup)
         _init_cublas_workspace(dev)
         gc.collect()
@@ -153,12 +162,12 @@ class TestTrackerFullyShard1DTrainingCore(FSDPTest):
         del optim
 
     @skip_if_lt_x_gpu(2)
-    def test_tracker_non_root_forward_backward(self):
+    def test_tracker_non_root_forward_backward(self, device):
         """
         Tests tracker accuracy when running forward/backward through a non-root.
         """
         debug = False
-        dev = torch.device(torch.accelerator.current_device_index())
+        dev = torch.device(torch.device(device).type, self.rank)
         _disable_blas_workspaces(dev, self.addCleanup)
         _init_cublas_workspace(dev)
         gc.collect()
@@ -246,12 +255,14 @@ class TestTrackerFullyShard1DTrainingCore(FSDPTest):
 
 
 class TestTrackerFullyShard1DTrainingCompose(FSDPTest):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return min(torch.accelerator.device_count(), 4)
 
     @skip_if_lt_x_gpu(2)
-    def test_tracker_with_activation_checkpointing(self):
+    def test_tracker_with_activation_checkpointing(self, device):
         """
         Tests tracker accuracy when composing with activation checkpointing.
         """
@@ -261,17 +272,21 @@ class TestTrackerFullyShard1DTrainingCompose(FSDPTest):
                 "checkpoint_impl": ["composable", "wrapper"],
             },
             self._test_tracker_with_activation_checkpointing,
+            device,
         )
 
     def _test_tracker_with_activation_checkpointing(
-        self, reshard_after_forward: bool | int, checkpoint_impl: str
+        self,
+        device: str,
+        reshard_after_forward: bool | int,
+        checkpoint_impl: str,
     ):
         if checkpoint_impl not in ("composable", "wrapper"):
             raise AssertionError(
                 f"Expected checkpoint_impl in ('composable', 'wrapper'), got {checkpoint_impl}"
             )
         debug = False
-        dev = torch.device(torch.accelerator.current_device_index())
+        dev = torch.device(torch.device(device).type, self.rank)
         _disable_blas_workspaces(dev, self.addCleanup)
         _init_cublas_workspace(dev)
         gc.collect()
@@ -342,6 +357,20 @@ class TestTrackerFullyShard1DTrainingCompose(FSDPTest):
         del inp
         del model
         del optim
+
+
+instantiate_device_type_tests(
+    TestTrackerFullyShard1DTrainingCore,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestTrackerFullyShard1DTrainingCompose,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
 
 
 if __name__ == "__main__":
