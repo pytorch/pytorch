@@ -6,11 +6,10 @@ It handles tensor operations, method calls, and maintains metadata about tensor 
 
 Other key classes include:
 - SymNodeVariable: Represents symbolic scalars (int/float/bool) used for size computation and unspecialized values
-- NumpyNdarrayVariable: Handles numpy array interop through torch._numpy
 - UnspecializedPythonVariable: Represents unspecialized Python numeric values as 1-element tensors
-- TensorSubclassVariable: Handles tensor subclasses with __torch_function__ overrides
-- UntypedStorageVariable: Represents tensor storage objects
-- DataPtrVariable: Handles tensor data pointer operations
+
+NumpyNdarrayVariable, TensorSubclassVariable, UntypedStorageVariable, DataPtrVariable and
+CurrentDeviceVariable are in their own modules and can still be imported from here.
 
 These classes work together to track tensor operations and properties during Dynamo's tracing process.
 """
@@ -24,13 +23,11 @@ import types
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from itertools import chain
-from types import NoneType
 from typing import Any, NoReturn, NotRequired, Optional, TYPE_CHECKING
 from typing_extensions import TypedDict
 
 import sympy
 
-import torch._numpy as tnp
 import torch.fx
 import torch.random
 from torch import sym_float, sym_int
@@ -61,7 +58,6 @@ from ..exc import (
     ObservedAttributeError,
     raise_observed_exception,
     raise_type_error,
-    raise_value_error,
     TorchRuntimeError,
     unimplemented,
     UnknownPropertiesDuringBackwardTrace,
@@ -85,15 +81,15 @@ from ..utils import (
     tensortype_to_dtype,
     unpack_iterable,
 )
+from ._current_device import _current_device_index_variable, CurrentDeviceVariable
+from ._tensor_subclass import TensorSubclassVariable
 from .base import (
     _check_method_arity,
     _derive_method_flags,
     AttributeMutationNew,
     GetSet,
     Method,
-    readonly_setter,
     unmodeled_get,
-    unmodeled_setter,
     ValueMutationNew,
     VariableTracker,
 )
@@ -103,7 +99,7 @@ from .object_protocol import python_constant_repr_impl
 from .script_object import CustomClassObjectVariable
 from .torch_schema import torch_op_mutates_first_arg
 from .tuples import SizeVariable
-from .user_defined import UserDefinedClassVariable, UserDefinedObjectVariable
+from .user_defined import UserDefinedObjectVariable
 
 
 try:
@@ -278,116 +274,6 @@ class TensorSpecializedProps(TypedDict):
     _size: NotRequired[tuple[Any, ...]]
     stride: NotRequired[tuple[Any, ...]]
     is_contiguous: NotRequired[tuple[torch.memory_format, ...] | None]
-
-
-def _current_device_index_variable(
-    tx: "InstructionTranslatorBase",
-) -> VariableTracker:
-    """The current device index for this graph, observed once and reused.
-
-    Cached the way _current_device_edge caches the device itself: the value cannot
-    change within a graph, so a fresh node per read would allocate a fresh unbacked
-    symbol each time -- leaving two reads incomparable to each other, and costing a
-    fallback kernel and a cudagraph partition boundary apiece.
-
-    Cached on the tracer, not the graph. A higher-order op traces each subgraph with
-    its own tracer, and a proxy created under a sibling cannot be reused here.
-    """
-    from .builder import wrap_fx_proxy
-
-    tracer = tx.output.current_tracer
-    cached = tracer.coor_current_device_index_var
-    if cached is not None:
-        return cached
-    var = wrap_fx_proxy(
-        tx,
-        tx.output.create_proxy(
-            "call_function",
-            torch.ops.coor.current_device_index.default,
-            (),
-            {},
-        ),
-    )
-    tracer.coor_current_device_index_var = var
-    return var
-
-
-class CurrentDeviceVariable(VariableTracker):
-    """A CooR device with a static accelerator type and runtime-relative index."""
-
-    @classmethod
-    def create(cls, value: torch.device) -> "CurrentDeviceVariable":
-        return cls(value)
-
-    def __init__(self, value: torch.device, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.value = value
-
-    def as_proxy(self) -> torch.device:
-        return self.value
-
-    def python_type(self) -> type:
-        return torch.device
-
-    def reconstruct(self, codegen: "PyCodegen") -> None:
-        codegen.add_push_null(
-            lambda: codegen.load_import_from(
-                "torch.fx.experimental.proxy_tensor", "_coor_current_device"
-            )
-        )
-        codegen.call_function(0, False)
-
-    def reconstruct_pycode(self, codegen: "PyCodegen") -> str:
-        return "torch.fx.experimental.proxy_tensor._coor_current_device()"
-
-    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-        # tp_richcompare_impl reports this device equal to an explicit cuda:N
-        # whenever N is the running rank's index, so a hash has to agree with every
-        # cuda:N. Under CooR ConstantVariable.tp_hash_impl drops the index from device
-        # hashes too, so all devices of one type share a bucket and equality decides:
-        # two rank-relative devices are equal, and against an explicit cuda:N the
-        # comparison is on the runtime index rather than silently unequal.
-        return hash(self.value), False
-
-    def tp_getattro_impl(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> VariableTracker:
-        if name == "type":
-            return ConstantVariable.create(self.value.type)
-        if name == "index":
-            return _current_device_index_variable(tx)
-        return super().tp_getattro_impl(tx, name)
-
-    def tp_richcompare_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        op: str,
-    ) -> VariableTracker:
-        if op not in ("__eq__", "__ne__"):
-            return ConstantVariable.create(NotImplemented)
-        if isinstance(other, CurrentDeviceVariable):
-            equal = self.value.type == other.value.type
-            return ConstantVariable.create(equal if op == "__eq__" else not equal)
-        try:
-            other_device = other.as_python_constant()
-        except NotImplementedError:
-            return ConstantVariable.create(NotImplemented)
-        if not isinstance(other_device, torch.device):
-            return ConstantVariable.create(NotImplemented)
-        if other_device.type != self.value.type or other_device.index is None:
-            return ConstantVariable.create(op == "__ne__")
-        from .builder import SourcelessBuilder
-
-        compare = operator.eq if op == "__eq__" else operator.ne
-        return SourcelessBuilder.create_internal_builtin(compare).call_function(
-            tx,
-            [
-                _current_device_index_variable(tx),
-                ConstantVariable.create(other_device.index),
-            ],
-            {},
-        )
 
 
 class TensorVariable(VariableTracker):
@@ -3805,222 +3691,6 @@ class SymNodeVariable(VariableTracker):
         return python_constant_repr_impl(self, tx)
 
 
-class NumpyNdarrayVariable(TensorVariable):
-    """
-    Represents a np.ndarray, but backed by torch Tensor via torch._numpy.ndarray.
-    Use this for Tensor.numpy() call.
-    """
-
-    @staticmethod
-    def create(
-        tx: "InstructionTranslatorBase", proxy: torch.fx.Proxy, **options: Any
-    ) -> "NumpyNdarrayVariable":
-        from .builder import wrap_fx_proxy_cls
-
-        return wrap_fx_proxy_cls(
-            target_cls=NumpyNdarrayVariable,
-            tx=tx,
-            proxy=proxy,
-            **options,
-        )
-
-    def is_hashable(self) -> bool:
-        return False
-
-    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-        from ..exc import raise_type_error
-
-        raise_type_error(tx, "unhashable type: 'numpy.ndarray'")
-
-    def tp_richcompare_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        op: str,
-    ) -> VariableTracker:
-        """ndarray tp_richcompare: element-wise comparison via numpy_operator_wrapper."""
-        from ..utils import numpy_operator_wrapper
-
-        if not isinstance(other, (SymNodeVariable, ConstantVariable, TensorVariable)):
-            return ConstantVariable.create(NotImplemented)
-        op_fn = cmp_name_to_op_mapping[op]
-        proxy = tx.output.create_proxy(
-            "call_function",
-            numpy_operator_wrapper(op_fn),
-            (self.as_proxy(), other.as_proxy()),
-            {},
-        )
-        return NumpyNdarrayVariable.create(tx, proxy)
-
-    # NB: ndim/itemsize are ALWAYS specialized constants (numpy exposes them via
-    # PyGetSetDef on ndarray), unlike size/shape which may carry free symbols.
-    def _get_ndim(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        example_value = self.as_proxy().node.meta["example_value"]
-        return VariableTracker.build(tx, tnp.ndarray(example_value).ndim)
-
-    def _get_itemsize(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        example_value = self.as_proxy().node.meta["example_value"]
-        return VariableTracker.build(tx, tnp.ndarray(example_value).itemsize)
-
-    def _get_numpy_attr(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> VariableTracker:
-        from ..utils import numpy_attr_wrapper
-
-        proxy = tx.output.create_proxy(
-            "call_function", numpy_attr_wrapper, (self.as_proxy(), name), {}
-        )
-        return NumpyNdarrayVariable.create(tx, proxy)
-
-    def _insert_attr_into_graph(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> VariableTracker:
-        from ..utils import numpy_attr_wrapper
-        from .builder import wrap_fx_proxy
-
-        return wrap_fx_proxy(
-            tx,
-            tx.output.create_proxy(
-                "call_function", numpy_attr_wrapper, (self.as_proxy(), name), {}
-            ),
-        )
-
-    def _get_shape_or_strides(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> VariableTracker:
-        # Specialize when fully static; otherwise insert the attr into the graph.
-        # size/shape/strides may carry free symbols, so they are not always constant.
-        example_ndarray = tnp.ndarray(self.as_proxy().node.meta["example_value"])
-        if not has_free_symbols(r := getattr(example_ndarray, name)):
-            return VariableTracker.build(tx, tuple(int(x) for x in r))
-        return self._insert_attr_into_graph(tx, name)
-
-    def _get_size(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        example_ndarray = tnp.ndarray(self.as_proxy().node.meta["example_value"])
-        if not has_free_symbols(r := example_ndarray.size):
-            return VariableTracker.build(tx, int(r))
-        return self._insert_attr_into_graph(tx, "size")
-
-    # numpy's array_getsetlist leaves T read-only; real/imag/flat do have setters,
-    # but they write the array in place and the VT is a functional graph proxy.
-    tp_getset = {
-        "ndim": GetSet(_get_ndim, readonly_setter),
-        "itemsize": GetSet(_get_itemsize, readonly_setter),
-        "T": GetSet(lambda s, tx: s._get_numpy_attr(tx, "T"), readonly_setter),
-        "real": GetSet(lambda s, tx: s._get_numpy_attr(tx, "real"), unmodeled_setter),
-        "imag": GetSet(lambda s, tx: s._get_numpy_attr(tx, "imag"), unmodeled_setter),
-        "flat": GetSet(lambda s, tx: s._get_numpy_attr(tx, "flat"), unmodeled_setter),
-        "shape": GetSet(
-            lambda s, tx: s._get_shape_or_strides(tx, "shape"), unmodeled_setter
-        ),
-        "strides": GetSet(
-            lambda s, tx: s._get_shape_or_strides(tx, "strides"), unmodeled_setter
-        ),
-        "size": GetSet(_get_size, readonly_setter),
-    }
-
-    def tp_getattro_impl(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> VariableTracker:
-        # NB: This INTENTIONALLY does not call super(), because there is
-        # no intrinsic reason ndarray properties are related to Tensor
-        # properties.  The inheritance here is for implementation sharing.
-        # tp_getset is resolved by generic_getattr before this method is
-        # reached, so it is not consulted here.
-        if name in ["base", "flags", "dtype"]:
-            unimplemented(
-                gb_type="Unsupported ndarray attribute access",
-                context=f"tp_getattro_impl {self} {name}",
-                explanation=f"Dynamo currently does not support tracing `ndarray.{name}`.",
-                hints=[],
-            )
-        elif name == "__version__":
-            unimplemented(
-                gb_type="Unsupported ndarray.__version__ access",
-                context=f"tp_getattro_impl {self} {name}",
-                explanation=f"Dynamo currently does not support tracing `ndarray.{name}`.",
-                hints=[],
-            )
-        raise NotImplementedError
-
-    @staticmethod
-    def patch_args(
-        name: str, args: list[VariableTracker], kwargs: dict[str, VariableTracker]
-    ) -> tuple[list[VariableTracker], dict[str, VariableTracker]]:
-        if name == "clip":
-            kwargs_rename = {"a_min": "min", "a_max": "max"}
-            kwargs = {kwargs_rename.get(k, k): v for k, v in kwargs.items()}
-        return args, kwargs
-
-    def call_method(
-        self,
-        tx: "InstructionTranslatorBase",
-        name: str,
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        from ..exc import unimplemented
-        from ..utils import numpy_method_wrapper
-
-        args, kwargs = self.patch_args(name, args, kwargs)
-
-        if name == "astype":
-            from .builtin import BuiltinVariable
-
-            dtype_arg = None
-            if "dtype" in kwargs:
-                dtype_arg = kwargs["dtype"]
-            elif len(args) > 0:
-                dtype_arg = args[0]
-            is_object_str = dtype_arg is not None and dtype_arg.is_constant_match("O")
-            is_object_type = (
-                isinstance(dtype_arg, BuiltinVariable) and dtype_arg.fn is object
-            )
-            if is_object_str or is_object_type:
-                unimplemented(
-                    gb_type="ndarray.astype(object)",
-                    context=f"call_method {self} {name} {args} {kwargs}",
-                    explanation=(
-                        "`ndarray.astype('O')` or `ndarray.astype(object)` is not supported "
-                        "by torch.compile, as there is no equivalent to object type in torch.Tensor. "
-                        "This will be executed eagerly."
-                    ),
-                    hints=[*graph_break_hints.FUNDAMENTAL],
-                )
-        if name in ["__len__", "size", "tolist", "__iter__"]:
-            # delegate back to TensorVariable
-            return super().call_method(tx, name, args, kwargs)
-        if name in ("tostring", "tobytes", "__delattr__"):
-            unimplemented(
-                gb_type="Unsupported ndarray method call",
-                context=f"call_method {self} {name} {args} {kwargs}",
-                explanation=f"`ndarray.{name}()` is not modelled in `torch._numpy`.",
-                hints=[],
-            )
-        proxy = tx.output.create_proxy(
-            "call_function",
-            numpy_method_wrapper(name),
-            *proxy_args_kwargs([self] + list(args), kwargs),
-        )
-        return NumpyNdarrayVariable.create(tx, proxy)
-
-    def python_type(self) -> type:
-        if np is not None:
-            return np.ndarray
-        else:
-            return NoneType
-
-    def mp_ass_subscript_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        key: VariableTracker,
-        value: VariableTracker | None,
-    ) -> VariableTracker:
-        if value is None:
-            raise_value_error(tx, "cannot delete array elements")
-        return self.call_method(tx, "__setitem__", [key, value], {})
-
-
 class UnspecializedPythonVariable(TensorVariable):
     """
     This is a 1-element tensor represents unspecialized python float/int.
@@ -4080,214 +3750,6 @@ class FakeItemVariable(TensorVariable):
         return cls(**dict(tensor_variable.__dict__))
 
 
-class TensorSubclassVariable(UserDefinedClassVariable):
-    def call_function(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        # Handle `Subclass(existing_tensor, ...)` calls.
-        from .torch_function import TensorWithTFOverrideVariable
-
-        new_func = self.value.__new__
-        if new_func is torch.Tensor.__new__:
-            var = None
-            if len(args) == 1 and args[0].is_tensor() and len(kwargs) == 0:
-                data = args[0]
-                # Simulate `torch.Tensor.__new__` as shallow-copying the input
-                # tensor data with a new type. TODO polyfill?
-                var = TensorWithTFOverrideVariable.from_tensor_var(
-                    tx, data, self.value, self.source
-                )
-            else:
-                unimplemented(
-                    gb_type="Calling subclass default constructor with more than tensor argument",
-                    context=f"{self.value}(args={args}, kwargs={kwargs})",
-                    explanation="Currently not supported",
-                    hints=[
-                        "Avoid this constructor call or move it outside "
-                        "`torch.compile` region",
-                        *graph_break_hints.SUPPORTABLE,
-                    ],
-                )
-        else:
-            # Let Dynamo trace through custom `__new__`
-            var = VariableTracker.build(tx, new_func).call_function(
-                tx, [self] + list(args), kwargs
-            )
-        if var is None:
-            raise AssertionError("__new__ must return a non-None variable")
-        # Let Dynamo trace through custom `__init__`
-        init_func = self.value.__init__
-        # TODO builder should be able to handle `torch.Tensor.__init__`,
-        # which is `object.__init__`, so that we can remove this check.
-        if init_func is not torch.Tensor.__init__:
-            VariableTracker.build(tx, init_func).call_function(tx, [var], kwargs)
-
-        # See NOTE [Side effect tracking for newly constructed tensor]
-        tx.output.side_effects._track_obj(
-            object(), var, mutation_type_cls=AttributeMutationNew
-        )
-        return var
-
-    def as_python_constant(self) -> type:
-        return self.value
-
-
-class UntypedStorageVariable(VariableTracker):
-    _nonvar_fields = {
-        "example_value",
-        *VariableTracker._nonvar_fields,
-    }
-
-    def __init__(
-        self,
-        from_tensor: TensorVariable,
-        example_value: torch.UntypedStorage,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(**kwargs)
-        self.from_tensor = from_tensor
-        # Example_value will always have device="meta"
-        self.example_value = example_value
-
-    def python_type(self) -> type:
-        return torch.UntypedStorage
-
-    def method_size(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        result = self.example_value.size()
-        if not has_free_symbols(result):
-            # avoid creating a node in the graph
-            return VariableTracker.build(tx, int(result))
-        from ..external_utils import untyped_storage_size
-        from .builder import wrap_fx_proxy
-
-        return wrap_fx_proxy(
-            tx,
-            tx.output.create_proxy(
-                "call_function",
-                untyped_storage_size,
-                (self.from_tensor.as_proxy(),),
-                {},
-            ),
-        )
-
-    def method_resize_(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        tx.output.create_proxy(
-            "call_function",
-            torch.ops.inductor.resize_storage_bytes_,
-            (self.from_tensor.as_proxy(), args[0].as_proxy()),
-            {},
-        )
-        return self
-
-    tp_methods = {
-        "size": Method(method_size),
-        "resize_": Method(method_resize_),
-    }
-
-    def reconstruct(self, codegen: "PyCodegen") -> None:
-        codegen(self.from_tensor)
-        codegen.load_method("untyped_storage")
-        codegen.call_method(0)
-
-
-class DataPtrVariable(VariableTracker):
-    _DATA_PTR_PRESERVING_TARGETS = {
-        ("call_method", "detach"),
-        ("call_function", torch.ops.aten.detach.default),
-    }
-
-    @staticmethod
-    def create(
-        from_tensor: TensorVariable,
-        method_name: str = "data_ptr",
-        **kwargs: Any,
-    ) -> "DataPtrVariable":
-        return DataPtrVariable(from_tensor, method_name=method_name, **kwargs)
-
-    def __init__(
-        self,
-        from_tensor: TensorVariable,
-        method_name: str = "data_ptr",
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(**kwargs)
-        self.from_tensor = from_tensor
-        self.method_name = method_name
-        self.tensor_version = from_tensor._get_fake_version()
-
-    def python_type(self) -> type:
-        return int
-
-    @classmethod
-    def _strip_data_ptr_preserving_aliases(cls, node: torch.fx.Node) -> torch.fx.Node:
-        while (
-            isinstance(node, torch.fx.Node)
-            and (node.op, node.target) in cls._DATA_PTR_PRESERVING_TARGETS
-            and len(node.args) == 1
-            and isinstance(node.args[0], torch.fx.Node)
-        ):
-            node = node.args[0]
-        return node
-
-    def _is_same_data_ptr(self, other: "VariableTracker") -> bool:
-        if not isinstance(other, DataPtrVariable):
-            return False
-
-        if self.tensor_version is None or self.tensor_version != other.tensor_version:
-            return False
-
-        self_root = self._strip_data_ptr_preserving_aliases(
-            self.from_tensor.as_proxy().node
-        )
-        other_root = self._strip_data_ptr_preserving_aliases(
-            other.from_tensor.as_proxy().node
-        )
-        return self_root is other_root
-
-    def tp_richcompare_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        op: str,
-    ) -> VariableTracker:
-        """DataPtr tp_richcompare: identity-based eq/ne."""
-        if op not in ("__eq__", "__ne__"):
-            return ConstantVariable.create(NotImplemented)
-        same_data_ptr = self._is_same_data_ptr(other)
-        if same_data_ptr:
-            return ConstantVariable.create(op == "__eq__")
-        unimplemented(
-            gb_type="Data pointer comparison",
-            context=f"tp_richcompare_impl {self} {op} {other}",
-            explanation="Dynamo can only trace data pointer comparisons "
-            "when it can prove both operands have the same data pointer.",
-            hints=[],
-        )
-
-    def nb_bool_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        """DataPtr nb_bool: mirrors long_bool, but the address is runtime-only."""
-        unimplemented(
-            gb_type="Data pointer truth value",
-            context=f"nb_bool_impl {self}",
-            explanation="Dynamo cannot decide the truth value of a data pointer "
-            "because the address is only known at runtime.",
-            hints=[],
-        )
-
-    def reconstruct(self, codegen: "PyCodegen") -> None:
-        codegen(self.from_tensor)
-        codegen.load_method(self.method_name)
-        codegen.call_method(0)
+# These modules import TensorVariable, so they can only be imported here.
+from ._numpy_ndarray import NumpyNdarrayVariable
+from ._tensor_storage import DataPtrVariable, UntypedStorageVariable
