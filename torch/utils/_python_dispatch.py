@@ -260,10 +260,16 @@ class TorchDispatchMode:
         are optimized by :func:`torch.compile`. Mechanically, this involves
         turning off the TorchDispatchMode throughout the whole compilation process,
         and turning it back on for the runtime of the compiled artifact(s).
-        Inductor runtime autotuning and benchmarking (including
-        ``Benchmarker.benchmark``, whether called by a compiled artifact or
-        directly) also count as compile internals and hide modes where
-        ``ignore_compile_internals()`` returns ``True``.
+        Inductor runtime autotuning and its main ``benchmark()`` entry point
+        also count as compile internals and hide matching
+        ``TorchDispatchMode`` instances on both the dispatch stack and the
+        torch-function stack (including for the entire callable passed to
+        ``benchmark()``). Note that infra modes (``FakeTensorMode``,
+        ``ProxyTorchDispatchMode``, and ``FunctionalTensorMode``) return
+        ``True`` by default, so they are also hidden there. Direct calls to
+        lower-level helpers (``benchmark_cpu``, ``benchmark_gpu``,
+        ``benchmark_gpu_with_cuda_graph``, and ``do_bench_using_profiling``)
+        are not wrapped.
         For example,
 
         @torch.compile
@@ -484,20 +490,25 @@ def _disable_compile_internal_modes():
     torch-function stack (such as ``DebugMode(record_torchfunction=True)``).
     Non-matching entries remain active in their original bottom-to-top order, and
     all popped entries are restored in ``finally`` (including on exception).
-    Intentionally leaves the C++ ``FAKE`` dispatch-mode slot and the
-    module-global ``PreDispatch`` stack untouched (``_mode_stack_state_for_pre_dispatch``
-    is module-global while ``PreDispatch`` dispatch-key inclusion is
-    thread-local). Does not modify grad mode.
+    Intentionally leaves a ``CppFakeTensorMode`` held in ``FakeTensorModeTLS``
+    (which is not visible to the dispatch mode stack APIs; unlike the C++
+    ``FAKE`` infra mode slot, which holds Python ``FakeTensorMode`` and is
+    popped above) and the module-global ``PreDispatch`` stack untouched
+    (``_mode_stack_state_for_pre_dispatch`` is module-global while
+    ``PreDispatch`` dispatch-key inclusion is thread-local). Does not modify
+    grad mode.
     """
+
+    def _should_ignore_fn_mode(mode):
+        return isinstance(mode, TorchDispatchMode) and mode.ignore_compile_internals()
+
     mode_len = _len_torch_dispatch_stack()
     has_ignored_dispatch = any(
         _get_dispatch_stack_at(i).ignore_compile_internals() for i in range(mode_len)
     )
     fn_len = torch._C._len_torch_function_stack()
     has_ignored_fn = any(
-        (fn := getattr(torch._C._get_function_stack_at(i), "ignore_compile_internals", None))
-        is not None
-        and fn()
+        _should_ignore_fn_mode(torch._C._get_function_stack_at(i))
         for i in range(fn_len)
     )
     if not has_ignored_dispatch and not has_ignored_fn:
@@ -517,8 +528,7 @@ def _disable_compile_internal_modes():
                 torch._C._pop_torch_function_stack() for _ in range(fn_len)
             ]
             for mode in reversed(old_fn_modes):
-                fn = getattr(mode, "ignore_compile_internals", None)
-                if fn is None or not fn():
+                if not _should_ignore_fn_mode(mode):
                     torch._C._push_on_torch_function_stack(mode)
         yield
     finally:

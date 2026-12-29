@@ -335,8 +335,9 @@ class Benchmarker:
         warmup = kwargs.pop("warmup", inductor_config.inductor_default_autotune_warmup)
         rep = kwargs.pop("rep", inductor_config.inductor_default_autotune_rep)
 
-        # Hide compile-internal dispatch modes (including DebugMode and SAC) so
-        # autotuning/benchmarking ops are not logged or intercepted.
+        # Hide compile-internal modes on both the dispatch and torch-function
+        # stacks (including DebugMode and SAC) so autotuning/benchmarking ops
+        # are not logged or intercepted.
         with _disable_compile_internal_modes():
             # First, try a registered device-specific benchmarker
             benchmark_fn: Callable[..., Any] | None = _BENCHMARK_DISPATCH.get(
