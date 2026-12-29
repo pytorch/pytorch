@@ -6,7 +6,10 @@
 #include <torch/csrc/autograd/variable.h>
 #include <torch/csrc/utils/variadic.h>
 
+#include <c10/util/TypeTraits.h>
 #include <c10/util/intrusive_ptr.h>
+
+#include <type_traits>
 
 namespace torch::autograd {
 
@@ -15,6 +18,28 @@ namespace torch::autograd {
 //~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 namespace detail {
+// Containers expanded by IterArgs in MakeNextFunctionList.
+template <typename T>
+inline constexpr bool is_edge_container_v =
+    c10::guts::is_instantiation_of<c10::ArrayRef, T>::value ||
+    c10::guts::is_instantiation_of<c10::IListRef, T>::value ||
+    c10::guts::is_instantiation_of<c10::List, T>::value ||
+    c10::guts::is_instantiation_of<std::vector, T>::value;
+
+template <typename T>
+size_t next_edges_size_hint(const T& arg) {
+  if constexpr (!is_edge_container_v<T>) {
+    // Absent optionals and undefined tensors still occupy one slot.
+    return 1;
+  } else if constexpr (is_edge_container_v<
+                           std::remove_cv_t<typename T::value_type>>) {
+    // Don't traverse nested lists just to count edges.
+    return 0;
+  } else {
+    return arg.size();
+  }
+}
+
 // Implementation of `collect_next_edges` (see below).
 struct MakeNextFunctionList : IterArgs<MakeNextFunctionList> {
   edge_list next_edges;
@@ -70,6 +95,11 @@ inline bool any_variable_requires_grad(const variable_list& variables) {
 template <typename... Variables>
 edge_list collect_next_edges(Variables&&... variables) {
   detail::MakeNextFunctionList make;
+  const auto size_hint =
+      (size_t{0} + ... + detail::next_edges_size_hint(variables));
+  if (size_hint != 0) {
+    make.next_edges.reserve(size_hint);
+  }
   make.apply(std::forward<Variables>(variables)...);
   return std::move(make.next_edges);
 }
