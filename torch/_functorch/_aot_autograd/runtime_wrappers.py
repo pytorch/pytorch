@@ -1963,11 +1963,15 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
         from torch._dynamo.guards import install_guard
         from torch._dynamo.source import is_constant_source
 
-        def _base_metadata_matches(tensor, size, stride):
+        def _base_metadata(tensor):
             base = tensor._base
-            return base is None or (
-                tuple(base.size()) == size and tuple(base.stride()) == stride
-            )
+            if base is None:
+                numel = tensor.untyped_storage().nbytes() // tensor.element_size()
+                return (numel,), (1,)
+            return tuple(base.size()), tuple(base.stride())
+
+        def _base_metadata_matches(tensor, size, stride):
+            return _base_metadata(tensor) == (size, stride)
 
         for source_idx in self.synthetic_base_source_indices:
             if source_idx >= len(sources):
@@ -1981,13 +1985,14 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                 continue
 
             def create_fn(builder, guard):
-                base = builder.get(guard)._base
-                size = tuple(base.size())
-                stride = tuple(base.stride())
+                size, stride = _base_metadata(builder.get(guard))
                 code = (
-                    f"{guard.name}._base is None or "
-                    f"(tuple({guard.name}._base.size()) == {size!r} and "
-                    f"tuple({guard.name}._base.stride()) == {stride!r})"
+                    f"{guard.name}._base is None and "
+                    f"({guard.name}.untyped_storage().nbytes() // "
+                    f"{guard.name}.element_size(), (1,)) == ({size!r}, {stride!r}) or "
+                    f"{guard.name}._base is not None and "
+                    f"(tuple({guard.name}._base.size()), "
+                    f"tuple({guard.name}._base.stride())) == ({size!r}, {stride!r})"
                 )
                 builder.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
                     functools.partial(_base_metadata_matches, size=size, stride=stride),
@@ -2101,21 +2106,34 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
 
         self.synthetic_base_source_indices = []
         for group in self.base_groups.values():
+            chosen = None
+            base = None
             for orig_idx in group:
                 view_tensor = flat_args[orig_idx]
-                if not isinstance(view_tensor, Tensor) or view_tensor._base is None:
+                if not isinstance(view_tensor, Tensor):
                     continue
-                base = view_tensor._base
-                if not all(isinstance(v, int) for v in (*base.size(), *base.stride())):
+                if chosen is None:
+                    chosen = orig_idx
+                if view_tensor._base is not None:
+                    base = view_tensor._base
+                    chosen = orig_idx
                     break
-                desc = flat_args_descs[orig_idx]
-                source_idx = (
-                    desc.idx + aot_config.num_params_buffers
-                    if isinstance(desc, PlainAOTInput)
-                    else orig_idx
-                )
-                self.synthetic_base_source_indices.append(source_idx)
-                break
+            if chosen is None:
+                continue
+            if base is None:
+                view_tensor = flat_args[chosen]
+                numel = view_tensor.untyped_storage().nbytes()
+                size, stride = (numel // view_tensor.element_size(),), (1,)
+            else:
+                size, stride = tuple(base.size()), tuple(base.stride())
+            if not all(isinstance(v, int) for v in (*size, *stride)):
+                continue
+            desc = flat_args_descs[chosen]
+            self.synthetic_base_source_indices.append(
+                desc.idx + aot_config.num_params_buffers
+                if isinstance(desc, PlainAOTInput)
+                else chosen
+            )
 
         self.aliased_arg_idx_with_metadata_mutations = (
             aliased_arg_idx_with_metadata_mutations

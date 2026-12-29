@@ -2382,6 +2382,36 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
             self.assertEqual(opt_f(buf[:4], buf[1:4]), f(buf_ref[:4], buf_ref[1:4]))
             self.assertEqual(buf, buf_ref)
 
+            torch._dynamo.reset()
+            opt_f = torch.compile(f, backend=backend, fullgraph=True)
+            x = torch.arange(4.0)
+            x_ref = x.clone()
+            self.assertEqual(opt_f(x, x[1:]), f(x_ref, x_ref[1:]))
+            buf = torch.arange(8.0)
+            buf_ref = buf.clone()
+            self.assertEqual(
+                opt_f(buf[:4].detach(), buf[1:4].detach()),
+                f(buf_ref[:4].detach(), buf_ref[1:4].detach()),
+            )
+            self.assertEqual(buf, buf_ref)
+
+            torch._dynamo.reset()
+            opt_f = torch.compile(f, backend=backend, fullgraph=True)
+
+            def shared(n):
+                storage = torch.arange(float(n))
+                a = torch.empty(0).set_(storage.untyped_storage(), 0, (4,), (1,))
+                b = torch.empty(0).set_(storage.untyped_storage(), 1, (3,), (1,))
+                return storage, a, b
+
+            storage, a, b = shared(4)
+            storage_ref, a_ref, b_ref = shared(4)
+            self.assertEqual(opt_f(a, b), f(a_ref, b_ref))
+            storage, a, b = shared(8)
+            storage_ref, a_ref, b_ref = shared(8)
+            self.assertEqual(opt_f(a, b), f(a_ref, b_ref))
+            self.assertEqual(storage, storage_ref)
+
     def test_inputs_overlapping_with_mutation_stress(self):
         # Stress test for the StorageOverlapPartition guard.
         #

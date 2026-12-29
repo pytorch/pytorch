@@ -634,9 +634,12 @@ def _collect_aliased_input_base_metadata(
             if base is not None:
                 break
         if base is None:
-            continue
-        size = tuple(base.size())
-        stride = tuple(base.stride())
+            example = example_inputs[indices[0]]
+            size = (example.untyped_storage().nbytes() // example.element_size(),)
+            stride = (1,)
+        else:
+            size = tuple(base.size())
+            stride = tuple(base.stride())
         if all(isinstance(v, int) for v in (*size, *stride)):
             base_metadata.append((size, stride))
     return tuple(base_metadata)
