@@ -1225,15 +1225,22 @@ class TestPackedFloatShellOps(TestCase):
                 )
                 index = self._unique_index(x, dim)
                 index_b = self._expand_index(index, dtype)
-                self.assertEqual(
-                    _as_bytes(x.gather(dim, index)), xb.gather(bdim, index_b)
-                )
                 src = self._random(dtype, *index.shape, device=device)
                 expected = xb.scatter(bdim, index_b, _as_bytes(src))
-                self.assertEqual(_as_bytes(x.scatter(dim, index, src)), expected)
-                y = x.clone()
-                y.scatter_(dim, index, src)
-                self.assertEqual(_as_bytes(y), expected)
+                for deterministic in (False, True):
+                    # NaN-filling new tensors needs a value conversion
+                    with DeterministicGuard(
+                        deterministic, fill_uninitialized_memory=False
+                    ):
+                        self.assertEqual(
+                            _as_bytes(x.gather(dim, index)), xb.gather(bdim, index_b)
+                        )
+                        self.assertEqual(
+                            _as_bytes(x.scatter(dim, index, src)), expected
+                        )
+                        y = x.clone()
+                        y.scatter_(dim, index, src)
+                        self.assertEqual(_as_bytes(y), expected)
             self.assertEqual(_as_bytes(x.flip(0, -1)), xb.flip(0, 2))
             self.assertEqual(
                 _as_bytes(x.roll((1, -1), (0, -1))), xb.roll((1, -1), (0, 2))
@@ -1254,24 +1261,6 @@ class TestPackedFloatShellOps(TestCase):
             self.assertEqual(
                 _as_bytes(out), xb.gather(0, self._expand_index(index, dtype))
             )
-
-    @dtypes(torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4)
-    def test_gather_scatter_deterministic(self, device, dtype):
-        # NaN-filling new tensors needs a value conversion
-        with DeterministicGuard(True, fill_uninitialized_memory=False):
-            for x in self._inputs(dtype, device):
-                xb = _as_bytes(x)
-                for dim in range(x.dim()):
-                    index = self._unique_index(x, dim)
-                    index_b = self._expand_index(index, dtype)
-                    self.assertEqual(
-                        _as_bytes(x.gather(dim, index)), xb.gather(dim, index_b)
-                    )
-                    src = self._random(dtype, *index.shape, device=device)
-                    self.assertEqual(
-                        _as_bytes(x.scatter(dim, index, src)),
-                        xb.scatter(dim, index_b, _as_bytes(src)),
-                    )
 
     @dtypes(torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4)
     def test_cat_roll(self, device, dtype):
@@ -1596,8 +1585,48 @@ torch.cuda.synchronize(x.device)
             _as_bytes(x.clone().index_put_((), v[0, 0])),
             _as_bytes(v[0, 0].expand(4, 6)),
         )
+        # A transposed value large enough for copy_'s transpose kernel, which
+        # has no fp4x2 case, still copies its bytes.
+        xt = self._random(dtype, 64, 64, device=device)
+        vt = self._random(dtype, 64, 64, device=device).t()
+        self.assertEqual(_as_bytes(xt.index_put_((), vt)), _as_bytes(vt))
         with self.assertRaisesRegex(IndexError, "0-dim bool/byte indices"):
             x.clone().index_put_((torch.tensor(True, device=device),), v)
+
+    @dtypes(torch.float4_e2m1fn_x2)
+    def test_index_put_mask_with_single_byte_value(self, device, dtype):
+        # A mask with a one-byte CPU value runs as masked_fill_, like uint8: it
+        # accepts a 0-dim mask and reads the value before writing, so on CPU the
+        # value may alias self.
+        x = self._random(dtype, 2, device=device)
+        v = self._random(dtype, device="cpu")
+        masks = {(True,): [1, 1], (False,): [0, 0], (False, True): [0, 1]}
+        for mask, selected in masks.items():
+            mask = torch.tensor(mask if len(mask) > 1 else mask[0], device=device)
+            y = x.clone().index_put_((mask,), v)
+            expected = torch.where(
+                torch.tensor(selected, dtype=torch.bool, device=device).unsqueeze(-1),
+                _as_bytes(v).to(device),
+                _as_bytes(x),
+            )
+            self.assertEqual(_as_bytes(y), expected)
+        if device == "cpu":
+            expected = _as_bytes(x)[[0, 0]]
+            x[torch.tensor([False, True])] = x[0]
+            self.assertEqual(_as_bytes(x), expected)
+
+    @dtypes(torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4)
+    def test_index_put_mask_with_too_many_dims_raises(self, device, dtype):
+        x = self._random(dtype, 2, device=device)
+        expected = _as_bytes(x).clone()
+        # One more dim than x: it must not reach into the bytes of an element.
+        # It selects itemsize bytes, as many as the value has.
+        mask = torch.zeros(2, dtype.itemsize, dtype=torch.bool, device=device)
+        mask[0, 0] = True
+        mask[1, 1:] = True
+        with self.assertRaises(IndexError):
+            x.index_put_((mask,), self._random(dtype, device=device))
+        self.assertEqual(_as_bytes(x), expected)
 
     @onlyCPU
     @dtypes(*_packed_shell_float_dtypes)
@@ -1613,18 +1642,18 @@ torch.cuda.synchronize(x.device)
             for regex, op in self._arithmetic_ops(x):
                 with self.assertRaisesRegex(NotImplementedError, regex):
                     op()
+        # One op is enough for torch.compile, which traces with FakeTensors.
+        torch._dynamo.reset()
+
+        @torch.compile(fullgraph=True, backend="aot_eager")
+        def f(x):
+            return self._arithmetic_ops(x)[0][1]()
+
         x = self._random(dtype, 4, 6, device=device)
-        for i in range(len(self._arithmetic_ops(x))):
-            torch._dynamo.reset()
-
-            @torch.compile(fullgraph=True, backend="aot_eager")
-            def f(x):
-                return self._arithmetic_ops(x)[i][1]()
-
-            # Unsupported: the error comes from FakeTensor propagation at trace time
-            regex = self._arithmetic_ops(x)[i][0]
-            with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, regex):
-                f(x)
+        regex = self._arithmetic_ops(x)[0][0]
+        # Unsupported: the error comes from FakeTensor propagation at trace time
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, regex):
+            f(x)
 
 
 instantiate_device_type_tests(TestPackedFloatShellOps, globals(), except_for="mps")

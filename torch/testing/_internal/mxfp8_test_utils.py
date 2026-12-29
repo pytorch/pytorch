@@ -9,6 +9,7 @@ r"""Shared helpers for testing MXFP8 quantization semantics."""
 from dataclasses import dataclass
 
 import torch
+from torch.testing._internal.common_quantized import _assert_quantized_semantics
 
 
 @dataclass(frozen=True)
@@ -320,38 +321,14 @@ def assert_mxfp8_semantics(
     is not semantically meaningful and can differ between hardware conversion
     instructions, so treat the two encodings as equivalent.
     """
-    actual_data = actual_data.view(torch.uint8).cpu()
-    actual_scales = actual_scales.view(torch.uint8).cpu()
-    if actual_data.shape != cases.expected_data.shape:
-        raise AssertionError(
-            f"data shape {actual_data.shape} != {cases.expected_data.shape}"
-        )
-    if actual_scales.shape != cases.expected_scales.shape:
-        raise AssertionError(
-            f"scale shape {actual_scales.shape} != {cases.expected_scales.shape}"
-        )
-
-    errors = []
-    for case_idx, case_name in enumerate(cases.names):
-        actual_scale = actual_scales[case_idx]
-        expected_scale = cases.expected_scales[case_idx]
-        if not torch.equal(actual_scale, expected_scale):
-            errors.append(
-                f"scale mismatch for {case_name}: "
-                f"actual={actual_scale.tolist()}, expected={expected_scale.tolist()}"
-            )
-
-        actual = actual_data[case_idx]
-        expected = cases.expected_data[case_idx]
-        actual_normalized = torch.where(actual == 0xFF, 0x7F, actual)
-        if not torch.equal(actual_normalized, expected):
-            errors.append(
-                f"data mismatch for {case_name}: "
-                f"actual={actual.tolist()}, expected={expected.tolist()}"
-            )
-
-    if errors:
-        raise AssertionError("\n" + "\n".join(errors))
+    _assert_quantized_semantics(
+        actual_data,
+        actual_scales,
+        cases.names,
+        cases.expected_data,
+        cases.expected_scales,
+        normalize_fp8_nan=True,
+    )
 
 
 def make_f32_to_e8m0_rceil_cases(*, device):

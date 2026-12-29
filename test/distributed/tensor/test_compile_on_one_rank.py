@@ -13,11 +13,12 @@ from unittest.mock import patch
 import torch
 import torch.compiler.config as compiler_config
 import torch.distributed as dist
+import torch.distributed._functional_collectives as funcol
 import torch.nn as nn
 import torch.utils._pytree as pytree
 from torch._inductor.custom_graph_pass import CustomGraphPass
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 from torch.distributed.tensor._utils import compute_local_shape_and_chunks
 from torch.distributed.tensor.parallel import parallelize_module, RowwiseParallel
 from torch.distributed.tensor.placement_types import _StridedShard
@@ -212,6 +213,149 @@ class TestCompileOnOneRank(DTensorTestBase):
         opt = torch.compile(f, backend="inductor", fullgraph=True)
         out = opt(x, pg)
         self.assertEqual(out, f(x, pg))
+
+    @with_comms
+    @compiler_config.patch(compile_on_one_rank=True)
+    def test_replicate_to_partial_sum_integer(self):
+        """add(R, P(sum)) partitions the integer Replicate operand to
+        Partial("sum") without dividing: mesh coordinate 0 keeps the value and
+        the other ranks hold zeros. The coordinate is symbolic here, so the
+        split must not branch on it in Python.
+        """
+        mesh = self.build_device_mesh()
+        r = DTensor.from_local(
+            torch.tensor([7, -3], device=self.device_type), mesh, [Replicate()]
+        )
+        p = DTensor.from_local(
+            torch.tensor([1, 2], device=self.device_type), mesh, [Partial("sum")]
+        )
+
+        def f(r, p):
+            return (r + p).to_local()
+
+        out = torch.compile(f, backend="aot_eager", fullgraph=True)(r, p)
+        self.assertEqual(out.dtype, torch.int64)
+        self.assertEqual(out, f(r, p))
+        self.assertEqual(out, torch.tensor([8, -1]) if self.rank == 0 else p.to_local())
+
+    @with_comms
+    @compiler_config.patch(compile_on_one_rank=True)
+    def test_collective_reads_its_group_from_the_graph_input(self):
+        # https://github.com/pytorch/pytorch/issues/209344
+        if self.world_size < 4:
+            self.skipTest("needs four ranks")
+        tp = [dist.new_group(r) for r in ([0, 1], [2, 3])][self.rank // 2]
+        dp = [dist.new_group(r) for r in ([0, 2], [1, 3])][self.rank % 2]
+
+        def f(x, group):
+            return funcol.all_reduce(x, "sum", group)
+
+        opt, fw_graph_cell = self._compile_and_capture_graph(f)
+        x = torch.full((1,), 10.0**self.rank, device=self.device_type)
+        self.assertEqual(opt(x, tp), f(x, tp))
+        self.assertNotIn("_opaque_obj", fw_graph_cell[0])
+        fw_graph_cell[0] = None
+        self.assertEqual(opt(x, dp), f(x, dp))
+        self.assertIsNone(fw_graph_cell[0], "a group of the same size recompiled")
+
+    @with_comms
+    @compiler_config.patch(compile_on_one_rank=True)
+    def test_backward_through_collective_with_pg_input(self):
+        from torch._dynamo.testing import CompileCounterWithBackend
+        from torch._dynamo.utils import counters
+        from torch._inductor.utils import fresh_cache
+
+        if self.world_size < 4:
+            self.skipTest("needs four ranks")
+        tp = [dist.new_group(r) for r in ([0, 1], [2, 3])][self.rank // 2]
+        dp = [dist.new_group(r) for r in ([0, 2], [1, 3])][self.rank % 2]
+
+        def f(x, w, group):
+            return funcol.all_reduce(x @ w, "sum", group).sin().sum()
+
+        torch.manual_seed(self.rank)
+        x = torch.randn(4, 4, device=self.device_type)
+        w = torch.randn(4, 4, device=self.device_type, requires_grad=True)
+        for backend in ("aot_eager", "inductor"):
+            cnt = CompileCounterWithBackend(backend)
+            opt = torch.compile(f, backend=cnt, fullgraph=True)
+            with fresh_cache():
+                for group in (tp, dp):
+                    expected = torch.autograd.grad(f(x, w, group), w)[0]
+                    actual = torch.autograd.grad(opt(x, w, group), w)[0]
+                    self.assertEqual(actual, expected)
+            self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_pickle_error"], 0)
+
+    @with_comms
+    @compiler_config.patch(compile_on_one_rank=True)
+    def test_pg_input_stays_apart_from_the_group_of_a_mesh(self):
+        from torch._dynamo.testing import CompileCounterWithBackend
+
+        if self.world_size < 4:
+            self.skipTest("needs four ranks")
+        mesh = init_device_mesh(self.device_type, (2, 2))
+
+        def f(x, w, mesh, group):
+            # The trace reads the first group from the mesh inside the graph.
+            y = funcol.all_reduce(x @ w, "sum", (mesh, 0))
+            # x differs by rank, so a backward over the wrong group changes the gradient.
+            return (funcol.all_reduce(y, "sum", group) * x).sin().sum()
+
+        torch.manual_seed(self.rank)
+        x = torch.randn(4, 4, device=self.device_type)
+        w = torch.randn(4, 4, device=self.device_type, requires_grad=True)
+        cnt = CompileCounterWithBackend("aot_eager")
+        opt = torch.compile(f, backend=cnt, fullgraph=True)
+        # First the very group the mesh holds, then another of the same size.
+        for group in (mesh.get_group(0), mesh.get_group(1)):
+            expected = torch.autograd.grad(f(x, w, mesh, group), w)[0]
+            actual = torch.autograd.grad(opt(x, w, mesh, group), w)[0]
+            self.assertEqual(actual, expected)
+        self.assertEqual(cnt.frame_count, 1)
+
+    @with_comms
+    @compiler_config.patch(compile_on_one_rank=True)
+    def test_group_of_another_size_recompiles(self):
+        from torch._dynamo.testing import CompileCounterWithBackend
+
+        if self.world_size < 4:
+            self.skipTest("needs four ranks")
+        pair = [dist.new_group(r) for r in ([0, 1], [2, 3])][self.rank // 2]
+
+        def f(x, group):
+            return funcol.all_gather_single(x, 0, group)
+
+        cnt = CompileCounterWithBackend("aot_eager")
+        opt = torch.compile(f, backend=cnt, fullgraph=True)
+        x = torch.full((1,), float(self.rank), device=self.device_type)
+        for group in (pair, dist.distributed_c10d._get_default_group()):
+            self.assertEqual(opt(x, group), f(x, group))
+        self.assertEqual(cnt.frame_count, 2)
+
+    @with_comms
+    @compiler_config.patch(compile_on_one_rank=True)
+    def test_group_of_another_backend_recompiles(self):
+        from torch._dynamo.testing import CompileCounterWithBackend
+
+        backend = f"{self.device_type}:{self.backend_str(self.device_type)}"
+        # The same ranks three times: the default group, a group created from a
+        # device:backend config, and one whose backend does not communicate.
+        groups = (
+            dist.distributed_c10d._get_default_group(),
+            dist.new_group(backend=backend),
+            dist.new_group(backend="fake"),
+        )
+
+        def f(x, group):
+            return funcol.all_reduce(x, "sum", group)
+
+        cnt = CompileCounterWithBackend("aot_eager")
+        opt = torch.compile(f, backend=cnt, fullgraph=True)
+        x = torch.full((1,), 10.0**self.rank, device=self.device_type)
+        for group in groups:
+            self.assertEqual(opt(x, group), f(x, group))
+        self.assertEqual(cnt.frame_count, len(groups))
 
     @with_comms
     @compiler_config.patch(compile_on_one_rank=True)
@@ -2893,7 +3037,7 @@ class TestCompileOnOneRankPrecompile(TestCase):
             import torch.distributed as dist
             from torch._dynamo.precompile_context import PrecompileContext
             from torch.distributed.device_mesh import init_device_mesh
-            from torch.distributed.tensor import DTensor, Replicate, Shard
+            from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
             from torch.testing._internal.distributed.fake_pg import FakeStore
 
             rank = int(sys.argv[1])

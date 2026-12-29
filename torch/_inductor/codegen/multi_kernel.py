@@ -9,7 +9,7 @@ from typing import Any
 import sympy
 
 from torch._dynamo.utils import counters
-from torch._inductor.ir import MultiTemplateBuffer
+from torch._inductor.ir import Buffer, MultiTemplateBuffer
 from torch._inductor.metrics import get_metric_table, is_metric_table_enabled
 from torch.utils._ordered_set import OrderedSet
 
@@ -18,7 +18,7 @@ from ..codecache import code_hash, CodeCacheFuture, get_path, write_atomic
 from ..runtime.benchmarking import benchmarker, gpu_benchmark_lock
 from ..utils import cache_on_self, IndentedBuffer
 from ..virtualized import V
-from .common import TensorArg, WorkspaceArg
+from .common import TensorArg, WorkspaceArg, WorkspaceZeroMode
 
 
 log = logging.getLogger(__name__)
@@ -658,6 +658,18 @@ class SizeHintMultiKernel(DispatchedMultiKernel):
         buf.writeline("}, arg_index=arg_index)")
 
 
+def merge_launch_workspaces(kernel: Any) -> None:
+    """Merge the workspaces of the leaf kernels that one launch of kernel may run,
+    so they share one allocation. In a ConditionalMultiKernel, merge only within
+    each choice: the first choice's workspaces are allocated before the `if`, and a
+    later choice's in its own branch."""
+    if isinstance(kernel, ConditionalMultiKernel):
+        for choice in kernel.kernels:
+            merge_launch_workspaces(choice)
+    else:
+        MultiKernelBase.merge_workspaces_inplace(leaf_kernels(kernel))
+
+
 class ConditionalMultiKernel(MultiKernelBase):
     """
     Launches the first sub-kernel whose condition holds.
@@ -668,6 +680,11 @@ class ConditionalMultiKernel(MultiKernelBase):
     last condition is True, or the conditions together must be provably exhaustive,
     in which case the last one is not checked at runtime. A sub-kernel can itself be
     a multi-kernel; each emits its own launch inside its branch.
+
+    The wrapper plans the first choice's memory as for a single kernel: before the
+    `if`, it allocates every buffer and workspace the first choice uses, with the
+    usual memory planning. A later choice allocates what else it needs in its branch,
+    right before its launch, and frees it right after. So the common path goes first.
     """
 
     def __init__(self, choices: list[tuple[sympy.Basic, Any]]):
@@ -683,6 +700,23 @@ class ConditionalMultiKernel(MultiKernelBase):
             choices = [*choices[:-1], (sympy.true, choices[-1][1])]
         self.choices = choices
         self.kernels = [kernel for _, kernel in choices]
+        # For each choice, the buffers it stores that the first choice does not: its
+        # branch allocates them.
+        removed = self.removed_buffers
+        self.branch_buffers = [removed - k.removed_buffers for k in self.kernels]
+
+    @property
+    def removed_buffers(self):
+        # Read by the wrapper's memory planning, which plans as if the first choice were
+        # the only kernel; a later choice allocates what else it stores in its branch.
+        return self.kernels[0].removed_buffers
+
+    @property
+    def inplaced_to_remove(self):
+        # Like removed_buffers, for in-place outputs. A later choice can still store an
+        # in-place output that the first choice keeps in registers: its storage is the
+        # input's, which the wrapper allocates either way.
+        return self.kernels[0].inplaced_to_remove
 
     @property
     def kernel_name(self) -> str:
@@ -696,36 +730,63 @@ class ConditionalMultiKernel(MultiKernelBase):
         self.leaf_kernels()[0].warn_mix_layout(kernel_name)
 
     def call_kernel(self, kernel_name):
-        """Codegen the launch of this kernel into the wrapper: one
-        ConditionalKernelDispatchLine whose branches hold each sub-kernel's own launch.
+        """Codegen the launch into the wrapper: one ConditionalKernelDispatchLine whose
+        branches hold each choice's launch, captured with capture_lines().
 
-        Each sub-kernel's call_kernel runs under capture_lines(), which collects the
-        lines it writes (numel arguments and the launch) for its branch instead of
-        adding them to the wrapper. capture_lines() also leaves out the workspace
-        allocation, so the shared workspaces are allocated before the dispatch line
-        and freed after it, here.
+        The first choice's workspaces are allocated before the `if` and freed after it,
+        as for a single kernel; a later choice allocates its others in its branch. A
+        ZERO_PER_GRAPH workspace, such as the semaphores of cooperative reductions, is
+        shared by the graph's kernels: a later choice uses it if it is already allocated,
+        and else allocates and zeroes it in its branch, so that the first choice does not
+        pay for it.
         """
         from .wrapper import ConditionalKernelDispatchLine
 
         if kernel_name != self.kernel_name:
             raise AssertionError(f"expected {self.kernel_name}, got {kernel_name}")
         wrapper = V.graph.wrapper_code
-        leaves = self.leaf_kernels()
-        workspaces = leaves[0].args.workspace_args
-        if any(k.args.workspace_args != workspaces for k in leaves):
-            raise AssertionError("expected the sub-kernels to share merged workspaces")
-        for ws in workspaces:
-            wrapper.generate_workspace_allocation(ws)
+        outside: list[WorkspaceArg] = []
+        shared = OrderedSet[str](wrapper.allocated_workspaces)
         branches = []
-        for cond, kernel in self.choices:
+        for i, ((cond, kernel), buffers) in enumerate(
+            zip(self.choices, self.branch_buffers, strict=True)
+        ):
+            leaves = leaf_kernels(kernel)
+            workspaces = leaves[0].args.workspace_args
+            if any(k.args.workspace_args != workspaces for k in leaves):
+                raise AssertionError(
+                    "expected the leaves of a choice to share workspaces"
+                )
+            in_branch = []
+            for ws in workspaces:
+                per_graph = ws.zero_mode == WorkspaceZeroMode.ZERO_PER_GRAPH
+                if i == 0 or (per_graph and ws.get_name() in shared):
+                    outside.append(ws)
+                    if per_graph:
+                        shared.add(ws.get_name())
+                else:
+                    in_branch.append(ws)
             with wrapper.capture_lines() as lines:
+                for name in buffers:
+                    buffer = V.graph.get_buffer(name)
+                    if not isinstance(buffer, Buffer):
+                        raise AssertionError(f"expected a Buffer, got {buffer}")
+                    wrapper.writeline(wrapper.make_buffer_allocation(buffer))
+                for ws in in_branch:
+                    wrapper.writeline(wrapper.make_buffer_allocation(ws))
+                    if ws.zero_mode != WorkspaceZeroMode.UNINITIALIZED:
+                        wrapper.writeline(wrapper.make_zero_buffer(ws.get_name()))
                 kernel.call_kernel(kernel.kernel_name)
+                if names := [*buffers, *(ws.get_name() for ws in in_branch)]:
+                    wrapper.writeline(wrapper.make_free_by_names(names))
             cond_str = (
                 None if cond is sympy.true else wrapper.codegen_python_sizevar(cond)
             )
             branches.append((cond_str, lines))
+        for ws in outside:
+            wrapper.generate_workspace_allocation(ws)
         wrapper.writeline(ConditionalKernelDispatchLine(wrapper, branches))
-        for ws in reversed(workspaces):
+        for ws in reversed(outside):
             wrapper.generate_workspace_deallocation(ws)
 
 
