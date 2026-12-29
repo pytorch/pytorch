@@ -8,7 +8,7 @@ import json
 import torch
 from torch.onnx._internal.exporter import _verification
 from torch.testing._internal import common_utils
-from torch.testing._internal.common_utils import HardwareClassification, parametrize
+from torch.testing._internal.common_utils import HardwareClassification
 
 
 @common_utils.instantiate_parametrized_tests
@@ -53,25 +53,31 @@ class VerificationInfoTest(common_utils.TestCase):
         self.assertEqual(verification_info.expected_dtype, torch.int64)
         self.assertEqual(verification_info.actual_dtype, torch.int64)
 
-    @parametrize(
+    @common_utils.parametrize(
         "dtype, expected_value, actual_value, expected_diff",
         [
-            (torch.int8, 127, -128, 255.0),
-            (torch.uint8, 0, 255, 255.0),
-            (torch.int16, 32767, -32768, 65535.0),
-            (torch.uint16, 0, 65535, 65535.0),
-            (torch.int32, 2147483647, -2147483648, 4294967295.0),
-            (torch.uint32, 0, 4294967295, 4294967295.0),
-            (
-                torch.int64,
-                torch.iinfo(torch.int64).max,
-                torch.iinfo(torch.int64).min,
-                float(torch.iinfo(torch.int64).max)
-                - float(torch.iinfo(torch.int64).min),
+            common_utils.subtest((torch.int8, 127, -128, 255.0), name="int8_extremes"),
+            common_utils.subtest((torch.uint8, 0, 255, 255.0), name="uint8_extremes"),
+            common_utils.subtest((torch.int16, 32767, -32768, 65535.0), name="int16_extremes"),
+            common_utils.subtest((torch.uint16, 0, 65535, 65535.0), name="uint16_extremes"),
+            common_utils.subtest((torch.int32, 2147483647, -2147483648, 4294967295.0), name="int32_extremes"),
+            common_utils.subtest((torch.uint32, 0, 4294967295, 4294967295.0), name="uint32_extremes"),
+            common_utils.subtest(
+                (
+                    torch.int64,
+                    torch.iinfo(torch.int64).max,
+                    torch.iinfo(torch.int64).min,
+                    float(torch.iinfo(torch.int64).max)
+                    - float(torch.iinfo(torch.int64).min),
+                ),
+                name="int64_extremes",
             ),
-            (torch.int64, 2**53 + 1, 2**53, 1.0),
-            (torch.uint64, 2**53 + 1, 2**53, 1.0),
-            (torch.uint64, torch.iinfo(torch.uint64).max, 0, float(2**64 - 1)),
+            common_utils.subtest((torch.int64, 2**53 + 1, 2**53, 1.0), name="int64_adjacent_large"),
+            common_utils.subtest((torch.uint64, 2**53 + 1, 2**53, 1.0), name="uint64_adjacent_large"),
+            common_utils.subtest(
+                (torch.uint64, torch.iinfo(torch.uint64).max, 0, float(2**64 - 1)),
+                name="uint64_max",
+            ),
         ],
     )
     def test_from_tensors_integer_overflow(
@@ -84,7 +90,7 @@ class VerificationInfoTest(common_utils.TestCase):
         verification_info = _verification.VerificationInfo.from_tensors(
             "integer_overflow", expected, actual
         )
-        self.assertEqual(verification_info.max_abs_diff, expected_diff)
+        self.assertEqual(verification_info.max_abs_diff, expected_diff, atol=0, rtol=0)
 
     def test_asdict(self):
         # Test the asdict method
