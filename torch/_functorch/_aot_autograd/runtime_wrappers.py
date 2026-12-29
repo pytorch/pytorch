@@ -1906,6 +1906,9 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
     # Reused in post_compile so both cache misses and AOTAutogradCache hits
     # install Dynamo STORAGE_OFFSET guards.
     concrete_storage_offset_source_indices: list[int] = field(default_factory=list)
+    # Bases made from a storage with a symbolic size. They were traced with the
+    # extent of their aliases, not with the size of the whole storage.
+    extent_sized_bases: list[int] = field(default_factory=list)
 
     def _install_synthetic_base_storage_offset_guards(
         self,
@@ -2033,6 +2036,15 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
         other_arg_entries.sort()
         self.other_arg_indices = [orig_idx for _, orig_idx in other_arg_entries]
 
+        self.extent_sized_bases = [
+            base_idx
+            for base_idx, group in self.base_groups.items()
+            if isinstance(
+                flat_args_descs_with_synthetic_bases[base_idx], SyntheticBaseAOTInput
+            )
+            and not isinstance(flat_args[group[0]].untyped_storage().nbytes(), int)
+        ]
+
         self.concrete_storage_offset_source_indices = []
         for group in self.base_groups.values():
             for orig_idx in group:
@@ -2155,7 +2167,9 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
             args="args",
             artifact_name="synthetic_base_wrapper",
         )
-        buf.bind(torch=torch, _compiled_fn_=compiled_fn)
+        buf.bind(
+            torch=torch, _compiled_fn_=compiled_fn, _storage_extent=_storage_extent
+        )
 
         with buf.indent():
             buf.writeline(f"_bases = [None] * {num_bases}")
@@ -2179,7 +2193,11 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                     buf.writeline(
                         f"_b = torch.empty((0,), dtype=args[{first_orig}].dtype, device=args[{first_orig}].device)"
                     )
-                    buf.writeline(f"_b.set_(args[{first_orig}].untyped_storage())")
+                    set_args = f"args[{first_orig}].untyped_storage()"
+                    if base_idx in self.extent_sized_bases:
+                        aliases = ", ".join(f"args[{i}]" for i in group)
+                        set_args += f", 0, (_storage_extent([{aliases}]),), (1,)"
+                    buf.writeline(f"_b.set_({set_args})")
                     buf.writeline(f"_bases[{base_idx}] = _b")
 
             other_items = ", ".join(f"args[{orig}]" for orig in other_indices)
@@ -2213,6 +2231,21 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
         inner_fn = buf.build(wrapped_fn=compiled_fn)
         inner_fn._boxed_call = True  # type: ignore[attr-defined]
         return inner_fn
+
+
+def _storage_extent(tensors: Sequence[Tensor]) -> IntLikeType:
+    """Number of elements from the start of the storage to the last one in use."""
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+    extent: IntLikeType = 0
+    for t in tensors:
+        if guard_or_false(t.numel() == 0):
+            continue
+        end = t.storage_offset() + 1
+        for size, stride in zip(t.size(), t.stride(), strict=True):
+            end = end + (size - 1) * stride
+        extent = torch.sym_max(extent, end)
+    return extent
 
 
 # Note [Handling mutations on an input that aliases other inputs]
@@ -2508,12 +2541,14 @@ def merge_view_inputs(
             )
             # We don't actually have a convenient way of going from storage -> tensor,
             # So using set_() here (we suffer some minor overhead, but this case is rare).
-            # Pass the size explicitly: set_(storage) computes it in C++ from the
-            # concrete number of bytes, which fails if that is symbolic.
             storage = example_alias.untyped_storage()
-            synthetic_base.set_(
-                storage, 0, (storage.nbytes() // synthetic_base.itemsize,), (1,)
-            )
+            if isinstance(storage.nbytes(), int):
+                synthetic_base.set_(storage)
+            else:
+                # A fake storage with a symbolic size need not be as large as the
+                # real one, so only cover the aliases, like the runtime wrapper.
+                extent = _storage_extent([fwd_inputs[i] for i in aliased_input_indices])
+                synthetic_base.set_(storage, 0, (extent,), (1,))
             synthetic_base_desc = SyntheticBaseAOTInput(fwd_inputs_descs[example_idx])
         else:
             # Case where all of the aliases require gradients, and have the same _base.
