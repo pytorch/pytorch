@@ -62,6 +62,16 @@
       ]
     }
   ],
+  "GB7038": [
+    {
+      "Gb_type": "optimizer: pending mutation on parameter groups or state",
+      "Context": "optimizer: {type(self.value).__name__}",
+      "Explanation": "Eager optimizer initialization cannot safely read or update parameter groups or state tracked by the current graph.",
+      "Hints": [
+        "Move the optimizer group or state access outside the compiled region, or call step() in a separate compiled function."
+      ]
+    }
+  ],
   "GB4774": [
     {
       "Gb_type": "torch.map: f mutates pos_args",

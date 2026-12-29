@@ -1015,10 +1015,21 @@ class VariableBuilder:
 
         if self.source != result.source:
             dup_guard = make_dupe_guard(self.source, result.source)
-            if dup_guard is not None:
+            # DUPLICATE_INPUT skips optimizer sources. Reusing a mutable
+            # container still requires both paths to alias during replay.
+            optimizer_alias = (
+                isinstance(result, (ListVariable, ConstDictVariable))
+                and result.source is not None
+                and (
+                    is_from_optimizer_source(self.source)
+                    or is_from_optimizer_source(result.source)
+                )
+            )
+            if dup_guard is not None and not optimizer_alias:
                 self.install_guards(dup_guard)
             elif (
-                is_from_attr_proxy_source(self.source)
+                optimizer_alias
+                or is_from_attr_proxy_source(self.source)
                 or isinstance(self.source, MappingProxyMappingSource)
                 or (
                     result.source is not None
@@ -1030,14 +1041,11 @@ class VariableBuilder:
             ):
                 if result.source is None:
                     raise AssertionError("Tracked alias must have a source")
-                # make_dupe_guard cannot relate local and global sources. Reusing
-                # the tracker still requires both sources to resolve to the same
-                # object (a base module, or the mapping behind a mappingproxy), so
-                # pin each source to its compile-time object.
-                install_guard(
-                    self.source.make_guard(GuardBuilder.ID_MATCH),
-                    result.source.make_guard(GuardBuilder.ID_MATCH),
-                )
+                # The two paths must still resolve to the same object when
+                # a duplicate guard can't express the alias.
+                for source in (self.source, result.source):
+                    if not is_constant_source(source):
+                        install_guard(source.make_guard(GuardBuilder.ID_MATCH))
 
         if (
             isinstance(value, torch.nn.Module)
