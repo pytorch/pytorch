@@ -1654,14 +1654,14 @@ def _codegen_slice_assign_mutation(ctx: SideEffectReplayContext) -> None:
 
 @register_side_effect_replay_handler(
     name="deque_mutation",
-    matcher=lambda ctx: isinstance(ctx.var, variables.lists.DequeVariable)
+    matcher=lambda ctx: isinstance(ctx.var, variables.deques.DequeVariable)
     and not isinstance(ctx.var, variables.UserDefinedObjectVariable),
     priority=80,
 )
 def _codegen_deque_mutation(ctx: SideEffectReplayContext) -> None:
     cg = ctx.codegen
     var = ctx.var
-    if not isinstance(var, variables.lists.DequeVariable):
+    if not isinstance(var, variables.deques.DequeVariable):
         raise AssertionError(type(var))
     # Replay the final contents and maxlen, including changes from `deque.__init__`.
     cg(var.source)
