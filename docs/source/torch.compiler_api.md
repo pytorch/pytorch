@@ -56,9 +56,6 @@ Signatures, error types and the artifact format may change between releases with
 deprecation cycle.
 ```
 
-`torch.precompile` is the same module under a shorter name: `torch.precompile.capture` is
-`torch.compiler.precompile.capture`, and `import torch.precompile` works as well.
-
 `torch.compiler.precompile` captures a whole computation -- `fn(model, x)`, with the
 model(s) passed as arguments -- ahead of time from the caller's own calls, and lowers it to
 a self-contained Python source artifact plus an acceleration cache that a fresh process
@@ -75,6 +72,9 @@ with torch.compiler.precompile.capture(
 f = torch.compiler.precompile.load("m.py", "m.cache")  # in a fresh process
 y = f(model, x1)
 ```
+
+`torch.precompile` is the same module under a shorter name: `torch.precompile.capture` is
+`torch.compiler.precompile.capture`, and `import torch.precompile` works as well.
 
 The default `DynamoTracer` records every frame Dynamo compiles while your calls run and
 the artifact dispatches among them by their guards; `MakeFxTracer` is a single non-strict
