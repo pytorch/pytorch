@@ -4145,9 +4145,6 @@ class CheckFunctionManager:
 
         guards_log.debug("GUARDS:")
 
-        # pyrefly: ignore [implicit-any]
-        code_parts = []
-        verbose_code_parts = []
         structured_guard_fns: list[Callable[[], dict[str, Any]]] = []
 
         # Add compile id info in the guard manager for debugging purpose
@@ -4158,9 +4155,7 @@ class CheckFunctionManager:
         # Clear references to torch_function modes held in the list
         self.torch_function_mode_stack = None
 
-        def add_code_part(
-            code_part: str, guard: Guard | None, log_only: bool = False
-        ) -> None:
+        def log_code_part(code_part: str, guard: Guard | None) -> None:
             verbose_code_part = get_verbose_code_part(code_part, guard)
             guards_log.debug("%s", verbose_code_part)
 
@@ -4197,17 +4192,11 @@ class CheckFunctionManager:
                     maybe_user_stack,
                 )
 
-            if not log_only:
-                code_parts.append(code_part)
-                verbose_code_parts.append(verbose_code_part)
-
         seen = set()
         for gcl in builder.code:
             for code in gcl.code_list:
                 if code not in seen:
-                    # If Cpp guard manager is enabled, we don't need to add to
-                    # code_parts.
-                    add_code_part(code, gcl.guard, True)
+                    log_code_part(code, gcl.guard)
                     seen.add(code)
 
         no_tensor_aliasing_names = builder.no_tensor_aliasing_names
@@ -4244,84 +4233,8 @@ class CheckFunctionManager:
                 aliasing_code_parts, aliasing_verbose_code_parts
             )
 
-        aotautograd_guards: list[GuardEnvExpr] = (
-            self.output_graph.aotautograd_guards if self.output_graph else []
-        )
-
-        # serialize_guards keeps only the scope roots of the filtered guards,
-        # which doesn't include these, so save the roots they read as well.
-        if builder.save_guards:
-            for guard in aotautograd_guards:
-                if isinstance(guard, DuplicateInputs):
-                    sources = [guard.input_source_a, guard.input_source_b]
-                elif isinstance(guard, StorageOverlap):
-                    sources = guard.overlapping_sources + guard.non_overlapping_sources
-                elif isinstance(guard, StorageOverlapPartition):
-                    sources = guard.input_sources
-                else:
-                    continue
-                for source in sources:
-                    if name := get_local_source_name(source):
-                        self.additional_used_local_vars.add(name)
-                    if name := get_global_source_name(source):
-                        self.additional_used_global_vars.add(name)
-
-        # TODO(anijain2305) - There is a duplicate logic in Dynamo to find
-        # aliased input tensors. So most probably we don't need this here.
-        # Revisit.
-        for guard in aotautograd_guards:
-            if isinstance(guard, DuplicateInputs):
-                source_a = guard.input_source_a
-                source_b = guard.input_source_b
-                code_part = f"{source_a.name} is {source_b.name}"
-                install_object_aliasing_guard(
-                    builder.get_guard_manager_from_source(source_a),
-                    builder.get_guard_manager_from_source(source_b),
-                    [code_part],
-                    None,
-                )
-                add_code_part(code_part, None, True)
-            elif isinstance(guard, StorageOverlap):
-                overlapping_guard_managers = [
-                    builder.get_guard_manager_from_source(s)
-                    for s in guard.overlapping_sources
-                ]
-                non_overlapping_guard_managers = [
-                    builder.get_guard_manager_from_source(s)
-                    for s in guard.non_overlapping_sources
-                ]
-                code_part = (
-                    """check_overlapping("""
-                    f"""overlapping=[{", ".join(s.name for s in guard.overlapping_sources)}], """
-                    f"""non_overlapping=[{", ".join(s.name for s in guard.non_overlapping_sources)}])"""
-                )
-                install_storage_overlapping_guard(
-                    overlapping_guard_managers,
-                    non_overlapping_guard_managers,
-                    [code_part],
-                    None,
-                )
-                add_code_part(code_part, None, True)
-            elif isinstance(guard, StorageOverlapPartition):
-                partition_guard_managers = [
-                    builder.get_guard_manager_from_source(s)
-                    for s in guard.input_sources
-                ]
-                code_part = (
-                    "___check_storage_overlap_partition("
-                    f"[{', '.join(source.name for source in guard.input_sources)}], "
-                    f"{guard.overlapping_indices}, {guard.storage_groups})"
-                )
-                install_storage_overlap_partition_guard(
-                    partition_guard_managers,
-                    guard.overlapping_indices,
-                    guard.storage_groups,
-                    [code_part],
-                    None,
-                )
-                add_code_part(code_part, None, True)
-            else:
-                raise RuntimeError(f"Unknown GuardEnvExpr: {guard}")
+        for code_part in self._install_aotautograd_guards(builder):
+            log_code_part(code_part, None)
 
         # TODO: the "guard" here is actually just the top level SHAPE_ENV
         # which is useless.  Get ShapeEnv to pass in more provenance.
@@ -4329,7 +4242,7 @@ class CheckFunctionManager:
             for code in gcl.code_list:
                 # Shape env guards are already added for CPP guard manager in
                 # SHAPE_ENV implementation.
-                add_code_part(code, gcl.guard, True)
+                log_code_part(code, gcl.guard)
 
         # OK, all done generating guards
         if structured_guard_fns:
@@ -4356,23 +4269,100 @@ class CheckFunctionManager:
         # The dict the guards are rooted at, so a fail reason evaluated here reads
         # what the guards read; on the eager path this is the frame's globals.
         globals_for_guard_fn = {"G": builder.runtime_global_scope}
-        # Guard manager construction is complete. Ensure we did not miss to
-        # insert a guard in cpp guard manager.
-        if len(code_parts) != 0:
-            raise AssertionError(
-                f"Expected all code_parts to be consumed, but {len(code_parts)} remain"
-            )
 
         self.guard_manager.closure_vars = closure_vars
         self.guard_manager.args = largs
         self.guard_manager.populate_code_parts_for_debugging()
-        self.guard_manager.verbose_code_parts = verbose_code_parts
+        self.guard_manager.verbose_code_parts = []
         # Grab only G, but preserve "G" because guards access it as "G"
         self.guard_manager.global_scope = globals_for_guard_fn
         self.guard_manager.guard_fail_fn = guard_fail_fn
         self.guard_manager.no_tensor_aliasing_sources = (
             builder.no_tensor_aliasing_sources
         )
+
+    def _install_aotautograd_guards(self, builder: GuardBuilder) -> list[str]:
+        """Install the guards AOTAutograd asked for and return their code parts."""
+        aotautograd_guards: list[GuardEnvExpr] = (
+            self.output_graph.aotautograd_guards if self.output_graph else []
+        )
+
+        # serialize_guards keeps only the scope roots of the filtered guards,
+        # which doesn't include these, so save the roots they read as well.
+        if builder.save_guards:
+            for guard in aotautograd_guards:
+                if isinstance(guard, DuplicateInputs):
+                    sources = [guard.input_source_a, guard.input_source_b]
+                elif isinstance(guard, StorageOverlap):
+                    sources = guard.overlapping_sources + guard.non_overlapping_sources
+                elif isinstance(guard, StorageOverlapPartition):
+                    sources = guard.input_sources
+                else:
+                    continue
+                for source in sources:
+                    if name := get_local_source_name(source):
+                        self.additional_used_local_vars.add(name)
+                    if name := get_global_source_name(source):
+                        self.additional_used_global_vars.add(name)
+
+        code_parts = []
+        # TODO(anijain2305) - There is a duplicate logic in Dynamo to find
+        # aliased input tensors. So most probably we don't need this here.
+        # Revisit.
+        for guard in aotautograd_guards:
+            if isinstance(guard, DuplicateInputs):
+                source_a = guard.input_source_a
+                source_b = guard.input_source_b
+                code_part = f"{source_a.name} is {source_b.name}"
+                install_object_aliasing_guard(
+                    builder.get_guard_manager_from_source(source_a),
+                    builder.get_guard_manager_from_source(source_b),
+                    [code_part],
+                    None,
+                )
+                code_parts.append(code_part)
+            elif isinstance(guard, StorageOverlap):
+                overlapping_guard_managers = [
+                    builder.get_guard_manager_from_source(s)
+                    for s in guard.overlapping_sources
+                ]
+                non_overlapping_guard_managers = [
+                    builder.get_guard_manager_from_source(s)
+                    for s in guard.non_overlapping_sources
+                ]
+                code_part = (
+                    """check_overlapping("""
+                    f"""overlapping=[{", ".join(s.name for s in guard.overlapping_sources)}], """
+                    f"""non_overlapping=[{", ".join(s.name for s in guard.non_overlapping_sources)}])"""
+                )
+                install_storage_overlapping_guard(
+                    overlapping_guard_managers,
+                    non_overlapping_guard_managers,
+                    [code_part],
+                    None,
+                )
+                code_parts.append(code_part)
+            elif isinstance(guard, StorageOverlapPartition):
+                partition_guard_managers = [
+                    builder.get_guard_manager_from_source(s)
+                    for s in guard.input_sources
+                ]
+                code_part = (
+                    "___check_storage_overlap_partition("
+                    f"[{', '.join(source.name for source in guard.input_sources)}], "
+                    f"{guard.overlapping_indices}, {guard.storage_groups})"
+                )
+                install_storage_overlap_partition_guard(
+                    partition_guard_managers,
+                    guard.overlapping_indices,
+                    guard.storage_groups,
+                    [code_part],
+                    None,
+                )
+                code_parts.append(code_part)
+            else:
+                raise RuntimeError(f"Unknown GuardEnvExpr: {guard}")
+        return code_parts
 
     def invalidate(self, obj_str: str) -> None:
         # Some tests reveal that CheckFunctionManager has no attribute
