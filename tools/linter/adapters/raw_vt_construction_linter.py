@@ -42,10 +42,9 @@ _VARIABLES_DIR = Path(__file__).resolve().parents[3] / "torch/_dynamo/variables"
 _FUNCTION_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 _COMPREHENSION_SCOPES = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 _SCOPES = (ast.Module, ast.ClassDef, *_FUNCTION_SCOPES, *_COMPREHENSION_SCOPES)
-# builder.py and the private modules that parts of it moved to
+# builder.py and those of its parts that construct VariableTrackers directly
 _BUILDER_FILES = frozenset(
     {
-        "_builder_automatic_dynamic.py",
         "_builder_containers.py",
         "_builder_sourceless.py",
         "_builder_torch_objects.py",
