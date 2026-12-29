@@ -421,6 +421,31 @@ void forEachTracePacket(const std::string& path, Fn fn) {
   }
 }
 
+// Converts packet timestamps back to CLOCK_REALTIME nanoseconds, as Trace
+// Processor does. Call `resolve` for every packet, in file order: a packet that
+// uses an incremental clock is relative to the previous one that used it.
+class PacketTimestamps {
+ public:
+  uint64_t resolve(const perfetto::protos::pbzero::TracePacket_Decoder& pkt) {
+    if (pkt.has_clock_snapshot()) {
+      perfetto::protos::pbzero::ClockSnapshot_Decoder snapshot(
+          pkt.clock_snapshot());
+      for (auto it = snapshot.clocks(); it; ++it) {
+        perfetto::protos::pbzero::ClockSnapshot_Clock_Decoder clock(*it);
+        if (clock.is_incremental()) {
+          incrementalClocks_[clock.clock_id()] = clock.timestamp();
+        }
+      }
+    }
+    const auto it = incrementalClocks_.find(pkt.timestamp_clock_id());
+    return it == incrementalClocks_.end() ? pkt.timestamp()
+                                          : it->second += pkt.timestamp();
+  }
+
+ private:
+  std::map<uint32_t, uint64_t> incrementalClocks_;
+};
+
 // Returns the first repeated `length-delimited` field with id
 // `fieldId` inside `blob`, or an empty ConstBytes if absent. Used to
 // pull extension fields (e.g. GpuTrackEvent.gpu_correlation at field
@@ -1270,16 +1295,18 @@ TEST(OutputPerfettoTest, GpuAnnotationUsesLogicalQueueTrackEvent) {
   std::optional<uint64_t> logicalTrackUuid;
   bool annotationUsesLogicalTrack = true;
   bool foundLogicalQueue = false;
+  PacketTimestamps timestamps;
   forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
     perfetto::protos::pbzero::TracePacket_Decoder pkt(
         pktBytes.data, pktBytes.size);
+    const uint64_t timestamp = timestamps.resolve(pkt);
     if (pkt.has_gpu_render_stage_event()) {
       ++renderStageCount;
       const auto blob = pkt.gpu_render_stage_event();
       perfetto::protos::pbzero::GpuRenderStageEvent_Decoder event(
           blob.data, blob.size);
-      kernelStart = pkt.timestamp();
-      kernelEnd = pkt.timestamp() + event.duration();
+      kernelStart = timestamp;
+      kernelEnd = timestamp + event.duration();
     }
     if (pkt.has_track_descriptor()) {
       const auto blob = pkt.track_descriptor();
@@ -1296,13 +1323,13 @@ TEST(OutputPerfettoTest, GpuAnnotationUsesLogicalQueueTrackEvent) {
       perfetto::protos::pbzero::TrackEvent_Decoder event(blob.data, blob.size);
       if (event.type() ==
           perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_BEGIN) {
-        beginTimestamps.push_back(pkt.timestamp());
+        beginTimestamps.push_back(timestamp);
         annotationUsesLogicalTrack &= logicalTrackUuid.has_value() &&
             event.has_track_uuid() && event.track_uuid() == *logicalTrackUuid;
       }
       if (event.type() ==
           perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_END) {
-        endTimestamps.push_back(pkt.timestamp());
+        endTimestamps.push_back(timestamp);
         annotationUsesLogicalTrack &= logicalTrackUuid.has_value() &&
             event.has_track_uuid() && event.track_uuid() == *logicalTrackUuid;
       }
@@ -3221,7 +3248,10 @@ TEST(OutputPerfettoTest, TraceCarriesClockSnapshot) {
         pkt.has_machine_id()) {
       producerMachineId = pkt.machine_id();
     }
-    if (pkt.has_clock_snapshot()) {
+    // The event sequence has another snapshot, for its incremental clocks.
+    constexpr uint32_t kServiceSequenceId = 1;
+    if (pkt.has_clock_snapshot() &&
+        pkt.trusted_packet_sequence_id() == kServiceSequenceId) {
       if (firstClockSnapshotIndex < 0) {
         firstClockSnapshotIndex = idx;
       }
@@ -3252,6 +3282,94 @@ TEST(OutputPerfettoTest, TraceCarriesClockSnapshot) {
 #endif
   EXPECT_EQ(snapshotMachineId, producerMachineId)
       << "ClockSnapshot machine_id must match producer packets";
+}
+
+TEST(OutputPerfettoTest, IncrementalClocksKeepEventTimes) {
+  constexpr int64_t kStart = 1'800'000'000'000'000'000;
+  std::vector<std::pair<int64_t, int64_t>> spans;
+  // Nested ops: each one ends before its parent. There are only enough clocks
+  // for the ends of the four outermost ones.
+  for (int64_t i = 0; i < 20; ++i) {
+    spans.emplace_back(kStart + (i * 1000), kStart + 100'000 - (i * 1000));
+  }
+  // Before the first event, where no clock can reach.
+  spans.emplace_back(kStart - 5000, kStart - 4000);
+  // Far ahead, then back to where the other clocks are.
+  spans.emplace_back(kStart + 60'000'000'000, kStart + 60'000'001'000);
+  for (int64_t i = 0; i < 100; ++i) {
+    spans.emplace_back(
+        kStart + 200'000 + (i * 1000), kStart + 200'500 + (i * 1000));
+  }
+
+  std::vector<int64_t> kernels;
+
+  const auto traceFile = createTempTraceFile("OutputPerfettoTest.clocks.", "");
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(traceFile.path()));
+    for (const auto& [start, end] : spans) {
+      libkineto::GenericTraceActivity act;
+      act.startTime = start;
+      act.endTime = end;
+      act.activityType = libkineto::ActivityType::CPU_OP;
+      act.activityName = "op";
+      act.device = processId();
+      act.resource = 42;
+      act.threadId = 42;
+      logger.handleActivity(act);
+    }
+    // GPU work is written last but starts before most of the ops end.
+    for (int64_t i = 0; i < 100; ++i) {
+      kernels.push_back(kStart + 1000 + (i * 1000));
+      libkineto::GenericTraceActivity kernel;
+      kernel.startTime = kernels.back();
+      kernel.endTime = kernels.back() + 500;
+      kernel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+      kernel.activityName = "kernel";
+      kernel.device = 0;
+      kernel.resource = 7;
+      kernel.addMetadata(libkineto::CudaMetadataFields::kDevice, int64_t{0});
+      kernel.addMetadata(libkineto::CudaMetadataFields::kStream, int64_t{7});
+      logger.handleActivity(kernel);
+    }
+    logger.finalizeTrace();
+  }
+
+  using Event = perfetto::protos::pbzero::TrackEvent;
+  PacketTimestamps timestamps;
+  std::vector<std::pair<int64_t, int64_t>> decoded;
+  std::vector<int64_t> decodedKernels;
+  size_t incrementalSnapshots = 0;
+  size_t fullTimestamps = 0;
+  forEachTracePacket(traceFile.path(), [&](const protozero::ConstBytes& bytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(bytes.data, bytes.size);
+    const auto timestamp = static_cast<int64_t>(timestamps.resolve(pkt));
+    if (pkt.has_clock_snapshot() && pkt.trusted_packet_sequence_id() != 1) {
+      ++incrementalSnapshots;
+    }
+    if (!pkt.has_track_event() && !pkt.has_gpu_render_stage_event()) {
+      return;
+    }
+    // A step back would show up here as a value near 2^64.
+    EXPECT_LE(pkt.timestamp(), static_cast<uint64_t>(spans[21].second));
+    fullTimestamps += pkt.timestamp() >= static_cast<uint64_t>(spans[20].first);
+    if (pkt.has_gpu_render_stage_event()) {
+      decodedKernels.push_back(timestamp);
+    } else if (
+        Event::Decoder(pkt.track_event()).type() == Event::TYPE_SLICE_BEGIN) {
+      decoded.emplace_back(timestamp, 0);
+    } else {
+      ASSERT_FALSE(decoded.empty());
+      decoded.back().second = timestamp;
+    }
+  });
+
+  EXPECT_EQ(decoded, spans);
+  EXPECT_EQ(decodedKernels, kernels);
+  // Trace Processor drops a clock that is set again to an earlier time.
+  EXPECT_EQ(incrementalSnapshots, 1);
+  // The ends of the 16 deepest ops, and the start and end of the early one.
+  EXPECT_EQ(fullTimestamps, 18);
 }
 
 TEST(OutputPerfettoTest, TracePreambleCarriesUuidAndSystemInfo) {
@@ -3580,9 +3698,11 @@ TEST(OutputPerfettoTest, TraceSpanEmitsParentedSliceBeginEnd) {
   bool foundEnd = false;
   uint64_t beginTimestamp = 0;
   uint64_t endTimestamp = 0;
+  PacketTimestamps timestamps;
   forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
     perfetto::protos::pbzero::TracePacket_Decoder pkt(
         pktBytes.data, pktBytes.size);
+    const uint64_t timestamp = timestamps.resolve(pkt);
     if (pkt.has_track_descriptor()) {
       perfetto::protos::pbzero::TrackDescriptor_Decoder td(
           pkt.track_descriptor());
@@ -3609,11 +3729,11 @@ TEST(OutputPerfettoTest, TraceSpanEmitsParentedSliceBeginEnd) {
     }
     if (te.type() == perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_BEGIN) {
       foundBegin = true;
-      beginTimestamp = pkt.timestamp();
+      beginTimestamp = timestamp;
     } else if (
         te.type() == perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_END) {
       foundEnd = true;
-      endTimestamp = pkt.timestamp();
+      endTimestamp = timestamp;
     }
   });
 
@@ -3763,9 +3883,11 @@ void checkCounterIntervals(libkineto::ActivityType activityType) {
 
   // Second pass: collect (timestamp, value) for our counter in file order.
   std::vector<std::pair<uint64_t, double>> emitted;
+  PacketTimestamps timestamps;
   forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
     perfetto::protos::pbzero::TracePacket_Decoder pkt(
         pktBytes.data, pktBytes.size);
+    const uint64_t timestamp = timestamps.resolve(pkt);
     if (!pkt.has_gpu_counter_event()) {
       return;
     }
@@ -3779,7 +3901,7 @@ void checkCounterIntervals(libkineto::ActivityType activityType) {
       perfetto::protos::pbzero::GpuCounterEvent_GpuCounter_Decoder c(*it);
       if (c.has_counter_id() && c.counter_id() == counterId &&
           c.has_double_value()) {
-        emitted.emplace_back(pkt.timestamp(), c.double_value());
+        emitted.emplace_back(timestamp, c.double_value());
       }
     }
   });
@@ -4028,9 +4150,11 @@ TEST(OutputPerfettoTest, CpuAnnotationsMergeVisuallyWithoutSharingStack) {
   using Endpoint = std::pair<int32_t, uint64_t>;
   std::map<uint64_t, std::vector<Endpoint>> endpoints;
   uint64_t defaultTrackUuid = 0;
+  PacketTimestamps timestamps;
   forEachTracePacket(file.path(), [&](const protozero::ConstBytes& bytes) {
     perfetto::protos::pbzero::TracePacket_Decoder packet(
         bytes.data, bytes.size);
+    const uint64_t timestamp = timestamps.resolve(packet);
     if (packet.has_trace_packet_defaults()) {
       perfetto::protos::pbzero::TracePacketDefaults_Decoder defaults(
           packet.trace_packet_defaults());
@@ -4065,7 +4189,7 @@ TEST(OutputPerfettoTest, CpuAnnotationsMergeVisuallyWithoutSharingStack) {
           event.type() == Event::TYPE_SLICE_END) {
         const auto uuid =
             event.has_track_uuid() ? event.track_uuid() : defaultTrackUuid;
-        endpoints[uuid].emplace_back(event.type(), packet.timestamp());
+        endpoints[uuid].emplace_back(event.type(), timestamp);
       }
     }
   });

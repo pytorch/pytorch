@@ -253,6 +253,32 @@ struct KinetoIncrementalState {
   // counter name mints a fresh iid carrying the grown spec superset.
   std::unordered_set<uint64_t> emittedGpuCounterDescriptors;
 };
+
+// Kineto timestamps are nanoseconds from system_clock (CLOCK_REALTIME). Once
+// `trace_packet_defaults.timestamp_clock_id` is written, packets that use this
+// clock can omit the clock id.
+constexpr uint32_t kClockId = perfetto::protos::pbzero::BUILTIN_CLOCK_REALTIME;
+
+// Timestamps relative to a recent one are 2-3 bytes instead of 9, and compress
+// better. Perfetto's incremental clocks do that, but they only move forward,
+// and events are not written in time order. The starts of one activity type
+// nearly always are in order, though, so each type has its own clocks. Ends
+// have separate clocks, because a nested op ends before its parent. A few
+// clocks per group cover events that are out of order; the rest use kClockId.
+//
+// Using more clocks for deep nesting makes traces with Python stacks larger:
+// the clock ids take more space than the shorter timestamps save.
+constexpr size_t kMaxDeltaClocksPerGroup = 4;
+// Clock ids in this range are private to a packet sequence.
+constexpr uint32_t kFirstDeltaClockId = 64;
+constexpr uint32_t kLastDeltaClockId = 127;
+
+// Events that share incremental clocks.
+struct ClockGroup {
+  // ENUM_COUNT stands for packets that do not belong to an activity.
+  ActivityType type{ActivityType::ENUM_COUNT};
+  bool isEnd{false};
+};
 } // namespace
 
 struct PerfettoTraceLogger::WriterState {
@@ -263,6 +289,16 @@ struct PerfettoTraceLogger::WriterState {
   uint64_t realtimeSampleNs{0};
   bool firstProducerPacket{true};
   bool traceUuidEmitted{false};
+  // Incremental clocks in use, by `ClockGroup`. All start at the time of the
+  // first timed packet.
+  struct DeltaClock {
+    uint32_t id;
+    uint64_t lastTimestamp;
+  };
+  std::map<std::pair<ActivityType, bool>, std::vector<DeltaClock>> deltaClocks;
+  uint32_t nextDeltaClockId{kFirstDeltaClockId};
+  bool deltaClocksStarted{false};
+  uint64_t deltaClockStart{0};
   KinetoIncrementalState state;
 
   perfetto::protos::pbzero::TracePacket* newProducerPacket() {
@@ -278,6 +314,64 @@ struct PerfettoTraceLogger::WriterState {
     ++bufferedPackets;
     return packet;
   }
+
+  perfetto::protos::pbzero::TracePacket* newProducerPacket(
+      uint64_t timestamp,
+      ClockGroup group) {
+    if (!deltaClocksStarted) {
+      startDeltaClocks(timestamp);
+    }
+    auto* packet = newProducerPacket();
+    if (auto* clock = findDeltaClock(timestamp, group)) {
+      packet->set_timestamp(timestamp - clock->lastTimestamp);
+      packet->set_timestamp_clock_id(clock->id);
+      clock->lastTimestamp = timestamp;
+    } else {
+      packet->set_timestamp(timestamp);
+      if (!state.defaultsEmitted) {
+        packet->set_timestamp_clock_id(kClockId);
+      }
+    }
+    return packet;
+  }
+
+  // Returns the group's clock closest behind `timestamp`, or nullptr if there
+  // is none and no unused clock can take it.
+  DeltaClock* findDeltaClock(uint64_t timestamp, ClockGroup group) {
+    auto& clocks = deltaClocks[{group.type, group.isEnd}];
+    DeltaClock* closest = nullptr;
+    for (auto& clock : clocks) {
+      if (clock.lastTimestamp <= timestamp &&
+          (closest == nullptr ||
+           clock.lastTimestamp > closest->lastTimestamp)) {
+        closest = &clock;
+      }
+    }
+    if (closest == nullptr && timestamp >= deltaClockStart &&
+        clocks.size() < kMaxDeltaClocksPerGroup &&
+        nextDeltaClockId <= kLastDeltaClockId) {
+      closest =
+          &clocks.emplace_back(DeltaClock{nextDeltaClockId++, deltaClockStart});
+    }
+    return closest;
+  }
+
+  // Trace Processor stops using a clock whose snapshots go back in time, so all
+  // clocks are defined once, up front.
+  void startDeltaClocks(uint64_t timestamp) {
+    deltaClocksStarted = true;
+    deltaClockStart = timestamp;
+    auto* snapshot = newProducerPacket()->set_clock_snapshot();
+    auto* realtime = snapshot->add_clocks();
+    realtime->set_clock_id(kClockId);
+    realtime->set_timestamp(timestamp);
+    for (uint32_t id = kFirstDeltaClockId; id <= kLastDeltaClockId; ++id) {
+      auto* clock = snapshot->add_clocks();
+      clock->set_clock_id(id);
+      clock->set_timestamp(timestamp);
+      clock->set_is_incremental(true);
+    }
+  }
 };
 
 struct PerfettoTraceLogger::TraceContext {
@@ -287,6 +381,11 @@ struct PerfettoTraceLogger::TraceContext {
   }
   [[nodiscard]] perfetto::protos::pbzero::TracePacket* NewTracePacket() const {
     return writer->newProducerPacket();
+  }
+  [[nodiscard]] perfetto::protos::pbzero::TracePacket* NewTracePacket(
+      uint64_t timestamp,
+      ClockGroup group = {}) const {
+    return writer->newProducerPacket(timestamp, group);
   }
 };
 
@@ -338,17 +437,6 @@ uint32_t allocateProducerSequenceId() {
       nextProducerSequenceCounter.fetch_add(1, std::memory_order_relaxed);
   return 2U + static_cast<uint32_t>(n % 0x7ffffffdULL);
 }
-
-// Kineto timestamps are nanoseconds from system_clock (CLOCK_REALTIME).
-// Per-sequence clock. `trace_packet_defaults.timestamp_clock_id` (set
-// by `emitBeginEvent` the first time it runs) propagates this to
-// every subsequent packet on the sequence. Every emit site guards the
-// per-packet `set_timestamp_clock_id` with `!state->defaultsEmitted`:
-// before defaults are pinned the clock id is written explicitly so the
-// timestamp is unambiguous regardless of ordering; after defaults are
-// pinned the field is omitted and inherited from
-// `trace_packet_defaults`, saving ~2 bytes per packet on the hot path.
-constexpr uint32_t kClockId = perfetto::protos::pbzero::BUILTIN_CLOCK_REALTIME;
 
 void setGpuTrackDescriptor(
     perfetto::protos::pbzero::TrackDescriptor* descriptor,
@@ -2424,11 +2512,7 @@ uint64_t PerfettoTraceLogger::getOrCreateThreadTrackUuid(
     if (!state->emittedTrackDescriptors.insert(uuid).second) {
       return;
     }
-    auto packet = ctx.NewTracePacket();
-    packet->set_timestamp(timestamp);
-    if (!state->defaultsEmitted) {
-      packet->set_timestamp_clock_id(kClockId);
-    }
+    auto packet = ctx.NewTracePacket(timestamp);
     auto* td = packet->set_track_descriptor();
     td->set_uuid(uuid);
     td->set_parent_uuid(processUuid_);
@@ -2465,11 +2549,7 @@ uint64_t PerfettoTraceLogger::getOrCreateHostTrackUuid(
     if (!state->emittedTrackDescriptors.insert(uuid).second) {
       return;
     }
-    auto packet = ctx.NewTracePacket();
-    packet->set_timestamp(timestamp);
-    if (!state->defaultsEmitted) {
-      packet->set_timestamp_clock_id(kClockId);
-    }
+    auto packet = ctx.NewTracePacket(timestamp);
     auto* td = packet->set_track_descriptor();
     td->set_uuid(uuid);
     td->set_parent_uuid(threadTrackUuid);
@@ -3321,11 +3401,7 @@ void PerfettoTraceLogger::handleOverheadInfo(
   // interned so repeated overhead categories don't bloat the trace.
   trace([&](TraceContext ctx) {
     auto* state = ctx.GetIncrementalState();
-    auto packet = ctx.NewTracePacket();
-    packet->set_timestamp(toU64Clamped(time));
-    if (!state->defaultsEmitted) {
-      packet->set_timestamp_clock_id(kClockId);
-    }
+    auto packet = ctx.NewTracePacket(toU64Clamped(time));
     setSequenceFlags(packet, *state);
 
     const std::string eventName = "Overhead: " + info.name;
@@ -3389,11 +3465,7 @@ void PerfettoTraceLogger::handleTraceSpan(const TraceSpan& span) {
     auto name = internEventName(*state, label);
 
     if (degenerate) {
-      auto packet = ctx.NewTracePacket();
-      packet->set_timestamp(toU64Clamped(span.startTime));
-      if (!state->defaultsEmitted) {
-        packet->set_timestamp_clock_id(kClockId);
-      }
+      auto packet = ctx.NewTracePacket(toU64Clamped(span.startTime));
       setSequenceFlags(packet, *state);
 
       if (name.isNew) {
@@ -3410,11 +3482,7 @@ void PerfettoTraceLogger::handleTraceSpan(const TraceSpan& span) {
 
     // SLICE_BEGIN at the span's start.
     {
-      auto packet = ctx.NewTracePacket();
-      packet->set_timestamp(toU64Clamped(span.startTime));
-      if (!state->defaultsEmitted) {
-        packet->set_timestamp_clock_id(kClockId);
-      }
+      auto packet = ctx.NewTracePacket(toU64Clamped(span.startTime));
       setSequenceFlags(packet, *state);
 
       if (name.isNew) {
@@ -3431,11 +3499,7 @@ void PerfettoTraceLogger::handleTraceSpan(const TraceSpan& span) {
     // SLICE_END at the span's end. Track UUID alone identifies the
     // matching BEGIN; no name needed.
     {
-      auto packet = ctx.NewTracePacket();
-      packet->set_timestamp(toU64Clamped(span.endTime));
-      if (!state->defaultsEmitted) {
-        packet->set_timestamp_clock_id(kClockId);
-      }
+      auto packet = ctx.NewTracePacket(toU64Clamped(span.endTime));
       packet->set_sequence_flags(
           perfetto::protos::pbzero::TracePacket::SEQ_NEEDS_INCREMENTAL_STATE);
       auto* te = packet->set_track_event();
@@ -3457,11 +3521,7 @@ void PerfettoTraceLogger::emitProcessDescriptor(uint64_t timestamp) {
     state->processDescriptorEmitted = true;
 
     {
-      auto packet = ctx.NewTracePacket();
-      packet->set_timestamp(timestamp);
-      if (!state->defaultsEmitted) {
-        packet->set_timestamp_clock_id(kClockId);
-      }
+      auto packet = ctx.NewTracePacket(timestamp);
       auto* td = packet->set_track_descriptor();
       td->set_uuid(processUuid_);
       setExplicitChildOrdering(td);
@@ -4040,11 +4100,9 @@ void PerfettoTraceLogger::handleCounterActivity(
     }
 
     auto emitCounterPacket = [&](int64_t timestamp, bool fillZero) {
-      auto packet = ctx.NewTracePacket();
-      packet->set_timestamp(toU64Clamped(timestamp));
-      if (!state->defaultsEmitted) {
-        packet->set_timestamp_clock_id(kClockId);
-      }
+      auto packet = ctx.NewTracePacket(
+          toU64Clamped(timestamp),
+          {.type = ActivityType::HARDWARE_COUNTERS, .isEnd = fillZero});
       setSequenceFlags(packet, *state);
 
       // Emit the current (latest superset) descriptor once per window.
@@ -4362,12 +4420,9 @@ void PerfettoTraceLogger::emitGpuRenderStage(
           logicalTrack->logicalQueueId);
     }
 
-    auto packet = ctx.NewTracePacket();
-
-    packet->set_timestamp(startNs);
-    if (!state->defaultsEmitted) {
-      packet->set_timestamp_clock_id(kClockId);
-    }
+    // Kernels and memory operations are written in one time order.
+    auto packet =
+        ctx.NewTracePacket(startNs, {.type = ActivityType::CONCURRENT_KERNEL});
     setSequenceFlags(packet, *state);
 
     bool needStaticInterned = !state->gpuStaticInternedEmitted;
@@ -4709,17 +4764,15 @@ void PerfettoTraceLogger::emitEvent(
 
   trace([&](TraceContext ctx) {
     auto* state = ctx.GetIncrementalState();
-    auto packet = ctx.NewTracePacket();
-
-    packet->set_timestamp(toU64Clamped(activity.timestamp()));
+    auto packet = ctx.NewTracePacket(
+        toU64Clamped(activity.timestamp()), {.type = activity.type()});
     setSequenceFlags(packet, *state);
 
     if (!state->defaultsEmitted) {
       // Per-sequence defaults: pin the clock and the most-frequently-used
       // track (assumed to be this event's track, which for CPU-op
       // workloads is usually the main training thread). Subsequent packets
-      // can omit timestamp_clock_id entirely and set_track_uuid only when
-      // the track differs from the default.
+      // set these only when they differ from the default.
       //
       // Decoupled from `firstPacket` so we still emit defaults even when
       // some other path (e.g. `handleTraceSpan`, `emitGpuRenderStage`)
@@ -4733,9 +4786,6 @@ void PerfettoTraceLogger::emitEvent(
       auto* teDefaults = defaults->set_track_event_defaults();
       teDefaults->set_track_uuid(state->defaultTrackUuid);
     }
-    // No `timestamp_clock_id` here — the `trace_packet_defaults`
-    // emitted above (or by a prior emitBeginEvent on this sequence)
-    // already pins it for the rest of the sequence.
 
     // Intern event name and category to avoid repeating strings.
     // `category` is captured from the enclosing scope; reuse it instead of
@@ -4970,12 +5020,8 @@ void PerfettoTraceLogger::emitEndEvent(
   int64_t endTime = activity.timestamp() + activity.duration();
   trace([&](TraceContext ctx) {
     auto* state = ctx.GetIncrementalState();
-    auto packet = ctx.NewTracePacket();
-
-    packet->set_timestamp(toU64Clamped(endTime));
-    if (!state->defaultsEmitted) {
-      packet->set_timestamp_clock_id(kClockId);
-    }
+    auto packet = ctx.NewTracePacket(
+        toU64Clamped(endTime), {.type = activity.type(), .isEnd = true});
     // Route through setSequenceFlags so an end-event-first sequence
     // still carries the SEQ_INCREMENTAL_STATE_CLEARED anchor (the
     // begin event lives on its own sequence in the per-instance case,
