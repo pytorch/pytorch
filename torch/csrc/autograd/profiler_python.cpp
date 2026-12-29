@@ -678,7 +678,7 @@ struct ThreadLocalResults {
 #if IS_PYTHON_3_12
 // forward declarations
 struct _PyEventHandler;
-static PyObject* c_call_callback(
+PyObject* c_call_callback(
     _PyEventHandler* self,
     PyObject* const* args,
     size_t nargsf,
@@ -760,7 +760,7 @@ class PythonTracer final : public python_tracer::PythonTracerBase {
 #define PROFILER_ID 2
 #define PY_MONITORING_EVENT_CALL 4
 
-static bool should_compensate_c_call_events() {
+bool should_compensate_c_call_events() {
   static const bool result = []() {
     const char* version = Py_GetVersion();
     const char micro = version[5];
@@ -774,7 +774,7 @@ struct _PyEventHandler {
   vectorcallfunc vectorcall;
 };
 
-static PyTypeObject _PyEventHandler_Type = {
+PyTypeObject _PyEventHandler_Type = {
     PyVarObject_HEAD_INIT(&PyType_Type, 0) /* ob_base */
     "torch.profiler.python_tracer_event_handler", /* tp_name */
     sizeof(_PyEventHandler), /* tp_basicsize */
@@ -798,7 +798,7 @@ static PyTypeObject _PyEventHandler_Type = {
         Py_TPFLAGS_DISALLOW_INSTANTIATION, /* tp_flags */
 };
 
-static PyObject* c_call_callback(
+PyObject* c_call_callback(
     _PyEventHandler* self,
     PyObject* const* args,
     size_t nargsf,
@@ -845,7 +845,7 @@ static PyObject* c_call_callback(
   Py_RETURN_NONE;
 }
 
-static void registerMonitoringCallback() {
+void registerMonitoringCallback() {
   if (!should_compensate_c_call_events()) {
     return;
   }
@@ -903,7 +903,7 @@ static void registerMonitoringCallback() {
   }
 }
 
-static void unregisterMonitoringCallback() {
+void unregisterMonitoringCallback() {
   if (!should_compensate_c_call_events()) {
     return;
   }
