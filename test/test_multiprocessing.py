@@ -1,7 +1,9 @@
 # Owner(s): ["module: multiprocessing"]
 import contextlib
 import copy
+import errno
 import gc
+import importlib
 import os
 import struct
 import sys
@@ -16,6 +18,7 @@ import torch.utils.hooks
 from torch.nn import Parameter
 from torch.testing._internal.common_cuda import IS_JETSON
 from torch.testing._internal.common_device_type import (
+    deviceCountAtLeast,
     dtypes,
     instantiate_device_type_tests,
     onlyAccelerator,
@@ -24,16 +27,18 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_utils import (
     getRocmVersion,
     HardwareClassification,
-    instantiate_parametrized_tests,
     IS_LINUX,
     IS_MACOS,
     IS_WINDOWS,
     load_tests,
     parametrize,
+    pidfd_getfd_errno,
     run_tests,
+    set_warn_always_context,
     skipIfRocmVersionLessThan,
     slowTest,
     subtest,
+    TEST_MULTIACCELERATOR,
     TEST_WITH_ASAN,
     TEST_WITH_ROCM,
     TEST_WITH_SLOW,
@@ -57,8 +62,6 @@ TEST_CUDA_IPC = (
     and not IS_JETSON
 )
 
-TEST_MULTIGPU = TEST_CUDA_IPC and torch.cuda.device_count() > 1
-
 
 class SubProcess(mp.Process):
     def __init__(self, tensor):
@@ -70,30 +73,30 @@ class SubProcess(mp.Process):
         self.tensor.add_(3)
 
 
-def _test_cuda_ipc_deadlock_actor(queue, iterations):
+def _test_device_ipc_deadlock_actor(queue, iterations):
     for _ in range(iterations):
         if not queue.empty():
             queue.get()
         time.sleep(0.01)
 
 
-def _test_cuda_ipc_deadlock_learner(queue, iterations):
-    net = torch.nn.LSTM(1, 1).cuda()
+def _test_device_ipc_deadlock_learner(queue, iterations, device):
+    net = torch.nn.LSTM(1, 1).to(device)
     for _ in range(iterations):
         if not queue.full():
             queue.put(copy.deepcopy(net.state_dict()))
         time.sleep(0.01)
 
 
-def _test_cuda_ipc_collect_during_export():
-    import torch.cuda._gpu_trace as gpu_trace
+def _test_device_ipc_collect_during_export(device):
+    gpu_trace = importlib.import_module(f"torch.{device}._gpu_trace")
 
     test_case = TestCase()
-    # Match CUDA_IPC_REF_COUNTER_FILE_SIZE in torch/csrc/CudaIPCTypes.h.
-    # This must exceed CUDA_IPC_MAXIMUM_EVENTS_TO_USE to force stream synchronization.
+    # Match IPC_REF_COUNTER_FILE_SIZE in aten/src/ATen/DeviceIPC.h.
+    # This must exceed IPC_MAXIMUM_EVENTS_TO_USE to force stream synchronization.
     counter_file_size = 10000
     tensors = [
-        torch.empty(1, dtype=torch.uint8, device="cuda")
+        torch.empty(1, dtype=torch.uint8, device=device)
         for _ in range(counter_file_size + 1)
     ]
     handles = []
@@ -101,17 +104,17 @@ def _test_cuda_ipc_collect_during_export():
 
     def collect(_stream):
         nonlocal collections
-        torch.cuda.ipc_collect()
+        torch.accelerator.ipc_collect()
         collections += 1
 
     try:
         # Exhaust the first counter file and the IPC event allowance.
         for i in range(counter_file_size):
-            handles.append(tensors[i].untyped_storage()._share_cuda_())
+            handles.append(tensors[i].untyped_storage()._share_device_())
         torch._C._activate_gpu_trace()
         gpu_trace.register_callback_for_stream_synchronization(collect)
         # Collect during stream synchronization for the first slot in a new file.
-        handles.append(tensors[-1].untyped_storage()._share_cuda_())
+        handles.append(tensors[-1].untyped_storage()._share_device_())
         test_case.assertEqual(collections, 1)
         test_case.assertEqual(handles[0][5], 0)
         test_case.assertEqual(handles[-2][5], counter_file_size - 1)
@@ -121,9 +124,9 @@ def _test_cuda_ipc_collect_during_export():
         test_case.assertNotEqual(handles[-1][4], handles[0][4])
     finally:
         for handle in handles:
-            torch.UntypedStorage._release_ipc_counter_cuda(handle[4], handle[5])
+            torch.UntypedStorage._release_ipc_counter_device(handle[4], handle[5])
         tensors.clear()
-        torch.cuda.ipc_collect()
+        torch.accelerator.ipc_collect()
 
 
 def simple_fill(queue, event):
@@ -156,18 +159,22 @@ def send_and_delete_tensors(queue, event, device, dtype, count, size=5):
     event.wait()
 
 
-def limbo_cleanup_worker(q, e):
-    t = torch.zeros(5, 5, device="cuda")
+def limbo_cleanup_worker(q, e, device):
+    t = torch.zeros(5, 5, device=device)
     q.put(t)
     e.wait()
     del t
 
 
-def send_tensor_with_untyped_storage(queue, event, expandable, peer):
-    os.environ["TORCH_CUDA_EXPANDABLE_SEGMENTS_IPC"] = "1"
-    torch.cuda.memory._set_allocator_settings(f"expandable_segments:{expandable}")
-    torch.cuda.empty_cache()
-    tensors = (*torch.ones(2, device="cuda").chunk(2), torch.ones(1, device="cuda"))
+def send_tensor_with_untyped_storage(queue, event, expandable, peer, device_type):
+    if device_type == "cuda":
+        os.environ["TORCH_CUDA_EXPANDABLE_SEGMENTS_IPC"] = "1"
+    torch._C._accelerator_setAllocatorSettings(f"expandable_segments:{expandable}")
+    torch.accelerator.empty_cache()
+    tensors = (
+        *torch.ones(2, device=device_type).chunk(2),
+        torch.ones(1, device=device_type),
+    )
     specs = []
     for tensor in tensors * (2 if peer else 1):
         storage = tensor.untyped_storage()
@@ -180,7 +187,7 @@ def send_tensor_with_untyped_storage(queue, event, expandable, peer):
             ref_counter_offset,
             event_handle,
             event_sync_required,
-        ) = storage._share_cuda_()
+        ) = storage._share_device_()
         specs.append(
             {
                 "tensor_cls": type(tensor),
@@ -220,8 +227,8 @@ def receive_and_send(queue, out_queue, event, count):
     event.wait()
 
 
-def sum_tensors(inq, outq):
-    with torch.cuda.device(1):
+def sum_tensors(inq, outq, device):
+    with torch.accelerator.device_index(torch.device(device).index):
         tensors = inq.get()
         for tensor in tensors:
             outq.put(
@@ -245,15 +252,15 @@ def queue_get_exception(device, inqueue, outqueue):
 
 
 # Multiply by two in a separate stream
-def cuda_multiply_two(queue, ready, done):
+def device_multiply_two(queue, ready, done):
     ready.set()
-    with torch.cuda.stream(torch.cuda.Stream()):
-        cuda_event, tensor = queue.get()
-        cuda_event.wait()
+    with torch.Stream():
+        event, tensor = queue.get()
+        event.wait()
         tensor.mul_(2)
-        cuda_event.record()
+        event.record()
         done.set()
-        del cuda_event
+        del event
 
 
 def requires_grad_variable_sharing(queue, ready):
@@ -294,10 +301,10 @@ def autograd_sharing(queue, ready, master_modified, device, is_parameter):
     queue.put(is_ok)
 
 
-def mixed_type_producer(queue, event):
+def mixed_type_producer(queue, event, device):
     for _ in range(10):
-        float_tensor = torch.ones(2, 2).float().cuda()
-        byte_tensor = torch.zeros(2, 2).byte().cuda()
+        float_tensor = torch.ones(2, 2).float().to(device)
+        byte_tensor = torch.zeros(2, 2).byte().to(device)
 
         queue.put(float_tensor)
         queue.put(byte_tensor)
@@ -326,11 +333,11 @@ def _event_handle_importer_consumer(event_cls, handle, p2c, c2p):
     p2c.get()  # wait for parent to finish before destructing child event
 
 
-def _event_handle_exporter_consumer(event_cls, handle, p2c, c2p):
-    stream = torch.cuda.Stream()
+def _event_handle_exporter_consumer(event_cls, handle, p2c, c2p, device):
+    stream = torch.Stream()
     with stream:
-        e1 = event_cls.from_ipc_handle(torch.cuda.current_device(), handle)
-        torch.cuda._sleep(50000000)  # spin for about 50 ms
+        e1 = event_cls.from_ipc_handle(torch.accelerator.current_device_index(), handle)
+        torch.get_device_module(device)._sleep(50000000)  # spin for about 50 ms
         e1.record()
         c2p.put(0)
         # wait for parent process finished synchronization before
@@ -358,8 +365,8 @@ class leak_checker:
         return self
 
     def __exit__(self, *args):
-        if torch.cuda.is_available():
-            torch.cuda.ipc_collect()
+        if torch.accelerator.is_available():
+            torch.accelerator.ipc_collect()
         if args[0] is None:
             # Check that the 10th available file-descriptor at the end of the
             # test is no more than 4 higher than the 10th available at the
@@ -540,8 +547,8 @@ class _MultiprocessingTestMixin:
             queue.put(param)
             self.assertTrue(done.wait(MAX_WAITING_TIME_IN_SECONDS))
             del param
-            if torch.device(device).type == "cuda":
-                torch.cuda.ipc_collect()
+            if torch.accelerator.is_available():
+                torch.accelerator.ipc_collect()
         finally:
             finish.set()
             p.join(100)
@@ -563,8 +570,8 @@ class TestMultiprocessingDevice(_MultiprocessingTestMixin, TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     def tearDown(self):
-        if torch.cuda.is_available():
-            torch.cuda.ipc_collect()
+        if torch.accelerator.is_available():
+            torch.accelerator.ipc_collect()
 
     def _get_ctx(self, device):
         if torch.device(device).type == "cpu":
@@ -884,20 +891,42 @@ class TestMultiprocessing(_MultiprocessingTestMixin, TestCase):
     "TSAN is not fork-safe since we're forking in a multi-threaded environment",
 )
 @unittest.skipIf(not TEST_CUDA_IPC, "CUDA IPC not available")
-@instantiate_parametrized_tests
 class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
     hw_classification = HardwareClassification.CUDA
 
-    def tearDown(self):
-        if torch.cuda.is_available():
-            torch.cuda.ipc_collect()
+    def test_cuda_ipc_deprecated_aliases(self):
+        storage = torch.ones(4, device="cuda").untyped_storage()
+        with set_warn_always_context(True):
+            with self.assertWarnsRegex(UserWarning, "_share_cuda_ is deprecated"):
+                handle = storage._share_cuda_()
+            with self.assertWarnsRegex(
+                UserWarning, "_release_ipc_counter_cuda is deprecated"
+            ):
+                torch.UntypedStorage._release_ipc_counter_cuda(handle[4], handle[5])
 
-    def test_cuda_memory_allocation(self):
+
+@unittest.skipIf(
+    TEST_WITH_TSAN,
+    "TSAN is not fork-safe since we're forking in a multi-threaded environment",
+)
+class TestMultiprocessingAccelerator(_MultiprocessingTestMixin, TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def setUp(self):
+        super().setUp()
+        if self.device_type == "cuda" and not TEST_CUDA_IPC:
+            self.skipTest("CUDA IPC not available")
+
+    def tearDown(self):
+        if torch.accelerator.is_available():
+            torch.accelerator.ipc_collect()
+
+    def test_device_memory_allocation(self, device):
         ctx = mp.get_context("spawn")
         q = ctx.Queue()
         e = ctx.Event()
         p = ctx.Process(
-            target=send_and_delete_tensors, args=(q, e, "cuda", torch.int, 5)
+            target=send_and_delete_tensors, args=(q, e, device, torch.int, 5)
         )
         p.start()
         t = []
@@ -908,12 +937,12 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
         e.set()
         p.join(1)
 
-    def test_cuda_ipc_limbo_cleanup_at_exit(self):
+    def test_device_ipc_limbo_cleanup_at_exit(self, device):
         ctx = mp.get_context("spawn")
         q = ctx.Queue()
         e = ctx.Event()
 
-        p = ctx.Process(target=limbo_cleanup_worker, args=(q, e))
+        p = ctx.Process(target=limbo_cleanup_worker, args=(q, e, device))
         p.start()
 
         t_received = q.get()
@@ -922,12 +951,14 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
         self.assertEqual(p.exitcode, 0)
         del t_received
 
-    def test_cuda_ipc_deadlock(self):
+    def test_device_ipc_deadlock(self, device):
         ctx = mp.get_context("spawn")
         queue = ctx.Queue(1)
         processes = dict(
-            a=ctx.Process(target=_test_cuda_ipc_deadlock_actor, args=(queue, 100)),
-            l=ctx.Process(target=_test_cuda_ipc_deadlock_learner, args=(queue, 100)),
+            a=ctx.Process(target=_test_device_ipc_deadlock_actor, args=(queue, 100)),
+            l=ctx.Process(
+                target=_test_device_ipc_deadlock_learner, args=(queue, 100, device)
+            ),
         )
 
         for p in processes.values():
@@ -939,21 +970,28 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
         for p in processes.values():
             self.assertFalse(p.is_alive())
 
-    def test_cuda_ipc_collect_during_export(self):
+    def test_device_ipc_collect_during_export(self, device):
         ctx = mp.get_context("spawn")
-        p = ctx.Process(target=_test_cuda_ipc_collect_during_export)
+        p = ctx.Process(
+            target=_test_device_ipc_collect_during_export,
+            args=(torch.device(device).type,),
+        )
         p.start()
         try:
             p.join(60)
-            self.assertFalse(p.is_alive(), "CUDA IPC collection during export hung")
-            self.assertEqual(p.exitcode, 0, "CUDA IPC export crashed during collection")
+            self.assertFalse(
+                p.is_alive(), "Accelerator IPC collection during export hung"
+            )
+            self.assertEqual(
+                p.exitcode, 0, "Accelerator IPC export crashed during collection"
+            )
         finally:
             if p.is_alive():
                 p.terminate()
                 p.join()
 
     @slowTest
-    def test_cuda_send_many(self, name=None, size=5, count=100000):
+    def test_device_send_many(self, device, name=None, size=5, count=100000):
         ctx = mp.get_context("spawn")
         q1 = ctx.Queue()
         q2 = ctx.Queue()
@@ -963,12 +1001,12 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
         e3 = ctx.Event()
         p1 = ctx.Process(
             target=send_and_delete_tensors,
-            args=(q1, e1, "cuda", torch.long, count, size),
+            args=(q1, e1, device, torch.long, count, size),
         )
         p2 = ctx.Process(target=receive_and_send, args=(q1, q2, e2, count))
         p3 = ctx.Process(
             target=receive_and_send_sum,
-            args=(q2, q3, e3, "cuda", torch.long, count, size),
+            args=(q2, q3, e3, device, torch.long, count, size),
         )
         p1.start()
         p2.start()
@@ -983,20 +1021,19 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
         p2.join(1)
         p3.join(1)
 
-    @unittest.skipIf(not TEST_MULTIGPU, "found only 1 GPU")
-    def test_cuda_small_tensors(self):
+    @deviceCountAtLeast(2)
+    def test_device_small_tensors(self, devices):
         # Check multiple small tensors which will likely use the same
         # underlying cached allocation
         ctx = mp.get_context("spawn")
         tensors = []
         for i in range(5):
-            device = i % 2
-            tensors += [torch.arange(i * 5.0, (i + 1) * 5).cuda(device)]
+            tensors += [torch.arange(i * 5.0, (i + 1) * 5).to(devices[i % 2])]
 
         inq = ctx.Queue()
         outq = ctx.Queue()
         inq.put(tensors)
-        p = ctx.Process(target=sum_tensors, args=(inq, outq))
+        p = ctx.Process(target=sum_tensors, args=(inq, outq, devices[1]))
         p.start()
 
         results = []
@@ -1007,7 +1044,7 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
         for i, _tensor in enumerate(tensors):
             v, device, tensor_size, storage_size = results[i]
             self.assertEqual(v, torch.arange(i * 5.0, (i + 1) * 5).sum())
-            self.assertEqual(device, i % 2)
+            self.assertEqual(device, torch.device(devices[i % 2]).index)
             self.assertEqual(tensor_size, 5)
 
             # You might think this should be the case, but it's not!  After
@@ -1023,24 +1060,30 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
         del _tensor
         del tensors
 
-        # We need to collect, as CUDA MP implementation holds one shared
+        # We need to collect, as MP implementation holds one shared
         # memory 'file' for performance reason
-        torch.cuda.ipc_collect()
+        torch.accelerator.ipc_collect()
 
     @parametrize("expandable", [False, True])
     @parametrize("peer", [False, True])
-    def test_rebuild_cuda_tensor(self, expandable, peer):
+    def test_rebuild_device_tensor(self, device, expandable, peer):
         if expandable and TEST_WITH_ROCM and getRocmVersion() < (10, 2):
             self.skipTest("expandable-segment IPC import fails before ROCm 10.2")
-        if peer and (not TEST_MULTIGPU or not torch.cuda.can_device_access_peer(1, 0)):
-            self.skipTest("requires peer access from cuda:1 to cuda:0")
+        device_type = torch.device(device).type
+        if peer and (
+            not TEST_MULTIACCELERATOR
+            or not torch.get_device_module().can_device_access_peer(1, 0)
+        ):
+            self.skipTest(
+                f"requires peer access from {device_type}:1 to {device_type}:0"
+            )
         ctx = mp.get_context("spawn")
         queue = ctx.Queue()
         event = ctx.Event()
 
         proc = ctx.Process(
             target=send_tensor_with_untyped_storage,
-            args=(queue, event, expandable, peer),
+            args=(queue, event, expandable, peer, device_type),
         )
         proc.start()
 
@@ -1050,7 +1093,7 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
             handles = [s["storage_handle"] for s in specs]
             handle = handles[0]
             self.assertEqual(handles, [handle] * len(specs))
-            if expandable:
+            if expandable and device_type == "cuda":
                 self.assertEqual(handle[1:2], b"e")
                 self.assertEqual(handle[6:10] + handle[30:34], bytes(8))
                 wrong_handle = bytearray(handle)
@@ -1059,13 +1102,24 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
                     self.assertEqual(handle_type, 2)  # FABRIC_HANDLE
                 struct.pack_into("=i", wrong_handle, 26, 0)  # UNSPECIFIED
                 with self.assertRaisesRegex(RuntimeError, "Unsupported.*IPC"):
-                    mp.reductions.rebuild_cuda_tensor(
+                    mp.reductions._rebuild_device_tensor(
                         **dict(specs[0], storage_handle=bytes(wrong_handle))
                     )
+            if expandable and IS_LINUX and handle_type != 2:
+                # POSIX-fd handles are imported by duplicating the exporter's fds with
+                # pidfd_getfd, which sandboxed containers (e.g. the GB300 CI pods) may
+                # deny. Fabric handles never call it, and neither does the wrong-handle
+                # check above, so only the real import below is guarded. Probe by errno
+                # so only a denied syscall skips the test and a real import failure
+                # still fails. fd 0 exists in the child; EBADF would still mean the
+                # permission check passed.
+                err = pidfd_getfd_errno(proc.pid, 0)
+                if err in (errno.EPERM, errno.EACCES, errno.ENOSYS):
+                    self.skipTest(f"pidfd_getfd is denied here: {os.strerror(err)}")
             for dev in range(2 if peer else 1):
                 start = 3 * dev
                 tensors.extend(
-                    mp.reductions.rebuild_cuda_tensor(**dict(s, storage_device=dev))
+                    mp.reductions._rebuild_device_tensor(**dict(s, storage_device=dev))
                     for s in specs[start : start + 3]
                 )
                 self.assertEqual([t.device.index for t in tensors[start:]], [dev] * 3)
@@ -1093,21 +1147,28 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
 
     # recording an IPC-imported event hangs before ROCm 10.2
     @skipIfRocmVersionLessThan((10, 2))
-    def test_event(self):
+    @parametrize(
+        "event_cls",
+        [
+            subtest(torch.get_device_module().Event, name="device_event"),
+            subtest(torch.Event, name="generic_event"),
+        ],
+    )
+    def test_event(self, device, event_cls):
         ctx = mp.get_context("spawn")
         queue = ctx.Queue()
         ready = ctx.Event()
         done = ctx.Event()
-        p = ctx.Process(target=cuda_multiply_two, args=(queue, ready, done))
+        p = ctx.Process(target=device_multiply_two, args=(queue, ready, done))
         p.start()
 
         ready.wait()
-        with torch.cuda.stream(torch.cuda.Stream()):
-            tensor = torch.cuda.FloatTensor([1, 1, 1, 1])
+        with torch.Stream():
+            tensor = torch.tensor([1, 1, 1, 1], device=device, dtype=torch.float32)
             # Use a sleep kernel to test events. Without the event, the
             # multiply happens before the add.
-            event = torch.cuda.Event(interprocess=True)
-            torch.cuda._sleep(20000000)  # about 30 ms
+            event = event_cls(interprocess=True)
+            torch.get_device_module()._sleep(20000000)  # about 30 ms
             tensor.add_(1)
             event.record()
             queue.put((event, tensor))
@@ -1119,11 +1180,11 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
     @parametrize(
         "event_cls",
         [
-            subtest(torch.cuda.Event, name="cuda_event"),
+            subtest(torch.get_device_module().Event, name="device_event"),
             subtest(torch.Event, name="generic_event"),
         ],
     )
-    def test_event_multiprocess(self, event_cls):
+    def test_event_multiprocess(self, device, event_cls):
         event = event_cls(enable_timing=False, interprocess=True)
         self.assertTrue(event.query())
 
@@ -1135,46 +1196,57 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
             args=(event, p2c, c2p),
         )
         p.start()
+        try:
+            c2p.get()  # wait for until child process is ready
+            torch.get_device_module(device)._sleep(50000000)  # spin for about 50 ms
+            event.record()
+            p2c.put(0)  # notify child event is recorded
 
-        c2p.get()  # wait for until child process is ready
-        torch.cuda._sleep(50000000)  # spin for about 50 ms
-        event.record()
-        p2c.put(0)  # notify child event is recorded
+            self.assertFalse(event.query())
+            c2p.get()  # wait for synchronization in child
+            self.assertTrue(event.query())
+        finally:
+            p.join(30)
+            if p.is_alive():
+                p.kill()
+                p.join()
+        self.assertEqual(p.exitcode, 0)
 
-        self.assertFalse(event.query())
-        c2p.get()  # wait for synchronization in child
-        self.assertTrue(event.query())
-        p.join()
+    @deviceCountAtLeast(2)
+    @parametrize(
+        "event_cls",
+        [
+            subtest(torch.get_device_module().Event, name="device_event"),
+            subtest(torch.Event, name="generic_event"),
+        ],
+    )
+    def test_event_handle_multi_gpu(self, devices, event_cls):
+        d0, d1 = (torch.device(d).index for d in devices[:2])
+        with torch.accelerator.device_index(d0):
+            e0 = event_cls(enable_timing=False, interprocess=True)
 
-    @unittest.skipIf(not TEST_MULTIGPU, "found only 1 GPU")
-    def test_event_handle_multi_gpu(self):
-        d0 = torch.device("cuda:0")
-        d1 = torch.device("cuda:1")
-        with torch.cuda.device(d0):
-            e0 = torch.cuda.Event(enable_timing=False, interprocess=True)
-
-        with torch.cuda.device(d1):
+        with torch.accelerator.device_index(d1):
             # create handle on different device from un-recorded event
             e0.ipc_handle()
 
-        with torch.cuda.device(d0):
-            e1 = torch.cuda.Event(enable_timing=False, interprocess=True)
-            stream = torch.cuda.Stream()
-            torch.cuda._sleep(50000000)  # spin for about 50 ms
+        with torch.accelerator.device_index(d0):
+            e1 = event_cls(enable_timing=False, interprocess=True)
+            stream = torch.Stream()
+            torch.get_device_module()._sleep(50000000)  # spin for about 50 ms
             e1.record(stream)
 
-        with torch.cuda.device(d1):
+        with torch.accelerator.device_index(d1):
             # create handle on different device from recorded event
             e1.ipc_handle()
 
     @parametrize(
         "event_cls",
         [
-            subtest(torch.cuda.Event, name="cuda_event"),
+            subtest(torch.get_device_module().Event, name="device_event"),
             subtest(torch.Event, name="generic_event"),
         ],
     )
-    def test_event_handle_importer(self, event_cls):
+    def test_event_handle_importer(self, device, event_cls):
         e0 = event_cls(enable_timing=False, interprocess=True)
         self.assertTrue(e0.query())
 
@@ -1188,7 +1260,7 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
         p.start()
 
         c2p.get()  # wait for child to become ready
-        torch.cuda._sleep(50000000)  # spin for about 50 ms
+        torch.get_device_module(device)._sleep(50000000)  # spin for about 50 ms
         e0.record()
         p2c.put(0)  # notify child event is recorded
 
@@ -1198,16 +1270,16 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
         p2c.put(1)  # notify child that parent is done
         p.join()
 
+    # recording an IPC-imported event hangs before ROCm 10.2
+    @skipIfRocmVersionLessThan((10, 2))
     @parametrize(
         "event_cls",
         [
-            subtest(torch.cuda.Event, name="cuda_event"),
+            subtest(torch.get_device_module().Event, name="device_event"),
             subtest(torch.Event, name="generic_event"),
         ],
     )
-    # recording an IPC-imported event hangs before ROCm 10.2
-    @skipIfRocmVersionLessThan((10, 2))
-    def test_event_handle_exporter(self, event_cls):
+    def test_event_handle_exporter(self, device, event_cls):
         e0 = event_cls(enable_timing=False, interprocess=True)
 
         ctx = mp.get_context("spawn")
@@ -1215,27 +1287,33 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
         c2p = ctx.SimpleQueue()
         p = ctx.Process(
             target=_event_handle_exporter_consumer,
-            args=(event_cls, e0.ipc_handle(), p2c, c2p),
+            args=(event_cls, e0.ipc_handle(), p2c, c2p, device),
         )
         p.start()
-        # wait for event in child process is recorded
-        c2p.get()
+        try:
+            # wait for event in child process is recorded
+            c2p.get()
 
-        self.assertFalse(e0.query())
-        e0.synchronize()
-        self.assertTrue(e0.query())
-        p2c.put(0)
-        p.join()
+            self.assertFalse(e0.query())
+            e0.synchronize()
+            self.assertTrue(e0.query())
+        finally:
+            p2c.put(0)
+            p.join(30)
+            if p.is_alive():
+                p.kill()
+                p.join()
+        self.assertEqual(p.exitcode, 0)
 
     # Check sharing a cudaMalloc allocation with different types of storage.
     # (Issue #11422)
-    def _test_mixed_types_cuda_sharing(self, ctx=mp):
+    def _test_mixed_types_device_sharing(self, device, ctx=mp):
         all_ones = torch.ones(2, 2).float()
         all_zeros = torch.zeros(2, 2).byte()
         queue = ctx.Queue()
         event = ctx.Event()
 
-        p = ctx.Process(target=mixed_type_producer, args=(queue, event))
+        p = ctx.Process(target=mixed_type_producer, args=(queue, event, device))
 
         p.start()
 
@@ -1250,8 +1328,13 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
         time.sleep(5)
         p.join()
 
-    def test_mixed_types_cuda_sharing(self):
-        self._test_mixed_types_cuda_sharing(mp.get_context("spawn"))
+    def test_mixed_types_device_sharing(self, device):
+        self._test_mixed_types_device_sharing(device, mp.get_context("spawn"))
+
+
+instantiate_device_type_tests(
+    TestMultiprocessingAccelerator, globals(), except_for="cpu"
+)
 
 
 if __name__ == "__main__":

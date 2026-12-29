@@ -388,11 +388,21 @@ void initPythonBindings(PyObject* module) {
 
   py::enum_<ActivityType>(
       m, "ProfilerActivity", "Device kinds that the profiler supports.")
-      .value("CPU", ActivityType::CPU, "CPU events (operators, runtime, ...).")
+      .value(
+          "CPU",
+          ActivityType::CPU,
+          "CPU events (operators, user annotations, CUDA runtime and driver "
+          "calls, ...). Intel XPU runtime and driver calls come with "
+          "``ProfilerActivity.XPU`` instead; listing ``XPU_RUNTIME`` or "
+          "``XPU_DRIVER`` in a ``ProfilerActivity.CPU`` dict is deprecated "
+          "since 2.17.")
       .value(
           "XPU",
           ActivityType::XPU,
-          "Intel XPU device activity. In a fine-grained activity dict "
+          "Intel XPU device activity, including the host-side SYCL runtime "
+          "(``XPU_RUNTIME``) and Level Zero (``XPU_DRIVER``) calls. CPU-to-XPU "
+          "flow arrows start at those calls, so a trace that collects "
+          "neither has no flow arrows. In a fine-grained activity dict "
           "(``{ProfilerActivity.XPU: [...]}``), names that are not XPU "
           "activity types are interpreted as Intel XPU hardware metric names "
           "and enable the per-kernel scope profiler, e.g. "
