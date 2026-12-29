@@ -123,6 +123,7 @@ from .object_protocol import (
     maybe_get_python_type,
     mro_lookup,
     object_generic_setattr,
+    py_is,
     Py_TPFLAGS_HEAPTYPE,
     pyanyset_checkexact,
     pycallable_check,
@@ -154,7 +155,6 @@ from .object_protocol import (
     ternary_op,
     type_init,
     type_is_immutable,
-    vt_identity_compare,
 )
 from .ranges import RangeVariable
 from .sets import FrozensetVariable, SetVariable
@@ -1309,7 +1309,7 @@ class BuiltinVariable(TypeVariable):
                     left: VariableTracker,
                     right: VariableTracker,
                 ) -> VariableTracker | None:
-                    result = vt_identity_compare(left, right)
+                    result = py_is(tx, left, right)
                     if result is None:
                         return None
                     is_same = result.as_python_constant()

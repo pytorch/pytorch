@@ -1628,6 +1628,17 @@ def is_from_attr_proxy_source(source: Source) -> bool:
 
 
 @functools.lru_cache
+def is_from_context_var_source(source: Source) -> bool:
+    # A ContextVar value depends on the context the code runs in, so it can
+    # differ between tracing and guard evaluation.
+    if isinstance(source, ContextVarGetSource):
+        return True
+    if isinstance(source, ChainedSource):
+        return is_from_context_var_source(source.base)
+    return False
+
+
+@functools.lru_cache
 def is_from_unspecialized_nn_module_source(source: Source) -> bool:
     if isinstance(source, UnspecializedNNModuleSource):
         return True
