@@ -117,14 +117,15 @@ class BasePruningMethod(ABC):
                     f"same tensor {name} of module {module}. Use a PruningContainer."
                 )
 
-            for k in hooks_to_remove:
-                del module._forward_pre_hooks[k]
-
             # Apply the new pruning method, either from scratch or on top of
-            # the previous one.
+            # the previous one. Build it before removing the old hook, so that
+            # invalid arguments leave the existing pruning in place.
             method = cls(*args, **kwargs)  # new pruning
             # Have the pruning method remember what tensor it's been applied to
             method._tensor_name = name
+
+            for k in hooks_to_remove:
+                del module._forward_pre_hooks[k]
 
             # combine `methods` with `old_method`, if `old_method` exists
             if old_method is not None:  # meaning that there was a hook
@@ -144,16 +145,10 @@ class BasePruningMethod(ABC):
                     method = container  # rename container --> method
             return method
 
-        method = _get_composite_method(cls, module, name, *args, **kwargs)
-        # at this point we have no forward_pre_hooks but we could have an
-        # active reparameterization of the tensor if another pruning method
-        # had been applied (in which case `method` would be a PruningContainer
-        # and not a simple pruning method).
-
         # Pruning is to be applied to the module's tensor named `name`,
         # starting from the state it is found in prior to this iteration of
         # pruning. The pruning mask is calculated based on importances scores.
-
+        # Check the scores before touching the module's existing pruning.
         orig = getattr(module, name)
         if importance_scores is not None:
             if importance_scores.shape != orig.shape:
@@ -163,6 +158,12 @@ class BasePruningMethod(ABC):
                 )
         else:
             importance_scores = orig
+
+        method = _get_composite_method(cls, module, name, *args, **kwargs)
+        # at this point we have no forward_pre_hooks but we could have an
+        # active reparameterization of the tensor if another pruning method
+        # had been applied (in which case `method` would be a PruningContainer
+        # and not a simple pruning method).
 
         # If this is the first time pruning is applied, take care of moving
         # the original tensor to a new parameter called name + '_orig'
