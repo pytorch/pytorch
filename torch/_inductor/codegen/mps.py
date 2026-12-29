@@ -1211,7 +1211,10 @@ class MetalKernel(SIMDKernel):
                     else:
                         dtype_str = self.dtype_to_str(dtype)
                     on_cpu = V.graph.is_zero_dim_cpu_buffer(outer)
-                    tensors.append((f"constant {dtype_str}*", inner, on_cpu))
+                    # Tensor view offsets can violate the 4-byte alignment
+                    # required for Metal constant buffers.
+                    qualifier = "constant" if on_cpu else "device const"
+                    tensors.append((f"{qualifier} {dtype_str}*", inner, on_cpu))
                 ints = list(self.args.sizevars.values())
 
                 # Write dynamic values as inputs
