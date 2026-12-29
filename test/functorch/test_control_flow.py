@@ -1,6 +1,8 @@
 # Owner(s): ["module: functorch"]
 import contextlib
 import functools
+import subprocess
+import sys
 import unittest
 
 import torch
@@ -933,16 +935,14 @@ def forward(self, x_1):
             """\
 def forward(self, pred_1, a_1, b_1, c_1):
     sym_size_int = torch.ops.aten.sym_size.int(a_1, 0)
-    sym_size_int_1 = torch.ops.aten.sym_size.int(b_1, 0)
-    sym_size_int_2 = torch.ops.aten.sym_size.int(c_1, 0)
     true_graph_0 = self.true_graph_0
     false_graph_0 = self.false_graph_0
-    cond = torch.ops.higher_order.cond(pred_1, true_graph_0, false_graph_0, (a_1, b_1, sym_size_int, sym_size_int_1, c_1, sym_size_int_2));  true_graph_0 = false_graph_0 = None
+    cond = torch.ops.higher_order.cond(pred_1, true_graph_0, false_graph_0, (a_1, b_1, sym_size_int, sym_size_int, c_1, sym_size_int));  true_graph_0 = false_graph_0 = None
     getitem = cond[0];  cond = None
     ones_like = torch.ops.aten.ones_like.default(getitem, pin_memory = False);  getitem = None
     true_graph_1 = self.true_graph_1
     false_graph_1 = self.false_graph_1
-    cond_1 = torch.ops.higher_order.cond(pred_1, true_graph_1, false_graph_1, (a_1, b_1, sym_size_int, sym_size_int_1, c_1, sym_size_int_2, ones_like));  pred_1 = true_graph_1 = false_graph_1 = a_1 = b_1 = sym_size_int = sym_size_int_1 = c_1 = sym_size_int_2 = ones_like = None
+    cond_1 = torch.ops.higher_order.cond(pred_1, true_graph_1, false_graph_1, (a_1, b_1, sym_size_int, sym_size_int, c_1, sym_size_int, ones_like));  pred_1 = true_graph_1 = false_graph_1 = a_1 = b_1 = sym_size_int = c_1 = ones_like = None
     getitem_1 = cond_1[0]
     getitem_2 = cond_1[1]
     getitem_3 = cond_1[2];  cond_1 = getitem_3 = None
@@ -2985,13 +2985,11 @@ class GraphModule(torch.nn.Module):
             gm.code.strip(),
             """\
 def forward(self, fct_1, init_1, xs_1):
-    flip = torch.ops.aten.flip.default(xs_1, [0])
+    flip = torch.ops.aten.flip.default(xs_1, [0]);  xs_1 = None
     sym_size_int = torch.ops.aten.sym_size.int(init_1, 1)
     sym_size_int_1 = torch.ops.aten.sym_size.int(init_1, 2)
-    sym_size_int_2 = torch.ops.aten.sym_size.int(xs_1, 1)
-    sym_size_int_3 = torch.ops.aten.sym_size.int(xs_1, 2);  xs_1 = None
     scan_combine_graph_0 = self.scan_combine_graph_0
-    scan = torch.ops.higher_order.scan(scan_combine_graph_0, [init_1], [flip], (sym_size_int, sym_size_int_1, sym_size_int_2, sym_size_int_3));  scan_combine_graph_0 = init_1 = flip = sym_size_int = sym_size_int_1 = sym_size_int_2 = sym_size_int_3 = None
+    scan = torch.ops.higher_order.scan(scan_combine_graph_0, [init_1], [flip], (sym_size_int, sym_size_int_1, sym_size_int, sym_size_int_1));  scan_combine_graph_0 = init_1 = flip = sym_size_int = sym_size_int_1 = None
     getitem = scan[0]
     getitem_1 = scan[1];  scan = None
     flip_1 = torch.ops.aten.flip.default(getitem_1, [0]);  getitem_1 = None
@@ -8493,6 +8491,121 @@ def forward(self, L_pred_ : torch.Tensor, L_x_ : torch.Tensor):
         not TEST_CUDA_GRAPH_CONDITIONAL_NODES,
         "CUDA 12.4 or greater is required for CUDA Graphs with conditional nodes",
     )
+    @parametrize("mode", ["cond", "while_loop"])
+    def test_conditional_cudagraph_capture_preserves_body_exception(self, mode):
+        # Run in a subprocess so capture-invalidation tests remain isolated.
+        script = """
+import logging
+import sys
+import torch
+from torch._higher_order_ops.cond import cond
+from torch._higher_order_ops.cudagraph_conditional_nodes import (
+    CUDAGraphCaptureControlFlowOpDispatchMode,
+)
+
+# import torch initializes the "torch" logger at WARNING with propagate=False,
+# so set DEBUG directly on the module logger.
+logging.getLogger("torch._higher_order_ops.cudagraph_conditional_nodes").setLevel(
+    logging.DEBUG
+)
+mode = sys.argv[1]
+x = torch.randn(64, device="cuda:0")
+pred = torch.ones((), dtype=torch.bool, device="cuda:0")
+i0 = torch.zeros((), dtype=torch.int64, device="cuda:0")
+g = torch.cuda.CUDAGraph()
+try:
+    with torch.cuda.graph(g):
+        with CUDAGraphCaptureControlFlowOpDispatchMode():
+            if mode == "cond":
+                cond(pred, lambda: (torch.cuda.synchronize(), x.sin())[1], lambda: x.cos(), ())
+            else:
+                torch.ops.higher_order.while_loop(
+                    lambda i, v: i < 1,
+                    lambda i, v: (i + 1, (torch.cuda.synchronize(), v.sin())[1]),
+                    (i0, x),
+                    (),
+                )
+    raise AssertionError("Expected AcceleratorError")
+except torch.AcceleratorError as e:
+    if "cudaErrorStreamCaptureUnsupported" not in str(e):
+        raise AssertionError(f"Unexpected error: {e}") from e
+    if e.__context__ is not None:
+        raise AssertionError(f"Unexpected __context__: {e.__context__!r}") from e
+
+# Note: calling cudaStreamEndCapture on the parent stream after a failed
+# conditional-node cudaStreamEndCapture can crash/hang in the CUDA driver, so
+# parent capture recovery is not asserted on the conditional-node error path.
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script, mode],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(
+            "end_capture_to_conditional_node() failed while unwinding",
+            proc.stderr,
+        )
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH_CONDITIONAL_NODES,
+        "CUDA 12.4 or greater is required for CUDA Graphs with conditional nodes",
+    )
+    def test_conditional_cudagraph_normal_exit_invalidation_no_crash(self):
+        # Cover the normal-exit path where the body catches an invalidation and
+        # returns without further CUDA work, then end_capture_to_conditional_node() fails.
+        # Run in a subprocess because parent EndCapture is skipped on this path.
+        script = """
+import logging
+import torch
+from torch._higher_order_ops.cudagraph_conditional_nodes import (
+    CUDAGraphCaptureControlFlowOpDispatchMode,
+)
+
+logging.getLogger("torch._higher_order_ops.cudagraph_conditional_nodes").setLevel(
+    logging.DEBUG
+)
+
+def caught_invalid(x):
+    try:
+        torch.cuda.synchronize()
+    except torch.AcceleratorError:
+        pass
+    return x
+
+x = torch.randn(64, device="cuda:0")
+pred = torch.ones((), dtype=torch.bool, device="cuda:0")
+g = torch.cuda.CUDAGraph()
+try:
+    with torch.cuda.graph(g):
+        with CUDAGraphCaptureControlFlowOpDispatchMode():
+            torch.ops.higher_order.cond(
+                pred, lambda u: caught_invalid(u), lambda u: u.cos(), (x,)
+            )
+    raise AssertionError("Expected AcceleratorError")
+except torch.AcceleratorError as e:
+    if "cudaErrorStreamCaptureInvalidated" not in str(e):
+        raise AssertionError(f"Unexpected error: {e}") from e
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn(
+            "end_capture_to_conditional_node() failed while unwinding",
+            proc.stderr,
+        )
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH_CONDITIONAL_NODES,
+        "CUDA 12.4 or greater is required for CUDA Graphs with conditional nodes",
+    )
     def test_cond_inside_while_loop_cudagraphs(self):
         def f(x, limit):
             init_iter = torch.zeros((), dtype=torch.int64, device=x.device)
@@ -8883,13 +8996,10 @@ class GraphModule(torch.nn.Module):
             gm.code.strip("\n"),
             """\
 def forward(self, arg0_1, arg1_1, arg2_1, arg3_1):
-    sym_size_int = torch.ops.aten.sym_size.int(arg3_1, 1)
-    sym_size_int_1 = torch.ops.aten.sym_size.int(arg2_1, 1)
-    sym_size_int_2 = torch.ops.aten.sym_size.int(arg2_1, 0)
-    sym_size_int_3 = torch.ops.aten.sym_size.int(arg3_1, 0)
+    sym_size_int = torch.ops.aten.sym_size.int(arg2_1, 0)
     while_loop_cond_graph_0 = self.while_loop_cond_graph_0
     while_loop_body_graph_0 = self.while_loop_body_graph_0
-    while_loop = torch.ops.higher_order.while_loop(while_loop_cond_graph_0, while_loop_body_graph_0, (arg0_1, arg1_1, arg2_1, arg3_1), (sym_size_int, sym_size_int_1, sym_size_int_2, sym_size_int_3));  while_loop_cond_graph_0 = while_loop_body_graph_0 = arg0_1 = arg1_1 = arg2_1 = arg3_1 = sym_size_int = sym_size_int_1 = sym_size_int_2 = sym_size_int_3 = None
+    while_loop = torch.ops.higher_order.while_loop(while_loop_cond_graph_0, while_loop_body_graph_0, (arg0_1, arg1_1, arg2_1, arg3_1), (sym_size_int, sym_size_int, sym_size_int, sym_size_int));  while_loop_cond_graph_0 = while_loop_body_graph_0 = arg0_1 = arg1_1 = arg2_1 = arg3_1 = sym_size_int = None
     getitem = while_loop[0]
     getitem_1 = while_loop[1]
     getitem_2 = while_loop[2]
@@ -9075,12 +9185,10 @@ def forward(self, a_1, b_1):
     sum_1 = torch.ops.aten.sum.default(a_1)
     gt = torch.ops.aten.gt.Scalar(sum_1, 0);  sum_1 = None
     sym_size_int = torch.ops.aten.sym_size.int(a_1, 1)
-    sym_size_int_1 = torch.ops.aten.sym_size.int(b_1, 0)
-    sym_size_int_2 = torch.ops.aten.sym_size.int(b_1, 1)
-    sym_size_int_3 = torch.ops.aten.sym_size.int(a_1, 0)
+    sym_size_int_1 = torch.ops.aten.sym_size.int(a_1, 0)
     true_graph_0 = self.true_graph_0
     false_graph_0 = self.false_graph_0
-    cond = torch.ops.higher_order.cond(gt, true_graph_0, false_graph_0, (a_1, b_1, sym_size_int, sym_size_int_1, sym_size_int_2, sym_size_int_3));  gt = true_graph_0 = false_graph_0 = a_1 = b_1 = sym_size_int = sym_size_int_1 = sym_size_int_2 = sym_size_int_3 = None
+    cond = torch.ops.higher_order.cond(gt, true_graph_0, false_graph_0, (a_1, b_1, sym_size_int, sym_size_int_1, sym_size_int, sym_size_int_1));  gt = true_graph_0 = false_graph_0 = a_1 = b_1 = sym_size_int = sym_size_int_1 = None
     getitem = cond[0];  cond = None
     return getitem""",
         )
@@ -14937,6 +15045,56 @@ class TestControlFlowAndRNGCUDA(TestCase):
         for _ in range(3):
             out = compiled_func(pred, x)
             self.assertEqual(out.shape, x.shape)
+
+
+class TestUniqueGraphName(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_unique_graph_name_with_root_and_collision(self):
+        from torch._higher_order_ops.utils import unique_graph_name_with_root
+
+        root = torch.fx.GraphModule(torch.nn.Module(), torch.fx.Graph())
+        for i in range(6):
+            expected = (i, f"scan_body_{i}")
+            self.assertEqual(unique_graph_name_with_root(root, "scan_body"), expected)
+            # Nothing is reserved until the name is registered.
+            self.assertEqual(unique_graph_name_with_root(root, "scan_body"), expected)
+            root.register_module(expected[1], torch.nn.Module())
+
+        for prefix, taken, free in (
+            ("a", (1,), 2),
+            ("b", (0, 1, 3), 2),
+            ("c", (0, 1, 2), 3),
+        ):
+            for i in taken:
+                root.register_module(f"{prefix}_{i}", torch.nn.Module())
+            self.assertEqual(
+                unique_graph_name_with_root(root, prefix), (free, f"{prefix}_{free}")
+            )
+
+    @torch._dynamo.disable
+    def test_make_fx_many_scan_ops(self):
+        from torch._higher_order_ops.scan import scan_op
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def combine(carry, x):
+            nxt = carry * 0.5 + x
+            return [nxt, nxt.sin()]
+
+        def f(init, xs):
+            c = init
+            for _ in range(25):
+                c, _ = scan_op(combine, [c], [xs], ())
+            return c
+
+        init = torch.randn(4)
+        xs = torch.randn(3, 4)
+        gm = make_fx(f, tracing_mode="fake")(init, xs)
+        self.assertEqual(gm(init, xs), f(init, xs))
+        submodules = {name for name, _ in gm.named_modules()}
+        self.assertTrue(
+            {f"scan_combine_graph_{i}" for i in range(25)}.issubset(submodules)
+        )
 
 
 only_for = ("cpu", "cuda", "xpu")

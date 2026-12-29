@@ -493,7 +493,7 @@ class Library:
                 f"Input function is required to be a callable but found type {type(fn)}"
             )
         if dispatch_key == "":
-            dispatch_key = self.dispatch_key
+            dispatch_key = self.dispatch_key or "CompositeImplicitAutograd"
 
         name = self._resolve_op_name(op_name, "impl")
 
@@ -531,7 +531,7 @@ class Library:
             raise AssertionError("Library object has been destroyed")
         self.m.impl(
             name,
-            dispatch_key if dispatch_key != "" else "CompositeImplicitAutograd",
+            dispatch_key,
             fn,
             with_keyset,
             skip_if_no_grad,
@@ -1212,6 +1212,16 @@ def register_fake(
     The FakeTensor implementation must consist of only PyTorch operations
     (and may not directly access the storage or data of any input or
     intermediate Tensors).
+
+    .. note::
+        Under ``torch.compile``, Dynamo may call the operator with a Tensor
+        subclass that wraps FakeTensors. If that subclass's
+        ``__torch_dispatch__`` passes the operator through, the operator's own
+        implementation runs on fake data and this FakeTensor implementation is
+        not used. To run it, register a rule for the operator and subclass with
+        :func:`torch.library.register_torch_dispatch` that unwraps the subclass.
+        The rule also runs in eager mode. Rewrap the outputs if the operator
+        should return the subclass.
 
     This API may be used as a decorator (see examples).
 
