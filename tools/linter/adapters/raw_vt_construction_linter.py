@@ -44,7 +44,12 @@ _COMPREHENSION_SCOPES = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorE
 _SCOPES = (ast.Module, ast.ClassDef, *_FUNCTION_SCOPES, *_COMPREHENSION_SCOPES)
 # builder.py and the private modules that parts of it moved to
 _BUILDER_FILES = frozenset(
-    {"builder.py", "_builder_automatic_dynamic.py", "_builder_sourceless.py"}
+    {
+        "_builder_automatic_dynamic.py",
+        "_builder_containers.py",
+        "_builder_sourceless.py",
+        "builder.py",
+    }
 )
 
 
