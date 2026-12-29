@@ -2897,6 +2897,11 @@ def _new_process_group_helper(
             dist_backend_opts.group_id = group_name
             dist_backend_opts.group_desc = group_desc
             dist_backend_opts.global_ranks_in_group = global_ranks_in_group
+            dist_backend_opts.device_types = [
+                d
+                for d, b in backend_config.get_device_backend_map().items()
+                if b == backend_str
+            ]
             dist_backend_opts.process_group = pg
             dist_backend_opts.split_from = split_from
             dist_backend_opts.enable_reconfigure = enable_reconfigure
