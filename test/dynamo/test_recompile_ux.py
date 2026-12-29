@@ -351,6 +351,82 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
         self.assertIn("captured its positional layout", reasons[0])
         self.assertIn("Changing the length forces a recompile", reasons[0])
 
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_container_subclass_recompile_hints(self):
+        class MyTuple(tuple):
+            __slots__ = ()
+
+        class OtherTuple(tuple):
+            __slots__ = ()
+
+        class MyList(list):
+            pass
+
+        class MyDeque(collections.deque):
+            pass
+
+        class MySet(set):
+            pass
+
+        class OtherSet(set):
+            pass
+
+        class MyFrozenset(frozenset):
+            pass
+
+        indexed = (
+            "Dynamo unrolled 'a' positionally and captured its positional layout. "
+            "For tensor indexing, this length is part of the result shape; otherwise "
+            "the full-layout guard may be overconservative. Changing the length "
+            "forces a recompile."
+        )
+        deque = (
+            "Dynamo unrolled 'a' positionally and captured its positional layout. "
+            "Changing the length forces a recompile, even when the compiled code "
+            "uses only part of the deque."
+        )
+        snapshot = (
+            "Dynamo snapshotted 'a' as a set. Adding or removing any item changes "
+            "that snapshot and forces a recompile, even when the compiled code uses "
+            "only part of the set."
+        )
+        cases = [
+            (MyTuple((1, 2)), MyTuple((1, 2, 3)), indexed),
+            (MyList([1, 2]), MyList([1, 2, 3]), indexed),
+            (MyDeque([1, 2]), MyDeque([1, 2, 3]), deque),
+            (MySet({1, 2}), MySet({1, 2, 3}), snapshot),
+            (MyFrozenset({1, 2}), MyFrozenset({1, 2, 3}), snapshot),
+            (
+                MyTuple((1, 2)),
+                OtherTuple((1, 2)),
+                "Dynamo compiled this call for `a` as a `MyTuple`. Passing a "
+                "different sequence type would change how items are indexed.",
+            ),
+            (
+                MySet({1, 2}),
+                OtherSet({1, 2}),
+                "Dynamo compiled this call for `a` as a `MySet`. Passing a "
+                "different set type would change how items are ordered and looked up.",
+            ),
+        ]
+
+        def fn(x, a):
+            return x + len(a)
+
+        for first, second, hint in cases:
+            with self.subTest(first=type(first).__name__, second=type(second).__name__):
+                torch._dynamo.reset()
+                reasons = []
+                compiled = torch._dynamo.optimize(
+                    "eager",
+                    guard_fail_fn=lambda failure: reasons.append(failure.reason),
+                )(fn)
+                x = torch.randn(3)
+                compiled(x, first)
+                compiled(x, second)
+                self.assertEqual(len(reasons), 1)
+                self.assertIn(hint, reasons[0])
+
     @torch._dynamo.config.patch(recompile_limit=2)
     def test_stateful_object_recompile_hints(self):
         Color = enum.Enum("Color", "RED BLUE")

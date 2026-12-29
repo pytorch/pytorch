@@ -425,82 +425,78 @@ def wrap_dict_subclass(builder: VariableBuilder, value: Any) -> VariableTracker:
     )
 
 
-def wrap_tuple_subclass(
-    builder: VariableBuilder, value: tuple[Any, ...]
-) -> VariableTracker:
+_SEQUENCE_TYPE_HINT = "sequence type would change how items are indexed"
+_SET_TYPE_HINT = "set type would change how items are ordered and looked up"
+_INDEXED_LENGTH_HINT = (
+    "Dynamo unrolled {name!r} positionally and captured its positional layout. "
+    "For tensor indexing, this length is part of the result shape; otherwise the "
+    "full-layout guard may be overconservative. Changing the length forces a "
+    "recompile."
+)
+_DEQUE_LENGTH_HINT = (
+    "Dynamo unrolled {name!r} positionally and captured its positional layout. "
+    "Changing the length forces a recompile, even when the compiled code uses "
+    "only part of the deque."
+)
+_SET_LENGTH_HINT = (
+    "Dynamo snapshotted {name!r} as a set. Adding or removing any item changes "
+    "that snapshot and forces a recompile, even when the compiled code uses only "
+    "part of the set."
+)
+
+
+def _guard_type_and_length(
+    builder: VariableBuilder, value: Any, type_hint: str, length_hint: str
+) -> None:
+    name = strip_local_scope(builder.source.name)
     builder.install_guards(
         GuardBuilder.TYPE_MATCH,
         recompile_hint=(
-            f"Dynamo compiled this call for "
-            f"`{strip_local_scope(builder.source.name)}` as a "
-            f"`{get_display_name_no_user_code(value)}`. Passing "
-            "a different sequence type would change how items are indexed."
+            f"Dynamo compiled this call for `{name}` as a "
+            f"`{get_display_name_no_user_code(value)}`. Passing a different {type_hint}."
         ),
     )
     builder.install_guards(
-        GuardBuilder.SEQUENCE_LENGTH,
-        recompile_hint=(
-            f"Dynamo unrolled {strip_local_scope(builder.source.name)!r} positionally and captured "
-            f"its positional layout. For tensor indexing, this length "
-            "is part of the result shape; otherwise the full-layout guard "
-            "may be overconservative. Changing the length forces a recompile."
-        ),
+        GuardBuilder.SEQUENCE_LENGTH, recompile_hint=length_hint.format(name=name)
     )
 
-    # NB - Be careful in not triggering user code. Guards also work on
-    # the underlying tuple data structure.
-    output = [
+
+def _lazy_items(
+    builder: VariableBuilder,
+    items: Any,
+    getitem: Callable[[Any, int], Any],
+    length: Callable[[Any], int],
+    item_source: Callable[[Source, int], Source],
+) -> list[VariableTracker]:
+    return [
         LazyVariableTracker.create(
-            tuple.__getitem__(value, i),
-            source=GetItemSource(builder.get_source(), i),
+            getitem(items, i),
+            source=item_source(builder.get_source(), i),
             tx=builder.tx,
         )
-        for i in range(tuple.__len__(value))
+        for i in range(length(items))
     ]
 
-    result = UserDefinedTupleVariable(
-        value,
-        items=output,  # type: ignore[arg-type]
-        source=builder.source,
+
+def wrap_tuple_subclass(
+    builder: VariableBuilder, value: tuple[Any, ...]
+) -> VariableTracker:
+    _guard_type_and_length(builder, value, _SEQUENCE_TYPE_HINT, _INDEXED_LENGTH_HINT)
+    # NB - Be careful in not triggering user code. Guards also work on
+    # the underlying data structure, here and in the functions below.
+    output = _lazy_items(
+        builder, value, tuple.__getitem__, tuple.__len__, GetItemSource
     )
+    result = UserDefinedTupleVariable(value, items=output, source=builder.source)
     return builder.tx.output.side_effects.track_object_existing(value, result)
 
 
 def wrap_list_subclass(builder: VariableBuilder, value: list[Any]) -> VariableTracker:
-    builder.install_guards(
-        GuardBuilder.TYPE_MATCH,
-        recompile_hint=(
-            f"Dynamo compiled this call for "
-            f"`{strip_local_scope(builder.source.name)}` as a "
-            f"`{get_display_name_no_user_code(value)}`. Passing "
-            "a different sequence type would change how items are indexed."
-        ),
+    _guard_type_and_length(builder, value, _SEQUENCE_TYPE_HINT, _INDEXED_LENGTH_HINT)
+    output = _lazy_items(
+        builder, value, list.__getitem__, list.__len__, ListGetItemSource
     )
-    builder.install_guards(
-        GuardBuilder.SEQUENCE_LENGTH,
-        recompile_hint=(
-            f"Dynamo unrolled {strip_local_scope(builder.source.name)!r} positionally and captured "
-            f"its positional layout. For tensor indexing, this length "
-            "is part of the result shape; otherwise the full-layout guard "
-            "may be overconservative. Changing the length forces a recompile."
-        ),
-    )
-
-    # NB - Be careful in not triggering user code. Guards also work on
-    # the underlying list data structure.
-    output = [
-        LazyVariableTracker.create(
-            list.__getitem__(value, i),
-            source=ListGetItemSource(builder.get_source(), i),
-            tx=builder.tx,
-        )
-        for i in range(list.__len__(value))
-    ]
-    result = UserDefinedListVariable(
-        value,
-        items=output,  # type: ignore[arg-type]
-        source=builder.source,
-    )
+    result = UserDefinedListVariable(value, items=output, source=builder.source)
     return builder.tx.output.side_effects.track_object_existing(
         value, result, mutation_type_cls=ValueAndAttributeMutationExisting
     )
@@ -509,24 +505,7 @@ def wrap_list_subclass(builder: VariableBuilder, value: list[Any]) -> VariableTr
 def wrap_deque_subclass(
     builder: VariableBuilder, value: collections.deque[Any]
 ) -> VariableTracker:
-    builder.install_guards(
-        GuardBuilder.TYPE_MATCH,
-        recompile_hint=(
-            f"Dynamo compiled this call for "
-            f"`{strip_local_scope(builder.source.name)}` as a "
-            f"`{get_display_name_no_user_code(value)}`. Passing "
-            "a different sequence type would change how items are indexed."
-        ),
-    )
-    builder.install_guards(
-        GuardBuilder.SEQUENCE_LENGTH,
-        recompile_hint=(
-            f"Dynamo unrolled {strip_local_scope(builder.source.name)!r} positionally and captured "
-            f"its positional layout. Changing the length forces a "
-            "recompile, even when the compiled code uses only part of the "
-            "deque."
-        ),
-    )
+    _guard_type_and_length(builder, value, _SEQUENCE_TYPE_HINT, _DEQUE_LENGTH_HINT)
     # maxlen is baked into the DequeVariable as a constant, so guard on
     # it to recompile if a same-typed deque with a different maxlen
     # appears.
@@ -539,18 +518,13 @@ def wrap_deque_subclass(
             "admit different elements."
         ),
     )
-
-    output = [
-        LazyVariableTracker.create(
-            collections.deque.__getitem__(value, i),
-            source=GetItemSource(builder.get_source(), i),
-            tx=builder.tx,
-        )
-        for i in range(collections.deque.__len__(value))
-    ]
+    deque = collections.deque
+    output = _lazy_items(
+        builder, value, deque.__getitem__, deque.__len__, GetItemSource
+    )
     result = UserDefinedDequeVariable(
         value,
-        items=output,  # type: ignore[arg-type]
+        items=output,
         maxlen=ConstantVariable.create(value.maxlen),
         source=builder.source,
     )
@@ -562,34 +536,11 @@ def wrap_deque_subclass(
 def wrap_set_subclass(
     builder: VariableBuilder, value: set[Any] | frozenset[Any]
 ) -> VariableTracker:
-    builder.install_guards(
-        GuardBuilder.TYPE_MATCH,
-        recompile_hint=(
-            f"Dynamo compiled this call for "
-            f"`{strip_local_scope(builder.source.name)}` as a "
-            f"`{get_display_name_no_user_code(value)}`. Passing "
-            "a different set type would change how items are ordered and looked up."
-        ),
-    )
-    builder.install_guards(
-        GuardBuilder.SEQUENCE_LENGTH,
-        recompile_hint=(
-            f"Dynamo snapshotted {strip_local_scope(builder.source.name)!r} as a set. "
-            "Adding or removing any item changes that snapshot and "
-            "forces a recompile, even when the compiled code uses only part "
-            "of the set."
-        ),
-    )
-
+    _guard_type_and_length(builder, value, _SET_TYPE_HINT, _SET_LENGTH_HINT)
     L = list(set_base_iter(value))
-    output = [
-        LazyVariableTracker.create(
-            list.__getitem__(L, i),
-            source=NonSerializableSetGetItemSource(builder.get_source(), i),
-            tx=builder.tx,
-        )
-        for i in range(list.__len__(L))
-    ]
+    output = _lazy_items(
+        builder, L, list.__getitem__, list.__len__, NonSerializableSetGetItemSource
+    )
     if isinstance(value, set):
         result = UserDefinedSetVariable(value, items=output, source=builder.source)
     else:
