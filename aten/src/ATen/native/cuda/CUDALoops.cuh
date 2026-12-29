@@ -35,13 +35,12 @@
 
 #include <ATen/ceil_div.h>
 #include <ATen/cuda/CUDAContextLight.h>
-#include <c10/cuda/CUDAException.h>
 #include <ATen/cuda/detail/ROCmArch.h>
-#include <ATen/detail/CUDAHooksInterface.h>
 #include <ATen/detail/FunctionTraits.h>
 #include <ATen/native/TensorIterator.h>
 #include <c10/core/DynamicCast.h>
 #include <c10/core/ScalarType.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
 #include <c10/macros/Macros.h>
 #include <c10/util/CallOnce.h>
