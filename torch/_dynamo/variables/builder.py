@@ -8,8 +8,9 @@ The key classes are:
 - VariableBuilder: Handles source-tracked objects that need guards and proper
   reconstruction in the output graph. Used for inputs, module attributes, etc.
 
-- SourcelessBuilder: Handles ephemeral objects created during tracing that don't
-  need source tracking or guards. Used for temporary lists, intermediate values, etc.
+- SourcelessBuilder (in _builder_sourceless.py): Handles ephemeral objects created
+  during tracing that don't need source tracking or guards. Used for temporary
+  lists, intermediate values, etc.
 
 Variable trackers enable Dynamo to track the flow of values through the program,
 maintain guards for dynamic properties, and reconstruct values in the output graph.
@@ -1454,6 +1455,8 @@ class VariableBuilder:
             return wrap_namedtuple_function(self, value)
         elif (descriptor := bound_builtin_method_descriptor(value)) is not None:
             return wrap_bound_builtin_method(self, value, descriptor)
+        # Torch method descriptors (e.g. torch.Tensor.add) keep their
+        # trace-rule path below.
         elif isinstance(value, types.MethodDescriptorType) and not is_torch_class(
             value.__objclass__
         ):
@@ -1461,6 +1464,7 @@ class VariableBuilder:
         elif is_function(value) and value in (float.fromhex, float.hex):
             return wrap_float_hex_function(self, value)
         elif is_function_or_wrapper(value):
+            # For a wrapper, this points self.source at the wrapped function.
             return wrap_function(self, value)
         elif value is random.Random:
             return wrap_random_class(self, value)
@@ -1526,7 +1530,7 @@ class VariableBuilder:
         elif isinstance(value, collections.deque):
             return wrap_deque_subclass(self, value)
         elif isinstance(value, (set, frozenset)):
-            return wrap_set_subclass(self, value)
+            return wrap_set_subclass_or_frozenset(self, value)
         elif is_frozen_dataclass(value):
             return wrap_frozen_dataclass(self, value)
         elif isinstance(value, dict_keys):
@@ -4054,7 +4058,7 @@ from ._builder_containers import (
     wrap_list_subclass,
     wrap_namedtuple,
     wrap_set,
-    wrap_set_subclass,
+    wrap_set_subclass_or_frozenset,
     wrap_tuple_subclass,
 )
 from ._builder_numpy import (
