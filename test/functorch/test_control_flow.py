@@ -5222,12 +5222,8 @@ class AssociativeScanModels:
 
 
 @skipIfNoDynamoSupport
-class AssociativeScanTests(TestCase):
-    hw_classification = HardwareClassification.GENERIC
-
-    def setUp(self):
-        torch._dynamo.reset()
-        super().setUp()
+class AssociativeScanCPUTests(_TestControlFlowBase):
+    hw_classification = HardwareClassification.CPU
 
     def test_associative_scan_pointwise_cpu_lowering_error(self):
         def combine_fn(x, y):
@@ -5242,6 +5238,15 @@ class AssociativeScanTests(TestCase):
         xs = torch.randn(8, 4)
         with self.assertRaisesRegex(InductorError, "is not supported on cpu"):
             torch.compile(M(), fullgraph=True)(xs)
+
+
+@skipIfNoDynamoSupport
+class AssociativeScanTests(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def setUp(self):
+        torch._dynamo.reset()
+        super().setUp()
 
     @skipIfTorchDynamo("don't test compile on compile")
     @skipIfNoDynamoSupport
@@ -7207,11 +7212,6 @@ class AssociativeScanTestsDevice(TestCase):
         ):
             associative_scan(fct_output_output_alias, inp, 0)
 
-    @decorateIf(
-        unittest.skip("pointwise scan requires accelerator codegen"),
-        lambda p: torch.device(p["device"]).type == "cpu"
-        and p["combine_mode"] == "pointwise",
-    )
     @parametrize("combine_mode", ["generic", "pointwise"])
     def test_associative_scan_in_vmap_simple(self, device, combine_mode):
         x = torch.randn(3, 4, 2, device=device)
@@ -7236,11 +7236,6 @@ class AssociativeScanTestsDevice(TestCase):
         if combine_mode == "generic":
             self.assertEqual(torch.compile(fn)(x), exp)
 
-    @decorateIf(
-        unittest.skip("pointwise scan requires accelerator codegen"),
-        lambda p: torch.device(p["device"]).type == "cpu"
-        and p["combine_mode"] == "pointwise",
-    )
     @parametrize("combine_mode", ["generic", "pointwise"])
     def test_associative_scan_in_vmap_autograd(self, device, combine_mode):
         # The stack's motivation is an efficient backward, so exercise autograd
@@ -7272,11 +7267,6 @@ class AssociativeScanTestsDevice(TestCase):
         xd = torch.randn(2, 3, 2, dtype=torch.double, device=device, requires_grad=True)
         self.assertTrue(torch.autograd.gradcheck(fn, (xd,)))
 
-    @decorateIf(
-        unittest.skip("pointwise scan requires accelerator codegen"),
-        lambda p: torch.device(p["device"]).type == "cpu"
-        and p["combine_mode"] == "pointwise",
-    )
     @parametrize("combine_mode", ["generic", "pointwise"])
     def test_associative_scan_in_vmap_pytree(self, device, combine_mode):
         xs = {
@@ -7313,11 +7303,6 @@ class AssociativeScanTestsDevice(TestCase):
         if combine_mode == "generic":
             self.assertEqual(torch.compile(fn)(xs["a"], xs["b"]), exp)
 
-    @decorateIf(
-        unittest.skip("pointwise scan requires accelerator codegen"),
-        lambda p: torch.device(p["device"]).type == "cpu"
-        and p["combine_mode"] == "pointwise",
-    )
     @parametrize("combine_mode", ["generic", "pointwise"])
     def test_associative_scan_in_vmap_reverse(self, device, combine_mode):
         x = torch.randn(3, 4, 2, device=device)
@@ -7344,11 +7329,6 @@ class AssociativeScanTestsDevice(TestCase):
         if combine_mode == "generic":
             self.assertEqual(torch.compile(fn)(x), exp)
 
-    @decorateIf(
-        unittest.skip("pointwise scan requires accelerator codegen"),
-        lambda p: torch.device(p["device"]).type == "cpu"
-        and p["combine_mode"] == "pointwise",
-    )
     @parametrize("combine_mode", ["generic", "pointwise"])
     def test_associative_scan_in_vmap_nested(self, device, combine_mode):
         x = torch.randn(2, 3, 4, 2, device=device)
@@ -7380,11 +7360,6 @@ class AssociativeScanTestsDevice(TestCase):
         if combine_mode == "generic":
             self.assertEqual(torch.compile(fn)(x), exp)
 
-    @decorateIf(
-        unittest.skip("pointwise scan requires accelerator codegen"),
-        lambda p: torch.device(p["device"]).type == "cpu"
-        and p["combine_mode"] == "pointwise",
-    )
     @parametrize("combine_mode", ["generic", "pointwise"])
     def test_associative_scan_in_vmap_additional_inputs(self, device, combine_mode):
         x = torch.randn(3, 4, 2, device=device)
@@ -7412,11 +7387,6 @@ class AssociativeScanTestsDevice(TestCase):
         if combine_mode == "generic":
             self.assertEqual(torch.compile(fn)(x, h), exp)
 
-    @decorateIf(
-        unittest.skip("pointwise scan requires accelerator codegen"),
-        lambda p: torch.device(p["device"]).type == "cpu"
-        and p["combine_mode"] == "pointwise",
-    )
     @parametrize("combine_mode", ["generic", "pointwise"])
     def test_associative_scan_in_vmap_scan_length_one(self, device, combine_mode):
         x = torch.randn(3, 1, 2, device=device)
@@ -7456,11 +7426,6 @@ class AssociativeScanTestsDevice(TestCase):
         with self.assertRaisesRegex(InductorError, "LoweringException"):
             torch.compile(fn)(x)
 
-    @decorateIf(
-        unittest.skip("pointwise scan requires accelerator codegen"),
-        lambda p: torch.device(p["device"]).type == "cpu"
-        and p["combine_mode"] == "pointwise",
-    )
     @parametrize("combine_mode", ["generic", "pointwise"])
     def test_associative_scan_in_vmap_nonzero_in_dims(self, device, combine_mode):
         x = torch.randn(4, 3, 2, device=device)
@@ -7487,11 +7452,6 @@ class AssociativeScanTestsDevice(TestCase):
         if combine_mode == "generic":
             self.assertEqual(torch.compile(fn)(x), exp)
 
-    @decorateIf(
-        unittest.skip("pointwise scan requires accelerator codegen"),
-        lambda p: torch.device(p["device"]).type == "cpu"
-        and p["combine_mode"] == "pointwise",
-    )
     @parametrize("combine_mode", ["generic", "pointwise"])
     def test_associative_scan_in_vmap_nonzero_out_dims(self, device, combine_mode):
         x = torch.randn(3, 4, 2, device=device)
@@ -7519,11 +7479,6 @@ class AssociativeScanTestsDevice(TestCase):
         if combine_mode == "generic":
             self.assertEqual(torch.compile(fn)(x), exp)
 
-    @decorateIf(
-        unittest.skip("pointwise scan requires accelerator codegen"),
-        lambda p: torch.device(p["device"]).type == "cpu"
-        and p["combine_mode"] == "pointwise",
-    )
     @parametrize("combine_mode", ["generic", "pointwise"])
     def test_associative_scan_in_vmap_unbatched_additional_inputs(
         self, device, combine_mode
@@ -7553,11 +7508,6 @@ class AssociativeScanTestsDevice(TestCase):
         if combine_mode == "generic":
             self.assertEqual(torch.compile(fn)(x, h), exp)
 
-    @decorateIf(
-        unittest.skip("pointwise scan requires accelerator codegen"),
-        lambda p: torch.device(p["device"]).type == "cpu"
-        and p["combine_mode"] == "pointwise",
-    )
     @parametrize("combine_mode", ["generic", "pointwise"])
     def test_associative_scan_in_vmap_nonzero_scan_dim(self, device, combine_mode):
         # The frontend moves the scan dim to 0 (associative_scan.py movedim),
@@ -7585,11 +7535,6 @@ class AssociativeScanTestsDevice(TestCase):
         if combine_mode == "generic":
             self.assertEqual(torch.compile(fn)(x), exp)
 
-    @decorateIf(
-        unittest.skip("pointwise scan requires accelerator codegen"),
-        lambda p: torch.device(p["device"]).type == "cpu"
-        and p["combine_mode"] == "pointwise",
-    )
     @parametrize("combine_mode", ["generic", "pointwise"])
     def test_associative_scan_in_vmap_zero_length_scan_dim(self, device, combine_mode):
         # Size-0 scan dim under vmap: the frontend short-circuits (see the size-0
