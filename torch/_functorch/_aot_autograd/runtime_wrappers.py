@@ -1989,7 +1989,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                     f"(tuple({guard.name}._base.size()) == {size!r} and "
                     f"tuple({guard.name}._base.stride()) == {stride!r})"
                 )
-                builder.get_guard_manager(guard).add_lambda_guard(
+                builder.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
                     functools.partial(_base_metadata_matches, size=size, stride=stride),
                     [code],
                     guard.user_stack,
