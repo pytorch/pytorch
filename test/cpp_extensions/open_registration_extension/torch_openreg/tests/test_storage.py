@@ -1,6 +1,7 @@
 # Owner(s): ["module: PrivateUse1"]
 
 import _codecs
+import copy
 import io
 import os
 import tempfile
@@ -87,6 +88,19 @@ class TestSerialization(TestCase):
             torch._utils.get_tensor_metadata(dst_fake),
             {**metadata, "fake_clone": True},
         )
+
+    def test_deepcopy_backend_meta(self):
+        """Test that deepcopy preserves backend metadata"""
+        tensor = torch.empty(3, 3, device="openreg")
+        metadata = {"version_number": True, "format_number": True}
+        torch._utils.set_tensor_metadata(tensor, metadata)
+        copied = copy.deepcopy(tensor)
+        self.assertEqual(torch._utils.get_tensor_metadata(copied), metadata)
+
+        # OpenReg updates an existing BackendMeta in place, so this would leak
+        # into the source if the copy aliased its BackendMeta.
+        torch._utils.set_tensor_metadata(copied, {"version_number": True})
+        self.assertEqual(torch._utils.get_tensor_metadata(tensor), metadata)
 
     @skipIfTorchDynamo()
     @unittest.skipIf(

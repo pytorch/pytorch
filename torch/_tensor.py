@@ -239,6 +239,8 @@ class Tensor(torch._C.TensorBase):
                         new_tensor = new_tensor.conj_physical()
                     if self.is_neg():
                         new_tensor = new_tensor.neg()
+                    # set_() does not carry c10::BackendMeta, so copy it here.
+                    torch._utils.copy_backend_meta(self, new_tensor)
             if self.requires_grad:
                 new_tensor.requires_grad_()
             if self.grad is not None:

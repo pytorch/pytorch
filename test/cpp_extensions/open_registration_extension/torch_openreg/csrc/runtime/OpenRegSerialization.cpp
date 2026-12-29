@@ -5,6 +5,13 @@ struct OpenRegBackendMeta : public c10::BackendMeta {
   OpenRegBackendMeta(int version_number, int format_number)
       : version_number_(version_number), format_number_(format_number) {}
 
+  // Return a real copy. The default clone() returns ptr itself.
+  c10::intrusive_ptr<c10::BackendMeta> clone(
+      const c10::intrusive_ptr<c10::BackendMeta>& ptr
+      [[maybe_unused]]) const override {
+    return c10::make_intrusive<OpenRegBackendMeta>(*this);
+  }
+
   // Carry OpenReg metadata onto FakeTensors, tagging the copy so tests can tell
   // it went through clone_for_fake() rather than a raw clone().
   c10::intrusive_ptr<c10::BackendMeta> clone_for_fake(
@@ -54,9 +61,17 @@ void for_deserialization(
     format_number = 29;
   }
 
+  auto* impl = t.unsafeGetTensorImpl();
+  // Update in place so tests can tell when two tensors alias one BackendMeta.
+  if (auto* existing =
+          dynamic_cast<OpenRegBackendMeta*>(impl->get_backend_meta())) {
+    existing->version_number_ = version_number;
+    existing->format_number_ = format_number;
+    return;
+  }
   c10::intrusive_ptr<c10::BackendMeta> meta{std::unique_ptr<c10::BackendMeta>(
       new OpenRegBackendMeta(version_number, format_number))};
-  t.unsafeGetTensorImpl()->set_backend_meta(meta);
+  impl->set_backend_meta(meta);
 }
 
 REGISTER_PRIVATEUSE1_SERIALIZATION(&for_serialization, &for_deserialization)
