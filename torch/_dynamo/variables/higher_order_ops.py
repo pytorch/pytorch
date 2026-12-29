@@ -26,7 +26,7 @@ import logging
 import traceback
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, get_args, Literal, Optional, TYPE_CHECKING
+from typing import Any, get_args, Literal, NoReturn, Optional, TYPE_CHECKING
 
 import torch._C
 import torch.fx
@@ -68,7 +68,7 @@ if TYPE_CHECKING:
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
     from torch._subclasses.fake_tensor import CppFakeTensorMode, FakeTensorMode
 
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable
 from typing import ParamSpec, TypeVar
 
 
@@ -2313,15 +2313,31 @@ class WrapOperatorHigherOrderVariable(WrapHigherOrderVariable):
     supports_aliasing = True
 
 
-class WrapWithSetGradEnabledHigherOrderVariable(TorchHigherOrderOperatorVariable):
+class _WrapInContextHigherOrderVariable(TorchHigherOrderOperatorVariable):
     """
-    This hop is not exposed to users but is inserted into the graph
-    after export as a post-processing step.
+    Shared implementation of the hops that run a body under a context manager.
+    They are not exposed to users but are inserted into the graph after export
+    as a post-processing step.
     """
 
-    _HOP_NAME = "torch.ops.higher_order.wrap_with_set_grad_enabled"
+    _HOP_NAME = "body wrapped in a context manager"
     supports_input_mutation = True
     supports_aliasing = True
+
+    # Called with the constants that _parse_args returns
+    _context_manager: Callable[..., contextlib.AbstractContextManager[Any]]
+
+    def _parse_args(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> tuple[list[Any], VariableTracker, list[VariableTracker]]:
+        """Return the constants for the context manager, the body and its operands."""
+        raise NotImplementedError
+
+    def _reject_freevars(self, body_lifted_freevars: dict[Proxy, Proxy]) -> NoReturn:
+        raise NotImplementedError
 
     def call_function(
         self,
@@ -2330,7 +2346,64 @@ class WrapWithSetGradEnabledHigherOrderVariable(TorchHigherOrderOperatorVariable
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         args, kwargs = LazyVariableTracker.realize_all((args, kwargs))
+        constants, fn_var, operands = self._parse_args(tx, args, kwargs)
 
+        with self._context_manager(*constants):
+            if self._HOP_NAME is None:
+                raise AssertionError("_HOP_NAME must be set")
+            (
+                (body_r, treespec),
+                body_graph,
+                body_lifted_freevars,
+            ) = speculate_subgraph(
+                tx,
+                fn_var,
+                [*operands],
+                {},
+                self._HOP_NAME,
+                source_target=self.value,
+                set_subgraph_inputs="manual",
+                should_flatten_outputs=True,
+                supports_input_mutation=self.supports_input_mutation,
+                supports_aliasing=self.supports_aliasing,
+            )
+
+        if len(body_lifted_freevars) > 0:
+            self._reject_freevars(body_lifted_freevars)
+
+        body_gmod = torch.fx.GraphModule(tx.output.nn_modules, body_graph)
+        body_name = tx.output.install_subgraph(
+            "wrap_body",
+            body_gmod,
+        )
+
+        body_node = make_attr(tx, body_name)
+
+        proxy_args = (
+            *constants,
+            body_node,
+            *(operand.as_proxy() for operand in operands),
+        )
+        example_value = pytree.tree_map_only(
+            torch.fx.Proxy,
+            lambda a: a.node.meta["example_value"],
+            body_r.as_proxy(),
+        )
+        return _call_function_and_unflatten_output(
+            tx, self.value, proxy_args, {}, example_value, treespec, body_r
+        )
+
+
+class WrapWithSetGradEnabledHigherOrderVariable(_WrapInContextHigherOrderVariable):
+    _HOP_NAME = "torch.ops.higher_order.wrap_with_set_grad_enabled"
+    _context_manager = torch.set_grad_enabled
+
+    def _parse_args(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> tuple[list[Any], VariableTracker, list[VariableTracker]]:
         if kwargs:
             unimplemented(
                 gb_type="wrap_with_set_grad_enabled: unexpected kwargs",
@@ -2354,78 +2427,27 @@ class WrapWithSetGradEnabledHigherOrderVariable(TorchHigherOrderOperatorVariable
             )
 
         _check_supported_callable_arg(tx, fn_var, "enable_grad_fn")
+        return [grad_enabled.as_python_constant()], fn_var, rest_args
 
-        with torch.set_grad_enabled(grad_enabled.as_python_constant()):
-            if self._HOP_NAME is None:
-                raise AssertionError("_HOP_NAME must be set")
-            (
-                (body_r, treespec),
-                body_graph,
-                body_lifted_freevars,
-            ) = speculate_subgraph(
-                tx,
-                fn_var,
-                [*rest_args],
-                {},
-                self._HOP_NAME,
-                source_target=self.value,
-                set_subgraph_inputs="manual",
-                should_flatten_outputs=True,
-                supports_input_mutation=self.supports_input_mutation,
-                supports_aliasing=self.supports_aliasing,
-            )
-
-        if len(body_lifted_freevars) > 0:
-            unimplemented(
-                gb_type="wrap_with_set_grad_enabled: unexpected freevars",
-                context=str(body_lifted_freevars),
-                explanation="wrap_with_set_grad_enabled expects no freevars.",
-                hints=[],
-            )
-
-        body_gmod = torch.fx.GraphModule(tx.output.nn_modules, body_graph)
-        body_name = tx.output.install_subgraph(
-            "wrap_body",
-            body_gmod,
-        )
-
-        body_node = make_attr(tx, body_name)
-
-        proxy_args = tuple(
-            [
-                grad_enabled.as_python_constant(),
-                body_node,
-            ]
-            + [operand.as_proxy() for operand in rest_args]
-        )
-        example_value = pytree.tree_map_only(
-            torch.fx.Proxy,
-            lambda a: a.node.meta["example_value"],
-            body_r.as_proxy(),
-        )
-        return _call_function_and_unflatten_output(
-            tx, self.value, proxy_args, {}, example_value, treespec, body_r
+    def _reject_freevars(self, body_lifted_freevars: dict[Proxy, Proxy]) -> NoReturn:
+        unimplemented(
+            gb_type="wrap_with_set_grad_enabled: unexpected freevars",
+            context=str(body_lifted_freevars),
+            explanation="wrap_with_set_grad_enabled expects no freevars.",
+            hints=[],
         )
 
 
-class WrapWithAutocastHigherOrderVariable(TorchHigherOrderOperatorVariable):
-    """
-    This hop is not exposed to users but is inserted into the graph
-    after export as a post-processing step.
-    """
-
+class WrapWithAutocastHigherOrderVariable(_WrapInContextHigherOrderVariable):
     _HOP_NAME = "torch.ops.higher_order.wrap_with_autocast"
-    supports_input_mutation = True
-    supports_aliasing = True
+    _context_manager = torch.autocast
 
-    def call_function(
+    def _parse_args(
         self,
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        args, kwargs = LazyVariableTracker.realize_all((args, kwargs))
-
+    ) -> tuple[list[Any], VariableTracker, list[VariableTracker]]:
         if kwargs:
             unimplemented(
                 gb_type="wrap_with_autocast: unexpected kwargs",
@@ -2456,58 +2478,14 @@ class WrapWithAutocastHigherOrderVariable(TorchHigherOrderOperatorVariable):
             arg.as_python_constant()
             for arg in [device_type, dtype, enabled, cache_enabled]
         ]
+        return python_constants, fn_var, rest_args
 
-        with torch.autocast(*python_constants):
-            if self._HOP_NAME is None:
-                raise AssertionError("_HOP_NAME must be set")
-            (
-                (body_r, treespec),
-                body_graph,
-                body_lifted_freevars,
-            ) = speculate_subgraph(
-                tx,
-                fn_var,
-                [*rest_args],
-                {},
-                self._HOP_NAME,
-                source_target=self.value,
-                set_subgraph_inputs="manual",
-                should_flatten_outputs=True,
-                supports_input_mutation=self.supports_input_mutation,
-                supports_aliasing=self.supports_aliasing,
-            )
-
-        if len(body_lifted_freevars) > 0:
-            unimplemented(
-                gb_type="wrap_with_autocast: unexpected freevars",
-                context=str(body_lifted_freevars),
-                explanation="wrap_with_autocast expects no freevars.",
-                hints=[],
-            )
-
-        body_gmod = torch.fx.GraphModule(tx.output.nn_modules, body_graph)
-        body_name = tx.output.install_subgraph(
-            "wrap_body",
-            body_gmod,
-        )
-
-        body_node = make_attr(tx, body_name)
-
-        proxy_args = tuple(
-            [
-                *python_constants,
-                body_node,
-            ]
-            + [operand.as_proxy() for operand in rest_args]
-        )
-        example_value = pytree.tree_map_only(
-            torch.fx.Proxy,
-            lambda a: a.node.meta["example_value"],
-            body_r.as_proxy(),
-        )
-
-        return _call_function_and_unflatten_output(
-            tx, self.value, proxy_args, {}, example_value, treespec, body_r
+    def _reject_freevars(self, body_lifted_freevars: dict[Proxy, Proxy]) -> NoReturn:
+        unimplemented(
+            gb_type="wrap_with_autocast: unexpected freevars",
+            context=str(body_lifted_freevars),
+            explanation="wrap_with_autocast expects no freevars.",
+            hints=[],
         )
 
 
