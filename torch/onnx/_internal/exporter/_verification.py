@@ -36,7 +36,10 @@ class VerificationInfo:
 
     Attributes:
         name: The name of the value (output or intermediate).
-        max_abs_diff: The maximum absolute difference between the expected and actual values. For integer tensors, the reported difference is computed after float64 promotion and may be approximate for int64/uint64 values above 2**53; mismatches that round to zero are reported as 1.0.
+        max_abs_diff: The maximum absolute difference between the expected and actual
+            values. For integer tensors, the reported difference is computed after
+            float64 promotion and may be approximate for int64/uint64 values above
+            2**53; mismatches that round to zero are reported as 1.0.
         max_rel_diff: The maximum relative difference between the expected and actual values.
         abs_diff_hist: A tuple of tensors representing the histogram of absolute differences.
             The first tensor is the histogram counts and the second tensor is the bin edges.
