@@ -3309,6 +3309,46 @@ class TestDebugAutotuner(TestCase):
         self._run(kernel, x, out)
         self.assertEqual(out, x)
 
+    def test_autotune_and_measure_bandwidth_hide_ignored_dispatch_modes(self):
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class RecordingMode(TorchDispatchMode):
+            def __init__(self, ignore):
+                self._ignore = ignore
+                self.ops = []
+
+            def ignore_compile_internals(self):
+                return self._ignore
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                self.ops.append(str(func))
+                return func(*args, **(kwargs or {}))
+
+        configs = [triton_config({"x": 1024}, 64), triton_config({"x": 1024}, 128)]
+        kernel = self._make_autotuner(
+            debug_atomic_add_kernel,
+            mutated_arg_names=["in_out_ptr0"],
+            reset_to_zero_arg_names=["in_out_ptr0"],
+            configs=configs,
+        )
+        x = torch.arange(self.numel, device=GPU_TYPE).float()
+        out = torch.zeros_like(x)
+        ignored_mode = RecordingMode(ignore=True)
+        kept_mode = RecordingMode(ignore=False)
+        with ignored_mode, kept_mode:
+            self._run(kernel, x, out)
+
+        self.assertEqual(out, x)
+        self.assertEqual(
+            [op for op in ignored_mode.ops if op.startswith("aten.")],
+            [],
+            f"unexpected scratch ops seen by ignored mode: {ignored_mode.ops}",
+        )
+        self.assertTrue(
+            any(op.startswith("aten.") for op in kept_mode.ops),
+            "expected non-ignored mode to observe autotune/bandwidth scratch ops",
+        )
+
     def _check_timed_launcher(self, kernel):
         # The launcher timed, by the last call to bench (tuning calls it too), is the
         # one every call launches.

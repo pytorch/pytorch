@@ -17,7 +17,7 @@ import torch._inductor.config as inductor_config
 import torch.utils._pytree as pytree
 from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.utils import counters
-from torch.utils._debug_mode import DebugMode
+from torch.utils._python_dispatch import _disable_compile_internal_modes
 from torch.utils._triton import has_triton, triton_compile_iq_collect_enabled
 
 
@@ -335,8 +335,9 @@ class Benchmarker:
         warmup = kwargs.pop("warmup", inductor_config.inductor_default_autotune_warmup)
         rep = kwargs.pop("rep", inductor_config.inductor_default_autotune_rep)
 
-        # Surfacing all kernels during autotuning is super noisy; filtering these out.
-        with DebugMode._benchmarking_inductor():
+        # Hide compile-internal dispatch modes (including DebugMode and SAC) so
+        # autotuning/benchmarking ops are not logged or intercepted.
+        with _disable_compile_internal_modes():
             # First, try a registered device-specific benchmarker
             benchmark_fn: Callable[..., Any] | None = _BENCHMARK_DISPATCH.get(
                 inferred_device.type
