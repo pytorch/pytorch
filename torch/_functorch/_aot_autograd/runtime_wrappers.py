@@ -1884,20 +1884,26 @@ def _check_synthetic_base_gradients(base: Tensor, aliases: list[Tensor]) -> None
     # already flow straight to base. Only the real tensors can tell: fake tensors
     # lose earlier autograd history, and Dynamo doesn't guard on any of this.
     # Hooks on grad_fn or on a view between alias and base can't be seen from here.
-    get_edge = torch.autograd.graph.get_gradient_edge
-    base_edge = get_edge(base)[:2] if base.requires_grad else None
+    AccumulateGrad = torch._C._functions.AccumulateGrad
+    base_edge = (base.grad_fn, base.output_nr)
     for alias in aliases:
         if alias is base:
             continue
-        edge = (alias.grad_fn, alias.output_nr)
+        # Walk back through the view ops between alias and base.
+        node, output_nr = alias.grad_fn, alias.output_nr
         while (
-            edge != base_edge
-            and edge[0] is not None
-            and not isinstance(edge[0], torch._C._FunctionBase)
-            and len(edge[0].next_functions) == 1
+            node is not None
+            and (node, output_nr) != base_edge
+            and not isinstance(node, torch._C._FunctionBase)
+            and len(node.next_functions) == 1
         ):
-            edge = edge[0].next_functions[0]
-        if edge != base_edge or alias._backward_hooks or alias.retains_grad:
+            node, output_nr = node.next_functions[0]
+        if base.grad_fn is None:
+            # A leaf has no grad_fn. Its gradient goes to its AccumulateGrad node.
+            flows_to_base = isinstance(node, AccumulateGrad) and node.variable is base
+        else:
+            flows_to_base = (node, output_nr) == base_edge
+        if not flows_to_base or alias._backward_hooks or alias.retains_grad:
             raise RuntimeError(
                 "aot_autograd() does not yet handle input mutations on views whose gradient does not flow straight to "
                 "their base. The base was detached after the view was created, or the view was created under no_grad, "
@@ -2061,8 +2067,8 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
         other_arg_entries.sort()
         self.other_arg_indices = [orig_idx for _, orig_idx in other_arg_entries]
         for base_idx, group in self.base_groups.items():
-            num_leaves = sum(fw_metadata.input_info[i].is_leaf for i in group)
-            if 0 < num_leaves < len(group):
+            leafness = {fw_metadata.input_info[i].is_leaf for i in group}
+            if len(leafness) > 1:
                 self.leaf_and_view_bases.append(base_idx)
 
         self.concrete_storage_offset_source_indices = []
