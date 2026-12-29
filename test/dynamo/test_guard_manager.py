@@ -1762,6 +1762,60 @@ user_stack=None)
         self.assertFalse(debug_info.result)
         self.assertTrue("Test" in debug_info.verbose_code_parts[0])
 
+    def test_accessor_messages_and_clones(self):
+        class Pair:
+            x = 1
+
+        def fn(a=1, *, b=2):
+            return Pair
+
+        ref = weakref.ref(Pair)
+        tensor = torch.ones(2, 3)
+        no_attr = "getattr failed on source src"
+        no_dim = "tensor has too few dimensions"
+        no_fn = "GuardAccessor: Not a function on src"
+        # accessor, its arguments, a value with the item, a value without it, message
+        cases = [
+            ("getattr", ["x"], Pair(), 1, no_attr),
+            ("generic_getattr", ["x"], Pair(), 1, no_attr),
+            ("get_generic_dict", [], Pair(), 1, no_attr),
+            ("getitem", ["x"], {"x": 1}, {}, "KeyError on src"),
+            ("dict_getitem", ["x"], {"x": 1}, {}, "KeyError on src"),
+            ("framelocals", [("x", 0)], {"x": 1}, {}, "KeyError on src"),
+            ("list_getitem", [1], [1, 2], [1], "IndexError on src"),
+            ("tuple_getitem", [1], (1, 2), (1,), "IndexError on src"),
+            ("set_getitem", [1], {1, 2}, {1}, None),
+            ("tensor_property_size", [0], tensor, None, "not a tensorsrc"),
+            ("tensor_property_size", [1], tensor, x, no_dim),
+            ("tensor_property_stride", [1], tensor, x, no_dim),
+            ("tensor_property_storage_offset", [None], x, 1, "not a tensorsrc"),
+            ("grad", [], x, 1, "not a tensor - grad field is accessed src"),
+            ("func_defaults", [], fn, 1, "FuncDefaults" + no_fn),
+            ("func_kwdefaults", [], fn, 1, "FuncKwDefaults" + no_fn),
+            ("code", [], fn, 1, "Code" + no_fn),
+            ("closure", [], fn, 1, "Closure" + no_fn),
+            ("global_weakref", ["x"], {"x": ref}, {}, "KeyError on src"),
+            ("global_weakref", ["x"], {"x": ref}, {"x": 1}, "Not a weakref src"),
+            ("weakref_call", [], ref, 1, "Not a weakref obj src"),
+            ("call_function_no_args", [], fn, 1, "Not a callable obj src"),
+            ("lambda", [len], [1], 1, "object of type 'int' has no len()"),
+        ]
+        for name, args, present, absent, message in cases:
+            with self.subTest(name=name, message=message):
+                root = RootGuardManager()
+                getattr(root, f"{name}_manager")(*args, "src", None, default_mgr_enum)
+                clone = root.clone_manager(lambda manager: True)
+                accessors = [m.get_accessors()[0].repr() for m in (root, clone)]
+                self.assertEqual(accessors[0], accessors[1])
+                for manager in (root, clone):
+                    self.assertTrue(manager.check(present))
+                    self.assertTrue(manager.check_verbose(present).result)
+                    self.assertFalse(manager.check(absent))
+                    info = manager.check_verbose(absent)
+                    self.assertFalse(info.result)
+                    expected = [] if message is None else [message]
+                    self.assertEqual(list(info.verbose_code_parts), expected)
+
     def test_dict_contains_guard(self):
         root = RootGuardManager()
         foo = {"a": 1, "b": 2}
