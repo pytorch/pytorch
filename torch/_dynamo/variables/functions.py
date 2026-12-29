@@ -76,6 +76,7 @@ from ..source import (
     DefaultsSource,
     GetItemSource,
     ImportSource,
+    is_constant_source,
     TypeSource,
 )
 from ..utils import (
@@ -109,7 +110,7 @@ from .base import (
 )
 from .constant import ConstantVariable
 from .exception import FrameVariable
-from .object_protocol import python_constant_repr_impl
+from .object_protocol import generic_richcompare_bool, python_constant_repr_impl
 from .user_defined import (
     is_reconstructable_decorator_ctx_manager_clone,
     maybe_reconstruct_decorator_ctx_manager_clone,
@@ -3952,7 +3953,17 @@ class CollectiveFunctionRewriteVariable(UserFunctionVariable):
                 peers.append(item.tp_getattro_impl(tx, "group_peer"))
                 tags.append(item.tp_getattro_impl(tx, "tag"))
                 item_group_var = item.tp_getattro_impl(tx, "group")
-                if item_group_var.is_python_constant():
+                if (
+                    item_group_var.source is not None
+                    and not is_constant_source(item_group_var.source)
+                ):
+                    # Pin each op's group to its compile-time object so a
+                    # later call with a different group recompiles instead
+                    # of reusing the group baked into this graph.
+                    install_guard(
+                        item_group_var.source.make_guard(GuardBuilder.ID_MATCH)
+                    )
+                        if item_group_var.is_python_constant():
                     item_group_key: Any = ("const", item_group_var.as_python_constant())
                 elif hasattr(getattr(item_group_var, "value", None), "real_obj"):
                     item_group_key = ("pg", id(item_group_var.value.real_obj))
@@ -3963,7 +3974,9 @@ class CollectiveFunctionRewriteVariable(UserFunctionVariable):
                 if group_var is None:
                     group_var = item_group_var
                     group_key = item_group_key
-                elif item_group_key != group_key:
+                elif item_group_key != group_key or generic_richcompare_bool(
+                    tx, group_var, item_group_var, "__eq__"
+                ).is_constant_match(False):
                     raise_value_error(tx, "All ops need to use the same group.")
 
             if group_var is None:
