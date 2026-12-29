@@ -3361,10 +3361,15 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
 
             # _assert_async only raises RuntimeError. It replaces an empty message
             # with its own text, and generated C++ truncates messages at a NUL.
-            # Mutations are replayed after the graph, so a failure would lose them.
+            # Mutations and grad mode changes are applied after the graph, so a
+            # failure would lose them.
+            global_state = tx.output.tracing_context.global_context.global_state
+            _, entry_grad_enabled = global_state["grad_enabled"]
             if (
                 not has_handler
                 and not tx.output.side_effects.has_externally_visible_mutations()
+                and not tx.output.root_tracer.has_input_mutation().has_mutation
+                and torch.is_grad_enabled() == entry_grad_enabled
                 and not tx.one_graph
                 and not config.capture_scalar_outputs
                 and error_type is RuntimeError

@@ -3089,6 +3089,54 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(obj.count, 1)
 
     @torch._dynamo.config.patch(capture_scalar_outputs=False)
+    @parametrize("backend", ["eager", "aot_eager", "inductor"])
+    def test_check_tensor_all_preserves_input_mutation(self, backend):
+        def f(x):
+            x.add_(1)
+            torch._check_tensor_all(x > 0, "all must be positive")
+            return x * 2
+
+        cnt = torch._dynamo.testing.CompileCounterWithBackend(backend)
+        x = torch.tensor([-5.0])
+        with self.assertRaisesRegex(RuntimeError, "all must be positive"):
+            torch.compile(f, backend=cnt)(x)
+        self.assertEqual(x, torch.tensor([-4.0]))
+        self.assertEqual(cnt.frame_count, 1)
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=False)
+    @parametrize("backend", ["eager", "aot_eager", "inductor"])
+    def test_check_tensor_all_preserves_grad_mode_change(self, backend):
+        def f(x):
+            torch.set_grad_enabled(False)
+            torch._check_tensor_all(x > 0, "all must be positive")
+            return x * 2
+
+        cnt = torch._dynamo.testing.CompileCounterWithBackend(backend)
+        with torch.enable_grad():
+            with self.assertRaisesRegex(RuntimeError, "all must be positive"):
+                torch.compile(f, backend=cnt)(torch.tensor([-5.0]))
+            self.assertFalse(torch.is_grad_enabled())
+        self.assertEqual(cnt.frame_count, 1)
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=False)
+    @parametrize("grad_enabled", [False, True])
+    def test_check_tensor_all_after_no_grad_no_graph_break(self, grad_enabled):
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnt)
+        def f(x):
+            with torch.no_grad():
+                y = x * 2
+            y.add_(1)
+            torch._check_tensor_all(x > 0, "all must be positive")
+            return x + y
+
+        x = torch.tensor([1.0, 2.0])
+        with torch.set_grad_enabled(grad_enabled):
+            self.assertEqual(f(x), x * 3 + 1)
+        self.assertEqual(cnt.frame_count, 1)
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=False)
     def test_check_tensor_all_local_mutation_no_graph_break(self):
         def check(x):
             torch._check_tensor_all(x > 0, "all must be positive")
