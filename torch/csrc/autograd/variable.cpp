@@ -56,7 +56,9 @@ DifferentiableViewMeta::DifferentiableViewMeta(
     view_chain_override_ = at::getDeterministicAlgorithmsOverride();
     self_impl->set_version_counter(
         impl::version_counter(backward_info_.value().base_));
-    attr_version_ = self_impl->version_counter().current_version();
+    attr_version_.store(
+        self_impl->version_counter().current_version(),
+        std::memory_order_relaxed);
     TORCH_INTERNAL_ASSERT(
         backward_info_.value().base_.unsafeGetTensorImpl() != self_impl);
   }

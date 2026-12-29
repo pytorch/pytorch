@@ -4276,6 +4276,9 @@ class VariableBuilder:
             # significant cost savings, especially for optimizers  handling many
             # tensors.
             self.install_guards(GuardBuilder.ID_MATCH)
+            # A static address does not fix the gradient dtype of a view.
+            if value.requires_grad:
+                self.install_guards(GuardBuilder.TENSOR_MATCH)
             self.assert_not_wrapped_by_this_graph(value)
             return self.tx.output.register_attr_or_module(
                 value, self.name, source=source
@@ -4361,12 +4364,13 @@ class VariableBuilder:
 
         if (
             safe_has_grad(value)
-            and safe_grad(value) is not None
-            # type: ignore[attr-defined]
-            and value.dtype != safe_grad(value).dtype
+            and (grad := safe_grad(value)) is not None
+            and value.dtype != grad.dtype
+            # A retained gradient can follow a custom Function's declared
+            # output dtype. None permits a gradient of any dtype.
+            and torch._C._get_output_grad_dtype(value) not in (None, grad.dtype)
         ):
-            safe_grad_val = safe_grad(value)
-            grad_str = str(safe_grad_val.dtype) if safe_grad_val is not None else "None"
+            grad_str = str(grad.dtype)
             unimplemented(
                 gb_type="dtype mismatch between tensor and its gradient",
                 context=f"tensor dtype: {value.dtype}; grad dtype: {grad_str}",
@@ -4451,9 +4455,9 @@ class VariableBuilder:
             type(value)
         )
 
-        if not is_dtensor and not is_polymorphic_act:
-            # We guard on the _local_tensor and the _spec, and therefore we don't
-            # have to guard on the outer DTensor.
+        # The DTensor's _local_tensor and _spec do not capture the gradient
+        # dtype declared on the outer tensor by a custom autograd.Function.
+        if not is_polymorphic_act and (not is_dtensor or value.requires_grad):
             self.install_guards(
                 functools.partial(
                     guard_type,

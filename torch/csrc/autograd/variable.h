@@ -14,6 +14,7 @@
 #include <ATen/core/VariableHooksInterface.h>
 #include <c10/util/Exception.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -174,15 +175,6 @@ TORCH_API c10::intrusive_ptr<Node> rebase_history(
 
 /// Gets the raw gradient function pointer, whatever it currently is.
 TORCH_API Node* grad_fn_unsafe(const Variable& /*self*/);
-
-// A custom Function can declare a gradient dtype for each output. Leaves
-// have no such edge and their accumulation dtype is handled separately.
-inline std::optional<at::ScalarType> output_grad_dtype(const Variable& t) {
-  if (const auto& fn = t.grad_fn()) {
-    return fn->input_metadata(t.output_nr()).grad_dtype();
-  }
-  return t.scalar_type();
-}
 
 /// Increments the version count of this `Variable`.
 TORCH_API void bump_version(const Variable& /*self*/);
@@ -762,7 +754,8 @@ struct TORCH_API DifferentiableViewMeta : public AutogradMeta {
   /// The value of the version_counter at the time grad_fn was created. The
   /// grad_fn field is stale if attr_version_ !=
   /// version_counter.current_version().
-  uint32_t attr_version_;
+  /// Publish the rebuilt edge to output_grad_dtype without taking mutex_.
+  std::atomic<uint32_t> attr_version_;
   CreationMeta creation_meta_;
 
  public:
@@ -801,13 +794,13 @@ struct TORCH_API DifferentiableViewMeta : public AutogradMeta {
   uint32_t get_attr_version() const {
     TORCH_CHECK(
         has_bw_view(), "attr_version can only exist for backward views.");
-    return attr_version_;
+    return attr_version_.load(std::memory_order_acquire);
   }
 
   void set_attr_version(uint32_t new_attr_version) {
     TORCH_CHECK(
         has_bw_view(), "attr_version can only exist for backward views.");
-    attr_version_ = new_attr_version;
+    attr_version_.store(new_attr_version, std::memory_order_release);
   }
 
   CreationMeta get_creation_meta() const {
@@ -843,6 +836,39 @@ struct TORCH_API DifferentiableViewMeta : public AutogradMeta {
       bool shared_view_info,
       CreationMeta creation_meta = CreationMeta::DEFAULT);
 };
+
+namespace impl {
+
+/// Read the gradient dtype for a compiled input without calling grad_fn().
+/// Replaying a view can throw or run a node creation hook that re-enters
+/// Dynamo with the view mutex held. A nullopt edge accepts any gradient dtype.
+/// Leaves use the tensor dtype here, independently of their accumulation dtype.
+inline std::optional<at::ScalarType> output_grad_dtype(const Variable& t) {
+  const auto* meta = get_autograd_meta(t);
+  if (meta && meta->is_view_) {
+    const auto* view = static_cast<const DifferentiableViewMeta*>(meta);
+    if (view->has_bw_view() &&
+        view->get_creation_meta() == CreationMeta::DEFAULT &&
+        view->get_attr_version() != t._version()) {
+      const auto& info = view->get_backward_view();
+      // Match VariableHooks::grad_fn without replaying the view. A view
+      // function (e.g. view_as_real) creates a fresh result with its own
+      // dtype. A leaf view of a base without gradients has no edge to replay.
+      if (info.has_view_fn() ||
+          (view->requires_grad_ && !info.base_.requires_grad())) {
+        return t.scalar_type();
+      }
+      // Only AsStridedBackward takes the old view's accumulation dtype.
+      return t.grad_dtype();
+    }
+  }
+  if (meta && meta->grad_fn_) {
+    return meta->grad_fn_->input_metadata(meta->output_nr_).grad_dtype();
+  }
+  return t.scalar_type();
+}
+
+} // namespace impl
 
 //~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 //                        Variable Implementation

@@ -138,6 +138,8 @@ class TensorCheck {
   // since that rides in dispatch_key_.
   std::optional<c10::DeviceIndex> device_index_;
   bool requires_grad_;
+  // Only the tensor overload checks the autograd edge. For a tensor that
+  // requires grad, nullopt means the edge accepts any gradient dtype.
   std::optional<at::ScalarType> output_grad_dtype_;
   // NB: These are unset if dynamic shapes is enabled.
   std::vector<std::optional<c10::SymInt>> sizes_;

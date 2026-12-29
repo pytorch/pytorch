@@ -2207,7 +2207,8 @@ class GraphModule(torch.nn.Module):
     aten::detach(t: f32[4])  ->  t: f32[4]""",
         )
 
-    def test_set_output_grad_dtype_on_graph_input(self):
+    @parametrize("retain_grad", (False, True))
+    def test_set_output_grad_dtype_on_graph_input(self, retain_grad):
         class Cast(torch.autograd.Function):
             @staticmethod
             def forward(ctx, x):
@@ -2223,13 +2224,127 @@ class GraphModule(torch.nn.Module):
 
         # Only the consumer is compiled. The inputs have identical tensor
         # metadata except for the gradient dtype declared on each output.
-        compiled = torch.compile(mul, backend="aot_eager", fullgraph=True)
+        cnt = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        compiled = torch.compile(mul, backend=cnt, fullgraph=True)
         x = torch.ones(4, requires_grad=True)
-        scale = torch.full((4,), 1 + 2**-9)  # Rounds to 1 in bf16.
-        for t in Cast.apply(x):
-            (expected,) = torch.autograd.grad(mul(t, scale).sum(), t)
-            (actual,) = torch.autograd.grad(compiled(t, scale).sum(), t)
-            self.assertEqual(actual, expected, atol=0, rtol=0)
+        # Each of bf16, fp32 and unrestricted gradients gives a distinct value.
+        scale = torch.full((4,), 1 + 2**-9 + 2**-31, dtype=torch.float64)
+        for _ in range(2):
+            for ref, t in zip(Cast.apply(x), Cast.apply(x), strict=True):
+                if retain_grad:
+                    # Trace with a retained gradient that can differ in dtype
+                    # from the input, then check accumulation on both paths.
+                    for value in (ref, t):
+                        value.retain_grad()
+                        torch.autograd.grad(mul(value, scale).sum(), value)
+                (expected,) = torch.autograd.grad(mul(ref, scale).sum(), ref)
+                (actual,) = torch.autograd.grad(compiled(t, scale).sum(), t)
+                self.assertEqual(actual, expected, atol=0, rtol=0)
+                if retain_grad:
+                    self.assertIsNotNone(t.grad)
+                    self.assertEqual(t.grad, ref.grad, atol=0, rtol=0)
+        self.assertEqual(cnt.frame_count, 3)
+        failures = torch._dynamo.utils.guard_failures[mul.__code__]
+        self.assertIn("grad_dtype mismatch", failures[0])
+
+    @parametrize("first", ("view", "wrapper", "grad"))
+    def test_set_output_grad_dtype_recursive_input(self, first):
+        class Cast(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.set_output_grad_dtype(torch.float32)
+                return x.bfloat16()
+
+        def consume(pair, scale):
+            other, t = pair
+            return other.detach() + 1, t * scale
+
+        # The first input causes MetaConverter to memoize t before Dynamo
+        # encounters it as a separate input to the multiplication.
+        t = Cast.apply(torch.ones(4, requires_grad=True))
+        if first == "view":
+            other = t[:2]
+        elif first == "wrapper":
+            other = TwoTensor(t, t.clone())
+        else:
+            other = torch.ones_like(t, requires_grad=True)
+            other.grad = t
+        pair = (other, t)
+        scale = torch.full((4,), 1 + 2**-9)
+        compiled = torch.compile(consume, backend="aot_eager", fullgraph=True)
+        _, ref = consume(pair, scale)
+        _, out = compiled(pair, scale)
+        (expected,) = torch.autograd.grad(ref.sum(), t)
+        (actual,) = torch.autograd.grad(out.sum(), t)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    @parametrize("source", ("input", "dict_key", "static_address"))
+    def test_set_output_grad_dtype_after_view_rebase(self, source):
+        class View(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx._is_pure_view = True
+                ctx.set_output_grad_dtype(torch.bfloat16)
+                return x[:]
+
+        def mul(arg, scale):
+            t = next(iter(arg)) if source == "dict_key" else arg
+            return t * scale
+
+        cnt = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        compiled = torch.compile(mul, backend=cnt, fullgraph=True)
+        base = torch.ones(4, requires_grad=True) * 2
+        t = View.apply(base)
+        if source == "static_address":
+            torch._dynamo.mark_static_address(t, guard=True)
+        arg = {t: None} if source == "dict_key" else t
+        scale = torch.full((4,), 1 + 2**-9)
+        compiled(arg, scale)
+        with torch.no_grad():
+            base.add_(1)
+        # The guard must see the new dtype before anything reads t.grad_fn.
+        (actual,) = torch.autograd.grad(compiled(arg, scale).sum(), t)
+        (expected,) = torch.autograd.grad(mul(arg, scale).sum(), t)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+        self.assertEqual(cnt.frame_count, 2)
+
+    @parametrize("view_as_real", (False, True))
+    def test_set_output_grad_dtype_on_rebased_leaf_view(self, view_as_real):
+        class Cast(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.set_output_grad_dtype(torch.bfloat16)
+                return x.clone()
+
+        def make_view():
+            if view_as_real:
+                base = torch.ones(2, dtype=torch.complex64)
+                t = torch.view_as_real(base)
+            else:
+                base = torch.ones(2, 2)
+                t = base[:]
+            t.requires_grad_()
+            t.grad_dtype = torch.bfloat16
+            base.requires_grad_()
+            with torch.no_grad():
+                base.add_(1)
+            return t
+
+        def mul(t, scale):
+            return t * scale
+
+        cnt = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        compiled = torch.compile(mul, backend=cnt, fullgraph=True)
+        scale = torch.full((2, 2), 1 + 2**-9)
+        compiled(Cast.apply(torch.ones_like(scale, requires_grad=True)), scale)
+        # Check the warm graph before reading t.grad_fn refreshes the view.
+        # view_as_real replays the original op, whereas a slice uses as_strided.
+        t = make_view()
+        (actual,) = torch.autograd.grad(compiled(t, scale).sum(), t)
+        ref = make_view()
+        (expected,) = torch.autograd.grad(mul(ref, scale).sum(), ref)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+        self.assertEqual(cnt.frame_count, 2 if view_as_real else 1)
 
     @unittest.skipIf(not torch.distributed.is_available(), "requires distributed")
     @torch._functorch.config.patch(guess_tangent_strides_as_outputs=True)

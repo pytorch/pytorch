@@ -2002,19 +2002,29 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
         self.assertEqual(built[0].weight.shape, (2, 2))
 
     @parametrize("dtype", [torch.float32, None])
-    def test_non_leaf_grad_dtype_survives_pickle(self, dtype):
+    @parametrize("wrapper", [False, True])
+    def test_non_leaf_grad_dtype_survives_pickle(self, dtype, wrapper):
+        from torch.testing._internal.two_tensor import TwoTensor
+
         class Cast(torch.autograd.Function):
             @staticmethod
             def forward(ctx, x):
                 ctx.set_output_grad_dtype(dtype)
+                if wrapper:
+                    return TwoTensor(x.bfloat16(), x.bfloat16())
                 return x.bfloat16()
 
         x = Cast.apply(torch.ones(4, requires_grad=True))
+        x.retain_grad()
+        torch.autograd.grad((x * torch.ones(4, dtype=torch.float64)).sum(), x)
+        self.assertIsNotNone(x.grad)
         buf = io.BytesIO()
-        GuardsStatePickler({id(x): x}, {}, {}, {}, buf).dump(x)
+        GuardsStatePickler({id(x): x, id(x.grad): x.grad}, {}, {}, {}, buf).dump(x)
         out = load_guards_state(buf.getvalue())
         self.assertFalse(out.is_leaf)
         self.assertEqual(out.grad_dtype, dtype)
+        self.assertIsNotNone(out.grad)
+        self.assertEqual(out.grad.dtype, x.grad.dtype)
 
     def test_retained_grad_non_leaf_survives_pickle(self):
         # A plain non-leaf's .grad is None (and reading it warns), but a
@@ -3755,6 +3765,48 @@ class TestGuardSerialization(TestGuardSerializationBase):
         ref, loaded = self._test_serialization("TYPE_MATCH", fn, bound, x)
         self._test_check_fn(ref, loaded, {"f": bound, "x": x}, True)
         self._test_check_fn(ref, loaded, {"f": global_add, "x": x}, False)
+
+    @parametrize("kind", ("tensor", "wrapper", "meta", "dtensor"))
+    @parametrize("dtype", (torch.float32, None))
+    def test_tensor_match_output_grad_dtype(self, kind, dtype):
+        from torch.testing._internal.two_tensor import TwoTensor
+
+        if kind == "dtensor":
+            if not torch.distributed.is_available():
+                self.skipTest("requires distributed")
+            import torch.distributed as dist
+            from torch.distributed.tensor import DeviceMesh, DTensor, Replicate
+            from torch.testing._internal.distributed.fake_pg import FakeStore
+
+            dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=2)
+            self.addCleanup(dist.destroy_process_group)
+            mesh = DeviceMesh("cpu", [0, 1])
+
+        class Cast(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, grad_dtype):
+                ctx.set_output_grad_dtype(grad_dtype)
+                if kind == "wrapper":
+                    return TwoTensor(x.bfloat16(), x.bfloat16())
+                return x.bfloat16()
+
+        def make(grad_dtype):
+            device = "meta" if kind == "meta" else "cpu"
+            x = torch.ones(4, device=device, requires_grad=True)
+            if kind == "dtensor":
+                x = DTensor.from_local(x, mesh, [Replicate()], run_check=False)
+            return Cast.apply(x, grad_dtype)
+
+        def fn(t):
+            return t * 2
+
+        ref, loaded = self._test_serialization("TENSOR_MATCH", fn, make(dtype))
+        self._test_check_fn(ref, loaded, {"t": make(dtype)}, True)
+        self._test_check_fn(ref, loaded, {"t": make(torch.bfloat16)}, False)
+        other = None if dtype == torch.float32 else torch.float32
+        mismatch = {"t": make(other)}
+        self._test_check_fn(ref, loaded, mismatch, False)
+        self.assertIn("grad_dtype mismatch", str(loaded.check_verbose(mismatch)))
 
     @parametrize("tensor_type", [torch.Tensor, torch.nn.Parameter])
     def test_tensor_match(self, tensor_type):

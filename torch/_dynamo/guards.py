@@ -706,9 +706,11 @@ def get_tensor_guard_code_part(
         "current" if device_index_is_current else value.device.index
     )
     requires_grad = value.requires_grad
+    grad_dtype = torch._C._get_output_grad_dtype(value) if requires_grad else dtype
+    grad_info = f", grad_dtype={grad_dtype}" if grad_dtype != dtype else ""
     guard_str = (
         f"check_tensor({name}, {pytype.__qualname__}, {dispatch_key}, {dtype}, "
-        f"device={device_index}, requires_grad={requires_grad}, size={sizes}, stride={strides})"
+        f"device={device_index}, requires_grad={requires_grad}{grad_info}, size={sizes}, stride={strides})"
     )
     return guard_str
 
@@ -3454,11 +3456,12 @@ class GuardBuilder(GuardBuilderBase):
     def TENSOR_MATCH(self, guard: Guard, value: Any | None = None) -> None:
         if config._unsafe_skip_fsdp_module_guards and guard.is_fsdp_module():
             return
-        # For tensors that are part of the Dynamo extracted Fx graph module, an
-        # ID_MATCH suffices.
-        if match_on_id_for_tensor(guard):
+        # A view used as a dict key keeps its identity across a rebase,
+        # but the gradient dtype of its new edge can differ.
+        match_id = match_on_id_for_tensor(guard)
+        if match_id:
             self.ID_MATCH(guard)
-        else:
+        if not match_id or self.get(guard).requires_grad:
             if isinstance(value, TensorWeakRef):
                 value = value()
 
@@ -3527,6 +3530,11 @@ class GuardBuilder(GuardBuilderBase):
                         code.append(f"str({tensor_name}.{term}) == {str(real_value)!r}")
                     else:
                         code.append(f"{tensor_name}.{term} == {real_value}")
+                if value.requires_grad:
+                    grad_dtype = torch._C._get_output_grad_dtype(value)
+                    code.append(
+                        f"torch._C._get_output_grad_dtype({tensor_name}) == {grad_dtype}"
+                    )
             else:
                 guard_manager = self.get_guard_manager(guard)
 
@@ -3877,6 +3885,19 @@ class GuardsStatePickler(FunctionPicklerBase):
         mod.__setstate__(state)
         return mod
 
+    @staticmethod
+    def _restore_tensor_grad(
+        t: torch.Tensor,
+        grad: torch.Tensor | _Missing | None,
+        output_grad_dtype: torch.dtype | None,
+    ) -> None:
+        # The output edge determines the allowed dtype of a retained gradient.
+        if output_grad_dtype != t.dtype:
+            torch._C._set_fake_tensor_history(t, output_grad_dtype)
+        # A gradient the guards never read is pruned to the _Missing sentinel.
+        if isinstance(grad, torch.Tensor):
+            t.grad = grad
+
     @classmethod
     def _unpickle_tensor(
         cls,
@@ -3884,7 +3905,7 @@ class GuardsStatePickler(FunctionPicklerBase):
         device: torch.device,
         pytype: type,
         dispatch_keys_raw: int,
-        grad: torch.Tensor,
+        grad: torch.Tensor | _Missing | None,
         output_grad_dtype: torch.dtype | None,
     ) -> torch.Tensor:
         fake_mode = torch._subclasses.FakeTensorMode()
@@ -3895,18 +3916,9 @@ class GuardsStatePickler(FunctionPicklerBase):
             pytype,
             torch._C.DispatchKeySet.from_raw_repr(dispatch_keys_raw),
         )
-        if output_grad_dtype != ret.dtype:
-            # The fake starts as a leaf. Set the dtype while it is writable,
-            # then give it a synthetic edge for TensorCheck to read on replay.
-            ret.grad_dtype = output_grad_dtype
-            torch._mirror_autograd_meta_to(ret, ret)  # type: ignore[attr-defined]
         # Guard replay reads this metadata after dropping the user's attribute.
         object.__setattr__(ret, "constant", maybe_get_fake_constant(ret))
-        # A .grad the guards never read is pruned to the _Missing sentinel on
-        # the way in (only a training capture has one to prune at all); it was
-        # not guarded on, so the rebuilt tensor does not need it, but assigning
-        # the sentinel raises.
-        ret.grad = grad if isinstance(grad, torch.Tensor) else None
+        cls._restore_tensor_grad(ret, grad, output_grad_dtype)
         return ret
 
     @classmethod
@@ -3918,6 +3930,9 @@ class GuardsStatePickler(FunctionPicklerBase):
         dispatch_keys_raw: int,
         ctx: Any,
         inner_data: list[tuple[str, Any]],
+        requires_grad: bool,
+        output_grad_dtype: torch.dtype | None,
+        grad: torch.Tensor | _Missing | None,
     ) -> torch.Tensor:
         inner_tensors = dict(inner_data)
 
@@ -3930,6 +3945,11 @@ class GuardsStatePickler(FunctionPicklerBase):
         out = pytype.__tensor_unflatten__(  # type: ignore[attr-defined]
             inner_tensors, ctx, outer_size, outer_stride
         )
+        # A custom Function can attach history to the outer tensor even if
+        # none of the inner tensors require gradients.
+        if out.requires_grad != requires_grad:
+            out.requires_grad_(requires_grad)
+        cls._restore_tensor_grad(out, grad, output_grad_dtype)
         out.pytype = pytype
         out.dispatch_keys = torch._C.DispatchKeySet.from_raw_repr(dispatch_keys_raw)
         return out
@@ -4357,12 +4377,19 @@ class GuardsStatePickler(FunctionPicklerBase):
                 type(self)._restore_ordered_dict_state,
             )
 
-        if isinstance(obj, torch.Tensor) and obj.device.type != "meta":
+        # Guarded meta inputs need their output edges too. The empty meta
+        # templates made below aren't in guard_tree_values and pickle normally.
+        if isinstance(obj, torch.Tensor) and (
+            obj.device.type != "meta" or id(obj) in self.guard_tree_values
+        ):
             from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
             if id(obj) not in self.guard_tree_values:
                 return _Missing, ("tensor guard tree",)
 
+            output_grad_dtype = (
+                torch._C._get_output_grad_dtype(obj) if obj.requires_grad else obj.dtype
+            )
             if is_traceable_wrapper_subclass(obj):
                 # inner_data is a list of tuples of:
                 #   (inner attr name, unpickle func, tuple of func inputs)
@@ -4383,6 +4410,9 @@ class GuardsStatePickler(FunctionPicklerBase):
                     torch._C._dispatch_keys(obj).raw_repr(),
                     ctx,
                     inner_data,
+                    obj.requires_grad,
+                    output_grad_dtype,
+                    safe_grad(obj),
                 )
 
             # _dispatch_keys() on a fake reports the fake's own keys: besides
@@ -4430,9 +4460,7 @@ class GuardsStatePickler(FunctionPicklerBase):
                     # permits one as a param) or a fake mirroring one has a real
                     # tensor.
                     safe_grad(obj),
-                    obj.grad_dtype
-                    if obj.requires_grad and not obj.is_leaf
-                    else obj.dtype,
+                    output_grad_dtype,
                 ),
                 # The state slot, not a constructor argument: pickle memoizes the
                 # tensor before saving state, so an attribute referring back to

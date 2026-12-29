@@ -319,11 +319,15 @@ std::string TensorCheck::check_verbose(
     fail_reason << "requires_grad mismatch. expected requires_grad="
                 << requires_grad_;
     return std::move(fail_reason).str();
-  } else if (
-      requires_grad_ &&
-      output_grad_dtype_ != torch::autograd::impl::output_grad_dtype(v)) {
-    fail_reason << "output gradient dtype mismatch";
-    return std::move(fail_reason).str();
+  } else if (requires_grad_) {
+    const auto actual = torch::autograd::impl::output_grad_dtype(v);
+    if (output_grad_dtype_ != actual) {
+      fail_reason << "grad_dtype mismatch. expected "
+                  << (output_grad_dtype_ ? c10::toString(*output_grad_dtype_)
+                                         : "None")
+                  << ", actual " << (actual ? c10::toString(*actual) : "None");
+      return std::move(fail_reason).str();
+    }
   }
   auto ndim = v.ndimension();
   if (ndim != dim_) {

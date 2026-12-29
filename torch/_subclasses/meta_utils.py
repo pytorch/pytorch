@@ -437,12 +437,14 @@ class MetaTensorDescriber:
         # TODO: Is it important to enable torch.inference_mode before querying
         # these values?
         is_inference_mode_disabled = getattr(tls, "disable_inference_mode", False)
+        requires_grad = t.requires_grad
+        dtype = t.dtype
         r: MetaTensorDesc[Any] = MetaTensorDesc(
             id=self.get_tensor_id(t),
             storage=storage,
             is_inference=False if is_inference_mode_disabled else t.is_inference(),
             is_leaf=is_leaf,
-            requires_grad=t.requires_grad,
+            requires_grad=requires_grad,
             # NB: ndim should be OK too but there is a disaster at
             # python test/dynamo/test_subclasses.py -k test_user_overridden_property_unsupported
             # Actually, this means that we have a little bit of a problem
@@ -452,7 +454,12 @@ class MetaTensorDescriber:
             # __torch_function__ around this call (gh-205666). Other callers,
             # such as torch/fx/_graph_pickler.py, leave it enabled.
             ndim=t.dim(),
-            dtype=t.dtype,
+            dtype=dtype,
+            output_grad_dtype=(
+                torch._C._get_output_grad_dtype(t)
+                if requires_grad and not is_leaf
+                else dtype
+            ),
             is_sparse=is_sparse,
             is_mkldnn=is_mkldnn,
             is_functorch_wrapped=is_functorch_wrapped,
@@ -678,6 +685,8 @@ class MetaTensorDesc(Generic[_TensorT]):
     id: MetaTensorId
     ndim: int
     dtype: torch.dtype
+    # None means that the output accepts gradients of any dtype.
+    output_grad_dtype: torch.dtype | None
     device: torch.device
 
     # NB: Sometimes, size, stride and storage_offset contain SymInt, in which
@@ -815,6 +824,10 @@ class MetaTensorDesc(Generic[_TensorT]):
             for field in dataclasses.fields(self)
             if not (
                 getattr(self, field.name) is field.default
+                or (
+                    field.name == "output_grad_dtype"
+                    and self.output_grad_dtype == self.dtype
+                )
                 or (
                     field.name == "dynamo_dynamic_indices"
                     and not getattr(self, field.name)
@@ -1622,6 +1635,11 @@ class MetaConverter(Generic[_TensorT]):
         if self.get_tensor_memo(t) is None:
             GRAD_TENSOR_SENTINEL_VALUE = -2
 
+            # Install a custom output edge once, after reconstructing the tensor.
+            # Functional tensors already mirror the edge from autograd_meta_from.
+            needs_custom_history = (
+                t.output_grad_dtype != t.dtype and t.autograd_meta_from is None
+            )
             with torch.inference_mode(t.is_inference):
                 if t.is_sparse:
                     is_leaf = t.is_leaf
@@ -1747,7 +1765,7 @@ class MetaConverter(Generic[_TensorT]):
                         )
                     if t.requires_grad:
                         r.requires_grad = True
-                    if t.requires_grad and not is_leaf:
+                    if t.requires_grad and not is_leaf and not needs_custom_history:
                         r = self._backward_error(r)
                 elif t.is_nested and not t.is_traceable_wrapper_subclass:
                     # TODO: Handle this better in Dynamo?
@@ -1803,7 +1821,7 @@ class MetaConverter(Generic[_TensorT]):
                         )
                     if t.requires_grad:
                         r.requires_grad = True
-                    if t.requires_grad and not is_leaf:
+                    if t.requires_grad and not is_leaf and not needs_custom_history:
                         r = self._backward_error(r)
                 elif t.is_functorch_wrapped:
                     if t.is_view:
@@ -2130,7 +2148,7 @@ class MetaConverter(Generic[_TensorT]):
                         )
                     if t.requires_grad:
                         r.requires_grad = t.requires_grad
-                        if not is_leaf:
+                        if not is_leaf and not needs_custom_history:
                             # Fake up some autograd history.
                             # Note: we *used* to call .clone() here to mock up some autograd history.
                             # This is bad for subclasses.
@@ -2298,6 +2316,12 @@ class MetaConverter(Generic[_TensorT]):
                                             t.size,
                                             t.stride,
                                         )
+
+                # Restore the edge before assigning a retained gradient, which
+                # is checked against it. This also covers tensors converted
+                # recursively (e.g. view bases) and then reused from the memo.
+                if needs_custom_history:
+                    torch._C._set_fake_tensor_history(r, t.output_grad_dtype)
 
                 if t.grad is not None:
                     from torch._dynamo.source import AttrSource

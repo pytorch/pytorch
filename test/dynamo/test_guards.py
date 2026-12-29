@@ -15,6 +15,27 @@ from torch.testing._internal.common_utils import HardwareClassification
 class GuardTests(torch._inductor.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_tensor_guard_after_split_base_mutation(self):
+        def fn(x):
+            return x + 1
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+        base = torch.arange(4.0, requires_grad=True) * 2
+        view, _ = base.split(2)
+        single = base[:2]
+        with torch.no_grad():
+            self.assertEqual(compiled(view), fn(view))
+            base.add_(1)
+            # Reading grad_fn would raise for the split and run a node
+            # creation hook for the slice. Guard checks must do neither.
+            nodes = []
+            with torch.autograd.graph.node_creation_hook(nodes.append):
+                self.assertEqual(compiled(view), fn(view))
+                self.assertEqual(compiled(single), fn(single))
+            self.assertEqual(nodes, [])
+        self.assertEqual(cnt.frame_count, 1)
+
     def test_guard_failure_fn(self):
         def fn(x, y, k):
             x = x + 1
