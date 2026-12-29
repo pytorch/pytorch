@@ -343,30 +343,6 @@ def non_kwarg_is_pinned(
     return r
 
 
-@register_op_impl(aten.set_.source_Storage)
-def set_source_storage(
-    fake_mode: FakeTensorMode | CppFakeTensorMode,
-    func: OpOverload,
-    self: FakeTensor,
-    source: torch.UntypedStorage,
-) -> FakeTensor:
-    size = source.nbytes() // self.element_size()
-    with fake_mode:
-        return aten.set_.source_Storage_storage_offset(self, source, 0, [size], [])
-
-
-@register_op_impl(aten.set.source_Storage)
-def set_source_storage_functional(
-    fake_mode: FakeTensorMode | CppFakeTensorMode,
-    func: OpOverload,
-    self: FakeTensor,
-    source: torch.UntypedStorage,
-) -> FakeTensor:
-    size = source.nbytes() // self.element_size()
-    with fake_mode:
-        return aten.set.source_Storage_storage_offset(self, source, 0, [size], [])
-
-
 # Legacy profiler ops return Tensors but don't follow tensor constructor patterns
 # They take string arguments and should not have device/dtype parameters added
 @register_op_impl(torch.ops.profiler._record_function_enter.default)

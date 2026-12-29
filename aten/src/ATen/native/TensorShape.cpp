@@ -336,9 +336,9 @@ Tensor _shape_as_tensor(const Tensor& self) {
 }
 
 Tensor& set_(Tensor& result, Storage source) {
-  int64_t new_size =
-      static_cast<int64_t>(source.nbytes() / result.dtype().itemsize());
-  return result.set_(std::move(source), 0, new_size, {});
+  c10::SymInt new_size =
+      source.sym_nbytes() / c10::SymInt(result.dtype().itemsize());
+  return result.set__symint(std::move(source), 0, {std::move(new_size)}, {});
 }
 
 // unify with cuda implementation?  This is not done to avoid a dispatch in

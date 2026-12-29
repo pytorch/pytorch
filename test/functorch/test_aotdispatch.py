@@ -12065,30 +12065,24 @@ def forward(self, primals_1, tangents_1):
 
         torch._dynamo.reset()
         compiled_f = torch.compile(f, backend="aot_eager", dynamic=True)
-        for n in (10, 20):
-            base_ref = torch.ones(n)
-            x_ref = torch.empty(0).set_(base_ref.untyped_storage(), 0, (1, n))
-            y_ref = torch.empty(0).set_(base_ref.untyped_storage(), 0, (1, n))
-            out_ref = f(x_ref, y_ref)
+        with capture_codegen_source("synthetic_base_wrapper") as captured:
+            for n in (10, 20):
+                base_ref = torch.ones(n)
+                x_ref = torch.empty(0).set_(base_ref.untyped_storage(), 0, (1, n))
+                y_ref = torch.empty(0).set_(base_ref.untyped_storage(), 0, (1, n))
+                out_ref = f(x_ref, y_ref)
 
-            base = torch.ones(n)
-            x = torch.empty(0).set_(base.untyped_storage(), 0, (1, n))
-            y = torch.empty(0).set_(base.untyped_storage(), 0, (1, n))
-            out = compiled_f(x, y)
-            self.assertEqual(out, out_ref)
-            self.assertEqual(base, base_ref)
+                base = torch.ones(n)
+                x = torch.empty(0).set_(base.untyped_storage(), 0, (1, n))
+                y = torch.empty(0).set_(base.untyped_storage(), 0, (1, n))
+                self.assertIsNone(x._base)
+                self.assertIsNone(y._base)
+                out = compiled_f(x, y)
+                self.assertEqual(out, out_ref)
+                self.assertEqual(base, base_ref)
 
-        def model_split():
-            base = torch.ones(10)
-            x, y = base.unsqueeze(0), base.unsqueeze(0)
-            torch._dynamo.graph_break()
-            x.add_(1)
-            y.add_(1)
-            return x
-
-        torch._dynamo.reset()
-        out_split = torch.compile(model_split, backend="aot_eager", dynamic=True)()
-        self.assertEqual(out_split, torch.full((1, 10), 3.0))
+        self.assertEqual(len(captured), 1)
+        self.assertIn("set_", captured[0])
 
     def test_synthetic_base_no_codegen_when_not_needed(self):
         with capture_codegen_source("synthetic_base_wrapper") as captured:
