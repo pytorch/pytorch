@@ -150,8 +150,6 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         self, tx: "InstructionTranslatorBase", item: VariableTracker
     ) -> VariableTracker:
         # tuplecontains: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L367-L377
-        # TODO(dynamo-team): Replace iter_contains by a proper impl. once we
-        # implement PyObject_RichCompare
         return iter_contains(self.items, item, tx)
 
     call_tree_map_branch = _seq_tree_map_branch
