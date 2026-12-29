@@ -1,0 +1,91 @@
+{
+  "version": 10,
+  "$comment": [
+    "The builds for windows-x86_64. cd-<family> is what the wheels are built with.",
+    "ci-<family> is the CI build: cd-<family> plus what CI changes. Its own settings win over inherited ones.",
+    "profile-ci.json and profile-cd.json include this file when PYTORCH_TARGET_PLATFORM names it."
+  ],
+  "include": [
+    "common.json"
+  ],
+  "configurePresets": [
+    {
+      "name": "cd-cpu",
+      "hidden": true,
+      "inherits": [
+        "cd"
+      ]
+    },
+    {
+      "name": "ci-cpu",
+      "hidden": true,
+      "$comment": "Windows CI builds without WERROR.",
+      "inherits": [
+        "ci",
+        "cd-cpu"
+      ],
+      "cacheVariables": {
+        "WERROR": "OFF"
+      }
+    },
+    {
+      "name": "cd-cuda",
+      "hidden": true,
+      "inherits": [
+        "cd"
+      ],
+      "cacheVariables": {
+        "TORCH_CUDA_ARCH_LIST": "7.5;8.0;8.6;9.0;10.0;12.0",
+        "USE_MAGMA": "OFF"
+      }
+    },
+    {
+      "name": "ci-cuda",
+      "hidden": true,
+      "$comment": "Windows CI builds without WERROR.",
+      "inherits": [
+        "ci",
+        "cd-cuda"
+      ],
+      "cacheVariables": {
+        "TORCH_CUDA_ARCH_LIST": "8.6",
+        "WERROR": "OFF"
+      }
+    },
+    {
+      "name": "cd-rocm",
+      "hidden": true,
+      "$comment": "No such build.",
+      "condition": {
+        "type": "const",
+        "value": false
+      }
+    },
+    {
+      "name": "ci-rocm",
+      "hidden": true,
+      "inherits": [
+        "cd-rocm"
+      ]
+    },
+    {
+      "name": "cd-xpu",
+      "hidden": true,
+      "inherits": [
+        "cd"
+      ]
+    },
+    {
+      "name": "ci-xpu",
+      "hidden": true,
+      "$comment": "Windows CI builds without WERROR.",
+      "inherits": [
+        "ci",
+        "cd-xpu"
+      ],
+      "cacheVariables": {
+        "WERROR": "OFF"
+      }
+    }
+  ]
+}
