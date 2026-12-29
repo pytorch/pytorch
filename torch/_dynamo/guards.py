@@ -758,7 +758,8 @@ _CHAINED_SOURCE_LAMBDAS: dict[type[Source], Callable[[Any], Any]] = {
 }
 
 # Chained sources whose guard manager is an accessor of the base's manager that
-# takes no argument besides the source name and the example value.
+# takes only the arguments every accessor takes: the source name, the example
+# value and the guard manager enum.
 _CHAINED_SOURCE_ACCESSORS: dict[type[Source], Callable[..., GuardManager]] = {
     TypeSource: GuardManager.type_manager,
     TypeDictSource: GuardManager.type_dict_manager,
