@@ -56,6 +56,9 @@ Signatures, error types and the artifact format may change between releases with
 deprecation cycle.
 ```
 
+`torch.precompile` is the same module under a shorter name: `torch.precompile.capture` is
+`torch.compiler.precompile.capture`, and `import torch.precompile` works as well.
+
 `torch.compiler.precompile` captures a whole computation -- `fn(model, x)`, with the
 model(s) passed as arguments -- ahead of time from the caller's own calls, and lowers it to
 a self-contained Python source artifact plus an acceleration cache that a fresh process
