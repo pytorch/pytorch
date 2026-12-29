@@ -601,23 +601,6 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             raise_observed_exception(KeyError, tx, args=[arg])
         return value
 
-    def getitem_const(
-        self, tx: "InstructionTranslatorBase", arg: VariableTracker
-    ) -> VariableTracker:
-        key = HashableTracker(arg)
-        if key not in self.items:
-            msg = f"Dictionary key {arg.value} not found during tracing"  # type: ignore[attr-defined]
-            unimplemented(
-                gb_type="key not found in dict",
-                context=f"Key {arg.value}",  # type: ignore[attr-defined]
-                explanation=msg,
-                hints=[
-                    "Check if the key exists in the dictionary before accessing it.",
-                    *graph_break_hints.USER_ERROR,
-                ],
-            )
-        return self.items[key]
-
     def maybe_getitem_const(self, arg: VariableTracker) -> VariableTracker | None:
         key = HashableTracker(arg)
         if key not in self.items:

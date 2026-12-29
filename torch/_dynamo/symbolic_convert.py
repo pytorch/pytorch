@@ -231,6 +231,7 @@ from .variables.object_protocol import (
     pyexception_class_check,
     pyexception_instance_check,
     pyiter_send,
+    pynumber_as_ssize_t,
     pyobject_format,
     pysequence_contains,
     type_is_immutable,
@@ -3995,17 +3996,21 @@ class InstructionTranslatorBase(
         from .variables.deques import DequeVariable
         from .variables.dicts import ConstDictVariable
 
-        # TODO(dynamo-team): Refactor this to use sq_item / mp_ass_subscript
-
         item_var = None
         try:
-            if isinstance(obj, (ListVariable, TupleVariable, DequeVariable)):
-                item_var = obj.getitem_const(
-                    self,  # pyrefly: ignore [bad-argument-type]
-                    key,
-                )
+            # Call the base slots directly: a subclass can override __getitem__,
+            # and __missing__ (defaultdict) can insert the key.
+            if isinstance(obj, ListVariable):
+                item_var = ListVariable.mp_subscript_impl(obj, self, key)
+            elif isinstance(obj, TupleVariable):
+                item_var = TupleVariable.mp_subscript_impl(obj, self, key)
+            elif isinstance(obj, DequeVariable):
+                index = pynumber_as_ssize_t(self, key)
+                item_var = DequeVariable.sq_item_impl(obj, self, index)
             elif isinstance(obj, ConstDictVariable):
-                item_var = obj.maybe_getitem_const(key)
+                present = ConstDictVariable.sq_contains_impl(obj, self, key)
+                if present.as_python_constant():
+                    item_var = ConstDictVariable.mp_subscript_impl(obj, self, key)
         except Exception:
             pass
         if isinstance(item_var, TensorVariable):

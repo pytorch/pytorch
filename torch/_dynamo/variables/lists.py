@@ -395,33 +395,6 @@ class ListVariable(VariableTracker):  # noqa: RVT001
     def as_proxy(self) -> Any:
         return self.python_type()(self._as_proxy())
 
-    def getitem_const(
-        self, tx: "InstructionTranslatorBase", arg: VariableTracker
-    ) -> VariableTracker:
-        if pyindex_check(maybe_get_python_type(arg)):
-            index = pynumber_as_ssize_t(tx, arg).as_python_constant()
-            try:
-                return self.items[index]
-            except IndexError:
-                raise_observed_exception(
-                    IndexError, tx, args=["list index out of range"]
-                )
-        elif pyslice_check(arg):
-            index = arg.as_index_slice(tx)
-            if index.step == 0:
-                raise_observed_exception(
-                    ValueError, tx, args=["slice step cannot be zero"]
-                )
-            # Slicing a list gives a new local, not sourced from self.
-            mutation_type = ValueMutationNew() if self.mutation_type else None
-            return self._new_list(self.items[index], mutation_type=mutation_type)
-        else:
-            raise_type_error(
-                tx,
-                f"{self.python_type_name()} indices must be integers or slices, "
-                f"not {arg.python_type_name()}",
-            )
-
     def unpack_var_sequence(
         self, tx: "InstructionTranslatorBase"
     ) -> list[VariableTracker]:
@@ -448,7 +421,29 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         key: VariableTracker,
     ) -> VariableTracker:
         # list_subscript: https://github.com/python/cpython/blob/62a6e898e01/Objects/listobject.c#L3689-L3710
-        return self.getitem_const(tx, key)
+        if pyindex_check(maybe_get_python_type(key)):
+            index = pynumber_as_ssize_t(tx, key).as_python_constant()
+            try:
+                return self.items[index]
+            except IndexError:
+                raise_observed_exception(
+                    IndexError, tx, args=["list index out of range"]
+                )
+        elif pyslice_check(key):
+            index = key.as_index_slice(tx)
+            if index.step == 0:
+                raise_observed_exception(
+                    ValueError, tx, args=["slice step cannot be zero"]
+                )
+            # Slicing a list gives a new local, not sourced from self.
+            mutation_type = ValueMutationNew() if self.mutation_type else None
+            return self._new_list(self.items[index], mutation_type=mutation_type)
+        else:
+            raise_type_error(
+                tx,
+                f"{self.python_type_name()} indices must be integers or slices, "
+                f"not {key.python_type_name()}",
+            )
 
     def sq_item_impl(
         self,
