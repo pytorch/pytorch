@@ -5647,23 +5647,34 @@ def empty_like(
         )
 
     # memory_format == torch.preserve_format
-    # Match ATen: dense tensors keep exact strides (including size-1 dims).
-    # compute_elementwise_output_logical_to_physical_perm treats unusual
-    # size-1 strides as contiguous and would normalize them (#197815).
-    if utils.is_non_overlapping_and_dense_or_false(a):
-        return torch.empty_strided(
-            a.shape,
-            a.stride(),
-            dtype=dtype,
-            layout=layout,
-            device=device,
-            requires_grad=requires_grad,
-            pin_memory=pin_memory,
-        )
-
     logical_to_physical_perm, _ = (
         utils.compute_elementwise_output_logical_to_physical_perm(a)
     )
+    # The perm path treats unusual size-1 strides as contiguous and would
+    # normalize them (#197815). Keep empty_permuted when it already reproduces
+    # the strides, so contiguous empty_like still lowers to aten.empty.
+    if utils.is_non_overlapping_and_dense_or_false(a):
+        from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+        physical_shape = utils.apply_perm(a.shape, logical_to_physical_perm)
+        physical_strides = utils.make_contiguous_strides_for(physical_shape)
+        predicted = utils.apply_perm(
+            physical_strides, utils.invert_perm(logical_to_physical_perm)
+        )
+        strides = a.stride()
+        if len(predicted) != len(strides) or not all(
+            guard_or_false(p == s) for p, s in zip(predicted, strides)
+        ):
+            return torch.empty_strided(
+                a.shape,
+                strides,
+                dtype=dtype,
+                layout=layout,
+                device=device,
+                requires_grad=requires_grad,
+                pin_memory=pin_memory,
+            )
+
     # identity perm is [2, 1, 0]
     return torch.empty_permuted(
         a.shape,
