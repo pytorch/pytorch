@@ -1383,6 +1383,8 @@ def config_to_command(
 
     # Runtime → --device flag (strip platform suffix like _x86_zen)
     device_flag = runtime.split("_")[0]  # "cpu_x86_zen" → "cpu"
+    if device_flag == "rocm":
+        device_flag = "cuda"
 
     cmd_parts = [
         "python",
@@ -1409,10 +1411,12 @@ def config_to_command(
     if "aot_inductor" in backend_variant:
         cmd_parts.append("--export-aot-inductor")
         cmd_parts.append("--disable-cudagraphs")
+    if "deterministic_perf" in backend_variant:
+        cmd_parts.extend(["--disable-cudagraphs", "--deterministic"])
 
     cmd_parts.extend(["--performance", "--cold-start-latency"])
-    # Same rule as test_perf_for_dashboard in .ci/pytorch/test.sh.
-    if "--disable-cudagraphs" in cmd_parts and device_flag in ("cuda", "rocm"):
+    # As in test_perf_for_dashboard in .ci/pytorch/test.sh.
+    if "--disable-cudagraphs" in cmd_parts and device_flag == "cuda":
         cmd_parts.append("--use-warm-peak-memory")
 
     if model:

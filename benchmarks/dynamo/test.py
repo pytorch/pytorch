@@ -13,7 +13,12 @@ from contextlib import nullcontext, redirect_stdout
 from unittest import mock
 
 import torch
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    TestCase,
+)
 
 from . import common
 from .common import parse_args, run
@@ -29,6 +34,7 @@ except ImportError:
         return False
 
 
+@instantiate_parametrized_tests
 class TestDynamoBenchmark(TestCase):
     def test_eager_warmup_does_not_retain_compiled_model(self) -> None:
         live_copies = weakref.WeakSet()
@@ -179,27 +185,30 @@ class TestDynamoBenchmark(TestCase):
         )
         self.assertFalse(args.use_warm_peak_memory)
 
-    def test_repro_command_uses_warm_peak_memory_like_ci(self) -> None:
+    @parametrize(
+        "config,warm",
+        [
+            ("inductor_no_cudagraphs_torchbench_bfloat16_inference_cuda_b200", True),
+            ("inductor_cpp_wrapper_torchbench_bfloat16_inference_cuda_b200", True),
+            ("inductor_aot_inductor_torchbench_bfloat16_inference_cuda_b200", True),
+            ("inductor_deterministic_perf_torchbench_amp_training_cuda_h100", True),
+            ("inductor_no_cudagraphs_torchbench_amp_training_rocm", True),
+            # A cudagraph replay does not allocate, so its warm peak is too low.
+            ("inductor_with_cudagraphs_torchbench_bfloat16_inference_cuda_b200", False),
+            ("inductor_max_autotune_torchbench_bfloat16_inference_cuda_b200", False),
+            # CPU memory is the process RSS, which a warm call does not reset.
+            ("inductor_no_cudagraphs_torchbench_amp_inference_cpu_x86", False),
+            ("inductor_no_cudagraphs_torchbench_bfloat16_inference_xpu", False),
+        ],
+    )
+    def test_repro_command_warm_peak_memory(self, config: str, warm: bool) -> None:
         from . import perf_cli
 
-        def uses_warm_peak(config: str) -> bool:
-            command = perf_cli.config_to_command(config, "torchbench")
-            return "--use-warm-peak-memory" in command.split()
-
-        cuda = "torchbench_bfloat16_inference_cuda_b200"
-        self.assertTrue(uses_warm_peak(f"inductor_no_cudagraphs_{cuda}"))
-        self.assertTrue(uses_warm_peak(f"inductor_aot_inductor_{cuda}"))
-        self.assertTrue(uses_warm_peak(f"inductor_cpp_wrapper_{cuda}"))
-        self.assertTrue(
-            uses_warm_peak("inductor_no_cudagraphs_torchbench_amp_training_rocm")
-        )
-        # A cudagraph replay does not allocate, so its warm peak is too low.
-        self.assertFalse(uses_warm_peak(f"inductor_with_cudagraphs_{cuda}"))
-        self.assertFalse(uses_warm_peak(f"inductor_max_autotune_{cuda}"))
-        # CPU memory is the process RSS, which a warm call does not reset.
-        self.assertFalse(
-            uses_warm_peak("inductor_no_cudagraphs_torchbench_amp_inference_cpu_x86")
-        )
+        command = perf_cli.config_to_command(config, "torchbench").split()
+        self.assertEqual("--use-warm-peak-memory" in command, warm)
+        if warm:
+            self.assertIn("--disable-cudagraphs", command)
+            self.assertEqual(command[command.index("--device") + 1], "cuda")
 
     def test_detectron2_maskrcnn_uses_iou_for_bool_masks(self) -> None:
         runner = TorchBenchmarkRunner()
