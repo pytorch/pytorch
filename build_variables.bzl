@@ -989,6 +989,7 @@ libtorch_python_core_sources = [
     "torch/csrc/dynamo/eval_frame_cpp.cpp",
     "torch/csrc/dynamo/extra_state.cpp",
     "torch/csrc/dynamo/framelocals_mapping.cpp",
+    "torch/csrc/dynamo/global_state_guard.cpp",
     "torch/csrc/dynamo/guards.cpp",
     "torch/csrc/dynamo/inductor_runtime_helpers.cpp",
     "torch/csrc/dynamo/tensor_guards.cpp",
