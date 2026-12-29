@@ -334,63 +334,6 @@ class TestBucketingTrace(torch._dynamo.test_case.TestCase):
         self.assertTrue(any("u0" in shape for shape in symbolic_shapes))
         self.assertTrue(any("(u0//4)" in shape for shape in symbolic_shapes))
 
-    def test_pre_bucket_reduce_scatter_chunk_cat_handles_uneven_and_empty(self):
-        group_size = 4
-        inputs = [
-            torch.arange(20, dtype=torch.float32).reshape(5, 4),
-            torch.arange(12, dtype=torch.float32).reshape(6, 2),
-            torch.empty(0, 3),
-        ]
-
-        rank_chunks = []
-        for rank in range(group_size):
-            chunks = []
-            for value in inputs:
-                if value.numel() == 0:
-                    continue
-                chunk_size = (value.shape[0] + group_size - 1) // group_size
-                chunk = value.narrow(
-                    0,
-                    min(rank * chunk_size, value.shape[0]),
-                    max(
-                        0,
-                        min(chunk_size, value.shape[0] - rank * chunk_size),
-                    ),
-                ).flatten()
-                chunks.append(
-                    torch.nn.functional.pad(
-                        chunk,
-                        (0, chunk_size * value[0].numel() - chunk.numel()),
-                    )
-                )
-            rank_chunks.append(torch.cat(chunks))
-        expected = torch.cat(rank_chunks)
-
-        actual = _pre_bucket_reduce_scatter(
-            inputs,
-            group_size,
-            list(range(len(inputs))),
-        )
-
-        self.assertEqual(actual, expected)
-        packed_second_input = torch.nn.functional.pad(inputs[1], (0, 0, 0, 2))
-        self.assertEqual(
-            _pre_bucket_reduce_scatter(
-                [inputs[0], packed_second_input, inputs[2]],
-                group_size,
-                [0],
-            ),
-            expected,
-        )
-        self.assertEqual(
-            _pre_bucket_reduce_scatter(
-                [torch.empty(0, 3), torch.empty(4, 0)],
-                group_size,
-                [0, 1],
-            ).numel(),
-            0,
-        )
-
     def test_pre_bucket_reduce_scatter_preserves_packed_symbolic_numel(self):
         fake_mode = FakeTensorMode(
             allow_non_fake_inputs=True,
@@ -715,6 +658,63 @@ class TestBucketingTraceAccelerator(torch._dynamo.test_case.TestCase):
 
         expected = torch.cat([value.reshape(-1) for value in inputs])
         self.assertEqual(actual, expected)
+
+    def test_pre_bucket_reduce_scatter_chunk_cat_handles_uneven_and_empty(self):
+        group_size = 4
+        inputs = [
+            torch.arange(20, dtype=torch.float32).reshape(5, 4),
+            torch.arange(12, dtype=torch.float32).reshape(6, 2),
+            torch.empty(0, 3),
+        ]
+
+        rank_chunks = []
+        for rank in range(group_size):
+            chunks = []
+            for value in inputs:
+                if value.numel() == 0:
+                    continue
+                chunk_size = (value.shape[0] + group_size - 1) // group_size
+                chunk = value.narrow(
+                    0,
+                    min(rank * chunk_size, value.shape[0]),
+                    max(
+                        0,
+                        min(chunk_size, value.shape[0] - rank * chunk_size),
+                    ),
+                ).flatten()
+                chunks.append(
+                    torch.nn.functional.pad(
+                        chunk,
+                        (0, chunk_size * value[0].numel() - chunk.numel()),
+                    )
+                )
+            rank_chunks.append(torch.cat(chunks))
+        expected = torch.cat(rank_chunks)
+
+        actual = _pre_bucket_reduce_scatter(
+            inputs,
+            group_size,
+            list(range(len(inputs))),
+        )
+
+        self.assertEqual(actual, expected)
+        packed_second_input = torch.nn.functional.pad(inputs[1], (0, 0, 0, 2))
+        self.assertEqual(
+            _pre_bucket_reduce_scatter(
+                [inputs[0], packed_second_input, inputs[2]],
+                group_size,
+                [0],
+            ),
+            expected,
+        )
+        self.assertEqual(
+            _pre_bucket_reduce_scatter(
+                [torch.empty(0, 3), torch.empty(4, 0)],
+                group_size,
+                [0, 1],
+            ).numel(),
+            0,
+        )
 
 
 class TestSimpleOverlap(torch._dynamo.test_case.TestCase):
@@ -3462,76 +3462,6 @@ class TestSyncDecisionCrossRanksAccelerator(_SyncDecisionCrossRanksBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @skip_if_lt_x_gpu(2)
-    def test_sync_decision_cross_ranks(self):
-        from torch._functorch.partitioners import _sync_decision_cross_ranks
-
-        test_graph = torch.fx.Graph()
-        node1 = test_graph.placeholder("x")
-
-        ag1 = test_graph.create_node(
-            "call_function",
-            torch.ops._c10d_functional.all_gather_into_tensor.default,
-            (node1,),
-        )
-        wt1 = test_graph.create_node(
-            "call_function", torch.ops._c10d_functional.wait_tensor.default, (ag1,)
-        )
-        wt1.meta["val"] = torch.randn(10, 10)
-
-        ag2 = test_graph.create_node(
-            "call_function",
-            torch.ops._c10d_functional.all_gather_into_tensor.default,
-            (node1,),
-        )
-        wt2 = test_graph.create_node(
-            "call_function", torch.ops._c10d_functional.wait_tensor.default, (ag2,)
-        )
-        wt2.meta["val"] = torch.randn(10, 20)
-        if self.rank == 0:
-            saved_values = [wt1]
-        else:
-            saved_values = [wt2]
-
-        self._init_process_group()
-        saved_values = _sync_decision_cross_ranks(test_graph, saved_values)
-        self.assertEqual(saved_values, [wt1])
-
-    @skip_if_lt_x_gpu(2)
-    def test_sync_decision_cross_ranks_different_inputs_skips_sync(self):
-        # When ranks have structurally different graphs, has_same_nodes returns
-        # False and the cross-rank sync is skipped, so each rank keeps its own
-        # saved_values instead of converging to a single rank's decision.
-        from torch._functorch.partitioners import _sync_decision_cross_ranks
-
-        test_graph = torch.fx.Graph()
-        node1 = test_graph.placeholder("x")
-        ag = test_graph.create_node(
-            "call_function",
-            torch.ops._c10d_functional.all_gather_into_tensor.default,
-            (node1,),
-        )
-        wt = test_graph.create_node(
-            "call_function", torch.ops._c10d_functional.wait_tensor.default, (ag,)
-        )
-        wt.meta["val"] = torch.randn(10, 10)
-
-        # Diverge the graph structure across ranks so the canonical hashes differ.
-        if self.rank == 0:
-            extra = test_graph.create_node(
-                "call_function", torch.ops.aten.relu.default, (wt,)
-            )
-        else:
-            extra = test_graph.create_node(
-                "call_function", torch.ops.aten.neg.default, (wt,)
-            )
-        extra.meta["val"] = torch.randn(10, 10)
-        test_graph.output((extra,))
-
-        self._init_process_group()
-        saved_values = _sync_decision_cross_ranks(test_graph, [extra])
-        self.assertEqual(saved_values, [extra])
-
-    @skip_if_lt_x_gpu(2)
     def test_sync_decision_cross_ranks_different_node_order(self):
         # Reproduces the cross-rank sync bug: when ranks have topologically
         # identical graphs but different node creation orders (from different
@@ -3624,94 +3554,6 @@ class TestSyncDecisionCrossRanksAccelerator(_SyncDecisionCrossRanksBase):
         result_targets = [None, None]
         torch.distributed.all_gather_object(result_targets, str(result[0].target))
         self.assertEqual(result_targets[0], result_targets[1])
-
-    @skip_if_lt_x_gpu(2)
-    def test_sync_decision_cross_ranks_invalid_node_error(self):
-        # Reproduces the "Node X was invalid, but is output" assertion error.
-        #
-        # When two ranks have isomorphic graphs with matching node names and
-        # iteration order (so has_same_nodes returns True), but the same name
-        # maps to structurally different nodes across ranks, the old name-based
-        # sync communicates the wrong saved values. Using these wrong values
-        # for backward graph extraction triggers the assertion.
-        #
-        # Setup: both ranks create two relu nodes in the same order, but
-        # wire them to different placeholders:
-        #   Rank 0: relu="relu(p1)", relu_1="relu(p2)"
-        #   Rank 1: relu="relu(p2)", relu_1="relu(p1)"
-        # The backward computation needs relu(p1). On rank 0 that's "relu",
-        # on rank 1 that's "relu_1". Name-based sync broadcasts "relu" →
-        # rank 1 gets relu(p2) instead → backward extraction fails.
-        from torch._functorch._aot_autograd.descriptors import PlainAOTOutput
-        from torch._functorch.partitioners import (
-            _extract_graph_with_inputs_outputs,
-            _sync_decision_cross_ranks,
-        )
-
-        test_graph = torch.fx.Graph()
-        p1 = test_graph.placeholder("primals_1")
-        p1.meta["val"] = torch.randn(10, 8)
-        p2 = test_graph.placeholder("primals_2")
-        p2.meta["val"] = torch.randn(10, 8)
-        t1 = test_graph.placeholder("tangents_1")
-        t1.meta["val"] = torch.randn(10, 8)
-
-        # Both ranks create relu nodes in the same order → same auto-names.
-        # But the wiring to placeholders differs across ranks.
-        if self.rank == 0:
-            relu_a = test_graph.create_node(
-                "call_function", torch.ops.aten.relu.default, (p1,)
-            )
-            relu_b = test_graph.create_node(
-                "call_function", torch.ops.aten.relu.default, (p2,)
-            )
-        else:
-            relu_a = test_graph.create_node(
-                "call_function", torch.ops.aten.relu.default, (p2,)
-            )
-            relu_b = test_graph.create_node(
-                "call_function", torch.ops.aten.relu.default, (p1,)
-            )
-        relu_a.meta["val"] = torch.randn(10, 8)
-        relu_b.meta["val"] = torch.randn(10, 8)
-
-        # Collective (required for has_collectives to return True)
-        ag = test_graph.create_node(
-            "call_function",
-            torch.ops._c10d_functional.all_gather_into_tensor.default,
-            (relu_a,),
-        )
-        wt = test_graph.create_node(
-            "call_function",
-            torch.ops._c10d_functional.wait_tensor.default,
-            (ag,),
-        )
-        wt.meta["val"] = torch.randn(10, 8)
-
-        # Backward: grad depends on relu(p1) specifically.
-        # On rank 0 that's relu_a, on rank 1 that's relu_b.
-        relu_p1 = relu_a if self.rank == 0 else relu_b
-        grad = test_graph.create_node(
-            "call_function", torch.ops.aten.mul.Tensor, (t1, relu_p1)
-        )
-        grad.meta["val"] = torch.randn(10, 8)
-
-        test_graph.output((wt, relu_b, grad))
-
-        self._init_process_group()
-
-        # Each rank correctly identifies relu(p1) as the node to save.
-        saved_values = [relu_p1]
-        result = _sync_decision_cross_ranks(test_graph, saved_values)
-
-        # Extract backward subgraph using the synced saved values.
-        # Without the fix: wrong node → "Node mul was invalid, but is output"
-        bwd_inputs = [t1] + result
-        bwd_outputs = [grad]
-        bwd_descs = [PlainAOTOutput(idx=0)]
-        _extract_graph_with_inputs_outputs(
-            test_graph, bwd_inputs, bwd_outputs, bwd_descs
-        )
 
     @skip_if_lt_x_gpu(2)
     def test_align_runtime_estimations_across_all_distributed_ranks(self):
@@ -4826,6 +4668,164 @@ class TestCompileSyncPgCrossRanks(MultiProcessTestCase):
         pg = get_compile_sync_pg()
         device = torch.device(c10d.distributed_c10d._get_object_coll_device(pg))
         self.assertEqual(pg._get_backend(device).options._timeout, timeout)
+
+    @requires_gloo()
+    def test_sync_decision_cross_ranks(self):
+        from torch._functorch.partitioners import _sync_decision_cross_ranks
+
+        test_graph = torch.fx.Graph()
+        node1 = test_graph.placeholder("x")
+
+        ag1 = test_graph.create_node(
+            "call_function",
+            torch.ops._c10d_functional.all_gather_into_tensor.default,
+            (node1,),
+        )
+        wt1 = test_graph.create_node(
+            "call_function", torch.ops._c10d_functional.wait_tensor.default, (ag1,)
+        )
+        wt1.meta["val"] = torch.randn(10, 10)
+
+        ag2 = test_graph.create_node(
+            "call_function",
+            torch.ops._c10d_functional.all_gather_into_tensor.default,
+            (node1,),
+        )
+        wt2 = test_graph.create_node(
+            "call_function", torch.ops._c10d_functional.wait_tensor.default, (ag2,)
+        )
+        wt2.meta["val"] = torch.randn(10, 20)
+        if self.rank == 0:
+            saved_values = [wt1]
+        else:
+            saved_values = [wt2]
+
+        self._init_process_group()
+        saved_values = _sync_decision_cross_ranks(test_graph, saved_values)
+        self.assertEqual(saved_values, [wt1])
+
+    @requires_gloo()
+    def test_sync_decision_cross_ranks_different_inputs_skips_sync(self):
+        # When ranks have structurally different graphs, has_same_nodes returns
+        # False and the cross-rank sync is skipped, so each rank keeps its own
+        # saved_values instead of converging to a single rank's decision.
+        from torch._functorch.partitioners import _sync_decision_cross_ranks
+
+        test_graph = torch.fx.Graph()
+        node1 = test_graph.placeholder("x")
+        ag = test_graph.create_node(
+            "call_function",
+            torch.ops._c10d_functional.all_gather_into_tensor.default,
+            (node1,),
+        )
+        wt = test_graph.create_node(
+            "call_function", torch.ops._c10d_functional.wait_tensor.default, (ag,)
+        )
+        wt.meta["val"] = torch.randn(10, 10)
+
+        # Diverge the graph structure across ranks so the canonical hashes differ.
+        if self.rank == 0:
+            extra = test_graph.create_node(
+                "call_function", torch.ops.aten.relu.default, (wt,)
+            )
+        else:
+            extra = test_graph.create_node(
+                "call_function", torch.ops.aten.neg.default, (wt,)
+            )
+        extra.meta["val"] = torch.randn(10, 10)
+        test_graph.output((extra,))
+
+        self._init_process_group()
+        saved_values = _sync_decision_cross_ranks(test_graph, [extra])
+        self.assertEqual(saved_values, [extra])
+
+    @requires_gloo()
+    def test_sync_decision_cross_ranks_invalid_node_error(self):
+        # Reproduces the "Node X was invalid, but is output" assertion error.
+        #
+        # When two ranks have isomorphic graphs with matching node names and
+        # iteration order (so has_same_nodes returns True), but the same name
+        # maps to structurally different nodes across ranks, the old name-based
+        # sync communicates the wrong saved values. Using these wrong values
+        # for backward graph extraction triggers the assertion.
+        #
+        # Setup: both ranks create two relu nodes in the same order, but
+        # wire them to different placeholders:
+        #   Rank 0: relu="relu(p1)", relu_1="relu(p2)"
+        #   Rank 1: relu="relu(p2)", relu_1="relu(p1)"
+        # The backward computation needs relu(p1). On rank 0 that's "relu",
+        # on rank 1 that's "relu_1". Name-based sync broadcasts "relu" →
+        # rank 1 gets relu(p2) instead → backward extraction fails.
+        from torch._functorch._aot_autograd.descriptors import PlainAOTOutput
+        from torch._functorch.partitioners import (
+            _extract_graph_with_inputs_outputs,
+            _sync_decision_cross_ranks,
+        )
+
+        test_graph = torch.fx.Graph()
+        p1 = test_graph.placeholder("primals_1")
+        p1.meta["val"] = torch.randn(10, 8)
+        p2 = test_graph.placeholder("primals_2")
+        p2.meta["val"] = torch.randn(10, 8)
+        t1 = test_graph.placeholder("tangents_1")
+        t1.meta["val"] = torch.randn(10, 8)
+
+        # Both ranks create relu nodes in the same order → same auto-names.
+        # But the wiring to placeholders differs across ranks.
+        if self.rank == 0:
+            relu_a = test_graph.create_node(
+                "call_function", torch.ops.aten.relu.default, (p1,)
+            )
+            relu_b = test_graph.create_node(
+                "call_function", torch.ops.aten.relu.default, (p2,)
+            )
+        else:
+            relu_a = test_graph.create_node(
+                "call_function", torch.ops.aten.relu.default, (p2,)
+            )
+            relu_b = test_graph.create_node(
+                "call_function", torch.ops.aten.relu.default, (p1,)
+            )
+        relu_a.meta["val"] = torch.randn(10, 8)
+        relu_b.meta["val"] = torch.randn(10, 8)
+
+        # Collective (required for has_collectives to return True)
+        ag = test_graph.create_node(
+            "call_function",
+            torch.ops._c10d_functional.all_gather_into_tensor.default,
+            (relu_a,),
+        )
+        wt = test_graph.create_node(
+            "call_function",
+            torch.ops._c10d_functional.wait_tensor.default,
+            (ag,),
+        )
+        wt.meta["val"] = torch.randn(10, 8)
+
+        # Backward: grad depends on relu(p1) specifically.
+        # On rank 0 that's relu_a, on rank 1 that's relu_b.
+        relu_p1 = relu_a if self.rank == 0 else relu_b
+        grad = test_graph.create_node(
+            "call_function", torch.ops.aten.mul.Tensor, (t1, relu_p1)
+        )
+        grad.meta["val"] = torch.randn(10, 8)
+
+        test_graph.output((wt, relu_b, grad))
+
+        self._init_process_group()
+
+        # Each rank correctly identifies relu(p1) as the node to save.
+        saved_values = [relu_p1]
+        result = _sync_decision_cross_ranks(test_graph, saved_values)
+
+        # Extract backward subgraph using the synced saved values.
+        # Without the fix: wrong node → "Node mul was invalid, but is output"
+        bwd_inputs = [t1] + result
+        bwd_outputs = [grad]
+        bwd_descs = [PlainAOTOutput(idx=0)]
+        _extract_graph_with_inputs_outputs(
+            test_graph, bwd_inputs, bwd_outputs, bwd_descs
+        )
 
 
 class TestNodeGroupNameResolution(torch._dynamo.test_case.TestCase):
