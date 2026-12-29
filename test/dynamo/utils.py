@@ -4,10 +4,16 @@ import importlib
 import os
 import sys
 import types
+import unittest
 from contextlib import contextmanager
 
 import torch
 import torch._dynamo
+import torch._inductor.test_case
+from torch._dynamo.package import DynamoCache
+from torch._dynamo.precompile_context import PrecompileContext
+from torch._inductor.runtime.runtime_utils import cache_dir
+from torch.testing._internal.common_utils import IS_FBCODE
 
 
 MyTuple = collections.namedtuple("MyTuple", ["a", "b", "ab"])
@@ -68,3 +74,37 @@ def install_guard_manager_testing_hook(hook_fn):
         yield
     finally:
         torch._dynamo.guards.guard_manager_testing_hook_fn = old_value
+
+
+class BottomlessReduce:
+    # Every save reduces to a fresh instance, so the pickler recurses without
+    # bound on every Python version (3.14's C pickler no longer overflows on a
+    # merely deep list).
+    def __reduce__(self):
+        return (BottomlessReduce, (BottomlessReduce(),))
+
+
+# On fbcode's Python 3.14 an unbounded recursion through the C pickler can run
+# past the interpreter's stack-address recursion guard and segfault the whole
+# test process instead of raising RecursionError.
+skipIfCPicklerOverflowCrashes = unittest.skipIf(
+    IS_FBCODE and sys.version_info >= (3, 14),
+    "C pickler stack overflow segfaults instead of raising RecursionError",
+)
+
+
+class AOTCompileTestCase(torch._inductor.test_case.TestCase):
+    """Base of the test_aot_compile*.py classes: a fresh Dynamo for every test and a
+    package path of its own."""
+
+    def path(self):
+        path = os.path.join(cache_dir(), f"package_{self.id()}")
+        os.makedirs(path, exist_ok=True)
+        return os.path.join(path, "model.pt")
+
+    def setUp(self):
+        super().setUp()
+        torch._dynamo.reset()
+        torch._dynamo.utils.counters.clear()
+        DynamoCache.clear()
+        PrecompileContext.clear()
