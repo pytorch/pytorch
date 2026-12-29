@@ -29,7 +29,6 @@ import enum
 import functools
 import inspect
 import logging
-import math
 import re
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
@@ -80,7 +79,6 @@ from ..source import (
 from ..utils import (
     _is_tensorify_enabled,
     check_constant_args,
-    check_positional,
     check_unspec_or_constant_args,
     fqn,
     guard_if_dyn,
@@ -102,16 +100,9 @@ from .ctx_manager import (
     ProfilerRecordFunctionContextVariable,
     TorchFunctionDisableVariable,
 )
-from .distributed import DistributedVariable
 from .functions import bind_args_cached
 from .lists import ListVariable
-from .object_protocol import (
-    mro_lookup,
-    pynumber_index,
-    python_constant_repr_impl,
-    vt_is_iterable,
-)
-from .script_object import CustomClassObjectVariable
+from .object_protocol import mro_lookup, python_constant_repr_impl, vt_is_iterable
 from .torch_function import (
     can_dispatch_torch_function,
     dispatch_torch_function,
@@ -137,7 +128,6 @@ if TYPE_CHECKING:
     from torch.utils._pytree import TreeSpec
 
 
-V = TypeVar("V")
 T = TypeVar("T")
 
 log = logging.getLogger(__name__)
@@ -329,31 +319,6 @@ methods_consuming_unbacked_scalars: frozenset[str] = frozenset(
     for name in (fn.__name__, fn.__name__ + "_")
     if hasattr(torch.Tensor, name)
 )
-
-
-@functools.cache
-def tracing_state_functions() -> dict[Callable[[], Any], bool | None]:
-    # Defined as a function to avoid circular import like torch.onnx
-    return {
-        torch.jit.is_scripting: False,
-        torch.jit.is_tracing: False,
-        torch._C._get_tracing_state: None,
-        torch._C._is_tracing: False,
-        torch.fx._symbolic_trace.is_fx_tracing: False,
-        torch.fx._symbolic_trace.is_fx_symbolic_tracing: False,
-        torch.onnx.is_in_onnx_export: False,
-        # pyrefly: ignore [deprecated]
-        torch._dynamo.external_utils.is_compiling: True,
-        # pyrefly: ignore [deprecated]
-        torch._utils.is_compiling: True,
-        torch.compiler.is_compiling: True,
-        torch.compiler.is_dynamo_compiling: True,
-        torch.compiler.is_exporting: True,
-        torch._dynamo.eval_frame._is_in_optimized_module: True,
-        # Look into https://github.com/pytorch/pytorch/pull/164721 why this is
-        # turned to True for Dynamo.
-        torch.nn.modules.activation._is_make_fx_tracing: True,
-    }
 
 
 bin_ops = dict.fromkeys(["add", "sub", "mul", "div", "sqrt"])
@@ -903,8 +868,12 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
         from . import (
             _torch_handlers_autograd,
             _torch_handlers_checks,
+            _torch_handlers_compiler,
             _torch_handlers_devices,
+            _torch_handlers_distributed,
             _torch_handlers_global_state,
+            _torch_handlers_math,
+            _torch_handlers_nn,
             _torch_handlers_overrides,
             _torch_handlers_symbolic_shapes,
         )
@@ -912,13 +881,15 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
         registry = TorchHandlerRegistry()
         registry.update(_torch_handlers_autograd.registry)
         registry.update(_torch_handlers_checks.registry)
+        registry.update(_torch_handlers_compiler.registry)
         registry.update(_torch_handlers_devices.registry)
+        registry.update(_torch_handlers_distributed.registry)
         registry.update(_torch_handlers_global_state.registry)
+        registry.update(_torch_handlers_math.registry)
+        registry.update(_torch_handlers_nn.registry)
         registry.update(_torch_handlers_overrides.registry)
         registry.update(_torch_handlers_symbolic_shapes.registry)
         register = registry.register
-
-        from torch.backends.cuda import SDPAParams
 
         from . import (
             ConstantVariable,
@@ -926,222 +897,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             TensorVariable,
             UserDefinedObjectVariable,
         )
-        from .builder import wrap_fx_proxy, wrap_fx_proxy_cls
-
-        @register(*tracing_state_functions())
-        def handle_tracing_state_functions(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            if args:
-                raise AssertionError(
-                    f"Tracing state functions expect no args, got {len(args)}"
-                )
-            if kwargs:
-                raise AssertionError(
-                    f"Tracing state functions expect no kwargs, got {len(kwargs)}"
-                )
-            # See: https://github.com/pytorch/pytorch/issues/110765
-            if self.value in (
-                # pyrefly: ignore [deprecated]
-                torch._utils.is_compiling,
-                # pyrefly: ignore [deprecated]
-                torch._dynamo.external_utils.is_compiling,
-                torch.compiler.is_compiling,
-                torch.compiler.is_dynamo_compiling,
-                torch.compiler.is_exporting,
-                torch._dynamo.eval_frame._is_in_optimized_module,
-            ):
-                tx.mark_inconsistent_side_effects()
-            # Read dynamically: the cached dict always has True, but
-            # is_exporting() should only be True during torch.export.
-            if self.value is torch.compiler.is_exporting:
-                return VariableTracker.build(tx, torch.compiler.is_exporting())
-            return VariableTracker.build(tx, tracing_state_functions()[self.value])
-
-        @register(math.ceil)
-        def handle_ceil(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker | None:
-            from .object_protocol import pyfloat_as_double
-
-            no_keywords(tx, "math.ceil", kwargs)
-            if len(args) != 1:
-                raise_type_error(
-                    tx, f"math.ceil() takes exactly one argument ({len(args)} given)"
-                )
-            (arg,) = args
-            if not isinstance(arg, variables.UserDefinedObjectVariable):
-                return None
-
-            result = arg._maybe_call_special(tx, "__ceil__", [])
-            if result is not None:
-                return result
-
-            return self.call_function(tx, [pyfloat_as_double(tx, arg)], {})
-
-        @register(math.floor)
-        def handle_floor(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker | None:
-            from .object_protocol import pyfloat_as_double
-
-            no_keywords(tx, "math.floor", kwargs)
-            if len(args) != 1:
-                raise_type_error(
-                    tx, f"math.floor() takes exactly one argument ({len(args)} given)"
-                )
-            (arg,) = args
-            if not isinstance(arg, variables.UserDefinedObjectVariable):
-                return None
-
-            result = arg._maybe_call_special(tx, "__floor__", [])
-            if result is not None:
-                return result
-
-            return self.call_function(tx, [pyfloat_as_double(tx, arg)], {})
-
-        @register(math.trunc)
-        def handle_trunc(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker | None:
-            no_keywords(tx, "math.trunc", kwargs)
-            if len(args) != 1:
-                raise_type_error(
-                    tx, f"math.trunc() takes exactly one argument ({len(args)} given)"
-                )
-            (arg,) = args
-            if not isinstance(arg, variables.UserDefinedObjectVariable):
-                return None
-
-            result = arg._maybe_call_special(tx, "__trunc__", [])
-            if result is None:
-                raise_type_error(
-                    tx, f"type {arg.python_type_name()} doesn't define __trunc__ method"
-                )
-            return result
-
-        @register(math.atan2, math.copysign, math.remainder)
-        def handle_math_2(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker | None:
-            # Mirrors CPython's shared math_2 argument conversion.
-            # https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Modules/mathmodule.c#L1035-L1068
-            from .object_protocol import pyfloat_as_double
-
-            # CPython uses the qualified name when rejecting keyword arguments,
-            # while FUNC2 passes the bare name to _PyArg_CheckPositional.
-            name = self.value.__name__
-            no_keywords(tx, f"math.{name}", kwargs)
-            check_positional(tx, name, len(args), 2, 2)
-            if not any(
-                isinstance(arg, variables.UserDefinedObjectVariable) for arg in args
-            ):
-                return None
-
-            converted = [pyfloat_as_double(tx, arg) for arg in args]
-            return self.call_function(tx, converted, {})
-
-        @register(math.radians)
-        def handle_radians(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker | None:
-            if not check_unspec_or_constant_args(args, kwargs):
-                # Use polyfill to convert math.radians(x) into math.pi * x / 180.0
-                return tx.inline_user_function_return(
-                    VariableTracker.build(tx, polyfills.radians),
-                    list(args),
-                    kwargs,
-                )
-
-        if hasattr(math, "sumprod"):  # Python 3.12+
-
-            @register(math.sumprod)
-            def handle_sumprod(
-                self,
-                tx: "InstructionTranslatorBase",
-                *args: VariableTracker,
-                **kwargs: VariableTracker,
-            ) -> VariableTracker | None:
-                no_keywords(tx, "math.sumprod", kwargs)
-                check_positional(tx, "sumprod", len(args), 2, 2)
-                if check_unspec_or_constant_args(args, kwargs):
-                    return None
-                # Lists/tuples with any non-constant element use plain accumulation
-                # for the whole call. Other iterables are materialized first so
-                # lists of constants still fold with CPython's float path.
-                if all(isinstance(a, (ListVariable, TupleVariable)) for a in args):
-                    fn = polyfills.sumprod_generic
-                else:
-                    fn = polyfills.sumprod
-                return tx.inline_user_function_return(
-                    VariableTracker.build(tx, fn), list(args), {}
-                )
-
-        if hasattr(math, "fma"):  # Python 3.13+
-
-            @register(math.fma)
-            def handle_fma(
-                self,
-                tx: "InstructionTranslatorBase",
-                *args: VariableTracker,
-                **kwargs: VariableTracker,
-            ) -> VariableTracker | None:
-                if len(args) != 3 or kwargs:
-                    return None
-
-                if all(arg.is_tensor() for arg in args):
-                    x, y, z = args
-                    addcmul_fn = _create_internal_torch_function(torch.addcmul)
-                    return addcmul_fn.call_function(tx, [z, x, y], {})
-
-                # Use math.fma if constants
-                return None
-
-        @register(math.gcd)
-        def handle_gcd(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker | None:
-            if kwargs or not any(
-                isinstance(arg, UserDefinedObjectVariable) for arg in args
-            ):
-                return None
-
-            return self.call_function(tx, [pynumber_index(tx, arg) for arg in args], {})
-
-        @register(math.lcm)
-        def handle_lcm(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker | None:
-            if kwargs or not any(
-                isinstance(arg, UserDefinedObjectVariable) for arg in args
-            ):
-                return None
-
-            return self.call_function(tx, [pynumber_index(tx, arg) for arg in args], {})
+        from .builder import wrap_fx_proxy_cls
 
         @register(torch.is_tensor, torch.overrides.is_tensor_like)
         def handle_is_tensor(
@@ -1184,49 +940,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 return input.call_method(tx, "numel", [], {})
             return None
 
-        @register(torch.compile)
-        def handle_torch_compile(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            if len(args) == 1:
-                # torch.compile is a no-op in dynamo
-                return args[0]
-
-            unimplemented(
-                gb_type="torch.compile call with > 1 args",
-                context=f"args={args}, kwargs={kwargs}",
-                explanation="Attempted to call `torch.compile` with > 1 args. Dynamo does not support this.",
-                hints=[
-                    "Remove the torch.compile call or its additional args.",
-                    *graph_break_hints.SUPPORTABLE,
-                ],
-            )
-
-        @register(torch.library.wrap_triton, torch._library.capture_triton)
-        def handle_wrap_triton(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            if len(args) == 1:
-                # wrap_triton / capture_triton is a no-op in dynamo
-                return args[0]
-
-            unimplemented(
-                gb_type="torch.library.wrap_triton call with > 1 args",
-                context=f"args={args}, kwargs={kwargs}",
-                explanation="Attempted to call `wrap_triton`/`capture_triton`"
-                " with > 1 args. Dynamo does not support this.",
-                hints=[
-                    "Remove the wrap_triton/capture_triton call or its additional args.",
-                    *graph_break_hints.SUPPORTABLE,
-                ],
-            )
-
         @register(*REWRITE_OPS_TO_TENSOR_SIZE_METHOD)
         def handle_tensor_size_rewrites(
             self, tx: "InstructionTranslatorBase", input: VariableTracker
@@ -1236,21 +949,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                     "Expected input to tensor size rewrite to be a tensor"
                 )
             return input.call_method(tx, "size", [], {})
-
-        @register(
-            torch.nn.modules.utils._single,
-            torch.nn.modules.utils._pair,
-            torch.nn.modules.utils._triple,
-            torch.nn.modules.utils._quadruple,
-            torch.nn.modules.utils._ntuple,
-        )
-        def handle_ntuple(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            return self._call_ntuple(tx, args, kwargs)
 
         @register(torch._C._is_cow_tensor)  # pyrefly: ignore[missing-attribute]
         def handle_is_cow_tensor(
@@ -1414,21 +1112,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 ),
                 example_value=None,
             )
-
-        @register(torch.jit.annotate)
-        def handle_jit_annotate(
-            self, tx: "InstructionTranslatorBase", the_type: Any, the_value: V
-        ) -> V:
-            return the_value
-
-        @register(torch.nn.Parameter)
-        def handle_parameter(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            return self.call_nn_parameter(tx, *args, **kwargs)
 
         @register(torch.addcdiv)
         def handle_addcdiv(
@@ -1740,104 +1423,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                     args=list(exc.args),
                 )
 
-        @register(SDPAParams)
-        def handle_sdpa_params(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> VariableTracker:
-            return wrap_fx_proxy(
-                tx,
-                proxy=tx.output.create_proxy(
-                    "call_function",
-                    torch._C._SDPAParams,
-                    *proxy_args_kwargs(args, kwargs),
-                ),
-                param_vars=args,
-            )
-
-        if DistributedVariable.is_available():
-            from torch.distributed.distributed_c10d import (
-                _get_group_size_by_name,
-                _get_group_tag,
-                _rank_not_in_group,
-                _resolve_group_name_by_ranks_and_tag,
-                get_process_group_ranks,
-                get_rank,
-                get_world_size,
-            )
-
-            @register(
-                _get_group_size_by_name,
-                _get_group_tag,
-                _rank_not_in_group,
-                get_process_group_ranks,
-                _resolve_group_name_by_ranks_and_tag,
-                get_rank,
-                get_world_size,
-            )
-            def handle_constant_processgroup_functions(
-                self,
-                tx: "InstructionTranslatorBase",
-                *args: VariableTracker,
-                **kwargs: VariableTracker,
-            ) -> VariableTracker:
-                # We desugar it at trace-time into ranks by directly calling util
-                # bake the result into the trace
-                if len(args) == 0 and len(kwargs) == 0:
-                    # get_rank() or get_world_size() with no args (uses default group)
-                    pass
-                elif len(args) == 1 and len(kwargs) == 0:
-                    # group or group name
-                    if not (
-                        args[0].is_python_constant()
-                        or (
-                            isinstance(args[0], CustomClassObjectVariable)
-                            and args[  # pyrefly: ignore[missing-attribute]
-                                0
-                            ].value.script_class_name  # pyrefly: ignore[missing-attribute]
-                            == "torch.distributed.distributed_c10d.ProcessGroup"
-                        )
-                    ):
-                        raise AssertionError(
-                            f"Expected group arg to be a python constant or ProcessGroup, got {args[0]}"
-                        )
-                elif len(args) == 2 and len(kwargs) == 0:
-                    # ranks + tag
-                    if not isinstance(args[0], ListVariable):
-                        raise AssertionError(
-                            f"Expected first arg to be a ListVariable (ranks), got {type(args[0])}"
-                        )
-                    if not args[1].is_python_constant():
-                        raise AssertionError(
-                            "Expected second arg (tag) to be a python constant"
-                        )
-                elif len(args) == 0 and len(kwargs) > 0:
-                    # All keyword arguments (e.g., get_world_size(group=...))
-                    pass
-                else:
-                    raise AssertionError(
-                        f"Invalid group value ({args}, {kwargs}) for constant pg "
-                        f"function {self.value}"
-                    )
-
-                def get_arg_value(arg: VariableTracker) -> Any:
-                    # CustomClassObjectVariable for ProcessGroup doesn't support
-                    # as_python_constant(), so extract real_obj directly
-                    if isinstance(arg, CustomClassObjectVariable):
-                        return arg.value.real_obj  # pyrefly: ignore[missing-attribute]
-                    return arg.as_python_constant()
-
-                args_as_value = [get_arg_value(arg) for arg in args]
-                kwargs_as_value = {k: get_arg_value(v) for k, v in kwargs.items()}
-                invocation_result = self.value(*args_as_value, **kwargs_as_value)
-
-                # Note - while we *could* cook up sources around invocations, like a FunctionSource
-                # the space of invoking functions in the middle of the guard chain is very iffy. As such,
-                # guard propagation via options is the best we can do.
-                return VariableTracker.build(tx, invocation_result)
-
         @register(torch.nested.nested_tensor)
         def handle_nested_tensor(
             self,
@@ -1865,27 +1450,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                     hints=[
                         "Change `nested_tensor` with list input.",
                         *graph_break_hints.USER_ERROR,
-                    ],
-                )
-            return None
-
-        @register(torch.nn.functional.one_hot)
-        def handle_one_hot(
-            self,
-            tx: "InstructionTranslatorBase",
-            *args: VariableTracker,
-            **kwargs: VariableTracker,
-        ) -> None:
-            if len(args) + len(kwargs) == 1 or (
-                len(args) == 2 and args[1].is_constant_match(-1)
-            ):
-                unimplemented(
-                    gb_type="Attempted to use `torch.nn.functional.one_hot` with data-dependent output shape",
-                    context=f"args={args}, kwargs={kwargs}",
-                    explanation="Dynamo does not support this.",
-                    hints=[
-                        "Explicitly set the `num_classes` param of the function call "
-                        "`torch.nn.functional.one_hot` to something other than -1.",
                     ],
                 )
             return None
