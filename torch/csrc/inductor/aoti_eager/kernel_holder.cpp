@@ -237,8 +237,7 @@ AOTIPythonKernelHolder::AOTIPythonKernelHolder(
       device_.type() == c10::DeviceType::CUDA ||
           device_.type() == c10::DeviceType::XPU ||
           device_.type() == c10::DeviceType::CPU ||
-          registered_aoti_runner.find(device_name) !=
-              registered_aoti_runner.end(),
+          registered_aoti_runner.contains(device_name),
       "AOTI for eager does not support ",
       c10::DeviceTypeName(device_.type()),
       " now.");
@@ -490,8 +489,7 @@ std::shared_ptr<AOTIModelContainerRunner> AOTIPythonKernelHolder::
       device_.type() == c10::DeviceType::CUDA ||
           device_.type() == c10::DeviceType::XPU ||
           device_.type() == c10::DeviceType::CPU ||
-          registered_aoti_runner.find(device_name) !=
-              registered_aoti_runner.end(),
+          registered_aoti_runner.contains(device_name),
       "AOTI for eager does not support ",
       c10::DeviceTypeName(device_.type()),
       " now.");
@@ -512,8 +510,7 @@ std::shared_ptr<AOTIModelContainerRunner> AOTIPythonKernelHolder::
     return std::make_shared<AOTIModelContainerRunnerCpu>(so_path);
   } else {
     TORCH_CHECK(
-        registered_aoti_runner.find(device_name) !=
-            registered_aoti_runner.end(),
+        registered_aoti_runner.contains(device_name),
         "AOTI eager mode: no runner registered for device ",
         device_name,
         ". External device backends must register an AOTI model runner factory "

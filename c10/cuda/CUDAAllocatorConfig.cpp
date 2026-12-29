@@ -307,7 +307,7 @@ void CUDAAllocatorConfig::parseArgs(const std::vector<ConfigEntry>& entries) {
       const auto& keys =
           c10::CachingAllocator::AcceleratorAllocatorConfig::getKeys();
       TORCH_CHECK_VALUE(
-          keys.find(key) != keys.end(),
+          keys.contains(key),
           "Unrecognized key '",
           key,
           "' in CUDA allocator config.");
