@@ -262,6 +262,46 @@ class TpReprTests(TestCase):
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(fn(x), compiled(x))
 
+    def test_bound_method_repr(self):
+        # method_repr: the function's __qualname__ and repr(__self__).
+        class Base:
+            def __repr__(self):
+                return "obj"
+
+            def method(self):
+                pass
+
+        class Derived(Base):
+            def other(self):
+                pass
+
+        def fn(x, obj):
+            return (
+                repr(obj.method),
+                repr(Derived().method),
+                repr(Derived().other),
+                str(obj.method),
+            )
+
+        x = torch.randn(4)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, Base()), fn(x, Base()))
+
+        # The default object.__repr__ receiver keeps Dynamo's 0x... address
+        # placeholder, so only the prefix matches eager.
+        class Plain:
+            def method(self):
+                pass
+
+        def fn_default(x, obj):
+            return repr(obj.method)
+
+        compiled = torch.compile(fn_default, backend="eager", fullgraph=True)
+        self.assertRegex(
+            compiled(x, Plain()),
+            r"^<bound method .*Plain\.method of <.*Plain object at 0x",
+        )
+
     def test_tensor_repr_graph_breaks(self):
         def fn(x):
             return repr(x)
