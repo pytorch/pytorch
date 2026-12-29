@@ -10,6 +10,8 @@ from contextlib import contextmanager
 import torch
 import torch._dynamo
 import torch._inductor.test_case
+from torch._dynamo.aot_compile import ModelInput
+from torch._dynamo.guards import CheckFunctionManager
 from torch._dynamo.package import DynamoCache
 from torch._dynamo.precompile_context import PrecompileContext
 from torch._dynamo.utils import CleanupHook
@@ -169,3 +171,67 @@ _MINTED_PREFIXES = (
 class ScaleModule(torch.nn.Module):
     def forward(self, x):
         return x * 2
+
+
+class NeverReChecked:
+    """Base for a stub guard manager whose LAST check() raises in a test that
+    builds a no-match report.
+
+    The report never re-checks an entry whose last evaluation raised, so this
+    check_verbose is unreachable today; a regression that reaches it fails on
+    the message below, which names the re-check, rather than on an
+    AttributeError the report's handler would dress up as the tree's own raise
+    -- and aliasing check_verbose to check would print the raise line the test
+    expects and let that regression pass. The same hazard shapes the other
+    stubs: one that ANSWERS in dispatch and reaches the report defines its own
+    check_verbose, so a regression there quotes its rejection rather than a
+    dressed-up AttributeError; one on a serving path meets no report and needs
+    neither."""
+
+    def check_verbose(self, f_locals):
+        raise RuntimeError("the report re-checked a tree that raised in dispatch")
+
+
+class RaisingTree(NeverReChecked):
+    # A stub guard manager whose every check raises RuntimeError(text): the
+    # dispatch semantics it pins do not depend on how a tree raised.
+    def __init__(self, text):
+        self.text = text
+        self.checks = 0
+
+    def check(self, f_locals):
+        self.checks += 1
+        raise RuntimeError(self.text)
+
+
+_ACCEPTED_IN_THE_REPORT = "<guards did not accept this call in dispatch and accepted it here: a guard that does not answer consistently, or guarded state that changed between those evaluations>"
+
+
+def make_scaling_forward(scale):
+    def forward(self, x):
+        return x * scale
+
+    return forward
+
+
+def aot_compile_forward(mod, forward, *args):
+    # Compiles `mod` for `forward` bound in place of its class's, so one module
+    # can be compiled for several forwards; a class forward rebinds to itself.
+    mod.forward = types.MethodType(forward, mod)
+    model = torch.compile(mod, fullgraph=True, backend="eager")
+    model._aot_compile([ModelInput(args=args, kwargs={}, contexts=[])])
+    return model.forward.compiled_results[0]
+
+
+def keep_global_guards(guard_entries):
+    # Keep the global guards the default aot_compile filter drops wholesale, and
+    # drop any guard whose type or derived type the serializer rejects. That is
+    # stricter than the serializer, which lets TYPE_MATCH/BUILTIN_MATCH through
+    # despite a derived ID_MATCH -- see keep_builtin_guards in test_aot_compile.py
+    # -- and looser on a TYPE_MATCH the serializer refuses for a local class.
+    unsupported = CheckFunctionManager.UNSUPPORTED_SERIALIZATION_GUARD_TYPES
+    return [
+        g.guard_type not in unsupported
+        and not any(d in unsupported for d in g.derived_guard_types)
+        for g in guard_entries
+    ]
