@@ -438,6 +438,11 @@ void initPythonBindings(PyObject* module) {
           "Kineto build with CUPTI PM sampling support.")
       .value("HPU", ActivityType::HPU, "HPU device activity.")
       .value(
+          "MPS",
+          ActivityType::MPS,
+          "Metal kernel activity. Opt in explicitly because timing requires "
+          "committing command buffers after individual kernels.")
+      .value(
           "PrivateUse1",
           ActivityType::PrivateUse1,
           "PrivateUse1 backend activity.");
