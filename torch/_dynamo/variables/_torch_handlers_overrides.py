@@ -15,9 +15,9 @@ from . import ConstantVariable
 from ._torch_handlers_registry import TorchHandlerRegistry
 from .base import VariableTracker
 from .ctx_manager import TorchFunctionDisableVariable
-from .lists import TupleVariable
 from .torch import DispatchKeySetVariable
 from .torch_function import TorchFunctionModeStackVariable
+from .tuples import TupleVariable
 
 
 if TYPE_CHECKING:
