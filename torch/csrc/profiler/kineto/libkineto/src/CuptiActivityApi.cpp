@@ -413,8 +413,8 @@ bool CuptiActivityApi::enableCuptiActivities(
       if (status == CUPTI_ERROR_INVALID_DEVICE) {
         LOG(ERROR) << fmt::format(
             "The installed CUPTI (version {}) does not support a GPU on this "
-            "machine ({}). This trace will have no GPU kernels. Upgrade CUPTI "
-            "to a version that supports this GPU.",
+            "machine ({}). This trace will have no GPU kernels. Use a CUPTI "
+            "version that supports this GPU.",
             cuptiVersion,
             fmt::join(deviceNames(), ", "));
         disableCuptiActivities(selected_activities);
