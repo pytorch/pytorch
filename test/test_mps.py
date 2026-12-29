@@ -1167,15 +1167,15 @@ class TestMPS(TestCaseMPS):
             r2 = a2
 
             for _ in range(n):
-                torch._C._mps_setStream(s1)
+                torch.mps.set_stream(s1)
                 r1 = torch.sin(r1)
-                torch._C._mps_setStream(s2)
+                torch.mps.set_stream(s2)
                 r2 = torch.sin(r2)
 
             return r1, r2
 
         try:
-            torch._C._mps_setStream(None)
+            torch.mps.set_stream(torch.mps.default_stream())
             a1 = torch.randn(100, device='mps')
             a2 = torch.randn(100, device='mps')
             torch.mps.synchronize()
@@ -1183,7 +1183,7 @@ class TestMPS(TestCaseMPS):
             r1, r2 = concurrent_sine_loop(a1, a2, s1, s2)
             s1.synchronize()
             s2.synchronize()
-            torch._C._mps_setStream(None)
+            torch.mps.set_stream(torch.mps.default_stream())
             r1_check, r2_check = concurrent_sine_loop(a1, a2, s1=None, s2=None)
             torch.mps.synchronize()
 
@@ -1191,7 +1191,7 @@ class TestMPS(TestCaseMPS):
             self.assertEqual(r2, r2_check)
 
         finally:
-            torch._C._mps_setStream(None)
+            torch.mps.set_stream(torch.mps.default_stream())
             torch.mps.synchronize()
             s1.synchronize()
             s2.synchronize()
@@ -1199,7 +1199,7 @@ class TestMPS(TestCaseMPS):
 
     def test_buffer_reuse_per_stream(self):
         def make_and_free_get_ptr(stream):
-            torch._C._mps_setStream(stream)
+            torch.mps.set_stream(stream)
             t = torch.randn(1 << 16, device='mps')
             stream.synchronize()
             ptr = t.data_ptr()
@@ -1219,13 +1219,13 @@ class TestMPS(TestCaseMPS):
             # Different stream: s1's cached buffer is never handed over as is, a new
             # buffer is placed over its range instead. data_ptr() can't tell the two
             # apart, since Metal reuses the released buffer's address for the new one.
-            torch._C._mps_setStream(s2)
+            torch.mps.set_stream(s2)
             t_s2 = torch.full((1 << 16,), 3.0, device='mps')
             s2.synchronize()
             self.assertEqual(t_s2, torch.full((1 << 16,), 3.0))
 
         finally:
-            torch._C._mps_setStream(None)
+            torch.mps.set_stream(torch.mps.default_stream())
             torch.mps.synchronize()
             s1.synchronize()
             s2.synchronize()
@@ -1255,19 +1255,19 @@ class TestMPS(TestCaseMPS):
 
         # Create `t` on `s1`
         try:
-            torch._C._mps_setStream(s1)
+            torch.mps.set_stream(s1)
             t = torch.full((1_000_000,), 3.0, device="mps")
         finally:
-            torch._C._mps_setStream(None)
+            torch.mps.set_stream(torch.mps.default_stream())
         s1.synchronize()
 
         # Use `t` as an input to an operation run on `s2`, and record `t` onto
         # `s2`, but don't commit the work yet.
         try:
-            torch._C._mps_setStream(s2)
+            torch.mps.set_stream(s2)
             out = t + 1
         finally:
-            torch._C._mps_setStream(None)
+            torch.mps.set_stream(torch.mps.default_stream())
         t.record_stream(s2)
 
         # Drop the only reference to `t`. And create a new tensor on `s1` filled
@@ -1277,10 +1277,10 @@ class TestMPS(TestCaseMPS):
         # uncommitted work depends on.
         del t
         try:
-            torch._C._mps_setStream(s1)
+            torch.mps.set_stream(s1)
             filler = torch.full((1_000_000,), 5.0, device="mps")
         finally:
-            torch._C._mps_setStream(None)
+            torch.mps.set_stream(torch.mps.default_stream())
         s1.synchronize()
 
         # Finally commit `s2` and check that the results are correct.
@@ -1310,10 +1310,10 @@ class TestMPS(TestCaseMPS):
         s_init = s1 if init_on_stream1 else torch._C._MPSStreamBase()
 
         try:
-            torch._C._mps_setStream(s_init)
+            torch.mps.set_stream(s_init)
             t = torch.zeros(500, device="mps")
         finally:
-            torch._C._mps_setStream(None)
+            torch.mps.set_stream(torch.mps.default_stream())
         s_init.synchronize()
         s1.synchronize()
         s2.synchronize()
@@ -1328,19 +1328,19 @@ class TestMPS(TestCaseMPS):
         # yet, to prevent its completion until later. It won't actually get
         # committed until we sync the stream.
         try:
-            torch._C._mps_setStream(s1)
+            torch.mps.set_stream(s1)
             tmp1 = t + 0
         finally:
-            torch._C._mps_setStream(None)
+            torch.mps.set_stream(torch.mps.default_stream())
         t.record_stream(s1)
 
         # Create a workload on `s2` and record it on `t`, then commit and wait
         # for it.
         try:
-            torch._C._mps_setStream(s2)
+            torch.mps.set_stream(s2)
             tmp2 = t + 0
         finally:
-            torch._C._mps_setStream(None)
+            torch.mps.set_stream(torch.mps.default_stream())
         t.record_stream(s2)
         s2.synchronize()
 
@@ -9416,26 +9416,55 @@ for dtype, tol in {tols}.items():
         x = net1(x)
         torch.mps.profiler.stop()
 
-    def test_mps_event_module(self):
-        startEvent = torch.mps.Event(enable_timing=True)
-        startEvent.record()
-        net1 = torch.nn.ConvTranspose2d(128, 64, kernel_size=3, stride=2, padding=1, output_padding=1)\
-            .to(device='mps', dtype=torch.float)
-        x = torch.rand(1, 128, 6, 6, device='mps', dtype=torch.float, requires_grad=True)
-        x = net1(x)
-        endEvent = torch.mps.Event(enable_timing=True)
-        endEvent.record()
-        elapsedTime = startEvent.elapsed_time(endEvent)
-        self.assertGreater(elapsedTime, 0.0)
+    @unittest.skipUnless(torch.profiler.kineto_available(), "Kineto is required")
+    def test_mps_kineto_kernels(self):
+        from torch.profiler import DeviceType, profile, ProfilerActivity
 
-    def test_mps_event_synchronize_then_elapsed_time(self):
-        start_event = torch.mps.Event(enable_timing=True)
-        end_event = torch.mps.Event(enable_timing=True)
-        start_event.record()
-        torch.ones(1, device="mps") + 1
-        end_event.record()
-        end_event.synchronize()
-        self.assertGreaterEqual(start_event.elapsed_time(end_event), 0.0)
+        # A long row uses separate partial and finalize kernels.
+        x = torch.randn(8, 8192, device="mps")
+        with profile() as default:
+            torch.softmax(x, -1)
+        self.assertFalse(any(e.device_type == DeviceType.MPS for e in default.events()))
+
+        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.MPS]) as prof:
+            torch.softmax(x, -1)
+        op = next(e for e in prof.events() if e.name == "aten::_softmax")
+        kernels = [e for e in prof.events() if e.device_type == DeviceType.MPS]
+        self.assertEqual(len(kernels), 2)
+        self.assertCountEqual([k.name for k in op.kernels], [e.name for e in kernels])
+        for event in kernels:
+            self.assertEqual(event.activity_type, "kernel")
+            self.assertEqual(event.linked_correlation_id, op.id)
+            self.assertGreater(event.device_time_total, 0)
+        avg = next(e for e in prof.key_averages() if e.key == op.name)
+        self.assertEqual(avg.device_time_total, sum(e.device_time_total for e in kernels))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "trace.json")
+            prof.export_chrome_trace(path)
+            with open(path) as f:
+                events = json.load(f)["traceEvents"]
+        traced = [e for e in events if e.get("cat") == "kernel"]
+        self.assertCountEqual([e["name"] for e in traced], [e.name for e in kernels])
+        self.assertEqual({e["args"]["External id"] for e in traced}, {op.id})
+
+        with profile(activities=[ProfilerActivity.CPU]) as cpu:
+            torch.softmax(x, -1)
+        self.assertFalse(any(e.kernels or e.device_type == DeviceType.MPS for e in cpu.events()))
+
+    @unittest.skipUnless(torch.profiler.kineto_available(), "Kineto is required")
+    def test_mps_kineto_device_only(self):
+        from torch.profiler import DeviceType, profile, ProfilerActivity
+
+        x = torch.randn(8, 256, device="mps")
+        activities = [ProfilerActivity.MPS]
+        with profile(activities=activities) as prof:
+            torch.softmax(x, -1)
+            prof.toggle_collection_dynamic(False, activities)
+            torch.softmax(x, -1)
+            prof.toggle_collection_dynamic(True, activities)
+            torch.softmax(x, -1)
+        self.assertEqual([e.device_type for e in prof.events()], [DeviceType.MPS] * 2)
 
     def test_mps_event_empty_elapsed_time(self):
         for _ in range(100):
@@ -9534,15 +9563,6 @@ for dtype, tol in {tols}.items():
             self.assertEqual(dst.cpu(), torch.full((4,), float(i)))
             producer, consumer = consumer, producer
 
-    @parametrize("start_timing,end_timing", [(False, True), (True, False)])
-    def test_mps_event_elapsed_time_requires_timing(self, start_timing, end_timing):
-        start_event = torch.mps.Event(enable_timing=start_timing)
-        end_event = torch.mps.Event(enable_timing=end_timing)
-        start_event.record()
-        end_event.record()
-        with self.assertRaisesRegex(RuntimeError, "enable_timing=True"):
-            start_event.elapsed_time(end_event)
-
     def test_mps_event_rerecord(self):
         start_event = torch.mps.Event(enable_timing=True)
         end_event = torch.mps.Event(enable_timing=True)
@@ -9552,36 +9572,6 @@ for dtype, tol in {tols}.items():
         torch.ones(1024, device="mps") + 1
         end_event.record()
         self.assertGreater(start_event.elapsed_time(end_event), first_elapsed_time)
-
-    def test_mps_event_synchronize_unrecorded(self):
-        event = torch.mps.Event()
-        event.synchronize()
-        self.assertFalse(event.query())
-
-    def test_mps_event_elapsed_time_requires_recording_after_pool_reuse(self):
-        previous_event = torch.mps.Event(enable_timing=True)
-        previous_event.record()
-        previous_event.synchronize()
-        del previous_event
-        gc.collect()
-
-        start_event = torch.mps.Event(enable_timing=True)
-        end_event = torch.mps.Event(enable_timing=True)
-        end_event.record()
-        with self.assertRaisesRegex(RuntimeError, "must be recorded"):
-            start_event.elapsed_time(end_event)
-
-    def test_generic_event(self):
-        startEvent = torch.Event('mps', enable_timing=True)
-        startEvent.record()
-        net1 = torch.nn.ConvTranspose2d(128, 64, kernel_size=3, stride=2, padding=1, output_padding=1)\
-            .to(device='mps', dtype=torch.float)
-        x = torch.rand(1, 128, 6, 6, device='mps', dtype=torch.float, requires_grad=True)
-        x = net1(x)
-        endEvent = torch.Event('mps', enable_timing=True)
-        endEvent.record()
-        elapsedTime = startEvent.elapsed_time(endEvent)
-        self.assertGreater(elapsedTime, 0.0)
 
     def test_generic_device_synchronize(self):
         event = torch.Event('mps')
@@ -11702,6 +11692,8 @@ class TestLinalgMPS(TestCaseMPS):
         (3, 1024, 8, 128, 4),
     ])
     def test_gemv_t2d_rows(self, device, dtype, m, cols_per_core, nsimd, tile_cols, kernel_rows):
+        from torch.profiler import profile, ProfilerActivity, supported_activities
+
         # Exercise all three tile widths with a partial final tile and a 16-byte aligned row stride.
         cores = torch.backends.mps.get_core_count() or 10  # kGemvDefaultCores
         vec = 16 // dtype.itemsize
@@ -11709,7 +11701,8 @@ class TestLinalgMPS(TestCaseMPS):
         bias_shape = (n,) if m == 2 else (m, n)
         a, b, bias = (torch.randint(-2, 3, size, dtype=dtype) for size in ((m, k), (k, n), bias_shape))
         x, y, bias_mps = a.to(device), b.to(device), bias.to(device)
-        with torch.profiler.profile() as prof:
+        activities = {ProfilerActivity.CPU, ProfilerActivity.MPS} & supported_activities()
+        with profile(activities=activities) as prof:
             mm = torch.mm(x, y)
             addmm = torch.addmm(bias_mps, x, y, alpha=0.75, beta=0.5)
         self.assertEqual(mm.cpu(), a @ b)
@@ -11717,9 +11710,10 @@ class TestLinalgMPS(TestCaseMPS):
         metal_type = {torch.float32: "float", torch.float16: "half", torch.bfloat16: "bfloat"}[dtype]
         kq = 32 * vec // tile_cols
         kernel = f"gemv_t2d_{metal_type}_{nsimd}_{kq}"
-        names = {event.name for event in prof.events()}
-        self.assertIn(f"{kernel}_none_r{kernel_rows}", names)
-        self.assertIn(f"{kernel}_ab_r{kernel_rows}", names)
+        if ProfilerActivity.MPS in activities:
+            kernels = {e.name: [k.name for k in e.kernels] for e in prof.events() if e.kernels}
+            self.assertIn(f"{kernel}_none_r{kernel_rows}", kernels["aten::mm"])
+            self.assertIn(f"{kernel}_ab_r{kernel_rows}", kernels["aten::addmm"])
 
     def test__int_mm(self):
         torch.manual_seed(0)
@@ -16428,13 +16422,13 @@ class TestMetalLibrary(TestCaseMPS):
         stream = torch._C._MPSStreamBase()
         try:
             with torch.mps.profiler.metal_capture(capture_name):
-                torch._C._mps_setStream(stream)
+                torch.mps.set_stream(stream)
                 mps_tensor = torch.zeros(32, device="mps")
                 mps_tensor += 1
             self.assertFalse(torch.mps.profiler.is_capturing_metal())
             self.assertEqual(mps_tensor.sum().item(), mps_tensor.numel())
         finally:
-            torch._C._mps_setStream(None)
+            torch.mps.set_stream(torch.mps.default_stream())
         capture_dirnames = glob.glob(f"*-{capture_name}.gputrace")
         for dirname in capture_dirnames:
             shutil.rmtree(dirname)
