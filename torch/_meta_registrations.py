@@ -9847,6 +9847,13 @@ addcmul_ = _register_inplace_meta(aten.addcmul)
 addcdiv_ = _register_inplace_meta(aten.addcdiv)
 
 
+@register_meta(aten.set_.source_Storage)
+def meta_set_source_storage(self, source):
+    return aten.set_.source_Storage_storage_offset(
+        self, source, 0, [source.nbytes() // self.element_size()], []
+    )
+
+
 # We must also trigger meta registrations from PrimTorch ref
 # decompositions
 import torch._refs

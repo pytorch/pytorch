@@ -4607,6 +4607,31 @@ class TestFakeTensorConverter(TestCase):
         self.assertEqual(len(converter.tensor_memo), 0)
         self.assertEqual(len(converter.meta_converter.storage_memo), 0)
 
+    def test_set_source_storage_symint(self):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        with FakeTensorMode(shape_env=ShapeEnv()) as fm:
+            u0 = fm.shape_env.create_unbacked_symint()
+            fx = torch.empty((1, u0), dtype=torch.float32)
+            fy = torch.empty(0, dtype=torch.float32)
+            r = fy.set_(fx.untyped_storage())
+            self.assertIs(r, fy)
+            self.assertEqual(tuple(fy.shape), (u0,))
+            self.assertEqual(fy.stride(), (1,))
+
+            fz = torch.ops.aten.set.source_Storage(
+                torch.empty(0, dtype=torch.float32), fx.untyped_storage()
+            )
+            self.assertIsInstance(fz, FakeTensor)
+            self.assertEqual(tuple(fz.shape), (u0,))
+            self.assertEqual(fz.stride(), (1,))
+
+            raw = torch.empty(3, dtype=torch.uint8)
+            i16 = torch.empty(0, dtype=torch.int16)
+            i16.set_(raw.untyped_storage())
+            self.assertEqual(tuple(i16.shape), (1,))
+            self.assertEqual(i16.stride(), (1,))
+
     def test_parameter_views_keep_full_storage(self):
         base = torch.arange(12, dtype=torch.float16)
         x = torch.nn.Parameter(base[:6].view(2, 3))
