@@ -67,8 +67,9 @@ from ._hop_autograd_function_wiring import (
 from .base import VariableTracker
 from .dicts import ConstDictVariable
 from .lazy import LazyVariableTracker
-from .lists import ListVariable, TupleVariable
+from .lists import ListVariable
 from .sets import DictKeySetVariable, FrozensetVariable, OrderedSetVariable, SetVariable
+from .tuples import TupleVariable
 
 
 if TYPE_CHECKING:
@@ -3149,7 +3150,7 @@ class AutogradFunctionApplyVariable(VariableTracker):
         non_differentiable_idx = []
         if ctx.non_differentiable is not None:
             non_differentiable_set = set(ctx.non_differentiable)
-            if not isinstance(fwd_out, (variables.BaseListVariable, TupleVariable)):
+            if not isinstance(fwd_out, (ListVariable, TupleVariable)):
                 raise AssertionError("Expected fwd_out to be a list or tuple variable")
             for i, x in enumerate(fwd_out.items):
                 if x.is_tensor() and x.as_proxy() in non_differentiable_set:
@@ -3167,7 +3168,7 @@ class AutogradFunctionApplyVariable(VariableTracker):
                     dirty_idx.append(0)
                     matched_dirty_tensor_set.add(fwd_out_proxy)
             else:
-                if not isinstance(fwd_out, (variables.BaseListVariable, TupleVariable)):
+                if not isinstance(fwd_out, (ListVariable, TupleVariable)):
                     raise AssertionError(
                         "Expected fwd_out to be a list or tuple variable"
                     )
@@ -3397,7 +3398,7 @@ class AutogradFunctionApplyVariable(VariableTracker):
         if fwd_out.is_tensor():
             bwd_args.append(fwd_out)
         else:
-            if not isinstance(fwd_out, (variables.BaseListVariable, TupleVariable)):
+            if not isinstance(fwd_out, (ListVariable, TupleVariable)):
                 raise AssertionError("Expected fwd_out to be a list or tuple variable")
             for i in fwd_out.items:
                 if i.is_tensor():
