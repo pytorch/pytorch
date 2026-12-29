@@ -202,26 +202,6 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
     def is_python_constant(self) -> bool:
         return all(x.is_python_constant() for x in self.items)
 
-    def getitem_const(
-        self, tx: "InstructionTranslatorBase", arg: VariableTracker
-    ) -> VariableTracker:
-        # range_subscript: https://github.com/python/cpython/blob/62a6e898e01/Objects/rangeobject.c#L729-L748
-        arg_type = maybe_get_python_type(arg)
-        if pyindex_check(arg_type):
-            i = pynumber_index(tx, arg)
-            return self.apply_index(tx, i.as_python_constant())
-        elif pyslice_check(arg):
-            index = arg.as_index_slice(tx)
-            if index.step == 0:
-                raise_observed_exception(
-                    ValueError, tx, args=["slice step cannot be zero"]
-                )
-            return self.apply_slice(index)
-        raise_type_error(
-            tx,
-            f"range indices must be integers or slices, not {arg.python_type_name()}",
-        )
-
     def as_proxy(self) -> range:
         return self.python_type()(*[x.as_proxy() for x in self.items])
 
@@ -292,7 +272,20 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
         key: VariableTracker,
     ) -> VariableTracker:
         # range_subscript: https://github.com/python/cpython/blob/62a6e898e01/Objects/rangeobject.c#L729-L748
-        return self.getitem_const(tx, key)
+        if pyindex_check(maybe_get_python_type(key)):
+            i = pynumber_index(tx, key)
+            return self.apply_index(tx, i.as_python_constant())
+        elif pyslice_check(key):
+            index = key.as_index_slice(tx)
+            if index.step == 0:
+                raise_observed_exception(
+                    ValueError, tx, args=["slice step cannot be zero"]
+                )
+            return self.apply_slice(index)
+        raise_type_error(
+            tx,
+            f"range indices must be integers or slices, not {key.python_type_name()}",
+        )
 
     def sq_contains_impl(
         self, tx: "InstructionTranslatorBase", item: VariableTracker

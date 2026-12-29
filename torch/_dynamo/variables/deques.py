@@ -29,12 +29,7 @@ from ..utils import (
 from .base import GetSet, Method, readonly_setter, ValueMutationNew, VariableTracker
 from .constant import ConstantVariable
 from .lists import _seq_index_or_raise, _seq_richcompare, BaseListIteratorVariable
-from .object_protocol import (
-    _pynumber_index,
-    pylong_as_ssize_t,
-    pynumber_as_ssize_t,
-    repr_guard,
-)
+from .object_protocol import _pynumber_index, pylong_as_ssize_t, repr_guard
 
 
 if TYPE_CHECKING:
@@ -186,16 +181,6 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
                     raise_observed_exception(RuntimeError, tx, args=[msg])
 
         return iter_contains(checked_items(), item, tx)
-
-    def getitem_const(
-        self, tx: "InstructionTranslatorBase", arg: VariableTracker
-    ) -> VariableTracker:
-        # deque has no mp_subscript: d[i] is PySequence_GetItem, which adds
-        # the length to a negative index before deque_item.
-        index = pynumber_as_ssize_t(tx, arg).as_python_constant()
-        if index < 0:
-            index += len(self.items)
-        return self.sq_item_impl(tx, ConstantVariable.create(index))
 
     def sq_item_impl(
         self,
