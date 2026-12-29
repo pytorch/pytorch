@@ -98,6 +98,24 @@ export their own, and the environment wins.
 The comparison covers the settings that live here. The CI and CD images also
 differ, and some jobs, ASAN for example, add settings of their own.
 
+## Where the pipelines set the inputs
+
+| Pipeline | Script | Derived from |
+|---|---|---|
+| Linux CI | `.ci/pytorch/build-inputs.sh` | `BUILD_ENVIRONMENT` |
+| CD, all platforms | `.ci/pytorch/binary_populate_env.sh` | `DESIRED_CUDA` and the platform of the job |
+
+Both also set `SKBUILD_BUILD_DIR=build`, because packaging, wheel repair and
+the test jobs expect the build tree in `build/`.
+
+Settings that the packaging steps read, such as `USE_CUDA`, library locations
+and `INSTALL_TEST`, are still exported by the CD scripts. Windows and macOS CI
+do not set the inputs yet; their CI presets record what those scripts set
+today. The riscv64 cross build has no preset.
+
+Only settings that CMake reads belong in a preset, under the name CMake uses.
+A test checks both.
+
 ## Runtime dependencies
 
 The wheels that CD publishes declare the libraries of their toolkit as
