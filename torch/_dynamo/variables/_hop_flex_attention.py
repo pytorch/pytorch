@@ -26,8 +26,9 @@ from .higher_order_ops import (
     TorchHigherOrderOperatorVariable,
     WrapHigherOrderVariable,
 )
-from .lists import ListVariable, TupleVariable
+from .lists import ListVariable
 from .nn_module import UnspecializedNNModuleVariable
+from .tuples import TupleVariable
 
 
 if TYPE_CHECKING:
