@@ -27,7 +27,7 @@ from torch._dynamo.backends.distributed import DDPOptimizer
 from torch._dynamo.comptime import comptime
 from torch._dynamo.device_interface import CudaInterface, DeviceGuard, XpuInterface
 from torch._dynamo.testing import collect_results, CompileCounter
-from torch._dynamo.utils import same
+from torch._dynamo.utils import counters, same
 from torch._higher_order_ops.wrap import tag_activation_checkpoint
 from torch.compiler import set_enable_guard_collectives
 from torch.distributed._functional_collectives import _maybe_wrap_tensor
@@ -442,6 +442,21 @@ class TestFakeDistributedSingleProc(torch._dynamo.test_case.TestCase):
 
         opt_model = torch.compile(dynamic=True)(model)
         opt_model(torch.randn(20, 512))
+
+    @patch.object(config, "optimize_ddp", True)
+    def test_ddp_optimizer_check_tensor_all_graph_breaks_with_cudagraphs(self):
+        class Model(nn.Module):
+            def forward(self, x):
+                torch._check_tensor_all(x > 0)
+                return x + 1
+
+        model = FakeDDP(Model())
+        cudagraphs_on = {"triton.cudagraphs": True}
+        for backend, options in (("inductor", cudagraphs_on), ("cudagraphs", None)):
+            counters.clear()
+            with patch.object(DDP, "_active_ddp_module", model):
+                torch.compile(model, backend=backend, options=options)(torch.ones(4))
+            self.assertEqual(len(counters["graph_break"]), 1)
 
     @patch.object(config, "optimize_ddp", True)
     def test_ddp_optimizer_inductor_strides_dont_specialize(self):

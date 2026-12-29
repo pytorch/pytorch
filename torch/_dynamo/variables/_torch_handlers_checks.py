@@ -259,9 +259,8 @@ def handle_check_tensor_all(
     frame_tx: InstructionTranslatorBase | None = tx
     while frame_tx is not None:
         # A generator's parent is its creator, not its consumer.
-        if (
-            frame_tx.current_instruction.exn_tab_entry is not None
-            or is_generator(frame_tx.f_code)
+        if frame_tx.current_instruction.exn_tab_entry is not None or is_generator(
+            frame_tx.f_code
         ):
             has_handler = True
             break

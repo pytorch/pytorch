@@ -1411,7 +1411,10 @@ class OutputGraph(OutputGraphCommon):
 
     def cudagraphs_requested(self) -> bool:
         """Whether the backend would try to use CUDA graphs for this graph's forward."""
-        if getattr(self.compiler_fn, "_compiler_name", None) == "cudagraphs":
+        # DDPOptimizer.compile_fn wraps the user's backend.
+        ddp_optimizer = getattr(self.compiler_fn, "__self__", None)
+        backend = getattr(ddp_optimizer, "backend_compile_fn", self.compiler_fn)
+        if getattr(backend, "_compiler_name", None) == "cudagraphs":
             return True
 
         annotation = self.cudagraph_annotation
@@ -1420,7 +1423,7 @@ class OutputGraph(OutputGraphCommon):
 
         from torch._inductor import config as inductor_config
 
-        options = getattr(self.compiler_fn, "config", None)
+        options = getattr(backend, "config", None)
         if isinstance(options, dict) and "triton.cudagraphs" in options:
             return options["triton.cudagraphs"]
         return inductor_config.triton.cudagraphs
