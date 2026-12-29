@@ -49,8 +49,6 @@ from .user_defined import UserDefinedObjectVariable
 def wrap_reorderable_logging_function(
     builder: VariableBuilder, value: Any
 ) -> VariableTracker:
-    # Put this above builtin_callable so that print() can be handled
-    # along with other builtin debugging functions
     builder.install_guards(
         GuardBuilder.BUILTIN_MATCH,
         recompile_hint=(
