@@ -3747,6 +3747,75 @@ class TestArgumentCloneAndRestore(TestCase):
 
         self._do_test(arg)
 
+    @skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
+    def test_mutated_arg_copies_are_not_timed(self):
+        # The kernel updates the start of four large buffers in place. Copying the
+        # buffers, on the device or back from the CPU, takes far longer than either
+        # config below, so timing the copies with each launch made the configs,
+        # several times apart, time nearly alike.
+        n = 2**16
+        names = ["buf0", "buf1", "buf2", "buf3"]
+        slow = triton.Config({"BLOCK": 8192}, num_warps=1)
+        fast = triton.Config({"BLOCK": 1024}, num_warps=4)
+
+        @triton.autotune(configs=[slow, fast], key=["n"], restore_value=names)
+        @triton.jit
+        def accumulate(x_ptr, buf0, buf1, buf2, buf3, n, BLOCK: tl.constexpr):
+            offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offsets < n
+            x = tl.load(x_ptr + offsets, mask=mask)
+            tl.store(buf0 + offsets, tl.load(buf0 + offsets, mask=mask) + x, mask=mask)
+            tl.store(buf1 + offsets, tl.load(buf1 + offsets, mask=mask) + x, mask=mask)
+            tl.store(buf2 + offsets, tl.load(buf2 + offsets, mask=mask) + x, mask=mask)
+            tl.store(buf3 + offsets, tl.load(buf3 + offsets, mask=mask) + x, mask=mask)
+
+        class Accumulate(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                for name in names:
+                    self.register_buffer(name, torch.zeros(2**24))
+
+            def forward(self, x):
+                grid = lambda meta: (triton.cdiv(n, meta["BLOCK"]),)  # noqa: E731
+                accumulate[grid](x, *self.buffers(), n)
+                return x + 1
+
+        timings = {}
+        benchmark_all_configs = CachingAutotuner.benchmark_all_configs
+
+        def record_timings(autotuner, *args, **kwargs):
+            result = benchmark_all_configs(autotuner, *args, **kwargs)
+            if autotuner.custom_kernel:
+                for launcher, ms in result.items():
+                    timings[launcher.config.kwargs["BLOCK"]] = ms
+            return result
+
+        device_module = torch.get_device_module(GPU_TYPE)
+        for copies_on_cpu in (False, True):
+            with self.subTest(copies_on_cpu=copies_on_cpu):
+                torch._dynamo.reset()
+                timings.clear()
+                model = Accumulate().to(GPU_TYPE)
+                x = torch.randn(n, device=GPU_TYPE)
+                if copies_on_cpu:
+                    # With no room below the peak, the args are copied to the CPU.
+                    device_module.reset_peak_memory_stats()
+                else:
+                    # Raise the peak to leave room for copies on the device.
+                    torch.empty(2**28, device=GPU_TYPE)
+                with (
+                    fresh_cache(),
+                    patch.object(
+                        CachingAutotuner, "benchmark_all_configs", record_timings
+                    ),
+                ):
+                    self.assertEqual(torch.compile(model)(x), x + 1)
+                # Every launch saw the original buffers, which end up updated once.
+                for buf in model.buffers():
+                    self.assertEqual(buf[:n], x)
+                    self.assertEqual(buf[n:].count_nonzero().item(), 0)
+                self.assertGreater(timings[8192], 2 * timings[1024], timings)
+
 
 class TestDumpLaunchTensors(TestCase):
     """Test the _dump_launch_tensors functionality"""
