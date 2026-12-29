@@ -453,12 +453,14 @@ inline bool try_parse_kwargs(
       PyObject* val = args[nargs + k];
       uint32_t bit = 1;
       bool matched = false;
-      ((key == fields.name() ? (matched = !(seen & bit) && fields.try_set(val),
-                                seen |= bit,
-                                true)
-                             : (bit <<= 1, false)) ||
-       ...);
-      if (C10_UNLIKELY(!matched)) {
+      const bool found =
+          ((key == fields.name()
+                ? (matched = !(seen & bit) && fields.try_set(val),
+                   seen |= bit,
+                   true)
+                : (bit <<= 1, false)) ||
+           ...);
+      if (C10_UNLIKELY(!found || !matched)) {
         return false;
       }
     }
