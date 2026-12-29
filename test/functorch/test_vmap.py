@@ -11,6 +11,8 @@ import functools
 import itertools
 import os
 import random
+import subprocess
+import sys
 import types
 import unittest
 import warnings
@@ -57,6 +59,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
     onlyCPU,
+    onlyCUDA,
     OpDTypes,
     ops,
     skipOps,
@@ -67,6 +70,7 @@ from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
+    IS_FBCODE,
     IS_WINDOWS,
     markDynamoStrictTest,
     parametrize,
@@ -5736,6 +5740,36 @@ class TestRandomnessDevice(TestCase):
             return y, z, state, torch.rand(64, device=device)
 
         self.assertEqual(run(chunk_size), run(None), atol=0, rtol=0)
+
+    @onlyCUDA
+    @unittest.skipIf(IS_FBCODE, "can't subprocess in fbcode")
+    def test_chunked_same_cuda_lazy_init(self, device):
+        # Run the chunked case in a fresh process so the first draw initializes CUDA.
+        code = """
+import sys
+import torch
+
+device = sys.argv[1]
+initialized = []
+
+def draw(_):
+    initialized.append(torch.cuda.is_initialized())
+    return torch.rand(3, device=device)
+
+def run(size):
+    torch.manual_seed(27)
+    y = torch.vmap(draw, randomness="same", chunk_size=size)(torch.ones(5))
+    return y, torch.cuda.get_rng_state(device), torch.rand(64, device=device)
+
+actual = run(2)
+if initialized[0]:
+    raise AssertionError("CUDA was initialized before the first draw")
+torch.testing.assert_close(actual, run(None), atol=0, rtol=0)
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", code, device], capture_output=True, timeout=120
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
 
     @parametrize("cuda_dropout", [False, True])
     def test_chunked_same_preserves_cudnn_rnn_dropout(self, device, cuda_dropout):
