@@ -789,8 +789,15 @@ def sink_cat_after_pointwise(module: torch.fx.GraphModule) -> torch.fx.GraphModu
 
     def is_pointwise_unary(node):
         ops = "call_function", "call_method"
-        pointwise = torch.relu, torch.tanh, "relu", "tanh"
-        return node.op in ops and node.target in pointwise
+        pointwise = torch.relu, F.relu, torch.tanh, "relu", "tanh"
+        if node.op not in ops or node.target not in pointwise:
+            return False
+        if node.target == F.relu:
+            inplace = node.kwargs.get("inplace", False)
+            if len(node.args) > 1:
+                inplace = node.args[1]
+            return not inplace
+        return True
 
     g = module.graph
     for node in g.nodes:
