@@ -26,8 +26,8 @@ registry = TorchHandlerRegistry()
 register = registry.register
 
 
-@register(math.ceil)
-def handle_ceil(
+@register(math.ceil, math.floor)
+def handle_ceil_floor(
     self,
     tx: "InstructionTranslatorBase",
     *args: VariableTracker,
@@ -35,41 +35,17 @@ def handle_ceil(
 ) -> VariableTracker | None:
     from .object_protocol import pyfloat_as_double
 
-    no_keywords(tx, "math.ceil", kwargs)
+    name = self.value.__name__
+    no_keywords(tx, f"math.{name}", kwargs)
     if len(args) != 1:
         raise_type_error(
-            tx, f"math.ceil() takes exactly one argument ({len(args)} given)"
+            tx, f"math.{name}() takes exactly one argument ({len(args)} given)"
         )
     (arg,) = args
     if not isinstance(arg, variables.UserDefinedObjectVariable):
         return None
 
-    result = arg._maybe_call_special(tx, "__ceil__", [])
-    if result is not None:
-        return result
-
-    return self.call_function(tx, [pyfloat_as_double(tx, arg)], {})
-
-
-@register(math.floor)
-def handle_floor(
-    self,
-    tx: "InstructionTranslatorBase",
-    *args: VariableTracker,
-    **kwargs: VariableTracker,
-) -> VariableTracker | None:
-    from .object_protocol import pyfloat_as_double
-
-    no_keywords(tx, "math.floor", kwargs)
-    if len(args) != 1:
-        raise_type_error(
-            tx, f"math.floor() takes exactly one argument ({len(args)} given)"
-        )
-    (arg,) = args
-    if not isinstance(arg, variables.UserDefinedObjectVariable):
-        return None
-
-    result = arg._maybe_call_special(tx, "__floor__", [])
+    result = arg._maybe_call_special(tx, f"__{name}__", [])
     if result is not None:
         return result
 
@@ -185,21 +161,8 @@ if hasattr(math, "fma"):  # Python 3.13+
         return None
 
 
-@register(math.gcd)
-def handle_gcd(
-    self,
-    tx: "InstructionTranslatorBase",
-    *args: VariableTracker,
-    **kwargs: VariableTracker,
-) -> VariableTracker | None:
-    if kwargs or not any(isinstance(arg, UserDefinedObjectVariable) for arg in args):
-        return None
-
-    return self.call_function(tx, [pynumber_index(tx, arg) for arg in args], {})
-
-
-@register(math.lcm)
-def handle_lcm(
+@register(math.gcd, math.lcm)
+def handle_gcd_lcm(
     self,
     tx: "InstructionTranslatorBase",
     *args: VariableTracker,
