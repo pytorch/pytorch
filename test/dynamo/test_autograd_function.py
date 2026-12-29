@@ -3690,6 +3690,51 @@ class GraphModule(torch.nn.Module):
             torch.autograd.grad(sum(actual), x), torch.autograd.grad(sum(expected), x)
         )
 
+    @parametrize("kind", ["classmethod", "wrapped"])
+    def test_setup_context_uses_forward_signature(self, kind):
+        import functools
+
+        def decorate(fn):
+            @functools.wraps(fn)
+            def wrapper(*args, **kwargs):
+                return fn(*args, **kwargs)
+
+            return wrapper
+
+        class Scale(torch.autograd.Function):
+            if kind == "classmethod":
+
+                @classmethod
+                def forward(cls, x, scale=2):
+                    return x * scale
+
+            else:
+
+                @staticmethod
+                @decorate
+                def forward(x, scale=2):
+                    return x * scale
+
+            @staticmethod
+            def setup_context(ctx, inputs, output):
+                _, ctx.scale = inputs
+
+        def fn(x):
+            return Scale.apply(x), Scale.apply(x, scale=3)
+
+        x = torch.tensor([3.0], requires_grad=True)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        with torch.no_grad():
+            self.assertEqual(opt_fn(x), fn(x))
+            # Changing the underlying default must invalidate the compiled graph.
+            forward = (
+                Scale.forward.__func__
+                if kind == "classmethod"
+                else Scale.forward.__wrapped__
+            )
+            forward.__defaults__ = (5,)
+            self.assertEqual(opt_fn(x), fn(x))
+
     def test_apply_kwargs_all_kwargs(self):
         class Add(torch.autograd.Function):
             @staticmethod

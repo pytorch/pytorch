@@ -21,7 +21,6 @@ from ..source import AttrSource, GlobalStateSource
 from ..utils import extract_fake_example_value, no_keywords, proxy_args_kwargs
 from .base import GetSet, load_pending_mutation, Method, NO_SUCH_SUBOBJ, VariableTracker
 from .constant import ConstantVariable
-from .functions import bind_args_cached
 from .misc import (
     CallMethodVariable,
     GetAttrVariable,
@@ -205,25 +204,30 @@ class AutogradFunctionVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        from torch.autograd.function import _bind_default_args
+
+        from .builder import VariableBuilder
+
         setup_context, is_setup_ctx_defined = self._guard_setup_context()
         self._check_vmap_rule()
 
-        # Like Function.apply, include omitted positional defaults in the
-        # inputs passed to setup_context, including on the no-grad path.
-        forward = self.fn_cls.forward
-        if (
-            is_setup_ctx_defined
-            and isinstance(forward, types.FunctionType)
-            and forward.__defaults__
-            and len(args) < forward.__code__.co_argcount
-        ):
-            names = forward.__code__.co_varnames[: forward.__code__.co_argcount]
-            if all(name in names for name in kwargs):
-                source = self.fn_cls_source and AttrSource(self.fn_cls_source, "forward")
-                fn_vt = VariableTracker.build(tx, forward, source=source, realize=True)
-                bound = bind_args_cached(fn_vt, forward, tx, source, args, kwargs)
-                args = [bound[name] for name in names]
-                kwargs = {}
+        # Use the same signature binding as eager Function.apply, including
+        # bound methods and decorators exposing the original signature.
+        if is_setup_ctx_defined:
+            source = self.fn_cls_source and AttrSource(self.fn_cls_source, "forward")
+            fn_vt = VariableTracker.build(
+                tx, self.fn_cls.forward, source=source, realize=True
+            )
+            kw_vt = variables.ConstDictVariable(
+                {ConstantVariable.create(k): v for k, v in kwargs.items()}
+            )
+            bind = VariableBuilder.create_internal_user_function(_bind_default_args)
+            bound = bind.call_function(tx, [fn_vt, TupleVariable(args), kw_vt], {})
+            positional, keywords = bound.unpack_var_sequence(tx)
+            args = positional.unpack_var_sequence(tx)
+            kwargs = cast(
+                variables.ConstDictVariable, keywords
+            ).keys_as_python_constant()
 
         if kwargs:
             resolved = self._resolve_kwargs(args, kwargs, is_setup_ctx_defined)
