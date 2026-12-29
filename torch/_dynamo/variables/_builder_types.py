@@ -1,9 +1,9 @@
 """
 How VariableBuilder wraps sourced classes, modules, descriptors and other
 objects whose type decides how they behave: enum members, loggers, classes and
-exception classes, Python modules, bound builtin methods, method, classmethod
-and method-wrapper descriptors, properties, random number generators, context
-variables and plain objects.
+exception classes, Python modules, bound builtin methods and method-wrappers,
+method and classmethod descriptors, properties, random number generators, context
+variables, instances of frozen dataclasses and plain objects.
 `VariableBuilder._wrap` decides which function to call.
 """
 
