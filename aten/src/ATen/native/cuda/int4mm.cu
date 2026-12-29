@@ -1138,7 +1138,8 @@ template<typename T, uint32_t Rank>
 using VecT = T __attribute__((ext_vector_type(Rank)));
 
 static bool isCDNA2orLater(int index) {
-    return at::detail::getCUDAHooks().isGPUArch({"gfx90a", "gfx942", "gfx950", "gfx1250"}, index);
+    return at::detail::getCUDAHooks().isGPUArch(
+        {"gfx90a", "gfx942", "gfx950", "gfx1250", "gfx1250-strict"}, index);
 }
 
 static bool isRDNA3(int index) {
@@ -2029,6 +2030,9 @@ at::Tensor _weight_int4pack_mm_cuda(
   // To convert the nTiles from tensor storage layout to the actual matrix core layout
   constexpr int32_t kNTileSizeTensor = 8;
   auto nTileScaleFactor = (kNTileSize / kNTileSizeTensor);
+  TORCH_CHECK(
+      B.size(0) % nTileScaleFactor == 0,
+      "_weight_int4pack_mm_cuda: on ROCm, B.size(0) must be even, got B.size(0) = ", B.size(0));
 
   // tensor core layout
   auto nTiles = (B.size(0) / nTileScaleFactor);
@@ -2212,6 +2216,10 @@ at::Tensor _convert_weight_to_int4pack_cuda(
 
   auto nTiles = divUp(in.size(0), kNTileSize);
   auto nTilesTensor = divUp(in.size(0), kNTileSizeTensor);
+  TORCH_CHECK(
+      nTilesTensor % (kNTileSize / kNTileSizeTensor) == 0,
+      "_convert_weight_to_int4pack_cuda: on ROCm, N % ", kNTileSize, " must be 0 or greater than ",
+      kNTileSizeTensor, ", got N = ", in.size(0), ". Pad N to a multiple of ", kNTileSize, ".");
 
   // k-tiles are packed back to back in the innermost dimension in order to
   // allow for 4/8/16 byte loads

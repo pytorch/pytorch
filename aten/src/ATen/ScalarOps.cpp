@@ -2,7 +2,6 @@
 #include <ATen/Dispatch_v2.h>
 #include <ATen/EmptyTensor.h>
 #include <ATen/ScalarOps.h>
-#include <ATen/core/LegacyTypeDispatch.h>
 
 #include <unordered_set>
 
@@ -28,7 +27,11 @@ inline void fill_inplace(Tensor& self, const Scalar& value_scalar) {
     //   torch.ops.aten.scalar_tensor.default(1123581321, dtype=torch.float16)
     //     => RuntimeError: value cannot be converted to type at::Half without overflow
 
-    value = static_cast<scalar_t>(value_scalar.to<double>());
+    // (Integer and bool Scalars keep rounding through float, like the other
+    // fills, which agree with this one up to 2**53.)
+    value = value_scalar.isIntegral(/*includeBool=*/true)
+        ? static_cast<scalar_t>(value_scalar.to<double>())
+        : c10::convert<scalar_t>(value_scalar.to<double>());
   } else {
     value = value_scalar.to<scalar_t>();
   }
@@ -47,11 +50,30 @@ Tensor& scalar_fill(Tensor& self, const Scalar& value) {
   return self;
 }
 
-Tensor scalar_tensor_static(const Scalar& s, std::optional<ScalarType> dtype_opt, std::optional<Device> device_opt) {
-  at::tracer::impl::NoTracerDispatchMode tracer_guard;
-  at::AutoDispatchBelowAutograd mode;
+Tensor scalar_tensor_static(
+    const Scalar& s,
+    std::optional<ScalarType> dtype_opt,
+    std::optional<Device> device_opt) {
+  const ScalarType dtype = dtype_or_default(dtype_opt);
   Tensor result = at::detail::empty_cpu(
-      {}, dtype_opt, std::nullopt, device_opt, std::nullopt, std::nullopt);
+      {}, dtype, std::nullopt, device_opt, std::nullopt, std::nullopt);
+  const ScalarType stype = s.type();
+  // Fast-path the three Scalar::type() dtypes that scalar_to_tensor passes
+  // directly, skipping the AT_DISPATCH_V2 switch while reusing fill_inplace.
+  if (dtype == stype) {
+    if (dtype == kLong) {
+      fill_inplace<int64_t>(result, s);
+      return result;
+    }
+    if (dtype == kDouble) {
+      fill_inplace<double>(result, s);
+      return result;
+    }
+    if (dtype == kBool) {
+      fill_inplace<bool>(result, s);
+      return result;
+    }
+  }
   scalar_fill(result, s);
   return result;
 }

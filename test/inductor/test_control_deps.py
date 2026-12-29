@@ -1,17 +1,39 @@
 # Owner(s): ["module: inductor"]
 
+import contextlib
+from unittest.mock import patch
 
 import torch
 from torch._inductor import config
 from torch._inductor.test_case import run_tests, TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
 from torch.testing import FileCheck
-from torch.testing._internal.common_utils import IS_LINUX
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
     HAS_GPU_AND_TRITON,
     requires_gpu,
 )
+
+
+@contextlib.contextmanager
+def _scoped_add_one_lib(name):
+    with torch.library._scoped_library(name, "FRAGMENT") as lib:
+        lib.define(
+            "add_one_(Tensor(a!) x) -> Tensor",
+            tags=torch.Tag.pt2_compliant_tag,
+        )
+
+        def add_one_impl(x):
+            x.add_(1.0)
+            return x.clone()
+
+        lib.impl("add_one_", add_one_impl, "CompositeExplicitAutograd")
+
+        @torch.library.register_fake(f"{name}::add_one_", lib=lib)
+        def add_one_fake(x):
+            return x.clone()
+
+        yield getattr(torch.ops, name).add_one_
 
 
 class TestControlDeps(InductorTestCase):
@@ -311,25 +333,11 @@ class TestControlDeps(InductorTestCase):
 
     @config.patch(enable_auto_functionalized_v2=True)
     def test_control_deps_with_auto_functionalized_v2(self):
-        with torch.library._scoped_library("control_deps_auto_func", "FRAGMENT") as lib:
-            lib.define(
-                "add_one_(Tensor(a!) x) -> Tensor",
-                tags=torch.Tag.pt2_compliant_tag,
-            )
-
-            def add_one_impl(x):
-                x.add_(1.0)
-                return x.clone()
-
-            lib.impl("add_one_", add_one_impl, "CompositeExplicitAutograd")
-
-            @torch.library.register_fake("control_deps_auto_func::add_one_", lib=lib)
-            def add_one_fake(x):
-                return x.clone()
+        with _scoped_add_one_lib("control_deps_auto_func") as add_one_:
 
             def fn(x):
                 y = x * 2
-                z = torch.ops.control_deps_auto_func.add_one_(x)
+                z = add_one_(x)
                 return z + y
 
             def add_control_deps(graph):
@@ -390,6 +398,85 @@ class TestControlDeps(InductorTestCase):
                 )
 
             expected = fn(eager_x)
+            torch.testing.assert_close(result, expected)
+            torch.testing.assert_close(compiled_x, eager_x)
+
+    @config.patch(
+        {"enable_auto_functionalized_v2": True, "trace.provenance_tracking_level": 1}
+    )
+    def test_auto_functionalized_v2_as_control_deps_dependency(self):
+        from torch._inductor.fx_passes import post_grad
+        from torch._inductor.fx_passes.control_dependencies import (
+            preserve_node_ordering,
+        )
+
+        with _scoped_add_one_lib("control_deps_afv2_dep") as add_one_:
+
+            def fn(x, b):
+                z = add_one_(x)
+                y = b * 2
+                return z + y
+
+            def add_control_deps(graph):
+                from torch.utils._ordered_set import OrderedSet
+
+                (auto_func,) = graph.find_nodes(
+                    op="call_function",
+                    target=torch.ops.higher_order.auto_functionalized_v2,
+                )
+                (mul,) = graph.find_nodes(
+                    op="call_function", target=torch.ops.aten.mul.Tensor
+                )
+                # Make auto_functionalized_v2 an ordering-only dependency of an
+                # independent op with no data edge from auto_func.
+                preserve_node_ordering(graph, {mul: OrderedSet([auto_func])})
+                return graph
+
+            orig_decompose = post_grad.decompose_auto_functionalized
+            checked_deps = []
+
+            def checked_decompose(graph):
+                result = orig_decompose(graph)
+                control_deps_nodes = graph.find_nodes(
+                    op="call_function",
+                    target=torch.ops.higher_order.control_deps,
+                )
+                if control_deps_nodes:
+                    self.assertEqual(len(control_deps_nodes), 1)
+                    self.assertEqual(
+                        graph.find_nodes(
+                            op="call_function",
+                            target=torch.ops.higher_order.auto_functionalized_v2,
+                        ),
+                        [],
+                    )
+                    additional_deps = control_deps_nodes[0].args[0]
+                    self.assertIsInstance(additional_deps, tuple)
+                    self.assertEqual(len(additional_deps), 1)
+                    unpacked = additional_deps[0]
+                    self.assertIsInstance(unpacked, tuple)
+                    self.assertEqual(len(unpacked), 2)
+                    self.assertTrue(all(isinstance(n, torch.fx.Node) for n in unpacked))
+                    checked_deps.append(unpacked)
+                return result
+
+            x = torch.zeros(8)
+            b = torch.arange(8, dtype=torch.float32)
+            compiled_x = x.clone()
+            eager_x = x.clone()
+
+            with (
+                config.patch(post_grad_custom_post_pass=add_control_deps),
+                patch.object(
+                    post_grad, "decompose_auto_functionalized", checked_decompose
+                ),
+            ):
+                result = torch.compile(fn, backend="inductor", fullgraph=True)(
+                    compiled_x, b
+                )
+
+            self.assertEqual(len(checked_deps), 1)
+            expected = fn(eager_x, b)
             torch.testing.assert_close(result, expected)
             torch.testing.assert_close(compiled_x, eager_x)
 
@@ -902,5 +989,5 @@ class TestControlDeps(InductorTestCase):
 
 
 if __name__ == "__main__":
-    if IS_LINUX and HAS_GPU_AND_TRITON:
+    if HAS_GPU_AND_TRITON:
         run_tests(needs="filelock")

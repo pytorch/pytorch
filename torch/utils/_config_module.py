@@ -316,6 +316,8 @@ COMPILE_IGNORED_MARKER = "@compile_ignored"
 # Gets all the keys (i.e. assignments) with a @compile_ignored comment
 def get_assignments_with_compile_ignored_comments(module: ModuleType) -> set[str]:
     source_code = inspect.getsource(module)
+    if COMPILE_IGNORED_MARKER not in source_code:
+        return set()
     assignments = set()
 
     # Tokenize the source code to retrieve comments
@@ -577,12 +579,13 @@ class ConfigModule(ModuleType):
             if config.hide:
                 raise AttributeError(f"{self.__name__}.{name} does not exist")
 
-            # Issue deprecation warning on read (once per config)
-            self._warn_if_deprecated(name, config)
+            # Reads are hot, and few configs are deprecated or an alias.
+            if config.deprecated:
+                # Issue deprecation warning on read (once per config)
+                self._warn_if_deprecated(name, config)
 
-            alias_val = self._get_alias_val(config)
-            if alias_val is not _UNSET_SENTINEL:
-                return alias_val
+            if config.alias is not None:
+                return self._get_alias_val(config)
 
             if config.env_value_force is not _UNSET_SENTINEL:
                 return config.env_value_force
@@ -980,22 +983,6 @@ class ConfigModule(ModuleType):
         # additional imports required
         imports = set()
 
-        def get_module_name(func: Callable, add_dot: bool) -> str:
-            module_name = func.__module__
-            if module_name == "builtins":
-                module_name = ""
-            if add_dot and module_name != "":
-                module_name += "."
-            return module_name
-
-        def add_import(func: Callable) -> None:
-            module_name = get_module_name(func, False)
-            if module_name:
-                imports.add(module_name)
-
-        def list_of_callables_to_string(v: list | set) -> list[str]:
-            return [f"{get_module_name(item, True)}{item.__name__}" for item in v]
-
         def importable_callable(v: Any) -> bool:
             # functools.partial has no attributes below but is a callable
             return callable(v) and hasattr(v, "__module__") and hasattr(v, "__name__")
@@ -1084,14 +1071,24 @@ class ConfigModule(ModuleType):
             if isinstance(v, functools.partial):
                 return get_partial_line(mod, k, v)
             elif importable_callable(v):
-                add_import(v)
-                return f"{mod}.{k} = {get_module_name(v, True)}{v.__name__}"
+                ref = importable_ref(v)
+                if ref is None:
+                    return f"# WARNING: {mod}.{k} omitted (callable cannot be re-imported), repro may not reproduce"
+                func_ref, import_name = ref
+                if import_name:
+                    imports.add(import_name)
+                return f"{mod}.{k} = {func_ref}"
             elif isinstance(v, (list, set)) and all(
                 importable_callable(item) for item in v
             ):
-                for item in v:
-                    add_import(item)
-                v_list = list_of_callables_to_string(v)
+                refs = [importable_ref(item) for item in v]
+                if any(ref is None for ref in refs):
+                    return f"# WARNING: {mod}.{k} entirely omitted (an element cannot be re-imported), repro may not reproduce"
+                v_list = []
+                for func_ref, import_name in refs:  # type: ignore[misc]
+                    if import_name:
+                        imports.add(import_name)
+                    v_list.append(func_ref)
                 if isinstance(v, list):
                     return f"{mod}.{k} = {v_list}"
                 else:
@@ -1188,11 +1185,33 @@ class ConfigModule(ModuleType):
 
                 warn_once(f"key {k} with value {v} is not understood by this config")
 
-    def get_config_copy(self) -> dict[str, Any]:
-        return self._get_dict()
+    def get_config_copy(self, *, readonly_values: bool = False) -> dict[str, Any]:
+        """If ``readonly_values``, reuse the values of earlier calls. The caller must
+        not modify them."""
+        return self._get_dict(readonly_values=readonly_values)
 
-    def get_serializable_config_copy(self) -> dict[str, Any]:
-        return self._get_dict(ignored_keys=getattr(self, "_save_config_ignore", []))
+    def _save_user_overrides(self) -> dict[str, Any]:
+        saved = {}
+        for k, e in self._config.items():
+            v = e.user_override.get()
+            if not isinstance(v, _IMMUTABLE_CONFIG_TYPES) and v is not _UNSET_SENTINEL:
+                v = copy.deepcopy(v)
+            saved[k] = v
+        return saved
+
+    def _restore_user_overrides(self, saved: dict[str, Any]) -> None:
+        self._hash_dirty_var.set(True)
+        self._get_dict_dirty_keys_var.set(None)
+        for k, v in saved.items():
+            self._config[k].user_override.set(v)
+
+    def get_serializable_config_copy(
+        self, *, readonly_values: bool = False
+    ) -> dict[str, Any]:
+        return self._get_dict(
+            ignored_keys=getattr(self, "_save_config_ignore", []),
+            readonly_values=readonly_values,
+        )
 
     def patch(
         self,
@@ -1349,21 +1368,35 @@ class ConfigModule(ModuleType):
 
         """
         config = self._config
+        # A function compiled with torch.compile(dynamic=...) applies and reverts
+        # its patch on every call, and looking these up is much of the cost.
+        hash_dirty_var = self._hash_dirty_var
+        dirty_keys_var = self._get_dict_dirty_keys_var
+        dirty_keys_cap = self._GET_DICT_DIRTY_KEYS_CAP
+
+        def mark_dirty() -> None:
+            # Setting a ContextVar is slow, and this one is usually still set.
+            if not hash_dirty_var.get():
+                hash_dirty_var.set(True)
+            # The same as _mark_get_dict_dirty for every key.
+            dirty_keys = dirty_keys_var.get()
+            if dirty_keys is not None:
+                dirty_keys.update(changes)
+                if len(dirty_keys) > dirty_keys_cap:
+                    dirty_keys_var.set(None)
 
         def change() -> Callable[[], None]:
             prior = {k: config[k].user_override.get() for k in changes}
+            mark_dirty()
             for k, v in changes.items():
                 if k == "_custom_ops_profile":
                     self._enable_cpp_fake_custom_op_profiles(v)
                 config[k].user_override.set(v)
-                self._hash_dirty_var.set(True)
-                self._mark_get_dict_dirty(k)
 
             def revert() -> None:
+                mark_dirty()
                 for k, v in prior.items():
                     config[k].user_override.set(v)
-                    self._hash_dirty_var.set(True)
-                    self._mark_get_dict_dirty(k)
 
             return revert
 

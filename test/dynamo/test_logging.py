@@ -26,6 +26,7 @@ from torch.testing._internal.common_utils import (
     munge_exc,
     skipIfTorchDynamo,
     skipIfWindows,
+    TEST_WITH_ROCM,
 )
 from torch.testing._internal.inductor_utils import (
     HAS_CUDA_AND_TRITON,
@@ -226,13 +227,13 @@ class LoggingTests(LoggingTestCase):
         self.assertIn(
             """\
     - User stack trace:
-    -   File [file_path], line 200, in outmost_fn
+    -   File [file_path], line 201, in outmost_fn
     -     return outer_fn(x, ys, zs)
-    -   File [file_path], line 203, in outer_fn
+    -   File [file_path], line 204, in outer_fn
     -     return fn(x, ys, zs)
-    -   File [file_path], line 206, in fn
+    -   File [file_path], line 207, in fn
     -     return inner(x, ys, zs)
-    -   File [file_path], line 209, in inner
+    -   File [file_path], line 210, in inner
     -     for y, z in zip(ys, zs):""",
             record_str,
         )
@@ -255,7 +256,7 @@ class LoggingTests(LoggingTestCase):
         record_str = "\n".join(r.getMessage() for r in records)
         # The recompilation log should include a hint explaining which closure variable
         # the cell_contents refers to
-        self.assertIn('(HINT: guard on "n2")', record_str)
+        self.assertIn('(HINT: guard on "n2",', record_str)
 
     @make_logging_test(recompiles=True)
     def test_recompiles_nested_closure_variable_hint(self, records):
@@ -290,7 +291,7 @@ class LoggingTests(LoggingTestCase):
 
         record_str = "\n".join(r.getMessage() for r in records)
         # The recompilation log should show the hint for the first closure variable
-        self.assertIn('(HINT: guard on "inner_val")', record_str)
+        self.assertIn('(HINT: guard on "inner_val",', record_str)
         # Verify it shows the full nested path
         self.assertIn("cell_contents.__closure__", record_str)
 
@@ -321,7 +322,7 @@ class LoggingTests(LoggingTestCase):
 
         record_str = "\n".join(r.getMessage() for r in records)
         # The hint should show the full path from closure var: "transform".scale
-        self.assertIn('(HINT: guard on "transform".scale)', record_str)
+        self.assertIn('(HINT: guard on "transform".scale,', record_str)
 
     test_dynamo_debug = within_range_record_test(30, 90, dynamo=logging.DEBUG)
     test_dynamo_info = within_range_record_test(2, 10, dynamo=logging.INFO)
@@ -1214,6 +1215,14 @@ TRACE FX call mul from test_logging.py:N in fn (LoggingTests.test_trace_call_pre
                     ~~^~~""",
         )
 
+    def test_trace_call_off_does_not_parse_source_files(self):
+        def fn(x):
+            return x.sin()
+
+        torch._dynamo.funcname_cache.clearcache()
+        torch.compile(fn, backend="eager")(torch.randn(3))
+        self.assertEqual(torch._dynamo.funcname_cache.cache, {})
+
     @skipIfNotPy311
     @make_logging_test(trace_call=True)
     def test_trace_call_inline_call(self, records):
@@ -1376,7 +1385,7 @@ TRACE FX call mul from test_logging.py:N in fn (LoggingTests.test_trace_call_pre
         record = self.getRecord(records, "TREE_GUARD_MANAGER")
         self.assertExpectedInline(
             munge_global_state_json(record.getMessage()),
-            """+- GLOBAL_STATE: ___check_global_state() against {"allow_bf16_reduce": "#","allow_fp16_reduce": "#","allow_tf32": "#","autocast_state":{"cached_enabled": "#","dtype": "#","enabled": "#"},"cuda_matmul_precision": "#","default_dtype": "#","deterministic_algorithms": "#","deterministic_algorithms_warn_only": "#","grad_mode": "#","num_threads": "#","torch_function": "#","torch_function_all_disabled": "#"}""",
+            """+- GLOBAL_STATE: ___check_global_state() against {"allow_bf16_reduce": "#","allow_fp16_reduce": "#","allow_tf32": "#","autocast_state":{"cached_enabled": "#","dtype": "#","enabled": "#"},"cuda_matmul_precision": "#","default_dtype": "#","deterministic_algorithms": "#","deterministic_algorithms_override_set": "#","deterministic_algorithms_warn_only": "#","grad_mode": "#","num_threads": "#","torch_function": "#","torch_function_all_disabled": "#"}""",
         )
 
     @make_logging_test(cudagraph_static_inputs=True)
@@ -1405,7 +1414,8 @@ TRACE FX call mul from test_logging.py:N in fn (LoggingTests.test_trace_call_pre
 
     @make_logging_test(autotuning=True)
     @requires_gpu
-    @unittest.skipIf(not SM90OrLater, "requires H100+ GPU")
+    # ROCm ran this test before SM90OrLater became NVIDIA-only; keep it running.
+    @unittest.skipIf(not SM90OrLater and not TEST_WITH_ROCM, "requires H100+ GPU")
     def test_autotuning(self, records):
         with torch._inductor.utils.fresh_cache():
 

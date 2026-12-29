@@ -397,6 +397,13 @@ if(CMAKE_COMPILER_IS_GNUCXX)
     PROPERTIES COMPILE_OPTIONS -Wno-cast-function-type)
 endif()
 
+# eval_frame.c uses C11 <stdatomic.h>, which MSVC gates behind this flag.
+if(MSVC)
+  set_source_files_properties(
+    ${TORCH_SRC_DIR}/csrc/dynamo/eval_frame.c
+    PROPERTIES COMPILE_OPTIONS /experimental:c11atomics)
+endif()
+
 # Preserve CUDA_GENCODE flags
 if(USE_CUDA)
   torch_cuda_get_nvcc_gencode_flag(_ARCH_FLAGS)
@@ -477,7 +484,7 @@ if(BUILD_PYTHON AND NOT BUILD_LIBTORCH_WHL)
 
   # ---[ NCCL EP extension (torch._nccl_ep)
   # Optional standalone extension holding the NCCL EP bindings, imported lazily
-  # by torch/distributed/_token_switch.py so libtorch_cuda never references
+  # by torch/distributed/_token_switch/__init__.py so libtorch_cuda never references
   # ncclEp*. How it links libnccl_ep follows how torch links NCCL:
   #  - USE_SYSTEM_NCCL=OFF: __caffe2_nccl_ep is libnccl_ep.a, statically linked
   #    here -- self-contained (nccl* bind to torch_cuda's embedded NCCL; JIT

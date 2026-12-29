@@ -1260,6 +1260,32 @@ else:
         self.assertEqual(compiled(t, 1.0), fn(t, 1.0))
         self.assertEqual(compiled(t, 1.5), fn(t, 1.5))
 
+    @parametrize("backend", ["eager", "inductor"])
+    @torch._dynamo.config.patch(specialize_float=False)
+    def test_symint_python_mod_float_less_than_one(self, backend):
+        def fn(x, s):
+            if int(x.shape[0] ** 0.5) % s != 0:
+                raise ValueError
+            if s == 0.5:
+                return x * 2
+            return x
+
+        x = torch.randn(16)
+        compiled = torch.compile(fn, backend=backend, dynamic=True, fullgraph=True)
+        self.assertEqual(compiled(x, 0.5), fn(x, 0.5))
+
+    @parametrize("backend", ["eager", "inductor"])
+    def test_symint_mod_nonneg_float(self, backend):
+        def fn(x):
+            if x.shape[0] % 1.5 == 0:
+                return x + 1
+            return x * 2 if x.shape[0] % 0.5 == 0 else x
+
+        compiled = torch.compile(fn, backend=backend, dynamic=True, fullgraph=True)
+        for size in [6, 7, 16]:
+            x = torch.randn(size)
+            self.assertEqual(compiled(x), fn(x))
+
     @torch._dynamo.config.patch(specialize_float=False)
     def test_unspec_roundtrip_float_input(self):
         def f(x, y):
@@ -1517,20 +1543,23 @@ else:
         self.assertEqual(o1_2_ref, o1_2)
 
     @torch._dynamo.config.patch(error_on_recompile=True)
-    def test_mark_unbacked_hint_consistency(self):
-        from torch.fx.experimental.symbolic_shapes import guard_size_oblivious
-
-        x = torch.randn(1)
-        torch._dynamo.decorators.mark_unbacked(x, 0)
-
-        @torch.compile(backend="eager")
+    def test_mark_unbacked_refined_to_constant_is_not_guarded(self):
+        # An unbacked input dim refined to a constant stays unguarded; the runtime
+        # assert, not a recompile, rejects a different size.
+        @torch.compile(backend="eager", fullgraph=True)
         def f(x):
-            if guard_size_oblivious(x.size(0) != 1):
-                return x + 3
-            else:
-                return x + 4
+            torch._check(x.shape[0] == 10)
+            return x + 1
 
-        self.assertEqual(f(x), x + 3)
+        x = torch.randn(10)
+        torch._dynamo.decorators.mark_unbacked(x, 0)
+        self.assertEqual(f(x), x + 1)
+
+        bad = torch.randn(5)
+        torch._dynamo.decorators.mark_unbacked(bad, 0)
+        with self.assertRaisesRegex(RuntimeError, "u0") as cm:
+            f(bad)
+        self.assertNotIsInstance(cm.exception, torch._dynamo.exc.RecompileError)
 
     @torch._dynamo.config.patch(error_on_recompile=True)
     def test_mark_unbacked_channels_last(self):
@@ -1558,6 +1587,35 @@ else:
         o1_2_ref = main_model(x2, 2)
         o1_2 = opt_model(x2, 2)
         self.assertEqual(o1_2_ref, o1_2)
+
+    @parametrize(
+        "name, dynamic, unbacked, always, never",
+        (
+            ("guard_or_false", True, False, True, False),
+            ("guard_or_true", True, True, True, False),
+            ("guard_size_oblivious", True, None, True, False),
+            ("guarding_hint_or_throw", True, None, True, False),
+            ("statically_known_false", False, False, False, True),
+            ("statically_known_true", False, False, True, False),
+        ),
+    )
+    def test_symbolic_shape_queries(self, name, dynamic, unbacked, always, never):
+        query = getattr(torch.fx.experimental.symbolic_shapes, name)
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x, y):
+            size = x.shape[0]
+            of_dynamic = query(size > 3), query(size >= 0), query(size < 0)
+            of_unbacked = None if unbacked is None else query(y.shape[0] > 3)
+            return x + 1, of_dynamic, of_unbacked, query(True), query(False)
+
+        x, y = torch.ones(5), torch.ones(7)
+        torch._dynamo.mark_dynamic(x, 0)
+        torch._dynamo.decorators.mark_unbacked(y, 0)
+        out, *results = fn(x, y)
+        self.assertEqual(out, x + 1)
+        constants = [query(True), query(False)]
+        self.assertEqual(results, [(dynamic, always, never), unbacked, *constants])
 
     def test_float_guard_source_on_recompile(self):
         # Regression test: when a float attribute triggers recompilation and

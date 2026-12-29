@@ -56,7 +56,7 @@ from .common import (
 )
 from .simd import NodeInfo, prefix_is_reduction, SIMDScheduling
 from .simd_kernel_features import SIMDKernelFeatures
-from .triton import TritonKernel
+from .triton import reduction_order_module_default, TritonKernel
 from .triton_utils import (
     config_of,
     equal_1_arg_indices,
@@ -400,6 +400,7 @@ class ComboKernel(Kernel):
         all_partitions = []
 
         for node in subkernel_nodes:
+            node_features = node_info_map[node].features
             tiled_groups = node_info_map[node].tiling
             node_info = node
 
@@ -413,6 +414,13 @@ class ComboKernel(Kernel):
             ndim = len(tiled_groups)
             if ndim < 2:
                 raise AssertionError(f"Combokernel not support tile {tiled_groups}")
+
+            # Grid-split reductions use program_id(0) as the reduction split.
+            # Combo kernels remap that program id for dispatch, so emit these as
+            # standalone kernels instead.
+            if node_features.get_grid_split() is not None:
+                all_partitions.append([node_info])
+                continue
 
             # Skip multi-axis reductions and 3D pointwise kernels from combo.
             keys = tiled_groups.keys()
@@ -1706,6 +1714,8 @@ class ComboKernel(Kernel):
         code = IndentedBuffer()
 
         code.splice(self.triton_kernel_cls.gen_common_triton_imports())
+        if any(sk.inside_reduction for sk in self.sub_kernels):
+            reduction_order_module_default(code)
         if config.benchmark_combo_kernel:
             code.splice(self.imports_for_benchmark_kernel())
 
