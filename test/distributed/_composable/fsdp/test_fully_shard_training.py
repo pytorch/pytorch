@@ -3268,7 +3268,6 @@ class TestFullyShardNDTraining(FSDPTest):
             mesh_dim_names=("pp", "dp", "tp"),
         )
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(4, allow_cpu=True)
     @skip_if_rocm_ver_lessthan_multiprocess((10, 1))
     def test_2d_mlp_with_nd_mesh(self, device):
@@ -3280,9 +3279,10 @@ class TestFullyShardNDTraining(FSDPTest):
                 "use_activation_checkpointing": [False, True],
                 "mlp_dim": [3, 5, 16, 17],
                 "foreach": [False],
-                "device_type": [device_type],
             },
-            functools.partial(self._test_2d_mlp_with_nd_mesh, global_mesh),
+            functools.partial(
+                self._test_2d_mlp_with_nd_mesh, global_mesh, device_type=device_type
+            ),
         )
 
     def _test_2d_mlp_with_nd_mesh(
@@ -3336,13 +3336,13 @@ class TestFullyShardNDTraining(FSDPTest):
             self.assertEqual(len(p.placements), 2)
             self.assertEqual(p.device_mesh.mesh_dim_names, ("dp", "tp"))
 
-    @skip_if_lt_x_gpu(8)
     @onlyAccelerator
+    @skip_if_lt_x_gpu(8)
     @parametrize("tp_degree", [1, 2])
     @parametrize("dp_replicate", [1, 2])
     def test_shard_placement_fn_tp_ep(self, device, tp_degree: int, dp_replicate: int):
         device_type = torch.device(device).type
-        # Every new mesh adds NCCL communicators that hold /dev/shm until the
+        # Every new mesh adds communicators that hold /dev/shm until the
         # processes exit, and the meshes depend only on tp_degree and
         # dp_replicate, so build them once rather than once per subtest, and
         # give each configuration its own test (and so its own processes).
@@ -3352,9 +3352,10 @@ class TestFullyShardNDTraining(FSDPTest):
                 "tp_degree": [tp_degree],
                 "dp_replicate": [dp_replicate],
                 "reshard_non_layer_modules": [False, True, 2],
-                "device_type": [device_type],
             },
-            self._test_shard_placement_fn_tp_ep,
+            functools.partial(
+                self._test_shard_placement_fn_tp_ep, device_type=device_type
+            ),
         )
 
     def _init_parallel_meshes(self, tp_degree, dp_replicate, ep_degree, device_type):
@@ -3585,7 +3586,6 @@ class TestFullyShardHSDP3DTraining(FSDPTest):
             mesh_dim_names=("dp_replicate", "dp_shard", "tp"),
         )
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(8, allow_cpu=True)
     def test_3d_mlp_with_nd_mesh(self, device):
         device_type = torch.device(device).type
@@ -3596,9 +3596,10 @@ class TestFullyShardHSDP3DTraining(FSDPTest):
                 "use_activation_checkpointing": [False, True],
                 "mlp_dim": [3, 5, 16, 17],
                 "foreach": [False],
-                "device_type": [device_type],
             },
-            functools.partial(self._test_3d_mlp_with_nd_mesh, global_mesh),
+            functools.partial(
+                self._test_3d_mlp_with_nd_mesh, global_mesh, device_type=device_type
+            ),
         )
 
     def _test_3d_mlp_with_nd_mesh(
