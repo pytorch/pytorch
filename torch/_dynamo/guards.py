@@ -250,7 +250,7 @@ from .utils import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 
 guard_manager_testing_hook_fn: Callable[[Any, Any, Any], Any] | None = None
@@ -414,13 +414,46 @@ def get_framelocals_idx(code: types.CodeType, var_name: str) -> int:
     return framelocals_idx
 
 
+@contextlib.contextmanager
+def _ignore_readonly_numpy_warning(always: bool = False) -> Iterator[None]:
+    # Suppress only the "not writable" UserWarning so tracing consumes the C++
+    # TORCH_WARN_ONCE flag without mutating the caller's writeable flag. On
+    # runtime hot paths (always=False), skip warnings.catch_warnings() unless
+    # torch.set_warn_always(True) is enabled to avoid per-call overhead,
+    # __warningregistry__ clears, and unsynchronized global filter mutation.
+    if not always and not torch.is_warn_always_enabled():
+        yield
+        return
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message="The given NumPy array is not writable",
+            category=UserWarning,
+        )
+        yield
+
+
+def as_tensor_from_numpy(a: Any) -> torch.Tensor:
+    if (
+        np is not None
+        and torch.is_warn_always_enabled()
+        and isinstance(a, np.ndarray)
+        and not a.flags.writeable
+    ):
+        with _ignore_readonly_numpy_warning(always=True):
+            return torch.as_tensor(a)
+    return torch.as_tensor(a)
+
+
 def from_numpy(a: Any) -> torch.Tensor:
     # If not numpy array, piggy back on e.g. tensor guards to check type
     # Re-enable torch function since we disable it on leaf guards
     # we need it to properly construct the tensor if a default device is set
     with torch.overrides._enable_torch_function():
         # pyrefly: ignore [missing-attribute]
-        return torch.as_tensor(a) if isinstance(a, (np.generic, np.ndarray)) else a
+        return (
+            as_tensor_from_numpy(a) if isinstance(a, (np.generic, np.ndarray)) else a
+        )
 
 
 _async_collective_tensor_type: type | None = None

@@ -16,7 +16,11 @@ from torch._dynamo.utils import ifdynstaticdefault
 from torch.testing._internal.common_methods_invocations import (
     sample_inputs_take_along_dim,
 )
-from torch.testing._internal.common_utils import HardwareClassification, skipIfWindows
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    set_warn_always_context,
+    skipIfWindows,
+)
 
 
 class NumpyTests(torch._inductor.test_case.TestCase):
@@ -346,7 +350,68 @@ class NumpyTests(torch._inductor.test_case.TestCase):
             warnings.simplefilter("error")
             warnings.simplefilter("ignore", category=DeprecationWarning)  # from asyncio
             y = fn(x)
-        self.assertTrue(y.flags.writeable)  # XXX: differs from numpy
+        self.assertFalse(x.flags.writeable)
+        self.assertIs(y, x)
+
+    def test_numpy_readonly_preserves_flag_and_views(self):
+        ro_base = np.ones(6, dtype=np.float32)
+        ro_base.flags.writeable = False
+        cases = (
+            ("base", ro_base),
+            ("contiguous_view", ro_base[:3]),
+            ("strided_view", ro_base[::2]),
+            ("non_contiguous_2d_view", ro_base.reshape(2, 3)[:, 1:]),
+            ("broadcast_to", np.broadcast_to(np.ones(1, dtype=np.float32), (3,))),
+            (
+                "frombuffer_bytes",
+                np.frombuffer(b"\x00\x00\x80?\x00\x00\x00@", dtype=np.float32),
+            ),
+        )
+
+        # Force TORCH_WARN_ONCE to re-emit on every call so guard and input
+        # reconstruction paths are tested independently of call/test order.
+        with set_warn_always_context(True):
+            for name, x in cases:
+                with self.subTest(name=name):
+                    self.assertFalse(x.flags.writeable)
+                    torch._dynamo.reset()
+                    cnts = torch._dynamo.testing.CompileCounterWithBackend("eager")
+
+                    @torch.compile(fullgraph=True, backend=cnts)
+                    def fn(arr):
+                        return arr * 2
+
+                    expected = x * 2
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error")
+                        warnings.simplefilter(
+                            "ignore", category=DeprecationWarning
+                        )  # from asyncio
+                        y1 = fn(x)
+                        y2 = fn(x)
+                    self.assertEqual(cnts.frame_count, 1)
+                    self.assertEqual(y1, expected)
+                    self.assertEqual(y2, expected)
+                    self.assertFalse(x.flags.writeable)
+
+    def test_numpy_readonly_preserves_warning_registry(self):
+        ro = np.ones(3, dtype=np.float32)
+        ro.flags.writeable = False
+
+        @torch.compile(fullgraph=True, backend="eager")
+        def fn(arr):
+            return arr * 2
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("default")
+            for _ in range(3):
+                fn(ro)
+                warnings.warn("fixed-location warning")
+
+        msgs = [
+            str(w.message) for w in caught if "fixed-location warning" in str(w.message)
+        ]
+        self.assertEqual(len(msgs), 1)
 
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_numpy_tolist(self):
