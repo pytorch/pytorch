@@ -8,8 +8,9 @@ The key classes are:
 - VariableBuilder: Handles source-tracked objects that need guards and proper
   reconstruction in the output graph. Used for inputs, module attributes, etc.
 
-- SourcelessBuilder: Handles ephemeral objects created during tracing that don't
-  need source tracking or guards. Used for temporary lists, intermediate values, etc.
+- SourcelessBuilder (in _builder_sourceless.py): Handles ephemeral objects created
+  during tracing that don't need source tracking or guards. Used for temporary
+  lists, intermediate values, etc.
 
 Variable trackers enable Dynamo to track the flow of values through the program,
 maintain guards for dynamic properties, and reconstruct values in the output graph.
