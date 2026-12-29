@@ -300,13 +300,15 @@ def decode_dtype(dtype: int | torch.dtype) -> torch.dtype:
     return dtype
 
 
-def is_integer_type(x: object) -> TypeGuard[TensorBox | IRNode | sympy.Expr | int]:
+def is_integer_type(
+    x: object,
+) -> TypeGuard[TensorBox | IRNode | sympy.Expr | int | torch.SymInt]:
     if isinstance(x, (TensorBox, IRNode)):
         return is_integer_dtype(x.get_dtype()) or is_boolean_dtype(x.get_dtype())
     elif isinstance(x, sympy.Expr):
         return x.is_integer is True  # type: ignore[attr-defined]
     else:
-        return isinstance(x, int)
+        return isinstance(x, (int, torch.SymInt))
 
 
 def is_boolean_type(x: object) -> TypeGuard[TensorBox | IRNode | bool]:
@@ -8472,7 +8474,7 @@ def _floor_div_floating(a, b):
     return make_pointwise(fn)(a, b, nan, neg_one, zero)
 
 
-@register_lowering(aten.div, broadcast=True)
+@register_lowering(aten.div, broadcast=True, symint_args=True)
 def div_mode(a, b, rounding_mode=None):
     both_integer = is_integer_type(a) and is_integer_type(b)
     both_boolean = is_boolean_type(a) and is_boolean_type(b)
@@ -8498,7 +8500,7 @@ def div_mode(a, b, rounding_mode=None):
     return div(a, b)
 
 
-@register_lowering([aten.mul], broadcast=True)
+@register_lowering([aten.mul], broadcast=True, symint_args=True)
 def mul(a, b):
     both_bool = is_boolean_type(a) and is_boolean_type(b)
     if both_bool:
@@ -8577,6 +8579,7 @@ register_pointwise_op("truediv")
     [aten.true_divide, aten.div.Tensor],
     broadcast=True,
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
+    symint_args=True,
 )
 def div(a, b):
     a, b = promote_constants(
