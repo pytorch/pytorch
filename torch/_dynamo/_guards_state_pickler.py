@@ -56,7 +56,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-# The messages of the pickler were logged by guards.py before it moved here.
+# People filter for the messages of the pickler under the logger of guards.py.
 log = logging.getLogger("torch._dynamo.guards")
 _COUNT_ITERATOR_TYPE = type(itertools.count())
 
