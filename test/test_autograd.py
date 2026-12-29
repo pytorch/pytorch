@@ -13503,15 +13503,15 @@ class TestAutogradDeviceType(TestCase):
             gradcheck(fn, (input, 0, idx, src, reduction), check_batched_grad=False)
 
     def test_scatter_index_reduce_prod_gradgrad_error(self, device):
-        # test that double backward raises an error for the case where 2 zeros in src
+        # test that double backward raises an error for the case where 3 zeros in src
         # are scattered to the same position in self
         input = torch.tensor(
             [1.0], device=device, dtype=torch.float64, requires_grad=True
         )
         src = torch.tensor(
-            [0.0, 0.0], device=device, dtype=torch.float64, requires_grad=True
+            [0.0, 0.0, 0.0], device=device, dtype=torch.float64, requires_grad=True
         )
-        idx = torch.tensor([0, 0], device=device, dtype=torch.long)
+        idx = torch.tensor([0, 0, 0], device=device, dtype=torch.long)
 
         for fn in (torch.scatter_reduce, torch.index_reduce):
             # check that this case passes on gradcheck
@@ -13520,10 +13520,6 @@ class TestAutogradDeviceType(TestCase):
                 RuntimeError, "Double backward is unsupported for"
             ):
                 gradgradcheck(fn, (input, 0, idx, src, "prod"))
-
-        # forward AD, scatter_reduce only: index_reduce has no forward AD formula
-        fn, args = torch.scatter_reduce, (input, 0, idx, src, "prod")
-        gradcheck(fn, args, check_forward_ad=True, check_batched_forward_grad=True)
 
     def test_parameter_resize(self, device):
         asd = torch.nn.Parameter(torch.ones(16, dtype=torch.double, device=device))

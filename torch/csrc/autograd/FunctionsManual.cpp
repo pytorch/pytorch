@@ -7669,6 +7669,38 @@ std::tuple<Tensor, Tensor> _cudnn_convolution_backward(
       std::move(std::get<0>(grad_inputs)), std::move(std::get<1>(grad_inputs)));
 }
 
+// Derivative of scatter_reduce(self, dim, index, src, "prod", include_self) at
+// index w.r.t. src, and the number of zeros in src reduced to each position.
+// With >2 zeros per position only dsrc and its first derivative are right.
+static std::tuple<Tensor, Tensor> scatter_reduce_prod_dsrc(
+    const Tensor& self,
+    int dim,
+    const Tensor& index,
+    const Tensor& src,
+    bool include_self,
+    const Tensor& result) {
+  Tensor src_zero = src == 0;
+  Tensor src_num_zeros = zeros_like(self)
+                             .scatter_add(dim, index, src_zero.to(self.dtype()))
+                             .gather(dim, index);
+  // result / src is 0 / 0 for these zeros: take the product without them
+  Tensor masked_zero = bitwise_and(src_zero, src_num_zeros <= 2);
+  Tensor masked_src = src.masked_fill(masked_zero, 1);
+  Tensor masked_result =
+      self.scatter_reduce(dim, index, masked_src, "prod", include_self)
+          .gather(dim, index);
+  // Of 2 zeros the other one stays a factor: (sum of both) - src
+  Tensor zero_sum = zeros_like(self)
+                        .scatter_add(dim, index, src * src_zero)
+                        .gather(dim, index);
+  Tensor other_zero = where(src_num_zeros == 2, zero_sum - src, 1);
+  Tensor dsrc = where(
+      masked_zero,
+      masked_result * other_zero,
+      result.gather(dim, index) / src.masked_fill(src_zero, 1));
+  return std::make_tuple(std::move(dsrc), std::move(src_num_zeros));
+}
+
 Tensor scatter_reduce_jvp(
     const Tensor& self_p,
     const Tensor& self_t,
@@ -7698,31 +7730,23 @@ Tensor scatter_reduce_jvp(
         .scatter_reduce(dim, index, masked_src_t, "sum", include_self)
         .div(div);
   } else if (reduce == "prod") {
-    // dsrc is computed as in scatter_reduce_backward: differentiating it again
-    // is wrong (no error) when >1 zeros in src reduce to the same position
-    auto dself = at::ones_like(self_p).scatter_reduce(
-        dim, index, src_p, reduce, /*include_self=*/true);
-    auto src_zero = src_p == 0;
-    auto src_num_zeros =
-        at::zeros_like(self_p)
-            .scatter_add(dim, index, src_zero.to(self_p.dtype()))
-            .gather(dim, index);
-    auto src_single_zero = at::bitwise_and(src_zero, src_num_zeros == 1);
-    auto masked_src = src_p.masked_fill(src_single_zero, 1);
-    auto masked_src_result =
-        self_p.scatter_reduce(dim, index, masked_src, reduce, include_self);
-    auto dsrc = at::where(
-        src_single_zero,
-        masked_src_result.gather(dim, index),
-        result.gather(dim, index) / src_p.masked_fill(src_zero, 1));
-    return (self_t * dself)
-        .scatter_reduce(dim, index, src_t * dsrc, "sum", include_self);
+    auto dsrc = std::get<0>(scatter_reduce_prod_dsrc(
+        self_p, dim, index, src_p, include_self, result));
+    // Without include_self the sum below keeps self_t only where it is the
+    // result
+    auto dself_t = self_t;
+    if (include_self) {
+      dself_t = self_t *
+          at::ones_like(self_p).scatter_reduce(dim, index, src_p, reduce, true);
+    }
+    return dself_t.scatter_reduce(
+        dim, index, src_t * dsrc, "sum", include_self);
   } else {
-    TORCH_CHECK_NOT_IMPLEMENTED(
+    TORCH_CHECK(
         false,
-        "Trying to use forward AD with scatter_reduce that does not support it for reduce='",
+        "Expected 'reduce' to be one of 'sum', 'prod', 'mean', 'amax', 'amin' but got ",
         reduce,
-        "'.");
+        ".");
   }
 }
 
@@ -7754,27 +7778,14 @@ std::tuple<Tensor, Tensor> scatter_reduce_backward(
     Tensor masked_self_result =
         masked_self.scatter_reduce(dim, index, src, reduce, include_self);
     grad_self = grad * masked_self_result / masked_self;
-    Tensor src_zero = src == 0;
-    Tensor src_num_zeros =
-        zeros_like(self)
-            .scatter_add(dim, index, src_zero.to(self.dtype()))
-            .gather(dim, index);
-    Tensor src_single_zero = bitwise_and(src_zero, src_num_zeros == 1);
-    // For src positions with src_single_zero, grad * result.gather(dim,index) /
-    // src.masked_fill(src_zero, 1) would incorrectly propagate zeros as the
-    // gradient
-    Tensor masked_src = src.masked_fill(src_single_zero, 1);
-    Tensor masked_src_result =
-        self.scatter_reduce(dim, index, masked_src, reduce, include_self);
-    Tensor grad_src1 = where(
-        src_single_zero,
-        (grad * masked_src_result).gather(dim, index),
-        (grad * result).gather(dim, index) / src.masked_fill(src_zero, 1));
+    auto [dsrc, src_num_zeros] =
+        scatter_reduce_prod_dsrc(self, dim, index, src, include_self, result);
+    Tensor grad_src1 = grad.gather(dim, index) * dsrc;
     // GradMode::is_enabled() - adding the autograd Node is a no-op if autograd
     // is disabled; this also avoids having the item() call in the usual case.
-    if (GradMode::is_enabled() && (src_num_zeros > 1).any().item<bool>()) {
+    if (GradMode::is_enabled() && (src_num_zeros > 2).any().item<bool>()) {
       auto node = c10::make_intrusive<DelayedError>(
-          "scatter_reduce(): Double backward is unsupported for src when >1 zeros in src are scattered to the same position in self",
+          "scatter_reduce(): Double backward is unsupported for src when >2 zeros in src are scattered to the same position in self",
           /* num inputs */ 1);
       auto result = node->apply({std::move(grad_src1)});
       grad_src = result[0];
