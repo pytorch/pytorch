@@ -7,12 +7,13 @@ The key classes are:
 - UserDefinedObjectVariable: Fallback class for instance objects, with support for method calls,
   attribute access, and other Python object behaviors.
 - Specialized subclasses for common patterns:
-  - UserDefinedTupleVariable: For tuple subclasses
   - UserDefinedExceptionObjectVariable: For exception subclasses
   - FrozenDataClassVariable: Special handling of frozen dataclasses
 
 The variables for subclasses of dict, set, frozenset, list and deque are in
-_user_defined_containers.py.
+_user_defined_containers.py, those for subclasses of tuple, namedtuples and
+structseqs in _user_defined_tuples.py, and the one for types.SimpleNamespace in
+_user_defined_namespace.py.
 
 Dynamo specializes to VariableTracker subclasses like FrozenDataClassVariable if available; if no
 subclass qualifies, it falls back to UserDefinedObjectVariable.
@@ -37,7 +38,7 @@ import typing
 import warnings
 import weakref
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any, cast, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING, TypeGuard
 from typing_extensions import is_typeddict
 
 import torch._dynamo.config
@@ -47,10 +48,10 @@ from torch._guards import Source, TracingContext
 from torch._library.custom_ops import _CUSTOM_OP_DEF_CALL, CustomOpDef
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass_type
-from torch.utils._pytree import GetAttrKey, is_structseq_class
+from torch.utils._pytree import is_structseq_class
 
 from .. import config, graph_break_hints, polyfills, variables
-from ..bytecode_transformation import create_build_tuple, create_call_function
+from ..bytecode_transformation import create_call_function
 from ..create_parameter_op import do_not_convert_to_tracable_parameter
 from ..device_interface import get_registered_device_interfaces
 from ..exc import (
@@ -100,16 +101,12 @@ from ..utils import (
     is_torch_class,
     istype,
     iter_mro_static_dicts,
-    namedtuple_fields,
     no_keywords,
-    no_positional,
     object_has_getattribute,
     proxy_args_kwargs,
     raise_args_mismatch,
     str_methods,
     tensortype_to_dtype,
-    tracked_repr,
-    tuple_methods,
     unpack_iterable,
     unpatched_nn_module_getattr,
 )
@@ -136,7 +133,6 @@ from .constant import (
 )
 from .dicts import ConstDictVariable, OrderedDictVariable
 from .exception import ExceptionVariable
-from .hashable import HashableTracker
 from .object_protocol import (
     _pynumber_index,
     _resolve_descriptor_get,
@@ -149,7 +145,6 @@ from .object_protocol import (
     pydict_check,
     pynumber_as_ssize_t,
     raise_if_immutable_type,
-    repr_guard,
     type_disallows_instantiation,
     type_implements_nb_slot,
     type_implements_sq_inplace_concat,
@@ -399,6 +394,10 @@ def is_cython_function(obj: object) -> bool:
         and hasattr(type(obj), "__name__")
         and type(obj).__name__ == "cython_function_or_method"
     )
+
+
+def is_namedtuple_field(value: object) -> "TypeGuard[_collections._tuplegetter]":
+    return isinstance(value, _collections._tuplegetter)
 
 
 def is_pydantic_dataclass_cls(value: object) -> bool:
@@ -1077,7 +1076,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 cls_attr, descriptor_source
             )
 
-        if isinstance(cls_attr, _collections._tuplegetter):
+        if is_namedtuple_field(cls_attr):
             descriptor_source = (
                 self.get_source_by_walking_mro(tx, name)
                 if self.source is not None
@@ -2137,8 +2136,6 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 args = [stacked]
 
             if issubclass(self.value, torch.Stream):
-                from .tuples import TupleVariable
-
                 if _coor_enabled():
                     # As with device contexts, an explicit index names a GPU that
                     # is wrong on every other rank.
@@ -2236,8 +2233,6 @@ class UserDefinedClassVariable(UserDefinedVariable):
                     current_device=current_device,
                 )
             elif issubclass(self.value, torch.Event):
-                from .tuples import TupleVariable
-
                 # Register newly created event for reconstruction
                 var_kwargs = ConstDictVariable(
                     {VariableTracker.build(tx, k): v for k, v in kwargs.items()}
@@ -5533,455 +5528,6 @@ class RemovableHandleVariable(VariableTracker):
         return RemovableHandleClass
 
 
-class UserDefinedTupleVariable(UserDefinedObjectVariable, TupleVariable):
-    """
-    Represents user defined objects that are subclasses of tuple.
-
-    NamedTupleVariable and StructSequenceVariable are subclasses that handle
-    namedtuples and structseqs (torch.return_types.*) respectively.
-    """
-
-    _nonvar_fields = {
-        "tuple_cls",
-        *UserDefinedObjectVariable._nonvar_fields,
-        *TupleVariable._nonvar_fields,
-    }
-
-    @staticmethod
-    def get_vt_cls(cls: type) -> type["UserDefinedTupleVariable"]:
-        if is_structseq_class(cls):
-            return StructSequenceVariable
-        return NamedTupleVariable
-
-    def __init__(self, value, items=None, init_args=None, **kwargs):  # type: ignore[all]
-        tx = kwargs.pop("tx", None)
-        if items is None:
-            # Emulate `tuple.__new__`: `tuple.__new__(cls)` with no iterable
-            # arg builds an empty tuple, `tuple.__new__(cls, iterable)` builds
-            # a tuple from the iterable.
-            # https://github.com/python/cpython/blob/3.11/Objects/tupleobject.c#L697-L710
-            #
-            # TODO this duplicates the logic in `BuiltinVariable(tuple)`
-            items: list[VariableTracker] = (
-                unpack_iterable(tx, init_args[0]) if init_args else []
-            )
-        super().__init__(value, items=items, init_args=init_args, **kwargs)
-        self.tuple_cls = type(value)
-        self._base_methods = tuple_methods
-
-    def _new_tuple(
-        self,
-        items: list[VariableTracker],
-        mutation_type: MutationType | None = None,
-    ) -> "TupleVariable":
-        # A slice of a tuple subclass (including namedtuple, structseq) is a
-        # plain tuple in CPython, not the subclass. Also avoids
-        # TupleVariable._new_tuple's type(self)(items), which would misfire
-        # on this class's (value, items) constructor.
-        return TupleVariable(list(items), mutation_type=ValueMutationNew())
-
-    def resolve_data_descriptor(
-        self,
-        tx: "InstructionTranslatorBase",
-        name: str,
-        type_attr: object,
-        source: Source | None,
-    ) -> VariableTracker:
-        if isinstance(type_attr, _collections._tuplegetter):
-            # namedtuple fields are _tuplegetter descriptors implemented in C.
-            # Emulate _tuplegetter.__get__ via tracked tuple items because
-            # self.value may be a freshly-created empty tuple from
-            # SideEffects.get_example_value (tuple.__new__(cls) with no args)
-            # or otherwise underpopulated. Subclasses (NamedTupleVariable,
-            # StructSequenceVariable) may further override for their specific
-            # descriptor types.
-            _, (idx, _) = type_attr.__reduce__()
-            return self.items[idx]
-        return super().resolve_data_descriptor(tx, name, type_attr, source)
-
-    def reconstruct(self, codegen: "PyCodegen") -> None:
-        # Sourceless namedtuples/structseqs (e.g. tensor subclass metadata from
-        # SourcelessBuilder) aren't in id_to_variable so codegen_save_tempvars
-        # never processes them. When they appear in return values, codegen falls
-        # through to call_reconstruct. This is the same pattern as other
-        # sourceless containers (ConstDictVariable, TupleVariable, etc.).
-        # UserDefinedDictVariable doesn't need this because it's never created
-        # sourceless — it only comes from VariableBuilder which always has a
-        # source.
-        if self.source is not None:
-            raise AssertionError(
-                "reconstruct should only be called on sourceless tuples"
-            )
-        create_fn = self.get_construct_fn()
-        codegen.add_push_null(
-            lambda: codegen.append_output(
-                codegen.create_load_const_unchecked(create_fn)
-            )
-        )
-        # Build the iterable arg for Type._make(iterable) / Type(iterable).
-        codegen.foreach(self.items)
-        codegen.append_output(create_build_tuple(len(self.items)))
-        codegen.extend_output(create_call_function(1, False))
-
-    def get_construct_fn(self) -> Callable[..., Any]:
-        raise NotImplementedError
-
-    def _validate_rest_for_tree_map(
-        self, rest: "list[VariableTracker]"
-    ) -> list["UserDefinedTupleVariable"] | None:
-        """Validate that rest args are compatible for tree_map fast-path."""
-        others: list[UserDefinedTupleVariable] = []
-        n = len(self.items)
-        for candidate in rest:
-            if (
-                not isinstance(candidate, UserDefinedTupleVariable)
-                or len(candidate.items) != n
-                or candidate.tuple_cls is not self.tuple_cls
-            ):
-                return None
-            others.append(candidate)
-        return others
-
-    def _make_tree_map_result(
-        self, new_items: list[VariableTracker]
-    ) -> "UserDefinedTupleVariable":
-        return type(self)(
-            self.value,
-            items=new_items,
-            mutation_type=ValueMutationNew(),
-        )
-
-    def _is_pytree_node(self) -> bool:
-        from torch.utils._pytree import is_namedtuple_class
-
-        return is_namedtuple_class(self.tuple_cls) or is_structseq_class(self.tuple_cls)
-
-    def call_tree_map_branch(
-        self,
-        tx: "InstructionTranslatorBase",
-        tree_map_fn: "variables.functions.UserFunctionVariable",
-        map_fn: "VariableTracker",
-        rest: "list[VariableTracker]",
-        tree_map_kwargs: "dict[str, VariableTracker]",
-    ) -> "VariableTracker":
-        if not self._is_pytree_node():
-            return super().call_tree_map_branch(
-                tx, tree_map_fn, map_fn, rest, tree_map_kwargs
-            )
-        others = self._validate_rest_for_tree_map(rest)
-        if others is None:
-            return self._tree_map_fallback(
-                tx, tree_map_fn, map_fn, rest, tree_map_kwargs
-            )
-
-        new_items: list[VariableTracker] = []
-        for idx, item in enumerate(self.items):
-            sibling_leaves = [o.items[idx] for o in others]
-            new_items.append(
-                item.call_tree_map(
-                    tx, tree_map_fn, map_fn, sibling_leaves, tree_map_kwargs
-                )
-            )
-
-        return self._make_tree_map_result(new_items)
-
-    def call_tree_map_with_path_branch(
-        self,
-        tx: "InstructionTranslatorBase",
-        tree_map_fn: "variables.functions.UserFunctionVariable",
-        map_fn: "VariableTracker",
-        rest: "list[VariableTracker]",
-        tree_map_kwargs: "dict[str, VariableTracker]",
-        keypath: "tuple[Any, ...]",
-    ) -> "VariableTracker":
-        if not self._is_pytree_node():
-            return super().call_tree_map_with_path_branch(
-                tx, tree_map_fn, map_fn, rest, tree_map_kwargs, keypath
-            )
-        others = self._validate_rest_for_tree_map(rest)
-        if others is None:
-            return self._tree_map_with_path_fallback(
-                tx, tree_map_fn, map_fn, rest, tree_map_kwargs, keypath
-            )
-
-        fields = namedtuple_fields(self.tuple_cls)
-        new_items: list[VariableTracker] = []
-        for idx, item in enumerate(self.items):
-            sibling_leaves = [o.items[idx] for o in others]
-            child_keypath = keypath + (GetAttrKey(fields[idx]),)
-            new_items.append(
-                item.call_tree_map_with_path(
-                    tx,
-                    tree_map_fn,
-                    map_fn,
-                    sibling_leaves,
-                    tree_map_kwargs,
-                    child_keypath,
-                )
-            )
-
-        return self._make_tree_map_result(new_items)
-
-
-class NamedTupleVariable(UserDefinedTupleVariable):
-    """Represents Python namedtuples (created via collections.namedtuple).
-
-    Namedtuples use _tuplegetter descriptors for field access and
-    Type(*args) / Type._make(iterable) for construction.
-    """
-
-    def resolve_data_descriptor(
-        self,
-        tx: "InstructionTranslatorBase",
-        name: str,
-        type_attr: object,
-        source: Source | None,
-    ) -> VariableTracker:
-        if isinstance(type_attr, _collections._tuplegetter):
-            # namedtuple fields are _tuplegetter descriptors implemented in C.
-            # We emulate _tuplegetter.__get__ by indexing into the tracked
-            # tuple items, because self.value may not hold actual runtime values.
-            _, (idx, _) = type_attr.__reduce__()
-            return self.items[idx]  # type: ignore[union-attr]
-        return super().resolve_data_descriptor(tx, name, type_attr, source)
-
-    def get_construct_fn(self) -> Callable[..., Any]:
-        return self.tuple_cls._make  # type: ignore[attr-defined]
-
-    def as_python_constant(self) -> Any:
-        items = [x.as_python_constant() for x in self.items]
-        return self.tuple_cls(*items)  # type: ignore[arg-type]
-
-    def as_proxy(self) -> Any:
-        items = [x.as_proxy() for x in self.items]
-        return self.tuple_cls(*items)  # type: ignore[arg-type]
-
-    def debug_repr(self) -> str:
-        fields = namedtuple_fields(self.tuple_cls)
-        items = ", ".join(
-            f"{name}={item.debug_repr()}" for name, item in zip(fields, self.items)
-        )
-        return f"{self.tuple_cls.__name__}({items})"
-
-    def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        fields = namedtuple_fields(self.tuple_cls)
-        items = ", ".join(
-            f"{name}={tracked_repr(tx, item)}" for name, item in zip(fields, self.items)
-        )
-        return VariableTracker.build(tx, f"{self.tuple_cls.__name__}({items})")
-
-
-class StructSequenceVariable(UserDefinedTupleVariable):
-    """Represents C-implemented PyStructSequence types (torch.return_types.*).
-
-    Structseqs use Type(iterable) calling convention and reject tuple.__new__.
-    """
-
-    def resolve_data_descriptor(
-        self,
-        tx: "InstructionTranslatorBase",
-        name: str,
-        type_attr: object,
-        source: Source | None,
-    ) -> VariableTracker:
-        if isinstance(type_attr, types.MemberDescriptorType):
-            # Structseq fields are member_descriptor objects. We emulate
-            # field access by looking up the field name in _fields and
-            # indexing into the tracked tuple items.
-            fields = namedtuple_fields(self.tuple_cls)
-            if name in fields:
-                return self.items[fields.index(name)]
-        return super().resolve_data_descriptor(tx, name, type_attr, source)
-
-    def get_construct_fn(self) -> Callable[..., Any]:
-        return self.tuple_cls
-
-    def as_python_constant(self) -> Any:
-        items = [x.as_python_constant() for x in self.items]
-        return self.tuple_cls(items)
-
-    def as_proxy(self) -> Any:
-        items = [x.as_proxy() for x in self.items]
-        return self.tuple_cls(items)
-
-    def debug_repr(self) -> str:
-        fields = namedtuple_fields(self.tuple_cls)
-        items = ", ".join(
-            f"{name}={item.debug_repr()}" for name, item in zip(fields, self.items)
-        )
-        return f"{self.tuple_cls.__module__}.{self.tuple_cls.__qualname__}({items})"
-
-    def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        fields = namedtuple_fields(self.tuple_cls)
-        items = ", ".join(
-            f"{name}={tracked_repr(tx, item)}" for name, item in zip(fields, self.items)
-        )
-        return VariableTracker.build(
-            tx,
-            f"{self.tuple_cls.__module__}.{self.tuple_cls.__qualname__}({items})",
-        )
-
-
-class SimpleNamespaceVariable(UserDefinedObjectVariable):
-    """types.SimpleNamespace and its subclasses.
-
-    Attribute get/set/del, __dict__ and vars() are inherited: the type keeps a
-    plain instance dict and its tp_getattro/tp_setattro are the generic ones.
-    Only its C slots need a model, since they have no Python source to inline.
-
-    ref: https://github.com/python/cpython/blob/3.13/Objects/namespaceobject.c
-    """
-
-    @staticmethod
-    def is_matching_cls(cls: type) -> bool:
-        return issubclass(cls, types.SimpleNamespace)
-
-    def _repr_name(self) -> str:
-        # namespace_repr prints "namespace" for the exact type, tp_name otherwise.
-        cls = type(self.value)
-        return "namespace" if cls is types.SimpleNamespace else cls.__name__
-
-    def _merge_args(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> dict[str, VariableTracker]:
-        """PyDict_Merge over the optional positional arg, then the str-key check.
-
-        namespace_init updates the instance dict from the positional argument
-        first, so dict.update's own TypeError/ValueError come out unchanged, and
-        only then rejects non-string keys.
-        """
-        scratch = ConstDictVariable({}, mutation_type=ValueMutationNew())
-        if args:
-            scratch.call_method(tx, "update", [args[0]], {})
-        merged = {}
-        for key, value in scratch.items.items():
-            if not issubclass(key.vt.python_type(), str):
-                raise_type_error(tx, "keywords must be strings")
-            try:
-                attr = key.vt.as_python_constant()
-            except NotImplementedError as exc:
-                unimplemented(
-                    gb_type="non-constant key in SimpleNamespace()",
-                    context=f"key={key.vt}",
-                    explanation="Dynamo needs the attribute names a namespace is "
-                    "built from to be constants.",
-                    hints=[*graph_break_hints.SUPPORTABLE],
-                    from_exc=exc,
-                )
-            # PyUnicode_Check accepts a str subclass, but the instance dict is
-            # modelled with exact-str names, so ConstantVariable would reject it.
-            if type(attr) is not str:
-                unimplemented(
-                    gb_type="str subclass key in SimpleNamespace()",
-                    context=f"key={attr!r}, type={type(attr)}",
-                    explanation="Dynamo models namespace attribute names as exact "
-                    "strings, so a str subclass key cannot be tracked.",
-                    hints=[*graph_break_hints.SUPPORTABLE],
-                )
-            merged[attr] = value
-        for name, value in kwargs.items():
-            # ** unpacking a non-str key reaches here unvalidated; CPython
-            # rejects it in the call machinery with this same message.
-            if not isinstance(name, str):
-                raise_type_error(tx, "keywords must be strings")
-            merged[name] = value
-        return merged
-
-    def _attr_items(
-        self, tx: "InstructionTranslatorBase"
-    ) -> list[tuple[str, VariableTracker]]:
-        """The instance dict in insertion order, keyed by plain attribute name."""
-        return [
-            (cast(HashableTracker, key).vt.as_python_constant(), value)
-            for key, value in self.get_dict_vt(tx).items.items()
-        ]
-
-    def _replace(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker | None:
-        # __replace__ landed in 3.13 (gh-108751).
-        if sys.version_info < (3, 13):
-            return None
-        replace = types.SimpleNamespace.__replace__  # type: ignore[missing-attribute]
-        if self._maybe_get_baseclass_method("__replace__") is not replace:
-            return None
-        no_positional(tx, "__replace__", args)
-        # namespace_replace builds the copy with PyObject_CallNoArgs on the type,
-        # so a subclass __init__ runs and whatever it seeds survives the updates
-        # below. Allocating with __new__ instead would drop those attributes and
-        # swallow the TypeError from a constructor that needs arguments.
-        cls_vt = VariableTracker.build(tx, type(self.value), self.cls_source)
-        new_vt = cls_vt.call_function(tx, [], {})
-        if not isinstance(new_vt, SimpleNamespaceVariable):
-            # _PyNamespace_Check on the constructor's return value.
-            unimplemented(
-                gb_type="__replace__ on a namespace whose type returned a non-namespace",
-                context=f"type={type(self.value)}, returned={new_vt}",
-                explanation="types.SimpleNamespace.__replace__ calls type(self)() and "
-                "requires the result to be a namespace.",
-                hints=[*graph_break_hints.SUPPORTABLE],
-            )
-        attrs = dict(self._attr_items(tx))
-        attrs.update(kwargs)
-        for attr, value in attrs.items():
-            tx.output.side_effects.store_instance_dict_attr(new_vt, attr, value)
-        return new_vt
-
-    tp_methods = {"__replace__": Method(_replace)}
-
-    def tp_init_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[Any],
-        kwargs: dict[str, Any],
-    ) -> VariableTracker:
-        # namespace_init grew its optional positional argument in 3.13 (gh-108191).
-        if sys.version_info >= (3, 13):
-            # PyArg_UnpackTuple, whose message matches _PyArg_CheckPositional's.
-            check_positional(tx, type(self.value).__name__, len(args), 0, 1)
-        elif args:
-            raise_type_error(tx, "no positional arguments expected")
-        for attr, value in self._merge_args(tx, args, kwargs).items():
-            tx.output.side_effects.store_instance_dict_attr(self, attr, value)
-        return variables.ConstantVariable.create(None)
-
-    def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        if (
-            self._maybe_get_baseclass_method("__repr__")
-            is not types.SimpleNamespace.__repr__
-        ):
-            return super().tp_repr_impl(tx)
-        # https://github.com/python/cpython/blob/3.13/Objects/namespaceobject.c#L72-L143
-        with repr_guard(self) as recursive:
-            if recursive:
-                return VariableTracker.build(tx, f"{self._repr_name()}(...)")
-            contents = ", ".join(
-                f"{attr}={tracked_repr(tx, value)}"
-                for attr, value in self._attr_items(tx)
-            )
-        return VariableTracker.build(tx, f"{self._repr_name()}({contents})")
-
-    def tp_richcompare_impl(
-        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
-    ) -> VariableTracker:
-        op_slot = getattr(types.SimpleNamespace, op)
-        if self._maybe_get_baseclass_method(op) is not op_slot:
-            return super().tp_richcompare_impl(tx, other, op)
-        # namespace_richcompare requires a real namespace on both sides
-        # (PyObject_TypeCheck, so a spoofed __class__ does not count) and hands
-        # every op to the two instance dicts, which is where the TypeError for
-        # ordering comes from.
-        if not isinstance(other, SimpleNamespaceVariable):
-            return variables.ConstantVariable.create(NotImplemented)
-        return self.get_dict_vt(tx).tp_richcompare_impl(tx, other.get_dict_vt(tx), op)
-
-
 # These modules import from this one, so they can only be imported here.
 from ._user_defined_containers import (
     DefaultDictVariable,
@@ -5993,12 +5539,21 @@ from ._user_defined_containers import (
     UserDefinedOrderedDictVariable,
     UserDefinedSetVariable,
 )
+from ._user_defined_namespace import SimpleNamespaceVariable
+from ._user_defined_tuples import (
+    NamedTupleVariable,
+    StructSequenceVariable,
+    UserDefinedTupleVariable,
+)
 
 
 # Not used in this file, but kept importable from it.
 _REEXPORTS = (
     DefaultDictVariable,
+    NamedTupleVariable,
     pydict_check,
+    SimpleNamespaceVariable,
+    StructSequenceVariable,
     UserDefinedDefaultDictVariable,
     UserDefinedDequeVariable,
     UserDefinedDictVariable,
@@ -6006,4 +5561,5 @@ _REEXPORTS = (
     UserDefinedListVariable,
     UserDefinedOrderedDictVariable,
     UserDefinedSetVariable,
+    UserDefinedTupleVariable,
 )
