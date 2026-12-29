@@ -2063,6 +2063,7 @@ print(out.item(), torch._dynamo.utils.counters["frames"]["total"])
         self.assertFalse(entry.bypassed)
         self.assertEqual(len(entry.guarded_codes), 1)
 
+    @torch._dynamo.config.patch(strict_precompile=False)
     def test_frozenset_hash_does_not_rerun_user_hash_or_fail_on_lazy_key(self):
         from typing import NamedTuple
 

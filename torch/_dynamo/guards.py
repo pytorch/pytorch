@@ -5114,13 +5114,15 @@ def _resolves_by_reference(value: object) -> bool:
             and isinstance(value.name, str)
             and getattr(owner, value.name, None) is value
         )
-    if _is_nested_named_tuple_type(value) and not (
-        isinstance(value, type)
-        and value.__module__ == "__main__"
-        and FunctionPicklerBase._fqn_resolves(value)
-    ):
-        # GuardsStatePickler.reducer_override rebuilds it as a fresh class.
-        return False
+    if _is_nested_named_tuple_type(value):
+        # GuardsStatePickler.reducer_override rebuilds it as a fresh class
+        # unless it resolves by name in __main__.
+        return (
+            isinstance(value, type)
+            and value.__module__ == "__main__"
+            and value.__qualname__ == value.__name__
+            and _namedtuple_identity_key(value) is not None
+        )
     if isinstance(value, type) and type(value).__qualname__ != type(value).__name__:
         # GuardsStatePickler.reducer_override refuses a nested or local metaclass.
         return False
