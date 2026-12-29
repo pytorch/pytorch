@@ -34,7 +34,7 @@ def wrap_triton_kernel(builder: VariableBuilder, value: Any) -> VariableTracker:
 
 
 def wrap_tensor_descriptor_from_tensor(
-    builder: VariableBuilder, value: Any, descriptor_type: Any
+    builder: VariableBuilder, value: Any, descriptor_type: type[Any]
 ) -> VariableTracker:
     builder.install_guards(
         GuardBuilder.FUNCTION_MATCH,
@@ -49,7 +49,7 @@ def wrap_tensor_descriptor_from_tensor(
 
 
 def wrap_tensor_descriptor_factory(
-    builder: VariableBuilder, value: Any, descriptor_class: type
+    builder: VariableBuilder, value: Any, descriptor_type: type[Any]
 ) -> VariableTracker:
     if isinstance(value, types.MethodType):
         install_guard(
@@ -86,6 +86,6 @@ def wrap_tensor_descriptor_factory(
             ),
         )
     return CreateTMADescriptorStableVariable(
-        descriptor_type=descriptor_class,
+        descriptor_type=descriptor_type,
         factory=value,
     )
