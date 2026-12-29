@@ -7803,29 +7803,15 @@ class ShapeEnv:
                     base, divisor = atom.args[0].args
                     if Mod(base, divisor) == 0:
                         trunc_replacements[atom] = CleanDiv(base, divisor)
-                    else:
-                        try:
-                            base_range = bound_sympy(base, range_env)
-                            divisor_range = bound_sympy(divisor, range_env)
-                            nonneg_quotient = (
-                                bool(base_range.lower >= 0)
-                                and bool(divisor_range.lower > 0)
-                            ) or (
-                                bool(base_range.upper <= 0)
-                                and bool(divisor_range.upper < 0)
-                            )
-                        except (
-                            AssertionError,
-                            AttributeError,
-                            KeyError,
-                            NotImplementedError,
-                            TypeError,
-                        ):
-                            nonneg_quotient = False
-                        if nonneg_quotient:
-                            # TruncToInt(IntTrueDiv(a, b)) == FloorDiv(a, b)
-                            # when quotient >= 0 (float64 > 2**53 aside).
-                            trunc_replacements[atom] = FloorDiv(base, divisor)
+                    elif (
+                        definitely_le(S.Zero, divisor) and definitely_le(S.Zero, base)
+                    ) or (
+                        definitely_le(divisor, S.Zero) and definitely_le(base, S.Zero)
+                    ):
+                        # Truncation toward zero and floor division agree on
+                        # nonnegative quotients (may still differ when |a| or
+                        # |b| >= 2**53; see #211242).
+                        trunc_replacements[atom] = FloorDiv(base, divisor)
             if trunc_replacements:
                 expr = expr.xreplace(trunc_replacements)
 
