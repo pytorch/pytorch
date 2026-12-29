@@ -1879,6 +1879,34 @@ class AOTDedupeWrapper(CompilerWrapper):
         return debugged_compiled_fn
 
 
+def _check_synthetic_base_gradients(base: Tensor, aliases: list[Tensor]) -> None:
+    # The graph replays each alias as a plain view of base, so its gradient must
+    # already flow straight to base. Only the real tensors can tell: fake tensors
+    # lose earlier autograd history, and Dynamo doesn't guard on any of this.
+    # Hooks on grad_fn or on a view between alias and base can't be seen from here.
+    get_edge = torch.autograd.graph.get_gradient_edge
+    base_edge = get_edge(base)[:2] if base.requires_grad else None
+    for alias in aliases:
+        if alias is base:
+            continue
+        edge = (alias.grad_fn, alias.output_nr)
+        while (
+            edge != base_edge
+            and edge[0] is not None
+            and not isinstance(edge[0], torch._C._FunctionBase)
+            and len(edge[0].next_functions) == 1
+        ):
+            edge = edge[0].next_functions[0]
+        if edge != base_edge or alias._backward_hooks or alias.retains_grad:
+            raise RuntimeError(
+                "aot_autograd() could compute wrong gradients for this call. An input that shares memory with a "
+                "mutated input is compiled as a plain view of it, but this one handles gradients differently: the "
+                "base was detached after the view was created, the view was created under no_grad or by a custom "
+                "autograd.Function, or the view has hooks or retain_grad(). Pass a plain view created with grad "
+                "enabled, or pass only one of the inputs."
+            )
+
+
 # This layer handles the situation where you have two inputs that alias each other,
 # and one of the inputs is mutated.
 # We need to take special care to ensure that the mutation is applied to the other aliases in the graph.
@@ -1901,6 +1929,8 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
         default_factory=lambda: collections.defaultdict(list)
     )
     other_arg_indices: list[int] = field(default_factory=list)
+    # Bases that are passed as a leaf input together with non-leaf views of it.
+    leaf_and_view_bases: list[int] = field(default_factory=list)
     # Source indices (into aot_config.aot_autograd_arg_pos_to_source) of aliased
     # inputs whose concrete int storage_offset is baked into synthetic-base views.
     # Reused in post_compile so both cache misses and AOTAutogradCache hits
@@ -2032,6 +2062,11 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                 self.base_groups[base_idx].append(orig_idx)
         other_arg_entries.sort()
         self.other_arg_indices = [orig_idx for _, orig_idx in other_arg_entries]
+        self.leaf_and_view_bases = [
+            base_idx
+            for base_idx, group in self.base_groups.items()
+            if len({fw_metadata.input_info[i].is_leaf for i in group}) > 1
+        ]
 
         self.concrete_storage_offset_source_indices = []
         for group in self.base_groups.values():
@@ -2156,6 +2191,8 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
             artifact_name="synthetic_base_wrapper",
         )
         buf.bind(torch=torch, _compiled_fn_=compiled_fn)
+        if self.trace_joint and self.leaf_and_view_bases:
+            buf.bind(_check_gradients=_check_synthetic_base_gradients)
 
         with buf.indent():
             buf.writeline(f"_bases = [None] * {num_bases}")
@@ -2181,6 +2218,9 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                     )
                     buf.writeline(f"_b.set_(args[{first_orig}].untyped_storage())")
                     buf.writeline(f"_bases[{base_idx}] = _b")
+                if self.trace_joint and base_idx in self.leaf_and_view_bases:
+                    aliases = ", ".join(f"args[{i}]" for i in group)
+                    buf.writeline(f"_check_gradients(_bases[{base_idx}], [{aliases}])")
 
             other_items = ", ".join(f"args[{orig}]" for orig in other_indices)
             buf.writeline(f"_new_args = _bases + [{other_items}]")
@@ -2455,7 +2495,7 @@ def merge_view_inputs(
         error = _synthetic_base_error(aliased_input_indices, non_none_bases)
         if not any(mutated_input_info[i].mutates_data for i in aliased_input_indices):
             # Mutated only in the backward. If there can't be a synthetic base
-            # (create_synthetic_base_metadata also restricts mixed leaf-ness,
+            # (create_synthetic_base_metadata also requires uniform leaf-ness,
             # and views regenerated from a base that doesn't require grad lose
             # it), keep the inputs separate, which is only wrong if an alias is
             # read after the mutation.

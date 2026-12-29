@@ -6804,6 +6804,84 @@ class TestAOTAutogradDevice(_TestAOTAutogradBase):
         with self.assertRaisesRegex(AssertionError, msg):
             self.verify_aot_autograd(f, make_inputs)
 
+    @parametrize(
+        "kind",
+        [
+            "detached_base",
+            "detached_view",
+            "custom_function",
+            "custom_function_split",
+            "no_grad",
+            "hook",
+            "retain_grad",
+        ],
+    )
+    def test_synthetic_base_leaf_and_view_with_other_gradient(self, device, kind):
+        class ScaledView(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x.view(-1)
+
+            @staticmethod
+            def backward(ctx, g):
+                return g * 7
+
+        def f(x, v):
+            y = v * 3
+            with torch.no_grad():
+                v.mul_(2)
+            return y + x
+
+        def make_inputs(kind):
+            x = torch.ones(4, device=device, requires_grad=True)
+            if kind == "detached_base":
+                x = x.neg()
+            with torch.set_grad_enabled(kind != "no_grad"):
+                v = x.detach().view(-1) if kind == "detached_view" else x.view(-1)
+            if kind == "detached_base":
+                x.detach_().requires_grad_()
+            elif kind == "custom_function":
+                v = ScaledView.apply(x)
+            elif kind == "custom_function_split":
+                v = ScaledView.apply(x).split(4)[0]
+            elif kind in ("no_grad", "detached_view"):
+                v.requires_grad_()
+            elif kind == "hook":
+                v.register_hook(lambda g: g * 7)
+            elif kind == "retain_grad":
+                v.retain_grad()
+            return x, v
+
+        # The graph is compiled for an ordinary view, then reused.
+        f_compiled = aot_function(f, nop)
+        x, v = make_inputs("ordinary")
+        f_compiled(x, v).sum().backward()
+        self.assertEqual(x.grad, torch.full_like(x, 4))
+
+        with self.assertRaisesRegex(RuntimeError, "could compute wrong gradients"):
+            f_compiled(*make_inputs(kind))
+
+    def test_synthetic_base_leaf_and_view_reused(self, device):
+        def f(x, v):
+            y = v * 3
+            with torch.no_grad():
+                v.mul_(2)
+            return y + x
+
+        f_compiled = aot_function(f, nop)
+        x = torch.ones(4, device=device, requires_grad=True)
+        f_compiled(x, x.view(2, 2).view(-1)).sum().backward()
+        self.assertEqual(x.grad, torch.full_like(x, 4))
+
+        x = torch.ones(4, device=device, requires_grad=True)
+        base = x * 5
+        f_compiled(base, base.view(2, 2).view(-1)).sum().backward()
+        self.assertEqual(x.grad, torch.full_like(x, 20))
+
+        x = torch.ones(4, device=device, requires_grad=True)
+        f_compiled(x, x.split(4)[0]).sum().backward()
+        self.assertEqual(x.grad, torch.full_like(x, 4))
+
     @onlyAccelerator
     def test_synthetic_base_base_attribute_is_none(self, device):
         def f(a, b):
