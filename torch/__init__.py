@@ -510,6 +510,9 @@ if (USE_RTLD_GLOBAL_WITH_LIBTORCH or os.getenv("TORCH_USE_RTLD_GLOBAL")) and (
     # you load consistently use the same libstdc++, or you may have
     # mysterious segfaults.
     #
+    if os.getenv("LINALG_PROBE_NUMPY_FIRST"):
+        import numpy  # noqa: F401, ICN001
+
     old_flags = sys.getdlopenflags()
     sys.setdlopenflags(os.RTLD_GLOBAL | os.RTLD_LAZY)
 

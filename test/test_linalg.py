@@ -8,7 +8,6 @@ from torch._library._out_variant import check_out_variant
 from torch._subclasses.fake_tensor import FakeTensorMode
 import numpy as np
 
-import ctypes
 import os
 import unittest
 from unittest import mock
@@ -5463,35 +5462,7 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     @skipIfTorchDynamo("flaky, needs investigation")
     @dtypes(*floating_and_complex_types())
     def test_triangular_solve_batched_broadcasting(self, device, dtype):
-        from scipy.linalg import solve_triangular as scipy_tri_solve
-        torch_tri_solve = torch.triangular_solve
-
-        monitor = None
-        if os.environ.get("LINALG_MONITOR_DIR") and dtype == torch.float32:
-            monitor = ctypes.CDLL(None)
-        calls = 0
-
-        def monitored(lib, fn, args, kwargs):
-            nonlocal calls
-            if monitor is None:
-                return fn(*args, **kwargs)
-            monitor.mon_arm()
-            try:
-                result = fn(*args, **kwargs)
-            finally:
-                monitor.mon_disarm()
-            calls += 1
-            x = np.asarray(result[0] if lib == "torch" else result)
-            x = x.reshape(-1, *x.shape[-2:])[-1]
-            want = np.ascontiguousarray(x[:4, :2], dtype=np.float32)
-            pointer = want.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-            # Calls 319 (SciPy) and 320 (PyTorch) are the last ones.
-            monitor.mon_check(f"{lib} call {calls}".encode(), pointer, int(calls >= 319))
-            monitor.mon_check(f"{lib} call {calls}".encode(), pointer, 0)
-            return result
-
-        def tri_solve(*args, **kwargs):
-            return monitored("scipy", scipy_tri_solve, args, kwargs)
+        from scipy.linalg import solve_triangular as tri_solve
 
         def scipy_tri_solve_batched(A, B, upper, trans, diag):
             batch_dims_A, batch_dims_B = A.shape[:-2], B.shape[:-2]
@@ -5511,8 +5482,7 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
                                                      unitriangular, device, dtype)
             x_exp = torch.as_tensor(scipy_tri_solve_batched(A.cpu().numpy(), b.cpu().numpy(),
                                                             upper, transpose, unitriangular))
-            kwargs = {"upper": upper, "transpose": transpose, "unitriangular": unitriangular}
-            x = monitored("torch", torch_tri_solve, (b, A), kwargs)[0]
+            x = torch.triangular_solve(b, A, upper=upper, transpose=transpose, unitriangular=unitriangular)[0]
 
             self.assertEqual(x, x_exp.to(device))
 

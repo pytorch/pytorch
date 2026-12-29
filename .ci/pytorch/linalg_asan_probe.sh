@@ -1,16 +1,18 @@
 #!/bin/bash
-# Repeats test_linalg through run_test.py with a preloaded monitor that traps
-# the instruction overwriting Python's memory.
+# Counts test_linalg crashes with and without importing NumPy before torch
+# loads its libraries with RTLD_GLOBAL. Even shards import NumPy first.
 set -u -o pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.." || exit 1
 workers="${PROBE_WORKERS:-3}"
 deadline="${PROBE_SECONDS:-2400}"
 logs="$(mktemp -d)"
-
-clang -O1 -g -fPIC -shared -o "$logs/monitor.so" .ci/pytorch/linalg_asan_monitor.c -ldl -lm -pthread || exit 1
-export LINALG_MONITOR_DIR="$logs"
-export LD_PRELOAD="${LD_PRELOAD:-}:$logs/monitor.so"
+variant=control
+if (($1 % 2 == 0)); then
+  variant=numpy-first
+  export LINALG_PROBE_NUMPY_FIRST=1
+fi
+(cd test && python -c 'import torch, os; print("PROBE RTLD_GLOBAL:", os.getenv("TORCH_USE_RTLD_GLOBAL"), "NUMPY_FIRST:", os.getenv("LINALG_PROBE_NUMPY_FIRST"))')
 
 # Start no new run after the deadline, but let the last one finish.
 repeat() {
@@ -23,12 +25,7 @@ repeat() {
 for ((w = 0; w < workers; w++)); do repeat "$w" & done
 wait
 
-unset LD_PRELOAD
-for log in "$logs"/run.*; do
-  echo "PROBE RESULT $(basename "$log") passed=$(grep -c '= 1940 passed' "$log") crashed=$(grep -c 'ERROR: AddressSanitizer: SEGV' "$log")"
-done
-find "$logs" -name 'monitor.[0-9]*' -size +0 | while read -r m; do
-  echo "=== $m"
-  head -n 600 "$m"
-done
-! grep -q 'ERROR: AddressSanitizer: SEGV' "$logs"/run.*
+passed=$(cat "$logs"/run.* | grep -c '= 1940 passed')
+crashed=$(cat "$logs"/run.* | grep -c 'ERROR: AddressSanitizer: SEGV')
+echo "PROBE RESULT variant=$variant sessions=$passed crashes=$crashed"
+((crashed == 0))
