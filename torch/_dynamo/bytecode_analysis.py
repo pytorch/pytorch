@@ -63,13 +63,13 @@ def get_indexof(insts: list["Instruction"]) -> dict["Instruction", int]:
     return indexof
 
 
-def remove_dead_code(instructions: list["Instruction"]) -> list["Instruction"]:
-    """Dead code elimination"""
-    indexof = get_indexof(instructions)
+def find_live_code(
+    instructions: list["Instruction"], indexof: dict["Instruction", int], start: int
+) -> set[int]:
+    """Get the indices of the instructions that can run from index `start` on"""
     live_code: set[int] = set()
-
     # Use a worklist, since recursion fails on functions with many branches.
-    worklist: list[int] = [0] if instructions else []
+    worklist = [start]
     while worklist:
         for i in range(worklist.pop(), len(instructions)):
             if i in live_code:
@@ -86,6 +86,13 @@ def remove_dead_code(instructions: list["Instruction"]) -> list["Instruction"]:
                 worklist.append(indexof[inst.target])
             if inst.opcode in TERMINAL_OPCODES:
                 break
+    return live_code
+
+
+def remove_dead_code(instructions: list["Instruction"]) -> list["Instruction"]:
+    """Dead code elimination"""
+    indexof = get_indexof(instructions)
+    live_code = find_live_code(instructions, indexof, 0)
 
     # change exception table entries if start/end instructions are dead
     # assumes that exception table entries have been propagated,

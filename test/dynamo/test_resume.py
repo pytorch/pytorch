@@ -158,6 +158,31 @@ class ResumeFunctionTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(torch.compile(fn, backend=counter)(x, True), fn(x, True))
         self.assertEqual(counter.frame_count, 3)
 
+    def test_except_block_after_dead_return_is_not_a_loop(self):
+        # Python 3.12+ puts the except block at the end of the function. It jumps back to
+        # the code after the try block, and no return comes before it here: the only one
+        # is dead after the first graph break.
+        def fn(x, flag):
+            if flag:
+                x = x + 1
+                torch._dynamo.graph_break()
+                try:
+                    x = x * 2
+                except ValueError:
+                    x = x - 5
+                x = x + 7
+                torch._dynamo.graph_break()
+                x = x + 8
+                raise RuntimeError(f"end {x.sum().item()}")
+            else:
+                return x - 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        for f in (fn, torch.compile(fn, backend=counter)):
+            with self.assertRaisesRegex(RuntimeError, "^end 38.0$"):
+                f(torch.ones(2), True)
+        self.assertEqual(counter.frame_count, 3)
+
     def test_resume_offset_lookup_does_not_assemble(self):
         def fn(x):
             with torch.no_grad():
