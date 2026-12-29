@@ -109,13 +109,13 @@ def alpha_dropout(
     if inplace:
         raise NotImplementedError
 
-    if not training:
-        return self
-
     torch._check(
         p <= 1 and p >= 0,
         lambda: f"dropout probability has to be between 0 and 1, but got, {p}",
     )
+
+    if not training:
+        return self
 
     if p == 1:
         return torch.zeros_like(self)
@@ -213,13 +213,13 @@ def dropout(
     if inplace:
         raise NotImplementedError
 
-    if not training:
-        return a
-
     torch._check(
         p <= 1 and p >= 0,
         lambda: f"dropout probability has to be between 0 and 1, but got, {p}",
     )
+
+    if not training:
+        return a
 
     if p == 1:
         return torch.zeros_like(a)
