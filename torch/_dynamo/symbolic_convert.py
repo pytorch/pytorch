@@ -4648,8 +4648,8 @@ class InstructionTranslator(InstructionTranslatorBase):
 
         # Skip inputs never read anywhere in the function: they cannot
         # affect the graph or any resume suffix, so guards on them are
-        # wasteful. Export mode must keep all locals because realize_all()
-        # below needs them. locals()/vars() are handled in _call_frame_locals_snapshot
+        # wasteful. Export mode must keep all locals for realize_all() in __init__.
+        # locals()/vars() are handled in _call_frame_locals_snapshot
         # which adds pruned entries back from tx.f_locals on demand.
         if export:
             function_live_names: set[str] | None = None
