@@ -53,7 +53,7 @@ from torch.testing._internal.common_nn import NNTestCase, NewModuleTest, Criteri
 from torch.testing._internal.common_device_type import dtypesIfMPS, instantiate_device_type_tests, dtypes, \
     dtypesIfCUDA, precisionOverride, onlyAccelerator, \
     skipCUDAIf, skipCUDAIfMiopen, skipCUDAIfNoCudnn, skipCUDAIfNotRocm, largeMPSBufferTest, skipMPS, \
-    skipXPU, deviceCountAtLeast, largeTensorTest, expectedFailureMeta, \
+    skipXPU, deviceCountAtLeast, largeTensorTest, expectedFailure, expectedFailureMeta, \
     expectedFailureMPS, expectedFailureXPU, skipMeta, skipCUDAIfNoSparseGeneric, toleranceOverride, tol
 from torch.testing import make_tensor
 from torch.testing._internal.common_modules import module_inputs_torch_nn_LinearCrossEntropyLoss
@@ -7548,6 +7548,7 @@ class TestNNDeviceType(NNTestCase):
             self.assertEqual(Y_cpu, Y, rtol=0, atol=1e-5)
 
     @skipMPS
+    @skipXPU  # https://github.com/intel/torch-xpu-ops/issues/6738
     @onlyAccelerator
     @dtypes(torch.float32, torch.bfloat16, torch.float16)
     @parametrize_test("width", [11, 12, 16, 24, 244, 384, 1536])
@@ -9364,6 +9365,7 @@ class TestNNDeviceType(NNTestCase):
 
 
     @skipMPS
+    @skipXPU  # https://github.com/intel/torch-xpu-ops/issues/6940
     @onlyAccelerator
     @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
     @toleranceOverride({
@@ -9432,6 +9434,7 @@ class TestNNDeviceType(NNTestCase):
     @skipMPS
     @onlyAccelerator
     @largeTensorTest("3GB")
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6318
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
     @parametrize_test("align_corners", [True, False])
     def test_upsamplingBilinear2d_backward_gather_large_axis_deterministic(self, device, memory_format, align_corners):
@@ -9747,6 +9750,7 @@ class TestNNDeviceType(NNTestCase):
     @skipMPS
     @onlyAccelerator
     @skipIfRocm
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6318
     @parametrize_test("align_corners", [True, False])
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
     @parametrize_test("num_channels", [2, 3])
@@ -11012,6 +11016,8 @@ class TestNNDeviceType(NNTestCase):
     @skipMPS
     @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    @expectedFailure("xpu", torch.half)  # https://github.com/intel/torch-xpu-ops/issues/6939
+    @expectedFailure("xpu", torch.bfloat16)  # https://github.com/intel/torch-xpu-ops/issues/6939
     @parametrize_test("mode", [0, 2])
     @parametrize_test("input_requires_grad", [False, True])
     @parametrize_test("channels_last", [False, True])
@@ -11039,6 +11045,8 @@ class TestNNDeviceType(NNTestCase):
     @skipMPS
     @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    @expectedFailure("xpu", torch.half)  # https://github.com/intel/torch-xpu-ops/issues/6939
+    @expectedFailure("xpu", torch.bfloat16)  # https://github.com/intel/torch-xpu-ops/issues/6939
     @parametrize_test("case,padding_mode", [
         ("cancel_overflow", 0), ("scale_before_round", 0), ("clipped", 1),
         ("clipped_outside", 1), ("clipped_outside", 2), ("channel_cancellation", 0),
@@ -11094,6 +11102,8 @@ class TestNNDeviceType(NNTestCase):
     @skipMPS
     @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    @expectedFailure("xpu", torch.half)  # https://github.com/intel/torch-xpu-ops/issues/6939
+    @expectedFailure("xpu", torch.bfloat16)  # https://github.com/intel/torch-xpu-ops/issues/6939
     @parametrize_test("input_requires_grad", [False, True])
     @parametrize_test("axis", [0, 1])
     def test_grid_sample_2d_backward_bicubic_channel_cancellation(
@@ -11118,6 +11128,7 @@ class TestNNDeviceType(NNTestCase):
                 self.assertIsNone(grad_input)
 
     @skipMPS
+    @skipXPU  # https://github.com/intel/torch-xpu-ops/issues/6939
     @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("mode", [0, 1, 2])
@@ -11164,6 +11175,7 @@ class TestNNDeviceType(NNTestCase):
 
     @skipMPS
     @onlyAccelerator
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6939
     @parametrize_test("mode,x,padding_mode,grad", [
         (0, 1.5, 1, 2.), (0, 1.5, 1, 4.), (0, 0., 0, 2.), (0, 0., 0, 4.),
         (2, 0., 0, 1.),

@@ -164,7 +164,6 @@ __global__ void max_pool_forward_nhwc(
   // reduce register usage.
   for (int i = thread_id; i < kernel_size_C*blockDim.x*blockDim.y*blockDim.z; i+= block_size) {
     out_cached[i] = at::numeric_limits<scalar_t>::lower_bound();
-    out_mask_cached[i] = 0;
   }
 
   __syncthreads();
@@ -197,6 +196,11 @@ __global__ void max_pool_forward_nhwc(
         hstart += dilation_h;
       while(wstart < 0)
         wstart += dilation_w;
+
+      for (int i = threadIdx.x; i < kernel_size_C * blockDim.x;
+           i += blockDim.x) {
+        out_mask_cached[i] = hstart * width + wstart;
+      }
 
 #if defined (USE_ROCM)
 // Max h,w and c for using prefetch path
@@ -263,7 +267,6 @@ __global__ void max_pool_forward_nhwc(
         ptr_output_data[c] = out_cached[cached_index];
         ptr_output_mask[c] = static_cast<int64_t>(out_mask_cached[cached_index]);
         out_cached[cached_index] = at::numeric_limits<scalar_t>::lower_bound();
-        out_mask_cached[cached_index] = index_t(0);
         cached_index += blockDim.x;
       }
     }
