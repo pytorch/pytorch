@@ -5,6 +5,7 @@
 #include <torch/csrc/distributed/c10d/TCCLUtils.hpp>
 #include <torch/csrc/distributed/c10d/Utils.hpp>
 
+#include <c10/core/Event.h>
 #include <c10/core/impl/DeviceGuardImplInterface.h>
 #include <c10/util/Exception.h>
 #include <c10/util/thread_name.h>
@@ -12,7 +13,6 @@
 #include <ATen/Context.h>
 #include <ATen/Dispatch_v2.h>
 #include <ATen/core/jit_type.h>
-#include <ATen/detail/MPSHooksInterface.h>
 #include <ATen/mps/MPSAllocatorInterface.h>
 
 #include <fmt/format.h>
@@ -72,25 +72,24 @@ at::Tensor mpsSharedCpuView(const at::Tensor& mpsTensor) {
       at::TensorOptions().dtype(mpsTensor.dtype()).device(at::kCPU));
 }
 
-// Non-blocking: encode a signal via commitAndContinue, return an event id.
-// Does NOT drain the GPU or hold the serial queue beyond the encode.
-uint32_t mpsEventRecord() {
-  auto& hooks = at::detail::getMPSHooks();
-  uint32_t eid = hooks.acquireEvent(false);
+// Non-blocking: encode a signal via commitAndContinue. Does NOT drain the GPU
+// or hold the serial queue beyond the encode. The event goes back to the MPS
+// event pool when its last owner drops it, on every path.
+std::shared_ptr<c10::Event> mpsEventRecord() {
+  auto event = std::make_shared<c10::Event>(c10::DeviceType::MPS);
   // Main has several MPS streams; signal on the caller's current one, where
   // the work this collective waits for was encoded.
   const auto stream = c10::impl::getDeviceGuardImpl(c10::DeviceType::MPS)
                           ->getStream(c10::Device(c10::DeviceType::MPS, 0));
-  hooks.recordEvent(eid, stream.id());
-  return eid;
+  event->record(stream);
+  return event;
 }
 
 // Block the calling thread until the GPU reaches the recorded signal, then
 // release the event. Returns immediately if the GPU already passed it.
-void mpsEventWait(uint32_t eid) {
-  auto& hooks = at::detail::getMPSHooks();
-  hooks.synchronizeEvent(eid);
-  hooks.releaseEvent(eid);
+void mpsEventWait(std::shared_ptr<c10::Event>& event) {
+  event->synchronize();
+  event.reset();
 }
 
 // Argument checks shared by the collectives, raising DistBackendError.
@@ -394,10 +393,10 @@ void ProcessGroupTCCL::markBroken(const std::exception_ptr& ep) {
 c10::intrusive_ptr<Work> ProcessGroupTCCL::enqueueP2p(P2POp op) {
   TORCH_CHECK_WITH(DistBackendError, !broken_.load(), refusedMessage());
   auto work = op.work;
-  const uint32_t mpsEventId = mpsEventRecord();
+  auto mpsEvent = mpsEventRecord();
   {
     std::lock_guard<std::mutex> lock(workMutex_);
-    workQueue_.push_back(Task{nullptr, std::move(op), mpsEventId});
+    workQueue_.push_back(Task{nullptr, std::move(op), std::move(mpsEvent)});
   }
   workCV_.notify_one();
   return work;
@@ -439,13 +438,11 @@ void ProcessGroupTCCL::runP2p(Task first) {
       // of blocking them.
       while (!pending.empty()) {
         Task& task = pending.front();
-        if (task.mpsEventId) {
-          if (!streams.empty() &&
-              !at::detail::getMPSHooks().queryEvent(*task.mpsEventId)) {
+        if (task.mpsEvent) {
+          if (!streams.empty() && !task.mpsEvent->query()) {
             break;
           }
-          mpsEventWait(*task.mpsEventId);
-          task.mpsEventId.reset();
+          mpsEventWait(task.mpsEvent);
         }
         TORCH_CHECK_WITH(DistBackendError, !broken_.load(), refusedMessage());
         if (streams.empty()) {
@@ -502,9 +499,6 @@ void ProcessGroupTCCL::runP2p(Task first) {
       }
     }
     for (auto& task : pending) {
-      if (task.mpsEventId) {
-        at::detail::getMPSHooks().releaseEvent(*task.mpsEventId);
-      }
       finishP2p(*task.p2p, ep);
     }
   }
@@ -651,14 +645,13 @@ c10::intrusive_ptr<Work> ProcessGroupTCCL::endCoalescing() {
   // waited for by the first op, covers the whole batch.
   auto work = c10::make_intrusive<TCCLWork>(OpType::COALESCED, ++seq_);
   auto batch = std::make_shared<P2pBatch>(P2pBatch{ops.size(), work});
-  const uint32_t mpsEventId = mpsEventRecord();
+  auto mpsEvent = mpsEventRecord();
   {
     std::lock_guard<std::mutex> lock(workMutex_);
-    std::optional<uint32_t> eid = mpsEventId;
     for (auto& op : ops) {
       op.batch = batch;
-      workQueue_.push_back(Task{nullptr, std::move(op), eid});
-      eid.reset();
+      // Moved into the first op's task; the later ones get none.
+      workQueue_.push_back(Task{nullptr, std::move(op), std::move(mpsEvent)});
     }
   }
   workCV_.notify_one();

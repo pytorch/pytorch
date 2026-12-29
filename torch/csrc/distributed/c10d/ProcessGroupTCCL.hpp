@@ -15,6 +15,7 @@
 
 #include <ATen/ATen.h>
 #include <ATen/core/ivalue.h>
+#include <c10/core/Event.h>
 #include <c10/macros/Macros.h>
 
 #include <torch/csrc/distributed/c10d/Backend.hpp>
@@ -151,7 +152,7 @@ class TORCH_API ProcessGroupTCCL : public Backend {
   struct Task {
     std::function<void()> fn;
     std::optional<P2POp> p2p;
-    std::optional<uint32_t> mpsEventId;
+    std::shared_ptr<c10::Event> mpsEvent;
   };
   bool coalescing_{false};
   std::vector<P2POp> coalescedOps_;
