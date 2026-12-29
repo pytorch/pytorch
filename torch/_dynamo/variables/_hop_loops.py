@@ -24,8 +24,9 @@ from .higher_order_ops import (
     validate_subgraph_output_types,
 )
 from .lazy import LazyVariableTracker
-from .lists import ListVariable, TupleVariable
+from .lists import ListVariable
 from .tensor import SymNodeVariable, TensorVariable
+from .tuples import TupleVariable
 
 
 if TYPE_CHECKING:
