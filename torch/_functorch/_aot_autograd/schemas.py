@@ -1226,6 +1226,7 @@ class CacheableAOTConfig:
     # this is always false outside of export.
     pre_dispatch: bool = False
     precompile_backend_id: str | None = None
+    is_compiled_autograd: bool = False
 
     def __post_init__(self) -> None:
         if self.pre_dispatch and not self.is_export:
@@ -1271,6 +1272,7 @@ class AOTConfig:
     # This mode is used to track torch_fn metadata but can interfere with
     # certain tracing scenarios.
     _disable_torch_fn_metadata_mode: bool = False
+    is_compiled_autograd: bool = False
 
     def to_cacheable(self) -> CacheableAOTConfig:
         return CacheableAOTConfig(
@@ -1285,6 +1287,7 @@ class AOTConfig:
             enable_log=self.enable_log,
             pre_dispatch=self.pre_dispatch,
             precompile_backend_id=self.precompile_backend_id,
+            is_compiled_autograd=self.is_compiled_autograd,
         )
 
     def __post_init__(self) -> None:
