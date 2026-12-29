@@ -3406,8 +3406,16 @@ class CppVecKernel(CppKernel):
                     index = index * self.ranges[i] + self.itervars[i]
                 index_horizontal_reduction = horizontal_reduction
                 if argmax_or_argmin and horizontal_reduction:
+                    # Note [Strided lane indices for argmax/argmin]
+                    # create_index<T, NI, /*horizontal=*/true> in cpp_prefix.h
+                    # hardcodes a lane stride of 1, which only holds when the
+                    # innermost axis is vectorized. Outer axes get here too:
+                    # remove_redundant_argreduce_indices runs before tiling and
+                    # drops logical_index whenever it equals the flattened index.
                     index_stride = sympy_product(self.ranges[self.tiling_idx + 1 :])
                     if not V.graph.sizevars.statically_known_equals(index_stride, 1):
+                        # Not ops.index_expr: _try_get_const_stride only returns
+                        # numeric strides, so symbolic ones would become a gather.
                         adjusted_index = self._adjust_argreduce_index(index)
                         base_idx = self.cse.generate(
                             self.compute,
@@ -3596,7 +3604,7 @@ class CppVecKernel(CppKernel):
         stride_str = (
             f"{stride}"
             if isinstance(stride, (int, sympy.Integer))
-            else cexpr_index(self.rename_indexing(stride))
+            else cexpr_index(stride)
         )
         csevar = self.cse.generate(
             self.compute,

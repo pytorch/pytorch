@@ -55,6 +55,7 @@ from torch.testing._internal.common_utils import (
     skipIfNoLapack,
     skipIfRocmArch,
     slowTest,
+    subtest,
     TEST_WITH_ROCM,
     xfailIfS390X,
 )
@@ -4774,203 +4775,146 @@ class CPUReproTests(TestCase):
             b = torch.randn(4, 16, 16)
             self.common(f, (a, b))
 
-    @requires_vectorization
-    def test_argmax_argmin_outer_reduction_vec_stride(self):
-        # 1. Minimal 2x2 repro
-        c_2x2 = torch.tensor([[0.0], [1.0]])
-        x_2x2 = torch.tensor([[1.0]])
+    def _assert_strided_argreduce(self, code, op, stride, cdtype="float"):
+        # The arange with the expected lane stride must be what feeds the
+        # vector-index overload. The scalar-index overload has a 4th template arg.
+        self.assertRegex(
+            code,
+            rf"(?s)auto (\w+) = [^;]*::arange\(\w+, {stride}\);"
+            rf".*{op}_combine_vec<{cdtype}, \d+, \d+>\(\w+, \w+, \1[,)]",
+        )
+        self.assertNotRegex(code, rf"{op}_combine_vec<[^;]*, (true|false)>")
 
-        def fn_2x2_max(t):
-            return torch.argmax(c_2x2 - t.expand(1, 2))
-
-        def fn_2x2_min(t):
-            return torch.argmin(c_2x2 - t.expand(1, 2))
-
-        self.assertEqual(fn_2x2_max(x_2x2).item(), 2)
-        self.assertEqual(fn_2x2_min(x_2x2).item(), 0)
-        self.common(fn_2x2_max, (x_2x2,))
-        self.common(fn_2x2_min, (x_2x2,))
-
-        # 2. 4x4 broadcast with extremum in various rows
-        for peak_row in range(4):
-            vals = torch.zeros(2, 2, 1, 1)
-            vals.view(-1)[peak_row] = 5.0
-            vals_min = torch.zeros(2, 2, 1, 1)
-            vals_min.view(-1)[peak_row] = -5.0
-            x_4x4 = torch.zeros(1, 1, 1, 1).expand(1, 1, 2, 2)
-
-            def fn_4x4_max(t, c=vals):
-                return torch.argmax(c - t)
-
-            def fn_4x4_min(t, c=vals_min):
-                return torch.argmin(c - t)
-
-            self.assertEqual(fn_4x4_max(x_4x4).item(), peak_row * 4)
-            self.assertEqual(fn_4x4_min(x_4x4).item(), peak_row * 4)
-            self.common(fn_4x4_max, (x_4x4,))
-            self.common(fn_4x4_min, (x_4x4,))
-
-        # 3. Shapes crossing SIMD width with full + tail loops
-        for rows, cols, full_row, tail_row in [(17, 3, 15, 16), (35, 5, 29, 34)]:
-            for target_row in (0, full_row, tail_row):
-                c = torch.zeros(rows, 1)
-                c[target_row, 0] = 10.0
-                c_min = torch.zeros(rows, 1)
-                c_min[target_row, 0] = -10.0
-                x_bcast = torch.zeros(1, 1).expand(1, cols)
-
-                def fn_large_max(t, c=c):
-                    return torch.argmax(c - t)
-
-                def fn_large_min(t, c=c_min):
-                    return torch.argmin(c - t)
-
-                self.assertEqual(fn_large_max(x_bcast).item(), target_row * cols)
-                self.assertEqual(fn_large_min(x_bcast).item(), target_row * cols)
-                self.common(fn_large_max, (x_bcast,))
-                self.common(fn_large_min, (x_bcast,))
-
-        # 4. Tie-breaking and NaNs across outer vectorized lanes
-        c_equal = torch.ones(4, 1)
-        x_equal = torch.zeros(1, 1).expand(1, 3)
-        self.common(lambda t: (torch.argmax(c_equal - t), torch.argmin(c_equal - t)), (x_equal,))
-
-        c_ties = torch.tensor([[1.0], [5.0], [5.0], [2.0], [5.0]])
-        x_ties = torch.tensor([[0.0]]).expand(1, 3)
-        self.common(lambda t: (torch.argmax(c_ties - t), torch.argmin(c_ties - t)), (x_ties,))
-
-        for rows, nan_row in [(5, 3), (17, 15), (17, 16)]:
-            c_nan = torch.arange(rows, dtype=torch.float32).unsqueeze(1)
-            c_nan[nan_row, 0] = float("nan")
-            x_nan = torch.zeros(1, 1).expand(1, 3)
-            self.common(
-                lambda t, c=c_nan: (torch.argmax(c - t), torch.argmin(c - t)),
-                (x_nan,),
-            )
-
-        # 5. 3D partial multi-dim reduction (outer pointwise dim + 2D inner broadcast)
-        c_3d = torch.arange(24, dtype=torch.float32).reshape(4, 6, 1)
-        c_3d[1, 3, 0] = 100.0
-        c_3d[2, 5, 0] = -100.0
-        x_3d = torch.zeros(4, 1, 1).expand(4, 1, 3)
-
-        def fn_3d_partial(t):
-            diff = (c_3d - t).flatten(1, 2)
-            return torch.argmax(diff, dim=-1), torch.argmin(diff, dim=-1)
-
-        self.common(fn_3d_partial, (x_3d,))
-
-    @requires_vectorization
-    def test_argmax_argmin_cpptile2d_horizontal(self):
-        a = torch.zeros(16, 16, dtype=torch.float32)
-        a[11, 3] = 50.0
-        a[2, 12] = -50.0
-        b = torch.zeros(16, 16, dtype=torch.float32)
-
-        def fn(x, y):
-            return torch.argmax(x.t() + y), torch.argmin(x.t() + y)
-
-        expected = fn(a, b)
-        self.assertEqual(expected, (torch.tensor(3 * 16 + 11), torch.tensor(12 * 16 + 2)))
-        torch._dynamo.reset()
-        actual, code = run_and_get_cpp_code(torch.compile(fn, fullgraph=True), a, b)
-        self.assertEqual(actual, expected)
-        self.assertIn("transpose_mxn", code)
-        self.assertRegex(code, r"argmax_combine_vec<float,\s*\d+,\s*\d+>\(")
-        self.assertRegex(code, r"argmin_combine_vec<float,\s*\d+,\s*\d+>\(")
-        self.assertNotRegex(code, r"(argmax|argmin)_combine_vec<[^;]*,\s*(true|false)>")
-
-    @requires_vectorization
-    def test_argmax_argmin_outer_reduction_dtypes_and_dynamic(self):
-        for dtype in (torch.float32, torch.float64, torch.bfloat16, torch.int64):
-            c = torch.tensor([[0], [1]], dtype=dtype)
-            x = torch.tensor([[1]], dtype=dtype)
-
-            def fn(t, c=c):
-                diff = c - t.expand(1, 2)
-                return torch.argmax(diff), torch.argmin(diff)
-
-            torch._dynamo.reset()
-            self.common(fn, (x,))
-
-        def fn_dyn(c, t):
+    def _compile_outer_argreduce(self, c, t, stride, cdtype="float", dynamic=False):
+        def fn(c, t):
             return torch.argmax(c - t), torch.argmin(c - t)
 
         torch._dynamo.reset()
-        compiled_dyn = torch.compile(fn_dyn, fullgraph=True, dynamic=True)
-        for rows, cols, peak in [(2, 2, 1), (17, 3, 15), (35, 5, 34)]:
-            c_dyn = torch.zeros(rows, 1)
-            c_dyn[peak, 0] = 5.0
-            c_dyn[(peak + 1) % rows, 0] = -5.0
-            x_dyn = torch.zeros(1, 1).expand(1, cols)
-            self.assertEqual(compiled_dyn(c_dyn, x_dyn), fn_dyn(c_dyn, x_dyn))
-
-        def fn_dyn_vec(c, t):
-            d = c - t
-            v = d.sin().cos().abs().neg().relu().sigmoid().tanh() + d * 2.0
-            return torch.argmax(v)
-
-        torch._dynamo.reset()
-        compiled_dyn_vec = torch.compile(fn_dyn_vec, fullgraph=True, dynamic=True)
-        for rows, cols, peak in [(17, 3, 15), (2, 2, 1), (35, 5, 34)]:
-            c_dyn = torch.zeros(rows, 1)
-            c_dyn[peak, 0] = 5.0
-            x_dyn = torch.zeros(1, 1).expand(1, cols)
-            if (rows, cols) == (17, 3):
-                actual, code = run_and_get_cpp_code(compiled_dyn_vec, c_dyn, x_dyn)
-                self.assertRegex(code, r"argmax_combine_vec<float,\s*\d+,\s*\d+>\(")
-                self.assertNotRegex(code, r"argmax_combine_vec<[^;]*,\s*true>")
-                self.assertRegex(code, r"::arange\([^,]+,\s*static_cast<int64_t>\(ks\d+\)\)")
-            else:
-                actual = compiled_dyn_vec(c_dyn, x_dyn)
-            self.assertEqual(actual, fn_dyn_vec(c_dyn, x_dyn))
+        compiled = torch.compile(fn, fullgraph=True, dynamic=dynamic)
+        actual, code = run_and_get_cpp_code(compiled, c, t)
+        self.assertEqual(actual, fn(c, t))
+        for op in ("argmax", "argmin"):
+            self._assert_strided_argreduce(code, op, stride, cdtype)
+        return fn, compiled
 
     @requires_vectorization
-    def test_argmax_argmin_vec_stride_codegen(self):
-        c = torch.tensor([[0.0], [1.0]])
-        x = torch.tensor([[1.0]])
+    @parametrize(
+        "c_shape,t_shape,t_expand,stride",
+        (
+            subtest(((2, 1), (1, 1), (1, 2), 2), name="2x2"),
+            subtest(((2, 2, 1, 1), (1, 1, 1, 1), (1, 1, 2, 2), 4), name="4x4"),
+            subtest(((17, 1), (1, 1), (1, 3), 3), name="17x3"),
+            subtest(((35, 1), (1, 1), (1, 5), 5), name="35x5"),
+            # t varies along the outermost axis, so the three reduction axes don't
+            # collapse and the middle one is vectorized.
+            subtest(((3, 17, 1), (3, 1, 1), (3, 1, 4), 4), name="3x17x4"),
+        ),
+    )
+    def test_argmax_argmin_outer_reduction_vec_stride(
+        self, c_shape, t_shape, t_expand, stride
+    ):
+        c = torch.zeros(c_shape)
+        t = torch.zeros(t_shape).expand(t_expand)
+        fn, compiled = self._compile_outer_argreduce(c, t, stride)
+        # Visit every row to cover all lanes of the full and tail vectors.
+        for row in range(c.numel()):
+            c = torch.zeros(c_shape)
+            c.view(-1)[row] = 5.0
+            c.view(-1)[row - 1] = -5.0
+            self.assertEqual(compiled(c, t), fn(c, t))
 
-        def fn_bcast(t):
-            diff = c - t.expand(1, 2)
-            return torch.argmax(diff), torch.argmin(diff)
+    @requires_vectorization
+    @parametrize("value", (5.0, float("nan")))
+    def test_argmax_argmin_outer_reduction_ties_and_nan(self, value):
+        rows = 17
+        t = torch.zeros(1, 1).expand(1, 3)
+        fn, compiled = self._compile_outer_argreduce(torch.zeros(rows, 1), t, 3)
+        for pair in itertools.combinations(range(rows), 2):
+            c = torch.zeros(rows, 1)
+            c[list(pair)] = value
+            self.assertEqual(compiled(c, t), fn(c, t))
 
+    @requires_vectorization
+    @parametrize(
+        "dtype,cdtype",
+        (
+            (torch.float32, "float"),
+            (torch.float64, "double"),
+            (torch.bfloat16, "float"),
+            (torch.int64, "int64_t"),
+        ),
+    )
+    def test_argmax_argmin_outer_reduction_dtypes(self, dtype, cdtype):
+        c = torch.zeros(35, 1, dtype=dtype)
+        c[29] = 5
+        c[34] = -5
+        t = torch.zeros(1, 1, dtype=dtype).expand(1, 3)
+        self._compile_outer_argreduce(c, t, 3, cdtype)
+
+    # With symbolic strides TilingSelect counts the unused index_expr left behind by
+    # remove_redundant_argreduce_indices as non-contiguous, which is enough to
+    # disable vectorization for a kernel this small.
+    @requires_vectorization
+    @config.patch("cpp.enable_tiling_heuristics", False)
+    def test_argmax_argmin_outer_reduction_dynamic(self):
+        def inputs(rows, cols):
+            c = torch.zeros(rows, 1)
+            c[-1] = 5.0
+            c[-2] = -5.0
+            return c, torch.zeros(1, 1).expand(1, cols)
+
+        stride = r"static_cast<int64_t>\(ks\d+\)"
+        fn, compiled = self._compile_outer_argreduce(
+            *inputs(17, 3), stride, dynamic=True
+        )
+        with torch._dynamo.config.patch(error_on_recompile=True):
+            for rows, cols in ((2, 2), (16, 3), (35, 5)):
+                args = inputs(rows, cols)
+                self.assertEqual(compiled(*args), fn(*args))
+
+    @requires_vectorization
+    def test_argmax_max_pool3d_indices_vec_stride(self):
+        # The 3x3x3 window is reduced over three axes for each output element, and
+        # the middle one is vectorized.
+        def fn(x):
+            return F.max_pool3d(x, 3, stride=2, padding=1, return_indices=True)
+
+        x = torch.randn(5, 2, 3, 2, 1)
         torch._dynamo.reset()
-        metrics.reset()
-        actual, code_bcast = run_and_get_cpp_code(
-            torch.compile(fn_bcast, fullgraph=True), x
-        )
-        self.assertEqual(actual, fn_bcast(x))
-        check_metrics_vec_kernel_count(1)
-        self.assertRegex(code_bcast, r"argmax_combine_vec<float,\s*\d+,\s*\d+>\(")
-        self.assertRegex(code_bcast, r"argmin_combine_vec<float,\s*\d+,\s*\d+>\(")
-        self.assertNotRegex(
-            code_bcast, r"(argmax|argmin)_combine_vec<[^;]*,\s*(true|false)>"
-        )
-        self.assertIn("::arange(", code_bcast)
+        actual, code = run_and_get_cpp_code(torch.compile(fn, fullgraph=True), x)
+        self.assertEqual(actual, fn(x))
+        self._assert_strided_argreduce(code, "argmax", 3)
 
-        x_std = torch.randn(8, 16)
+    @requires_vectorization
+    @parametrize("dynamic", (False, True))
+    def test_argmax_argmin_cpptile2d_horizontal(self, dynamic):
+        def fn(x, y):
+            return torch.argmax(x.t() + y), torch.argmin(x.t() + y)
 
-        def fn_inner(t):
-            return torch.argmax(t, dim=-1)
-
-        def fn_pointwise(t):
-            return torch.argmax(t.t(), dim=1)
-
+        a = torch.zeros(19, 18)
+        a[11, 3] = 50.0
+        a[2, 12] = -50.0
+        b = torch.zeros(18, 19)
         torch._dynamo.reset()
-        _, code_inner = run_and_get_cpp_code(
-            torch.compile(fn_inner, fullgraph=True), x_std
-        )
-        self.assertRegex(
-            code_inner, r"argmax_combine_vec<float,\s*\d+,\s*\d+,\s*true>\("
-        )
+        compiled = torch.compile(fn, fullgraph=True, dynamic=dynamic)
+        actual, code = run_and_get_cpp_code(compiled, a, b)
+        self.assertEqual(actual, fn(a, b))
+        self.assertIn("transpose_mxn", code)
+        stride = r"static_cast<int64_t>\(ks\d+\)" if dynamic else 19
+        for op in ("argmax", "argmin"):
+            self._assert_strided_argreduce(code, op, stride)
 
+    @requires_vectorization
+    @parametrize("transpose,horizontal", ((False, "true"), (True, "false")))
+    def test_argmax_scalar_index_codegen(self, transpose, horizontal):
+        def fn(x):
+            return torch.argmax(x.t() if transpose else x, dim=1)
+
+        x = torch.randn(8, 16)
         torch._dynamo.reset()
-        _, code_pw = run_and_get_cpp_code(
-            torch.compile(fn_pointwise, fullgraph=True), x_std
-        )
-        self.assertRegex(
-            code_pw, r"argmax_combine_vec<float,\s*\d+,\s*\d+,\s*false>\("
-        )
+        actual, code = run_and_get_cpp_code(torch.compile(fn, fullgraph=True), x)
+        self.assertEqual(actual, fn(x))
+        self.assertRegex(code, rf"argmax_combine_vec<float, \d+, \d+, {horizontal}>\(")
 
     # Currently, we enabled AVX2 and AVX512 for vectorization. If the platform is not
     # supported, the vectorization will not work and skip this test case. For ARM or
