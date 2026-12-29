@@ -48,6 +48,8 @@ _BUILDER_FILES = frozenset(
         "_builder_automatic_dynamic.py",
         "_builder_containers.py",
         "_builder_sourceless.py",
+        "_builder_torch_objects.py",
+        "_builder_triton.py",
         "builder.py",
     }
 )
