@@ -92,7 +92,7 @@ from .ctx_manager import (
     TorchFunctionDisableVariable,
 )
 from .functions import bind_args_cached
-from .lists import ListVariable, TupleVariable
+from .lists import ListVariable
 from .object_protocol import mro_lookup, python_constant_repr_impl, vt_is_iterable
 from .torch_function import (
     can_dispatch_torch_function,
@@ -100,6 +100,7 @@ from .torch_function import (
     TensorWithTFOverrideVariable,
 )
 from .torch_schema import detect_generator_reconstruction_tensor_mutations
+from .tuples import TupleVariable
 
 
 try:
