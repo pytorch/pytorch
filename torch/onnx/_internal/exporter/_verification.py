@@ -36,7 +36,7 @@ class VerificationInfo:
 
     Attributes:
         name: The name of the value (output or intermediate).
-        max_abs_diff: The maximum absolute difference between the expected and actual values.
+        max_abs_diff: The maximum absolute difference between the expected and actual values. For integer tensors, the reported difference is computed after float64 promotion and may be approximate for int64/uint64 values above 2**53; mismatches that round to zero are reported as 1.0.
         max_rel_diff: The maximum relative difference between the expected and actual values.
         abs_diff_hist: A tuple of tensors representing the histogram of absolute differences.
             The first tensor is the histogram counts and the second tensor is the bin edges.
@@ -139,7 +139,8 @@ def _compare_tensors(
         and not actual.is_floating_point()
         and not actual.is_complex()
     ):
-        # Preserve exact equality before promoting to avoid integer overflow.
+        # Compare before promotion so integer subtraction cannot overflow.
+        # This mask also preserves mismatches that float64 rounds to zero.
         integer_mismatch = expected != actual
         expected = expected.to(torch.float64)
         actual = actual.to(torch.float64)
@@ -149,11 +150,7 @@ def _compare_tensors(
     if integer_mismatch is not None:
         # float64 cannot distinguish every int64/uint64 value. Keep any real
         # integer mismatch visible even when promotion rounds its difference to 0.
-        abs_diff = torch.where(
-            (abs_diff == 0) & integer_mismatch,
-            torch.ones_like(abs_diff),
-            abs_diff,
-        )
+        abs_diff.masked_fill_((abs_diff == 0) & integer_mismatch, 1)
     eps = 1e-7
     normalizer = torch.abs(expected) + eps
     rel_diff = abs_diff / normalizer
