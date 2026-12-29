@@ -1,10 +1,12 @@
 # Owner(s): ["module: dynamo"]
 import dataclasses
 import gc
+import inspect
 import json
 import os
 import pprint
 import sys
+import types
 import unittest
 from unittest import mock
 from unittest.mock import patch
@@ -14,6 +16,7 @@ import torch._dynamo.config as dynamo_config
 import torch._inductor.config as inductor_config
 import torch.compiler.config as compiler_config
 from torch._dynamo import utils
+from torch._dynamo.metrics_context import MetricsContext
 from torch._inductor.test_case import TestCase
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
@@ -54,6 +57,52 @@ class TestUtils(TestCase):
     )
     def test_is_function_recognizes_function_types(self, fn):
         self.assertTrue(utils.is_function(fn))
+
+    def test_fast_getattr_static(self):
+        class C:
+            __slots__ = ("slot",)
+
+            def __getattr__(self, name):
+                raise AssertionError("ran user code")
+
+        def fn(x):
+            return x + 1
+
+        fn.marker = fn
+        method = types.MethodType(fn, self)
+        for obj in (
+            fn,
+            method,
+            len,
+            str.lower,
+            object.__eq__,
+            C,
+            C(),
+            torch.nn.ReLU(),
+            torch.add,
+            1,
+            None,
+        ):
+            for name in ("marker", "_dynamo_forbidden", "slot"):
+                expected = inspect.getattr_static(obj, name, "default")
+                self.assertIs(utils.fast_getattr_static(obj, name, "default"), expected)
+
+    def test_unwrap_with_attr_name_if_wrapper(self):
+        def fn(x):
+            return x + 1
+
+        compiled = torch.compile(fn, backend="eager")
+        unwrapped = utils.unwrap_with_attr_name_if_wrapper(compiled)
+        self.assertEqual(unwrapped, (fn, "_torchdynamo_inline"))
+        for f in (
+            fn,
+            len,
+            str.lower,
+            object.__eq__,
+            types.MethodType(compiled, self),
+            torch.nn.ReLU(),
+        ):
+            self.assertEqual(utils.unwrap_with_attr_name_if_wrapper(f), (f, None))
 
     def test_preserve_rng_state_explicit_accelerator(self):
         device_state = torch.tensor([1], dtype=torch.uint8)
@@ -407,6 +456,54 @@ class TestUtils(TestCase):
             )
             mock_rf.assert_called_once_with("test_event_data: key1=value1, key2=value2")
 
+    def test_compile_event_logger_metric_level(self):
+        logger = utils.CompileEventLogger
+        level = utils.CompileEventLogLevel.COMPILATION_METRIC
+        recorded = []
+        context = MetricsContext(on_exit=lambda *args: recorded.append(args[2]))
+        methods = {
+            "add_toplevel": lambda e: logger.add_data(e, level, ir_count=3),
+            "increment_toplevel": lambda e: logger.increment(e, level, "n", 2),
+            "add_to_set_toplevel": lambda e: logger.add_to_set(e, level, "s", 1),
+        }
+        with (
+            mock.patch.object(utils, "get_metrics_context", lambda: context),
+            utils.chromium_event_timed("outer", reset_event_log_on_exit=True),
+        ):
+            for toplevel_method, call in methods.items():
+                self.assertTrue(hasattr(logger, toplevel_method))
+                with self.assertRaisesRegex(
+                    RuntimeError, f"isn't the toplevel event.*`{toplevel_method}`"
+                ):
+                    call("not_outer")
+                with self.assertRaisesRegex(RuntimeError, "No metrics context is in"):
+                    call("outer")
+            pt2_compile = utils.CompileEventLogLevel.PT2_COMPILE
+            with self.assertRaisesRegex(RuntimeError, "but the event outer is not"):
+                logger.add_data("outer", pt2_compile, ir_count=3)
+
+            expected = {"ir_count": 3, "n": 4, "s": {1}}
+            with context:
+                methods["add_toplevel"]("outer")
+                for _ in range(2):
+                    methods["increment_toplevel"]("outer")
+                    methods["add_to_set_toplevel"]("outer")
+            self.assertEqual(recorded, [expected])
+            event_data = utils.get_chromium_event_logger().get_event_data()["outer"]
+            self.assertEqual({key: event_data[key] for key in expected}, expected)
+
+    def test_chromium_event_logger_requires_active_event(self):
+        logger = utils.ChromiumEventLogger()
+        for call in (
+            lambda: logger.add_event_data("event", key=1),
+            lambda: logger.increment("event", "key", 1),
+            lambda: logger.add_to_set("event", "key", 1),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Event 'event' not in"):
+                call()
+        logger.try_add_event_data("event", key=1)
+        self.assertEqual(logger.get_event_data(), {})
+
     def test_reinplace_counters_use_trigger_name_not_enum_value(self):
         """Test that ReinplaceCounters uses trigger.name in dictionary keys instead of the enum value"""
         from torch._dynamo.utils import ReinplaceCounters, ReInplaceTrigger
@@ -484,7 +581,7 @@ class TestUtils(TestCase):
             )
 
         before = logged()
-        with patch.object(utils.json, "dumps", side_effect=AssertionError):
+        with patch.object(json, "dumps", side_effect=AssertionError):
             self.assertEqual(logged(), before)
 
         with (
@@ -1811,7 +1908,7 @@ class TestFunctorchConfigParsingForLogging(TestCase):
         result = utils._functorch_config_for_logging()
         self.assertIsNone(result)
 
-    @mock.patch("torch._dynamo.utils.justknobs_check", return_value=False)
+    @mock.patch("torch._dynamo._compilation_record.justknobs_check", return_value=False)
     def test_functorch_config_jk_disabled(self, mocked_jk):
         result = utils._functorch_config_for_logging()
         self.assertIsNone(result)
