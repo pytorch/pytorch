@@ -1899,11 +1899,9 @@ def _check_synthetic_base_gradients(base: Tensor, aliases: list[Tensor]) -> None
             edge = edge[0].next_functions[0]
         if edge != base_edge or alias._backward_hooks or alias.retains_grad:
             raise RuntimeError(
-                "aot_autograd() could compute wrong gradients for this call. An input that shares memory with a "
-                "mutated input is compiled as a plain view of it, but this one handles gradients differently: the "
-                "base was detached after the view was created, the view was created under no_grad or by a custom "
-                "autograd.Function, or the view has hooks or retain_grad(). Pass a plain view created with grad "
-                "enabled, or pass only one of the inputs."
+                "aot_autograd() does not yet handle input mutations on views whose gradient does not flow straight to "
+                "their base. The base was detached after the view was created, or the view was created under no_grad, "
+                "came from a custom autograd.Function, or has hooks or retain_grad()."
             )
 
 

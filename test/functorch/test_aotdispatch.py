@@ -6858,7 +6858,8 @@ class TestAOTAutogradDevice(_TestAOTAutogradBase):
         f_compiled(x, v).sum().backward()
         self.assertEqual(x.grad, torch.full_like(x, 4))
 
-        with self.assertRaisesRegex(RuntimeError, "could compute wrong gradients"):
+        msg = "gradient does not flow straight to their base"
+        with self.assertRaisesRegex(RuntimeError, msg):
             f_compiled(*make_inputs(kind))
 
     def test_synthetic_base_leaf_and_view_reused(self, device):
