@@ -82,8 +82,9 @@ class PerfettoTraceLogger : public ActivityLogger {
   // that want a runtime toggle (e.g. via a feature flag) can pass an
   // explicit value.
   // `drain_every_n_events` controls how often buffered packets are flushed to
-  // the output file (see maybeFlush / drainToFile).
-  static constexpr size_t kDefaultDrainEveryNEvents = 2048;
+  // the output file (see maybeFlush / drainToFile). Each flush is compressed on
+  // its own, so larger batches compress better.
+  static constexpr size_t kDefaultDrainEveryNEvents = 8192;
   explicit PerfettoTraceLogger(
       bool packet_compression_enabled = true,
       size_t drain_every_n_events = kDefaultDrainEveryNEvents);
