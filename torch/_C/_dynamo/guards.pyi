@@ -244,6 +244,12 @@ class GuardManager:
         verbose_code_parts: list[str],
         user_stack: traceback.StackSummary | None,
     ) -> None: ...
+    def add_lambda_guard_no_args(
+        self,
+        user_lambda: Callable[[], Any],
+        verbose_code_parts: list[str],
+        user_stack: traceback.StackSummary | None,
+    ) -> None: ...
     def add_id_match_guard(
         self,
         id_val: int,
@@ -422,6 +428,12 @@ class GuardManager:
         verbose_code_parts: list[str],
         user_stack: traceback.StackSummary | None,
     ) -> None: ...
+    def add_fx_annotation_guard(
+        self,
+        expected: dict[str, Any] | None,
+        verbose_code_parts: list[str],
+        user_stack: traceback.StackSummary | None,
+    ) -> None: ...
     def mark_tag_safe(self) -> None: ...
     def mark_tag_safe_root(self) -> None: ...
     def add_ordered_dict_order_guard(
@@ -500,6 +512,13 @@ def install_storage_overlapping_guard(
     verbose_code_parts: list[str],
     user_stack: traceback.StackSummary | None,
 ) -> None: ...
+def install_storage_overlap_partition_guard(
+    guard_managers: list[GuardManager],
+    overlapping_indices: tuple[tuple[int, ...], ...],
+    storage_groups: tuple[tuple[int, ...], ...],
+    verbose_code_parts: list[str],
+    user_stack: traceback.StackSummary | None,
+) -> None: ...
 def install_symbolic_shape_guard(
     guard_managers: list[GuardManager],
     nargs_int: int,
@@ -551,4 +570,12 @@ def dict_version(d: dict[Any, Any]) -> int: ...
 def compute_overlapping_tensors(
     tensors: list[torch.Tensor], symbolic: bool = True
 ) -> set[int]: ...
+
+# Groups of size >= 2, each ascending, ordered by smallest index.
+def compute_overlapping_tensor_groups(
+    tensors: list[torch.Tensor], symbolic: bool = True
+) -> list[list[int]]: ...
+
+overlap_sweep_min_bucket_size: int
+
 def set_is_in_mode_without_ignore_compile_internals(value: bool) -> None: ...

@@ -1,6 +1,8 @@
 # Owner(s): ["module: inductor"]
 
+import os
 import sys
+import tempfile
 import unittest
 import unittest.mock as mock
 
@@ -8,6 +10,8 @@ import torch
 import torch._inductor
 from torch._higher_order_ops import foreach_map
 from torch._inductor import config
+from torch._inductor.dependencies import ReadWrites
+from torch._inductor.scheduler import Scheduler
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import run_fw_bw_and_get_code
 from torch.testing._internal.common_utils import (
@@ -573,6 +577,34 @@ class ForeachTests(TestCase):
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, kernel_count)
 
     @requires_gpu
+    def test_non_foreach_consumers_state(self):
+        def fn(xs, ys):
+            zs = torch._foreach_add(xs, ys)
+            return [z.sin() * y for z, y in zip(zs, ys)]
+
+        fused = []
+        fuse_two_nodes = Scheduler.fuse_two_nodes
+
+        def check(scheduler, node1, node2, fused_nodes):
+            node = fuse_two_nodes(scheduler, node1, node2, fused_nodes)
+            names = [n.get_name() for n in node.get_nodes()]
+            self.assertEqual(list(node.get_operation_names()), names)
+            for name in names:
+                self.assertIs(scheduler.name_to_fused_node[name], node)
+            read_writes = ReadWrites.merge_list([n.read_writes for n in node.snodes])
+            self.assertEqual(node.read_writes, read_writes)
+            self.assertFalse(node.unmet_dependencies & node.read_writes.writes)
+            fused.append(node)
+            return node
+
+        xs = [torch.rand(10, 10 + i, device=GPU_TYPE) for i in range(4)]
+        ys = [torch.rand(10, 10 + i, device=GPU_TYPE) for i in range(4)]
+        with mock.patch.object(Scheduler, "fuse_two_nodes", check):
+            self.assertEqual(torch.compile(fn)(xs, ys), fn(xs, ys))
+        self.assertGreaterEqual(len(fused), 4)
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+
+    @requires_gpu
     @all_ops
     def test_non_foreach_consumer_list(self, op):
         if op in un_ops_under_test:
@@ -847,6 +879,23 @@ class ForeachTests(TestCase):
         self.check_model_cpu(fn, inputs)
 
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 2)
+
+    @unittest.skipIf(IS_FBCODE, "cpp compile not supported in fbcode")
+    def test_foreach_map_kwargs(self):
+        def fn(xs, ys):
+            return foreach_map(torch.add, xs, ys, alpha=10)
+
+        xs = [torch.rand(s, requires_grad=True) for s in ((10, 10), (20,))]
+        ys = [torch.rand(s, requires_grad=True) for s in ((10, 10), (20,))]
+        expected = [torch.add(x, y, alpha=10) for x, y in zip(xs, ys)]
+
+        with torch.no_grad():
+            self.assertEqual(fn(xs, ys), expected)
+        actual = torch.compile(fn, fullgraph=True)(xs, ys)
+        self.assertEqual(actual, expected)
+
+        sum(t.sum() for t in actual).backward()
+        self.assertEqual(ys[0].grad, torch.full_like(ys[0], 10))
 
     @requires_gpu
     @decomp_ops
@@ -1608,6 +1657,20 @@ class ForeachTests(TestCase):
         for eager, compiled in zip(eager_result, compiled_result):
             self.assertEqual(eager, compiled, atol=atol, rtol=rtol)
 
+        # Test with value=-1, which should also use one FMA
+        eager_result_neg = torch._foreach_addcmul(
+            self_tensors, tensor1_list, tensor2_list, value=-1
+        )
+
+        @torch.compile(fullgraph=True)
+        def fn_neg(s, t1, t2):
+            return torch._foreach_addcmul(s, t1, t2, value=-1)
+
+        for eager, compiled in zip(
+            eager_result_neg, fn_neg(self_tensors, tensor1_list, tensor2_list)
+        ):
+            self.assertEqual(eager, compiled, atol=atol, rtol=rtol)
+
         # Test with value != 1
         eager_result2 = torch._foreach_addcmul(
             self_tensors, tensor1_list, tensor2_list, value=2.5
@@ -1681,6 +1744,60 @@ class ForeachTests(TestCase):
         expected = fn(*args)
         actual = torch.compile(fn)(*args_clone)
         self.assertEqual(actual, expected)
+
+    @decorateIf(
+        unittest.skip("requires CPU compiler"),
+        lambda params: params["device"] == "cpu" and (not HAS_CPU),
+    )
+    @decorateIf(
+        unittest.skip("requires GPU"),
+        lambda params: params["device"] != "cpu" and (not HAS_GPU),
+    )
+    @parametrize("device", ("cpu", GPU_TYPE))
+    @torch._dynamo.config.patch("capture_scalar_outputs", True)
+    def test_foreach_clamp(self, device):
+        @torch.compile(fullgraph=True)
+        def fn(tensors, hi):
+            result = torch._foreach_clamp(tensors, min=0, max=256)
+            promoted = torch._foreach_clamp(tensors[1:], min=300, max=400.0)
+            dyn = torch._foreach_clamp(tensors[:1], min=0.0, max=hi)
+            torch._foreach_clamp_(tensors[:1], max=0.5)
+            return result, promoted, dyn
+
+        x = torch.tensor([-1.0, -0.0, 0.0, 2.0], device=device)
+        y = torch.tensor([0, 1, 255], device=device, dtype=torch.uint8)
+        hi = torch.tensor(1.5, device=device)
+        expected = x.clamp(min=0, max=256)
+        expected_promoted = y.clamp(min=300, max=400.0)
+        expected_dyn = x.clamp(min=0.0, max=1.5)
+        expected_inplace = x.clamp(max=0.5)
+
+        (actual, actual_uint8), (actual_promoted,), (actual_dyn,) = fn([x, y], hi)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual_uint8, y)
+        self.assertEqual(actual_promoted, expected_promoted)
+        self.assertEqual(actual_dyn, expected_dyn)
+        self.assertEqual(x, expected_inplace)
+
+    @unittest.skipIf(not HAS_CPU, "requires CPU compiler")
+    def test_foreach_clamp_aoti(self):
+        class ClampModule(torch.nn.Module):
+            def __init__(self, upper):
+                super().__init__()
+                self.upper = upper
+
+            def forward(self, x):
+                return torch._foreach_clamp([x], min=0.0, max=self.upper)[0]
+
+        x = torch.tensor([-1.0, 0.5, 2.0])
+        for upper in (1.0, float("inf"), float("nan")):
+            program = torch.export.export(ClampModule(upper), (x,))
+            with tempfile.TemporaryDirectory() as tmpdir:
+                package = torch._inductor.aoti_compile_and_package(
+                    program, package_path=os.path.join(tmpdir, "clamp.pt2")
+                )
+                actual = torch._inductor.aoti_load_package(package)(x)
+            self.assertEqual(actual, x.clamp(min=0.0, max=upper))
 
     @requires_cuda_and_triton
     def test_foreach_pow_int_fallback(self):

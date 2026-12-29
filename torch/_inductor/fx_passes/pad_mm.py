@@ -214,7 +214,7 @@ def can_pad(
     # In deterministic mode, we can't safely benchmark - disallow padding
     # Check this after other basic checks so force_shape_pad/autoheuristic can override
     if (
-        torch._inductor.config.deterministic
+        torch._inductor.config.deterministic_mode_enabled()
         and not torch._inductor.config.force_shape_pad
         and not torch._inductor.config.use_autoheuristic("pad_mm")
     ):
@@ -585,7 +585,8 @@ def should_pad(
 def get_do_bench(device_type: str) -> Callable[[Callable[[], Any]], float]:
     # A device *type*, not the operand's torch.device: benchmarking's
     # _normalize_gpu_device_type collapses any torch.device to its type. The
-    # Inductor/TorchProfiler benchmarkers honor it (L2 flush buffer and events);
+    # Inductor/TorchProfiler benchmarkers honor it (flush buffer, and timing events
+    # or profiler activities);
     # TritonBenchmarker ignores device_type (not in its triton_do_bench
     # signature), so Triton timings are taken on the process's active device:
     # per-index benchmarking stays a caller-side concern here too.
@@ -802,7 +803,7 @@ def _should_pad(
                 return ah_should_pad
 
         # AH didn't make a decision, so if we're in deterministic mode, we should return false
-        if torch._inductor.config.deterministic:
+        if torch._inductor.config.deterministic_mode_enabled():
             return False
 
         if ori_time is None:

@@ -649,11 +649,16 @@ MPSScalar getMPSScalar(const Scalar& scalar, ScalarType type) {
 MPSScalar getMPSScalar(const TensorBase& cpu_scalar) {
   TORCH_CHECK(cpu_scalar.dim() == 0, "Passed CPU tensor to MPS op");
   const auto type = cpu_scalar.scalar_type();
+  // Unlike getMPSScalar(Scalar), which checks the range like CPU does for Scalar arguments such as alpha, narrow the
+  // way CPU casts a scalar operand to the common dtype: values out of float range round to inf or the largest float
+  // instead of raising
   if (type == kDouble) [[unlikely]] {
-    return getMPSScalar(*cpu_scalar.const_data_ptr<double>(), type);
+    const auto value = c10::convert<float>(*cpu_scalar.const_data_ptr<double>());
+    return {.size = sizeof(value), .type = type, .value = {.f = value}};
   }
   if (type == kComplexDouble) [[unlikely]] {
-    return getMPSScalar(*cpu_scalar.const_data_ptr<c10::complex<double>>(), type);
+    const auto value = c10::convert<c10::complex<float>>(*cpu_scalar.const_data_ptr<c10::complex<double>>());
+    return {.size = sizeof(value), .type = type, .value = {.cf = value}};
   }
   MPSScalar s{.size = static_cast<size_t>(cpu_scalar.element_size()), .type = type};
   TORCH_CHECK(s.size <= sizeof(s.value), "Unsupported CPU scalar type ", type);
@@ -888,7 +893,10 @@ std::pair<id<MTLComputePipelineState>, id<MTLFunction>> MetalShaderLibrary::getL
   NSError* error = nil;
   id<MTLFunction> func = [lib newFunctionWithName:[NSString stringWithUTF8String:fname.c_str()]];
   TORCH_CHECK(func, "Failed to create function state object for: ", fname);
-  auto cpl = [[lib device] newComputePipelineStateWithFunction:func error:&error];
+  auto desc = [[MTLComputePipelineDescriptor new] autorelease];
+  desc.computeFunction = func;
+  desc.label = func.name;
+  auto cpl = [[lib device] newComputePipelineStateWithDescriptor:desc options:0 reflection:nullptr error:&error];
   TORCH_CHECK(cpl, "Failed to created pipeline state object, error: ", [[error description] UTF8String]);
 
   std::lock_guard guard(cache_mutex);

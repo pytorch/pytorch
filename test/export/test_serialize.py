@@ -7,6 +7,7 @@ with test_sym_bool)
 import copy
 import io
 import math
+import operator
 import tempfile
 import unittest
 import zipfile
@@ -29,6 +30,7 @@ from torch._export.serde.schema import ArgumentKind
 from torch._export.serde.serialize import (
     _dict_to_dataclass,
     _reconstruct_fake_tensor,
+    _SYM_OPS,
     _to_json_bytes,
     canonicalize,
     deserialize,
@@ -41,6 +43,7 @@ from torch._export.serde.serialize import (
     SerializeError,
 )
 from torch._export.utils import wrap_method
+from torch._export.verifier import Verifier
 from torch._higher_order_ops.torchbind import enable_torchbind_tracing
 from torch._library.opaque_object import get_opaque_type_name, register_custom_class
 from torch._subclasses.fake_tensor import FakeTensorMode, is_fake_tensor
@@ -50,6 +53,10 @@ from torch.fx.experimental.symbolic_shapes import is_concrete_int, ShapeEnv, Val
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     skipMPSIf,
+)
+from torch.testing._internal.common_quantization import (
+    _static_quantized_linear_module,
+    skipIfNoONEDNN,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -111,6 +118,12 @@ def get_filtered_export_db_tests():
 @unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo doesn't support")
 class TestSerialize(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_sym_ops_cover_verifier_builtin_ops(self):
+        # getitem is serialized separately; export does not emit not_ on symbolic values.
+        excluded = {operator.getitem, operator.not_}
+        missing = set(Verifier().allowed_builtin_ops()) - excluded - _SYM_OPS
+        self.assertEqual(missing, set())
 
     def test_export_with_extension_op_serialization(self):
         class TestModule(torch.nn.Module):
@@ -1124,7 +1137,6 @@ class _DeserializeGraphMixin:
             _check_graph(pre_dispatch=False)
 
 
-@unittest.skipIf(IS_WINDOWS, "Windows not supported for this test")
 @unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo doesn't support")
 @unittest.skipIf(IS_MACOS, "non-portable load_library call used in test")
 class TestDeserialize(_DeserializeGraphMixin, TestCase):
@@ -1193,6 +1205,21 @@ class TestDeserialize(_DeserializeGraphMixin, TestCase):
                 op="call_function", target=torch.ops.mylib.with_flag.default
             )
             self.assertIs(node.meta["val"][1], True)
+
+    @skipIfNoONEDNN
+    def test_empty_optional_scalar_list(self):
+        # onednn.qlinear_pointwise takes its post-op arguments as a Scalar?[],
+        # which is empty when the linear has no post-op.
+        x = torch.randn(4, 16)
+        model = _static_quantized_linear_module(N=8, K=16, bias=True, example_input=x)
+        self.check_graph(model, (x,))
+
+        loaded = deserialize(serialize(export(model, (x,))))
+        (node,) = loaded.graph.find_nodes(
+            op="call_function", target=torch.ops.onednn.qlinear_pointwise.default
+        )
+        post_op_args = node.args[11]
+        self.assertEqual(post_op_args, [])
 
     @parametrize("out_type", ["SymInt", "SymBool", "Scalar"])
     def test_custom_op_tensor_and_symbolic_outputs(self, out_type):
@@ -1700,6 +1727,60 @@ class TestDeserialize(_DeserializeGraphMixin, TestCase):
                 return b * 0.1
 
         self.check_graph(M(), (torch.tensor(1.0),))
+
+    def _check_sym_op_round_trip(self, m, inputs, targets, dynamic_shapes=None):
+        self.check_graph(m, inputs, dynamic_shapes=dynamic_shapes)
+        ep = export(m, inputs, dynamic_shapes=dynamic_shapes)
+        for prog in (ep, deserialize(serialize(ep))):
+            graph_targets = {n.target for n in prog.graph.nodes}
+            for target in targets:
+                self.assertIn(target, graph_targets)
+
+    @parametrize("op", ["abs", "floordiv", "floor", "ceil", "round"])
+    def test_sym_float_ops(self, op):
+        fn, target = {
+            "abs": (abs, operator.abs),
+            "floordiv": (lambda v: v // 2.0, math.floor),
+            "floor": (math.floor, math.floor),
+            "ceil": (math.ceil, math.ceil),
+            "round": (lambda v: round(v, 1), round),
+        }[op]
+
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return x * fn(x.sum().item())
+
+        self._check_sym_op_round_trip(M(), (torch.tensor([1.5, -4.25]),), [target])
+
+    def test_sym_int_ops(self):
+        class M(torch.nn.Module):
+            def forward(self, x):
+                n = x.shape[0]
+                return x.new_zeros(torch.sym_sum([math.floor(n / 2.0), abs(n - 100)]))
+
+        self._check_sym_op_round_trip(
+            M(),
+            (torch.rand(8),),
+            [math.floor, operator.abs, torch.sym_sum],
+            dynamic_shapes={"x": {0: Dim("d", min=5, max=64)}},
+        )
+
+    def test_sym_sum_varargs(self):
+        class M(torch.nn.Module):
+            def forward(self, x, y):
+                return x.new_zeros(torch.sym_sum([x.shape[0], y.shape[0]]))
+
+        dims = {"x": {0: Dim("a", min=2)}, "y": {0: Dim("b", min=2)}}
+        ep = export(M(), (torch.rand(4), torch.rand(5)), dynamic_shapes=dims)
+        # Besides sym_sum([a, b]), the tracer can emit sym_sum(a, b) (see
+        # _build_proxy_for_sym_expr); rewrite the node into that form.
+        (node,) = [n for n in ep.graph.nodes if n.target is torch.sym_sum]
+        node.args = tuple(node.args[0])
+
+        loaded = deserialize(serialize(ep))
+        (loaded_node,) = [n for n in loaded.graph.nodes if n.target is torch.sym_sum]
+        self.assertEqual(len(loaded_node.args), 2)
+        self.assertEqual(loaded.module()(torch.rand(6), torch.rand(7)).shape, (13,))
 
     def test_arg_from(self):
         class M(torch.nn.Module):
@@ -3163,7 +3244,6 @@ class TestSerializeAccelerator(TestCase):
         self.assertIsNotNone(triton_node)
 
 
-@unittest.skipIf(IS_WINDOWS, "Windows not supported for this test")
 @unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo doesn't support")
 @unittest.skipIf(IS_MACOS, "non-portable load_library call used in test")
 class TestDeserializeAccelerator(_DeserializeGraphMixin, TestCase):

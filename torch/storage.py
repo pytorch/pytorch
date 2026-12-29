@@ -6,6 +6,7 @@ import collections
 import copy
 import functools
 import io
+import pickle
 import threading
 import warnings
 from typing import Any, cast, Self, TYPE_CHECKING, TypeVar
@@ -162,10 +163,14 @@ class _StorageBase:
 
     @classmethod
     def _release_ipc_counter(cls, *args, device=None, **kwargs):
-        return cls._release_ipc_counter_cuda(*args, **kwargs)
+        return cls._release_ipc_counter_device(*args, **kwargs)
 
     @classmethod
-    def _release_ipc_counter_cuda(cls, *args, **kwargs) -> Self:
+    def _release_ipc_counter_device(cls, *args, **kwargs) -> None:
+        raise NotImplementedError
+
+    @classmethod
+    def _release_ipc_counter_cuda(cls, *args, **kwargs) -> None:
         raise NotImplementedError
 
     @classmethod
@@ -190,10 +195,17 @@ class _StorageBase:
     def _set_cdata(self, *args, **kwargs):
         raise NotImplementedError
 
+    def _share_device_(self, *args, **kwargs):
+        raise NotImplementedError
+
     def _share_cuda_(self, *args, **kwargs):
         raise NotImplementedError
 
     def is_shared(self) -> _bool:
+        raise NotImplementedError
+
+    @classmethod
+    def _new_shared_device(cls, *args, **kwargs) -> Self:
         raise NotImplementedError
 
     @classmethod
@@ -536,7 +548,12 @@ class UntypedStorage(torch._C.StorageBase, _StorageBase):
 
 
 def _load_from_bytes(b):
-    return torch.load(io.BytesIO(b), weights_only=False)
+    # Called while unpickling Storage.__reduce__ output, so the enclosing pickle is
+    # already trusted. Bypass torch.load so TORCH_FORCE_WEIGHTS_ONLY_LOAD does not
+    # reject the legacy-format payload.
+    return torch.serialization._legacy_load(
+        io.BytesIO(b), None, pickle, encoding="utf-8"
+    )
 
 
 @functools.cache
@@ -551,6 +568,7 @@ def _new_dtypes():
         torch.float8_e8m0fnu,
         torch.float8_e5m3fnu,
         torch.float4_e2m1fn_x2,
+        torch.float6_e2m3fn_x4,
         torch.bits8,
         torch.bits16,
         torch.bits1x8,
@@ -1445,6 +1463,9 @@ class TypedStorage:
     def _set_cdata(self, *args, **kwargs):
         return self._untyped_storage._set_cdata(*args, **kwargs)
 
+    def _share_device_(self, *args, **kwargs):
+        return self._untyped_storage._share_device_(*args, **kwargs)
+
     def _share_cuda_(self, *args, **kwargs):
         return self._untyped_storage._share_cuda_(*args, **kwargs)
 
@@ -1455,6 +1476,10 @@ class TypedStorage:
     # For internal use only, to avoid deprecation warning
     def _is_shared(self):
         return self._untyped_storage.is_shared()
+
+    @classmethod
+    def _new_shared_device(cls, *args, **kwargs):
+        return torch.UntypedStorage._new_shared_device(*args, **kwargs)
 
     @classmethod
     def _new_shared_cuda(cls, *args, **kwargs):
@@ -1474,7 +1499,7 @@ class TypedStorage:
 
     @classmethod
     def _release_ipc_counter(cls, *args, device=None, **kwargs):
-        return torch.UntypedStorage._release_ipc_counter_cuda(*args, **kwargs)
+        return torch.UntypedStorage._release_ipc_counter_device(*args, **kwargs)
 
     def _shared_incref(self, *args, **kwargs):
         return self._untyped_storage._shared_incref(*args, **kwargs)
@@ -1534,7 +1559,7 @@ class _LegacyStorage(TypedStorage, metaclass=_LegacyStorageMeta):
 
     @classmethod
     def _release_ipc_counter(cls, *args, **kwargs):
-        return torch.UntypedStorage._release_ipc_counter_cuda(*args, **kwargs)
+        return torch.UntypedStorage._release_ipc_counter_device(*args, **kwargs)
 
     @classmethod
     def _new_shared_filename(cls, manager, obj, size):

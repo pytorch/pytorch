@@ -626,7 +626,7 @@ Tensor softmax_backward_sparse_cuda(
   }
   AT_DISPATCH_FLOATING_TYPES(grad.scalar_type(), "softmax_backward", [&] {
     cuda_sparse_coo_softmax_backward<scalar_t, false>(
-        grad_input, grad, output, dim_, input_.scalar_type());
+        grad_input, grad, output, dim, input_.scalar_type());
   });
   return grad_input;
 }
@@ -647,7 +647,7 @@ Tensor log_softmax_backward_sparse_cuda(
 
   AT_DISPATCH_FLOATING_TYPES(grad.scalar_type(), "log_softmax_backward", [&] {
     cuda_sparse_coo_softmax_backward<scalar_t, true>(
-        grad_input, grad, output, dim_, input_.scalar_type());
+        grad_input, grad, output, dim, input_.scalar_type());
   });
   return grad_input;
 }
