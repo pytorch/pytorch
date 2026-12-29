@@ -2,9 +2,9 @@
 """Collect a pull request's title, description, labels and conversation for the review.
 
 Runs in the trusted `prepare` job, which holds GITHUB_TOKEN; the review job has
-neither the token nor network access to the API. The file is handed over as a
-`prepare` job output and rewritten in the review job from an environment
-variable, so it is one line of compact JSON capped at ``MAX_TOTAL_BYTES``.
+neither the token nor network access to the API. The file is handed over,
+encoded, as a `prepare` job output and rewritten in the review job from an
+environment variable, so it is compact JSON capped at ``MAX_TOTAL_BYTES``.
 
 ``labels`` are the names of the labels on the PR when the file was made, at most
 ``MAX_LABELS`` of them; ``labels_truncated`` is set when there were more.

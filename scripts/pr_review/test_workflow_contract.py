@@ -5194,7 +5194,6 @@ class TestThePrConversationReachesTheReview(unittest.TestCase):
         out = re.search(r"fetch_pr_comments\.py .*--out (\S+)", fetch)
         self.assertIsNotNone(out, "the fetch step no longer names its output")
         f = out.group(1)
-        self.assertIn(f'wc -l < {f})" -ne 0', fetch)
         self.assertIn(f"COMMENTS=$(gzip -9nc {f} | ", fetch)
         outputs = mapping_items(indented_block(self.prepare, "outputs:"))
         self.assertEqual(
@@ -5214,8 +5213,8 @@ class TestThePrConversationReachesTheReview(unittest.TestCase):
                 "\n        if: steps.diff.outputs.too_large == 'false'\n", write
             )
 
-    def _encode(self, conversation: str, td: str) -> str:
-        """Run prepare's step on `conversation`; the `comments` output it writes."""
+    def _fetch(self, conversation: str, td: str) -> tuple:
+        """Run prepare's step on `conversation`; its process and its outputs."""
         (Path(td) / "conversation").write_text(conversation)
         proc, out = run_step(
             job_block(self.text, "prepare"),
@@ -5229,10 +5228,12 @@ class TestThePrConversationReachesTheReview(unittest.TestCase):
             },
             {"python3": "#!/bin/bash\ncp conversation pr-comments.json\n"},
         )
+        return proc, sole_outputs(self, out.read_text())
+
+    def _encode(self, conversation: str, td: str) -> str:
+        proc, outputs = self._fetch(conversation, td)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        # Not sole_outputs: the step writes its other outputs too.
-        (value,) = re.findall(r"(?m)^comments=(.*)$", out.read_text())
-        return value
+        return outputs["comments"]
 
     def _decode(self, job: str, value: str, td: str):
         """Run `job`'s step on `value`; its process and the file it wrote."""
@@ -5296,6 +5297,15 @@ class TestThePrConversationReachesTheReview(unittest.TestCase):
                 proc, written = self._decode(job, value, td)
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertEqual(written.read_text(), conversation, job)
+
+    def test_a_file_that_is_not_one_object_is_not_handed_over(self):
+        whole = self._conversation("hi")
+        for text in ("", "\n", "null", "[]", whole[:-1], whole + whole):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as td:
+                proc, outputs = self._fetch(text, td)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("not one JSON object", proc.stdout)
+                self.assertNotIn("comments", outputs)
 
     def test_a_missing_or_damaged_conversation_fails_the_review(self):
         with tempfile.TemporaryDirectory() as td:

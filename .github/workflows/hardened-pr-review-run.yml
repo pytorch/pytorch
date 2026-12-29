@@ -513,10 +513,10 @@ jobs:
           set -euo pipefail
           echo "fetched_at=$(date -u +%Y-%m-%dT%H:%M:%S.000)" >> "$GITHUB_OUTPUT"
           python3 scripts/pr_review/fetch_pr_comments.py --repo "$REPO" --pr "$PR_NUMBER" --head-sha "$HEAD_SHA" --out pr-comments.json
-          # A newline would end the `comments=` value early and let the rest
-          # of the line be read as further outputs.
-          if [ "$(wc -l < pr-comments.json)" -ne 0 ]; then
-            echo "::error::pr-comments.json is not a single line"
+          # An empty file would encode to text the review jobs accept. `-s` because
+          # `jq -e` alone passes an empty file in jq 1.6.
+          if ! jq -es 'length == 1 and (.[0] | type == "object")' pr-comments.json > /dev/null; then
+            echo "::error::pr-comments.json is not one JSON object"
             exit 1
           fi
           # In words of 32 characters and without `+`, `/` or `=`, so that no part
