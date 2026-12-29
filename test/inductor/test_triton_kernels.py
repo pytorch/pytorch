@@ -92,6 +92,7 @@ from torch.testing._internal.logging_utils import log_settings, logs_to_string
 # Defines all the kernels for tests
 from torch.testing._internal.triton_utils import *  # noqa: F403
 from torch.utils._triton import (
+    has_triton,
     has_triton_cuda_tma_device,
     has_triton_experimental_host_tma,
     has_triton_package,
@@ -5992,110 +5993,6 @@ class MutationTests(torch._inductor.test_case.TestCase):
         self.assertListEqual(write_names, ["out_ptr"])
 
 
-def _run_custom_tma_descriptor_ops_keep_triton_launcher(self, device):
-    import triton
-
-    from torch._higher_order_ops import triton_kernel_wrap as tkw
-    from torch._higher_order_ops.triton_kernel_wrap import (
-        analyze_kernel_access,
-        get_tma_stores,
-        identify_accessed_tensors,
-        Intermediate,
-        Op,
-        Param,
-    )
-
-    custom_store = "custom_tma.descriptor_store"
-    custom_load = "custom_tma.descriptor_load"
-    functions = {
-        "mul2_kernel": {
-            Intermediate(idx=0): [
-                Op(
-                    "tt.make_tensor_descriptor",
-                    None,
-                    [Param(idx=0)],
-                    Intermediate(idx=0),
-                )
-            ],
-            Intermediate(idx=1): [
-                Op(
-                    "tt.make_tensor_descriptor",
-                    None,
-                    [Param(idx=1)],
-                    Intermediate(idx=1),
-                )
-            ],
-            Intermediate(idx=2): [
-                Op(custom_load, None, [Intermediate(idx=0)], Intermediate(idx=2))
-            ],
-            Intermediate(idx=-1): [
-                Op(
-                    custom_store,
-                    None,
-                    [Intermediate(idx=1), Intermediate(idx=2)],
-                    Intermediate(idx=-1),
-                )
-            ],
-        }
-    }
-
-    try:
-        tkw.register_kernel_access_op(
-            custom_store, write_indexes=[0], is_tma_store=True
-        )
-        tkw.register_kernel_access_op(custom_load, read_indexes=[0])
-        with (
-            mock.patch.object(
-                tkw,
-                "generate_ttir",
-                return_value=(
-                    object(),
-                    ["in_ptr0", "out_ptr", "n_elements", "BLOCK_SIZE"],
-                ),
-            ),
-            mock.patch.object(tkw, "ttir_to_functions", return_value=functions),
-        ):
-            x = torch.rand(16, device=device)
-            tensor_accesses = identify_accessed_tensors(
-                mul2_kernel,
-                {
-                    "in_ptr0": x,
-                    "out_ptr": x,
-                    "n_elements": x.numel(),
-                    "BLOCK_SIZE": 16,
-                },
-                {},
-            )
-            read_names = [dep.name for dep in tensor_accesses.read_writes.reads]
-            write_names = [dep.name for dep in tensor_accesses.read_writes.writes]
-            self.assertListEqual(read_names, ["in_ptr0"])
-            self.assertListEqual(write_names, ["out_ptr"])
-
-            def f(x):
-                output = torch.zeros_like(x)
-                grid = (triton.cdiv(x.numel(), 16),)
-                mul2_kernel[grid](x, output, x.numel(), BLOCK_SIZE=16)
-                return output
-
-            config_patch = (
-                inductor_config.patch("cpu_backend", "triton")
-                if device == "cpu"
-                else contextlib.nullcontext()
-            )
-            with config_patch:
-                actual, (code,) = run_and_get_code(torch.compile(f), x)
-            self.assertEqual(actual, 2 * x)
-            if inductor_config.cpp_wrapper:
-                self.assertIn("launchKernel(mul2_kernel_0", code)
-            else:
-                self.assertIn("mul2_kernel_0.run(", code)
-    finally:
-        tkw.unregister_kernel_access_op(custom_store)
-        tkw.unregister_kernel_access_op(custom_load)
-        analyze_kernel_access.reset()
-        get_tma_stores.reset()
-
-
 class MutationTestsGeneric(torch._inductor.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -6279,20 +6176,120 @@ class MutationTestsGeneric(torch._inductor.test_case.TestCase):
 class MutationTestsTritonLauncher(torch._inductor.test_case.TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @onlyAccelerator
     def test_custom_tma_descriptor_ops_keep_triton_launcher(self, device):
-        _run_custom_tma_descriptor_ops_keep_triton_launcher(self, device)
+        import triton
+
+        from torch._higher_order_ops import triton_kernel_wrap as tkw
+        from torch._higher_order_ops.triton_kernel_wrap import (
+            analyze_kernel_access,
+            get_tma_stores,
+            identify_accessed_tensors,
+            Intermediate,
+            Op,
+            Param,
+        )
+
+        custom_store = "custom_tma.descriptor_store"
+        custom_load = "custom_tma.descriptor_load"
+
+        functions = {
+            "mul2_kernel": {
+                Intermediate(idx=0): [
+                    Op(
+                        "tt.make_tensor_descriptor",
+                        None,
+                        [Param(idx=0)],
+                        Intermediate(idx=0),
+                    )
+                ],
+                Intermediate(idx=1): [
+                    Op(
+                        "tt.make_tensor_descriptor",
+                        None,
+                        [Param(idx=1)],
+                        Intermediate(idx=1),
+                    )
+                ],
+                Intermediate(idx=2): [
+                    Op(custom_load, None, [Intermediate(idx=0)], Intermediate(idx=2))
+                ],
+                Intermediate(idx=-1): [
+                    Op(
+                        custom_store,
+                        None,
+                        [Intermediate(idx=1), Intermediate(idx=2)],
+                        Intermediate(idx=-1),
+                    )
+                ],
+            }
+        }
+
+        try:
+            tkw.register_kernel_access_op(
+                custom_store, write_indexes=[0], is_tma_store=True
+            )
+            tkw.register_kernel_access_op(custom_load, read_indexes=[0])
+            with (
+                mock.patch.object(
+                    tkw,
+                    "generate_ttir",
+                    return_value=(
+                        object(),
+                        ["in_ptr0", "out_ptr", "n_elements", "BLOCK_SIZE"],
+                    ),
+                ),
+                mock.patch.object(tkw, "ttir_to_functions", return_value=functions),
+            ):
+                x = torch.rand(16, device=device)
+                tensor_accesses = identify_accessed_tensors(
+                    mul2_kernel,
+                    {
+                        "in_ptr0": x,
+                        "out_ptr": x,
+                        "n_elements": x.numel(),
+                        "BLOCK_SIZE": 16,
+                    },
+                    {},
+                )
+                read_names = [dep.name for dep in tensor_accesses.read_writes.reads]
+                write_names = [dep.name for dep in tensor_accesses.read_writes.writes]
+                self.assertListEqual(read_names, ["in_ptr0"])
+                self.assertListEqual(write_names, ["out_ptr"])
+
+                def f(x):
+                    output = torch.zeros_like(x)
+                    grid = (triton.cdiv(x.numel(), 16),)
+                    mul2_kernel[grid](x, output, x.numel(), BLOCK_SIZE=16)
+                    return output
+
+                config_patch = (
+                    inductor_config.patch("cpu_backend", "triton")
+                    if device == "cpu"
+                    else contextlib.nullcontext()
+                )
+                with config_patch:
+                    actual, (code,) = run_and_get_code(torch.compile(f), x)
+                self.assertEqual(actual, 2 * x)
+                if inductor_config.cpp_wrapper:
+                    self.assertIn("launchKernel(mul2_kernel_0", code)
+                else:
+                    self.assertIn("mul2_kernel_0.run(", code)
+        finally:
+            tkw.unregister_kernel_access_op(custom_store)
+            tkw.unregister_kernel_access_op(custom_load)
+            analyze_kernel_access.reset()
+            get_tma_stores.reset()
 
 
+@unittest.skipUnless(
+    not HAS_GPU and HAS_CPU and TRITON_HAS_CPU,
+    "requires the Triton CPU backend",
+)
 class MutationTestsTritonLauncherFallback(torch._inductor.test_case.TestCase):
     hw_classification = HardwareClassification.CPU
-
-    @unittest.skipUnless(
-        not HAS_GPU and HAS_CPU and TRITON_HAS_CPU,
-        "requires the Triton CPU backend",
+    test_custom_tma_descriptor_ops_keep_triton_launcher = (
+        MutationTestsTritonLauncher.test_custom_tma_descriptor_ops_keep_triton_launcher
     )
-    def test_custom_tma_descriptor_ops_keep_triton_launcher(self, device):
-        _run_custom_tma_descriptor_ops_keep_triton_launcher(self, device)
 
 
 if HAS_TRITON:
@@ -9870,14 +9867,13 @@ class KernelTestsDecomposition(torch._inductor.test_case.TestCase):
             common_utils.subtest(
                 "triton",
                 decorators=[
-                    unittest.skipUnless(has_triton_package(), "requires Triton package")
+                    unittest.skipUnless(has_triton(include_cpu=True), "requires Triton")
                 ],
             ),
             "scale",
         ],
     )
     @mock.patch.dict(_user_kernel_hops)
-    @mock.patch("torch._subclasses.fake_tensor.init_gpu_context", new=lambda _: None)
     def test_triton_kernel_functional_decomposition_before_type_fallback(
         self, dsl, case
     ):
@@ -9891,30 +9887,6 @@ class KernelTestsDecomposition(torch._inductor.test_case.TestCase):
         from torch.fx.experimental.proxy_tensor import make_fx
 
         if dsl == "triton":
-            import triton
-            from triton import language as tl
-
-            @triton.jit
-            def add_kernel_with_optional_param(
-                in_ptr0,
-                in_ptr1,
-                out_ptr,
-                n_elements,
-                ARGS_PASSED: "tl.constexpr",
-                BLOCK_SIZE: "tl.constexpr",
-            ):
-                pid = tl.program_id(axis=0)
-                block_start = pid * BLOCK_SIZE
-                offsets = block_start + tl.arange(0, BLOCK_SIZE)
-                mask = offsets < n_elements
-                x = tl.load(in_ptr0 + offsets, mask=mask)
-                if ARGS_PASSED == "two":
-                    y = tl.load(in_ptr1 + offsets, mask=mask)
-                    output = x + y
-                else:
-                    output = x
-                tl.store(out_ptr + offsets, output, mask=mask)
-
             kernel_side_table.reset_table()
             kernel_idx = kernel_side_table.add_kernel(add_kernel_with_optional_param)
             constant_args_idx = kernel_side_table.add_constant_args(
@@ -9999,7 +9971,7 @@ class KernelTestsConstantFolding(torch._inductor.test_case.TestCase):
 
     @common_utils.parametrize("folder", ["export", "inductor"])
     @mock.patch.dict(_user_kernel_hops)
-    def test_constant_folding_skips_every_user_kernel(self, device, folder):
+    def test_constant_folding_skips_every_user_kernel(self, folder, device="cpu"):
         # Folding a user kernel is wrong (see the TODO in both folders), so every
         # functional HOP of every DSL stays unknown to the folder. Two kernels,
         # because a match on the node name finds only the first: the others are
@@ -10061,7 +10033,7 @@ class KernelTestsConstantFolding(torch._inductor.test_case.TestCase):
 
 
 class KernelTestsScaleConstantFolding(torch._inductor.test_case.TestCase):
-    hw_classification = HardwareClassification.CPU
+    hw_classification = HardwareClassification.GENERIC
     dsl = "scale"
     test_constant_folding_skips_every_user_kernel = (
         KernelTestsConstantFolding.test_constant_folding_skips_every_user_kernel
@@ -10074,9 +10046,7 @@ common_utils.instantiate_parametrized_tests(KernelTestsDecomposition)
 instantiate_device_type_tests(
     KernelTestsConstantFolding, globals(), except_for="cpu", allow_xpu=True
 )
-instantiate_device_type_tests(
-    KernelTestsScaleConstantFolding, globals(), only_for="cpu"
-)
+common_utils.instantiate_parametrized_tests(KernelTestsScaleConstantFolding)
 
 
 instantiate_device_type_tests(
@@ -10135,6 +10105,7 @@ instantiate_device_type_tests(
 instantiate_device_type_tests(
     MutationTestsTritonLauncher,
     globals(),
+    except_for=("cpu", "meta"),
     allow_xpu=True,
 )
 instantiate_device_type_tests(
