@@ -217,6 +217,22 @@ class TestCSEPass(TestCase):
     Generate function with random ops and check if the result is the same
     """
 
+    def test_slice_args(self):
+        def f(x):
+            a = x[:, 0:2]
+            b = x[:, 0:2]
+            c = x[: x.size(0) - 1]
+            d = x[: x.size(0) - 1]
+            return a + b, c + d
+
+        fx_g = symbolic_trace(f)
+        t = torch.randn(4, 4)
+        # duplicates: x[:, 0:2], x.size(0), x.size(0) - 1 and x[: x.size(0) - 1]
+        check(self, fx_g, t, 4, check_val=False, graph_input=True)
+        new_g = P_default(fx_g).graph_module
+        for ref, res in zip(fx_g(t), new_g(t)):
+            self.assertEqual(ref, res)
+
     def test_random(self):
         def f(x):
             vals = [x]
