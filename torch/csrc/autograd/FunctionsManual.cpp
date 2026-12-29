@@ -7697,9 +7697,32 @@ Tensor scatter_reduce_jvp(
     return at::where(mask_self, self_t, 0.)
         .scatter_reduce(dim, index, masked_src_t, "sum", include_self)
         .div(div);
+  } else if (reduce == "prod") {
+    // dsrc is computed as in scatter_reduce_backward: differentiating it again
+    // is wrong (no error) when >1 zeros in src reduce to the same position
+    auto dself = at::ones_like(self_p).scatter_reduce(
+        dim, index, src_p, reduce, /*include_self=*/true);
+    auto src_zero = src_p == 0;
+    auto src_num_zeros =
+        at::zeros_like(self_p)
+            .scatter_add(dim, index, src_zero.to(self_p.dtype()))
+            .gather(dim, index);
+    auto src_single_zero = at::bitwise_and(src_zero, src_num_zeros == 1);
+    auto masked_src = src_p.masked_fill(src_single_zero, 1);
+    auto masked_src_result =
+        self_p.scatter_reduce(dim, index, masked_src, reduce, include_self);
+    auto dsrc = at::where(
+        src_single_zero,
+        masked_src_result.gather(dim, index),
+        result.gather(dim, index) / src_p.masked_fill(src_zero, 1));
+    return (self_t * dself)
+        .scatter_reduce(dim, index, src_t * dsrc, "sum", include_self);
   } else {
-    // Not implemented
-    return Tensor{};
+    TORCH_CHECK_NOT_IMPLEMENTED(
+        false,
+        "Trying to use forward AD with scatter_reduce that does not support it for reduce='",
+        reduce,
+        "'.");
   }
 }
 

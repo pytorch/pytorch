@@ -2060,9 +2060,7 @@ class TestOperatorsDevice(TestCase):
                 xfail("normal", "number_mean"),  # calls random op
                 xfail("pca_lowrank"),  # calls random op
                 xfail("quantile"),  # Batching rule not implemented for aten::equal
-                xfail(
-                    "scatter_reduce", "prod"
-                ),  # Forward AD not implemented and no decomposition
+                xfail("scatter_reduce", "prod"),  # item call
                 xfail(
                     "_segment_reduce", "lengths"
                 ),  # Forward AD not implemented and no decomposition

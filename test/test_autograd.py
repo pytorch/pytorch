@@ -13521,6 +13521,10 @@ class TestAutogradDeviceType(TestCase):
             ):
                 gradgradcheck(fn, (input, 0, idx, src, "prod"))
 
+        # forward AD, scatter_reduce only: index_reduce has no forward AD formula
+        fn, args = torch.scatter_reduce, (input, 0, idx, src, "prod")
+        gradcheck(fn, args, check_forward_ad=True, check_batched_forward_grad=True)
+
     def test_parameter_resize(self, device):
         asd = torch.nn.Parameter(torch.ones(16, dtype=torch.double, device=device))
 
