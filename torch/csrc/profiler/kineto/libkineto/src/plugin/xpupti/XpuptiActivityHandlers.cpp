@@ -99,7 +99,7 @@ inline std::string handleToHexString(ze_handle_type handle) {
   return fmt::format("0x{:016x}", reinterpret_cast<uintptr_t>(handle));
 }
 
-inline void XpuptiActivityProfilerSession::handleCorrelationActivity(
+void XpuptiActivityProfilerSession::handleCorrelationActivity(
     const pti_view_record_external_correlation* correlation) {
   switch (correlation->_external_kind) {
     case PTI_VIEW_EXTERNAL_KIND_CUSTOM_0:
@@ -600,9 +600,7 @@ void XpuptiActivityProfilerSession::handlePtiActivity(
     ActivityLogger& logger) {
   switch (record->_view_kind) {
     case PTI_VIEW_EXTERNAL_CORRELATION:
-      handleCorrelationActivity(
-          reinterpret_cast<const pti_view_record_external_correlation*>(
-              record));
+      // Already indexed by processTrace
       break;
     case PTI_VIEW_RUNTIME_API:
       handleRuntimeKernelMemcpyMemsetActivities(

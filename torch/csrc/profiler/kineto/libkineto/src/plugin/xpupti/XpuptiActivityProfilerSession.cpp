@@ -74,6 +74,15 @@ void XpuptiActivityProfilerSession::processTrace(ActivityLogger& logger) {
   traceBuffer_.span.iteration = iterationCount_++;
   auto gpuBuffer = xpti_.activityBuffers();
   if (gpuBuffer) {
+    // Buffers are walked in address order, so index all correlations first
+    xpti_.processActivities(
+        *gpuBuffer, [this](const pti_view_record_base* record) -> void {
+          if (record->_view_kind == PTI_VIEW_EXTERNAL_CORRELATION) {
+            handleCorrelationActivity(
+                reinterpret_cast<const pti_view_record_external_correlation*>(
+                    record));
+          }
+        });
     const auto stats = xpti_.processActivities(
         *gpuBuffer,
         [this, &logger](const pti_view_record_base* record) -> void {
