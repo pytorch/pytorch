@@ -722,6 +722,15 @@ _SYM_SCALARS = {
 }
 
 
+_TENSOR_TENSOR_CASES = {
+    "same_shape": lambda op, a, b: op(a, b),
+    "sliced": lambda op, a, b: op(a[2:], b[:-2]),
+    "broadcast": lambda op, a, b: (op(a, b[:, :1]), op(a[0], b)),
+    "float_int": lambda op, a, b: op(a, b.int()),
+    "int32_int64": lambda op, a, b: op(a.int(), b.long()),
+}
+
+
 _TENSOR_TENSOR_OPS = {
     "add": torch.add,
     "add_sliced": lambda a, b: a[2:] + b[:-2],
@@ -3523,23 +3532,22 @@ else:
         self._check_sym_scalar(device, target, fn, dtype)
 
     @config.patch(fx_graph_cache=False)
+    @parametrize("case", list(_TENSOR_TENSOR_CASES))
     @parametrize("op", ["eq", "ne", "lt", "le", "gt", "ge"])
-    def test_comparison_tensor_tensor_symbolic_shapes(self, device, op):
+    def test_comparison_tensor_tensor(self, device, op, case):
         torch_op = getattr(torch, op)
+        target = getattr(torch.ops.aten, op).Tensor
+        case_fn = _TENSOR_TENSOR_CASES[case]
 
         def make_inputs(n):
             a = torch.arange(n * 3, device=device, dtype=torch.float32).view(n, 3)
             return a, a.flip(1)
 
         def fn(a, b):
-            return (
-                torch_op(a, b),
-                torch_op(a[2:], b[:-2]),
-                torch_op(a, b[:, :1]),
-                torch_op(a, b.to(torch.int32)),
-            )
+            return case_fn(torch_op, a, b)
 
-        self._check_symint_lowering(fn, make_inputs)
+        calls = self._check_symint_lowering(fn, make_inputs)
+        self.assertIn(target, [t for t, _ in calls])
 
     def test_full_symbolic_value(self, device):
         def fn(a):
