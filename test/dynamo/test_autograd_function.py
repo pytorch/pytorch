@@ -2962,6 +2962,47 @@ class GraphModule(torch.nn.Module):
 """,
         )
 
+    @parametrize("requires_grad", [False, True])
+    def test_aliasing_output_inlined_forward(self, requires_grad):
+        class Identity(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x
+
+        def fn(x):
+            y = Identity.apply(x)
+            return y, y.cos() if y is x else y.sin()
+
+        x = torch.ones(2, requires_grad=requires_grad)
+        # Both paths inline forward instead of tracing a backward graph.
+        with torch.set_grad_enabled(not requires_grad):
+            ref, expected = fn(x)
+            out, result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(result, expected)
+        self.assertIsNot(out, x)
+        self.assertEqual(out.requires_grad, ref.requires_grad)
+        self.assertEqual(out._base is x, ref._base is x)
+        self.assertTrue(torch._C._is_alias_of(out, x))
+
+    def test_aliasing_tuple_output_inlined_forward(self):
+        class Mixed(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, y):
+                ctx.mark_dirty(y)
+                y.add_(1)
+                return x, y, x + y, None
+
+        def fn(x, y):
+            return Mixed.apply(x, y)
+
+        x, y = torch.ones(2), torch.zeros(2)
+        outputs = torch.compile(fn, backend="eager", fullgraph=True)(x, y)
+        self.assertIsNot(outputs[0], x)
+        self.assertTrue(torch._C._is_alias_of(outputs[0], x))
+        self.assertIs(outputs[1], y)
+        self.assertEqual(outputs[2], x + y)
+        self.assertIsNone(outputs[3])
+
     def test_aliasing_output(self):
         class Add(torch.autograd.Function):
             @staticmethod

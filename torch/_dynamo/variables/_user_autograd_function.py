@@ -28,6 +28,7 @@ from .misc import (
     produce_trampoline_autograd_apply,
 )
 from .object_protocol import mro_attr_source
+from .tuples import TupleVariable
 from .user_defined import UserDefinedObjectVariable
 
 
@@ -409,14 +410,15 @@ class AutogradFunctionVariable(VariableTracker):
             source = None
 
         fn = self.fn_cls.forward
+        ctx = None
         if not is_setup_ctx_defined:
             ctx = AutogradFunctionContextVariable.create(tx, args, kwargs)
             args = [ctx, *args]
         if isinstance(fn, types.FunctionType):
             fn_vt = VariableTracker.build(tx, fn, source=source, realize=True)
-            return fn_vt.call_function(tx, args, kwargs)
+            result = fn_vt.call_function(tx, args, kwargs)
         elif isinstance(fn, types.MethodType):
-            return variables.UserMethodVariable(
+            result = variables.UserMethodVariable(
                 VariableBuilder.create_internal_user_function(
                     fn.__func__, source=source and AttrSource(source, "__func__")
                 ),
@@ -435,6 +437,32 @@ class AutogradFunctionVariable(VariableTracker):
                     "function or instance method."
                 ],
             )
+
+        # Even without a backward graph, Function.apply wraps inputs returned
+        # by forward. Inlining forward alone would make `output is input` true.
+        # See _process_backward_mode_ad in torch/csrc/autograd/custom_function.cpp.
+        inputs = {arg.as_proxy() for arg in args if arg.is_tensor()}
+        dirty = set()
+        if isinstance(ctx, AutogradFunctionContextVariable) and ctx.dirty_tensors:
+            dirty = {arg.as_proxy() for arg in ctx.dirty_tensors if arg.is_tensor()}
+
+        def wrap_input(output: VariableTracker) -> VariableTracker:
+            if not isinstance(output, variables.TensorVariable):
+                return output
+            if output.as_proxy() not in inputs:
+                return output
+            if output.requires_grad:
+                return output.call_method(tx, "detach", [], {})
+            if output.as_proxy() in dirty:
+                return output
+            return output.call_method(tx, "view_as", [output], {})
+
+        if isinstance(result, TupleVariable):
+            items = [wrap_input(item) for item in result.items]
+            if any(a is not b for a, b in zip(items, result.items)):
+                return TupleVariable(items)
+            return result
+        return wrap_input(result)
 
     def call_backward(
         self,
