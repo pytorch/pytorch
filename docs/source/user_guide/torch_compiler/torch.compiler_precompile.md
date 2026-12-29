@@ -111,11 +111,11 @@ print(cap.summary())
 ```
 
 **Shapes.** A dimension that the capture saw at one size is compiled for that
-size only. A dimension that it saw at two different sizes is compiled as
-dynamic, so the batch sizes 3 and 5 above also cover 2, 7 and 100. Sizes 0 and 1
-are compiled separately from the rest, which is why the example also calls with
-a batch of 1. To make every dimension dynamic from the first call, pass
-`tracer=torch.precompile.DynamoTracer(dynamic=True)`.
+size only. Once the capture sees it at a second size, it compiles the dimension
+as dynamic, so the calls above also cover batches of 2, 7 and 100. A dynamic
+dimension does not cover sizes 0 and 1: the artifact above serves a batch of 1
+only because the capture made a call with one. To make every dimension dynamic
+from the first call, pass `tracer=torch.precompile.DynamoTracer(dynamic=True)`.
 
 **Branches.** `normalize=True` takes a different path through `step`, so it is a
 variant of its own. A value of `normalize` that no call used is not covered.
