@@ -57,12 +57,13 @@ from torch.utils._mode_utils import no_dispatch
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    # Called with the pickler and the object that pickle asks it about.
+    # Called with the pickler and the object that pickle asks it about. The comment
+    # on reducer_override says what the None and NotImplemented of a reducer mean.
     _Check = Callable[[Any, Any], bool]
     _Reducer = Callable[[Any, Any], Any]
 
 
-# The messages of the pickler were logged by guards.py before it moved here.
+# People filter for the messages of the pickler under the logger of guards.py.
 log = logging.getLogger("torch._dynamo.guards")
 _COUNT_ITERATOR_TYPE = type(itertools.count())
 

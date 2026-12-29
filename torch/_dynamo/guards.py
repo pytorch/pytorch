@@ -758,7 +758,8 @@ _CHAINED_SOURCE_LAMBDAS: dict[type[Source], Callable[[Any], Any]] = {
 }
 
 # Chained sources whose guard manager is an accessor of the base's manager that
-# takes no argument besides the source name and the example value.
+# takes only the arguments every accessor takes: the source name, the example
+# value and the guard manager enum.
 _CHAINED_SOURCE_ACCESSORS: dict[type[Source], Callable[..., GuardManager]] = {
     TypeSource: GuardManager.type_manager,
     TypeDictSource: GuardManager.type_dict_manager,
@@ -4305,7 +4306,7 @@ class CheckFunctionManager:
                     if name := get_global_source_name(source):
                         self.additional_used_global_vars.add(name)
 
-        code_parts = []
+        code_parts: list[str] = []
         # TODO(anijain2305) - There is a duplicate logic in Dynamo to find
         # aliased input tensors. So most probably we don't need this here.
         # Revisit.
