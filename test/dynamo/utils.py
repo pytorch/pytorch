@@ -296,7 +296,7 @@ class Accepts:
 
 class Rejects:
     # A stub guard manager that refuses every call, with the check_verbose a
-    # report path would quote, as RaisesThenRejects has.
+    # report path would quote.
     def check(self, f_locals):
         return False
 
