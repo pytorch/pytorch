@@ -43,7 +43,9 @@ _FUNCTION_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 _COMPREHENSION_SCOPES = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 _SCOPES = (ast.Module, ast.ClassDef, *_FUNCTION_SCOPES, *_COMPREHENSION_SCOPES)
 # builder.py and the private modules that parts of it moved to
-_BUILDER_FILES = frozenset({"builder.py", "_builder_sourceless.py"})
+_BUILDER_FILES = frozenset(
+    {"builder.py", "_builder_automatic_dynamic.py", "_builder_sourceless.py"}
+)
 
 
 class LintMessage(NamedTuple):
