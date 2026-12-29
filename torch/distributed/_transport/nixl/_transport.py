@@ -14,6 +14,7 @@ from importlib import import_module
 from queue import Empty, SimpleQueue
 from threading import Condition, current_thread, Lock, Thread
 from typing import Any, cast, Literal, TYPE_CHECKING
+from typing_extensions import override
 
 import torch
 
@@ -452,6 +453,7 @@ class NIXLTransport(Transport):
                     self._draining = False
                     self._progress_cv.notify_all()
 
+    @override
     async def wait_notifications_async(
         self, *, timeout: float | None = None
     ) -> list[Notification]:

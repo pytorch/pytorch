@@ -1858,6 +1858,7 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
         finally:
             release_lock.set()
             holder.join(30)
+            self.assertFalse(holder.is_alive())
             first.close()
             second.close()
 
