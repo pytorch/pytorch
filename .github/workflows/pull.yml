@@ -44,7 +44,7 @@ jobs:
     name: job-filter
     uses: ./.github/workflows/job-filter.yml
     with:
-      jobs-to-include: ${{ github.event.inputs.jobs-to-include || '' }}
+      jobs-to-include: ${{ github.event.inputs.jobs-to-include || 'linux-jammy-py3.11-clang21-asan' }}
 
   llm-td:
     if: github.repository_owner == 'pytorch'

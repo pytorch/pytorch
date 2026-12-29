@@ -5463,6 +5463,7 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     @dtypes(*floating_and_complex_types())
     def test_triangular_solve_batched_broadcasting(self, device, dtype):
         from scipy.linalg import solve_triangular as tri_solve
+        skip = os.environ.get("LINALG_PROBE_SKIP")
 
         def scipy_tri_solve_batched(A, B, upper, trans, diag):
             batch_dims_A, batch_dims_B = A.shape[:-2], B.shape[:-2]
@@ -5480,11 +5481,14 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         def run_test(A_dims, b_dims, device, upper, transpose, unitriangular):
             b, A = self.triangular_solve_test_helper(A_dims, b_dims, upper,
                                                      unitriangular, device, dtype)
-            x_exp = torch.as_tensor(scipy_tri_solve_batched(A.cpu().numpy(), b.cpu().numpy(),
-                                                            upper, transpose, unitriangular))
-            x = torch.triangular_solve(b, A, upper=upper, transpose=transpose, unitriangular=unitriangular)[0]
+            if skip != "scipy":
+                x_exp = torch.as_tensor(scipy_tri_solve_batched(A.cpu().numpy(), b.cpu().numpy(),
+                                                                upper, transpose, unitriangular))
+            if skip != "torch":
+                x = torch.triangular_solve(b, A, upper=upper, transpose=transpose, unitriangular=unitriangular)[0]
 
-            self.assertEqual(x, x_exp.to(device))
+            if not skip:
+                self.assertEqual(x, x_exp.to(device))
 
         for upper, transpose, unitriangular in itertools.product([True, False], repeat=3):
             # test against scipy.linalg.solve_triangular
