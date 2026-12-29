@@ -240,6 +240,28 @@ class TestCoordinateDescentTuner(TestCase):
             best_config = tuner.autotune(lambda config: -0.01, baseline_config)
         self.assertEqual(best_config.kwargs["XBLOCK"], 16)
 
+    def test_nonpositive_candidate_timing_never_wins(self):
+        # GPU event timers can report a zero or negative time for a real
+        # kernel (e.g. HIP on Windows, #193658). Such a timing is an invalid
+        # measurement: it must not beat the baseline, and autotune must not
+        # divide by it when reporting the improvement ratio.
+        baseline_config = triton.Config({"XBLOCK": 16}, num_warps=4, num_stages=1)
+
+        def zero_func(config):
+            return 1.0 if config.kwargs["XBLOCK"] == 16 else 0.0
+
+        def negative_func(config):
+            return 1.0 if config.kwargs["XBLOCK"] == 16 else -0.5
+
+        metas = ({}, {"coordinate_descent_check_all_directions": True})
+        for func in (zero_func, negative_func):
+            for inductor_meta in metas:
+                tuner = CoordescTuner(
+                    size_hints={"x": 2**20}, inductor_meta=inductor_meta
+                )
+                best_config = tuner.autotune(func, baseline_config)
+                self.assertEqual(best_config.kwargs["XBLOCK"], 16)
+
     @parametrize(
         "compile_ahead_batch_size",
         [None, 2],

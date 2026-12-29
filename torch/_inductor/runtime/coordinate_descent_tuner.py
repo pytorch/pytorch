@@ -3,6 +3,7 @@ import copy
 import functools
 import itertools
 import logging
+import math
 from collections.abc import Callable, Hashable
 from typing import TYPE_CHECKING
 
@@ -499,6 +500,17 @@ class CoordescTuner:
             log.debug("Got exception %s", e)
             return False, float("inf")
 
+        if candidate_timing <= 0:
+            # A non-positive timing is an invalid measurement, not a fast
+            # kernel: GPU event timers can report one for real work (e.g.
+            # HIP on Windows, #193658). Never let it win the autotune.
+            log.debug(
+                "Got non-positive timing %f for config %s",
+                candidate_timing,
+                candidate_config,
+            )
+            return False, float("inf")
+
         if self.has_improvement(best_timing, candidate_timing):
             log.debug(
                 "Tune from %s %f -> %s %f",
@@ -646,7 +658,9 @@ class CoordescTuner:
                     log.debug(
                         msg,
                         self.name,
-                        old_best_timing / best_timing,
+                        # best_timing can be 0 if a benchmark reported an
+                        # invalid non-positive elapsed time (#193658).
+                        old_best_timing / best_timing if best_timing > 0 else math.inf,
                     )
 
         log.debug(
@@ -656,7 +670,7 @@ class CoordescTuner:
             baseline_timing,
             best_config,
             best_timing,
-            baseline_timing / best_timing,
+            baseline_timing / best_timing if best_timing > 0 else math.inf,
         )
 
         return best_config

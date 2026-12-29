@@ -140,6 +140,34 @@ class TestBenchmarker(TestCase):
             1,
         )
 
+    def test_get_event_pairs_min_timing_drops_invalid_samples(self):
+        # GPU event timers can report negative elapsed times for real work
+        # (e.g. HIP on Windows, #193658). Negative samples are invalid
+        # measurements and must not win the min; if every sample is invalid
+        # the measurement failed and the result is inf. An all-zero run is
+        # a timer-resolution floor and still reports 0.
+        class FakeEvent:
+            def __init__(self, timing):
+                self._timing = timing
+
+            def elapsed_time(self, _other):
+                return self._timing
+
+        def pairs(timings):
+            return [(FakeEvent(t), FakeEvent(0.0)) for t in timings]
+
+        benchmarker = InductorBenchmarker()
+        self.assertEqual(
+            benchmarker.get_event_pairs_min_timing(pairs([-1.0, 0.5, 0.25])), 0.25
+        )
+        self.assertEqual(
+            benchmarker.get_event_pairs_min_timing(pairs([0.0, 0.5, 0.25])), 0.25
+        )
+        self.assertEqual(benchmarker.get_event_pairs_min_timing(pairs([0.0, 0.0])), 0.0)
+        self.assertEqual(
+            benchmarker.get_event_pairs_min_timing(pairs([-2.0, -1.0])), float("inf")
+        )
+
     @unittest.skipIf(not HAS_CPU, "requires CPU")
     @parametrize("benchmarker_cls", ALL_BENCHMARKER_CLASSES)
     def test_benchmark_cpu_smoke(self, benchmarker_cls, device="cpu"):
