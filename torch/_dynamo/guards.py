@@ -757,6 +757,19 @@ _CHAINED_SOURCE_LAMBDAS: dict[type[Source], Callable[[Any], Any]] = {
     DynamicScalarSource: int,
 }
 
+# Chained sources whose guard manager is an accessor of the base's manager that
+# takes no argument besides the source name and the example value.
+_CHAINED_SOURCE_ACCESSORS: dict[type[Source], Callable[..., GuardManager]] = {
+    TypeSource: GuardManager.type_manager,
+    TypeDictSource: GuardManager.type_dict_manager,
+    TypeMROSource: GuardManager.type_mro_manager,
+    GradSource: GuardManager.grad_manager,
+    WeakRefCallSource: GuardManager.weakref_call_manager,
+    CallFunctionNoArgsSource: GuardManager.call_function_no_args_manager,
+    CodeSource: GuardManager.code_manager,
+    ClosureSource: GuardManager.closure_manager,
+}
+
 
 class GuardBuilder(GuardBuilderBase):
     def __init__(
@@ -1259,26 +1272,16 @@ class GuardBuilder(GuardBuilderBase):
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
+        accessor = _CHAINED_SOURCE_ACCESSORS.get(type(source))
+        if accessor is not None:
+            return accessor(
+                base_guard_manager,
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
 
         # Use istype instead of isinstance to check for exact type of source.
-        if istype(source, TypeSource):
-            return base_guard_manager.type_manager(
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        if istype(source, TypeDictSource):
-            return base_guard_manager.type_dict_manager(
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        if istype(source, TypeMROSource):
-            return base_guard_manager.type_mro_manager(
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
         if istype(
             source,
             (
@@ -1290,12 +1293,6 @@ class GuardBuilder(GuardBuilderBase):
             ),
         ):
             return base_guard_manager
-        if istype(source, GradSource):
-            return base_guard_manager.grad_manager(
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
         if istype(source, GenericAttrSource):
             return base_guard_manager.generic_getattr_manager(
                 attr=source.member,
@@ -1470,30 +1467,6 @@ class GuardBuilder(GuardBuilderBase):
         if istype(source, NonSerializableSetGetItemSource):
             return base_guard_manager.set_getitem_manager(
                 index=source.index,
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        if istype(source, WeakRefCallSource):
-            return base_guard_manager.weakref_call_manager(
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        if istype(source, CallFunctionNoArgsSource):
-            return base_guard_manager.call_function_no_args_manager(
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        if istype(source, CodeSource):
-            return base_guard_manager.code_manager(
-                source=source_name,
-                example_value=example_value,
-                guard_manager_enum=guard_manager_enum,
-            )
-        if istype(source, ClosureSource):
-            return base_guard_manager.closure_manager(
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
