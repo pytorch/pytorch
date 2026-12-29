@@ -6,6 +6,7 @@ import concurrent.futures
 import io
 import itertools
 import os
+import pickle
 import sys
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
@@ -23,6 +24,7 @@ from torch.distributed.checkpoint.filesystem import (
     FileSystemWriter,
     SerializationFormat,
 )
+from torch.distributed.checkpoint.metadata import Metadata
 from torch.distributed.checkpoint.planner import (
     LoadItemType,
     LoadPlan,
@@ -448,6 +450,23 @@ class FsspecReader(FileSystemReader):
         fut: Future[None] = Future()
         fut.set_result(None)
         return fut
+
+    def _load_metadata(self, path: str | os.PathLike, /) -> Metadata:
+        # Fetch the full metadata file in one cat_file call on uncached async
+        # filesystems (matching read_data) to avoid open()'s info() lookup and
+        # repeated range reads from streaming pickle.load.
+        if not (
+            isinstance(self.fs, _FileSystem)
+            and type(self.fs).create_stream is _FileSystem.create_stream
+            and self._supports_batched_cat_ranges()
+        ):
+            return super()._load_metadata(path)
+
+        try:
+            data = self.fs.fs.cat_file(os.fspath(path))
+        except NotImplementedError:
+            return super()._load_metadata(path)
+        return pickle.loads(data)
 
     @classmethod
     def validate_checkpoint_id(cls, checkpoint_id: str | os.PathLike) -> bool:

@@ -3,8 +3,11 @@
 import io
 import math
 import os
+import pickle
 import sys
 import threading
+from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import patch
 
 import fsspec
@@ -30,6 +33,7 @@ from torch.distributed.checkpoint.fsspec_filesystem import (
     FsspecReader,
     FsspecWriter,
 )
+from torch.distributed.checkpoint.metadata import Metadata
 from torch.distributed.checkpoint.optimizer import load_sharded_optimizer_state_dict
 from torch.distributed.checkpoint.state_dict_loader import _load_state_dict_from_keys
 from torch.distributed.checkpoint.utils import CheckpointException
@@ -1155,6 +1159,239 @@ class TestFileSystem(TestCase):
                     planner=dcp.DefaultLoadPlanner(),
                     no_dist=True,
                 )
+
+    def _cleanup_memory_dir(self, checkpoint_dir: str) -> None:
+        mem = fsspec.implementations.memory.MemoryFileSystem()
+        self.addCleanup(
+            lambda: mem.rm(checkpoint_dir, recursive=True)
+            if mem.exists(checkpoint_dir)
+            else None
+        )
+
+    def test_fsspec_reader_read_metadata_uses_cat_file(self):
+        checkpoint_dir = "memory://test_read_metadata_cat_file"
+        self._cleanup_memory_dir(checkpoint_dir)
+        state_dict = {
+            "t1": torch.randn(10),
+            "bytes_data": io.BytesIO(b"metadata_cat_file_payload"),
+        }
+        dcp.save(
+            state_dict=state_dict,
+            storage_writer=FsspecWriter(checkpoint_dir),
+            planner=dcp.DefaultSavePlanner(),
+            no_dist=True,
+        )
+
+        # Uncached async filesystem reads .metadata in one cat_file call (both
+        # directly and via dcp.load) without opening a stream.
+        async_reader = _async_reader(checkpoint_dir)
+        with (
+            patch.object(
+                async_reader.fs.fs, "cat_file", wraps=async_reader.fs.fs.cat_file
+            ) as mock_cat_file,
+            patch.object(
+                async_reader.fs.fs, "open", wraps=async_reader.fs.fs.open
+            ) as mock_open,
+        ):
+            metadata = async_reader.read_metadata()
+            self.assertEqual(mock_cat_file.call_count, 1)
+            mock_open.assert_not_called()
+            self.assertIsNotNone(metadata.storage_meta)
+            self.assertEqual(metadata.storage_meta.load_id, async_reader.load_id)
+
+            load_dict = {"t1": torch.zeros(10), "bytes_data": io.BytesIO()}
+            dcp.load(
+                state_dict=load_dict,
+                storage_reader=async_reader,
+                planner=dcp.DefaultLoadPlanner(),
+                no_dist=True,
+            )
+            self.assertEqual(mock_cat_file.call_count, 2)
+            mock_open.assert_not_called()
+        self.assertEqual(state_dict["t1"], load_dict["t1"])
+        self.assertEqual(
+            state_dict["bytes_data"].getvalue(), load_dict["bytes_data"].getvalue()
+        )
+
+        # Sync filesystems stay on create_stream (matching read_data) so
+        # MemoryFileSystem avoids copying BytesIO through cat_file.
+        sync_reader = FsspecReader(checkpoint_dir)
+        with (
+            patch.object(
+                sync_reader.fs.fs, "cat_file", wraps=sync_reader.fs.fs.cat_file
+            ) as mock_sync_cat,
+            patch.object(
+                sync_reader.fs, "create_stream", wraps=sync_reader.fs.create_stream
+            ) as mock_sync_stream,
+        ):
+            sync_meta = sync_reader.read_metadata()
+            mock_sync_cat.assert_not_called()
+            self.assertEqual(mock_sync_stream.call_count, 1)
+        self.assertIn("t1", sync_meta.state_dict_metadata)
+        self.assertEqual(sync_meta.storage_meta.load_id, sync_reader.load_id)
+
+    @parametrize("wrapper_kind", ["custom_fs", "filesystem_subclass"])
+    def test_fsspec_reader_read_metadata_create_stream_override(self, wrapper_kind):
+        # Custom FileSystemBase / _FileSystem subclasses overriding create_stream
+        # must not be bypassed even when .fs is an uncached AsyncFileSystem.
+        raw_no_storage_meta = pickle.dumps(
+            Metadata(state_dict_metadata={}, storage_meta=None)
+        )
+        checkpoint_dir = f"memory://test_metadata_override_{wrapper_kind}"
+        expected_path = os.path.join(checkpoint_dir, ".metadata")
+        async_fs = _AsyncMemoryFileSystem(skip_instance_cache=True)
+
+        class StreamOnlyFS:
+            def __init__(self):
+                self.fs = async_fs
+                self.stream_calls: list[tuple[str, str]] = []
+
+            def concat_path(self, path, suffix):
+                return os.path.join(path, suffix)
+
+            @contextmanager
+            def create_stream(self, path, mode):
+                self.stream_calls.append((os.fspath(path), mode))
+                yield io.BytesIO(raw_no_storage_meta)
+
+        class CustomStreamFS(_FileSystem):
+            def __init__(self):
+                super().__init__()
+                self.fs = async_fs
+                self.stream_calls: list[tuple[str, str]] = []
+
+            @contextmanager
+            def create_stream(self, path, mode):
+                self.stream_calls.append((os.fspath(path), mode))
+                yield io.BytesIO(raw_no_storage_meta)
+
+        reader = FsspecReader(checkpoint_dir)
+        wrapper = StreamOnlyFS() if wrapper_kind == "custom_fs" else CustomStreamFS()
+        reader.fs = wrapper
+        metadata = reader.read_metadata()
+        self.assertEqual(wrapper.stream_calls, [(expected_path, "rb")])
+        self.assertIsNotNone(metadata.storage_meta)
+        self.assertEqual(metadata.storage_meta.load_id, reader.load_id)
+
+    def test_fsspec_reader_read_metadata_async_open_only_fallback(self):
+        # AsyncFileSystem subclasses implementing _open without _cat_file raise
+        # NotImplementedError on cat_file and must fall back to create_stream.
+        root = "test_async_open_only_metadata"
+        checkpoint_dir = f"memory://{root}/ckpt"
+        self._cleanup_memory_dir(f"memory://{root}")
+        dcp.save(
+            state_dict={"t1": torch.arange(5)},
+            storage_writer=FsspecWriter(checkpoint_dir),
+            no_dist=True,
+        )
+
+        class OpenOnlyAsyncFS(fsspec.asyn.AsyncFileSystem):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self._mem = fsspec.implementations.memory.MemoryFileSystem()
+
+            def _open(self, path, mode="rb", **kwargs):
+                return self._mem._open(path, mode, **kwargs)
+
+        reader = FsspecReader(checkpoint_dir)
+        reader.fs.fs = OpenOnlyAsyncFS(skip_instance_cache=True)
+        with patch.object(
+            reader.fs, "create_stream", wraps=reader.fs.create_stream
+        ) as mock_stream:
+            metadata = reader.read_metadata()
+            self.assertEqual(mock_stream.call_count, 1)
+        self.assertIn("t1", metadata.state_dict_metadata)
+        self.assertEqual(metadata.storage_meta.load_id, reader.load_id)
+
+        dir_reader = FsspecReader(checkpoint_dir)
+        dir_reader.fs.fs = DirFileSystem(
+            path=root,
+            fs=OpenOnlyAsyncFS(skip_instance_cache=True),
+            skip_instance_cache=True,
+        )
+        dir_reader.path = "ckpt"
+        metadata_dir = dir_reader.read_metadata()
+        self.assertIn("t1", metadata_dir.state_dict_metadata)
+
+    def test_fsspec_reader_read_metadata_dirfs_and_pathlike(self):
+        root = "test_read_metadata_dirfs"
+        checkpoint_dir = f"memory://{root}/ckpt"
+        self._cleanup_memory_dir(f"memory://{root}")
+        dcp.save(
+            state_dict={"t1": torch.arange(4)},
+            storage_writer=FsspecWriter(checkpoint_dir),
+            no_dist=True,
+        )
+
+        reader = FsspecReader(checkpoint_dir)
+        reader.fs.fs = DirFileSystem(
+            path=root,
+            fs=_AsyncMemoryFileSystem(skip_instance_cache=True),
+            skip_instance_cache=True,
+        )
+        reader.path = Path("ckpt")
+        with (
+            patch.object(
+                reader.fs.fs, "cat_file", wraps=reader.fs.fs.cat_file
+            ) as mock_cat_file,
+            patch.object(
+                reader.fs, "create_stream", wraps=reader.fs.create_stream
+            ) as mock_create_stream,
+            patch.object(
+                reader.fs,
+                "concat_path",
+                side_effect=lambda p, suffix: Path(p) / suffix,
+            ),
+        ):
+            metadata = reader.read_metadata()
+            self.assertEqual(mock_cat_file.call_count, 1)
+            self.assertIsInstance(mock_cat_file.call_args.args[0], str)
+            mock_create_stream.assert_not_called()
+        self.assertIn("t1", metadata.state_dict_metadata)
+        self.assertEqual(metadata.storage_meta.load_id, reader.load_id)
+
+    def test_fsspec_reader_read_metadata_rank_local_and_reset(self):
+        dir_a = "memory://test_read_metadata_rank_local_a"
+        dir_b = "memory://test_read_metadata_rank_local_b"
+        self._cleanup_memory_dir(dir_a)
+        self._cleanup_memory_dir(dir_b)
+        dcp.save(
+            state_dict={"t_a": torch.arange(8)},
+            storage_writer=FsspecWriter(dir_a),
+            no_dist=True,
+        )
+        dcp.save(
+            state_dict={"t_b": torch.arange(4)},
+            storage_writer=FsspecWriter(dir_b),
+            no_dist=True,
+        )
+        mem = fsspec.implementations.memory.MemoryFileSystem()
+        mem.mv(f"{dir_a}/.metadata", f"{dir_a}/__0.metadata")
+
+        reader = _async_reader(dir_a)
+        with (
+            patch.object(
+                reader.fs.fs, "cat_file", wraps=reader.fs.fs.cat_file
+            ) as mock_cat_file,
+            patch.object(
+                reader.fs, "create_stream", wraps=reader.fs.create_stream
+            ) as mock_create_stream,
+        ):
+            meta_a = reader.read_metadata(rank=0)
+            self.assertEqual(mock_cat_file.call_count, 1)
+            mock_create_stream.assert_not_called()
+        self.assertIn("t_a", meta_a.state_dict_metadata)
+        load_a = {"t_a": torch.zeros(8, dtype=torch.long)}
+        dcp.load(state_dict=load_a, storage_reader=reader, no_dist=True)
+        self.assertEqual(load_a["t_a"], torch.arange(8))
+
+        old_load_id = reader.load_id
+        reader.reset(dir_b)
+        self.assertNotEqual(reader.load_id, old_load_id)
+        reader.fs.fs = _AsyncMemoryFileSystem(skip_instance_cache=True)
+        meta_b = reader.read_metadata()
+        self.assertIn("t_b", meta_b.state_dict_metadata)
+        self.assertEqual(meta_b.storage_meta.load_id, reader.load_id)
 
 
 if __name__ == "__main__":
