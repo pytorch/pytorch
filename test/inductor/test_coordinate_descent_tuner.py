@@ -1032,65 +1032,6 @@ class TestCoordinateDescentTuner(TestCase):
             [8],
         )
 
-    def test_disable_compile_internal_modes(self):
-        from torch.utils import _python_dispatch
-        from torch.utils._python_dispatch import (
-            _disable_compile_internal_modes,
-            _get_current_dispatch_mode_stack,
-            TorchDispatchMode,
-        )
-
-        events = []
-
-        class RecordingMode(TorchDispatchMode):
-            def __init__(self, name, ignore):
-                self.name = name
-                self._ignore = ignore
-
-            def ignore_compile_internals(self):
-                return self._ignore
-
-            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-                events.append((self.name, str(func)))
-                return func(*args, **(kwargs or {}))
-
-        outer = RecordingMode("outer", ignore=False)
-        ignored = RecordingMode("ignored", ignore=True)
-        inner = RecordingMode("inner", ignore=False)
-
-        with outer, ignored, inner:
-            before_stack = _get_current_dispatch_mode_stack()
-            with _disable_compile_internal_modes():
-                self.assertTrue(torch.is_grad_enabled())
-                self.assertEqual(_get_current_dispatch_mode_stack(), [outer, inner])
-                torch.empty((2,)).zero_()
-            self.assertEqual(_get_current_dispatch_mode_stack(), before_stack)
-            self.assertTrue(torch.is_grad_enabled())
-
-            with self.assertRaisesRegex(RuntimeError, "boom"):
-                with _disable_compile_internal_modes():
-                    raise RuntimeError("boom")
-            self.assertEqual(_get_current_dispatch_mode_stack(), before_stack)
-
-        self.assertEqual(
-            events,
-            [
-                ("inner", "aten.empty.memory_format"),
-                ("outer", "aten.empty.memory_format"),
-                ("inner", "aten.zero_.default"),
-                ("outer", "aten.zero_.default"),
-            ],
-        )
-
-        # Fast path: when no active mode ignores compile internals, do not pop/push.
-        with outer, inner:
-            with mock.patch.object(
-                _python_dispatch, "_pop_mode", wraps=_python_dispatch._pop_mode
-            ) as spy_pop:
-                with _disable_compile_internal_modes():
-                    self.assertEqual(_get_current_dispatch_mode_stack(), [outer, inner])
-                spy_pop.assert_not_called()
-
 
 class TestCoordinateDescentTunerDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
@@ -1330,6 +1271,10 @@ class TestCoordinateDescentTunerDevice(TestCase):
 
         x = torch.randn(64, 4096, device=device, requires_grad=True)
         with mock.patch.object(CachingAutotuner, "run", spy_run):
+            # Warm up outside checkpoint so SAC forward records no scratch ops.
+            compiled(x)
+            capturing_fwd = False
+            self.assertTrue(fwd_tuners, "expected forward CachingAutotuner")
             out = checkpoint(
                 block,
                 x,
@@ -1338,12 +1283,10 @@ class TestCoordinateDescentTunerDevice(TestCase):
                     policy_recompute
                 ),
             )
-            capturing_fwd = False
-            self.assertTrue(fwd_tuners, "expected forward CachingAutotuner")
+            # Force the forward tuner to re-tune during SAC recompute.
             for tuner in fwd_tuners:
                 tuner._cached_launcher = None
                 tuner.launchers[0].config.found_by_coordesc = False
-            torch._dynamo.reset()
             counters.clear()
             out.sum().backward()
         self.assertTrue(tuned_under_cached_mode)
@@ -1375,6 +1318,36 @@ class TestCoordinateDescentTunerDevice(TestCase):
             [],
             f"unexpected scratch ops passed to SAC policy: {policy_ops}",
         )
+
+    @config.patch({"force_disable_caches": True})
+    def test_debug_mode_record_torchfunction_backward_autotune(self, device):
+        from torch.utils._debug_mode import DebugMode
+
+        def fn(x):
+            return (x.sin() * x).sum(-1)
+
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="inductor")
+        x1 = torch.randn(64, 4096, device=device, requires_grad=True)
+        out1 = compiled(x1)
+        counters.clear()
+        with DebugMode(record_torchfunction=True) as dm_tune:
+            out1.sum().backward()
+        tune_benches = counters["inductor"]["coordesc_tuning_bench"]
+
+        x2 = torch.randn(64, 4096, device=device, requires_grad=True)
+        out2 = compiled(x2)
+        counters.clear()
+        with DebugMode(record_torchfunction=True) as dm_cached:
+            out2.sum().backward()
+        cached_benches = counters["inductor"]["coordesc_tuning_bench"]
+
+        self.assertGreater(tune_benches, 0)
+        self.assertEqual(cached_benches, 0)
+        self.assertEqual(x1.grad, x1.cos() * x1 + x1.sin())
+        self.assertEqual(dm_tune.debug_string(), dm_cached.debug_string())
+        self.assertNotIn("empty", dm_tune.debug_string())
+        self.assertNotIn("zero_", dm_tune.debug_string())
 
 
 instantiate_device_type_tests(

@@ -809,6 +809,17 @@ def _resolve_load_device(device: int | None, device_type: str) -> int | None:
     return get_interface_for_device(device_type.replace("hip", "cuda")).current_device()
 
 
+@contextlib.contextmanager
+def _autotune_context():
+    """Hide compile-internal modes and disable grad during autotuning/benchmarking.
+
+    Disabling grad prevents scratch clones and zeroing from attaching to autograd
+    (and also covers post-tuning ``reset_to_zero_args`` on live buffers).
+    """
+    with _disable_compile_internal_modes(), torch.no_grad():
+        yield
+
+
 class CachingAutotuner(KernelInterface):
     """
     Simplified version of Triton autotuner that has no invalidation
@@ -2364,11 +2375,8 @@ class CachingAutotuner(KernelInterface):
             # The int64 version of a dual kernel is built without compiling, and its
             # configs are benchmarked through its launchers.
             self.precompile()
-        # Disable grad so autotune scratch clones/zeroing do not attach to
-        # autograd (also covers post-tuning reset_to_zero_args on live buffers).
         with (
-            _disable_compile_internal_modes(),
-            torch.no_grad(),
+            _autotune_context(),
             dynamo_timed(
                 "CachingAutotuner.benchmark_all_configs",
                 log_pt2_compile_event=True,
@@ -2940,20 +2948,16 @@ class CachingAutotuner(KernelInterface):
         if not self._should_coordesc_tune:
             return launcher
 
-        with (
-            _disable_compile_internal_modes(),
-            torch.no_grad(),
-            dynamo_timed(
-                "CachingAutotuner.coordinate_descent_tuning",
-                # These generate too many pt2_compile_event logs:
-                log_pt2_compile_event=False,
-                metadata={"kernel_name": self.inductor_meta.get("kernel_name")},
-                dynamo_compile_column_us="runtime_triton_autotune_time_us",
-                compile_id=self.compile_id,
-                is_backward=self.is_backward,
-                log_waitcounter=True,
-                waitcounter_name_override="triton_autotuner",
-            ),
+        with dynamo_timed(
+            "CachingAutotuner.coordinate_descent_tuning",
+            # These generate too many pt2_compile_event logs:
+            log_pt2_compile_event=False,
+            metadata={"kernel_name": self.inductor_meta.get("kernel_name")},
+            dynamo_compile_column_us="runtime_triton_autotune_time_us",
+            compile_id=self.compile_id,
+            is_backward=self.is_backward,
+            log_waitcounter=True,
+            waitcounter_name_override="triton_autotuner",
         ):
             return self._coordinate_descent_tuning(launcher, *args, **kwargs)
 
@@ -3198,6 +3202,21 @@ class CachingAutotuner(KernelInterface):
             self._debug_call = None
             debug_call.finalize(self.get_device_interface())
 
+    def _needs_combo_autotune(self) -> bool:
+        return bool(
+            self.inductor_meta.get("combo_tuning_groups")
+            and not getattr(
+                self.launchers[0].config, "found_by_combo_autotune", False
+            )
+        )
+
+    def _needs_coordesc_tune(self) -> bool:
+        return bool(
+            self._should_coordesc_tune
+            and self.inductor_meta.get("coordinate_descent_tuning", False)
+            and not getattr(self.launchers[0].config, "found_by_coordesc", False)
+        )
+
     def run(
         self,
         *args,
@@ -3280,24 +3299,14 @@ class CachingAutotuner(KernelInterface):
 
         if (
             len(self.launchers) > 1
-            or (
-                self.inductor_meta.get("combo_tuning_groups")
-                and not getattr(
-                    self.launchers[0].config, "found_by_combo_autotune", False
-                )
-            )
-            or (
-                not getattr(self.launchers[0].config, "found_by_coordesc", False)
-                and self.inductor_meta.get("coordinate_descent_tuning", False)
-            )
+            or self._needs_combo_autotune()
+            or self._needs_coordesc_tune()
         ):
-            with _disable_compile_internal_modes(), torch.no_grad():
+            with _autotune_context():
                 if len(self.launchers) > 1:
                     self.autotune_to_one_config(*args, **kwargs)
 
-                if self.inductor_meta.get("combo_tuning_groups") and not getattr(
-                    self.launchers[0].config, "found_by_combo_autotune", False
-                ):
+                if self._needs_combo_autotune():
                     with dynamo_timed(
                         "CachingAutotuner.combo_sequential_autotune",
                         log_pt2_compile_event=False,
@@ -3314,9 +3323,7 @@ class CachingAutotuner(KernelInterface):
                             )
                         ]
 
-                if not getattr(
-                    self.launchers[0].config, "found_by_coordesc", False
-                ) and self.inductor_meta.get("coordinate_descent_tuning", False):
+                if self._needs_coordesc_tune():
                     self.launchers = [
                         self.coordinate_descent_tuning(
                             self.launchers[0], *args, **kwargs
@@ -4408,9 +4415,7 @@ class DebugAutotuner(CachingAutotuner):
         return self.inductor_meta.get("kernel_name") or self.fn.__name__
 
     def _measure_bandwidth(self, launcher, kernel_name, /, *args, **kwargs):
-        # Disable grad so autotune scratch clones/zeroing do not attach to
-        # autograd (also covers post-tuning reset_to_zero_args on live buffers).
-        with _disable_compile_internal_modes(), torch.no_grad():
+        with _autotune_context():
             ms = self.bench(
                 launcher, *args, with_profiler=self.with_profiler, **kwargs
             )

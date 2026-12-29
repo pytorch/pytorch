@@ -55,6 +55,7 @@ from torch.testing._internal.two_tensor import TwoTensor
 from torch.utils import _pytree as pytree
 from torch.utils._mode_utils import all_same_mode, no_dispatch
 from torch.utils._python_dispatch import (
+    _disable_compile_internal_modes,
     _disable_current_modes,
     _get_current_dispatch_mode,
     _get_current_dispatch_mode_stack,
@@ -2127,6 +2128,128 @@ $0: f32[] = torch._ops.aten.empty.memory_format([], device=device(type='cpu'), p
         finally:
             torch._C._unset_dispatch_mode(fake_key)
         self.assertFalse(is_in_torch_dispatch_mode())
+
+    def test_disable_compile_internal_modes(self):
+        from torch.overrides import TorchFunctionMode
+        from torch.utils import _python_dispatch
+
+        events = []
+
+        class RecordingMode(TorchDispatchMode):
+            def __init__(self, name, ignore):
+                self.name = name
+                self._ignore = ignore
+
+            def ignore_compile_internals(self):
+                return self._ignore
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                events.append((self.name, "dispatch", str(func)))
+                return func(*args, **(kwargs or {}))
+
+        class PlainFnMode(TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                events.append(("plain_fn", "fn", getattr(func, "__name__", str(func))))
+                return func(*args, **(kwargs or {}))
+
+        class DualIgnoredMode(TorchDispatchMode):
+            def ignore_compile_internals(self):
+                return True
+
+            def __enter__(self):
+                torch._C._push_on_torch_function_stack(self)
+                return super().__enter__()
+
+            def __exit__(self, *args):
+                super().__exit__(*args)
+                torch._C._pop_torch_function_stack()
+
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                events.append(("dual", "fn", getattr(func, "__name__", str(func))))
+                return func(*args, **(kwargs or {}))
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                events.append(("dual", "dispatch", str(func)))
+                return func(*args, **(kwargs or {}))
+
+        outer = RecordingMode("outer", ignore=False)
+        ignored = RecordingMode("ignored", ignore=True)
+        inner = RecordingMode("inner", ignore=False)
+
+        with outer, ignored, inner:
+            before_stack = _get_current_dispatch_mode_stack()
+            with _disable_compile_internal_modes():
+                self.assertTrue(torch.is_grad_enabled())
+                self.assertEqual(_get_current_dispatch_mode_stack(), [outer, inner])
+                torch.empty((2,)).zero_()
+            self.assertEqual(_get_current_dispatch_mode_stack(), before_stack)
+            self.assertTrue(torch.is_grad_enabled())
+
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                with _disable_compile_internal_modes():
+                    raise RuntimeError("boom")
+            self.assertEqual(_get_current_dispatch_mode_stack(), before_stack)
+
+        self.assertEqual(
+            events,
+            [
+                ("inner", "dispatch", "aten.empty.memory_format"),
+                ("outer", "dispatch", "aten.empty.memory_format"),
+                ("inner", "dispatch", "aten.zero_.default"),
+                ("outer", "dispatch", "aten.zero_.default"),
+            ],
+        )
+
+        # Python FakeTensorMode on the dispatch stack is popped and restored,
+        # while a FakeTensorMode installed in the C++ FAKE slot stays untouched.
+        with FakeTensorMode() as py_fake:
+            with _disable_compile_internal_modes():
+                self.assertNotIn(py_fake, _get_current_dispatch_mode_stack())
+            self.assertIn(py_fake, _get_current_dispatch_mode_stack())
+
+        fake_key = torch._C._TorchDispatchModeKey.FAKE
+        cpp_fake = FakeTensorMode()
+        torch._C._set_dispatch_mode(cpp_fake)
+        try:
+            with _disable_compile_internal_modes():
+                self.assertIs(torch._C._get_dispatch_mode(fake_key), cpp_fake)
+        finally:
+            torch._C._unset_dispatch_mode(fake_key)
+
+        # Dual dispatch+torch-function mode with ignore_compile_internals() == True
+        # is hidden from both stacks while a plain TorchFunctionMode remains active.
+        events.clear()
+        plain_fn = PlainFnMode()
+        dual = DualIgnoredMode()
+        with plain_fn, dual:
+            before_dispatch = _get_current_dispatch_mode_stack()
+            before_fn_len = torch._C._len_torch_function_stack()
+            with _disable_compile_internal_modes():
+                self.assertNotIn(dual, _get_current_dispatch_mode_stack())
+                self.assertEqual(torch._C._len_torch_function_stack(), 1)
+                self.assertIs(torch._C._get_function_stack_at(0), plain_fn)
+                torch.empty((2,)).zero_()
+            self.assertEqual(_get_current_dispatch_mode_stack(), before_dispatch)
+            self.assertEqual(torch._C._len_torch_function_stack(), before_fn_len)
+
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                with _disable_compile_internal_modes():
+                    raise RuntimeError("boom")
+            self.assertEqual(_get_current_dispatch_mode_stack(), before_dispatch)
+            self.assertEqual(torch._C._len_torch_function_stack(), before_fn_len)
+
+        self.assertEqual([e for e in events if e[0] == "dual"], [])
+        self.assertTrue(any(e[0] == "plain_fn" for e in events))
+
+        # Fast path: no ignored dispatch or torch-function modes -> zero pops.
+        with outer, inner, plain_fn:
+            with patch.object(
+                _python_dispatch, "_pop_mode", wraps=_python_dispatch._pop_mode
+            ) as spy_pop:
+                with _disable_compile_internal_modes():
+                    self.assertEqual(_get_current_dispatch_mode_stack(), [outer, inner])
+                    self.assertEqual(torch._C._len_torch_function_stack(), 1)
+                spy_pop.assert_not_called()
 
     @skipIfTorchDynamo("uses torch.compile")
     def test_mode_detection_compiles(self):

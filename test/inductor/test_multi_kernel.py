@@ -285,55 +285,59 @@ class MultiKernelTestGeneric(TestCase):
         )
 
         class RecordingMode(TorchDispatchMode):
-            def __init__(self, ignore):
+            def __init__(self, ignore, *, push_fn_stack=False):
                 self._ignore = ignore
+                self._push_fn_stack = push_fn_stack
                 self.ops = []
 
             def ignore_compile_internals(self):
                 return self._ignore
 
+            def __enter__(self):
+                if self._push_fn_stack:
+                    torch._C._push_on_torch_function_stack(self)
+                return super().__enter__()
+
+            def __exit__(self, *args):
+                super().__exit__(*args)
+                if self._push_fn_stack:
+                    torch._C._pop_torch_function_stack()
+
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                self.ops.append(f"fn:{getattr(func, '__name__', func)}")
+                return func(*args, **(kwargs or {}))
+
             def __torch_dispatch__(self, func, types, args=(), kwargs=None):
                 self.ops.append(str(func))
                 return func(*args, **(kwargs or {}))
 
-        def make_kernel():
-            kernel = SimpleNamespace()
-            kernel.device_props = SimpleNamespace(type="cpu")
+        kernel = SimpleNamespace(device_props=SimpleNamespace(type="cpu"))
 
-            def clone_args(*args, **kwargs):
-                self.assertFalse(torch.is_grad_enabled())
-                torch.empty((2,)).zero_()
-                return args, kwargs
+        def clone_args(*args, **kwargs):
+            self.assertFalse(torch.is_grad_enabled())
+            torch.empty((2,)).zero_()
+            return args, kwargs
 
-            kernel.clone_args = clone_args
-            kernel.run = lambda *args, **kwargs: None
-            return kernel
+        kernel.clone_args = clone_args
+        kernel.run = lambda *args, **kwargs: None
 
         multi_kernel_call = object.__new__(MultiKernelCall)
-        multi_kernel_call._kernels = [make_kernel(), make_kernel()]
-        multi_kernel_call.arg_index = {0: [0], 1: [0]}
+        multi_kernel_call._kernels = [kernel]
+        multi_kernel_call.arg_index = {0: [0]}
 
-        def benchmark(fn, **kwargs):
-            fn()
-            return 1.0
-
-        ignored_mode = RecordingMode(ignore=True)
+        ignored_mode = RecordingMode(ignore=True, push_fn_stack=True)
         kept_mode = RecordingMode(ignore=False)
         x = torch.zeros((2,), requires_grad=True)
-        with (
-            ignored_mode,
-            kept_mode,
-            unittest.mock.patch(
-                "torch._inductor.codegen.multi_kernel.benchmarker.benchmark",
-                side_effect=benchmark,
-            ),
-        ):
+        with ignored_mode, kept_mode:
             before_stack = _get_current_dispatch_mode_stack()
+            before_fn_len = torch._C._len_torch_function_stack()
             timings = multi_kernel_call.benchmark_sub_kernels([x])
             self.assertEqual(_get_current_dispatch_mode_stack(), before_stack)
+            self.assertEqual(torch._C._len_torch_function_stack(), before_fn_len)
             self.assertTrue(torch.is_grad_enabled())
 
-        self.assertEqual(timings, [1.0, 1.0])
+        self.assertEqual(len(timings), 1)
+        self.assertGreaterEqual(timings[0], 0.0)
         self.assertEqual(ignored_mode.ops, [])
         self.assertIn("aten.empty.memory_format", kept_mode.ops)
         self.assertIn("aten.zero_.default", kept_mode.ops)

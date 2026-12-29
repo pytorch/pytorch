@@ -259,11 +259,11 @@ class TorchDispatchMode:
         If ``True``, then this TorchDispatchMode ignores operators that
         are optimized by :func:`torch.compile`. Mechanically, this involves
         turning off the TorchDispatchMode throughout the whole compilation process,
-        and turning it back on for the runtime of the compiled artifact(s). Lazy
-        runtime autotuning and benchmarking ops performed by the compiled artifact
-        (such as cloning mutated buffers, zeroing ``reset_to_zero`` buffers, CPU
-        copies, and L2 flush buffer allocations) also count as compile internals
-        and are hidden while tuning/benchmarking runs.
+        and turning it back on for the runtime of the compiled artifact(s).
+        Inductor runtime autotuning and benchmarking (including
+        ``Benchmarker.benchmark``, whether called by a compiled artifact or
+        directly) also count as compile internals and hide modes where
+        ``ignore_compile_internals()`` returns ``True``.
         For example,
 
         @torch.compile
@@ -475,33 +475,63 @@ def _disable_current_modes():
 
 @contextlib.contextmanager
 def _disable_compile_internal_modes():
-    """Temporarily disable regular TorchDispatchModes that ignore compile internals.
+    """Temporarily disable modes that ignore compile internals.
 
-    Modes whose ``ignore_compile_internals()`` returns ``False`` remain active in
-    their original bottom-to-top order, and all popped modes are restored in
-    ``finally`` (including on exception). Intentionally leaves the ``PreDispatch``
-    stack untouched because ``_mode_stack_state_for_pre_dispatch`` is module-global
-    while ``PreDispatch`` dispatch-key inclusion is thread-local. Does not modify
-    grad mode.
+    Pops both user modes and Python infra modes (such as ``FakeTensorMode``,
+    ``ProxyTorchDispatchMode``, and ``FunctionalTensorMode``) whose
+    ``ignore_compile_internals()`` returns ``True`` from the thread-local Python
+    dispatch stack, and pops matching entries from the thread-local
+    torch-function stack (such as ``DebugMode(record_torchfunction=True)``).
+    Non-matching entries remain active in their original bottom-to-top order, and
+    all popped entries are restored in ``finally`` (including on exception).
+    Intentionally leaves the C++ ``FAKE`` dispatch-mode slot and the
+    module-global ``PreDispatch`` stack untouched (``_mode_stack_state_for_pre_dispatch``
+    is module-global while ``PreDispatch`` dispatch-key inclusion is
+    thread-local). Does not modify grad mode.
     """
     mode_len = _len_torch_dispatch_stack()
-    if mode_len == 0 or not any(
+    has_ignored_dispatch = any(
         _get_dispatch_stack_at(i).ignore_compile_internals() for i in range(mode_len)
-    ):
+    )
+    fn_len = torch._C._len_torch_function_stack()
+    has_ignored_fn = any(
+        (fn := getattr(torch._C._get_function_stack_at(i), "ignore_compile_internals", None))
+        is not None
+        and fn()
+        for i in range(fn_len)
+    )
+    if not has_ignored_dispatch and not has_ignored_fn:
         yield
         return
 
-    old_modes = [_pop_mode() for _ in range(mode_len)]
+    old_modes = None
+    old_fn_modes = None
     try:
-        for mode in reversed(old_modes):
-            if not mode.ignore_compile_internals():
-                _push_mode(mode)
+        if has_ignored_dispatch:
+            old_modes = [_pop_mode() for _ in range(mode_len)]
+            for mode in reversed(old_modes):
+                if not mode.ignore_compile_internals():
+                    _push_mode(mode)
+        if has_ignored_fn:
+            old_fn_modes = [
+                torch._C._pop_torch_function_stack() for _ in range(fn_len)
+            ]
+            for mode in reversed(old_fn_modes):
+                fn = getattr(mode, "ignore_compile_internals", None)
+                if fn is None or not fn():
+                    torch._C._push_on_torch_function_stack(mode)
         yield
     finally:
-        for _ in range(_len_torch_dispatch_stack()):
-            _pop_mode()
-        for mode in reversed(old_modes):
-            _push_mode(mode)
+        if old_fn_modes is not None:
+            for _ in range(torch._C._len_torch_function_stack()):
+                torch._C._pop_torch_function_stack()
+            for mode in reversed(old_fn_modes):
+                torch._C._push_on_torch_function_stack(mode)
+        if old_modes is not None:
+            for _ in range(_len_torch_dispatch_stack()):
+                _pop_mode()
+            for mode in reversed(old_modes):
+                _push_mode(mode)
 
 
 class BaseTorchDispatchMode(TorchDispatchMode):
