@@ -27,9 +27,11 @@ numbers for all the tests in that specific benchmark suite.
 
 All the dashboard tests are defined in this
 [function](https://github.com/pytorch/pytorch/blob/3e18d3958be3dfcc36d3ef3c481f064f98ebeaf6/.ci/pytorch/test.sh#L305).
-The exact test configurations are subject to change, but at the moment, we measure both inference and training
-performance with AMP precision on the three benchmark suites. We also measure different settings of TorchInductor,
-including ``default``, ``with_cudagraphs (default + cudagraphs)``, and ``dynamic (default + dynamic_shapes)``.
+The exact test configurations are subject to change, but at the moment, we measure training performance with AMP
+precision and inference performance with bfloat16 precision (AMP on some CPU runners) on the three benchmark suites.
+We also measure different settings of TorchInductor, including ``default`` (without cudagraphs),
+``with_cudagraphs (default + cudagraphs)``, ``dynamic (with_cudagraphs + dynamic_shapes)``, ``cpp_wrapper``,
+``deterministic_perf``, and ``aot_inductor``.
 
 ## Can I check if my PR affects TorchInductor's performance on the dashboard before merging?
 
