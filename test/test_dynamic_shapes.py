@@ -4214,6 +4214,29 @@ class TestGuardsExpressions(TestCase):
 
     hw_classification = HardwareClassification.GENERIC
 
+    def test_skipped_guards_are_only_formatted_for_the_log(self):
+        from torch._dynamo.source import LocalSource
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        shape_env = ShapeEnv()
+        mode = FakeTensorMode(shape_env=shape_env)
+        x = mode.from_tensor(torch.randn(4, 3), static_shapes=True)
+
+        def produce():
+            refs = []
+
+            def source_ref(source):
+                refs.append(source)
+                return source.name
+
+            guards = shape_env.produce_guards([x], [LocalSource("x")], source_ref)
+            return guards, len(refs)
+
+        self.assertEqual(produce(), ([], 0))
+        with self.assertLogs("torch.fx.experimental.symbolic_shapes", "DEBUG") as logs:
+            self.assertEqual(produce(), ([], 5))
+        self.assertIn("Skipping guard L['x'].size()[0] == 4", "\n".join(logs.output))
+
     def test_guards_gt_lt(self):
         shape_env = ShapeEnv()
         s0 = create_symint(shape_env, 6)
