@@ -32,3 +32,13 @@ def has_two_ctas() -> bool:
     except ImportError:
         return False
     return "two_ctas" in inspect.signature(tl.dot).parameters
+
+
+@functools.cache
+def has_tile_prefetch_depth() -> bool:
+    """Whether Triton's autoWS while loops accept ``tile_prefetch_depth``."""
+    try:
+        from triton.language import condition
+    except ImportError:
+        return False
+    return "tile_prefetch_depth" in inspect.signature(condition).parameters
