@@ -12,7 +12,8 @@ from torch.fx.proxy import Proxy
 from .. import graph_break_hints, variables
 from ..exc import unimplemented
 from .base import VariableTracker
-from .lists import TupleVariable
+from .lists import ListVariable
+from .tuples import TupleVariable
 
 
 if TYPE_CHECKING:
@@ -49,7 +50,7 @@ def remap_output_grad_dtypes(
         raise AssertionError("Expected ctx.output_grad_dtypes to be set")
     fwd_out_vts = (
         fwd_out.items
-        if isinstance(fwd_out, (variables.BaseListVariable, TupleVariable))
+        if isinstance(fwd_out, (ListVariable, TupleVariable))
         else [fwd_out]
     )
     fwd_vt_to_grad_dtype = {
@@ -190,7 +191,7 @@ def rewire_bwd_graph_outputs(
     # Find the mapping between orig_fwd_args and bwd_out
     # pyrefly: ignore [implicit-any]
     outer_fwd_proxy_to_bwd_node = {}
-    if isinstance(bwd_out, (variables.BaseListVariable, TupleVariable)):
+    if isinstance(bwd_out, (ListVariable, TupleVariable)):
         bwd_outs = bwd_out.items
         for idx, fwd_arg in enumerate(orig_fwd_args):
             # We care about tensor args. For non-tensor args, the bwd output returns None.
@@ -350,7 +351,7 @@ def handle_saved_tensors_wiring(
     # pyrefly: ignore [implicit-any]
     fwd_vt_to_bwd_node = {}
     bwd_idx = 0
-    if isinstance(fwd_out, (variables.BaseListVariable, TupleVariable)):
+    if isinstance(fwd_out, (ListVariable, TupleVariable)):
         for fwd_vt in fwd_out.items:
             if fwd_vt.is_tensor():
                 fwd_vt_to_bwd_node[fwd_vt] = bwd_input_nodes[bwd_idx]
