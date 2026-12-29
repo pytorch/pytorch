@@ -12,6 +12,7 @@ from torch.optim.swa_utils import (
     update_bn,
 )
 from torch.testing._internal.common_device_type import (
+    dtypes,
     instantiate_device_type_tests,
     onlyAccelerator,
 )
@@ -339,6 +340,78 @@ class TestSWAUtils(TestCase):
             self.assertEqual(p_avg, p_swa)
             # Check that AveragedModel is on the correct device
             self.assertTrue(p_avg.device == p_swa.device)
+
+    @dtypes(torch.float64, torch.complex128)
+    def test_swa_multi_avg_fn_double_precision(self, device, dtype):
+        delta = 2.0**-25
+        first_real = torch.tensor([0.0, 1.0], device=device, dtype=torch.float64)
+        last_real = torch.tensor(
+            [1.0, -2.0 + delta], device=device, dtype=torch.float64
+        )
+        expected_real = torch.tensor(
+            [1.0 / 3, delta / 3], device=device, dtype=torch.float64
+        )
+        if dtype == torch.complex128:
+            first = torch.complex(first_real, first_real)
+            last = torch.complex(last_real, last_real)
+            expected = torch.complex(expected_real, expected_real)
+        else:
+            first = first_real
+            last = last_real
+            expected = expected_real
+
+        swa_fn = get_swa_multi_avg_fn()
+        for count in [
+            2,
+            torch.tensor(2, dtype=torch.int64, device=device),
+            torch.tensor(2, dtype=torch.int32, device=device),
+            torch.tensor(2.0, dtype=torch.float32, device=device),
+        ]:
+            avg = first.clone()
+            swa_fn([avg], [last], count)
+            self.assertEqual(avg, expected, atol=1e-15, rtol=1e-14)
+
+        avg_f32 = torch.tensor([0.0, 1.0], device=device, dtype=torch.float32)
+        cur_f32 = torch.tensor([1.0, -2.0 + delta], device=device, dtype=torch.float32)
+        avg_dp = first.clone()
+        swa_fn(
+            [avg_f32, avg_dp],
+            [cur_f32, last],
+            torch.tensor(2, dtype=torch.int64, device=device),
+        )
+        self.assertEqual(avg_dp, expected, atol=1e-15, rtol=1e-14)
+
+        for multi_avg_fn in [None, get_swa_multi_avg_fn()]:
+            model = torch.nn.Linear(2, 1, bias=False, dtype=dtype, device=device)
+            averaged = AveragedModel(model, multi_avg_fn=multi_avg_fn)
+            for row in [first, first, last]:
+                with torch.no_grad():
+                    model.weight.copy_(row.unsqueeze(0))
+                averaged.update_parameters(model)
+            self.assertEqual(averaged.module.weight[0], expected, atol=1e-15, rtol=1e-14)
+
+    @dtypes(torch.float32, torch.float64)
+    def test_swa_multi_avg_fn_ignores_low_default_dtype(self, device, dtype):
+        orig_dtype = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(torch.float16)
+            swa_fn = get_swa_multi_avg_fn()
+            first = torch.tensor([0.0, 1.0], device=device, dtype=dtype)
+            last = torch.tensor([1.0, 3.0], device=device, dtype=dtype)
+            atol, rtol = (1e-15, 1e-14) if dtype == torch.float64 else (1e-7, 1e-6)
+            for count in [2, 65535]:
+                avg_int = first.clone()
+                avg_tensor = first.clone()
+                swa_fn([avg_int], [last], count)
+                swa_fn(
+                    [avg_tensor],
+                    [last],
+                    torch.tensor(count, dtype=torch.int64, device=device),
+                )
+                self.assertTrue(torch.isfinite(avg_tensor).all())
+                self.assertEqual(avg_tensor, avg_int, atol=atol, rtol=rtol)
+        finally:
+            torch.set_default_dtype(orig_dtype)
 
     def _test_update_bn(self, dnn, dl_x, dl_xy, device):
         preactivation_sum = torch.zeros(dnn.n_features, device=device)

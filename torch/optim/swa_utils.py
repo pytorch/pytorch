@@ -95,10 +95,23 @@ def get_swa_multi_avg_fn():
         if torch.is_floating_point(averaged_param_list[0]) or torch.is_complex(
             averaged_param_list[0]
         ):
+            weight: float
+            if isinstance(num_averaged, Tensor):
+                weight_dtype = (
+                    torch.float64
+                    if any(
+                        p.dtype in (torch.float64, torch.complex128)
+                        for p in averaged_param_list
+                    )
+                    else torch.promote_types(num_averaged.dtype, torch.float32)
+                )
+                weight = cast(float, 1 / (num_averaged.to(weight_dtype) + 1))
+            else:
+                weight = 1 / (num_averaged + 1)
             torch._foreach_lerp_(
                 averaged_param_list,
                 current_param_list,
-                cast(float, 1 / (num_averaged + 1)),
+                weight,
             )
         else:
             diffs = torch._foreach_sub(current_param_list, averaged_param_list)
