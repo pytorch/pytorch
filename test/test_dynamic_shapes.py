@@ -2299,6 +2299,30 @@ class f(torch.nn.Module):
         with torch.fx.experimental._config.patch(backed_size_oblivious=True):
             self.assertEqual(f(x, 0), x * 0)
 
+    def test_backed_size_oblivious_contiguity_adds_no_guards(self):
+        # (shape, permutation, memory format), the first size is dynamic.
+        cases = [
+            ((1, 3, 8), (1, 0, 2), torch.contiguous_format),
+            ((1, 3, 8, 8), (1, 0, 2, 3), torch.channels_last),
+            ((1, 3, 8, 8, 8), (1, 0, 2, 3, 4), torch.channels_last_3d),
+        ]
+        for shape, permutation, memory_format in cases:
+            with (
+                self.subTest(memory_format=memory_format),
+                torch.fx.experimental._config.patch(backed_size_oblivious=True),
+            ):
+                shape_env = ShapeEnv()
+                static = [DimDynamic.STATIC] * (len(shape) - 1)
+                x = create_fake_tensor_with_dynamic_size(
+                    torch.empty(shape),
+                    shape_env,
+                    dynamic_sizes=[DimDynamic.DYNAMIC, *static],
+                    dynamic_strides=[DimDynamic.INFER_STRIDE] * len(shape),
+                )
+                self.assertIsInstance(x.shape[0], torch.SymInt)
+                x.permute(permutation).contiguous(memory_format=memory_format)
+                self.assertEqual([str(g.expr) for g in shape_env.guards], [])
+
     def test_guard_size_oblivious_emptiness_checks(self):
         # Emptiness checks on a known non-negative value assume non-empty.
         shape_env = ShapeEnv()

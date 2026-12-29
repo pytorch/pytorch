@@ -463,6 +463,50 @@ class TestExportAPIDynamo(common_utils.TestCase):
         )
         onnx_testing.assert_onnx_program(onnx_program)
 
+    def test_batch_size_one_example_keeps_dynamic_batch(self):
+        class Model(torch.nn.Module):
+            def __init__(self, fn):
+                super().__init__()
+                self.fn = fn
+                self.norm = torch.nn.LayerNorm(8)
+                self.register_buffer("other", torch.randn(1, 3, 8))
+
+            def forward(self, x):
+                return self.fn(self, x)
+
+        def contiguous(x):
+            return x.transpose(0, 1).contiguous().transpose(0, 1)
+
+        fns = {
+            "layer_norm": lambda m, x: m.norm(contiguous(x)),
+            "matmul": lambda m, x: torch.matmul(x.mT, m.other),
+            "maximum": lambda m, x: torch.maximum(m.other, contiguous(x)),
+            "le": lambda m, x: m.other <= contiguous(x),
+        }
+        for name, fn in fns.items():
+            with self.subTest(name):
+                model = Model(fn).eval()
+                onnx_program = self.assert_export(
+                    model,
+                    (torch.randn(1, 3, 8),),
+                    dynamic_shapes=({0: "batch"},),
+                )
+                output_shape = onnx_program.model.graph.outputs[0].shape
+                self.assertEqual(str(output_shape[0]), "batch")
+                x = torch.randn(4, 3, 8)
+                self.assertEqual(onnx_program(x)[0], model(x))
+
+    def test_transformer_encoder_runs_with_other_batch_size(self):
+        layer = torch.nn.TransformerEncoderLayer(8, 2, 16, batch_first=True)
+        model = torch.nn.TransformerEncoder(layer, 1).eval()
+        onnx_program = self.assert_export(
+            model,
+            (torch.randn(1, 3, 8),),
+            dynamic_shapes=({0: "batch"},),
+        )
+        x = torch.randn(4, 3, 8)
+        self.assertEqual(onnx_program(x)[0], model(x))
+
 
 class TestCustomTranslationTable(common_utils.TestCase):
     hw_classification = HardwareClassification.GENERIC
