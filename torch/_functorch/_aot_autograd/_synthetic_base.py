@@ -10,6 +10,7 @@ from typing import Any
 import torch
 from torch import Tensor
 from torch.multiprocessing.reductions import StorageWeakRef
+from torch.types import IntLikeType
 
 from .descriptors import AOTInput, SyntheticBaseAOTInput, ViewBaseAOTInput
 from .input_output_analysis import (
@@ -22,6 +23,39 @@ from .utils import strict_zip
 
 
 zip = strict_zip
+
+
+def _runtime_alias_extent(aliases: list[Tensor]) -> int:
+    # Contiguous runtime tensors need no stride arithmetic.
+    extent = 0
+    for alias in aliases:
+        size = alias.numel()
+        if not size:
+            continue
+        end = alias.storage_offset()
+        if alias.is_contiguous():
+            end += size
+        else:
+            end += 1
+            for dim, stride in zip(alias.shape, alias.stride()):
+                end += (dim - 1) * stride
+        if end > extent:
+            extent = end
+    return extent
+
+
+def _storage_alias_extent(aliases: list[Tensor]) -> IntLikeType:
+    # Fake storage can omit unused trailing bytes. Use the same reachable
+    # extent when tracing and when reconstructing the base at runtime.
+    from torch._prims_common import compute_required_storage_length
+
+    extent: IntLikeType = 0
+    for alias in aliases:
+        length = compute_required_storage_length(
+            alias.shape, alias.stride(), alias.storage_offset()
+        )
+        extent = torch.sym_max(extent, length)
+    return extent
 
 
 # Note [Handling mutations on an input that aliases other inputs]
@@ -302,7 +336,8 @@ def merge_view_inputs(
             )
             # We don't actually have a convenient way of going from storage -> tensor,
             # So using set_() here (we suffer some minor overhead, but this case is rare).
-            synthetic_base.set_(example_alias.untyped_storage())
+            extent = _storage_alias_extent([fwd_inputs[j] for j in aliased_input_indices])
+            synthetic_base.set_(example_alias.untyped_storage(), 0, (extent,))
             synthetic_base_desc = SyntheticBaseAOTInput(fwd_inputs_descs[example_idx])
         else:
             # Case where all of the aliases require gradients, and have the same _base.

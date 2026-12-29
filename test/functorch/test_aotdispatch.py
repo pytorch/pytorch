@@ -12136,6 +12136,39 @@ def forward(self, primals_1, tangents_1):
         self.assertEqual(a, a_ref * 2)
 
     @xfailIfTorchDynamo
+    def test_synthetic_base_unused_storage(self):
+        def f(x, y):
+            x.add_(1)
+            y.mul_(2)
+            return x + y
+
+        compiled = torch.compile(f, backend="inductor", dynamic=True, fullgraph=True)
+        for size, extra in ((10, 2), (17, 2), (10, 0), (10, 31)):
+            base = torch.ones(size + extra)
+            x, y = [base[:size].detach() for _ in range(2)]
+            self.assertEqual(compiled(x, y), torch.full_like(x, 8))
+            self.assertEqual(base[:size], torch.full_like(x, 4))
+            self.assertEqual(base[size:], torch.ones(extra))
+
+    @xfailIfTorchDynamo
+    def test_dynamic_synthetic_base_without_autograd_views(self):
+        def f(x, y):
+            x.add_(1)
+            y.mul_(2)
+            return x
+
+        compiled = torch.compile(f, backend="aot_eager", dynamic=True, fullgraph=True)
+        for size in (10, 17):
+            # Detached slices have no autograd base and cover different parts
+            # of the same storage. Mutating either one affects the overlap.
+            base = torch.ones(size)
+            x, y = base[:-2].detach(), base[2:].detach()
+            expected = torch.ones(size)
+            expected_x = f(expected[:-2], expected[2:])
+            self.assertEqual(compiled(x, y), expected_x)
+            self.assertEqual(base, expected)
+
+    @xfailIfTorchDynamo
     def test_synthetic_base_codegen_base_is_none(self):
         from functorch.compile import nop
         from torch._functorch.aot_autograd import aot_function

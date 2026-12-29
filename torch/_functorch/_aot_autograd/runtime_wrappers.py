@@ -61,7 +61,7 @@ from ._autograd_codegen import (
     _codegen_finalize_forward,
     _codegen_save_from_forward,
 )
-from ._synthetic_base import merge_view_inputs
+from ._synthetic_base import _runtime_alias_extent, merge_view_inputs
 from .codegen import _codegen_normalize_as_list
 from .collect_metadata_analysis import run_functionalized_fw_and_collect_metadata
 from .descriptors import AOTInput, AOTOutput, MetadataMutationAOTOutput, PlainAOTInput
@@ -1827,6 +1827,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
     base_groups: dict[int, list[int]] = field(
         default_factory=lambda: collections.defaultdict(list)
     )
+    static_extents: dict[int, int] = field(default_factory=dict)
     other_arg_indices: list[int] = field(default_factory=list)
     # Source indices (into aot_config.aot_autograd_arg_pos_to_source) of aliased
     # inputs whose concrete int storage_offset is baked into synthetic-base views.
@@ -1957,6 +1958,12 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
             else:
                 base_idx, _ = entry
                 self.base_groups[base_idx].append(orig_idx)
+        # Reuse the traced extent for static shapes. Never specialize a SymInt.
+        for idx, group in self.base_groups.items():
+            if all(flat_args[j]._base is None for j in group):
+                extent = flat_args_with_synthetic_bases[idx].size(0)
+                if isinstance(extent, int):
+                    self.static_extents[idx] = extent
         other_arg_entries.sort()
         self.other_arg_indices = [orig_idx for _, orig_idx in other_arg_entries]
 
@@ -2082,6 +2089,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
             args="args",
             artifact_name="synthetic_base_wrapper",
         )
+        buf.bind(_extent=_runtime_alias_extent)
         buf.bind(torch=torch, _compiled_fn_=compiled_fn)
 
         with buf.indent():
@@ -2106,7 +2114,14 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                     buf.writeline(
                         f"_b = torch.empty((0,), dtype=args[{first_orig}].dtype, device=args[{first_orig}].device)"
                     )
-                    buf.writeline(f"_b.set_(args[{first_orig}].untyped_storage())")
+                    if base_idx in self.static_extents:
+                        length = str(self.static_extents[base_idx])
+                    else:
+                        aliases = ", ".join(f"args[{j}]" for j in group)
+                        length = f"_extent([{aliases}])"
+                    buf.writeline(
+                        f"_b.set_(args[{first_orig}].untyped_storage(), 0, ({length},))"
+                    )
                     buf.writeline(f"_bases[{base_idx}] = _b")
 
             other_items = ", ".join(f"args[{orig}]" for orig in other_indices)
