@@ -1363,6 +1363,8 @@ class TestIndexExprUpperBounds(InductorTestCase):
 
 
 class TestIntegerEquality(InductorTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_integers_do_not_build_a_relation(self):
         sizevars = SizeVarAllocator()
         values = [f(n) for n in (-1, 0, 1, 7, 2**40) for f in (int, sympy.Integer)]
@@ -1405,6 +1407,8 @@ class TestIntegerEquality(InductorTestCase):
 
 
 class TestSymbolicEquality(InductorTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         self.sizevars = SizeVarAllocator()
