@@ -19,12 +19,14 @@ try:
         test_guards,
         test_higher_order_ops,
         test_itertools,
+        test_list,
         test_misc,
         test_modules,
         test_namedtuples,
         test_numpy,
         test_repros,
         test_sdpa,
+        test_sets,
         test_subgraphs,
     )
 except ImportError:
@@ -37,6 +39,7 @@ except ImportError:
     import test_guards
     import test_higher_order_ops
     import test_itertools
+    import test_list
     import test_misc
 
     import test_modules
@@ -44,6 +47,7 @@ except ImportError:
     import test_numpy
     import test_repros
     import test_sdpa
+    import test_sets
     import test_subgraphs
 
 
@@ -87,12 +91,14 @@ tests = [
     test_functions.FunctionTests,
     test_guards.GuardTests,
     test_itertools.ItertoolsTests,
+    test_list.SequenceTracingTests,
     test_misc.MiscTests,
     test_namedtuples.NamedTupleTests,
     test_numpy.NumpyTests,
     test_repros.ReproTests,
     test_modules.NNModuleTests,
     test_export.ExportTests,
+    test_sets.SetTracingTests,
     test_subgraphs.SubGraphTests,
     test_higher_order_ops.HigherOrderOpTests,
     test_higher_order_ops.FuncTorchHigherOrderOpTests,
