@@ -994,6 +994,17 @@ class TestViewOps(DTensorContinuousTestBase):
                 Split(InputDim(2), (2, 0), 1),
             ),
         )
+        # A zero-size dim that maps one-to-one is forwarded.
+        self.assertEqual(view_groups([0], [0]), (InputDim(0),))
+        self.assertEqual(view_groups([2, 0], [2, 0]), (InputDim(0), InputDim(1)))
+        self.assertEqual(
+            view_groups([0, 4], [0, 2, 2]),
+            (
+                InputDim(0),
+                Split(InputDim(1), (2, 2), 0),
+                Split(InputDim(1), (2, 2), 1),
+            ),
+        )
 
     def test_dtensor_view_empty(self):
         mesh = init_device_mesh(self.device_type, (self.world_size,))
@@ -1045,6 +1056,25 @@ class TestViewOps(DTensorContinuousTestBase):
                 self.assertEqual(comm_mode.get_total_counts(), 0)
                 self.assertEqual(out.placements, out_placements)
                 self.assertEqual(out.full_tensor(), expected)
+
+    def test_dtensor_view_empty_keeps_zero_size_shard(self):
+        # A shard on a zero-size dim that maps one-to-one is kept.
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        for from_size, shard_dim, to_size, out_dim in [
+            ((0,), 0, (0,), 0),
+            ((0, 4), 0, (0, 4), 0),
+            ((0, 4), 0, (0, 2, 2), 0),
+            ((2, 0), 1, (2, 0), 1),
+            ((2, 3, 0), 2, (6, 0), 1),
+        ]:
+            full = torch.empty(from_size, device=self.device_type)
+            dt = distribute_tensor(full, mesh, [Shard(shard_dim)])
+            for op in (torch.Tensor.view, torch.Tensor.reshape):
+                with CommDebugMode() as comm_mode:
+                    out = op(dt, to_size)
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                self.assertEqual(out.placements, (Shard(out_dim),))
+                self.assertEqual(out.full_tensor(), full.view(to_size))
 
     def test_dtensor_view_op_uneven(self):
         """
