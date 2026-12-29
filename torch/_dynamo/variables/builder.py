@@ -117,7 +117,6 @@ from ..source import (
     DictGetItemSource,
     DynamicScalarSource,
     FloatTensorSource,
-    FunctoolsPartialStateSource,
     GetItemSource,
     GlobalSource,
     GradSource,
@@ -182,7 +181,6 @@ from ..utils import (
     tuple_iterator,
     tuple_iterator_getitem,
     tuple_iterator_len,
-    unwrap_with_attr_name_if_wrapper,
 )
 from ._shapes_spec_lookup import lookup_spec_from_dynamo_source
 from .base import (
@@ -192,7 +190,6 @@ from .base import (
     ValueMutationNew,
     VariableTracker,
 )
-from .builtin import FloatBuiltinVariable
 from .constant import ConstantVariable
 from .ctx_manager import (
     CudagraphOverrideVariable,
@@ -211,15 +208,12 @@ from .descriptors import (
     PropertyVariable,
     WrapperDescriptorVariable,
 )
-from .dicts import ConstDictVariable, MappingProxyVariable
+from .dicts import MappingProxyVariable
 from .distributed import WorldMetaClassVariable
 from .functions import (
-    CollectionsNamedTupleFunction,
     CollectiveFunctionRewriteVariable,
     CreateTMADescriptorExperimentalVariable,
     FunctionWrapperVariable,
-    FunctoolsPartialVariable,
-    LocalGeneratorFunctionVariable,
     LruCacheWrapperVariable,
     PolyfilledFunctionVariable,
     SkipFunctionVariable,
@@ -244,16 +238,11 @@ from .misc import (
     ConstantLikeVariable,
     DebuggingVariable,
     DelayGraphBreakVariable,
-    GetAttrVariable,
-    IgnoredFunctionVariable,
     LambdaVariable,
     LoggingLoggerVariable,
-    NumpyDTypeVariable,
-    NumpyVariable,
     PythonModuleVariable,
     RandomClassVariable,
     RandomVariable,
-    TypingVariable,
     WeakRefVariable,
 )
 from .ranges import RangeVariable
@@ -282,11 +271,7 @@ from .tensor import (
     UnspecializedPythonVariable,
 )
 from .torch import TorchCtxManagerClassVariable, TorchInGraphFunctionVariable
-from .torch_function import (
-    TensorWithTFOverrideVariable,
-    torch_function_mode_stack_state_mgr,
-    TorchFunctionModeVariable,
-)
+from .torch_function import TensorWithTFOverrideVariable, TorchFunctionModeVariable
 from .user_defined import (
     FrozenDataClassVariable,
     InspectVariable,
@@ -1052,7 +1037,7 @@ class VariableBuilder:
 
         if trace_numpy and np:
             # pyrefly: ignore [bad-argument-type]
-            entries.append((np.ndarray, cls.wrap_numpy_ndarray))
+            entries.append((np.ndarray, wrap_numpy_ndarray))
 
         # pyrefly: ignore [implicit-any]
         result = {}
@@ -1299,30 +1284,11 @@ class VariableBuilder:
             # so sourced enum members support attribute mutation.
             return UserDefinedObjectVariable(value, source=self.source)
         elif DebuggingVariable.is_reorderable_logging_function(value):
-            # Put this above builtin_callable so that print() can be handled
-            # along with other builtin debugging functions
-            self.install_guards(
-                GuardBuilder.BUILTIN_MATCH,
-                recompile_hint=(
-                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the builtin "
-                    f"`{get_display_name_no_user_code(value)}`. Using a different builtin changes the traced "
-                    "operation or output."
-                ),
-            )
-            return DebuggingVariable.create_reorderable(value, self.source)
+            return wrap_reorderable_logging_function(self, value)
         elif callable(value) and any(
             value is fn for fn in torch._dynamo.config.ignore_logging_functions
         ):
-            # Treat ignored functions as full no-ops
-            self.install_guards(
-                GuardBuilder.ID_MATCH,
-                recompile_hint=(
-                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the ignored "
-                    f"function `{get_display_name_no_user_code(value)}`. Replacing it changes which function "
-                    "Dynamo skips during tracing."
-                ),
-            )
-            return IgnoredFunctionVariable(value, source=self.source)
+            return wrap_ignored_logging_function(self, value)
         elif isinstance(value, logging.Logger):
             self.install_guards(
                 GuardBuilder.TYPE_MATCH,
@@ -1341,201 +1307,18 @@ class VariableBuilder:
         elif LocalMapWrappedHigherOrderVariable.should_wrap_in_hop(value):
             return LocalMapWrappedHigherOrderVariable.build(source=self.source)
         elif isinstance(value, functools.partial):
-            func_src = AttrSource(self.get_source(), "func")
-            func_obj = VariableBuilder(self.tx, func_src)(value.func)
-
-            args = []
-            args_source = AttrSource(self.get_source(), "args")
-            for i, arg in enumerate(value.args):
-                args.append(
-                    VariableBuilder(self.tx, GetItemSource(args_source, i))(arg)
-                )
-
-            keywords: dict[str, VariableTracker] = {}
-            keywords_source = AttrSource(self.get_source(), "keywords")
-            for k, v in value.keywords.items():
-                if not ConstantVariable.is_literal(k):
-                    unimplemented(
-                        gb_type="functools.partial() with non-literal keyword",
-                        context=f"non-literal keyword: {k}",
-                        explanation="functools.partial() expects literal/string keywords",
-                        hints=[*graph_break_hints.USER_ERROR],
-                    )
-                keywords[k] = VariableBuilder(
-                    self.tx, DictGetItemSource(keywords_source, k)
-                )(v)
-
-            install_guard(
-                self.get_source().make_guard(GuardBuilder.TYPE_MATCH),
-                keywords_source.make_guard(GuardBuilder.DICT_KEYS_MATCH),
-                args_source.make_guard(GuardBuilder.SEQUENCE_LENGTH),
-                recompile_hint=(
-                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as "
-                    "`functools.partial` with "
-                    "its positional arguments and keyword keys "
-                    f"`{list(value.keywords)}`. Changing the partial's type, "
-                    "argument count, or keyword set changes how the compiled "
-                    "call is constructed."
-                ),
-            )
-            # Preserve cache_hash for SAC context_fn caching
-            original_cache_hash = getattr(value, "cache_hash", None)
-            # CPython's partial_new unwraps value in partial(value, ...) only if
-            # value's instance dict was never created. Subclasses qualify too,
-            # before 3.13 only if they keep partial's __call__. Reading
-            # value.__dict__ would create the dict, so read the state from
-            # partial's own __reduce__, whose dict slot is None while it is
-            # unset. CPython merges the native fields, so subclasses that
-            # override func, args or keywords are not flattened.
-            flattenable = False
-            dict_state_source = None
-            native_fields = None
-            value_type = type(value)
-            if all(
-                getattr(value_type, name) is getattr(functools.partial, name)
-                for name in ("func", "args", "keywords")
-            ) and (
-                sys.version_info >= (3, 13)
-                or value_type.__call__ is functools.partial.__call__
-            ):
-                state = functools.partial.__reduce__(value)[2]
-                state_source = FunctoolsPartialStateSource(self.get_source())
-                flattenable = state[3] is None
-                dict_state_source = GetItemSource(state_source, 3)
-                native_keywords = VariableBuilder(
-                    self.tx, GetItemSource(state_source, 2)
-                )(state[2])
-                if not isinstance(native_keywords, ConstDictVariable):
-                    raise AssertionError("Expected dict for partial's native keywords")
-                native_fields = (
-                    VariableBuilder(self.tx, GetItemSource(state_source, 0))(state[0]),
-                    VariableBuilder(self.tx, GetItemSource(state_source, 1))(
-                        state[1]
-                    ).unpack_var_sequence(self.tx),
-                    native_keywords.keys_as_python_constant(),
-                )
-            return FunctoolsPartialVariable(
-                func_obj,
-                args,
-                keywords,
-                original_cache_hash=original_cache_hash,
-                flattenable=flattenable,
-                dict_state_source=dict_state_source,
-                native_fields=native_fields,
-            )
+            return wrap_functools_partial(self, value)
         elif is_typing(value):
-            # typing.List, typing.Mapping, etc.
-            self.install_guards(
-                GuardBuilder.ID_MATCH,
-                recompile_hint=(
-                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the typing form "
-                    f"`{get_display_name_no_user_code(value)}`. Replacing it with another typing form "
-                    "changes runtime type checks and annotations. Keep the "
-                    "same typing object across calls."
-                ),
-            )
-            return TypingVariable(
-                value,
-                source=self.source,
-            )
+            return wrap_typing(self, value)
         elif np is not None and isinstance(value, np.generic):
             # numpy array scalars: convert to 0D arrays
-            return self.wrap_numpy_ndarray(np.asarray(value))
+            return wrap_numpy_ndarray(self, np.asarray(value))
         elif trace_rules.is_numpy(value):
-            if not np:
-                raise AssertionError("numpy must be available for numpy tracing")
-            if istype(value, types.MethodType):
-                # Don't guard on cython functions as they don't change ids
-                if inspect.isfunction(value.__func__):
-                    install_guard(
-                        AttrSource(self.source, "__func__").make_guard(
-                            GuardBuilder.CLOSURE_MATCH
-                        ),
-                        recompile_hint=(
-                            f"Dynamo traced `{strip_local_scope(self.source.name)}` as the NumPy "
-                            f"method `{get_display_name_no_user_code(value)}`. Rebinding it to another NumPy "
-                            "operation changes the compiled graph."
-                        ),
-                    )
-            elif inspect.isclass(value):
-                self.install_guards(
-                    GuardBuilder.CLASS_MATCH,
-                    recompile_hint=(
-                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as the exact NumPy "
-                        f"class `{get_display_name_no_user_code(value)}`. Using a different class "
-                        "changes the operation or dtype behavior."
-                    ),
-                )
-            elif inspect.isfunction(value):
-                self.install_guards(
-                    GuardBuilder.CLOSURE_MATCH,
-                    recompile_hint=(
-                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as the NumPy "
-                        f"function `{get_display_name_no_user_code(value)}`. Replacing it with a "
-                        "different function changes which operation the "
-                        "compiled graph runs."
-                    ),
-                )
-            elif callable(value):
-                self.install_guards(
-                    GuardBuilder.ID_MATCH,
-                    recompile_hint=(
-                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as the NumPy "
-                        f"callable `{get_display_name_no_user_code(value)}`. Replacing it with a different "
-                        "callable changes which operation the compiled graph "
-                        "runs."
-                    ),
-                )
-            else:
-                self.install_guards(
-                    GuardBuilder.TYPE_MATCH,
-                    recompile_hint=(
-                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as a "
-                        f"`{get_display_name_no_user_code(value)}`. Passing a different NumPy "
-                        "type changes how the value is interpreted."
-                    ),
-                )
-            return NumpyVariable(value, source=self.source)
+            return wrap_numpy_object(self, value)
         elif trace_rules.is_numpy_dtype(value):
-            self.install_guards(
-                GuardBuilder.ID_MATCH,
-                recompile_hint=(
-                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the NumPy dtype "
-                    f"`{get_display_name_no_user_code(value)}`. Passing a different dtype changes the traced "
-                    "operation and result."
-                ),
-            )
-            return NumpyDTypeVariable(value, source=self.source)
+            return wrap_numpy_dtype(self, value)
         elif trace_rules.is_numpy_type_info(value):
-            if isinstance(value, np.iinfo):
-                self.install_guards(
-                    GuardBuilder.TYPE_MATCH,
-                    recompile_hint=(
-                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as a NumPy "
-                        f"`{get_display_name_no_user_code(value)}`. Passing a different "
-                        "type-info object changes how NumPy type metadata are read."
-                    ),
-                )
-                dt_source = AttrSource(self.source, "dtype")
-                install_guard(
-                    dt_source.make_guard(GuardBuilder.ID_MATCH),
-                    recompile_hint=(
-                        f"Dynamo traced the dtype of `{strip_local_scope(self.source.name)}` as "
-                        f"`{get_display_name_no_user_code(value.dtype)}`. A different dtype changes the "
-                        "type metadata used by the compiled graph."
-                    ),
-                )
-            else:
-                self.install_guards(
-                    GuardBuilder.ID_MATCH,
-                    recompile_hint=(
-                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as the NumPy "
-                        f"type-info object `{get_display_name_no_user_code(value)}`. Replacing "
-                        "it changes the metadata and limits available to the "
-                        "compiled graph."
-                    ),
-                )
-            return ConstantLikeVariable(value, source=self.source)
+            return wrap_numpy_type_info(self, value)
         # NB: These can't be put in type_dispatch, they have to run later
         elif CollectiveFunctionRewriteVariable.can_rewrite(value):
             return wrap_collective_function(self, value)
@@ -1558,37 +1341,14 @@ class VariableBuilder:
             and isinstance(value.__self__, random.Random)
             and RandomVariable.is_supported_random_obj(value.__self__)
         ):
-            # Module-level random.shuffle/random.sample/random.seed are methods
-            # bound to the module-global random.Random instance. The
-            # scalar-returning helpers (random.random/randint/randrange/uniform)
-            # already have a dedicated RandomValueSource path in
-            # UserDefinedObjectVariable; these return sequences or mutate the RNG
-            # state instead, so route them through RandomVariable to model the
-            # RNG state rather than skipping into the random module.
-            random_self = value.__self__
-            obj_source = self.source and AttrSource(self.source, "__self__")
-            obj_vt = VariableTracker.build(self.tx, random_self, obj_source)
-            return GetAttrVariable(obj_vt, value.__name__, py_type=type(value))
+            return wrap_random_module_method(self, value)
         elif (
             isinstance(value, types.BuiltinMethodType)
             and isinstance(value.__self__, random.Random)
             and RandomVariable.is_supported_random_obj(value.__self__)
             and value in UserDefinedObjectVariable._supported_random_functions()
         ):
-            # Module-level random.random is a C builtin method bound to the
-            # module-global random.Random instance (unlike randint/randrange/
-            # uniform, which are Python-level methods). Route it through
-            # UserDefinedObjectVariable so its call_random_fn / RandomValueSource
-            # path models the RNG value instead of skipping into the C builtin.
-            self.install_guards(
-                GuardBuilder.FUNCTION_MATCH,
-                recompile_hint=(
-                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the random method "
-                    f"`{get_display_name_no_user_code(value)}`. Replacing it changes random-number "
-                    "generation."
-                ),
-            )
-            return UserDefinedObjectVariable(value, source=self.source)
+            return wrap_random_builtin_method(self, value)
         elif isinstance(value, torch._C._ImperativeEngine):
             return wrap_autograd_engine(self, value)
         elif (
@@ -1603,12 +1363,7 @@ class VariableBuilder:
         elif isinstance(value, CudagraphOverrideContextManager):
             return CudagraphOverrideVariable(value.fwd, value.bwd)
         elif callable(value) and trace_rules.lookup_callable(value) is not None:
-            if trace_rules.is_callable_allowed(value):
-                self.tx.output.has_user_defined_allowed_in_graph = True
-            # type: ignore[attr-defined]
-            return trace_rules.lookup_callable(value).create_with_source(
-                value, source=self.source
-            )
+            return wrap_trace_rule_callable(self, value)
         elif np and isinstance(value, np.number):
             return self.wrap_unspecialized_primitive(value)
         elif isinstance(value, HigherOrderOperator):
@@ -1806,61 +1561,17 @@ class VariableBuilder:
         elif isinstance(value, types.FunctionType) and value.__dict__.get(
             "__script_if_tracing_wrapper", False
         ):
-            self.install_guards(
-                GuardBuilder.TYPE_MATCH,
-                recompile_hint=(
-                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as a "
-                    f"`{get_display_name_no_user_code(value)}`. Passing a different wrapper type "
-                    "changes how the wrapped function is invoked."
-                ),
-            )
-            result = FunctionWrapperVariable(value, "__original_fn", source=self.source)
-            return self.tx.output.side_effects.track_object_existing(value, result)
+            return wrap_script_if_tracing_function(self, value)
         elif is_lru_cache_wrapped_function(value):
-            self.install_guards(
-                GuardBuilder.TYPE_MATCH,
-                recompile_hint=(
-                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as an `lru_cache`-"
-                    f"wrapped function of type `{get_display_name_no_user_code(value)}`. A "
-                    "different wrapper type changes how the function is called."
-                ),
-            )
-            result = LruCacheWrapperVariable(value, "__wrapped__", source=self.source)
-            return self.tx.output.side_effects.track_object_existing(value, result)
+            return wrap_lru_cache_function(self, value)
         elif value is sys.exc_info or value is sys.exception:
             return SysFunctionVariable(value, source=self.source)
         elif is_function_or_wrapper(value) and fast_getattr_static(
             value, "_torchdynamo_inline", False
         ):
-            self.install_guards(
-                GuardBuilder.TYPE_MATCH,
-                recompile_hint=(
-                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as a "
-                    f"`{get_display_name_no_user_code(value)}`. Passing a different inline-"
-                    "wrapper type changes how the wrapped function is invoked."
-                ),
-            )
-            wrapper_cls = (
-                FunctionWrapperVariable
-                if isinstance(value, types.FunctionType)
-                else WrapperUserFunctionVariable
-            )
-            return wrapper_cls(
-                value,
-                "_torchdynamo_inline",
-                source=self.source,
-                mutation_type=AttributeMutationExisting(),
-            )
+            return wrap_torchdynamo_inline_function(self, value)
         elif value is collections.namedtuple:
-            self.install_guards(
-                GuardBuilder.ID_MATCH,
-                recompile_hint=(
-                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as "
-                    "`collections.namedtuple`. Replacing it changes how "
-                    "namedtuples are constructed."
-                ),
-            )
-            return CollectionsNamedTupleFunction(value, source=self.source)
+            return wrap_namedtuple_function(self, value)
         elif (descriptor := bound_builtin_method_descriptor(value)) is not None:
             method_self = value.__self__
             if isinstance(descriptor, types.ClassMethodDescriptorType) and issubclass(
@@ -1907,29 +1618,9 @@ class VariableBuilder:
             owner = VariableTracker.build(self.tx, value.__objclass__, owner_source)
             return MethodDescriptorVariable(value, owner=owner, source=source)
         elif is_function(value) and value in (float.fromhex, float.hex):
-            self.install_guards(
-                GuardBuilder.ID_MATCH,
-                recompile_hint=(
-                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as `{get_display_name_no_user_code(value)}`. "
-                    "Replacing it makes the runtime call use a different float "
-                    "conversion than the one Dynamo traced."
-                ),
-            )
-            return GetAttrVariable(
-                FloatBuiltinVariable(source=self.source),
-                value.__name__,
-                py_type=type(value),
-            )
+            return wrap_float_hex_function(self, value)
         elif is_function_or_wrapper(value):
-            value, attr_name = unwrap_with_attr_name_if_wrapper(value)
-            # For these wrappers, Dynamo points to the wrapped function,
-            # so source needs to be updated as well.
-            if attr_name is not None:
-                self.source = AttrSource(self.source, attr_name)
-            # type: ignore[attr-defined]
-            return trace_rules.lookup(value).create_with_source(
-                value, source=self.source
-            )
+            return wrap_function(self, value)
         elif value is random.Random:
             self.install_guards(
                 GuardBuilder.ID_MATCH,
@@ -1997,39 +1688,7 @@ class VariableBuilder:
             istype(value, types.GeneratorType)
             and inspect.getgeneratorstate(value) == inspect.GEN_CREATED
         ):
-            self.install_guards(
-                GuardBuilder.ID_MATCH,
-                recompile_hint=(
-                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the generator "
-                    f"`{get_display_name_no_user_code(value)}`. Replacing it with another generator changes "
-                    "which values are produced and where execution resumes. "
-                    "Keep the same generator object across calls."
-                ),
-            )
-            code = value.gi_code
-            frame = value.gi_frame
-            if frame is None:
-                raise AssertionError("GEN_CREATED implies a live frame")
-            frame_locals = frame.f_locals
-            closure = tuple(types.CellType(frame_locals[n]) for n in code.co_freevars)
-            fn = types.FunctionType(code, frame.f_globals, closure=closure)
-            # The generator's names may differ from co_name/co_qualname (its
-            # function was renamed before creating it, or it was renamed).
-            fn.__name__, fn.__qualname__ = value.__name__, value.__qualname__
-            for attr in ("__name__", "__qualname__"):
-                install_guard(
-                    AttrSource(self.source, attr).make_guard(
-                        GuardBuilder.CONSTANT_MATCH
-                    )
-                )
-            args = [
-                VariableTracker.build(self.tx, frame_locals[n])
-                for n in code.co_varnames[: code.co_argcount]
-            ]
-            genfn = LocalGeneratorFunctionVariable.create(
-                VariableTracker.build(self.tx, fn)
-            )
-            return genfn.call_function(self.tx, args, {})
+            return wrap_unstarted_generator(self, value)
         elif isinstance(value, contextvars.ContextVar):
             from .misc import ContextVarVariable
 
@@ -3448,97 +3107,6 @@ class VariableBuilder:
         tensor_proxy.node.meta["grapharg"] = grapharg
         return tensor_variable
 
-    def wrap_numpy_ndarray(self, value: Any) -> VariableTracker:
-        if np is None:
-            raise AssertionError("numpy must be available to wrap ndarray")
-        if not isinstance(value, np.ndarray):
-            raise AssertionError(f"Expected np.ndarray, got {type(value)}")
-
-        source = NumpyTensorSource(self.get_source())
-
-        from torch._numpy import _util
-
-        readonly = not value.flags.writeable
-        if readonly:
-            try:
-                value.flags.writeable = True
-            except ValueError:
-                # One can not easily make nditer elements writable,
-                # but warning is not the end of the world
-                if not isinstance(value.base, np.nditer):
-                    raise AssertionError(
-                        f"Expected np.nditer base, got {type(value.base)}"
-                    ) from None
-        tensor_value = None
-        with torch_function_mode_stack_state_mgr.temp_restore_stack():
-            try:
-                tensor_value = _util._try_convert_to_tensor(value)
-                if readonly:
-                    from torch._prims_common import clone_preserve_strides
-
-                    tensor_value = clone_preserve_strides(tensor_value)
-            except NotImplementedError as e:
-                # failed to convert to tensor, graph break
-                unimplemented(
-                    gb_type="failed to convert numpy.ndarray to Tensor",
-                    context=str(value),
-                    explanation="Exception encountered when attempting to convert numpy.ndarray to Tensor",
-                    hints=[],
-                    from_exc=e,
-                )
-        if tensor_value is None:
-            raise AssertionError("Failed to convert numpy ndarray to tensor")
-
-        # We do this because we want the full behavior of guarding the numpy ndarray as if it were
-        # a tensor. It's a little annoying to make a VT to throw out, but there's so many side effects here
-        # that there's not another great way to do this atm.
-        # This creates the right graphargs, as well as registration for guards in tensor names and shape env.
-        LazyVariableTracker.realize_all(VariableBuilder(self.tx, source)(tensor_value))
-        example_value = wrap_to_fake_tensor_and_record(
-            tensor_value,
-            tx=self.tx,
-            is_tensor=False,
-            source=source,
-        )
-        proxy = self.tx.output.root_tracer.create_graph_input(
-            re.sub(r"[^a-zA-Z0-9]+", "_", self.name),
-            type(tensor_value),
-            example_value,
-            source=source,
-        )
-        cache_real_value_when_export(self.tx, proxy, tensor_value)
-        options = {"source": source}
-        numpy_ndarray_variable = wrap_fx_proxy_cls(
-            target_cls=NumpyNdarrayVariable,
-            tx=self.tx,
-            proxy=proxy,
-            example_value=example_value,
-            subclass_type=None,
-            **options,
-        )
-
-        self.tx.output.input_source_to_var[source] = numpy_ndarray_variable
-        # type: ignore[attr-defined]
-        example_value = numpy_ndarray_variable.proxy.node.meta["example_value"]
-
-        # pass_arg_as_tensor should be true because we are wrapping a np.ndarray as argument input, and it needs to be
-        # converted to a tensor.
-        grapharg = GraphArg(
-            source,
-            tensor_value,
-            pass_arg_as_tensor=True,
-            fake_tensor=example_value,
-            is_tensor=True,
-            example_strong_ref=tensor_value,
-        )
-        proxy.node.meta["grapharg"] = grapharg
-
-        # TODO - Why do we need to set the source of the np ndarray vt back to
-        # original source. Many tests fails.
-        numpy_ndarray_variable.source = self.source
-
-        return numpy_ndarray_variable
-
     def wrap_symint(
         self,
         value: int,
@@ -4858,6 +4426,22 @@ from ._builder_automatic_dynamic import (
     get_automatic_dynamic_shapes_mark_as,
     wrap_to_fake_tensor_and_record,
 )
+from ._builder_callables import (
+    wrap_float_hex_function,
+    wrap_function,
+    wrap_functools_partial,
+    wrap_ignored_logging_function,
+    wrap_lru_cache_function,
+    wrap_namedtuple_function,
+    wrap_random_builtin_method,
+    wrap_random_module_method,
+    wrap_reorderable_logging_function,
+    wrap_script_if_tracing_function,
+    wrap_torchdynamo_inline_function,
+    wrap_trace_rule_callable,
+    wrap_typing,
+    wrap_unstarted_generator,
+)
 from ._builder_containers import (
     _dict_input_snapshot,
     wrap_deque_subclass,
@@ -4870,6 +4454,12 @@ from ._builder_containers import (
     wrap_set,
     wrap_set_subclass,
     wrap_tuple_subclass,
+)
+from ._builder_numpy import (
+    wrap_numpy_dtype,
+    wrap_numpy_ndarray,
+    wrap_numpy_object,
+    wrap_numpy_type_info,
 )
 from ._builder_sourceless import SourcelessBuilder, SourcelessUserDefinedObjectBuilder
 from ._builder_torch_objects import (

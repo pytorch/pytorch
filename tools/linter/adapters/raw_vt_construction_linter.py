@@ -46,7 +46,9 @@ _SCOPES = (ast.Module, ast.ClassDef, *_FUNCTION_SCOPES, *_COMPREHENSION_SCOPES)
 _BUILDER_FILES = frozenset(
     {
         "_builder_automatic_dynamic.py",
+        "_builder_callables.py",
         "_builder_containers.py",
+        "_builder_numpy.py",
         "_builder_sourceless.py",
         "_builder_torch_objects.py",
         "_builder_triton.py",
