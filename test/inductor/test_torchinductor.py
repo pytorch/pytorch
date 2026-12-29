@@ -65,8 +65,10 @@ from torch._inductor.aoti_eager import (
     load_aoti_eager_cache,
 )
 from torch._inductor.codegen.common import (
+    BackendFeature,
     DataTypePropagation,
     get_device_op_overrides,
+    has_backend_feature,
     OptimizationContext,
 )
 from torch._inductor.graph import GraphLowering
@@ -1589,6 +1591,19 @@ if torch.bfloat16 not in test_dtypes and not HAS_GPU:
         for pair in itertools.product([*test_dtypes, torch.bfloat16], repeat=2)
         if torch.bfloat16 in pair
     ]
+
+
+def _check_masked_scatter_backward(self: TestCase, grad, mask, source):
+    def fn(grad, mask, source):
+        return aten.masked_scatter_backward(grad, mask, source.shape)
+
+    self.common(fn, (grad, mask, source))
+
+    if has_backend_feature(self.device, BackendFeature.MASKED_SCATTER_WITH_INDEX):
+        _, codes = run_and_get_code(torch.compile(fn), grad, mask, source)
+        self.assertGreater(len(codes), 0)
+        for code in codes:
+            self.assertNotRegex(code, r"masked_scatter_backward(\.default)?\(")
 
 
 def _pdl_last_kernel_code(self: TestCase, middle, *args):
@@ -9508,6 +9523,48 @@ for dtype in (torch.int32, torch.int64):
         )
 
         self.common(fn, (value, mask, source))
+
+    @skip_if_cpu
+    @parametrize("dtype", [torch.float32, torch.bfloat16])
+    @parametrize("num_selected,num_source", [(0, 0), (0, 3), (4, 4), (4, 7), (8, 8)])
+    def test_masked_scatter_backward(self, dtype, num_selected, num_source):
+        grad = make_tensor(8, 5, dtype=dtype, device=self.device)
+        mask = (torch.arange(8, device=self.device) * 3 % 8 < num_selected).view(8, 1)
+        source = torch.empty(num_source, 5, device=self.device)
+
+        _check_masked_scatter_backward(self, grad, mask, source)
+
+    @skip_if_cpu
+    def test_masked_scatter_backward_empty_grad(self):
+        grad = torch.empty(0, 5, device=self.device)
+        mask = torch.empty(0, 1, dtype=torch.bool, device=self.device)
+        source = torch.empty(3, 5, device=self.device)
+
+        _check_masked_scatter_backward(self, grad, mask, source)
+
+    @skip_if_cpu
+    def test_masked_scatter_backward_noncontiguous(self):
+        grad = make_tensor(5, 8, dtype=torch.float32, device=self.device).t()
+        mask = (torch.arange(40, device=self.device) % 3 == 0).view(5, 8).t()
+        source = torch.empty(4, 5, device=self.device)
+
+        _check_masked_scatter_backward(self, grad, mask, source)
+
+    def test_masked_scatter_backward_too_many_selected(self):
+        if not has_backend_feature(
+            self.device, BackendFeature.MASKED_SCATTER_WITH_INDEX
+        ):
+            self.skipTest("requires the masked_scatter_backward decomposition")
+
+        @torch.compile
+        def fn(grad, mask, source):
+            return aten.masked_scatter_backward(grad, mask, source.shape)
+
+        grad = make_tensor(8, 5, dtype=torch.float32, device=self.device)
+        mask = torch.arange(8, device=self.device).view(8, 1) % 4 != 0
+        source = torch.empty(3, 5, device=self.device)
+
+        self.assertEqual(fn(grad, mask, source), grad[mask.view(-1)][:3])
 
     def test_scatter_empty_index(self):
         def fn(x):
@@ -20428,6 +20485,34 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         # for constant buffers and so would pass even if a clone were generated.
         self.assertNotIn("aten::clone" if config.cpp_wrapper else "aten.clone", code[0])
 
+    @requires_gpu_and_triton
+    def test_lite_mode_triton_kernel_in_subgraph(self):
+        # Only the cond branch has the functional Triton HOP, so lite mode must
+        # reinplace and decompose it there, not just in the root graph.
+        from torch.testing._internal.triton_utils import add_kernel
+
+        def true_fn(x, y):
+            out = torch.zeros_like(x)
+            n_elements = out.numel()
+            add_kernel[(n_elements,)](x, y, out, n_elements, BLOCK_SIZE=16)
+            return out
+
+        def f(pred, x, y):
+            return torch.cond(pred, true_fn, lambda x, y: x - y, (x, y))
+
+        x = torch.randn(64, device=GPU_TYPE)
+        y = torch.randn(64, device=GPU_TYPE)
+
+        opt_f = torch.compile(f, mode="lite", fullgraph=True)
+        result, code = run_and_get_code(opt_f, torch.tensor(True), x, y)
+        self.assertEqual(result, x + y)
+        self.assertEqual(opt_f(torch.tensor(False), x, y), x - y)
+
+        self.assertIn(
+            "call_add_kernel" if config.cpp_wrapper else "add_kernel", code[0]
+        )
+        self.assertNotIn("aten::clone" if config.cpp_wrapper else "aten.clone", code[0])
+
     @lowering.force_fallback(aten.sort.default)
     def test_size_asserts_for_multi_output_fallback(self):
         @torch.compile
@@ -22779,6 +22864,16 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             ),
             check_lowp=False,
         )
+
+    @parametrize(
+        "dtype",
+        [torch.bool, torch.uint8, torch.int8, torch.int16, torch.half, torch.bfloat16],
+    )
+    def test_unaligned_input_views(self, dtype):
+        x = torch.tensor([0, 1, 0, 2], device=self.device, dtype=dtype)[1:]
+        scale = torch.tensor([0, 2], device=self.device, dtype=dtype)[1]
+        op = torch.bitwise_and if dtype == torch.bool else torch.mul
+        self.assertEqual(torch.compile(op, fullgraph=True)(x, scale), op(x, scale))
 
     # end of class CommonTemplate - add new tests here
 

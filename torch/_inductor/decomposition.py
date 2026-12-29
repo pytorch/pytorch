@@ -1363,13 +1363,11 @@ def _foreach_lerp_scalarlist(
 
 
 @functools.cache
-def fast_random_decomps() -> dict[Any, Callable[..., Any]]:
+def fast_random_decomps() -> dict[torch._ops.OperatorBase, Callable[..., Any]]:
     return {**decompositions, **extra_random_decomps}
 
 
-# TODO(aakhundov): replace this (and the above) Any by more
-# specific type and fix all the cascading mypy errors
-def select_decomp_table() -> dict[Any, Callable[..., Any]]:
+def select_decomp_table() -> dict[torch._ops.OperatorBase, Callable[..., Any]]:
     """decomps can change based on config"""
     if config.fallback_random:
         return decompositions
@@ -1397,6 +1395,29 @@ def masked_scatter(
         self_flat, mask_flat, source_flat = (x.flatten() for x in (self, mask, source))
         result = aten._unsafe_masked_index(source_flat, mask_flat, [source_idx], 0)
         return torch.where(mask_flat, result, self_flat).view(self.shape)
+    return NotImplemented
+
+
+@register_decomposition(aten.masked_scatter_backward)
+def masked_scatter_backward(
+    grad_output: torch.Tensor,
+    mask: torch.Tensor,
+    sizes: list[int],
+) -> torch.Tensor:
+    from .codegen.common import BackendFeature, has_backend_feature
+
+    if has_backend_feature(
+        grad_output.device, BackendFeature.MASKED_SCATTER_WITH_INDEX
+    ):
+        # Unlike eager's masked_select, this keeps all shapes static. Unselected
+        # elements are scattered to an extra last slot, which is then dropped.
+        grad_output, mask = aten.broadcast_tensors([grad_output, mask])
+        grad_flat, mask_flat = grad_output.reshape(-1), mask.reshape(-1)
+        numel = math.prod(sizes)
+        source_idx = torch.where(mask_flat, mask_flat.cumsum(0) - 1, numel)
+        source_idx = source_idx.clamp(max=numel)
+        result = grad_flat.new_zeros(numel + 1).scatter(0, source_idx, grad_flat)
+        return result[:numel].reshape(sizes)
     return NotImplemented
 
 

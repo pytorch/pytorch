@@ -351,6 +351,8 @@ class MixOrderReduction:
     ROW_GROUPS_MIN_COLS = 64
     ROW_GROUPS_MIN_COLS_32BIT = 32
     ROW_GROUPS_MIN_OUTPUTS = 1024
+    # See MixOrderReduction._within_size_thresholds.
+    MIN_MIXED_ORDER_NUMEL = 5 * 2**20
 
     @staticmethod
     def _split_origins(
@@ -732,10 +734,22 @@ class MixOrderReduction:
         # Small workloads fit in L2 and run slower fused, as do too few rows to split
         # the other reduction across. The checks ignore hints, which may not fit other
         # inputs.
-        size_thres = 5 * 2**20
         return V.graph.sizevars.guard_or_false(
-            sympy.Ge(nrow * ncol, size_thres)
+            sympy.Ge(nrow * ncol, cls.MIN_MIXED_ORDER_NUMEL)
         ) and V.graph.sizevars.guard_or_false(sympy.Ge(nrow, 4096))
+
+    @classmethod
+    def _is_statically_too_small(cls, node: BaseSchedulerNode) -> bool:
+        """
+        Return whether the size is known to be too small for _within_size_thresholds.
+        False can also mean that it isn't known. The number of rows isn't checked.
+        """
+        if config.triton.mix_order_reduction_non_strict_mode:
+            return False
+        nrow, ncol = cls.get_numel_rnumel(node)
+        if not (isinstance(nrow, sympy.Integer) and isinstance(ncol, sympy.Integer)):
+            return False
+        return int(nrow) * int(ncol) < cls.MIN_MIXED_ORDER_NUMEL
 
     @classmethod
     def can_fuse(cls, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
@@ -748,6 +762,9 @@ class MixOrderReduction:
         cls, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> MixOrderPlan | None:
         """Return how node1 and node2 fuse (mixed order or row groups), or None."""
+        # Most nodes aren't reductions, so check that first.
+        if not node1.is_reduction() or not node2.is_reduction():
+            return None
         if not config.triton.mix_order_reduction:
             return None
         if _has_grid_split(node1) or _has_grid_split(node2):
@@ -764,8 +781,6 @@ class MixOrderReduction:
             return None
         if not V.graph.has_feature(device, BackendFeature.MIX_ORDER_REDUCTION):
             return None
-        if not node1.is_reduction() or not node2.is_reduction():
-            return None
         if node1.has_strict_reduction() or node2.has_strict_reduction():
             return None
 
@@ -778,6 +793,10 @@ class MixOrderReduction:
         # Reductions not in mixed order can fuse only over row groups.
         mixed = cls.has_mix_reduction_orders(node1, node2)
         if not (mixed or cls.row_groups_enabled(device)):
+            return None
+        # Two nodes in mixed order have the same number of elements, so either can stand
+        # in for the row side, which is only known after the checks below.
+        if mixed and cls._is_statically_too_small(node1):
             return None
 
         # check common buffer accesses
@@ -948,9 +967,10 @@ class NestedReduction:
     @classmethod
     def is_candidate(cls, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
         """Cheap filter for dependent reductions with different reduction sizes."""
-        if not cls._is_enabled_for(
+        # Most nodes aren't reductions, so check that first.
+        if not cls._is_dependent_reduction_pair(
             node1, node2
-        ) or not cls._is_dependent_reduction_pair(node1, node2):
+        ) or not cls._is_enabled_for(node1, node2):
             return False
         _, (_, rnumel1) = node1.group
         _, (_, rnumel2) = node2.group
@@ -1270,10 +1290,12 @@ class NestedReduction:
             if (
                 upstream is not None
                 and upstream.is_reduction()
-                and cls.is_candidate(upstream, reduction)
+                # The groups of CPU nodes have another format.
+                and upstream.is_gpu()
                 and V.graph.sizevars.statically_known_equals(
                     sympy_product(upstream.group[1]), full_numel
                 )
+                and cls.is_candidate(upstream, reduction)
             ):
                 return None
         return grouping
@@ -6807,6 +6829,11 @@ class Scheduler:
         self._tiling_memory_cache: dict[tuple[Any, ...], Any] = {}
         # buffer name -> reuse key, see _single_user_read_reuse_keys
         self._fusion_reuse_keys: dict[str, Any] = {}
+        # The fusion search compares the same deps for many pairs of nodes. The result
+        # only depends on the dep and the replacements, as no hints are overridden yet.
+        self._normalize_with_stride_order: Callable[[Dep], Dep] = (
+            V.graph.sizevars._lru_cache(lambda dep: dep.normalize_with_stride_order())
+        )
         # Failed correctness check of memory timeline modeling disables fusion memory checks
         # for later fusion rounds.
         self._fusion_memory_guard_disabled = False
@@ -7270,13 +7297,13 @@ class Scheduler:
         return next(iter(mempools))
 
     def get_buf_stream(self, buf_name: str) -> int:
-        """Return the stream index for a buffer, resolving mutation renames."""
-        real = self.mutation_renames.get(buf_name, buf_name)
+        """Return the stream index for a buffer; a mutation rename inherits its original buffer's stream."""
+        real = self.mutation_real_name.get(buf_name, buf_name)
         return self.buff_to_stream.get(real, self.buff_to_stream.get(buf_name, 0))
 
     def get_buf_mempool(self, buf_name: str) -> tuple[int, int] | None:
-        """Return the CUDA MemPool for a buffer, resolving mutation renames."""
-        real = self.mutation_renames.get(buf_name, buf_name)
+        """Return the CUDA MemPool for a buffer; a mutation rename inherits its original buffer's mempool."""
+        real = self.mutation_real_name.get(buf_name, buf_name)
         return self.buff_to_mempool.get(real, self.buff_to_mempool.get(buf_name, None))
 
     def has_cross_stream_hazard(self, buf_name: str, node: BaseSchedulerNode) -> bool:
@@ -10678,10 +10705,8 @@ class Scheduler:
                 reasons[buf_name] = f"different offset: {lhs_off} v.s. {rhs_off}"
                 continue
 
-            if (
-                lhs_dep.normalize_with_stride_order()
-                == rhs_dep.normalize_with_stride_order()
-            ):
+            normalize = self._normalize_with_stride_order
+            if normalize(lhs_dep) == normalize(rhs_dep):
                 reasons[buf_name] = f"Mismatch loop orders: {lhs_dep} v.s. {rhs_dep}"
                 continue
 
@@ -11020,10 +11045,8 @@ class Scheduler:
                 buffer_name in node1_writes and buffer_name in node2_reads
             ) or (buffer_name in node2_writes and buffer_name in node1_reads)
 
-            if (
-                lhs_dep.normalize_with_stride_order()
-                == rhs_dep.normalize_with_stride_order()
-            ):
+            normalize = self._normalize_with_stride_order
+            if normalize(lhs_dep) == normalize(rhs_dep):
                 candidates.append(
                     (
                         is_write_read,
@@ -13260,9 +13283,6 @@ class Scheduler:
         - free symbols in partition input/node shapes, strides, and offsets. This is needed
           for recording cudagraphs for tensors with dynamic shapes.
         """
-        # All of these symbols are from the ShapeEnv, which has none for static shapes.
-        if not V.graph.sizevars.shape_env.var_to_range:
-            return OrderedSet()
 
         def get_input_node_symbols(
             node: ir.IRNode | sympy.Expr | ir.TorchBindObject,

@@ -23,6 +23,7 @@ import torch._dynamo.test_case
 import torch._dynamo.testing
 from functorch.experimental.control_flow import cond
 from torch._dynamo import config
+from torch._dynamo.code_context import code_context
 from torch._dynamo.exc import UserError
 from torch._dynamo.testing import normalize_gm
 from torch._higher_order_ops.out_dtype import out_dtype
@@ -4760,6 +4761,34 @@ def forward(self, x):
     sin = torch.sin(x);  x = None
     return pytree.tree_unflatten([sin], self._out_spec)""",
         )
+
+    def test_preserve_fx_node_metadata_reads_original_graph_once(self):
+        def f1(x):
+            for _ in range(5):
+                x = torch.sin(x)
+            return x
+
+        gm, _ = torch._dynamo.export(f1)(torch.randn(3, 3))
+        orig_stack_traces = [
+            nd.meta["stack_trace"] for nd in gm.graph.nodes if nd.target is torch.sin
+        ]
+
+        def f2(x):
+            return torch.cos(gm(torch.cos(x)))
+
+        # one lookup for each time that the traced code object changes
+        for fn, num_lookups in ((gm, 1), (f2, 3)):
+            with patch.object(
+                torch._dynamo._node_metadata, "code_context", wraps=code_context
+            ) as mock_code_context:
+                gm2, _ = torch._dynamo.export(fn)(torch.randn(3, 3))
+            self.assertEqual(mock_code_context.get_context.call_count, num_lookups)
+            nodes = gm2.graph.find_nodes(op="call_function", target=torch.sin)
+            self.assertEqual(
+                [nd.meta["stack_trace"] for nd in nodes], orig_stack_traces
+            )
+            for nd in gm2.graph.find_nodes(op="call_function", target=torch.cos):
+                self.assertNotIn(nd.meta["stack_trace"], orig_stack_traces)
 
     def test_preserve_fx_node_metadata_graph_break(self):
         def fn(x):

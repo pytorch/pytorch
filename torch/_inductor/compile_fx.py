@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from inspect import currentframe
 from itertools import count
 from operator import attrgetter
-from typing import Any, Generic, Never, TYPE_CHECKING, TypeVar
+from typing import Any, Never, TYPE_CHECKING, TypeVar
 from typing_extensions import override, ParamSpec, Protocol, TypedDict, Unpack
 
 import torch._inductor.async_compile
@@ -164,8 +164,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
 
     from torch._inductor.output_code import _StrideExprStr, CompiledFnRunner
-    from torch._ops import OpOverload
     from torch.export.pt2_archive._package_weights import Weights
+    from torch.fx.experimental.proxy_tensor import _DecompositionTable
 
     from .codecache import CacheInfo
     from .ir import ExternKernelNode
@@ -794,6 +794,12 @@ def _recursive_post_grad_passes(gm: GraphModule, is_inference: bool = False) -> 
     ):
         _propagate_invoke_subgraph_nested_region_config(gm)
         with _patch_nested_region_inductor_config(gm):
+            # Recurse before the use_post_grad_passes check so the lite-mode
+            # user-kernel decomposition below also reaches subgraphs.
+            for subgraph_name in _get_subgraph_names(gm):
+                subgraph = getattr(gm, subgraph_name)
+                _recursive_post_grad_passes(subgraph, is_inference)
+
             if not config.use_post_grad_passes:
                 # A user-kernel functional HOP (e.g. triton_kernel_wrapper_functional,
                 # a user-defined Triton kernel already in the model) has no inductor
@@ -823,9 +829,6 @@ def _recursive_post_grad_passes(gm: GraphModule, is_inference: bool = False) -> 
                     gm.recompile()
                 return
 
-            for subgraph_name in _get_subgraph_names(gm):
-                subgraph = getattr(gm, subgraph_name)
-                _recursive_post_grad_passes(subgraph, is_inference)
             post_grad_passes(gm, is_inference)
 
 
@@ -1057,7 +1060,7 @@ class _CompileFxKwargs(TypedDict, total=False):
     extern_node_serializer: Callable[[list[ExternKernelNode]], Any] | None
     boxed_forward_device_index: BoxedDeviceIndex | None
     fx_wrapper: bool
-    get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]]
+    get_decomp_fn: Callable[..., _DecompositionTable]
 
 
 class _CompileFxCallable(Protocol):
@@ -1623,7 +1626,7 @@ class _InProcessFxCompile(FxCompile):
         extern_node_serializer: Callable[[list[ExternKernelNode]], Any] | None = (
             graph_kwargs.get("extern_node_serializer", None)
         )
-        get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] = graph_kwargs.get(
+        get_decomp_fn: Callable[..., _DecompositionTable] = graph_kwargs.get(
             "get_decomp_fn", select_decomp_table
         )
         with (
@@ -3278,7 +3281,7 @@ def run_pre_grad_passes(
 
 
 @dataclass(frozen=True)
-class _ConstantDecompTable(Generic[_P, _T]):
+class _ConstantDecompTable:
     """
     Picklable wrapper around a user-supplied decomposition dict.
 
@@ -3286,9 +3289,9 @@ class _ConstantDecompTable(Generic[_P, _T]):
     serialize an instance by reducing its single field.
     """
 
-    table: dict[OpOverload, Callable[_P, _T]]
+    table: _DecompositionTable
 
-    def __call__(self) -> dict[OpOverload, Callable[_P, _T]]:
+    def __call__(self) -> _DecompositionTable:
         return self.table
 
 
@@ -3297,7 +3300,7 @@ def compile_fx(
     example_inputs_: Sequence[InputType],
     inner_compile: Callable[..., OutputCode] = compile_fx_inner,
     config_patches: dict[str, Any] | None = None,
-    decompositions: dict[OpOverload, Callable[..., Any]] | None = None,
+    decompositions: _DecompositionTable | None = None,
     ignore_shape_env: bool = False,
     compile_region_name: str | None = None,
 ) -> CompileFxOutput:
@@ -3317,8 +3320,8 @@ def compile_fx(
     mutate it!  Make a copy if you need to preserve the original GraphModule.
     """
     if decompositions is not None:
-        get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] = (
-            _ConstantDecompTable(decompositions)
+        get_decomp_fn: Callable[..., _DecompositionTable] = _ConstantDecompTable(
+            decompositions
         )
     else:
         get_decomp_fn = select_decomp_table
@@ -3461,7 +3464,7 @@ def _maybe_wrap_and_compile_fx_main(
     inner_compile: Callable[..., OutputCode],
     ignore_shape_env: bool,
     *,
-    get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] = select_decomp_table,
+    get_decomp_fn: Callable[..., _DecompositionTable] = select_decomp_table,
     compile_region_name: str | None = None,
 ) -> CompileFxOutput:
     """
@@ -3511,7 +3514,7 @@ def _compile_fx_main(
     inner_compile: Callable[..., OutputCode],
     ignore_shape_env: bool,
     *,
-    get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] = select_decomp_table,
+    get_decomp_fn: Callable[..., _DecompositionTable] = select_decomp_table,
     compile_region_name: str | None = None,
 ) -> CompileFxOutput:
     """
