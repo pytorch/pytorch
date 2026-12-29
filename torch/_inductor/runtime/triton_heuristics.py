@@ -2040,18 +2040,37 @@ class CachingAutotuner(KernelInterface):
 
         device_interface = self.get_device_interface()
 
+        # Mutated args are copied once here, and the copies are refreshed from
+        # the originals before each launch by setup, which the benchmarker runs
+        # outside the timed region. Copying them in the timed call can take more
+        # host time than the kernel, which made all configs time alike.
         cpu_copies = self.copy_args_to_cpu_if_needed(*args, **kwargs)
+        cloned_args, cloned_kwargs = self.maybe_clone_args(cpu_copies, *args, **kwargs)
+
+        def storage_view(t):
+            n = compute_required_storage_length(t.size(), t.stride(), 0)
+            return t.as_strided((n,), (1,))
+
+        refreshes = [
+            (storage_view(clone), storage_view(arg))
+            for clone, arg in zip(
+                (*cloned_args, *cloned_kwargs.values()), (*args, *kwargs.values())
+            )
+            if clone is not arg
+        ]
+
+        def setup():
+            for clone, arg in refreshes:
+                clone.copy_(arg)
+            self.restore_args_from_cpu(cpu_copies)
+            # reset to zero before evaluating any config
+            self.reset_to_zero_args(*args, **kwargs)
 
         def kernel_call():
             # Resolve the raw stream at call time rather than at closure-creation
             # time so that CUDA graph capture on a different stream works correctly.
             stream = device_interface.get_raw_stream(device_interface.current_device())
-            cloned_args, cloned_kwargs = self.maybe_clone_args(
-                cpu_copies, *args, **kwargs
-            )
             kernel_name = self.inductor_meta.get("kernel_name", "triton kernel")
-            # reset to zero before evaluating any config
-            self.reset_to_zero_args(*args, **kwargs)
             if autograd_profiler._is_profiler_enabled:
                 profiler_kwargs = self.get_profiler_kwargs(stream, launcher)
                 with torch._C._profiler._RecordFunctionFast(
@@ -2097,24 +2116,32 @@ class CachingAutotuner(KernelInterface):
                         launcher.config.kwargs,
                     )
                     raise
+
+        try:
+            # only use profiler when not already in a profiler instance
+            if with_profiler and not autograd_profiler._is_profiler_enabled:
+                from torch._inductor.utils import do_bench_using_profiling
+
+                def setup_and_call():
+                    setup()
+                    kernel_call()
+
+                return do_bench_using_profiling(setup_and_call, warmup=10, rep=40)
+
+            benchmark_kwargs = (
+                {}
+                if self.device_props.type == "cpu"
+                else {"rep": 40, "is_vetted_benchmarking": True}
+            )
+            result = benchmarker.benchmark(
+                fn=kernel_call,
+                device=self.device_props.type,
+                setup=setup,
+                **benchmark_kwargs,  # type: ignore[arg-type]
+            )
+        finally:
+            # The last launch mutated the args copied to the CPU.
             self.restore_args_from_cpu(cpu_copies)
-
-        # only use profiler when not already in a profiler instance
-        if with_profiler and not autograd_profiler._is_profiler_enabled:
-            from torch._inductor.utils import do_bench_using_profiling
-
-            return do_bench_using_profiling(kernel_call, warmup=10, rep=40)
-
-        benchmark_kwargs = (
-            {}
-            if self.device_props.type == "cpu"
-            else {"rep": 40, "is_vetted_benchmarking": True}
-        )
-        result = benchmarker.benchmark(
-            fn=kernel_call,
-            device=self.device_props.type,
-            **benchmark_kwargs,  # type: ignore[arg-type]
-        )
         # benchmarker.benchmark() returns float("inf") when catching an
         # "invalid configuration" exception (all other exceptions are re-raised)
         # or when no timing sample was positive; both are counted as invalid config.
