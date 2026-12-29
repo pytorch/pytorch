@@ -12784,6 +12784,28 @@ def forward(self, primals_1, tangents_1):
         ]
         return new_graph, cd_nodes, gi_nodes
 
+    def test_extract_graph_keeps_inputs_that_must_be_in_backward(self):
+        from torch._functorch._aot_autograd.descriptors import DummyAOTOutput
+
+        g = torch.fx.Graph()
+        x = g.placeholder("x")
+        given = g.call_function(torch.ops.aten.sin.default, (x,))
+        given.meta["partitioner_tag"] = "must_be_in_backward"
+        out = g.call_function(torch.ops.aten.cos.default, (given,))
+        g.output((out,))
+
+        def extract(inputs):
+            return _extract_graph_with_inputs_outputs(
+                g, inputs, [out], [DummyAOTOutput(0)], "forward"
+            )
+
+        self.assertEqual(
+            [n.name for n in extract([x, given]).find_nodes(op="placeholder")],
+            [x.name, given.name],
+        )
+        with self.assertRaisesRegex(AssertionError, "invalid"):
+            extract([x])
+
     def test_extract_graph_control_deps_mixed_validity(self):
         g, ins, outs, descs, _ = self._build_control_deps_graph(deps=["fwd", "bw"])
         _, cd_nodes, gi_nodes = self._extract_and_check(g, ins, outs, descs)
