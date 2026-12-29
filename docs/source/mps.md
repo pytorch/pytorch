@@ -14,6 +14,8 @@
     :nosignatures:
 
     is_available
+    is_initialized
+    device
     device_count
     synchronize
     get_rng_state
@@ -51,6 +53,7 @@
 .. autosummary::
     :toctree: generated
     :nosignatures:
+    :template: autosummary/classnoinheritance.rst
 
     event.Event
 
