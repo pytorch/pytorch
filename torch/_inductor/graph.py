@@ -147,6 +147,7 @@ if TYPE_CHECKING:
 
     from torch._higher_order_ops.effects import _EffectType
     from torch.fx import GraphModule
+    from torch.fx.experimental.proxy_tensor import _DecompositionTable
     from torch.fx.graph import Graph
 
     from .codegen.wrapper import PythonWrapperCodegen
@@ -432,7 +433,7 @@ class GraphLowering(torch.fx.Interpreter):
         name: str | None = None,
         inputs_to_check: Sequence[int] | None = None,
         fx_wrapper: bool = False,
-        get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] | None = None,
+        get_decomp_fn: Callable[..., _DecompositionTable] | None = None,
         partition_plan: GraphPartitionPlan | None = None,
     ) -> None:
         super().__init__(gm)
