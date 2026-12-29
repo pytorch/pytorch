@@ -14,11 +14,11 @@ from torch.utils import _pytree as pytree
 from .. import graph_break_hints, variables
 from ..exc import unimplemented
 from ..utils import _make_inlined, get_fake_value, unpack_iterable
+from ._hop_branches import _merge_graph_inputs
 from .base import VariableTracker
 from .higher_order_ops import (
     _call_function_and_unflatten_output,
     _check_supported_callable_arg,
-    _merge_graph_inputs,
     discard_graph_changes,
     get_tensor_storages,
     make_attr,
