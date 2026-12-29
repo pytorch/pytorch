@@ -27,8 +27,6 @@ from torch.testing._internal.common_utils import (
     skipIfRocm,
 )
 from torch.testing._internal.inductor_utils import (
-    GPU_TYPE,
-    HAS_GPU_AND_TRITON,
     HAS_TRITON,
     IS_BIG_GPU,
     requires_triton,
@@ -38,7 +36,7 @@ from torch.testing._internal.inductor_utils import (
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 
 
-class DeterministicTestGeneric(TestCase):
+class DeterministicTest(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
     def setUp(self) -> None:
@@ -335,7 +333,7 @@ class DeterministicTestAccelerator(TestCase):
         indices = torch.randint(0, 8, (65536,), device=device)
 
         _, (code,) = run_and_get_code(torch.compile(fn), grad, indices)
-        if device == "cuda":
+        if torch.device(device).type == "cuda":
             self.assertNotIn("embedding_dense_backward.default(", code)
 
         torch._dynamo.reset()
@@ -369,8 +367,7 @@ class DeterministicTestAccelerator(TestCase):
         with unittest.mock.patch.object(CachingAutotuner, "run", spy_run):
             yield launched
 
-    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
-    def test_persistent_reduction_deterministic_avoids_xblock_1(self):
+    def test_persistent_reduction_deterministic_avoids_xblock_1(self, device):
         from torch._inductor.utils import run_and_get_code
 
         # Strided slices with contiguous reduction dim (indexing r + stride * x)
@@ -393,7 +390,7 @@ class DeterministicTestAccelerator(TestCase):
 
         dtype = (
             torch.bfloat16
-            if get_interface_for_device(GPU_TYPE).is_bf16_supported(
+            if get_interface_for_device(torch.device(device)).is_bf16_supported(
                 including_emulation=False
             )
             else torch.float16
@@ -402,22 +399,22 @@ class DeterministicTestAccelerator(TestCase):
             (
                 "r32_slice0",
                 rms_rstd_slice0,
-                lambda: (torch.randn(16384, 128, device=GPU_TYPE, dtype=dtype),),
+                lambda: (torch.randn(16384, 128, device=device, dtype=dtype),),
             ),
             (
                 "r32_slice32",
                 rms_rstd_slice32,
-                lambda: (torch.randn(16384, 128, device=GPU_TYPE, dtype=dtype),),
+                lambda: (torch.randn(16384, 128, device=device, dtype=dtype),),
             ),
             (
                 "r24_nonpow2",
                 rms_rstd_r24_nonpow2,
-                lambda: (torch.randn(16384, 128, device=GPU_TYPE, dtype=dtype),),
+                lambda: (torch.randn(16384, 128, device=device, dtype=dtype),),
             ),
             (
                 "r8_slice0",
                 rms_rstd_r8,
-                lambda: (torch.randn(16384, 64, device=GPU_TYPE, dtype=dtype),),
+                lambda: (torch.randn(16384, 64, device=device, dtype=dtype),),
             ),
         ]
         for label, fn, make_args in cases:
@@ -442,7 +439,10 @@ class DeterministicTestAccelerator(TestCase):
                         xblock = cfg_kwargs["XBLOCK"]
                         self.assertEqual(num_configs, 1)
                         self.assertGreater(xblock, 1)
-                        if GPU_TYPE == "cuda" and not torch.version.hip:
+                        if (
+                            torch.device(device).type == "cuda"
+                            and not torch.version.hip
+                        ):
                             if label == "r8_slice0":
                                 self.assertEqual((xblock, num_warps), (32, 2))
                             else:
@@ -451,8 +451,7 @@ class DeterministicTestAccelerator(TestCase):
                     for _ in range(5):
                         self.assertTrue(torch.equal(out, compiled(*args)))
 
-    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
-    def test_persistent_reduction_3d_tiled_deterministic(self):
+    def test_persistent_reduction_3d_tiled_deterministic(self, device):
         from torch._inductor.utils import run_and_get_code
 
         def fn(a, b):
@@ -461,13 +460,13 @@ class DeterministicTestAccelerator(TestCase):
         torch.manual_seed(0)
         dtype = (
             torch.bfloat16
-            if get_interface_for_device(GPU_TYPE).is_bf16_supported(
+            if get_interface_for_device(torch.device(device)).is_bf16_supported(
                 including_emulation=False
             )
             else torch.float16
         )
-        a = torch.randn(32, 4096, 8, device=GPU_TYPE, dtype=dtype)
-        b = torch.randn(32, 8, 4096, device=GPU_TYPE, dtype=dtype)
+        a = torch.randn(32, 4096, 8, device=device, dtype=dtype)
+        b = torch.randn(32, 8, 4096, device=device, dtype=dtype)
         ref = fn(a.float(), b.float()).to(dtype)
 
         torch._dynamo.reset()
@@ -485,14 +484,13 @@ class DeterministicTestAccelerator(TestCase):
             self.assertIn("YBLOCK", cfg_kwargs)
             xblock, yblock = cfg_kwargs["XBLOCK"], cfg_kwargs["YBLOCK"]
             self.assertGreater(xblock * yblock, 8)
-            if GPU_TYPE == "cuda" and not torch.version.hip:
+            if torch.device(device).type == "cuda" and not torch.version.hip:
                 self.assertEqual((xblock, yblock, num_warps), (8, 4, 4))
             torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
             for _ in range(5):
                 self.assertTrue(torch.equal(out, compiled(a, b)))
 
-    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
-    def test_strided_rms_norm_fwd_bwd_deterministic(self):
+    def test_strided_rms_norm_fwd_bwd_deterministic(self, device):
         def fn(t, weight):
             return torch.nn.functional.rms_norm(t[:, :32], (32,), weight)
 
@@ -506,14 +504,14 @@ class DeterministicTestAccelerator(TestCase):
         torch.manual_seed(0)
         dtype = (
             torch.bfloat16
-            if get_interface_for_device(GPU_TYPE).is_bf16_supported(
+            if get_interface_for_device(torch.device(device)).is_bf16_supported(
                 including_emulation=False
             )
             else torch.float16
         )
-        x = torch.randn(16384, 128, device=GPU_TYPE, dtype=dtype)
-        w = torch.randn(32, device=GPU_TYPE, dtype=dtype)
-        dy = torch.randn(16384, 32, device=GPU_TYPE, dtype=dtype)
+        x = torch.randn(16384, 128, device=device, dtype=dtype)
+        w = torch.randn(32, device=device, dtype=dtype)
+        dy = torch.randn(16384, 32, device=device, dtype=dtype)
         eager_out = run_fwd_bwd(fn, x, w, dy)
 
         torch._dynamo.reset()
@@ -549,9 +547,8 @@ class DeterministicTestAccelerator(TestCase):
             for a, b in zip(out, out2):
                 self.assertTrue(torch.equal(a, b))
 
-    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     @inductor_config.patch(batch_invariant=True)
-    def test_persistent_reduction_small_rnumel_batch_invariance(self):
+    def test_persistent_reduction_small_rnumel_batch_invariance(self, device):
         FULL = 1024
 
         def strided_fn(x):
@@ -564,14 +561,14 @@ class DeterministicTestAccelerator(TestCase):
         torch.manual_seed(0)
         dtype = (
             torch.bfloat16
-            if get_interface_for_device(GPU_TYPE).is_bf16_supported(
+            if get_interface_for_device(torch.device(device)).is_bf16_supported(
                 including_emulation=False
             )
             else torch.float16
         )
-        x_strided = torch.randn(FULL, 128, device=GPU_TYPE, dtype=dtype)
-        x_contig = torch.randn(FULL, 32, device=GPU_TYPE, dtype=dtype)
-        w = torch.randn(32, device=GPU_TYPE, dtype=dtype)
+        x_strided = torch.randn(FULL, 128, device=device, dtype=dtype)
+        x_contig = torch.randn(FULL, 32, device=device, dtype=dtype)
+        w = torch.randn(32, device=device, dtype=dtype)
 
         with self._capture_persistent_reduction_configs() as launched:
             # 1. Strided ReductionHint.DEFAULT persistent reduction (rnumel=32).
