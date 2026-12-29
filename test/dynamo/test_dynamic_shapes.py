@@ -18,6 +18,7 @@ try:
         test_itertools,
         test_misc,
         test_modules,
+        test_numpy,
         test_repros,
         test_sdpa,
         test_subgraphs,
@@ -32,6 +33,7 @@ except ImportError:
     import test_misc
 
     import test_modules
+    import test_numpy
     import test_repros
     import test_sdpa
     import test_subgraphs
@@ -75,6 +77,7 @@ tests = [
     test_functions.FunctionTests,
     test_itertools.ItertoolsTests,
     test_misc.MiscTests,
+    test_numpy.NumpyTests,
     test_repros.ReproTests,
     test_modules.NNModuleTests,
     test_export.ExportTests,
