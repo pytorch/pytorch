@@ -7,12 +7,17 @@ from pathlib import Path
 from unittest import mock
 
 import torch
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    TestCase,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
-from benchmarks.dynamo import common
+from benchmarks.dynamo import common, perf_cli
 
 
 sys.path.remove(str(REPO_ROOT))
@@ -56,6 +61,35 @@ class BenchmarkRunnerTests(TestCase):
         imported.assert_called_once_with("diffusers.models.transformers.transformer_2d")
         self.assertIsInstance(policy, ModuleWrapPolicy)
         self.assertTrue(policy(Transformer2DModel(), recurse=False))
+
+
+@instantiate_parametrized_tests
+class PerfCliTests(TestCase):
+    @parametrize(
+        "config,warm",
+        [
+            ("inductor_no_cudagraphs_torchbench_bfloat16_inference_cuda_b200", True),
+            ("inductor_cpp_wrapper_torchbench_bfloat16_inference_cuda_b200", True),
+            ("inductor_deterministic_perf_torchbench_amp_training_cuda_h100", True),
+            ("inductor_no_cudagraphs_torchbench_amp_training_rocm", True),
+            # A cudagraph replay does not allocate, so its warm peak is too low.
+            ("inductor_with_cudagraphs_torchbench_bfloat16_inference_cuda_b200", False),
+            ("inductor_dynamic_torchbench_bfloat16_inference_cuda_b200", False),
+            ("inductor_max_autotune_torchbench_bfloat16_inference_cuda_b200", False),
+            # The aot_inductor warmup loads the model without calling it.
+            ("inductor_aot_inductor_torchbench_bfloat16_inference_cuda_b200", False),
+            # CPU memory is the process RSS, which a warm call does not reset.
+            ("inductor_no_cudagraphs_torchbench_amp_inference_cpu_x86", False),
+            # The harness does not measure memory on XPU.
+            ("inductor_no_cudagraphs_torchbench_bfloat16_inference_xpu", False),
+        ],
+    )
+    def test_repro_command_warm_peak_memory(self, config, warm):
+        command = perf_cli.config_to_command(config, "torchbench").split()
+        self.assertEqual("--use-warm-peak-memory" in command, warm)
+        if warm:
+            self.assertIn("--disable-cudagraphs", command)
+            self.assertEqual(command[command.index("--device") + 1], "cuda")
 
 
 if __name__ == "__main__":

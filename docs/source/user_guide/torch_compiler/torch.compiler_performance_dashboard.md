@@ -16,11 +16,12 @@ selected to view tables and graphs with different options. In addition to the pa
 performance metrics reported there: ``Geometric mean speedup``, ``Mean compilation time``, and
 ``Peak memory footprint compression ratio``.
 Both ``Geometric mean speedup`` and ``Peak memory footprint compression ratio`` are compared against
-the PyTorch eager performance, and the larger the better. On CUDA and ROCm, the TorchInductor settings without
-cudagraphs measure peak memory over one call after warmup, so it leaves out compilation; the settings with
-cudagraphs and the AOTInductor setting include compilation. Each individual performance number on those tables
-can be clicked, which will bring you to a view with detailed numbers for all the tests in that specific
-benchmark suite.
+the PyTorch eager performance, and the larger the better. On CUDA and ROCm, the ``default``, ``cpp_wrapper`` and
+``deterministic_perf`` settings measure peak memory over one call after warmup, so it leaves out compilation.
+The settings that run with cudagraphs, ``dynamic`` among them, measure it over compilation and warmup. The
+``aot_inductor`` number is the peak of compiling and loading the model and includes no inference call.
+Each individual performance number on those tables can be clicked, which will bring you to a view with detailed
+numbers for all the tests in that specific benchmark suite.
 
 ## What is measured on the dashboard?
 
