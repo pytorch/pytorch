@@ -107,7 +107,6 @@ except ImportError:
         UnprintableError,
     )
 
-
 MY_LAMBDA = lambda x: x + 1  # noqa: E731
 
 EPS = torch.tensor(1e-7)
