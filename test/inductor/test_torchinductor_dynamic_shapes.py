@@ -696,6 +696,16 @@ _SYM_SCALARS = {
 }
 
 
+_TENSOR_TENSOR_CASES = {
+    "same_shape": lambda op, a, b: op(a, b),
+    "sliced": lambda op, a, b: op(a[2:], b[:-2]),
+    "broadcast": lambda op, a, b: (op(a, b[:, :1]), op(a[0], b)),
+    "int": lambda op, a, b: op((a * 10).int(), (b * 10).int().abs() + 1),
+    "float_int": lambda op, a, b: op(a, (b * 10).int().abs() + 1),
+    "int32_int64": lambda op, a, b: op((a * 10).int(), (b * 10).long().abs() + 1),
+}
+
+
 class TestInductorDynamic(DynamicShapesTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
     # Lets instantiate_device_type_tests record the device it built each
@@ -3408,7 +3418,7 @@ else:
     @parametrize("dtype", [torch.float32, torch.int32])
     @parametrize("rounding_mode", ["floor", "trunc"])
     @parametrize("scalar", list(_SYM_SCALARS))
-    def test_div_rounding_mode_sym_scalar(self, device, scalar, rounding_mode, dtype):
+    def test_sym_scalar_div_rounding_mode(self, device, scalar, rounding_mode, dtype):
         sym = _SYM_SCALARS[scalar]
 
         def fn(x, t):
@@ -3421,7 +3431,6 @@ else:
     @parametrize("scalar", list(_SYM_SCALARS))
     @parametrize("op", ["add", "sub", "mul", "div", "floor_divide"])
     def test_sym_scalar_first(self, device, op, scalar):
-        # s + x and s * x are swapped to tensor-first, so call the torch functions
         aten = torch.ops.aten
         torch_op = getattr(torch, op)
         target = (
@@ -3433,6 +3442,13 @@ else:
             return torch_op(sym(x, t), x)
 
         self._check_sym_scalar(device, target, fn)
+
+    @config.patch(fx_graph_cache=False)
+    def test_sym_scalar_rsub(self, device):
+        def fn(x, t):
+            return (x.shape[0] - 3) - x
+
+        self._check_sym_scalar(device, torch.ops.aten.sub.Tensor, fn)
 
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     @config.patch(fx_graph_cache=False)
@@ -3456,13 +3472,22 @@ else:
 
     @config.patch(fx_graph_cache=False)
     @parametrize("op", ["add", "sub", "mul", "div"])
-    def test_scalar_overload_sym_scalar(self, device, op):
+    def test_sym_scalar_scalar_overload(self, device, op):
         target = getattr(torch.ops.aten, op).Scalar
 
         def fn(x, t):
             n = x.shape[0] - 3
-            # add and sub also take alpha positionally
             return target(x, n, n) if op in ("add", "sub") else target(x, n)
+
+        self._check_sym_scalar(device, target, fn)
+
+    @config.patch(fx_graph_cache=False)
+    @parametrize("rounding_mode", ["floor", "trunc"])
+    def test_sym_scalar_div_scalar_mode(self, device, rounding_mode):
+        target = torch.ops.aten.div.Scalar_mode
+
+        def fn(x, t):
+            return target(x, x.shape[0] - 3, rounding_mode=rounding_mode)
 
         self._check_sym_scalar(device, target, fn)
 
@@ -3482,7 +3507,7 @@ else:
     @config.patch(fx_graph_cache=False)
     @parametrize("scalar", list(_SYM_SCALARS))
     @parametrize("op", ["add", "sub", "mul", "div"])
-    def test_complex_sym_scalar(self, device, op, scalar):
+    def test_sym_scalar_complex(self, device, op, scalar):
         torch_op = getattr(torch, op)
         target = getattr(torch.ops.aten, op).Tensor
         sym = _SYM_SCALARS[scalar]
@@ -3502,35 +3527,28 @@ else:
         self.assertIsInstance(scalars[0], sympy.Expr)
 
     @config.patch(fx_graph_cache=False)
+    @parametrize("case", list(_TENSOR_TENSOR_CASES))
     @parametrize("op", ["add", "sub", "mul", "div", "div_trunc", "floor_divide"])
-    def test_tensor_tensor_symbolic_shapes(self, device, op):
+    def test_arithmetic_tensor_tensor(self, device, op, case):
+        aten = torch.ops.aten
         if op == "div_trunc":
             torch_op = functools.partial(torch.div, rounding_mode="trunc")
         else:
             torch_op = getattr(torch, op)
+        if op in ("div_trunc", "floor_divide"):
+            target = aten.div.Tensor_mode
+        else:
+            target = getattr(aten, op).Tensor
+        case_fn = _TENSOR_TENSOR_CASES[case]
 
         def make_inputs(n):
             return [torch.randn(n, 3, device=device) for _ in range(2)]
 
-        def make_int_inputs(n):
-            a, b = [(x * 10).to(torch.int32) for x in make_inputs(n)]
-            return a, b.abs() + 1  # avoid integer division by zero
+        def fn(a, b):
+            return case_fn(torch_op, a, b)
 
-        def same_shape(a, b):
-            return torch_op(a, b)
-
-        def sliced(a, b):
-            return torch_op(a[2:], b[:-2])
-
-        def broadcast(a, b):
-            return torch_op(a, b[:, :1]), torch_op(a[0], b)
-
-        def mixed_dtype(a, b):
-            return torch_op(a, (b * 100).to(torch.int32))
-
-        for fn in (same_shape, sliced, broadcast, mixed_dtype):
-            self._check_symint_lowering(fn, make_inputs)
-        self._check_symint_lowering(same_shape, make_int_inputs)
+        calls = self._check_symint_lowering(fn, make_inputs)
+        self.assertIn(target, [t for t, _ in calls])
 
     @onlyCPU
     def test_arithmetic_constant_folding(self, device):
