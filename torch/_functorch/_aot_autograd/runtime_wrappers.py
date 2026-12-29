@@ -2508,7 +2508,12 @@ def merge_view_inputs(
             )
             # We don't actually have a convenient way of going from storage -> tensor,
             # So using set_() here (we suffer some minor overhead, but this case is rare).
-            synthetic_base.set_(example_alias.untyped_storage())
+            # Pass the size explicitly: set_(storage) computes it in C++ from the
+            # concrete number of bytes, which fails if that is symbolic.
+            storage = example_alias.untyped_storage()
+            synthetic_base.set_(
+                storage, 0, (storage.nbytes() // synthetic_base.itemsize,), (1,)
+            )
             synthetic_base_desc = SyntheticBaseAOTInput(fwd_inputs_descs[example_idx])
         else:
             # Case where all of the aliases require gradients, and have the same _base.
