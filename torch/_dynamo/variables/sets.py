@@ -455,11 +455,6 @@ class BaseSetVariable(VariableTracker):
     ) -> VariableTracker:
         return set_copy(self)
 
-    def getitem_const(
-        self, tx: "InstructionTranslatorBase", arg: VariableTracker
-    ) -> VariableTracker:
-        raise RuntimeError("Illegal to getitem on a set")
-
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         if self.source and not is_constant_source(self.source):
             tx.output.guard_on_key_order.add(self.source)

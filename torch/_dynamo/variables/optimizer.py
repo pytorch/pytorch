@@ -318,7 +318,8 @@ class OptimizerVariable(UserDefinedObjectVariable):
                             )
                             break
 
-            params_vt = group_vt.getitem_const(tx, ConstantVariable.create("params"))
+            params_key = ConstantVariable.create("params")
+            params_vt = group_vt.mp_subscript_impl(tx, params_key)
             all_static = True
             non_static_grads = []
             for p, p_vt in zip(group["params"], unpack_iterable(tx, params_vt)):
