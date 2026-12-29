@@ -242,7 +242,12 @@ class PackageImporter(Importer):
                 )
                 if isinstance(self.zip_reader, torch._C.PyTorchFileReader):
                     storage_context.add_storage(name, tensor)
-                storage = tensor._typed_storage()
+                    storage = tensor._typed_storage()
+                else:
+                    # DirectoryReader returns a _HasStorage wrapper, not a Tensor.
+                    storage = torch.storage.TypedStorage(
+                        wrap_storage=tensor.storage(), dtype=dtype, _internal=True
+                    )
             loaded_storages[key] = restore_location(storage, location)
 
         def persistent_load(saved_id):
