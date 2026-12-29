@@ -180,17 +180,14 @@ class TestFullyShardForwardInputs(FSDPTestMultiThread):
 
         class ParamlessModule(nn.Module):
             def forward(self, x: torch.Tensor, ys: tuple[torch.Tensor, ...]):
-                # Check that FSDP moved the inputs to GPU, including recursing
-                # into the tuple data structure
-                # Skip device check for CPU since torch.device("cpu") and
-                # torch.device("cpu", 0) are semantically equivalent but not equal
-                if device.type != "cpu":
-                    if not (x.device == device):
-                        raise AssertionError(f"Expects {device} but got {x.device}")
-                    if not (ys[0].device == device):
-                        raise AssertionError(f"Expects {device} but got {ys[0].device}")
-                    if not (ys[1].device == device):
-                        raise AssertionError(f"Expects {device} but got {ys[1].device}")
+                # Check that FSDP moved the inputs to the accelerator, including
+                # recursing into the tuple data structure
+                if not (x.device == device):
+                    raise AssertionError(f"Expects {device} but got {x.device}")
+                if not (ys[0].device == device):
+                    raise AssertionError(f"Expects {device} but got {ys[0].device}")
+                if not (ys[1].device == device):
+                    raise AssertionError(f"Expects {device} but got {ys[1].device}")
                 y = ys[0] + ys[1]
                 return x + y + 1
 
@@ -204,8 +201,8 @@ class TestFullyShardForwardInputs(FSDPTestMultiThread):
         model(x, ys)
 
     def test_root_no_forward_inputs(self, device):
-        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
+        mesh = init_device_mesh(device_type, (self.world_size,))
         device = torch.device(device_type, 0)
 
         class ParameterOnlyModule(nn.Module):
@@ -232,8 +229,8 @@ class TestFullyShardRegisteredParams(FSDPTestMultiThread):
 
     def test_param_registration_after_forward(self, device):
         """Tests the parameter registration after forward."""
-        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
+        mesh = init_device_mesh(device_type, (self.world_size,))
         device = torch.device(device_type, 0)
         # Single FSDP group
         for reshard_after_forward in (True, False, 2, None):
@@ -303,8 +300,8 @@ class TestFullyShardRegisteredParams(FSDPTestMultiThread):
     @skip_if_lt_x_gpu(4, allow_cpu=True)
     def test_keep_unsharded_storage_with_post_forward_reshard(self, device):
         """Tests storage retention when resharding to a smaller mesh."""
-        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
+        mesh = init_device_mesh(device_type, (self.world_size,))
         device = torch.device(device_type, 0)
         model = nn.Linear(8, 8, device=device)
         fully_shard(model, reshard_after_forward=2, mesh=mesh)
@@ -334,8 +331,8 @@ class TestFullyShardRegisteredParams(FSDPTestMultiThread):
 
     def test_param_registration_after_backward(self, device):
         """Tests the parameter registration after backward."""
-        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
+        mesh = init_device_mesh(device_type, (self.world_size,))
         device = torch.device(device_type, 0)
         # Single FSDP group
         for reshard_after_forward in (True, False, 2):
@@ -363,8 +360,8 @@ class TestFullyShardRegisteredParams(FSDPTestMultiThread):
             self._assert_dtensor_params(model.parameters())
 
     def test_modules_to_run_forward_empty_for_single_module(self, device):
-        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
+        mesh = init_device_mesh(device_type, (self.world_size,))
         # ``_force_complete_incomplete_states`` guards on
         # ``_modules_to_run_forward`` being non-empty. Single-module
         # ``fully_shard(m)`` registers the raw pre/post hooks instead of
@@ -419,8 +416,8 @@ class TestFullyShardCastAfterInit(FSDPTestMultiThread):
     @wrapSwapTensorsTest(True)
     def test_to_float64_after_init(self, device):
         """Tests that the user can cast the module to float64 after init."""
-        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
+        mesh = init_device_mesh(device_type, (self.world_size,))
         # NOTE: Test fp64 instead of a lower precision dtype like bf16 for
         # better numerics. The important part is changing the dtype.
         torch.manual_seed(42)
@@ -464,8 +461,9 @@ class TestFullyShardCastAfterInit(FSDPTestMultiThread):
     def test_conversion_preserves_grad_dtype_policy(self, device):
         device_type = torch.device(device).type
         self.run_subtests(
-            {"grad_dtype": [torch.float32, None], "device_type": [device_type]},
+            {"grad_dtype": [torch.float32, None]},
             self._test_conversion_preserves_grad_dtype_policy,
+            device_type=device_type,
         )
 
     def _test_conversion_preserves_grad_dtype_policy(self, grad_dtype, device_type):
@@ -495,8 +493,8 @@ class TestFullyShardCastAfterInit(FSDPTestMultiThread):
             self.assertEqual(param.grad.dtype, torch.float32)
 
     def test_grad_dtype_set_after_fully_shard(self, device):
-        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
+        mesh = init_device_mesh(device_type, (self.world_size,))
         model = nn.Linear(4, 4, bias=False, device=device_type, dtype=torch.bfloat16)
         fully_shard(model, mesh=mesh)
         # load_state_dict(assign=True) registers a parameter without
@@ -1975,8 +1973,8 @@ class TestFullyShardShardPlacementFnMultiThread(FSDPTestMultiThread):
         return 4
 
     def test_shard_placement_fn_contiguous_params_grads(self, device):
-        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
+        mesh = init_device_mesh(device_type, (self.world_size,))
         dim = 4
         model = MLP(dim=dim)
 
@@ -2010,8 +2008,8 @@ class TestFullyShardShardPlacementFnMultiThread(FSDPTestMultiThread):
             self.assertTrue(param.grad.to_local().is_contiguous())
 
     def test_uneven_shard_dim1_bf16_all_gather(self, device):
-        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
+        mesh = init_device_mesh(device_type, (self.world_size,))
         # The columns of the (9, 13) weight split 4, 4, 4, 1 and those of the
         # (4, 9) weight 3, 3, 3, 0: full shards take the bf16 foreach-copy fast
         # path into the all-gather, while the others are padded first
@@ -2042,12 +2040,9 @@ class TestFullyShardShardPlacementFnMultiThread(FSDPTestMultiThread):
             ),
         ]
         self.run_subtests(
-            {
-                "mesh": meshes,
-                "reshard_after_forward": [True, False, 2],
-                "device_type": [device_type],
-            },
+            {"mesh": meshes, "reshard_after_forward": [True, False, 2]},
             self._test_train_parity_uneven_shard_dim1,
+            device_type=device_type,
         )
 
     def _test_train_parity_uneven_shard_dim1(
@@ -2116,8 +2111,8 @@ class TestFullyShardShardPlacementFnMultiThread(FSDPTestMultiThread):
             optim.zero_grad()
 
     def test_uneven_shard_dim1_load_state_dict_assign(self, device):
-        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         device_type = torch.device(device).type
+        mesh = init_device_mesh(device_type, (self.world_size,))
         # distribute_tensor leaves rank 3's empty (4, 0) shard of a (4, 5) weight
         # with the strides of the tensor it views, so FSDP gives it the
         # contiguous strides of its gradient, as fused optimizers require
@@ -3711,9 +3706,9 @@ class TestFullyShardWorldSize1(FSDPTestMultiThread):
                     [(16, 17), (17, 8)],
                 ],
                 "use_shard_placement_fn": [False],
-                "device_type": [device_type],
             },
             self._test_train_parity_single_group,
+            device_type=device_type,
         )
 
     def _test_train_parity_single_group(
@@ -3734,7 +3729,8 @@ class TestFullyShardWorldSize1(FSDPTestMultiThread):
             return Shard(param.shape.index(max(param.shape)))
 
         shard_placement_fn = _shard_placement_fn if use_shard_placement_fn else None
-        fully_shard(model, shard_placement_fn=shard_placement_fn)
+        mesh = init_device_mesh(device_type, (self.world_size,))
+        fully_shard(model, shard_placement_fn=shard_placement_fn, mesh=mesh)
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
         torch.manual_seed(42 + self.rank + 1)
         inp = (torch.randn((4, lin_shapes[0][0]), device=device_type),)
