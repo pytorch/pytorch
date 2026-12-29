@@ -819,6 +819,90 @@ class TestPatternMatcherGeneric(TestPatternMatcherBase):
                 rtol=0.07,
             )
 
+    @skipIfNoDynamoSupport
+    def test_woq_int8_preserves_expand_and_reshape_shapes(self, device):
+        class BmmExpand(torch.nn.Module):
+            def forward(self, x, w, scale):
+                a = x.expand(2, 2, 32)
+                b = w.to(torch.bfloat16).t().expand(2, 32, 16)
+                return torch.bmm(a, b) * scale
+
+        class MmReshapePrefix(torch.nn.Module):
+            def forward(self, x, w, scale):
+                w_t = w.to(torch.bfloat16).permute(1, 0)
+                return torch.mm(x.reshape(4, 32), w_t).reshape(1, 4, 16) * scale
+
+        class MmReshapeBroadcast(torch.nn.Module):
+            def forward(self, x, w, scale):
+                w_t = w.to(torch.bfloat16).permute(1, 0)
+                return torch.mm(x, w_t).reshape(64, 1) * scale
+
+        class MmZeroSizeInnerDimReshape(torch.nn.Module):
+            def forward(self, x, w, scale):
+                w_t = w.to(torch.bfloat16).permute(1, 0)
+                return torch.mm(x.reshape(0, 16), w_t).reshape(0, 2, 16) * scale
+
+        class MmScaleBroadcast(torch.nn.Module):
+            def forward(self, x, w, scale):
+                w_t = w.to(torch.bfloat16).permute(1, 0)
+                return torch.mm(x, w_t) * scale
+
+        w = torch.ones(16, 32, dtype=torch.int8, device=device)
+        scale = torch.ones(16, dtype=torch.bfloat16, device=device)
+        skipped_cases = [
+            (
+                BmmExpand(),
+                (torch.ones(1, 2, 32, dtype=torch.bfloat16, device=device), w, scale),
+            ),
+            (
+                MmReshapePrefix(),
+                (torch.ones(2, 2, 32, dtype=torch.bfloat16, device=device), w, scale),
+            ),
+            (
+                MmReshapeBroadcast(),
+                (torch.ones(4, 32, dtype=torch.bfloat16, device=device), w, scale),
+            ),
+            (
+                MmZeroSizeInnerDimReshape(),
+                (
+                    torch.empty(0, 2, 32, dtype=torch.bfloat16, device=device),
+                    torch.ones(16, 16, dtype=torch.int8, device=device),
+                    scale,
+                ),
+            ),
+            (
+                MmScaleBroadcast(),
+                (
+                    torch.ones(4, 32, dtype=torch.bfloat16, device=device),
+                    w,
+                    torch.ones(2, 4, 16, dtype=torch.bfloat16, device=device),
+                ),
+            ),
+        ]
+        for freezing in (False, True):
+            with config.patch({"freezing": freezing}), torch.no_grad():
+                for mod, args in skipped_cases:
+                    torch._dynamo.reset()
+                    counters.clear()
+                    expected = mod(*args)
+                    opt = torch.compile(mod, backend="inductor", fullgraph=True)
+                    actual = opt(*args)
+                    self.assertEqual(actual.shape, expected.shape)
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(counters["inductor"]["woq_matcher_count"], 0)
+
+        with config.patch({"freezing": True}), torch.no_grad():
+            torch._dynamo.reset()
+            counters.clear()
+            mod = BmmExpand()
+            args = (torch.ones(2, 2, 32, dtype=torch.bfloat16, device=device), w, scale)
+            expected = mod(*args)
+            opt = torch.compile(mod, backend="inductor", fullgraph=True)
+            actual = opt(*args)
+            self.assertEqual(actual.shape, expected.shape)
+            self.assertEqual(actual, expected)
+            self.assertEqual(counters["inductor"]["woq_matcher_count"], 1)
+
 
 class TestPatternMatcher(TestPatternMatcherBase):
     # Note: tests containing the pattern *qconv2d* were removed in PR #169151 (PT2E migration to torchao).
