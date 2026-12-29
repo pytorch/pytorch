@@ -1,10 +1,12 @@
 # Owner(s): ["module: dynamo"]
 import dataclasses
 import gc
+import inspect
 import json
 import os
 import pprint
 import sys
+import types
 import unittest
 from unittest import mock
 from unittest.mock import patch
@@ -54,6 +56,52 @@ class TestUtils(TestCase):
     )
     def test_is_function_recognizes_function_types(self, fn):
         self.assertTrue(utils.is_function(fn))
+
+    def test_fast_getattr_static(self):
+        class C:
+            __slots__ = ("slot",)
+
+            def __getattr__(self, name):
+                raise AssertionError("ran user code")
+
+        def fn(x):
+            return x + 1
+
+        fn.marker = fn
+        method = types.MethodType(fn, self)
+        for obj in (
+            fn,
+            method,
+            len,
+            str.lower,
+            object.__eq__,
+            C,
+            C(),
+            torch.nn.ReLU(),
+            torch.add,
+            1,
+            None,
+        ):
+            for name in ("marker", "_dynamo_forbidden", "slot"):
+                expected = inspect.getattr_static(obj, name, "default")
+                self.assertIs(utils.fast_getattr_static(obj, name, "default"), expected)
+
+    def test_unwrap_with_attr_name_if_wrapper(self):
+        def fn(x):
+            return x + 1
+
+        compiled = torch.compile(fn, backend="eager")
+        unwrapped = utils.unwrap_with_attr_name_if_wrapper(compiled)
+        self.assertEqual(unwrapped, (fn, "_torchdynamo_inline"))
+        for f in (
+            fn,
+            len,
+            str.lower,
+            object.__eq__,
+            types.MethodType(compiled, self),
+            torch.nn.ReLU(),
+        ):
+            self.assertEqual(utils.unwrap_with_attr_name_if_wrapper(f), (f, None))
 
     def test_preserve_rng_state_explicit_accelerator(self):
         device_state = torch.tensor([1], dtype=torch.uint8)
@@ -474,6 +522,30 @@ class TestUtils(TestCase):
 
         self.assertIsInstance(parsed, dict)
         self.assertNotIn("ignore_logging_functions", parsed)
+
+    def test_config_json_for_logging(self):
+        def logged():
+            return (
+                utils._get_dynamo_config_for_logging(),
+                utils._scrubbed_inductor_config_for_logging(),
+                utils._compiler_config_for_logging(),
+            )
+
+        before = logged()
+        with patch.object(utils.json, "dumps", side_effect=AssertionError):
+            self.assertEqual(logged(), before)
+
+        with (
+            dynamo_config.patch(recompile_limit=17),
+            # Equal to the default, True, but a different value in JSON.
+            inductor_config.patch(pattern_matcher=1),
+            compiler_config.patch(job_id="some job"),
+        ):
+            dynamo, inductor, compiler = logged()
+            self.assertIn('"recompile_limit": 17', dynamo)
+            self.assertIn('"pattern_matcher": 1', inductor)
+            self.assertIn('"job_id": "some job"', compiler)
+        self.assertEqual(logged(), before)
 
     def test_enumerate_items_with_dict_position_snapshots(self):
         # VariableBuilder wraps a dict by consuming this generator lazily inside
