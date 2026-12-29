@@ -10,7 +10,6 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 from tools.linter.adapters.raw_vt_construction_linter import (
-    _BUILDER_FILES,
     _discover_variable_tracker_classes,
     check_file,
     main,
@@ -480,15 +479,10 @@ class TestRawVTConstructionLinter(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(self.check(source), [])
 
-    def test_only_builder_and_its_listed_parts_are_exempt(self) -> None:
+    def test_only_main_builder_is_exempt(self) -> None:
         source = "from torch._dynamo.variables import ValueVariable\nValueVariable(1)\n"
-        for name in sorted(_BUILDER_FILES):
-            with self.subTest(name=name):
-                exempt = self.check(source, f"torch/_dynamo/variables/{name}")
-                self.assertEqual(exempt, [])
-                self.assertEqual(len(self.check(source, f"torch/_dynamo/{name}")), 1)
-        near_miss = "torch/_dynamo/variables/_builder_other.py"
-        self.assertEqual(len(self.check(source, near_miss)), 1)
+        self.assertEqual(self.check(source, "torch/_dynamo/variables/builder.py"), [])
+        self.assertEqual(len(self.check(source, "torch/_dynamo/builder.py")), 1)
 
     def test_syntax_error_is_a_lint_message(self) -> None:
         messages = self.check("if:\n")
