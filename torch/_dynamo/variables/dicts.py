@@ -2152,14 +2152,26 @@ if torch._has_frozendict:
             "__reversed__": Method(lambda self, *_: self.unsupported("__reversed__")),
         }
 
-        def _literal_snapshot(
-            self,
-            *,
-            for_repr: bool = False,
-        ) -> "torch._frozendict[Any, Any]":
+        def _literal_snapshot(self, op: str) -> "torch._frozendict[Any, Any]":
+            def check_digits(v: object) -> None:
+                # Stay below Python's minimum decimal digit limit even if it changes.
+                if (
+                    type(v) is int
+                    and v.bit_length() > 3 * sys.int_info.str_digits_check_threshold
+                ):
+                    self.unsupported(f"frozendict {op} with large integers")
+
             # Let CPython hash and format only values with no user callbacks or identity hashes.
             items = {}
             for key, value in self.items.items():
+                # Guards and recompile hints can format integers even for hash().
+                name = key.vt.as_python_constant()
+                check_digits(name)
+                if (
+                    type(value) is variables.LazyConstantVariable
+                    and not value.is_realized()
+                ):
+                    check_digits(value.peek_value())
                 value = value.realize()
                 if (
                     isinstance(value, variables.SymNodeVariable)
@@ -2173,15 +2185,7 @@ if torch._has_frozendict:
                     item = value.value
                 else:
                     self.unsupported("non-literal frozendict hash or repr")
-                name = key.vt.as_python_constant()
-                # The decimal digit limit can change between calls. Three bits per
-                # digit gives a conservative bound below Python's minimum limit.
-                if for_repr and any(
-                    type(v) is int
-                    and v.bit_length() > 3 * sys.int_info.str_digits_check_threshold
-                    for v in (name, item)
-                ):
-                    self.unsupported("frozendict repr with large integers")
+                check_digits(item)
                 items[name] = item
             return torch._frozendict(items)
 
@@ -2193,10 +2197,10 @@ if torch._has_frozendict:
                 or tx.export
             ):
                 self.unsupported("process-dependent frozendict hash")
-            return hash(self._literal_snapshot()), False
+            return hash(self._literal_snapshot("hash")), False
 
         def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-            return ConstantVariable.create(repr(self._literal_snapshot(for_repr=True)))
+            return ConstantVariable.create(repr(self._literal_snapshot("repr")))
 
         def _non_mapping_result(self, other: VariableTracker) -> VariableTracker:
             # Eager ignores set elements. Tracing them can replay their __hash__.
