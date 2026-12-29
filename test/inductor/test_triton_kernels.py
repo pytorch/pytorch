@@ -88,6 +88,7 @@ from torch.testing._internal.logging_utils import log_settings, logs_to_string
 # Defines all the kernels for tests
 from torch.testing._internal.triton_utils import *  # noqa: F403
 from torch.utils._triton import (
+    has_triton,
     has_triton_cuda_tma_device,
     has_triton_experimental_host_tma,
     has_triton_package,
@@ -9018,14 +9019,13 @@ class KernelTestsGeneric(torch._inductor.test_case.TestCase):
             common_utils.subtest(
                 "triton",
                 decorators=[
-                    unittest.skipUnless(has_triton_package(), "requires Triton package")
+                    unittest.skipUnless(has_triton(include_cpu=True), "requires Triton")
                 ],
             ),
             "scale",
         ],
     )
     @mock.patch.dict(_user_kernel_hops)
-    @mock.patch("torch._subclasses.fake_tensor.init_gpu_context", new=lambda _: None)
     def test_triton_kernel_functional_decomposition_before_type_fallback(
         self, dsl, case
     ):
@@ -9039,30 +9039,6 @@ class KernelTestsGeneric(torch._inductor.test_case.TestCase):
         from torch.fx.experimental.proxy_tensor import make_fx
 
         if dsl == "triton":
-            import triton
-            from triton import language as tl
-
-            @triton.jit
-            def add_kernel_with_optional_param(
-                in_ptr0,
-                in_ptr1,
-                out_ptr,
-                n_elements,
-                ARGS_PASSED: "tl.constexpr",
-                BLOCK_SIZE: "tl.constexpr",
-            ):
-                pid = tl.program_id(axis=0)
-                block_start = pid * BLOCK_SIZE
-                offsets = block_start + tl.arange(0, BLOCK_SIZE)
-                mask = offsets < n_elements
-                x = tl.load(in_ptr0 + offsets, mask=mask)
-                if ARGS_PASSED == "two":
-                    y = tl.load(in_ptr1 + offsets, mask=mask)
-                    output = x + y
-                else:
-                    output = x
-                tl.store(out_ptr + offsets, output, mask=mask)
-
             kernel_side_table.reset_table()
             kernel_idx = kernel_side_table.add_kernel(add_kernel_with_optional_param)
             constant_args_idx = kernel_side_table.add_constant_args(
@@ -9980,7 +9956,7 @@ class KernelTestsConstantFolding(torch._inductor.test_case.TestCase):
 
 
 class KernelTestsScaleConstantFolding(torch._inductor.test_case.TestCase):
-    hw_classification = HardwareClassification.CPU
+    hw_classification = HardwareClassification.GENERIC
     dsl = "scale"
     test_constant_folding_skips_every_user_kernel = (
         KernelTestsConstantFolding.test_constant_folding_skips_every_user_kernel
