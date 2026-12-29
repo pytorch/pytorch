@@ -2878,10 +2878,8 @@ if [[ "$BUILD_ENVIRONMENT" == *cuda13.5* && "$TEST_CONFIG" == 'default' ]]; then
   export LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH"
 fi
 if [[ "$BUILD_ENVIRONMENT" == *asan* && "$TEST_CONFIG" == 'default' ]]; then
-  if ((SHARD_NUMBER % 3 != 1)); then
-    install_torchvision
-  fi
-  "$(dirname "${BASH_SOURCE[0]}")/linalg_asan_probe.sh" "$SHARD_NUMBER"
+  install_torchvision
+  "$(dirname "${BASH_SOURCE[0]}")/linalg_asan_probe.sh" "$SHARD_NUMBER" "$NUM_TEST_SHARDS"
   exit
 fi
 if [[ "$TEST_CONFIG" == "default" && "${CPP_FAKETENSOR:-0}" == 1 ]]; then
