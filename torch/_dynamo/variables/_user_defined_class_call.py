@@ -2,8 +2,8 @@
 UserDefinedClassVariable.call_function treats specially.
 
 call_function keeps the ordered list of checks on the class; each function here
-is the body of one of them. The first argument is the UserDefinedClassVariable
-of the class.
+is the body of one of them. Those that use the class take its
+UserDefinedClassVariable as `self`.
 """
 
 import contextlib
