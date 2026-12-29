@@ -134,6 +134,7 @@ def merge_view_inputs(
     # The autograd case currently has more restrictions than the inference case.
     is_inference: bool,
     inputs_mutated_in_bw: list[int],
+    dynamic_extent_groups: set[int] | None = None,
 ) -> tuple[list[Any], list[AOTInput], list[int | tuple[int, torch.Tensor]] | None]:
     def _are_differentiable_views(view1: torch.Tensor, view2: torch.Tensor) -> bool:
         if view1 is view2:
@@ -336,8 +337,16 @@ def merge_view_inputs(
             )
             # We don't actually have a convenient way of going from storage -> tensor,
             # So using set_() here (we suffer some minor overhead, but this case is rare).
-            extent = _storage_alias_extent([fwd_inputs[j] for j in aliased_input_indices])
-            synthetic_base.set_(example_alias.untyped_storage(), 0, (extent,))
+            aliases = [fwd_inputs[j] for j in aliased_input_indices]
+            storage = example_alias.untyped_storage()
+            if any(alias._has_symbolic_sizes_strides for alias in aliases):
+                synthetic_base.set_(storage, 0, (_storage_alias_extent(aliases),))
+                # Record the choice for runtime codegen before appending this base.
+                if dynamic_extent_groups is not None:
+                    dynamic_extent_groups.add(len(base_args))
+            else:
+                # Static graphs can observe the unused tail via as_strided.
+                synthetic_base.set_(storage)
             synthetic_base_desc = SyntheticBaseAOTInput(fwd_inputs_descs[example_idx])
         else:
             # Case where all of the aliases require gradients, and have the same _base.

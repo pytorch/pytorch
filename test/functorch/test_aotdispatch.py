@@ -12136,6 +12136,42 @@ def forward(self, primals_1, tangents_1):
         self.assertEqual(a, a_ref * 2)
 
     @xfailIfTorchDynamo
+    def test_static_synthetic_base_switch_views(self):
+        def f(x, y):
+            x.add_(1)
+            y.mul_(2)
+            return x + y
+
+        for detached_first in (True, False):
+            torch._dynamo.reset()
+            compiled = torch.compile(
+                f, backend="inductor", dynamic=False, fullgraph=True
+            )
+            for detached in (detached_first, not detached_first):
+                base = torch.ones(12)
+                x, y = base[:10], base[:10]
+                if detached:
+                    x, y = x.detach(), y.detach()
+                self.assertEqual(compiled(x, y), torch.full((10,), 8.0))
+                self.assertEqual(base[:10], torch.full((10,), 4.0))
+                self.assertEqual(base[10:], torch.ones(2))
+
+    @xfailIfTorchDynamo
+    def test_static_synthetic_base_storage_tail(self):
+        def f(x, y):
+            x.add_(1)
+            y.mul_(2)
+            return x.as_strided((12,), (1,), 0).clone()
+
+        base = torch.arange(12.0)
+        x, y = base[:10].detach(), base[:10].detach()
+        expected = base.clone()
+        expected[:10].add_(1).mul_(2)
+        compiled = torch.compile(f, backend="aot_eager", dynamic=False, fullgraph=True)
+        self.assertEqual(compiled(x, y), expected)
+        self.assertEqual(base, expected)
+
+    @xfailIfTorchDynamo
     def test_synthetic_base_unused_storage(self):
         def f(x, y):
             x.add_(1)
