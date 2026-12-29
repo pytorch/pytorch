@@ -7146,6 +7146,7 @@ PyObject* torch_c_dynamo_guards_init() {
   }
 
   if (!add_inductor_runtime_helpers(m)) {
+    Py_DECREF(m);
     return nullptr;
   }
 
