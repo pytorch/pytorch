@@ -701,7 +701,8 @@ class OptimizedModule(torch.nn.Module):
 
     def _aot_compile(self, inputs: list[torch._dynamo.aot_compile.ModelInput]) -> None:
         """
-        Experimental: AOT Compile a set of inputs and use that as the forward function
+        Deprecated, use torch.precompile: AOT Compile a set of inputs and use that as the
+        forward function
         """
         from torch._dynamo.aot_compile import _warn_deprecated
 
