@@ -124,19 +124,16 @@ class _TestDeviceInfoTestCase(TestCase):
         self.addCleanup(device_mapping_patcher.stop)
 
 
-def _clear_dram_bandwidth_caches():
-    _get_device_dram_gbps.cache_clear()
-    get_gpu_dram_gbps.cache_clear()
-
-
 class TestDeviceDramBandwidth(_TestDeviceInfoTestCase):
     hw_classification = HardwareClassification.GENERIC
 
     def setUp(self):
         super().setUp()
 
-        _clear_dram_bandwidth_caches()
-        self.addCleanup(_clear_dram_bandwidth_caches)
+        _get_device_dram_gbps.cache_clear()
+        get_gpu_dram_gbps.cache_clear()
+        self.addCleanup(_get_device_dram_gbps.cache_clear)
+        self.addCleanup(get_gpu_dram_gbps.cache_clear)
 
     def test_get_device_info_key_uses_mapping_arch_then_name(self):
         for properties, expected in (
@@ -229,8 +226,11 @@ class TestDeviceDramBandwidthTritonFallback(TestCase):
 
     def setUp(self):
         super().setUp()
-        _clear_dram_bandwidth_caches()
-        self.addCleanup(_clear_dram_bandwidth_caches)
+
+        _get_device_dram_gbps.cache_clear()
+        get_gpu_dram_gbps.cache_clear()
+        self.addCleanup(_get_device_dram_gbps.cache_clear)
+        self.addCleanup(get_gpu_dram_gbps.cache_clear)
 
     @unittest.skipIf(
         not triton_utils.has_triton_package(),
