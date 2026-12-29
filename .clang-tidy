@@ -77,7 +77,7 @@ readability-named-parameter,
 readability-misplaced-array-index,
 readability-redundant*,
 readability-simplify-subscript-expr,
-readability-static-definition-in-anonymous-namespace
+readability-static-definition-in-anonymous-namespace,
 readability-string-compare,
 -readability-redundant-access-specifiers,
 -readability-redundant-control-flow,

@@ -38,9 +38,9 @@ namespace py = pybind11;
 namespace torch::profiler::impl {
 namespace {
 enum CallType { PyCall = 0, PyModuleCall, PyCCall, PyOptimizerCall };
-static constexpr size_t CallTypeSize = 4;
+constexpr size_t CallTypeSize = 4;
 using no_ephemeral_t = std::tuple<>;
-static constexpr uint64_t NoTID = std::numeric_limits<uint64_t>::max();
+constexpr uint64_t NoTID = std::numeric_limits<uint64_t>::max();
 
 // ============================================================================
 // == Miscellaneous structs and utils =========================================
@@ -561,7 +561,7 @@ struct TraceContext {
 };
 
 // CPython boilerplate to define `TraceContext` as a proper python object.
-static PyTypeObject TraceContextType = {
+PyTypeObject TraceContextType = {
     PyVarObject_HEAD_INIT(nullptr, 0)
     "TraceContext", /* tp_name */
     sizeof(TraceContext), /* tp_basicsize */
@@ -999,7 +999,7 @@ void PythonTracer::setprofileAllThreads(Py_tracefunc func, PyObject* arg)
 
 // we are only registering on main thread while holding GIL so this should be
 // safe
-static PyObject* py_gc_callback = nullptr;
+PyObject* py_gc_callback = nullptr;
 // The C function to be called by Python's GC
 PyObject* PythonTracer::gc_event_callback(PyObject* self, PyObject* args) {
   const char* phase;
@@ -1534,7 +1534,7 @@ class PythonMemoryTracer final : public python_tracer::PythonMemoryTracerBase {
   void export_memory_history(const std::string& path) override;
 };
 
-static void toggle_memory_tracing(bool enable) {
+void toggle_memory_tracing(bool enable) {
   pybind11::gil_scoped_acquire gil;
   THPObjectPtr torch_cuda_memory_module(
       PyImport_ImportModule("torch.cuda.memory"));
