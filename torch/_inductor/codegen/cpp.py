@@ -1207,7 +1207,7 @@ class CppOverrides(OpOverrides):
         with code.indent():
             code.writeline(f"auto left = {x} > 0 ? {scalar_one} : {scalar_zero};")
             code.writeline(f"auto right = {x} < 0 ? {scalar_one} : {scalar_zero};")
-            code.writeline("return left - right;")
+            code.writeline(f"return decltype({x})(left - right);")
         code.writeline("()")
         return code
 

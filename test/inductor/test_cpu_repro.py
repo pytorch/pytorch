@@ -4446,6 +4446,12 @@ class CPUReproTests(TestCase):
         self.common(fn, (torch.randn(64, 768, dtype=dtype),))
         check_metrics_vec_kernel_count(1)
 
+    def test_sign_minimum_int16_scalar(self):
+        def fn(x):
+            return torch.minimum(torch.sign(x), x)
+
+        self.common(fn, (torch.tensor(3, dtype=torch.int16),))
+
     @requires_vectorization
     @patch("torch.cuda.is_available", lambda: False)
     def test_sign_cpu_only(self):
