@@ -147,14 +147,19 @@ struct TORCH_CUDA_CPP_API CUDAGraph {
 
   template <typename StreamType>
   std::function<bool(StreamType)> create_allocate_filter() const;
-  std::function<bool(cudaStream_t)> create_child_allocate_filter();
   void record_retained_pool(MempoolId_t pool);
   bool has_retained_pool(MempoolId_t pool) const;
 #if !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
+  std::function<bool(cudaStream_t)> create_child_allocate_filter(
+      CaptureId_t child_capture_id) const;
   void begin_capture_to_conditional_node(
       const Tensor& scalar_cuda_pred_tensor,
       cudaGraphConditionalNodeType conditional_type);
+  void route_pool_to_capture(std::optional<CaptureId_t> child_capture_id);
   void route_pool_to_innermost_capture();
+  void prepare_abandoned_child_stream_for_destroy(
+      cudaStream_t& stream,
+      bool skip_invalidated_destroy);
 #endif // !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 12040
 
  protected:
@@ -252,15 +257,36 @@ struct TORCH_CUDA_CPP_API CUDAGraph {
     }
   };
 
-  std::stack<at::cuda::CUDAStreamGuard> conditional_node_streams_;
+  // raw_stream must precede stream_guard so frame destruction restores the
+  // enclosing stream before destroying the child cudaStream_t.
+  struct ConditionalCaptureFrame {
+    OwnedCUDAStream raw_stream;
+    at::cuda::CUDAStreamGuard stream_guard;
+    CaptureId_t capture_id;
+    cudaGraphConditionalHandle handle;
+
+    ConditionalCaptureFrame(
+        at::cuda::CUDAStream child_stream,
+        CaptureId_t capture_id_,
+        cudaGraphConditionalHandle handle_)
+        : stream_guard(child_stream),
+          capture_id(capture_id_),
+          handle(handle_) {}
+  };
+
+  std::stack<ConditionalCaptureFrame> conditional_captures_;
   // Set when a parent capture is abandoned with an active child conditional
-  // capture (via reset() or failed child setup) so capture_end_pre() raises
+  // capture (via reset() or failed child teardown) so capture_end_pre() raises
   // instead of calling cudaStreamEndCapture on the parent stream; cleared on
   // capture_begin().
   bool abandoned_parent_capture_ = false;
-  std::stack<CaptureId_t> conditional_graph_capture_ids_;
-  std::stack<OwnedCUDAStream> conditional_node_raw_streams_;
-  std::stack<cudaGraphConditionalHandle> conditional_node_handles_;
+  // Set when a child conditional capture fails with
+  // cudaErrorStreamCaptureInvalidated so capture_end_pre() skips a second
+  // cudaStreamEndCapture on the parent stream.
+  bool conditional_capture_invalidated_ = false;
+  // Set when an invalidated nested (depth >= 2) conditional capture is seen so
+  // teardown skips a second invalidated end/destroy that crashes the driver.
+  bool has_invalidated_nested_conditional_capture_ = false;
 #endif // !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 12040
 };
 
