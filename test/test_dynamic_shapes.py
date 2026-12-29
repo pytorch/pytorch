@@ -2299,6 +2299,34 @@ class f(torch.nn.Module):
         with torch.fx.experimental._config.patch(backed_size_oblivious=True):
             self.assertEqual(f(x, 0), x * 0)
 
+    def test_backed_size_oblivious_contiguity_adds_no_guards(self):
+        # Example shape (the size 1 is dynamic), view, memory format.
+        cases = [
+            ((1, 3, 8), lambda x: x.transpose(0, 1), torch.contiguous_format),
+            # Only a stride is dynamic here: sizes (3, 8), strides (8 * s, 1).
+            ((3, 1, 8), lambda x: x[:, 0], torch.contiguous_format),
+            ((1, 3, 8, 8), lambda x: x.transpose(0, 1), torch.channels_last),
+            ((1, 3, 8, 8, 8), lambda x: x.transpose(0, 1), torch.channels_last_3d),
+        ]
+        for shape, view, memory_format in cases:
+            with (
+                self.subTest(shape=shape),
+                torch.fx.experimental._config.patch(backed_size_oblivious=True),
+            ):
+                shape_env = ShapeEnv()
+                x = create_fake_tensor_with_dynamic_size(
+                    torch.empty(shape),
+                    shape_env,
+                    dynamic_sizes=[
+                        DimDynamic.DYNAMIC if size == 1 else DimDynamic.STATIC
+                        for size in shape
+                    ],
+                    dynamic_strides=[DimDynamic.INFER_STRIDE] * len(shape),
+                )
+                self.assertIsInstance(x.shape[shape.index(1)], torch.SymInt)
+                view(x).contiguous(memory_format=memory_format)
+                self.assertEqual([str(g.expr) for g in shape_env.guards], [])
+
     def test_guard_size_oblivious_emptiness_checks(self):
         # Emptiness checks on a known non-negative value assume non-empty.
         shape_env = ShapeEnv()

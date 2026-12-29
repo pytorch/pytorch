@@ -3,6 +3,7 @@
 #include <c10/core/SymInt.h>
 #include <c10/core/SymIntArrayRef.h>
 #include <c10/core/SymbolicShapeMeta.h>
+#include <c10/core/impl/PyInterpreterHooks.h>
 
 namespace c10 {
 
@@ -75,19 +76,32 @@ normalize_sym_sizes_strides(SymIntArrayRef sizes, SymIntArrayRef strides) {
       std::move(base), std::move(size_nodes), std::move(stride_nodes));
 }
 namespace {
+// The contiguity checks below must not use hints to decide if a size is 0 or 1
+// when backed_size_oblivious is on.
+bool has_usable_hint(const SymInt& s) {
+  if (!s.has_hint()) {
+    return false;
+  }
+  // Nested ints and constants can exist without Python, so check them first.
+  if (!s.is_heap_allocated() || !s.toSymNodeImplUnowned()->is_symbolic()) {
+    return true;
+  }
+  return !(*impl::getGlobalPyInterpreter())->backed_size_oblivious();
+}
+
 bool all_hinted(
     const c10::SymIntArrayRef& sizes,
     const c10::SymIntArrayRef& strides) {
   auto all_hinted = true;
   for (const auto& s : sizes) {
-    if (!s.has_hint()) {
+    if (!has_usable_hint(s)) {
       return false;
     }
   }
 
   if (all_hinted) {
     for (const auto& s : strides) {
-      if (!s.has_hint()) {
+      if (!has_usable_hint(s)) {
         return false;
       }
     }
@@ -115,7 +129,6 @@ SymBool SymbolicShapeMeta::compute_contiguous() const {
   if (all_hinted(sizes, strides)) {
     // We avoid going through the slow path if everything is hinted,
     // because evaluating a large SymPy expression can be expensive.
-    // TODO exclude backed_size_oblivious from this path.
     return _compute_contiguous<SymInt>(sizes_, strides_, numel());
   }
 
@@ -140,7 +153,6 @@ SymBool SymbolicShapeMeta::compute_channels_last_contiguous_2d() const {
   if (all_hinted(sizes, strides)) {
     // We avoid going through the slow path if everything is hinted,
     // because evaluating a large SymPy expression can be expensive.
-    // TODO exclude backed_size_oblivious from this path.
     return _compute_channels_last_contiguous_2d<SymInt>(sizes_, strides_);
   }
 
@@ -165,7 +177,6 @@ SymBool SymbolicShapeMeta::compute_channels_last_contiguous_3d() const {
   if (all_hinted(sizes, strides)) {
     // We avoid going through the slow path if everything is hinted,
     // because evaluating a large SymPy expression can be expensive.
-    // TODO exclude backed_size_oblivious from this path.
     return _compute_channels_last_contiguous_3d<SymInt>(sizes_, strides_);
   }
 
