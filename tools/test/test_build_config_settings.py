@@ -8,6 +8,7 @@ build.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -155,6 +156,21 @@ class TestVariantToken(unittest.TestCase):
             s = self.resolve({SETTING: "cu132"})
         self.assertEqual(s.cmake.define["CMAKE_GENERATOR"], "Ninja")
         self.assertEqual(s.cmake.define["PYTORCH_VARIANT"], "cu132")
+
+    def test_native_aot_stage2_finds_the_same_build_dir(self) -> None:
+        path = REPO / "tools" / "native_aot" / "build_stage2.py"
+        spec = importlib.util.spec_from_file_location("build_stage2", path)
+        if spec is None or spec.loader is None:
+            raise AssertionError(f"cannot load {path}")
+        stage2 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stage2)
+        cases = [{}, {"SKBUILD_BUILD_DIR": "elsewhere"}]
+        cases += [{ENV_NAME: v} for v in declared_variants()]
+        for env in cases:
+            with self.subTest(env=env):
+                s = self.resolve(env=env)
+                want = str(REPO / s.build_dir.format(**s.format_keys))
+                self.assertEqual(stage2.resolve_build_dir(env), want)
 
     def test_build_dir_env_still_overrides(self) -> None:
         s = self.resolve(env={ENV_NAME: "cu132", "SKBUILD_BUILD_DIR": "elsewhere"})
