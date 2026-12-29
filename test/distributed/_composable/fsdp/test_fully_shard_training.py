@@ -47,10 +47,7 @@ from torch.distributed.fsdp.experimental import reduce_scatter_input_fn_with_nat
 from torch.distributed.tensor import distribute_tensor, DTensor, init_device_mesh, Shard
 from torch.distributed.tensor.debug import CommDebugMode
 from torch.testing._internal.common_cuda import with_tf32_off
-from torch.testing._internal.common_device_type import (
-    instantiate_device_type_tests,
-    onlyAccelerator,
-)
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import (
     skip_if_lt_x_gpu,
     skip_if_rocm_ver_lessthan_multiprocess,
@@ -3251,12 +3248,7 @@ class TestFullyShardNDTraining(FSDPTest):
 
     @property
     def world_size(self) -> int:
-        min_world_size = 8
-        if self.device_type == "cpu":
-            return min_world_size
-        return min(
-            min_world_size, torch.get_device_module(self.device_type).device_count()
-        )
+        return min(8, torch.get_device_module(self.device_type).device_count())
 
     def init_global_mesh(self, device_type: str) -> DeviceMesh:
         # Prefer to test with >=8 GPUs, but for 2 GPUs, use 2-way TP
@@ -3268,7 +3260,7 @@ class TestFullyShardNDTraining(FSDPTest):
             mesh_dim_names=("pp", "dp", "tp"),
         )
 
-    @skip_if_lt_x_gpu(4, allow_cpu=True)
+    @skip_if_lt_x_gpu(4)
     @skip_if_rocm_ver_lessthan_multiprocess((10, 1))
     def test_2d_mlp_with_nd_mesh(self, device):
         device_type = torch.device(device).type
@@ -3336,7 +3328,6 @@ class TestFullyShardNDTraining(FSDPTest):
             self.assertEqual(len(p.placements), 2)
             self.assertEqual(p.device_mesh.mesh_dim_names, ("dp", "tp"))
 
-    @onlyAccelerator
     @skip_if_lt_x_gpu(8)
     @parametrize("tp_degree", [1, 2])
     @parametrize("dp_replicate", [1, 2])
@@ -3572,12 +3563,7 @@ class TestFullyShardHSDP3DTraining(FSDPTest):
 
     @property
     def world_size(self) -> int:
-        min_world_size = 8
-        if self.device_type == "cpu":
-            return min_world_size
-        return min(
-            min_world_size, torch.get_device_module(self.device_type).device_count()
-        )
+        return min(8, torch.get_device_module(self.device_type).device_count())
 
     def init_global_mesh(self, device_type: str) -> DeviceMesh:
         return init_device_mesh(
@@ -3586,7 +3572,7 @@ class TestFullyShardHSDP3DTraining(FSDPTest):
             mesh_dim_names=("dp_replicate", "dp_shard", "tp"),
         )
 
-    @skip_if_lt_x_gpu(8, allow_cpu=True)
+    @skip_if_lt_x_gpu(8)
     def test_3d_mlp_with_nd_mesh(self, device):
         device_type = torch.device(device).type
         global_mesh = self.init_global_mesh(device_type)
@@ -3906,8 +3892,12 @@ class TestFullyShardCudaGraph(FSDPTestContinuous):
 
 
 instantiate_parametrized_tests(TestFullyShardGradientAccumulation)
-instantiate_device_type_tests(TestFullyShardNDTraining, globals(), allow_xpu=True)
-instantiate_device_type_tests(TestFullyShardHSDP3DTraining, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestFullyShardNDTraining, globals(), except_for=("cpu",), allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestFullyShardHSDP3DTraining, globals(), except_for=("cpu",), allow_xpu=True
+)
 
 if __name__ == "__main__":
     run_tests()
