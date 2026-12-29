@@ -91,7 +91,7 @@ def _compile_softmax_with_halide(device=None):
 
 
 @unittest.skipUnless(HAS_HALIDE, "requires halide")
-class HalideTestsGeneric(TestCase):
+class HalideTests(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
     def test_prims_nextafter_fallback(self):
