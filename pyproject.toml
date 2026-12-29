@@ -72,7 +72,8 @@ cmake.define.CMAKE_GENERATOR = "Ninja"
 env.CC = "cl"
 env.CXX = "cl"
 
-# Other than CMAKE_GENERATOR above (win32), cmake.define is intentionally absent
+# Other than CMAKE_GENERATOR above (win32) and PYTORCH_VARIANT below,
+# cmake.define is intentionally absent
 # -- all BUILD_*/USE_* env vars and additional passthrough variables are
 # forwarded by cmake/EnvVarForwarding.cmake so there is a single source of truth.
 
@@ -83,10 +84,17 @@ env.CXX = "cl"
 # build/ or build/install/<wheel tag>/. Unset means today's layout. The
 # environment variable wins over -C, like every declared setting, and
 # SKBUILD_BUILD_DIR still overrides build-dir.
+# Each value also selects the CMake configure preset of the same name
+# (CMakePresets.json) and tells CMake which one it asked for, so that an explicit
+# cmake.args, which replaces the preset, fails the configure instead of building
+# a different backend into build/<variant>/.
+# inherit keeps the defines of earlier blocks (CMAKE_GENERATOR on Windows): an
+# override that sets one define otherwise replaces the whole cmake.define table.
 # The {variant} key is declared in the override, not at the top level: a
 # top-level key is an error while the setting is unset, and unset has to keep
-# build/. The test in tools/test/test_build_config_settings.py keeps the help
-# text and the regex below in step with each other.
+# build/. cmake.args takes no template keys, so the presets need one block per
+# value; the test in tools/test/test_build_config_settings.py keeps these
+# blocks, the help text and the regex below in step with each other.
 [tool.scikit-build.config-setting."torch.variant"]
 type = "str"
 env = "PYTORCH_VARIANT"
@@ -96,6 +104,40 @@ help = "Build variant, keys build/<variant>/: cpu, cu132, cu134, cu135, rocm10.1
 if.config-setting."torch.variant" = ".+"
 build-dir = "build/{variant}"
 format-keys.variant = { config-setting = "torch.variant" }
+inherit.cmake.define = "append"
+cmake.define.PYTORCH_VARIANT = { config-setting = "torch.variant" }
+
+[[tool.scikit-build.overrides]]
+if.config-setting."torch.variant" = "cpu"
+cmake.args = ["--preset=cpu"]
+
+[[tool.scikit-build.overrides]]
+if.config-setting."torch.variant" = "cu132"
+cmake.args = ["--preset=cu132"]
+
+[[tool.scikit-build.overrides]]
+if.config-setting."torch.variant" = "cu134"
+cmake.args = ["--preset=cu134"]
+
+[[tool.scikit-build.overrides]]
+if.config-setting."torch.variant" = "cu135"
+cmake.args = ["--preset=cu135"]
+
+[[tool.scikit-build.overrides]]
+if.config-setting."torch.variant" = "rocm10.1"
+cmake.args = ["--preset=rocm10.1"]
+
+[[tool.scikit-build.overrides]]
+if.config-setting."torch.variant" = "rocm10.2"
+cmake.args = ["--preset=rocm10.2"]
+
+[[tool.scikit-build.overrides]]
+if.config-setting."torch.variant" = "rocmpreview"
+cmake.args = ["--preset=rocmpreview"]
+
+[[tool.scikit-build.overrides]]
+if.config-setting."torch.variant" = "xpu"
+cmake.args = ["--preset=xpu"]
 
 [[tool.scikit-build.overrides]]
 # Any other value is a typo, not a request to build into build/.
