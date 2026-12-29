@@ -190,12 +190,13 @@ class TestDynamoBenchmark(TestCase):
         [
             ("inductor_no_cudagraphs_torchbench_bfloat16_inference_cuda_b200", True),
             ("inductor_cpp_wrapper_torchbench_bfloat16_inference_cuda_b200", True),
-            ("inductor_aot_inductor_torchbench_bfloat16_inference_cuda_b200", True),
             ("inductor_deterministic_perf_torchbench_amp_training_cuda_h100", True),
             ("inductor_no_cudagraphs_torchbench_amp_training_rocm", True),
             # A cudagraph replay does not allocate, so its warm peak is too low.
             ("inductor_with_cudagraphs_torchbench_bfloat16_inference_cuda_b200", False),
             ("inductor_max_autotune_torchbench_bfloat16_inference_cuda_b200", False),
+            # The aot_inductor warmup loads the model without calling it.
+            ("inductor_aot_inductor_torchbench_bfloat16_inference_cuda_b200", False),
             # CPU memory is the process RSS, which a warm call does not reset.
             ("inductor_no_cudagraphs_torchbench_amp_inference_cpu_x86", False),
             ("inductor_no_cudagraphs_torchbench_bfloat16_inference_xpu", False),

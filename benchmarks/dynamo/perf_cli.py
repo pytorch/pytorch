@@ -1415,8 +1415,10 @@ def config_to_command(
         cmd_parts.extend(["--disable-cudagraphs", "--deterministic"])
 
     cmd_parts.extend(["--performance", "--cold-start-latency"])
+    no_cudagraphs = "--disable-cudagraphs" in cmd_parts
+    aot = "--export-aot-inductor" in cmd_parts
     # As in test_perf_for_dashboard in .ci/pytorch/test.sh.
-    if "--disable-cudagraphs" in cmd_parts and device_flag == "cuda":
+    if no_cudagraphs and not aot and device_flag == "cuda":
         cmd_parts.append("--use-warm-peak-memory")
 
     if model:

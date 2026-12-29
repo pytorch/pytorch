@@ -1409,7 +1409,8 @@ test_perf_for_dashboard() {
       fi
       # Report the peak memory of a warm call, not of compilation and autotuning.
       # Not with cudagraphs: a replay does not allocate, so the warm peak would
-      # leave out the memory the graph holds.
+      # leave out the memory the graph holds. Not for aot_inductor: its warmup
+      # loads the model without calling it.
       local no_cudagraphs_flags=(--disable-cudagraphs)
       if [[ "$target" == "performance" && ( "$device" == cuda* || "$device" == rocm ) ]]; then
         no_cudagraphs_flags+=( --use-warm-peak-memory)
@@ -1484,7 +1485,7 @@ test_perf_for_dashboard() {
           # Also collect Export pass rate and display as a separate row
           if [[ "$target" == "accuracy" ]]; then
           $TASKSET python "benchmarks/dynamo/$suite.py" \
-              "${target_flag[@]}" --"$mode" --"$dtype" --export "${no_cudagraphs_flags[@]}" "$@" \
+              "${target_flag[@]}" --"$mode" --"$dtype" --export --disable-cudagraphs "$@" \
               --output "$TEST_REPORTS_DIR/${backend}_export_${suite}_${dtype}_${mode}_${device}_${target}.csv"
         fi
         local profiler_trace_flags=()
@@ -1492,7 +1493,7 @@ test_perf_for_dashboard() {
           profiler_trace_flags=(--export-profiler-trace --profiler-trace-name "$TEST_REPORTS_DIR/profiler_traces/${backend}_aot_inductor_${suite}_${dtype}_${mode}_${device}")
         fi
         $TASKSET python "benchmarks/dynamo/$suite.py" \
-            "${target_flag[@]}" --"$mode" --"$dtype" --export-aot-inductor "${no_cudagraphs_flags[@]}" "$@" \
+            "${target_flag[@]}" --"$mode" --"$dtype" --export-aot-inductor --disable-cudagraphs "$@" \
             "${profiler_trace_flags[@]}" \
             --output "$TEST_REPORTS_DIR/${backend}_aot_inductor_${suite}_${dtype}_${mode}_${device}_${target}.csv"
       fi
