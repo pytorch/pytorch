@@ -132,7 +132,9 @@ FALLBACK_ALLOW_LIST = OrderedSet(
 log = logging.getLogger(__name__)
 lowerings: dict[Callable[..., Any] | str, Callable[..., Any]] = {}
 # User-registered lowerings that take priority over built-in lowerings.
-user_lowerings: dict[torch._ops.OpOverload, Callable[..., Any]] = {}
+user_lowerings: dict[
+    torch._ops.OpOverload | torch._ops.HigherOrderOperator, Callable[..., Any]
+] = {}
 # Use maybe_layout_constraints to access this dict, we lazily register tag-based layout constraints
 _maybe_layout_constraints: dict[torch._ops.OpOverload, Callable[..., Any] | None] = {}
 fallbacks = OrderedSet[torch._ops.OpOverload]()

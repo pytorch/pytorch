@@ -2194,7 +2194,14 @@ def _apply_kernel_options(
         )
 
     if "BACKEND" in kernel_options:
-        valid_backends = typing.get_args(_Backend) + torch.compiler._lowering.flex_names
+        valid_backends = typing.get_args(_Backend)
+        if kernel_options["BACKEND"] not in valid_backends:
+            from torch._inductor.lowering import user_lowerings
+
+            slot = user_lowerings.get(flex_attention_hop)
+            if isinstance(slot, torch.compiler._lowering.LoweringDispatcher):
+                # Read plain attributes: Dynamo skips functions in torch.compiler.
+                valid_backends += tuple(entry.name for entry in slot.entries)
         if kernel_options["BACKEND"] not in valid_backends:
             raise ValueError(
                 f"Invalid BACKEND value '{kernel_options['BACKEND']}'. "
