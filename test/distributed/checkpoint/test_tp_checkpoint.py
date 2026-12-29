@@ -21,7 +21,6 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     MLPModule,
     NUM_DEVICES,
     skip_if_lt_x_gpu,
-    with_comms,
 )
 from torch.testing._internal.distributed.checkpoint_utils import with_temp_dir
 
@@ -43,18 +42,16 @@ class TestTpCheckpoint(DTensorContinuousTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
     world_size = NUM_DEVICES
 
-    @with_comms
     @skip_if_lt_x_gpu(2)
     @with_temp_dir
     def test_tp_checkpoint(self, device):
         device_type = torch.device(device).type
-        rank_device = torch.device(device_type, self.rank)
         CHECKPOINT_DIR = self.temp_dir
         mesh_shpe = (self.world_size,)
         tp_mesh = init_device_mesh(device_type, mesh_shpe)
 
-        # create model and move it to GPU with id rank
-        model = MLPModule(device_type).to(rank_device)
+        # create model
+        model = MLPModule(device_type)
         # Parallelize the module based on the given Parallel Style.
         parallelize_plan = {
             "net1": ColwiseParallel(),
@@ -72,7 +69,7 @@ class TestTpCheckpoint(DTensorContinuousTestBase):
 
         # Update the parameters so model.state_dict() will be different from original_state_dict.
         torch.manual_seed(0)
-        inp = torch.rand(20, 10).to(rank_device)
+        inp = torch.rand(20, 10, device=device_type)
         output = model(inp)
         output.sum().backward()
         optimizer.step()
@@ -92,18 +89,16 @@ class TestTpCheckpoint(DTensorContinuousTestBase):
         for param1, param2 in zip(original_state_dict.values(), state_dict.values()):
             self.assertEqual(param1.to_local(), param2.to_local())
 
-    @with_comms
     @skip_if_lt_x_gpu(2)
     @with_temp_dir
     def test_tp_checkpoint_load_on_meta_device(self, device):
         device_type = torch.device(device).type
-        rank_device = torch.device(device_type, self.rank)
         CHECKPOINT_DIR = self.temp_dir
         mesh_shpe = (self.world_size,)
         tp_mesh = init_device_mesh(device_type, mesh_shpe)
 
-        # create model and move it to GPU with id rank
-        model = UnevenShardedModel(device_type).to(rank_device)
+        # create model
+        model = UnevenShardedModel(device_type)
         # Parallelize the module based on the given Parallel Style.
         parallelize_plan = {
             "net1": ColwiseParallel(),
