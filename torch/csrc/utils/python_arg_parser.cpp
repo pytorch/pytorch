@@ -1702,100 +1702,134 @@ static Py_ssize_t find_param(FunctionSignature& signature, PyObject* name) {
   TORCH_CHECK_TYPE(false, "invalid keyword arguments");
 }
 
-bool FunctionSignature::parse(
+template <bool kRaiseException, typename KwargLookup, typename BindVarargs>
+bool FunctionSignature::parse_impl(
     PyObject* self,
-    PyObject* args,
-    PyObject* kwargs,
+    PyObject* const* pos_args,
+    Py_ssize_t nargs,
+    Py_ssize_t nkwargs,
+    PyObject* kwargs_for_error,
+    const KwargLookup& lookup_kwarg,
+    const BindVarargs& bind_varargs,
     PyObject* dst[], // NOLINT
     std::vector<PyObject*>& overloaded_args,
     bool raise_exception,
     std::vector<py::object>* pinned_overloaded_args) {
-  Py_ssize_t nargs = args ? PyTuple_GET_SIZE(args) : 0;
-  auto remaining_kwargs = kwargs ? PyDict_Size(kwargs) : 0;
+  Py_ssize_t remaining_kwargs = nkwargs;
   size_t arg_pos = 0;
   bool allow_varargs_intlist = false;
 
   // if there is a single positional IntArrayRef argument, i.e. expand(..),
   // view(...), allow a var-args style IntArrayRef, so expand(5,3) behaves as
   // expand((5,3))
-  if (max_pos_args == 1 &&
+  if (max_pos_args == 1 && nargs > 0 &&
       (params[0].type_ == ParameterType::INT_LIST ||
-       params[0].type_ == ParameterType::SYM_INT_LIST)) {
-    allow_varargs_intlist = is_int_or_symint_list(
-        args, params[0].size, /*failed_item=*/nullptr, &overloaded_args);
+       params[0].type_ == ParameterType::SYM_INT_LIST) &&
+      !(nargs == 1 &&
+        (PyTuple_CheckExact(pos_args[0]) || PyList_CheckExact(pos_args[0])))) {
+    allow_varargs_intlist = is_int_or_symint_slice(
+        pos_args, nargs, /*failed_item=*/nullptr, &overloaded_args);
   }
 
   if (static_cast<size_t>(nargs) > max_pos_args && !allow_varargs_intlist) {
-    if (raise_exception) {
-      // foo() takes 2 positional arguments but 3 were given
-      extra_args(*this, nargs);
+    if constexpr (kRaiseException) {
+      if (raise_exception) {
+        // foo() takes 2 positional arguments but 3 were given
+        extra_args(*this, nargs);
+      }
     }
     return false;
   }
 
+  if ((!kRaiseException || !raise_exception) &&
+      static_cast<size_t>(nargs + nkwargs) < min_args &&
+      !allow_varargs_intlist) {
+    return false;
+  }
+
   int i = 0;
-  if (self != nullptr && check_has_torch_function(self, /*ignore_mode*/ true)) {
+  if (self != nullptr && !THPVariable_CheckExact(self) &&
+      check_has_torch_function(self, /*ignore_mode*/ true)) {
     append_overloaded_tensor(&overloaded_args, self);
   }
-  for (auto& param : params) {
+  FunctionParameter* param_ptr = params.data();
+  FunctionParameter* const param_end = param_ptr + params.size();
+  for (; param_ptr != param_end; ++param_ptr) {
+    auto& param = *param_ptr;
     PyObject* obj = nullptr;
     bool is_kwd = false;
     if (arg_pos < static_cast<size_t>(nargs)) {
       // extra positional args given after single positional IntArrayRef arg
       if (param.keyword_only) {
-        if (raise_exception) {
-          extra_args(*this, nargs);
+        if constexpr (kRaiseException) {
+          if (raise_exception) {
+            extra_args(*this, nargs);
+          }
         }
         return false;
       }
-      obj = PyTuple_GET_ITEM(args, arg_pos);
-    } else if (kwargs) {
-      // Note that this call is NoGil safe as it works on kwargs which are local
-      // to the current function call.
-      obj = PyDict_GetItem(kwargs, param.python_name);
+      obj = pos_args[arg_pos];
+    } else if (remaining_kwargs == 0) {
+      for (; param_ptr != param_end; ++param_ptr) {
+        if (!param_ptr->optional) {
+          if constexpr (kRaiseException) {
+            if (raise_exception) {
+              missing_args(*this, i);
+            }
+          }
+          return false;
+        }
+        dst[i++] = nullptr;
+      }
+      return true;
+    } else {
+      is_kwd = true;
+      obj = lookup_kwarg(param.python_name);
       for (PyObject* numpy_name : param.numpy_python_names) {
         if (obj) {
           break;
         }
-        obj = PyDict_GetItem(kwargs, numpy_name);
+        obj = lookup_kwarg(numpy_name);
       }
-      is_kwd = true;
     }
 
-    py::object failed_item;
+    struct UnusedFailedItem {};
+    std::conditional_t<kRaiseException, py::object, UnusedFailedItem>
+        failed_item;
+    py::object* failed_item_ptr = nullptr;
+    if constexpr (kRaiseException) {
+      if (raise_exception) {
+        failed_item_ptr = &failed_item;
+      }
+    }
     bool varargs_eligible = allow_varargs_intlist && arg_pos == 0 && !is_kwd;
     if ((!obj && param.optional) || (Py_IsNone(obj) && param.allow_none)) {
       dst[i++] = nullptr;
     } else if (!obj) {
-      if (raise_exception) {
-        // foo() missing 1 required positional argument: "b"
-        missing_args(*this, i);
+      if constexpr (kRaiseException) {
+        if (raise_exception) {
+          // foo() missing 1 required positional argument: "b"
+          missing_args(*this, i);
+        }
       }
       return false;
     } else if (param.check(
                    obj,
                    overloaded_args,
                    i,
-                   &failed_item,
+                   failed_item_ptr,
                    pinned_overloaded_args)) {
       dst[i++] = obj;
-      // XXX: the Variable check is necessary because sizes become tensors when
-      // tracer is enabled. This behavior easily leads to ambiguities, and we
-      // should avoid having complex signatures that make use of it...
-    } else if (
-        varargs_eligible &&
-        (is_int_or_symint_list(
-            args,
-            param.size,
-            &failed_item,
-            &overloaded_args,
-            pinned_overloaded_args))) {
+    } else if (varargs_eligible) {
       // take all positional arguments as this parameter
       // e.g. permute(1, 2, 3) -> permute((1, 2, 3))
-      dst[i++] = args;
-      arg_pos = nargs;
+      bind_varargs(dst[i++]);
+      arg_pos = static_cast<size_t>(nargs);
       continue;
-    } else if (raise_exception) {
+    } else if constexpr (kRaiseException) {
+      if (!raise_exception) {
+        return false;
+      }
       if (is_kwd) {
         // foo(): argument 'other' must be str, not int
         TORCH_CHECK_TYPE(
@@ -1844,13 +1878,41 @@ bool FunctionSignature::parse(
   }
 
   if (remaining_kwargs > 0) {
-    if (raise_exception) {
-      // foo() got an unexpected keyword argument "b"
-      extra_kwargs(*this, kwargs, nargs);
+    if constexpr (kRaiseException) {
+      if (raise_exception) {
+        // foo() got an unexpected keyword argument "b"
+        extra_kwargs(*this, kwargs_for_error, nargs);
+      }
     }
     return false;
   }
   return true;
+}
+
+bool FunctionSignature::parse(
+    PyObject* self,
+    PyObject* args,
+    PyObject* kwargs,
+    PyObject* dst[], // NOLINT
+    std::vector<PyObject*>& overloaded_args,
+    bool raise_exception,
+    std::vector<py::object>* pinned_overloaded_args) {
+  PyObject* const* pos_args = args ? PySequence_Fast_ITEMS(args) : nullptr;
+  const Py_ssize_t nargs = args ? PyTuple_GET_SIZE(args) : 0;
+  const Py_ssize_t nkwargs = kwargs ? PyDict_Size(kwargs) : 0;
+  return parse_impl</*kRaiseException=*/true>(
+      self,
+      pos_args,
+      nargs,
+      nkwargs,
+      kwargs,
+      // NoGil safe as kwargs is local to the current function call.
+      [kwargs](PyObject* key) { return PyDict_GetItem(kwargs, key); },
+      [args](PyObject*& slot) { slot = args; },
+      dst,
+      overloaded_args,
+      raise_exception,
+      pinned_overloaded_args);
 }
 
 static PyObject* find_kwarg_fastcall(
@@ -1874,7 +1936,6 @@ static PyObject* find_kwarg_fastcall(
         return args[nargs + k];
       }
     } else if (
-        !PyUnicode_CHECK_INTERNED(key) &&
         PyUnicode_GET_LENGTH(key) == PyUnicode_GET_LENGTH(interned_name) &&
         PyUnicode_Compare(key, interned_name) == 0) {
       return args[nargs + k];
@@ -1894,89 +1955,23 @@ bool FunctionSignature::parse_fastcall(
     std::vector<py::object>* pinned_overloaded_args) {
   used_varargs = false;
   const Py_ssize_t nkwargs = kwnames ? PyTuple_GET_SIZE(kwnames) : 0;
-  Py_ssize_t remaining_kwargs = nkwargs;
-  size_t arg_pos = 0;
-  bool allow_varargs_intlist = false;
-
-  if (max_pos_args == 1 && nargs > 0 &&
-      (params[0].type_ == ParameterType::INT_LIST ||
-       params[0].type_ == ParameterType::SYM_INT_LIST) &&
-      !(nargs == 1 &&
-        (PyTuple_CheckExact(args[0]) || PyList_CheckExact(args[0])))) {
-    allow_varargs_intlist = is_int_or_symint_slice(
-        args, nargs, /*failed_item=*/nullptr, &overloaded_args);
-  }
-
-  if ((static_cast<size_t>(nargs) > max_pos_args ||
-       static_cast<size_t>(nargs + nkwargs) < min_args) &&
-      !allow_varargs_intlist) {
-    return false;
-  }
-
-  int i = 0;
-  if (self != nullptr && !THPVariable_CheckExact(self) &&
-      check_has_torch_function(self, /*ignore_mode*/ true)) {
-    append_overloaded_tensor(&overloaded_args, self);
-  }
-  FunctionParameter* param_ptr = params.data();
-  FunctionParameter* const param_end = param_ptr + params.size();
-  for (; param_ptr != param_end; ++param_ptr) {
-    auto& param = *param_ptr;
-    PyObject* obj = nullptr;
-    bool is_kwd = false;
-    if (arg_pos < static_cast<size_t>(nargs)) {
-      if (param.keyword_only) {
-        return false;
-      }
-      obj = args[arg_pos];
-    } else if (remaining_kwargs == 0) {
-      for (; param_ptr != param_end; ++param_ptr) {
-        if (!param_ptr->optional) {
-          return false;
-        }
-        dst[i++] = nullptr;
-      }
-      return true;
-    } else {
-      is_kwd = true;
-      obj =
-          find_kwarg_fastcall(kwnames, args, nargs, nkwargs, param.python_name);
-      for (PyObject* numpy_name : param.numpy_python_names) {
-        if (obj) {
-          break;
-        }
-        obj = find_kwarg_fastcall(kwnames, args, nargs, nkwargs, numpy_name);
-      }
-    }
-
-    if ((!obj && param.optional) || (Py_IsNone(obj) && param.allow_none)) {
-      dst[i++] = nullptr;
-    } else if (
-        obj &&
-        param.check(
-            obj,
-            overloaded_args,
-            i,
-            /*failed_item=*/nullptr,
-            pinned_overloaded_args)) {
-      dst[i++] = obj;
-    } else if (obj && allow_varargs_intlist && arg_pos == 0 && !is_kwd) {
-      used_varargs = true;
-      dst[i++] = args[0];
-      arg_pos = static_cast<size_t>(nargs);
-      continue;
-    } else {
-      return false;
-    }
-
-    if (!is_kwd) {
-      arg_pos++;
-    } else if (obj) {
-      remaining_kwargs--;
-    }
-  }
-
-  return remaining_kwargs == 0;
+  return parse_impl</*kRaiseException=*/false>(
+      self,
+      args,
+      nargs,
+      nkwargs,
+      /*kwargs_for_error=*/nullptr,
+      [kwnames, args, nargs, nkwargs](PyObject* key) {
+        return find_kwarg_fastcall(kwnames, args, nargs, nkwargs, key);
+      },
+      [&used_varargs, args](PyObject*& slot) {
+        used_varargs = true;
+        slot = args[0];
+      },
+      dst,
+      overloaded_args,
+      /*raise_exception=*/false,
+      pinned_overloaded_args);
 }
 
 PythonArgParser::PythonArgParser(
