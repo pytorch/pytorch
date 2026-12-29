@@ -55,7 +55,7 @@ jobs:
     name: wheel-cpu-build
     if: ${{ github.repository_owner == 'pytorch' }}
     needs: get-label-type
-    runs-on: "windows-11-arm64-preview"
+    runs-on: "windows-11-arm-32core"
     timeout-minutes: 360
     env:
       PYTORCH_ROOT: ${{ github.workspace }}
