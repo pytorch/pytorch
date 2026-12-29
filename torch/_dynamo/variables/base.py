@@ -35,6 +35,7 @@ from torch._C._dynamo import (
     PySequenceSlots,
     PyTypeSlots,
 )
+from torch._guards import ReconstructionStatus
 
 from .. import graph_break_hints, variables
 from .._source_range_format import format_source_range
@@ -2408,6 +2409,20 @@ class VariableTracker(metaclass=VariableTrackerMeta):
     def reconstruct(self, codegen: PyCodegen) -> None:
         raise NotImplementedError
 
+    def can_reconstruct(
+        self, codegen: PyCodegen, *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        """Classify reconstruction of the value without its source."""
+        # Keep negative proofs aligned with reconstruct and PyCodegen's special routes.
+        if isinstance(self.mutation_type, AttributeMutationNew):
+            return ReconstructionStatus.UNKNOWN
+        if (
+            type(self).reconstruct is VariableTracker.reconstruct
+            and type(self).as_python_constant is VariableTracker.as_python_constant
+        ):
+            return ReconstructionStatus.IMPOSSIBLE
+        return ReconstructionStatus.UNKNOWN
+
     def reconstruct_pycode(self, codegen: PyCodegen) -> str:
         raise NotImplementedError(f"reconstruct_pycode not implemented for {self}")
 
@@ -3333,7 +3348,7 @@ class VariableTracker(metaclass=VariableTrackerMeta):
         """tp_as_sequence->sq_repeat slot.
 
         Implements sequence repetition (e.g. ``[1, 2] * 3``).  ``count`` is
-        an int VariableTracker already produced by ``nb_index_impl``.
+        an int VariableTracker already produced by ``pynumber_as_ssize_t``.
         """
         unimplemented(
             gb_type="sq_repeat_impl not implemented",
@@ -3620,9 +3635,10 @@ class VariableTracker(metaclass=VariableTrackerMeta):
         # A constant holds no other VTs, so it cannot be self-referential and
         # skips the guard, which costs a contextvar lookup and a set update per
         # call. ConstantVariable is not defined yet when its own class body is
-        # processed, hence the name check.
+        # processed, hence the name check, which also covers IntConstantVariable,
+        # etc. The module check excludes UserDefinedConstantVariable.
         is_constant = (
-            cls.__name__ == "ConstantVariable"
+            cls.__name__.endswith("ConstantVariable")
             and cls.__module__ == "torch._dynamo.variables.constant"
         )
         if (
@@ -3680,6 +3696,7 @@ def print_cpython_to_vt_mapping() -> None:
         builtin,
         constant,
         ctx_manager,
+        deques,
         dicts,
         distributed,
         functions,
@@ -3689,10 +3706,13 @@ def print_cpython_to_vt_mapping() -> None:
         lists,
         misc,
         nn_module,
+        ranges,
+        sets,
         streams,
         tensor,
         torch,
         torch_function,
+        tuples,
         user_defined,
     )
 

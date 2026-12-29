@@ -109,6 +109,11 @@ def supported_activities():
     return torch.autograd._supported_activities()
 
 
+def _default_activities():
+    # Metal timing requires a command buffer commit for each kernel.
+    return supported_activities() - {ProfilerActivity.MPS}
+
+
 class _ITraceObserver(ABC):
     """Abstract interface for a Trace observer.
     This satisfies 3 methods: start, stop and cleanup"""
@@ -280,9 +285,11 @@ class _KinetoProfile:
     Args:
         activities (iterable): list of activity groups (CPU, CUDA) to use in profiling, supported values:
             ``torch.profiler.ProfilerActivity.CPU``, ``torch.profiler.ProfilerActivity.CUDA``,
-            ``torch.profiler.ProfilerActivity.XPU``.
-            Default value: ProfilerActivity.CPU and (when available) ProfilerActivity.CUDA
-            or (when available) ProfilerActivity.XPU.
+            ``torch.profiler.ProfilerActivity.XPU``, ``torch.profiler.ProfilerActivity.MPS``.
+            By default all supported activities except MPS are enabled.
+            Request MPS explicitly to time instrumented Metal kernels. This commits
+            a command buffer after each profiled kernel and can slow down execution.
+            MPSGraph operations do not expose individual kernel timings.
 
             Each item can be a ``ProfilerActivity`` enum (collects all default
             activity types for that group) or a ``dict`` mapping a ``ProfilerActivity``
@@ -355,7 +362,7 @@ class _KinetoProfile:
         if activities is not None:
             self.activities, self.activity_configs = _parse_activities(activities)
         else:
-            self.activities = supported_activities()
+            self.activities = _default_activities()
             self.activity_configs: dict[ProfilerActivity, ProfilerActivityConfig] = {}
         self.record_shapes = record_shapes
         self.with_flops = with_flops
@@ -390,21 +397,18 @@ class _KinetoProfile:
         self.profiler: prof.profile | None = None
         self.has_cudagraphs = False
         self.mem_tl: MemoryProfileTimeline | None = None
-        self.use_device = None
+        self.use_device: str | None = None
         if ProfilerActivity.CUDA in self.activities:
-            # pyrefly: ignore [bad-assignment]
             self.use_device = "cuda"
         elif ProfilerActivity.XPU in self.activities:
-            # pyrefly: ignore [bad-assignment]
             self.use_device = "xpu"
+        elif ProfilerActivity.MPS in self.activities:
+            self.use_device = "mps"
         elif ProfilerActivity.MTIA in self.activities:
-            # pyrefly: ignore [bad-assignment]
             self.use_device = "mtia"
         elif ProfilerActivity.HPU in self.activities:
-            # pyrefly: ignore [bad-assignment]
             self.use_device = "hpu"
         elif ProfilerActivity.PrivateUse1 in self.activities:
-            # pyrefly: ignore [bad-assignment]
             self.use_device = _get_privateuse1_backend_name()
 
         # user-defined metadata to be amended to the trace
@@ -774,6 +778,88 @@ class _KinetoProfile:
                 raise
         else:
             self.profiler.export_chrome_trace(path, self._trace_metadata)
+
+    def export_perfetto_trace(self, path: str) -> None:
+        r"""
+        Exports the collected trace in Perfetto native protobuf (``.pftrace``)
+        format. If kineto is enabled, only the last cycle in schedule is
+        exported.
+
+        Paths ending in ``.gz`` use gzip compression; paths ending in ``.zst``
+        use zstd compression and require the optional ``zstandard`` or ``pyzstd``
+        package. Other paths are written directly by Kineto's Perfetto logger.
+
+        When the experimental Cuspy backend is enabled, ``path`` must include
+        ``.pftrace`` in its filename, ``.zst`` is not supported (raises
+        :class:`ValueError`), and Cuspy appends ``.gz`` if ``path`` does not
+        already end in ``.gz``.
+
+        A collected trace can only be exported once across
+        :meth:`export_chrome_trace` and :meth:`export_perfetto_trace`. Raises
+        :class:`RuntimeError` if Kineto cannot write the trace or was built
+        without Perfetto support. Exports that wrap compression in Python raise
+        :class:`OSError` on path errors.
+        """
+        if self.profiler is None:
+            raise AssertionError(
+                "Profiler must be initialized before exporting perfetto trace"
+            )
+        path = os.fspath(path)
+        if self._use_cuspy:
+            if path.endswith(".zst"):
+                raise ValueError(
+                    "Zstd compression is not supported for Cuspy Perfetto traces"
+                )
+            if ".pftrace" not in os.path.basename(path):
+                raise ValueError(
+                    "Cuspy Perfetto trace output path must include "
+                    "'.pftrace' in its filename"
+                )
+            obs = self._cuspy_profiler_observer
+            if obs is None or not obs.available or self._cuspy_window_id is None:
+                _warn_once("Cuspy observer unavailable; skipping perfetto trace export")
+                if obs is not None and obs.available:
+                    obs.join()
+                self._cuspy_profiler_observer = None
+                self._cuspy_window_id = None
+                return
+            fp = tempfile.NamedTemporaryFile(  # noqa: SIM115
+                "w+t", suffix=".json", delete=False
+            )
+            fp.close()
+            try:
+                self.profiler.export_chrome_trace(fp.name, self._trace_metadata)
+                obs.set_export(self._cuspy_window_id, fp.name, path)
+            except BaseException:
+                if os.path.exists(fp.name):
+                    os.remove(fp.name)
+                raise
+            if not self._cuspy_async_export:
+                obs.join()
+                self._cuspy_profiler_observer = None
+                self._cuspy_window_id = None
+            return
+        # Validate compression before Kineto saves and consumes the trace, so a
+        # missing zstd dependency leaves it available for a later export.
+        trace_file_opener = _get_trace_file_opener(path)
+        if path.endswith((".gz", ".zst")):
+            partial_path = path + ".tmp"
+            try:
+                with (
+                    trace_file_opener(partial_path, "wb") as fout,
+                    tempfile.TemporaryDirectory() as tmpdir,
+                ):
+                    trace_path = os.path.join(tmpdir, "trace.pftrace")
+                    self.profiler.export_perfetto_trace(trace_path)
+                    with open(trace_path, "rb") as fin:
+                        shutil.copyfileobj(fin, fout)
+                os.replace(partial_path, path)
+            except BaseException:
+                if os.path.exists(partial_path):
+                    os.remove(partial_path)
+                raise
+        else:
+            self.profiler.export_perfetto_trace(path)
 
     def wait_for_exports(self) -> None:
         """Block until every deferred cuspy export is written, then unregister.
@@ -1157,9 +1243,11 @@ class profile(_KinetoProfile):
     Args:
         activities (iterable): list of activity groups (CPU, CUDA) to use in profiling, supported values:
             ``torch.profiler.ProfilerActivity.CPU``, ``torch.profiler.ProfilerActivity.CUDA``,
-            ``torch.profiler.ProfilerActivity.XPU``.
-            Default value: ProfilerActivity.CPU and (when available) ProfilerActivity.CUDA
-            or (when available) ProfilerActivity.XPU.
+            ``torch.profiler.ProfilerActivity.XPU``, ``torch.profiler.ProfilerActivity.MPS``.
+            By default all supported activities except MPS are enabled.
+            Request MPS explicitly to time instrumented Metal kernels. This commits
+            a command buffer after each profiled kernel and can slow down execution.
+            MPSGraph operations do not expose individual kernel timings.
 
             Each item can be a ``ProfilerActivity`` enum (collects all default
             activity types for that group) or a ``dict`` mapping a ``ProfilerActivity``
@@ -1326,7 +1414,7 @@ class profile(_KinetoProfile):
         if activities is not None:
             activities_set, _ = _parse_activities(activities)
         else:
-            activities_set = supported_activities()
+            activities_set = _default_activities()
         if len(activities_set) == 0:
             raise AssertionError("No valid profiler activities found")
 
