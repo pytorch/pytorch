@@ -8752,6 +8752,23 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(mod.weight.grad, torch.tensor([0., 0, 0], device=device))
         self.assertEqual(mod.bias.grad, torch.tensor([0., 0, 0], device=device))
 
+    @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
+    def test_batch_norm_zero_channels(self, device, memory_format):
+        mod = nn.BatchNorm2d(0, device=device)
+        inp = torch.empty((5, 0, 4, 4), device=device, memory_format=memory_format)
+        _test_module_empty_input(self, mod, inp)
+
+        # The explicit backward used by JIT has its own empty-input path.
+        _, mean, invstd, reserve, index = torch.ops.aten._batch_norm_impl_index(
+            inp, mod.weight, mod.bias, mod.running_mean, mod.running_var,
+            True, mod.momentum, mod.eps, False,
+        )
+        grads = torch.ops.aten._batch_norm_impl_index_backward(
+            index, inp, torch.ones_like(inp), mod.weight, mod.running_mean,
+            mod.running_var, mean, invstd, True, mod.eps, [True] * 3, reserve,
+        )
+        self.assertEqual(grads, (inp.grad, mod.weight.grad, mod.bias.grad))
+
     @onlyAccelerator
     @skipMPS
     @largeTensorTest('16GB')

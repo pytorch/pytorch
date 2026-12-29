@@ -553,6 +553,12 @@ BatchNormBackend _select_batch_norm_backend(
 }
 
 
+// Keep the affine parameter in the autograd graph even when there is no
+// channel to index. Avoid reducing nonempty parameters for empty batches.
+static Tensor empty_batch_norm_param(const Tensor& input, const Tensor& param) {
+  return input.sym_size(1) == 0 ? param.sum() : param[0];
+}
+
 // _batch_norm_impl_index(_backward) are used in the JIT be able to keep the run-time selection
 // of backends, while enabling it to keep the information about the used backend, so that it can
 // use its corresponding backward implementation.
@@ -579,8 +585,8 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, int64_t> _batch_norm_impl_index(
 
     // don't return view of input, don't return empty tensor because it will break gradient chain
     auto out = input.clone();
-    if (weight.defined()) out = out * weight[0];
-    if (bias.defined()) out = out + bias[0];
+    if (weight.defined()) out = out * empty_batch_norm_param(input, weight);
+    if (bias.defined()) out = out + empty_batch_norm_param(input, bias);
     return std::tuple<Tensor, Tensor, Tensor, Tensor, int64_t>(
         std::move(out),
         std::move(save_mean),
@@ -673,7 +679,7 @@ std::tuple<Tensor, Tensor, Tensor> _batch_norm_impl_index_backward(
       grad_weight = (grad_output * input).sum(dims);
     }
     if (output_mask[0] && weight.defined()) {
-      grad_input = grad_output * weight[0];
+      grad_input = grad_output * empty_batch_norm_param(input, weight);
     }
     return std::make_tuple(std::move(grad_input), std::move(grad_weight), std::move(grad_bias));
   }
