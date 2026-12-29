@@ -154,6 +154,7 @@ void foreach_tensor_lerp_list_cuda_(
             LerpFunctor<opmath_t>(),
             weight.to<opmath_t>());
       });
+  increment_version(tensors1);
 }
 
 std::vector<at::Tensor> foreach_tensor_lerp_scalarlist_cuda(
@@ -224,5 +225,6 @@ void foreach_tensor_lerp_scalarlist_cuda_(
                 /* res_arg_index */ 0>(),
             LerpFunctor<opmath_t>());
       });
+  increment_version(tensors1);
 }
 } // namespace at::native

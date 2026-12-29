@@ -1463,6 +1463,14 @@ def dataclass_with_cached_hash(
     return wrap(cls)
 
 
+class ReconstructionStatus(enum.Enum):
+    """Outcome of a conservative reconstruction check."""
+
+    PROVEN = enum.auto()
+    IMPOSSIBLE = enum.auto()
+    UNKNOWN = enum.auto()
+
+
 # Subclasses can be found in torch/_dynamo/source.py
 # TODO(voz): Consider a toplevel torch/_source.py
 @dataclass_with_cached_hash(frozen=True)
@@ -1475,6 +1483,12 @@ class Source:
 
     def reconstruct(self, codegen: PyCodegen) -> None:
         raise NotImplementedError
+
+    def can_reconstruct(
+        self, codegen: PyCodegen, *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        """Classify reconstruction without realizing values or emitting code."""
+        return ReconstructionStatus.UNKNOWN
 
     def reconstruct_pycode(self, codegen: PyCodegen) -> str:
         """
@@ -1546,6 +1560,11 @@ class Source:
         return self
 
 
+@functools.lru_cache(maxsize=1024)
+def _compile_expression(expression: str) -> CodeType:
+    return compile(expression, "<string>", "eval")
+
+
 # Subclasses can be found in torch/_dynamo/source.py
 @dataclass_with_cached_hash(frozen=True)
 class ChainedSource(Source):
@@ -1592,7 +1611,8 @@ class ChainedSource(Source):
         base_value = self.base.get_value(globals, locals, cache, on_error=on_error)
         locals[tmpvar] = base_value
         try:
-            value = eval(self._name_template.format(tmpvar), globals, locals)
+            code = _compile_expression(self._name_template.format(tmpvar))
+            value = eval(code, globals, locals)
         except Exception as error:
             if on_error is not None:
                 on_error(self, base_value, error)
