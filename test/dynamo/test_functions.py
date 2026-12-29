@@ -6492,6 +6492,42 @@ class GraphModule(torch.nn.Module):
         x = torch.ones(1)
         self.assertEqual(opt_fn(x), fn(x))
 
+    @parametrize("op", ["len", "bool", "contains", "contains_bool", "stop", "return"])
+    @parametrize("step", [1, 2, -3])
+    def test_symbolic_range_no_recompile(self, op, step):
+        def fn(x):
+            n = x.shape[0]
+            r = range(n, 0, step) if step < 0 else range(0, n, step)
+            if op == "len":
+                return x + 1, len(r)
+            elif op == "bool":
+                return x + 1, bool(r)
+            elif op == "contains":
+                return x + 1, 4 in r, n - 1 in r, n in r
+            elif op == "contains_bool":
+                return x + 1, True in r
+            elif op == "stop":
+                return x + 1, r.start, r.stop
+            return x + 1, r
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True, dynamic=True)
+        for size in (4, 5, 8, 11):
+            x = torch.ones(size)
+            self.assertEqual(opt_fn(x), fn(x))
+        self.assertEqual(cnt.frame_count, 1)
+
+    def test_symbolic_range_iteration(self):
+        def fn(x):
+            for i in range(x.shape[0]):
+                x = x + i
+            return x
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)
+        for size in (2, 3, 5):
+            x = torch.ones(size)
+            self.assertEqual(opt_fn(x), fn(x))
+
     @parametrize("check", ["is_none", "is_ellipsis", "not_tuple", "bool_list"])
     def test_dynamic_slice_check_no_recompile(self, check):
         def fn(x, y):

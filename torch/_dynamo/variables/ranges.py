@@ -21,6 +21,7 @@ from .object_protocol import (
     pynumber_index,
     pyslice_check,
 )
+from .tensor import SymNodeVariable
 
 
 if TYPE_CHECKING:
@@ -105,7 +106,14 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
 
     def nb_bool_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # ref: range_bool in https://github.com/python/cpython/blob/v3.13.0/Objects/rangeobject.c#L740-L744
-        return ConstantVariable.create(self.range_length() != 0)
+        if self.is_python_constant():
+            return ConstantVariable.create(self.range_length() != 0)
+        lo, hi = self._lo_hi_proxies()
+        return SymNodeVariable.create(tx, lo < hi)
+
+    def _lo_hi_proxies(self) -> tuple[Any, Any]:
+        start, stop = self.items[0].as_proxy(), self.items[1].as_proxy()
+        return (start, stop) if self.step() > 0 else (stop, start)
 
     def range_length(self) -> int:
         if self.length is None:
@@ -145,6 +153,35 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
     def is_python_constant(self) -> bool:
         return all(x.is_python_constant() for x in self.items)
 
+    def _symbolic_contains_long(
+        self, tx: "InstructionTranslatorBase", item: VariableTracker
+    ) -> VariableTracker:
+        # range_contains_long as one symbolic expression.
+        step = self.step()
+        # A constant can be a bool, which a SymInt does not compare with.
+        ob = item.as_proxy()
+        if item.is_python_constant():
+            ob = int(item.as_python_constant())
+        start, stop = self.items[0].as_proxy(), self.items[1].as_proxy()
+        checks = [start <= ob, ob < stop] if step > 0 else [stop < ob, ob <= start]
+        if abs(step) != 1:
+            checks.append((ob - start) % abs(step) == 0)
+
+        result: VariableTracker = ConstantVariable.create(True)
+        for check in checks:
+            if isinstance(check, bool):
+                vt: VariableTracker = ConstantVariable.create(check)
+            else:
+                vt = SymNodeVariable.create(tx, check)
+            if vt.is_constant_match(False):
+                return vt
+            if result.is_python_constant():
+                result = vt
+            elif not vt.is_python_constant():
+                both = result.as_proxy() & vt.as_proxy()
+                result = SymNodeVariable.create(tx, both)
+        return result
+
     def getitem_const(
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
     ) -> VariableTracker:
@@ -166,7 +203,8 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
         )
 
     def as_proxy(self) -> range:
-        return self.python_type()(*[x.as_proxy() for x in self.items])
+        # range() cannot hold a Proxy, so symbolic bounds are specialized.
+        return range(self.start(), self.stop(), self.step())
 
     def unpack_var_sequence(
         self, tx: Optional["InstructionTranslatorBase"] = None
@@ -176,6 +214,14 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         """Sequence length for range objects."""
+        if self.length is None and not self.is_python_constant():
+            # compute_range_length, guarding only on whether the range is empty.
+            if not guard_if_dyn(self.nb_bool_impl(tx)):
+                return ConstantVariable.create(0)
+            lo, hi = self._lo_hi_proxies()
+            step = abs(self.step())
+            length = hi - lo if step == 1 else (hi - lo - 1) // step + 1
+            return SymNodeVariable.create(tx, length)
         length = self.range_length()
         if length > sys.maxsize:
             raise_observed_exception(OverflowError, tx)
@@ -230,17 +276,14 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
     ) -> VariableTracker:
         # range_contains: https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Objects/rangeobject.c#L482-L490
         if maybe_get_python_type(item) in (int, bool):
-            ob = specialize_symnode(item).as_python_constant()
-            return VariableTracker.build(tx, self.range_contains_long(ob))
+            if self.is_python_constant() and item.is_python_constant():
+                ob = item.as_python_constant()
+                return ConstantVariable.create(self.range_contains_long(ob))
+            return self._symbolic_contains_long(tx, item)
         return iter_contains(self.unpack_var_sequence(tx), item, tx)
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.3/Objects/rangeobject.c#L896-L927
-        if not all(var.is_python_constant() for var in self.items):
-            # Can't represent a `range_iterator` without well defined bounds
-            return variables.misc.DelayGraphBreakVariable(
-                msg="Cannot create range_iterator: bounds (start, stop, step) must be fully defined as concrete constants.",
-            )
         return RangeIteratorVariable(self.start(), self.step(), self.range_length())
 
     def sq_item_impl(
@@ -312,9 +355,7 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
     ) -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.5/Objects/rangeobject.c (range_index)
         if maybe_get_python_type(args[0]) not in (int, bool):
-            iterator = self._specialize_bounds().tp_iter_impl(tx)
-            if isinstance(iterator, variables.misc.DelayGraphBreakVariable):
-                return iterator.call_function(tx, [], {})
+            iterator = self.tp_iter_impl(tx)
             return tx.inline_user_function_return(
                 VariableTracker.build(tx, polyfills.index),
                 [iterator, args[0]],

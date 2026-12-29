@@ -2009,7 +2009,7 @@ class TestRangeContains(torch._dynamo.test_case.TestCase):
         for size in (3, 12):
             x = torch.zeros(size)
             self.assertEqual(compiled(x), fn(x))
-        self.assertEqual(counter.frame_count, 2)
+        self.assertEqual(counter.frame_count, 1)
 
     def test_negative_step_and_strided(self):
         @torch.compile(backend="eager", fullgraph=True)
