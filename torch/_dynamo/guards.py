@@ -19,8 +19,6 @@ from __future__ import annotations
 
 import builtins
 import collections
-import contextlib
-import copyreg
 import dataclasses
 import enum
 import functools
@@ -29,10 +27,8 @@ import hashlib
 import importlib
 import inspect
 import io
-import itertools
 import logging
 import math
-import pickle
 import sys
 import textwrap
 import traceback
@@ -41,7 +37,7 @@ import warnings
 import weakref
 from copy import deepcopy
 from inspect import currentframe
-from typing import Any, cast, LiteralString, NamedTuple, NoReturn, TYPE_CHECKING
+from typing import Any, cast, LiteralString, NamedTuple, TYPE_CHECKING
 from typing_extensions import TypeVar
 from weakref import ReferenceType
 
@@ -91,23 +87,19 @@ from torch._dynamo._guard_manager_wrapper import (
     DeletedGuardManagerWrapper,
     GuardManagerWrapper,
 )
-from torch._dynamo._guards_pickle_support import (
-    _get_unsupported_types,
-    _is_shared_constant,
-    _pickles_from_dict,
-)
+from torch._dynamo._guards_pickle_support import _is_shared_constant
 from torch._dynamo._guards_state_pickler import (
     _GUARDS_PROTOCOL,
-    _is_nested_named_tuple_type,
-    _is_registered_custom_op_def,
+    _ordered_dict_order,
     _resolves_by_reference,
     GuardsStatePicklerBase,
+    raise_local_type_error,
 )
 from torch._dynamo._recompile_reasons import (
     get_guard_fail_reason_helper,
     strip_local_scope,
 )
-from torch._dynamo.package import _Missing, SerializedCode
+from torch._dynamo.package import _Missing
 from torch._dynamo.source import (
     get_global_source_name,
     get_local_source_name,
@@ -136,17 +128,13 @@ from torch._guards import (
     StorageOverlap,
     StorageOverlapPartition,
 )
-from torch._library.custom_ops import OPDEFS
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_opaque_constant_type
 from torch._logging import structured
 from torch._subclasses.fake_tensor import (
-    is_fake_tensor,
-    maybe_get_fake_constant,
     maybe_get_fake_dispatch_keys,
     maybe_get_fake_pytype,
 )
-from torch._subclasses.meta_utils import safe_grad
 from torch._utils_internal import justknobs_check
 from torch.fx.experimental.sym_node import SymNode
 from torch.fx.experimental.symbolic_shapes import (
@@ -159,7 +147,6 @@ from torch.fx.experimental.symbolic_shapes import (
     SYMPY_INTERP,
 )
 from torch.utils import _pytree as pytree
-from torch.utils._mode_utils import no_dispatch
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._traceback import format_frame
 from torch.utils.weak import TensorWeakRef
@@ -233,11 +220,9 @@ from .utils import (
     constants_identical,
     dataclass_fields,
     dict_keys,
-    enumerate_items_with_dict_position,
     get_current_stream,
     get_torch_function_mode_stack,
     get_torch_function_mode_stack_at,
-    InvalidOrderedDict,
     istype,
     key_is_id,
     key_to_id,
@@ -257,7 +242,6 @@ if TYPE_CHECKING:
 
 
 guard_manager_testing_hook_fn: Callable[[Any, Any, Any], Any] | None = None
-_COUNT_ITERATOR_TYPE = type(itertools.count())
 
 try:
     import numpy as np
@@ -728,19 +712,6 @@ def get_key_index_source(source: Any, index: Any) -> str:
     return f"list(dict.keys({source}))[{index}]"
 
 
-def raise_local_type_error(t: type) -> NoReturn:
-    # A PackageError like the sibling checks in serialize_guards: a bypass, or
-    # an error under strict_precompile, never an internal compiler error. The
-    # message names the type only: repr(obj) is user code that can raise (one
-    # caller runs outside the mapped dump) and can be a multi-KB nn.Module
-    # printout.
-    raise torch._dynamo.exc.PackageError(
-        f"Type {t} cannot be saved "
-        + "into torch.compile() package since it's defined in local scope. "
-        + "Please define the class at global scope (top level of a module)."
-    )
-
-
 def should_optimize_getattr_on_nn_module(value: object) -> bool:
     return isinstance(value, torch.nn.Module)
 
@@ -854,16 +825,6 @@ def _native_subscript_matches(
     except KeyError:
         return True
     return False
-
-
-def _ordered_dict_order(value: object) -> tuple[int, ...] | None:
-    if not issubclass(type(value), collections.OrderedDict):
-        return None
-    try:
-        value = cast(collections.OrderedDict[Any, Any], value)
-        return tuple(index for index, _, _ in enumerate_items_with_dict_position(value))
-    except InvalidOrderedDict:
-        return None
 
 
 # Chained sources whose value is a plain Python function of the base value.
@@ -3764,556 +3725,16 @@ class GuardsState:
 
 
 class GuardsStatePickler(GuardsStatePicklerBase):
-    @classmethod
-    def _unpickle_module(cls, state: Any) -> torch.nn.Module:
-        mod = torch.nn.Module()
-        mod.__setstate__(state)
-        return mod
-
-    @classmethod
-    def _unpickle_tensor(
-        cls,
-        meta_tensor: torch.Tensor,
-        device: torch.device,
-        pytype: type,
-        dispatch_keys_raw: int,
-        grad: torch.Tensor,
-    ) -> torch.Tensor:
-        fake_mode = torch._subclasses.FakeTensorMode()
-        ret = fake_mode.fake_tensor_converter.from_meta_and_device(
-            fake_mode,
-            meta_tensor,
-            device,
-            pytype,
-            torch._C.DispatchKeySet.from_raw_repr(dispatch_keys_raw),
-        )
-        # Guard replay reads this metadata after dropping the user's attribute.
-        object.__setattr__(ret, "constant", maybe_get_fake_constant(ret))
-        # A .grad the guards never read is pruned to the _Missing sentinel on
-        # the way in (only a training capture has one to prune at all); it was
-        # not guarded on, so the rebuilt tensor does not need it, but assigning
-        # the sentinel raises.
-        ret.grad = grad if isinstance(grad, torch.Tensor) else None
-        return ret
-
-    @classmethod
-    def _unpickle_traceable_wrapper_subclass(
-        cls,
-        meta_tensor: torch.Tensor,
-        device: torch.device,
-        pytype: type,
-        dispatch_keys_raw: int,
-        ctx: Any,
-        inner_data: list[tuple[str, Any]],
-    ) -> torch.Tensor:
-        inner_tensors = dict(inner_data)
-
-        outer_size, outer_stride = meta_tensor.shape, meta_tensor.stride()
-        # Use the recorded pytype, not type(meta_tensor): a transparent wrapper
-        # subclass (e.g. AsyncCollectiveTensor) whose __torch_dispatch__ desugars
-        # ops to its inner tensor makes torch.empty_like() return a plain Tensor,
-        # so meta_tensor loses the subclass type and Tensor.__tensor_unflatten__
-        # does not exist.
-        out = pytype.__tensor_unflatten__(  # type: ignore[attr-defined]
-            inner_tensors, ctx, outer_size, outer_stride
-        )
-        out.pytype = pytype
-        out.dispatch_keys = torch._C.DispatchKeySet.from_raw_repr(dispatch_keys_raw)
-        return out
-
-    @classmethod
-    def _unpickle_dispatch_key_set(cls, raw_repr: int) -> torch._C.DispatchKeySet:
-        return torch._C.DispatchKeySet.from_raw_repr(raw_repr)
-
-    @classmethod
-    def _unpickle_functorch_interpreter(
-        cls, json: bytes
-    ) -> torch._C._functorch.CInterpreter:
-        return torch._C._functorch.CInterpreter.deserialize(json)
-
-    @classmethod
-    def _unpickle_mapping_proxy(
-        cls, d: dict[Any, Any]
-    ) -> types.MappingProxyType[Any, Any]:
-        return types.MappingProxyType(d)
-
-    @classmethod
-    def _unpickle_type_dict_item(cls, owner: type, name: str) -> object:
-        return get_type_dict_no_user_code(owner)[name]
-
-    @classmethod
-    def _unpickle_dict_keys(cls, elems: list[Any]) -> Any:
-        return dict.fromkeys(elems).keys()
-
-    @classmethod
-    def _restore_ordered_dict_state(
-        cls,
-        value: collections.OrderedDict[Any, Any],
-        state: tuple[Any, tuple[int, ...], bool],
-    ) -> None:
-        attrs, order, adopt_attrs = state
-        keys = list(dict.keys(value))
-        for index in order:
-            collections.OrderedDict.move_to_end(value, keys[index])
-        if attrs is None:
-            return
-        try:
-            setstate = cast(Any, value).__setstate__
-        except AttributeError:
-            slots = None
-            if isinstance(attrs, tuple) and tuple.__len__(attrs) == 2:
-                attrs, slots = tuple.__getitem__(attrs, 0), tuple.__getitem__(attrs, 1)
-            # Match CPython's Modules/_pickle.c:load_build, including bad states.
-            if attrs is not None:
-                if not isinstance(attrs, dict):
-                    raise pickle.UnpicklingError("state is not a dictionary") from None
-                if adopt_attrs:
-                    for name, item in dict.items(value.__dict__):
-                        dict.setdefault(attrs, name, item)
-                    object.__setattr__(value, "__dict__", attrs)
-                else:
-                    for name, item in dict.items(attrs):
-                        value.__dict__[name] = item
-            if slots is not None:
-                if not isinstance(slots, dict):
-                    raise pickle.UnpicklingError(
-                        "slot state is not a dictionary"
-                    ) from None
-                for name, item in dict.items(slots):
-                    setattr(value, name, item)
-        else:
-            setstate(attrs)
-
-    @classmethod
-    def _unpickle_count_iter(cls, item: int, step: int) -> itertools.count[int]:
-        return itertools.count(item, step)
-
-    @classmethod
-    def _unpickle_fsdp_module_type(
-        cls, original_type: type[torch.nn.Module]
-    ) -> type[torch.nn.Module]:
-        return torch.distributed.fsdp._fully_shard._fully_shard.get_cls_to_fsdp_cls()[
-            original_type
-        ]
-
-    @classmethod
-    def _unpickle_ddp_module(
-        cls, state: dict[str, Any]
-    ) -> torch.nn.parallel.DistributedDataParallel:
-        ty = torch.nn.parallel.DistributedDataParallel
-        ddp = ty.__new__(ty)
-        torch.nn.Module.__setstate__(ddp, state)
-        return ddp
-
-    @classmethod
-    def _unpickle_c_op(cls, name: str) -> Any:
-        return getattr(torch.ops._C, name)
-
-    @classmethod
-    def _unpickle_op(cls, namespace: str, opname: str, overloadname: str) -> Any:
-        return getattr(getattr(getattr(torch.ops, namespace), opname), overloadname)
-
-    @classmethod
-    def _unpickle_custom_op_def(cls, qualname: str) -> Any:
-        try:
-            return OPDEFS[qualname]
-        except KeyError:
-            raise RuntimeError(
-                f"Custom op {qualname} is not registered; import the module that "
-                "defines it before loading"
-            ) from None
-
+    # Saved artifacts reach the reducers' classmethods through this class, and
+    # a staticmethod by its qualified name, which must stay in this module.
     @staticmethod
     def _unpickle_sdp_backend(name: str) -> torch.nn.attention.SDPBackend:
         # Reconstruct from the Python-facing enum namespace
         return getattr(torch.nn.attention.SDPBackend, name)
 
-    @classmethod
-    def _unpickle_named_tuple_type(
-        cls, name: str, fields: tuple[str, ...]
-    ) -> type[NamedTuple]:
-        # pyrefly: ignore [bad-return]
-        return collections.namedtuple(name, fields)
 
-    # pyrefly: ignore [bad-override]
-    def reducer_override(
-        self, obj: Any
-    ) -> tuple[Callable[..., Any], tuple[Any, ...]] | Any:
-        import sympy
-
-        if id(obj) in self.empty_values:
-            return type(obj).__new__, (type(obj),)
-
-        if obj is dict_keys:
-            return type, (dict[Any, Any]().keys(),)
-
-        if inspect.iscode(obj):
-            return type(self)._unpickle_code, (SerializedCode.from_code_object(obj),)
-
-        if id(obj) in self.missing_values:
-            return _Missing, ("missing values",)
-
-        if (
-            issubclass(type(obj), collections.OrderedDict)
-            and type(obj) not in copyreg.dispatch_table
-            and inspect.getattr_static(obj, "__reduce__")
-            is collections.OrderedDict.__reduce__
-            and inspect.getattr_static(obj, "__reduce_ex__")
-            is collections.OrderedDict.__reduce_ex__
-        ):
-            if type(obj).__qualname__ != type(obj).__name__:
-                raise_local_type_error(type(obj))
-            # Native pickle normalizes storage to linked order, invalidating
-            # storage-position sources and ORDERED_DICT_ORDER_MATCH on load.
-            # Custom constructors/items/setitem must retain native callback order.
-            preserve_storage = type(type(obj)).__call__ is type.__call__ and all(
-                getattr(type(obj), name) is getattr(collections.OrderedDict, name)
-                for name in ("__new__", "__init__", "__setitem__", "items")
-            )
-            order = _ordered_dict_order(obj)
-            if order is None:
-                # Native pickle may accept raw dict writes on an unguarded value.
-                return NotImplemented
-            if not preserve_storage and order != tuple(range(dict.__len__(obj))):
-                if id(obj) not in self.guard_tree_values:
-                    return NotImplemented
-                raise torch._dynamo.exc.PackageError(
-                    "Cannot preserve OrderedDict storage order with custom "
-                    "construction or item methods"
-                )
-            reduced = obj.__reduce__()
-            state = vars(obj) if type(obj) is collections.OrderedDict else reduced[2]
-            actual_attrs = vars(obj)
-            adopt_attrs = state is actual_attrs or (
-                isinstance(state, tuple)
-                and tuple.__len__(state) == 2
-                and tuple.__getitem__(state, 0) is actual_attrs
-            )
-            return (
-                reduced[0],
-                reduced[1],
-                (state, order if preserve_storage else (), adopt_attrs),
-                reduced[3],
-                iter(dict.items(obj)) if preserve_storage else reduced[4],
-                type(self)._restore_ordered_dict_state,
-            )
-
-        if isinstance(obj, torch.Tensor) and obj.device.type != "meta":
-            from torch.utils._python_dispatch import is_traceable_wrapper_subclass
-
-            if id(obj) not in self.guard_tree_values:
-                return _Missing, ("tensor guard tree",)
-
-            if is_traceable_wrapper_subclass(obj):
-                # inner_data is a list of tuples of:
-                #   (inner attr name, unpickle func, tuple of func inputs)
-                # This supports traceable wrapper subclass inner tensors.
-                inner_data = []
-                attrs, ctx = obj.__tensor_flatten__()
-                # recursively call for inner tensor components
-                for attr in attrs:
-                    inner = getattr(obj, attr)
-                    if isinstance(inner, torch.Tensor):
-                        self.guard_tree_values[id(inner)] = inner
-                    inner_data.append((attr, inner))
-
-                return type(self)._unpickle_traceable_wrapper_subclass, (
-                    torch.empty_like(obj, device="meta"),
-                    obj.device,
-                    type(obj),
-                    torch._C._dispatch_keys(obj).raw_repr(),
-                    ctx,
-                    inner_data,
-                )
-
-            # _dispatch_keys() on a fake reports the fake's own keys: besides
-            # the fake device's backend, Python and PythonTLSSnapshot for a
-            # Python FakeTensor and Fake for a C++ fake. A fake may instead
-            # have recorded the real tensor's keys, e.g. a fake of an mkldnn
-            # tensor (see Note [C++ fake dispatch keys] for a C++ fake).
-            dispatch_keys = maybe_get_fake_dispatch_keys(obj)
-            if dispatch_keys is None:
-                dispatch_keys = torch._C._dispatch_keys(obj)
-            is_fake = is_fake_tensor(obj)
-            # For FakeTensors, record the real tensor's type. This is important
-            # for cross-compilation where we compile with fake tensors but run
-            # with real tensors. Only from_meta_and_device sets pytype; a fake
-            # Parameter without one carries the Parameter marker. Guards on a
-            # live fake (TENSOR_MATCH, TYPE_MATCH) must not use this fallback.
-            pytype = type(obj)
-            is_param = isinstance(obj, torch.nn.Parameter)
-            if torch._subclasses.fake_tensor.is_python_fake_tensor(obj):
-                pytype = torch.nn.Parameter if is_param else torch.Tensor
-            elif is_fake and is_param and pytype is torch.Tensor:
-                # A C++ fake's own type is the real type, but a C++ fake
-                # Parameter can be a plain Tensor carrying the marker.
-                pytype = torch.nn.Parameter
-            pytype = maybe_get_fake_pytype(obj) or pytype
-            # A fake answers empty_like with another fake (a Python fake through
-            # its own __torch_dispatch__, whether or not its FakeTensorMode is
-            # active), and that fake would drag the mode and its converters into
-            # the pickle; no_dispatch, which also excludes the Fake dispatch key,
-            # makes the template a plain meta tensor.
-            with no_dispatch() if is_fake else contextlib.nullcontext():
-                meta = torch.empty_like(
-                    obj, device="meta", requires_grad=obj.requires_grad
-                )
-
-            return (
-                type(self)._unpickle_tensor,
-                (
-                    meta,
-                    obj.device,
-                    pytype,
-                    dispatch_keys.raw_repr(),
-                    # Whatever .grad holds, without the non-leaf warning: a plain
-                    # non-leaf has None, a retained-grad non-leaf (torch.optim
-                    # permits one as a param) or a fake mirroring one has a real
-                    # tensor.
-                    safe_grad(obj),
-                ),
-                # The state slot, not a constructor argument: pickle memoizes the
-                # tensor before saving state, so an attribute referring back to
-                # the tensor round-trips instead of recursing.
-                self._carried_tensor_attributes(obj, is_fake),
-                None,
-                None,
-                type(self)._restore_tensor_attributes,
-            )
-
-        elif isinstance(obj, torch.nn.Module):
-            if id(obj) not in self.guard_tree_values:
-                return _Missing, ("module guard tree",)
-
-            # A module with its own __setstate__ (RNNBase indexes _all_weights)
-            # would read a pruned attribute at load, so it is pickled whole. DDP
-            # is rebuilt through nn.Module.__setstate__ below, so it stays pruned.
-            is_ddp = isinstance(obj, torch.nn.parallel.DistributedDataParallel)
-            if is_ddp or type(obj).__setstate__ is torch.nn.Module.__setstate__:
-                self._prune_unguarded_attributes(obj)
-
-            # DDP module is a special case because it tries to restore unneeded
-            # data in custom __setstate__. We cannot skip ddp module because it
-            # is often a toplevel module.
-            if is_ddp:
-                # Not DDP.__getstate__: its default-process-group check only
-                # protects DDP.__setstate__, which _unpickle_ddp_module never
-                # calls. A guard on a dropped attribute could not be rebuilt
-                # at load, so refuse here, a bypass, rather than save it.
-                for name in obj._unpicklable_attrs:
-                    attr = obj.__dict__.get(name)
-                    if attr is not None and id(attr) in self.guard_tree_values:
-                        raise torch._dynamo.exc.PackageError(
-                            f"a guard reads DistributedDataParallel.{name}, which does not pickle"
-                        )
-                return type(self)._unpickle_ddp_module, (obj._picklable_state(),)
-
-            if type(obj).__qualname__ == type(obj).__name__:
-                return NotImplemented
-            if obj.__class__.__getstate__ is torch.nn.Module.__getstate__:
-                return type(self)._unpickle_module, (obj.__getstate__(),)
-
-        elif inspect.ismodule(obj):
-            return type(self)._unpickle_python_module, (obj.__name__,)
-
-        elif isinstance(obj, torch._C.DispatchKeySet):
-            return type(self)._unpickle_dispatch_key_set, (obj.raw_repr(),)
-
-        elif isinstance(obj, torch._C._functorch.CInterpreter):
-            return type(self)._unpickle_functorch_interpreter, (obj.serialize(),)
-
-        elif (
-            inspect.isclass(obj)
-            and issubclass(obj, sympy.Function)
-            and hasattr(obj, "_torch_handler_name")
-        ):
-            if not hasattr(obj, "_torch_unpickler"):
-                # A reducer invariant, not a third-party value we cannot carry:
-                # raise PackageError so pickle_guards_state's broad catch, which
-                # rewraps everything else as a bypass, stays honest.
-                raise torch._dynamo.exc.PackageError(
-                    f"sympy Function subclass {obj} must have _torch_unpickler attribute"
-                )
-            return obj._torch_unpickler, (obj._torch_handler_name,)
-
-        elif _is_nested_named_tuple_type(obj):
-            return type(self)._unpickle_named_tuple_type, (obj.__name__, obj._fields)
-
-        elif isinstance(obj, (torch.SymInt, torch.SymFloat, torch.SymBool)):
-            # Unconditional on purpose. A bystander in a PRUNABLE position (a
-            # local_scope leaf, a direct nn.Module attribute) is registered in
-            # missing_values and pruned by the branch above before this one is
-            # reached. Anything that does arrive here -- the sizes of a guarded
-            # dynamic-shaped tensor's payload, or a scalar nested in a container
-            # carried verbatim -- is refused, because no position reached here
-            # can hold a sentinel safely.
-            raise torch._dynamo.exc.PackageError(
-                f"Cannot serialize {type(obj).__name__} {obj} (node: {obj.node})"
-            )
-
-        elif isinstance(obj, types.MappingProxyType):
-            return type(self)._unpickle_mapping_proxy, (obj.copy(),)
-
-        elif isinstance(
-            obj, (types.MethodDescriptorType, types.ClassMethodDescriptorType)
-        ):
-            owner = obj.__objclass__
-            flags = type.__dict__["__flags__"].__get__(owner, type(owner))
-            if not flags & (1 << 8):  # Py_TPFLAGS_IMMUTABLETYPE
-                raise torch._dynamo.exc.PackageError(
-                    f"Cannot serialize {type(obj).__name__} with a mutable owner"
-                )
-            for name, value in get_type_dict_no_user_code(owner).items():
-                if value is obj:
-                    return type(self)._unpickle_type_dict_item, (owner, name)
-            raise torch._dynamo.exc.PackageError(
-                f"Cannot locate {obj!r} in {owner!r}.__dict__"
-            )
-
-        elif type(obj) is _COUNT_ITERATOR_TYPE:
-            item, step = normalize_count_iter(obj)
-            if item is not NotImplemented and step is not NotImplemented:
-                return type(self)._unpickle_count_iter, (item, step)
-
-        elif isinstance(obj, torch._dynamo.utils.dict_keys):
-            return type(self)._unpickle_dict_keys, (list(obj),)
-
-        elif isinstance(
-            obj, torch._ops.OpOverloadPacket
-        ) and obj._qualified_op_name.startswith("_C::"):
-            return type(self)._unpickle_c_op, (obj.__name__,)
-
-        elif isinstance(obj, torch._ops.OpOverload):
-            return type(self)._unpickle_op, (
-                obj.namespace,
-                obj._opname,
-                obj._overloadname,
-            )
-
-        elif _is_registered_custom_op_def(obj):
-            # Its Library holds a _DispatchModule, which cannot be pickled.
-            return type(self)._unpickle_custom_op_def, (obj._qualname,)
-
-        elif (
-            obj.__class__.__module__ == "builtins"
-            and obj.__class__.__name__ == "PyCapsule"
-        ):
-            # Skipping PyCapsule since there isn't much to be guarded about them.
-            return _Missing, ("capsule",)
-
-        elif isinstance(obj, _get_unsupported_types()):
-            # Only when no guard reads it: a guarded one (a TYPE_MATCH on a
-            # stream local, a FAKE_SCRIPT_TYPE_MATCH on a process-group local)
-            # would otherwise load as a sentinel the rebuilt guard can never
-            # match, so it is refused by name.
-            if id(obj) in self.guard_tree_values:
-                raise torch._dynamo.exc.PackageError(
-                    f"a guard reads a {type(obj).__name__}, which cannot be serialized"
-                )
-            return _Missing, ("unsupported",)
-
-        elif inspect.isfunction(obj):
-            if "<locals>" in obj.__qualname__.split("."):
-                # Rebuilt whether or not a guard is rooted at it, as before this
-                # change: it can never be found by name, and unlike a wraps
-                # wrapper it has no module-level neighbourhood to drag along.
-                return self._reduce_function_by_value(obj)
-            if not self._fqn_resolves(obj):
-                # See Note [Reconstructing a function a guard is rooted at].
-                # A module absent from sys.modules (an exec-created function, or
-                # __module__ is None) is an fqn mismatch too: pickling by
-                # reference imports __module__ and re-reads the qualname, which
-                # would not round back to this object -- it fails to resolve, or
-                # resolves to a different one -- so rebuild a guarded function by
-                # value and prune an unguarded one, rather than fall through and
-                # fail the dump with pickle's PicklingError (a bypass).
-                if id(obj) not in self.guard_tree_values:
-                    return _Missing, ("fqn mismatch",)
-                return self._reduce_function_by_value(obj)
-        elif inspect.ismethod(obj):
-            reduced = self._reduce_bound_method(obj)
-            if reduced is not None:
-                return reduced
-
-        elif isinstance(obj, types.CellType):
-            return self._reduce_cell(obj)
-
-        if hasattr(torch.distributed, "distributed_c10d") and isinstance(
-            obj, torch.distributed.distributed_c10d.Work
-        ):
-            if id(obj) not in self.guard_tree_values:
-                return _Missing, ("distributed_c10d.Work",)
-
-        if isinstance(obj, torch.nn.attention.SDPBackend):
-            return type(self)._unpickle_sdp_backend, (obj.name,)
-
-        if isinstance(obj, enum.Enum) and _resolves_by_reference(obj):
-            # Enum's own __reduce_ex__ passes _value_ to the class, which may
-            # not round-trip, and a nested enum would hit the check below.
-            return getattr, (type(obj), obj.name)
-
-        if type(obj).__qualname__ != type(obj).__name__ and not isinstance(obj, tuple):
-            raise_local_type_error(type(obj))
-
-        if (
-            inspect.isclass(obj)
-            and hasattr(torch.distributed, "fsdp")
-            and issubclass(obj, torch.distributed.fsdp._fully_shard.FSDPModule)
-        ):
-            if obj is not torch.distributed.fsdp._fully_shard.FSDPModule:
-                original_type = obj.__mro__[2]
-                if not issubclass(original_type, torch.nn.Module):
-                    raise torch._dynamo.exc.PackageError(
-                        f"Expected nn.Module subclass, got {original_type}"
-                    )
-                if (
-                    original_type
-                    not in torch.distributed.fsdp._fully_shard._fully_shard.get_cls_to_fsdp_cls()
-                ):
-                    raise torch._dynamo.exc.PackageError(
-                        f"{original_type} not found in FSDP cls-to-fsdp-cls mapping"
-                    )
-                return type(self)._unpickle_fsdp_module_type, (original_type,)
-
-        if (
-            id(obj) in self.guard_tree_values
-            and not inspect.isclass(obj)
-            and not inspect.ismodule(obj)
-            and not inspect.isroutine(obj)
-            and not isinstance(obj, (torch.nn.Module, torch.Tensor))
-            and type(obj).__module__.partition(".")[0] != "torch"
-            and _pickles_from_dict(type(obj))
-            and not hasattr(type(obj), "__slots__")
-            # Last: on some objects (functools.partial) it creates __dict__.
-            and hasattr(obj, "__dict__")
-            and id(obj) not in self._whole_compared_values
-        ):
-            # A guarded user object (a train pipeline, a wrapper holding a
-            # dataloader) would otherwise be pickled whole, so one unguarded
-            # unpicklable attribute takes the frame down. Last, so the specific
-            # reducers above get first refusal. Nothing a guard compares whole
-            # is pruned (_whole_compared_values); skipping torch's own types on
-            # top of that is only a conservative filter, so they stay whole.
-            # The sentinel goes into this object's state only, not into
-            # missing_values: another object pickled whole may hold the same
-            # attribute and need it at load.
-            pruned = self._unguarded_attributes(obj)
-            if pruned:
-                missing = self._missing("unguarded attribute")
-                state = {k: missing if k in pruned else v for k, v in vars(obj).items()}
-                # Swap only the state: a dict or list subclass's default reduce
-                # also carries its items. Every protocol >= 2 reduces alike.
-                rv = obj.__reduce_ex__(2)
-                return (*rv[:2], state, *rv[3:])
-
-        return NotImplemented
-
-    @classmethod
-    def _restore_tensor_attributes(
-        cls, tensor: torch.Tensor, state: dict[str, Any]
-    ) -> None:
-        for name, value in state.items():
-            object.__setattr__(tensor, name, value)
+# Not used in this file, but imported from it elsewhere. An `__all__` would change what `import *` gives.
+_REEXPORTS = (_Missing,)
 
 
 _PORTABLE_IDENTITY_GUARD_TYPES = frozenset(
