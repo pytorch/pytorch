@@ -41,11 +41,11 @@ except ImportError:
 
 
 class HitsThenRaises:
-    # Same collision, but the first `hits` compares answer: a dict lookup of
-    # "foo" hits that many times and raises on every later probe, so a guard tree
-    # that rejects the call cleanly in both dispatch passes still raises while the
-    # report re-checks it. The message names the compare so a test can pin which
-    # evaluation raised.
+    # Collides with "foo" as RaisesOnCompare in utils.py does, but the first `hits`
+    # compares answer: a dict lookup of "foo" hits that many times and raises on
+    # every later probe, so a guard tree that rejects the call cleanly in both
+    # dispatch passes still raises while the report re-checks it. The message names
+    # the compare so a test can pin which evaluation raised.
     def __init__(self, hits):
         self.hits = hits
         self.compares = 0
