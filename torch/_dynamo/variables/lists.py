@@ -436,10 +436,7 @@ class ListVariable(VariableTracker):  # noqa: RVT001
     def sq_contains_impl(
         self, tx: "InstructionTranslatorBase", item: VariableTracker
     ) -> VariableTracker:
-        # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L635-L652
-
-        # TODO(dynamo-team): Replace iter_contains by a proper impl. once we
-        # implement PyObject_RichCompare
+        # list_contains: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L635-L652
         return iter_contains(self.items, item, tx)
 
     call_tree_map_branch = _seq_tree_map_branch

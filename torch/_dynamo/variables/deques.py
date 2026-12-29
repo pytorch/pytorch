@@ -6,6 +6,7 @@ in Dynamo.
 import collections
 import operator
 import sys
+from collections.abc import Generator
 from typing import Any, TYPE_CHECKING
 
 from torch._guards import ReconstructionStatus
@@ -175,9 +176,16 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
         self, tx: "InstructionTranslatorBase", item: VariableTracker
     ) -> VariableTracker:
         # deque_contains: https://github.com/python/cpython/blob/v3.13.0/Modules/_collectionsmodule.c#L1131
-        # TODO(dynamo-team): Replace iter_contains by a proper impl. once we
-        # implement PyObject_RichCompare
-        return iter_contains(self.items, item, tx)
+        start_state = self.state
+
+        def checked_items() -> Generator[VariableTracker]:
+            for x in self.items:
+                yield x
+                if self.state != start_state:
+                    msg = "deque mutated during iteration"
+                    raise_observed_exception(RuntimeError, tx, args=[msg])
+
+        return iter_contains(checked_items(), item, tx)
 
     def getitem_const(
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
