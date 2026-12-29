@@ -931,6 +931,19 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             d = mapping_type(a=x)
             self.assertEqual(compiled(x, d), fn(x, d))
 
+    def test_update_two_character_key(self):
+        def fn(dst, x):
+            value = x + 1
+            # Iterating the keys as pairs would silently write {"a": "b"}.
+            dst.update(frozendict(ab=value))
+            return value
+
+        dst = {}
+        x = torch.ones(1)
+        value = torch.compile(fn, backend="eager")(dst, x)
+        self.assertEqual(dst, {"ab": x + 1})
+        self.assertIs(dst["ab"], value)
+
     @parametrize_mapping_type
     @parametrize(
         "entries",
