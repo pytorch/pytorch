@@ -485,7 +485,11 @@ c10::intrusive_ptr<Work> ProcessGroupTCCL::enqueueCollective(
         DistBackendError,
         "TCCL: a batch of sends and recvs cannot also run a collective; "
         "the batch is dropped."));
-    closeCoalescing(ep);
+    // Leave the batch open: the coalescing manager ends it on the way out.
+    for (auto& op : coalescedOps_) {
+      op.work->finishWork(ep);
+    }
+    coalescedOps_.clear();
     std::rethrow_exception(ep);
   }
   TORCH_CHECK_WITH(DistBackendError, !broken_.load(), refusedMessage());
