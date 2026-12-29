@@ -29,8 +29,9 @@ from . import (
 from ._torch_handlers_registry import TorchHandlerRegistry
 from .base import AsPythonConstantNotImplementedError, VariableTracker
 from .builder import wrap_fx_proxy_cls
-from .lists import ListVariable, SizeVariable, TupleVariable
+from .lists import ListVariable
 from .torch import _create_internal_torch_function
+from .tuples import SizeVariable, TupleVariable
 
 
 try:
@@ -592,8 +593,6 @@ def handle_nested_tensor(
     layout: Any | None = None,
     **kwargs: VariableTracker,
 ) -> None:
-    from .lists import BaseListVariable
-
     if layout and layout.is_constant_match(torch.strided):
         unimplemented(
             gb_type="Attempted to use strided NestedTensor",
@@ -604,7 +603,7 @@ def handle_nested_tensor(
                 *graph_break_hints.SUPPORTABLE,
             ],
         )
-    if not isinstance(tensor_list, (BaseListVariable, TupleVariable)):
+    if not isinstance(tensor_list, (ListVariable, TupleVariable)):
         unimplemented(
             gb_type="Attempted to use `nested_tensor` with non-list input",
             context=f"tensor_list={tensor_list}",
