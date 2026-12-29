@@ -1,8 +1,9 @@
 """
 How VariableBuilder wraps sourced containers: namedtuples, dicts, sets,
-frozensets of torch functions and ops, instances of user-defined subclasses of
-dict, tuple, list, deque, set and frozenset, other frozensets, and dict key
-views. `VariableBuilder._wrap` decides which function to call.
+frozensets of torch functions, ops and pytree container types, instances of
+user-defined subclasses of dict, tuple, list, deque, set and frozenset, other
+frozensets, and dict key views. `VariableBuilder._wrap` decides which function to
+call.
 """
 
 import collections
@@ -38,9 +39,8 @@ from ..utils import (
     namedtuple_fields,
     set_base_iter,
 )
-from ._builder_sourceless import SourcelessBuilder
 from .base import ValueAndAttributeMutationExisting, VariableTracker
-from .builder import VariableBuilder
+from .builder import SourcelessBuilder, VariableBuilder
 from .constant import ConstantVariable
 from .dicts import ConstDictVariable, DictKeysVariable, OrderedDictVariable
 from .lazy import LazyVariableTracker
