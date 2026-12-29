@@ -6953,6 +6953,16 @@
       ]
     }
   ],
+  "GB8505": [
+    {
+      "Gb_type": "Caller positions in a nested traceback",
+      "Context": "FrameSummary",
+      "Explanation": "Dynamo cannot reliably identify the caller's source positions in a nested traceback.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB8504": [
     {
       "Gb_type": "Encountered mutation of an aliased input during higher order op tracing",

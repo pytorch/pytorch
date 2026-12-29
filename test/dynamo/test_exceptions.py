@@ -1764,6 +1764,28 @@ class ExceptionTests(torch._dynamo.test_case.TestCase):
         ):
             torch.compile(fn, backend="eager", fullgraph=True)(x)
 
+    @unittest.skipIf(sys.version_info < (3, 11), "requires PEP 657 positions")
+    @parametrize("attr", ("end_lineno", "colno", "end_colno"))
+    def test_exception_traceback_nested_frame_summary_positions(self, attr):
+        def inner():
+            raise ValueError("oops")
+
+        def fn(x):
+            y = x.sin() + 1
+            try:
+                inner()
+            except ValueError as e:
+                caller, callee = traceback.extract_tb(e.__traceback__)
+                return y + getattr(caller, attr), y + getattr(callee, attr)
+
+        x = torch.ones(1)
+        counter = CompileCounter()
+        self.assertEqual(torch.compile(fn, backend=counter)(x), fn(x))
+        self.assertGreaterEqual(counter.frame_count, 1)
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(Unsupported, "nested traceback"):
+            torch.compile(fn, backend="eager", fullgraph=True)(x)
+
     def test_exception_with_traceback_method(self):
         # Test the with_traceback() method
         def fn(x):

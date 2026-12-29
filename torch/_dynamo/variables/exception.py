@@ -41,9 +41,24 @@ if TYPE_CHECKING:
 
 
 class FrameSummaryVariable(VariableTracker):
-    def __init__(self, frame_summary: traceback.FrameSummary, **kwargs: Any) -> None:
+    def __init__(
+        self, frame_summary: traceback.FrameSummary, *, is_caller: bool, **kwargs: Any
+    ) -> None:
         super().__init__(**kwargs)
         self.frame_summary = frame_summary
+        self.is_caller = is_caller
+
+    @property
+    def position_summary(self) -> traceback.FrameSummary:
+        # Until #198589, an inlined exception can duplicate the callee at the call site.
+        if self.is_caller:
+            unimplemented(
+                gb_type="Caller positions in a nested traceback",
+                context="FrameSummary",
+                explanation="Dynamo cannot reliably identify the caller's source positions in a nested traceback.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+        return self.frame_summary
 
     def python_type(self) -> type:
         return traceback.FrameSummary
@@ -61,21 +76,16 @@ class FrameSummaryVariable(VariableTracker):
         "line": Member(getset_build(lambda s: s.frame_summary.line), readonly_setter),
     }
 
-
-if sys.version_info >= (3, 11):
-    FrameSummaryVariable.tp_members.update(
-        {
-            "end_lineno": Member(
-                getset_build(lambda s: s.frame_summary.end_lineno), unmodeled_setter
-            ),
-            "colno": Member(
-                getset_build(lambda s: s.frame_summary.colno), unmodeled_setter
-            ),
-            "end_colno": Member(
-                getset_build(lambda s: s.frame_summary.end_colno), unmodeled_setter
-            ),
-        }
-    )
+    if sys.version_info >= (3, 11):
+        tp_members["end_lineno"] = Member(
+            getset_build(lambda s: s.position_summary.end_lineno), unmodeled_setter
+        )
+        tp_members["colno"] = Member(
+            getset_build(lambda s: s.position_summary.colno), unmodeled_setter
+        )
+        tp_members["end_colno"] = Member(
+            getset_build(lambda s: s.position_summary.end_colno), unmodeled_setter
+        )
 
 
 class TracebackVariable(VariableTracker):
@@ -104,7 +114,8 @@ class TracebackVariable(VariableTracker):
         frame_summary: traceback.FrameSummary,
         tb_next: Union["TracebackVariable", ConstantVariable],
     ) -> "TracebackVariable":
-        return cls(FrameSummaryVariable(frame_summary), tb_next=tb_next)
+        summary = FrameSummaryVariable(frame_summary, is_caller=isinstance(tb_next, cls))
+        return cls(summary, tb_next=tb_next)
 
     @staticmethod
     def is_valid_traceback(obj: VariableTracker) -> bool:
