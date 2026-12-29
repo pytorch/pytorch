@@ -144,7 +144,7 @@ class _DecomposeMemMMMixin:
 )
 @instantiate_parametrized_tests
 @preserves_unittest_skip_marks()
-class TestDecomposeMemMMGeneric(_DecomposeMemMMMixin, TestCase):
+class TestDecomposeMemMM(_DecomposeMemMMMixin, TestCase):
     hw_classification = HardwareClassification.GENERIC
 
     @parametrize(
@@ -670,7 +670,7 @@ class TestDecomposeAddmmScalars(TestCase):
     def test_decompose_addmm_scalars(self, device, kwargs, should_decompose):
         # The pass takes a single-row mat1 on CPU and a tall one on GPU. k, n > 16 keep
         # Inductor's CPU addmm decomposition, which bumps the same counter, out of the way.
-        m, k, n = (1 if device == "cpu" else 10240), 24, 24
+        m, k, n = (1 if torch.device(device).type == "cpu" else 10240), 24, 24
         beta = kwargs.get("beta", 1)
         bias = torch.full((n,), float("nan") if beta == 0 else 10.0, device=device)
         mat1 = torch.randn(m, k, device=device)
@@ -702,8 +702,6 @@ class _FakeTensorMeta:
 
 
 class TestDecomposeMmDeviceGate(TestCase):
-    hw_classification = HardwareClassification.GENERIC
-
     """The GPU gate of should_decompose_mm/bmm is opt-in per device type.
 
     A device type takes the mm/bmm decomposition path only when its
@@ -711,6 +709,8 @@ class TestDecomposeMmDeviceGate(TestCase):
     xpu do, mps/mtia and unregistered device types do not. Every case here
     uses shapes past all thresholds, so the device gate is the only decision.
     """
+
+    hw_classification = HardwareClassification.GENERIC
 
     def _nodes(self, device_type, shapes):
         graph = torch.fx.Graph()
