@@ -7,7 +7,6 @@ import unittest
 import torch
 from torch.testing._internal.common_device_type import (
     expectedFailureCUDA,
-    expectedFailureMPS,
     expectedFailureXPU,
     instantiate_device_type_tests,
     skipXPUIf,
@@ -118,7 +117,6 @@ class TestStream(TestCase):
         self.assertTrue(f"torch.{self.device_type}.Stream" in str(s))
 
     # torch.mps.Event.__repr__ does not produce the correct output
-    @expectedFailureMPS
     def test_stream_event_repr(self, device):
         m = torch.get_device_module(device)
         e = m.Event()
@@ -359,6 +357,20 @@ class TestStream(TestCase):
             with m.stream(stream):
                 tmp3 = torch.empty(t.size(), dtype=torch.float, device=device)
                 self.assertEqual(tmp3.data_ptr(), ptr[0], msg="allocation not reused")
+
+    def test_event_record_wait_errors(self, device):
+        m = torch.get_device_module(device)
+        e = m.Event()
+
+        with self.assertRaisesRegex(
+            RuntimeError, r"expected stream to be a torch.Stream"
+        ):
+            e.record(1)
+
+        with self.assertRaisesRegex(
+            RuntimeError, r"expected stream to be a torch.Stream"
+        ):
+            e.wait(1)
 
 
 instantiate_device_type_tests(
