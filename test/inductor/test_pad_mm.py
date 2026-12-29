@@ -5,7 +5,8 @@ import torch
 import torch._inductor.config as inductor_config
 from torch._dynamo.testing import rand_strided
 from torch._dynamo.utils import counters
-from torch._inductor import utils as inductor_utils
+from torch._inductor import pattern_matcher, utils as inductor_utils
+from torch._inductor.fx_passes import joint_graph, pad_mm
 from torch._inductor.fx_passes.pad_mm import (
     _bf16_large_k_needs_pad,
     _pad_device_key,
@@ -23,6 +24,7 @@ from torch._inductor.fx_passes.pad_mm import (
 )
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import fresh_cache, is_big_gpu, run_and_get_code
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch.testing import FileCheck
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -1212,6 +1214,52 @@ class PadMMDeviceAgnosticTest(TestCase):
             get_do_bench("xpu")(lambda: None)
         forwarded = mock_bench.call_args.kwargs
         self.assertEqual(forwarded, {"warmup": 5, "device_type": "xpu"})
+
+    def test_pad_mm_precheck_before_shape_validation(self):
+        joint_graph.lazy_init(torch.device("cpu"))
+        (entry,) = (
+            rule
+            for rule in joint_graph.patterns["call_function", torch.ops.aten.mm.default]
+            if isinstance(rule, pattern_matcher.ReplacementPatternEntry)
+            and rule.pattern_name == "mm_pattern_inference"
+        )
+
+        def check(device, dtype=torch.float32):
+            with torch._subclasses.FakeTensorMode():
+                gm = make_fx(torch.mm)(
+                    torch.empty(7, 9, device=device, dtype=dtype),
+                    torch.empty(9, 5, device=device, dtype=dtype),
+                )
+            (node,) = gm.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.mm.default
+            )
+            match = entry.pattern.match(node)
+            self.assertIsInstance(match, pattern_matcher.Match)
+            self.assertFalse(entry.extra_check(match))
+
+        # Even a cache hit prepares inputs. Check before that work, not just tracing.
+        with (
+            inductor_config.patch(shape_padding=True),
+            unittest.mock.patch.object(
+                pattern_matcher,
+                "_get_match_node_value",
+                wraps=pattern_matcher._get_match_node_value,
+            ) as get_value,
+            unittest.mock.patch.object(
+                pad_mm, "can_pad", return_value=False
+            ) as can_pad,
+        ):
+            check("cpu")
+            check("mtia:0")
+            check("cuda:0", torch.int64)
+            with inductor_config.patch(shape_padding=False):
+                check("cuda:0")
+            get_value.assert_not_called()
+            can_pad.assert_not_called()
+
+            check("cuda:0")
+            get_value.assert_called()
+            can_pad.assert_called_once()
 
 
 if __name__ == "__main__":
