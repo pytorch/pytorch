@@ -142,6 +142,28 @@ class AOTCompileTestCase(torch._inductor.test_case.TestCase):
 
         self.addCleanup(restore)
 
+    def _model_with_stub_trees(self, *stubs, opt_out=False):
+        # One ScaleModule result per stub, each swapped in for the real guard
+        # tree and opted out when asked: the artifact the stub-tree tests share.
+        model = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
+        inputs = [ModelInput(args=(torch.randn(3, 3),), kwargs={}, contexts=[])]
+        model._aot_compile(inputs * len(stubs))
+        for result, stub in zip(model.forward.compiled_results, stubs):
+            result._artifacts.guard_manager = stub
+            if opt_out:
+                result.disable_guard_check()
+        return model
+
+    def _aot_compile_dict_branches(self, *ds):
+        # One DictBranchModule result per d: {} traces the `"foo" not in d`
+        # branch (x * 2), whose DICT_NOT_CONTAINS guard RaisesOnCompare raises
+        # through; None traces `d is None` (x * 5), whose guards never look inside d.
+        x = torch.ones(3, 3)
+        model = torch.compile(DictBranchModule(), fullgraph=True, backend="eager")
+        inputs = [ModelInput(args=(x, d), kwargs={}, contexts=[]) for d in ds]
+        model._aot_compile(inputs)
+        return model, x
+
 
 # The fixed-prefix families Dynamo mints through unique_id,
 # unique_id_unbound_in and make_compiled_fn_name and binds into the module dict
@@ -235,3 +257,62 @@ def keep_global_guards(guard_entries):
         and not any(d in unsupported for d in g.derived_guard_types)
         for g in guard_entries
     ]
+
+
+class RaisesOnCompare:
+    # Hashes into "foo"'s slot, so a guard's PyDict_Contains(d, "foo") has to
+    # compare against this key; the raise leaves the exception set, which CPython
+    # turns into SystemError at the pybind boundary of the guard tree. Every key
+    # below reaches a raise through that leaf on purpose, so restoring its dead
+    # `result == -1` branch turns their raises into ordinary mismatches and the
+    # tests using them have to be rewritten.
+    # `exc` picks the type: two raises at one index differ only by it, and it is
+    # what the dedup key reads.
+    def __init__(self, message="boom from __eq__", exc=ValueError):
+        self.message = message
+        self.exc = exc
+
+    def __hash__(self):
+        return hash("foo")
+
+    def __eq__(self, other):
+        raise self.exc(self.message)
+
+
+class DictBranchModule(torch.nn.Module):
+    def forward(self, x, d):
+        if d is None:
+            return x * 5
+        if "foo" not in d:
+            return x * 2
+        return x * 3
+
+
+class Accepts:
+    # A stub guard manager that matches every call.
+    def check(self, f_locals):
+        return True
+
+
+class Rejects:
+    # A stub guard manager that refuses every call, with the check_verbose a
+    # report path would quote, as RaisesThenRejects has.
+    def check(self, f_locals):
+        return False
+
+    def check_verbose(self, f_locals):
+        return types.SimpleNamespace(
+            result=False, verbose_code_parts=["Rejects refuses every call"]
+        )
+
+
+class UnprintableError(RuntimeError):
+    # A tree's exception is user code down to its __str__.
+    def __str__(self):
+        raise TypeError("str() of the tree's exception raised")
+
+
+class RaisesUnprintable:
+    # A stub guard manager whose every check raises an UnprintableError.
+    def check(self, f_locals):
+        raise UnprintableError("never printed")
