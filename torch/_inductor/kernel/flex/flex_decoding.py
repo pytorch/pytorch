@@ -342,7 +342,7 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
                     max(128, gqa_shared_heads),
                     gqa_shared_heads * (SPARSE_Q_BLOCK_SIZE & -SPARSE_Q_BLOCK_SIZE),
                 ),
-                1 if torch.xpu.is_available() else 16,
+                1 if device.type == "xpu" else 16,
             )
         ),
     )
