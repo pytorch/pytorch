@@ -29,6 +29,7 @@ try:
         test_numpy,
         test_recompiles,
         test_repros,
+        test_sets,
         test_subgraphs,
         test_unspec,
     )
@@ -54,6 +55,7 @@ except ImportError:
     import test_numpy
     import test_recompiles
     import test_repros
+    import test_sets
     import test_subgraphs
     import test_unspec
 
@@ -99,12 +101,14 @@ tests = [
     test_hooks.HooksTests,
     test_itertools.ItertoolsTests,
     test_list.TupleTests,
+    test_list.SequenceTracingTests,
     test_misc.MiscTests,
     test_modules.NNModuleTests,
     test_namedtuples.NamedTupleTests,
     test_numpy.NumpyTests,
     test_recompiles.RecompileTests,
     test_repros.ReproTests,
+    test_sets.SetTracingTests,
     test_subgraphs.SubGraphTests,
 ]
 tests.extend(test_functions.get_function_device_test_classes())
