@@ -74,6 +74,7 @@ from torch.testing._internal.common_utils import (
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, requires_triton
 from torch.testing._internal.triton_utils import requires_gpu_and_triton
 from torch.testing._internal.two_tensor import TwoTensor
+from torch.utils._triton import get_triton_version
 from torch.utils.checkpoint import (
     checkpoint,
     CheckpointPolicy,
@@ -4710,6 +4711,27 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
             BypassAOTAutogradCache, lambda: self.gen_cache_key(fn, config)
         )
 
+    @requires_triton()
+    @parametrize(
+        "version,bypass", [("3.1.0", True), ("3.2.0", False), ("3.10.0", False)]
+    )
+    def test_triton_version_check(self, version, bypass):
+        # As strings, "3.10.0" < "3.2.0".
+        def fn(x):
+            return x.sin()
+
+        config = self.default_config()
+        get_triton_version.cache_clear()
+        self.addCleanup(get_triton_version.cache_clear)
+        with patch.object(triton, "__version__", version):
+            if bypass:
+                with self.assertRaisesRegex(
+                    BypassAOTAutogradCache, "requires triton 3.2.0"
+                ):
+                    self.gen_cache_key(fn, config)
+            else:
+                self.gen_cache_key(fn, config)
+
     def test_private_namespace(self):
         # TODO: anyone who monkeypatches a **public** function into torch namespace with @allow_in_graph
         # could still break our sanity check and cache something bad. But that's an edge case we'll take the risk on.
@@ -4890,9 +4912,9 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
     def test_refs_tensor_in_graph_is_cacheable(self):
         # torch.tensor(data) with a data-dependent scalar in `data` traces a raw
         # torch._refs.tensor node instead of decomposing (see
-        # torch/_dynamo/variables/torch.py). Its behavior is fully determined by
-        # its args (the data list, whose scalars are graph nodes/constants), so
-        # it must be cacheable. See #191106.
+        # torch/_dynamo/variables/_torch_handlers_tensors.py). Its behavior is
+        # fully determined by its args (the data list, whose scalars are graph
+        # nodes/constants), so it must be cacheable. See #191106.
         def fn(x):
             return torch.tensor([x.sum().item(), 2.0, 3.0])
 

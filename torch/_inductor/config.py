@@ -1511,12 +1511,9 @@ debug_index_asserts = False
 is_nightly_or_source = "dev" in torch.__version__ or "git" in torch.__version__
 developer_warnings = is_fbcode() or is_nightly_or_source
 
-# This pattern matches a special usage of scatter
-# 1. It's applied to a constant tensor
-# 2. The index tensor has size 1 in the scatter dimension
-# Such pattern generates a sparse matrix when the const tensor is all-zero.
-# We can lower this pattern to a pointwise kernel for more fusion opportunities
-# and saving memory footprint.
+# Rewrite full(c) + scatter (scatter.value, plus GPU-only scatter.src and
+# scatter_add such as gather backward) with a size-1 index along dim into a
+# pointwise where kernel for better fusion and lower peak memory.
 optimize_scatter_upon_const_tensor = (
     os.environ.get("TORCHINDUCTOR_OPTIMIZE_SCATTER_UPON_CONST_TENSOR", "1") == "1"
 )
@@ -2890,7 +2887,7 @@ class triton:
     enable_persistent_tma_matmul = (
         os.environ.get("ENABLE_PERSISTENT_TMA_MATMUL", "0") == "1"
     )
-    # Intel XPU mm templates (mm_xpu_persistent, mm_xpu_non_persistent) for BF16/FP16.
+    # Intel XPU mm/bmm descriptor templates (mm_xpu_*, bmm_xpu_*) for BF16/FP16.
     enable_xpu_mm_templates = os.environ.get("ENABLE_XPU_MM_TEMPLATES", "1") == "1"
     # Try fusing row reductions of a Triton template's output into its epilogue,
     # for template configs whose output tile spans full rows. A fusion is kept
@@ -2926,17 +2923,11 @@ class triton:
     blackwell_persistent_clc_two_ctas = (
         os.environ.get("TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_TWO_CTAS", "1") == "1"
     )
-    # CLC tile ids published ahead to hide the per-tile CLC cost (Triton: 1..64).
-    blackwell_persistent_clc_tile_prefetch_depth = min(
-        64,
-        max(
-            1,
-            int(
-                os.environ.get(
-                    "TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_TILE_PREFETCH_DEPTH", "4"
-                )
-            ),
-        ),
+    # CLC tile ids published ahead to hide the per-tile CLC cost (clamped to 1..64).
+    blackwell_persistent_clc_tile_prefetch_depth = int(
+        os.environ.get(
+            "TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_TILE_PREFETCH_DEPTH", "4"
+        )
     )
 
     # Skip L1 cache for buffers that are used only once.  Disabled by default
