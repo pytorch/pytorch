@@ -5790,12 +5790,17 @@ Tensor log1p_backward(const Tensor& grad, const Tensor& self) {
 }
 
 Tensor sinc_backward(const Tensor& grad, const Tensor& self) {
-  auto self_pi = self * M_PI;
-  auto self_squared_pi = self * self * M_PI;
-  auto out = grad *
-      ((self_pi * self_pi.cos() - self_pi.sin()) / self_squared_pi).conj();
+  const auto opmath_dtype = at::toOpMathType(self.scalar_type());
+  const auto x =
+      self.scalar_type() == opmath_dtype ? self : self.to(opmath_dtype);
+  const auto x_pi = x * M_PI;
+  auto deriv = (x_pi.cos() - at::special_sinc(x)) / x;
+  if (self.scalar_type() != opmath_dtype) {
+    deriv = deriv.to(self.scalar_type());
+  }
+  auto out = grad * deriv.conj();
   return at::where(
-      self_squared_pi == 0.0, at::scalar_tensor(0.0, grad.options()), out);
+      self == 0.0, at::scalar_tensor(0.0, grad.options()), out);
 }
 
 // Because the backward of pad(input, pads) is just pad(grad_output, [-p for p
