@@ -381,6 +381,7 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
         fwd_kernel_options["USE_TMA"] = use_tma
     set_qk_head_dim_chunks(
         fwd_kernel_options,
+        head_dim,
         allow_split=bool(use_tma)
         and V.choices.use_flex_head_dim_tiling(
             head_dim, dtype, device.type, decode=True

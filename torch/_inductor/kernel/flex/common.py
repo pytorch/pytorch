@@ -517,15 +517,15 @@ def exact_power_of_2_split(n):
     return (c0, c1)
 
 
-def set_qk_head_dim_chunks(kernel_options: dict[str, Any], allow_split: bool) -> None:
+def set_qk_head_dim_chunks(
+    kernel_options: dict[str, Any], qk_head_dim: int, allow_split: bool
+) -> None:
     """
     Sets the widths of the QK tile: two exact chunks when allow_split is set and
     the head dim splits, else one padded chunk (QK_HEAD_DIM_CHUNK1 == 0). The
-    widths follow from QK_HEAD_DIM, so any user-passed values are overwritten.
+    split follows from qk_head_dim; user-passed chunk widths are overwritten.
     """
-    chunks = (
-        exact_power_of_2_split(kernel_options["QK_HEAD_DIM"]) if allow_split else None
-    )
+    chunks = exact_power_of_2_split(qk_head_dim) if allow_split else None
     if chunks is None:
         chunks = (kernel_options["QK_HEAD_DIM_ROUNDED"], 0)
     else:
